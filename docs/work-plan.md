@@ -1,7 +1,7 @@
 # Work plan: extreme unstructured pruning of MobileNetV5-300M on ImageNet
 
 Window: 2026-11-08 → ~2026-11-22. Revised 2026-11-09 after the supervisor's answers (verbatim, Russian:
-`starters/supervisor-answers-2026-11-09.md`; questions we sent: `supervisor-questions.md`).
+`starters/supervisor-answers-2026-11-09.md`; questions we sent: `starters/supervisor-questions.md`).
 Lecture method summary: `research-brief.md`. Checklists: `plans/roadmap.md`, `plans/step1-infrastructure.md`.
 
 **Status 2026-11-10.** Phase 0 (data + infrastructure) is done: ImageNet is packed, and the pipeline runs at
