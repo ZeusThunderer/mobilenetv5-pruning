@@ -1,0 +1,283 @@
+# Experiment log
+
+Newest first. Every run: config, what changed, numbers, decision.
+
+## 2026-11-11 — Step 2.6: hyperparameter branches from `baseline` (`scripts/sweeps/step2_branches.sh`)
+
+Each branch: `--init runs/ft/ckpt/step_00050000_baseline`, 4000 steps (same data stream), finetune config plus
+one change, eval every 1000 with `eval_at_start`, no checkpoints. Holdout top-1 / holdout loss:
+
+| branch | change | @50000 | @51000 | @52000 | @53000 | **@54000** | loss @54000 | gap @54000 |
+|---|---|---|---|---|---|---|---|---|
+| br_control | — | 0.8156 | 0.8155 | 0.8153 | 0.8169 | **0.8158** | 0.787 | 0.016 |
+| br_wd | weight_decay 0.05 → 0.01 | 0.8146 | 0.8167 | 0.8155 | 0.8177 | 0.8169 | 0.783 | 0.015 |
+| br_betas | betas (0.9, 0.98) → (0.9, 0.999) | 0.8145 | 0.8148 | 0.8134 | 0.8179 | 0.8164 | 0.788 | 0.014 |
+| **br_weakaug** | RandAugment m6 → m3, mixup 0.2 → 0, re_prob 0.25 → 0 | 0.8155 | 0.8162 | 0.8169 | 0.8188 | **0.8213** | **0.758** | 0.015 |
+| br_strongaug | m9, mixup 0.8 + cutmix 1.0, re_prob 0.35 | 0.8157 | 0.8146 | 0.8112 | 0.8127 | 0.8153 | 0.869 | 0.010 |
+| br_drop | drop_path 0 → 0.05 | 0.8148 | 0.8091 | 0.8071 | 0.8105 | **0.8059** | 0.810 | 0.017 |
+
+- **Noise floor:** the same checkpoint gave 0.8145–0.8157 at step 50000 across branches (bf16/cuDNN eval
+  nondeterminism), and the control moved ±0.15 pp between evals. Differences below ~0.3 pp are "no effect".
+- **Weak aug is the only gain:** +0.55 pp top-1 and −0.03 loss vs control, rising at every eval, with the loss
+  ahead from the first eval. The gap did not grow (1.5 pp), so less regularization costs nothing yet. It fits the
+  Gemma net's fragility to augmentation (entry of 2026-11-10). The three changes were tested together; which one
+  matters is not known.
+- **wd 0.01 and betas 0.999: no effect** within 4000 steps.
+- **Strong aug: holdout loss worse** (0.869 vs 0.787), top-1 within noise. Train loss 4.15 vs 3.09.
+- **drop_path 0.05 still breaks the net after fine-tuning:** −1 pp and grad norm median 3.6e5, max 4.7e15
+  (control: median 10, max 39), with `clip_grad: null`. AdamW's per-element normalization kept the run alive.
+  Stochastic depth stays at 0 for the whole project.
+- **Pruning-run settings:** lr 3e-5 constant, wd 0.05, betas (0.9, 0.98), drop_path 0, dropout 0.2, smoothing
+  0.1, **weak aug** (`rand-m3-inc1-mstd1.0`, no mixup/cutmix, no random erasing).
+- **Decision (2.8):** `baseline` was trained with the old aug, and the branches kept no weights. Pruning from it with
+  weak aug would credit ~0.5 pp of aug gain to the start of the compression curve. So `baseline` is first
+  continued with weak aug until holdout plateaus (`configs/finetune_weak.yaml`, run `ft_weak`); that becomes the
+  pruning start.
+- Interruptions: WSL went down three times during the queue: 20:38 (cause not found), 21:14 (WSL service crash,
+  Windows event 7034) and 23:30 (Windows Update installed WSL 3.0.5.0 and restarted the VM). There was also one
+  planned reboot at 21:18 to move the displays to the 2070. Branches keep no checkpoints, so each relaunch
+  restarted the interrupted branch from scratch. Windows updates should stay paused during long runs.
+
+## 2026-11-10 — Step 2.5 (b): damage → recovery (run `damage40`)
+
+From `baseline` (step 50000): `init.damage=magnitude:0.4` masks the 40 % smallest-|w| of **every** conv/linear
+tensor (118.4M of 295.9M weights), then 4000 steps of the finetune config, eval every 500.
+
+| step | +0 | +500 | +1000 | +1500 | +2000 | +2500 | +3000 | +3500 | +4000 |
+|---|---|---|---|---|---|---|---|---|---|
+| holdout top-1 | **0.001** | 0.161 | 0.473 | 0.579 | 0.631 | 0.657 | 0.676 | 0.683 | **0.695** |
+| holdout loss | 9.46 | 4.52 | 2.45 | 1.86 | 1.65 | 1.52 | 1.37 | 1.36 | 1.30 |
+
+- **Pipeline recovers a damaged net:** monotone recovery from chance to 69.5 % in 0.2 epoch, still rising
+  ~1 pp per 500 steps at the end. Densities stay at exactly 0.600 in every layer kind, so the mask holds
+  through AdamW.
+- **Magnitude pruning at 40 % destroys MobileNetV5.** It drops to chance, with a loss (9.46) above uniform (6.9):
+  confidently wrong. Typical CNNs lose a few pp from 40 % magnitude pruning. The per-tensor uniform cut includes
+  the depthwise and stem/head tensors, but the size of the drop says the net has little redundancy that |w|
+  alone can find. This is a strong reference point for the wdw criterion (step 3).
+- Train10pc tracks holdout (gap ≤ 1 pp) during recovery: the recovery is relearning, not memorization.
+- The first launch (18:08) crashed on a logging key clash (`damage` record had a `kind` field); fixed, test
+  extended, relaunched 19:45. The GPU idled 1.6 h.
+
+## 2026-11-10 — Step 2.4: full fine-tune `ft` → `baseline` (step 50000); 2.5 (a) no degradation
+
+`configs/finetune.yaml`: from the probe head, lr 3e-5 constant after 500 warmup, base aug, collector on,
+eval every 2000, early stop with patience 5 evals and min_delta 0.1 pp on holdout top-1.
+
+| step | holdout top-1 | holdout loss | train10pc top-1 | gap |
+|---|---|---|---|---|
+| 0 | 0.691 | 1.242 | 0.732 | 0.041 |
+| 10000 | 0.784 | 0.929 | 0.799 | 0.016 |
+| 20000 | 0.796 | 0.854 | 0.812 | 0.016 |
+| 30000 | 0.806 | 0.845 | 0.825 | 0.019 |
+| 42000 | 0.811 | 0.786 | 0.825 | 0.014 |
+| **50000** | **0.8155** | **0.779** | 0.831 | 0.016 |
+| 52000 | 0.813 | 0.805 | 0.836 | 0.022 |
+| 54000 | 0.816 | 0.790 | 0.832 | 0.016 |
+| 56000 | 0.816 | 0.794 | 0.831 | 0.015 |
+| 58000 | 0.816 | 0.776 | 0.836 | 0.020 |
+| 60000 | 0.816 | 0.787 | 0.833 | 0.017 |
+
+- **Early stop at step 60000** (13:53, 2.5 epochs of the 1.27M train set, ~10 h of training). Best holdout top-1
+  0.8155 at step 50000 → tagged `runs/ft/ckpt/step_00050000_baseline`.
+- **2.5 (a) no degradation:** the 10k-step patience tail ran the full pipeline (collector on, mask applied) on the
+  converged net. Holdout top-1 stayed in 0.813–0.816 (< 1 SE), holdout loss in 0.776–0.805 with no upward trend.
+  The pipeline does not degrade a converged net.
+- **Plateau check:** holdout loss also stopped falling after ~46000 (0.776, 0.779, 0.805, 0.790, 0.794, 0.776, 0.787).
+  The plateau shows in both metrics, so the top-1 early stop did not fire early.
+- **No overfitting:** the train10pc–holdout gap stayed at 1.4–2.2 pp throughout. The net is limited by
+  capacity/LR rather than memorization; regularization branches (2.6) should show whether less aug helps.
+- **Baseline record** (`eval_ckpt.py`, 2026-11-10 18:03; val touched once, no decision taken on it):
+
+  | split | n | top-1 | top-5 | loss |
+  |---|---|---|---|---|
+  | holdout | 10k | 0.8147 | 0.9659 | 0.779 |
+  | train10pc | 10k | 0.8303 | 0.9686 | 0.727 |
+  | **val** | 50k | **0.7928** | **0.9583** | 0.883 |
+
+  - Holdout 0.8147 vs 0.8155 in training: bf16/cuDNN run-to-run noise.
+  - Val is 2.2 pp below holdout. Holdout comes from the train distribution (and is stored resized, q90 like
+    train), while val is the official, slightly harder set read from the original JPEGs.
+  - Compression ×1.00005: the 1.14 % exact zeros of the Gemma weights did not survive dense fine-tuning.
+- From 13:03 the run slowed to 100–120 img/s (from 156) with ~0 loader wait, and checkpoint saves took 105–373 s
+  (from 8 s): GPU and disk contention from outside the run (Windows side).
+
+## 2026-11-10 — `ft` crashed at step 6865 (RandAugment posterize, Pillow 13); resumed
+
+- 05:05 a DataLoader worker raised `ValueError: bits must be between or equal to 1 and 8`.
+  - `rand-m6-inc1-mstd1.0` samples the magnitude from N(6, 1), clipped to [0, 10]. At 10, timm's
+    `PosterizeIncreasing` keeps 4 − int(10/10·4) = 0 bits.
+  - Pillow ≥ 11 rejects 0 bits; older Pillow returned a black image.
+  - At m6 this is a 4σ event (~3e-5 per op). At m9 (the stronger-aug branch of 2.6) it would hit 16 % of
+    posterize ops.
+- The `finally` exit checkpoint `step_00006865` was saved. The GPU was idle ~2 h until noticed.
+- **Fix:** `data/transforms.py` replaces timm's posterize ops with a version that keeps ≥ 1 bit. Regression test
+  `test_randaugment_posterize_at_max_magnitude`; unpatched timm raises on it.
+- Augmentation is seeded per sample, so without the fix a resume would have crashed on the same batch.
+- Resumed 07:14 from `step_00006865`. This crash + resume serves as the 2.5 (c) kill/resume check; the planned
+  SIGINT at step 10100 is dropped.
+- Evals so far (holdout / train10pc top-1, holdout loss):
+  - @0: 0.691 / 0.732, loss 1.242;
+  - @2000: 0.749 / 0.767, loss 1.034;
+  - @4000: 0.765 / 0.782, loss 0.968;
+  - @6000: 0.772 / 0.789, loss **1.000**. Top-1 still rises while loss went up; watch for calibration drift.
+
+## 2026-11-10 — Step 2.3: LR sweep (`configs/lr_sweep.yaml`, runs `sweep_lr*`)
+
+From the probe head, 2000 steps (0.1 epoch), warmup 500, constant LR, base aug, drop_path 0, dropout 0.2,
+collector on. Eval every 500 on holdout + train10pc.
+
+| lr | ho top-1 @0 | @500 | @1000 | @1500 | **@2000** | ho loss @2000 | train10pc @2000 | grad-norm median |
+|---|---|---|---|---|---|---|---|---|
+| 3e-5 | 0.691 | 0.716 | 0.739 | 0.749 | **0.751** | **1.033** | 0.768 | 77 |
+| 1e-4 | 0.692 | 0.710 | 0.725 | 0.735 | 0.743 | 1.092 | 0.756 | 21 |
+| 3e-4 | 0.691 | 0.643 | 0.680 | 0.696 | 0.697 | 1.304 | 0.705 | 12 |
+
+- 3e-4 first damages the net (−5 pp at step 500), then recovers slowly. Too high.
+- 3e-5 leads at 2000 steps. 1e-4 is ~0.8 pp behind and still climbing, and a 0.1-epoch sweep favours low LR.
+- Train loss under aug is lower at higher LR (4.15 vs 4.37): higher LR adapts to augmentation faster but costs
+  clean accuracy early.
+- The train–holdout gap is small (1–2 pp): no overfitting yet; the net is still adapting.
+- Speed 163 img/s, GPU 9.1 GiB.
+- Layer decay 0.8 (lr × 0.8^depth over stem, blocks.0–3, msfa, classifier) at 2000 steps:
+  3e-5 → 0.745 / 1.089 (worse than flat), 1e-4 → 0.747 / 1.058 (better than flat 1e-4, still behind flat 3e-5).
+- **Decision: lr 3e-5, no layer decay** (`configs/finetune.yaml`). Best holdout loss and top-1. The top-1 margins
+  (~0.5 pp) are near the holdout noise (SE ≈ 0.4 pp), but the loss ranking agrees.
+- Full fine-tune `ft` started 2026-11-10 ~04:00.
+
+## 2026-11-10 — Augmentation vs the frozen Gemma net; erasing-noise fix; WSL pinned memory
+
+With drop_path 0 the sweep's train loss was still ~5.6 (grad norm 400–5000). Eval-mode loss of the probe-head
+net on 256 train images, adding one augmentation at a time (`/tmp/dbg/dbg_aug.py`):
+
+| input | loss |
+|---|---|
+| eval transform | 1.05 |
+| RRC (0.08, 1) + hflip | 2.34 |
+| RRC (0.35, 1) + hflip | 1.58 |
+| + random interpolation | 2.40 |
+| + RandAugment m6 | 3.00 |
+| RRC + random erasing 0.25 | 2.84 |
+| RRC + random erasing 1.0 | 4.26 |
+| RRC + mixup 0.2 (soft targets, smoothing 0.1) | 4.64 |
+| full `base.yaml` recipe | 5.11 |
+
+- Not a bug: the frozen encoder has never seen augmented images. The fine-tune must adapt to them; the train loss
+  therefore says little about accuracy. Use train10pc (eval transform) for train accuracy.
+- **Bug fixed:** timm's "pixel" random erasing fills N(0, 1), which is meant for standardized inputs. Ours are raw
+  [0, 1], so erased patches reached ±5. `GpuBatch` now erases in ImageNet-standardized space (noise
+  N(0.45, 0.225) in pixel space). The loss barely moved (2.87 → 2.84): the net is fragile to occlusion itself.
+- Weaker aug stays a 2.6 branch.
+- **WSL pinned host memory:** the probe's eval loader (bs 256) failed to pin at ~700 MB total. Later the train
+  loader failed too, when an orphaned sweep loop ran a second training at the same time (my kill had hit its
+  parent shell only). All loaders are now unpinned (162 img/s, no loss of speed). Inductor's autotuner also pins
+  buffer backups in a fresh process: `evaluate.autotune_headroom()`.
+- Gemma's weights already contain 1.14 % exact zeros (depthwise 8.5 %), so the dense net is at compression ×1.012.
+
+## 2026-11-10 — Stochastic depth breaks the Gemma init (found in the first LR-sweep branch)
+
+First sweep branch (lr 3e-5, probe head): eval at start 0.691 holdout top-1 / loss 1.24, but **train loss 10.3 and
+grad norm 1.2e7 at step 50**, while still in warmup (lr 3e-6), so the weights had barely moved. Bisected on one
+holdout batch (32 images, same weights):
+
+| mode | loss | grad norm |
+|---|---|---|
+| eval | 0.84 | — |
+| train, drop_path 0, dropout 0 | 0.84 | — |
+| train, dropout 0.2 | 1.00 | — |
+| train, drop_path 0.1 | **5.97** | — |
+| train, dropout 0.2 + drop_path 0 (grad ckpt) | 1.15 | 37 |
+| train, dropout 0.2 + drop_path 0.1 (grad ckpt) | 7.04 | **1.8e4** |
+
+- Gemma's MobileNetV5 was trained without stochastic depth. Its 84 residual blocks are not redundant: dropping
+  ~10 % of them per sample destroys the prediction, and the gradients explode.
+  The step-1 smoke run already showed it (loss ~8 with a random head, above ln 1000 = 6.9); it went unnoticed
+  because the head was untrained.
+- **Fix: `model.drop_path_rate: 0.0`** in `configs/base.yaml`. Dropout 0.2 before the classifier stays (+0.16 loss).
+  A small drop_path (0.05) becomes a branch in 2.6, on the fine-tuned net.
+- Largest gradients with drop_path 0: classifier (19) and some late RMSNorm weights (blocks.3.*.norm, ~10–19).
+
+## 2026-11-10 — Step 2.2: linear-probe head (300 img/class, crop 1.0)
+
+| wd | holdout top-1 | holdout loss | train top-1 |
+|---|---|---|---|
+| 0.5 | 0.6826 | 1.273 | 0.900 |
+| **2** | **0.6918** | **1.243** | 0.850 |
+| 4 | 0.6902 | 1.283 | 0.809 |
+| 8 | 0.6861 | 1.383 | 0.767 |
+
+→ `runs/probe/head.pt` (wd 2). Through the full network (bf16, holdout memmap) it gives 0.691 / 1.243: the head
+init is wired correctly. Frozen-encoder reference: **69.2 % holdout top-1**. train10pc memmap built (10 img/class,
+seed 1, crop 1.0).
+
+## 2026-11-10 — Step 2.1: linear probe on the frozen Gemma encoder, eval crop
+
+`scripts/linear_probe.py`: pooled MSFA features (2048-d, eval mode, bf16 → fp16), 50 img/class train subset
+(seed 2), full 10k holdout, AdamW head on standardized features, 30 epochs.
+
+| crop_pct | holdout top-1 (best wd) | holdout loss | train top-1 |
+|---|---|---|---|
+| 0.875 | 0.5864 | 1.789 | 0.986 |
+| 0.95 | 0.5971 | 1.719 | 0.988 |
+| **1.0** | **0.6059** | **1.673** | 0.989 |
+
+- **Decision: eval crop_pct = 1.0** (resize to 224, no center crop). The gain is monotone in crop and the same at
+  every wd; loss tells the same story. Likely reason: Gemma's encoder was trained on uncropped images.
+  The existing `holdout_224_c100` memmap stays valid.
+- The frozen encoder is a weak linear classifier: about **61 % holdout top-1** (wd 8 gives 0.617, wd 2 the lowest
+  loss, 1.639). Its features were made for an LLM's soft tokens, not for pooled classification. The full fine-tune
+  has to move the network a lot, as the supervisor warned for V5.
+- With 50/class the probe overfits (train 98 %). Decoupled wd needs values of ~1–10 to matter here.
+
+## 2026-11-10 — Sanity check of steps 0–1
+
+- **Disk:** the user compacted the vhdx (335 → 192 GB); C: has 187 GB free.
+- **WSL:** 16.6 GiB RAM visible.
+- **Data:** packed ImageNet re-verified. Every split's index matches its .bin file, labels are 0–999, and the
+  holdout memmap labels match the packed holdout.
+- **Code:** 25 tests pass, ruff is clean, and git ignores `starters/`, `data/`, `runs/`.
+- **Eager-mode GPU run** (30 steps, prune and defrost every 10, eval, checkpoint): works.
+  - Found: eager holdout eval at batch 256 ran out of memory. Batch-256 temporaries plus 3.6 GiB of fragmented
+    reserved memory. The compiled path, used in real runs, was fine.
+  - Fix: `data.eval_batch_size: 128` and `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` in `scripts/env.sh`.
+  - Holdout eval takes 77 s eager vs 13 s compiled.
+- **Also fixed:**
+  - `check_env.py` now reports the real C: free space instead of the vhdx's virtual size;
+  - removed the read-only-memmap warning;
+  - stale doc lines (prepare_imagenet, ImageFolder, old RAM/disk numbers).
+
+## 2026-11-09 — Step 1.5 smoke (`configs/smoke.yaml`, run `smoke`)
+
+300 steps + resume to 360. bs 64 @224, bf16 autocast, channels_last, `torch.compile`, grad checkpointing,
+collector (fp32, β=1e-3) + mask + pruner every 50 steps (+1e-6 / −1e-8, no noise floor) + defrost every 50
+(offset 25, ratio 0.5, protect 4 ticks), holdout eval every 150. Head untrained, LR still in warmup — this run
+checks mechanics, not accuracy.
+
+| metric | value | target |
+|---|---|---|
+| train throughput | **161 img/s** median (≈ 2.2 h / epoch of 1.27M) | ≥ 140 |
+| loader wait | 0 % (10 workers) | < 5 % |
+| GPU peak | 9.2 GiB steady, **10.0 GiB** with prune ticks (was 12.75 before per-tensor selection) | ≤ 12 |
+| host RAM | main 6.2–6.9 GiB peak (WSL now 16 GiB) | — |
+| prune tick | 1.2 s (≈ 2 % at every=50) | — |
+| holdout eval (10k memmap) | 13.3 s (first call 67 s incl. compile) | ~13 s |
+| checkpoint | 4.96 GiB, save 10–13 s | — |
+| recompiles | 1 (eval/no_grad graph), none from masking | 0 after warm-up |
+| resume | step 300 → 360 continues loss curve and prune-count trend | ✓ |
+
+**Gate:** 224 px fits comfortably → stay at 224.
+
+**Bug found & fixed (NaN at step 2).** Pure-black pixels are exactly 0 (Gemma preprocessing) and the stem conv
+bias is 0, so those pixels stay exactly 0 through many blocks. RMSNorm2d (eps 1e-6) has derivative 1/√eps = 1e3
+at 0 → each norm multiplies their gradient by 1000 → ~1e36 at the stem → overflow to inf → inf × 0 = NaN in the
+weight gradient (also in fp32). Fix: forward-pre-hook on all 184 RMSNorm2d modules stops the gradient at all-zero
+pixels (`models/mnv5.py: stop_grad_on_dead_pixels`); forward is bit-identical. Finite values never leaked (all
+other grads < 1e3), so the fix only removes the overflow. Regression test in `tests/test_pruning.py`.
+
+Notes
+- Prune ticks with no noise floor take weights with |wdw| ~ 1e-11 — 144k weights per 1e-6 of budget. The floor
+  is to be set in step 3.
+- Resume is bit-identical on CPU (test); on GPU, cuDNN/atomics make gradients non-deterministic at the last-bit
+  level, so GPU resume reproduces data, augmentation and RNG exactly but not every float.
+- DataLoader workers fork after the model is built (largest child RSS 4–5 GiB, mostly shared copy-on-write).
+- Not yet measured: val eval time (no val memmap yet; build it when step 5 needs it).

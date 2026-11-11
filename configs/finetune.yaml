@@ -1,0 +1,19 @@
+# Step 2.4: dense fine-tune from the Gemma encoder + linear-probe head until holdout top-1 stops improving.
+# Constant LR after warmup (the pruning run continues at the same LR). ~19.9k steps per epoch at bs 64.
+base: base.yaml
+run: ft
+model:
+  head: runs/probe/head.pt
+optim:
+  lr: 3.0e-5                   # step 2.3: best holdout loss at 2000 steps (vs 1e-4, 3e-4, layer decay 0.8)
+  warmup_steps: 500
+  schedule: constant
+train:
+  max_steps: 80000             # cap (4 epochs); early stop decides
+  log_every: 50
+  eval_every: 2000             # holdout + train10pc, ~30 s
+  ckpt_every: 4000
+  keep_last: 3
+  save_best: true
+  patience: 5                  # 5 evals = 10k steps ≈ 0.5 epoch without ≥ 0.1 pp → stop (also step 2.5 a)
+  min_delta: 0.001

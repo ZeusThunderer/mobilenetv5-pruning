@@ -1,0 +1,94 @@
+"""Everything a run needs, built from a config. Mirrors the seminar's `State` namespace."""
+import math
+from types import SimpleNamespace
+
+import torch
+
+from ..data.transforms import AugCfg, GpuBatch
+from ..models.params import param_groups, prunable
+from ..pruning.collector import GradientsCollector
+from ..pruning.defroster import Defroster
+from ..pruning.halt import HaltWeights
+from ..pruning.pruner import SignedPruner
+
+
+def aug_cfg(cfg) -> AugCfg:
+    a = vars(cfg.aug).copy()
+    a["scale"] = tuple(a["scale"])
+    return AugCfg(**a)
+
+
+def lr_lambda(o):
+    def f(step: int) -> float:
+        if step < o.warmup_steps:
+            return (step + 1) / o.warmup_steps
+        if o.schedule == "cosine":
+            t = min(1.0, (step - o.warmup_steps) / max(1, o.total_steps - o.warmup_steps))
+            return o.min_lr_ratio + (1 - o.min_lr_ratio) * 0.5 * (1 + math.cos(math.pi * t))
+        return 1.0
+    return f
+
+
+def apply_hparams(state) -> None:
+    """Write the config's optimizer hyperparameters into the optimizer and LR schedule.
+
+    Called after every checkpoint load: `optimizer.load_state_dict` restores the *saved* lr/wd/betas/eps and the
+    scheduler its saved `base_lrs`, so without this a branch or mid-run re-tune would silently keep the old values.
+    With an unchanged config every value is recomputed to the same float, so resume stays bit-identical.
+    """
+    o, opt, sch = state.cfg.optim, state.optimizer, state.scheduler
+    ld = getattr(o, "layer_decay", 1.0)
+    depths = list(dict.fromkeys(g["name"].split("/", 1)[1] for g in opt.param_groups))
+    f = lr_lambda(o)
+    for g in opt.param_groups:
+        g["lr_scale"] = ld ** (len(depths) - 1 - depths.index(g["name"].split("/", 1)[1]))
+        g["initial_lr"] = o.lr * g["lr_scale"]
+        g["weight_decay"] = o.weight_decay if g["kind"] == "decay" else 0.0
+        if g["kind"] != "bias":
+            g["betas"] = tuple(o.betas)
+        g["eps"] = o.eps
+    sch.base_lrs = [g["initial_lr"] for g in opt.param_groups]
+    sch.lr_lambdas = [f] * len(opt.param_groups)
+    for g, base in zip(opt.param_groups, sch.base_lrs, strict=True):
+        g["lr"] = base * f(sch.last_epoch)
+    sch._last_lr = [g["lr"] for g in opt.param_groups]
+
+
+def load_head(model: torch.nn.Module, path: str) -> None:
+    """Initialize `classifier` from a linear-probe file {"weight": [C, D], "bias": [C]}."""
+    d = torch.load(path, map_location="cpu", weights_only=True)
+    with torch.no_grad():
+        model.classifier.weight.copy_(d["weight"])
+        model.classifier.bias.copy_(d["bias"])
+    print(f"classifier initialized from {path}", flush=True)
+
+
+def build_state(cfg, model: torch.nn.Module | None = None, num_classes: int = 1000) -> SimpleNamespace:
+    dev = torch.device(cfg.device)
+    if model is None:
+        from ..models.mnv5 import build_model
+        m = cfg.model
+        model = build_model(num_classes, m.pretrained, m.drop_rate, m.drop_path_rate, m.grad_checkpointing)
+        if getattr(m, "head", None):
+            load_head(model, m.head)
+    model = model.to(dev).to(memory_format=torch.channels_last)
+    items = prunable(model)
+    params = [i.param for i in items]
+    o = cfg.optim
+    groups = param_groups(model, o.lr, o.weight_decay, layer_decay=getattr(o, "layer_decay", 1.0))
+    optimizer = torch.optim.AdamW(groups, lr=o.lr, betas=tuple(o.betas),
+                                  eps=o.eps, fused=dev.type == "cuda")
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda(o))
+    p, d = cfg.prune, cfg.defrost
+    return SimpleNamespace(
+        cfg=cfg, device=dev, model=model,
+        fwd=torch.compile(model) if getattr(cfg.model, "compile", False) else model,
+        prunables=items, optimizer=optimizer, scheduler=scheduler,
+        collector=GradientsCollector(params, cfg.collector.beta) if cfg.collector.enabled else None,
+        halt=HaltWeights(params),
+        pruner=SignedPruner(p.budget_pos, p.budget_neg, p.noise_floor, p.max_count) if p.enabled else None,
+        defroster=Defroster(d.ratio, d.protect_ticks) if d.enabled else None,
+        gpu_train=GpuBatch(aug_cfg(cfg), num_classes, device=str(dev)),
+        step=0, removed_since_defrost=0, stop=False,
+        tracker={"best": None, "best_step": None, "bad": 0},  # holdout top-1 for `best` checkpoints + early stop
+    )

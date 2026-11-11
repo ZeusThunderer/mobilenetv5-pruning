@@ -1,0 +1,91 @@
+"""Standard hooks: prune tick, defrost tick, holdout eval, density stats, checkpoint."""
+import time
+from pathlib import Path
+
+from ..models.params import density
+from . import checkpoint
+from .evaluate import evaluate
+from .loop import Hook
+
+
+def prune_hook(logger):
+    def fn(state):
+        t0 = time.time()
+        st = dict(state.pruner(state.halt, state.collector, step=state.step))  # copy: keep timing out of history
+        st["sec"] = time.time() - t0
+        state.halt.tick()
+        state.removed_since_defrost += st["pos_n"] + st["neg_n"]
+        logger.log(state.step, "prune", **{k: v for k, v in st.items() if k != "step"})
+    return fn
+
+
+def defrost_hook(logger):
+    def fn(state):
+        st = state.defroster(state.halt, state.collector, state.optimizer, state.removed_since_defrost,
+                             step=state.step)
+        state.removed_since_defrost = 0
+        logger.log(state.step, "defrost", **{k: v for k, v in st.items() if k != "step"})
+    return fn
+
+
+def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bool = False, patience: int = 0,
+              min_delta: float = 0.0):
+    """Evaluate every split in `evals` (name → batches factory; the first one is the primary, normally holdout).
+
+    Logs top-1/top-5/loss per split, `gap` = train10pc − holdout top-1, density. With `track=True` (periodic
+    calls) it also keeps the best primary top-1: `save_best` hard-links that step's checkpoint as `*_best`;
+    `patience` > 0 stops training after that many evals without a gain of `min_delta`.
+    """
+    primary = next(iter(evals))
+
+    def fn(state, track: bool = True):
+        res = {}
+        for name, batches_fn in evals.items():
+            t0 = time.time()
+            r = evaluate(state.fwd, batches_fn())
+            res[name] = r
+            logger.log(state.step, name, top1=r["top1"], top5=r["top5"], loss=r["loss"], sec=time.time() - t0)
+        if "train10pc" in res and "holdout" in res:
+            logger.log(state.step, "gap", top1=res["train10pc"]["top1"] - res["holdout"]["top1"],
+                       loss=res["holdout"]["loss"] - res["train10pc"]["loss"])
+        logger.log(state.step, "sparsity", **density(state.prunables))
+        if not track:
+            return
+        tr, top1 = state.tracker, res[primary]["top1"]
+        if tr["best"] is None or top1 >= tr["best"] + min_delta:
+            tr.update(best=top1, best_step=state.step, bad=0)
+            if save_best and run_dir is not None:
+                path = checkpoint.exists(run_dir, state.step) or checkpoint.save(state, run_dir,
+                                                                                 keep_last=state.cfg.train.keep_last)
+                checkpoint.tag(path, "best", unique=True)
+        else:
+            tr["bad"] += 1
+        logger.log(state.step, "tracker", best=tr["best"], best_step=tr["best_step"], bad=tr["bad"])
+        if patience and tr["bad"] >= patience:
+            print(f"early stop: no holdout top-1 gain ≥ {min_delta} for {patience} evals "
+                  f"(best {tr['best']:.4f} at step {tr['best_step']})", flush=True)
+            state.stop = True
+    return fn
+
+
+def ckpt_hook(run_dir: Path, keep_last: int):
+    def fn(state):
+        if checkpoint.exists(run_dir, state.step) is None:  # the eval hook may have saved this step already
+            checkpoint.save(state, run_dir, keep_last=keep_last)
+    return fn
+
+
+def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None) -> list[Hook]:
+    c = state.cfg
+    hooks = []
+    if state.pruner is not None:
+        hooks.append(Hook(c.prune.every, prune_hook(logger), 0, "prune"))
+    if state.defroster is not None:
+        hooks.append(Hook(c.defrost.every, defrost_hook(logger), c.defrost.offset, "defrost"))
+    if evals:
+        t = c.train
+        hooks.append(Hook(t.eval_every, eval_hook(logger, evals, run_dir, save_best=getattr(t, "save_best", False),
+                                                  patience=getattr(t, "patience", 0) or 0,
+                                                  min_delta=getattr(t, "min_delta", 0.0)), 0, "eval"))
+    hooks.append(Hook(c.train.ckpt_every, ckpt_hook(run_dir, c.train.keep_last), 0, "ckpt"))
+    return hooks

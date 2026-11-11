@@ -1,0 +1,191 @@
+"""End-to-end loop on a tiny CNN + fake packed data (CPU, deterministic): pruning, defrost, checkpoint/resume."""
+from pathlib import Path
+
+import pytest
+import torch
+from torch import nn
+
+from sparsify.data.loaders import train_loader
+from sparsify.train import checkpoint
+from sparsify.train.config import load
+from sparsify.train.hooks import standard_hooks
+from sparsify.train.log import Logger
+from sparsify.train.loop import train
+from sparsify.train.state import aug_cfg, build_state
+
+ROOT = Path(__file__).resolve().parents[1]
+OVERRIDES = ["device=cpu", "model.compile=false", "data.workers=0", "data.batch_size=4", "aug.img_size=32",
+             "optim.lr=1e-2", "optim.warmup_steps=2", "collector.beta=0.2",
+             "prune.enabled=true", "prune.every=3", "prune.budget_pos=1e-3", "prune.budget_neg=1e-5",
+             "defrost.enabled=true", "defrost.every=3", "defrost.offset=1", "defrost.protect_ticks=2",
+             "train.ckpt_every=0", "train.log_every=5"]
+
+
+class TinyNet(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.c1 = nn.Conv2d(3, 16, 3, stride=2)
+        self.dw = nn.Conv2d(16, 16, 3, groups=16)
+        self.pw = nn.Conv2d(16, 32, 1)
+        self.classifier = nn.Linear(32, 2)
+
+    def forward(self, x):
+        return self.classifier(torch.relu(self.pw(self.dw(torch.relu(self.c1(x))))).mean((2, 3)))
+
+
+def _make(packed, run_dir):
+    cfg = load(ROOT / "configs/base.yaml", OVERRIDES + [f"data.root={packed}"])
+    torch.manual_seed(0)
+    state = build_state(cfg, model=TinyNet(), num_classes=2)
+    loader, sampler = train_loader(packed, aug_cfg(cfg), 4, cfg.seed, workers=0)
+    logger = Logger(run_dir, tensorboard=False)
+    hooks = standard_hooks(state, logger, run_dir)
+    return state, loader, sampler, hooks, logger
+
+
+def _snapshot(state):
+    opt = [t.clone() for st in state.optimizer.state.values() for t in st.values() if torch.is_tensor(t)]
+    return ([p.detach().clone() for p in state.model.parameters()], opt,
+            [g.clone() for g in state.collector.grads], [m.clone() for m in state.halt.masks],
+            [p.clone() for p in state.halt.protect])
+
+
+@pytest.fixture(autouse=True)
+def deterministic():
+    torch.use_deterministic_algorithms(True)
+    yield
+    torch.use_deterministic_algorithms(False)
+
+
+def test_resume_is_bit_identical(packed, tmp_path):
+    # 14 train images, batch 4 → 3 steps/epoch; 20 steps cross several epochs, prune + defrost ticks
+    s1, l1, sa1, h1, lg1 = _make(packed, tmp_path / "a")
+    train(s1, l1, sa1, 20, h1, lg1, 5)
+    ref = _snapshot(s1)
+    assert s1.halt.n_pruned() > 0
+
+    s2, l2, sa2, h2, lg2 = _make(packed, tmp_path / "b")
+    train(s2, l2, sa2, 10, h2, lg2, 5)
+    path = checkpoint.save(s2, tmp_path / "b")
+    s3, l3, sa3, h3, lg3 = _make(packed, tmp_path / "b")
+    checkpoint.load(s3, path)
+    assert s3.step == 10
+    train(s3, l3, sa3, 20, h3, lg3, 5)
+    got = _snapshot(s3)
+    for a_list, b_list in zip(ref, got):
+        assert len(a_list) == len(b_list)
+        for a, b in zip(a_list, b_list):
+            assert torch.equal(a, b)
+    assert s3.pruner.history[-1] == s1.pruner.history[-1]
+
+
+def test_masked_weights_are_zero_and_logged(packed, tmp_path):
+    s, l, sa, h, lg = _make(packed, tmp_path)
+    train(s, l, sa, 12, h, lg, 5)
+    for p, m in zip(s.halt.params, s.halt.masks):
+        assert (p[m] == 0).all()
+    kinds = {line.split('"kind": "')[1].split('"')[0] for line in (tmp_path / "metrics.jsonl").read_text().splitlines()}
+    assert {"train", "prune", "defrost"} <= kinds
+
+
+def test_checkpoint_rotation(packed, tmp_path):
+    s, *_ = _make(packed, tmp_path)
+    for step in (1, 2, 3, 4):
+        s.step = step
+        checkpoint.save(s, tmp_path, keep_last=2)
+    checkpoint.save(s, tmp_path, tag="baseline", keep_last=2)
+    names = sorted(p.name for p in (tmp_path / "ckpt").iterdir() if p.is_dir())
+    assert names == ["step_00000003", "step_00000004", "step_00000004_baseline"]
+    assert checkpoint.resolve(tmp_path).name == "step_00000004_baseline"
+
+
+def test_sigint_stops_cleanly_after_current_step(packed, tmp_path):
+    import os
+    import signal
+
+    from sparsify.train.loop import Hook
+
+    s, l, sa, h, lg = _make(packed, tmp_path)
+    h.append(Hook(5, lambda st: os.kill(os.getpid(), signal.SIGINT), 0, "kill"))
+    train(s, l, sa, 50, h, lg, 5)
+    assert s.step == 5 and s.stop
+    path = checkpoint.save(s, tmp_path)
+    s2, *_ = _make(packed, tmp_path)
+    checkpoint.load(s2, path)
+    assert s2.step == 5
+    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler  # handler restored
+
+
+def test_branch_applies_new_hparams_and_resets_tracker(packed, tmp_path):
+    s, l, sa, h, lg = _make(packed, tmp_path / "a")
+    train(s, l, sa, 6, h, lg, 5)
+    s.tracker.update(best=0.5, best_step=6, bad=2)
+    path = checkpoint.save(s, tmp_path / "a")
+
+    cfg = load(ROOT / "configs/base.yaml", OVERRIDES + [f"data.root={packed}", "optim.lr=3e-3",
+                                                         "optim.weight_decay=0.01", "optim.betas=[0.9,0.999]",
+                                                         "optim.layer_decay=0.5"])
+    b = build_state(cfg, model=TinyNet(), num_classes=2)
+    checkpoint.load(b, path, branch=True)
+    assert b.step == 6 and b.tracker["best"] is None
+    for g in b.optimizer.param_groups:
+        assert g["lr"] == pytest.approx(3e-3 * g["lr_scale"])  # past warmup (2 steps), constant schedule
+        assert g["weight_decay"] == (0.01 if g["kind"] == "decay" else 0.0)
+        assert g["betas"] == (0.9, 0.999)
+    assert {g["lr_scale"] for g in b.optimizer.param_groups} == {0.125, 0.25, 0.5, 1.0}
+    assert b.scheduler.base_lrs == [3e-3 * g["lr_scale"] for g in b.optimizer.param_groups]
+
+    r = build_state(load(ROOT / "configs/base.yaml", OVERRIDES + [f"data.root={packed}"]), model=TinyNet(),
+                    num_classes=2)
+    checkpoint.load(r, path)  # plain resume keeps the tracker
+    assert r.tracker == {"best": 0.5, "best_step": 6, "bad": 2}
+
+
+def test_damage_masks_fraction_per_tensor(packed, tmp_path):
+    from sparsify.pruning import damage
+
+    s, l, sa, h, lg = _make(packed, tmp_path)
+    st = damage.apply("magnitude:0.4", s.halt)
+    for p, m in zip(s.halt.params, s.halt.masks):
+        assert int(m.sum()) == int(0.4 * p.numel()) and (p[m] == 0).all()
+    assert st["n"] == s.halt.n_pruned()
+    lg.log(s.step, "damage", **st)  # as scripts/train.py does: no clash with the record's own keys
+    train(s, l, sa, 6, h, lg, 5)
+    for p, m in zip(s.halt.params, s.halt.masks):
+        assert (p[m] == 0).all()
+
+
+def test_magnitude_masks_pick_smallest():
+    from sparsify.pruning.damage import magnitude_masks
+
+    w = torch.tensor([[0.5, -0.1, 2.0], [-3.0, 0.05, 0.2]])
+    (m,) = magnitude_masks([w], 0.5)
+    assert m.tolist() == [[False, True, False], [False, True, True]]
+
+
+def test_eval_tracker_best_tag_and_early_stop(packed, tmp_path):
+    from sparsify.train.hooks import eval_hook
+
+    s, *_, lg = _make(packed, tmp_path)
+    x = torch.randint(0, 256, (8, 3, 32, 32), dtype=torch.uint8)
+    y = torch.randint(0, 2, (8,))
+    fn = eval_hook(lg, {"holdout": lambda: [(x, y)], "train10pc": lambda: [(x, y)]}, tmp_path,
+                   save_best=True, patience=2, min_delta=1.0)  # nothing can gain 1.0 → only the first is best
+    for step in (3, 6, 9):
+        s.step = step
+        fn(s)
+    assert s.tracker["best_step"] == 3 and s.tracker["bad"] == 2 and s.stop
+    best = sorted(p.name for p in (tmp_path / "ckpt").glob("step_*_best"))
+    assert best == ["step_00000003_best"]
+    assert (tmp_path / "ckpt" / "step_00000003" / "model.pt").samefile(tmp_path / "ckpt" / best[0] / "model.pt")
+    kinds = [line.split('"kind": "')[1].split('"')[0] for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
+    assert {"holdout", "train10pc", "gap", "tracker"} <= set(kinds)
+
+
+def test_load_head(tmp_path):
+    from sparsify.train.state import load_head
+
+    m = TinyNet()
+    torch.save({"weight": torch.ones(2, 32), "bias": torch.full((2,), 0.5)}, tmp_path / "head.pt")
+    load_head(m, str(tmp_path / "head.pt"))
+    assert torch.equal(m.classifier.weight, torch.ones(2, 32)) and torch.equal(m.classifier.bias, torch.full((2,), 0.5))

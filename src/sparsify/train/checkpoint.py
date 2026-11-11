@@ -1,0 +1,107 @@
+"""Full-state checkpoints: one file per component, written to a temp dir and renamed atomically.
+
+Data position and all randomness are functions of (seed, step), so `step` is all the data state there is.
+torch.save copies CUDA storages to host one at a time, so host RAM peak ≈ the largest single component file
+being pickled, not the whole checkpoint.
+"""
+import json
+import os
+import shutil
+import time
+from pathlib import Path
+
+import torch
+
+from ..oscache import drop_page_cache
+
+COMPONENTS = ("model", "optimizer", "scheduler", "collector", "halt", "pruner", "defroster")
+
+
+def _obj(state, name):
+    return getattr(state, name, None)
+
+
+def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3) -> Path:
+    ck = Path(run_dir) / "ckpt"
+    ck.mkdir(parents=True, exist_ok=True)
+    name = f"step_{state.step:08d}" + (f"_{tag}" if tag else "")
+    tmp, final = ck / f".{name}.tmp", ck / name
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir()
+    t0 = time.time()
+    for c in COMPONENTS:
+        obj = _obj(state, c)
+        if obj is not None:
+            torch.save(obj.state_dict(), tmp / f"{c}.pt")
+            drop_page_cache(tmp / f"{c}.pt", sync=True)  # durable before the rename; 5 GB out of WSL RAM
+    meta = {"step": state.step, "removed_since_defrost": state.removed_since_defrost, "tag": tag,
+            "tracker": getattr(state, "tracker", None), "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+    (tmp / "meta.json").write_text(json.dumps(meta, indent=2))
+    shutil.rmtree(final, ignore_errors=True)
+    tmp.rename(final)
+    (ck / "latest").write_text(name)
+    _rotate(ck, keep_last)
+    print(f"checkpoint {final} ({sum(f.stat().st_size for f in final.iterdir()) / 2**30:.2f} GiB, "
+          f"{time.time() - t0:.1f} s)", flush=True)
+    return final
+
+
+def tag(path: Path, tag: str, unique: bool = False) -> Path:
+    """Keep checkpoint `path` under a tag (`step_X_<tag>`) via hard links: no copy, survives rotation of `path`.
+
+    `unique=True` deletes other checkpoints with the same tag (e.g. `best`).
+    """
+    path = Path(path)
+    dst = path.parent / f"{path.name.split('_')[0]}_{path.name.split('_')[1]}_{tag}"
+    if unique:
+        for p in path.parent.glob(f"step_*_{tag}"):
+            if p != dst:
+                shutil.rmtree(p)
+    if not dst.exists():
+        tmp = path.parent / f".{dst.name}.tmp"
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir()
+        for f in path.iterdir():
+            os.link(f, tmp / f.name)
+        tmp.rename(dst)
+    return dst
+
+
+def exists(run_dir: Path, step: int) -> Path | None:
+    p = Path(run_dir) / "ckpt" / f"step_{step:08d}"
+    return p if p.exists() else None
+
+
+def _rotate(ck: Path, keep_last: int) -> None:
+    plain = sorted(p for p in ck.glob("step_*") if p.is_dir() and p.name.count("_") == 1)
+    for p in plain[:-keep_last] if keep_last > 0 else []:
+        shutil.rmtree(p)
+
+
+def resolve(run_dir: Path, which: str = "latest") -> Path:
+    ck = Path(run_dir) / "ckpt"
+    if which == "latest":
+        which = (ck / "latest").read_text().strip()
+    p = Path(which)
+    return p if p.is_absolute() or p.exists() else ck / which
+
+
+def load(state, path: Path, *, branch: bool = False) -> None:
+    """Restore every component + step. `branch=True` (start of a new run from another run's checkpoint) leaves
+    the run-local bookkeeping alone: early-stop/best tracker. Always followed by `apply_hparams` (see state.py)."""
+    from .state import apply_hparams
+    path = Path(path)
+    for c in COMPONENTS:
+        obj, f = _obj(state, c), path / f"{c}.pt"
+        if obj is None or not f.exists():
+            continue
+        obj.load_state_dict(torch.load(f, map_location=state.device, weights_only=False))
+        drop_page_cache(f)
+    meta = json.loads((path / "meta.json").read_text())
+    state.step = meta["step"]
+    state.removed_since_defrost = meta["removed_since_defrost"]
+    if not branch and meta.get("tracker") is not None and hasattr(state, "tracker"):
+        state.tracker = meta["tracker"]
+    if hasattr(state, "cfg"):
+        apply_hparams(state)
+    print(f"{'branched' if branch else 'resumed'} from {path} at step {state.step}", flush=True)

@@ -1,0 +1,13 @@
+# Step 2.8: continue `baseline` (ft step 50000) with the weak augmentation that won the 2.6 branches
+# (br_weakaug +0.55 pp holdout top-1, -0.03 loss vs control after 4000 steps, still rising) until holdout top-1
+# stops improving. The result is the pruning start; the pruning run uses this augmentation.
+#   uv run python scripts/train.py --config configs/finetune_weak.yaml --init runs/ft/ckpt/step_00050000_baseline
+base: finetune.yaml
+run: ft_weak
+aug:
+  auto_augment: rand-m3-inc1-mstd1.0
+  mixup: 0.0
+  re_prob: 0.0
+train:
+  steps: 30000                 # cap from the init step; early stop decides
+  eval_at_start: true

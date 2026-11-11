@@ -1,0 +1,40 @@
+import torch
+import torch.nn.functional as F
+
+
+def autotune_headroom(gb: float = 4.0, device: str = "cuda") -> None:
+    """Raise the CUDA allocator's high-water mark before the first `torch.compile` call in a fresh process.
+
+    Inductor's autotuner backs up buffers that a kernel mutates; if `max_memory_allocated − memory_allocated` is
+    smaller than the buffer, it copies it to *pinned host* memory, and large pinned allocations fail under WSL
+    ("CUDA error: out of memory" in `copy_args_to_cpu_if_needed`). A freed dummy allocation gives it a GPU budget.
+    """
+    if torch.cuda.is_available() and str(device).startswith("cuda"):
+        x = torch.empty(int(gb * 2**30), dtype=torch.uint8, device=device)
+        del x
+
+
+@torch.no_grad()
+def evaluate(model: torch.nn.Module, batches, *, amp: bool = True, per_sample: bool = False) -> dict:
+    """`batches` yields (uint8 NCHW, labels) on the model's device. Returns top-1/top-5/mean loss
+    (+ per-sample loss vector, for true-utility measurements)."""
+    was_training = model.training
+    model.eval()
+    n, c1, c5, loss_sum, losses = 0, 0, 0, 0.0, []
+    for x, y in batches:
+        x = x.float().div_(255).contiguous(memory_format=torch.channels_last)
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp and x.is_cuda):
+            logits = model(x)
+        loss = F.cross_entropy(logits.float(), y, reduction="none")
+        top5 = logits.topk(min(5, logits.shape[1]), dim=1).indices
+        c1 += int((top5[:, 0] == y).sum())
+        c5 += int((top5 == y[:, None]).any(1).sum())
+        loss_sum += float(loss.sum())
+        n += len(y)
+        if per_sample:
+            losses.append(loss)
+    model.train(was_training)
+    out = {"top1": c1 / n, "top5": c5 / n, "loss": loss_sum / n, "n": n}
+    if per_sample:
+        out["losses"] = torch.cat(losses)
+    return out
