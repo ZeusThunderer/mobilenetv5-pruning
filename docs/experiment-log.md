@@ -2,6 +2,30 @@
 
 Newest first. Every run: config, what changed, numbers, decision.
 
+## 2026-11-11 — WSL RAM: page cache of single-use files; measured before/after on `ft_weak`
+
+Windows (32 GB) was down to 3.5 GB free; the WSL VM (limit 20 GB) was full. The training run itself was not
+the problem. Measured on `ft_weak` (old code, step ~50200):
+
+| | before | after (resumed at 56076 on the fixes) |
+|---|---|---|
+| run processes, total PSS (main + 10 workers + compile worker) | 7.2 GiB | **3.9 GiB** |
+| main: eval memmaps resident | 2.9 GB (whole run) | only during an eval |
+| page cache of `train.bin` | grows ~1 GB/min (workers read ~18 MB/s) | 0 |
+| page cache of the loaded checkpoint | 5.1 GB | 0 |
+| page cache of HF Gemma weights | 1.1 GB | not loaded (resume/branch skips pretrained) |
+| startup to first train step | 6–40 min (under memory pressure) | 105 s |
+
+- Fixes (`sparsify/oscache.py`): `posix_fadvise(DONTNEED)` per packed-sample read (page-aligned, else ~2 pages
+  per sample leak); checkpoint files dropped after load and after save (fsync first, which also makes the
+  atomic rename durable); `MemmapImages(drop_cache=True)` in `train.py` releases the memmaps after each eval
+  pass; `train.py` skips the pretrained Gemma load and the probe head on `--resume`/`--init`.
+- Verified with `fincore`: reading 3000 val samples left 0 MiB cached (408 MiB without the fix); a memmap pass
+  left 0 MiB cached and +35 MiB RSS (287 MiB without).
+- Workers shrink too (RSS 1.95 → 0.59 GB each): they fork from a main process without the second CPU model copy.
+- Speed unchanged: 158 img/s after a ~100-step warm-up with loader waits right after the restart.
+- Docker Desktop shares the same VM (invisible to `ps`); the user keeps it running.
+
 ## 2026-11-11 — Step 2.6: hyperparameter branches from `baseline` (`scripts/sweeps/step2_branches.sh`)
 
 Each branch: `--init runs/ft/ckpt/step_00050000_baseline`, 4000 steps (same data stream), finetune config plus
