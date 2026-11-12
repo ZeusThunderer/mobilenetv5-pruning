@@ -75,6 +75,10 @@ uv run python scripts/probe_mnv5.py              # param breakdown, GMACs, train
 uv run tensorboard --logdir runs
 ```
 
+**Pruning start** (step 2 result): `runs/ft_weak/ckpt/step_00078000_prune_start`, weak aug
+(`configs/finetune_weak.yaml`: RandAugment m3, no mixup, no random erasing), lr 3e-5 constant. Branch pruning runs
+from it with `--init`.
+
 ## Model loading
 
 No ImageNet head exists for MobileNetV5. Load the Gemma 3n encoder weights into the timm classifier; only

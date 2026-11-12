@@ -2,6 +2,38 @@
 
 Newest first. Every run: config, what changed, numbers, decision.
 
+## 2026-11-12 — Step 2.8: `ft_weak` → pruning start `prune_start`
+
+`configs/finetune_weak.yaml`: `--init runs/ft/ckpt/step_00050000_baseline`, weak aug (RandAugment
+`rand-m3-inc1-mstd1.0`, mixup 0, re_prob 0), everything else as `finetune.yaml` (lr 3e-5 constant, wd 0.05,
+betas (0.9, 0.98), drop_path 0), eval every 2000, patience 5, cap 30000 steps. Killed once at 56076 for the
+page-cache fixes and resumed (see the WSL RAM entry).
+
+| step | holdout top-1 | holdout loss | train10pc top-1 | gap |
+|---|---|---|---|---|
+| 50000 (`baseline`) | 0.8156 | 0.779 | 0.8313 | 0.016 |
+| 60000 | 0.8226 | 0.724 | 0.8368 | 0.014 |
+| 70000 | 0.8280 | 0.720 | 0.8428 | 0.015 |
+| **78000** | **0.8334** | 0.715 | 0.8449 | 0.012 |
+| 80000 | 0.8285 | 0.707 | 0.8487 | 0.020 |
+
+- No early stop: ran to the cap. Holdout top-1 still rises ~+0.5 pp per 10k steps, holdout loss still falls;
+  the 78000 peak is partly noise (10k images: ±0.4 pp per reading). The weak-aug gain of the 2.6 branch
+  (+0.55 pp at 4000 steps) grew to ~+1.3 pp.
+- Train10pc gains as much as holdout, gap stays ~0.015: no overfitting at this aug strength.
+- 158 img/s throughout; peak host RSS main 4.82 GiB, largest worker 1.90 GiB; GPU 10.1 GiB.
+- **Decision (user, 2026-11-12):** prune from 78000 rather than spend ~3.5 h more for ≤ 0.5 pp. Tagged
+  `runs/ft_weak/ckpt/step_00078000_prune_start` (hard link of `step_00078000_best`). The pruning run keeps the
+  weak aug and these hparams, and continues at the same constant LR.
+- **Pruning-start record** (`eval_ckpt.py`; val untouched until step 5):
+
+  | split | n | top-1 | top-5 | loss |
+  |---|---|---|---|---|
+  | holdout | 10k | 0.8321 | 0.9704 | 0.715 |
+  | train10pc | 10k | 0.8455 | 0.9737 | 0.664 |
+
+  Holdout 0.8321 vs 0.8334 in training: bf16/cuDNN run-to-run noise (as for `baseline`).
+
 ## 2026-11-11 — WSL RAM: page cache of single-use files; measured before/after on `ft_weak`
 
 Windows (32 GB) was down to 3.5 GB free; the WSL VM (limit 20 GB) was full. The training run itself was not

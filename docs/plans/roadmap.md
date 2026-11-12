@@ -26,7 +26,7 @@ Legend: `[x]` done · `[ ]` todo · `[~]` in progress · **(U)** = needs the use
 - [x] 1.6 Real-data smoke: img/s, GPU/RAM peaks, loader stalls, checkpoint size/time → 224 vs 192 px gate
 - [x] **Milestone:** pipeline runs end-to-end on ImageNet and resumes from a checkpoint (2026-11-09; 161 img/s, 10 GiB GPU; NaN fix for black pixels — see `../experiment-log.md`)
 
-## 2. Dense baseline + pipeline validation — 11-10 → 11-13 (~20 GPU-h) · details: `step2-baseline.md`
+## 2. Dense baseline + pipeline validation — done 2026-11-12 · details: `step2-baseline.md`
 - [x] 2.1 Eval transform: pick crop_pct (0.875 / 0.95 / 1.0) on holdout with the probe head → 1.0
 - [x] 2.2 Linear probe: cache pooled features (eval transform, fp16, ~5 GB), train the head (minutes) → init
       `classifier`; record holdout top-1 → 69.2 %
@@ -41,8 +41,8 @@ Legend: `[x]` done · `[ ]` todo · `[~]` in progress · **(U)** = needs the use
       drop_path, Adam betas → weak aug wins (+0.55 pp), the rest no effect or worse
 - [x] 2.7 Baseline record: holdout + val top-1/top-5/loss, train–holdout gap → `docs/experiment-log.md`
       (val 79.28 %)
-- [~] 2.8 Continue `baseline` with weak aug until plateau (`ft_weak`) → tag `prune_start`
-- [ ] **Milestone:** `prune_start` checkpoint = pruning start
+- [x] 2.8 Continue `baseline` with weak aug until plateau (`ft_weak`) → tag `prune_start`
+- [x] **Milestone:** `prune_start` checkpoint = pruning start (`runs/ft_weak/ckpt/step_00078000_prune_start`, 2026-11-12)
 
 ## 3. Diagnostics on the baseline — 11-13 → 11-14 (~10 GPU-h)
 - [ ] 3.1 Augmentation noise: gradients over a fixed ~100k subset × 3–4 aug seeds + no-aug; per |wdw| decade:
