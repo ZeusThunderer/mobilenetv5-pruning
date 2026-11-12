@@ -1,6 +1,6 @@
 # Step 2 — Dense baseline + pipeline validation (11-10 → 11-13)
 
-**Status 2026-11-11: 2.0–2.7 done; 2.8 (weak-aug continuation `ft_weak`) running.** Results go to `../experiment-log.md`.
+**Status 2026-11-12: done. Pruning start `runs/ft_weak/ckpt/step_00078000_prune_start`.** Results go to `../experiment-log.md`.
 
 **Goal:** a fine-tuned dense MobileNetV5-300M whose holdout accuracy has stopped improving (the pruning start),
 plus evidence that the fine-tuning pipeline (a) does not degrade a converged net, (b) recovers a damaged one,
@@ -105,10 +105,12 @@ branches ~3 h → **≈ 12–14 h** of the 20 planned.
 ## 2.8 Weak-aug continuation → pruning start (added 2026-11-11)
 `baseline` was trained with the old aug, and the branches kept no weights. Pruning from it with weak aug would credit
 the aug gain to the start of the compression curve.
-- [~] Run `ft_weak` (`configs/finetune_weak.yaml`): from `baseline`, weak aug, eval every 2000, patience 5,
-      cap 30000 steps
-- [ ] Tag its best checkpoint `prune_start`, run `eval_ckpt.py` on holdout + train10pc (val stays untouched until
+- [x] Run `ft_weak` (`configs/finetune_weak.yaml`): from `baseline`, weak aug, eval every 2000, patience 5,
+      cap 30000 steps → ran to the cap (80000) without early stop; best holdout 0.8334 @ 78000, still rising
+      slowly (~+0.5 pp / 10k steps, within holdout noise); user chose to start pruning from 78000
+- [x] Tag its best checkpoint `prune_start`, run `eval_ckpt.py` on holdout + train10pc (val stays untouched until
       step 5) → experiment log
+      → holdout **83.21 % / 97.04 %**, train10pc 84.55 %
 - [ ] Step 3 diagnostics and step 4 use `prune_start` and the weak aug
 
 ## 2.7 Baseline record
@@ -116,7 +118,7 @@ the aug gain to the start of the compression curve.
       → val **79.28 % / 95.83 %**, holdout 81.47 %, train10pc 83.03 %
 - [x] `../experiment-log.md`: probe, crop choice, LR sweep, fine-tune curve, validation (a)–(c), branches,
       chosen settings
-- [ ] Roadmap step 2 ticked; `CLAUDE.md` updated for new flags and scripts
+- [x] Roadmap step 2 ticked; `CLAUDE.md` updated for new flags and scripts
 
 ## Order of work
 1. 2.0 code + tests

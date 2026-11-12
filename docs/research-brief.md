@@ -18,7 +18,7 @@ transcripts, slides (`ITMO - Advanced pruning.pdf`, `Pruning 10.26.pdf`), semina
 
 Deliverable (implied): max sparsity of MobileNet on ImageNet at (near-)baseline top-1, plus the
 analysis/diagnostics explaining it. Success criterion, model variant, allowed budget → **open questions**
-(see `supervisor-questions.md`).
+(see `starters/supervisor-questions.md`).
 
 **Model ambiguity.** "Mobilenet 5" could mean:
 - **MobileNetV3-Large** (~5.4M params) — the lecturer's own experiments: slide "MobileNetV3 on ImageNet",
