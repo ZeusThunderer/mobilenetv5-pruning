@@ -44,19 +44,23 @@ Legend: `[x]` done · `[ ]` todo · `[~]` in progress · **(U)** = needs the use
 - [x] 2.8 Continue `baseline` with weak aug until plateau (`ft_weak`) → tag `prune_start`
 - [x] **Milestone:** `prune_start` checkpoint = pruning start (`runs/ft_weak/ckpt/step_00078000_prune_start`, 2026-11-12)
 
-## 3. Diagnostics on the baseline — 11-13 → 11-14 (~10 GPU-h)
-- [ ] 3.1 Augmentation noise: gradients over a fixed ~100k subset × 3–4 aug seeds + no-aug; per |wdw| decade:
-      sign agreement, relative spread → decide whether measurements use deterministic aug
-- [ ] 3.2 Subset size → sign agreement with large-subset gradient → EMA β, prune cadence K
-- [ ] 3.3 Full fp32 gradient dump; |wdw| histogram by decade × sign × group → characteristic range, noise floor
-- [ ] 3.4 Stratified true utility: N≈30–50 weights per decade per sign, Δloss on holdout (~1k weights ≈ 4 h)
+## 3. Longer fine-tune + diagnostics — 11-13 → 11-15 (~14 GPU-h + 2070) · details: `step3-diagnostics.md`
+- [~] 3.0 Pruning start revisited (supervisor 11-13: "at least as long again", judge on log-y loss with train):
+      `ft_long` 80000 → 120000 (→ 160000 if needed), new `prune_start` by holdout loss; `scripts/plot_curves.py`
+- [ ] 3.1 Diagnostics code + tests (`diagnostics/`, `scripts/diag.py`); dry run on the 2070 against the old start
+- [ ] 3.2 Eval-noise calibration: bf16 vs fp32 Δloss noise, fp32 throughput → precision, N per cell
+- [ ] 3.3 Augmentation noise (3 aug seeds + no-aug on a fixed 100k) and subset size (prefixes of 400k) → sign
+      agreement per |wdw| decade → deterministic aug?, EMA β, prune cadence K
+- [ ] 3.4 |wdw| histogram by decade × sign × group → characteristic range, noise floor
+- [ ] 3.5 Stratified true utility (2070, background): N per decade per sign, Δloss on holdout
   - [ ] outlier map: size of true-vs-wdw gap; where they concentrate (decade, group, magnitude, attn vs conv)
+  - [ ] few-image outliers (label errors in the holdout, supervisor 11-13)
   - [ ] wdw(train) vs wdw(holdout) for the same weights
-- [ ] 3.5 Linearity boundary, **both signs**, on the target cohort (smallest |wdw| above noise floor) + from-zero
+- [ ] 3.6 Linearity boundary, **both signs**, on the target cohort (smallest |wdw| above noise floor) + from-zero
       comparison → initial ± budgets per tick
-- [ ] **Milestone:** budgets, K, β, noise floor fixed for the main run; figures saved
+- [ ] **Milestone (U):** budgets, K, β, noise floor approved by the user; figures saved
 
-## 4. Main pruning run — 11-14 → 11-20 (~140 GPU-h ≈ 50 epochs)
+## 4. Main pruning run — 11-15 → 11-20 (~120 GPU-h ≈ 40 epochs)
 - [ ] 4.1 Defroster: expected-gain criterion (Adam 2nd moment), restore/remove ratio schedule 0.5 → 0.75 → 0.9,
       not in the same tick as pruning, protection countdown y
 - [ ] 4.2 Launch: labels only, augmentation on, prune every K steps with small ± budgets
@@ -65,6 +69,7 @@ Legend: `[x]` done · `[ ]` todo · `[~]` in progress · **(U)** = needs the use
 - [ ] 4.4 Daily on a fresh checkpoint (2070 or short pause):
   - [ ] re-measure ± linearity boundary → adjust budgets
   - [ ] defrost study (linearity of restoring cohorts, best ratio / y); continue from same ckpt if nothing found
+  - [ ] protection on/off: short branch with `protect_ticks 0` vs y from the same checkpoint (supervisor 11-13)
 - [ ] 4.5 Control loop log: every rollback / budget change with reason (`docs/experiment-log.md`)
 - [ ] 4.6 Mid-run re-tune (~×10 or when train–holdout gap closes): less wd / drop_path / aug / smoothing on
       short branches — doubles as the regularization study
@@ -72,6 +77,8 @@ Legend: `[x]` done · `[ ]` todo · `[~]` in progress · **(U)** = needs the use
 
 ## 5. Final evaluation + deliverables — 11-20 → 11-22
 - [ ] 5.1 Val (test) eval of milestone checkpoints; top-1 val & train vs compression curve; locate the knee
+- [ ] 5.1b Resolution caveat (supervisor 11-13): val on original JPEGs vs val re-encoded like train (288, q90)
+      for the dense start and the final net → size of the shift; stated in the report
 - [ ] 5.2 Figures: per-group/per-layer survival, ±wdw before/after, outlier map, linearity over time, defrost and
       regularization findings
 - [ ] 5.3 Report (employer-pitch framing)

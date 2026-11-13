@@ -182,6 +182,19 @@ def test_eval_tracker_best_tag_and_early_stop(packed, tmp_path):
     assert {"holdout", "train10pc", "gap", "tracker"} <= set(kinds)
 
 
+def test_eval_tracker_by_loss_lower_is_better(packed, tmp_path, monkeypatch):
+    from sparsify.train import hooks
+
+    s, *_, lg = _make(packed, tmp_path)
+    losses = iter([0.9, 0.8, 0.85, 0.7995, 0.81])  # 0.7995 improves by < min_delta → not a new best
+    monkeypatch.setattr(hooks, "evaluate", lambda *_a, **_k: {"top1": 0.5, "top5": 1.0, "loss": next(losses)})
+    fn = hooks.eval_hook(lg, {"holdout": list}, tmp_path, patience=3, min_delta=0.001, metric="loss")
+    for step in range(1, 6):
+        s.step = step
+        fn(s)
+    assert s.tracker["best"] == 0.8 and s.tracker["best_step"] == 2 and s.tracker["bad"] == 3 and s.stop
+
+
 def test_load_head(tmp_path):
     from sparsify.train.state import load_head
 

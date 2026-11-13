@@ -29,14 +29,17 @@ def defrost_hook(logger):
 
 
 def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bool = False, patience: int = 0,
-              min_delta: float = 0.0):
+              min_delta: float = 0.0, metric: str = "top1"):
     """Evaluate every split in `evals` (name → batches factory; the first one is the primary, normally holdout).
 
     Logs top-1/top-5/loss per split, `gap` = train10pc − holdout top-1, density. With `track=True` (periodic
-    calls) it also keeps the best primary top-1: `save_best` hard-links that step's checkpoint as `*_best`;
-    `patience` > 0 stops training after that many evals without a gain of `min_delta`.
+    calls) it also keeps the best primary `metric` (`top1`: higher is better, `loss`: lower is better):
+    `save_best` hard-links that step's checkpoint as `*_best`; `patience` > 0 stops training after that many evals
+    without an improvement of `min_delta`.
     """
+    assert metric in ("top1", "loss"), metric
     primary = next(iter(evals))
+    better = (lambda v, best: v >= best + min_delta) if metric == "top1" else (lambda v, best: v <= best - min_delta)
 
     def fn(state, track: bool = True):
         res = {}
@@ -51,9 +54,9 @@ def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bo
         logger.log(state.step, "sparsity", **density(state.prunables))
         if not track:
             return
-        tr, top1 = state.tracker, res[primary]["top1"]
-        if tr["best"] is None or top1 >= tr["best"] + min_delta:
-            tr.update(best=top1, best_step=state.step, bad=0)
+        tr, v = state.tracker, res[primary][metric]
+        if tr["best"] is None or better(v, tr["best"]):
+            tr.update(best=v, best_step=state.step, bad=0)
             if save_best and run_dir is not None:
                 path = checkpoint.exists(run_dir, state.step) or checkpoint.save(state, run_dir,
                                                                                  keep_last=state.cfg.train.keep_last)
@@ -62,7 +65,7 @@ def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bo
             tr["bad"] += 1
         logger.log(state.step, "tracker", best=tr["best"], best_step=tr["best_step"], bad=tr["bad"])
         if patience and tr["bad"] >= patience:
-            print(f"early stop: no holdout top-1 gain ≥ {min_delta} for {patience} evals "
+            print(f"early stop: no holdout {metric} improvement ≥ {min_delta} for {patience} evals "
                   f"(best {tr['best']:.4f} at step {tr['best_step']})", flush=True)
             state.stop = True
     return fn
@@ -86,6 +89,7 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None) -> l
         t = c.train
         hooks.append(Hook(t.eval_every, eval_hook(logger, evals, run_dir, save_best=getattr(t, "save_best", False),
                                                   patience=getattr(t, "patience", 0) or 0,
-                                                  min_delta=getattr(t, "min_delta", 0.0)), 0, "eval"))
+                                                  min_delta=getattr(t, "min_delta", 0.0),
+                                                  metric=getattr(t, "track", "top1")), 0, "eval"))
     hooks.append(Hook(c.train.ckpt_every, ckpt_hook(run_dir, c.train.keep_last), 0, "ckpt"))
     return hooks

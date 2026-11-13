@@ -53,6 +53,7 @@ train:
   save_best: false             # hard-link the best-holdout-top-1 checkpoint as step_X_best
   patience: 0                  # early stop after this many evals without ≥ min_delta top-1 gain (0 = off)
   min_delta: 0.001
+  track: top1                  # holdout metric for save_best/patience: top1 (higher better) | loss (lower better)
   save_final: true             # checkpoint on exit (end, early stop, SIGINT) if this step has none
 
 init:                          # start of a new run from another run's checkpoint (ignored on --resume)

@@ -62,6 +62,21 @@ Criterion, expectations, deliverables
 - Deliverable: **report + presentation**, pitched as to a future employer ("why me, not 100 classmates").
   Repo is welcome but not required. **Intermediate result counts.** No deadline given → our own ~11-22.
 
+### Supervisor feedback on the steps 1–2 report (2026-11-13)
+Verbatim: `starters/supervisor-answers-2026-11-13.md`. "Otherwise excellent, moving briskly."
+- **Re-encoded data is not comparable to original resolution.** Our train/holdout are downscaled to 288 and
+  re-saved at q90. He once saw even GPU (nvJPEG) vs CPU decoding move val by ~0.1–0.3 pp. Not our topic now, but
+  the report must say so, and a future repeat may need original sizes. → step 5: val on original vs re-encoded
+  JPEGs, for the dense and the final net.
+- **Post-defrost protection (y ticks):** compare with vs without when there is a chance. It helped him once
+  (2015). → step 4.4 branch.
+- **"Plateau" is a fiction.** Raising the LR over time can show it isn't one; a sharp LR drop wins another ~1 %
+  until the net overfits. Our net is "far from saturation". **Plot loss on a log y axis, with train on the same
+  plot**: exponential decay is then a straight line, and a change of regime shows. He would train **at least as
+  long again** so nobody can say "it doesn't degrade only because it was undertrained". → step 3.0.
+- **Holdout 10k is enough** for the linearity boundary (the goal is the linear range, not an exact number).
+  Outliers that happen to fall into the holdout (e.g. label errors) weigh more. → step 3.5 checks it.
+
 ## 2. Facts from the initial investigation (2026-11-08)
 
 - `timm` `mobilenetv5_300m`, weights `timm/mobilenetv5_300m.gemma3n` = Gemma 3n vision encoder (bit-identical in
