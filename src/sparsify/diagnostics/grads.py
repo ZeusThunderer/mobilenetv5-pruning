@@ -88,4 +88,5 @@ def load_dump(path: str | Path) -> dict:
 
 
 def mean_grad(dump: dict, i: int, device: str | torch.device = "cpu") -> torch.Tensor:
-    return dump["sums"][i].to(device, torch.float32).div_(dump["n"])
+    # out of place: on CPU fp32 `.to()` returns the stored tensor itself, and div_ would mutate the dump
+    return dump["sums"][i].to(device, torch.float32) / dump["n"]

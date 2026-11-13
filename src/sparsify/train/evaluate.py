@@ -22,7 +22,7 @@ def evaluate(model: torch.nn.Module, batches, *, amp: bool = True, per_sample: b
     (the training objective's loss term, for measurements that must match the gradients' objective)."""
     was_training = model.training
     model.eval()
-    n, c1, c5, loss_sum, losses = 0, 0, 0, 0.0, []
+    n, c1, c5, loss_sum, losses, ces = 0, 0, 0, 0.0, [], []
     for x, y in batches:
         x = x.float().div_(255).contiguous(memory_format=torch.channels_last)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp and x.is_cuda):
@@ -35,8 +35,10 @@ def evaluate(model: torch.nn.Module, batches, *, amp: bool = True, per_sample: b
         n += len(y)
         if per_sample:
             losses.append(loss)
+            ces.append(F.cross_entropy(logits.float(), y, reduction="none") if smoothing else loss)
     model.train(was_training)
     out = {"top1": c1 / n, "top5": c5 / n, "loss": loss_sum / n, "n": n}
     if per_sample:
         out["losses"] = torch.cat(losses)
+        out["ce"] = torch.cat(ces)  # plain per-sample CE (= losses when smoothing is 0)
     return out

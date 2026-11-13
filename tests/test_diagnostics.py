@@ -42,6 +42,9 @@ def test_dump_roundtrip_mean(tmp_path):
     grads.save_dump(tmp_path / "g.pt", 2, sums)
     d = grads.load_dump(tmp_path / "g.pt")
     torch.testing.assert_close(grads.mean_grad(d, 0), sums[0] / 2)
+    # repeated calls must not mutate the (memory-mapped) dump: on CPU fp32, .to() returns the same tensor
+    torch.testing.assert_close(grads.mean_grad(d, 0), sums[0] / 2)
+    torch.testing.assert_close(grads.load_dump(tmp_path / "g.pt")["sums"][0], sums[0])  # file untouched
     assert d["n"] == 2 and not (tmp_path / "g.tmp").exists()
 
 

@@ -33,6 +33,9 @@ noise floor, EMA β, prune cadence K, initial ± budgets per tick. Plus the outl
   measurement in 3.2, not assumed.
 - Final measurements run on the **new** start. Code and a small dry run use the old start (`step_00078000`)
   on the 2070 while the 5070 Ti trains.
+- **User 2026-11-13: pruning keeps label smoothing 0.1.** wdw belongs to the smoothed objective, so linearity and
+  true utility are measured on holdout **smoothed CE** (`--smoothing 0.1`), plain CE kept alongside; top-1 / plain
+  CE are judged only as outcomes.
 - wdw sign convention as in the pruner: wdw > 0 ⇒ removal should lower the loss; "true utility" uses the same sign
   (true = −Δloss when zeroed).
 

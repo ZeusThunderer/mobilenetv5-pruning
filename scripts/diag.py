@@ -257,18 +257,28 @@ def cmd_calib(a) -> None:
 
 # ---------------------------------------------------------------------------------------------------- utility
 def cmd_utility(a) -> None:
-    """3.5: true utility (−Δ holdout loss when zeroed) of a stratified sample, with per-sample Δ kept."""
+    """3.5: true utility (−Δ holdout loss when zeroed) of a stratified sample, with per-sample Δ kept.
+    `--smoothing`: the primary loss is label-smoothed CE (the objective the wdw belongs to); plain CE is kept too."""
     ck, out = Path(a.ckpt), Path(a.out)
     precision(a.fp32)
     model, fwd, items, cfg = load_model(ck, a.device, train=False, compile_=not a.no_compile)
     model.eval()
     mm = MemmapImages(a.root, "holdout", cfg["aug"]["img_size"], cfg["aug"]["eval_crop_pct"])
-    f = holdout_loss_fn(fwd, mm, a.device, amp=not a.fp32, per_sample=True, n=a.holdout_n)
+    f = holdout_loss_fn(fwd, mm, a.device, amp=not a.fp32, per_sample=True, n=a.holdout_n, smoothing=a.smoothing)
     autotune_headroom(3.0, a.device)
-    base = f()["losses"]
+    r0 = f()
+    base, base_ce = r0["losses"], r0["ce"]
     dump = grads.load_dump(dump_path(out, a.ref))
     hdump = grads.load_dump(dump_path(out, a.holdout_ref)) if a.holdout_ref else None
     sample = perturb.stratified_sample(wdw_fns(items, dump, a.device), a.per_cell, seed=a.seed)
+    sample = [s for s in sample if cohorts.cell_name(s["cell"])[0] >= a.min_decade]
+    # interleave cells (round-robin, largest decades first) so a partial run is still balanced
+    by_cell: dict[int, list] = {}
+    for s in sample:
+        by_cell.setdefault(s["cell"], []).append(s)
+    order = sorted(by_cell, reverse=True)
+    sample = [by_cell[c][i] for i in range(max(map(len, by_cell.values()), default=0)) for c in order
+              if i < len(by_cell[c])]
     path = out / "utility.jsonl"
     done = {(r["tensor"], r["index"]) for r in map(json.loads, path.open())} if path.exists() else set()
     per_sample = out / "utility_per_sample"
@@ -282,18 +292,20 @@ def cmd_utility(a) -> None:
             w = float(p[perturb.at(p, it["index"])])
             g = float(grads.mean_grad(dump, it["tensor"], "cpu").reshape(-1)[it["index"]])
             with perturb.zeroed_one(p, it["index"]):
-                d = f()["losses"] - base
+                r1 = f()
+                d, d_ce = r1["losses"] - base, r1["ce"] - base_ce
             dec, sign = cohorts.cell_name(it["cell"])
             top = d.abs().sort(descending=True).values
             r = {**it, "name": items[it["tensor"]].name, "group": items[it["tensor"]].group, "decade": dec,
                  "sign": sign, "w": w, "grad": g, "wdw": w * g, "dloss": float(d.mean()), "true": -float(d.mean()),
+                 "smoothing": a.smoothing, "dloss_ce": float(d_ce.mean()),
                  "top10_share": float(top[:10].sum() / top.sum().clamp_min(1e-30)),
                  "top_images": d.abs().topk(10).indices.tolist()}
             if hdump is not None:
                 r["wdw_holdout"] = w * float(grads.mean_grad(hdump, it["tensor"], "cpu").reshape(-1)[it["index"]])
             fh.write(json.dumps(r) + "\n")
             fh.flush()
-            torch.save(d.half().cpu(), per_sample / f"{it['tensor']}_{it['index']}.pt")
+            torch.save(torch.stack([d, d_ce]).half().cpu(), per_sample / f"{it['tensor']}_{it['index']}.pt")  # [loss, CE]
             if k % 20 == 0:
                 print(f"{k}/{len(sample)} {time.time() - t0:.0f} s", flush=True)
 
@@ -421,6 +433,8 @@ def main() -> None:
     p.add_argument("--per-cell", type=int, default=40)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--fp32", action="store_true")
+    p.add_argument("--smoothing", type=float, default=0.0, help="primary loss = label-smoothed CE (0.1 = training)")
+    p.add_argument("--min-decade", type=int, default=-99, help="skip cells below this log10|wdw| (unmeasurable)")
     p.set_defaults(func=cmd_utility)
 
     p = sub.add_parser("plot-linearity")
