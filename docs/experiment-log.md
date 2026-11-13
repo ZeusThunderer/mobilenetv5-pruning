@@ -2,6 +2,30 @@
 
 Newest first. Every run: config, what changed, numbers, decision.
 
+## 2026-11-13 — Step 3.1: diagnostics dry run (2070, old start 78000); pruner selection bug fixed
+
+`runs/diag/dry78k.sh`: every `scripts/diag.py` subcommand at tiny N on the 2070 (cuda:1, fp32, eager), against
+`runs/ft_weak/ckpt/step_00078000_prune_start`, while `ft_long` trains on the 5070 Ti.
+
+- **Bug in `pruning/select.py` (found by the dry run):** `select_budget` built its result masks with
+  `zeros_like(candidates)`, which for a channels_last 3×3 conv weight is non-contiguous; `m.reshape(-1)` was then a
+  copy and every selection in that tensor was silently dropped (`info["n"]` still counted it). In step 4 the pruner
+  and defroster would never have touched the stem and the full 3×3 convs (0.45 % of weights), and the Σwdw
+  accounting would have been off. Masks are now contiguous; the brute-force test runs on channels_last tensors
+  too (6 cases fail without the fix). `damage.py` builds masks from logical `flatten()` indices, so the step 2.5 (b)
+  result is unaffected. Same class of issue fixed in the new diagnostics (row-major flat index, `unravel_index`).
+- **Eval noise (fp32, no TF32, deterministic cuDNN):** the same eval twice gives an identical mean loss; zeroing 5
+  weights with |wdw| < 1e-12 moved the mean loss by 0 (4×) and 1.9e-8 (≈ one fp32 ulp at loss 0.64). Single-weight
+  Δloss is measurable down to ~1e-8 in fp32. bf16 not measured yet (the 2070 has no bf16).
+- **Speed on the 2070 (fp32 eager):** gradient pass ~10 img/s; holdout eval 19 s per 1000 images, i.e. ~190 s per
+  weight on the full 10k holdout. Too slow for the true-utility sweep (~1.5k weights); 3.2 times the 5070 Ti.
+- With 1–2k images the reference gradient is noise: sign agreement 0.52–0.60 in every populated decade, the
+  noise-floor estimate says "everything", and removing a "wdw > 0" cohort *raised* the loss (actual/predicted < 0).
+  As expected; the real measurement uses the 400k-image gradient. Cells below |wdw| 1e-12 (a few thousand weights)
+  agree *below* chance: exact-zero gradients (sign 0) never match. Not relevant for pruning budgets.
+- The holdout gradient pass first died with "CUDA driver error: device not ready": no grad checkpointing on the
+  eval-only model, fp32 on the 8 GB card. `diag.py grads` now always enables grad checkpointing.
+
 ## 2026-11-12 — Step 2.8: `ft_weak` → pruning start `prune_start`
 
 `configs/finetune_weak.yaml`: `--init runs/ft/ckpt/step_00050000_baseline`, weak aug (RandAugment

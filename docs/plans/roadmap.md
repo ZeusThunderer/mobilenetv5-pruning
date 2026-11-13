@@ -47,7 +47,7 @@ Legend: `[x]` done · `[ ]` todo · `[~]` in progress · **(U)** = needs the use
 ## 3. Longer fine-tune + diagnostics — 11-13 → 11-15 (~14 GPU-h + 2070) · details: `step3-diagnostics.md`
 - [~] 3.0 Pruning start revisited (supervisor 11-13: "at least as long again", judge on log-y loss with train):
       `ft_long` 80000 → 120000 (→ 160000 if needed), new `prune_start` by holdout loss; `scripts/plot_curves.py`
-- [ ] 3.1 Diagnostics code + tests (`diagnostics/`, `scripts/diag.py`); dry run on the 2070 against the old start
+- [x] 3.1 Diagnostics code + tests (`diagnostics/`, `scripts/diag.py`); dry run on the 2070 against the old start
 - [ ] 3.2 Eval-noise calibration: bf16 vs fp32 Δloss noise, fp32 throughput → precision, N per cell
 - [ ] 3.3 Augmentation noise (3 aug seeds + no-aug on a fixed 100k) and subset size (prefixes of 400k) → sign
       agreement per |wdw| decade → deterministic aug?, EMA β, prune cadence K

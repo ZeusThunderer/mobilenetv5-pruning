@@ -1,6 +1,6 @@
 # Step 3 — Longer fine-tune + gradient diagnostics (11-13 → 11-15)
 
-**Status 2026-11-13: 3.0 running (`ft_long`, first 40k batch), 3.1 code written.** Results go to `../experiment-log.md`, figures to `runs/diag/<start>/`.
+**Status 2026-11-13: 3.0 running (`ft_long`, first 40k batch), 3.1 done (dry run on the 2070).** Results go to `../experiment-log.md`, figures to `runs/diag/<start>/`.
 
 **Goal:** a pruning start nobody can call undertrained, and from it the numbers the main run needs:
 noise floor, EMA β, prune cadence K, initial ± budgets per tick. Plus the outlier picture the supervisor asked for.
@@ -58,19 +58,22 @@ may overlap step 4). Step 4 then has ~5 days (≈ 120 GPU-h) instead of 140 h.
 - [ ] Updated fig. 1 for the supervisor (log-y loss, train on the same plot)
 
 ## 3.1 Diagnostics code (written while 3.0 runs) — `src/sparsify/diagnostics/`, `scripts/diag.py`
-- [ ] `grads.py`: `grad_pass(...)` over a fixed index list: `ListSampler(indices, epoch)` + `SeededDataset` with the
+- [x] `grads.py`: `grad_pass(...)` over a fixed index list: `ListSampler(indices, epoch)` + `SeededDataset` with the
       aug seed; seeded dropout per batch; bf16 fwd, fp32 sum per tensor; snapshots at given image counts.
       Dumps = `torch.save(list of fp32 tensors)`, loaded with `mmap=True`, page cache dropped after use
-- [ ] `cohorts.py`: per-tensor streaming stats by |wdw| decade × sign × group (`models/params.py` groups):
+- [x] `cohorts.py`: per-tensor streaming stats by |wdw| decade × sign × group (`models/params.py` groups):
       counts, Σwdw; sign agreement between two dumps per decade; seed-to-seed relative spread
-- [ ] `utility.py`: stratified sampling (N per decade × sign, uniform within a cell); per-weight zero → per-sample
+- [x] `utility.py`: stratified sampling (N per decade × sign, uniform within a cell); per-weight zero → per-sample
       holdout loss → restore (bit-exact); stores per-sample Δ for each weight
-- [ ] `linearity.py`: cohort removal via `select_budget` (sign, floor, budget), evaluate, restore exactly; budgets
+- [x] `linearity.py`: cohort removal via `select_budget` (sign, floor, budget), evaluate, restore exactly; budgets
       on a log grid; both signs; floor = noise floor or 0
-- [ ] `scripts/diag.py grads|stats|utility|linearity|plots --ckpt <dir> --out runs/diag/<tag>`; JSON + PNG out
-- [ ] Tests (tiny model, CPU): accumulated grad = full-batch grad; cohort stats = brute force; sampler fills every
+- [x] `scripts/diag.py grads|stats|utility|linearity|plots --ckpt <dir> --out runs/diag/<tag>`; JSON + PNG out
+- [x] Tests (tiny model, CPU): accumulated grad = full-batch grad; cohort stats = brute force; sampler fills every
       cell; linearity/utility restore leaves weights bit-identical; Δ of an already-zero weight = 0
-- [ ] Dry run on the 2070 against `step_00078000` with tiny N: timings, memory (8 GB card, displays attached)
+- [x] Dry run on the 2070 against `step_00078000` with tiny N: timings, memory (8 GB card, displays attached)
+
+- [x] Found: `select_budget` dropped selections in non-contiguous (channels_last 3×3) tensors → fixed + test
+      (experiment log 2026-11-13)
 
 ## 3.2 Eval-noise calibration (before any Δloss)
 - [ ] Same weights evaluated twice in one process (`cudnn.deterministic`, benchmark off): bit-identical?

@@ -73,6 +73,9 @@ uv run python scripts/linear_probe.py --per-class 50 --crops 0.875 0.95 1.0     
 uv run python scripts/eval_ckpt.py --ckpt runs/<run>/ckpt/<step> --split holdout train10pc val
 uv run python scripts/probe_mnv5.py              # param breakdown, GMACs, train/eval throughput benchmarks
 uv run tensorboard --logdir runs
+uv run python scripts/plot_curves.py runs/ft runs/ft_weak runs/ft_long --out <png> [--ru]  # log-y loss, runs stitched
+uv run python scripts/diag.py grads|stats|calib|utility|linearity|plot-linearity --ckpt <dir> --out runs/diag/<tag> ...
+#   step 3 diagnostics (usage in the script docstring); dry run of all subcommands: runs/diag/dry78k.sh (2070)
 ```
 
 **Pruning start** (step 2 result): `runs/ft_weak/ckpt/step_00078000_prune_start`, weak aug

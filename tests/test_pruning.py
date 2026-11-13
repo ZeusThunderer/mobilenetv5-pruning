@@ -31,14 +31,20 @@ def brute(scores, eligible, budget=None, max_count=None, floor=0.0, largest=Fals
     return sel, (float(pref[r - 1]) if r else 0.0)
 
 
+def _fmt(t, channels_last):
+    # model weights are channels_last; a 3×3 conv weight is then non-contiguous (its reshape(-1) is a copy)
+    return t.contiguous(memory_format=torch.channels_last) if channels_last and t.dim() == 4 else t
+
+
+@pytest.mark.parametrize("channels_last", [False, True])
 @pytest.mark.parametrize("largest", [False, True])
 @pytest.mark.parametrize("seed", [0, 1, 2])
-def test_select_matches_bruteforce(seed, largest):
+def test_select_matches_bruteforce(seed, largest, channels_last):
     g = torch.Generator().manual_seed(seed)
     shapes = [(64, 32, 1, 1), (100,), (7, 9, 3, 3), (1,)]
-    scores = [torch.exp(torch.randn(s, generator=g) * 4).to(DEV) * torch.sign(torch.randn(s, generator=g)).to(DEV)
-              for s in shapes]
-    elig = [(torch.rand(s, generator=g) > 0.2).to(DEV) for s in shapes]
+    scores = [_fmt(torch.exp(torch.randn(s, generator=g) * 4).to(DEV) * torch.sign(torch.randn(s, generator=g)).to(DEV),
+                   channels_last) for s in shapes]
+    elig = [_fmt((torch.rand(s, generator=g) > 0.2).to(DEV), channels_last) for s in shapes]
     total = sum(float(s[(s > 1e-3) & e].sum()) for s, e in zip(scores, elig))
     for kw in ({"budget": total * 0.01}, {"budget": total * 0.5}, {"max_count": 50},
                {"budget": total * 0.3, "max_count": 200}, {"budget": total * 10}):

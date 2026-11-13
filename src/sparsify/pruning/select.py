@@ -68,7 +68,9 @@ def select_budget(scores: Src, eligible: Src, *, budget: float | None = None, ma
     masks, edge_v, edge_t, edge_i = [], [], [], []
     for t in range(n_t):
         s, c = cand(t)
-        m = torch.zeros_like(c)
+        # contiguous on purpose: for a channels_last weight (3×3 convs), zeros_like(c) is non-contiguous, its
+        # reshape(-1) is a copy, and the writes below would be silently lost
+        m = torch.zeros(c.shape, dtype=torch.bool, device=c.device)
         if k < bins:
             flat_c = c.reshape(-1)
             b_full = torch.full_like(flat_c, bins, dtype=torch.long)
