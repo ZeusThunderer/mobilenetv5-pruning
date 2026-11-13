@@ -13,7 +13,8 @@
     diag.py utility --ckpt C --out D --ref A0@400000 --per-cell 40 [--fp32]
     diag.py linearity --ckpt C --out D --ref A0@400000 [--holdout-ref H] --floor 1e-9 [--fp32]
 
-A dump name `X@n` means the snapshot of pass X at n images (file `grads/X@n.pt`; plain `X` = its final dump).
+A dump name `X@n` means the snapshot of pass X at n requested images (file `grads/X@n.pt`, the real count is
+inside; plain `X` = its final dump). Use multiples of the batch size (64) to make the counts exact.
 """
 import argparse
 import json
@@ -102,8 +103,10 @@ def cmd_grads(a) -> None:
     autotune_headroom(3.0, a.device)
     t0 = time.time()
 
+    targets = sorted(a.snapshots)  # snapshots fire in order; named by the requested count (n may round up)
+
     def snap(n, sums, name=None):
-        p = grads.save_dump(dump_path(out, name or f"{a.name}@{n}"), n, sums)
+        p = grads.save_dump(dump_path(out, name or f"{a.name}@{targets.pop(0)}"), n, sums)
         print(f"{p.name}: {n} images, {time.time() - t0:.0f} s", flush=True)
 
     if a.split == "holdout":  # eval mode, plain CE, eval transform: the holdout side of wdw(train) vs wdw(holdout)
