@@ -2,6 +2,62 @@
 
 Newest first. Every run: config, what changed, numbers, decision.
 
+## 2026-11-13 — Steps 3.2–3.4, 3.6 on the 120k start: noise, label smoothing, linearity
+
+Checkpoint `runs/ft_long/ckpt/step_00120000_batch1`; outputs `runs/diag/ft_long_120000/` (`runs/diag/step3.sh`,
+then `objective_test.sh`, `linearity_smooth.sh`, `pairs.py`). Gradients = training objective (train mode, seeded
+dropout, smoothing 0.1, weak aug), bf16 forward, fp32 sums; A0 = 400k images (400/class, shuffled, seed 3).
+Timings (5070 Ti): 400k-image gradient pass 44 min, 100k 11.5 min; fp32 holdout eval 41 s.
+
+**3.2 Eval noise.** fp32 (TF32 off, deterministic cuDNN): repeat Δ = 0 exactly, 20 "null" single weights
+(|wdw| < 1e-12) σ = 7e-8. bf16: repeat Δ 4e-5, null σ 1.7e-4 → **single-weight Δloss only in fp32**; measurable
+for |wdw| ≳ 1e-6.
+
+**3.3/3.4 Sign agreement by |wdw| decade** (cohorts from A0@400k; signs pooled, all prunable weights):
+
+| decade of \|wdw\| | 1e-9 | 1e-8 | 1e-7 | 1e-6 | 1e-5 |
+|---|---|---|---|---|---|
+| share of weights | 4.2 % | 19.6 % | 47.6 % | 26.8 % | 0.9 % |
+| 4 aug seeds, same 100k images | 0.58 | 0.61 | 0.69 | 0.82 | 0.88 |
+| 100k aug vs 100k no-aug | 0.56 | 0.58 | 0.66 | 0.79 | 0.85 |
+| 10k vs 20k (nested) | 0.73 | 0.73 | 0.75 | 0.79 | 0.85 |
+| A0@400k vs holdout (eval mode, plain CE) | 0.51 | 0.51 | 0.53 | 0.56 | 0.61 |
+
+- **Noise floor = 1e-8** (seed agreement < 0.6 below). Most weights (1e-7 decade) are only weakly determined at 100k
+  images: agreement 0.69 ⇒ per-weight SNR ≈ 1 at 100k ⇒ ~250k images for 90 % agreement.
+- Early layers are aug-noise dominated: stem / 3×3 conv / dw at 0.53–0.58 for every decade; nested prefixes agree
+  (0.79), so the dumps are consistent (not a layout bug). msfa and classifier are the cleanest (0.92–0.99 above 1e-6).
+- Σwdw is balanced: + and − cohorts have equal counts and |Σ| (≈ 130 each) per decade — scale invariance under
+  RMSNorm makes Σ_layer w·∂L/∂w ≈ 0.
+
+**Why train wdw disagrees with holdout: label smoothing.** Same 9984 train images (2070, fp32), at decade 1e-6:
+
+| pair | agreement |
+|---|---|
+| training objective (A0@9984) vs eval mode + plain CE + no aug (TE), same images | 0.56 |
+| train mode + aug + **smoothing 0** (TS0) vs TE, same images | 0.71 |
+| TS0 vs A0@9984 (only smoothing differs) | 0.71 |
+| TE vs holdout H (same objective, different images) | 0.69 |
+
+Smoothing 0.1 rotates the gradient away from plain CE at this (confident) state; dropout/aug matter little.
+
+**3.6 Linearity** (target cohort = smallest |wdw| above 1e-8, one sign, removed at once, no fine-tune; fp32):
+
+| Σ\|wdw\| removed per sign | 1e-4 | 1e-3 | 3e-3 | 1e-2 | 1e-1 |
+|---|---|---|---|---|---|
+| weights | 10k | 99k | 308k | 0.92M | 6.2M |
+| holdout **plain CE**, wdw > 0 (pred −Σ) | +1.8e-4 | +0.8e-4 | +8.4e-4 | +5.7e-3 | +0.075 |
+| holdout plain CE, wdw < 0 (pred +Σ) | +2.6e-4 | +7.9e-4 | +1.5e-3 | +4.3e-3 | +0.074 |
+| holdout **smoothed CE (ε 0.1)**, wdw > 0 | +0.6e-4 | **−3.1e-4** | −3.7e-4 | +2.1e-4 | +0.021 |
+| holdout smoothed CE, wdw < 0 | +0.5e-4 | +6.4e-4 | +2.0e-3 | +5.8e-3 | +0.094 |
+
+- On plain CE the sign carries nothing (both cohorts cost the same). On the objective the gradients come from, it
+  does: the − side is linear (actual/pred 0.53–0.94 over 1e-5 … 1e-1); the + side lowers the loss but only
+  12–31 % of the prediction (second-order cost), and turns into a cost above ~1e-2.
+- With the holdout gradient itself (H, in-sample) plain CE is linear too (Σ ≥ 3e-4): − side 0.95–1.4, + side 0.2–0.45.
+- From zero (floor 0), the 0.1–1M weights below ~1e-9 move the loss by up to ~3e-3 either way, unrelated to
+  their Σwdw (≤ 1e-3): below the floor wdw predicts nothing.
+
 ## 2026-11-13 — Step 3.0: `ft_long` batch 1 (80000 → 120000)
 
 `configs/finetune_long.yaml`, `--init runs/ft_weak/ckpt/step_00080000`: weak aug, lr 3e-5 constant, best by holdout

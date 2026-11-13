@@ -1,6 +1,6 @@
 # Step 3 — Longer fine-tune + gradient diagnostics (11-13 → 11-15)
 
-**Status 2026-11-13: 3.0 batch 1 done (120k), batch 2 queued; 3.2–3.6 measurements running on 120k; 3.1 done.** Results go to `../experiment-log.md`, figures to `runs/diag/<start>/`.
+**Status 2026-11-13 12:20: 3.0 batch 2 running (→ 160k); 3.1–3.4 and 3.6 done on 120k; 3.6 re-run on the final start queued (`runs/diag/after_batch2.sh`); 3.5 not started.** Results go to `../experiment-log.md`, figures to `runs/diag/<start>/`.
 
 **Goal:** a pruning start nobody can call undertrained, and from it the numbers the main run needs:
 noise floor, EMA β, prune cadence K, initial ± budgets per tick. Plus the outlier picture the supervisor asked for.
@@ -79,18 +79,18 @@ may overlap step 4). Step 4 then has ~5 days (≈ 120 GPU-h) instead of 140 h.
       (experiment log 2026-11-13)
 
 ## 3.2 Eval-noise calibration (before any Δloss)
-- [ ] Same weights evaluated twice in one process (`cudnn.deterministic`, benchmark off): bit-identical?
-- [ ] "Null" perturbations: zero 20 single weights with |wdw| < 1e-12 → Δloss spread = numerical noise, in bf16 and
+- [x] Same weights evaluated twice in one process (`cudnn.deterministic`, benchmark off): bit-identical?
+- [x] "Null" perturbations: zero 20 single weights with |wdw| < 1e-12 → Δloss spread = numerical noise, in bf16 and
       fp32 (TF32 off), on the 5070 Ti and the 2070
-- [ ] fp32 holdout throughput on both cards → N per cell for 3.5
-- [ ] → precision per measurement; smallest |wdw| decade where a single-weight Δ is measurable
+- [x] fp32 holdout throughput on both cards → N per cell for 3.5
+- [x] → precision per measurement; smallest |wdw| decade where a single-weight Δ is measurable
 
 ## 3.3 Augmentation noise + subset size (new start, 5070 Ti, ≈ 1.5 h)
 Index list: `per_class_subset(train, 400, seed=3)`, shuffled once → 400k; its first 100k = the fixed subset.
-- [ ] A0: aug seed 0 over 400k, snapshots at 1k, 2k, 5k, 10k, 20k, 50k, 100k, 200k, 400k (≈ 45 min)
-- [ ] A1–A3: aug seeds 1–3 over the first 100k (≈ 11 min each); C: same 100k, no aug (eval transform); H: holdout,
+- [x] A0: aug seed 0 over 400k, snapshots at 1k, 2k, 5k, 10k, 20k, 50k, 100k, 200k, 400k (≈ 45 min)
+- [x] A1–A3: aug seeds 1–3 over the first 100k (≈ 11 min each); C: same 100k, no aug (eval transform); H: holdout,
       eval mode, plain CE (≈ 1 min)
-- [ ] Per |wdw| decade (cohorts from A0@400k) × sign: sign agreement between seeds, aug vs no-aug, and each prefix
+- [x] Per |wdw| decade (cohorts from A0@400k) × sign: sign agreement between seeds, aug vs no-aug, and each prefix
       vs A0@400k; seed-to-seed relative spread
 - [ ] Decide: deterministic aug for measurements (needed if seed-to-seed disagreement exceeds what the same
       number of extra images explains); images needed for ~90 % sign agreement in the target decade → β ≈ 2·bs/N
@@ -99,8 +99,8 @@ Index list: `per_class_subset(train, 400, seed=3)`, shuffled once → 400k; its 
 - [ ] Disk: ~14 dumps × 1.2 GB ≈ 17 GB (C: 98 GB free); keep A0@400k and H, delete the rest after stats
 
 ## 3.4 |wdw| distribution + noise floor
-- [ ] Histogram by decade × sign × group (counts and Σwdw), from A0@400k; per-block spread of log10|wdw|
-- [ ] Noise floor = top of the highest decade where seed-to-seed sign agreement is near chance (~50–60 %);
+- [x] Histogram by decade × sign × group (counts and Σwdw), from A0@400k; per-block spread of log10|wdw|
+- [x] Noise floor = top of the highest decade where seed-to-seed sign agreement is near chance (~50–60 %);
       cross-check with the prefix curves
 - [ ] Characteristic range of this net vs the lecture's (MobileNetV3/grokking: noise below ~1e-7)
 
@@ -114,9 +114,12 @@ Index list: `per_class_subset(train, 400, seed=3)`, shuffled once → 400k; its 
 - [ ] wdw(train, A0) vs wdw(holdout, H) for the same weights
 
 ## 3.6 Linearity boundary, both signs (5070 Ti, ≈ 1 h; critical path → budgets)
-- [ ] Target cohort = smallest |wdw| above the noise floor, per sign; Σ|wdw| removed on a log grid 1e-6 … 1e-1;
+- [x] Target cohort = smallest |wdw| above the noise floor, per sign; Σ|wdw| removed on a log grid 1e-6 … 1e-1;
       remove → Δ holdout loss → restore. Also from zero (floor 0) for comparison
-- [ ] Predictors: train wdw (A0@400k) and holdout wdw (H); plot actual vs predicted, log-log
+- [x] Predictors: train wdw (A0@400k) and holdout wdw (H); plot actual vs predicted, log-log
+- [x] **Found (120k): label smoothing 0.1 rotates the training gradient away from plain CE** (same images: sign
+      agreement 0.56 vs 0.71 without smoothing). Linearity therefore also on holdout **smoothed CE** (the loss the
+      wdw belongs to): − side linear, + side 12–31 % of prediction (experiment log 2026-11-13)
 - [ ] Boundary B*± = largest budget with actual/predicted in [0.5, 2]; proposed per-tick budgets ≈ B*±/4 (the net
       trains K steps between ticks); weights per tick at that budget → expected compression per day at K
 - [ ] The script is the daily re-measure of step 4.4 (supervisor: the boundary moves, redo regularly)
