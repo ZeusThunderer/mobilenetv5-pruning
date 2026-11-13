@@ -78,9 +78,12 @@ uv run python scripts/diag.py grads|stats|calib|utility|linearity|plot-linearity
 #   step 3 diagnostics (usage in the script docstring); dry run of all subcommands: runs/diag/dry78k.sh (2070)
 ```
 
-**Pruning start** (step 2 result): `runs/ft_weak/ckpt/step_00078000_prune_start`, weak aug
-(`configs/finetune_weak.yaml`: RandAugment m3, no mixup, no random erasing), lr 3e-5 constant. Branch pruning runs
-from it with `--init`.
+**Pruning start** (step 3.0 result): `runs/ft_long/ckpt/step_00150000_prune_start` (holdout 84.30 %, loss 0.6555),
+weak aug (`configs/finetune_weak.yaml` → `finetune_long.yaml`: RandAugment m3, no mixup, no random erasing, label
+smoothing 0.1, kept for pruning), lr 3e-5 constant. Branch pruning runs from it with `--init`. Old start
+(step 2): `runs/ft_weak/ckpt/step_00078000_prune_start`. Diagnostics of the start: `runs/diag/ft_long_150000/`
+(+ the fuller set on `ft_long_120000/`). wdw belongs to the **smoothed** objective: measure linearity/utility on
+holdout smoothed CE (`diag.py ... --smoothing 0.1`); on plain CE its sign carries no information.
 
 ## Model loading
 

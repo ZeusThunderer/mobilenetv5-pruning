@@ -2,6 +2,36 @@
 
 Newest first. Every run: config, what changed, numbers, decision.
 
+## 2026-11-13 — Step 3.0 batch 2 (120000 → 160000) → new `prune_start` @ 150000; 3.6 re-run there
+
+`--resume latest --set train.steps=80000` (same `--init`), 09:54 → 15:40, ~155 img/s. Best holdout loss at 150000:
+**`runs/ft_long/ckpt/step_00150000_prune_start`** (old start `runs/ft_weak/ckpt/step_00078000_prune_start` kept).
+
+| eval_ckpt | 78000 (old start) | 120000 | **150000 (new start)** |
+|---|---|---|---|
+| holdout loss / top-1 / top-5 | 0.7151 / 83.21 / 97.04 | 0.6668 / 83.82 / 97.22 | **0.6555 / 84.30 / 97.30** |
+| train10pc loss / top-1 | 0.6639 / 84.55 | 0.5966 / 85.61 | 0.5708 / 86.45 |
+
+- Log-linear slope of holdout loss: **−1.1 %/10k (± 0.2) over 80–120k → −0.5 %/10k (± 0.14) over 120–160k**;
+  train10pc −1.7 → −1.3 %/10k: holdout is flattening while train10pc keeps falling (gap 0.051 @ 78k → 0.085 @
+  150k). That is the slow-decay regime the supervisor asked to reach; another batch would buy ≈ 0.01 in loss.
+  Curves `runs/ft_long/curves.png` / `curves_ru.png` (steps 0–160k, log-y).
+- Old start → new: holdout loss −8.3 %, top-1 +1.1 pp.
+
+**3.6 at 150000** (`runs/diag/ft_long_150000/`, A0@400k, floor 1e-8, fp32; `after_batch2.sh`). The decade mix is
+unchanged (1e-8: 21 %, 1e-7: 49 %, 1e-6: 24 %).
+
+| Σ\|wdw\| per sign | 1e-4 | 1e-3 | 3e-3 | 1e-2 | 3e-2 | 1e-1 |
+|---|---|---|---|---|---|---|
+| smoothed CE, wdw > 0 (pred −Σ) | −5e-5 | −1.7e-4 | −4.1e-4 | **−8.7e-4** | +1.8e-3 | +0.026 |
+| smoothed CE, wdw < 0 (pred +Σ) | +1.7e-4 | +5.7e-4 | +1.6e-3 | +6.1e-3 | +0.022 | +0.092 |
+| plain CE, wdw > 0 | −2.3e-4 | +4.4e-4 | +1.8e-3 | +4.2e-3 | +0.017 | +0.079 |
+| plain CE, wdw < 0 | +7.5e-5 | −1.0e-4 | −3.6e-4 | +1.6e-3 | +0.014 | +0.066 |
+
+Same picture as at 120k: on the smoothed objective the − side is linear (actual/pred 0.51–0.92 from 3e-4 up), the
++ side gives 9–17 % of the predicted gain and stays ≤ 0 up to Σ ≈ 1e-2 (120k: up to ≈ 3e-3); on plain CE the sign
+says nothing.
+
 ## 2026-11-13 — Steps 3.2–3.4, 3.6 on the 120k start: noise, label smoothing, linearity
 
 Checkpoint `runs/ft_long/ckpt/step_00120000_batch1`; outputs `runs/diag/ft_long_120000/` (`runs/diag/step3.sh`,
