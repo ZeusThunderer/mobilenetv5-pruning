@@ -1,6 +1,6 @@
 # Step 3 — Longer fine-tune + gradient diagnostics (11-13 → 11-15)
 
-**Status 2026-11-13: 3.0 running (`ft_long`, first 40k batch), 3.1 done (dry run on the 2070).** Results go to `../experiment-log.md`, figures to `runs/diag/<start>/`.
+**Status 2026-11-13: 3.0 batch 1 done (120k), batch 2 queued; 3.2–3.6 measurements running on 120k; 3.1 done.** Results go to `../experiment-log.md`, figures to `runs/diag/<start>/`.
 
 **Goal:** a pruning start nobody can call undertrained, and from it the numbers the main run needs:
 noise floor, EMA β, prune cadence K, initial ± budgets per tick. Plus the outlier picture the supervisor asked for.
@@ -49,7 +49,10 @@ may overlap step 4). Step 4 then has ~5 days (≈ 120 GPU-h) instead of 140 h.
 - [~] Run `ft_long` (`configs/finetune_long.yaml`): `--init runs/ft_weak/ckpt/step_00080000`, weak aug,
       `patience 0`, `save_best` by holdout loss, eval every 2000, ckpt every 4000. **User 2026-11-13: in batches of
       40k** (80000 → 120000, ≈ 4.8 h; launched 01:22, 160 img/s); a second 40k (→ 160000, "as long again") only if
-      the log-loss plot says so (`--resume latest --set train.steps=80000`)
+      the log-loss plot says so (same command + `--resume latest --set train.steps=80000`; keep `--init`, it
+      sets the step origin). **Batch 1 done 06:18: holdout loss 0.715 → 0.667, still −1.1 %/10k (5σ). User:
+      batch 2 after the 120k measurements** (`runs/diag/after_batch1.sh`: → 160000, then A0 + H + stats +
+      linearity on the final start; seeds/no-aug/calib from 120k). 120k kept as `step_00120000_batch1`
 - [ ] Early stop by hand only for overfitting onset: holdout loss rising ≥ 5 evals in a row while train10pc loss
       falls
 - [ ] At the end: plot, tag the best-holdout-loss checkpoint `prune_start` (old one stays as

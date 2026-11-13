@@ -2,6 +2,24 @@
 
 Newest first. Every run: config, what changed, numbers, decision.
 
+## 2026-11-13 — Step 3.0: `ft_long` batch 1 (80000 → 120000)
+
+`configs/finetune_long.yaml`, `--init runs/ft_weak/ckpt/step_00080000`: weak aug, lr 3e-5 constant, best by holdout
+loss. 01:22 → 06:18, 158 img/s, GPU 10.1 GiB, host RSS peak main 4.9 GiB. Curves: `runs/ft_long/curves.png`
+(+ `curves_ru.png`, log-y, runs ft → ft_weak → ft_long stitched).
+
+| | old start @ 78000 | best = last @ 120000 |
+|---|---|---|
+| holdout loss / top-1 / top-5 | 0.7151 / 83.21 / 97.04 | **0.6668 / 83.82 / 97.22** |
+| train10pc loss / top-1 | 0.6639 / 84.55 | 0.5966 / 85.61 |
+
+- Still falling, no plateau: log-linear fit over the 20 evals gives holdout loss **−1.1 % per 10k steps
+  (± 0.2 %, 5σ)**, train10pc −1.7 % per 10k (± 0.2 %). Eval-to-eval noise ≈ ±0.01. Extrapolated to 160000:
+  holdout ≈ 0.645, train10pc ≈ 0.56.
+- Train10pc falls faster than holdout (loss gap holdout − train10pc 0.051 @ 78k → 0.070 @ 120k), but holdout still falls: no overfitting onset.
+- Best checkpoint = the last one (`runs/ft_long/ckpt/step_00120000_best`). Over 42k steps: holdout loss −6.8 %, top-1 +0.6 pp (eval_ckpt numbers).
+- Step-3 measurements started automatically on it (`runs/diag/step3.sh`, out `runs/diag/ft_long_120000`).
+
 ## 2026-11-13 — Step 3.1: diagnostics dry run (2070, old start 78000); pruner selection bug fixed
 
 `runs/diag/dry78k.sh`: every `scripts/diag.py` subcommand at tiny N on the 2070 (cuda:1, fp32, eager), against
