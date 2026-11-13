@@ -20,6 +20,7 @@ class SignedPruner:
     budget_neg: float = 0.0
     noise_floor: float = 0.0
     max_count: int | None = None  # per sign, per tick
+    exclude: tuple[int, ...] = ()  # tensor indices never pruned (config `prune.exclude_groups`, e.g. the stem)
     history: list = field(default_factory=list)
 
     @torch.no_grad()
@@ -30,7 +31,8 @@ class SignedPruner:
     def __call__(self, halt: HaltWeights, collector: GradientsCollector, step: int | None = None) -> dict:
         n = len(halt.params)
         params, grads = halt.params, collector.grads
-        elig = [lambda i=i: halt.prunable(i) for i in range(n)]
+        excl = set(self.exclude)
+        elig = [lambda i=i: torch.zeros_like(halt.masks[i]) if i in excl else halt.prunable(i) for i in range(n)]
         stats = {"step": step}
         select = [torch.zeros_like(m) for m in halt.masks]
         for sign, budget in ((+1, self.budget_pos), (-1, self.budget_neg)):
@@ -49,7 +51,7 @@ class SignedPruner:
         self.history.append(stats)
         return stats
 
-    def state_dict(self) -> dict:
+    def state_dict(self) -> dict:  # settings saved for the record; `apply_hparams` re-applies the config's on load
         return {"budget_pos": self.budget_pos, "budget_neg": self.budget_neg, "noise_floor": self.noise_floor,
                 "max_count": self.max_count, "history": self.history}
 

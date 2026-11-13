@@ -141,6 +141,37 @@ def test_branch_applies_new_hparams_and_resets_tracker(packed, tmp_path):
     assert r.tracker == {"best": 0.5, "best_step": 6, "bad": 2}
 
 
+def test_load_applies_config_pruning_settings(packed, tmp_path):
+    # the saved collector β / pruner budgets / defroster settings must not override the config (daily re-tune)
+    s, l, sa, h, lg = _make(packed, tmp_path / "a")
+    train(s, l, sa, 6, h, lg, 5)
+    path = checkpoint.save(s, tmp_path / "a")
+    cfg = load(ROOT / "configs/base.yaml", OVERRIDES + [f"data.root={packed}", "collector.beta=0.05",
+                                                         "prune.budget_pos=2e-3", "prune.budget_neg=0.0",
+                                                         "prune.noise_floor=1e-9", "defrost.ratio=0.75",
+                                                         "defrost.protect_ticks=5"])
+    for branch in (True, False):
+        b = build_state(cfg, model=TinyNet(), num_classes=2)
+        checkpoint.load(b, path, branch=branch)
+        assert b.collector.beta == 0.05 and b.collector.steps == s.collector.steps
+        assert (b.pruner.budget_pos, b.pruner.budget_neg, b.pruner.noise_floor) == (2e-3, 0.0, 1e-9)
+        assert (b.defroster.ratio, b.defroster.protect_ticks) == (0.75, 5)
+        assert len(b.pruner.history) == len(s.pruner.history)  # history is restored
+
+
+def test_exclude_groups_are_never_pruned(packed, tmp_path):
+    cfg = load(ROOT / "configs/base.yaml", OVERRIDES + [f"data.root={packed}", "prune.exclude_groups=[conv]",
+                                                         "prune.budget_pos=1.0", "prune.budget_neg=1.0"])
+    torch.manual_seed(0)
+    s = build_state(cfg, model=TinyNet(), num_classes=2)
+    loader, sampler = train_loader(packed, aug_cfg(cfg), 4, cfg.seed, workers=0)
+    lg = Logger(tmp_path, tensorboard=False)
+    train(s, loader, sampler, 12, standard_hooks(s, lg, tmp_path), lg, 5)
+    groups = [it.group for it in s.prunables]
+    assert not s.halt.masks[groups.index("conv")].any()
+    assert sum(int(m.sum()) for m, g in zip(s.halt.masks, groups) if g != "conv") > 0
+
+
 def test_damage_masks_fraction_per_tensor(packed, tmp_path):
     from sparsify.pruning import damage
 

@@ -1,0 +1,32 @@
+# Step 4.2: main pruning run from the step-3 start (weak aug, label smoothing 0.1 kept, lr 3e-5 constant).
+# Settings approved by the user 2026-11-13 (step-3 measurements, docs/experiment-log.md):
+#   uv run python scripts/train.py --config configs/prune.yaml --init runs/ft_long/ckpt/step_00150000_prune_start
+#   resume / re-tune: same command + --resume latest [--set prune.budget_pos=... prune.budget_neg=...]
+#   (every load re-applies the config's β / budgets / defrost settings: state.apply_hparams)
+base: finetune_long.yaml
+run: prune1
+collector:
+  enabled: true
+  beta: 6.0e-4                 # EMA over ≈ 2·64/β ≈ 210k images: sign agreement ~0.9 at |wdw| 1e-7…1e-6.
+                               # The start's collector is warm (ft_long collected with β 1e-3), so no warm-up.
+prune:
+  enabled: true
+  every: 400                   # K ≈ 1/(4β): each tick sees ~25 % new gradient; ~160 s per tick
+  budget_pos: 3.0e-3           # Σwdw per tick, wdw > 0 (smoothed holdout CE still ≤ 0 up to Σ ≈ 3e-3…1e-2)
+  budget_neg: 1.0e-3           # Σ|wdw| per tick, wdw < 0 (costs ≈ 0.6·Σ, linear)
+  noise_floor: 1.0e-8          # sign agreement across aug seeds < 0.6 below
+  exclude_groups: [stem]       # 1728 weights; single-weight Δ up to +0.18, sign flips
+defrost:
+  enabled: true
+  every: 400
+  offset: 200                  # halfway between prune ticks
+  ratio: 0.5
+  protect_ticks: 4
+train:
+  steps: 1000000               # ≈ 4.7 days at 2.45 steps/s; stopped by hand
+  eval_every: 2000             # = 5 prune ticks
+  ckpt_every: 4000
+  keep_last: 3
+  save_best: false             # "best" means nothing while the net shrinks; milestones are tagged by hand
+  patience: 0
+  track: loss

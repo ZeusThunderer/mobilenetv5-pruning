@@ -52,6 +52,15 @@ def apply_hparams(state) -> None:
     for g, base in zip(opt.param_groups, sch.base_lrs, strict=True):
         g["lr"] = base * f(sch.last_epoch)
     sch._last_lr = [g["lr"] for g in opt.param_groups]
+    # same for the pruning settings: the saved β / budgets / defrost settings must not override a re-tuned config
+    if state.collector is not None:
+        state.collector.beta = state.cfg.collector.beta
+    p, d = state.cfg.prune, state.cfg.defrost
+    if state.pruner is not None:
+        state.pruner.budget_pos, state.pruner.budget_neg = p.budget_pos, p.budget_neg
+        state.pruner.noise_floor, state.pruner.max_count = p.noise_floor, p.max_count
+    if state.defroster is not None:
+        state.defroster.ratio, state.defroster.protect_ticks = d.ratio, d.protect_ticks
 
 
 def load_head(model: torch.nn.Module, path: str) -> None:
@@ -86,7 +95,9 @@ def build_state(cfg, model: torch.nn.Module | None = None, num_classes: int = 10
         prunables=items, optimizer=optimizer, scheduler=scheduler,
         collector=GradientsCollector(params, cfg.collector.beta) if cfg.collector.enabled else None,
         halt=HaltWeights(params),
-        pruner=SignedPruner(p.budget_pos, p.budget_neg, p.noise_floor, p.max_count) if p.enabled else None,
+        pruner=SignedPruner(p.budget_pos, p.budget_neg, p.noise_floor, p.max_count,
+                            exclude=tuple(i for i, it in enumerate(items)
+                                          if it.group in (getattr(p, "exclude_groups", None) or ()))) if p.enabled else None,
         defroster=Defroster(d.ratio, d.protect_ticks) if d.enabled else None,
         gpu_train=GpuBatch(aug_cfg(cfg), num_classes, device=str(dev)),
         step=0, removed_since_defrost=0, stop=False,
