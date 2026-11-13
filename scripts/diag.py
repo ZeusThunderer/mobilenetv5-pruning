@@ -81,9 +81,9 @@ def limited(batches, n: int | None):
 
 
 def holdout_loss_fn(fwd, mm: MemmapImages, device: str, amp: bool, bs: int = 128, per_sample: bool = False,
-                    n: int | None = None):
+                    n: int | None = None, smoothing: float = 0.0):
     def f():
-        r = evaluate(fwd, limited(mm.batches(bs, device), n), amp=amp, per_sample=per_sample)
+        r = evaluate(fwd, limited(mm.batches(bs, device), n), amp=amp, per_sample=per_sample, smoothing=smoothing)
         return r if per_sample else r["loss"]
     return f
 
@@ -119,12 +119,16 @@ def cmd_grads(a) -> None:
         acfg = AugCfg(**aug)
         labels = PackedImageNet(a.root, "train").labels
         idx = grads.shuffled_subset(labels, a.per_class, a.subset_seed)[: a.images or None]
-        loader = grads.list_loader(a.root, idx, acfg, a.aug_seed, a.batch_size, a.workers, augment=not a.no_aug)
+        # --objective eval: the holdout objective (eval mode, plain CE, eval transform) on train images
+        train_obj = a.objective == "train"
+        loader = grads.list_loader(a.root, idx, acfg, a.aug_seed, a.batch_size, a.workers,
+                                   augment=train_obj and not a.no_aug)
         gpu = GpuBatch(acfg, device=a.device)  # weak aug: no erasing/mixup, so this is /255 + channels_last
         batches = (gpu(x, y) for x, y in loader)
-        smoothing = acfg.smoothing
+        smoothing = 0.0 if not train_obj else acfg.smoothing if a.smoothing is None else a.smoothing
         n = grads.grad_sums(model, fwd, params, batches, lambda lg, y: soft_ce(lg, y, smoothing),
-                            dropout_seed=a.dropout_seed, snapshots=a.snapshots, on_snapshot=snap, amp=not a.fp32)
+                            dropout_seed=a.dropout_seed, snapshots=a.snapshots, on_snapshot=snap,
+                            train_mode=train_obj, amp=not a.fp32)
     snap(n, [p.grad for p in params], name=a.name)
     write_json(out / "grads" / f"{a.name}.json", {k: v for k, v in vars(a).items() if k != "func"} | {"n": n})
 
@@ -303,15 +307,16 @@ def cmd_linearity(a) -> None:
     model.eval()
     params = [it.param for it in items]
     mm = MemmapImages(a.root, "holdout", cfg["aug"]["img_size"], cfg["aug"]["eval_crop_pct"])
-    f = holdout_loss_fn(fwd, mm, a.device, amp=not a.fp32, n=a.holdout_n)
+    f = holdout_loss_fn(fwd, mm, a.device, amp=not a.fp32, n=a.holdout_n, smoothing=a.smoothing)
     autotune_headroom(3.0, a.device)
     base = f()
     budgets = [10 ** e for e in torch.arange(a.lo, a.hi + 1e-9, a.step).tolist()]
-    res = {"base": base, "curves": []}
+    res = {"base": base, "smoothing": a.smoothing, "curves": []}
+    name = f"linearity{a.tag}"
     for ref in [a.ref, *([a.holdout_ref] if a.holdout_ref else [])]:
         dump = grads.load_dump(dump_path(out, ref))
         wdw = wdw_fns(items, dump, a.device)
-        for floor in (a.floor, 0.0):
+        for floor in (a.floor, *(() if a.no_zero_floor else (0.0,))):
             for sign in (1, -1):
                 t0 = time.time()
                 rows = perturb.linearity_curve(params, wdw, f, budgets, sign, floor, base=base)
@@ -319,11 +324,11 @@ def cmd_linearity(a) -> None:
                     r["ref"] = ref
                 res["curves"] += rows
                 print(f"{ref} floor {floor:g} sign {sign:+d}: {time.time() - t0:.0f} s", flush=True)
-        write_json(out / "linearity.json", res)
-    plot_linearity(res, out)
+        write_json(out / f"{name}.json", res)
+    plot_linearity(res, out, name)
 
 
-def plot_linearity(res: dict, out: Path) -> None:
+def plot_linearity(res: dict, out: Path, name: str = "linearity") -> None:
     """Top: |Δloss| vs Σ|wdw| removed (dashed = first-order prediction). Bottom: actual / predicted, signed:
     1 = linear, < 0 = the loss moved the wrong way; the band [0.5, 2] is what counts as "still linear"."""
     import matplotlib
@@ -344,7 +349,7 @@ def plot_linearity(res: dict, out: Path) -> None:
             axr.plot(xs, ratio, marker="o", color=color, lw=2)
         ax.set_xscale("log")
         ax.set_yscale("log")
-        ax.set_ylabel("|Δ holdout loss| (dashed: prediction)")
+        ax.set_ylabel(f"|Δ holdout {'smoothed ' if res.get('smoothing') else ''}loss| (dashed: prediction)")
         ax.set_title(f"remove cohorts with wdw {'>' if sign > 0 else '<'} 0", loc="left")
         ax.grid(alpha=0.3, which="both")
         ax.legend(frameon=False, fontsize=8)
@@ -355,7 +360,7 @@ def plot_linearity(res: dict, out: Path) -> None:
         axr.set_xlabel("Σ|wdw| removed")
         axr.set_ylabel("actual / predicted Δloss")
         axr.grid(alpha=0.3, which="both")
-    fig.savefig(out / "linearity.png", dpi=150, bbox_inches="tight")
+    fig.savefig(out / f"{name}.png", dpi=150, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -382,6 +387,9 @@ def main() -> None:
     p.add_argument("--aug-seed", type=int, default=0)
     p.add_argument("--dropout-seed", type=int, default=0)
     p.add_argument("--no-aug", action="store_true")
+    p.add_argument("--objective", choices=("train", "eval"), default="train",
+                   help="train split only. train = train mode, smoothing, aug; eval = eval mode, plain CE, no aug")
+    p.add_argument("--smoothing", type=float, default=None, help="override the config's label smoothing (train obj.)")
     p.add_argument("--snapshots", type=int, nargs="*", default=[])
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--workers", type=int, default=10)
@@ -417,7 +425,9 @@ def main() -> None:
 
     p = sub.add_parser("plot-linearity")
     p.add_argument("--out", required=True)
-    p.set_defaults(func=lambda a: plot_linearity(json.loads((Path(a.out) / "linearity.json").read_text()), Path(a.out)))
+    p.add_argument("--tag", default="", help="linearity<tag>.json")
+    p.set_defaults(func=lambda a: plot_linearity(json.loads((Path(a.out) / f"linearity{a.tag}.json").read_text()),
+                                                 Path(a.out), f"linearity{a.tag}"))
 
     p = sub.add_parser("linearity")
     common(p)
@@ -428,6 +438,10 @@ def main() -> None:
     p.add_argument("--hi", type=float, default=-1)
     p.add_argument("--step", type=float, default=0.5)
     p.add_argument("--fp32", action="store_true")
+    p.add_argument("--smoothing", type=float, default=0.0,
+                   help="holdout loss = label-smoothed CE (0.1 = the training objective's loss term)")
+    p.add_argument("--no-zero-floor", action="store_true", help="skip the floor-0 comparison curves")
+    p.add_argument("--tag", default="", help="output name suffix: linearity<tag>.json/.png")
     p.set_defaults(func=cmd_linearity)
 
     a = ap.parse_args()

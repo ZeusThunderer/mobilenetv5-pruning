@@ -15,9 +15,11 @@ def autotune_headroom(gb: float = 4.0, device: str = "cuda") -> None:
 
 
 @torch.no_grad()
-def evaluate(model: torch.nn.Module, batches, *, amp: bool = True, per_sample: bool = False) -> dict:
+def evaluate(model: torch.nn.Module, batches, *, amp: bool = True, per_sample: bool = False,
+             smoothing: float = 0.0) -> dict:
     """`batches` yields (uint8 NCHW, labels) on the model's device. Returns top-1/top-5/mean loss
-    (+ per-sample loss vector, for true-utility measurements)."""
+    (+ per-sample loss vector, for true-utility measurements). `smoothing` > 0: the loss is label-smoothed CE
+    (the training objective's loss term, for measurements that must match the gradients' objective)."""
     was_training = model.training
     model.eval()
     n, c1, c5, loss_sum, losses = 0, 0, 0, 0.0, []
@@ -25,7 +27,7 @@ def evaluate(model: torch.nn.Module, batches, *, amp: bool = True, per_sample: b
         x = x.float().div_(255).contiguous(memory_format=torch.channels_last)
         with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp and x.is_cuda):
             logits = model(x)
-        loss = F.cross_entropy(logits.float(), y, reduction="none")
+        loss = F.cross_entropy(logits.float(), y, reduction="none", label_smoothing=smoothing)
         top5 = logits.topk(min(5, logits.shape[1]), dim=1).indices
         c1 += int((top5[:, 0] == y).sum())
         c5 += int((top5 == y[:, None]).any(1).sum())
