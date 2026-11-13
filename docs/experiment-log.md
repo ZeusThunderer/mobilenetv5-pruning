@@ -2,6 +2,29 @@
 
 Newest first. Every run: config, what changed, numbers, decision.
 
+## 2026-11-13 — Step 3.5 true utility (120k start) + launch of `prune1`
+
+**3.5** `runs/diag/ft_long_120000/utility.jsonl` (+ per-sample [smoothed, plain] Δ in `utility_per_sample/`):
+289 single weights, 30 per (|wdw| decade, sign) for 1e-6 … 1e-2, zeroed one at a time, holdout smoothed CE, fp32
+(2070 145 s/weight, 5070 Ti ~45 s). "sign ok" = removal moved the loss the way wdw predicts.
+
+| decade | 1e-6 | 1e-5 | 1e-4 | 1e-3 | 1e-2 (stem only) |
+|---|---|---|---|---|---|
+| wdw < 0: sign ok / median true÷wdw | 0.50 / −0.01 | 0.87 / 0.80 | 0.87 / 0.77 | 0.97 / 2.7 | 1.00 / 5.3 |
+| wdw > 0: sign ok / median true÷wdw | 0.57 / 0.07 | 0.63 / 0.53 | 0.40 / −0.20 | 0.30 / −0.59 | 0.00 / −3.9 |
+
+- Cost side (wdw < 0) is predicted from 1e-5 up; at 1e-6 a single weight's sign is a coin flip (noise, as in 3.3).
+- Gain side (wdw > 0) does not hold for single weights: above 1e-4 removal mostly *raises* the loss — second-order
+  cost grows with |w|·|g|; the large-|wdw| "gains" are mostly stem/early-layer weights. Cohort gains in 3.6 come
+  from many small removals, not from big single ones → the pruner's smallest-first order is the right one.
+- By group, sign ok: classifier 0.83, attn 0.72, pw 0.61, stem 0.58, dw 0.53.
+- Few-image outliers: median top-10-image share of |Δ| 3–5 %; only 3 / 289 weights above 30 % → no label-error
+  driven outliers worth chasing.
+
+**`prune1` launched 22:33** (`configs/prune.yaml`, `--init runs/ft_long/ckpt/step_00150000_prune_start`, wait
+script `runs/prune1_launch.sh`). First tick @ 150400: 293,673 (+, Σ 3.0e-3) + 99,287 (−, Σ 1.0e-3) weights, both
+thresholds ≈ 1.0e-8 (the floor), 2.4 s.
+
 ## 2026-11-13 — Step 3.0 batch 2 (120000 → 160000) → new `prune_start` @ 150000; 3.6 re-run there
 
 `--resume latest --set train.steps=80000` (same `--init`), 09:54 → 15:40, ~155 img/s. Best holdout loss at 150000:

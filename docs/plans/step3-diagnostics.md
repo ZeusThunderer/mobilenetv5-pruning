@@ -1,6 +1,6 @@
 # Step 3 — Longer fine-tune + gradient diagnostics (11-13 → 11-15)
 
-**Status 2026-11-13 17:40: 3.0 done → `prune_start` @ 150000; 3.1–3.4, 3.6 done (120k; 3.6 re-run on 150k); 3.5 running on the 2070 (120k). Next: settings → user.** Results go to `../experiment-log.md`, figures to `runs/diag/<start>/`.
+**Status 2026-11-13 17:40: 3.0 done → `prune_start` @ 150000; 3.1–3.4, 3.6 done (120k; 3.6 re-run on 150k); 3.5 done; settings approved; `prune1` running (step 4).** Results go to `../experiment-log.md`, figures to `runs/diag/<start>/`.
 
 **Goal:** a pruning start nobody can call undertrained, and from it the numbers the main run needs:
 noise floor, EMA β, prune cadence K, initial ± budgets per tick. Plus the outlier picture the supervisor asked for.
@@ -109,13 +109,13 @@ Index list: `per_class_subset(train, 400, seed=3)`, shuffled once → 400k; its 
 - [ ] Characteristic range of this net vs the lecture's (MobileNetV3/grokking: noise below ~1e-7)
 
 ## 3.5 True utility, stratified (2070 in the background; off the critical path)
-- [ ] N per decade × sign from 3.2 (target 30–50), decades spanning the observed range, both signs
-- [ ] Per weight: true utility = −mean Δloss on holdout (precision from 3.2); per-sample Δ kept
-- [ ] Outliers: true vs wdw ratio per decade, group (attn vs pw vs dw vs msfa), |w| tercile; sign flips; where
+- [x] N per decade × sign from 3.2 (target 30–50), decades spanning the observed range, both signs
+- [x] Per weight: true utility = −mean Δloss on holdout (precision from 3.2); per-sample Δ kept
+- [x] Outliers: true vs wdw ratio per decade, group (attn vs pw vs dw vs msfa), |w| tercile; sign flips; where
       they concentrate (supervisor 11-09)
-- [ ] **Few-image outliers** (supervisor 11-13): share of |Δ| from the top-10 holdout images per weight; for the
+- [x] **Few-image outliers** (supervisor 11-13): share of |Δ| from the top-10 holdout images per weight; for the
       worst ones, list image ids and labels to look for label errors
-- [ ] wdw(train, A0) vs wdw(holdout, H) for the same weights
+- [x] wdw(train, A0) vs wdw(holdout, H) for the same weights
 
 ## 3.6 Linearity boundary, both signs (5070 Ti, ≈ 1 h; critical path → budgets)
 - [x] Target cohort = smallest |wdw| above the noise floor, per sign; Σ|wdw| removed on a log grid 1e-6 … 1e-1;
