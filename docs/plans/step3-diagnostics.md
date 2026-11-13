@@ -127,7 +127,11 @@ Index list: `per_class_subset(train, 400, seed=3)`, shuffled once → 400k; its 
 - [ ] Boundary B*± = largest budget with actual/predicted in [0.5, 2]; proposed per-tick budgets ≈ B*±/4 (the net
       trains K steps between ticks); weights per tick at that budget → expected compression per day at K
 - [ ] The script is the daily re-measure of step 4.4 (supervisor: the boundary moves, redo regularly)
-- [ ] **Stop: noise floor, β, K, budgets, defrost ratio 0.5 + protection y → user** before step 4
+- [x] **Stop: noise floor, β, K, budgets, defrost ratio 0.5 + protection y → user** before step 4.
+      **Approved 2026-11-13** (`configs/prune.yaml`): floor 1e-8, β 6e-4, K 400, B+ 3e-3 / B− 1e-3 per tick (user
+      chose the faster option: goal = maximum compression), defrost 0.5 / 4 ticks, stem excluded. A fixed Σ budget
+      slows ~10× per |wdw| decade (~1.5× compression in 5 days), so budgets are ramped from the holdout loss:
+      ×3 after ~6 h if holdout smoothed loss stays within ~+0.01 of the start, halve + roll back if it climbs
 
 ## Order of work
 1. 3.0 plot script + `train.track` → launch `ft_long` (5070 Ti, ~10 h)
