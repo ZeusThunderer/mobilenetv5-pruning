@@ -16,6 +16,10 @@ Newest first. Every run: config, what changed, numbers, decision.
 - 07:30 (missed the planned 04:30 check; loss far beyond the "+0.01 → ramp" rule). **User: keep budgets, no
   ramp**; halve only if holdout loss passes ~0.80 or the slope rises again. Checkpoints keep_last 3 → earliest
   rollback point is 8000 steps back.
+- 07:39 stopped by the user (SIGINT) at **step 218936**: checkpoint `runs/prune1/ckpt/step_00218936` written (all 8
+  components, `latest`). The process then hung after its last log line (state R, GPU idle, > 2 min); SIGTERM ended
+  it at once. Resume: `train.py --config configs/prune.yaml --init runs/ft_long/ckpt/step_00150000_prune_start
+  --resume latest`.
 - Disk: deleted untagged rotation checkpoints of ft / ft_weak / ft_long, the summarized gradient dumps (prefixes,
   seeds, no-aug, TE, TS0) and the probe feature caches: `runs/` 104 → 39 GB. C: gains it only after compaction
   (needs `wsl --shutdown`; do at a planned stop).
