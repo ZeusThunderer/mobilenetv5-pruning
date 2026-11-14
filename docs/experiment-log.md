@@ -2,6 +2,24 @@
 
 Newest first. Every run: config, what changed, numbers, decision.
 
+## 2026-11-14 — `prune1` control log (step 4.5)
+
+| step | 152k | 164k | 176k | 188k | 200k | 216k |
+|---|---|---|---|---|---|---|
+| compression | 1.004 | 1.025 | 1.046 | 1.068 | 1.091 | 1.123 |
+| holdout loss | 0.661 | 0.689 | 0.718 | 0.732 | 0.761 | 0.753 |
+| holdout top-1 | 84.23 | 83.41 | 83.26 | 82.75 | 82.28 | 82.05 |
+
+- Every tick: ~292k (+) and ~99k (−) weights at the 1e-8 floor (thresholds 1.0–1.1e-8), defrost restores ~196k
+  (ratio 0.5 of removed). Net ≈ 197k weights per 400 steps.
+- Loss cost per compression is falling: +0.07 over the first 6 % of compression, +0.02 over the last 6 %.
+- 07:30 (missed the planned 04:30 check; loss far beyond the "+0.01 → ramp" rule). **User: keep budgets, no
+  ramp**; halve only if holdout loss passes ~0.80 or the slope rises again. Checkpoints keep_last 3 → earliest
+  rollback point is 8000 steps back.
+- Disk: deleted untagged rotation checkpoints of ft / ft_weak / ft_long, the summarized gradient dumps (prefixes,
+  seeds, no-aug, TE, TS0) and the probe feature caches: `runs/` 104 → 39 GB. C: gains it only after compaction
+  (needs `wsl --shutdown`; do at a planned stop).
+
 ## 2026-11-13 — Step 3.5 true utility (120k start) + launch of `prune1`
 
 **3.5** `runs/diag/ft_long_120000/utility.jsonl` (+ per-sample [smoothed, plain] Δ in `utility_per_sample/`):
