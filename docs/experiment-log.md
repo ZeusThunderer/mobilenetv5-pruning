@@ -20,6 +20,10 @@ Newest first. Every run: config, what changed, numbers, decision.
   components, `latest`). The process then hung after its last log line (state R, GPU idle, > 2 min); SIGTERM ended
   it at once. Resume: `train.py --config configs/prune.yaml --init runs/ft_long/ckpt/step_00150000_prune_start
   --resume latest`.
+- 20:13 resumed at 218936. 22:35 holdout loss **0.803 @ 238000** (top-1 80.92 %, compression ≈ 1.17): crossed the
+  agreed 0.80 line and the slope rose again (+0.05 over the last 4.4 % of compression vs +0.02 per 6 % before).
+  Rule applied: **budgets halved** to B+ 1.5e-3 / B− 5e-4 (`configs/prune.yaml`), resumed at 238196, no rollback.
+  First tick: 147k (+) + 50k (−) weights, thresholds still ≈ 1.0e-8.
 - Disk: deleted untagged rotation checkpoints of ft / ft_weak / ft_long, the summarized gradient dumps (prefixes,
   seeds, no-aug, TE, TS0) and the probe feature caches: `runs/` 104 → 39 GB. C: gains it only after compaction
   (needs `wsl --shutdown`; do at a planned stop).
