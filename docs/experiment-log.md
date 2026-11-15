@@ -57,7 +57,12 @@ with the **pruner's own EMA gradient** (`collector.pt`, β 6e-4; exported as dum
   the time available). Fixed Σ budgets slow down as thresholds rise, so `prune.target_compression` / `target_step`
   add a rate controller: after each tick both budgets are rescaled (×0.5…×2, B+:B− = 1:10 kept) so the next tick's
   gross removal keeps alive weights on a geometric path to 1/20 by step 1.05M (net ≈ 0.15 %/tick; defrost 0.5).
-  Selection is unchanged. Not launched yet (user: wait for the go).
+  Selection is unchanged. Resumed with it 11-15 20:48 from 384693 (defrost ratio still 0.5).
+- @ 400000 (first 2 h on the ×20 pace): controller settled in 2 ticks at B+ ≈ 6.5e-4 / B− ≈ 6.5e-3 → ~690k gross,
+  ~340k net per tick; alive 216.0M → 203.1M (compression ≈ 1.46). Both thresholds stay ≈ 1.0–1.1e-8, i.e. at the
+  noise floor: no cheaper weights left. Holdout loss 0.788 → 0.846, top-1 81.4 → 79.9 %. Defrost expected gain
+  jumped ×1000 at 393–394k (Σ 1e-5 → 2.3e-2), decaying back by 400k: some pruned weights got large gradients.
+  **User: keep the ×20 pace.** Stop rule: watcher pauses the run (SIGINT) if holdout loss > 0.90 or top-1 < 78 %.
 - Disk: deleted untagged rotation checkpoints of ft / ft_weak / ft_long, the summarized gradient dumps (prefixes,
   seeds, no-aug, TE, TS0) and the probe feature caches: `runs/` 104 → 39 GB. C: gains it only after compaction
   (needs `wsl --shutdown`; do at a planned stop).
