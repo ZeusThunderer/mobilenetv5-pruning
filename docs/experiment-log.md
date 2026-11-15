@@ -2,6 +2,27 @@
 
 Newest first. Every run: config, what changed, numbers, decision.
 
+## 2026-11-15 — Step 4.4 budget re-measure on `prune1` @ 324000 (compression ≈ 1.28)
+
+`runs/diag/remeasure1.sh` (2070, fp32, 38 min): cohort linearity on `runs/prune1/ckpt/step_00324000_remeasure1`
+with the **pruner's own EMA gradient** (`collector.pt`, β 6e-4; exported as dump `EMA`), holdout smoothed CE
+(base 1.663), floor 1e-8, already-pruned weights excluded. Output `runs/diag/prune1_324000/linearity_smooth.*`.
+
+| Σ\|wdw\| removed (one sign) | 1e-4 | 3e-4 | 1e-3 | 3e-3 | 1e-2 | 3e-2 | 1e-1 |
+|---|---|---|---|---|---|---|---|
+| weights | 10k | 31k | 97k | 300k | 0.9M | 2.4–2.6M | 5.4–6.3M |
+| Δ loss, wdw > 0 (pred −Σ) | −1.6e-5 | +5.4e-4 | +1.9e-3 | +5.4e-3 | +1.3e-2 | +4.5e-2 | +0.160 |
+| Δ loss, wdw < 0 (pred +Σ) | −2.8e-5 | −1.3e-4 | +3.3e-4 | +2.2e-4 | +2.1e-3 | +1.3e-2 | +0.056 |
+
+- **The sides have swapped.** At the start (150k) the + side lowered the loss up to Σ ≈ 1e-2 and the − side cost
+  0.5–0.9 Σ. Now the + side *costs* 1.3–1.9 × Σ (wrong sign), the − side only 0.07–0.56 × Σ. At today's budgets one
+  tick costs ≈ +2.5e-3 from the + side (147k weights) and ≈ +1e-4 from the − side (50k): the + side does nearly all
+  the damage.
+- Likely selection effect: 170 ticks have harvested the + weights the EMA got right; at |wdw| ≈ 1e-8 (sign agreement
+  ~0.6) what is left on the + side is increasingly weights whose EMA sign is stale or noise. Defrost may add to it
+  (restored weights regrow along −m̂, i.e. into wdw < 0 territory, and are protected for 4 ticks).
+- Caveat: one-shot removal without fine-tuning, one checkpoint, one holdout pass per point.
+
 ## 2026-11-14 — `prune1` control log (step 4.5)
 
 | step | 152k | 164k | 176k | 188k | 200k | 216k |
