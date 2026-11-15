@@ -49,6 +49,9 @@ with the **pruner's own EMA gradient** (`collector.pt`, β 6e-4; exported as dum
   1.171 → 1.22 (+0.012 per 10k steps). Fine-tuning keeps pace at B+ 1.5e-3 / B− 5e-4; budgets unchanged.
 - 08:30 (11-15) @ 320000: compression 1.273, holdout loss 0.772 (0.761–0.788 since 280k), top-1 81.47 %. Still flat;
   +0.013 compression per 10k steps.
+- 13:40 @ 360000: holdout loss 0.791, top-1 81.22 %. **User (after the 324k re-measure): B+ 3e-4, B− 3e-3**; stopped
+  at 382366, resumed 16:40. First tick: 29.9k (+) + 294k (−) weights (was 147k + 50k). Plan: if holdout loss stays
+  flat ~6 h, raise B− to 1e-2.
 - Disk: deleted untagged rotation checkpoints of ft / ft_weak / ft_long, the summarized gradient dumps (prefixes,
   seeds, no-aug, TE, TS0) and the probe feature caches: `runs/` 104 → 39 GB. C: gains it only after compaction
   (needs `wsl --shutdown`; do at a planned stop).

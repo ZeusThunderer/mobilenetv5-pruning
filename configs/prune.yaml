@@ -12,8 +12,9 @@ collector:
 prune:
   enabled: true
   every: 400                   # K ≈ 1/(4β): each tick sees ~25 % new gradient; ~160 s per tick
-  budget_pos: 1.5e-3           # Σwdw per tick, wdw > 0. Start 3e-3; halved @ 238196 (holdout loss 0.803 > 0.80)
-  budget_neg: 5.0e-4           # Σ|wdw| per tick, wdw < 0. Start 1e-3; halved @ 238196
+  budget_pos: 3.0e-4           # Σwdw per tick, wdw > 0. 3e-3 → 1.5e-3 @ 238196 (loss > 0.80) → 3e-4 @ ~380k:
+                               # re-measure @ 324k: this side now costs 1.3–1.9 × Σ (experiment log 11-15)
+  budget_neg: 3.0e-3           # Σ|wdw| per tick, wdw < 0. 1e-3 → 5e-4 @ 238196 → 3e-3 @ ~380k (costs 0.07–0.56 × Σ)
   noise_floor: 1.0e-8          # sign agreement across aug seeds < 0.6 below
   exclude_groups: [stem]       # 1728 weights; single-weight Δ up to +0.18, sign flips
 defrost:
