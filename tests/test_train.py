@@ -233,3 +233,18 @@ def test_load_head(tmp_path):
     torch.save({"weight": torch.ones(2, 32), "bias": torch.full((2,), 0.5)}, tmp_path / "head.pt")
     load_head(m, str(tmp_path / "head.pt"))
     assert torch.equal(m.classifier.weight, torch.ones(2, 32)) and torch.equal(m.classifier.bias, torch.full((2,), 0.5))
+
+
+def test_rate_controller_runs_and_survives_resume(packed, tmp_path):
+    over = OVERRIDES + [f"data.root={packed}", "prune.target_compression=1.5", "prune.target_step=30"]
+    cfg = load(ROOT / "configs/base.yaml", over)
+    torch.manual_seed(0)
+    s = build_state(cfg, model=TinyNet(), num_classes=2)
+    loader, sampler = train_loader(packed, aug_cfg(cfg), 4, cfg.seed, workers=0)
+    lg = Logger(tmp_path, tensorboard=False)
+    train(s, loader, sampler, 12, standard_hooks(s, lg, tmp_path), lg, 5)
+    assert s.pruner.budget_pos != 1e-3  # retargeted
+    path = checkpoint.save(s, tmp_path)
+    r = build_state(cfg, model=TinyNet(), num_classes=2)
+    checkpoint.load(r, path)
+    assert (r.pruner.budget_pos, r.pruner.budget_neg) == (s.pruner.budget_pos, s.pruner.budget_neg)

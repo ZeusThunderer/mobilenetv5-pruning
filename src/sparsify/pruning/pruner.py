@@ -51,6 +51,22 @@ class SignedPruner:
         self.history.append(stats)
         return stats
 
+    def retarget(self, alive: int, target_alive: int, ticks_left: int, n_last: int, defrost_ratio: float,
+                 max_scale: float = 2.0) -> float:
+        """Rate controller (config `prune.target_compression` / `target_step`): rescale both Σ budgets (ratio kept)
+        so the next tick removes about the gross count that puts the net alive count on the geometric path to
+        `target_alive` in `ticks_left` ticks. Selection itself is unchanged (Σ budgets, smallest |wdw| first);
+        only the size of the budgets follows the schedule. Scale per tick clipped to [1/max_scale, max_scale]."""
+        if alive <= target_alive:
+            scale = 1 / max_scale
+        else:
+            net_frac = 1 - (target_alive / alive) ** (1 / max(ticks_left, 1))
+            want = alive * net_frac / max(1 - defrost_ratio, 0.05)
+            scale = max_scale if n_last <= 0 else min(max(want / n_last, 1 / max_scale), max_scale)
+        self.budget_pos *= scale
+        self.budget_neg *= scale
+        return scale
+
     def state_dict(self) -> dict:  # settings saved for the record; `apply_hparams` re-applies the config's on load
         return {"budget_pos": self.budget_pos, "budget_neg": self.budget_neg, "noise_floor": self.noise_floor,
                 "max_count": self.max_count, "history": self.history}

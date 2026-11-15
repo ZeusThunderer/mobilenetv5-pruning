@@ -15,6 +15,15 @@ def prune_hook(logger):
         st["sec"] = time.time() - t0
         state.halt.tick()
         state.removed_since_defrost += st["pos_n"] + st["neg_n"]
+        pc = state.cfg.prune
+        if getattr(pc, "target_compression", None):
+            total = sum(p.numel() for p in state.halt.params)
+            alive = total - state.halt.n_pruned()
+            ticks_left = max((pc.target_step - state.step) // pc.every, 1)
+            ratio = state.defroster.ratio if state.defroster is not None else 0.0
+            st["scale"] = state.pruner.retarget(alive, round(total / pc.target_compression), ticks_left,
+                                                st["pos_n"] + st["neg_n"], ratio)
+            st["budget_pos"], st["budget_neg"], st["alive"] = state.pruner.budget_pos, state.pruner.budget_neg, alive
         logger.log(state.step, "prune", **{k: v for k, v in st.items() if k != "step"})
     return fn
 

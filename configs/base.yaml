@@ -71,6 +71,8 @@ prune:
   budget_neg: 0.0              # Σ|wdw| removed per tick, wdw < 0 side
   noise_floor: 0.0
   max_count: null
+  target_compression: null     # rate controller: rescale both budgets each tick to reach this compression ...
+  target_step: null            # ... by this step on a geometric path (pruner.retarget); null = fixed budgets
   exclude_groups: []           # prunable groups never pruned (models/params.py: stem, conv, dw, pw, attn, msfa, classifier)
 
 defrost:

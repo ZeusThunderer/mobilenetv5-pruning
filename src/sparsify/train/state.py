@@ -57,7 +57,8 @@ def apply_hparams(state) -> None:
         state.collector.beta = state.cfg.collector.beta
     p, d = state.cfg.prune, state.cfg.defrost
     if state.pruner is not None:
-        state.pruner.budget_pos, state.pruner.budget_neg = p.budget_pos, p.budget_neg
+        if not getattr(p, "target_compression", None):  # with the rate controller the saved budgets are its state
+            state.pruner.budget_pos, state.pruner.budget_neg = p.budget_pos, p.budget_neg
         state.pruner.noise_floor, state.pruner.max_count = p.noise_floor, p.max_count
     if state.defroster is not None:
         state.defroster.ratio, state.defroster.protect_ticks = d.ratio, d.protect_ticks

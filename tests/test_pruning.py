@@ -219,3 +219,20 @@ def test_dead_pixel_stopgrad_prevents_nan():
         out.mean().backward()  # like global pooling: every pixel (incl. dead) receives gradient
         finite = net[0].weight.grad.isfinite().all().item()
         assert finite == hooked
+
+
+def test_rate_controller_scales_budgets_toward_target():
+    from sparsify.pruning.pruner import SignedPruner
+
+    p = SignedPruner(1e-3, 1e-2)
+    # alive 1e6 → target 1e5 over 100 ticks, defrost returns half: net 2.28 %/tick → gross ≈ 45.6k wanted
+    p.retarget(alive=1_000_000, target_alive=100_000, ticks_left=100, n_last=10_000, defrost_ratio=0.5)
+    assert (p.budget_pos, p.budget_neg) == (2e-3, 2e-2)  # behind → ×2 (clipped)
+    p.retarget(alive=1_000_000, target_alive=100_000, ticks_left=100, n_last=45_600, defrost_ratio=0.5)
+    assert p.budget_pos == pytest.approx(2e-3, rel=0.01) and p.budget_neg / p.budget_pos == pytest.approx(10)
+    p.retarget(alive=1_000_000, target_alive=100_000, ticks_left=100, n_last=400_000, defrost_ratio=0.5)
+    assert p.budget_pos == pytest.approx(1e-3, rel=0.01)  # far ahead → ×0.5 (clipped)
+    p.retarget(alive=90_000, target_alive=100_000, ticks_left=100, n_last=1000, defrost_ratio=0.5)
+    assert p.budget_pos == pytest.approx(5e-4, rel=0.01)  # past the target → slow down
+    p.retarget(alive=1_000_000, target_alive=100_000, ticks_left=100, n_last=0, defrost_ratio=0.5)
+    assert p.budget_pos == pytest.approx(1e-3, rel=0.01)  # nothing removed (all below the floor) → ×2
