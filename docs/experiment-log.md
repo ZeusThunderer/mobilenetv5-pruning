@@ -26,6 +26,8 @@ Newest first. Every run: config, what changed, numbers, decision.
   First tick: 147k (+) + 50k (−) weights, thresholds still ≈ 1.0e-8.
 - 03:40 (11-15) after halving: holdout loss flat at 0.767–0.792 (0.776 @ 280000, top-1 81.36 %) while compression
   1.171 → 1.22 (+0.012 per 10k steps). Fine-tuning keeps pace at B+ 1.5e-3 / B− 5e-4; budgets unchanged.
+- 08:30 (11-15) @ 320000: compression 1.273, holdout loss 0.772 (0.761–0.788 since 280k), top-1 81.47 %. Still flat;
+  +0.013 compression per 10k steps.
 - Disk: deleted untagged rotation checkpoints of ft / ft_weak / ft_long, the summarized gradient dumps (prefixes,
   seeds, no-aug, TE, TS0) and the probe feature caches: `runs/` 104 → 39 GB. C: gains it only after compaction
   (needs `wsl --shutdown`; do at a planned stop).
