@@ -311,6 +311,16 @@ def cmd_utility(a) -> None:
 
 
 # ---------------------------------------------------------------------------------------------------- linearity
+def cmd_export_ema(a) -> None:
+    """The pruner's own gradient (collector EMA, mean gradient per weight) in the dump format (n = 1)."""
+    c = torch.load(Path(a.ckpt) / "collector.pt", map_location="cpu", mmap=True, weights_only=False)
+    path = Path(a.out) / "grads" / "EMA.pt"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({"sums": [g.float() for g in c["grads"]], "n": 1}, path)
+    drop_page_cache(path)
+    print(f"{path}: {len(c['grads'])} tensors, collector steps {c['steps']}, beta {c['beta']}", flush=True)
+
+
 def cmd_linearity(a) -> None:
     """3.6: Δloss vs Σwdw for the target cohort (smallest |wdw| above the floor) and from zero, both signs."""
     ck, out = Path(a.ckpt), Path(a.out)
@@ -329,7 +339,7 @@ def cmd_linearity(a) -> None:
         dump = grads.load_dump(dump_path(out, ref))
         wdw = wdw_fns(items, dump, a.device)
         for floor in (a.floor, *(() if a.no_zero_floor else (0.0,))):
-            for sign in (1, -1):
+            for sign in a.signs:
                 t0 = time.time()
                 rows = perturb.linearity_curve(params, wdw, f, budgets, sign, floor, base=base)
                 for r in rows:
@@ -443,6 +453,11 @@ def main() -> None:
     p.set_defaults(func=lambda a: plot_linearity(json.loads((Path(a.out) / f"linearity{a.tag}.json").read_text()),
                                                  Path(a.out), f"linearity{a.tag}"))
 
+    p = sub.add_parser("export-ema", help="write the checkpoint's collector EMA as dump grads/EMA.pt (--ref EMA)")
+    p.add_argument("--ckpt", required=True)
+    p.add_argument("--out", required=True)
+    p.set_defaults(func=cmd_export_ema)
+
     p = sub.add_parser("linearity")
     common(p)
     p.add_argument("--ref", required=True)
@@ -455,6 +470,8 @@ def main() -> None:
     p.add_argument("--smoothing", type=float, default=0.0,
                    help="holdout loss = label-smoothed CE (0.1 = the training objective's loss term)")
     p.add_argument("--no-zero-floor", action="store_true", help="skip the floor-0 comparison curves")
+    p.add_argument("--signs", type=int, nargs="+", default=[1, -1], choices=(1, -1, 0),
+                   help="0 = both signs by |wdw| (sub-floor cohort; not plotted, see the JSON)")
     p.add_argument("--tag", default="", help="output name suffix: linearity<tag>.json/.png")
     p.set_defaults(func=cmd_linearity)
 

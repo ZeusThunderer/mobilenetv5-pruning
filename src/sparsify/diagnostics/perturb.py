@@ -82,14 +82,18 @@ def stratified_sample(wdw: list[Callable[[], torch.Tensor]], n_per_cell: int, se
 
 def cohort_masks(wdw: list[Callable[[], torch.Tensor]], alive: list[Callable[[], torch.Tensor]], sign: int,
                  budget: float, floor: float = 0.0) -> tuple[list[torch.Tensor], dict]:
-    """The pruner's selection for one sign: smallest |wdw| above `floor` first, until Σ|wdw| reaches `budget`."""
-    scores = [lambda f=f: f().mul(sign) for f in wdw]
+    """The pruner's selection for one sign: smallest |wdw| above `floor` first, until Σ|wdw| reaches `budget`.
+
+    `sign=0` ignores the sign: smallest |wdw| of both signs (the sub-floor cohort, where the sign is noise)."""
+    scores = [lambda f=f: f().abs() if sign == 0 else f().mul(sign) for f in wdw]
     return select_budget(scores, alive, budget=budget, floor=floor)
 
 
 def linearity_curve(params: list[torch.Tensor], wdw: list[Callable[[], torch.Tensor]], loss_fn: Callable[[], float],
                     budgets: list[float], sign: int, floor: float = 0.0, base: float | None = None) -> list[dict]:
-    """Remove the target cohort of growing Σ|wdw| (one sign), measure Δloss, restore. `loss_fn()` = mean loss."""
+    """Remove the target cohort of growing Σ|wdw| (one sign), measure Δloss, restore. `loss_fn()` = mean loss.
+
+    `sign=0`: both signs by |wdw| (`predicted` = 0; Σ|wdw| bounds the first-order effect either way)."""
     base = loss_fn() if base is None else base
     alive = [lambda p=p: p != 0 for p in params]
     out = []
