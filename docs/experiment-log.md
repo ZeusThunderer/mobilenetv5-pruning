@@ -72,6 +72,16 @@ with the **pruner's own EMA gradient** (`collector.pt`, β 6e-4; exported as dum
 - **User: lr 3e-5 → 1e-4, ×20 pace kept**, resumed from 420000 at 11-16 10:50 (420000 tagged
   `step_00420000_lr3e-5_end`). Check at 428k against the old slope (+0.0034 per 1k steps); watcher pauses at loss
   > 0.95 or top-1 < 77 %.
+- lr 1e-4 @ 420000 → 422209: holdout 0.913 → **1.057**, top-1 74.8 % in 2k steps; watcher paused. No-prune test
+  `rec420_lr1e-4` (6k steps from 420000): holdout 1.04, 1.02, 1.00, 1.03, 0.97, 0.98 (train10pc 0.87 vs 0.76 at
+  3e-5) → 1e-4 is worse even without pruning (optimizer noise, not lag). **Back to 3e-5.**
+- Which weights wdw removes (start 150k weights vs prune1 mask @ 420000, 20k samples per tensor): |w| / tensor median
+  of pruned weights: 10/50/90 % = 0.09 / 0.58 / 1.89 (alive 0.26 / 1.20 / 2.83); 30 % of pruned weights were above
+  their tensor's median |w|. Pruned share: attn 44 %, msfa 36 %, pw 34 %, conv 6 %, dw 5 %, classifier 0.5 %.
+  Alive weights drifted ‖w₄₂₀ₖ − w₁₅₀ₖ‖/‖w₁₅₀ₖ‖ = 0.40.
+- **User: ×8 interim + ask the supervisor.** Run `prune1b` from `runs/rec420/ckpt/step_00424000` (holdout 0.882,
+  same mask; pruner/defroster state copied from prune1 @ 420000), lr 3e-5, `target_compression: 8` by 1.05M.
+  Started 11-16 12:08; first tick scale 0.64 (B+ 3.7e-4 / B− 3.7e-3).
 - Disk: deleted untagged rotation checkpoints of ft / ft_weak / ft_long, the summarized gradient dumps (prefixes,
   seeds, no-aug, TE, TS0) and the probe feature caches: `runs/` 104 → 39 GB. C: gains it only after compaction
   (needs `wsl --shutdown`; do at a planned stop).
