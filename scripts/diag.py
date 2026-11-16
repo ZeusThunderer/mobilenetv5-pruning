@@ -358,7 +358,7 @@ def plot_linearity(res: dict, out: Path, name: str = "linearity") -> None:
     import matplotlib.pyplot as plt
 
     fig, axes = plt.subplots(2, 2, figsize=(13, 9), sharex=True, gridspec_kw={"height_ratios": [1.4, 1]})
-    series = sorted({(r["ref"], r["floor"]) for r in res["curves"]})
+    series = sorted({(r["ref"], r["floor"]) for r in res["curves"] if r["sign"] != 0})  # sign 0: JSON only
     colors = ("#2a78d6", "#eb6834", "#1baf7a", "#6250d6")
     for col, sign in enumerate((1, -1)):
         ax, axr = axes[0, col], axes[1, col]

@@ -2,6 +2,38 @@
 
 Newest first. Every run: config, what changed, numbers, decision.
 
+## 2026-11-16 — Supervisor's checks: linearity on the cut cohort, single cut, sub-floor cohort, step profile
+
+Supervisor's answer `starters/supervisor-answers-2026-11-16.md` (accuracy over speed; show the linearity boundaries;
+one cut + recovery on a healthy net; bottleneck; sub-floor weights without sign). Reply draft + figures:
+`starters/reply-2026-11-16/` (`runs/report/plot_reply.py`, `plot_prune_history.py`).
+
+**Linearity @ 432k** (`runs/diag/remeasure2.sh`, prune1b EMA gradient, holdout smoothed CE base 1.760, fp32, 2070):
+
+| Σ\|wdw\| | 3e-4 | 1e-3 | 3e-3 | 1e-2 | 3e-2 | 1e-1 |
+|---|---|---|---|---|---|---|
+| weights (+ / −) | 31k / 29k | 97k / 92k | 295k / 283k | 0.84M / 0.84M | 2.1M / 2.2M | 4.7M / 5.1M |
+| Δ, wdw > 0 (pred −Σ) | +3.6e-4 | +1.7e-3 | +4.3e-3 | +1.7e-2 | +5.3e-2 | +0.157 |
+| Δ, wdw < 0 (pred +Σ) | −2.5e-5 | +3.9e-4 | +6.5e-4 | +4.5e-3 | +2.1e-2 | +8.4e-2 |
+
+Same as 324k: the + side costs 1.1–1.7 × Σ (wrong sign), the − side ≤ 0.45 × Σ up to 1e-2.
+
+**Sub-floor cohort without sign** (smallest |wdw| of both signs, floor 0): 0.34M weights (|wdw| < 8e-12) ≤ 0,
+2.1M (< 1.1e-10) +4.5e-4, 5.5M (< 4.6e-10) +3.7e-3, 13.1M (< 2.2e-9, 7 % of alive) +1.9e-2 — per weight about
+10× cheaper than the − side above the floor (0.84M: +4.5e-3) and 40× cheaper than the + side (0.84M: +1.7e-2).
+
+**Single cut on the healthy start** (`runs/cut150`: 150k start, 1000 steps, one prune at 151000 with Σ+ 3e-2
+(2.56M, thr 1.35e-8) + Σ|−| 1e-2 (0.94M), no defrost, lr 3e-5, eval every 500): holdout 0.655/0.670 → 0.706 right
+after the cut → 0.675 at +500 steps → 0.661–0.676 (mean 0.669) over 152–158k vs dense control (ft_long) 0.660–0.664
+(mean 0.662): residual ≈ +0.007, top-1 in the noise. Recovery ≤ 500–1000 steps. prune1 over the same steps: 7.9M
+removed, 3.7M restored, net 4.1M (×1.014), loss +0.023 vs control.
+
+**Step profile** (`scripts/profile_step.py`, 5070 Ti, prune1b @ 432000, synchronized phases, 131 img/s synced vs
+~150 free-running): wait 0.3 %, H2D + GPU aug 4.2 %, forward 19.8 %, backward (incl. checkpoint recompute) 70.5 %,
+collector 1.2 %, optimizer 2.9 %, mask 1.0 %; peak 9.45 GiB. Loader alone: 2262 img/s (10 workers). Without grad
+checkpointing bs 64 fails ("CUDA driver error: device not ready" in the compiled graph, i.e. out of memory).
+GPU-bound at ~80 % of the eval-speed ceiling (760/4 ≈ 190 img/s).
+
 ## 2026-11-15 — Step 4.4 budget re-measure on `prune1` @ 324000 (compression ≈ 1.28)
 
 `runs/diag/remeasure1.sh` (2070, fp32, 38 min): cohort linearity on `runs/prune1/ckpt/step_00324000_remeasure1`
