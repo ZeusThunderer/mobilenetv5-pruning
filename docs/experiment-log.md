@@ -18,6 +18,13 @@ one cut + recovery on a healthy net; bottleneck; sub-floor weights without sign)
 
 Same as 324k: the + side costs 1.1–1.7 × Σ (wrong sign), the − side ≤ 0.45 × Σ up to 1e-2.
 
+**Linearity @ 150k start with the pruner's EMA** (`runs/diag/remeasure3.sh`, collector of the start, β 1e-3; base
+1.561): **the + side has the wrong sign from the start**: Σ+ 3.2e-4 / 1e-3 / 3.2e-3 / 1e-2 / 3.2e-2 / 1e-1 →
++3.7e-4 / +5.7e-4 / +3.0e-3 / +7.6e-3 / +1.9e-2 / +6.9e-2 (0.6–1.4 × Σ). − side: +3.8e-4 / +2.0e-3 / +4.5e-3 /
++9.9e-3 / +3.1e-2 at Σ 1e-3 … 1e-1 (0.3–0.6 × Σ). With A0 (fixed-point gradient, 400k images) the + side keeps its
+sign at the same checkpoint (9–17 % of the prediction up to 1e-2). So the EMA along the training trajectory is what
+breaks the + side; prune1 lost loss from the first ticks because B+ 3e-3 per tick cost ≈ +3e-3 one-shot.
+
 **Sub-floor cohort without sign** (smallest |wdw| of both signs, floor 0): 0.34M weights (|wdw| < 8e-12) ≤ 0,
 2.1M (< 1.1e-10) +4.5e-4, 5.5M (< 4.6e-10) +3.7e-3, 13.1M (< 2.2e-9, 7 % of alive) +1.9e-2 — per weight about
 10× cheaper than the − side above the floor (0.84M: +4.5e-3) and 40× cheaper than the + side (0.84M: +1.7e-2).
