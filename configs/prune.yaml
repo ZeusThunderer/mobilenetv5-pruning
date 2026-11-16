@@ -5,6 +5,9 @@
 #   (every load re-applies the config's β / budgets / defrost settings: state.apply_hparams)
 base: finetune_long.yaml
 run: prune1
+optim:
+  lr: 1.0e-4                   # 3e-5 → 1e-4 @ 420000 (user 11-16): at the ×20 pace fine-tuning lagged (no-prune
+                               # test rec420: loss 0.913 → 0.882 in 4k steps, τ ≈ 6k steps)
 collector:
   enabled: true
   beta: 6.0e-4                 # EMA over ≈ 2·64/β ≈ 210k images: sign agreement ~0.9 at |wdw| 1e-7…1e-6.

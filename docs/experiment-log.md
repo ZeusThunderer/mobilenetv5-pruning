@@ -63,6 +63,15 @@ with the **pruner's own EMA gradient** (`collector.pt`, β 6e-4; exported as dum
   noise floor: no cheaper weights left. Holdout loss 0.788 → 0.846, top-1 81.4 → 79.9 %. Defrost expected gain
   jumped ×1000 at 393–394k (Σ 1e-5 → 2.3e-2), decaying back by 400k: some pruned weights got large gradients.
   **User: keep the ×20 pace.** Stop rule: watcher pauses the run (SIGINT) if holdout loss > 0.90 or top-1 < 78 %.
+- @ 420000 (11-16 01:40) watcher paused the run: holdout loss 0.913, top-1 78.3 %, compression ≈ 1.58; the rise
+  accelerated (0.846 @ 400k, 0.861 @ 410k, 0.888 @ 414k). Per tick the − side removes Σ|wdw| ≈ 5.8e-3 of predicted
+  cost; fine-tuning at lr 3e-5 recovered about a third. Rotation had deleted 384693 (keep_last 3).
+- **No-prune test `rec420`** (4k steps from 420000, mask kept, lr 3e-5): holdout 0.913 → 0.895 → 0.882, top-1
+  78.3 → 78.8 %; exponential fit levels off ≈ 0.85 (τ ≈ 6k steps). About half of the rise since 384k is lag, half is
+  lost capacity at lr 3e-5.
+- **User: lr 3e-5 → 1e-4, ×20 pace kept**, resumed from 420000 at 11-16 10:50 (420000 tagged
+  `step_00420000_lr3e-5_end`). Check at 428k against the old slope (+0.0034 per 1k steps); watcher pauses at loss
+  > 0.95 or top-1 < 77 %.
 - Disk: deleted untagged rotation checkpoints of ft / ft_weak / ft_long, the summarized gradient dumps (prefixes,
   seeds, no-aug, TE, TS0) and the probe feature caches: `runs/` 104 → 39 GB. C: gains it only after compaction
   (needs `wsl --shutdown`; do at a planned stop).
