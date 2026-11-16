@@ -82,6 +82,8 @@ with the **pruner's own EMA gradient** (`collector.pt`, β 6e-4; exported as dum
 - **User: ×8 interim + ask the supervisor.** Run `prune1b` from `runs/rec420/ckpt/step_00424000` (holdout 0.882,
   same mask; pruner/defroster state copied from prune1 @ 420000), lr 3e-5, `target_compression: 8` by 1.05M.
   Started 11-16 12:08; first tick scale 0.64 (B+ 3.7e-4 / B− 3.7e-3).
+- Paused by the user at **432000** (11-16 13:16, checkpoint written): holdout 0.879 / 0.887 / 0.871 at 426k–430k
+  (top-1 78.5–79.1 %), alive 183.5M (×1.61), ~350k (−) + 36k (+) weights per tick.
 - Disk: deleted untagged rotation checkpoints of ft / ft_weak / ft_long, the summarized gradient dumps (prefixes,
   seeds, no-aug, TE, TS0) and the probe feature caches: `runs/` 104 → 39 GB. C: gains it only after compaction
   (needs `wsl --shutdown`; do at a planned stop).
