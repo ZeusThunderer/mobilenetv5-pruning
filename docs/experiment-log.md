@@ -1,5 +1,22 @@
 # Experiment log
 
+## 2026-11-17 — Frozen gradient audit prepared (not launched)
+
+Prepared `scripts/gradient_audit.py` and `plans/step4-gradient-audit.md` after the supervisor's request to
+isolate the positive-side discrepancy. Dense 150k; full-train mean + fresh frozen-weight EMA, matched
+smoothed holdout gradient, historical EMA, positive-only microcuts and fractional-removal controls.
+Full train retains bf16 as in the real collector; holdout uses FP32 forward/backward and double-logit CE.
+No optimizer updates or ongoing pruning. A full augmented epoch is a sample of the training objective,
+not an exact augmentation expectation. Official val remains unused.
+
+Audit findings from code review: the older holdout-gradient command always used unsmoothed CE, and the
+default train gradient covered 400k images. This dedicated runner makes the objective and full coverage
+explicit. No new experimental conclusions yet. The earlier healthy single cut used +0.03/-0.01, not
++0.001/-0.0001; absolute loss and accuracy must not be conflated.
+
+CPU integration test covers full-sample weighting (including a partial batch), positive holdout prediction,
+exact restoration and restart without duplicate cases. User will authorize the real overnight launch.
+
 Newest first. Every run: config, what changed, numbers, decision.
 
 ## 2026-11-16 — Supervisor's checks: linearity on the cut cohort, single cut, sub-floor cohort, step profile
