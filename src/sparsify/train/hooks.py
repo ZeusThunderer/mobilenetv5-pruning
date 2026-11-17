@@ -1,4 +1,5 @@
 """Standard hooks: prune tick, defrost tick, holdout eval, density stats, checkpoint."""
+import math
 import time
 from pathlib import Path
 
@@ -38,7 +39,7 @@ def defrost_hook(logger):
 
 
 def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bool = False, patience: int = 0,
-              min_delta: float = 0.0, metric: str = "top1"):
+              min_delta: float = 0.0, metric: str = "top1", max_holdout_loss=None, min_holdout_top1=None):
     """Evaluate every split in `evals` (name → batches factory; the first one is the primary, normally holdout).
 
     Logs top-1/top-5/loss per split, `gap` = train10pc − holdout top-1, density. With `track=True` (periodic
@@ -61,6 +62,17 @@ def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bo
             logger.log(state.step, "gap", top1=res["train10pc"]["top1"] - res["holdout"]["top1"],
                        loss=res["holdout"]["loss"] - res["train10pc"]["loss"])
         logger.log(state.step, "sparsity", **density(state.prunables))
+        holdout = res.get("holdout")
+        if holdout is not None and (
+            not math.isfinite(holdout["loss"])
+            or (max_holdout_loss is not None and holdout["loss"] > max_holdout_loss)
+            or (min_holdout_top1 is not None and holdout["top1"] < min_holdout_top1)
+        ):
+            state.stop = True
+            logger.log(state.step, "safety_stop", loss=holdout["loss"], top1=holdout["top1"])
+            print("safety stop: holdout limit crossed; checkpoint on exit", flush=True)
+            if run_dir is not None and checkpoint.exists(run_dir, state.step) is None:
+                checkpoint.save(state, run_dir, keep_last=state.cfg.train.keep_last)
         if not track:
             return
         tr, v = state.tracker, res[primary][metric]
@@ -99,6 +111,8 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None) -> l
         hooks.append(Hook(t.eval_every, eval_hook(logger, evals, run_dir, save_best=getattr(t, "save_best", False),
                                                   patience=getattr(t, "patience", 0) or 0,
                                                   min_delta=getattr(t, "min_delta", 0.0),
+                                                  max_holdout_loss=getattr(t, "max_holdout_loss", None),
+                                                  min_holdout_top1=getattr(t, "min_holdout_top1", None),
                                                   metric=getattr(t, "track", "top1")), 0, "eval"))
     hooks.append(Hook(c.train.ckpt_every, ckpt_hook(run_dir, c.train.keep_last), 0, "ckpt"))
     return hooks

@@ -85,6 +85,14 @@ smoothing 0.1, kept for pruning), lr 3e-5 constant. Branch pruning runs from it 
 (+ the fuller set on `ft_long_120000/`). wdw belongs to the **smoothed** objective: measure linearity/utility on
 holdout smoothed CE (`diag.py ... --smoothing 0.1`); on plain CE its sign carries no information.
 
+## Post-audit restart (2026-11-17)
+
+The frozen audit finished (468 cases): `docs/plans/step4-restart.md` records results and the proposed trial.
+`configs/restart_{control,cut_small,cut_large}.yaml` branch independently from dense 150k. These settings are
+prepared, **not approved or launched**. Historical EMA is not used to select weights. Initial selections
+come from the full-train audit; validate every selected original weight before applying, never repeat on resume.
+Automatic holdout loss/top-1 limits checkpoint and stop a branch. Keep the old `prune1b` paused.
+
 ## Model loading
 
 No ImageNet head exists for MobileNetV5. Load the Gemma 3n encoder weights into the timm classifier; only

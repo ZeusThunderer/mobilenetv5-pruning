@@ -55,10 +55,13 @@ train:
   min_delta: 0.001
   track: top1                  # holdout metric for save_best/patience: top1 (higher better) | loss (lower better)
   save_final: true             # checkpoint on exit (end, early stop, SIGINT) if this step has none
+  max_holdout_loss: null       # optional plain-CE safety stop (also checked at initial eval)
+  min_holdout_top1: null       # optional holdout top-1 safety stop, expressed as a fraction
 
 init:                          # start of a new run from another run's checkpoint (ignored on --resume)
   ckpt: null                   # checkpoint dir; the run keeps its step (same data stream as the parent)
   damage: null                 # "magnitude:0.4" = per-tensor smallest-|w| 40% into the mask (step 2.5 b)
+  selection: null              # audited named-weight JSON; apply once on init, never again on resume
 
 collector:
   enabled: true

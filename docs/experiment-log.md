@@ -1,5 +1,24 @@
 # Experiment log
 
+## 2026-11-17 — Frozen audit complete; recovery restart prepared, not launched
+
+The audit completed all 468 cases; every restored loss delta was 0. Historical EMA vs full train sign
+agreement was 40.3% in the [1e-6,1e-5) cohort, versus 94.3% for fresh EMA at fixed weights. This is evidence
+against reusing historical EMA for selection, not proof of a single cause. Train/holdout agreement was only
+53.4% in [1e-8,1e-7), so positive train-wdw cannot guarantee holdout improvement.
+
+Full-train positive cuts at 1e-4 and 1e-3 removed 9,992 and 99,278 weights, with measured smoothed holdout
+loss deltas +2.98e-5 and -1.84e-4. The historical-EMA 1e-3 selection cost +5.67e-4. Holdout microcuts and
+fractional cuts are not uniformly linear; numerical/backward-hook questions remain open. No universal
+safe budget is established. Figures and exact records: `runs/diag/audit_150k_20261117/`.
+
+Prepared `plans/step4-restart.md`, independent control/small/large-cut configs, validated named selection
+loading, initial-cut resume protection and holdout safety stops. Proposed: dense 150k, full-train selections,
+2,000 recovery steps, lr 3e-5, no repeated cuts/negative cuts/defrost/rate controller. No jobs launched;
+settings await user approval. One-shot cut/recovery is a regime test, not substantial compression.
+Validation: 17 training tests passed, including named selection, mask persistence through updates/resume,
+initial-evaluation safety checkpointing and restart configs; ruff and whitespace checks passed.
+
 ## 2026-11-17 — Frozen gradient audit prepared (not launched)
 
 Prepared `scripts/gradient_audit.py` and `plans/step4-gradient-audit.md` after the supervisor's request to

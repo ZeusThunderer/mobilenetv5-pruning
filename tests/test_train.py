@@ -248,3 +248,59 @@ def test_rate_controller_runs_and_survives_resume(packed, tmp_path):
     r = build_state(cfg, model=TinyNet(), num_classes=2)
     checkpoint.load(r, path)
     assert (r.pruner.budget_pos, r.pruner.budget_neg) == (s.pruner.budget_pos, s.pruner.budget_neg)
+
+
+def test_audited_selection_validates_before_mutation_and_survives_resume(packed, tmp_path):
+    import json
+
+    from sparsify.pruning.damage import apply_selection
+
+    s, l, sa, _h, lg = _make(packed, tmp_path)
+    it = s.prunables[0]
+    p = it.param
+    # Saved tensor positions are deliberately irrelevant. Use row-major index in channels_last weights.
+    path = tmp_path / 'selection.json'
+    row = {'name': it.name, 'tensor': 999, 'index': 2, 'value': float(p.detach().reshape(-1)[2])}
+    path.write_text(json.dumps({'info': {'n': 1, 'sum': 1e-6}, 'weights': [row]}))
+    original = p.detach().clone()
+    invalid = dict(row, index=3, value=12345.0)
+    path.write_text(json.dumps({'info': {'n': 2}, 'weights': [row, invalid]}))
+    with pytest.raises(ValueError, match='does not match'):
+        apply_selection(path, s.halt, s.prunables)
+    torch.testing.assert_close(p, original, rtol=0, atol=0)
+    assert s.halt.n_pruned() == 0
+    path.write_text(json.dumps({'info': {'n': 2}, 'weights': [row, row]}))
+    with pytest.raises(ValueError, match='Duplicate'):
+        apply_selection(path, s.halt, s.prunables)
+    path.write_text(json.dumps({'info': {'n': 1, 'sum': 1e-6}, 'weights': [row]}))
+    assert apply_selection(path, s.halt, s.prunables)['n'] == 1
+    assert p.detach().reshape(-1)[2] == 0
+    train(s, l, sa, 2, [], lg, 1)
+    assert p.detach().reshape(-1)[2] == 0
+    ck = checkpoint.save(s, tmp_path)
+    r, *_ = _make(packed, tmp_path / 'resume')
+    checkpoint.load(r, ck)
+    assert r.halt.masks[0].reshape(-1)[2] and r.prunables[0].param.detach().reshape(-1)[2] == 0
+
+
+@pytest.mark.parametrize('metric,value', [('loss', 0.8), ('top1', 0.7)])
+def test_holdout_guard_at_initial_evaluation_checkpoints(packed, tmp_path, monkeypatch, metric, value):
+    from sparsify.train import hooks
+
+    s, *_, lg = _make(packed, tmp_path)
+    result = {'loss': 0.65, 'top1': 0.84, 'top5': 0.96}
+    result[metric] = value
+    monkeypatch.setattr(hooks, 'evaluate', lambda *_a, **_kw: result)
+    fn = hooks.eval_hook(lg, {'holdout': list}, tmp_path, max_holdout_loss=0.6755, min_holdout_top1=0.833)
+    fn(s, track=False)
+    assert s.stop
+    assert checkpoint.exists(tmp_path, 0) is not None
+
+
+def test_restart_configs_are_positive_only_one_shot():
+    for name in ('control', 'cut_small', 'cut_large'):
+        c = load(ROOT / f'configs/restart_{name}.yaml')
+        assert not c.prune.enabled and not c.defrost.enabled and c.prune.target_compression is None
+        assert c.train.steps == 2000 and c.optim.lr == 3e-5 and c.aug.smoothing == 0.1
+        assert c.init.ckpt.endswith('step_00150000_prune_start')
+        assert bool(c.init.selection) == (name != 'control')

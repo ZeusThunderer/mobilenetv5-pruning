@@ -34,6 +34,8 @@ def main() -> None:
     a = ap.parse_args()
     cfg = load(a.config, a.set + ([f"init.ckpt={a.init}"] if a.init else []))
     run_dir = Path("runs") / cfg.run
+    if not a.resume and (run_dir / "metrics.jsonl").exists():
+        raise ValueError(f"Run {run_dir} already exists; use --resume latest or a new run name")
     run_dir.mkdir(parents=True, exist_ok=True)
     (run_dir / "config.json").write_text(json.dumps(to_dict(cfg), indent=2))
     if a.resume or cfg.init.ckpt:
@@ -57,6 +59,12 @@ def main() -> None:
     if not a.resume and cfg.init.damage:
         st = damage.apply(cfg.init.damage, state.halt)
         print(f"damage: {st}", flush=True)
+        logger.log(state.step, "damage", **st)
+    if not a.resume and getattr(cfg.init, "selection", None):
+        if cfg.init.damage or not init:
+            raise ValueError("Audited selection requires init checkpoint and no other damage")
+        st = damage.apply_selection(cfg.init.selection, state.halt, state.prunables)
+        print(f"selection: {st}", flush=True)
         logger.log(state.step, "damage", **st)
     max_steps = start + cfg.train.steps if cfg.train.steps else cfg.train.max_steps
 

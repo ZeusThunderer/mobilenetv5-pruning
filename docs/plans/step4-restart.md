@@ -1,0 +1,78 @@
+# Step 4 restart: measured cuts and recovery
+
+Status: prepared for review; do not launch until settings are approved.
+
+## What the completed audit supports
+
+The frozen 150k audit completed 468 cases. Restored-baseline deltas were exactly zero. A full augmented
+train epoch, a matched smoothed holdout gradient, fresh fixed-weight EMA and historical EMA were compared.
+Historical EMA is not a reliable current-gradient reference: for full-train |wdw| in [1e-6,1e-5), sign
+agreement was 40.3%, versus 94.3% for fresh EMA. This implicates gradient estimation/history but does not
+isolate weight drift from precision, sampling or objective differences.
+
+| Positive selector / requested sum | Weights | Predicted holdout Δloss | Measured holdout Δloss |
+| --- | ---: | ---: | ---: |
+| Full train / 1e-7 | 9 | +4.660e-6 | +4.696e-6 |
+| Full train / 1e-4 | 9,992 | -2.332e-5 | +2.982e-5 |
+| Full train / 1e-3 | 99,278 | -7.209e-4 | -1.843e-4 |
+| Fresh EMA / 1e-3 | 99,139 | -7.533e-4 | -3.215e-4 |
+| Historical EMA / 1e-3 | 99,220 | +4.813e-5 | +5.674e-4 |
+
+These are absolute **smoothed loss** deltas, not accuracy changes. Train and holdout remain poorly aligned
+near the floor (sign agreement 53.4% in [1e-8,1e-7)). Holdout-selected 1e-6 also deviated substantially:
+predicted -9.90e-7, actual -7.91e-6. Fractional cuts were not uniformly linear, so neither a universal
+sign/indexing bug nor complete numerical correctness has been established. Baseline-repeat equality alone
+cannot bound finite-difference error. The dead-pixel backward hook remains an audit target if needed.
+
+## Proposed first trial
+
+Return to the healthy dense 150k checkpoint. Reuse **full-train-selected** cohorts from the completed audit,
+not historical EMA. Holdout is used for evaluation, not to rank or filter individual weights. Keep the
+known recipe: lr 3e-5, weak augmentation, smoothing 0.1, dropout 0.2, weight decay 0.05 and Adam betas unchanged.
+Three independent branches start from the same checkpoint and data position:
+
+1. Uncut control: 2,000 fine-tuning steps.
+2. One positive cut with sum 1e-4 (~10k weights), then 2,000 recovery steps.
+3. One positive cut with sum 1e-3 (~100k weights), then 2,000 recovery steps.
+
+No subsequent cuts, negative cuts, defrost or compression controller in these branches. Frozen masks persist
+through optimizer updates and resume. The existing EMA may continue collecting for logging/checkpoint
+compatibility, but it cannot select weights. Immediate pre-recovery evaluation occurs after the cut; the
+control gives the uncut reference. Checkpoints every 1,000 steps, final checkpoint and evaluation every 250.
+A holdout plain-CE loss above 0.6755 or top-1 below 0.833 stops and checkpoints that branch automatically.
+These are proposed safety limits relative to dense CE 0.6555/top-1 0.843, not smoothed-audit thresholds.
+No branch launches another automatically. Resume uses the same config plus `--resume latest` and never reapplies
+its initial cut. Use distinct run names; never restart an existing run without resume.
+
+Estimated compute: ~50 minutes of training plus startup/eval/checkpoint overhead per branch, roughly 3–4 h
+total. This is a small regime trial, not a claim of useful compression: 100k of 296M weights is only 0.034%.
+
+## Checklist
+
+- [x] Analyze complete audit; record numerical/objective limitations and EMA disagreement.
+- [x] Prepare exact named-selection loading with pre-mutation validation and resume protection.
+- [x] Prepare control and two cut configs; disable all automatic pruning and defrost.
+- [x] Add automatic loss/top-1 stop checks, CPU tests and commands.
+- [ ] User approves the proposed trial settings and launch.
+- [ ] Run control, inspect its trajectory and guard before running cut branches.
+- [ ] Run each cut separately; compare loss/top-1 at matching steps with the control.
+- [ ] Measure recovery time: return to within control +0.005 CE for three consecutive evals, without sustained
+      top-1 loss exceeding 0.5 percentage points. Top-1 on 10k is noisy; prefer the full trajectory.
+- [ ] If guards trigger, inspect and propose a smaller cut/longer recovery rather than ramp automatically.
+- [ ] If recovery is acceptable, prepare a 10–20k-step iterative pilot: refresh gradients at current weights,
+      cut once, allow measured recovery, remeasure. Explicit approval before changing settings.
+- [ ] Separately test unsigned sub-floor cuts, then defrost, once the positive-only path is understood.
+
+## Launch commands (each requires the user's go)
+
+```bash
+source scripts/env.sh
+uv run python scripts/train.py --config configs/restart_control.yaml
+uv run python scripts/train.py --config configs/restart_cut_small.yaml
+uv run python scripts/train.py --config configs/restart_cut_large.yaml
+# Resume the selected branch, without repeating the initial cut:
+uv run python scripts/train.py --config configs/restart_cut_large.yaml --resume latest
+```
+
+Artifacts: `runs/restart_control`, `runs/restart_cut_small`, `runs/restart_cut_large` (metrics, TensorBoard,
+checkpoints). Original dense/pruned checkpoints and audit dumps remain untouched. No official-val evaluation.

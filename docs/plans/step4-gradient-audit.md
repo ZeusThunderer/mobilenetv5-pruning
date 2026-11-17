@@ -1,6 +1,7 @@
 # Frozen-baseline overnight gradient audit
 
-Status: prepared; **do not launch until the user says go**. Baseline: dense step 150000.
+Status: completed on 2026-11-17; 468 cases, restored loss deltas all zero.
+Next: `step4-restart.md` (proposed recovery trial, not launched). Baseline: dense step 150000.
 
 ## Purpose and interpretation
 
@@ -19,24 +20,24 @@ No optimizer, defrost, rate controller or checkpoint rotation is involved. No ba
 - [x] Audit current diagnostic semantics: holdout gradient path ignores smoothing; default train is 400k,
       not a full epoch. The dedicated runner below explicitly avoids both limitations.
 - [x] Prepare a separate runner and CPU mathematical checks.
-- [ ] User authorizes launch; verify RTX 5070 Ti is free and Windows C: has at least 15 GB free.
+- [x] User authorizes launch; verify RTX 5070 Ti is free and Windows C: has at least 15 GB free.
       Do not stop Docker or other GPU users automatically.
-- [ ] FP32 holdout gradients: every holdout image, eval mode, smoothing 0.1, TF32 disabled.
-- [ ] Full train pass at fixed weights: all train images including the last partial batch, weak seeded aug,
+- [x] FP32 holdout gradients: every holdout image, eval mode, smoothing 0.1, TF32 disabled.
+- [x] Full train pass at fixed weights: all train images including the last partial batch, weak seeded aug,
       train mode, bf16 forward as in training. Save sample-weighted full gradient and fresh EMA beta=6e-4.
       This is one realized augmented epoch, not an exact expectation over augmentations.
-- [ ] Compare full train, fresh EMA, stored historical EMA and holdout by |wdw| decade:
+- [x] Compare full train, fresh EMA, stored historical EMA and holdout by |wdw| decade:
       counts, Pearson correlation and sign agreement (zero-gradient bins reported explicitly).
-- [ ] Select cohorts by holdout, full train, fresh EMA and historical EMA separately, floor=1e-8,
+- [x] Select cohorts by holdout, full train, fresh EMA and historical EMA separately, floor=1e-8,
       budgets 1e-7, 1e-6, 1e-5, 1e-4, 1e-3. Save names, flat indices, original values and *all* predictors
       on the identical selected weights. Record actual selected sum/count, not only requested budget.
-- [ ] Evaluate holdout before/after in FP32, compute CE on double logits and average per-image differences
+- [x] Evaluate holdout before/after in FP32, compute CE on double logits and average per-image differences
       in FP64. Repeat unchanged baseline and restored baseline as numerical controls.
-- [ ] For 1e-7 and 1e-6 also use fractional removal alpha=0.01, 0.1, 1.0. Prediction scales by alpha.
-- [ ] Test each weight separately for microcohorts (at most 100 per cohort; flag truncation explicitly).
+- [x] For 1e-7 and 1e-6 also use fractional removal alpha=0.01, 0.1, 1.0. Prediction scales by alpha.
+- [x] Test each weight separately for microcohorts (at most 100 per cohort; flag truncation explicitly).
       Retain paired per-image differences for finding image-concentrated effects.
-- [ ] Plot signed predicted vs actual change; cohort agreement/correlation; fractional-removal slopes.
-- [ ] Interpret results before proposing any new pruning schedule.
+- [x] Plot signed predicted vs actual change; cohort agreement/correlation; fractional-removal slopes.
+- [x] Interpret results before proposing any new pruning schedule.
 
 ## Execution and artifacts
 
