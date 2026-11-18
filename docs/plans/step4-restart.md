@@ -93,3 +93,25 @@ the large-cut endpoint, so deterioration cannot compound across cycles.
 The queue checks disk space and free VRAM before each cycle and retains one checkpoint per cycle.
 Logs and selections go to `runs/pruning_pilot/`; per-cycle training metrics and checkpoints are in
 `runs/pruning_pilot_01/` through `runs/pruning_pilot_05/`. A failure or quality stop ends the queue.
+
+## Paired recovery outcome and continuation, 2026-11-18
+
+The first pilot cycle initially stopped at step 153250 because plain CE exceeded 0.6755. A subsequent
+paired recovery experiment continued to 154000 with absolute stop limits 0.70 CE / 0.82 top-1.
+At the endpoint the pruned branch measured CE 0.665296 and top-1 0.8421, versus CE 0.661328 and top-1 0.8439
+for the no-new-cut control. All last three paired evaluations passed the recovery criteria.
+The control also showed the earlier loss spike, so a fixed ceiling of 0.6755 stopped recovery prematurely.
+
+Acceptance checklist for the continuation:
+- [x] Validate paired recovery at the real 154000 checkpoints, despite the historical stop marker.
+- [x] Preserve existing runs and selections when continuing.
+- [x] Prepare cycles 2–5 with fresh gradients, 1e-3 positive budget, count cap 100000, and 2000 recovery steps.
+- [x] Extend a matched no-new-cut control at each cycle and compare the last three evaluations.
+- [x] Check safety-stop records before requiring an endpoint checkpoint.
+- [ ] Complete cycles 2–5 or record a measured quality/resource stop.
+- [ ] Summarize the completed pilot before selecting a longer pruning schedule.
+
+The continuation entry point is `scripts/pruning_pilot.py continue`. Each cut and control retains the
+0.70 CE / 0.82 top-1 absolute stops. The paired criterion is +0.005 CE / -0.005 top-1 at matching steps.
+The control continues from its own checkpoint to preserve the same data stream. The existing historical
+stop in cycle 1 is accepted only after verifying its completed paired recovery. New safety stops end the queue.

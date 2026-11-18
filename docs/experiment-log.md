@@ -649,3 +649,16 @@ Notes
   level, so GPU resume reproduces data, augmentation and RNG exactly but not every float.
 - DataLoader workers fork after the model is built (largest child RSS 4–5 GiB, mostly shared copy-on-write).
 - Not yet measured: val eval time (no val memmap yet; build it when step 5 needs it).
+
+## 2026-11-18 — Paired recovery passed; pilot continuation prepared
+
+At 154000, pilot cycle 1 had holdout CE 0.665296 / top-1 84.21%, versus paired control
+0.661328 / 84.39%. The last three paired evaluations passed the +0.005 CE / -0.5 pp criterion.
+The control CE at 153250 was 0.682596, higher than the cut branch's 0.679590.
+The original absolute 0.6755 guard therefore interrupted a loss fluctuation shared by the control.
+
+Prepared continuation from the paired 154000 checkpoints through four further cycles. Each cycle refreshes
+400k-image gradients at current weights, applies the same positive-only 1e-3 sum / 100k-count cap,
+and trains cut and no-new-cut control for 2000 steps. Limits are 0.70 CE / 82% top-1.
+The queue now diagnoses new safety stops before requesting an absent endpoint checkpoint.
+Paired-gate checks, real-checkpoint validation and ruff passed. Existing AGENTS.md/CLAUDE.md edits are preserved.

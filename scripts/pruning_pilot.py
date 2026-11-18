@@ -17,9 +17,9 @@ CYCLES = 5
 GPU = "GPU-2517c6d1-5f5f-8406-5f85-b290e239c548"
 
 
-def holdout(run):
+def holdout(run, allow_past_stop=False):
     rows = [json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()]
-    if any(row["kind"] == "safety_stop" for row in rows):
+    if not allow_past_stop and any(row["kind"] == "safety_stop" for row in rows):
         raise RuntimeError(f"{run}: safety stop recorded")
     return {row["step"]: row for row in rows if row["kind"] == "holdout"}
 
@@ -128,11 +128,64 @@ def pilot(after_pid):
     print(f"Pilot completed at {ckpt}", flush=True)
 
 
+
+def check_recovery(run, control, step, allow_past_stop=False):
+    results = holdout(run, allow_past_stop=allow_past_stop)
+    reference = holdout(control)
+    for sample in (step - 500, step - 250, step):
+        if sample not in results or sample not in reference:
+            raise RuntimeError(f"Missing paired evaluation at {sample}")
+        if not recovered(results[sample], reference[sample]):
+            raise RuntimeError(f"{run}: failed paired recovery at {sample}")
+    return complete_checkpoint(run, step), complete_checkpoint(control, step)
+
+
+def continue_pilot():
+    os.environ["CUDA_VISIBLE_DEVICES"] = GPU
+    step = 154000
+    ckpt, control_ckpt = check_recovery(
+        RUNS / "pruning_pilot_01", RUNS / "pilot_recovery_control", step, allow_past_stop=True
+    )
+    for cycle in range(2, CYCLES + 1):
+        require_resources()
+        work = WORK / f"cycle_{cycle:02d}"
+        work.mkdir(exist_ok=True)
+        selection = work / "selection.json"
+        gradient = work / "grads/fresh.pt"
+        run_name = f"pruning_pilot_{cycle:02d}"
+        control_name = f"pilot_control_{cycle:02d}"
+        run, control = RUNS / run_name, RUNS / control_name
+        overrides = ("train.keep_last=1", "train.max_holdout_loss=0.70", "train.min_holdout_top1=0.82")
+        print(f"Cycle {cycle}: refreshing gradient at {ckpt}", flush=True)
+        if not gradient.exists():
+            run_script("scripts/diag.py", "grads", "--ckpt", ckpt, "--out", work, "--name", "fresh",
+                       "--device", "cuda:0", "--per-class", 400, "--subset-seed", 3 + cycle,
+                       "--aug-seed", cycle, "--dropout-seed", cycle, "--smoothing", 0.1, "--workers", 4)
+        if not selection.exists():
+            run_script(__file__, "select", ckpt, gradient, selection)
+        for name, directory, initial, chosen in (
+            (run_name, run, ckpt, str(selection)),
+            (control_name, control, control_ckpt, "null"),
+        ):
+            expected = directory / "ckpt" / f"step_{step + RECOVERY_STEPS:08d}"
+            if expected.exists():
+                continue
+            resume = ("--resume", "latest") if (directory / "ckpt/latest").exists() else ()
+            run_script("scripts/train.py", "--config", "configs/restart_control.yaml", "--init", initial,
+                       *resume, "--set", f"run={name}", "device=cuda:0", f"init.selection={chosen}", *overrides)
+            # Check a safety stop before looking for the expected endpoint.
+            holdout(directory)
+        step += RECOVERY_STEPS
+        ckpt, control_ckpt = check_recovery(run, control, step)
+        print(f"Cycle {cycle} passed paired recovery at step {step}", flush=True)
+    print(f"Pilot completed at {ckpt}", flush=True)
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     queue = commands.add_parser("queue")
     queue.add_argument("--after-pid", type=int, required=True)
+    commands.add_parser("continue")
     choose = commands.add_parser("select")
     choose.add_argument("checkpoint", type=Path)
     choose.add_argument("gradient", type=Path)
@@ -140,6 +193,8 @@ def main():
     args = parser.parse_args()
     if args.command == "queue":
         pilot(args.after_pid)
+    elif args.command == "continue":
+        continue_pilot()
     else:
         select(args.checkpoint, args.gradient, args.output)
 
