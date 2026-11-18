@@ -76,3 +76,20 @@ uv run python scripts/train.py --config configs/restart_cut_large.yaml --resume 
 
 Artifacts: `runs/restart_control`, `runs/restart_cut_small`, `runs/restart_cut_large` (metrics, TensorBoard,
 checkpoints). Original dense/pruned checkpoints and audit dumps remain untouched. No official-val evaluation.
+
+## Overnight pilot
+
+`scripts/pruning_pilot.py queue --after-pid <large-cut launcher PID>` waits for the large-cut process
+and requires a complete checkpoint at 152000. At the last three holdout evaluations, the large-cut branch
+must remain within +0.005 plain CE and -0.5 percentage points of the control at the same steps.
+
+The queue runs up to five cycles, each starting from the previous recovered checkpoint. It collects a fresh
+gradient on 400,000 training images at fixed weights, using the weak augmentation recipe and smoothing 0.1.
+It then masks up to 100,000 live non-stem weights with positive wdw, using a sum budget of 1e-3 and a floor of
+1e-8, and gives the network 2,000 recovery steps. Each cycle uses the existing absolute holdout stop limits.
+At the end of each cycle, loss and top-1 also have to stay within +0.005 CE and -0.5 percentage points of
+the large-cut endpoint, so deterioration cannot compound across cycles.
+
+The queue checks disk space and free VRAM before each cycle and retains one checkpoint per cycle.
+Logs and selections go to `runs/pruning_pilot/`; per-cycle training metrics and checkpoints are in
+`runs/pruning_pilot_01/` through `runs/pruning_pilot_05/`. A failure or quality stop ends the queue.
