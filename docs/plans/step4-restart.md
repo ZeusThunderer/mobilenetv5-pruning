@@ -146,3 +146,16 @@ a positive-only 3e-3 budget if its one-shot loss is acceptable. The selection co
 explicit budget and count cap; the old 100,000 cap cannot be used for the larger cut. No automatic
 negative cut, defrost or rate ramp is part of this trial. Keep the paired control, 250-step evaluations,
 2,000 recovery steps and the existing recovery and emergency gates.
+
+## Guarded iterative campaign implementation
+
+`scripts/pruning_campaign.py` prepares the longer paired run after an enlarged cut has passed recovery.
+It takes cut and control checkpoints at the same step, a fixed positive sum budget and count cap, the
+number of cycles, recovery steps, and a D: output directory. Each cycle refreshes the gradient on 400k
+augmented training images, applies a named selection once, trains both branches on the matched data
+stream, and checks the last three paired holdout evaluations. A failed quality gate, safety stop,
+incomplete checkpoint, incompatible resume artifact, insufficient GPU memory or insufficient D: space
+ends the campaign before another cut. The script does not change the budget automatically or delete
+old artifacts. A test verifies that a failed paired gate prevents the next cycle.
+
+This campaign is prepared; its inputs depend on the scale trial's measured and recovered checkpoints.
