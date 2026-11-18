@@ -1,4 +1,5 @@
 """Queue five bounded cut/recovery trials after the large-cut recovery run."""
+
 import argparse
 import json
 import os
@@ -18,21 +19,27 @@ GPU = "GPU-2517c6d1-5f5f-8406-5f85-b290e239c548"
 
 
 def holdout(run, allow_past_stop=False):
-    rows = [json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()]
+    rows = [
+        json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()
+    ]
     if not allow_past_stop and any(row["kind"] == "safety_stop" for row in rows):
         raise RuntimeError(f"{run}: safety stop recorded")
     return {row["step"]: row for row in rows if row["kind"] == "holdout"}
 
 
 def recovered(result, reference):
-    return result["loss"] <= reference["loss"] + 0.005 and result["top1"] >= reference["top1"] - 0.005
+    return (
+        result["loss"] <= reference["loss"] + 0.005
+        and result["top1"] >= reference["top1"] - 0.005
+    )
 
 
 def complete_checkpoint(run, step):
     path = run / "ckpt" / f"step_{step:08d}"
     meta = json.loads((path / "meta.json").read_text())
     if meta["step"] != step or any(
-        not (path / f"{name}.pt").is_file() for name in ("model", "optimizer", "scheduler", "collector", "halt")
+        not (path / f"{name}.pt").is_file()
+        for name in ("model", "optimizer", "scheduler", "collector", "halt")
     ):
         raise RuntimeError(f"Incomplete checkpoint: {path}")
     return path
@@ -40,22 +47,37 @@ def complete_checkpoint(run, step):
 
 def require_resources():
     mib = subprocess.check_output(
-        ["nvidia-smi", "-i", GPU, "--query-gpu=memory.free", "--format=csv,noheader,nounits"], text=True
+        [
+            "nvidia-smi",
+            "-i",
+            GPU,
+            "--query-gpu=memory.free",
+            "--format=csv,noheader,nounits",
+        ],
+        text=True,
     )
     if int(mib.strip()) < 12 * 1024:
         raise RuntimeError("RTX 5070 Ti has less than 12 GiB free")
     space = shutil.disk_usage(RUNS).free
     if shutil.which("powershell.exe"):
         windows_free = subprocess.check_output(
-            ["powershell.exe", "-NoProfile", "-Command", "(Get-Volume C).SizeRemaining"],
-            text=True, timeout=30,
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-Command",
+                "(Get-Volume C).SizeRemaining",
+            ],
+            text=True,
+            timeout=30,
         )
         space = min(space, int(windows_free.strip()))
     if space < 16 * 2**30:
-        raise RuntimeError("Less than 16 GiB of real disk space remains for the next cycle")
+        raise RuntimeError(
+            "Less than 16 GiB of real disk space remains for the next cycle"
+        )
 
 
-def select(ckpt, dump_path, output):
+def select(ckpt, dump_path, output, *, budget=1e-3, max_count=100000, floor=1e-8):
     from diag import load_model, wdw_fns
 
     from sparsify.diagnostics.grads import load_dump
@@ -66,17 +88,32 @@ def select(ckpt, dump_path, output):
     dump = load_dump(dump_path)
     if dump["n"] != 400000 or len(items) != len(dump["sums"]):
         raise RuntimeError("Unexpected gradient coverage")
-    eligible = [lambda it=it: (it.param.detach() != 0) & (it.group != "stem") for it in items]
+    eligible = [
+        lambda it=it: (it.param.detach() != 0) & (it.group != "stem") for it in items
+    ]
     scores = wdw_fns(items, dump, device)
-    masks, info = select_budget(scores, eligible, budget=1e-3, floor=1e-8, max_count=100000)
+    masks, info = select_budget(
+        scores, eligible, budget=budget, floor=floor, max_count=max_count
+    )
     weights = []
     for item, mask in zip(items, masks, strict=True):
         indices = mask.flatten().nonzero().flatten()
         values = item.param.detach().reshape(-1)[indices].tolist()
-        weights.extend({"name": item.name, "index": i, "value": v} for i, v in zip(indices.tolist(), values, strict=True))
+        weights.extend(
+            {"name": item.name, "index": i, "value": v}
+            for i, v in zip(indices.tolist(), values, strict=True)
+        )
     if not weights or len(weights) != info["n"]:
         raise RuntimeError("Empty or inconsistent pilot selection")
-    output.write_text(json.dumps({"info": info, "weights": weights}))
+    output.write_text(
+        json.dumps(
+            {
+                "info": info
+                | {"requested_budget": budget, "floor": floor, "max_count": max_count},
+                "weights": weights,
+            }
+        )
+    )
     print(f"Selected {info['n']} weights, sum {info['sum']:.6g}", flush=True)
 
 
@@ -101,7 +138,9 @@ def pilot(after_pid):
     large, control = holdout(LARGE), holdout(CONTROL)
     for sample in (step - 500, step - 250, step):
         if not recovered(large[sample], control[sample]):
-            raise RuntimeError(f"Large cut did not meet recovery criteria at step {sample}")
+            raise RuntimeError(
+                f"Large cut did not meet recovery criteria at step {sample}"
+            )
     baseline = large[step]
     print("Large-cut recovery passed. Starting pilot.", flush=True)
 
@@ -112,21 +151,54 @@ def pilot(after_pid):
         selection = work / "selection.json"
         run_name = f"pruning_pilot_{cycle:02d}"
         print(f"Cycle {cycle}/{CYCLES}, collecting gradients from {ckpt}", flush=True)
-        run_script("scripts/diag.py", "grads", "--ckpt", ckpt, "--out", work, "--name", "fresh",
-                   "--device", "cuda:0", "--per-class", 400, "--subset-seed", 3 + cycle,
-                   "--aug-seed", cycle, "--dropout-seed", cycle, "--smoothing", 0.1, "--workers", 4)
+        run_script(
+            "scripts/diag.py",
+            "grads",
+            "--ckpt",
+            ckpt,
+            "--out",
+            work,
+            "--name",
+            "fresh",
+            "--device",
+            "cuda:0",
+            "--per-class",
+            400,
+            "--subset-seed",
+            3 + cycle,
+            "--aug-seed",
+            cycle,
+            "--dropout-seed",
+            cycle,
+            "--smoothing",
+            0.1,
+            "--workers",
+            4,
+        )
         run_script(__file__, "select", ckpt, work / "grads/fresh.pt", selection)
-        run_script("scripts/train.py", "--config", "configs/restart_control.yaml", "--init", ckpt, "--set",
-                   f"run={run_name}", "device=cuda:0", f"init.selection={selection}", "train.keep_last=1")
+        run_script(
+            "scripts/train.py",
+            "--config",
+            "configs/restart_control.yaml",
+            "--init",
+            ckpt,
+            "--set",
+            f"run={run_name}",
+            "device=cuda:0",
+            f"init.selection={selection}",
+            "train.keep_last=1",
+        )
         step += RECOVERY_STEPS
         run = RUNS / run_name
         ckpt = complete_checkpoint(run, step)
         result = holdout(run)[step]
-        print(f"Cycle {cycle}: holdout loss {result['loss']:.6f}, top-1 {result['top1']:.4%}", flush=True)
+        print(
+            f"Cycle {cycle}: holdout loss {result['loss']:.6f}, top-1 {result['top1']:.4%}",
+            flush=True,
+        )
         if not recovered(result, baseline):
             raise RuntimeError(f"Pilot had not recovered at step {step}")
     print(f"Pilot completed at {ckpt}", flush=True)
-
 
 
 def check_recovery(run, control, step, allow_past_stop=False):
@@ -144,7 +216,10 @@ def continue_pilot():
     os.environ["CUDA_VISIBLE_DEVICES"] = GPU
     step = 154000
     ckpt, control_ckpt = check_recovery(
-        RUNS / "pruning_pilot_01", RUNS / "pilot_recovery_control", step, allow_past_stop=True
+        RUNS / "pruning_pilot_01",
+        RUNS / "pilot_recovery_control",
+        step,
+        allow_past_stop=True,
     )
     for cycle in range(2, CYCLES + 1):
         require_resources()
@@ -155,12 +230,37 @@ def continue_pilot():
         run_name = f"pruning_pilot_{cycle:02d}"
         control_name = f"pilot_control_{cycle:02d}"
         run, control = RUNS / run_name, RUNS / control_name
-        overrides = ("train.keep_last=1", "train.max_holdout_loss=0.70", "train.min_holdout_top1=0.82")
+        overrides = (
+            "train.keep_last=1",
+            "train.max_holdout_loss=0.70",
+            "train.min_holdout_top1=0.82",
+        )
         print(f"Cycle {cycle}: refreshing gradient at {ckpt}", flush=True)
         if not gradient.exists():
-            run_script("scripts/diag.py", "grads", "--ckpt", ckpt, "--out", work, "--name", "fresh",
-                       "--device", "cuda:0", "--per-class", 400, "--subset-seed", 3 + cycle,
-                       "--aug-seed", cycle, "--dropout-seed", cycle, "--smoothing", 0.1, "--workers", 4)
+            run_script(
+                "scripts/diag.py",
+                "grads",
+                "--ckpt",
+                ckpt,
+                "--out",
+                work,
+                "--name",
+                "fresh",
+                "--device",
+                "cuda:0",
+                "--per-class",
+                400,
+                "--subset-seed",
+                3 + cycle,
+                "--aug-seed",
+                cycle,
+                "--dropout-seed",
+                cycle,
+                "--smoothing",
+                0.1,
+                "--workers",
+                4,
+            )
         if not selection.exists():
             run_script(__file__, "select", ckpt, gradient, selection)
         for name, directory, initial, chosen in (
@@ -170,15 +270,29 @@ def continue_pilot():
             expected = directory / "ckpt" / f"step_{step + RECOVERY_STEPS:08d}"
             if expected.exists():
                 continue
-            resume = ("--resume", "latest") if (directory / "ckpt/latest").exists() else ()
-            run_script("scripts/train.py", "--config", "configs/restart_control.yaml", "--init", initial,
-                       *resume, "--set", f"run={name}", "device=cuda:0", f"init.selection={chosen}", *overrides)
+            resume = (
+                ("--resume", "latest") if (directory / "ckpt/latest").exists() else ()
+            )
+            run_script(
+                "scripts/train.py",
+                "--config",
+                "configs/restart_control.yaml",
+                "--init",
+                initial,
+                *resume,
+                "--set",
+                f"run={name}",
+                "device=cuda:0",
+                f"init.selection={chosen}",
+                *overrides,
+            )
             # Check a safety stop before looking for the expected endpoint.
             holdout(directory)
         step += RECOVERY_STEPS
         ckpt, control_ckpt = check_recovery(run, control, step)
         print(f"Cycle {cycle} passed paired recovery at step {step}", flush=True)
     print(f"Pilot completed at {ckpt}", flush=True)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -190,13 +304,23 @@ def main():
     choose.add_argument("checkpoint", type=Path)
     choose.add_argument("gradient", type=Path)
     choose.add_argument("output", type=Path)
+    choose.add_argument("--budget", type=float, default=1e-3)
+    choose.add_argument("--max-count", type=int, default=100000)
+    choose.add_argument("--floor", type=float, default=1e-8)
     args = parser.parse_args()
     if args.command == "queue":
         pilot(args.after_pid)
     elif args.command == "continue":
         continue_pilot()
     else:
-        select(args.checkpoint, args.gradient, args.output)
+        select(
+            args.checkpoint,
+            args.gradient,
+            args.output,
+            budget=args.budget,
+            max_count=args.max_count,
+            floor=args.floor,
+        )
 
 
 if __name__ == "__main__":

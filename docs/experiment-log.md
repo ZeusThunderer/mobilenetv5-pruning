@@ -1,5 +1,20 @@
 # Experiment log
 
+## 2026-11-19 — Pilot cycle 4 recovered with an extra 1,000 paired steps
+
+`runs/pruning_pilot/continue.log`: cycles 2 and 3 passed at 156000 and 158000. Cycle 4 cut 99,090
+fresh-gradient-selected positive weights (sum 1e-3). It reached 160000 but failed the paired +0.005
+plain-CE gate at 159500 and 159750; no cycle 5 ran. Compression was 1.001732, far too slow to reach a
+large factor within the time box at this cut size.
+
+The cut and no-new-cut control each continued from their own 160000 checkpoint for 1,000 steps. Their
+last three paired CE deltas were +0.003594, +0.001773 and −0.000152; top-1 deltas were −0.14, −0.29
+and −0.22 percentage points. All passed the existing gate. The complete 161000 checkpoints are
+`runs/pilot04_recovery_cut/ckpt/step_00161000` and `runs/pilot04_recovery_control/ckpt/step_00161000`.
+These run names are symlinks to D: storage because C: had only 7.2 GiB free. No earlier checkpoint was
+removed. A fresh 400k-image gradient from the cut checkpoint is the next measurement for a larger
+positive-only cut; `step4-restart.md` records the trial design.
+
 ## 2026-11-17 — Frozen audit complete; recovery restart prepared, not launched
 
 The audit completed all 468 cases; every restored loss delta was 0. Historical EMA vs full train sign

@@ -118,10 +118,34 @@ def test_linearity_curve_selects_by_budget_and_restores():
     assert torch.equal(w, ref)
     neg = perturb.linearity_curve([w], [lambda: w * g], loss, budgets=[1.0], sign=-1)
     assert neg[0]["n"] == 1 and math.isclose(neg[0]["predicted"], 4e-3, rel_tol=1e-6)
-    floor = perturb.linearity_curve([w], [lambda: w * g], loss, budgets=[1.0], sign=1, floor=1.5e-3)
+    floor = perturb.linearity_curve(
+        [w], [lambda: w * g], loss, budgets=[1.0], sign=1, floor=1.5e-3
+    )
     assert floor[0]["n"] == 2  # only wdw above the floor
     both = perturb.linearity_curve([w], [lambda: w * g], loss, budgets=[6.5e-3], sign=0)
-    assert both[0]["n"] == 3 and both[0]["predicted"] == 0  # |wdw| 1e-3, 2e-3, 3e-3 (Σ 6e-3); -4e-3 would exceed
+    assert (
+        both[0]["n"] == 3 and both[0]["predicted"] == 0
+    )  # |wdw| 1e-3, 2e-3, 3e-3 (Σ 6e-3); -4e-3 would exceed
     both = perturb.linearity_curve([w], [lambda: w * g], loss, budgets=[1.0], sign=0)
-    assert both[0]["n"] == 4 and math.isclose(both[0]["sum_abs_wdw"], 1e-2, rel_tol=1e-6)  # both signs
+    assert both[0]["n"] == 4 and math.isclose(
+        both[0]["sum_abs_wdw"], 1e-2, rel_tol=1e-6
+    )  # both signs
     assert torch.equal(w, ref)
+
+
+def test_linearity_curve_excludes_ineligible_weights():
+    stem = torch.tensor([1.0])
+    body = torch.tensor([2.0])
+    wdw = [lambda: stem * 1e-5, lambda: body * 1e-3]
+    eligible = [lambda: torch.zeros_like(stem, dtype=torch.bool), lambda: body != 0]
+    rows = perturb.linearity_curve(
+        [stem, body],
+        wdw,
+        lambda: float(stem.sum() + body.sum()),
+        budgets=[1.0],
+        sign=1,
+        eligible=eligible,
+    )
+    assert rows[0]["n"] == 1
+    assert rows[0]["actual"] == -2.0
+    assert stem.item() == 1.0 and body.item() == 2.0

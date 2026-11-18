@@ -325,14 +325,23 @@ def cmd_linearity(a) -> None:
     """3.6: Δloss vs Σwdw for the target cohort (smallest |wdw| above the floor) and from zero, both signs."""
     ck, out = Path(a.ckpt), Path(a.out)
     precision(a.fp32)
-    model, fwd, items, cfg = load_model(ck, a.device, train=False, compile_=not a.no_compile)
+    model, fwd, items, cfg = load_model(
+        ck, a.device, train=False, compile_=not a.no_compile
+    )
     model.eval()
     params = [it.param for it in items]
-    mm = MemmapImages(a.root, "holdout", cfg["aug"]["img_size"], cfg["aug"]["eval_crop_pct"])
-    f = holdout_loss_fn(fwd, mm, a.device, amp=not a.fp32, n=a.holdout_n, smoothing=a.smoothing)
+    eligible = [
+        lambda it=it: (it.param.detach() != 0) & (it.group != "stem") for it in items
+    ]
+    mm = MemmapImages(
+        a.root, "holdout", cfg["aug"]["img_size"], cfg["aug"]["eval_crop_pct"]
+    )
+    f = holdout_loss_fn(
+        fwd, mm, a.device, amp=not a.fp32, n=a.holdout_n, smoothing=a.smoothing
+    )
     autotune_headroom(3.0, a.device)
     base = f()
-    budgets = [10 ** e for e in torch.arange(a.lo, a.hi + 1e-9, a.step).tolist()]
+    budgets = [10**e for e in torch.arange(a.lo, a.hi + 1e-9, a.step).tolist()]
     res = {"base": base, "smoothing": a.smoothing, "curves": []}
     name = f"linearity{a.tag}"
     for ref in [a.ref, *([a.holdout_ref] if a.holdout_ref else [])]:
@@ -341,7 +350,9 @@ def cmd_linearity(a) -> None:
         for floor in (a.floor, *(() if a.no_zero_floor else (0.0,))):
             for sign in a.signs:
                 t0 = time.time()
-                rows = perturb.linearity_curve(params, wdw, f, budgets, sign, floor, base=base)
+                rows = perturb.linearity_curve(
+                    params, wdw, f, budgets, sign, floor, base=base, eligible=eligible
+                )
                 for r in rows:
                     r["ref"] = ref
                 res["curves"] += rows

@@ -1,6 +1,8 @@
 # Step 4 restart: measured cuts and recovery
 
-Status: prepared for review; do not launch until settings are approved.
+Status: control and cut trials ran. Pilot cycles 1–3 passed paired recovery; cycle 4 initially
+failed, then passed after 1,000 additional paired recovery steps at 161000. Cycle 5 did not run.
+The next positive-cut scale trial is being prepared from the recovered checkpoint.
 
 ## What the completed audit supports
 
@@ -53,17 +55,17 @@ total. This is a small regime trial, not a claim of useful compression: 100k of 
 - [x] Prepare exact named-selection loading with pre-mutation validation and resume protection.
 - [x] Prepare control and two cut configs; disable all automatic pruning and defrost.
 - [x] Add automatic loss/top-1 stop checks, CPU tests and commands.
-- [ ] User approves the proposed trial settings and launch.
-- [ ] Run control, inspect its trajectory and guard before running cut branches.
-- [ ] Run each cut separately; compare loss/top-1 at matching steps with the control.
-- [ ] Measure recovery time: return to within control +0.005 CE for three consecutive evals, without sustained
+- [x] User approved the proposed trial settings and launch.
+- [x] Run control, inspect its trajectory and guard before running cut branches.
+- [x] Run each cut separately; compare loss/top-1 at matching steps with the control.
+- [x] Measure recovery time: return to within control +0.005 CE for three consecutive evals, without sustained
       top-1 loss exceeding 0.5 percentage points. Top-1 on 10k is noisy; prefer the full trajectory.
-- [ ] If guards trigger, inspect and propose a smaller cut/longer recovery rather than ramp automatically.
-- [ ] If recovery is acceptable, prepare a 10–20k-step iterative pilot: refresh gradients at current weights,
-      cut once, allow measured recovery, remeasure. Explicit approval before changing settings.
+- [x] If guards trigger, inspect and allow longer paired recovery rather than ramp automatically.
+- [x] If recovery is acceptable, prepare an iterative pilot: refresh gradients at current weights,
+      cut once, allow measured recovery, remeasure. The user approved the scale-up plan on 2026-11-19.
 - [ ] Separately test unsigned sub-floor cuts, then defrost, once the positive-only path is understood.
 
-## Launch commands (each requires the user's go)
+## Original trial launch commands (completed)
 
 ```bash
 source scripts/env.sh
@@ -108,10 +110,39 @@ Acceptance checklist for the continuation:
 - [x] Prepare cycles 2–5 with fresh gradients, 1e-3 positive budget, count cap 100000, and 2000 recovery steps.
 - [x] Extend a matched no-new-cut control at each cycle and compare the last three evaluations.
 - [x] Check safety-stop records before requiring an endpoint checkpoint.
-- [ ] Complete cycles 2–5 or record a measured quality/resource stop.
-- [ ] Summarize the completed pilot before selecting a longer pruning schedule.
+- [x] Complete cycles 2–5 or record a measured quality/resource stop: cycle 4 failed the paired gate;
+      cycle 5 did not start.
+- [x] Summarize the completed pilot before selecting a longer pruning schedule (below).
 
 The continuation entry point is `scripts/pruning_pilot.py continue`. Each cut and control retains the
 0.70 CE / 0.82 top-1 absolute stops. The paired criterion is +0.005 CE / -0.005 top-1 at matching steps.
 The control continues from its own checkpoint to preserve the same data stream. The existing historical
 stop in cycle 1 is accepted only after verifying its completed paired recovery. New safety stops end the queue.
+
+## Pilot outcome and paired recovery extension, 2026-11-19
+
+The continuation log is `runs/pruning_pilot/continue.log`. Cycles 2 and 3 passed at steps 156000 and
+158000. Cycle 4 selected 99,090 positive weights with a 1e-3 sum budget and trained both branches to
+160000. Its cut branch missed the +0.005 CE paired limit at 159500 (+0.008323) and 159750 (+0.006895),
+although the endpoint itself passed. No cycle-5 artifact exists. Compression after cycle 4 is only
+1.001732; continuing at approximately 100,000 weights per cycle cannot reach substantial compression
+in the time box.
+
+`pilot04_recovery_cut` and `pilot04_recovery_control` each continued their own 160000 checkpoint for
+1,000 steps with no new cut, evaluation every 250 steps, and the 0.70 CE / 0.82 top-1 emergency limits.
+New `runs/` symlinks put their checkpoints on D: because Windows C: had 7.2 GiB free; each checkpoint is
+about 4.96 GiB. Original runs remain intact. All three final pairs passed:
+
+| step | cut − control plain CE | cut − control top-1 |
+| --- | ---: | ---: |
+| 160500 | +0.003594 | −0.14 pp |
+| 160750 | +0.001773 | −0.29 pp |
+| 161000 | −0.000152 | −0.22 pp |
+
+`pruning_pilot.check_recovery` accepted the complete 161000 cut and control checkpoints. The next trial
+uses a fresh 400k-image gradient from the cut checkpoint, with the weak augmented and smoothed training
+objective. Re-measure positive and negative linearity on the same eligible non-stem weights, then select
+a positive-only 3e-3 budget if its one-shot loss is acceptable. The selection command now accepts an
+explicit budget and count cap; the old 100,000 cap cannot be used for the larger cut. No automatic
+negative cut, defrost or rate ramp is part of this trial. Keep the paired control, 250-step evaluations,
+2,000 recovery steps and the existing recovery and emergency gates.

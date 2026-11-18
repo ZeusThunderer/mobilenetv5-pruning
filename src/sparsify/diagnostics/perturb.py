@@ -89,20 +89,38 @@ def cohort_masks(wdw: list[Callable[[], torch.Tensor]], alive: list[Callable[[],
     return select_budget(scores, alive, budget=budget, floor=floor)
 
 
-def linearity_curve(params: list[torch.Tensor], wdw: list[Callable[[], torch.Tensor]], loss_fn: Callable[[], float],
-                    budgets: list[float], sign: int, floor: float = 0.0, base: float | None = None) -> list[dict]:
+def linearity_curve(
+    params: list[torch.Tensor],
+    wdw: list[Callable[[], torch.Tensor]],
+    loss_fn: Callable[[], float],
+    budgets: list[float],
+    sign: int,
+    floor: float = 0.0,
+    base: float | None = None,
+    eligible: list[Callable[[], torch.Tensor]] | None = None,
+) -> list[dict]:
     """Remove the target cohort of growing Σ|wdw| (one sign), measure Δloss, restore. `loss_fn()` = mean loss.
 
     `sign=0`: both signs by |wdw| (`predicted` = 0; Σ|wdw| bounds the first-order effect either way)."""
     base = loss_fn() if base is None else base
-    alive = [lambda p=p: p != 0 for p in params]
+    alive = eligible if eligible is not None else [lambda p=p: p != 0 for p in params]
     out = []
     for b in budgets:
         masks, info = cohort_masks(wdw, alive, sign, b, floor)
         with zeroed(params, masks):
             loss = loss_fn()
-        out.append({"budget": b, "sign": sign, "floor": floor, "n": info["n"], "sum_abs_wdw": info["sum"],
-                    "threshold": info["threshold"], "predicted": -sign * info["sum"], "actual": loss - base,
-                    "loss": loss})
+        out.append(
+            {
+                "budget": b,
+                "sign": sign,
+                "floor": floor,
+                "n": info["n"],
+                "sum_abs_wdw": info["sum"],
+                "threshold": info["threshold"],
+                "predicted": -sign * info["sum"],
+                "actual": loss - base,
+                "loss": loss,
+            }
+        )
         del masks
     return out
