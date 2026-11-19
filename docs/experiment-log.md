@@ -1,5 +1,38 @@
 # Experiment log
 
+## 2026-11-19 — Larger positive cut at 161000, paired recovery accepted at 164000
+
+The named fresh-gradient selection at positive Σwdw 3e-3 removed 291,405 eligible weights once at
+`runs/pilot04_recovery_cut/ckpt/step_00161000`. `scale03_cut` and its no-new-cut control trained on
+the matched stream to 163000, with weak augmentation, lr 3e-5, 250-step holdout evaluations and
+0.70 loss / 0.82 top-1 emergency limits. Both complete checkpoints are on D:, and neither branch
+hit an emergency limit. The cut checkpoint's compression is 1.002721.
+
+| Step | Cut − control plain CE | Cut − control top-1 |
+| ---: | ---: | ---: |
+| 162500 | +0.001844 | −0.02 pp |
+| 162750 | +0.008442 | −0.17 pp |
+| 163000 | +0.002936 | +0.14 pp |
+
+The middle pair fails the required +0.005 CE margin, so 163000 was not an accepted endpoint.
+`scale03_recovery_cut` and `scale03_recovery_control` extended their respective checkpoints for
+1,000 matched steps with no new cut. The final pairs passed:
+
+| Step | Cut − control plain CE | Cut − control top-1 |
+| ---: | ---: | ---: |
+| 163500 | +0.000815 | +0.17 pp |
+| 163750 | +0.003269 | −0.03 pp |
+| 164000 | +0.001510 | −0.11 pp |
+
+`pruning_pilot.check_recovery` accepted the complete 164000 cut and control checkpoints. The cut
+holdout was 0.659146 plain CE / 84.19% top-1. A one-cycle 3e-3 probe from these checkpoints is
+running under `/mnt/d/efficient-nn-runs/20261119/campaign03_probe/`; it begins with another fresh
+400k-image gradient and retains the paired recovery gate.
+
+The elevated WSL compaction attempt ran `fstrim`, but DiskPart reported that the VHDX was in use.
+It did not confirm compaction. Windows C: subsequently reported 65.6 GiB free; the source of that
+increase is unknown. New run artifacts continue to be stored on D:.
+
 ## 2026-11-19 — Fresh-gradient scale check at recovered 161000
 
 `runs/pilot04_recovery_cut/ckpt/step_00161000`: a fixed-weight gradient over 400,000 augmented training

@@ -171,4 +171,25 @@ at all three budgets. `runs/` stores the JSON curves on D: under `scale_161000/`
 The exact 3e-3 positive selection has 291,405 weights and was saved as
 `/mnt/d/efficient-nn-runs/20261119/scale_161000/selection_0p003.json`. It is a measured scale-up from
 the 99k pilot cuts. The next branch applies it once at 161000, with 2,000 paired recovery steps and no
-automatic further cut. Windows C: had only about 7.2 GiB free; archive and compaction precede training.
+automatic further cut. Windows C: had only about 7.2 GiB free; archive and compaction were attempted
+before training, with the outcome recorded below.
+
+## Larger cut recovery check, 2026-11-19
+
+The 3e-3 selection was applied once to the recovered cut branch at 161000. `scale03_cut` and
+`scale03_control` reached complete 163000 checkpoints on D: without emergency stops. Compression was
+1.002721. The final paired plain-CE differences at 162500, 162750, 163000 were +0.001844, +0.008442,
+and +0.002936. The 162750 pair failed the +0.005 criterion, so 163000 was not accepted as the next
+cut start. Both branches were extended for 1,000 steps without another selection, under
+`scale03_recovery_cut` and `scale03_recovery_control`. The 163500, 163750 and 164000 paired
+CE differences were +0.000815, +0.003269 and +0.001510; top-1 differences were +0.17, −0.03 and
+−0.11 pp. Both complete 164000 checkpoints passed `check_recovery` and are the next cycle's inputs.
+
+A one-cycle 3e-3 probe is running from those checkpoints via `scripts/pruning_campaign.py`, with a fresh
+400k-image gradient, one named positive selection, 2,000 matched recovery steps, and the same gates.
+Its D: output is `/mnt/d/efficient-nn-runs/20261119/campaign03_probe/`. A further cut depends on this
+probe passing; no automatic budget increase is enabled.
+
+The elevated compaction attempt failed with a VHDX-in-use DiskPart error after `fstrim`; its transcript
+does not establish a successful compact. Windows later reported 65.6 GiB free on C: for an unknown
+reason. All new artifacts remain on D:.
