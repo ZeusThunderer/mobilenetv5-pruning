@@ -1,5 +1,23 @@
 # Experiment log
 
+## 2026-11-19 — Fresh-gradient scale check at recovered 161000
+
+`runs/pilot04_recovery_cut/ckpt/step_00161000`: a fixed-weight gradient over 400,000 augmented training
+images with smoothing 0.1 (`/mnt/d/efficient-nn-runs/20261119/scale_161000/grads/fresh.pt`, subset seed 8,
+augmentation and dropout seed 5). FP32 holdout linearity used the same live non-stem eligible weights as
+the named-selection loader; earlier `diag.py` curves had allowed stem weights.
+
+| Positive Σwdw | Selected | Smoothed holdout Δloss | Plain CE Δloss |
+| ---: | ---: | ---: | ---: |
+| 1e-3 | 99,013 | −0.000161 | −0.000930 |
+| 3.162e-3 | 306,705 | −0.000949 | −0.000528 |
+| 1e-2 | 914,437 | −0.001806 | +0.001577 |
+
+The matching negative cohorts raised smoothed loss by +0.000824, +0.001878 and +0.006879. This supports
+the planned positive-only scale trial, with no negative cut. Exact selection at sum 3e-3 contains
+291,405 weights (`selection_0p003.json` in the same D: directory), with a one-million count cap that did
+not bind. Recovery, not a favorable one-shot delta, remains the acceptance criterion.
+
 ## 2026-11-19 — Pilot cycle 4 recovered with an extra 1,000 paired steps
 
 `runs/pruning_pilot/continue.log`: cycles 2 and 3 passed at 156000 and 158000. Cycle 4 cut 99,090

@@ -159,3 +159,16 @@ ends the campaign before another cut. The script does not change the budget auto
 old artifacts. A test verifies that a failed paired gate prevents the next cycle.
 
 This campaign is prepared; its inputs depend on the scale trial's measured and recovered checkpoints.
+
+## Fresh-gradient scale measurement, 2026-11-19
+
+The recovered 161000 cut checkpoint was measured using 400,000 training images with the weak augmented,
+smoothed objective. At the non-stem 1e-8 floor, positive cohorts of 99,013, 306,705 and 914,437 weights
+(sum budgets 1e-3, 3.162e-3 and 1e-2) moved fp32 smoothed holdout loss by −0.000161, −0.000949 and
+−0.001806. Plain CE moved by −0.000930, −0.000528 and +0.001577. Negative cohorts cost smoothed loss
+at all three budgets. `runs/` stores the JSON curves on D: under `scale_161000/`.
+
+The exact 3e-3 positive selection has 291,405 weights and was saved as
+`/mnt/d/efficient-nn-runs/20261119/scale_161000/selection_0p003.json`. It is a measured scale-up from
+the 99k pilot cuts. The next branch applies it once at 161000, with 2,000 paired recovery steps and no
+automatic further cut. Windows C: had only about 7.2 GiB free; archive and compaction precede training.
