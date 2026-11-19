@@ -51,6 +51,19 @@ the planned positive-only scale trial, with no negative cut. Exact selection at 
 291,405 weights (`selection_0p003.json` in the same D: directory), with a one-million count cap that did
 not bind. Recovery, not a favorable one-shot delta, remains the acceptance criterion.
 
+A later full 10,000-image FP32 holdout check on this same 161000 checkpoint extended the positive
+linearity range (`linearity_large_full.json`, floor 1e-8, eligible non-stem weights):
+
+| Positive Σwdw | Selected | Smoothed holdout Δloss |
+| ---: | ---: | ---: |
+| 1e-2 | 914,437 | −0.001804 |
+| 3.162e-2 | 2,502,782 | −0.003042 |
+| 1e-1 | 5,990,981 | +0.012556 |
+
+The 3.162e-2 result suggests a larger scale test, but the fresh gradient and full-holdout curve must
+be repeated at the current checkpoint before choosing a cut. A one-shot result does not establish
+paired recovery.
+
 ## 2026-11-19 — Pilot cycle 4 recovered with an extra 1,000 paired steps
 
 `runs/pruning_pilot/continue.log`: cycles 2 and 3 passed at 156000 and 158000. Cycle 4 cut 99,090
