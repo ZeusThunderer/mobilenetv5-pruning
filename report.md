@@ -1,19 +1,19 @@
 # MobileNetV5 pruning decision report · 19 November 2026
 
-**The current schedule is too slow for 8× interim compression or 20× by 20 November.** The last accepted restart checkpoint reached 1.00272× at 84.19% holdout top-1. A second cut reached 1.00371× and is still being compared with its control. The most informative next experiment is already prepared. It removes 2.53 million weights from the same starting checkpoint and can reuse the existing control. A five-cycle repeat of the small cut would spend several hours for roughly half a percentage point of additional sparsity.
+**The current schedule is too slow for 8× interim compression or 20× by 20 November.** The last accepted restart checkpoint reached 1.00272× at 84.19% holdout top-1. All training is paused. A second cut reached 1.00371× and awaits one final control evaluation. The most informative next experiment is already prepared. It removes 2.53 million weights from the same starting checkpoint and needs a control branched from that same model. A five-cycle repeat of the small cut would spend several hours for roughly half a percentage point of additional sparsity.
 
 ## Where the runs stand
 
-Snapshot at approximately 20:19 Moscow time. Compression here means the number of eligible weights divided by the number still nonzero. It measures sparsity, rather than inference speed or checkpoint size.
+Pause recorded at approximately 20:42 Moscow time. Compression here means the number of eligible weights divided by the number still nonzero. It measures sparsity, rather than inference speed or checkpoint size.
 
 | Run or checkpoint | Compression | Holdout result | Decision |
 |---|---:|---|---|
 | Dense reference, step 150000 | ≈1× | 84.30% top-1, plain cross-entropy 0.6555 | Reference for the restart |
 | Earlier aggressive run, `prune1b` | ≈1.61× at 432000 | 78.78% top-1, loss 0.87089 at its last logged evaluation, step 430000 | Paused. This remains a real compression result with a substantial accuracy cost. |
 | First enlarged cut, step 164000 | 1.00272× | 84.19%, loss 0.65915 | Accepted after 3,000 recovery steps |
-| Second enlarged cut, step 167000 | 1.00371× | 84.46%, loss 0.65883 | Cut checkpoint complete. Matched control extension launched from 166000, with its 167000 checkpoint still pending at the snapshot. |
+| Second enlarged cut, step 167000 | 1.00371× | 84.46%, loss 0.65883 | Cut checkpoint complete. Control paused and checkpointed at 166750, with 250 steps remaining. |
 
-The second cut removed 291,817 weights. At step 165750 its loss exceeded control by 0.007879 against a limit of 0.005. The endpoint at 166000 passed, but the protocol requires three consecutive passing evaluations. The cut then trained for 1,000 more steps with its mask fixed. Its good endpoint at 167000 is one side of that comparison. The larger 2.53-million-weight selection exists on disk and has not been applied. The latest complete control before the extension is at 166000.
+The second cut removed 291,817 weights. At step 165750 its loss exceeded control by 0.007879 against a limit of 0.005. The endpoint at 166000 passed, but the protocol requires three consecutive passing evaluations. The cut then trained for 1,000 more steps with its mask fixed. Its good endpoint at 167000 is one side of that comparison. The larger 2.53-million-weight selection exists on disk and has not been applied. The two available extension pairs at 166500 and 166750 pass (loss gaps +0.003741 and +0.003691, top-1 gaps −0.28 and −0.20 percentage points). Step 167000 is unresolved.
 
 [Experiment history](docs/experiment-log.md) · [Cut extension metrics](runs/campaign03_recovery_cut/metrics.jsonl) · [Control extension metrics](runs/campaign03_recovery_control/metrics.jsonl)
 
@@ -35,7 +35,7 @@ The middle budget removes 8.65 times as many weights as the latest 0.003 cut. It
 
 ## Proposed change to the next run
 
-Branch independently from the accepted **164000 cut checkpoint**. The prepared selection contains original weights from that exact checkpoint. Apply it once, after validating them, and compare with the existing control trajectory from the same step. This gives a direct comparison with the smaller cut and avoids another 42-minute gradient collection and a duplicate control run.
+Branch independently from the accepted **164000 cut checkpoint**. The prepared selection contains original weights from that exact checkpoint. Apply it once, after validating them, and compare with a new control from the identical cut checkpoint. The historical control shares the step and data stream but inherits different weights, masks and optimizer state. Keep it as a cumulative reference. The saved 400k gradient can be reused at its exact source. See the [manual launch checklist](docs/manual-launch.md).
 
 | Setting | Proposed value |
 |---|---|
@@ -50,7 +50,7 @@ The fallback limit of one extension is a proposed time budget. The larger trial 
 
 ## How long the entire process would take
 
-The latest fresh gradient took **41.7 minutes**. The two 2,000-step branches logged **19.9 and 28.9 minutes** from initialization record to final metrics, excluding earlier loading and later checkpointing. That totals **90.5 minutes** before selection, loading, saves, shutdown or an extension. One recent 1,000-step cut extension alone took about 45 minutes end to end. For scheduling, allow **roughly 1.5–3 hours per fresh paired cycle**, with longer runs possible under storage contention. For the prepared larger trial, allow **roughly 30–90 minutes after the current control finishes**, including a possible extension if its reference checkpoints are available. Both are planning estimates.
+The latest fresh gradient took **41.7 minutes**. The two 2,000-step branches logged **19.9 and 28.9 minutes** from initialization record to final metrics, excluding earlier loading and later checkpointing. That totals **90.5 minutes** before selection, loading, saves, shutdown or an extension. One recent 1,000-step cut extension alone took about 45 minutes end to end. For scheduling, allow **roughly 1.5–3 hours per fresh paired cycle**, with longer runs possible under storage contention. For the manual trial, budget roughly **1–2 hours for two 2,000-step foreground branches**, plus roughly **0.5–1.5 hours** if both need 1,000 more steps. These estimates include loading, evaluation and saves at recently observed speeds. Disk stalls can take longer. Both are planning estimates.
 
 | Target from the current restart | Further weights to remove | At 292k per cycle | At 2.53M per cycle, if repeatable |
 |---|---:|---:|---:|
@@ -64,8 +64,8 @@ These scenarios assume 296 million eligible weights, continuous GPU availability
 - [x] Establish the dense reference, audit the signed score, measure full-holdout effects, and save the larger selection.
 - [x] Complete the second 0.003 cut through 167000 and preserve its checkpoint.
 - [ ] **Close the current comparison.** Verify control at 167000 and record all three paired loss and top-1 differences. Mark the 0.003 result accepted or failed.
-- [ ] **Run the independent 0.03162 trial** from 164000 against the saved control. Record starting sparsity, weights actually masked, all three paired differences, total elapsed time and any stop.
-- [ ] **Choose the repeat budget.** If the larger cut passes, repeat it once with a fresh gradient at its accepted endpoint. If it fails after the allowed recovery, test 0.01 from 164000. Keep the strongest accepted checkpoint.
+- [ ] **Run the independent 0.03162 trial** from 164000 against the new control from the identical checkpoint. Record starting sparsity, weights actually masked, all three paired differences, total elapsed time and any stop.
+- [ ] **Choose the repeat budget.** If the larger cut passes, repeat it once with a fresh gradient at its accepted endpoint. If it fails after the allowed recovery, review a smaller 0.01 trial from 164000. Keep the strongest accepted checkpoint.
 - [ ] **Decide whether to scale further** using accepted net weights removed per GPU-hour, including recovery. Forecast from remaining hours. If cadence dominates, test a shorter gradient refresh or recovery interval on a matched branch before adopting it. Defer further budget sweeps and infrastructure tuning until they change this decision.
 - [ ] **Deliver by the time box.** Plot holdout loss and top-1 against compression for both historical and restart runs, label failed branches, and reserve official ImageNet validation for final evaluation of the chosen checkpoints. Report the achieved factor, accuracy cost and elapsed GPU time.
 

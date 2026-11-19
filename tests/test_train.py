@@ -283,7 +283,7 @@ def test_audited_selection_validates_before_mutation_and_survives_resume(packed,
     assert r.halt.masks[0].reshape(-1)[2] and r.prunables[0].param.detach().reshape(-1)[2] == 0
 
 
-@pytest.mark.parametrize('metric,value', [('loss', 0.8), ('top1', 0.7)])
+@pytest.mark.parametrize('metric,value', [('loss', 0.8), ('top1', 0.7), ('top1', float('nan'))])
 def test_holdout_guard_at_initial_evaluation_checkpoints(packed, tmp_path, monkeypatch, metric, value):
     from sparsify.train import hooks
 
@@ -304,3 +304,22 @@ def test_restart_configs_are_positive_only_one_shot():
         assert c.train.steps == 2000 and c.optim.lr == 3e-5 and c.aug.smoothing == 0.1
         assert c.init.ckpt.endswith('step_00150000_prune_start')
         assert bool(c.init.selection) == (name != 'control')
+
+
+@pytest.mark.parametrize('splits,every', [({}, 250), ({'train10pc': list}, 250), ({'holdout': list}, 0)])
+def test_guard_requires_periodic_holdout(packed, tmp_path, splits, every):
+    s, *_, lg = _make(packed, tmp_path)
+    s.cfg.train.max_holdout_loss = 0.7
+    s.cfg.train.eval_every = every
+    with pytest.raises(ValueError, match='Holdout safety limits'):
+        standard_hooks(s, lg, tmp_path, splits)
+
+
+def test_manual_trial_differs_only_by_selection_and_output():
+    control = load(ROOT / 'configs/manual_control_164k.yaml')
+    cut = load(ROOT / 'configs/manual_cut_164k.yaml')
+    assert cut.run != control.run and cut.init.selection and not control.init.selection
+    assert cut.init.ckpt.endswith('scale03_recovery_cut/ckpt/step_00164000')
+    assert not cut.prune.enabled and not cut.defrost.enabled and cut.init.damage is None
+    cut.run, cut.init.selection = control.run, None
+    assert cut == control

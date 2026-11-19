@@ -25,9 +25,34 @@ The middle pair fails the required +0.005 CE margin, so 163000 was not an accept
 | 164000 | +0.001510 | −0.11 pp |
 
 `pruning_pilot.check_recovery` accepted the complete 164000 cut and control checkpoints. The cut
-holdout was 0.659146 plain CE / 84.19% top-1. A one-cycle 3e-3 probe from these checkpoints is
-running under `/mnt/d/efficient-nn-runs/20261119/campaign03_probe/`; it begins with another fresh
+holdout was 0.659146 plain CE / 84.19% top-1. The one-cycle 3e-3 probe is recorded under `/mnt/d/efficient-nn-runs/20261119/campaign03_probe/`; it begins with another fresh
 400k-image gradient and retains the paired recovery gate.
+
+That fresh gradient completed in 2,502 seconds with 400,000 augmented training images and smoothing
+0.1. It selected 291,817 positive eligible weights at Σwdw 3e-3 and applied the named mask once at
+164000. The cut branch reached a complete 166000 checkpoint without an emergency stop; compression
+is 1.003713, holdout plain CE 0.664653 and top-1 84.08%. The matched control also reached a
+complete 166000 checkpoint, but the required final three plain-CE gaps were −0.001305, +0.007879
+and −0.000307 at 165500, 165750 and 166000. Top-1 gaps were −0.10, −0.34 and −0.19 pp.
+The 165750 loss gap fails the +0.005 gate, so no next campaign cycle ran. The control Python process
+kept using CPU for several minutes after saving its complete checkpoint and final metrics; it was
+terminated by PID. A repeat campaign check over the saved artifacts confirmed the gate failure.
+`campaign03_recovery_cut` and `campaign03_recovery_control` started from their own 166000 endpoints. The cut completed 167000. At the operator’s pause, the control saved step 166750 and exited after its checkpoint was verified. The remaining 250 steps require a manual resume. See [the launch checklist](manual-launch.md).
+
+FP32 full-holdout linearity from the same 164000 checkpoint and fresh gradient, on the 2070:
+
+| Positive Σwdw | Selected | Smoothed Δloss | Plain CE Δloss |
+| ---: | ---: | ---: | ---: |
+| 1e-2 | 918,073 | −0.000788 | +0.000114 |
+| 3.162e-2 | 2,525,156 | −0.001917 | +0.005474 |
+| 1e-1 | 6,083,593 | +0.015077 | +0.053037 |
+
+The 3.162e-2 cohort has a favorable smoothed effect but its one-shot plain-CE cost slightly exceeds
+the +0.005 paired gate. A larger cut requires its own recovery trial; no budget was changed in the
+active campaign. An exact 3.162e-2 named selection from this gradient is prepared on D: in
+`scale0316/selection.json`: 2,525,156 weights, sum 0.031622768, count cap 3 million not binding.
+It has not been applied. An optional 2e-2 diagnostic was stopped because competing D: checkpoint
+reads delayed the matched control, and it produced no measurement.
 
 The elevated WSL compaction attempt ran `fstrim`, but DiskPart reported that the VHDX was in use.
 It did not confirm compaction. Windows C: subsequently reported 65.6 GiB free; the source of that

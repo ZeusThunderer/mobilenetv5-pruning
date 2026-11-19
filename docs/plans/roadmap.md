@@ -61,6 +61,9 @@ Legend: `[x]` done · `[ ]` todo · `[~]` in progress · **(U)** = needs the use
 - [ ] **Milestone (U):** budgets, K, β, noise floor approved by the user; figures saved
 
 ## 4. Main pruning run — 11-15 → 11-20 (~120 GPU-h ≈ 40 epochs)
+
+**19 November:** Training paused. [Operator checklist and instructor guidance](../manual-launch.md).
+
 - [ ] 4.1 Defroster: expected-gain criterion (Adam 2nd moment), restore/remove ratio schedule 0.5 → 0.75 → 0.9,
       not in the same tick as pruning, protection countdown y
 - [ ] 4.2 Launch: labels only, augmentation on, prune every K steps with small ± budgets

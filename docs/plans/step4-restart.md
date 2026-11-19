@@ -1,8 +1,6 @@
 # Step 4 restart: measured cuts and recovery
 
-Status: control and cut trials ran. Pilot cycles 1–3 passed paired recovery; cycle 4 initially
-failed, then passed after 1,000 additional paired recovery steps at 161000. Cycle 5 did not run.
-The next positive-cut scale trial is being prepared from the recovered checkpoint.
+**Paused at the operator’s request on 19 November.** The accepted restart is 164000. The cut extension reached 167000 and the historical control saved 166750. Use the [manual launch checklist](../manual-launch.md) for current decisions. Earlier proposals below record the experiment history.
 
 ## What the completed audit supports
 
@@ -185,10 +183,19 @@ cut start. Both branches were extended for 1,000 steps without another selection
 CE differences were +0.000815, +0.003269 and +0.001510; top-1 differences were +0.17, −0.03 and
 −0.11 pp. Both complete 164000 checkpoints passed `check_recovery` and are the next cycle's inputs.
 
-A one-cycle 3e-3 probe is running from those checkpoints via `scripts/pruning_campaign.py`, with a fresh
-400k-image gradient, one named positive selection, 2,000 matched recovery steps, and the same gates.
-Its D: output is `/mnt/d/efficient-nn-runs/20261119/campaign03_probe/`. A further cut depends on this
-probe passing; no automatic budget increase is enabled.
+A one-cycle 3e-3 probe ran from those checkpoints via `scripts/pruning_campaign.py`. Its fresh 400k-image
+gradient selected 291,817 positive weights once. Cut and control reached complete 166000 checkpoints
+on D: without emergency stops. The last three paired plain-CE gaps were −0.001305, +0.007879 and
+−0.000307; the 165750 pair failed the +0.005 gate, so the campaign stopped before cycle 2.
+`campaign03_recovery_cut` and `campaign03_recovery_control` started matched 1,000-step extensions. The control is paused at 166750. A new cycle requires three passing final pairs and both
+complete 167000 checkpoints.
+
+Full-holdout linearity at the 164000 source using that fresh gradient measured positive budgets
+1e-2 / 3.162e-2 / 1e-1: smoothed Δloss −0.000788 / −0.001917 / +0.015077; plain-CE Δloss
++0.000114 / +0.005474 / +0.053037. The 3.162e-2 selection is prepared separately under
+`/mnt/d/efficient-nn-runs/20261119/scale0316/selection.json` (2,525,156 weights, count cap 3 million).
+It has not been applied. Because the fixed 3e-3 cycle adds only about 0.1% sparsity, test this
+larger scale against a new sibling control initialized from the identical 164000 cut checkpoint. Do not treat the one-shot curve as a passed recovery test.
 
 The elevated compaction attempt failed with a VHDX-in-use DiskPart error after `fstrim`; its transcript
 does not establish a successful compact. Windows later reported 65.6 GiB free on C: for an unknown

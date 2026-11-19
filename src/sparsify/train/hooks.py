@@ -65,6 +65,7 @@ def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bo
         holdout = res.get("holdout")
         if holdout is not None and (
             not math.isfinite(holdout["loss"])
+            or not math.isfinite(holdout["top1"])
             or (max_holdout_loss is not None and holdout["loss"] > max_holdout_loss)
             or (min_holdout_top1 is not None and holdout["top1"] < min_holdout_top1)
         ):
@@ -101,6 +102,9 @@ def ckpt_hook(run_dir: Path, keep_last: int):
 
 def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None) -> list[Hook]:
     c = state.cfg
+    guarded = any(getattr(c.train, key, None) is not None for key in ("max_holdout_loss", "min_holdout_top1"))
+    if guarded and (not evals or "holdout" not in evals or c.train.eval_every <= 0):
+        raise ValueError("Holdout safety limits require a holdout loader and a positive eval_every")
     hooks = []
     if state.pruner is not None:
         hooks.append(Hook(c.prune.every, prune_hook(logger), 0, "prune"))

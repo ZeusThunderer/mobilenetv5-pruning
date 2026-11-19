@@ -1,0 +1,5 @@
+# Same source, data stream and recovery recipe as the manual control.
+base: manual_control_164k.yaml
+run: /mnt/d/efficient-nn-runs/manual_164k/cut_0316
+init:
+  selection: /mnt/d/efficient-nn-runs/20261119/scale0316/selection.json
