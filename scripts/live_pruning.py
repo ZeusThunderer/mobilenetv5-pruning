@@ -53,13 +53,16 @@ def main():
         parent = list(map(Path, state["pair"]))
         start = state["step"]
         check_resources(ROOT)
-        retries = (
-            (True,)
-            if (ROOT / f"live01_c{cycle:03}_1/settings.json").exists()
-            else (False, True)
+        first_attempt = next(
+            (
+                attempt
+                for attempt in (2, 1)
+                if (ROOT / f"live01_c{cycle:03}_{attempt}/settings.json").exists()
+            ),
+            0,
         )
-        for retry in retries:
-            tag = f"live01_c{cycle:03}_{int(retry)}"
+        for attempt in range(first_attempt, 3):
+            tag = f"live01_c{cycle:03}_{attempt}"
             work = ROOT / tag
             work.mkdir(exist_ok=True)
             config = work / "settings.json"
@@ -67,17 +70,19 @@ def main():
                 opts = json.loads(settings.read_text())
                 if cycle == 1:
                     opts = {"images": 400000, "budget": 0.01}
-                if retry:
+                if attempt:
                     opts = json.loads(
-                        (ROOT / f"live01_c{cycle:03}_0/settings.json").read_text()
+                        (
+                            ROOT / f"live01_c{cycle:03}_{attempt - 1}/settings.json"
+                        ).read_text()
                     )
-                    if opts["images"] == 400000:
+                    if attempt == 2 or opts["images"] == 400000:
                         opts["budget"] *= 0.5
                     opts["images"] = 400000
                 record(config, opts)
             opts = json.loads(config.read_text())
             end = start + 2000
-            if cycle == 1 and not retry:
+            if cycle == 1 and attempt == 0:
                 pair = [
                     complete_checkpoint(run, end).resolve() for run in (FIRST, CONTROL)
                 ]
@@ -88,7 +93,13 @@ def main():
                     or not 0 < opts["budget"] <= 0.0316228
                 ):
                     raise ValueError(f"Invalid settings: {opts}")
-                grad = ensure_gradient(parent[0], work, cycle, images // 1000)
+                grad = (
+                    ROOT / f"live01_c{cycle:03}_1/grads/fresh.pt"
+                    if attempt == 2
+                    else ensure_gradient(parent[0], work, cycle, images // 1000)
+                )
+                if not grad.is_file():
+                    raise RuntimeError(f"Missing retry gradient: {grad}")
                 selection = work / "selection.json"
                 if not selection.exists():
                     run_script(
@@ -108,7 +119,12 @@ def main():
                 cut = train(tag + "_cut", parent[0], selection, end, 2000)
                 control_name = f"live01_c{cycle:03}_control"
                 if (
-                    retry
+                    attempt
+                    and not (RUNS / control_name / "ckpt" / f"step_{end:08d}").exists()
+                ):
+                    control_name = f"live01_c{cycle:03}_1_control"
+                if (
+                    attempt == 2
                     and not (RUNS / control_name / "ckpt" / f"step_{end:08d}").exists()
                 ):
                     control_name = tag + "_control"
@@ -129,7 +145,7 @@ def main():
         else:
             raise RuntimeError("Recovery and retry failed; last accepted pair retained")
         state = {"cycle": cycle, "step": end, "pair": list(map(str, pair))}
-        if retry:
+        if attempt:
             previous = json.loads(
                 (ROOT / f"live01_c{cycle:03}_0/settings.json").read_text()
             )

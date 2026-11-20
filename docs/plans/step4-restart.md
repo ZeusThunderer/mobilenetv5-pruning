@@ -205,6 +205,8 @@ reason. All new artifacts remain on D:.
 
 Cycle 3's 100k-gradient cut failed the final paired loss limit after a 1,000-step extension. The 400k-gradient retry selected 915,125 weights at budget 0.01. A restart bug appeared after rejected checkpoints were removed: the retry reused the deleted first-attempt control name. The runner now resumes an existing retry directly and creates a separate control when the first-attempt checkpoint is absent. The retry control is training from accepted step 170000.
 
+If that retry still misses the paired recovery limit, one final attempt selects a 0.005 positive budget from its existing 400k gradient. The script reuses the same accepted parent pair and complete control checkpoint. This preserves the measured gradient pass and leaves the strongest accepted checkpoint available on a second failure.
+
 - [x] Start the 0.01 fallback cut directly from accepted step 166000 with the saved 400k gradient and reuse its completed sibling control.
 - [x] Queue paired evaluation, a 1,000-step recovery extension, one retry, and rotation of the continuation's superseded checkpoints.
 - [ ] Measure recovery at 168000 and, on acceptance, test the 100k-image refresh with the same budget.

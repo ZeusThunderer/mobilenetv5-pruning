@@ -90,6 +90,7 @@ def test_live_extension_retry_and_rotation(tmp_path, monkeypatch):
     monkeypatch.setattr(live, "FIRST", tmp_path / "first")
     monkeypatch.setattr(live, "CONTROL", tmp_path / "control")
     monkeypatch.setattr(live, "complete_checkpoint", endpoint)
+    (tmp_path / "fresh.pt").touch()
     monkeypatch.setattr(live, "ensure_gradient", lambda *args: tmp_path / "fresh.pt")
     monkeypatch.setattr(
         live, "run_script", lambda script, cmd, parent, grad, out, *args: out.touch()
@@ -136,6 +137,8 @@ def test_live_restart_resumes_retry_with_separate_control(tmp_path, monkeypatch)
     (first_attempt / "settings.json").write_text('{"budget": 0.01, "images": 100000}')
     (work / "settings.json").write_text('{"budget": 0.01, "images": 400000}')
     (work / "selection.json").touch()
+    (work / "grads").mkdir()
+    (work / "grads/fresh.pt").touch()
     monkeypatch.setattr(live, "ensure_gradient", lambda *args: work / "grads/fresh.pt")
     names = []
 
@@ -152,3 +155,60 @@ def test_live_restart_resumes_retry_with_separate_control(tmp_path, monkeypatch)
     live.main()
     assert names == ["live01_c003_1_cut", "live01_c003_1_control"]
     assert json.loads((root / "accepted.json").read_text())["cycle"] == 3
+
+
+def test_live_second_retry_reuses_full_gradient(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    live = importlib.import_module("live_pruning")
+    root = tmp_path / "campaign"
+    root.mkdir()
+    monkeypatch.setattr(live, "ROOT", root)
+    monkeypatch.setattr(live, "RUNS", tmp_path / "runs")
+    monkeypatch.setattr(live, "check_resources", lambda _: None)
+    (root / "settings.json").write_text('{"budget": 0.01, "images": 100000}')
+    (root / "accepted.json").write_text(
+        json.dumps(
+            {
+                "cycle": 2,
+                "step": 170000,
+                "pair": [str(tmp_path / "cut"), str(tmp_path / "control")],
+            }
+        )
+    )
+    for attempt, images in ((0, 100000), (1, 400000)):
+        work = root / f"live01_c003_{attempt}"
+        work.mkdir()
+        (work / "settings.json").write_text(
+            json.dumps({"budget": 0.01, "images": images})
+        )
+    gradient = root / "live01_c003_1/grads/fresh.pt"
+    gradient.parent.mkdir()
+    gradient.touch()
+    (root / "live01_c003_1/selection.json").touch()
+    selections = []
+    monkeypatch.setattr(live, "ensure_gradient", lambda *args: gradient)
+    monkeypatch.setattr(
+        live,
+        "run_script",
+        lambda script, cmd, source, grad, out, *args: (
+            selections.append((str(grad), args)),
+            out.touch(),
+        ),
+    )
+
+    def train(name, source, selection, end, steps):
+        run = root / name
+        checkpoint = run / "ckpt" / str(end)
+        checkpoint.mkdir(parents=True, exist_ok=True)
+        (run / "metrics.jsonl").write_text(json.dumps({"step": end, "compression": 20}))
+        return checkpoint
+
+    monkeypatch.setattr(live, "train", train)
+    monkeypatch.setattr(live, "passed", lambda pair, end: "_2_cut" in str(pair[0]))
+    live.main()
+    assert len(selections) == 1
+    assert selections[0][0] == str(gradient)
+    assert (
+        json.loads((root / "live01_c003_2/settings.json").read_text())["budget"]
+        == 0.005
+    )
