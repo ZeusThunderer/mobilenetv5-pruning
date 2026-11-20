@@ -337,7 +337,7 @@ def cmd_linearity(a) -> None:
         a.root, "holdout", cfg["aug"]["img_size"], cfg["aug"]["eval_crop_pct"]
     )
     f = holdout_loss_fn(
-        fwd, mm, a.device, amp=not a.fp32, n=a.holdout_n, smoothing=a.smoothing
+        fwd, mm, a.device, amp=not a.fp32, bs=a.batch_size, n=a.holdout_n, smoothing=a.smoothing
     )
     autotune_headroom(3.0, a.device)
     base = f()
@@ -480,6 +480,7 @@ def main() -> None:
     p.add_argument("--fp32", action="store_true")
     p.add_argument("--smoothing", type=float, default=0.0,
                    help="holdout loss = label-smoothed CE (0.1 = the training objective's loss term)")
+    p.add_argument("--batch-size", type=int, default=128, help="holdout evaluation batch size")
     p.add_argument("--no-zero-floor", action="store_true", help="skip the floor-0 comparison curves")
     p.add_argument("--signs", type=int, nargs="+", default=[1, -1], choices=(1, -1, 0),
                    help="0 = both signs by |wdw| (sub-floor cohort; not plotted, see the JSON)")

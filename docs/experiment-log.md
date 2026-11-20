@@ -1,5 +1,27 @@
 # Experiment log
 
+## 2026-11-20 — Fast cycle 1 accepted at 175000
+
+The exploratory fast campaign branched from accepted step 173000 (1.01937× compression). A fresh
+400,000-image augmented training gradient took 2,490 seconds. Positive Σwdw 0.0316228 selected
+2,497,947 live weights; the cut trained for 2,000 steps at about 162 images/s after startup.
+The complete step-175000 checkpoint passed the last three absolute holdout gates (plain CE ≤0.675,
+top-1 ≥83.5%): loss 0.66824/0.65883/0.67046 and top-1 84.10/84.21/84.32% at
+174500/174750/175000. Compression reached 1.02822×. The selected cohort raised full-holdout
+fp32 smoothed CE by 0.00130 in a one-shot test on the RTX 2070; the immediate post-cut plain-CE
+increase was 0.00301. Cycle 2 began from the accepted checkpoint with unchanged coverage and budget.
+The final loss has only 0.00454 headroom, so the budget is held pending another measured cycle.
+This campaign uses absolute holdout limits rather than the earlier paired-control rule; its results
+must be labelled as a distinct experimental protocol. [Live record](/mnt/d/efficient-nn-runs/fast_173k/accepted.json)
+
+## 2026-11-20 — Main multi-cycle pruning launched
+
+The 0.0316228 trial passed at step 166000 with 1.01138× compression and 84.04% holdout top-1. At 07:01 Moscow time the main campaign started on the RTX 5070 Ti from this accepted checkpoint. Both branches start there. The campaign repeats fresh-gradient selection, matched recovery and the three-evaluation quality check automatically, for up to 120 cycles. Its first paired endpoint is 168000. [Manifest](/mnt/d/efficient-nn-runs/main0316_166k/manifest.json) · [Execution log](/mnt/d/efficient-nn-runs/main0316_166k/launch.log)
+
+## 2026-11-20 — Operator resumed the paired pruning trial
+
+At 05:26 Moscow time the operator authorized resumption. Preflight verified the 164000 source, the selection checksum, gradient provenance, evaluation files and D: space. The historical control restarted from its saved 166750 checkpoint. The foreground sequence checks its 167000 paired result, runs the reference from the accepted cut checkpoint at 164000, and checks all nine reference holdouts before starting the sibling with the 2,525,156-weight selection. The final comparison uses the last three paired holdout evaluations. The launch record is [on D:](/mnt/d/efficient-nn-runs/manual-launch-20261120-U8OvR1.log).
+
 ## 2026-11-19 — Larger positive cut at 161000, paired recovery accepted at 164000
 
 The named fresh-gradient selection at positive Σwdw 3e-3 removed 291,405 eligible weights once at

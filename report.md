@@ -1,4 +1,64 @@
-# MobileNetV5 pruning decision report · 19 November 2026
+# MobileNetV5 pruning decision report · 20 November 2026
+
+## Faster pruning trial, 20 November, 14:08 Moscow time
+
+**15:16 Moscow time:** Fast cycle 1 accepted the complete step-175000 checkpoint at 1.02822× compression
+(2,497,947 newly masked weights), 84.32% holdout top-1 and 0.67046 plain CE. The final three holdout losses
+at 174500/174750/175000 were 0.66824/0.65883/0.67046; all three top-1 results exceeded 84.1%.
+The 400k-image training gradient took 2,490 seconds. On the 2070, the selected cohort's full-holdout
+fp32 smoothed-CE one-shot delta was +0.00130, whereas the immediate plain-CE delta at 173000 was +0.00301.
+Training recovered within the absolute gate; the one-shot score did not predict the full recovery path.
+Steady training measured about 162 images/s. Cycle 2 started automatically from the accepted checkpoint,
+with the same 400k-image gradient coverage and 0.0316228 budget. The 0.67046 final CE leaves only 0.00454
+below the 0.675 limit, so there is no measured basis to raise the next budget. The first cycle's net gain
+was 0.00885 in compression factor in roughly 69 minutes, including the full gradient pass, selection,
+recovery and checkpoint saves. This is an early rate measurement, not a validated forecast to 20×.
+The callback queued a review but could not resume this chat because it already had an active writer; direct
+monitoring continues.
+
+Cycle 3 accepted a 477,124-weight cut after a 400k-image gradient, a 0.005 budget and 3,000 recovery steps. Its endpoint at step 173000 has 1.01937× compression, 84.21% holdout top-1 and loss 0.65946. The final three paired loss gaps were +0.00360, +0.00329 and +0.00424. The old paired campaign began cycle 4 with a 100k gradient and was stopped before any new selection or cut. Its accepted step-173000 checkpoint was preserved by hard links.
+
+The 120-cycle fast trial is now collecting a fresh 400k-image gradient from that checkpoint. It starts with a positive budget of 0.0316228, a 3-million-weight cap, and 2,000 fine-tuning steps per cut. It checks plain holdout loss ≤0.675 and top-1 ≥83.5% at each of the last three evaluations, extends once by 1,000 steps on a miss, then retries with half the budget from the same accepted checkpoint and gradient. The existing emergency bounds are loss ≤0.70 and top-1 ≥82%. This exploratory absolute quality rule replaces a paired control at every cycle to test whether enough weights can be removed per GPU-hour for substantial compression. It is a change in experimental protocol made during the run, and the results should be labelled accordingly. The exact command and live record are in [fast campaign log](/mnt/d/efficient-nn-runs/fast_173k/launch.log) and [settings](/mnt/d/efficient-nn-runs/fast_173k/settings.json).
+
+## Live status, 20 November, 10:44 Moscow time
+
+At 12:04 Moscow time, cycle 3's 100,000-image selection failed the three-pair recovery check even after 1,000 extra steps. Its final step-173000 plain-loss gap was +0.00763 against the +0.005 limit. The runner returned to the accepted step-170000 pair and is collecting a 400,000-image gradient for a same-budget retry. The RTX 2070 independently measured the rejected 100,000-image gradient at that source checkpoint on the full 10,000-image holdout. The positive cohorts at sum budgets 0.01 and 0.03162 raised smoothed loss by 0.00186 and 0.00553. The corresponding negative cohorts raised it by 0.00459 and 0.01366. These one-shot measurements support checking the fresh 400,000-image selection before adopting a larger budget.
+
+At 13:15, the 400,000-image retry had selected 915,125 weights at budget 0.01. Its full-holdout one-shot smoothed-loss changes were +0.00009 at 0.01 and −0.00108 at 0.03162. Plain-CE changes were +0.00322 and +0.00852. Paired training at 0.01 produced final-three plain-loss gaps of +0.00855, +0.01011 and +0.01159 at steps 171500, 171750 and 172000. With the gap increasing, the just-started recovery extension was stopped and a 0.005 cut was started from the same accepted step-170000 parent and saved 400k gradient. The complete same-parent control at 172000 is reused. This is a deliberate adjustment to avoid another 1,000 steps of paired recovery at a worsening loss gap.
+
+The RTX 2070 ran full-holdout selection screens concurrently with training and gradient collection on the RTX 5070 Ti. The latter continued near 165 images per second and about 95–99% utilization outside checkpoint loading. Parallel diagnostics did not increase training throughput directly. Their useful result was identifying the 100k-gradient cohort's harmful one-shot effect and ruling out an untested increase to budget 0.03162 under the plain-CE quality criterion.
+
+Cycle 2 passed all three paired holdout checks at steps 169500, 169750 and 170000. Its 100,000-image gradient selected 895,025 weights with positive wdw budget 0.01. The accepted step-170000 cut reached 1.01770× compression and 84.15% holdout top-1. Cycle 3 has selected another 898,706 weights and is training from that checkpoint. Training is running at about 165 images per second after startup. The 5070 Ti was at 97% utilization at the last check.
+
+The first two accepted cycles' old checkpoints and the failed large-cut checkpoint pair were removed after verifying the complete step-170000 cut/control pair. The current pair remains on D:. Windows C: has 30.2 GiB free, whereas D: has about 492 GiB free. Each checkpoint occupies about 5 GiB, and each cycle needs both branches plus temporary saving space. The D: checkpoint writes took 51–71 seconds per branch in cycle 2. Training itself sustained about 165 images per second. Moving the active campaign to C: with only 30.2 GiB free would leave little room for a pair in progress and a recoverable rollback pair. Reassess placement if C: gains sufficient real free space.
+
+The local Codex daemon was started at 10:44 so that the existing callback can request a review when a cycle is accepted or the campaign exits. Successful callback delivery after this change remains to be verified. The operator is monitoring the current cycle directly as well.
+
+The obsolete step-422209 checkpoint from the failed learning-rate change and the superseded step-428000 checkpoint were removed from WSL storage. `prune1/ckpt/latest` was updated to its retained complete step-420000 checkpoint. The current best historical step-432000 checkpoint and dense step-150000 checkpoint remain available. Real C: free space did not rise during the live run because the WSL virtual disk requires offline compaction to return discarded blocks to Windows.
+
+## Live cut, 20 November
+
+The 0.0316228 repeat ended at 168000 with 1.02029× compression and 84.08% holdout top-1. Its loss missed the paired limit at 167750. The new live01_166k branch applied a 0.01 positive cut (923,126 weights) from accepted step 166000 with the saved gradient. Recovery is pending. Its queued continuation tests a 100k-image refresh after acceptance and retains rolling checkpoints. [Training metrics](runs/live01_166k/metrics.jsonl)
+
+## 20 November launch and results
+
+The accepted 166000 checkpoint has **1.01138× compression (1.125% sparse)** and **84.04% holdout top-1**, versus 84.13% for its same-parent control and 84.30% for the dense baseline. The cut removed 2,525,156 weights once. Train-subset top-1 was 86.70%. Control initialization through the cut’s final metrics took 42.8 minutes, plus 57.5 seconds for the final checkpoint. The gradient for this trial was already available.
+
+| Step | Cut minus control, plain loss | Cut minus control, top-1 |
+|---|---:|---:|
+| 165500 | +0.002224 | 0.00 pp |
+| 165750 | +0.001565 | −0.26 pp |
+| 166000 | +0.000956 | −0.09 pp |
+
+- [x] Close the smaller 0.003 comparison. Its final pair at 167000 passed (+0.003594 loss, −0.01 pp), completing three consecutive passes.
+- [x] Accept the first 0.03162 cut. All three final pairs passed within 2,000 recovery steps.
+- [x] Launch the main multi-cycle campaign at 07:01 Moscow time from the accepted 166000 checkpoint. The operator requested continuous work. The single-cycle process was stopped during gradient collection and its roughly three minutes of work restarted in the main process. No cut or checkpoint from that attempt was lost.
+- [ ] Verify cycle 1 at 168000. The campaign collects a fresh 400k-image gradient per cycle, applies the positive sum budget 0.0316228 with a 3M-weight cap, then runs 2,000 steps each for cut and control. Both start from the accepted model in cycle 1. Subsequent cycles continue each branch from its own checkpoint. Each passing comparison starts the next cycle automatically.
+- [ ] Track achieved compression against elapsed time and remaining storage. The configured ceiling is 120 cycles. Failed quality checks or insufficient resources stop the process earlier. At launch D: had 183 GiB free. Two endpoint checkpoints alone consume about 10 GiB per cycle, before gradient and selection files. The current disk cannot retain 120 cycles. Quality at 20× and the time needed to reach it remain unverified.
+
+[Completed trial log](/mnt/d/efficient-nn-runs/manual-launch-20261120-U8OvR1.log) · [Main campaign log](/mnt/d/efficient-nn-runs/main0316_166k/launch.log) · [Launch settings](/mnt/d/efficient-nn-runs/main0316_166k/manifest.json)
+
+## 19 November decision record
 
 **The current schedule is too slow for 8× interim compression or 20× by 20 November.** The last accepted restart checkpoint reached 1.00272× at 84.19% holdout top-1. All training is paused. A second cut reached 1.00371× and awaits one final control evaluation. The most informative next experiment is already prepared. It removes 2.53 million weights from the same starting checkpoint and needs a control branched from that same model. A five-cycle repeat of the small cut would spend several hours for roughly half a percentage point of additional sparsity.
 
