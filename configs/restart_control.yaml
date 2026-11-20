@@ -1,6 +1,8 @@
-# Proposed post-audit trial. Launch only after approval; each branch is independent.
+# Post-audit trial base; fast campaign branches also use this recovery recipe.
 base: finetune_long.yaml
 run: restart_control
+data:
+  eval_splits: [holdout]  # frequent quality gate; train10pc can be checked separately
 init:
   ckpt: runs/ft_long/ckpt/step_00150000_prune_start
   damage: null

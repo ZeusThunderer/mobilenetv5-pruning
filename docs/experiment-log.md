@@ -11,6 +11,9 @@ top-1 ≥83.5%): loss 0.66824/0.65883/0.67046 and top-1 84.10/84.21/84.32% at
 fp32 smoothed CE by 0.00130 in a one-shot test on the RTX 2070; the immediate post-cut plain-CE
 increase was 0.00301. Cycle 2 began from the accepted checkpoint with unchanged coverage and budget.
 The final loss has only 0.00454 headroom, so the budget is held pending another measured cycle.
+From cycle 2, the recovery config keeps 250-step holdout checks but omits train10pc at each gate.
+Normal cycle-1 evaluations took about 15–16 seconds per split; this should save about two minutes
+per 2,000-step recovery. The change was made while cycle 2 was still collecting its gradient.
 This campaign uses absolute holdout limits rather than the earlier paired-control rule; its results
 must be labelled as a distinct experimental protocol. [Live record](/mnt/d/efficient-nn-runs/fast_173k/accepted.json)
 
