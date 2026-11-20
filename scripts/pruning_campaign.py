@@ -98,7 +98,12 @@ def ensure_gradient(source: Path, work: Path, cycle: int, per_class: int) -> Pat
 
 
 def ensure_selection(
-    source: Path, gradient: Path, work: Path, budget: float, max_count: int
+    source: Path,
+    gradient: Path,
+    work: Path,
+    budget: float,
+    max_count: int,
+    images: int = 400000,
 ) -> Path:
     selection = work / "selection.json"
     if selection.exists():
@@ -120,6 +125,8 @@ def ensure_selection(
         budget,
         "--max-count",
         max_count,
+        "--images",
+        images,
         "--floor",
         1e-8,
     )

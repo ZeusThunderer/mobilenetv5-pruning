@@ -207,6 +207,10 @@ Cycle 3's 100k-gradient cut failed the final paired loss limit after a 1,000-ste
 
 If that retry still misses the paired recovery limit, one final attempt selects a 0.005 positive budget from its existing 400k gradient. The script reuses the same accepted parent pair and complete control checkpoint. This preserves the measured gradient pass and leaves the strongest accepted checkpoint available on a second failure.
 
+## Exploratory speed phase after cycle 3
+
+The cycle-3 fallback accepted only 477,124 more weights after multiple paired branches and gradient passes. That rate is insufficient for substantial compression within a week. `scripts/fast_pruning.py` is a separate continuous trial from the preserved accepted step-173000 checkpoint. It starts with a fresh 400k-image gradient, positive budget 0.0316228, a 3-million-weight cap and 2,000 fine-tuning steps per cut. It omits the no-new-cut training branch on each cycle. Each of the final three holdout evaluations must have plain loss at most 0.675 and top-1 at least 83.5%; the existing 0.70/82% emergency limits remain active. One 1,000-step recovery extension is allowed. If quality still misses, retry from the last accepted checkpoint with half the budget, reusing the gradient, up to two times. Store the current accepted checkpoint and remove superseded run checkpoints after acceptance. These absolute limits are a new exploratory protocol, not a retrospective pass under the earlier paired +0.005 criterion.
+
 - [x] Start the 0.01 fallback cut directly from accepted step 166000 with the saved 400k gradient and reuse its completed sibling control.
 - [x] Queue paired evaluation, a 1,000-step recovery extension, one retry, and rotation of the continuation's superseded checkpoints.
 - [ ] Measure recovery at 168000 and, on acceptance, test the 100k-image refresh with the same budget.
