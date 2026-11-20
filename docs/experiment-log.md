@@ -895,3 +895,31 @@ three evaluations. The 0.05/0.025 cycle-6 trials remain failed early trials; the
 change tests whether transient loss spikes had rejected recoverable larger cuts.
 Cycle 7 starts at budget 0.05 from step 189000. The accepted 186000 checkpoint was
 anchored by hard links before normal campaign cleanup.
+
+## 2026-11-21 — cycle 7, selector screen, operator pause
+
+Cycle 7 used the step-189000 accepted checkpoint and a new 400k-image gradient
+(2488 s). At positive budgets 0.05 and 0.025, the 3.323M- and 1.941M-weight
+cuts completed 3000 recovery steps but missed the final quality window. Budget
+0.0125 removed 1.080M and passed after 2000 steps: 1.09887×, holdout top-1
+83.75%, CE 0.69038. Its last-three CE mean was 0.68846 and each top-1 was at
+least 83.52%. Net rate over the accepted-to-accepted interval was 0.46M/hour.
+
+On the RTX 2070, one-shot FP32 full-holdout smoothed-CE comparisons used the same
+step-189000 source and cycle-7 fresh gradient. At ~1.94M weights, positive wdw
+cost +0.00223, unsigned near-zero |wdw| cost +0.00396 (2.02M weights), and
+negative wdw cost +0.01910. At ~3.32M positive weights the cost was +0.00675;
+unsigned 5.39M cost +0.01547. Details are under
+`/mnt/d/efficient-nn-runs/fast_anchor_189k/diag/linearity_*full.json`.
+An initial magnitude screen counted previously pruned zeros as selected weights,
+so its apparent near-zero cost was not a compression gain. A corrected screen
+selected live non-stem weights per tensor. On the first 2000 holdout images,
+1% (2.70M weights) cost +0.00159 smoothed CE, 3% (8.11M) +0.01361, and 5%
+(13.52M) +0.03797. The full-holdout plain-CE/top-1 run was stopped at the
+operator's request before results. No magnitude cut was trained or accepted.
+
+The operator paused further pruning during the early cycle-8 gradient pass.
+The campaign, callback watcher and magnitude diagnostic have exited; no project
+GPU process remains. Cycle 7's complete step-191000 checkpoint is preserved at
+`/mnt/d/efficient-nn-runs/fast_anchor_191k/cut/ckpt/step_00191000` by verified
+hard links. Resume requires a fresh deliberate launch from the accepted cursor.

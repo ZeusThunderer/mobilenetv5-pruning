@@ -1,4 +1,35 @@
-# MobileNetV5 pruning decision report · 20 November 2026
+# MobileNetV5 pruning decision report · 20–21 November 2026
+
+**Paused by the operator on 21 November:** The campaign and its callback watcher
+were stopped during the early gradient pass for cycle 8. The accepted cursor remains
+at cycle 7, step 191000, and its complete checkpoint is anchored by verified hard
+links at `/mnt/d/efficient-nn-runs/fast_anchor_191k/cut/ckpt/step_00191000`.
+No project training, gradient collection or side diagnostic process remains running.
+The 5070 Ti had briefly shown 0% utilization while cycle 8 loaded its model; it was
+not an unlaunched campaign. Further pruning is paused until the operator resumes it.
+
+**Cycle 7 accepted at 191000:** The fresh 400k-image gradient took 2488 seconds.
+Budget 0.05 selected 3,322,557 weights but missed the accepted quality gate after
+3000 recovery steps. Budget 0.025 selected 1,941,079 and also missed after 3000
+steps. Budget 0.0125 selected 1,079,846 and passed after 2000 steps at
+**1.09887× compression, 83.75% holdout top-1, 0.69038 plain CE**. Its last-three
+losses were 0.68912/0.68589/0.69038 (mean 0.68846), with top-1 83.81/83.52/83.75%.
+The accepted 189000→191000 interval was 140.6 minutes, or **0.46 million net
+weights/hour**. This is far below the 2.12–2.65 million/hour needed for 20× within
+the remaining five-to-four-day arithmetic window if the pace does not improve.
+
+**Independent selector screen on the 2070 at step 189000:** With the same fresh
+400k-image gradient and full 10k-image holdout, FP32 smoothed-CE damage from about
+1.94 million removed weights was +0.00223 for positive wdw, +0.00396 for the
+smallest unsigned |wdw| (2.02 million weights), and +0.01910 for negative wdw.
+At about 3.32 million positive weights the damage was +0.00675; 5.39 million
+unsigned weights cost +0.01547. Positive wdw remains the best of these screened
+selectors. A preliminary magnitude test initially appeared exceptionally cheap
+because it reselected weights already at zero. Selecting **only live** weights
+instead gave, on the first 2000 holdout images, +0.00159 smoothed CE for 2.70
+million (1% per tensor), +0.01361 for 8.11 million (3%), and +0.03797 for 13.52
+million (5%). The full-holdout magnitude validation was interrupted by the operator's
+pause; these subset figures do not justify replacing the running selector.
 
 **Cycle 6 accepted at 189000:** The 400k-image fresh gradient was followed by three
 positive-only cut trials from the accepted 186000 checkpoint. Budgets 0.05 and 0.025

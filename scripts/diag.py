@@ -370,22 +370,29 @@ def plot_linearity(res: dict, out: Path, name: str = "linearity") -> None:
 
     fig, axes = plt.subplots(2, 2, figsize=(13, 9), sharex=True, gridspec_kw={"height_ratios": [1.4, 1]})
     series = sorted({(r["ref"], r["floor"]) for r in res["curves"] if r["sign"] != 0})  # sign 0: JSON only
+    if not series:
+        plt.close(fig)
+        return
     colors = ("#2a78d6", "#eb6834", "#1baf7a", "#6250d6")
     for col, sign in enumerate((1, -1)):
         ax, axr = axes[0, col], axes[1, col]
         for (ref, floor), color in zip(series, colors, strict=False):
             r = [x for x in res["curves"] if x["sign"] == sign and x["ref"] == ref and x["floor"] == floor]
+            if not r:
+                continue
             xs = [x["sum_abs_wdw"] for x in r]
             ax.plot(xs, [abs(x["actual"]) for x in r], marker="o", color=color, lw=2, label=f"{ref}, floor {floor:g}")
             ax.plot(xs, [abs(x["predicted"]) for x in r], ls="--", color=color, lw=1)
             ratio = [max(-5.0, min(5.0, x["actual"] / x["predicted"])) if x["predicted"] else float("nan") for x in r]
             axr.plot(xs, ratio, marker="o", color=color, lw=2)
-        ax.set_xscale("log")
-        ax.set_yscale("log")
+        if ax.lines:
+            ax.set_xscale("log")
+            ax.set_yscale("log")
         ax.set_ylabel(f"|Δ holdout {'smoothed ' if res.get('smoothing') else ''}loss| (dashed: prediction)")
         ax.set_title(f"remove cohorts with wdw {'>' if sign > 0 else '<'} 0", loc="left")
         ax.grid(alpha=0.3, which="both")
-        ax.legend(frameon=False, fontsize=8)
+        if ax.lines:
+            ax.legend(frameon=False, fontsize=8)
         axr.axhspan(0.5, 2, color="#c9c8c2", alpha=0.35, lw=0)
         axr.axhline(1, color="#52514e", lw=1)
         axr.axhline(0, color="#8a8984", lw=1, ls=":")
