@@ -23,6 +23,18 @@ about 31 seconds; the holdout portion alone took about 15–16 seconds. This sav
 separately at accepted checkpoints when needed to inspect the gap. The cycle-2 training process has not yet
 started, so this config change applies from its first evaluation and does not alter the accepted cycle-1 run.
 
+**15:27 Moscow time, operator correction:** The measured 1.02822× result is far too slow to establish a
+credible path to the requested ≥20× compression. Cycle 2 had spent about nine minutes on an unfinished
+400k-image gradient with the old 0.0316228 budget. I stopped that process group, verified that the complete
+accepted step-175000 checkpoint and cursor survived, and restarted cycle 2 from that checkpoint. Its
+effective settings now request positive Σwdw 0.1 with an 8-million-weight cap. The 0.0316228 run selected
+2.50 million weights; a previous 0.1 full-gradient screen at step 161000 selected about 5.99 million,
+so the new cut is a roughly 2.4× larger *hypothesis*, subject to the current gradient and recovery.
+The existing 2,000-step recovery and absolute quality gate remain, with automatic retries at half and
+quarter budget if needed. No unaccepted cut or checkpoint was reused. The callback was rearmed for the new
+campaign PID; its earlier active-writer warning concerned this chat being open, while direct monitoring is
+active here.
+
 Cycle 3 accepted a 477,124-weight cut after a 400k-image gradient, a 0.005 budget and 3,000 recovery steps. Its endpoint at step 173000 has 1.01937× compression, 84.21% holdout top-1 and loss 0.65946. The final three paired loss gaps were +0.00360, +0.00329 and +0.00424. The old paired campaign began cycle 4 with a 100k gradient and was stopped before any new selection or cut. Its accepted step-173000 checkpoint was preserved by hard links.
 
 The 120-cycle fast trial is now collecting a fresh 400k-image gradient from that checkpoint. It starts with a positive budget of 0.0316228, a 3-million-weight cap, and 2,000 fine-tuning steps per cut. It checks plain holdout loss ≤0.675 and top-1 ≥83.5% at each of the last three evaluations, extends once by 1,000 steps on a miss, then retries with half the budget from the same accepted checkpoint and gradient. The existing emergency bounds are loss ≤0.70 and top-1 ≥82%. This exploratory absolute quality rule replaces a paired control at every cycle to test whether enough weights can be removed per GPU-hour for substantial compression. It is a change in experimental protocol made during the run, and the results should be labelled accordingly. The exact command and live record are in [fast campaign log](/mnt/d/efficient-nn-runs/fast_173k/launch.log) and [settings](/mnt/d/efficient-nn-runs/fast_173k/settings.json).

@@ -1,5 +1,17 @@
 # Experiment log
 
+## 2026-11-20 — Cycle 2 escalated after the operator challenged the pace
+
+At 15:27 Moscow time the accepted step-175000 checkpoint remained complete, but cycle 2 had
+spent about nine minutes collecting an unfinished gradient under the conservative 0.0316228
+settings. The process group was stopped before any selection or cut, and the campaign resumed
+from the accepted cursor. Cycle 2 now uses 400,000 training images, positive Σwdw budget 0.1,
+and an 8-million-weight cap. A previous full-gradient screen at step 161000 selected about
+5.99 million weights at 0.1, versus 2.50 million for the first fast cycle at 0.0316228.
+The current checkpoint may differ, and the actual selection and recovery are still unmeasured.
+The 2,000-step recovery, holdout quality gate and half-budget retries remain in force.
+[Live settings](/mnt/d/efficient-nn-runs/fast_173k/cycle_002/settings.json)
+
 ## 2026-11-20 — Fast cycle 1 accepted at 175000
 
 The exploratory fast campaign branched from accepted step 173000 (1.01937× compression). A fresh
