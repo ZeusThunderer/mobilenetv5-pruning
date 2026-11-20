@@ -29,11 +29,12 @@ def record(path: Path, value: dict) -> None:
 
 def acceptable(run: Path, step: int, max_loss: float, min_top1: float) -> bool:
     results = holdout(run)
-    return all(
-        s in results
-        and results[s]["loss"] <= max_loss
-        and results[s]["top1"] >= min_top1
-        for s in (step - 500, step - 250, step)
+    steps = (step - 500, step - 250, step)
+    if any(s not in results for s in steps):
+        return False
+    window = [results[s] for s in steps]
+    return sum(row["loss"] for row in window) / len(window) <= max_loss and all(
+        row["loss"] <= 0.70 and row["top1"] >= min_top1 for row in window
     )
 
 

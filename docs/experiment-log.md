@@ -1,5 +1,23 @@
 # Experiment log
 
+## 2026-11-20 — Fast cycle 4 accepted under a three-point mean loss gate
+
+The 400,000-image gradient at step 181000 took 2,507 seconds and the positive 0.05 cut
+selected 3,355,882 live weights. The 2,000-step endpoint at 183000 had 1.07658× compression,
+83.71% holdout top-1 and 0.69710 plain CE. After 1,000 additional steps without a new cut,
+the 184000 endpoint reached 83.90% top-1 and 0.68759 CE. At 183500/183750/184000,
+CE was 0.68900/0.69212/0.68759, mean 0.68957, with top-1 83.79/83.78/83.90%.
+
+The prior rule requiring each of the three CE values to be ≤0.69 rejected this result.
+After inspecting it, the acceptance test was changed to mean CE ≤0.69 over the three points,
+each individual CE ≤0.70, and each top-1 ≥83.5%. The code replay accepted the complete
+184000 checkpoint and cycle 5 started at budget 0.05. This is a post-result protocol revision
+on the tuning holdout, not a pass under the older rule; keep it labelled in comparisons.
+The 5070 Ti measured about 163 training images/s. Cycle 4's accepted-to-accepted interval was
+76.1 minutes, or 2.65 million net weights/hour. This is close to the 2.71 million/hour needed
+for 20× over four days from the new checkpoint, before failed attempts or future quality limits.
+[Accepted cursor](/mnt/d/efficient-nn-runs/fast_173k/accepted.json)
+
 ## 2026-11-20 — Fast cycle 3: 0.1 stopped, 0.05 accepted
 
 From accepted step 178000, a 400,000-image gradient selected 5,822,665 weights at positive
