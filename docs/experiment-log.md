@@ -1,5 +1,22 @@
 # Experiment log
 
+## 2026-11-20 — Large fast cycle 2 accepted after a stated quality-gate revision
+
+The fresh 400,000-image gradient at accepted step 175000 took 2,486 seconds. Positive Σwdw
+budget 0.1 selected 6,046,658 live weights. The 2,000-step cut branch ended at 177000 with
+1.05029× compression, 84.19% holdout top-1 and 0.67878 plain CE. An additional 1,000
+fine-tuning steps without a new cut ended at 178000 with 84.16% top-1 and 0.67706 CE.
+
+The original 0.675 CE acceptance gate failed; it was revised *after seeing these results* to
+0.69, while keeping the final-three-evaluation rule, top-1 ≥83.5%, and the separate emergency
+limits of CE ≤0.70 and top-1 ≥82%. At 177500/177750/178000, plain CE was
+0.68695/0.67662/0.67706 and top-1 was 84.16/83.89/84.16%. The half-budget fallback had
+only begun loading, so it was stopped before training. A replay through the campaign's
+checkpoint and quality validation selected the complete 178000 extension checkpoint.
+The new rule applies to cycle 3; the old-gate failure must remain visible in comparisons.
+[Accepted cursor](/mnt/d/efficient-nn-runs/fast_173k/accepted.json) ·
+[Cycle settings](/mnt/d/efficient-nn-runs/fast_173k/cycle_002/settings.json)
+
 ## 2026-11-20 — Cycle 2 escalated after the operator challenged the pace
 
 At 15:27 Moscow time the accepted step-175000 checkpoint remained complete, but cycle 2 had

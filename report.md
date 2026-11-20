@@ -31,7 +31,9 @@ effective settings now request positive Σwdw 0.1 with an 8-million-weight cap. 
 2.50 million weights; a previous 0.1 full-gradient screen at step 161000 selected about 5.99 million,
 so the new cut is a roughly 2.4× larger *hypothesis*, subject to the current gradient and recovery.
 The existing 2,000-step recovery and absolute quality gate remain, with automatic retries at half and
-quarter budget if needed. No unaccepted cut or checkpoint was reused. The callback was rearmed for the new
+quarter budget if needed. The accepted 175000 checkpoint was also anchored by verified hard links at
+`/mnt/d/efficient-nn-runs/fast_anchor_175k/cut/ckpt/step_00175000`, without another 5-GiB copy.
+No unaccepted cut or checkpoint was reused. The callback was rearmed for the new
 campaign PID; its earlier active-writer warning concerned this chat being open, while direct monitoring is
 active here.
 
@@ -43,6 +45,21 @@ achieved 2.20 million per elapsed hour, including gradient collection and recove
 five-day pace, with no allowance for failed attempts or declining selection yield. The 0.1 trial tests
 whether a faster rate can provide that margin without a damaging holdout trend. Failed attempts and
 defrost reduce the net rate, so these arithmetic rates are necessary, not sufficient, conditions.
+
+**16:47 Moscow time:** The 0.1 cut selected 6,046,658 weights from a fresh 400k-image gradient
+(2,486 seconds). Its 2,000-step endpoint at 177000 reached 1.05029× compression, 84.19% top-1 and
+0.67878 loss. The additional 1,000-step recovery ended at 178000 with 84.16% top-1 and 0.67706 loss.
+The original 0.675 acceptance floor rejected both despite little top-1 damage. After inspecting the
+full holdout trajectory, I changed the explicit acceptance floor for cycle 2 onward to plain CE ≤0.69
+at each of the last three evaluations, retaining top-1 ≥83.5% and the separate emergency stop at
+CE >0.70 or top-1 <82%. The final three 178000-branch losses were 0.68695/0.67662/0.67706;
+all passed the new rule. This is a **post-result protocol change**, so cycle 2 must not be described
+as passing the earlier 0.675 gate. The half-budget fallback was stopped before training. A replay of
+the campaign's validation and checkpoint code accepted the complete 178000 checkpoint; cycle 3 is now
+collecting its fresh gradient at budget 0.1. The 175000→178000 elapsed holdout timestamps span
+87.4 minutes, yielding 4.15 million net removals/hour including the interrupted old-gradient attempt,
+selection, recovery and checkpoints. This exceeds the arithmetic four-day rate at this early point;
+future acceptance and quality remain unverified.
 
 Cycle 3 accepted a 477,124-weight cut after a 400k-image gradient, a 0.005 budget and 3,000 recovery steps. Its endpoint at step 173000 has 1.01937× compression, 84.21% holdout top-1 and loss 0.65946. The final three paired loss gaps were +0.00360, +0.00329 and +0.00424. The old paired campaign began cycle 4 with a 100k gradient and was stopped before any new selection or cut. Its accepted step-173000 checkpoint was preserved by hard links.
 

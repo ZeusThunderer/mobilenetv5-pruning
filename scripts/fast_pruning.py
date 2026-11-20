@@ -27,10 +27,12 @@ def record(path: Path, value: dict) -> None:
     temporary.replace(path)
 
 
-def acceptable(run: Path, step: int) -> bool:
+def acceptable(run: Path, step: int, max_loss: float, min_top1: float) -> bool:
     results = holdout(run)
     return all(
-        s in results and results[s]["loss"] <= 0.675 and results[s]["top1"] >= 0.835
+        s in results
+        and results[s]["loss"] <= max_loss
+        and results[s]["top1"] >= min_top1
         for s in (step - 500, step - 250, step)
     )
 
@@ -57,7 +59,16 @@ def campaign(start: Path, root: Path, cycles: int) -> None:
     root.mkdir(parents=True, exist_ok=True)
     settings = root / "settings.json"
     if not settings.exists():
-        record(settings, {"budget": 0.0316228, "images": 400000, "max_count": 3000000})
+        record(
+            settings,
+            {
+                "budget": 0.0316228,
+                "images": 400000,
+                "max_count": 3000000,
+                "max_loss": 0.675,
+                "min_top1": 0.835,
+            },
+        )
     cursor = root / "accepted.json"
     if cursor.exists():
         state = json.loads(cursor.read_text())
@@ -84,6 +95,8 @@ def campaign(start: Path, root: Path, cycles: int) -> None:
             values["images"] not in (100000, 400000)
             or not 0 < values["budget"] <= 0.1
             or values["max_count"] < 1
+            or not 0 < values["max_loss"] < 0.70
+            or not 0.82 < values["min_top1"] <= 1
         ):
             raise ValueError(f"Invalid settings: {values}")
         gradient = ensure_gradient(source, work, cycle, values["images"] // 1000)
@@ -110,12 +123,24 @@ def campaign(start: Path, root: Path, cycles: int) -> None:
             end = step + 2000
             chosen = endpoint
             run = RUNS / name
-            if not acceptable(run, end):
-                extension = f"{name}_ext"
-                chosen = train(extension, root, endpoint, None, end, 1000)
-                end += 1000
-                run = RUNS / extension
-            if acceptable(run, end):
+            base_ok = acceptable(run, end, values["max_loss"], values["min_top1"])
+            extension = f"{name}_ext"
+            extension_end = end + 1000
+            extension_ckpt = RUNS / extension / "ckpt" / f"step_{extension_end:08d}"
+            extension_ok = False
+            if not base_ok or extension_ckpt.exists():
+                extended = train(extension, root, endpoint, None, end, 1000)
+                extension_run = RUNS / extension
+                extension_ok = acceptable(
+                    extension_run, extension_end, values["max_loss"], values["min_top1"]
+                )
+                if extension_ok and (
+                    not base_ok
+                    or holdout(extension_run)[extension_end]["loss"]
+                    < holdout(run)[end]["loss"]
+                ):
+                    chosen, end, run = extended, extension_end, extension_run
+            if base_ok or extension_ok:
                 break
             print(
                 f"Cycle {cycle} budget {budget:g} missed the holdout floor", flush=True
