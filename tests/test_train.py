@@ -297,6 +297,22 @@ def test_holdout_guard_at_initial_evaluation_checkpoints(packed, tmp_path, monke
     assert checkpoint.exists(tmp_path, 0) is not None
 
 
+def test_post_cut_initial_eval_measures_damage_before_guarding_recovery(packed, tmp_path, monkeypatch):
+    from sparsify.train import hooks
+
+    s, *_, lg = _make(packed, tmp_path)
+    result = {'loss': 0.703, 'top1': 0.84, 'top5': 0.96}
+    monkeypatch.setattr(hooks, 'evaluate', lambda *_a, **_kw: result)
+    fn = hooks.eval_hook(lg, {'holdout': list}, tmp_path, max_holdout_loss=0.70,
+                         min_holdout_top1=0.82, guard_at_start=False)
+    fn(s, track=False)
+    assert not s.stop
+    assert checkpoint.exists(tmp_path, 0) is None
+    fn(s)
+    assert s.stop
+    assert checkpoint.exists(tmp_path, 0) is not None
+
+
 def test_restart_configs_are_positive_only_one_shot():
     for name in ('control', 'cut_small', 'cut_large'):
         c = load(ROOT / f'configs/restart_{name}.yaml')

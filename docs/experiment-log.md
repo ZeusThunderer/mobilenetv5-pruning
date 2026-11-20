@@ -1,5 +1,25 @@
 # Experiment log
 
+## 2026-11-20 — Recovery guard fixed; online EMA screened
+
+Fast cycle 5 began from accepted step 184000. Its 400,000-image gradient selected 3,409,963
+weights at positive Σwdw 0.05. The immediate post-cut holdout had 84.04% top-1 and 0.70338
+plain CE. The old emergency bound stopped the branch *before a single recovery step* because
+the initial diagnostic evaluation also enforced the 0.70 training guard. A 0.025 fallback had
+only started loading and was stopped. The accepted checkpoint, gradient and named selection
+were retained. `train.guard_at_start=false` now allows a post-cut starting evaluation to
+measure damage while preserving nonfinite-value checks and all 250-step emergency guards.
+A fresh run name reuses the same selection exactly once. Its initial CE was 0.70327, but after
+500 training steps CE had fallen to 0.68264 with 83.84% top-1, confirming the previous
+pre-recovery stop was premature. The branch is still running; final acceptance is pending.
+
+On that same step-184000 checkpoint, the saved collector EMA was compared with the fresh
+400,000-image gradient. Positive-wdw cohorts had gradient sign agreement of 48.6% in the
+1e-8–1e-7 score decade (near the 0.05 selection threshold), 46.7% in 1e-7–1e-6, and
+42.7% in 1e-6–1e-5. This suggests the current EMA is unsuitable as a drop-in selector
+for frequent online cuts at this checkpoint; it does not evaluate a redesigned online
+collector. [Gradient comparison](/mnt/d/efficient-nn-runs/fast_173k/cycle_005/stats.json)
+
 ## 2026-11-20 — Fast cycle 4 accepted under a three-point mean loss gate
 
 The 400,000-image gradient at step 181000 took 2,507 seconds and the positive 0.05 cut

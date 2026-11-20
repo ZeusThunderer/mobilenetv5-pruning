@@ -39,13 +39,16 @@ def defrost_hook(logger):
 
 
 def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bool = False, patience: int = 0,
-              min_delta: float = 0.0, metric: str = "top1", max_holdout_loss=None, min_holdout_top1=None):
+              min_delta: float = 0.0, metric: str = "top1", max_holdout_loss=None, min_holdout_top1=None,
+              guard_at_start: bool = True):
     """Evaluate every split in `evals` (name → batches factory; the first one is the primary, normally holdout).
 
     Logs top-1/top-5/loss per split, `gap` = train10pc − holdout top-1, density. With `track=True` (periodic
     calls) it also keeps the best primary `metric` (`top1`: higher is better, `loss`: lower is better):
     `save_best` hard-links that step's checkpoint as `*_best`; `patience` > 0 stops training after that many evals
     without an improvement of `min_delta`.
+    `guard_at_start=False` records finite post-cut damage without stopping before recovery; periodic safety
+    limits and nonfinite-value checks remain active.
     """
     assert metric in ("top1", "loss"), metric
     primary = next(iter(evals))
@@ -63,12 +66,14 @@ def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bo
                        loss=res["holdout"]["loss"] - res["train10pc"]["loss"])
         logger.log(state.step, "sparsity", **density(state.prunables))
         holdout = res.get("holdout")
-        if holdout is not None and (
-            not math.isfinite(holdout["loss"])
-            or not math.isfinite(holdout["top1"])
-            or (max_holdout_loss is not None and holdout["loss"] > max_holdout_loss)
+        invalid = holdout is not None and (
+            not math.isfinite(holdout["loss"]) or not math.isfinite(holdout["top1"])
+        )
+        exceeded = holdout is not None and (
+            (max_holdout_loss is not None and holdout["loss"] > max_holdout_loss)
             or (min_holdout_top1 is not None and holdout["top1"] < min_holdout_top1)
-        ):
+        )
+        if holdout is not None and (invalid or ((track or guard_at_start) and exceeded)):
             state.stop = True
             logger.log(state.step, "safety_stop", loss=holdout["loss"], top1=holdout["top1"])
             print("safety stop: holdout limit crossed; checkpoint on exit", flush=True)
@@ -117,6 +122,7 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None) -> l
                                                   min_delta=getattr(t, "min_delta", 0.0),
                                                   max_holdout_loss=getattr(t, "max_holdout_loss", None),
                                                   min_holdout_top1=getattr(t, "min_holdout_top1", None),
+                                                  guard_at_start=getattr(t, "guard_at_start", True),
                                                   metric=getattr(t, "track", "top1")), 0, "eval"))
     hooks.append(Hook(c.train.ckpt_every, ckpt_hook(run_dir, c.train.keep_last), 0, "ckpt"))
     return hooks

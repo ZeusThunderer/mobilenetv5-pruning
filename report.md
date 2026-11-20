@@ -91,6 +91,22 @@ the 4–5-day arithmetic rate is now 2.71–2.17 million/hour. The observed rate
 requirement with no allowance for later quality failures. The gate is held fixed while cycle 5
 tests whether this pace continues.
 
+**Cycle 5 recovery fix:** A fresh 400k gradient at 184000 selected 3,409,963 weights for the
+0.05 cut. The immediate post-cut holdout was 84.04% top-1 and 0.70338 plain CE. The emergency
+loss bound 0.70 mistakenly stopped it before recovery began. The code now lets the initial
+diagnostic eval record finite damage while enforcing the emergency limits at every subsequent
+250-step evaluation. The identical source checkpoint, gradient and selection were reused under
+a new run name; after 500 steps loss fell from 0.70327 to 0.68264 and top-1 was 83.84%.
+Final acceptance remains pending. The incomplete 0.025 fallback was stopped without a new cut
+checkpoint. This fix changes how cut trials start; it does not loosen the during-recovery
+emergency or accepted-quality limits.
+
+The RTX 2070 compared the step-184000 collector EMA against the cycle-5 fresh 400k gradient
+at the same weights. Sign agreement in the positive-wdw cohort was 48.6% for |wdw| in
+[1e-8,1e-7), 46.7% in [1e-7,1e-6), and 42.7% in [1e-6,1e-5). The current EMA therefore has
+no demonstrated value as a substitute for a fresh gradient in frequent online cuts.
+The direct evidence is [stats.json](/mnt/d/efficient-nn-runs/fast_173k/cycle_005/stats.json).
+
 Cycle 3 accepted a 477,124-weight cut after a 400k-image gradient, a 0.005 budget and 3,000 recovery steps. Its endpoint at step 173000 has 1.01937× compression, 84.21% holdout top-1 and loss 0.65946. The final three paired loss gaps were +0.00360, +0.00329 and +0.00424. The old paired campaign began cycle 4 with a 100k gradient and was stopped before any new selection or cut. Its accepted step-173000 checkpoint was preserved by hard links.
 
 The 120-cycle fast trial is now collecting a fresh 400k-image gradient from that checkpoint. It starts with a positive budget of 0.0316228, a 3-million-weight cap, and 2,000 fine-tuning steps per cut. It checks plain holdout loss ≤0.675 and top-1 ≥83.5% at each of the last three evaluations, extends once by 1,000 steps on a miss, then retries with half the budget from the same accepted checkpoint and gradient. The existing emergency bounds are loss ≤0.70 and top-1 ≥82%. This exploratory absolute quality rule replaces a paired control at every cycle to test whether enough weights can be removed per GPU-hour for substantial compression. It is a change in experimental protocol made during the run, and the results should be labelled accordingly. The exact command and live record are in [fast campaign log](/mnt/d/efficient-nn-runs/fast_173k/launch.log) and [settings](/mnt/d/efficient-nn-runs/fast_173k/settings.json).

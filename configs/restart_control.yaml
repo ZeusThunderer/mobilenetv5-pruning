@@ -18,6 +18,7 @@ defrost:
 train:
   steps: 2000
   eval_at_start: true
+  guard_at_start: false  # measure post-cut damage; allow recovery before applying quality limits
   eval_every: 250
   ckpt_every: 1000
   keep_last: 3

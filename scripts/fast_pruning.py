@@ -98,6 +98,13 @@ def campaign(start: Path, root: Path, cycles: int) -> None:
             or values["max_count"] < 1
             or not 0 < values["max_loss"] < 0.70
             or not 0.82 < values["min_top1"] <= 1
+            or (
+                values.get("name_suffix")
+                and (
+                    not values["name_suffix"].startswith("_")
+                    or not values["name_suffix"][1:].isalnum()
+                )
+            )
         ):
             raise ValueError(f"Invalid settings: {values}")
         gradient = ensure_gradient(source, work, cycle, values["images"] // 1000)
@@ -113,7 +120,7 @@ def campaign(start: Path, root: Path, cycles: int) -> None:
                 values["max_count"],
                 images=values["images"],
             )
-            name = f"fast_c{cycle:03d}_a{attempt}"
+            name = f"fast_c{cycle:03d}_a{attempt}{values.get('name_suffix', '')}"
             try:
                 endpoint = train(name, root, source, selection, step, 2000)
             except RuntimeError as exc:
