@@ -58,3 +58,54 @@ def test_campaign_stops_before_next_cut_after_failed_gate(tmp_path, monkeypatch)
     assert len(trained) == 2
     assert not (args.out / "cycle_01/passed.json").exists()
     assert not (args.out / "cycle_02").exists()
+
+
+def test_gradient_coverage_and_source(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    validate = importlib.import_module("pruning_pilot").validate_gradient
+    source = tmp_path / "source"
+    record = {"ckpt": str(source), "n": 100000}
+    validate(source, record, 100000, 100000)
+    with pytest.raises(ValueError):
+        validate(source, record, 99999, 100000)
+    with pytest.raises(ValueError):
+        validate(tmp_path / "other", record, 100000, 100000)
+
+
+def test_live_extension_retry_and_rotation(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    live = importlib.import_module("live_pruning")
+    root = tmp_path / "campaign"
+    monkeypatch.setattr(live, "ROOT", root)
+    monkeypatch.setattr(live, "check_resources", lambda _: None)
+
+    def endpoint(run, step):
+        path = run / "ckpt" / str(step)
+        path.mkdir(parents=True, exist_ok=True)
+        (run / "metrics.jsonl").write_text(
+            json.dumps({"step": step, "compression": 20})
+        )
+        return path
+
+    monkeypatch.setattr(live, "FIRST", tmp_path / "first")
+    monkeypatch.setattr(live, "CONTROL", tmp_path / "control")
+    monkeypatch.setattr(live, "complete_checkpoint", endpoint)
+    monkeypatch.setattr(live, "ensure_gradient", lambda *args: tmp_path / "fresh.pt")
+    monkeypatch.setattr(
+        live, "run_script", lambda script, cmd, parent, grad, out, *args: out.touch()
+    )
+    monkeypatch.setattr(
+        live,
+        "train",
+        lambda name, parent, selection, end, steps: endpoint(root / name, end),
+    )
+    monkeypatch.setattr(live, "passed", lambda pair, end: "_1_cut" in str(pair[0]))
+    live.main()
+    state = json.loads((root / "accepted.json").read_text())
+    assert all(Path(p).exists() for p in state["pair"])
+    assert (tmp_path / "first/ckpt/168000").exists()
+    assert not (root / "live01_c001_0_ext_cut/ckpt").exists()
+    assert (
+        json.loads((root / "live01_c001_1/settings.json").read_text())["budget"]
+        == 0.005
+    )

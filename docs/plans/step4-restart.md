@@ -200,3 +200,9 @@ larger scale against a new sibling control initialized from the identical 164000
 The elevated compaction attempt failed with a VHDX-in-use DiskPart error after `fstrim`; its transcript
 does not establish a successful compact. Windows later reported 65.6 GiB free on C: for an unknown
 reason. All new artifacts remain on D:.
+
+## 20 November live pruning
+
+- [x] Start the 0.01 fallback cut directly from accepted step 166000 with the saved 400k gradient and reuse its completed sibling control.
+- [x] Queue paired evaluation, a 1,000-step recovery extension, one retry, and rotation of the continuation's superseded checkpoints.
+- [ ] Measure recovery at 168000 and, on acceptance, test the 100k-image refresh with the same budget.

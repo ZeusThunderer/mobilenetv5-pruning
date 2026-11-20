@@ -766,3 +766,5 @@ Prepared continuation from the paired 154000 checkpoints through four further cy
 and trains cut and no-new-cut control for 2000 steps. Limits are 0.70 CE / 82% top-1.
 The queue now diagnoses new safety stops before requesting an absent endpoint checkpoint.
 Paired-gate checks, real-checkpoint validation and ruff passed. Existing AGENTS.md/CLAUDE.md edits are preserved.
+
+On November 20 the main 0.0316228 repeat missed the paired CE limit at 167750 (+0.006916). The new live01_166k run branched from accepted 166000, selected 923,126 weights with positive sum 0.01 using the saved 400k gradient, and applied the mask once. The original main campaign control supplies matched evaluations. The continuation reads live01_campaign/settings.json on D: before each new cut.

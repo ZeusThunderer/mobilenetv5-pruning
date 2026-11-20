@@ -77,7 +77,14 @@ def require_resources():
         )
 
 
-def select(ckpt, dump_path, output, *, budget=1e-3, max_count=100000, floor=1e-8):
+def validate_gradient(ckpt, record, actual, expected):
+    if Path(record["ckpt"]).resolve() != Path(ckpt).resolve():
+        raise ValueError("Gradient checkpoint differs from selection source")
+    if actual != expected or record["n"] != expected:
+        raise ValueError("Gradient image count differs from requested count")
+
+
+def select(ckpt, dump_path, output, *, budget=1e-3, max_count=100000, floor=1e-8, images=400000):
     from diag import load_model, wdw_fns
 
     from sparsify.diagnostics.grads import load_dump
@@ -86,7 +93,8 @@ def select(ckpt, dump_path, output, *, budget=1e-3, max_count=100000, floor=1e-8
     device = "cuda:0"
     _, _, items, _ = load_model(ckpt, device, train=False, compile_=False)
     dump = load_dump(dump_path)
-    if dump["n"] != 400000 or len(items) != len(dump["sums"]):
+    validate_gradient(ckpt, json.loads(dump_path.with_suffix(".json").read_text()), dump["n"], images)
+    if len(items) != len(dump["sums"]):
         raise RuntimeError("Unexpected gradient coverage")
     eligible = [
         lambda it=it: (it.param.detach() != 0) & (it.group != "stem") for it in items
@@ -306,6 +314,7 @@ def main():
     choose.add_argument("output", type=Path)
     choose.add_argument("--budget", type=float, default=1e-3)
     choose.add_argument("--max-count", type=int, default=100000)
+    choose.add_argument("--images", type=int, default=400000)
     choose.add_argument("--floor", type=float, default=1e-8)
     args = parser.parse_args()
     if args.command == "queue":
@@ -320,6 +329,7 @@ def main():
             budget=args.budget,
             max_count=args.max_count,
             floor=args.floor,
+            images=args.images,
         )
 
 
