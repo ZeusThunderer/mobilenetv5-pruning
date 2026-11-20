@@ -6,7 +6,8 @@ Canonical development instructions for the primary ChatGPT/Codex agent.
 
 ITMO "Efficient NN" course project (supervisor V. Goloshchapov): extreme **unstructured pruning of
 MobileNetV5-300M on ImageNet** with the signed **wdw = w·dL/dw** criterion, masking and defrost.
-Python package name: `sparsify`. Time box: 2026-11-08 → ~11-22.
+Python package name: `sparsify`. The original planning window was 2026-11-08 → ~11-22. On 2026-11-20 the
+operator confirmed 4–5 more days for pruning, possibly 6–7; use measured rate against that current horizon.
 
 Read before non-trivial work:
 - `docs/work-plan.md`: current plan, phases, and the supervisor's rules (§1 overrides anything older).
@@ -200,8 +201,10 @@ user's actual request, including complaints that imply a correction. Keep the lo
 the main experiment runs.
 
 1. **Translate the request into an observable outcome.** Recheck the supervisor's verbatim answers, the current
-   plan, and any explicit user constraint. State the acceptance criterion and the next concrete action. Do not
-   substitute a plan, a status report, or a side experiment for an authorized launch or fix.
+   plan, and any explicit user constraint. State the acceptance criterion and the next concrete action. For a
+   timed numerical target such as 20x compression, calculate the required net removal per hour and compare it
+   with the observed rate; revise the schedule early when it misses. Do not substitute a plan, a status report,
+   or a side experiment for an authorized launch or fix.
 2. **Reconstruct the live state before changing it.** Read the latest logs, metrics, process tree, GPU use,
    checkpoints, configuration, Git status, and relevant code. Distinguish an active child process, startup or
    compilation, a slow stage, a clean exit, and a crash. Report the exact step and last valid artifact; do not

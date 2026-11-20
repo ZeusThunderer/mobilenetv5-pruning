@@ -4,6 +4,10 @@ Window: 2026-11-08 → ~2026-11-22. Revised 2026-11-09 after the supervisor's an
 `starters/supervisor-answers-2026-11-09.md`; questions we sent: `starters/supervisor-questions.md`).
 Lecture method summary: `research-brief.md`. Checklists: `plans/roadmap.md`, `plans/step1-infrastructure.md`.
 
+**Schedule update, 2026-11-20:** The operator confirmed 4–5 more days for pruning, with 6–7 days possible.
+The original November 22 dates below are historical planning dates; current pruning decisions use the
+confirmed 4–5-day window and the measured compression and quality trajectory. See `../report.md` for live status.
+
 **Status 2026-11-10.** Phase 0 (data + infrastructure) is done: ImageNet is packed, and the pipeline runs at
 161 img/s with 10 GiB GPU (`experiment-log.md`). Next is Phase 1, the baseline. Live status: `plans/roadmap.md`.
 

@@ -35,6 +35,15 @@ quarter budget if needed. No unaccepted cut or checkpoint was reused. The callba
 campaign PID; its earlier active-writer warning concerned this chat being open, while direct monitoring is
 active here.
 
+At the accepted 175000 checkpoint, 287.77 million eligible weights remain. To reach 20×, 14.79 million
+would remain, so another 272.97 million must be masked net. The operator confirmed 4–5 days are available,
+with 6–7 days possible. The required average net removals are 2.84 million/hour for four days,
+2.27 million/hour for five, 1.90 million/hour for six, or 1.62 million/hour for seven. Fast cycle 1
+achieved 2.20 million per elapsed hour, including gradient collection and recovery: just below the
+five-day pace, with no allowance for failed attempts or declining selection yield. The 0.1 trial tests
+whether a faster rate can provide that margin without a damaging holdout trend. Failed attempts and
+defrost reduce the net rate, so these arithmetic rates are necessary, not sufficient, conditions.
+
 Cycle 3 accepted a 477,124-weight cut after a 400k-image gradient, a 0.005 budget and 3,000 recovery steps. Its endpoint at step 173000 has 1.01937× compression, 84.21% holdout top-1 and loss 0.65946. The final three paired loss gaps were +0.00360, +0.00329 and +0.00424. The old paired campaign began cycle 4 with a 100k gradient and was stopped before any new selection or cut. Its accepted step-173000 checkpoint was preserved by hard links.
 
 The 120-cycle fast trial is now collecting a fresh 400k-image gradient from that checkpoint. It starts with a positive budget of 0.0316228, a 3-million-weight cap, and 2,000 fine-tuning steps per cut. It checks plain holdout loss ≤0.675 and top-1 ≥83.5% at each of the last three evaluations, extends once by 1,000 steps on a miss, then retries with half the budget from the same accepted checkpoint and gradient. The existing emergency bounds are loss ≤0.70 and top-1 ≥82%. This exploratory absolute quality rule replaces a paired control at every cycle to test whether enough weights can be removed per GPU-hour for substantial compression. It is a change in experimental protocol made during the run, and the results should be labelled accordingly. The exact command and live record are in [fast campaign log](/mnt/d/efficient-nn-runs/fast_173k/launch.log) and [settings](/mnt/d/efficient-nn-runs/fast_173k/settings.json).

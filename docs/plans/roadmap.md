@@ -6,6 +6,9 @@ milestones.
 
 Legend: `[x]` done · `[ ]` todo · `[~]` in progress · **(U)** = needs the user.
 
+Schedule note (2026-11-20): the operator confirmed 4–5 more pruning days, possibly 6–7. The dates in
+older phase headings are historical targets; use the live rate and quality record in `../../report.md`.
+
 ## 0. Setup — done 2026-11-09
 - [x] Repo skeleton, `pyproject.toml`, `uv sync` (torch 2.11+cu128, timm 1.0.31, scipy, tensorboard)
 - [x] `scripts/env.sh` (disk-backed caches), `scripts/check_env.py`, `CLAUDE.md`
