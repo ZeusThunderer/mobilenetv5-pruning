@@ -42,7 +42,11 @@ def train(
     name: str, root: Path, source: Path, selection: Path | None, step: int, steps: int
 ) -> Path:
     run_link(name, root)
-    return ensure_training(name, source, selection, step + steps, steps).resolve()
+    # A post-cut CE spike near 0.70 can recover by the 2k–3k endpoint. Keep
+    # the separate 0.69 acceptance rule; this bound only stops runaway trials.
+    return ensure_training(
+        name, source, selection, step + steps, steps, max_recovery_loss=0.72
+    ).resolve()
 
 
 def compression(run: Path, step: int) -> float:

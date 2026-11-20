@@ -134,7 +134,13 @@ def ensure_selection(
 
 
 def ensure_training(
-    name: str, source: Path, selection: Path | None, end: int, steps: int
+    name: str,
+    source: Path,
+    selection: Path | None,
+    end: int,
+    steps: int,
+    *,
+    max_recovery_loss: float = 0.70,
 ) -> Path:
     run = RUNS / name
     expected = run / "ckpt" / f"step_{end:08d}"
@@ -162,7 +168,7 @@ def ensure_training(
         "train.eval_every=250",
         f"train.ckpt_every={steps}",
         "train.keep_last=1",
-        "train.max_holdout_loss=0.70",
+        f"train.max_holdout_loss={max_recovery_loss}",
         "train.min_holdout_top1=0.82",
     )
     holdout(run)

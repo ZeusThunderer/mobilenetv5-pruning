@@ -1,5 +1,31 @@
 # MobileNetV5 pruning decision report · 20 November 2026
 
+**Cycle 6 accepted at 189000:** The 400k-image fresh gradient was followed by three
+positive-only cut trials from the accepted 186000 checkpoint. Budgets 0.05 and 0.025
+selected 3,363,748 and 1,958,417 weights, respectively, but both were stopped at
+the first 500-step evaluation by plain CE 0.70110 and 0.70156 against the 0.70
+emergency bound. Budget 0.0125 selected 1,086,161 weights. Its 2000-step endpoint
+missed the 83.5% top-1 gate by 0.02 percentage points, but the allowed 1000-step
+extension ended at **83.86% top-1, 0.67911 CE, 1.09448× compression**. The last three
+extension top-1 values were 83.92/83.61/83.86%, and the corresponding CE values
+were 0.68437/0.67624/0.67911; they pass the recorded acceptance rule. The accepted
+186000→189000 interval was 93.4 minutes for 1.09 million net removals, or only
+**0.70 million weights/hour**. About 255.5 million more must be removed for 20×:
+the necessary average from here is 2.66 million/hour over four days or 2.13 million/hour
+over five. This cycle is well below that pace.
+
+**Recovery-bound correction for cycle 7:** Both larger cycle-6 cuts exceeded the
+emergency CE bound by just 0.001–0.002 at step 500. Cycle 5 showed that an initially
+damaging cut can recover markedly within 500 steps, and the accepted cycle-6 small
+cut improved late in its extension. The fast trial now allows CE up to 0.72 during
+recovery while retaining the separate mean-of-three acceptance CE ≤0.69, individual
+CE ≤0.70 and top-1 ≥83.5%. This is a prospective change made after seeing cycle 6;
+those stopped larger cuts have **not** passed any endpoint test. Cycle 7 starts from
+the accepted 189000 checkpoint with budget 0.05 and automatic half/quarter retries.
+The existing 186000 checkpoint was anchored by hard links before cleanup. The new
+guarded run and callback were restarted after the code change; this interrupted an
+early, unfinished gradient pass but no accepted training or checkpoint.
+
 ## Faster pruning trial, 20 November, 14:08 Moscow time
 
 **15:16 Moscow time:** Fast cycle 1 accepted the complete step-175000 checkpoint at 1.02822× compression

@@ -879,3 +879,19 @@ The queue now diagnoses new safety stops before requesting an absent endpoint ch
 Paired-gate checks, real-checkpoint validation and ruff passed. Existing AGENTS.md/CLAUDE.md edits are preserved.
 
 On November 20 the main 0.0316228 repeat missed the paired CE limit at 167750 (+0.006916). The new live01_166k run branched from accepted 166000, selected 923,126 weights with positive sum 0.01 using the saved 400k gradient, and applied the mask once. The original main campaign control supplies matched evaluations. The continuation reads live01_campaign/settings.json on D: before each new cut.
+## 2026-11-20 — fast cycle 6 and recovery-bound test
+
+From accepted step 186000, the fresh 400k gradient selected 3,363,748 positive-wdw
+weights at budget 0.05 and 1,958,417 at 0.025. Both trials stopped at step 186500:
+holdout plain CE was 0.70110 and 0.70156 against the then-current 0.70 recovery
+guard. Neither trial reached a recovery endpoint. At 0.0125, 1,086,161 weights were
+selected; step 188000 missed top-1 acceptance (83.48%), but the 1000-step extension
+passed its last-three gate. Step 189000 was accepted at 1.09448×, 83.86% holdout
+top-1 and CE 0.67911. Net gain was 1.09M weights in 93.4 min, 0.70M/hour.
+
+The 0.70 CE recovery guard was broadened to 0.72 for the **next** fast cycle, while
+acceptance remains mean CE ≤0.69, each CE ≤0.70 and each top-1 ≥83.5% over the last
+three evaluations. The 0.05/0.025 cycle-6 trials remain failed early trials; the
+change tests whether transient loss spikes had rejected recoverable larger cuts.
+Cycle 7 starts at budget 0.05 from step 189000. The accepted 186000 checkpoint was
+anchored by hard links before normal campaign cleanup.
