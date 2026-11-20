@@ -53,7 +53,12 @@ def main():
         parent = list(map(Path, state["pair"]))
         start = state["step"]
         check_resources(ROOT)
-        for retry in (False, True):
+        retries = (
+            (True,)
+            if (ROOT / f"live01_c{cycle:03}_1/settings.json").exists()
+            else (False, True)
+        )
+        for retry in retries:
             tag = f"live01_c{cycle:03}_{int(retry)}"
             work = ROOT / tag
             work.mkdir(exist_ok=True)
@@ -101,12 +106,16 @@ def main():
                     )
                     selection.with_suffix(".tmp").replace(selection)
                 cut = train(tag + "_cut", parent[0], selection, end, 2000)
+                control_name = f"live01_c{cycle:03}_control"
+                if (
+                    retry
+                    and not (RUNS / control_name / "ckpt" / f"step_{end:08d}").exists()
+                ):
+                    control_name = tag + "_control"
                 control = (
                     complete_checkpoint(CONTROL, end).resolve()
                     if cycle == 1
-                    else train(
-                        f"live01_c{cycle:03}_control", parent[1], None, end, 2000
-                    )
+                    else train(control_name, parent[1], None, end, 2000)
                 )
                 pair = [cut, control]
             if not passed(pair, end):

@@ -109,3 +109,46 @@ def test_live_extension_retry_and_rotation(tmp_path, monkeypatch):
         json.loads((root / "live01_c001_1/settings.json").read_text())["budget"]
         == 0.005
     )
+
+
+def test_live_restart_resumes_retry_with_separate_control(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    live = importlib.import_module("live_pruning")
+    root = tmp_path / "campaign"
+    root.mkdir()
+    monkeypatch.setattr(live, "ROOT", root)
+    monkeypatch.setattr(live, "RUNS", tmp_path / "runs")
+    monkeypatch.setattr(live, "check_resources", lambda _: None)
+    (root / "settings.json").write_text('{"budget": 0.01, "images": 100000}')
+    (root / "accepted.json").write_text(
+        json.dumps(
+            {
+                "cycle": 2,
+                "step": 170000,
+                "pair": [str(tmp_path / "cut"), str(tmp_path / "control")],
+            }
+        )
+    )
+    work = root / "live01_c003_1"
+    work.mkdir()
+    first_attempt = root / "live01_c003_0"
+    first_attempt.mkdir()
+    (first_attempt / "settings.json").write_text('{"budget": 0.01, "images": 100000}')
+    (work / "settings.json").write_text('{"budget": 0.01, "images": 400000}')
+    (work / "selection.json").touch()
+    monkeypatch.setattr(live, "ensure_gradient", lambda *args: work / "grads/fresh.pt")
+    names = []
+
+    def train(name, source, selection, end, steps):
+        names.append(name)
+        run = root / name
+        checkpoint = run / "ckpt" / str(end)
+        checkpoint.mkdir(parents=True)
+        (run / "metrics.jsonl").write_text(json.dumps({"step": end, "compression": 20}))
+        return checkpoint
+
+    monkeypatch.setattr(live, "train", train)
+    monkeypatch.setattr(live, "passed", lambda pair, end: True)
+    live.main()
+    assert names == ["live01_c003_1_cut", "live01_c003_1_control"]
+    assert json.loads((root / "accepted.json").read_text())["cycle"] == 3
