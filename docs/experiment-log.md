@@ -1,5 +1,19 @@
 # Experiment log
 
+## 2026-11-20 — Fast cycle 3: 0.1 stopped, 0.05 accepted
+
+From accepted step 178000, a 400,000-image gradient selected 5,822,665 weights at positive
+Σwdw 0.1. The branch stopped at 179750 when holdout plain CE reached 0.70143, above the
+0.70 emergency bound. The automatic retry at 0.05 selected 3,523,618 weights from the same
+checkpoint and gradient. Its 2,000-step endpoint missed the last-three acceptance rule due
+to a 0.69762 CE spike at 179750. An additional 1,000 steps without a new cut ended at 181000.
+At 180500/180750/181000, CE was 0.68043/0.67475/0.68772 and top-1 was
+83.88/83.95/83.95%; the current ≤0.69 CE and ≥83.5% top-1 gate passed. Compression reached
+1.06359×. Cycle 4 is collecting its gradient with the initial budget reduced to 0.05, so it
+does not spend another branch on the just-failed 0.1 setting. The final CE margin is only
+0.00228, and sustained quality at this budget is unverified.
+[Accepted cursor](/mnt/d/efficient-nn-runs/fast_173k/accepted.json)
+
 ## 2026-11-20 — Large fast cycle 2 accepted after a stated quality-gate revision
 
 The fresh 400,000-image gradient at accepted step 175000 took 2,486 seconds. Positive Σwdw
