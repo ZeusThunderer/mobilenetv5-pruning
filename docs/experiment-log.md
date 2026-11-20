@@ -11,7 +11,12 @@ were retained. `train.guard_at_start=false` now allows a post-cut starting evalu
 measure damage while preserving nonfinite-value checks and all 250-step emergency guards.
 A fresh run name reuses the same selection exactly once. Its initial CE was 0.70327, but after
 500 training steps CE had fallen to 0.68264 with 83.84% top-1, confirming the previous
-pre-recovery stop was premature. The branch is still running; final acceptance is pending.
+pre-recovery stop was premature. The corrected branch completed 2,000 steps and passed the
+last-three gate at 185500/185750/186000: CE 0.67575/0.68104/0.68550 (mean 0.68076),
+top-1 83.62/83.92/83.61%. Compression reached 1.09011×, with 3,409,963 net removals.
+The accepted-to-accepted interval was 73.0 minutes, or 2.80 million weights/hour. Cycle 6
+started from this checkpoint at budget 0.05. The new endpoint has only 0.11 percentage points
+of top-1 headroom to the current 83.5% acceptance gate.
 
 On that same step-184000 checkpoint, the saved collector EMA was compared with the fresh
 400,000-image gradient. Positive-wdw cohorts had gradient sign agreement of 48.6% in the

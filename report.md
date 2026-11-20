@@ -107,6 +107,16 @@ at the same weights. Sign agreement in the positive-wdw cohort was 48.6% for |wd
 no demonstrated value as a substitute for a fresh gradient in frequent online cuts.
 The direct evidence is [stats.json](/mnt/d/efficient-nn-runs/fast_173k/cycle_005/stats.json).
 
+**Cycle 5 accepted at 186000:** The corrected trial recovered the 0.05 cut within 2,000 steps.
+Its last three holdout CE values were 0.67575/0.68104/0.68550 (mean 0.68076) and top-1 was
+83.62/83.92/83.61%. Compression reached 1.09011× after 3,409,963 net removals. The accepted
+184000→186000 interval was 73.0 minutes, or 2.80 million net weights/hour. At this point
+271.43 million weights remain, and 256.64 million more must be removed for 20×; the arithmetic
+4–5-day pace is 2.67–2.14 million/hour. The measured rate clears the four-day line narrowly,
+while the endpoint top-1 is only 0.11 percentage points above the fixed 83.5% gate. Cycle 6
+started with the unchanged 0.05 budget and the corrected startup guard; quality at its endpoint
+will decide whether the present cut size remains viable.
+
 Cycle 3 accepted a 477,124-weight cut after a 400k-image gradient, a 0.005 budget and 3,000 recovery steps. Its endpoint at step 173000 has 1.01937× compression, 84.21% holdout top-1 and loss 0.65946. The final three paired loss gaps were +0.00360, +0.00329 and +0.00424. The old paired campaign began cycle 4 with a 100k gradient and was stopped before any new selection or cut. Its accepted step-173000 checkpoint was preserved by hard links.
 
 The 120-cycle fast trial is now collecting a fresh 400k-image gradient from that checkpoint. It starts with a positive budget of 0.0316228, a 3-million-weight cap, and 2,000 fine-tuning steps per cut. It checks plain holdout loss ≤0.675 and top-1 ≥83.5% at each of the last three evaluations, extends once by 1,000 steps on a miss, then retries with half the budget from the same accepted checkpoint and gradient. The existing emergency bounds are loss ≤0.70 and top-1 ≥82%. This exploratory absolute quality rule replaces a paired control at every cycle to test whether enough weights can be removed per GPU-hour for substantial compression. It is a change in experimental protocol made during the run, and the results should be labelled accordingly. The exact command and live record are in [fast campaign log](/mnt/d/efficient-nn-runs/fast_173k/launch.log) and [settings](/mnt/d/efficient-nn-runs/fast_173k/settings.json).
