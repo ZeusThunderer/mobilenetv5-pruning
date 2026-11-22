@@ -31,6 +31,20 @@ branch after the staged branch stops and write the paired windows and next
 experiment to `comparison.json`. The original campaign cursor is preserved
 until the cadence result is known.
 
+All four scheduled cuts subsequently applied, for 3,322,557 new masked
+weights in total. At 190000 the staged branch measured 83.67% top-1 and
+0.70410 CE. The no-new-cut control at that step measured 83.88% and 0.69692.
+This is an intermediate point. The prespecified decision uses the windows
+at 191000 and 192000.
+
+If neither cut schedule passes against a qualifying control window, the
+local `efficient-nn-outliers-189k.service` waits for the comparison runner
+and tests equal-count positive-wdw cohorts on the RTX 2070. It uses the same
+189000 source and fresh gradient and excludes the largest 1% of live weights
+per tensor in the experimental cohort. The one-shot FP32 report goes to
+`/mnt/d/efficient-nn-runs/outliers_189k/holdout.json`. Any exported candidate
+still needs a recovery comparison before use in a campaign.
+
 Two obsolete step-165000 manual checkpoints were removed after confirming that
 both branches have complete step-166000 endpoints and that no downstream runs
 load the intermediate files. About 9.93 GiB was reclaimed on D:. The anchored

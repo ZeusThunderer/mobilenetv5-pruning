@@ -106,8 +106,14 @@ def cmd_grads(a) -> None:
     targets = sorted(a.snapshots)  # snapshots fire in order; named by the requested count (n may round up)
 
     def snap(n, sums, name=None):
-        p = grads.save_dump(dump_path(out, name or f"{a.name}@{targets.pop(0)}"), n, sums)
-        print(f"{p.name}: {n} images, {time.time() - t0:.0f} s", flush=True)
+        requested = targets.pop(0) if name is None else None
+        name = name if name is not None else f"{a.name}@{requested}"
+        p = grads.save_dump(dump_path(out, name), n, sums)
+        elapsed = time.time() - t0
+        print(f"{p.name}: {n} images, {elapsed:.0f} s", flush=True)
+        metadata = {k: v for k, v in vars(a).items() if k != "func"}
+        metadata.update(name=name, n=n, snapshot_target=requested, elapsed_seconds=elapsed)
+        write_json(p.with_suffix(".json"), metadata)
 
     if a.split == "holdout":  # eval mode, plain CE, eval transform: the holdout side of wdw(train) vs wdw(holdout)
         mm = MemmapImages(a.root, "holdout", cfg["aug"]["img_size"], cfg["aug"]["eval_crop_pct"])
@@ -130,7 +136,6 @@ def cmd_grads(a) -> None:
                             dropout_seed=a.dropout_seed, snapshots=a.snapshots, on_snapshot=snap,
                             train_mode=train_obj, amp=not a.fp32)
     snap(n, [p.grad for p in params], name=a.name)
-    write_json(out / "grads" / f"{a.name}.json", {k: v for k, v in vars(a).items() if k != "func"} | {"n": n})
 
 
 # ---------------------------------------------------------------------------------------------------- stats

@@ -40,6 +40,39 @@ branch from the regenerated cohort used by the four-cut branch.
   status record accessible after the initiating terminal closes. The job should
   retain a good checkpoint and surface a reason if quality or resources force a stop.
 
+### Checks for shorter gradient collection
+
+- [x] Save a JSON sidecar for each gradient snapshot. Record the source checkpoint,
+  nominal target, actual sample count and elapsed time. Verify that selection can
+  use the real count even when the snapshot rounds up to a batch boundary.
+- [ ] After establishing the cut cadence, collect both prefixes in one augmented
+  400k pass from the same accepted checkpoint using `--snapshots 100000 200000`.
+  Verify three dumps against their sidecars. At batch size 64 the expected
+  actual counts are 100032, 200000, and 400000.
+- [ ] Compare cohorts matched by the 400k selector's weight count on the same
+  full holdout. Use the 2070 for the FP32 smoothed-CE screen without starting
+  another training branch on that card. Record damage and elapsed gradient time.
+- [ ] Reproduce recovery with the shortest candidate that has comparable
+  one-shot damage. Apply the same guard and paired-window checks as the
+  400k baseline. Compare total accepted weights per hour, including retries,
+  before changing campaign defaults.
+
+### Conditional outlier screen
+
+- [x] Build and test the equal-count selector and reversible evaluation. The
+  standard cut must reproduce the historical count and score sum. The variant
+  excludes the largest 1% of live weights in each eligible tensor and fills
+  the same count with positive-wdw candidates.
+- [x] Queue the screen after the cadence runner exits. Launch it on the 2070
+  only if `comparison.json` calls for `screen_weight_outliers`.
+- [ ] Verify the report covers the full 10k-image holdout in FP32 and both arms
+  mask exactly 3,322,557 weights. Compare smoothed and plain CE, top-1 and the
+  fraction of candidates that changed. Record how many standard selections
+  the filter excludes in each tensor.
+- [ ] If the variant looks better on the screen, test recovery from the common
+  parent using its saved cohort and the matching control. Keep the accepted
+  191000 anchor and both recovery endpoints until the comparison is recorded.
+
 ### Unattended campaign launch and acceptance
 
 - [ ] Confirm the cadence unit has released the GPU and that the chosen method
@@ -74,6 +107,11 @@ systemd-run --user --unit=efficient-nn-fast-pruning \
   run. Normal operator pause uses `systemctl --user stop
   efficient-nn-fast-pruning`. When quality or resource limits end the service,
   verify the accepted cursor still has its complete checkpoint.
+- [ ] Verify the service remains available in the intended unattended host
+  state. On 22 November, Windows automatic sleep on AC was disabled (zero
+  standby timeout). The active Linux user showed `Linger=no`, so testing a
+  terminal detach covers the current logged-in session. A logout or reboot
+  requires a separate persistence check before promising recovery across it.
 
 **Paused at the operator’s request on 19 November.** The accepted restart is 164000. The cut extension reached 167000 and the historical control saved 166750. Use the [manual launch checklist](../manual-launch.md) for current decisions. Earlier proposals below record the experiment history.
 

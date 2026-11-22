@@ -1,5 +1,9 @@
 """Step 3 diagnostics on tiny tensors / a tiny CNN (CPU)."""
+import importlib
+import json
 import math
+from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 from torch import nn
@@ -46,6 +50,41 @@ def test_dump_roundtrip_mean(tmp_path):
     torch.testing.assert_close(grads.mean_grad(d, 0), sums[0] / 2)
     torch.testing.assert_close(grads.load_dump(tmp_path / "g.pt")["sums"][0], sums[0])  # file untouched
     assert d["n"] == 2 and not (tmp_path / "g.tmp").exists()
+
+
+def test_gradient_prefix_metadata_keeps_actual_count(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    diag = importlib.import_module("diag")
+    model = Tiny()
+    param = model.fc.weight
+    monkeypatch.setattr(
+        diag, "load_model",
+        lambda *a, **kw: (model, model, [SimpleNamespace(param=param)], {"aug": {}}),
+    )
+    monkeypatch.setattr(diag, "PackedImageNet", lambda *a: SimpleNamespace(labels=[0, 1]))
+    monkeypatch.setattr(diag, "autotune_headroom", lambda *a: None)
+    monkeypatch.setattr(diag, "GpuBatch", lambda *a, **kw: None)
+    monkeypatch.setattr(diag.grads, "list_loader", lambda *a, **kw: [])
+
+    def accumulate(*a, on_snapshot, **kw):
+        param.grad = torch.ones_like(param)
+        on_snapshot(8, [param.grad])
+        return 12
+
+    monkeypatch.setattr(diag.grads, "grad_sums", accumulate)
+    diag.cmd_grads(SimpleNamespace(
+        ckpt=str(tmp_path / "checkpoint"), out=str(tmp_path / "output"), fp32=True,
+        device="cpu", no_compile=True, snapshots=[7], name="fresh", split="train",
+        root=str(tmp_path), per_class=1, subset_seed=0, images=None, objective="train",
+        aug_seed=0, batch_size=4, workers=0, no_aug=False, smoothing=0.1, dropout_seed=0,
+    ))
+    out = tmp_path / "output" / "grads"
+    for name, actual, requested in (("fresh@7", 8, 7), ("fresh", 12, None)):
+        metadata = json.loads((out / f"{name}.json").read_text())
+        assert metadata["ckpt"] == str(tmp_path / "checkpoint")
+        assert metadata["snapshot_target"] == requested
+        assert metadata["n"] == grads.load_dump(out / f"{name}.pt")["n"] == actual
+        assert metadata["elapsed_seconds"] >= 0
 
 
 def test_shuffled_subset_and_list_sampler():
