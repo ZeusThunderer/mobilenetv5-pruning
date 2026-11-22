@@ -12,7 +12,12 @@ The equal-count FP32 holdout screen replaced 6,680 candidates by excluding the
 largest 1% of live weights per tensor. The variant improved smoothed CE by
 0.00085, plain CE by 0.00068 and top-1 by 0.03 percentage points relative to
 the standard immediate cut. This qualifies it for recovery testing against the
-saved control. The 2070 remains available to the operator. [Report](../report.md)
+saved control. The filtered branch subsequently missed the 2,000-step gates
+with mean CE 0.69729, minimum top-1 83.32% and all three CE gaps above 0.010.
+The 3,000-step control had also missed the absolute gate, so recovery stopped
+at the complete 191000 endpoint. The main campaign began cycle 8 from its
+accepted 191000 model at 02:24 Moscow time using budget 0.0125. The 2070 remains
+available to the operator. [Report](../report.md)
 
 ## 2026-11-20 — Recovery guard fixed; online EMA screened
 

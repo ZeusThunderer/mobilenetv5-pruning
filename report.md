@@ -62,6 +62,13 @@ checks. The remaining train10pc evaluations use the same saved weights, AMP and
 crop in eager mode. This avoids the cold compilation cost for one pass per
 endpoint. The primary decisions use the holdout measured during training.
 
+All six train10pc evaluations finished. The 2,000-step top-1 values were
+86.28%, 86.01% and 86.00% for control, one cut and four cuts respectively.
+At 3,000 steps they were 86.36%, 86.17% and 86.11%. Plain CE for the same
+endpoints was 0.59363/0.60292/0.60374 at 2,000 steps and
+0.60027/0.60694/0.61305 at 3,000 steps. The tagged one-cut checkpoint
+supplied the saved 2,000-step model.
+
 ### Excluding the largest live weights
 
 The FP32 screen evaluated all 10,000 holdout images. The filter excluded the
@@ -83,6 +90,33 @@ campaign checkpoint at 191000 remains the rollback point. The local continuation
 unit `efficient-nn-fast-pruning-23.service` waits on the GPU lock, reruns
 recovery only for a qualifying cohort, and continues cycle 8 at budget 0.0125
 if the variant fails recovery.
+
+The unit entered variant recovery at 01:52 Moscow time with the saved
+step-189000 control, the exact 3,322,557-weight cohort and the original recipe.
+The training log verified one application of the cohort and steady 163–165
+images/s. The first periodic holdout took 300 seconds. Subsequent checks fell
+to 19–37 seconds in the same process with the 2070 reserved for the operator.
+
+The filtered branch finished the qualifying 2,000-step window at 191000.
+It reached 1.10810×, mean CE 0.69729 and minimum top-1 83.32%. Its three
+paired CE gaps were +0.01118/+0.01291/+0.01010. Since the 3,000-step control
+window had also failed the absolute gate, recovery stopped after the complete
+191000 checkpoint. The decision is in
+`outlier_recovery_189k/decision.json` on D:. The latest accepted main model
+continues to be the original 191000 checkpoint at 1.09887×. The rejected
+variant's intermediate 190000 checkpoint had no downstream consumers and
+was removed after validating the 191000 endpoint, reclaiming another 4.96 GiB.
+
+### Main campaign cycle 8
+
+`efficient-nn-fast-pruning-191k.service` started at 02:24 Moscow time with the
+5070 Ti isolated by UUID. The live gradient process reads the latest accepted
+step-191000 checkpoint and collects 400,000 images with the original augmentation,
+smoothing and cycle-8 seeds. The same pass emits 100k and 200k prefix snapshots.
+The first attempt uses positive Σwdw 0.0125, maximum 8 million weights, mean
+plain CE ≤0.690 and top-1 ≥83.50% for the final three checks. The next two
+budgets on rejection are 0.00625 and 0.003125, reusing the full gradient.
+The campaign confirms the exact source and effective recipe before selection.
 
 ### Resume verification
 
