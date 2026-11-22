@@ -17,9 +17,10 @@ branch from the regenerated cohort used by the four-cut branch.
   checkpoints on D: for comparison.
 - [x] Add opt-in scheduled selections and verify the same final mask, exact
   checkpoint resume at a pending cut, and whole-selection validation on CPU.
-- [ ] Verify reconstruction of the 0.05 cohort against the historical count
-  (3,322,557) and positive wdw sum. Train the four-cut and one-cut branches on
-  the same selection, source and data stream through 3000 steps or an emergency stop.
+- [x] Verify reconstruction of the 0.05 cohort against the historical count
+  (3,322,557) and positive wdw sum. Verify the first cut in the four-cut branch.
+- [ ] Complete the four-cut and one-cut branches on the same selection, source
+  and data stream through 3000 steps or an emergency stop.
 - [ ] Compare the fixed absolute and paired holdout criteria at 2000 and 3000
   steps. Evaluate train10pc for the completed endpoints and record quality,
   net removals per hour, and the chosen follow-up in the report.

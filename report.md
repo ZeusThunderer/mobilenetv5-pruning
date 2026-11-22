@@ -23,6 +23,14 @@ For context, the historical large one-cut branch lagged these same steps by
 0.00718, 0.00911 and 0.01304 CE. The regenerated one-cut run will provide the
 comparison with the same candidate file as the staged run.
 
+The staged branch loaded step 189000 and applied the first 830,755-weight
+portion at 18:21 Moscow time. At 189250 it measured 83.60% top-1 and 0.68863
+CE, applied a second portion of 830,677 weights after that evaluation, then
+trained to 189300. The service will run the same-cohort one-cut
+branch after the staged branch stops and write the paired windows and next
+experiment to `comparison.json`. The original campaign cursor is preserved
+until the cadence result is known.
+
 Two obsolete step-165000 manual checkpoints were removed after confirming that
 both branches have complete step-166000 endpoints and that no downstream runs
 load the intermediate files. About 9.93 GiB was reclaimed on D:. The anchored
