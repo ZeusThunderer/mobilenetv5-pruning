@@ -16,13 +16,84 @@ read the complete model, optimizer and other training state from D:. The trainer
 then rebuilt compiled kernels before taking the remaining steps. Time spent in
 these stages is tracked separately from training throughput.
 
+A 256 MiB direct read of the same model file prefix measured 273 MB/s on D:
+and 499 MB/s from its temporary ext4 copy on C:. The initial copy from D: with
+a synchronized write took 24.1 seconds. These measurements characterize block
+I/O under the observed cache conditions. The next campaign uses D: for its
+checkpoints while the existing quality and restart checks are verified.
+
 The next measurements and campaign launch criteria are in the
 [Step 4 execution checklist](docs/plans/step4-restart.md). A one-pass gradient
 check will compare the 100k and 200k prefixes with the 400k result on the same
 10,000-image holdout, removing the same number of weights in each arm. The
 prefix becomes a recovery candidate if its smoothed and plain CE each rise by
-at most 0.001 and its top-1 drops by at most 0.20 pp against the full-gradient cut. Campaign
-settings can change after a recovery comparison at the same quality gates.
+at most 0.001 and its top-1 drops by at most 0.20 pp against the full-gradient
+cut. Campaign settings can change after a recovery comparison at the same
+quality gates.
+
+### Equal-count cadence result
+
+All three arms finished from the same step-189000 parent. Both cut arms
+removed 3,322,557 weights and reached 1.10810×. The cutoff remained mean
+plain CE ≤0.690, every top-1 ≥83.50%, and a paired CE gap at most 0.005 at
+each of the final three evaluations. Neither schedule qualified.
+
+| Recovery steps | Control mean CE / min top-1 | One cut mean CE / min top-1 | Four cuts mean CE / min top-1 |
+| ---: | ---: | ---: | ---: |
+| 2,000 | 0.68589 / 83.54% | 0.69725 / 83.58% | 0.69643 / 83.50% |
+| 3,000 | 0.69148 / 83.47% | 0.70098 / 83.29% | 0.70029 / 83.44% |
+
+The paired CE gaps at 2,000 steps were +0.01085/+0.00971/+0.01351 for the
+one cut and +0.00993/+0.01110/+0.01059 for four cuts. At 3,000 steps those
+gaps were +0.01206/+0.00950/+0.00697 and +0.00907/+0.00823/+0.00915.
+The no-cut control also missed the absolute gate at 3,000 steps. The trial
+contributed zero accepted weights removed. The next decision uses the equal-count
+outlier screen from the same parent before testing another large cut.
+
+The resumed trainer took about 17 minutes to log the remaining optimizer
+steps, including checkpoint loading and compilation. Its first resumed
+holdout took 689 seconds including cold forward compilation. The final
+step-192000 checkpoint took 72 seconds to save. The one-cut 2,000-step product
+survived rotation under its evaluation tag. Deleting the superseded 191997
+checkpoint reclaimed 4.96 GiB on D: after validating both retained endpoints.
+
+The 5070 Ti moved to the FP32 outlier screen before the supplementary train10pc
+checks. The remaining train10pc evaluations use the same saved weights, AMP and
+crop in eager mode. This avoids the cold compilation cost for one pass per
+endpoint. The primary decisions use the holdout measured during training.
+
+### Excluding the largest live weights
+
+The FP32 screen evaluated all 10,000 holdout images. The filter excluded the
+largest 1% of live weights in each eligible tensor and replaced 6,680 of the
+3,322,557 standard candidates (0.201%). The largest change was 401 weights in
+`blocks.3.1.attn.query.proj.weight`. Both arms used exactly the same cut count.
+
+| Cohort | Smoothed CE | Plain CE | Holdout top-1 |
+| --- | ---: | ---: | ---: |
+| Uncut at 189000 | 1.58387 | 0.67956 | 83.79% |
+| Standard positive wdw | 1.59061 | 0.71819 | 83.52% |
+| Largest 1% excluded | 1.58977 | 0.71751 | 83.55% |
+
+The filtered cut lowered smoothed CE by 0.00085 and plain CE by 0.00068
+relative to the standard cut. Its `Σwdw = 0.05003473`. This passed the screen
+criterion for a recovery trial against the saved control. The selection and
+per-tensor audit are in `/mnt/d/efficient-nn-runs/outliers_189k/`. The accepted
+campaign checkpoint at 191000 remains the rollback point. The local continuation
+unit `efficient-nn-fast-pruning-23.service` waits on the GPU lock, reruns
+recovery only for a qualifying cohort, and continues cycle 8 at budget 0.0125
+if the variant fails recovery.
+
+### Resume verification
+
+The real cadence branch resumed three optimizer steps from 191997 and saved a
+complete 192000 checkpoint. A separate disposable CPU branch tested abrupt
+interruption with the same checkpoint writer, loader and metric-trimming code.
+After SIGKILL, `efficient-nn-restart-proof-23.service` restarted once, restored
+step 101, archived the uncommitted step-102 metric and reached step 102. Model
+parameters, AdamW moments and the scheduler matched an uninterrupted reference
+exactly. Rotation kept one complete checkpoint. Automatic continuation after a
+new acceptance in the live campaign is still pending.
 
 ## 22 November pause and comparison
 

@@ -1,5 +1,19 @@
 # Experiment log
 
+## 2026-11-23 — Matched cutoff schedules missed recovery; outlier filter screened
+
+One cut and four cuts masked the same 3,322,557 weights from step 189000. Both
+reached 1.10810×. At the 2,000-step windows their mean plain CE was 0.69725
+and 0.69643, versus 0.68589 for the no-cut control. Neither passed the absolute
+and paired gates at 2,000 or 3,000 steps. The 3,000-step control also missed
+the absolute gate. The last accepted campaign model is step 191000 at 1.09887×.
+
+The equal-count FP32 holdout screen replaced 6,680 candidates by excluding the
+largest 1% of live weights per tensor. The variant improved smoothed CE by
+0.00085, plain CE by 0.00068 and top-1 by 0.03 percentage points relative to
+the standard immediate cut. This qualifies it for recovery testing against the
+saved control. The 2070 remains available to the operator. [Report](../report.md)
+
 ## 2026-11-20 — Recovery guard fixed; online EMA screened
 
 Fast cycle 5 began from accepted step 184000. Its 400,000-image gradient selected 3,409,963

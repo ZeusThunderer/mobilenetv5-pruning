@@ -29,14 +29,17 @@ branch from the regenerated cohort used by the four-cut branch.
   cuts removed 3,322,557 weights in total and retain the 2000/3000 checkpoints.
 - [x] Check the complete pause state at 191997 and preserve the one-cut 191000
   endpoint with hard links. Verify that the trainer resumes from 191997.
-- [ ] Complete the one-cut branch on the same selection, source and data stream
+- [x] Complete the one-cut branch on the same selection, source and data stream
   through 3000 steps or an emergency stop. The service started it after the
   staged branch exited. The two configs match on source and selection SHA-256.
-  Verify that the actual checkpoint rotation leaves the 2000-step evaluation
-  available under its tag.
-- [ ] Compare the fixed absolute and paired holdout criteria at 2000 and 3000
-  steps. Evaluate train10pc for the completed endpoints and record quality,
-  net removals per hour, and the chosen follow-up in the report.
+  The actual checkpoint rotation left the 2000-step endpoint under its tag.
+- [x] Compare the fixed absolute and paired holdout criteria at 2000 and 3000
+  steps. Neither cut schedule qualified. Record quality, accepted removals,
+  and the chosen follow-up in the report.
+- [ ] Evaluate train10pc for all six retained endpoints, including the tagged
+  one-cut 2000-step endpoint, and record those measurements.
+- [x] Confirm that the resumed one-cut branch has complete checkpoints at
+  191000 and 192000. Remove the superseded step 191997, reclaiming 4.96 GiB.
 - [x] Verify superseded manual checkpoints at step 165000 have no downstream
   consumers and that both manual step-166000 endpoints are complete. Remove
   the two superseded directories. This reclaimed 9.93 GiB on D:.
@@ -64,9 +67,12 @@ branch from the regenerated cohort used by the four-cut branch.
 - [ ] After establishing the cut cadence, collect both prefixes in one augmented
   400k pass from the same accepted checkpoint using `--snapshots 100000 200000`.
   Verify three dumps against their sidecars. At batch size 64 the expected
-  actual counts are 100032, 200000, and 400000.
+  actual counts are 100032, 200000, and 400000. For cycle 8, collect at the exact
+  accepted path at step 191000 with the campaign's subset, augmentation and
+  dropout seeds (28, 18 and 18). Use the fully validated 400k dump for cycle 8.
 - [ ] Compare cohorts matched by the 400k selector's weight count on the same
-  full holdout in FP32 on the 5070 Ti. Record damage and elapsed gradient time.
+  full holdout in FP32 on the 5070 Ti. Set the full-gradient sum budget to
+  0.0125 and cap the count at 8,000,000. Record damage and elapsed gradient time.
 - [ ] Reproduce recovery with the shortest candidate that has comparable
   one-shot damage. Apply the same guard and paired-window checks as the
   400k baseline. Compare total accepted weights per hour, including retries,
@@ -83,13 +89,16 @@ branch from the regenerated cohort used by the four-cut branch.
   remaining control window had already failed. The idle 2070 had 7024 MiB free
   with sufficient host memory, so the screen replaced its wait with a parallel
   run. Compare the 5070 Ti training speed before and during the screen.
-- [ ] Verify the report covers the full 10k-image holdout in FP32 and both arms
+- [x] Verify the report covers the full 10k-image holdout in FP32 and both arms
   mask exactly 3,322,557 weights. Compare smoothed and plain CE, top-1 and the
   fraction of candidates that changed. Record how many standard selections
   the filter excludes in each tensor.
-- [ ] If the variant looks better on the screen, test recovery from the common
-  parent using its saved cohort and the matching control. Keep the accepted
-  191000 anchor and both recovery endpoints until the comparison is recorded.
+- [ ] Test recovery of the variant if both CE measurements improve over the
+  equal-count standard cut and top-1 drops by at most 0.20 pp. Use its saved
+  cohort and the matching control. Keep the accepted 191000 anchor and both
+  recovery endpoints until the comparison is recorded. If the filter misses
+  the screen or recovery gate, continue cycle 8 at the last accepted budget
+  of 0.0125, reusing the full gradient collected in the prefix study.
 - [x] Add a single-cohort recovery mode that can reuse the measured control
   after checking its input configuration, complete checkpoints, and the
   three holdout rows in each window. This avoids repeating the same control
@@ -112,6 +121,7 @@ branch from the regenerated cohort used by the four-cut branch.
 ```bash
 systemd-run --user --unit=efficient-nn-fast-pruning \
   --working-directory=/home/timur/efficient-nn \
+  --setenv=CUDA_VISIBLE_DEVICES=GPU-2517c6d1-5f5f-8406-5f85-b290e239c548 \
   --property=Type=exec --property=Restart=on-failure \
   --property=RestartSec=120 --property=RestartPreventExitStatus='20 21' \
   --property=StartLimitIntervalSec=2h --property=StartLimitBurst=3 \
@@ -127,12 +137,15 @@ systemd-run --user --unit=efficient-nn-fast-pruning \
   efficient-nn-fast-pruning`. The campaign writes `status.json` at launch and
   exit, the accepted cursor at every commit, and each quality rejection separately.
   Use unit state to distinguish a live launch from a stale PID after a kill.
+- [x] Test a controlled interruption using a disposable CPU branch with the
+  real checkpoint save and resume code. After SIGKILL, systemd restarted once,
+  resumed step 101 and archived the uncommitted step-102 row. The recovered
+  model, AdamW state and scheduler matched the uninterrupted run exactly.
+  Checkpoint rotation retained the single complete step-102 checkpoint.
 - [ ] Reattach from another terminal and verify a new accepted cycle followed by
-  training or gradient steps in its successor. Test a controlled interruption
-  against a disposable branch before attempting any interruption of the main
-  run. Normal operator pause uses `systemctl --user stop
-  efficient-nn-fast-pruning`. When quality or resource limits end the service,
-  verify the accepted cursor still has its complete checkpoint.
+  training or gradient steps in its successor. Normal operator pause uses `systemctl --user stop
+  efficient-nn-fast-pruning-23`. When quality or resource limits end the
+  service, verify the accepted cursor still has its complete checkpoint.
 - [x] Verify systemd's restart policy on a disposable process with no GPU or
   checkpoint access. A SIGKILL caused one restart. Exit 20 on the second
   invocation ended the unit with no further restart. The five-minute stop
