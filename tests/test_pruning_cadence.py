@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from pruning_cadence import compare
+from pruning_cadence import compare, next_experiment
 
 
 @pytest.mark.parametrize(
@@ -30,3 +30,20 @@ def test_cadence_requires_both_holdout_gates(losses, expected):
     assert result["passed"] == all(expected)
     del cut[190750]
     assert compare(cut, control, 191000) == {"complete": False, "passed": False}
+
+
+def test_next_experiment_uses_comparable_passing_window():
+    rate = "accepted_weights_per_hour_including_2488s_gradient"
+    result = {
+        "control": {"2000": {"passed": False}, "3000": {"passed": False}},
+        "staged": {"endpoints": {"2000": {rate: 3e6}, "3000": {rate: 2e6}}},
+        "once": {"endpoints": {"3000": {rate: None}}},
+    }
+    assert next_experiment(result) == "retune_control"
+    result["control"]["3000"]["passed"] = True
+    assert next_experiment(result) == "repeat_staged_from_accepted_checkpoint"
+    result["once"]["endpoints"]["3000"][rate] = 2.1e6
+    assert next_experiment(result) == "repeat_once_from_accepted_checkpoint"
+    result["staged"]["endpoints"]["3000"][rate] = None
+    result["once"]["endpoints"]["3000"][rate] = None
+    assert next_experiment(result) == "screen_weight_outliers"

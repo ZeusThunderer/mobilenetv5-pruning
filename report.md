@@ -3,15 +3,25 @@
 **Work resumed on 22 November.** The control with the existing mask was launched
 from the anchored step 189000 checkpoint. Its initial holdout measured 83.82%
 top-1 and 0.67976 CE, and training reached 189100 on the RTX 5070 Ti. A local
-systemd unit `efficient-nn-cadence-189k-run.service` waits for the live control
-process to exit. It then validates the completed control before it runs the
-four-cut and one-cut branches. The saved 400k-image gradient yielded 3,322,557
+systemd unit `efficient-nn-cadence-189k-run.service` validates the completed
+control before it runs the four-cut and one-cut branches. The original service
+start could not find `nvidia-smi` in its shell. The project environment now
+adds the WSL GPU tool directory when needed. The saved 400k-image gradient yielded 3,322,557
 candidates with total positive wdw 0.04999998886. The original list was rotated,
 so a fresh one-cut branch will use the exact same reconstructed list as the
 four-cut branch. The trial stores logs and checkpoints in
 `/mnt/d/efficient-nn-runs/cadence_189k`. Compare each branch with the control
 at 2000 and 3000 recovery steps using the fixed absolute and paired gates.
 The primary campaign's latest accepted checkpoint remains step 191000.
+
+At 2000 steps the completed control window passed the absolute gate. Plain CE
+was 0.68868, 0.68481 and 0.68420, and top-1 was 83.90%, 83.54% and 83.93%.
+The 3000-step control window missed the absolute gate with mean CE 0.69148
+and minimum top-1 83.47%. Both control checkpoints were verified at 191000
+and 192000.
+For context, the historical large one-cut branch lagged these same steps by
+0.00718, 0.00911 and 0.01304 CE. The regenerated one-cut run will provide the
+comparison with the same candidate file as the staged run.
 
 Two obsolete step-165000 manual checkpoints were removed after confirming that
 both branches have complete step-166000 endpoints and that no downstream runs

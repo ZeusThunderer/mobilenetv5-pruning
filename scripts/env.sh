@@ -10,5 +10,9 @@ export HF_XET_CACHE="$HF_HOME/xet"
 export TORCH_HOME="$HOME/.cache/torch-disk"
 export TRITON_CACHE_DIR="$HOME/.cache/triton-disk"
 export TORCHINDUCTOR_CACHE_DIR="$HOME/.cache/inductor-disk"
+# A WSL user service may start without the interactive shell's GPU tool path.
+if [ -x /usr/lib/wsl/lib/nvidia-smi ] && ! command -v nvidia-smi >/dev/null; then
+    export PATH="$PATH:/usr/lib/wsl/lib"
+fi
 # Less CUDA allocator fragmentation between train steps and evals (works under WSL, checked 2026-11-10)
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True

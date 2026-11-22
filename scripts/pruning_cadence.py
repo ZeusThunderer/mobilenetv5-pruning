@@ -183,6 +183,21 @@ def selection_info(selection):
     return info
 
 
+def next_experiment(result):
+    if not any(window["passed"] for window in result["control"].values()):
+        return "retune_control"
+    choices = []
+    for label in ("staged", "once"):
+        for offset, stats in result[label]["endpoints"].items():
+            rate = stats["accepted_weights_per_hour_including_2488s_gradient"]
+            if rate is not None and result["control"][offset]["passed"]:
+                choices.append((rate, int(offset), label))
+    if not choices:
+        return "screen_weight_outliers"
+    _, _, label = max(choices)
+    return f"repeat_{label}_from_accepted_checkpoint"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--source", type=Path, required=True)
@@ -235,6 +250,8 @@ def main():
             "endpoints": endpoint_stats(branch, start, windows, args.expected_count),
         }
         record(root / "comparison.json", result)
+    result["next_experiment"] = next_experiment(result)
+    record(root / "comparison.json", result)
     result["train10pc"] = {}
     for name in (control_name, result["staged"]["run"], result["once"]["run"]):
         result["train10pc"][name] = evaluate_train_subset(RUNS / name, start)
