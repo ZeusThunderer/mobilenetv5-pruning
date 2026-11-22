@@ -84,13 +84,15 @@ def validate_gradient(ckpt, record, actual, expected):
         raise ValueError("Gradient image count differs from requested count")
 
 
-def select(ckpt, dump_path, output, *, budget=1e-3, max_count=100000, floor=1e-8, images=400000):
+def select(
+    ckpt, dump_path, output, *, budget=1e-3, max_count=100000, floor=1e-8,
+    images=400000, device="cuda:0", save_wdw=False,
+):
     from diag import load_model, wdw_fns
 
     from sparsify.diagnostics.grads import load_dump
     from sparsify.pruning.select import select_budget
 
-    device = "cuda:0"
     _, _, items, _ = load_model(ckpt, device, train=False, compile_=False)
     dump = load_dump(dump_path)
     validate_gradient(ckpt, json.loads(dump_path.with_suffix(".json").read_text()), dump["n"], images)
@@ -104,13 +106,19 @@ def select(ckpt, dump_path, output, *, budget=1e-3, max_count=100000, floor=1e-8
         scores, eligible, budget=budget, floor=floor, max_count=max_count
     )
     weights = []
-    for item, mask in zip(items, masks, strict=True):
+    for item, mask, score in zip(items, masks, scores, strict=True):
         indices = mask.flatten().nonzero().flatten()
         values = item.param.detach().reshape(-1)[indices].tolist()
+        start = len(weights)
         weights.extend(
             {"name": item.name, "index": i, "value": v}
             for i, v in zip(indices.tolist(), values, strict=True)
         )
+        if save_wdw and indices.numel():
+            for row, wdw in zip(
+                weights[start:], score().reshape(-1)[indices].tolist(), strict=True
+            ):
+                row["wdw"] = wdw
     if not weights or len(weights) != info["n"]:
         raise RuntimeError("Empty or inconsistent pilot selection")
     output.write_text(
@@ -316,6 +324,8 @@ def main():
     choose.add_argument("--max-count", type=int, default=100000)
     choose.add_argument("--images", type=int, default=400000)
     choose.add_argument("--floor", type=float, default=1e-8)
+    choose.add_argument("--device", default="cuda:0")
+    choose.add_argument("--save-wdw", action="store_true", help="Store scores for cut scheduling")
     args = parser.parse_args()
     if args.command == "queue":
         pilot(args.after_pid)
@@ -330,6 +340,8 @@ def main():
             max_count=args.max_count,
             floor=args.floor,
             images=args.images,
+            device=args.device,
+            save_wdw=args.save_wdw,
         )
 
 

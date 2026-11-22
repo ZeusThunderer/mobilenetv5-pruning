@@ -4,8 +4,11 @@ import importlib
 import json
 from pathlib import Path
 
+import pytest
 
-def test_fast_campaign_reuses_gradient_and_accepts_smaller_cut(tmp_path, monkeypatch):
+
+@pytest.fixture
+def campaign_files(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     fast = importlib.import_module("fast_pruning")
     run_root = tmp_path / "runs"
@@ -16,31 +19,35 @@ def test_fast_campaign_reuses_gradient_and_accepts_smaller_cut(tmp_path, monkeyp
     source.mkdir()
     (source / "meta.json").write_text('{"step": 170000}')
     root = tmp_path / "campaign"
-    gradient = root / "cycle_001/grads/fresh.pt"
 
-    def fresh(*args):
-        gradient.parent.mkdir(parents=True)
+    def fresh(source, work, cycle, per_class):
+        gradient = work / "grads/fresh.pt"
+        gradient.parent.mkdir(parents=True, exist_ok=True)
         gradient.touch()
         return gradient
 
     budgets = []
+    recoveries = {}
+    training_calls = []
 
     def select(source, gradient, work, budget, count, *, images):
-        assert work.is_dir()
         budgets.append((budget, images))
         path = work / "selection.json"
         path.touch()
         return path
 
     def train(name, root, source, selection, step, steps):
+        training_calls.append((name, source))
+        loss = recoveries.get(name, 0.66)
+        if isinstance(loss, Exception):
+            raise loss
         run = root / name
         run.mkdir(exist_ok=True)
         link = run_root / name
         if not link.exists():
             link.symlink_to(run)
-        endpoint = run / "ckpt" / str(step + steps)
-        endpoint.mkdir(parents=True)
-        loss = 0.68 if name.startswith("fast_c001_a0") else 0.66
+        endpoint = run / "ckpt" / f"step_{step + steps:08d}"
+        endpoint.mkdir(parents=True, exist_ok=True)
         rows = [
             {"step": s, "kind": "holdout", "loss": loss, "top1": 0.84}
             for s in (step + steps - 500, step + steps - 250, step + steps)
@@ -52,9 +59,153 @@ def test_fast_campaign_reuses_gradient_and_accepts_smaller_cut(tmp_path, monkeyp
     monkeypatch.setattr(fast, "ensure_gradient", fresh)
     monkeypatch.setattr(fast, "ensure_selection", select)
     monkeypatch.setattr(fast, "train", train)
+    return fast, source, root, budgets, recoveries, training_calls
+
+
+def test_fast_campaign_reuses_gradient_and_accepts_smaller_cut(campaign_files):
+    fast, source, root, budgets, recoveries, _ = campaign_files
+    recoveries.update(fast_c001_a0=0.68, fast_c001_a0_ext=0.68)
     fast.campaign(source, root, 1)
     accepted = json.loads((root / "accepted.json").read_text())
     assert accepted["budget"] == 0.0316228 / 2
     assert budgets == [(0.0316228, 400000), (0.0316228 / 2, 400000)]
     assert Path(accepted["checkpoint"]).exists()
     assert not (root / "fast_c001_a0/ckpt").exists()
+
+
+def save_settings(path, budget, images=400000):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "budget": budget,
+                "images": images,
+                "max_count": 3000000,
+                "max_loss": 0.675,
+                "min_top1": 0.835,
+            }
+        )
+    )
+
+
+def seed_legacy_cursor(source, root):
+    save_settings(root / "settings.json", 0.05)
+    save_settings(root / "cycle_007/settings.json", 0.05)
+    (root / "accepted.json").write_text(
+        json.dumps(
+            {
+                "initial": str(source),
+                "cycle": 7,
+                "step": 170000,
+                "checkpoint": str(source),
+                "budget": 0.0125,
+                "compression": 1.1,
+            }
+        )
+    )
+
+
+@pytest.mark.parametrize("has_started", [False, True])
+def test_fast_campaign_migrates_only_unstarted_legacy_settings(
+    campaign_files, has_started
+):
+    fast, source, root, budgets, _, _ = campaign_files
+    seed_legacy_cursor(source, root)
+    work = root / "cycle_008"
+    save_settings(work / "settings.json", 0.05)
+    if has_started:
+        (work / "attempt_0").mkdir()
+
+    fast.campaign(source, root, 8)
+
+    expected_budget = 0.05 if has_started else 0.0125
+    assert budgets == [(expected_budget, 400000)]
+    assert json.loads((work / "settings.json").read_text())["budget"] == expected_budget
+    assert json.loads((root / "settings.json").read_text())["budget"] == 0.05
+
+
+def test_fast_campaign_raises_by_half_after_two_first_attempt_acceptances(
+    campaign_files,
+):
+    fast, source, root, budgets, _, _ = campaign_files
+    seed_legacy_cursor(source, root)
+
+    fast.campaign(source, root, 12)
+
+    assert [budget for budget, _ in budgets] == pytest.approx(
+        [0.0125, 0.0125, 0.01875, 0.01875, 0.028125]
+    )
+
+
+def test_fast_campaign_tries_capped_raise_then_falls_back_after_extension_stop(
+    campaign_files,
+):
+    fast, source, root, budgets, recoveries, calls = campaign_files
+    save_settings(root / "settings.json", 0.08)
+    recoveries.update(
+        fast_c003_a0=0.68,
+        fast_c003_a0_ext=RuntimeError("fast_c003_a0_ext: safety stop recorded"),
+    )
+    fast.campaign(source, root, 2)
+    parent = json.loads((root / "accepted.json").read_text())["checkpoint"]
+
+    fast.campaign(source, root, 4)
+
+    assert budgets == [
+        (0.08, 400000),
+        (0.08, 400000),
+        (0.1, 400000),
+        (0.08, 400000),
+        (0.08, 400000),
+    ]
+    assert ("fast_c003_a1", Path(parent)) in calls
+    decision = json.loads((root / "cycle_003/attempt_0/result.json").read_text())
+    assert decision["reason"] == "extension_safety_stop"
+    accepted = json.loads((root / "accepted.json").read_text())
+    assert accepted["cycle"] == 4
+    assert Path(accepted["checkpoint"]).is_dir()
+
+
+def test_fast_campaign_restarts_from_recorded_rejection_and_applies_next_operator_budget(
+    campaign_files,
+):
+    fast, source, root, budgets, recoveries, calls = campaign_files
+    recoveries.update(
+        fast_c001_a0=RuntimeError("fast_c001_a0: safety stop recorded"),
+        fast_c001_a1=RuntimeError("interrupted during retry"),
+    )
+    with pytest.raises(RuntimeError, match="interrupted during retry"):
+        fast.campaign(source, root, 1)
+    assert not (root / "accepted.json").exists()
+    save_settings(root / "settings.json", 0.025, images=100000)
+    del recoveries["fast_c001_a1"]
+
+    fast.campaign(source, root, 3)
+
+    assert budgets == [
+        (0.0316228, 400000),
+        (0.0158114, 400000),
+        (0.0158114, 400000),
+        (0.025, 100000),
+        (0.025, 100000),
+    ]
+    assert calls.count(("fast_c001_a0", source)) == 1
+    assert json.loads((root / "cycle_002/settings.json").read_text())["budget"] == 0.025
+
+
+def test_fast_campaign_exhaustion_retains_accepted_cursor(campaign_files):
+    fast, source, root, budgets, recoveries, _ = campaign_files
+    seed_legacy_cursor(source, root)
+    before = (root / "accepted.json").read_text()
+    for attempt in range(3):
+        recoveries[f"fast_c008_a{attempt}"] = RuntimeError("safety stop recorded")
+
+    with pytest.raises(RuntimeError, match="failed three budgets"):
+        fast.campaign(source, root, 8)
+
+    assert budgets == [(0.0125, 400000), (0.00625, 400000), (0.003125, 400000)]
+    assert (root / "accepted.json").read_text() == before
+    assert source.is_dir()
+    assert fast.run_campaign(source, root, 8) == 20
+    assert json.loads((root / "status.json").read_text())["state"] == "quality_stop"
+    assert budgets == [(0.0125, 400000), (0.00625, 400000), (0.003125, 400000)]

@@ -72,6 +72,209 @@ def test_gradient_coverage_and_source(tmp_path, monkeypatch):
         validate(tmp_path / "other", record, 100000, 100000)
 
 
+@pytest.fixture
+def runner(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    campaign = importlib.import_module("pruning_campaign")
+    monkeypatch.setattr(campaign, "RUNS", tmp_path / "runs")
+    campaign.RUNS.mkdir()
+    return campaign
+
+
+def test_gradient_restart_discards_only_staged_partial_output(
+    tmp_path, monkeypatch, runner
+):
+    source, work = tmp_path / "source", tmp_path / "cycle"
+    work.mkdir()
+    call_count = 0
+
+    def produce(script, command, *args):
+        nonlocal call_count
+        call_count += 1
+        out = args[args.index("--out") + 1] / "grads"
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "fresh.pt").write_bytes(b"staged gradients")
+        if call_count == 1:
+            (out / "fresh.json").write_text('{"ckpt":')
+            raise InterruptedError("gradient interrupted")
+        (out / "fresh.json").write_text(json.dumps({"ckpt": str(source), "n": 100000}))
+
+    monkeypatch.setattr(runner, "run_script", produce)
+    with pytest.raises(InterruptedError, match="gradient interrupted"):
+        runner.ensure_gradient(source, work, 1, 100)
+    assert not (work / "grads").exists()
+
+    gradient = runner.ensure_gradient(source, work, 1, 100)
+    assert gradient == work / "grads/fresh.pt"
+    assert gradient.read_bytes() == b"staged gradients"
+    assert runner.ensure_gradient(source, work, 1, 100) == gradient
+    assert call_count == 2
+
+
+def test_selection_restart_ignores_staged_partial_json(tmp_path, monkeypatch, runner):
+    work = tmp_path / "attempt"
+    work.mkdir()
+    info = {"requested_budget": 0.01, "max_count": 10, "floor": 1e-8, "n": 1}
+    row = {"name": "conv.weight", "index": 1, "value": 0.01}
+    call_count = 0
+
+    def produce(script, command, source, gradient, output, *args):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            output.write_text('{"info":')
+            raise InterruptedError("selection interrupted")
+        output.write_text(json.dumps({"info": info, "weights": [row]}))
+
+    monkeypatch.setattr(runner, "run_script", produce)
+    args = (tmp_path / "source", tmp_path / "fresh.pt", work, 0.01, 10)
+    with pytest.raises(InterruptedError, match="selection interrupted"):
+        runner.ensure_selection(*args)
+    assert not (work / "selection.json").exists()
+
+    selection = runner.ensure_selection(*args)
+    assert selection == work / "selection.json"
+    assert json.loads(selection.read_text())["weights"] == [row]
+    assert runner.ensure_selection(*args) == selection
+    assert call_count == 2
+
+
+def holdout_training_config(run, source, selection):
+    return {
+        "run": run.name,
+        "device": "cuda:0",
+        "init": {"ckpt": str(source), "selection": str(selection), "damage": None},
+        "train": {
+            "steps": 2000,
+            "eval_every": 250,
+            "ckpt_every": 2000,
+            "keep_last": 1,
+            "max_holdout_loss": 0.7,
+            "min_holdout_top1": 0.82,
+        },
+    }
+
+
+def save_checkpoint(run, step):
+    path = run / f"ckpt/step_{step:08d}"
+    path.mkdir(parents=True)
+    for component in ("model", "optimizer", "collector", "scheduler", "halt"):
+        (path / f"{component}.pt").touch()
+    (path / "meta.json").write_text(json.dumps({"step": step}))
+    return path
+
+
+def test_training_archives_same_inputs_after_interruption_before_checkpoint(
+    tmp_path,
+    monkeypatch,
+    runner,
+):
+    root = tmp_path / "campaign"
+    run = runner.run_link("cut", root)
+    source = tmp_path / "parent"
+    selection = tmp_path / "selection.json"
+    config = holdout_training_config(run, source, selection)
+    metrics = json.dumps({"kind": "init", "step": 170000, "ckpt": str(source)})
+    (run / "config.json").write_text(json.dumps(config))
+    (run / "metrics.jsonl").write_text(metrics)
+    (run / "tb").mkdir()
+    (run / "tb/old-events").write_text("archived")
+    endpoint = run / "ckpt/step_00172000"
+
+    def train(script, *args):
+        assert "--resume" not in args
+        assert args[args.index("--init") + 1] == source
+        assert f"init.selection={selection}" in args
+        assert not (run / "metrics.jsonl").exists()
+        save_checkpoint(run, 172000)
+        (run / "metrics.jsonl").write_text('{"kind": "holdout", "step": 172000}')
+
+    monkeypatch.setattr(runner, "run_script", train)
+    assert runner.ensure_training("cut", source, selection, 172000, 2000) == endpoint
+    assert run.is_symlink()
+    (archived,) = (root / ".interrupted").iterdir()
+    assert (archived / "metrics.jsonl").read_text() == metrics
+    assert (archived / "tb/old-events").read_text() == "archived"
+
+
+@pytest.mark.parametrize("stale_stop", [False, True])
+def test_training_resumes_complete_checkpoint_written_before_pointer(
+    tmp_path,
+    monkeypatch,
+    runner,
+    stale_stop,
+):
+    root = tmp_path / "campaign"
+    run = runner.run_link("cut", root)
+    source, selection = tmp_path / "parent", tmp_path / "selection.json"
+    (run / "config.json").write_text(
+        json.dumps(holdout_training_config(run, source, selection))
+    )
+    committed = '{"kind": "holdout", "step": 170250}\n'
+    stale = '{"kind": "safety_stop", "step": 170500}\n' if stale_stop else ""
+    (run / "metrics.jsonl").write_text(committed + stale)
+
+    checkpoint = save_checkpoint(run, 170250)
+
+    def train(script, *args):
+        resume = args[args.index("--resume") + 1]
+        assert Path(resume).samefile(checkpoint)
+        assert (run / "metrics.jsonl").read_text() == committed
+        save_checkpoint(run, 172000)
+
+    monkeypatch.setattr(runner, "run_script", train)
+    assert runner.ensure_training("cut", source, selection, 172000, 2000).is_dir()
+    archives = list((root / ".interrupted").glob("*.jsonl"))
+    if stale_stop:
+        (archive,) = archives
+        assert archive.read_text() == committed + stale
+    else:
+        assert not archives
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["safety_stop", "committed_safety_stop", "different_source", "different_selection"],
+)
+def test_training_does_not_archive_stopped_or_incompatible_runs(
+    tmp_path,
+    monkeypatch,
+    runner,
+    failure,
+):
+    root = tmp_path / "campaign"
+    run = runner.run_link("cut", root)
+    source, selection = tmp_path / "parent", tmp_path / "selection.json"
+    config = holdout_training_config(run, source, selection)
+    stopped = failure.endswith("safety_stop")
+    expected = "safety stop recorded" if stopped else "Training inputs"
+    if failure == "different_source":
+        config["init"]["ckpt"] = str(tmp_path / "different_parent")
+    if failure == "different_selection":
+        config["init"]["selection"] = str(tmp_path / "different_selection.json")
+    (run / "config.json").write_text(json.dumps(config))
+    if failure == "committed_safety_stop":
+        save_checkpoint(run, 170250)
+    (run / "metrics.jsonl").write_text(
+        json.dumps(
+            {
+                "kind": "safety_stop" if stopped else failure,
+                "step": 170250,
+            }
+        )
+        + "\n"
+    )
+
+    def unexpected_train(*args):
+        pytest.fail("Should not relaunch a stopped or incompatible run")
+
+    monkeypatch.setattr(runner, "run_script", unexpected_train)
+    with pytest.raises(RuntimeError, match=expected):
+        runner.ensure_training("cut", source, selection, 172000, 2000)
+    assert (run / "metrics.jsonl").is_file()
+    assert not (root / ".interrupted").exists()
+
+
 def test_live_extension_retry_and_rotation(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     live = importlib.import_module("live_pruning")

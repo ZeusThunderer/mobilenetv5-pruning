@@ -1,13 +1,17 @@
 """Run continuous positive-wdw cuts with an absolute holdout quality floor.
 
 This is an exploratory speed trial. Every cut trains with augmentation and labels, and
-all checkpoints use the existing atomic checkpoint writer. Edit settings.json between
-cycles to change the next budget or gradient coverage.
+all checkpoints use the existing atomic checkpoint writer. Each cycle starts from the
+last accepted budget and tests a 1.5x increase after two first-attempt acceptances.
+Edit the campaign's settings.json to override a future cycle's budget or settings.
 """
 
 import argparse
+import fcntl
 import json
+import os
 import shutil
+import time
 from pathlib import Path
 
 from pruning_campaign import (
@@ -19,6 +23,12 @@ from pruning_campaign import (
     run_link,
 )
 from pruning_pilot import holdout
+
+MAX_BUDGET = 0.1
+
+
+class QualityStop(RuntimeError):
+    """Every budget in the cycle failed its holdout checks."""
 
 
 def record(path: Path, value: dict) -> None:
@@ -60,6 +70,94 @@ def compression(run: Path, step: int) -> float:
     )
 
 
+def effective_settings(root: Path, work: Path, state: dict) -> dict:
+    path = work / "settings.json"
+    if path.exists():
+        frozen = json.loads(path.read_text())
+        # Before the controller, a cycle could be paused with only this snapshot.
+        if "budget_controller" in frozen or any(
+            child != path for child in work.iterdir()
+        ):
+            return frozen
+
+    values = json.loads((root / "settings.json").read_text())
+    operator_budget = values["budget"]
+    previous = state.get("budget_controller", {})
+    previous_operator_budget = previous.get("operator_budget")
+    if previous_operator_budget is None and state["cycle"]:
+        old_settings = root / f"cycle_{state['cycle']:03d}/settings.json"
+        if old_settings.exists():
+            previous_operator_budget = json.loads(old_settings.read_text())["budget"]
+
+    last_budget = state.get("budget")
+    streak = previous.get("first_attempt_acceptances", 0)
+    fallback = None
+    if last_budget is None:
+        reason = "initial_budget"
+    elif (
+        previous_operator_budget is not None
+        and operator_budget != previous_operator_budget
+    ):
+        reason = "operator_override"
+        streak = 0
+    elif streak >= 2 and last_budget < MAX_BUDGET:
+        reason = "raise_after_two_first_attempt_acceptances"
+        values["budget"] = min(1.5 * last_budget, MAX_BUDGET)
+        fallback = last_budget
+        streak = 0
+    else:
+        reason = "last_accepted_budget"
+        values["budget"] = last_budget
+
+    values["budget_controller"] = {
+        "operator_budget": operator_budget,
+        "reason": reason,
+        "first_attempt_acceptances": streak,
+        "fallback_budget": fallback,
+    }
+    return values
+
+
+def recover(
+    name: str, root: Path, source: Path, selection: Path, step: int, values: dict
+) -> tuple[Path | None, int, Path, str]:
+    end = step + 2000
+    run = RUNS / name
+    try:
+        endpoint = train(name, root, source, selection, step, 2000)
+    except RuntimeError as exc:
+        if "safety stop recorded" not in str(exc):
+            raise
+        return None, end, run, "base_safety_stop"
+
+    base_ok = acceptable(run, end, values["max_loss"], values["min_top1"])
+    extension = f"{name}_ext"
+    extension_run = RUNS / extension
+    extension_end = end + 1000
+    extension_ckpt = extension_run / "ckpt" / f"step_{extension_end:08d}"
+    if not base_ok or extension_ckpt.exists():
+        try:
+            extended = train(extension, root, endpoint, None, end, 1000)
+        except RuntimeError as exc:
+            if "safety stop recorded" not in str(exc):
+                raise
+            if base_ok:
+                return endpoint, end, run, "base_accepted_after_extension_safety_stop"
+            return None, extension_end, extension_run, "extension_safety_stop"
+
+        if acceptable(
+            extension_run, extension_end, values["max_loss"], values["min_top1"]
+        ) and (
+            not base_ok
+            or holdout(extension_run)[extension_end]["loss"] < holdout(run)[end]["loss"]
+        ):
+            return extended, extension_end, extension_run, "extension_accepted"
+
+    if base_ok:
+        return endpoint, end, run, "base_accepted"
+    return None, extension_end, extension_run, "holdout_floor"
+
+
 def campaign(start: Path, root: Path, cycles: int) -> None:
     root.mkdir(parents=True, exist_ok=True)
     settings = root / "settings.json"
@@ -93,12 +191,10 @@ def campaign(start: Path, root: Path, cycles: int) -> None:
         work = root / f"cycle_{cycle:03d}"
         work.mkdir(exist_ok=True)
         effective = work / "settings.json"
-        if not effective.exists():
-            record(effective, json.loads(settings.read_text()))
-        values = json.loads(effective.read_text())
+        values = effective_settings(root, work, state)
         if (
             values["images"] not in (100000, 400000)
-            or not 0 < values["budget"] <= 0.1
+            or not 0 < values["budget"] <= MAX_BUDGET
             or values["max_count"] < 1
             or not 0 < values["max_loss"] < 0.70
             or not 0.82 < values["min_top1"] <= 1
@@ -111,11 +207,35 @@ def campaign(start: Path, root: Path, cycles: int) -> None:
             )
         ):
             raise ValueError(f"Invalid settings: {values}")
-        gradient = ensure_gradient(source, work, cycle, values["images"] // 1000)
-        for attempt in range(3):
-            budget = values["budget"] / 2**attempt
+        if not effective.exists() or values != json.loads(effective.read_text()):
+            record(effective, values)
+        controller = values.get(
+            "budget_controller",
+            {
+                "operator_budget": values["budget"],
+                "reason": "legacy_cycle_settings",
+                "first_attempt_acceptances": 0,
+                "fallback_budget": None,
+            },
+        )
+        retry_budget = controller["fallback_budget"] or values["budget"] / 2
+        budgets = (values["budget"], retry_budget, retry_budget / 2)
+        gradient = None
+        for attempt, budget in enumerate(budgets):
             attempt_work = work / f"attempt_{attempt}"
             attempt_work.mkdir(exist_ok=True)
+            decision = attempt_work / "result.json"
+            if decision.exists():
+                rejected = json.loads(decision.read_text())
+                if rejected["budget"] != budget:
+                    raise RuntimeError(
+                        f"Recorded rejection budget differs at {attempt_work}"
+                    )
+                continue
+            if gradient is None:
+                gradient = ensure_gradient(
+                    source, work, cycle, values["images"] // 1000
+                )
             selection = ensure_selection(
                 source,
                 gradient,
@@ -125,40 +245,15 @@ def campaign(start: Path, root: Path, cycles: int) -> None:
                 images=values["images"],
             )
             name = f"fast_c{cycle:03d}_a{attempt}{values.get('name_suffix', '')}"
-            try:
-                endpoint = train(name, root, source, selection, step, 2000)
-            except RuntimeError as exc:
-                if "safety stop recorded" not in str(exc):
-                    raise
-                print(f"Cycle {cycle} budget {budget:g}: safety stop", flush=True)
-                continue
-            end = step + 2000
-            chosen = endpoint
-            run = RUNS / name
-            base_ok = acceptable(run, end, values["max_loss"], values["min_top1"])
-            extension = f"{name}_ext"
-            extension_end = end + 1000
-            extension_ckpt = RUNS / extension / "ckpt" / f"step_{extension_end:08d}"
-            extension_ok = False
-            if not base_ok or extension_ckpt.exists():
-                extended = train(extension, root, endpoint, None, end, 1000)
-                extension_run = RUNS / extension
-                extension_ok = acceptable(
-                    extension_run, extension_end, values["max_loss"], values["min_top1"]
-                )
-                if extension_ok and (
-                    not base_ok
-                    or holdout(extension_run)[extension_end]["loss"]
-                    < holdout(run)[end]["loss"]
-                ):
-                    chosen, end, run = extended, extension_end, extension_run
-            if base_ok or extension_ok:
-                break
-            print(
-                f"Cycle {cycle} budget {budget:g} missed the holdout floor", flush=True
+            chosen, end, run, reason = recover(
+                name, root, source, selection, step, values
             )
+            if chosen is not None:
+                break
+            record(decision, {"budget": budget, "reason": reason, "run": run.name})
+            print(f"Cycle {cycle} budget {budget:g} rejected ({reason})", flush=True)
         else:
-            raise RuntimeError(
+            raise QualityStop(
                 f"Cycle {cycle} failed three budgets; accepted checkpoint retained"
             )
         result = {
@@ -167,6 +262,14 @@ def campaign(start: Path, root: Path, cycles: int) -> None:
             "step": end,
             "checkpoint": str(chosen),
             "budget": budget,
+            "attempt": attempt,
+            "reason": reason,
+            "budget_controller": {
+                **controller,
+                "first_attempt_acceptances": controller["first_attempt_acceptances"] + 1
+                if attempt == 0
+                else 0,
+            },
             "compression": compression(run, end),
             "holdout": holdout(run)[end],
         }
@@ -188,7 +291,37 @@ def campaign(start: Path, root: Path, cycles: int) -> None:
             break
 
 
-def main() -> None:
+def run_campaign(start: Path, root: Path, cycles: int) -> int:
+    """Write a durable launcher status while holding the campaign's local lock."""
+    root.mkdir(parents=True, exist_ok=True)
+    RUNS.mkdir(exist_ok=True)
+    status = root / "status.json"
+    with (RUNS / ".fast_pruning.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        identity = {"pid": os.getpid(), "started": time.time()}
+        record(status, {**identity, "state": "running"})
+        try:
+            campaign(start, root, cycles)
+        except QualityStop as exc:
+            record(status, {**identity, "state": "quality_stop", "reason": str(exc)})
+            print(exc, flush=True)
+            return 20
+        except (ValueError, FileNotFoundError) as exc:
+            record(status, {**identity, "state": "input_error", "reason": str(exc)})
+            return 21
+        except Exception as exc:
+            record(status, {**identity, "state": "error", "reason": str(exc)})
+            raise
+        cursor = root / "accepted.json"
+        accepted = json.loads(cursor.read_text()) if cursor.exists() else {}
+        outcome = (
+            "target_reached" if accepted.get("compression", 0) >= 20 else "cycle_limit"
+        )
+        record(status, {**identity, "state": outcome})
+        return 0
+
+
+def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--start", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
@@ -196,8 +329,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.cycles < 1:
         parser.error("cycles must be positive")
-    campaign(args.start.resolve(), args.out.resolve(), args.cycles)
+    return run_campaign(args.start.resolve(), args.out.resolve(), args.cycles)
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

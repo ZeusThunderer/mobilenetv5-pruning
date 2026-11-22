@@ -31,7 +31,8 @@ def soft_ce(logits: torch.Tensor, y: torch.Tensor, smoothing: float) -> torch.Te
     return torch.nn.functional.cross_entropy(logits, y, label_smoothing=smoothing)
 
 
-def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None, log_every: int = 20) -> None:
+def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None, log_every: int = 20,
+          *, before_step=None) -> None:
     cfg = state.cfg
     steps_per_epoch = len(sampler.order(0)) // loader.batch_size
     smoothing = cfg.aug.smoothing
@@ -56,6 +57,10 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
             t_wait = time.time()
             for x, y in loader:
                 wait_acc += time.time() - t_wait
+                if before_step is not None:
+                    event = before_step(state)
+                    if event is not None and logger is not None:
+                        logger.log(state.step, "damage", **event)
                 seed_step(cfg.seed, state.step)
                 x, y = state.gpu_train(x, y)
                 with torch.autocast(state.device.type, dtype=torch.bfloat16, enabled=amp):

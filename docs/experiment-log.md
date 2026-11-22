@@ -923,3 +923,24 @@ The campaign, callback watcher and magnitude diagnostic have exited; no project
 GPU process remains. Cycle 7's complete step-191000 checkpoint is preserved at
 `/mnt/d/efficient-nn-runs/fast_anchor_191k/cut/ckpt/step_00191000` by verified
 hard links. Resume requires a fresh deliberate launch from the accepted cursor.
+
+## 2026-11-22 — staged cut comparison from step 189000
+
+The operator authorized execution of the cadence plan and retention cleanup.
+The control with the existing mask loaded the step-189000 anchor and measured
+83.82% holdout top-1 and 0.67976 CE at initialization. At step 190000 it measured
+83.88% and 0.69692 without a new cut, so early plain CE can rise above 0.69
+even on the control. The prespecified quality decision uses the windows at
+191000 and 192000.
+
+The archived 400k-image training gradient reproduced 3,322,557 candidates
+with positive wdw sum 0.04999998886099721. The original candidate list was
+rotated, so both cut branches will use the reconstructed file. They are queued
+in the local `efficient-nn-cadence-189k-run.service` unit, which waits for the
+control process before training either branch. The trial outputs go to
+`/mnt/d/efficient-nn-runs/cadence_189k`. The main campaign's step-191000
+anchor remains available.
+
+The two obsolete manual step-165000 snapshots (control and cut_0316) were
+removed after checking the complete step-166000 endpoints and the absence of
+downstream references. Allocated space reclaimed was 10,660,741,120 bytes.

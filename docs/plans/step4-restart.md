@@ -1,5 +1,79 @@
 # Step 4 restart: measured cuts and recovery
 
+## 22 November execution checklist
+
+The operator resumed work, authorized removal of superseded checkpoints, and set two
+completion routes. Reach at least 20× with measured quality, or demonstrate that
+pruning can keep running and handling routine decisions without continuous supervision.
+The last accepted campaign checkpoint is step 191000 (1.09887×, holdout top-1
+83.75%). The comparison uses the anchored step 189000 checkpoint and its 400k-image
+gradient. The original candidate index file was rotated, so repeat the one-cut
+branch from the regenerated cohort used by the four-cut branch.
+
+- [x] Verify both anchors and the gradient's provenance. Copy gradient metadata
+  into the experiment input directory, retaining the recorded original path and
+  pointing the selection validation at its hard-linked anchor.
+- [x] Start the no-new-cut control at 189000 on the 5070 Ti. Keep the 2000 and 3000
+  checkpoints on D: for comparison.
+- [x] Add opt-in scheduled selections and verify the same final mask, exact
+  checkpoint resume at a pending cut, and whole-selection validation on CPU.
+- [ ] Verify reconstruction of the 0.05 cohort against the historical count
+  (3,322,557) and positive wdw sum. Train the four-cut and one-cut branches on
+  the same selection, source and data stream through 3000 steps or an emergency stop.
+- [ ] Compare the fixed absolute and paired holdout criteria at 2000 and 3000
+  steps. Evaluate train10pc for the completed endpoints and record quality,
+  net removals per hour, and the chosen follow-up in the report.
+- [x] Verify superseded manual checkpoints at step 165000 have no downstream
+  consumers and that both manual step-166000 endpoints are complete. Remove
+  the two superseded directories. This reclaimed 9.93 GiB on D:.
+- [x] Implement and test selection of the next budget from the accepted cursor,
+  a 1.5× probe after two first-attempt passes, and bounded retries with recovery
+  from both base and extension safety stops. The legacy cycle-8 settings contain
+  no work artifacts, so the adaptive restart begins at 0.0125.
+- [ ] If the cadence experiment succeeds, repeat it from the accepted model.
+  Otherwise follow the predeclared control-drift or outlier branch. Test nested
+  100k/200k/400k gradients and equal-density defrost only after the cadence result.
+- [ ] Launch the next verified campaign on the 5070 Ti. Confirm real progress
+  past an acceptance and an automatic continuation, recovery from an interruption
+  or injected transient failure, bounded checkpoint retention, and a durable
+  status record accessible after the initiating terminal closes. The job should
+  retain a good checkpoint and surface a reason if quality or resources force a stop.
+
+### Unattended campaign launch and acceptance
+
+- [ ] Confirm the cadence unit has released the GPU and that the chosen method
+  passed its required repeat. Check the initial and accepted paths and Windows
+  disk space just before launch.
+- [ ] For the single-cut continuation, launch the adaptive campaign with the
+  following user service. For a confirmed staged continuation, pass the verified
+  cadence settings when integrating that method. The service owns the process
+  tree. Start limits bound unexpected retries, and a quality or input stop exits
+  without restarting.
+
+```bash
+systemd-run --user --unit=efficient-nn-fast-pruning \
+  --working-directory=/home/timur/efficient-nn \
+  --property=Type=exec --property=Restart=on-failure \
+  --property=RestartSec=120 --property=RestartPreventExitStatus='20 21' \
+  --property=StartLimitIntervalSec=2h --property=StartLimitBurst=3 \
+  /bin/bash -c 'source scripts/env.sh && exec "$@"' pruning \
+  .venv/bin/python -u scripts/fast_pruning.py \
+  --start /mnt/d/efficient-nn-runs/fast_anchor_173k/cut/ckpt/step_00173000 \
+  --out /mnt/d/efficient-nn-runs/fast_173k --cycles 1000
+```
+
+- [ ] Verify the service and actual child in `systemctl --user status
+  efficient-nn-fast-pruning` and `journalctl --user -u
+  efficient-nn-fast-pruning`. The campaign writes `status.json` at launch and
+  exit, the accepted cursor at every commit, and each quality rejection separately.
+  Use unit state to distinguish a live launch from a stale PID after a kill.
+- [ ] Reattach from another terminal and verify a new accepted cycle followed by
+  training or gradient steps in its successor. Test a controlled interruption
+  against a disposable branch before attempting any interruption of the main
+  run. Normal operator pause uses `systemctl --user stop
+  efficient-nn-fast-pruning`. When quality or resource limits end the service,
+  verify the accepted cursor still has its complete checkpoint.
+
 **Paused at the operator’s request on 19 November.** The accepted restart is 164000. The cut extension reached 167000 and the historical control saved 166750. Use the [manual launch checklist](../manual-launch.md) for current decisions. Earlier proposals below record the experiment history.
 
 ## What the completed audit supports

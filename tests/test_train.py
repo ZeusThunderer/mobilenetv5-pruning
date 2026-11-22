@@ -283,6 +283,62 @@ def test_audited_selection_validates_before_mutation_and_survives_resume(packed,
     assert r.halt.masks[0].reshape(-1)[2] and r.prunables[0].param.detach().reshape(-1)[2] == 0
 
 
+def test_scheduled_selection_resumes_at_pending_cut(packed, tmp_path):
+    import json
+
+    from sparsify.pruning.damage import ScheduledSelection
+
+    def make(name):
+        state, loader, sampler, _, logger = _make(packed, tmp_path / name)
+        state.pruner = state.defroster = None
+        return state, loader, sampler, logger
+
+    initial, *_ = make("initial")
+    item = next(it for it in initial.prunables if it.group != "stem")
+    rows = [
+        {"name": item.name, "index": i, "value": float(item.param.detach().flatten()[i]),
+         "wdw": (4 - i) * 1e-6}
+        for i in range(4)
+    ]
+    path = tmp_path / "selection.json"
+    path.write_text(json.dumps({"info": {"n": 4, "sum": 1e-5}, "weights": rows}))
+    offsets = [0, 2, 4, 6]
+
+    def advance(state, loader, sampler, logger, end):
+        schedule = ScheduledSelection(path, state, 0, offsets)
+        train(state, loader, sampler, end, [], logger, 5, before_step=schedule.apply_due)
+
+    a, loader, sampler, logger = make("continuous")
+    advance(a, loader, sampler, logger, 8)
+    assert a.halt.n_pruned() == 4
+    assert all((p[m] == 0).all() for p, m in zip(a.halt.params, a.halt.masks, strict=True))
+
+    b, loader, sampler, logger = make("split")
+    advance(b, loader, sampler, logger, 2)
+    i = next(i for i, it in enumerate(b.prunables) if it.name == item.name)
+    assert b.halt.masks[i].flatten().nonzero().flatten().tolist() == [3]
+    path_ckpt = checkpoint.save(b, tmp_path / "split")
+    c, loader, sampler, logger = make("resumed")
+    checkpoint.load(c, path_ckpt)
+    advance(c, loader, sampler, logger, 8)
+    for uninterrupted, resumed in zip(_snapshot(a), _snapshot(c), strict=True):
+        for x, y in zip(uninterrupted, resumed, strict=True):
+            torch.testing.assert_close(x, y, rtol=0, atol=0)
+
+    # Both schedules cover the exact same set of weights.
+    d, loader, sampler, logger = make("once")
+    once = ScheduledSelection(path, d, 0, [0])
+    train(d, loader, sampler, 1, [], logger, 5, before_step=once.apply_due)
+    for x, y in zip(a.halt.masks, d.halt.masks, strict=True):
+        assert torch.equal(x, y)
+
+    rows[-1]["value"] = 12345.0
+    path.write_text(json.dumps({"info": {"n": 4, "sum": 1e-5}, "weights": rows}))
+    with pytest.raises(ValueError, match="does not match"):
+        ScheduledSelection(path, initial, 0, offsets)
+    assert initial.halt.n_pruned() == 0
+
+
 @pytest.mark.parametrize('metric,value', [('loss', 0.8), ('top1', 0.7), ('top1', float('nan'))])
 def test_holdout_guard_at_initial_evaluation_checkpoints(packed, tmp_path, monkeypatch, metric, value):
     from sparsify.train import hooks

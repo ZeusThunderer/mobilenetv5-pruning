@@ -1,6 +1,24 @@
-# MobileNetV5 pruning decision report · 20–21 November 2026
+# MobileNetV5 pruning decision report · 20–22 November 2026
 
-**Paused by the operator on 21 November:** The campaign and its callback watcher
+**Work resumed on 22 November.** The control with the existing mask was launched
+from the anchored step 189000 checkpoint. Its initial holdout measured 83.82%
+top-1 and 0.67976 CE, and training reached 189100 on the RTX 5070 Ti. A local
+systemd unit `efficient-nn-cadence-189k-run.service` waits for the live control
+process to exit. It then validates the completed control before it runs the
+four-cut and one-cut branches. The saved 400k-image gradient yielded 3,322,557
+candidates with total positive wdw 0.04999998886. The original list was rotated,
+so a fresh one-cut branch will use the exact same reconstructed list as the
+four-cut branch. The trial stores logs and checkpoints in
+`/mnt/d/efficient-nn-runs/cadence_189k`. Compare each branch with the control
+at 2000 and 3000 recovery steps using the fixed absolute and paired gates.
+The primary campaign's latest accepted checkpoint remains step 191000.
+
+Two obsolete step-165000 manual checkpoints were removed after confirming that
+both branches have complete step-166000 endpoints and that no downstream runs
+load the intermediate files. About 9.93 GiB was reclaimed on D:. The anchored
+189000 and 191000 checkpoints are available for the experiment and rollback.
+
+**Operator pause on 21 November:** The campaign and its callback watcher
 were stopped during the early gradient pass for cycle 8. The accepted cursor remains
 at cycle 7, step 191000, and its complete checkpoint is anchored by verified hard
 links at `/mnt/d/efficient-nn-runs/fast_anchor_191k/cut/ckpt/step_00191000`.

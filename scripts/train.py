@@ -7,6 +7,7 @@
         --set run=br_wd001 optim.weight_decay=0.01 train.steps=4000
 """
 import argparse
+import hashlib
 import json
 import resource
 from pathlib import Path
@@ -37,7 +38,26 @@ def main() -> None:
     if not a.resume and (run_dir / "metrics.jsonl").exists():
         raise ValueError(f"Run {run_dir} already exists; use --resume latest or a new run name")
     run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "config.json").write_text(json.dumps(to_dict(cfg), indent=2))
+    config_path = run_dir / "config.json"
+    offsets = getattr(cfg.init, "selection_offsets", None)
+    schedule_id = None
+    if offsets is not None:
+        if not cfg.init.ckpt or not getattr(cfg.init, "selection", None) or cfg.init.damage:
+            raise ValueError("Scheduled selection requires a source checkpoint and an audited selection")
+        if not isinstance(offsets, list) or not offsets or not cfg.train.steps or (
+            any(type(offset) is not int or not 0 <= offset < cfg.train.steps for offset in offsets)
+        ):
+            raise ValueError("Selection offsets must be within the configured training interval")
+        with open(cfg.init.selection, "rb") as file:
+            schedule_id = hashlib.file_digest(file, "sha256").hexdigest()
+    if a.resume and config_path.exists():
+        previous = json.loads(config_path.read_text())["init"]
+        if (previous.get("selection_sha256"), previous.get("selection_offsets")) != (schedule_id, offsets):
+            raise ValueError("Selection schedule changed on resume")
+        if schedule_id is not None and previous.get("ckpt") != cfg.init.ckpt:
+            raise ValueError("Selection source changed on resume")
+    cfg.init.selection_sha256 = schedule_id
+    config_path.write_text(json.dumps(to_dict(cfg), indent=2))
     if a.resume or cfg.init.ckpt:
         # every weight comes from the checkpoint: skip the Gemma download/load (a second 1.2 GB CPU model copy
         # and 1.1 GB of page cache) and the probe head
@@ -60,7 +80,10 @@ def main() -> None:
         st = damage.apply(cfg.init.damage, state.halt)
         print(f"damage: {st}", flush=True)
         logger.log(state.step, "damage", **st)
-    if not a.resume and getattr(cfg.init, "selection", None):
+    schedule = None
+    if offsets is not None:
+        schedule = damage.ScheduledSelection(cfg.init.selection, state, start, offsets)
+    elif not a.resume and getattr(cfg.init, "selection", None):
         if cfg.init.damage or not init:
             raise ValueError("Audited selection requires init checkpoint and no other damage")
         st = damage.apply_selection(cfg.init.selection, state.halt, state.prunables)
@@ -77,13 +100,19 @@ def main() -> None:
         mm = MemmapImages(cfg.data.root, split, cfg.aug.img_size, cfg.aug.eval_crop_pct, drop_cache=True)
         evals[split] = lambda mm=mm: mm.batches(cfg.data.eval_batch_size, str(state.device))
     hooks = standard_hooks(state, logger, run_dir, evals)
+    trained_cleanly = False
     try:
         if cfg.train.eval_at_start and evals and not a.resume:
             autotune_headroom(3.0, str(state.device))
             next(h for h in hooks if h.name == "eval").fn(state, track=False)
-        train(state, loader, sampler, max_steps, hooks, logger, cfg.train.log_every)
+        train(state, loader, sampler, max_steps, hooks, logger, cfg.train.log_every,
+              before_step=schedule.apply_due if schedule is not None else None)
+        trained_cleanly = True
     finally:
-        if cfg.train.save_final and state.step > start and checkpoint.exists(run_dir, state.step) is None:
+        # An exception after a cut and before the optimizer step can leave the
+        # in-memory mask ahead of the step. Resume from the last committed state.
+        if ((trained_cleanly or schedule is None) and cfg.train.save_final
+                and state.step > start and checkpoint.exists(run_dir, state.step) is None):
             checkpoint.save(state, run_dir, keep_last=cfg.train.keep_last)
         logger.close()
         me = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20

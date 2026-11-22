@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from uuid import uuid4
 
 from pruning_pilot import GPU, check_recovery, complete_checkpoint, holdout
 
@@ -49,52 +50,95 @@ def run_link(name: str, root: Path) -> Path:
     if link.is_symlink():
         if link.resolve() != target:
             raise RuntimeError(f"{link} points somewhere other than {target}")
+        target.mkdir(parents=True, exist_ok=True)
     elif link.exists():
         raise RuntimeError(f"Refusing to reuse existing run {link}")
     else:
-        target.mkdir(parents=True, exist_ok=False)
+        target.mkdir(parents=True, exist_ok=True)
+        if any(target.iterdir()):
+            raise RuntimeError(f"Refusing to reuse unlinked run {target}")
         link.symlink_to(target)
     return link
 
 
+def validate_gradient(directory: Path, source: Path, per_class: int) -> None:
+    gradient = directory / "fresh.pt"
+    if not gradient.is_file() or gradient.stat().st_size == 0:
+        raise RuntimeError(f"Incomplete gradient at {directory}")
+    meta = json.loads((directory / "fresh.json").read_text())
+    if meta["n"] != 1000 * per_class or meta["ckpt"] != str(source):
+        raise RuntimeError(f"Gradient metadata differs at {directory}")
+
+
 def ensure_gradient(source: Path, work: Path, cycle: int, per_class: int) -> Path:
-    gradient = work / "grads/fresh.pt"
-    record = work / "grads/fresh.json"
+    destination = work / "grads"
+    gradient = destination / "fresh.pt"
+    record = destination / "fresh.json"
     if gradient.exists() and record.exists():
-        meta = json.loads(record.read_text())
-        if meta["n"] == 1000 * per_class and meta["ckpt"] == str(source):
-            return gradient
-        raise RuntimeError(f"Gradient metadata differs at {work}")
+        validate_gradient(destination, source, per_class)
+        return gradient
     if gradient.exists() or record.exists():
         raise RuntimeError(f"Incomplete gradient at {work}")
-    run_script(
-        "scripts/diag.py",
-        "grads",
-        "--ckpt",
-        source,
-        "--out",
-        work,
-        "--name",
-        "fresh",
-        "--device",
-        "cuda:0",
-        "--per-class",
-        per_class,
-        "--subset-seed",
-        20 + cycle,
-        "--aug-seed",
-        10 + cycle,
-        "--dropout-seed",
-        10 + cycle,
-        "--smoothing",
-        0.1,
-        "--workers",
-        4,
-    )
-    meta = json.loads(record.read_text())
-    if meta["n"] != 1000 * per_class:
-        raise RuntimeError(f"Incomplete gradient coverage at {work}")
+    if destination.exists() and any(destination.iterdir()):
+        raise RuntimeError(f"Gradient directory is not empty at {work}")
+
+    staging = work / ".fresh-gradient"
+    staged = staging / "grads"
+    complete = False
+    if (staged / "fresh.pt").is_file() and (staged / "fresh.json").is_file():
+        try:
+            validate_gradient(staged, source, per_class)
+        except json.JSONDecodeError:
+            pass  # the metadata write was interrupted after the gradient dump finished
+        else:
+            complete = True
+    if not complete:
+        if staging.exists():
+            shutil.rmtree(staging)
+        run_script(
+            "scripts/diag.py",
+            "grads",
+            "--ckpt",
+            source,
+            "--out",
+            staging,
+            "--name",
+            "fresh",
+            "--device",
+            "cuda:0",
+            "--per-class",
+            per_class,
+            "--subset-seed",
+            20 + cycle,
+            "--aug-seed",
+            10 + cycle,
+            "--dropout-seed",
+            10 + cycle,
+            "--smoothing",
+            0.1,
+            "--workers",
+            4,
+        )
+        validate_gradient(staged, source, per_class)
+    if destination.exists():
+        destination.rmdir()
+    staged.rename(destination)
+    staging.rmdir()
     return gradient
+
+
+def validate_selection(path: Path, budget: float, max_count: int) -> None:
+    data = json.loads(path.read_text())
+    info = data["info"]
+    if (
+        info["requested_budget"] != budget
+        or info["max_count"] != max_count
+        or info["floor"] != 1e-8
+    ):
+        raise RuntimeError(f"Selection settings differ at {path}")
+    weights = data["weights"]
+    if not isinstance(weights, list) or not 0 < len(weights) == info["n"] <= max_count:
+        raise RuntimeError(f"Incomplete selection at {path}")
 
 
 def ensure_selection(
@@ -107,20 +151,16 @@ def ensure_selection(
 ) -> Path:
     selection = work / "selection.json"
     if selection.exists():
-        info = json.loads(selection.read_text())["info"]
-        if (
-            info["requested_budget"] != budget
-            or info["max_count"] != max_count
-            or info["floor"] != 1e-8
-        ):
-            raise RuntimeError(f"Selection settings differ at {selection}")
+        validate_selection(selection, budget, max_count)
         return selection
+    staged = work / ".selection.json.tmp"
+    staged.unlink(missing_ok=True)
     run_script(
         "scripts/pruning_pilot.py",
         "select",
         source,
         gradient,
-        selection,
+        staged,
         "--budget",
         budget,
         "--max-count",
@@ -130,7 +170,101 @@ def ensure_selection(
         "--floor",
         1e-8,
     )
+    validate_selection(staged, budget, max_count)
+    staged.rename(selection)
     return selection
+
+
+def validate_training_inputs(run: Path, inputs: dict) -> None:
+    path = run / "config.json"
+    try:
+        config = json.loads(path.read_text())
+    except (FileNotFoundError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"Training inputs are unavailable at {path}") from exc
+    for key, expected in inputs.items():
+        scope, _, field = key.partition(".")
+        actual = config.get(scope, {}).get(field) if field else config.get(scope)
+        if key in {"init.ckpt", "init.selection"} and actual and expected:
+            actual, expected = Path(actual).resolve(), Path(expected).resolve()
+        if actual != expected:
+            raise RuntimeError(f"Training inputs differ for {key} at {path}")
+
+
+def interruption_archive(run: Path) -> Path:
+    target = run.resolve()
+    archives = target.parent / ".interrupted"
+    archives.mkdir(exist_ok=True)
+    return archives / f"{target.name}-{uuid4().hex}"
+
+
+def archive_interrupted_run(run: Path) -> None:
+    target = run.resolve()
+    archive = interruption_archive(run)
+    target.rename(archive)
+    target.mkdir()
+    print(f"Archived interrupted run {run} at {archive}", flush=True)
+
+
+def trim_metrics(run: Path, step: int) -> None:
+    path = run / "metrics.jsonl"
+    original = path.read_bytes()
+    lines = original.splitlines(keepends=True)
+    retained = []
+    for index, line in enumerate(lines):
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            if index != len(lines) - 1 or line.endswith(b"\n"):
+                raise
+            break  # An interrupted final write cannot have committed a checkpoint.
+        if row["step"] <= step:
+            retained.append(line)
+    if retained and not retained[-1].endswith(b"\n"):
+        retained[-1] += b"\n"
+    updated = b"".join(retained)
+    if updated != original:
+        archive = interruption_archive(run).with_suffix(".metrics.jsonl")
+        archive.write_bytes(original)
+        staged = path.with_name(".metrics.jsonl.tmp")
+        staged.write_bytes(updated)
+        staged.replace(path)
+        print(f"Archived metrics beyond checkpoint {step} at {archive}", flush=True)
+
+
+def prepare_training(
+    run: Path, start: int, end: int
+) -> tuple[Path | None, tuple[str | Path, ...]]:
+    """Resume the newest complete checkpoint or archive a pre-checkpoint interruption."""
+    checkpoint_dir = run / "ckpt"
+    latest = checkpoint_dir / "latest"
+    saved = sorted(checkpoint_dir.glob("step_*"))
+    if saved:
+        step_name = saved[-1].name.removeprefix("step_")
+        if not step_name.isdecimal() or not start <= int(step_name) <= end:
+            raise RuntimeError(f"Unexpected resume checkpoint at {saved[-1]}")
+        step = int(step_name)
+        checkpoint = complete_checkpoint(run, step)
+        trim_metrics(run, step)
+        holdout(run)  # Safety evidence through the committed checkpoint still applies.
+        if step == end:
+            return checkpoint, ()
+        # The checkpoint writer renames the complete directory before updating latest.
+        resume_from = (
+            "latest"
+            if latest.is_file() and latest.read_text().strip() == checkpoint.name
+            else checkpoint.resolve()
+        )
+        return None, ("--resume", resume_from)
+    if latest.exists():
+        raise RuntimeError(f"Missing checkpoint referenced by {latest}")
+    if run.is_dir() and any(run.iterdir()):
+        # Retain legacy stop evidence unless a partial save shows the stop was interrupted.
+        if (run / "metrics.jsonl").is_file() and not any(
+            checkpoint_dir.glob(".step_*.tmp")
+        ):
+            holdout(run)
+        archive_interrupted_run(run)
+    return None, ()
 
 
 def ensure_training(
@@ -143,16 +277,30 @@ def ensure_training(
     max_recovery_loss: float = 0.70,
 ) -> Path:
     run = RUNS / name
-    expected = run / "ckpt" / f"step_{end:08d}"
-    if expected.exists():
-        holdout(run)  # a completed checkpoint does not override a recorded safety stop
-        return complete_checkpoint(run, end)
-    resume = ()
-    if (run / "metrics.jsonl").exists():
-        holdout(run)
-        if not (run / "ckpt/latest").exists():
-            raise RuntimeError(f"Partial run without a resumable checkpoint: {run}")
-        resume = ("--resume", "latest")
+    options = {
+        "run": name,
+        "device": "cuda:0",
+        "init.selection": str(selection) if selection else None,
+        "train.steps": steps,
+        "train.eval_every": 250,
+        "train.ckpt_every": steps,
+        "train.keep_last": 1,
+        "train.max_holdout_loss": max_recovery_loss,
+        "train.min_holdout_top1": 0.82,
+    }
+    if run.is_dir() and any(run.iterdir()):
+        validate_training_inputs(
+            run,
+            {
+                "init.ckpt": str(source),
+                **options,
+                "init.damage": None,
+                "init.selection_offsets": None,
+            },
+        )
+    finished, resume = prepare_training(run, end - steps, end)
+    if finished is not None:
+        return finished
     run_script(
         "scripts/train.py",
         "--config",
@@ -161,15 +309,10 @@ def ensure_training(
         source,
         *resume,
         "--set",
-        f"run={name}",
-        "device=cuda:0",
-        f"init.selection={selection if selection else 'null'}",
-        f"train.steps={steps}",
-        "train.eval_every=250",
-        f"train.ckpt_every={steps}",
-        "train.keep_last=1",
-        f"train.max_holdout_loss={max_recovery_loss}",
-        "train.min_holdout_top1=0.82",
+        *(
+            f"{key}={value if value is not None else 'null'}"
+            for key, value in options.items()
+        ),
     )
     holdout(run)
     return complete_checkpoint(run, end)
