@@ -2,6 +2,11 @@
 
 ## 22 November execution checklist
 
+**Operator pause.** Both GPU workloads were stopped on 22 November. The
+one-cut comparison saved step 191997. The 2070 screen exited before producing
+metrics. Resume compute only on operator instruction, and keep the 2070 free
+until the operator explicitly makes it available.
+
 The operator resumed work, authorized removal of superseded checkpoints, and set two
 completion routes. Reach at least 20× with measured quality, or demonstrate that
 pruning can keep running and handling routine decisions without continuous supervision.
@@ -66,8 +71,11 @@ branch from the regenerated cohort used by the four-cut branch.
   standard cut must reproduce the historical count and score sum. The variant
   excludes the largest 1% of live weights in each eligible tensor and fills
   the same count with positive-wdw candidates.
-- [x] Queue the screen after the cadence runner exits. Launch it on the 2070
-  only if `comparison.json` calls for `screen_weight_outliers`.
+- [x] Launch the screen on the 2070 once both cut schedules have evidence of a
+  failed qualifying window. At 190500 the one-cut CE gap was +0.01085. The
+  remaining control window had already failed. The idle 2070 had 7024 MiB free
+  with sufficient host memory, so the screen replaced its wait with a parallel
+  run. Compare the 5070 Ti training speed before and during the screen.
 - [ ] Verify the report covers the full 10k-image holdout in FP32 and both arms
   mask exactly 3,322,557 weights. Compare smoothed and plain CE, top-1 and the
   fraction of candidates that changed. Record how many standard selections

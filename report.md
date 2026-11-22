@@ -1,5 +1,13 @@
 # MobileNetV5 pruning decision report · 20–22 November 2026
 
+**Operator pause on 22 November at 19:24 Moscow time.** The operator requested
+that both GPUs be released. The outlier screen and its automatic resumption
+were stopped before the screen produced a report. The one-cut trainer received
+a graceful stop request and saved the complete step-191997 checkpoint. Its
+3000-step window lacks the final holdout at 192000. Resume requires explicit
+operator instruction. RTX 2070 also requires explicit operator release for use.
+The main campaign's last accepted checkpoint remains step 191000.
+
 **Work resumed on 22 November.** The control with the existing mask was launched
 from the anchored step 189000 checkpoint. Its initial holdout measured 83.82%
 top-1 and 0.67976 CE, and training reached 189100 on the RTX 5070 Ti. A local
@@ -52,13 +60,30 @@ started the one-cut arm with the same parent and selection SHA-256. Rotation
 removed the superseded staged checkpoint at 190000 (4.96 GiB). The 191000
 and 192000 staged checkpoints remain available for train10pc evaluation.
 
-If neither cut schedule passes against a qualifying control window, the
-local `efficient-nn-outliers-189k.service` waits for the comparison runner
-and tests equal-count positive-wdw cohorts on the RTX 2070. It uses the same
-189000 source and fresh gradient and excludes the largest 1% of live weights
-per tensor in the experimental cohort. The one-shot FP32 report goes to
+The one-cut arm removed the same 3,322,557 weights. Its first sample in the
+2000-step window, at 190500, was CE 0.69952 versus 0.68868 for the control.
+This gap of +0.01085 exceeds the paired tolerance, and the control's later
+3000-step window had already missed the absolute gate. This justified starting
+the outlier screen on the idle 2070 before the one-cut arm finished. At launch
+the 2070 had 7024 MiB free and host memory had about 8 GiB available. The waiting
+unit was replaced by `efficient-nn-outliers-189k-parallel.service`. The screen uses
+the same 189000 source and fresh gradient, comparing equal-count positive-wdw
+cohorts with and without the largest 1% of live weights per tensor. The FP32 report goes to
 `/mnt/d/efficient-nn-runs/outliers_189k/holdout.json`. Any exported candidate
 still needs a recovery comparison before use in a campaign.
+
+The one-cut 2000-step window missed both gates. Its last-three mean CE was
+0.69725 and minimum top-1 was 83.58%. Its CE gaps were +0.01085, +0.00971
+and +0.01351. The 191000 holdout took 212.7 seconds during overlap, compared
+with around 16 seconds at preceding checks, and steady training fell from
+about 155–159 to 144–155 images/s. A short diagnostic pause started after
+that holdout had already finished, so it could not isolate the cause. To
+protect the remaining training, the local systemd waiter paused the outlier
+process without discarding its in-memory work. It resumes the same process
+when the 5070 Ti trainer exits, with a 25-minute bound on the wait.
+The next main-card holdout at 191250 completed in 13.6 seconds with the
+outlier process parked. Keep full FP32 side evaluations separate from main
+training evaluations until the overlap cost can be checked in a short repeat.
 
 The recovery runner can now reuse the 189000 control after checking its recipe,
 both complete checkpoints and all six paired holdout points. A disposable
