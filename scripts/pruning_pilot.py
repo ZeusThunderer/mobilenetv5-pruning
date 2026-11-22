@@ -34,8 +34,9 @@ def recovered(result, reference):
     )
 
 
-def complete_checkpoint(run, step):
-    path = run / "ckpt" / f"step_{step:08d}"
+def complete_checkpoint(run, step, *, tag=None):
+    name = f"step_{step:08d}" + (f"_{tag}" if tag else "")
+    path = run / "ckpt" / name
     meta = json.loads((path / "meta.json").read_text())
     if meta["step"] != step or any(
         not (path / f"{name}.pt").is_file()

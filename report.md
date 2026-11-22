@@ -1,4 +1,30 @@
-# MobileNetV5 pruning decision report · 20–22 November 2026
+# MobileNetV5 pruning decision report · 20–23 November 2026
+
+## Resumption on 23 November
+
+The operator resumed work. The RTX 2070 remains reserved for the operator. The
+`efficient-nn-cadence-189k-resume-23.service` unit started at 01:07 Moscow time
+on the RTX 5070 Ti. Its one-cut trainer loaded the complete 191997 checkpoint
+to finish the 3000-step comparison at 192000. The 2000-step checkpoint is
+hard-linked under `step_00191000_cadence_eval` so the off-grid pause checkpoint
+cannot displace it during rotation. The reported campaign baseline remains
+the accepted step 191000 at 1.09887×, 83.75% top-1 and 0.69038 endpoint CE.
+
+Real free space at preflight was 68.8 GiB on Windows C: and 448.3 GiB on D:.
+Both the last accepted model and its rollback anchor remain on D:. The resumption
+read the complete model, optimizer and other training state from D:. The trainer
+then rebuilt compiled kernels before taking the remaining steps. Time spent in
+these stages is tracked separately from training throughput.
+
+The next measurements and campaign launch criteria are in the
+[Step 4 execution checklist](docs/plans/step4-restart.md). A one-pass gradient
+check will compare the 100k and 200k prefixes with the 400k result on the same
+10,000-image holdout, removing the same number of weights in each arm. The
+prefix becomes a recovery candidate if its smoothed and plain CE each rise by
+at most 0.001 and its top-1 drops by at most 0.20 pp against the full-gradient cut. Campaign
+settings can change after a recovery comparison at the same quality gates.
+
+## 22 November pause and comparison
 
 **Operator pause on 22 November at 19:24 Moscow time.** The operator requested
 that both GPUs be released. The outlier screen and its automatic resumption

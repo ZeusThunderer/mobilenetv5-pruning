@@ -203,6 +203,33 @@ def write_selection(path, items, masks, scores, info):
         file.write("\n]}\n")
 
 
+def holdout_measure(fwd, config, device, batch_size):
+    """Return a repeatable FP32 measurement on all holdout images."""
+    aug = config["aug"]
+    holdout = MemmapImages(
+        config["data"]["root"], "holdout", aug["img_size"], aug["eval_crop_pct"]
+    )
+    if len(holdout) != HOLDOUT_IMAGES:
+        raise ValueError(f"Expected the full {HOLDOUT_IMAGES:,}-image holdout")
+
+    def measure():
+        result = evaluate(
+            fwd,
+            holdout.batches(batch_size, device),
+            amp=False,
+            per_sample=True,
+            smoothing=SMOOTHING,
+        )
+        return {
+            "images": result["n"],
+            "smoothed_ce": result["loss"],
+            "plain_ce": float(result["ce"].double().mean()),
+            "top1": result["top1"],
+        }
+
+    return measure
+
+
 def run_screen(checkpoint, gradient, device, batch_size):
     if json.loads((checkpoint / "meta.json").read_text())["step"] != STEP:
         raise ValueError(f"The outlier comparison requires the step-{STEP} checkpoint")
@@ -236,28 +263,7 @@ def run_screen(checkpoint, gradient, device, batch_size):
             "The standard cut does not reproduce the historical positive-wdw sum"
         )
 
-    aug = config["aug"]
-    holdout = MemmapImages(
-        config["data"]["root"], "holdout", aug["img_size"], aug["eval_crop_pct"]
-    )
-    if len(holdout) != HOLDOUT_IMAGES:
-        raise ValueError(f"Expected the full {HOLDOUT_IMAGES:,}-image holdout")
-
-    def measure():
-        result = evaluate(
-            fwd,
-            holdout.batches(batch_size, device),
-            amp=False,
-            per_sample=True,
-            smoothing=SMOOTHING,
-        )
-        return {
-            "images": result["n"],
-            "smoothed_ce": result["loss"],
-            "plain_ce": float(result["ce"].double().mean()),
-            "top1": result["top1"],
-        }
-
+    measure = holdout_measure(fwd, config, device, batch_size)
     quality = evaluate_arms([item.param for item in items], standard, variant, measure)
     report = {
         "checkpoint": str(checkpoint),

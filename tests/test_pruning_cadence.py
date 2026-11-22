@@ -1,9 +1,11 @@
+import json
 import sys
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import pruning_cadence as cadence
 from pruning_cadence import (
     CONFIG,
     branch_overrides,
@@ -12,6 +14,7 @@ from pruning_cadence import (
     reuse_control,
 )
 
+from sparsify.train import checkpoint
 from sparsify.train.config import load, to_dict
 
 
@@ -58,8 +61,6 @@ def test_next_experiment_uses_comparable_passing_window():
 
 
 def test_reuse_only_accepts_a_matched_complete_control(tmp_path):
-    import json
-
     source = tmp_path / "parent"
     control = tmp_path / "control"
     control.mkdir()
@@ -87,3 +88,45 @@ def test_reuse_only_accepts_a_matched_complete_control(tmp_path):
     cfg.write_text(json.dumps(config))
     with pytest.raises(ValueError, match="different inputs"):
         reuse_control(control, source, 189000)
+
+
+def test_resume_keeps_first_evaluation_endpoint_through_final_rotation(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "parent"
+    name = "cadence_once"
+    run = tmp_path / name
+    ckpts = run / "ckpt"
+    ckpts.mkdir(parents=True)
+    settings = to_dict(load(CONFIG, branch_overrides(name) + [f"init.ckpt={source}"]))
+    (run / "config.json").write_text(json.dumps(settings))
+    log = run / "metrics.jsonl"
+    log.write_text(json.dumps({"kind": "holdout", "step": 191000}) + "\n")
+
+    def save(step):
+        path = ckpts / f"step_{step:08d}"
+        path.mkdir()
+        (path / "meta.json").write_text(json.dumps({"step": step}))
+        for component in ("model", "optimizer", "scheduler", "collector", "halt"):
+            (path / f"{component}.pt").touch()
+        (ckpts / "latest").write_text(path.name)
+        return path
+
+    first = save(191000)
+    original_inode = (first / "model.pt").stat().st_ino
+    save(191997)
+
+    def train(script, *args):
+        assert args[args.index("--resume") + 1] == "latest"
+        save(192000)
+        checkpoint._rotate(ckpts, keep_last=2)
+
+    monkeypatch.setattr(cadence, "run_link", lambda *_: run)
+    monkeypatch.setattr(cadence, "run_script", train)
+    monkeypatch.setattr(cadence, "check_resources", lambda *_: None)
+
+    assert cadence.train_branch(tmp_path, name, source, 189000) == "finished"
+    assert not first.exists()
+    kept = cadence.evaluation_checkpoint(run, 191000)
+    assert (kept / "model.pt").stat().st_ino == original_inode
+    assert cadence.evaluation_checkpoint(run, 192000).name == "step_00192000"

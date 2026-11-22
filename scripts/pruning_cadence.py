@@ -22,6 +22,7 @@ STEPS = 3000
 MEASURE_AT = (2000, 3000)
 CONFIG = "configs/restart_control.yaml"
 OFFSETS = {"staged": [0, 250, 500, 750], "once": [0]}
+EVALUATION_TAG = "cadence_eval"
 
 
 def branch_overrides(name, selection=None, offsets=None):
@@ -50,13 +51,24 @@ def verify_branch_inputs(run, source, overrides, digest=None):
         raise ValueError(f"Existing branch has different inputs: {run}")
 
 
+def evaluation_checkpoint(run, step):
+    """Find the measured endpoint even if ordinary retention removed its first name."""
+    directory = run / "ckpt"
+    if (directory / f"step_{step:08d}").exists():
+        return complete_checkpoint(run, step)
+    if (directory / f"step_{step:08d}_{EVALUATION_TAG}").exists():
+        return complete_checkpoint(run, step, tag=EVALUATION_TAG)
+    return None
+
+
 def reuse_control(run, source, start):
     """Reuse only the same complete no-cut trajectory with both endpoints."""
     verify_branch_inputs(run, source, branch_overrides(run.name))
     rows = holdout(run)
     for offset in MEASURE_AT:
         step = start + offset
-        complete_checkpoint(run, step)
+        if evaluation_checkpoint(run, step) is None:
+            raise FileNotFoundError(f"Missing control checkpoint at step {step}")
         if not compare(rows, rows, step)["complete"]:
             raise ValueError(f"Missing holdout measurements at control endpoint {step}")
     return rows
@@ -77,6 +89,13 @@ def train_branch(root, name, source, start, selection=None, offsets=None, digest
         return "finished"
 
     check_resources(root)
+    if resume:
+        first_step = start + MEASURE_AT[0]
+        if (run / "ckpt" / f"step_{first_step:08d}").exists():
+            # An off-grid stop checkpoint takes a retention slot on resume.
+            from sparsify.train.checkpoint import tag
+
+            tag(complete_checkpoint(run, first_step), EVALUATION_TAG)
     run_script(
         "scripts/train.py",
         "--config",
@@ -156,11 +175,12 @@ def endpoint_stats(run, start, accepted_windows, count, gradient_seconds):
     stats = {}
     for offset in MEASURE_AT:
         key = str(offset)
-        endpoint = run / "ckpt" / f"step_{start + offset:08d}"
-        if endpoint.is_dir() and start + offset in densities:
-            meta = complete_checkpoint(run, start + offset) / "meta.json"
+        endpoint = evaluation_checkpoint(run, start + offset)
+        if endpoint is not None and start + offset in densities:
+            meta = endpoint / "meta.json"
             seconds = meta.stat().st_mtime - initial
             stats[key] = {
+                "checkpoint": str(endpoint),
                 "compression": densities[start + offset],
                 "seconds_from_loaded_checkpoint_to_save": seconds,
                 "accepted_weights_per_hour": (
@@ -177,9 +197,9 @@ def evaluate_train_subset(run, start):
     config = json.loads((run / "config.json").read_text())
     crop = config["aug"]["eval_crop_pct"]
     for offset in MEASURE_AT:
-        if not (run / "ckpt" / f"step_{start + offset:08d}").exists():
+        endpoint = evaluation_checkpoint(run, start + offset)
+        if endpoint is None:
             continue
-        endpoint = complete_checkpoint(run, start + offset)
         output = endpoint / f"eval_train10pc_c{round(crop * 100)}.json"
         if not output.exists():
             run_script(

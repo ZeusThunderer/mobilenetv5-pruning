@@ -232,6 +232,21 @@ def test_training_resumes_complete_checkpoint_written_before_pointer(
         assert not archives
 
 
+def test_resume_uses_plain_checkpoint_when_evaluation_alias_exists(tmp_path, runner):
+    from sparsify.train import checkpoint
+
+    run = tmp_path / "cut"
+    numbered = save_checkpoint(run, 170250)
+    (run / "metrics.jsonl").write_text('{"kind": "holdout", "step": 170250}\n')
+    (run / "ckpt/latest").write_text(numbered.name)
+    checkpoint.tag(numbered, "cadence_eval")
+
+    assert runner.prepare_training(run, 170000, 172000) == (
+        None,
+        ("--resume", "latest"),
+    )
+
+
 @pytest.mark.parametrize(
     "failure",
     ["safety_stop", "committed_safety_stop", "different_source", "different_selection"],

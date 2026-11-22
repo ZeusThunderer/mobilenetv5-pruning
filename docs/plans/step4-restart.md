@@ -1,11 +1,12 @@
 # Step 4 restart: measured cuts and recovery
 
-## 22 November execution checklist
+## 23 November execution checklist
 
-**Operator pause.** Both GPU workloads were stopped on 22 November. The
-one-cut comparison saved step 191997. The 2070 screen exited before producing
-metrics. Resume compute only on operator instruction, and keep the 2070 free
-until the operator explicitly makes it available.
+The operator resumed work on 23 November. Keep the 2070 free until the
+operator explicitly makes it available. Both workloads were stopped on
+22 November, the one-cut comparison saved step 191997, and the outlier screen
+exited before producing metrics. Run the remaining GPU stages in sequence on
+the 5070 Ti.
 
 The operator resumed work, authorized removal of superseded checkpoints, and set two
 completion routes. Reach at least 20× with measured quality, or demonstrate that
@@ -26,9 +27,13 @@ branch from the regenerated cohort used by the four-cut branch.
   (3,322,557) and positive wdw sum. Verify the first cut in the four-cut branch.
 - [x] Complete the four-cut branch through 3000 steps. Verify all four scheduled
   cuts removed 3,322,557 weights in total and retain the 2000/3000 checkpoints.
+- [x] Check the complete pause state at 191997 and preserve the one-cut 191000
+  endpoint with hard links. Verify that the trainer resumes from 191997.
 - [ ] Complete the one-cut branch on the same selection, source and data stream
   through 3000 steps or an emergency stop. The service started it after the
   staged branch exited. The two configs match on source and selection SHA-256.
+  Verify that the actual checkpoint rotation leaves the 2000-step evaluation
+  available under its tag.
 - [ ] Compare the fixed absolute and paired holdout criteria at 2000 and 3000
   steps. Evaluate train10pc for the completed endpoints and record quality,
   net removals per hour, and the chosen follow-up in the report.
@@ -53,13 +58,15 @@ branch from the regenerated cohort used by the four-cut branch.
 - [x] Save a JSON sidecar for each gradient snapshot. Record the source checkpoint,
   nominal target, actual sample count and elapsed time. Verify that selection can
   use the real count even when the snapshot rounds up to a batch boundary.
+- [x] Implement the equal-count screen with provenance and sample-count checks.
+  Restore all weights after each arm and export the shortest candidate only if
+  it satisfies the predeclared screen limits against the 400k gradient.
 - [ ] After establishing the cut cadence, collect both prefixes in one augmented
   400k pass from the same accepted checkpoint using `--snapshots 100000 200000`.
   Verify three dumps against their sidecars. At batch size 64 the expected
   actual counts are 100032, 200000, and 400000.
 - [ ] Compare cohorts matched by the 400k selector's weight count on the same
-  full holdout. Use the 2070 for the FP32 smoothed-CE screen without starting
-  another training branch on that card. Record damage and elapsed gradient time.
+  full holdout in FP32 on the 5070 Ti. Record damage and elapsed gradient time.
 - [ ] Reproduce recovery with the shortest candidate that has comparable
   one-shot damage. Apply the same guard and paired-window checks as the
   400k baseline. Compare total accepted weights per hour, including retries,

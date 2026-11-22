@@ -237,7 +237,9 @@ def prepare_training(
     """Resume the newest complete checkpoint or archive a pre-checkpoint interruption."""
     checkpoint_dir = run / "ckpt"
     latest = checkpoint_dir / "latest"
-    saved = sorted(checkpoint_dir.glob("step_*"))
+    saved = sorted(
+        path for path in checkpoint_dir.glob("step_*") if path.name.count("_") == 1
+    )
     if saved:
         step_name = saved[-1].name.removeprefix("step_")
         if not step_name.isdecimal() or not start <= int(step_name) <= end:
