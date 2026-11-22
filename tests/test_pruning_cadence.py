@@ -4,7 +4,15 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from pruning_cadence import compare, next_experiment
+from pruning_cadence import (
+    CONFIG,
+    branch_overrides,
+    compare,
+    next_experiment,
+    reuse_control,
+)
+
+from sparsify.train.config import load, to_dict
 
 
 @pytest.mark.parametrize(
@@ -47,3 +55,35 @@ def test_next_experiment_uses_comparable_passing_window():
     result["staged"]["endpoints"]["3000"][rate] = None
     result["once"]["endpoints"]["3000"][rate] = None
     assert next_experiment(result) == "screen_weight_outliers"
+
+
+def test_reuse_only_accepts_a_matched_complete_control(tmp_path):
+    import json
+
+    source = tmp_path / "parent"
+    control = tmp_path / "control"
+    control.mkdir()
+    config = to_dict(
+        load(CONFIG, branch_overrides(control.name) + [f"init.ckpt={source}"])
+    )
+    cfg = control / "config.json"
+    cfg.write_text(json.dumps(config))
+    rows = [
+        {"step": step, "kind": "holdout", "top1": 0.84, "loss": 0.68}
+        for step in (190500, 190750, 191000, 191500, 191750, 192000)
+    ]
+    (control / "metrics.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows)
+    )
+    for step in (191000, 192000):
+        checkpoint = control / "ckpt" / f"step_{step:08d}"
+        checkpoint.mkdir(parents=True)
+        (checkpoint / "meta.json").write_text(json.dumps({"step": step}))
+        for name in ("model", "optimizer", "scheduler", "collector", "halt"):
+            (checkpoint / f"{name}.pt").touch()
+
+    assert reuse_control(control, source, 189000) == {row["step"]: row for row in rows}
+    config["optim"]["lr"] *= 2
+    cfg.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="different inputs"):
+        reuse_control(control, source, 189000)

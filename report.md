@@ -37,6 +37,14 @@ weights in total. At 190000 the staged branch measured 83.67% top-1 and
 This is an intermediate point. The prespecified decision uses the windows
 at 191000 and 192000.
 
+At 191000 the staged branch missed both predeclared gates. Its last-three
+mean CE was 0.69643 and its minimum top-1 was 83.50%. The three CE gaps
+against the control were +0.00993, +0.01110 and +0.01059, above the +0.005
+paired tolerance. The endpoint measured 1.10810× compression with 83.66%
+top-1 and CE 0.69479. The comparison keeps the original schedule through
+192000 and then runs the one-cut arm. The 191000 figure above is an
+experimental endpoint, separate from the last accepted campaign checkpoint.
+
 If neither cut schedule passes against a qualifying control window, the
 local `efficient-nn-outliers-189k.service` waits for the comparison runner
 and tests equal-count positive-wdw cohorts on the RTX 2070. It uses the same
@@ -44,6 +52,12 @@ and tests equal-count positive-wdw cohorts on the RTX 2070. It uses the same
 per tensor in the experimental cohort. The one-shot FP32 report goes to
 `/mnt/d/efficient-nn-runs/outliers_189k/holdout.json`. Any exported candidate
 still needs a recovery comparison before use in a campaign.
+
+The recovery runner can now reuse the 189000 control after checking its recipe,
+both complete checkpoints and all six paired holdout points. A disposable
+systemd test confirmed one restart after SIGKILL, followed by no further
+restart after exit 20. This verifies the process policy. Resume of the live
+pruning campaign through a failure and acceptance is still pending.
 
 Two obsolete step-165000 manual checkpoints were removed after confirming that
 both branches have complete step-166000 endpoints and that no downstream runs

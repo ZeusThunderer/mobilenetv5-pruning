@@ -21,10 +21,10 @@ from sparsify.train.config import load, to_dict
 STEPS = 3000
 MEASURE_AT = (2000, 3000)
 CONFIG = "configs/restart_control.yaml"
+OFFSETS = {"staged": [0, 250, 500, 750], "once": [0]}
 
 
-def train_branch(root, name, source, start, selection=None, offsets=None, digest=None):
-    run = run_link(name, root)
+def branch_overrides(name, selection=None, offsets=None):
     overrides = [
         f"run={name}",
         "device=cuda:0",
@@ -39,12 +39,34 @@ def train_branch(root, name, source, start, selection=None, offsets=None, digest
             f"init.selection={selection}",
             f"init.selection_offsets={json.dumps(offsets)}",
         ]
+    return overrides
+
+
+def verify_branch_inputs(run, source, overrides, digest=None):
+    prior = json.loads((run / "config.json").read_text())
+    expected = to_dict(load(CONFIG, overrides + [f"init.ckpt={source}"]))
+    prior_digest = prior["init"].pop("selection_sha256", None)
+    if prior_digest != digest or prior != expected:
+        raise ValueError(f"Existing branch has different inputs: {run}")
+
+
+def reuse_control(run, source, start):
+    """Reuse only the same complete no-cut trajectory with both endpoints."""
+    verify_branch_inputs(run, source, branch_overrides(run.name))
+    rows = holdout(run)
+    for offset in MEASURE_AT:
+        step = start + offset
+        complete_checkpoint(run, step)
+        if not compare(rows, rows, step)["complete"]:
+            raise ValueError(f"Missing holdout measurements at control endpoint {step}")
+    return rows
+
+
+def train_branch(root, name, source, start, selection=None, offsets=None, digest=None):
+    run = run_link(name, root)
+    overrides = branch_overrides(name, selection, offsets)
     if (run / "metrics.jsonl").exists():
-        prior = json.loads((run / "config.json").read_text())
-        expected = to_dict(load(CONFIG, overrides + [f"init.ckpt={source}"]))
-        prior_digest = prior["init"].pop("selection_sha256", None)
-        if prior_digest != digest or prior != expected:
-            raise ValueError(f"Existing branch has different inputs: {run}")
+        verify_branch_inputs(run, source, overrides, digest)
     try:
         finished, resume = prepare_training(run, start, start + STEPS)
     except RuntimeError as exc:
@@ -123,7 +145,7 @@ def read_cuts(run, start, offsets, expected_count, status):
     return list(cuts.values())
 
 
-def endpoint_stats(run, start, accepted_windows, count):
+def endpoint_stats(run, start, accepted_windows, count, gradient_seconds):
     rows = [
         json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()
     ]
@@ -141,8 +163,8 @@ def endpoint_stats(run, start, accepted_windows, count):
             stats[key] = {
                 "compression": densities[start + offset],
                 "seconds_from_loaded_checkpoint_to_save": seconds,
-                "accepted_weights_per_hour_including_2488s_gradient": (
-                    count * 3600 / (seconds + 2488)
+                "accepted_weights_per_hour": (
+                    count * 3600 / (seconds + gradient_seconds)
                     if accepted_windows[key]["passed"] and seconds > 0
                     else None
                 ),
@@ -187,9 +209,12 @@ def next_experiment(result):
     if not any(window["passed"] for window in result["control"].values()):
         return "retune_control"
     choices = []
-    for label in ("staged", "once"):
-        for offset, stats in result[label]["endpoints"].items():
-            rate = stats["accepted_weights_per_hour_including_2488s_gradient"]
+    for label in OFFSETS:
+        for offset, stats in result.get(label, {}).get("endpoints", {}).items():
+            rate = stats.get(
+                "accepted_weights_per_hour",
+                stats.get("accepted_weights_per_hour_including_2488s_gradient"),
+            )
             if rate is not None and result["control"][offset]["passed"]:
                 choices.append((rate, int(offset), label))
     if not choices:
@@ -205,7 +230,13 @@ def main():
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--prefix", default="cadence189")
     ap.add_argument("--expected-count", type=int, required=True)
+    ap.add_argument("--expected-sum", type=float, default=0.05)
+    ap.add_argument("--method", choices=("both", *OFFSETS), default="both")
+    ap.add_argument("--reuse-control", type=Path)
+    ap.add_argument("--gradient-seconds", type=float, default=2488)
     args = ap.parse_args()
+    if not math.isfinite(args.gradient_seconds) or args.gradient_seconds < 0:
+        ap.error("--gradient-seconds must be finite and nonnegative")
     root, source, selection = (
         args.out.resolve(),
         args.source.resolve(),
@@ -217,25 +248,35 @@ def main():
         digest = hashlib.file_digest(file, "sha256").hexdigest()
     info = selection_info(selection)
     if info["n"] != args.expected_count or not math.isclose(
-        info["sum"], 0.05, abs_tol=1e-7
+        info["sum"], args.expected_sum, abs_tol=1e-7
     ):
-        raise ValueError(f"Unexpected reconstructed cohort: {info}")
-    control_name = args.prefix + "_control"
-    run = train_branch(root, control_name, source, start)
-    control = holdout(RUNS / control_name, allow_past_stop=True)
+        raise ValueError(f"Unexpected cohort: {info}")
+    if args.reuse_control is not None:
+        control_run = args.reuse_control.resolve()
+        control = reuse_control(control_run, source, start)
+        control_status = "finished"
+    else:
+        control_name = args.prefix + "_control"
+        control_status = train_branch(root, control_name, source, start)
+        control_run = RUNS / control_name
+        control = holdout(control_run, allow_past_stop=True)
     result = {
         "source": str(source),
         "selection": str(selection),
         "selection_sha256": digest,
         "selection_info": info,
         "steps": STEPS,
-        "control_status": run,
+        "gradient_seconds": args.gradient_seconds,
+        "control_run": str(control_run),
+        "control_status": control_status,
         "control": {str(k): compare(control, control, start + k) for k in MEASURE_AT},
     }
     record(root / "comparison.json", result)
-    if run != "finished":
+    if control_status != "finished":
         return
-    for label, offsets in (("staged", [0, 250, 500, 750]), ("once", [0])):
+    methods = tuple(OFFSETS) if args.method == "both" else (args.method,)
+    for label in methods:
+        offsets = OFFSETS[label]
         name = f"{args.prefix}_{label}"
         status = train_branch(root, name, source, start, selection, offsets, digest)
         branch = RUNS / name
@@ -247,14 +288,16 @@ def main():
             "offsets": offsets,
             "cuts": read_cuts(branch, start, offsets, args.expected_count, status),
             "recovery": windows,
-            "endpoints": endpoint_stats(branch, start, windows, args.expected_count),
+            "endpoints": endpoint_stats(
+                branch, start, windows, args.expected_count, args.gradient_seconds
+            ),
         }
         record(root / "comparison.json", result)
     result["next_experiment"] = next_experiment(result)
     record(root / "comparison.json", result)
     result["train10pc"] = {}
-    for name in (control_name, result["staged"]["run"], result["once"]["run"]):
-        result["train10pc"][name] = evaluate_train_subset(RUNS / name, start)
+    for path in (control_run, *(RUNS / result[label]["run"] for label in methods)):
+        result["train10pc"][path.name] = evaluate_train_subset(path, start)
         record(root / "comparison.json", result)
 
 

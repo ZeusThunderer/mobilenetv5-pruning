@@ -72,6 +72,13 @@ branch from the regenerated cohort used by the four-cut branch.
 - [ ] If the variant looks better on the screen, test recovery from the common
   parent using its saved cohort and the matching control. Keep the accepted
   191000 anchor and both recovery endpoints until the comparison is recorded.
+- [x] Add a single-cohort recovery mode that can reuse the measured control
+  after checking its input configuration, complete checkpoints, and the
+  three holdout rows in each window. This avoids repeating the same control
+  for the screened outlier cohort. Compare the same count through
+  `scripts/pruning_cadence.py --method once --reuse-control
+  runs/cadence189_control` with a distinct output root and prefix. Supply the
+  screened cohort's actual sum with `--expected-sum`.
 
 ### Unattended campaign launch and acceptance
 
@@ -90,6 +97,7 @@ systemd-run --user --unit=efficient-nn-fast-pruning \
   --property=Type=exec --property=Restart=on-failure \
   --property=RestartSec=120 --property=RestartPreventExitStatus='20 21' \
   --property=StartLimitIntervalSec=2h --property=StartLimitBurst=3 \
+  --property=TimeoutStopSec=300 --property=KillMode=control-group \
   /bin/bash -c 'source scripts/env.sh && exec "$@"' pruning \
   .venv/bin/python -u scripts/fast_pruning.py \
   --start /mnt/d/efficient-nn-runs/fast_anchor_173k/cut/ckpt/step_00173000 \
@@ -107,6 +115,10 @@ systemd-run --user --unit=efficient-nn-fast-pruning \
   run. Normal operator pause uses `systemctl --user stop
   efficient-nn-fast-pruning`. When quality or resource limits end the service,
   verify the accepted cursor still has its complete checkpoint.
+- [x] Verify systemd's restart policy on a disposable process with no GPU or
+  checkpoint access. A SIGKILL caused one restart. Exit 20 on the second
+  invocation ended the unit with no further restart. The five-minute stop
+  timeout was applied. Checkpoint recovery in the live campaign remains to test.
 - [ ] Verify the service remains available in the intended unattended host
   state. On 22 November, Windows automatic sleep on AC was disabled (zero
   standby timeout). The active Linux user showed `Linger=no`, so testing a
