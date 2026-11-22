@@ -19,8 +19,11 @@ branch from the regenerated cohort used by the four-cut branch.
   checkpoint resume at a pending cut, and whole-selection validation on CPU.
 - [x] Verify reconstruction of the 0.05 cohort against the historical count
   (3,322,557) and positive wdw sum. Verify the first cut in the four-cut branch.
-- [ ] Complete the four-cut and one-cut branches on the same selection, source
-  and data stream through 3000 steps or an emergency stop.
+- [x] Complete the four-cut branch through 3000 steps. Verify all four scheduled
+  cuts removed 3,322,557 weights in total and retain the 2000/3000 checkpoints.
+- [ ] Complete the one-cut branch on the same selection, source and data stream
+  through 3000 steps or an emergency stop. The service started it after the
+  staged branch exited. The two configs match on source and selection SHA-256.
 - [ ] Compare the fixed absolute and paired holdout criteria at 2000 and 3000
   steps. Evaluate train10pc for the completed endpoints and record quality,
   net removals per hour, and the chosen follow-up in the report.

@@ -41,9 +41,16 @@ At 191000 the staged branch missed both predeclared gates. Its last-three
 mean CE was 0.69643 and its minimum top-1 was 83.50%. The three CE gaps
 against the control were +0.00993, +0.01110 and +0.01059, above the +0.005
 paired tolerance. The endpoint measured 1.10810× compression with 83.66%
-top-1 and CE 0.69479. The comparison keeps the original schedule through
-192000 and then runs the one-cut arm. The 191000 figure above is an
+top-1 and CE 0.69479. The 191000 figure above is an
 experimental endpoint, separate from the last accepted campaign checkpoint.
+
+The staged run completed through 192000. Its last-three CE mean was 0.70029
+and minimum top-1 was 83.44%. The CE gaps against the control were +0.00907,
++0.00823 and +0.00915, so the 3000-step window also missed both gates. At
+192000 it measured 1.10810×, 83.60% top-1 and CE 0.70379. The service then
+started the one-cut arm with the same parent and selection SHA-256. Rotation
+removed the superseded staged checkpoint at 190000 (4.96 GiB). The 191000
+and 192000 staged checkpoints remain available for train10pc evaluation.
 
 If neither cut schedule passes against a qualifying control window, the
 local `efficient-nn-outliers-189k.service` waits for the comparison runner
