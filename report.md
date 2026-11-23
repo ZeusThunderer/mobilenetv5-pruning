@@ -1,5 +1,39 @@
 # MobileNetV5 pruning decision report · 20–23 November 2026
 
+## Cycle 9 quality stop on 23 November
+
+The campaign stopped at 06:09 Moscow time after all three cycle-9 budgets
+missed the holdout acceptance rule. The service exited with status 20 and
+no restarts. The accepted cursor still points to the complete 4.96 GiB
+step-193000 checkpoint from cycle 8, with **1.10331× compression, 83.84%
+holdout top-1 and 0.68914 endpoint CE**. The 5070 Ti was free at the morning
+check. Cycle 10 and the planned 0.01875 budget probe were never reached.
+
+All attempts started from the same accepted 193000 model at learning rate
+3e-5 and reused its fresh gradient over 400,000 training images. Collection
+took 2,477 seconds. Each attempt ran 2,000 recovery steps and a 1,000-step
+extension. Acceptance requires a mean plain CE at most 0.690, individual CE
+at most 0.700, and top-1 at least 83.50% in each of the three checks.
+
+| Budget | Weights removed in trial | 2,000-step mean CE / min top-1 | 3,000-step mean CE / min top-1 |
+| ---: | ---: | ---: | ---: |
+| 0.0125 | 1,076,969 | 0.69032 / 83.32% | 0.69463 / 83.33% |
+| 0.00625 | 576,042 | 0.69099 / 83.28% | 0.69396 / 83.55% |
+| 0.003125 | 299,356 | 0.68800 / 83.46% | 0.69120 / 83.57% |
+
+The smallest cut missed the 2,000-step window by four correct classifications
+at step 194500. It reached 83.93% top-1 and 0.67994 CE at the endpoint. All
+three attempts dipped below 83.50% top-1 at 194500 and exceeded 0.700 CE at
+195750 despite different cut sizes. A 193000 no-cut control with the same
+training recipe and 2,000 plus 1,000 step schedule would show how much of
+this variation also occurs during fine-tuning with the existing mask.
+
+Cycle 9 used 2 hours 18 minutes from the cycle-8 acceptance to the stop and
+added zero accepted removals. Cycles 8 and 9 together averaged 0.289 million
+accepted removals per hour, including the prefix screen and all retries.
+The accepted checkpoint, the cycle-9 gradient, and the six windows remain
+available for comparison. [Accepted cursor](/mnt/d/efficient-nn-runs/fast_173k/accepted.json)
+
 ## Resumption on 23 November
 
 The operator resumed work. The RTX 2070 remains reserved for the operator. The
@@ -175,8 +209,8 @@ and 400,000 images. At 03:52 the child
 was collecting the gradient from the newly accepted 193000 checkpoint with
 four data workers and 99% measured utilization on the RTX 5070 Ti. It can
 reuse gradients for bounded retries, resume after a process failure and stop
-with a retained checkpoint when the quality limit is reached. It is running
-in the logged-in WSL session with Windows standby disabled on AC. Session
+with a retained checkpoint when the quality limit is reached. It ran in the
+logged-in WSL session with Windows standby disabled on AC. Session
 logout or Windows restart persistence has yet to be exercised.
 
 ### Resume verification
@@ -187,8 +221,8 @@ interruption with the same checkpoint writer, loader and metric-trimming code.
 After SIGKILL, `efficient-nn-restart-proof-23.service` restarted once, restored
 step 101, archived the uncommitted step-102 metric and reached step 102. Model
 parameters, AdamW moments and the scheduler matched an uninterrupted reference
-exactly. Rotation kept one complete checkpoint. Automatic continuation after a
-new acceptance in the live campaign is still pending.
+exactly. Rotation kept one complete checkpoint. The live campaign also
+continued automatically from the accepted cycle-8 checkpoint into cycle 9.
 
 ## 22 November pause and comparison
 

@@ -123,9 +123,9 @@ branch from the regenerated cohort used by the four-cut branch.
   following user service. For a confirmed staged continuation, pass the verified
   cadence settings when integrating that method. The service owns the process
   tree. Start limits bound unexpected retries, and a quality or input stop exits
-  without restarting. The active service `efficient-nn-fast-pruning-191k`
-  first collects the current cycle's gradient and measures the prefixes,
-  then hands the validated 400k gradient dump to the campaign.
+  without restarting. At launch `efficient-nn-fast-pruning-191k` collected
+  the current cycle's gradient, measured the prefixes and handed the
+  validated 400k gradient dump to the campaign.
 
 ```bash
 systemd-run --user --unit=efficient-nn-fast-pruning-191k \
@@ -168,6 +168,19 @@ systemd-run --user --unit=efficient-nn-fast-pruning-191k \
   AC was disabled (zero standby timeout). Both disk reserves were checked.
 - [ ] Check persistence across logout or reboot if needed. The current Linux
   user has `Linger=no` and the run is managed by a transient user service.
+
+### After the cycle-9 quality stop
+
+- [x] Confirm the 06:09 Moscow stop came from three recorded quality
+  rejections. Verify the accepted step-193000 checkpoint and cycle-9 gradient.
+- [x] Compare the three budgets at both recovery windows. Record the shared
+  top-1 dip at 194500 and CE spike at 195750. The 0.01875 probe was not reached.
+- [ ] Measure a no-cut control from accepted step 193000 on the 5070 Ti. Match
+  the cycle-9 learning rate, augmentation, data order and 2,000 plus 1,000
+  step schedule. Compare the same six holdout points with all three cuts.
+- [ ] Use the control to decide whether the recovery settings need adjustment
+  or a different cut should be tested. Keep the accepted checkpoint and the
+  existing quality criteria for that comparison.
 
 **Paused at the operator’s request on 19 November.** The accepted restart is 164000. The cut extension reached 167000 and the historical control saved 166750. Use the [manual launch checklist](../manual-launch.md) for current decisions. Earlier proposals below record the experiment history.
 

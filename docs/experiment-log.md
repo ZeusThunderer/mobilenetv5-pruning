@@ -1,5 +1,17 @@
 # Experiment log
 
+## 2026-11-23 — Cycle 9 stopped after three completed recovery attempts
+
+Cycle 9 reused one fresh 400,000-image gradient from accepted step 193000.
+Budgets 0.0125, 0.00625 and 0.003125 removed 1,076,969, 576,042 and 299,356
+weights in their respective trials. All six recovery windows missed the gate.
+The closest window was the 2,000-step smallest cut at mean CE 0.68800 and
+minimum top-1 83.46%, four correct predictions short of the floor. Every
+extension had a plain CE spike above 0.700 at step 195750. At 06:09 Moscow
+time the campaign exited with `quality_stop`, preserving the accepted 193000
+checkpoint. Measure the same schedule without a new cut before choosing the
+next production settings. [Report](../report.md)
+
 ## 2026-11-23 — Matched cutoff schedules missed recovery; outlier filter screened
 
 One cut and four cuts masked the same 3,322,557 weights from step 189000. Both
