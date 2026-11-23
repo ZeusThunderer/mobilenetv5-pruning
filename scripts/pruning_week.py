@@ -98,8 +98,9 @@ def main():
             )
         else:
             method["budget"] = comparison["budget_pos"]
-            if comparison.get("extension_lr") is not None:
-                method["extension_lr"] = comparison["extension_lr"]
+            for key in ("training_lr", "extension_lr"):
+                if comparison.get(key) is not None:
+                    method[key] = comparison[key]
         record(
             settings,
             {

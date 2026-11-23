@@ -181,15 +181,14 @@ def recover(
     end = step + 2000
     run = RUNS / name
     try:
-        if moving_budget is None and not attenuation:
-            endpoint = train(name, root, source, selection, step, 2000)
-        else:
-            variant = (
-                {"attenuation": True}
-                if attenuation
-                else {"moving_budget": moving_budget}
-            )
-            endpoint = train(name, root, source, selection, step, 2000, **variant)
+        options = {}
+        if attenuation:
+            options["attenuation"] = True
+        if moving_budget is not None:
+            options["moving_budget"] = moving_budget
+        if "training_lr" in values:
+            options["lr"] = values["training_lr"]
+        endpoint = train(name, root, source, selection, step, 2000, **options)
     except RuntimeError as exc:
         if "safety stop recorded" not in str(exc):
             raise
@@ -274,12 +273,9 @@ def campaign(
             or (mode != "moving" and values["max_count"] < 1)
             or not 0 < values["max_loss"] < 0.70
             or not 0.82 < values["min_top1"] <= 1
-            or (
-                "extension_lr" in values
-                and (
-                    not math.isfinite(values["extension_lr"])
-                    or values["extension_lr"] <= 0
-                )
+            or any(
+                key in values and (not math.isfinite(values[key]) or values[key] <= 0)
+                for key in ("training_lr", "extension_lr")
             )
             or (
                 "prunable_weights" in values

@@ -323,9 +323,15 @@ post-cut gradient paired with the current Adam state to rank weights for return.
   branch qualifies on absolute limits, then measure the full paired window.
   The unchanged-mask extension missed with mean CE 0.69530. It repeated the
   prior CE spike at 195750.
-- [ ] Check the same data slice on the no-cut control and compare the
+- [x] Check the same data slice on the no-cut control and compare the
   extension at 1.5e-5. Keep the original absolute and paired windows.
   Use the lower LR only for the recovery extension if this trial qualifies.
+  The no-cut control repeated the spike. The lower-LR cut passed absolute
+  quality and missed two paired CE comparisons.
+- [ ] Compare from the recovered no-cut parent at LR 1.5e-5 throughout.
+  Test the same recent-gradient schedule and sum of 0.00625. Preserve
+  the earlier rollback and require the same paired tolerances. Proceed
+  automatically when the result also meets the remaining-time rate.
 - [ ] Advance production in six-hour blocks from accepted checkpoints. After each block
   recompute `(live - floor(total / 20)) / remaining_gpu_hours` until crossing 20×
   and compare with accepted net removals per occupied hour. Track attempts and gross

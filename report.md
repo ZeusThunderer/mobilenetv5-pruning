@@ -115,13 +115,23 @@ The fixed cut measured 0.69771 and 83.30% over that window.
 The moving-mask extension added 1,000 training steps with the mask fixed.
 It missed at mean CE 0.69530 and minimum top-1 83.37%. At step 195750 CE
 rose again to 0.70592. The earlier three cycle-9 recovery branches showed
-a spike at exactly this step with different masks. The no-cut control
-is now repeating this range from its own saved endpoint. A queued
-comparison tests 1.5e-5 learning rate for the extension, halving only
-that parameter from 3e-5. If the tuned extension qualifies, compare
-it with the no-cut extension at the same LR. Include both cut-training
-intervals in the projected production rate.
-[Attenuation comparison](/mnt/d/efficient-nn-runs/week_attenuation_193k/comparison.json) · [Moving extension](/mnt/d/efficient-nn-runs/week_moving_193k_extension/comparison.json)
+a spike at exactly this step with different masks. The matched no-cut
+control repeated a spike from 0.68014 to 0.69947. The pruned arm still cost
+an additional 0.00644 at the spike. This separates the shared training
+excursion from residual cut damage.
+[Attenuation comparison](/mnt/d/efficient-nn-runs/week_attenuation_193k/comparison.json) · [Moving extension](/mnt/d/efficient-nn-runs/week_moving_193k_extension/comparison.json) · [Control extension](/mnt/d/efficient-nn-runs/week_moving_193k_extension/control_extension.json)
+
+Halving the extension LR to 1.5e-5 improved the moving arm to a mean CE of
+0.68006 and minimum top-1 of 83.89%. The full paired window missed at CE
+gaps +0.00341, +0.00749 and +0.00785. The low-LR no-cut arm retained the
+same 1.10331× compression and reached CE 0.66739 and top-1 84.27% at its
+endpoint. It passed its complete absolute window. The next run uses this
+recovered parent, the 0.00625 within-training budget and LR 1.5e-5
+throughout the block. It tests whether the stronger starting point and
+lower learning rate preserve quality across new cuts and recovery. The
+service will train a matched no-cut branch only if the cut meets the
+absolute limits. It keeps the earlier accepted model as rollback.
+[Lower-LR comparison](/mnt/d/efficient-nn-runs/week_moving_193k_tuned/comparison.json)
 ### What the course material changes in our method
 
 | Question | What the sources and runs show | Change to the next run |

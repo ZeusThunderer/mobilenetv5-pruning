@@ -1,5 +1,20 @@
 # Experiment log
 
+## 2026-11-23 — Reproduced the recovery spike and started from the recovered control
+
+On the same unchanged-mask interval the no-cut CE rose from 0.68014 to
+0.69947 at step 195750. The moving variant rose from 0.68359 to 0.70592.
+Reducing LR to 1.5e-5 improved the moving variant's final window to
+mean CE 0.68006 and minimum top-1 83.89%. Its paired CE gaps of
++0.00749 and +0.00785 at the last two evaluations missed +0.005.
+
+The lower-LR no-cut endpoint has the previous accepted density,
+CE 0.66739 and top-1 84.27%. Its absolute recovery window passed. At
+18:48 Moscow time a new recent-gradient trial began on that recovered
+parent. It uses LR 1.5e-5 throughout and an initial positive cut sum
+of 0.00625. The previous accepted checkpoint remains available.
+[Lower-LR measurements](/mnt/d/efficient-nn-runs/week_moving_193k_tuned/comparison.json)
+
 ## 2026-11-23 — Attenuation and fixed-mask extension missed the gates
 
 Gradual attenuation masked exactly 3,322,557 weights at step 194000 and
