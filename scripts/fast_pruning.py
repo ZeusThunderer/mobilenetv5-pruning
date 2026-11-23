@@ -74,13 +74,23 @@ def acceptable(run: Path, step: int, max_loss: float, min_top1: float) -> bool:
 
 
 def train(
-    name: str, root: Path, source: Path, selection: Path | None, step: int, steps: int
+    name: str,
+    root: Path,
+    source: Path,
+    selection: Path | None,
+    step: int,
+    steps: int,
+    *,
+    moving_budget: float | None = None,
 ) -> Path:
     run_link(name, root)
     # A post-cut CE spike near 0.70 can recover by the 2k–3k endpoint. Keep
     # the separate 0.69 acceptance rule; this bound only stops runaway trials.
+    options = {"max_recovery_loss": 0.72}
+    if moving_budget is not None:
+        options["moving_budget"] = moving_budget
     return ensure_training(
-        name, source, selection, step + steps, steps, max_recovery_loss=0.72
+        name, source, selection, step + steps, steps, **options
     ).resolve()
 
 
@@ -144,12 +154,24 @@ def effective_settings(root: Path, work: Path, state: dict) -> dict:
 
 
 def recover(
-    name: str, root: Path, source: Path, selection: Path, step: int, values: dict
+    name: str,
+    root: Path,
+    source: Path,
+    selection: Path | None,
+    step: int,
+    values: dict,
+    *,
+    moving_budget: float | None = None,
 ) -> tuple[Path | None, int, Path, str]:
     end = step + 2000
     run = RUNS / name
     try:
-        endpoint = train(name, root, source, selection, step, 2000)
+        if moving_budget is None:
+            endpoint = train(name, root, source, selection, step, 2000)
+        else:
+            endpoint = train(
+                name, root, source, selection, step, 2000, moving_budget=moving_budget
+            )
     except RuntimeError as exc:
         if "safety stop recorded" not in str(exc):
             raise
@@ -224,10 +246,12 @@ def campaign(
         work.mkdir(exist_ok=True)
         effective = work / "settings.json"
         values = effective_settings(root, work, state)
+        mode = values.get("mode", "fixed")
         if (
-            values["images"] not in (100000, 400000)
+            mode not in ("fixed", "moving")
+            or (mode == "fixed" and values["images"] not in (100000, 400000))
             or not 0 < values["budget"] <= MAX_BUDGET
-            or values["max_count"] < 1
+            or (mode == "fixed" and values["max_count"] < 1)
             or not 0 < values["max_loss"] < 0.70
             or not 0.82 < values["min_top1"] <= 1
             or (
@@ -282,22 +306,37 @@ def campaign(
                 if not clock.exists():
                     record(clock, {"remaining_seconds": remaining})
             check_resources(root)
-            if gradient is None:
-                gradient = ensure_gradient(
-                    source, work, cycle, values["images"] // 1000
+            selection = None
+            if mode == "fixed":
+                if gradient is None:
+                    gradient = ensure_gradient(
+                        source, work, cycle, values["images"] // 1000
+                    )
+                selection = ensure_selection(
+                    source,
+                    gradient,
+                    attempt_work,
+                    budget,
+                    values["max_count"],
+                    images=values["images"],
                 )
-            selection = ensure_selection(
-                source,
-                gradient,
-                attempt_work,
-                budget,
-                values["max_count"],
-                images=values["images"],
-            )
             name = f"fast_c{cycle:03d}_a{attempt}{values.get('name_suffix', '')}"
             chosen, end, run, reason = recover(
-                name, root, source, selection, step, values
+                name,
+                root,
+                source,
+                selection,
+                step,
+                values,
+                moving_budget=budget if mode == "moving" else None,
             )
+            if (
+                chosen is not None
+                and mode == "moving"
+                and (compression(run, end) <= state.get("compression", 1))
+            ):
+                chosen = None
+                reason = "no_net_pruning"
             if chosen is not None:
                 break
             record(decision, {"budget": budget, "reason": reason, "run": run.name})

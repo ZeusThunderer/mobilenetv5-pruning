@@ -16,6 +16,15 @@ class GradientsCollector:
         self.grads_sqr = [torch.zeros_like(p, dtype=torch.float32) for p in params] if collect_sqr else None
 
     @torch.no_grad()
+    def reset(self) -> None:
+        """Start a new gradient window without changing the buffers or beta."""
+        if self.grads:
+            torch._foreach_zero_(self.grads)
+        if self.grads_sqr:
+            torch._foreach_zero_(self.grads_sqr)
+        self.steps = 0
+
+    @torch.no_grad()
     def collect(self) -> None:
         pairs = [(g, p.grad) for g, p in zip(self.grads, self.params, strict=True) if p.grad is not None]
         if not pairs:

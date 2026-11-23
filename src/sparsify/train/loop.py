@@ -19,9 +19,16 @@ class Hook:
     fn: Callable
     offset: int = 0
     name: str = ""
+    after: int | None = None
+    until: int | None = None
 
     def due(self, step: int) -> bool:
-        return self.every > 0 and step % self.every == self.offset % self.every
+        return (
+            self.every > 0
+            and (self.after is None or step > self.after)
+            and (self.until is None or step <= self.until)
+            and step % self.every == self.offset % self.every
+        )
 
 
 def soft_ce(logits: torch.Tensor, y: torch.Tensor, smoothing: float) -> torch.Tensor:

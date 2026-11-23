@@ -9,7 +9,8 @@ accepted 20× checkpoint is a milestone. Continue towards the highest recoverabl
 compression and record where top-1 starts to fall persistently as compression rises.
 Cycle 9 ended on quality. On 23 November the matched exchange missed both
 recovery gates and the split-gradient selection missed its reversible screen.
-A new matched recovery is running from the current accepted model.
+The current-parent fixed cut also missed its recovery gates. The next trial
+uses refreshed gradients and periodic returns during training.
 [Accepted checkpoint record](/mnt/d/efficient-nn-runs/fast_173k/accepted.json) · [Campaign status](/mnt/d/efficient-nn-runs/fast_173k/status.json) · [Supervisor, 9 November](starters/supervisor-answers-2026-11-09.md)
 
 ### Matched exchange result
@@ -56,10 +57,37 @@ groups. It used all 10,000 holdout images in FP32.
 | Attention only | 0.07977 | −0.01203 | +0.01786 | 83.55% |
 
 The global cut gave the lowest increase in smoothed CE and the highest
-immediate top-1. Its plain CE was 0.69163. A matched control and cut now use
-the current accepted optimizer state and the same 2,000-step training horizon.
-The comparison continues to apply all three absolute and paired checks.
-[Group screen](/mnt/d/efficient-nn-runs/week_group_193k/screen.json)
+immediate top-1. Its plain CE was 0.69163. The subsequent matched comparison
+used the same current parent, optimizer and 2,000-step training horizon.
+The no-cut control finished its last three checks at mean CE 0.68571 and
+minimum top-1 83.52%. The cut finished at mean CE 0.69771 and minimum top-1
+83.30%. Its CE gaps were +0.01556, +0.01446 and +0.00598, all above the
+paired limit of +0.005. The terminal CE and top-1 alone passed the absolute
+limits. The production service stopped at its launch gate.
+[Group screen](/mnt/d/efficient-nn-runs/week_group_193k/screen.json) · [Matched recovery](/mnt/d/efficient-nn-runs/week_group_193k/comparison.json)
+
+The next comparison reuses the completed no-cut control. Four updates
+at +250, +500, +750 and +1,000 steps rank the current live weights using
+FP32 means from recent training. The collector starts fresh and resets
+after each nonempty cut. Four returns occur between the cuts and after
+the final one, at +375, +625, +875 and +1,125. This delays the replacement
+decision until the optimizer has observed the pruned network. It also
+avoids a separate 400k-image scan per training block. The 50k frozen
+gradient, same-sample derivative check and 10k holdout compare the two
+signs before deciding the first moving-mask budget.
+
+On an identical augmented 4,096-image sample with repeatable dropout,
+10% removal of the short-gradient positive cohort gave CE −0.00192
+against a measured Taylor estimate of −0.00100. Full removal gave
+CE +0.00063 against an estimate of −0.00997. The negative cohort gave
++0.00071 at 10% and +0.01834 at full removal, versus +0.00095 and +0.00952.
+The restored model repeated the baseline exactly. Full zeroing can
+invalidate the local positive-cohort estimate even within the matched
+training objective. The independent full holdout showed a positive
+cohort cost of +0.00569 with the short gradient and +0.00394 with the
+400k gradient. The first moving trial uses the measured positive budget
+of 0.0125, with the negative budget at zero.
+[Matched training loss](/mnt/d/efficient-nn-runs/week_moving_193k/matched_train.json) · [Signed holdout comparison](/mnt/d/efficient-nn-runs/week_moving_193k/linearity.json)
 
 ### What the course material changes in our method
 

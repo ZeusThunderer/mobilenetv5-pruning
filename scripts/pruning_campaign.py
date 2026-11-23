@@ -277,6 +277,7 @@ def ensure_training(
     steps: int,
     *,
     max_recovery_loss: float = 0.70,
+    moving_budget: float | None = None,
 ) -> Path:
     run = RUNS / name
     options = {
@@ -290,6 +291,13 @@ def ensure_training(
         "train.max_holdout_loss": max_recovery_loss,
         "train.min_holdout_top1": 0.82,
     }
+    config = "configs/restart_control.yaml"
+    if moving_budget is not None:
+        if selection is not None or steps != 2000:
+            raise ValueError("Moving-mask recovery requires a 2000-step unmodified source")
+        config = "configs/prune_moving.yaml"
+        options["train.ckpt_every"] = 1000
+        options["prune.budget_pos"] = moving_budget
     if run.is_dir() and any(run.iterdir()):
         validate_training_inputs(
             run,
@@ -306,7 +314,7 @@ def ensure_training(
     run_script(
         "scripts/train.py",
         "--config",
-        "configs/restart_control.yaml",
+        config,
         "--init",
         source,
         *resume,

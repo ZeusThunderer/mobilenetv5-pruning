@@ -264,9 +264,11 @@ post-cut gradient paired with the current Adam state to rank weights for return.
 - [x] Screen equal global, pointwise and attention cuts on the accepted
   parent with its saved 400k gradient. The global arm had the smallest
   increase in smoothed CE and the highest immediate top-1 at 83.95%.
-- [ ] Complete the new control and the equal-count recovery from the accepted
+- [x] Complete the new control and the equal-count recovery from the accepted
   parent. The service uses the existing absolute and paired gates at 2,000
-  steps and retains one complete checkpoint per arm.
+  steps and retains one complete checkpoint per arm. The control passed.
+  The fixed cut missed mean CE and minimum top-1, and the launch gate
+  declined production with it.
 - [x] Queue the production decision in `efficient-nn-week-production.service`.
   It waits on the GPU lock, validates the comparison and rate, and starts
   a fresh campaign from the qualifying checkpoint with the occupied-time
@@ -293,6 +295,12 @@ post-cut gradient paired with the current Adam state to rank weights for return.
   within each comparison and check the unchanged baseline for numerical noise.
   The earlier EMA had only 48.6% agreement in the relevant positive bin.
   [Existing audit and controls](step4-gradient-audit.md)
+- [x] Measure both signs on the current checkpoint with short and full
+  frozen gradients. On a deterministic 4,096-image training sample,
+  fractional changes followed the expected signs and full positive removal
+  reversed its expected gain. Test recent training means in the moving
+  trial and judge the completed recovery. The positive holdout cost at
+  a sum of 0.0125 was 0.00569 on the short estimate.
 - [ ] For a first moving-mask comparison use the archived four event times (0, 250,
   500 and 750 training steps) and its 2,000-step recovery horizon. At each event
   re-rank currently eligible weights. Use 0.0125 as a candidate positive sum per event

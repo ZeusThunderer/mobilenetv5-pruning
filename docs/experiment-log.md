@@ -1,5 +1,36 @@
 # Experiment log
 
+## 2026-11-23 — Current-parent fixed cut rejected and moving-mask calibration started
+
+The no-cut current-parent control passed at mean CE 0.68571 and minimum
+top-1 83.52%. The matched 3,322,557-weight global cut gave 0.69771 and
+83.30%. The final CE gap was +0.00598 and the earlier two were above
++0.0144. The weekly launch gate stopped with exit 20.
+
+The next trial changes the selection during training. The 5070 Ti is
+collecting a short frozen gradient for comparison with the existing 400k
+gradient. Record both signs, replay fractional and full cuts on the same
+training sample as their measured derivative, and reuse the no-cut control
+for four fresh-gradient cuts with staggered returns.
+[Current-parent comparison](/mnt/d/efficient-nn-runs/week_group_193k/comparison.json)
+
+At the tested positive budget of 0.0125, the 50k gradient selected 1,015,745
+weights and raised smoothed holdout CE by 0.00569. The negative cohort of
+1,016,046 weights raised it by 0.00788. The first moving trial uses this
+positive budget with four within-training refreshes, a 0.5 restore ratio and
+the existing 2,000-step paired gate. The launch condition requires a valid
+same-sample measurement and a short-gradient positive CE cost at most 0.008.
+The queued production service checks the resulting paired quality and pace.
+[Signed calibration](/mnt/d/efficient-nn-runs/week_moving_193k/linearity.json)
+
+The matched 4,096-image replay restored CE exactly. A 10% positive
+perturbation moved CE by −0.00192, versus −0.00100 estimated. Full removal
+moved it by +0.00063, versus −0.00997 estimated. For the negative group
+the corresponding changes were +0.00071 and +0.01834. At 17:04 Moscow
+time the moving trial began loading the same accepted parent. Production
+is queued behind this trial and requires a qualified checkpoint.
+[Matched training loss](/mnt/d/efficient-nn-runs/week_moving_193k/matched_train.json)
+
 ## 2026-11-23 — Split-gradient screen missed and current-parent comparison started
 
 The equal 3,322,557-weight cut ranked by agreement between two disjoint

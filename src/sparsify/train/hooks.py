@@ -15,15 +15,20 @@ def prune_hook(logger):
         st = dict(state.pruner(state.halt, state.collector, step=state.step))  # copy: keep timing out of history
         st["sec"] = time.time() - t0
         state.halt.tick()
-        state.removed_since_defrost += st["pos_n"] + st["neg_n"]
+        removed = st["pos_n"] + st["neg_n"]
+        state.removed_since_defrost += removed
         pc = state.cfg.prune
+        if getattr(pc, "fresh_window", False):
+            st["collector_steps"] = state.collector.steps
+            if removed:
+                state.collector.reset()
         if getattr(pc, "target_compression", None):
             total = sum(p.numel() for p in state.halt.params)
             alive = total - state.halt.n_pruned()
             ticks_left = max((pc.target_step - state.step) // pc.every, 1)
             ratio = state.defroster.ratio if state.defroster is not None else 0.0
             st["scale"] = state.pruner.retarget(alive, round(total / pc.target_compression), ticks_left,
-                                                st["pos_n"] + st["neg_n"], ratio)
+                                                removed, ratio)
             st["budget_pos"], st["budget_neg"], st["alive"] = state.pruner.budget_pos, state.pruner.budget_neg, alive
         logger.log(state.step, "prune", **{k: v for k, v in st.items() if k != "step"})
     return fn
@@ -105,16 +110,31 @@ def ckpt_hook(run_dir: Path, keep_last: int):
     return fn
 
 
-def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None) -> list[Hook]:
+def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, start: int = 0) -> list[Hook]:
+    """Build periodic hooks. Bounded mask updates use the original branch start."""
     c = state.cfg
     guarded = any(getattr(c.train, key, None) is not None for key in ("max_holdout_loss", "min_holdout_top1"))
     if guarded and (not evals or "holdout" not in evals or c.train.eval_every <= 0):
         raise ValueError("Holdout safety limits require a holdout loader and a positive eval_every")
     hooks = []
+    first_bounded_prune = None
     if state.pruner is not None:
-        hooks.append(Hook(c.prune.every, prune_hook(logger), 0, "prune"))
+        prune_until = getattr(c.prune, "until_offset", None)
+        if prune_until is None:
+            hooks.append(Hook(c.prune.every, prune_hook(logger), 0, "prune"))
+        else:
+            first_bounded_prune = start + c.prune.every
+            hooks.append(Hook(c.prune.every, prune_hook(logger), start, "prune",
+                              after=start, until=start + prune_until))
     if state.defroster is not None:
-        hooks.append(Hook(c.defrost.every, defrost_hook(logger), c.defrost.offset, "defrost"))
+        defrost_until = getattr(c.defrost, "until_offset", None)
+        if defrost_until is None:
+            hooks.append(Hook(c.defrost.every, defrost_hook(logger), c.defrost.offset, "defrost"))
+        else:
+            # A staggered return belongs to a preceding prune, including on resume.
+            after = max(start, first_bounded_prune - 1) if first_bounded_prune is not None else start
+            hooks.append(Hook(c.defrost.every, defrost_hook(logger), start + c.defrost.offset,
+                              "defrost", after=after, until=start + defrost_until))
     if evals:
         t = c.train
         hooks.append(Hook(t.eval_every, eval_hook(logger, evals, run_dir, save_best=getattr(t, "save_best", False),

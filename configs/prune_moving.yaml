@@ -1,0 +1,28 @@
+# Four refreshed cuts, with returns between cuts and one common recovery window.
+base: restart_control.yaml
+run: prune_moving
+collector:
+  beta: 0.0
+prune:
+  enabled: true
+  every: 250
+  until_offset: 1000
+  fresh_window: true
+  budget_pos: 0.0125
+  budget_neg: 0.0
+  noise_floor: 1.0e-8
+  max_count: 1661280
+  exclude_groups: [stem]
+defrost:
+  enabled: true
+  every: 250
+  offset: 125
+  until_offset: 1125
+  ratio: 0.5
+  protect_ticks: 4
+train:
+  steps: 2000
+  ckpt_every: 1000
+  keep_last: 1
+  max_holdout_loss: 0.72
+  min_holdout_top1: 0.82

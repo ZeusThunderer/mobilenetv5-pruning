@@ -93,6 +93,10 @@ def main() -> None:
     elif init:
         checkpoint.load(state, init, branch=True)
         logger.log(state.step, "init", ckpt=str(init))
+    if not a.resume and getattr(cfg.prune, "fresh_window", False):
+        if state.pruner is None or state.collector is None:
+            raise ValueError("Fresh pruning windows require a pruner and gradient collector")
+        state.collector.reset()
     if not a.resume and cfg.init.damage:
         st = damage.apply(cfg.init.damage, state.halt)
         print(f"damage: {st}", flush=True)
@@ -124,7 +128,7 @@ def main() -> None:
             continue
         mm = MemmapImages(cfg.data.root, split, cfg.aug.img_size, cfg.aug.eval_crop_pct, drop_cache=True)
         evals[split] = lambda mm=mm: mm.batches(cfg.data.eval_batch_size, str(state.device))
-    hooks = standard_hooks(state, logger, run_dir, evals)
+    hooks = standard_hooks(state, logger, run_dir, evals, start=start)
     before_step = schedule.apply_due if schedule is not None else None
     after_backward = None
     if exchange is not None:

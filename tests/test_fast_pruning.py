@@ -294,3 +294,38 @@ def test_fast_campaign_measures_net_rate_including_rejection(
     assert accepted["net_removed"] == 109
     assert accepted["cycle_compute_seconds"] == 30
     assert accepted["accepted_weights_per_hour"] == 109 * 3600 / 30
+
+
+def test_moving_campaign_refreshes_inside_training_and_rejects_no_net_cut(
+    campaign_files, monkeypatch
+):
+    fast, source, root, _, _, _ = campaign_files
+    seed_legacy_cursor(source, root)
+    settings = root / "settings.json"
+    fast.record(
+        settings,
+        {"mode": "moving", "budget": 0.05, "max_loss": 0.675, "min_top1": 0.835},
+    )
+    old_train = fast.train
+    used = []
+
+    def moving_train(name, root, source, selection, step, steps, *, moving_budget):
+        assert selection is None
+        used.append(moving_budget)
+        return old_train(name, root, source, selection, step, steps)
+
+    def offline_gradient(*args):
+        pytest.fail("Moving-mask cycles reuse their training gradients")
+
+    monkeypatch.setattr(fast, "train", moving_train)
+    monkeypatch.setattr(fast, "ensure_gradient", offline_gradient)
+    monkeypatch.setattr(
+        fast, "compression", lambda run, step: 1.1 if run.name.endswith("_a0") else 1.12
+    )
+
+    fast.campaign(source, root, 8)
+
+    assert used == [0.0125, 0.00625]
+    decision = json.loads((root / "cycle_008/attempt_0/result.json").read_text())
+    assert decision["reason"] == "no_net_pruning"
+    assert json.loads((root / "accepted.json").read_text())["compression"] == 1.12

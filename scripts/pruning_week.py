@@ -26,18 +26,21 @@ def select_endpoint(comparison, charged_seconds):
         or comparison["selection_info"].get("group", "global") != "global"
     ):
         return None
+    return endpoint if meets_rate(endpoint, remaining) else None
+
+
+def meets_rate(endpoint, remaining):
     ratio = endpoint["compression"]
     measured = endpoint["accepted_weights_per_hour"]
     live = round(PRUNABLE_WEIGHTS / ratio)
     required = max(0, live - PRUNABLE_WEIGHTS // 20) * 3600 / remaining
-    if measured is None or not math.isfinite(measured) or measured < required:
-        return None
-    return endpoint
+    return measured is not None and math.isfinite(measured) and measured >= required
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--comparison", type=Path, required=True)
+    parser.add_argument("--mode", choices=("fixed", "moving"), default="fixed")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--first-compute-at", type=float, required=True)
     parser.add_argument("--prior-idle-seconds", type=float, default=0)
@@ -52,7 +55,17 @@ def main():
     if not math.isfinite(charged_seconds) or charged_seconds < 0:
         parser.error("The prior compute charge must be finite and nonnegative")
     comparison = json.loads(args.comparison.read_text())
-    endpoint = select_endpoint(comparison, charged_seconds)
+    if args.mode == "moving":
+        remaining = WEEK_SECONDS - charged_seconds
+        endpoint = (
+            comparison
+            if remaining > 0
+            and comparison.get("passed")
+            and meets_rate(comparison, remaining)
+            else None
+        )
+    else:
+        endpoint = select_endpoint(comparison, charged_seconds)
     if endpoint is None:
         print(
             "Current-parent comparison did not qualify on quality and remaining-time rate",
@@ -68,15 +81,23 @@ def main():
     settings = root / "settings.json"
     root.mkdir(parents=True, exist_ok=True)
     if not settings.exists():
-        record(
-            settings,
-            {
+        method = (
+            {"mode": "moving", "budget": comparison["budget_pos"]}
+            if args.mode == "moving"
+            else {
+                "mode": "fixed",
                 "budget": comparison["selection_info"]["sum"],
                 "images": 400000,
                 "max_count": comparison["selection_info"]["n"],
+            }
+        )
+        record(
+            settings,
+            {
+                **method,
                 "max_loss": 0.690,
                 "min_top1": 0.835,
-                "name_suffix": "_week",
+                "name_suffix": "_movingweek" if args.mode == "moving" else "_week",
                 "prunable_weights": PRUNABLE_WEIGHTS,
             },
         )
@@ -100,7 +121,13 @@ def main():
         f"Qualified {source} after {charged_seconds / 3600:.2f} occupied hours",
         flush=True,
     )
-    return run_campaign(source, root, 1000, compute=compute, attempt_seconds=7200)
+    return run_campaign(
+        source,
+        root,
+        1000,
+        compute=compute,
+        attempt_seconds=3600 if args.mode == "moving" else 7200,
+    )
 
 
 if __name__ == "__main__":
