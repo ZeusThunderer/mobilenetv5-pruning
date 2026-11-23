@@ -1,5 +1,25 @@
 # Experiment log
 
+## 2026-11-23 — Split-gradient screen missed and current-parent comparison started
+
+The equal 3,322,557-weight cut ranked by agreement between two disjoint
+training halves had a combined wdw sum of 0.14580 and damaged plain holdout
+CE by 0.10845. The reference damage was 0.03863. Its Top-1 moved by +0.02
+percentage points. The service skipped recovery as planned.
+
+The next screen reused the current accepted 400k gradient. The global cut
+of the same count raised plain CE by 0.00310 to 0.69163 with top-1 83.95%.
+Restricting the cut to pointwise or attention matrices increased smoothed
+CE more and gave lower immediate top-1. At 15:59 Moscow time the paired
+service started the 2,000-step comparison from the accepted model.
+[Group screen](/mnt/d/efficient-nn-runs/week_group_193k/screen.json)
+
+The production service is queued behind the same 5070 Ti lock. It checks the
+paired acceptance and the net removal rate required by the remaining compute
+before creating the new campaign cursor. The launch uses the accepted
+global recipe, one rolling checkpoint and the separate first-20× milestone.
+The week ledger excludes the measured idle gap between benchmarks.
+
 ## 2026-11-23 — Rejected the matched exchange and started the split-gradient screen
 
 At 15:27 Moscow time the exchange finished its 2,000 steps. It turned over

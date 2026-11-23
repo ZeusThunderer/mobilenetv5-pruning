@@ -14,6 +14,7 @@ from pruning_cadence import (
     next_experiment,
     reuse_control,
 )
+from pruning_week import select_endpoint
 
 from sparsify.train import checkpoint
 from sparsify.train.config import load, to_dict
@@ -80,6 +81,19 @@ def test_matched_runner_requires_the_equal_count_intervention(tmp_path):
     assert not matched.evaluate(
         tmp_path, start, holdout, holdout, count, exchange_expected=True
     )["passed"]
+
+
+def test_week_launch_requires_the_observed_gate_and_remaining_time_rate():
+    endpoint = {"compression": 1.12, "accepted_weights_per_hour": 2_500_000}
+    window = {"passed": True}
+    result = {
+        "selection_info": {},
+        "once": {"recovery": {"2000": window}, "endpoints": {"2000": endpoint}},
+    }
+    assert select_endpoint(result, 7200) == endpoint
+    assert select_endpoint(result, 144 * 3600) is None
+    window["passed"] = False
+    assert select_endpoint(result, 7200) is None
 
 
 def test_next_experiment_uses_comparable_passing_window():

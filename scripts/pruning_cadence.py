@@ -25,13 +25,13 @@ OFFSETS = {"staged": [0, 250, 500, 750], "once": [0]}
 EVALUATION_TAG = "cadence_eval"
 
 
-def branch_overrides(name, selection=None, offsets=None):
+def branch_overrides(name, selection=None, offsets=None, *, steps=STEPS):
     overrides = [
         f"run={name}",
         "device=cuda:0",
-        f"train.steps={STEPS}",
+        f"train.steps={steps}",
         "train.ckpt_every=1000",
-        "train.keep_last=2",
+        f"train.keep_last={2 if steps == STEPS else 1}",
         "train.max_holdout_loss=0.72",
         "train.min_holdout_top1=0.82",
     ]
@@ -74,13 +74,15 @@ def reuse_control(run, source, start):
     return rows
 
 
-def train_branch(root, name, source, start, selection=None, offsets=None, digest=None):
+def train_branch(
+    root, name, source, start, selection=None, offsets=None, digest=None, *, steps=STEPS
+):
     run = run_link(name, root)
-    overrides = branch_overrides(name, selection, offsets)
+    overrides = branch_overrides(name, selection, offsets, steps=steps)
     if (run / "metrics.jsonl").exists():
         verify_branch_inputs(run, source, overrides, digest)
     try:
-        finished, resume = prepare_training(run, start, start + STEPS)
+        finished, resume = prepare_training(run, start, start + steps)
     except RuntimeError as exc:
         if "safety stop recorded" not in str(exc):
             raise
@@ -112,7 +114,7 @@ def train_branch(root, name, source, start, selection=None, offsets=None, digest
         if "safety stop recorded" not in str(exc):
             raise
         return "safety_stop"
-    complete_checkpoint(run, start + STEPS)
+    complete_checkpoint(run, start + steps)
     return "finished"
 
 
@@ -253,10 +255,13 @@ def main():
     ap.add_argument("--expected-sum", type=float, default=0.05)
     ap.add_argument("--method", choices=("both", *OFFSETS), default="both")
     ap.add_argument("--reuse-control", type=Path)
+    ap.add_argument("--steps", type=int, choices=MEASURE_AT, default=STEPS)
+    ap.add_argument("--skip-train10pc", action="store_true")
     ap.add_argument("--gradient-seconds", type=float, default=2488)
     args = ap.parse_args()
     if not math.isfinite(args.gradient_seconds) or args.gradient_seconds < 0:
         ap.error("--gradient-seconds must be finite and nonnegative")
+    measure_at = [offset for offset in MEASURE_AT if offset <= args.steps]
     root, source, selection = (
         args.out.resolve(),
         args.source.resolve(),
@@ -277,7 +282,9 @@ def main():
         control_status = "finished"
     else:
         control_name = args.prefix + "_control"
-        control_status = train_branch(root, control_name, source, start)
+        control_status = train_branch(
+            root, control_name, source, start, steps=args.steps
+        )
         control_run = RUNS / control_name
         control = holdout(control_run, allow_past_stop=True)
     result = {
@@ -285,11 +292,11 @@ def main():
         "selection": str(selection),
         "selection_sha256": digest,
         "selection_info": info,
-        "steps": STEPS,
+        "steps": args.steps,
         "gradient_seconds": args.gradient_seconds,
         "control_run": str(control_run),
         "control_status": control_status,
-        "control": {str(k): compare(control, control, start + k) for k in MEASURE_AT},
+        "control": {str(k): compare(control, control, start + k) for k in measure_at},
     }
     record(root / "comparison.json", result)
     if control_status != "finished":
@@ -298,10 +305,12 @@ def main():
     for label in methods:
         offsets = OFFSETS[label]
         name = f"{args.prefix}_{label}"
-        status = train_branch(root, name, source, start, selection, offsets, digest)
+        status = train_branch(
+            root, name, source, start, selection, offsets, digest, steps=args.steps
+        )
         branch = RUNS / name
         rows = holdout(branch, allow_past_stop=True)
-        windows = {str(k): compare(rows, control, start + k) for k in MEASURE_AT}
+        windows = {str(k): compare(rows, control, start + k) for k in measure_at}
         result[label] = {
             "run": name,
             "status": status,
@@ -315,6 +324,8 @@ def main():
         record(root / "comparison.json", result)
     result["next_experiment"] = next_experiment(result)
     record(root / "comparison.json", result)
+    if args.skip_train10pc:
+        return
     result["train10pc"] = {}
     for path in (control_run, *(RUNS / result[label]["run"] for label in methods)):
         result["train10pc"][path.name] = evaluate_train_subset(path, start)

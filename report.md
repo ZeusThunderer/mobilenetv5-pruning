@@ -7,8 +7,9 @@ accepted model at **1.10331× and 83.84% holdout top-1** (dense start 84.30%).
 The operator has allowed about **168 occupied hours on the RTX 5070 Ti**. The first
 accepted 20× checkpoint is a milestone. Continue towards the highest recoverable
 compression and record where top-1 starts to fall persistently as compression rises.
-Cycle 9 ended on quality. The matched exchange ran on 23 November and missed
-both recovery gates. The split-gradient selection screen is the next active stage.
+Cycle 9 ended on quality. On 23 November the matched exchange missed both
+recovery gates and the split-gradient selection missed its reversible screen.
+A new matched recovery is running from the current accepted model.
 [Accepted checkpoint record](/mnt/d/efficient-nn-runs/fast_173k/accepted.json) · [Campaign status](/mnt/d/efficient-nn-runs/fast_173k/status.json) · [Supervisor, 9 November](starters/supervisor-answers-2026-11-09.md)
 
 ### Matched exchange result
@@ -33,6 +34,32 @@ reserve rule. The 5070 Ti then moved to the replacement selector. It ranks
 the same number of weights using two disjoint halves of one 200k training
 pass and measures the immediate cost on the full holdout.
 [Exchange comparison](/mnt/d/efficient-nn-runs/week_exchange_189k/comparison.json)
+
+### Split-gradient and current group screens
+
+Requiring positive wdw in both disjoint halves selected 3,322,557 weights
+with a combined score sum of 0.14580. The archived standard cut cost 0.05000
+by the same score definition on its full gradient. At equal count the new
+mask raised plain holdout CE by 0.10845, versus 0.03863 for the standard cut.
+Its top-1 moved by +0.02 percentage points. The 200k gradient took 21 min 25 s.
+The service rejected the immediate CE cost and skipped recovery.
+[Split-gradient screen](/mnt/d/efficient-nn-runs/week_stable_189k/holdout.json)
+
+The next screen reused the verified 400k gradient on the current accepted
+model and compared 3,322,557 removals in the global, pointwise and attention
+groups. It used all 10,000 holdout images in FP32.
+
+| Cut on the current model | Sum of positive wdw | Plain CE change | Smoothed CE change | Top-1 |
+| --- | ---: | ---: | ---: | ---: |
+| Global | 0.05035 | +0.00310 | +0.00998 | 83.95% |
+| Pointwise only | 0.06521 | −0.00564 | +0.01229 | 83.69% |
+| Attention only | 0.07977 | −0.01203 | +0.01786 | 83.55% |
+
+The global cut gave the lowest increase in smoothed CE and the highest
+immediate top-1. Its plain CE was 0.69163. A matched control and cut now use
+the current accepted optimizer state and the same 2,000-step training horizon.
+The comparison continues to apply all three absolute and paired checks.
+[Group screen](/mnt/d/efficient-nn-runs/week_group_193k/screen.json)
 
 ### What the course material changes in our method
 

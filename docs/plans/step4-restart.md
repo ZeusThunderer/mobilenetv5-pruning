@@ -256,11 +256,23 @@ post-cut gradient paired with the current Adam state to rank weights for return.
   follow-up would change the initial selector to penalize disagreement across
   disjoint training samples at the same net cut. A quality pass with a time
   miss calls for timing the dominant phase before another production block.
-- [ ] Read the split-gradient screen and recovery decision. The exchange was
+- [x] Read the split-gradient screen and recovery decision. The exchange was
   rejected with mean CE 0.69931 and minimum top-1 83.32%. The queued screen
   compares a 3,322,557-weight cut ranked by agreement in two disjoint training
   samples. A qualifying screen launches the matched 2,000-step recovery arm.
   [Current decisions](../../report.md#matched-exchange-result)
+- [x] Screen equal global, pointwise and attention cuts on the accepted
+  parent with its saved 400k gradient. The global arm had the smallest
+  increase in smoothed CE and the highest immediate top-1 at 83.95%.
+- [ ] Complete the new control and the equal-count recovery from the accepted
+  parent. The service uses the existing absolute and paired gates at 2,000
+  steps and retains one complete checkpoint per arm.
+- [x] Queue the production decision in `efficient-nn-week-production.service`.
+  It waits on the GPU lock, validates the comparison and rate, and starts
+  a fresh campaign from the qualifying checkpoint with the occupied-time
+  ledger. Exit 20 records the quality or rate rejection without a restart.
+- [ ] Verify production accepted checkpoints, a live successor and an
+  acceptable rolling rate before handing over to multi-day monitoring.
 
 **How to spend the week and go past 20×.**
 

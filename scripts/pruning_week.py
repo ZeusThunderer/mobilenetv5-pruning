@@ -1,0 +1,106 @@
+"""Start the weekly campaign only from a passing current-parent comparison."""
+
+import argparse
+import json
+import math
+import time
+from pathlib import Path
+
+from fast_pruning import record, run_campaign
+from pruning_compute import ComputeBudget
+from pruning_pilot import complete_checkpoint, holdout
+
+PRUNABLE_WEIGHTS = 295_889_472
+WEEK_SECONDS = 168 * 3600
+
+
+def select_endpoint(comparison, charged_seconds):
+    arm = comparison.get("once", {})
+    window = arm.get("recovery", {}).get("2000", {})
+    endpoint = arm.get("endpoints", {}).get("2000", {})
+    remaining = WEEK_SECONDS - charged_seconds
+    if (
+        not window.get("passed")
+        or not endpoint
+        or remaining <= 0
+        or comparison["selection_info"].get("group", "global") != "global"
+    ):
+        return None
+    ratio = endpoint["compression"]
+    measured = endpoint["accepted_weights_per_hour"]
+    live = round(PRUNABLE_WEIGHTS / ratio)
+    required = max(0, live - PRUNABLE_WEIGHTS // 20) * 3600 / remaining
+    if measured is None or not math.isfinite(measured) or measured < required:
+        return None
+    return endpoint
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--comparison", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--first-compute-at", type=float, required=True)
+    parser.add_argument("--prior-idle-seconds", type=float, default=0)
+    args = parser.parse_args()
+    root = args.out.resolve()
+    ledger = root / "compute.json"
+    charged_seconds = (
+        json.loads(ledger.read_text())["occupied_seconds"]
+        if ledger.exists()
+        else time.time() - args.first_compute_at - args.prior_idle_seconds
+    )
+    if not math.isfinite(charged_seconds) or charged_seconds < 0:
+        parser.error("The prior compute charge must be finite and nonnegative")
+    comparison = json.loads(args.comparison.read_text())
+    endpoint = select_endpoint(comparison, charged_seconds)
+    if endpoint is None:
+        print(
+            "Current-parent comparison did not qualify on quality and remaining-time rate",
+            flush=True,
+        )
+        return 20
+
+    source = Path(endpoint["checkpoint"]).resolve()
+    step = json.loads((source / "meta.json").read_text())["step"]
+    run = source.parents[1]
+    if complete_checkpoint(run, step) != source:
+        raise ValueError("The qualified endpoint is not a complete numbered checkpoint")
+    settings = root / "settings.json"
+    root.mkdir(parents=True, exist_ok=True)
+    if not settings.exists():
+        record(
+            settings,
+            {
+                "budget": comparison["selection_info"]["sum"],
+                "images": 400000,
+                "max_count": comparison["selection_info"]["n"],
+                "max_loss": 0.690,
+                "min_top1": 0.835,
+                "name_suffix": "_week",
+            },
+        )
+    cursor = root / "accepted.json"
+    if not cursor.exists():
+        record(
+            cursor,
+            {
+                "initial": str(source),
+                "checkpoint": str(source),
+                "cycle": 0,
+                "step": step,
+                "compression": endpoint["compression"],
+                "holdout": holdout(run)[step],
+            },
+        )
+    compute = ComputeBudget(
+        ledger, WEEK_SECONDS, initial_charge_seconds=charged_seconds
+    )
+    print(
+        f"Qualified {source} after {charged_seconds / 3600:.2f} occupied hours",
+        flush=True,
+    )
+    return run_campaign(source, root, 1000, compute=compute, attempt_seconds=7200)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
