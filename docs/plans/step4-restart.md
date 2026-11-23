@@ -317,10 +317,15 @@ post-cut gradient paired with the current Adam state to rank weights for return.
   with gradual attenuation. Compare the same 2,000-step window. This tests
   finite displacement without changing the final mask or recovery limits.
   The repeat missed its window and the attenuation branch started at 17:38.
-- [ ] If attenuation fails, extend the saved moving-mask endpoint by
+- [x] If attenuation fails, extend the saved moving-mask endpoint by
   1,000 steps with its mask fixed. Its final check met the individual
   bounds and paired CE limit. Reuse the matching control checkpoint if the
   branch qualifies on absolute limits, then measure the full paired window.
+  The unchanged-mask extension missed with mean CE 0.69530. It repeated the
+  prior CE spike at 195750.
+- [ ] Check the same data slice on the no-cut control and compare the
+  extension at 1.5e-5. Keep the original absolute and paired windows.
+  Use the lower LR only for the recovery extension if this trial qualifies.
 - [ ] Advance production in six-hour blocks from accepted checkpoints. After each block
   recompute `(live - floor(total / 20)) / remaining_gpu_hours` until crossing 20×
   and compare with accepted net removals per occupied hour. Track attempts and gross

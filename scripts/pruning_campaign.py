@@ -279,6 +279,7 @@ def ensure_training(
     max_recovery_loss: float = 0.70,
     moving_budget: float | None = None,
     attenuation: bool = False,
+    lr: float | None = None,
 ) -> Path:
     run = RUNS / name
     options = {
@@ -314,6 +315,8 @@ def ensure_training(
                 "train.ckpt_every": 1000,
             }
         )
+    if lr is not None:
+        options["optim.lr"] = lr
     if run.is_dir() and any(run.iterdir()):
         validate_training_inputs(
             run,

@@ -108,12 +108,20 @@ contributed zero accepted progress.
 The next comparison progressively reduces the exact same 3.32M-coordinate
 cohort from the fixed-cut branch. Every 25 steps it advances the attenuation
 and at 1,000 steps it masks all coordinates. It uses the existing no-cut
-and fixed-cut trajectories at the same 2,000-step horizon. If it misses,
-one additional 1,000-step recovery trial can test whether the moving mask
-maintains the quality seen at its final check. It starts from the saved
-moving endpoint with the mask fixed. The paired control is extended only
-if the cut meets the absolute limits. Both training intervals for the
-cut are included in its rate.
+and fixed-cut trajectories at the same 2,000-step horizon. It reached
+1.11716× and missed quality with mean CE 0.69617 and minimum top-1 83.27%.
+The fixed cut measured 0.69771 and 83.30% over that window.
+
+The moving-mask extension added 1,000 training steps with the mask fixed.
+It missed at mean CE 0.69530 and minimum top-1 83.37%. At step 195750 CE
+rose again to 0.70592. The earlier three cycle-9 recovery branches showed
+a spike at exactly this step with different masks. The no-cut control
+is now repeating this range from its own saved endpoint. A queued
+comparison tests 1.5e-5 learning rate for the extension, halving only
+that parameter from 3e-5. If the tuned extension qualifies, compare
+it with the no-cut extension at the same LR. Include both cut-training
+intervals in the projected production rate.
+[Attenuation comparison](/mnt/d/efficient-nn-runs/week_attenuation_193k/comparison.json) · [Moving extension](/mnt/d/efficient-nn-runs/week_moving_193k_extension/comparison.json)
 ### What the course material changes in our method
 
 | Question | What the sources and runs show | Change to the next run |

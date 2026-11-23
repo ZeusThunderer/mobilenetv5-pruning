@@ -10,6 +10,7 @@ The first accepted checkpoint at or above 20x is retained as the campaign contin
 import argparse
 import fcntl
 import json
+import math
 import os
 import shutil
 import time
@@ -83,6 +84,7 @@ def train(
     *,
     moving_budget: float | None = None,
     attenuation: bool = False,
+    lr: float | None = None,
 ) -> Path:
     run_link(name, root)
     # A post-cut CE spike near 0.70 can recover by the 2k–3k endpoint. Keep
@@ -92,6 +94,8 @@ def train(
         options["moving_budget"] = moving_budget
     if attenuation:
         options["attenuation"] = True
+    if lr is not None:
+        options["lr"] = lr
     return ensure_training(
         name, source, selection, step + steps, steps, **options
     ).resolve()
@@ -198,7 +202,9 @@ def recover(
     extension_ckpt = extension_run / "ckpt" / f"step_{extension_end:08d}"
     if not base_ok or extension_ckpt.exists():
         try:
-            extended = train(extension, root, endpoint, None, end, 1000)
+            lr = values.get("extension_lr")
+            options = {"lr": lr} if lr is not None else {}
+            extended = train(extension, root, endpoint, None, end, 1000, **options)
         except RuntimeError as exc:
             if "safety stop recorded" not in str(exc):
                 raise
@@ -268,6 +274,13 @@ def campaign(
             or (mode != "moving" and values["max_count"] < 1)
             or not 0 < values["max_loss"] < 0.70
             or not 0.82 < values["min_top1"] <= 1
+            or (
+                "extension_lr" in values
+                and (
+                    not math.isfinite(values["extension_lr"])
+                    or values["extension_lr"] <= 0
+                )
+            )
             or (
                 "prunable_weights" in values
                 and (

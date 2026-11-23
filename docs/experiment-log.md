@@ -1,5 +1,19 @@
 # Experiment log
 
+## 2026-11-23 — Attenuation and fixed-mask extension missed the gates
+
+Gradual attenuation masked exactly 3,322,557 weights at step 194000 and
+finished at 1.11716×. Its 2,000-step window gave mean CE 0.69617 and
+minimum top-1 83.27%. The moving branch received 1,000 extra steps with
+its mask unchanged. Its window gave mean CE 0.69530 and minimum top-1
+83.37%, including CE 0.70592 at step 195750.
+
+The same step showed a CE spike in the earlier three cycle-9 branches.
+The control without the experimental mask is now running through that
+data range. One queued comparison repeats the extension at LR 1.5e-5
+and can promote the result only after both paired quality and rate pass.
+[Gradual attenuation](/mnt/d/efficient-nn-runs/week_attenuation_193k/comparison.json) · [Fixed-mask extension](/mnt/d/efficient-nn-runs/week_moving_193k_extension/comparison.json)
+
 ## 2026-11-23 — Half-budget moving trial missed, gradual attenuation started
 
 The 0.00625 moving trial reached 1.10784× after 1,095,273 net removals in
