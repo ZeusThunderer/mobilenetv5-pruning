@@ -1,5 +1,21 @@
 # Experiment log
 
+## 2026-11-23 — Started the fixed-density exchange comparison
+
+At 14:54 Moscow time the RTX 5070 Ti began preparing the reserve. The archived
+gradient supplied 500,000 disjoint eligible coordinates, with a positive wdw sum
+of 0.01060385. At 14:58 the comparison loaded the complete archived parent and
+reused the matched no-cut and fixed-cut runs. The trial applies the saved
+3,322,557-weight cut and targets one exchange after 500 optimizer steps. The
+campaign's accepted checkpoint remains the rollback point.
+
+The CPU tests cover disjoint and protected coordinates, regrowth after AdamW,
+and resuming the exchange on either side of its event. The compute ledger
+persists occupied seconds across restarts and can stop the fast campaign before
+an attempt that exceeds its remaining allowance. The alternate split-gradient
+selector is ready for a quality rejection. Its outputs require a real holdout
+check before recovery training. [Trial configuration](/mnt/d/efficient-nn-runs/week_exchange_189k/week_exchange_189k/config.json)
+
 ## 2026-11-23 — Audited the pruning method and extended the compute budget
 
 The operator allocated 168 more occupied hours on the RTX 5070 Ti, with 20× as a

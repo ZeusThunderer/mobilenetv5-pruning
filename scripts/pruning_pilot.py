@@ -85,14 +85,48 @@ def validate_gradient(ckpt, record, actual, expected):
         raise ValueError("Gradient image count differs from requested count")
 
 
+def reserve_eligibility(ckpt, items, exclusion):
+    import torch
+
+    from sparsify.pruning.damage import _read_selection
+
+    _, picks = _read_selection(exclusion, items)
+    halt = torch.load(ckpt / "halt.pt", map_location="cpu", mmap=True, weights_only=True)
+    eligible = []
+    for i, (item, masked, protected) in enumerate(
+        zip(items, halt["masks"], halt["protect"], strict=True)
+    ):
+        param = item.param.detach()
+        if masked.shape != param.shape or protected.shape != param.shape:
+            raise ValueError(f"Halt state does not match checkpoint: {item.name}")
+        candidate = torch.isfinite(param) & (param != 0) & (item.group != "stem")
+        candidate &= ~masked.to(param.device) & (protected.to(param.device) == 0)
+        candidate = candidate.contiguous()
+        if i in picks:
+            rows = picks.pop(i)
+            indices = torch.tensor([row[0] for row in rows], device=param.device)
+            coords = torch.unravel_index(indices, param.shape)
+            expected = torch.tensor(
+                [row[1] for row in rows], dtype=torch.float64, device=param.device
+            )
+            if not candidate[coords].all() or not torch.equal(param[coords].double(), expected):
+                raise ValueError(f"Selection does not match live checkpoint: {item.name}")
+            candidate[coords] = False
+        eligible.append(candidate)
+    return eligible
+
+
 def select(
     ckpt, dump_path, output, *, budget=1e-3, max_count=100000, floor=1e-8,
-    images=400000, device="cuda:0", save_wdw=False,
+    images=400000, device="cuda:0", save_wdw=False, exclude_selection=None,
 ):
     from diag import load_model, wdw_fns
 
     from sparsify.diagnostics.grads import load_dump
     from sparsify.pruning.select import select_budget
+
+    if exclude_selection is not None and output.resolve() == exclude_selection.resolve():
+        raise ValueError("Reserve output must differ from the excluded selection")
 
     _, _, items, _ = load_model(ckpt, device, train=False, compile_=False)
     dump = load_dump(dump_path)
@@ -102,6 +136,8 @@ def select(
     eligible = [
         lambda it=it: (it.param.detach() != 0) & (it.group != "stem") for it in items
     ]
+    if exclude_selection is not None:
+        eligible = reserve_eligibility(ckpt, items, exclude_selection)
     scores = wdw_fns(items, dump, device)
     masks, info = select_budget(
         scores, eligible, budget=budget, floor=floor, max_count=max_count
@@ -327,6 +363,7 @@ def main():
     choose.add_argument("--floor", type=float, default=1e-8)
     choose.add_argument("--device", default="cuda:0")
     choose.add_argument("--save-wdw", action="store_true", help="Store scores for cut scheduling")
+    choose.add_argument("--exclude-selection", type=Path, help="Exclude an audited cut at the same source")
     args = parser.parse_args()
     if args.command == "queue":
         pilot(args.after_pid)
@@ -343,6 +380,7 @@ def main():
             images=args.images,
             device=args.device,
             save_wdw=args.save_wdw,
+            exclude_selection=args.exclude_selection,
         )
 
 

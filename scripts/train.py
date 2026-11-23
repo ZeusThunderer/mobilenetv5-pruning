@@ -17,12 +17,13 @@ import torch
 from sparsify.data.loaders import train_loader
 from sparsify.data.memmap import MemmapImages, paths
 from sparsify.pruning import damage
+from sparsify.pruning.exchange import FixedDensityExchange
 from sparsify.train import checkpoint
 from sparsify.train.config import load, to_dict
 from sparsify.train.evaluate import autotune_headroom
 from sparsify.train.hooks import standard_hooks
 from sparsify.train.log import Logger
-from sparsify.train.loop import train
+from sparsify.train.loop import Hook, train
 from sparsify.train.state import aug_cfg, build_state
 
 
@@ -40,7 +41,10 @@ def main() -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     config_path = run_dir / "config.json"
     offsets = getattr(cfg.init, "selection_offsets", None)
+    reserve = getattr(cfg.init, "exchange_reserve", None)
+    exchange_offset = getattr(cfg.init, "exchange_offset", None)
     schedule_id = None
+    exchange_id = None
     if offsets is not None:
         if not cfg.init.ckpt or not getattr(cfg.init, "selection", None) or cfg.init.damage:
             raise ValueError("Scheduled selection requires a source checkpoint and an audited selection")
@@ -50,14 +54,25 @@ def main() -> None:
             raise ValueError("Selection offsets must be within the configured training interval")
         with open(cfg.init.selection, "rb") as file:
             schedule_id = hashlib.file_digest(file, "sha256").hexdigest()
+    if reserve is not None or exchange_offset is not None:
+        if offsets != [0] or not reserve or type(exchange_offset) is not int or not 0 < exchange_offset < cfg.train.steps:
+            raise ValueError("Exchange requires an initial audited cut and a later in-run reserve exchange")
+        with open(reserve, "rb") as file:
+            exchange_id = hashlib.file_digest(file, "sha256").hexdigest()
     if a.resume and config_path.exists():
         previous = json.loads(config_path.read_text())["init"]
         if (previous.get("selection_sha256"), previous.get("selection_offsets")) != (schedule_id, offsets):
             raise ValueError("Selection schedule changed on resume")
         if schedule_id is not None and previous.get("ckpt") != cfg.init.ckpt:
             raise ValueError("Selection source changed on resume")
+        if (previous.get("exchange_offset"), previous.get("exchange_sha256")) != (exchange_offset, exchange_id):
+            raise ValueError("Exchange plan changed on resume")
     cfg.init.selection_sha256 = schedule_id
-    config_path.write_text(json.dumps(to_dict(cfg), indent=2))
+    if exchange_id is not None:
+        cfg.init.exchange_sha256 = exchange_id
+    staged_config = config_path.with_suffix(".tmp")
+    staged_config.write_text(json.dumps(to_dict(cfg), indent=2))
+    staged_config.replace(config_path)
     if a.resume or cfg.init.ckpt:
         # every weight comes from the checkpoint: skip the Gemma download/load (a second 1.2 GB CPU model copy
         # and 1.1 GB of page cache) and the probe head
@@ -71,8 +86,10 @@ def main() -> None:
     init = Path(cfg.init.ckpt) if cfg.init.ckpt else None
     start = json.loads((init / "meta.json").read_text())["step"] if init else 0
     logger = Logger(run_dir)
+    resume_path = None
     if a.resume:
-        checkpoint.load(state, checkpoint.resolve(run_dir, a.resume))
+        resume_path = checkpoint.resolve(run_dir, a.resume)
+        checkpoint.load(state, resume_path)
     elif init:
         checkpoint.load(state, init, branch=True)
         logger.log(state.step, "init", ckpt=str(init))
@@ -80,8 +97,16 @@ def main() -> None:
         st = damage.apply(cfg.init.damage, state.halt)
         print(f"damage: {st}", flush=True)
         logger.log(state.step, "damage", **st)
-    schedule = None
-    if offsets is not None:
+    schedule = exchange = None
+    if exchange_id is not None:
+        saved_exchange = None
+        if resume_path is not None:
+            saved_exchange = torch.load(resume_path / "exchange.pt", map_location="cpu", weights_only=True)
+        exchange = FixedDensityExchange(
+            cfg.init.selection, reserve, state, start, exchange_offset, resume=saved_exchange,
+        )
+        state.exchange = exchange
+    elif offsets is not None:
         schedule = damage.ScheduledSelection(cfg.init.selection, state, start, offsets)
     elif not a.resume and getattr(cfg.init, "selection", None):
         if cfg.init.damage or not init:
@@ -100,18 +125,30 @@ def main() -> None:
         mm = MemmapImages(cfg.data.root, split, cfg.aug.img_size, cfg.aug.eval_crop_pct, drop_cache=True)
         evals[split] = lambda mm=mm: mm.batches(cfg.data.eval_batch_size, str(state.device))
     hooks = standard_hooks(state, logger, run_dir, evals)
+    before_step = schedule.apply_due if schedule is not None else None
+    after_backward = None
+    if exchange is not None:
+        before_step = exchange.apply_initial
+        after_backward = exchange.collect
+
+        def exchange_hook(state):
+            event = exchange.apply(state)
+            logger.log(state.step, "damage", **event)
+            print(f"exchange at step {state.step}: {event}", flush=True)
+
+        hooks.insert(0, Hook(max_steps - start, exchange_hook, start + exchange_offset, "exchange"))
     trained_cleanly = False
     try:
         if cfg.train.eval_at_start and evals and not a.resume:
             autotune_headroom(3.0, str(state.device))
             next(h for h in hooks if h.name == "eval").fn(state, track=False)
         train(state, loader, sampler, max_steps, hooks, logger, cfg.train.log_every,
-              before_step=schedule.apply_due if schedule is not None else None)
+              before_step=before_step, after_backward=after_backward)
         trained_cleanly = True
     finally:
         # An exception after a cut and before the optimizer step can leave the
         # in-memory mask ahead of the step. Resume from the last committed state.
-        if ((trained_cleanly or schedule is None) and cfg.train.save_final
+        if ((trained_cleanly or (schedule is None and exchange is None)) and cfg.train.save_final
                 and state.step > start and checkpoint.exists(run_dir, state.step) is None):
             checkpoint.save(state, run_dir, keep_last=cfg.train.keep_last)
         logger.close()

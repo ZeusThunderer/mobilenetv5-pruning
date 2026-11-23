@@ -257,3 +257,16 @@ def test_fast_campaign_preserves_legacy_twentyfold_cursor_on_resume(
     latest = json.loads(cursor.read_text())
     assert latest["cycle"] == 2
     assert Path(latest["checkpoint"]).is_dir()
+
+
+def test_fast_campaign_compute_limit_leaves_accepted_checkpoint(campaign_files):
+    fast, source, root, budgets, _, _ = campaign_files
+    fast.campaign(source, root, 1)
+    cursor = (root / "accepted.json").read_text()
+    compute = fast.ComputeBudget(root / "compute.json", 60, initial_charge_seconds=55)
+
+    assert fast.run_campaign(source, root, 3, compute=compute, attempt_seconds=10) == 0
+    assert budgets == [(0.0316228, 400000)]
+    assert json.loads((root / "status.json").read_text())["state"] == "compute_limit"
+    assert (root / "accepted.json").read_text() == cursor
+    assert Path(json.loads(cursor)["checkpoint"]).is_dir()

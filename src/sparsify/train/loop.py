@@ -32,7 +32,7 @@ def soft_ce(logits: torch.Tensor, y: torch.Tensor, smoothing: float) -> torch.Te
 
 
 def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None, log_every: int = 20,
-          *, before_step=None) -> None:
+          *, before_step=None, after_backward=None) -> None:
     cfg = state.cfg
     steps_per_epoch = len(sampler.order(0)) // loader.batch_size
     smoothing = cfg.aug.smoothing
@@ -68,6 +68,8 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                 loss = soft_ce(logits, y, smoothing)
                 state.optimizer.zero_grad(set_to_none=True)
                 loss.backward()
+                if after_backward is not None:
+                    after_backward(state)
                 if state.collector is not None:
                     state.collector.collect()
                 log_now = logger is not None and (state.step + 1) % log_every == 0

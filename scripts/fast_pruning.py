@@ -13,6 +13,7 @@ import json
 import os
 import shutil
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
 from pruning_campaign import (
@@ -23,6 +24,7 @@ from pruning_campaign import (
     ensure_training,
     run_link,
 )
+from pruning_compute import ComputeBudget
 from pruning_pilot import holdout
 
 MAX_BUDGET = 0.1
@@ -30,6 +32,10 @@ MAX_BUDGET = 0.1
 
 class QualityStop(RuntimeError):
     """Every budget in the cycle failed its holdout checks."""
+
+
+class ComputeStop(RuntimeError):
+    """The remaining allocation cannot cover another attempt."""
 
 
 def record(path: Path, value: dict) -> None:
@@ -177,7 +183,14 @@ def recover(
     return None, extension_end, extension_run, "holdout_floor"
 
 
-def campaign(start: Path, root: Path, cycles: int) -> None:
+def campaign(
+    start: Path,
+    root: Path,
+    cycles: int,
+    *,
+    compute: ComputeBudget | None = None,
+    attempt_seconds: float = 0,
+) -> None:
     root.mkdir(parents=True, exist_ok=True)
     settings = root / "settings.json"
     if not settings.exists():
@@ -205,7 +218,6 @@ def campaign(start: Path, root: Path, cycles: int) -> None:
         }
     milestone = twentyfold_checkpoint(root, state)
     for cycle in range(state["cycle"] + 1, cycles + 1):
-        check_resources(root)
         source = Path(state["checkpoint"])
         step = state["step"]
         work = root / f"cycle_{cycle:03d}"
@@ -252,6 +264,14 @@ def campaign(start: Path, root: Path, cycles: int) -> None:
                         f"Recorded rejection budget differs at {attempt_work}"
                     )
                 continue
+            if compute is not None:
+                remaining = compute.checkpoint()
+                if remaining <= attempt_seconds:
+                    raise ComputeStop(
+                        f"{remaining / 3600:.2f} GPU hours remain, "
+                        f"below the {attempt_seconds / 3600:.2f} hour attempt allowance"
+                    )
+            check_resources(root)
             if gradient is None:
                 gradient = ensure_gradient(
                     source, work, cycle, values["images"] // 1000
@@ -314,7 +334,14 @@ def campaign(start: Path, root: Path, cycles: int) -> None:
         state = result
 
 
-def run_campaign(start: Path, root: Path, cycles: int) -> int:
+def run_campaign(
+    start: Path,
+    root: Path,
+    cycles: int,
+    *,
+    compute: ComputeBudget | None = None,
+    attempt_seconds: float = 0,
+) -> int:
     """Write a durable launcher status while holding the campaign's local lock."""
     root.mkdir(parents=True, exist_ok=True)
     RUNS.mkdir(exist_ok=True)
@@ -324,7 +351,18 @@ def run_campaign(start: Path, root: Path, cycles: int) -> int:
         identity = {"pid": os.getpid(), "started": time.time()}
         record(status, {**identity, "state": "running"})
         try:
-            campaign(start, root, cycles)
+            with compute if compute is not None else nullcontext():
+                campaign(
+                    start,
+                    root,
+                    cycles,
+                    compute=compute,
+                    attempt_seconds=attempt_seconds,
+                )
+        except ComputeStop as exc:
+            record(status, {**identity, "state": "compute_limit", "reason": str(exc)})
+            print(exc, flush=True)
+            return 0
         except QualityStop as exc:
             record(status, {**identity, "state": "quality_stop", "reason": str(exc)})
             print(exc, flush=True)
@@ -344,10 +382,29 @@ def main() -> int:
     parser.add_argument("--start", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--cycles", type=int, default=120)
+    parser.add_argument("--compute-ledger", type=Path)
+    parser.add_argument("--compute-hours", type=float, default=168)
+    parser.add_argument("--charged-seconds", type=float, default=0)
+    parser.add_argument("--attempt-seconds", type=float, default=0)
     args = parser.parse_args()
     if args.cycles < 1:
         parser.error("cycles must be positive")
-    return run_campaign(args.start.resolve(), args.out.resolve(), args.cycles)
+    if not 0 <= args.attempt_seconds < float("inf"):
+        parser.error("attempt-seconds must be finite and nonnegative")
+    compute = None
+    if args.compute_ledger is not None:
+        compute = ComputeBudget(
+            args.compute_ledger,
+            args.compute_hours * 3600,
+            initial_charge_seconds=args.charged_seconds,
+        )
+    return run_campaign(
+        args.start.resolve(),
+        args.out.resolve(),
+        args.cycles,
+        compute=compute,
+        attempt_seconds=args.attempt_seconds,
+    )
 
 
 if __name__ == "__main__":

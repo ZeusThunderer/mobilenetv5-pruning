@@ -4,8 +4,10 @@ import argparse
 import importlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import torch
 
 
 def test_campaign_stops_before_next_cut_after_failed_gate(tmp_path, monkeypatch):
@@ -70,6 +72,50 @@ def test_gradient_coverage_and_source(tmp_path, monkeypatch):
         validate(source, record, 99999, 100000)
     with pytest.raises(ValueError):
         validate(tmp_path / "other", record, 100000, 100000)
+
+
+@pytest.mark.parametrize("original", [1.0, 2.0])
+def test_pilot_reserve_uses_next_eligible_scores(tmp_path, monkeypatch, original):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    pilot = importlib.import_module("pruning_pilot")
+    diag = importlib.import_module("diag")
+    item = SimpleNamespace(name="conv.weight", group="body", param=torch.ones(8))
+    monkeypatch.setattr(diag, "load_model", lambda *args, **kwargs: (None, None, [item], None))
+
+    grad = tmp_path / "grad.pt"
+    torch.save({"n": 1, "sums": [torch.tensor([2, 3, 4, 5, 6, 7, -1, 1.0])]}, grad)
+    grad.with_suffix(".json").write_text(json.dumps({"ckpt": str(tmp_path), "n": 1}))
+    torch.save(
+        {
+            "masks": [torch.tensor([False, True, False, False, False, False, False, False])],
+            "protect": [torch.tensor([0, 0, 1, 0, 0, 0, 0, 0], dtype=torch.uint8)],
+        },
+        tmp_path / "halt.pt",
+    )
+    cut = tmp_path / "cut.json"
+    cut.write_text(json.dumps({
+        "info": {"n": 1},
+        "weights": [{"name": item.name, "index": 0, "value": original, "wdw": 2.0}],
+    }))
+    output = tmp_path / "reserve.json"
+
+    def select_reserve():
+        pilot.select(
+            tmp_path, grad, output, budget=20, max_count=2, floor=1, images=1,
+            device="cpu", save_wdw=True, exclude_selection=cut,
+        )
+
+    if original != 1.0:
+        with pytest.raises(ValueError, match="does not match live checkpoint"):
+            select_reserve()
+        assert not output.exists()
+        return
+
+    select_reserve()
+    result = json.loads(output.read_text())
+    assert result["info"]["n"] == 2
+    assert result["info"]["sum"] == 11
+    assert [(row["index"], row["wdw"]) for row in result["weights"]] == [(3, 5), (4, 6)]
 
 
 @pytest.fixture

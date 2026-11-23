@@ -206,13 +206,13 @@ fixed. The earlier online campaign used a moving EMA and a changing density.
 This comparison uses one fresh initial gradient, a fixed net cut, and a
 post-cut gradient paired with the current Adam state to rank weights for return.
 
-- [ ] **Reuse the completed comparison.** Branch from the archived parent at
+- [x] **Reuse the completed comparison.** Branch from the archived parent at
   189000. Reuse its 400k train gradient, the exact 3,322,557-weight positive-wdw
   cut, the unchanged-mask control and the completed fixed-cut metrics. Match
   the data order, augmentation, LR (3e-5), Adam state, and 2,000-step horizon.
   The older parent gives both reference curves at the required density. Keep
   the current accepted checkpoint as the campaign cursor. [Inputs and reference runs](/mnt/d/efficient-nn-runs/cadence_189k/comparison.json)
-- [ ] **Prepare one exchange at 500 recovery steps.** In a separate branch,
+- [x] **Prepare one exchange at 500 recovery steps.** In a separate branch,
   apply exactly the reference cut. At the source also prevalidate a disjoint
   reserve of the next 500,000 live weights in the original positive-wdw ranking.
   Accumulate FP32 gradients on the newly frozen coordinates during the first
@@ -225,7 +225,7 @@ post-cut gradient paired with the current Adam state to rank weights for return.
   values until the exchange and recheck eligibility at the time of application.
   This fixed reserve isolates the effect against the archived controls. Subsequent
   production cuts require a ranking refreshed on the current weights.
-- [ ] **Verify topology and resume on CPU before GPU execution.** The audited
+- [x] **Verify topology and resume on CPU before GPU execution.** The audited
   selection path currently bypasses the native prune hook's defrost counter.
   The immediate named selector also omits the native protection check. Account for
   each real mask change exactly once. Check disjoint indices, protection at
@@ -233,6 +233,10 @@ post-cut gradient paired with the current Adam state to rank weights for return.
   of 3,322,557 and resume immediately before and after the exchange. A released
   weight starts at zero. Verify regrowth and literal nonzeros after the next
   optimizer step. A zero exchange is an unexercised intervention. Keep the existing training guards.
+- [x] **Launch the matched exchange comparison.** The service
+  `efficient-nn-week-exchange.service` waits for the reserve, takes the 5070 Ti
+  lock and resumes from complete branch checkpoints after an interruption. The
+  trial loaded the correct parent. [Trial metrics](/mnt/d/efficient-nn-runs/week_exchange_189k/week_exchange_189k/metrics.jsonl)
 - [ ] **Make one quality and time decision.** Train the exchange arm on the
   5070 Ti. Compare with both archived branches at 1,500, 1,750 and 2,000 steps.
   A qualifying window has mean ordinary holdout CE ≤0.690, each CE ≤0.700

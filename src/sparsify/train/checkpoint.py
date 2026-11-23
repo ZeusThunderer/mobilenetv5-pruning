@@ -14,7 +14,7 @@ import torch
 
 from ..oscache import drop_page_cache
 
-COMPONENTS = ("model", "optimizer", "scheduler", "collector", "halt", "pruner", "defroster")
+COMPONENTS = ("model", "optimizer", "scheduler", "collector", "halt", "pruner", "defroster", "exchange")
 
 
 def _obj(state, name):
