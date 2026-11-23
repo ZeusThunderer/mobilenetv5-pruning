@@ -89,6 +89,24 @@ cohort cost of +0.00569 with the short gradient and +0.00394 with the
 of 0.0125, with the negative budget at zero.
 [Matched training loss](/mnt/d/efficient-nn-runs/week_moving_193k/matched_train.json) · [Signed holdout comparison](/mnt/d/efficient-nn-runs/week_moving_193k/linearity.json)
 
+The first moving trial made three verified cuts of 0.984–0.994M weights
+each. The first selection took 0.83 seconds using the mean from 250
+training steps. Two staggered return ticks restored 992,855 weights.
+The third cut raised holdout CE to 0.72395, above the emergency limit of
+0.72. The branch saved a diagnostic checkpoint and stopped before any
+quality decision. The service preserved the accepted parent.
+[Moving trial metrics](/mnt/d/efficient-nn-runs/week_moving_193k/week_moving193/metrics.jsonl)
+
+A single repeat uses a positive sum of 0.00625 per event. It keeps the same
+four-event schedule, return ratio and recovery criteria. Its gradients
+come from the training batches. At one million net removals it can spend
+about 39 minutes per qualifying block at the weekly rate. The repeat and
+its production gate run independently of the terminal. If the repeat
+rejects on quality, the queued comparison progressively reduces the exact
+same 3.32M-coordinate cohort from the fixed-cut branch. Every 25 steps it
+advances the attenuation and it masks all coordinates at 1,000 steps.
+The intervention tests gradual removal at the same final density and
+2,000-step horizon against the existing no-cut and fixed-cut comparisons.
 ### What the course material changes in our method
 
 | Question | What the sources and runs show | Change to the next run |

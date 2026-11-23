@@ -59,9 +59,12 @@ def main():
     parser.add_argument("--control-comparison", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--budget-pos", type=float, required=True)
+    parser.add_argument("--name", default="week_moving193")
     args = parser.parse_args()
     if not math.isfinite(args.budget_pos) or not 0 < args.budget_pos <= 0.1:
         parser.error("--budget-pos must be in (0, 0.1]")
+    if not args.name.replace("_", "").isalnum():
+        parser.error("--name must use alphanumeric characters and underscores")
 
     reference = json.loads(args.control_comparison.read_text())
     root, source = args.out.resolve(), Path(reference["source"])
@@ -69,7 +72,7 @@ def main():
     control_run = Path(reference["control_run"])
     raw_control = json.loads((control_run / "config.json").read_text())
     options = [
-        "run=week_moving193",
+        f"run={args.name}",
         "device=cuda:0",
         f"prune.budget_pos={args.budget_pos}",
     ]
@@ -84,7 +87,7 @@ def main():
         raise ValueError("Archived control does not have a complete recovery window")
     source_ratio = compression(control_run, start)
 
-    run = run_link("week_moving193", root)
+    run = run_link(args.name, root)
     if (run / "config.json").exists():
         recorded = json.loads((run / "config.json").read_text())
         expected["init"]["selection_sha256"] = None

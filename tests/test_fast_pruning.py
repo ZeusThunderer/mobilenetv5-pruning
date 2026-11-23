@@ -329,3 +329,21 @@ def test_moving_campaign_refreshes_inside_training_and_rejects_no_net_cut(
     decision = json.loads((root / "cycle_008/attempt_0/result.json").read_text())
     assert decision["reason"] == "no_net_pruning"
     assert json.loads((root / "accepted.json").read_text())["compression"] == 1.12
+
+
+def test_moving_campaign_keeps_a_budget_that_meets_the_observed_rate(campaign_files):
+    fast, source, root, _, _, _ = campaign_files
+    seed_legacy_cursor(source, root)
+    settings = root / "settings.json"
+    fast.record(settings, {"mode": "moving", "budget": 0.05})
+    state = json.loads((root / "accepted.json").read_text()) | {
+        "accepted_weights_per_hour": 2e6,
+        "required_weights_per_hour": 1.5e6,
+        "budget_controller": {"operator_budget": 0.05, "first_attempt_acceptances": 2},
+    }
+    work = root / "cycle_008"
+    assert fast.effective_settings(root, work, state)["budget"] == 0.0125
+    state["accepted_weights_per_hour"] = 1e6
+    assert fast.effective_settings(root, work, state)["budget"] == pytest.approx(
+        0.01875
+    )

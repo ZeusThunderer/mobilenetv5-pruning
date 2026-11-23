@@ -309,6 +309,13 @@ post-cut gradient paired with the current Adam state to rank weights for return.
   Record both signed sums, actual net count and all compute time. Four updates at the
   same nominal sum can yield a different net density after re-ranking and returns.
   The historical two curves remain the matched controls for the fixed-density exchange.
+- [x] Start the four-event recent-gradient trial after an initial 250-step
+  collection window. Its positive sum of 0.0125 triggered the emergency
+  limit at the third cut. A single repeat uses 0.00625 and has a separate
+  gate for sustained production.
+- [ ] If the repeat misses quality, test the same 3.32M current-parent cohort
+  with gradual attenuation. Compare the same 2,000-step window. This tests
+  finite displacement without changing the final mask or recovery limits.
 - [ ] Advance production in six-hour blocks from accepted checkpoints. After each block
   recompute `(live - floor(total / 20)) / remaining_gpu_hours` until crossing 20×
   and compare with accepted net removals per occupied hour. Track attempts and gross

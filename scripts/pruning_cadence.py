@@ -61,11 +61,13 @@ def evaluation_checkpoint(run, step):
     return None
 
 
-def reuse_control(run, source, start):
+def reuse_control(run, source, start, *, steps=STEPS):
     """Reuse only the same complete no-cut trajectory with both endpoints."""
-    verify_branch_inputs(run, source, branch_overrides(run.name))
+    verify_branch_inputs(run, source, branch_overrides(run.name, steps=steps))
     rows = holdout(run)
     for offset in MEASURE_AT:
+        if offset > steps:
+            break
         step = start + offset
         if evaluation_checkpoint(run, step) is None:
             raise FileNotFoundError(f"Missing control checkpoint at step {step}")

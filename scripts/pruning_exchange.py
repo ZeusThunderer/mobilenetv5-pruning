@@ -21,6 +21,8 @@ from sparsify.train.config import load, to_dict
 
 STEPS = 2000
 EXCHANGE_AT = 500
+ATTENUATION_INTERVAL = 25
+ATTENUATION_STEPS = 1000
 
 
 def digest(path):
@@ -28,7 +30,7 @@ def digest(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def evaluate(run, start, control, fixed, count, *, exchange_expected):
+def evaluate(run, start, control, fixed, count, *, exchange_expected, attenuate=False):
     rows = [
         json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()
     ]
@@ -43,11 +45,20 @@ def evaluate(run, start, control, fixed, count, *, exchange_expected):
         row
         for row in rows
         if row["kind"] == "damage"
-        and row["method"] in {"audited_selection", "scheduled_selection"}
+        and row["method"]
+        in {"audited_selection", "scheduled_selection", "attenuated_selection"}
     ]
+    mask_step = start + (ATTENUATION_STEPS if attenuate else 0)
     cut_applied = (
-        len(initial) == 1 and initial[0]["step"] == start and initial[0]["n"] == count
+        len(initial) == 1
+        and initial[0]["step"] == mask_step
+        and initial[0]["n"] == count
     )
+    if attenuate:
+        events = [row["step"] - start for row in rows if row["kind"] == "attenuation"]
+        cut_applied = cut_applied and events == list(
+            range(ATTENUATION_INTERVAL, ATTENUATION_STEPS, ATTENUATION_INTERVAL)
+        )
     metrics = holdout(run, allow_past_stop=True)
     end = start + STEPS
     window = compare(metrics, control, end)
@@ -80,6 +91,9 @@ def main():
     variant.add_argument(
         "--selection", type=Path, help="Equal-count replacement for the archived cut"
     )
+    variant.add_argument(
+        "--attenuate", action="store_true", help="Gradually attenuate the archived cut"
+    )
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     archive, root = args.archive.resolve(), args.out.resolve()
@@ -95,7 +109,7 @@ def main():
         if selection_info(reserve)["n"] != 500000:
             raise ValueError("Unexpected reserve size")
         reserve_sha = digest(reserve)
-    else:
+    elif args.selection is not None:
         selection = args.selection.resolve()
         selection_sha = digest(selection)
         if selection_info(selection)["checkpoint"] != str(source):
@@ -107,11 +121,16 @@ def main():
     if cut_count != reference["selection_info"]["n"]:
         raise ValueError("Unexpected cut size")
     start = json.loads((source / "meta.json").read_text())["step"]
-    control = reuse_control(Path(reference["control_run"]), source, start)
+    control = reuse_control(
+        Path(reference["control_run"]), source, start, steps=reference["steps"]
+    )
     fixed = holdout(archive / reference["once"]["run"])
     if not compare(fixed, control, start + STEPS)["complete"]:
         raise ValueError("Archived fixed cut is missing a matched recovery window")
-    name = "week_exchange_189k" if reserve is not None else "week_stable_189k"
+    if args.attenuate:
+        name = "week_attenuation193"
+    else:
+        name = "week_exchange_189k" if reserve is not None else "week_stable_189k"
     run = run_link(name, root)
     settings = branch_overrides(name, selection, [0]) + [
         f"train.steps={STEPS}",
@@ -121,6 +140,11 @@ def main():
         settings += [
             f"init.exchange_reserve={reserve}",
             f"init.exchange_offset={EXCHANGE_AT}",
+        ]
+    if args.attenuate:
+        settings += [
+            f"init.attenuation_steps={ATTENUATION_STEPS}",
+            f"init.attenuation_interval={ATTENUATION_INTERVAL}",
         ]
     if (run / "metrics.jsonl").exists():
         existing = json.loads((run / "config.json").read_text())
@@ -156,7 +180,13 @@ def main():
         finished = None
 
     result = evaluate(
-        run, start, control, fixed, cut_count, exchange_expected=reserve is not None
+        run,
+        start,
+        control,
+        fixed,
+        cut_count,
+        exchange_expected=reserve is not None,
+        attenuate=args.attenuate,
     )
     seconds = time.time() - began
     result.update(

@@ -43,6 +43,8 @@ def main() -> None:
     offsets = getattr(cfg.init, "selection_offsets", None)
     reserve = getattr(cfg.init, "exchange_reserve", None)
     exchange_offset = getattr(cfg.init, "exchange_offset", None)
+    attenuation_steps = getattr(cfg.init, "attenuation_steps", None)
+    attenuation_interval = getattr(cfg.init, "attenuation_interval", None)
     schedule_id = None
     exchange_id = None
     if offsets is not None:
@@ -59,6 +61,13 @@ def main() -> None:
             raise ValueError("Exchange requires an initial audited cut and a later in-run reserve exchange")
         with open(reserve, "rb") as file:
             exchange_id = hashlib.file_digest(file, "sha256").hexdigest()
+    if (attenuation_steps is not None or attenuation_interval is not None) and (
+        offsets != [0] or exchange_id is not None or type(attenuation_steps) is not int
+        or type(attenuation_interval) is not int
+        or not 0 < attenuation_interval <= attenuation_steps < cfg.train.steps
+        or attenuation_steps % attenuation_interval
+    ):
+        raise ValueError("Attenuation requires one audited cut and a valid in-training schedule")
     if a.resume and config_path.exists():
         previous = json.loads(config_path.read_text())["init"]
         if (previous.get("selection_sha256"), previous.get("selection_offsets")) != (schedule_id, offsets):
@@ -67,6 +76,10 @@ def main() -> None:
             raise ValueError("Selection source changed on resume")
         if (previous.get("exchange_offset"), previous.get("exchange_sha256")) != (exchange_offset, exchange_id):
             raise ValueError("Exchange plan changed on resume")
+        if (previous.get("attenuation_steps"), previous.get("attenuation_interval")) != (
+            attenuation_steps, attenuation_interval,
+        ):
+            raise ValueError("Attenuation schedule changed on resume")
     cfg.init.selection_sha256 = schedule_id
     if exchange_id is not None:
         cfg.init.exchange_sha256 = exchange_id
@@ -101,7 +114,7 @@ def main() -> None:
         st = damage.apply(cfg.init.damage, state.halt)
         print(f"damage: {st}", flush=True)
         logger.log(state.step, "damage", **st)
-    schedule = exchange = None
+    schedule = exchange = attenuation = None
     if exchange_id is not None:
         saved_exchange = None
         if resume_path is not None:
@@ -110,6 +123,12 @@ def main() -> None:
             cfg.init.selection, reserve, state, start, exchange_offset, resume=saved_exchange,
         )
         state.exchange = exchange
+    elif attenuation_steps is not None:
+        from sparsify.pruning.attenuation import AttenuatedSelection
+
+        attenuation = AttenuatedSelection(
+            cfg.init.selection, state, start, attenuation_interval, attenuation_steps,
+        )
     elif offsets is not None:
         schedule = damage.ScheduledSelection(cfg.init.selection, state, start, offsets)
     elif not a.resume and getattr(cfg.init, "selection", None):
@@ -141,6 +160,14 @@ def main() -> None:
             print(f"exchange at step {state.step}: {event}", flush=True)
 
         hooks.insert(0, Hook(max_steps - start, exchange_hook, start + exchange_offset, "exchange"))
+    if attenuation is not None:
+        def attenuation_hook(state):
+            event = attenuation.apply_due(state)
+            if event is not None:
+                logger.log(state.step, "damage" if event["n"] else "attenuation", **event)
+
+        hooks.insert(0, Hook(attenuation_interval, attenuation_hook, start, "attenuation",
+                             after=start, until=start + attenuation_steps))
     trained_cleanly = False
     try:
         if cfg.train.eval_at_start and evals and not a.resume:
@@ -152,7 +179,8 @@ def main() -> None:
     finally:
         # An exception after a cut and before the optimizer step can leave the
         # in-memory mask ahead of the step. Resume from the last committed state.
-        if ((trained_cleanly or (schedule is None and exchange is None)) and cfg.train.save_final
+        if ((trained_cleanly or (schedule is None and exchange is None and attenuation is None))
+                and cfg.train.save_final
                 and state.step > start and checkpoint.exists(run_dir, state.step) is None):
             checkpoint.save(state, run_dir, keep_last=cfg.train.keep_last)
         logger.close()

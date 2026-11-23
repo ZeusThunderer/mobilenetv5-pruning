@@ -127,6 +127,13 @@ def effective_settings(root: Path, work: Path, state: dict) -> dict:
     last_budget = state.get("budget")
     streak = previous.get("first_attempt_acceptances", 0)
     fallback = None
+    measured_rate = state.get("accepted_weights_per_hour")
+    required_rate = state.get("required_weights_per_hour")
+    rate_calls_for_raise = values.get("mode", "fixed") == "fixed" or (
+        measured_rate is not None
+        and required_rate is not None
+        and measured_rate < required_rate
+    )
     if last_budget is None:
         reason = "initial_budget"
     elif (
@@ -135,7 +142,7 @@ def effective_settings(root: Path, work: Path, state: dict) -> dict:
     ):
         reason = "operator_override"
         streak = 0
-    elif streak >= 2 and last_budget < MAX_BUDGET:
+    elif streak >= 2 and last_budget < MAX_BUDGET and rate_calls_for_raise:
         reason = "raise_after_two_first_attempt_acceptances"
         values["budget"] = min(1.5 * last_budget, MAX_BUDGET)
         fallback = last_budget

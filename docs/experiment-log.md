@@ -1,5 +1,21 @@
 # Experiment log
 
+## 2026-11-23 — Stopped the first moving mask on the emergency limit
+
+The first three recent-gradient cuts removed 992,042, 993,668 and 983,873
+weights. Two defrost ticks returned 496,021 and 496,834. At the third cut
+the model had 83.38% top-1 and CE 0.72395. The 0.72 emergency bound stopped
+the trial and preserved the accepted checkpoint at 193000.
+
+One repeat at a positive sum of 0.00625 runs from that accepted parent.
+If qualified, the production controller holds a budget that already
+meets the measured weekly rate. A separate queued trial requires a
+quality rejection on the repeat. It attenuates the original equal-count
+cohort in 40 post-optimizer updates and finalizes the mask at 1,000
+steps. The sample-matched fractional change motivates the gradual
+schedule. CPU tests verify exact checkpoints on either side of an event.
+[First moving comparison](/mnt/d/efficient-nn-runs/week_moving_193k/comparison.json)
+
 ## 2026-11-23 — Current-parent fixed cut rejected and moving-mask calibration started
 
 The no-cut current-parent control passed at mean CE 0.68571 and minimum
