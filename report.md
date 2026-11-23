@@ -151,6 +151,34 @@ percentage points and compression to 1.10331×. Its immediate holdout was
 after warm-up. The separate rollback anchor at 191000 shares all checkpoint
 components and the run configuration with the gradient's original source.
 
+### Cycle 8 accepted and cycle 9 started automatically
+
+At 03:51 Moscow time, cycle 8 accepted its first attempt at step 193000.
+The final three holdout CE values were 0.69323, 0.68149 and 0.68914, with mean
+0.68795. The corresponding top-1 values were 83.77%, 83.59% and 83.84%.
+The accepted checkpoint is 1.10331× compressed and 9.364% sparse. It holds
+1,083,842 fewer weights than the prior accepted model. The complete cycle
+took 86 minutes 30 seconds including the prefix experiment and removed
+0.752 million net weights per hour. This checkpoint still has about 253.39
+million weights to remove to reach 20×. A four- to five-day path from this
+point would require 2.11–2.64 million accepted removals per hour.
+
+The campaign retains one complete 4.96 GiB step-193000 checkpoint and the
+separate step-191000 rollback anchor. It removed its used selection and
+gradient link while retaining the original gradient and the 200k candidate
+in the experiment directory. Across the two manual cleanups on 23 November,
+D: reclaimed 9.93 GiB. At verification, Windows C: had 68.5 GiB free and D:
+had 434.6 GiB free.
+
+The same local service advanced to cycle 9 automatically at budget 0.0125
+and 400,000 images. At 03:52 the child
+was collecting the gradient from the newly accepted 193000 checkpoint with
+four data workers and 99% measured utilization on the RTX 5070 Ti. It can
+reuse gradients for bounded retries, resume after a process failure and stop
+with a retained checkpoint when the quality limit is reached. It is running
+in the logged-in WSL session with Windows standby disabled on AC. Session
+logout or Windows restart persistence has yet to be exercised.
+
 ### Resume verification
 
 The real cadence branch resumed three optimizer steps from 191997 and saved a

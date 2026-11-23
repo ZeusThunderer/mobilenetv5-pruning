@@ -26,6 +26,12 @@ of collection. The 100k cohort raised plain CE by 0.00469. The first production
 attempt uses the full 400k gradient. The 200k candidate is saved for the
 matched recovery comparison. [Report](../report.md)
 
+Cycle 8 accepted the 1,083,842-weight full-gradient cut on its first attempt
+at step 193000. Compression reached 1.10331× with final top-1 83.84%,
+last-three mean CE 0.68795 and minimum top-1 83.59%. The service retained one
+complete campaign checkpoint and launched cycle 9 from it. At verification
+the new gradient process used the 5070 Ti at 99%. [Report](../report.md)
+
 ## 2026-11-20 — Recovery guard fixed; online EMA screened
 
 Fast cycle 5 began from accepted step 184000. Its 400,000-image gradient selected 3,409,963

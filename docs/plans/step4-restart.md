@@ -153,19 +153,21 @@ systemd-run --user --unit=efficient-nn-fast-pruning-191k \
   resumed step 101 and archived the uncommitted step-102 row. The recovered
   model, AdamW state and scheduler matched the uninterrupted run exactly.
   Checkpoint rotation retained the single complete step-102 checkpoint.
-- [ ] Reattach from another terminal and verify a new accepted cycle followed by
+- [x] Reattach from another terminal and verify a new accepted cycle followed by
   training or gradient steps in its successor. Normal operator pause uses `systemctl --user stop
   efficient-nn-fast-pruning-191k`. When quality or resource limits end the
-  service, verify the accepted cursor still has its complete checkpoint.
+  service, verify the accepted cursor still has its complete checkpoint. Cycle 8
+  accepted at step 193000, and cycle 9 loaded that checkpoint and began its fresh
+  gradient with 99% measured utilization on the 5070 Ti.
 - [x] Verify systemd's restart policy on a disposable process with no GPU or
   checkpoint access. A SIGKILL caused one restart. Exit 20 on the second
   invocation ended the unit with no further restart. The five-minute stop
   timeout was applied. Checkpoint recovery in the live campaign remains to test.
-- [ ] Verify the service remains available in the intended unattended host
-  state. On 22 November, Windows automatic sleep on AC was disabled (zero
-  standby timeout). The active Linux user showed `Linger=no`, so testing a
-  terminal detach covers the current logged-in session. A logout or reboot
-  requires a separate persistence check before promising recovery across it.
+- [x] Verify the service remains available across terminal detach in the
+  current logged-in WSL session. On 23 November, Windows automatic sleep on
+  AC was disabled (zero standby timeout). Both disk reserves were checked.
+- [ ] Check persistence across logout or reboot if needed. The current Linux
+  user has `Linger=no` and the run is managed by a transient user service.
 
 **Paused at the operator’s request on 19 November.** The accepted restart is 164000. The cut extension reached 167000 and the historical control saved 166750. Use the [manual launch checklist](../manual-launch.md) for current decisions. Earlier proposals below record the experiment history.
 
