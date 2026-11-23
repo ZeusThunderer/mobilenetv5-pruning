@@ -6,6 +6,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import pruning_cadence as cadence
+import pruning_exchange as matched
 from pruning_cadence import (
     CONFIG,
     branch_overrides,
@@ -41,6 +42,44 @@ def test_cadence_requires_both_holdout_gates(losses, expected):
     assert result["passed"] == all(expected)
     del cut[190750]
     assert compare(cut, control, 191000) == {"complete": False, "passed": False}
+
+
+def test_matched_runner_requires_the_equal_count_intervention(tmp_path):
+    start = 189000
+    count = 3_322_557
+    holdout = {
+        start + offset: {
+            "kind": "holdout",
+            "step": start + offset,
+            "loss": 0.68,
+            "top1": 0.84,
+        }
+        for offset in (1500, 1750, 2000)
+    }
+    log = tmp_path / "metrics.jsonl"
+    log.write_text("".join(json.dumps(row) + "\n" for row in holdout.values()))
+
+    assert not matched.evaluate(
+        tmp_path, start, holdout, holdout, count, exchange_expected=False
+    )["passed"]
+    with log.open("a") as file:
+        file.write(
+            json.dumps(
+                {
+                    "kind": "damage",
+                    "method": "scheduled_selection",
+                    "step": start,
+                    "n": count,
+                }
+            )
+            + "\n"
+        )
+    assert matched.evaluate(
+        tmp_path, start, holdout, holdout, count, exchange_expected=False
+    )["passed"]
+    assert not matched.evaluate(
+        tmp_path, start, holdout, holdout, count, exchange_expected=True
+    )["passed"]
 
 
 def test_next_experiment_uses_comparable_passing_window():

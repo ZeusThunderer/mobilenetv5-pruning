@@ -1,4 +1,4 @@
-"""Measure one fixed-density exchange against archived matched recovery runs."""
+"""Measure a fixed-density exchange or replacement cut against matched runs."""
 
 import argparse
 import hashlib
@@ -28,7 +28,7 @@ def digest(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def evaluate(run, start, control, fixed):
+def evaluate(run, start, control, fixed, count, *, exchange_expected):
     rows = [
         json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()
     ]
@@ -39,6 +39,15 @@ def evaluate(run, start, control, fixed):
     ]
     if len(exchange) > 1:
         raise RuntimeError("Multiple exchange events in committed metrics")
+    initial = [
+        row
+        for row in rows
+        if row["kind"] == "damage"
+        and row["method"] in {"audited_selection", "scheduled_selection"}
+    ]
+    cut_applied = (
+        len(initial) == 1 and initial[0]["step"] == start and initial[0]["n"] == count
+    )
     metrics = holdout(run, allow_past_stop=True)
     end = start + STEPS
     window = compare(metrics, control, end)
@@ -48,6 +57,7 @@ def evaluate(run, start, control, fixed):
     if exercised and (
         exchange[0]["step"] != start + EXCHANGE_AT
         or exchange[0]["removed"] != exchange[0]["restored"]
+        or exchange[0]["net_removed"] != count
     ):
         raise RuntimeError("Exchange event differs from the planned intervention")
     return {
@@ -55,7 +65,8 @@ def evaluate(run, start, control, fixed):
         "recovery": window,
         "fixed_recovery": baseline,
         "endpoint": sparsity[-1] if sparsity else None,
-        "passed": exercised
+        "passed": cut_applied
+        and (exercised if exchange_expected else not exchange)
         and window["passed"]
         and not any(row["kind"] == "safety_stop" for row in rows),
     }
@@ -64,48 +75,61 @@ def evaluate(run, start, control, fixed):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, required=True)
-    parser.add_argument("--reserve", type=Path, required=True)
+    variant = parser.add_mutually_exclusive_group(required=True)
+    variant.add_argument("--reserve", type=Path)
+    variant.add_argument(
+        "--selection", type=Path, help="Equal-count replacement for the archived cut"
+    )
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    archive, reserve, root = (
-        args.archive.resolve(),
-        args.reserve.resolve(),
-        args.out.resolve(),
-    )
+    archive, root = args.archive.resolve(), args.out.resolve()
     reference = json.loads((archive / "comparison.json").read_text())
     source = Path(reference["source"])
     selection = Path(reference["selection"])
     selection_sha = digest(selection)
     if selection_sha != reference["selection_sha256"]:
         raise ValueError("Archived selection differs from the matched reference")
-    reserve_sha = digest(reserve)
-    cut_count = selection_info(selection)["n"]
-    if (
-        cut_count != reference["selection_info"]["n"]
-        or selection_info(reserve)["n"] != 500000
-    ):
-        raise ValueError("Unexpected cut or reserve size")
+    reserve = args.reserve.resolve() if args.reserve else None
+    reserve_sha = None
+    if reserve is not None:
+        if selection_info(reserve)["n"] != 500000:
+            raise ValueError("Unexpected reserve size")
+        reserve_sha = digest(reserve)
+    else:
+        selection = args.selection.resolve()
+        selection_sha = digest(selection)
+        if selection_info(selection)["checkpoint"] != str(source):
+            raise ValueError(
+                "Replacement selection requires the same parent as the archived cut"
+            )
+    info = selection_info(selection)
+    cut_count = info["n"]
+    if cut_count != reference["selection_info"]["n"]:
+        raise ValueError("Unexpected cut size")
     start = json.loads((source / "meta.json").read_text())["step"]
     control = reuse_control(Path(reference["control_run"]), source, start)
     fixed = holdout(archive / reference["once"]["run"])
     if not compare(fixed, control, start + STEPS)["complete"]:
         raise ValueError("Archived fixed cut is missing a matched recovery window")
-    name = "week_exchange_189k"
+    name = "week_exchange_189k" if reserve is not None else "week_stable_189k"
     run = run_link(name, root)
     settings = branch_overrides(name, selection, [0]) + [
         f"train.steps={STEPS}",
         "train.keep_last=1",
-        f"init.exchange_reserve={reserve}",
-        f"init.exchange_offset={EXCHANGE_AT}",
     ]
+    if reserve is not None:
+        settings += [
+            f"init.exchange_reserve={reserve}",
+            f"init.exchange_offset={EXCHANGE_AT}",
+        ]
     if (run / "metrics.jsonl").exists():
         existing = json.loads((run / "config.json").read_text())
         expected = to_dict(load(CONFIG, settings + [f"init.ckpt={source}"]))
-        expected["init"].update(
-            selection_sha256=selection_sha, exchange_sha256=reserve_sha
-        )
+        expected["init"]["selection_sha256"] = selection_sha
+        if reserve is not None:
+            expected["init"]["exchange_sha256"] = reserve_sha
         if existing != expected:
-            raise ValueError(f"Existing exchange branch has different inputs: {run}")
+            raise ValueError(f"Existing matched branch has different inputs: {run}")
     began = time.time()
     try:
         finished, resume = prepare_training(run, start, start + STEPS)
@@ -122,16 +146,18 @@ def main():
                 *settings,
             )
             finished, _ = prepare_training(run, start, start + STEPS)
-        if finished is None or not (finished / "exchange.pt").is_file():
-            raise RuntimeError("Complete exchange endpoint not available")
+        if finished is None or (
+            reserve is not None and not (finished / "exchange.pt").is_file()
+        ):
+            raise RuntimeError("Complete matched endpoint not available")
     except RuntimeError as exc:
         if "safety stop recorded" not in str(exc):
             raise
         finished = None
 
-    result = evaluate(run, start, control, fixed)
-    if result["passed"] and result["exchange"]["net_removed"] != cut_count:
-        raise RuntimeError("Exchange net count differs from the archived cut")
+    result = evaluate(
+        run, start, control, fixed, cut_count, exchange_expected=reserve is not None
+    )
     seconds = time.time() - began
     result.update(
         checkpoint=str(finished.resolve()) if finished else None,
@@ -139,10 +165,12 @@ def main():
         selection_sha256=selection_sha,
         reserve_sha256=reserve_sha,
         last_invocation_seconds=seconds,
-        reference_gradient_seconds=reference["gradient_seconds"],
+        reference_gradient_seconds=info.get(
+            "gradient_seconds", reference["gradient_seconds"]
+        ),
     )
     record(root / "comparison.json", result)
-    print(f"Exchange quality: {'passed' if result['passed'] else 'missed'}", flush=True)
+    print(f"Matched recovery: {'passed' if result['passed'] else 'missed'}", flush=True)
     return 0 if result["passed"] else 20
 
 

@@ -237,7 +237,7 @@ post-cut gradient paired with the current Adam state to rank weights for return.
   `efficient-nn-week-exchange.service` waits for the reserve, takes the 5070 Ti
   lock and resumes from complete branch checkpoints after an interruption. The
   trial loaded the correct parent. [Trial metrics](/mnt/d/efficient-nn-runs/week_exchange_189k/week_exchange_189k/metrics.jsonl)
-- [ ] **Make one quality and time decision.** Train the exchange arm on the
+- [x] **Make one quality and time decision.** Train the exchange arm on the
   5070 Ti. Compare with both archived branches at 1,500, 1,750 and 2,000 steps.
   A qualifying window has mean ordinary holdout CE ≤0.690, each CE ≤0.700
   and each top-1 ≥83.50%. At every point require CE
@@ -256,6 +256,11 @@ post-cut gradient paired with the current Adam state to rank weights for return.
   follow-up would change the initial selector to penalize disagreement across
   disjoint training samples at the same net cut. A quality pass with a time
   miss calls for timing the dominant phase before another production block.
+- [ ] Read the split-gradient screen and recovery decision. The exchange was
+  rejected with mean CE 0.69931 and minimum top-1 83.32%. The queued screen
+  compares a 3,322,557-weight cut ranked by agreement in two disjoint training
+  samples. A qualifying screen launches the matched 2,000-step recovery arm.
+  [Current decisions](../../report.md#matched-exchange-result)
 
 **How to spend the week and go past 20×.**
 

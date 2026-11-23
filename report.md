@@ -7,8 +7,32 @@ accepted model at **1.10331× and 83.84% holdout top-1** (dense start 84.30%).
 The operator has allowed about **168 occupied hours on the RTX 5070 Ti**. The first
 accepted 20× checkpoint is a milestone. Continue towards the highest recoverable
 compression and record where top-1 starts to fall persistently as compression rises.
-Cycle 9 ended on quality. The mask-exchange experiment below is still pending.
+Cycle 9 ended on quality. The matched exchange ran on 23 November and missed
+both recovery gates. The split-gradient selection screen is the next active stage.
 [Accepted checkpoint record](/mnt/d/efficient-nn-runs/fast_173k/accepted.json) · [Campaign status](/mnt/d/efficient-nn-runs/fast_173k/status.json) · [Supervisor, 9 November](starters/supervisor-answers-2026-11-09.md)
+
+### Matched exchange result
+
+After 500 training steps the archived trial released 500,000 weights and
+masked 500,000 of the validated reserve coordinates. By the next periodic
+evaluation the count of nonzero weights matched the fixed-cut branch at
+1.10810×. The accepted campaign cursor still points to the 1.10331× model.
+
+| Recovery at 2,000 steps | Mean holdout CE | Minimum top-1 | CE gap against the no-cut control |
+| --- | ---: | ---: | ---: |
+| No new cut | 0.68589 | 83.54% | 0 |
+| Fixed cut of 3.32M weights | 0.69725 | 83.58% | +0.01136 |
+| Same cut with an exchange after 500 steps | 0.69931 | 83.32% | +0.01341 |
+
+The exchange missed the paired CE limit at all three checks (+0.01095 to
++0.01790 against a cap of +0.005). It also missed the absolute limits. The
+branch took 29 min 47 s from the controller's call through checkpoint save,
+with the 41 min 28 s reference gradient already available. It added zero
+accepted removals. The result rejects this exchange size, timing and fixed
+reserve rule. The 5070 Ti then moved to the replacement selector. It ranks
+the same number of weights using two disjoint halves of one 200k training
+pass and measures the immediate cost on the full holdout.
+[Exchange comparison](/mnt/d/efficient-nn-runs/week_exchange_189k/comparison.json)
 
 ### What the course material changes in our method
 

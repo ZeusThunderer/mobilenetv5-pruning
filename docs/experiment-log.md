@@ -1,5 +1,21 @@
 # Experiment log
 
+## 2026-11-23 — Rejected the matched exchange and started the split-gradient screen
+
+At 15:27 Moscow time the exchange finished its 2,000 steps. It turned over
+500,000 coordinates and reached the same measured compression as the fixed
+branch after the returned weights regrew. Its mean CE was 0.69931 against
+0.69725 with a fixed mask and 0.68589 without a new cut. Minimum top-1 was
+83.32%. All three paired CE gaps exceeded +0.005. The waiting service acquired
+the GPU and began the equal-count alternate selection screen.
+[Matched result](/mnt/d/efficient-nn-runs/week_exchange_189k/comparison.json)
+
+The queued recovery will run only if its reversible full-holdout cut is
+within +0.005 plain CE, +0.001 smoothed CE and −0.20 top-1 percentage points of
+the saved standard cut. It reuses the two archived branches and judges the
+same three checks at 2,000 steps. The original paired and absolute recovery
+limits apply. The service stores its own comparison separately.
+
 ## 2026-11-23 — Started the fixed-density exchange comparison
 
 At 14:54 Moscow time the RTX 5070 Ti began preparing the reserve. The archived
