@@ -270,3 +270,27 @@ def test_fast_campaign_compute_limit_leaves_accepted_checkpoint(campaign_files):
     assert json.loads((root / "status.json").read_text())["state"] == "compute_limit"
     assert (root / "accepted.json").read_text() == cursor
     assert Path(json.loads(cursor)["checkpoint"]).is_dir()
+
+
+def test_fast_campaign_measures_net_rate_including_rejection(
+    campaign_files, monkeypatch
+):
+    fast, source, root, _, recoveries, _ = campaign_files
+    seed_legacy_cursor(source, root)
+    settings = root / "settings.json"
+    fast.record(settings, json.loads(settings.read_text()) | {"prunable_weights": 1000})
+    recoveries["fast_c008_a0"] = RuntimeError("safety stop recorded")
+    monkeypatch.setattr(fast, "compression", lambda *_: 1.25)
+    ticks = iter((500, 490, 470))
+
+    class MeasuredTime:
+        def checkpoint(self):
+            return next(ticks)
+
+    fast.campaign(source, root, 8, compute=MeasuredTime())
+
+    accepted = json.loads((root / "accepted.json").read_text())
+    assert accepted["live_weights"] == 800
+    assert accepted["net_removed"] == 109
+    assert accepted["cycle_compute_seconds"] == 30
+    assert accepted["accepted_weights_per_hour"] == 109 * 3600 / 30

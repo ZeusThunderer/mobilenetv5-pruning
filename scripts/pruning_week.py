@@ -77,6 +77,7 @@ def main():
                 "max_loss": 0.690,
                 "min_top1": 0.835,
                 "name_suffix": "_week",
+                "prunable_weights": PRUNABLE_WEIGHTS,
             },
         )
     cursor = root / "accepted.json"

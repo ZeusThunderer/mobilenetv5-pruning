@@ -231,6 +231,13 @@ def campaign(
             or not 0 < values["max_loss"] < 0.70
             or not 0.82 < values["min_top1"] <= 1
             or (
+                "prunable_weights" in values
+                and (
+                    type(values["prunable_weights"]) is not int
+                    or values["prunable_weights"] < 1
+                )
+            )
+            or (
                 values.get("name_suffix")
                 and (
                     not values["name_suffix"].startswith("_")
@@ -253,6 +260,7 @@ def campaign(
         retry_budget = controller["fallback_budget"] or values["budget"] / 2
         budgets = (values["budget"], retry_budget, retry_budget / 2)
         gradient = None
+        clock = work / "compute_start.json"
         for attempt, budget in enumerate(budgets):
             attempt_work = work / f"attempt_{attempt}"
             attempt_work.mkdir(exist_ok=True)
@@ -271,6 +279,8 @@ def campaign(
                         f"{remaining / 3600:.2f} GPU hours remain, "
                         f"below the {attempt_seconds / 3600:.2f} hour attempt allowance"
                     )
+                if not clock.exists():
+                    record(clock, {"remaining_seconds": remaining})
             check_resources(root)
             if gradient is None:
                 gradient = ensure_gradient(
@@ -313,6 +323,21 @@ def campaign(
             "compression": compression(run, end),
             "holdout": holdout(run)[end],
         }
+        total = values.get("prunable_weights")
+        if compute is not None and total is not None and state.get("compression"):
+            remaining = compute.checkpoint()
+            used = json.loads(clock.read_text())["remaining_seconds"] - remaining
+            live = round(total / result["compression"])
+            net = round(total / state["compression"]) - live
+            result.update(
+                live_weights=live,
+                net_removed=net,
+                cycle_compute_seconds=used,
+                accepted_weights_per_hour=net * 3600 / used if used > 0 else None,
+                required_weights_per_hour=max(0, live - total // 20) * 3600 / remaining
+                if remaining > 0
+                else None,
+            )
         record(work / "accepted.json", result)
         record(cursor, result)
         if milestone is None:

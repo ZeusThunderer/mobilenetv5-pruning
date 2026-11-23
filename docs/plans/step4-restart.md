@@ -271,6 +271,8 @@ post-cut gradient paired with the current Adam state to rank weights for return.
   It waits on the GPU lock, validates the comparison and rate, and starts
   a fresh campaign from the qualifying checkpoint with the occupied-time
   ledger. Exit 20 records the quality or rate rejection without a restart.
+  Each accepted cycle records the measured and required rates, charging
+  all attempts since that cycle started.
 - [ ] Verify production accepted checkpoints, a live successor and an
   acceptable rolling rate before handing over to multi-day monitoring.
 
