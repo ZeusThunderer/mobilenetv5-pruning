@@ -131,7 +131,18 @@ throughout the block. It tests whether the stronger starting point and
 lower learning rate preserve quality across new cuts and recovery. The
 service will train a matched no-cut branch only if the cut meets the
 absolute limits. It keeps the earlier accepted model as rollback.
-[Lower-LR comparison](/mnt/d/efficient-nn-runs/week_moving_193k_tuned/comparison.json)
+[Lower-LR comparison](/mnt/d/efficient-nn-runs/week_moving_193k_tuned/comparison.json) · [Recovery curves](runs/diag/week_recovery_comparison.png)
+
+The first moving run from the recovered parent removed 1,092,443 net
+weights in 21 min 55 s. It met absolute quality with mean CE 0.67401
+and minimum top-1 84.04%. The measured gaps against its new control
+were +0.00486, +0.00549 and +0.00797. Two exceeded the paired allowance.
+A single confirmatory run uses the same new parent, LR, four updates
+and control with a positive budget of 0.0045. The smaller budget
+charges the same training block and requires no additional gradient scan
+or new control. The service promotes the result only if both quality
+and the time-adjusted removal rate qualify.
+[Recovered-parent comparison](/mnt/d/efficient-nn-runs/week_reanchor_196k/comparison.json)
 ### What the course material changes in our method
 
 | Question | What the sources and runs show | Change to the next run |

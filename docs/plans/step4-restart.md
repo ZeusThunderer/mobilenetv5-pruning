@@ -328,10 +328,14 @@ post-cut gradient paired with the current Adam state to rank weights for return.
   Use the lower LR only for the recovery extension if this trial qualifies.
   The no-cut control repeated the spike. The lower-LR cut passed absolute
   quality and missed two paired CE comparisons.
-- [ ] Compare from the recovered no-cut parent at LR 1.5e-5 throughout.
+- [x] Compare from the recovered no-cut parent at LR 1.5e-5 throughout.
   Test the same recent-gradient schedule and sum of 0.00625. Preserve
   the earlier rollback and require the same paired tolerances. Proceed
   automatically when the result also meets the remaining-time rate.
+  The absolute window passed and paired CE missed on two measurements.
+- [ ] Confirm a positive sum of 0.0045 from the same recovered parent.
+  Reuse the completed control. On promotion observe the accepted
+  production trace and at least one successor before handing over.
 - [ ] Advance production in six-hour blocks from accepted checkpoints. After each block
   recompute `(live - floor(total / 20)) / remaining_gpu_hours` until crossing 20×
   and compare with accepted net removals per occupied hour. Track attempts and gross

@@ -1,5 +1,15 @@
 # Experiment log
 
+## 2026-11-23 — Recovered parent met absolute quality at 0.00625
+
+The moving-mask trial at LR 1.5e-5 removed 1,092,443 net weights in 21 min
+55 s. It passed the absolute window with mean CE 0.67401 and minimum
+top-1 84.04%. Its paired CE gaps were +0.00486, +0.00549 and +0.00797.
+At 19:29 Moscow time the 0.0045 trial began from the same parent. Its
+control and timings come from the verified same-parent comparison
+and the branch itself. Promotion continues to require both gates.
+[Completed comparison](/mnt/d/efficient-nn-runs/week_reanchor_196k/comparison.json)
+
 ## 2026-11-23 — Reproduced the recovery spike and started from the recovered control
 
 On the same unchanged-mask interval the no-cut CE rose from 0.68014 to
