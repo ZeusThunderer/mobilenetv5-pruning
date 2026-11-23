@@ -2,16 +2,19 @@
 
 ## 23 November execution checklist
 
+The first sections record the comparison and launch that preceded the cycle-9
+stop. The current 168-hour plan begins at [After the cycle-9 quality stop](#after-the-cycle-9-quality-stop).
+
 The operator resumed work on 23 November. Keep the 2070 free until the
 operator explicitly makes it available. Both workloads were stopped on
 22 November, the one-cut comparison saved step 191997, and the outlier screen
 exited before producing metrics. Run the remaining GPU stages in sequence on
 the 5070 Ti.
 
-The operator resumed work, authorized removal of superseded checkpoints, and set two
+At that launch the operator resumed work, authorized removal of superseded checkpoints, and set two
 completion routes. Reach at least 20× with measured quality, or demonstrate that
 pruning can keep running and handling routine decisions without continuous supervision.
-The last accepted campaign checkpoint is step 191000 (1.09887×, holdout top-1
+The accepted campaign checkpoint at that time was step 191000 (1.09887×, holdout top-1
 83.75%). The comparison uses the anchored step 189000 checkpoint and its 400k-image
 gradient. The original candidate index file was rotated, so repeat the one-cut
 branch from the regenerated cohort used by the four-cut branch.
@@ -175,12 +178,128 @@ systemd-run --user --unit=efficient-nn-fast-pruning-191k \
   rejections. Verify the accepted step-193000 checkpoint and cycle-9 gradient.
 - [x] Compare the three budgets at both recovery windows. Record the shared
   top-1 dip at 194500 and CE spike at 195750. The 0.01875 probe was not reached.
-- [ ] Measure a no-cut control from accepted step 193000 on the 5070 Ti. Match
-  the cycle-9 learning rate, augmentation, data order and 2,000 plus 1,000
-  step schedule. Compare the same six holdout points with all three cuts.
-- [ ] Use the control to decide whether the recovery settings need adjustment
-  or a different cut should be tested. Keep the accepted checkpoint and the
-  existing quality criteria for that comparison.
+- [x] Audit the production path against the two advanced lectures, seminar notebook
+  and three instructor replies. Compare actual positive and negative loss changes,
+  the recovery controls and the cost of the full gradient. [Findings and sources](../../report.md#lecture-audit-and-the-168-hour-budget)
+- [x] Make the first accepted ≥20× endpoint a retained milestone in the fast campaign.
+  Exercise crossing 20× within a run, resuming above it, checkpoint rotation and
+  a later quality stop. The current runner records the endpoint in
+  `milestone_20x.json` and keeps the latest accepted checkpoint for continuation.
+- [x] Verify that the archived one-cut model's configuration names the available
+  `runs/cadence189_inputs/selection.json` and that its SHA-256 matches
+  `fd60e20dea2f9da4e871c4baebfac7b4ac53be0e3758810bafc38a3bf24522cc`.
+  The parent checkpoint, its Adam state and its 400k gradient are available.
+
+The accepted model has 1.10331× compression and 83.84% holdout top-1.
+Budget **168 occupied hours on the RTX 5070 Ti**, starting with the next run.
+The RTX 2070 is reserved for the operator. The gap to 20× is 253,387,762 net
+weights. The weekly average must reach 1.508M/h. The last two cycles delivered
+0.289M/h. At the latest 1.077M cut size, a 2,477-second gradient alone would
+leave just 94 seconds for everything else. Use the next GPU block to test a
+different way of training the mask at a useful net cut.
+
+**Hypothesis.** Some weights selected by signed wdw are worth returning once
+the remaining network begins to adapt. The staged trial used the same frozen
+list at four times. An exchange during training can test whether the network
+benefits from correcting that choice while its number of live weights stays
+fixed. The earlier online campaign used a moving EMA and a changing density.
+This comparison uses one fresh initial gradient, a fixed net cut, and a
+post-cut gradient paired with the current Adam state to rank weights for return.
+
+- [ ] **Reuse the completed comparison.** Branch from the archived parent at
+  189000. Reuse its 400k train gradient, the exact 3,322,557-weight positive-wdw
+  cut, the unchanged-mask control and the completed fixed-cut metrics. Match
+  the data order, augmentation, LR (3e-5), Adam state, and 2,000-step horizon.
+  The older parent gives both reference curves at the required density. Keep
+  the current accepted checkpoint as the campaign cursor. [Inputs and reference runs](/mnt/d/efficient-nn-runs/cadence_189k/comparison.json)
+- [ ] **Prepare one exchange at 500 recovery steps.** In a separate branch,
+  apply exactly the reference cut. At the source also prevalidate a disjoint
+  reserve of the next 500,000 live weights in the original positive-wdw ranking.
+  Accumulate FP32 gradients on the newly frozen coordinates during the first
+  500 training steps. Rank their expected gain on release with their post-cut
+  mean gradient and current bias-corrected Adam moments. Return up to 500,000
+  with positive gain, mask the same number from the reserve, and protect those
+  returned through the endpoint. Half a million is a proposed test size, about
+  15% of the initial cut. Record actual turnover and the signed sums separately.
+  The reserve supplies coordinates only. Keep the current trained parameter
+  values until the exchange and recheck eligibility at the time of application.
+  This fixed reserve isolates the effect against the archived controls. Subsequent
+  production cuts require a ranking refreshed on the current weights.
+- [ ] **Verify topology and resume on CPU before GPU execution.** The audited
+  selection path currently bypasses the native prune hook's defrost counter.
+  The immediate named selector also omits the native protection check. Account for
+  each real mask change exactly once. Check disjoint indices, protection at
+  selection and application, equal numbers removed and released, a net mask cut
+  of 3,322,557 and resume immediately before and after the exchange. A released
+  weight starts at zero. Verify regrowth and literal nonzeros after the next
+  optimizer step. A zero exchange is an unexercised intervention. Keep the existing training guards.
+- [ ] **Make one quality and time decision.** Train the exchange arm on the
+  5070 Ti. Compare with both archived branches at 1,500, 1,750 and 2,000 steps.
+  A qualifying window has mean ordinary holdout CE ≤0.690, each CE ≤0.700
+  and each top-1 ≥83.50%. At every point require CE
+  ≤control +0.005 and top-1 ≥control −0.50 percentage points. Report the change
+  versus the fixed mask as well. Charge the original 2,488 s gradient to a
+  deployable cycle, plus selection, startup, exchange, training, evaluation,
+  and saving. Debit actual time spent on this archived branch once to the week.
+  Use the reconstructed full-cycle time only for comparing production recipes.
+  At this net cut the initial 168-hour rate allows 132.2 minutes, including
+  the share of failed attempts. Update that allowance as compute is spent.
+- [ ] **Act on that decision.** A passing recovery and rate qualify the recipe
+  for confirmation on the current accepted parent with freshly selected
+  coordinates, followed by a six-hour block measured including retries. The
+  archived diagnostic contributes zero new campaign removals. A quality miss
+  ends this exchange hypothesis at the tested size and time. The distinct
+  follow-up would change the initial selector to penalize disagreement across
+  disjoint training samples at the same net cut. A quality pass with a time
+  miss calls for timing the dominant phase before another production block.
+
+**How to spend the week and go past 20×.**
+
+- [ ] Use the first six occupied GPU-hours as a decision point for the matched
+  experiment and, if it passes, confirmation from the accepted checkpoint. Reuse
+  the archived controls. Log run start/stop intervals, accepted live count and time
+  for gradients, training, evaluation and writing. Include failed work and exclude
+  idle time between runs. Debit overlapping activities on the same card just once.
+  Six hours of diagnostics alone leave 162 hours and a required 1.564M net/h.
+- [ ] Confirm that a cheaper, refreshed score predicts the cost of actual cuts
+  before enabling frequent cuts between recovery evaluations. Check both signs on
+  the same deterministic training sample used to score them, then on the independent
+  holdout. Reuse the dense audit's paired fractional-removal check on a current cohort.
+  Compare the actual change at a small fraction and at full removal with the signed
+  derivative scaled by that fraction. Preserve identical inputs and dropout realizations
+  within each comparison and check the unchanged baseline for numerical noise.
+  The earlier EMA had only 48.6% agreement in the relevant positive bin.
+  [Existing audit and controls](step4-gradient-audit.md)
+- [ ] For a first moving-mask comparison use the archived four event times (0, 250,
+  500 and 750 training steps) and its 2,000-step recovery horizon. At each event
+  re-rank currently eligible weights. Use 0.0125 as a candidate positive sum per event
+  only if the current screen supports it. Introduce a negative budget only at a lower,
+  independently measured tolerable cost. Separate production cut and return ticks.
+  Record both signed sums, actual net count and all compute time. Four updates at the
+  same nominal sum can yield a different net density after re-ranking and returns.
+  The historical two curves remain the matched controls for the fixed-density exchange.
+- [ ] Advance production in six-hour blocks from accepted checkpoints. After each block
+  recompute `(live - floor(total / 20)) / remaining_gpu_hours` until crossing 20×
+  and compare with accepted net removals per occupied hour. Track attempts and gross
+  removals, actual returns and live counts. If rate lags, use the timing breakdown.
+  If the control also deteriorates, check the recovery recipe and train/holdout gap.
+  If the paired gap grows, adjust the selection or return regime before the next
+  block. Recheck signed cost curves after a regime change or a shift in density.
+- [ ] Plot holdout and train top-1 against compression and plot their CE on a common
+  log scale. Record single failed windows as trial failures. To investigate a knee,
+  return to the last accepted point and test a more recovery-oriented setting or
+  a gentler signed budget. Look for a continuing downward trend across successive
+  densities that persists after that check. Revisit weight decay or dropout one
+  at a time if the train and holdout trends suggest excess regularization.
+- [ ] At 20× verify the milestone checkpoint and continue from the accepted model.
+  Record the highest accepted compression, its accuracy and the first confirmed range
+  of persistent deterioration if observed. At compute exhaustion save the accepted
+  model and report whether quality was still holding or the tested regime had reached
+  that range. Use official validation only in the final evaluation. The fast runner
+  enforces quality and the requested cycle boundary. Account for the 168 hours from
+  the run intervals at block boundaries and reserve time for the last save and evaluation.
+  The historical paired `scripts/live_pruning.py` reproduces a separate November 20
+  run with its original stopping rule. The week uses the fast campaign entry point.
 
 **Paused at the operator’s request on 19 November.** The accepted restart is 164000. The cut extension reached 167000 and the historical control saved 166750. Use the [manual launch checklist](../manual-launch.md) for current decisions. Earlier proposals below record the experiment history.
 

@@ -4,6 +4,7 @@ This is an exploratory speed trial. Every cut trains with augmentation and label
 all checkpoints use the existing atomic checkpoint writer. Each cycle starts from the
 last accepted budget and tests a 1.5x increase after two first-attempt acceptances.
 Edit the campaign's settings.json to override a future cycle's budget or settings.
+The first accepted checkpoint at or above 20x is retained as the campaign continues.
 """
 
 import argparse
@@ -35,6 +36,24 @@ def record(path: Path, value: dict) -> None:
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(value, indent=2))
     temporary.replace(path)
+
+
+def twentyfold_checkpoint(root: Path, accepted: dict) -> Path | None:
+    """Recover or record the first accepted 20x checkpoint before rotation."""
+    marker = root / "milestone_20x.json"
+    new = not marker.exists()
+    if new and accepted.get("compression", 0) < 20:
+        return None
+    milestone = accepted if new else json.loads(marker.read_text())
+    if milestone["initial"] != accepted["initial"]:
+        raise ValueError("The 20x milestone belongs to a different campaign")
+    checkpoint = Path(milestone["checkpoint"]).resolve()
+    if not checkpoint.is_dir():
+        raise FileNotFoundError(f"Missing 20x milestone checkpoint: {checkpoint}")
+    if new:
+        record(marker, accepted)
+        print(f"20x milestone retained at {checkpoint}", flush=True)
+    return checkpoint
 
 
 def acceptable(run: Path, step: int, max_loss: float, min_top1: float) -> bool:
@@ -184,6 +203,7 @@ def campaign(start: Path, root: Path, cycles: int) -> None:
             "step": json.loads((start / "meta.json").read_text())["step"],
             "checkpoint": str(start.resolve()),
         }
+    milestone = twentyfold_checkpoint(root, state)
     for cycle in range(state["cycle"] + 1, cycles + 1):
         check_resources(root)
         source = Path(state["checkpoint"])
@@ -275,20 +295,23 @@ def campaign(start: Path, root: Path, cycles: int) -> None:
         }
         record(work / "accepted.json", result)
         record(cursor, result)
+        if milestone is None:
+            milestone = twentyfold_checkpoint(root, result)
         print(
             f"Accepted cycle {cycle}: {result['compression']:.5f}x at step {end}",
             flush=True,
         )
+        retained_roots = {chosen.parent}
+        if milestone is not None:
+            retained_roots.add(milestone.parent)
         for checkpoint_root in root.glob("fast_c*/ckpt"):
-            if checkpoint_root != chosen.parent:
+            if checkpoint_root.resolve() not in retained_roots:
                 shutil.rmtree(checkpoint_root)
         for payload in root.glob("cycle_*/grads/fresh.pt"):
             payload.unlink()
         for payload in root.glob("cycle_*/attempt_*/selection.json"):
             payload.unlink()
         state = result
-        if result["compression"] >= 20:
-            break
 
 
 def run_campaign(start: Path, root: Path, cycles: int) -> int:
@@ -312,12 +335,7 @@ def run_campaign(start: Path, root: Path, cycles: int) -> int:
         except Exception as exc:
             record(status, {**identity, "state": "error", "reason": str(exc)})
             raise
-        cursor = root / "accepted.json"
-        accepted = json.loads(cursor.read_text()) if cursor.exists() else {}
-        outcome = (
-            "target_reached" if accepted.get("compression", 0) >= 20 else "cycle_limit"
-        )
-        record(status, {**identity, "state": outcome})
+        record(status, {**identity, "state": "cycle_limit"})
         return 0
 
 

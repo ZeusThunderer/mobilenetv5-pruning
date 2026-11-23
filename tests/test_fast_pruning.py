@@ -209,3 +209,51 @@ def test_fast_campaign_exhaustion_retains_accepted_cursor(campaign_files):
     assert fast.run_campaign(source, root, 8) == 20
     assert json.loads((root / "status.json").read_text())["state"] == "quality_stop"
     assert budgets == [(0.0125, 400000), (0.00625, 400000), (0.003125, 400000)]
+
+
+def test_fast_campaign_continues_and_retains_first_twentyfold_checkpoint(
+    campaign_files, monkeypatch
+):
+    fast, source, root, _, _, calls = campaign_files
+    ratios = {172000: 19.9, 174000: 20.0, 176000: 21.0, 178000: 22.0}
+    monkeypatch.setattr(fast, "compression", lambda run, step: ratios[step])
+
+    assert fast.run_campaign(source, root, 3) == 0
+    accepted = json.loads((root / "accepted.json").read_text())
+    assert accepted["cycle"] == 3
+    assert json.loads((root / "status.json").read_text())["state"] == "cycle_limit"
+    milestone = json.loads((root / "milestone_20x.json").read_text())
+    assert milestone == json.loads((root / "cycle_002/accepted.json").read_text())
+    assert Path(milestone["checkpoint"]).is_dir()
+    assert not (root / "fast_c001_a0/ckpt").exists()
+
+    assert fast.run_campaign(source, root, 4) == 0
+    latest = json.loads((root / "accepted.json").read_text())
+    assert latest["compression"] == 22.0
+    assert ("fast_c004_a0", Path(accepted["checkpoint"])) in calls
+    assert json.loads((root / "milestone_20x.json").read_text()) == milestone
+    assert Path(milestone["checkpoint"]).is_dir()
+    assert Path(latest["checkpoint"]).is_dir()
+    assert not Path(accepted["checkpoint"]).exists()
+
+
+def test_fast_campaign_preserves_legacy_twentyfold_cursor_on_resume(
+    campaign_files, monkeypatch
+):
+    fast, source, root, _, recoveries, _ = campaign_files
+    fast.campaign(source, root, 1)
+    cursor = root / "accepted.json"
+    old = json.loads(cursor.read_text())
+    old["compression"] = 20.2
+    fast.record(cursor, old)
+    monkeypatch.setattr(fast, "compression", lambda run, step: 20.8)
+    for attempt in range(3):
+        recoveries[f"fast_c003_a{attempt}"] = RuntimeError("safety stop recorded")
+
+    assert fast.run_campaign(source, root, 3) == 20
+    assert json.loads((root / "status.json").read_text())["state"] == "quality_stop"
+    assert json.loads((root / "milestone_20x.json").read_text()) == old
+    assert Path(old["checkpoint"]).is_dir()
+    latest = json.loads(cursor.read_text())
+    assert latest["cycle"] == 2
+    assert Path(latest["checkpoint"]).is_dir()

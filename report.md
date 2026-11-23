@@ -1,5 +1,72 @@
 # MobileNetV5 pruning decision report · 20–23 November 2026
 
+## Lecture audit and the 168-hour budget
+
+**23 November decision.** Start the compute budget from the next run with the last
+accepted model at **1.10331× and 83.84% holdout top-1** (dense start 84.30%).
+The operator has allowed about **168 occupied hours on the RTX 5070 Ti**. The first
+accepted 20× checkpoint is a milestone. Continue towards the highest recoverable
+compression and record where top-1 starts to fall persistently as compression rises.
+Cycle 9 ended on quality. The mask-exchange experiment below is still pending.
+[Accepted checkpoint record](/mnt/d/efficient-nn-runs/fast_173k/accepted.json) · [Campaign status](/mnt/d/efficient-nn-runs/fast_173k/status.json) · [Supervisor, 9 November](starters/supervisor-answers-2026-11-09.md)
+
+### What the course material changes in our method
+
+| Question | What the sources and runs show | Change to the next run |
+| --- | --- | --- |
+| How often should the model lose weights? | The supervisor recommends cuts every few batches with a budget on the sum of signed scores. The later request for one cut followed by recovery was a diagnostic on a healthy model. Our fast path paid for a new 400k-image gradient, made one cut and froze that mask for 2,000–3,000 steps. Even the four-part trial split one list selected at the start. | Test whether weights can be exchanged during recovery at the same net density. For production, use several updates with rankings refreshed on the evolving model and calibrate their cost against a fresh reference. |
+| Which sign and loss should set the budget? | At an equal absolute score sum of 0.0125 on the same parent, positive scores predicted −0.01250 and gave **+0.00073** smoothed holdout CE. Negative scores predicted +0.01250 and gave **+0.00711**. The predictions use augmented training gradients. Measuring another sample includes transfer between training and holdout as well as finite-cut effects. | Check the Taylor prediction on identical training examples, augmentations, dropout masks and smoothed loss. Measure transfer on the 10k holdout separately. Set independent signed budgets above the measured floor. Retain plain CE and top-1 for acceptance. |
+| Can the mask recover a bad choice? | The lectures rank frozen coordinates by the benefit of a hypothetical optimizer step. In our fast recipe defrost was disabled. A named cut also bypasses the native removal counter. Its selector and immediate apply path omit the protection check used by scheduled cuts. | Test one delayed exchange using post-cut gradients and Adam moments, protecting coordinates returned to training. Verify mask counts, regrowth after an optimizer step and restart before spending GPU time. |
+| Did we test the supervisor's outlier hypothesis? | He defines an outlier by the discrepancy between observed loss change and its prediction. Our filter excluded the top 1% by weight magnitude and changed 6,680 of 3,322,557 choices (0.20%). The largest standard cut in any tensor removed 5.64% of its eligible weights. | Sample by signed score decade and measure actual loss changes. A 10%-per-tensor ceiling alone would have changed none of this particular cut. The supervisor also requested a baseline for his own selector. |
+
+The saved seminar notebook uses two signed pruners and leaves its example defroster
+commented out. The lecture slides explain how to estimate the benefit of unfreezing and
+why the timing of cut and return matters. The supervisor describes restore/remove ratios
+around 0.5, 0.75 and 0.9 as sparsity rises on his runs. Test the recovery effect on
+MobileNetV5 before adopting any ratio. The earlier online MobileNetV5 run reached about
+1.6× at 79% top-1, and the later near-floor EMA check showed 48.6% sign agreement with
+the fresh gradient in its smallest positive-score bin. Reusing those settings would
+bring back an already measured accuracy or ranking problem.
+[2025 lecture and seminar notes](starters/notes/2025-advanced-pruning.md) · [2026 lecture notes](starters/notes/2026-advanced-pruning.md) · [Advanced slides, pp. 18 and 35](<starters/slides-and-notebooks/ITMO - Advanced pruning.pdf>) · [Seminar notebook](starters/slides-and-notebooks/ITMOSeminar.ipynb) · [Supervisor, 16 November](starters/supervisor-answers-2026-11-16.md) · [EMA measurements](/mnt/d/efficient-nn-runs/fast_173k/cycle_005/stats.json)
+
+The 468-case audit on the dense baseline already tested fractional removal and matched
+smoothed holdout derivatives. In one nine-weight cohort they predicted +0.00000466 CE
+and measured +0.00000470. Across larger cohorts and other fractions agreement varied.
+Near the score floor the training and holdout gradient signs agreed on 53.4% of weights.
+Reuse that audit's paired measurement on the current candidate cohort when calibrating a
+new ranking. The standard `diag.py grads --split holdout` measures plain CE. The frozen
+audit contains the smoothed implementation. [Dense audit results](docs/plans/step4-restart.md#what-the-completed-audit-supports) · [Paired measurement code](scripts/gradient_audit.py)
+
+The positive cohort caused less damage than the negative cohort at all three measured
+budgets. At the largest (0.05) the respective smoothed holdout CE increases were
+0.00675 and 0.04164. After 2,000 recovery steps the 3.32M fixed cut still had a mean
+**plain** CE gap of +0.01136 versus its no-cut control. The no-cut control itself
+missed the absolute gate at 3,000 steps. Together these results distinguish measurable
+cut damage from ordinary fluctuations during recovery. To track a sustained decline,
+plot train and holdout CE on a common log scale, and top-1 against compression.
+Use official validation only for final evaluation.
+[Positive curve](/mnt/d/efficient-nn-runs/fast_anchor_189k/diag/linearity_positive_full.png) · [Negative curve](/mnt/d/efficient-nn-runs/fast_anchor_189k/diag/linearity_negative_full.png) · [Paired results](/mnt/d/efficient-nn-runs/cadence_189k/comparison.json) · [Per-tensor cut counts](/mnt/d/efficient-nn-runs/outliers_189k/holdout_5070.json) · [Supervisor, 13 November](starters/supervisor-answers-2026-11-13.md)
+
+### What a week buys
+
+Of 295,889,472 eligible weights, 268,182,235 are live. At 20× at most 14,794,473 can
+remain. The gap of **253,387,762** calls for **1.508M accepted net removals/hour**
+(36.20M per 24 compute hours). Count gradients, selection, recovery, checkpoints,
+diagnostics and rejected work on the allocated card. Exclude operator pauses. The last
+two cycles averaged **0.289M/hour**, 5.2 times below the weekly requirement. An earlier
+accepted cycle reached **2.80M/hour** (3.410M in 73 minutes) at lower sparsity.
+Card throughput alone therefore does not explain the recent slowdown.
+[Earlier accepted cycle](/mnt/d/efficient-nn-runs/fast_173k/cycle_005/accepted.json) · [Cycle 9 timings and quality](#cycle-9-quality-stop-on-23-november)
+
+At 1,076,969 net removals per cycle, the weekly schedule allows 42 min 51 s for
+the entire cycle. The measured gradient alone took 41 min 17 s, leaving about
+94 seconds. At 3,322,557 net removals the corresponding allowance is **132 minutes**
+including retries and overhead. Spending six GPU-hours on the archived comparison with
+zero new campaign removals would raise the remaining rate to 1.564M/hour. At 20× a
+further 7.40M net removals would reach 40×. Recovery becomes a new measurement at
+each density. The weekly rate is a planning requirement, and higher multiples have no
+measured timetable. [Execution checklist and decision points](docs/plans/step4-restart.md#after-the-cycle-9-quality-stop)
+
 ## Cycle 9 quality stop on 23 November
 
 The campaign stopped at 06:09 Moscow time after all three cycle-9 budgets
@@ -33,6 +100,60 @@ added zero accepted removals. Cycles 8 and 9 together averaged 0.289 million
 accepted removals per hour, including the prefix screen and all retries.
 The accepted checkpoint, the cycle-9 gradient, and the six windows remain
 available for comparison. [Accepted cursor](/mnt/d/efficient-nn-runs/fast_173k/accepted.json)
+
+### Why the repeated budget reductions stalled
+
+The latest 1,076,969-weight trial took 2,477 seconds to collect its gradient.
+Even with immediate recovery and first-attempt acceptance every time, paying
+that cost once per cycle would cap the rate at **1.57M weights/hour** at that
+cut size. Under the earlier four-to-five-day budget the requirement was
+2.11–2.64M/hour. The updated 168-hour budget allows about 94 seconds for
+everything after that gradient at this cut size. The
+instructor's single-cut recovery request was a diagnostic on a healthy network.
+The fast campaign made that diagnostic its production schedule and halved the
+sum budget on each rejection. [Instructor's feedback](starters/supervisor-answers-2026-11-16.md) · [Campaign controller](scripts/fast_pruning.py)
+
+An offline CPU replay checked every original weight in the exported 200k
+selection and reconstructed the actual 400k cut by differencing the two saved
+masks. Both cuts contained 1,083,842 weights from the same checkpoint. Their
+intersection contained **56,862 weights (5.25% of either cut)**. To check the
+sign on unseen training examples, subtract the cumulative FP32 gradient sums
+at 200k from the sums at 400k and divide by 200k. Of the weights selected on
+the first half, **55.40%** kept a positive wdw on the disjoint second half.
+Their signed sum stayed positive, falling from +0.01263 to +0.00715. Of the
+weights actually masked by the accepted 400k cut, **27.02%** had positive wdw
+in both halves. These are training-gradient observations at one checkpoint.
+They establish that individual choices near the score floor depend strongly on
+the image sample. A weight changing sign is insufficient evidence that removing
+it harmed holdout accuracy. [Replay and validation code](runs/diag/fast191_signal_replay.py) · [Measured counts](runs/diag/fast191_signal_replay.json)
+
+Replaying all rolling three-evaluation windows on the three latest branches
+shows why an absolute quality stop alone cannot identify the cause. The
+576,042- and 299,356-weight branches each met all absolute limits in the
+windows ending at +2,250 and +2,500 training steps. Both missed the scheduled
++2,000 and +3,000 decisions. The 1,076,969-weight branch missed every complete
+rolling window. The intermediate windows share measurements on the same
+holdout. This retrospective shows timing sensitivity. All three official
+rejections stand. Independently, the earlier 3.32M fixed cut had a mean CE
+excess of +0.01136 against its same-parent control at +2,000. That comparison
+demonstrates real residual damage.
+
+The fast config disables defrost and keeps each accepted mask through
+fine-tuning. The scheduled four-cut test also fixed every coordinate at its
+starting checkpoint. The native prune hook accounts for weights eligible for
+replacement. Applying a named cut bypasses that counter. A CPU replay of the
+named-cut path masked four live weights and the defrost hook restored zero
+at ratio 0.5 with the counter at zero. The latest accepted checkpoint likewise
+records zero in that counter. The finding matters when adding mask exchange to
+the fast path. The historical online campaign already exercised native defrost
+under a different gradient and sparsity schedule. [Named cut](scripts/train.py) · [Training hooks](src/sparsify/train/hooks.py)
+
+The revised experiment reuses the completed 3.32M fixed-mask and no-cut
+comparisons and trains a single branch that can exchange masked and live
+coordinates at equal density. It tests whether incorrect removals can be
+repaired within a cycle short enough for the target. Dynamic sparse training
+has shown benefits on other ImageNet architectures. The outcome for this
+MobileNetV5 and training recipe remains to be measured. [Work plan and decision criteria](docs/plans/step4-restart.md#after-the-cycle-9-quality-stop) · [Evci et al., ICML 2020](https://proceedings.mlr.press/v119/evci20a.html)
 
 ## Resumption on 23 November
 

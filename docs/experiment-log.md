@@ -1,5 +1,33 @@
 # Experiment log
 
+## 2026-11-23 — Audited the pruning method and extended the compute budget
+
+The operator allocated 168 more occupied hours on the RTX 5070 Ti, with 20× as a
+milestone. The accepted model still has 268,182,235 live weights and 83.84% holdout
+top-1. Reaching 20× requires 1.508M accepted net removals/hour from this point. The
+last two cycles delivered 0.289M/h. The 3.32M archived cut can test a delayed mask
+exchange against existing controls without spending another training run on each
+reference. The supervisor's two-sign calibration, return criterion and definition
+of sustained degradation are incorporated into the week checklist.
+
+The fast launcher now retains the first accepted ≥20× model and can advance beyond
+it. CPU launcher tests exercised crossing the milestone, keeping it during rotation,
+resuming a previously stopped campaign and still stopping on quality. The review used
+saved measurements. No GPU training time was charged to the new budget.
+[Audit, measured costs and source material](../report.md#lecture-audit-and-the-168-hour-budget) · [Week checklist](plans/step4-restart.md#after-the-cycle-9-quality-stop)
+
+## 2026-11-23 — Replayed selection stability and the campaign stopping rule
+
+The CPU replay reconstructed the accepted 1,083,842-weight cut from checkpoint
+masks. Just 56,862 coordinates overlapped the equal-sized 200k selection. Among
+the prefix candidates, 600,485 retained positive wdw on the disjoint second
+200k training images. Two of the three rejected branches met the absolute
+quality limits in intermediate rolling windows. Their recorded decisions stand.
+At the last cut size, gradient collection alone caps throughput at 1.57M
+weights/hour. A fixed-density mask exchange at 3,322,557 net removals is the
+next proposed experiment. The campaign cursor remains at 1.10331×.
+[Audit and evidence](../report.md#why-the-repeated-budget-reductions-stalled)
+
 ## 2026-11-23 — Cycle 9 stopped after three completed recovery attempts
 
 Cycle 9 reused one fresh 400,000-image gradient from accepted step 193000.

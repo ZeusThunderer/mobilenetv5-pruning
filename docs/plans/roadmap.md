@@ -6,8 +6,10 @@ milestones.
 
 Legend: `[x]` done · `[ ]` todo · `[~]` in progress · **(U)** = needs the user.
 
-Schedule note (2026-11-20): the operator confirmed 4–5 more pruning days, possibly 6–7. The dates in
-older phase headings are historical targets; use the live rate and quality record in `../../report.md`.
+On 23 November the operator allocated about 168 more hours of RTX 5070 Ti compute. The
+dated phases below record the original schedule. The current aim is the highest compression
+supported by recovery and quality measurements, continuing past the 20× milestone.
+[Current budget and checklist](step4-restart.md#after-the-cycle-9-quality-stop)
 
 ## 0. Setup — done 2026-11-09
 - [x] Repo skeleton, `pyproject.toml`, `uv sync` (torch 2.11+cu128, timm 1.0.31, scipy, tensorboard)
@@ -63,9 +65,11 @@ older phase headings are historical targets; use the live rate and quality recor
       comparison → initial ± budgets per tick
 - [ ] **Milestone (U):** budgets, K, β, noise floor approved by the user; figures saved
 
-## 4. Main pruning run — 11-15 → 11-20 (~120 GPU-h ≈ 40 epochs)
+## 4. Main pruning run
 
-**19 November:** Training paused. [Operator checklist and instructor guidance](../manual-launch.md).
+**23 November.** The campaign stopped on quality at 1.10331×. The current checklist starts
+with a matched fixed-density exchange and uses the accepted checkpoint for the subsequent
+production decision. [Week checklist](step4-restart.md#after-the-cycle-9-quality-stop)
 
 - [ ] 4.1 Defroster: expected-gain criterion (Adam 2nd moment), restore/remove ratio schedule 0.5 → 0.75 → 0.9,
       not in the same tick as pruning, protection countdown y
@@ -79,7 +83,8 @@ older phase headings are historical targets; use the live rate and quality recor
 - [ ] 4.5 Control loop log: every rollback / budget change with reason (`docs/experiment-log.md`)
 - [ ] 4.6 Mid-run re-tune (~×10 or when train–holdout gap closes): less wd / drop_path / aug / smoothing on
       short branches — doubles as the regularization study
-- [ ] **Milestones:** ×5 · ×10 · ×20 · ×50 · ×100 checkpoints kept
+- [ ] Record the quality and compute at achieved milestones. Retain the first accepted
+      ≥20× checkpoint and the latest accepted model. Keep the measurements for intervening cycles.
 
 ## 5. Final evaluation + deliverables — 11-20 → 11-22
 - [ ] 5.1 Val (test) eval of milestone checkpoints; top-1 val & train vs compression curve; locate the knee
