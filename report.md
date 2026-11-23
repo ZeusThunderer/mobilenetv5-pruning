@@ -118,6 +118,39 @@ plain CE ≤0.690 and top-1 ≥83.50% for the final three checks. The next two
 budgets on rejection are 0.00625 and 0.003125, reusing the full gradient.
 The campaign confirms the exact source and effective recipe before selection.
 
+### Gradient length at equal cut count
+
+The single augmented pass produced all three gradient dumps with cycle-8
+seeds. At batch size 64 the first prefix contained 100,032 images. The cut
+count came from the 400k gradient at budget 0.0125. All three FP32 arms
+masked exactly 1,083,842 weights and used the same 10,000-image holdout.
+
+| Gradient images | Collection time | Smoothed CE | Plain CE | Top-1 |
+| ---: | ---: | ---: | ---: | ---: |
+| 100,032 | 13 min 28 s | 1.58192 | 0.69328 | 83.84% |
+| 200,000 | 23 min 45 s | 1.58214 | 0.68801 | 83.60% |
+| 400,000 | 44 min 10 s | 1.58235 | 0.68859 | 83.56% |
+
+Compared with 400k, the 100k cut raised plain CE by 0.00469 and missed the
+0.001 limit. The 200k cut lowered plain CE by 0.00057 and smoothed CE by
+0.00020 and raised top-1 by 0.04 percentage points. It saved 20 minutes
+25 seconds of gradient collection. The equal-count 200k cohort has positive
+Σwdw 0.01263013. The exact candidate and report are in `gradient_prefix_191k`
+on D:. The candidate still needs a recovery comparison from the same source.
+
+The service linked the validated 400k dump into `fast_173k/cycle_008`, froze
+the effective budget at 0.0125 and began selecting the first production cut
+at 03:24. The shared inode avoids another copy of the 400k dump. Use that
+full-gradient recovery as the equal-density comparison for the 200k candidate
+if it reaches a complete qualifying window.
+
+The first production attempt applied its audited selection once. It removed
+1,083,842 of 295,889,472 eligible weights, increasing sparsity by 0.3663
+percentage points and compression to 1.10331×. Its immediate holdout was
+83.59% top-1 and 0.69034 CE. Training reached 191200 at 164–165 images/s
+after warm-up. The separate rollback anchor at 191000 shares all checkpoint
+components and the run configuration with the gradient's original source.
+
 ### Resume verification
 
 The real cadence branch resumed three optimizer steps from 191997 and saved a

@@ -64,19 +64,21 @@ branch from the regenerated cohort used by the four-cut branch.
 - [x] Implement the equal-count screen with provenance and sample-count checks.
   Restore all weights after each arm and export the shortest candidate only if
   it satisfies the predeclared screen limits against the 400k gradient.
-- [ ] After establishing the cut cadence, collect both prefixes in one augmented
+- [x] After establishing the cut cadence, collect both prefixes in one augmented
   400k pass from the same accepted checkpoint using `--snapshots 100000 200000`.
   Verify three dumps against their sidecars. At batch size 64 the expected
   actual counts are 100032, 200000, and 400000. For cycle 8, collect at the exact
   accepted path at step 191000 with the campaign's subset, augmentation and
   dropout seeds (28, 18 and 18). Use the fully validated 400k dump for cycle 8.
-- [ ] Compare cohorts matched by the 400k selector's weight count on the same
+- [x] Compare cohorts matched by the 400k selector's weight count on the same
   full holdout in FP32 on the 5070 Ti. Set the full-gradient sum budget to
   0.0125 and cap the count at 8,000,000. Record damage and elapsed gradient time.
 - [ ] Reproduce recovery with the shortest candidate that has comparable
-  one-shot damage. Apply the same guard and paired-window checks as the
-  400k baseline. Compare total accepted weights per hour, including retries,
-  before changing campaign defaults.
+  one-shot damage. Use the saved 200k candidate with 1,083,842 weights and the
+  complete campaign first attempt at the same density and starting step as its
+  reference. Keep the common data order, optimizer settings and horizon.
+  Apply the same absolute and paired-window checks. Compare total accepted
+  weights per hour, including retries, before changing campaign defaults.
 
 ### Conditional outlier screen
 
@@ -139,11 +141,13 @@ systemd-run --user --unit=efficient-nn-fast-pruning-191k \
   --out /mnt/d/efficient-nn-runs/fast_173k --cycles 1000
 ```
 
-- [ ] Verify the service and actual child in `systemctl --user status
+- [x] Verify the service and actual child in `systemctl --user status
   efficient-nn-fast-pruning-191k` and `journalctl --user -u
   efficient-nn-fast-pruning-191k`. The campaign writes `status.json` at launch and
   exit, the accepted cursor at every commit, and each quality rejection separately.
   Use unit state to distinguish a live launch from a stale PID after a kill.
+  The live cycle-8 trainer applied 1,083,842 weights once at step 191000 and
+  progressed past 191200.
 - [x] Test a controlled interruption using a disposable CPU branch with the
   real checkpoint save and resume code. After SIGKILL, systemd restarted once,
   resumed step 101 and archived the uncommitted step-102 row. The recovered

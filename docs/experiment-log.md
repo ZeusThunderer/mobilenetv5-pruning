@@ -19,6 +19,13 @@ at the complete 191000 endpoint. The main campaign began cycle 8 from its
 accepted 191000 model at 02:24 Moscow time using budget 0.0125. The 2070 remains
 available to the operator. [Report](../report.md)
 
+Cycle 8 collected gradients over 100,032, 200,000 and 400,000 images in the
+same pass from accepted 191000. The equally sized cuts masked 1,083,842 weights.
+Against 400k, the 200k cohort lowered plain CE by 0.00057 and saved 1,225 seconds
+of collection. The 100k cohort raised plain CE by 0.00469. The first production
+attempt uses the full 400k gradient. The 200k candidate is saved for the
+matched recovery comparison. [Report](../report.md)
+
 ## 2026-11-20 — Recovery guard fixed; online EMA screened
 
 Fast cycle 5 began from accepted step 184000. Its 400,000-image gradient selected 3,409,963
