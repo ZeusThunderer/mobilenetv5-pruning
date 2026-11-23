@@ -1,5 +1,27 @@
 # Experiment log
 
+## 2026-11-23 — Qualified the moving profile and verified unattended continuation
+
+The recovered-parent 0.0045 comparison passed all three paired CE checks
+at +0.00317, +0.00146 and +0.00445. It accepted 813,807 net removals in
+20 min 57 s at 1.10667× and 84.21% terminal top-1. Production launched at
+about 19:50 Moscow time with the same LR of 1.5e-5 and fresh in-training
+gradient windows.
+
+| Production cycle | Net removed | Occupied time | Mean CE | Minimum top-1 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 810,816 | 22 min 49 s | 0.67590 | 84.02% |
+| 2 | 810,729 | 20 min 51 s | 0.67837 | 83.90% |
+
+At verification the third trainer had loaded step 202000 and advanced past
+202100 with the 5070 Ti at 99% utilization. Both acceptances were on the
+first attempt. Rotation removed the superseded first endpoint and retained
+the complete latest checkpoint. The user service is
+`efficient-nn-week-recovered-parent-confirm.service`.
+Its restart path now checks the current accepted cursor instead of
+reapplying the initial admission rate to a running campaign.
+[Qualification](/mnt/d/efficient-nn-runs/week_reanchor_196k_b0045/comparison.json) · [Production cursor](/mnt/d/efficient-nn-runs/week_moving_production/accepted.json)
+
 ## 2026-11-23 — Recovered parent met absolute quality at 0.00625
 
 The moving-mask trial at LR 1.5e-5 removed 1,092,443 net weights in 21 min

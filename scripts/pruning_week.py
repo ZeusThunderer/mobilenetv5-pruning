@@ -14,19 +14,24 @@ PRUNABLE_WEIGHTS = 295_889_472
 WEEK_SECONDS = 168 * 3600
 
 
-def select_endpoint(comparison, charged_seconds):
-    arm = comparison.get("once", {})
-    window = arm.get("recovery", {}).get("2000", {})
-    endpoint = arm.get("endpoints", {}).get("2000", {})
-    remaining = WEEK_SECONDS - charged_seconds
-    if (
-        not window.get("passed")
-        or not endpoint
-        or remaining <= 0
-        or comparison["selection_info"].get("group", "global") != "global"
-    ):
+def select_endpoint(comparison, charged_seconds, *, mode="fixed", resume=False):
+    if mode == "fixed":
+        arm = comparison.get("once", {})
+        window = arm.get("recovery", {}).get("2000", {})
+        endpoint = arm.get("endpoints", {}).get("2000", {})
+        passed = (
+            window.get("passed")
+            and comparison["selection_info"].get("group", "global") == "global"
+        )
+    else:
+        endpoint = comparison
+        passed = comparison.get("passed")
+    if not endpoint or not passed:
         return None
-    return endpoint if meets_rate(endpoint, remaining) else None
+    if resume:
+        return endpoint
+    remaining = WEEK_SECONDS - charged_seconds
+    return endpoint if remaining > 0 and meets_rate(endpoint, remaining) else None
 
 
 def meets_rate(endpoint, remaining):
@@ -49,6 +54,8 @@ def main():
     args = parser.parse_args()
     root = args.out.resolve()
     ledger = root / "compute.json"
+    cursor = root / "accepted.json"
+    existing = json.loads(cursor.read_text()) if cursor.exists() else None
     charged_seconds = (
         json.loads(ledger.read_text())["occupied_seconds"]
         if ledger.exists()
@@ -57,17 +64,12 @@ def main():
     if not math.isfinite(charged_seconds) or charged_seconds < 0:
         parser.error("The prior compute charge must be finite and nonnegative")
     comparison = json.loads(args.comparison.read_text())
-    if args.mode != "fixed":
-        remaining = WEEK_SECONDS - charged_seconds
-        endpoint = (
-            comparison
-            if remaining > 0
-            and comparison.get("passed")
-            and meets_rate(comparison, remaining)
-            else None
-        )
-    else:
-        endpoint = select_endpoint(comparison, charged_seconds)
+    endpoint = select_endpoint(
+        comparison,
+        charged_seconds,
+        mode=args.mode,
+        resume=existing is not None,
+    )
     if endpoint is None:
         print(
             "Current-parent comparison did not qualify on quality and remaining-time rate",
@@ -80,6 +82,15 @@ def main():
     run = source.parents[1]
     if complete_checkpoint(run, step) != source:
         raise ValueError("The qualified endpoint is not a complete numbered checkpoint")
+    if existing is not None:
+        accepted = Path(existing["checkpoint"]).resolve()
+        if (
+            existing["initial"] != str(source)
+            or complete_checkpoint(accepted.parents[1], existing["step"]) != accepted
+        ):
+            raise ValueError(
+                "Existing campaign does not match the qualified start and accepted checkpoint"
+            )
     settings = root / "settings.json"
     root.mkdir(parents=True, exist_ok=True)
     if not settings.exists():
@@ -111,8 +122,7 @@ def main():
                 "prunable_weights": PRUNABLE_WEIGHTS,
             },
         )
-    cursor = root / "accepted.json"
-    if not cursor.exists():
+    if existing is None:
         record(
             cursor,
             {
@@ -127,10 +137,16 @@ def main():
     compute = ComputeBudget(
         ledger, WEEK_SECONDS, initial_charge_seconds=charged_seconds
     )
-    print(
-        f"Qualified {source} after {charged_seconds / 3600:.2f} occupied hours",
-        flush=True,
-    )
+    if existing is None:
+        print(
+            f"Qualified {source} after {charged_seconds / 3600:.2f} occupied hours",
+            flush=True,
+        )
+    else:
+        print(
+            f"Resuming accepted step {existing['step']} after {charged_seconds / 3600:.2f} occupied hours",
+            flush=True,
+        )
     return run_campaign(
         source,
         root,

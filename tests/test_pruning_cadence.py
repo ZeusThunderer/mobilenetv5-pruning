@@ -7,6 +7,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import pruning_cadence as cadence
 import pruning_exchange as matched
+import pruning_week as week
 from pruning_cadence import (
     CONFIG,
     branch_overrides,
@@ -92,8 +93,73 @@ def test_week_launch_requires_the_observed_gate_and_remaining_time_rate():
     }
     assert select_endpoint(result, 7200) == endpoint
     assert select_endpoint(result, 144 * 3600) is None
+    assert select_endpoint(result, 144 * 3600, resume=True) == endpoint
+    moving = endpoint | {"passed": True}
+    assert select_endpoint(moving, 144 * 3600, mode="moving", resume=True) == moving
+    assert select_endpoint(moving, 144 * 3600, mode="moving") is None
     window["passed"] = False
     assert select_endpoint(result, 7200) is None
+
+
+def test_week_resume_keeps_later_cursor_and_does_not_reapply_initial_rate_gate(
+    tmp_path, monkeypatch
+):
+    def endpoint(run, step):
+        path = run / "ckpt" / f"step_{step:08d}"
+        path.mkdir(parents=True)
+        (path / "meta.json").write_text(json.dumps({"step": step}))
+        for name in ("model", "optimizer", "scheduler", "collector", "halt"):
+            (path / f"{name}.pt").touch()
+        return path
+
+    root = tmp_path / "production"
+    initial = endpoint(tmp_path / "qualified", 198000)
+    latest = endpoint(root / "cycle_run", 210000)
+    qualification = tmp_path / "comparison.json"
+    qualification.write_text(
+        json.dumps(
+            {
+                "passed": True,
+                "checkpoint": str(initial),
+                "budget_pos": 0.0045,
+                "compression": 1.11,
+                "accepted_weights_per_hour": 2.33e6,
+            }
+        )
+    )
+    cursor = {"initial": str(initial), "checkpoint": str(latest), "step": 210000}
+    (root / "accepted.json").write_text(json.dumps(cursor))
+    (root / "settings.json").write_text('{"mode":"moving"}')
+    (root / "compute.json").write_text('{"occupied_seconds": 518400}')
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "pruning_week.py",
+            "--comparison",
+            str(qualification),
+            "--out",
+            str(root),
+            "--mode",
+            "moving",
+            "--first-compute-at",
+            "0",
+        ],
+    )
+
+    def launch(source, destination, cycles, *, compute, attempt_seconds):
+        assert (source, destination, cycles, attempt_seconds) == (
+            initial,
+            root,
+            1000,
+            3600,
+        )
+        assert compute.path == root / "compute.json"
+        assert json.loads((root / "accepted.json").read_text()) == cursor
+        return 0
+
+    monkeypatch.setattr(week, "run_campaign", launch)
+    assert week.main() == 0
 
 
 def test_next_experiment_uses_comparable_passing_window():

@@ -2,8 +2,31 @@
 
 ## Lecture audit and the 168-hour budget
 
-**23 November decision.** Start the compute budget from the next run with the last
-accepted model at **1.10331× and 83.84% holdout top-1** (dense start 84.30%).
+**Active campaign, 23 November at 20:37 Moscow time.** The 5070 Ti has
+accepted two production cycles on their first attempts, and the third
+is training from the latest checkpoint. The latest accepted model is at
+**1.11343× compression, 83.97% holdout top-1 and 0.67894 endpoint CE**.
+Both production cycles removed **1,621,545 net weights in 43 min 40 s**,
+averaging **2.23M/hour** against the current requirement of **1.55M/hour**.
+The model has 265,746,883 live weights, a decrease of 2,435,352 from the
+earlier accepted checkpoint. [Accepted state](/mnt/d/efficient-nn-runs/week_moving_production/accepted.json) · [Production status](/mnt/d/efficient-nn-runs/week_moving_production/status.json)
+
+The active recipe collects gradients during training, updates the mask four
+times per block at a positive sum of 0.0045, and returns half of each cut
+at the staggered ticks. The learning rate is 1.5e-5 throughout. The launch
+qualification passed the paired window at all three measurements (+0.00317,
++0.00146 and +0.00445 CE), with 2.33M net removals/hour in the comparison.
+During production, each acceptance uses all three absolute quality checks.
+The service restarts routine process failures under a bounded policy,
+preserves the latest accepted checkpoint, and stops on exhausted quality
+retries or compute. The first accepted 20× checkpoint has separate
+retention. For routine monitoring in the existing WSL session, review
+the saved state around 25 November evening Moscow time. Host and WSL
+shutdown or logout persistence have not been verified.
+[Qualification](/mnt/d/efficient-nn-runs/week_reanchor_196k_b0045/comparison.json) · [Compute ledger](/mnt/d/efficient-nn-runs/week_moving_production/compute.json)
+
+The 23 November work started from the accepted model at **1.10331× and
+83.84% holdout top-1** (dense start 84.30%).
 The operator has allowed about **168 occupied hours on the RTX 5070 Ti**. The first
 accepted 20× checkpoint is a milestone. Continue towards the highest recoverable
 compression and record where top-1 starts to fall persistently as compression rises.

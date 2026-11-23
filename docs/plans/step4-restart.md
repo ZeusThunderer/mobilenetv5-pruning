@@ -275,8 +275,10 @@ post-cut gradient paired with the current Adam state to rank weights for return.
   ledger. Exit 20 records the quality or rate rejection without a restart.
   Each accepted cycle records the measured and required rates, charging
   all attempts since that cycle started.
-- [ ] Verify production accepted checkpoints, a live successor and an
+- [x] Verify production accepted checkpoints, a live successor and an
   acceptable rolling rate before handing over to multi-day monitoring.
+  At 20:37 Moscow time two first-attempt cycles averaged 2.23M net
+  accepted removals/hour and the 5070 Ti was training cycle 3.
 
 **How to spend the week and go past 20×.**
 
@@ -333,9 +335,11 @@ post-cut gradient paired with the current Adam state to rank weights for return.
   the earlier rollback and require the same paired tolerances. Proceed
   automatically when the result also meets the remaining-time rate.
   The absolute window passed and paired CE missed on two measurements.
-- [ ] Confirm a positive sum of 0.0045 from the same recovered parent.
+- [x] Confirm a positive sum of 0.0045 from the same recovered parent.
   Reuse the completed control. On promotion observe the accepted
   production trace and at least one successor before handing over.
+  The paired window passed and production continued through both accepted
+  cycles automatically. See the [active campaign report](../../report.md#lecture-audit-and-the-168-hour-budget).
 - [ ] Advance production in six-hour blocks from accepted checkpoints. After each block
   recompute `(live - floor(total / 20)) / remaining_gpu_hours` until crossing 20×
   and compare with accepted net removals per occupied hour. Track attempts and gross
