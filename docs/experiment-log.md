@@ -1,5 +1,18 @@
 # Experiment log
 
+## 2026-11-23 — Half-budget moving trial missed, gradual attenuation started
+
+The 0.00625 moving trial reached 1.10784× after 1,095,273 net removals in
+20 min 50 s. The final check passed its individual bounds, with CE 0.68802,
+top-1 83.63% and paired CE gap +0.00461. The window missed with mean CE
+0.69318, minimum top-1 83.37% and earlier gaps +0.00787 and +0.00993.
+At 17:38 the gradual attenuation branch began from the same accepted
+parent. The production gate remains active for qualifying comparisons.
+If attenuation misses, an extra 1,000 uncut steps on the moving endpoint
+test whether its late recovery persists. The control extension runs only
+if that arm passes the absolute limits.
+[Moving comparison](/mnt/d/efficient-nn-runs/week_moving_193k_b00625/comparison.json)
+
 ## 2026-11-23 — Stopped the first moving mask on the emergency limit
 
 The first three recent-gradient cuts removed 992,042, 993,668 and 983,873

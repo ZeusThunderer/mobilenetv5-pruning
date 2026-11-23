@@ -199,6 +199,18 @@ def main():
             "gradient_seconds", reference["gradient_seconds"]
         ),
     )
+    if args.attenuate:
+        result.update(
+            compression=result["endpoint"]["compression"]
+            if result["endpoint"]
+            else None,
+            budget_pos=info["sum"],
+            accepted_weights_per_hour=cut_count
+            * 3600
+            / (seconds + result["reference_gradient_seconds"])
+            if result["passed"]
+            else None,
+        )
     record(root / "comparison.json", result)
     print(f"Matched recovery: {'passed' if result['passed'] else 'missed'}", flush=True)
     return 0 if result["passed"] else 20

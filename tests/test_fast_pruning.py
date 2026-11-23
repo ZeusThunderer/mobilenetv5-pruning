@@ -347,3 +347,27 @@ def test_moving_campaign_keeps_a_budget_that_meets_the_observed_rate(campaign_fi
     assert fast.effective_settings(root, work, state)["budget"] == pytest.approx(
         0.01875
     )
+
+
+def test_attenuation_campaign_uses_audited_selection_during_recovery(
+    campaign_files, monkeypatch
+):
+    fast, source, root, budgets, _, _ = campaign_files
+    save_settings(root / "settings.json", 0.05)
+    settings = root / "settings.json"
+    fast.record(settings, json.loads(settings.read_text()) | {"mode": "attenuation"})
+    plain_train = fast.train
+    selected = []
+
+    def attenuated_train(name, root, source, selection, step, steps, *, attenuation):
+        assert attenuation
+        assert selection.is_file()
+        selected.append(selection)
+        return plain_train(name, root, source, selection, step, steps)
+
+    monkeypatch.setattr(fast, "train", attenuated_train)
+    fast.campaign(source, root, 1)
+
+    assert budgets == [(0.05, 400000)]
+    assert len(selected) == 1
+    assert json.loads((root / "accepted.json").read_text())["cycle"] == 1

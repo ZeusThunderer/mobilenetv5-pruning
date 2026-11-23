@@ -313,9 +313,14 @@ post-cut gradient paired with the current Adam state to rank weights for return.
   collection window. Its positive sum of 0.0125 triggered the emergency
   limit at the third cut. A single repeat uses 0.00625 and has a separate
   gate for sustained production.
-- [ ] If the repeat misses quality, test the same 3.32M current-parent cohort
+- [x] If the repeat misses quality, test the same 3.32M current-parent cohort
   with gradual attenuation. Compare the same 2,000-step window. This tests
   finite displacement without changing the final mask or recovery limits.
+  The repeat missed its window and the attenuation branch started at 17:38.
+- [ ] If attenuation fails, extend the saved moving-mask endpoint by
+  1,000 steps with its mask fixed. Its final check met the individual
+  bounds and paired CE limit. Reuse the matching control checkpoint if the
+  branch qualifies on absolute limits, then measure the full paired window.
 - [ ] Advance production in six-hour blocks from accepted checkpoints. After each block
   recompute `(live - floor(total / 20)) / remaining_gpu_hours` until crossing 20×
   and compare with accepted net removals per occupied hour. Track attempts and gross

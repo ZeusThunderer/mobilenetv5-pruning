@@ -40,7 +40,9 @@ def meets_rate(endpoint, remaining):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--comparison", type=Path, required=True)
-    parser.add_argument("--mode", choices=("fixed", "moving"), default="fixed")
+    parser.add_argument(
+        "--mode", choices=("fixed", "moving", "attenuation"), default="fixed"
+    )
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--first-compute-at", type=float, required=True)
     parser.add_argument("--prior-idle-seconds", type=float, default=0)
@@ -55,7 +57,7 @@ def main():
     if not math.isfinite(charged_seconds) or charged_seconds < 0:
         parser.error("The prior compute charge must be finite and nonnegative")
     comparison = json.loads(args.comparison.read_text())
-    if args.mode == "moving":
+    if args.mode != "fixed":
         remaining = WEEK_SECONDS - charged_seconds
         endpoint = (
             comparison
@@ -81,23 +83,28 @@ def main():
     settings = root / "settings.json"
     root.mkdir(parents=True, exist_ok=True)
     if not settings.exists():
-        method = (
-            {"mode": "moving", "budget": comparison["budget_pos"]}
-            if args.mode == "moving"
-            else {
-                "mode": "fixed",
-                "budget": comparison["selection_info"]["sum"],
-                "images": 400000,
-                "max_count": comparison["selection_info"]["n"],
-            }
-        )
+        method = {"mode": args.mode}
+        if args.mode == "fixed":
+            method.update(
+                budget=comparison["selection_info"]["sum"],
+                images=400000,
+                max_count=comparison["selection_info"]["n"],
+            )
+        elif args.mode == "attenuation":
+            method.update(
+                budget=comparison["budget_pos"],
+                images=400000,
+                max_count=comparison["cut_count"],
+            )
+        else:
+            method["budget"] = comparison["budget_pos"]
         record(
             settings,
             {
                 **method,
                 "max_loss": 0.690,
                 "min_top1": 0.835,
-                "name_suffix": "_movingweek" if args.mode == "moving" else "_week",
+                "name_suffix": "_week" if args.mode == "fixed" else f"_{args.mode}week",
                 "prunable_weights": PRUNABLE_WEIGHTS,
             },
         )

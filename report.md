@@ -97,16 +97,23 @@ The third cut raised holdout CE to 0.72395, above the emergency limit of
 quality decision. The service preserved the accepted parent.
 [Moving trial metrics](/mnt/d/efficient-nn-runs/week_moving_193k/week_moving193/metrics.jsonl)
 
-A single repeat uses a positive sum of 0.00625 per event. It keeps the same
-four-event schedule, return ratio and recovery criteria. Its gradients
-come from the training batches. At one million net removals it can spend
-about 39 minutes per qualifying block at the weekly rate. The repeat and
-its production gate run independently of the terminal. If the repeat
-rejects on quality, the queued comparison progressively reduces the exact
-same 3.32M-coordinate cohort from the fixed-cut branch. Every 25 steps it
-advances the attenuation and it masks all coordinates at 1,000 steps.
-The intervention tests gradual removal at the same final density and
-2,000-step horizon against the existing no-cut and fixed-cut comparisons.
+The repeat at a positive sum of 0.00625 completed all four cuts and returns.
+It removed 1,095,273 net weights in 20 min 50 s of trial time and reached
+1.10784×. The last check reached CE 0.68802 and 83.63% top-1, with a paired
+CE gap of +0.00461. The complete window still failed at mean CE 0.69318
+and minimum top-1 83.37%. The 3.15M/hour observed removal rate therefore
+contributed zero accepted progress.
+[Half-budget moving comparison](/mnt/d/efficient-nn-runs/week_moving_193k_b00625/comparison.json)
+
+The next comparison progressively reduces the exact same 3.32M-coordinate
+cohort from the fixed-cut branch. Every 25 steps it advances the attenuation
+and at 1,000 steps it masks all coordinates. It uses the existing no-cut
+and fixed-cut trajectories at the same 2,000-step horizon. If it misses,
+one additional 1,000-step recovery trial can test whether the moving mask
+maintains the quality seen at its final check. It starts from the saved
+moving endpoint with the mask fixed. The paired control is extended only
+if the cut meets the absolute limits. Both training intervals for the
+cut are included in its rate.
 ### What the course material changes in our method
 
 | Question | What the sources and runs show | Change to the next run |

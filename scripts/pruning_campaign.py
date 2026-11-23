@@ -278,6 +278,7 @@ def ensure_training(
     *,
     max_recovery_loss: float = 0.70,
     moving_budget: float | None = None,
+    attenuation: bool = False,
 ) -> Path:
     run = RUNS / name
     options = {
@@ -293,19 +294,34 @@ def ensure_training(
     }
     config = "configs/restart_control.yaml"
     if moving_budget is not None:
-        if selection is not None or steps != 2000:
-            raise ValueError("Moving-mask recovery requires a 2000-step unmodified source")
+        if selection is not None or steps != 2000 or attenuation:
+            raise ValueError(
+                "Moving-mask recovery requires a 2000-step unmodified source"
+            )
         config = "configs/prune_moving.yaml"
         options["train.ckpt_every"] = 1000
         options["prune.budget_pos"] = moving_budget
+    if attenuation:
+        if selection is None or steps != 2000:
+            raise ValueError(
+                "Attenuation requires a selected cohort and 2000-step recovery"
+            )
+        options.update(
+            {
+                "init.selection_offsets": [0],
+                "init.attenuation_steps": 1000,
+                "init.attenuation_interval": 25,
+                "train.ckpt_every": 1000,
+            }
+        )
     if run.is_dir() and any(run.iterdir()):
         validate_training_inputs(
             run,
             {
                 "init.ckpt": str(source),
-                **options,
                 "init.damage": None,
                 "init.selection_offsets": None,
+                **options,
             },
         )
     finished, resume = prepare_training(run, end - steps, end)

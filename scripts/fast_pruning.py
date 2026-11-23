@@ -82,6 +82,7 @@ def train(
     steps: int,
     *,
     moving_budget: float | None = None,
+    attenuation: bool = False,
 ) -> Path:
     run_link(name, root)
     # A post-cut CE spike near 0.70 can recover by the 2k–3k endpoint. Keep
@@ -89,6 +90,8 @@ def train(
     options = {"max_recovery_loss": 0.72}
     if moving_budget is not None:
         options["moving_budget"] = moving_budget
+    if attenuation:
+        options["attenuation"] = True
     return ensure_training(
         name, source, selection, step + steps, steps, **options
     ).resolve()
@@ -169,16 +172,20 @@ def recover(
     values: dict,
     *,
     moving_budget: float | None = None,
+    attenuation: bool = False,
 ) -> tuple[Path | None, int, Path, str]:
     end = step + 2000
     run = RUNS / name
     try:
-        if moving_budget is None:
+        if moving_budget is None and not attenuation:
             endpoint = train(name, root, source, selection, step, 2000)
         else:
-            endpoint = train(
-                name, root, source, selection, step, 2000, moving_budget=moving_budget
+            variant = (
+                {"attenuation": True}
+                if attenuation
+                else {"moving_budget": moving_budget}
             )
+            endpoint = train(name, root, source, selection, step, 2000, **variant)
     except RuntimeError as exc:
         if "safety stop recorded" not in str(exc):
             raise
@@ -255,10 +262,10 @@ def campaign(
         values = effective_settings(root, work, state)
         mode = values.get("mode", "fixed")
         if (
-            mode not in ("fixed", "moving")
-            or (mode == "fixed" and values["images"] not in (100000, 400000))
+            mode not in ("fixed", "moving", "attenuation")
+            or (mode != "moving" and values["images"] not in (100000, 400000))
             or not 0 < values["budget"] <= MAX_BUDGET
-            or (mode == "fixed" and values["max_count"] < 1)
+            or (mode != "moving" and values["max_count"] < 1)
             or not 0 < values["max_loss"] < 0.70
             or not 0.82 < values["min_top1"] <= 1
             or (
@@ -314,7 +321,7 @@ def campaign(
                     record(clock, {"remaining_seconds": remaining})
             check_resources(root)
             selection = None
-            if mode == "fixed":
+            if mode != "moving":
                 if gradient is None:
                     gradient = ensure_gradient(
                         source, work, cycle, values["images"] // 1000
@@ -336,6 +343,7 @@ def campaign(
                 step,
                 values,
                 moving_budget=budget if mode == "moving" else None,
+                attenuation=mode == "attenuation",
             )
             if (
                 chosen is not None
