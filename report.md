@@ -53,6 +53,111 @@ first passing window. The historical three-cycle rate going into cycle 34
 was 0.497M/hour. The result on one parent establishes no speedup yet.
 [Paired measurements](/mnt/d/efficient-nn-runs/week_recovery_lr_32/comparison.json) · [Holdout plot](runs/diag/week_recovery_lr32.png) · [Cycle 34 settings](/mnt/d/efficient-nn-runs/week_moving_production/cycle_034/settings.json)
 
+### Should recovery LR and duration carry across pruning rounds?
+
+The matched cycle-32 test establishes an effect of LR at one fixed
+mask and cut size. Neither that test nor the earlier two-LR test estimates
+how the best LR changes with cumulative sparsity. The supervisor suggested
+measuring how long recovery takes after a cut and revisiting hyperparameters
+as pruning progresses. [November 16 reply](starters/supervisor-answers-2026-11-16.md) · [November 9 reply](starters/supervisor-answers-2026-11-09.md)
+
+From cycles 34–41, all eight cycles passed on the first attempt. Four
+finished in the base block. Two extensions first passed at +500 and two
+at +750. The eight cycles removed 4,721,478 net weights in 3.20 occupied
+hours (1.48M/hour). The latest three completed cycles averaged 1.75M/hour
+against 1.62M/hour required after cycle 41. Both intervals exclude the
+ongoing cycle 42 and include changes to the cut budget, so neither isolates
+an LR effect. Cycle 41 reached 1.20595× compression and 83.64% endpoint top-1.
+
+| First attempt, same per-cut positive-wdw budget 0.005406 and extension LR 7.5e-6 | Extension steps observed | Final three-check mean CE | Minimum top-1 |
+| --- | ---: | ---: | ---: |
+| Cycle 40 | 750, accepted | 0.68919 | 83.64% |
+| Cycle 41 | 750, accepted | 0.68909 | 83.55% |
+| Cycle 42 | 1,000, rejected | 0.69369 | 83.81% |
+
+For cycle 42's first attempt, the last two CE measurements were
+0.69348 and 0.69367. To pass the 0.690 three-check mean at +1,250, the
+next CE would have had to reach 0.68285 or lower. No +1,250 measurement
+exists here. The common budget is a sum of scores; the weights selected
+and their effect can differ each time. [Recovery trajectories](runs/diag/week_recovery_horizons_40_42.png) · [Cycle 42 first extension](/mnt/d/efficient-nn-runs/week_moving_production/fast_c042_a0_movingweek_ext/metrics.jsonl)
+
+Several published schedules have been evaluated over repeated cuts.
+
+- Zhu and Gupta used one exponentially decaying LR across many pruning
+  updates for InceptionV3. They observed that an excessively small LR
+  could leave the model unable to recover. Their cubic schedule controls
+  sparsity, separately from LR. [To prune, or not to prune?, §3 and Fig. 2](https://arxiv.org/pdf/1710.01878)
+- Zimmer, Spiegel and Pokutta used a linear decay within each recovery
+  round. ALLR sets the starting LR using both a proxy for the cut's
+  impact and the available training time. This lets a disruptive cut
+  receive a larger initial update when enough time remains to settle.
+  [How I Learned to Stop Worrying and Love Retraining, §2.1](https://openreview.net/pdf?id=_nF5imFKQI)
+- Liu et al. tested a peak LR that increases across pruning rounds.
+  On ResNet-50/ImageNet with 5.72% of the weights remaining, SILO
+  achieved 73.8% top-1 versus 71.5% with warmup and a fixed peak.
+  The comparison used iterative magnitude pruning. Our campaign uses
+  small positive-wdw cuts, partial regrowth and AdamW.
+  [Optimizing Learning Rate Schedules for Iterative Pruning, Table 6](https://openreview.net/pdf?id=nGW2Hotpq3)
+- Zullich et al. allocated 50 epochs to each of the first 19 rounds and
+  160 to the last. Their VGG-19/CIFAR-10 experiment with weight carry-over
+  achieved 93.62% median final accuracy versus 93.68% with 160 epochs
+  every round. Our intermediate checkpoints also have to pass a quality
+  gate. [Accelerated Iterative Magnitude Pruning, §V.E](https://arts.units.it/bitstream/11368/2990454/2/2020_ICPR_AcceleratedIterativeMagnitudePruning.pdf#page=5)
+
+**Proposed comparisons.** The production reference is constant 7.5e-6
+in extensions and 1.5e-5 in the moving block. All three holdout gates
+and the weekly occupied-time budget apply throughout. Linear decay gives
+a first comparison with a known average LR. A cosine between the same
+endpoints would be the next shape comparison if the shape matters. Step
+decay requires a choice of transition step; our +500 to +1,000 windows
+provide little evidence for a shared transition. The full cycle-32
+candidate took about 12 minutes, so two new 1,000-step arms would cost
+roughly 24 minutes if both controls can be reused and I/O is similar.
+
+- [ ] On two distinct parent masks, compare constant 7.5e-6 against
+  linear 1.0e-5 → 5.0e-6 over the same 1,000 extension steps. The
+  endpoints give the same mean scheduled LR over the full interval.
+  Reuse the reference if its full trajectory exists. Match the optimizer,
+  seed, batch order and mask. Compare first passing step, final quality
+  and wall time. For both parents require a passing candidate window
+  by the reference's first pass (or by +1,000 if the reference never
+  passes). Compare their final CE and minimum top-1 for regressions.
+  The preserved cycle-32 parent supplies one test;
+  a later parent with a qualifying or failed full reference supplies the other.
+- [ ] If the linear arm qualifies, compare restarting its schedule at
+  every extension with carrying its position across consecutive
+  extensions. For the first carry-over trial spread the same endpoints
+  over 3,000 accepted fixed-mask extension steps, then hold the floor.
+  Start both sequences from the same accepted parent. Save scheduler
+  position in each resulting checkpoint. A rejected branch rolls back
+  its scheduler position with its weights; charge its time in full.
+  Evaluate at a common occupied-time budget with the same cut-budget
+  policy, logging each cut and recovery separately. Require all quality
+  gates and an improvement in net accepted weights/hour over the constant
+  reference before adopting the policy.
+- [ ] To tune the peak online, carry the last qualified peak with the
+  accepted weights. A candidate trigger is two missed extensions among
+  the last three at comparable cut sizes. On the next saved parent,
+  compare the incumbent with a modestly higher or lower peak, keeping
+  the same curve and duration. Falling CE that runs out of time and CE
+  that rebounds after a pass warrant different trials. Bound exploratory
+  peaks to 5e-6–1.5e-5 and keep the incumbent unless the alternative
+  qualifies on a second parent. These bounds and trigger are proposals.
+- [ ] Test duration separately at fixed LR policy. Carry recent times
+  to the first passing window and record failures as “over 1,000 steps”.
+  Keep the first passing window eligible at +500. Test one extra +250
+  step interval on near-misses where CE is still falling and top-1
+  meets its floor. Compare with retrying from the same accepted parent,
+  charging both paths until their next accepted cut. Use recent failed
+  as well as successful attempts when judging the value of extra time.
+
+The trainer currently supports constant and cosine decay. It rebuilds
+the LR function after checkpoint load and evaluates it at the saved
+scheduler step. A 1,000-step cosine applied to an absolute step near
+290,000 would already be at its floor. A local or carried schedule needs
+an explicit recovery-step origin and an interruption/resume check.
+[LR implementation](src/sparsify/train/state.py) · [Checkpoint loading](src/sparsify/train/checkpoint.py)
+
 ### Unattended recovery policy, 24 November
 
 The historical replay through cycle 31 contains 36 attempts and 82,000
