@@ -143,7 +143,8 @@ roughly 24 minutes if both controls can be reused and I/O is similar.
   that rebounds after a pass warrant different trials. Bound exploratory
   peaks to 5e-6–1.5e-5 and keep the incumbent unless the alternative
   qualifies on a second parent. These bounds and trigger are proposals.
-- [ ] Test duration separately at fixed LR policy. Carry recent times
+- [ ] Test duration on a single uninterrupted trajectory at a fixed LR
+  policy. The +500, +750 and +1,000 observations share one run. Carry recent times
   to the first passing window and record failures as “over 1,000 steps”.
   Keep the first passing window eligible at +500. Test one extra +250
   step interval on near-misses where CE is still falling and top-1
@@ -157,6 +158,76 @@ scheduler step. A 1,000-step cosine applied to an absolute step near
 290,000 would already be at its floor. A local or carried schedule needs
 an explicit recovery-step origin and an interruption/resume check.
 [LR implementation](src/sparsify/train/state.py) · [Checkpoint loading](src/sparsify/train/checkpoint.py)
+
+#### One trajectory for recovery, confirmation and plateau detection
+
+The base block already runs to its first eligible post-defrost window;
+the fixed-mask extension already stops at the first eligible pass at
++500, +750 or +1,000. The next policy question is whether to continue
+past a first pass or past a still-improving near-miss. Changing the
+LR curve still requires a matched training branch. Reading multiple
+checkpoints along one LR curve gives the duration comparison directly.
+
+Through cycle 42 attempt 0 there are 18 standard extension trajectories.
+Four end early with the adaptive policy. Fourteen have measurements at
+all five offsets from 0 through +1,000. Seven of those 14 never pass,
+one first passes at +1,000, and six pass early enough to observe another
+250 steps. Of those six, four still pass and two subsequently fail.
+Both failures come from cycle 32. These counts describe the recorded
+attempts, including retries and mixed LRs. Adjacent windows also share
+two of their three evaluations. [Attempt-level replay](runs/diag/week_recovery_dwell_through_42a0.json)
+
+The proposed single-run controller would evaluate every 250 steps and
+save the first qualifying checkpoint. A comparison can then continue
+in the same process for one confirmation interval (n = 250). Measure
+whether the later state qualifies and whether starting the next cut
+there improves accepted weights/hour enough to cover the extra work.
+Keep the saved first-pass model available for the incumbent policy.
+If stability at +250 is required by the trial, a failing subsequent
+checkpoint cannot qualify under that rule.
+
+Before a first pass, use the metric that still fails and its recent
+trend. A useful calculation is the CE required on the next holdout
+for the next three-check mean to pass. If quality is still approaching
+the target, test one extra interval up to +1,250. If improvement stays
+within observed noise for two intervals (k = 2) and the target remains
+out of reach, restore the last accepted parent and revise the cut.
+Include a hard upper limit and keep the existing emergency thresholds.
+Checkpoint the history with the mask so a restart continues the same
+decision. The lookahead begins anew after a mask change.
+
+A retrospective screen at +750 required all three top-1s above the
+floor, CE improvement below 0.001 from +250 to the better of +500 and
++750, and a CE range below 0.002 across those three points. It triggered
+on zero of the eight still-failing full trajectories. One of those eight
+passed at +1,000. This particular plateau rule has no demonstrated time
+saving, and the historical records stop at +1,000. Calibration beyond
+that point needs actual continued training. [Recorded screen](runs/diag/week_recovery_dwell_through_42a0.json)
+
+**Parallel holdout feasibility.** In accepted moving blocks 34–41, the
+median warm 5070 Ti evaluation took 16.49 seconds. Consecutive warm
+evaluations ended 114.90 seconds apart; the median interval excluding
+the later evaluation was 98.22 seconds. Removing all synchronous
+evaluation would save roughly 14% of that interval before transfer,
+contention and synchronization. Historical plan throughput of about
+110 images/s for 2070 FP16 implies roughly 91 seconds for 10,000 images
+before snapshot overhead. FP32 diagnostics took about 145 seconds per
+full pass. No timed end-to-end 2070 FP16 comparison on this campaign
+establishes that the worker can keep up. The present eval path defaults
+to BF16 when AMP is enabled. [Timing notes](docs/work-plan.md) · [Diagnostics](docs/experiment-log.md) · [Evaluator](src/sparsify/train/evaluate.py)
+
+First test the 2070 as an advisory worker on frozen, identified snapshots
+with the same holdout and preprocessing. Record snapshot latency, eval
+time, queue lag, CE/top-1 gate agreement on borderline cases, and the
+5070's end-to-end rate under contention. Model weights and buffers suffice
+for inference (about 1.10 GiB here). A training restart needs the matching
+optimizer, mask and step. Use one pending snapshot and backpressure if the
+worker falls behind. Preserve the existing synchronous decision for a
+borderline gate or a missing snapshot. Any later asynchronous promotion
+must identify and retain the exact recoverable checkpoint scored, even
+if the trainer has already advanced. Re-evaluating the same checkpoint
+on a second card tests numerical agreement; confirmation at +250 needs
+weights from 250 additional optimization steps.
 
 ### Unattended recovery policy, 24 November
 
