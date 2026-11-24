@@ -29,8 +29,11 @@ class RecoveryGate:
     max_loss: float
     min_top1: float
     max_steps: int | None = None
+    window_trial: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.window_trial) is not bool or (self.window_trial and self.max_steps is None):
+            raise ValueError("Window trial requires a dynamic recovery ceiling")
         if type(self.min_steps) is not int or self.min_steps <= 0:
             raise ValueError("Recovery requires a positive minimum number of steps")
         if any(not isinstance(value, (float, int)) or isinstance(value, bool) or not math.isfinite(value)
@@ -104,7 +107,17 @@ class RecoveryGate:
             and min_top1s[0] >= min_top1s[1] >= min_top1s[2]
         )
 
-        near = (not loss_fails or loss_near) and (not top1_fails or top1_near)
+        # One prospective check of a shrinking window miss after a short-lived
+        # low raw CE. The oldest raw value is about to leave the window.
+        window_trial = (
+            self.window_trial and offset == RECOVERY_LOOKAHEAD and offset < self.max_steps
+            and loss_fails and not loss_near and not top1_fails
+            and max(losses[-2:]) <= 0.70 and losses[-1] <= losses[-2]
+            and mean_losses[0] > mean_losses[1] > mean_losses[2] > self.max_loss
+            and mean_losses[2] - self.max_loss < mean_losses[1] - mean_losses[2]
+            and projected_mean_loss <= self.max_loss
+        )
+        near = (not loss_fails or loss_near or window_trial) and (not top1_fails or top1_near)
         if near:
             status = "continue" if offset < self.max_steps else "ceiling"
         elif (loss_fails and loss_plateau) or (top1_fails and top1_plateau):
@@ -115,6 +128,7 @@ class RecoveryGate:
             "offset": offset,
             "status": status,
             "censored": status == "ceiling",
+            **({"window_trial": True} if window_trial else {}),
             "mean_losses": mean_losses,
             "min_top1s": min_top1s,
             "loss_fails": loss_fails,

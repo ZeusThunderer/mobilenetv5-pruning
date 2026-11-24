@@ -13,22 +13,35 @@ the last accepted production checkpoint.
 - [x] Measure the constant-LR +1,250 window from the exact 42a0 endpoint.
   Retain the preceding two measurements when scoring the new window.
   Mean CE improved from 0.69369 to 0.69231; the 0.690 gate remained closed.
-- [ ] Run one 1,250-step linear trajectory on each parent using the same
+- [x] Run one 1,250-step linear trajectory on each parent using the same
   mask, data and optimizer state as its constant-LR reference. Compare
   first passing step, mean CE and minimum top-1 at +1,000. Require both
   parents to qualify, with no later first pass and no regression in
   either final-window metric, to replace constant LR. Score +1,250
-  separately for the horizon decision.
+  separately for the horizon decision. Parent 32 qualified with first
+  pass at +750 and confirmation at +1,000. Parent 42 missed even at
+  +1,250. Retain the constant extension LR of 7.5e-6.
 - [x] Implement a production recovery ceiling that can grow or shrink
   in 250-step increments using late passes, improving censored runs and
   early passes. Verify the first 1,250-step cap, strict early acceptance,
   plateau handling, historical restarts and weekly compute reservation.
-- [ ] Evaluate smaller, more frequent fresh positive-wdw cuts at matched
+- [x] Evaluate smaller, more frequent fresh positive-wdw cuts at matched
   net removal before changing cadence. Keep final mask-update time,
   growth ratio, optimizer, training data and quality gates comparable.
-- [ ] Record the selected settings and the evidence for retaining or
+  Eight cuts matched to within three net weights and improved the CE
+  window to 0.69050; they missed the 0.690 limit. Retain four cuts.
+- [x] Check one extra 250-step observation from the eight-cut endpoint,
+  where the moving means were improving at a trend stop. Keep this
+  result separate from the registered cadence decision. CE 0.68652
+  on the new holdout gave three-check mean CE 0.68949 and minimum
+  top-1 83.83%. Register one prospective interval on the first new
+  matching trajectory. Track its eventual outcome separately.
+- [x] Record the selected settings and the evidence for retaining or
   changing them. Verify the production cursor and actual optimizer or
-  prune event on the selected profile.
+  prune event on the selected profile. Cycle 43 loaded the accepted
+  cycle-42 checkpoint and froze a +1,250 initial ceiling. Four real
+  250-step windows made 521,713 gross cuts and four returns restored
+  260,857 before fixed-mask recovery.
 
 ## 24 November unattended campaign
 

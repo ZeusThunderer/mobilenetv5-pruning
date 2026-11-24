@@ -5,12 +5,22 @@
 ### 24 November qualification on the 5070 Ti
 
 This series uses only the 5070 Ti for training and holdout evaluation.
-The accepted reference through cycle 41 is 1.20595× compression with
+The accepted reference through cycle 41 was 1.20595× compression with
 245,357,881 live weights and endpoint top-1 83.64%. The subsequent 42a0
 attempt reached three-check CE 0.69369 after 1,000 extension steps.
 Halving the budget on the same parent also missed the window. These
 observations motivate separating the optimization recipe, the time spent
 on a fixed mask, and the rate at which the mask changes.
+
+Cycle 42 subsequently accepted its third cut after +1,000 extension
+steps. Window mean CE was 0.68837, minimum top-1 was 83.90%, and the
+endpoint reached 84.01%. There are 245,097,454 live weights at 1.20723×.
+The cycle removed 260,427 net in 1.77 occupied hours across three
+attempts. Cycles 40–42 together removed 2,145,712 in 2.76 hours
+(0.777M/h). At acceptance, the weekly target required 1.636M/h on
+the remaining 230,302,981 weights. The smaller cut met the quality
+gate, while retries pulled the three-cycle rate below half the
+required pace. [Accepted cycle 42](/mnt/d/efficient-nn-runs/week_moving_production/cycle_042/accepted.json)
 
 The first comparison continues the actual 42a0 optimizer and mask from
 its saved +1,000 endpoint through +1,250 at 7.5e-6. Two other trajectories
@@ -22,6 +32,30 @@ only if it meets the preregistered timing and quality checks on both
 parents. A longer wait that rescues a rejected cut informs the ceiling
 decision independently of this LR comparison.
 [Qualification checklist](docs/plans/step4-restart.md#24-november-single-gpu-recovery-and-cadence-qualification)
+
+Both 1,250-step linear trajectories completed on the 5070 Ti. The
+table uses the same three-check window for each measurement.
+
+| Parent and extension schedule | First passing window | Mean CE / minimum top-1 at +1,000 | Mean CE / minimum top-1 at +1,250 |
+|---|---:|---:|---:|
+| Cycle 32, constant 7.5e-6 | +750 | 0.68588 / 83.73% | Unobserved |
+| Cycle 32, linear 1e-5 → 5e-6 | +750 | 0.68444 / 83.83% | 0.68321 / 83.83% |
+| Cycle 42, first cut, constant 7.5e-6 | None through +1,250 | 0.69369 / 83.81% | 0.69231 / 83.67% |
+| Cycle 42, first cut, linear 1e-5 → 5e-6 | None through +1,250 | 0.69352 / 83.78% | 0.69178 / 83.87% |
+
+The linear schedule qualified on parent 32 and missed on parent 42.
+On 32 both schedules remained within the limits 250 steps after the
+first pass. On 42 the final linear mean was 0.00178 above the 0.690
+ceiling. The deployment decision retains constant 7.5e-6 for fixed-mask
+extensions and 1.5e-5 for the moving block. The extra observations
+in each linear arm came from one uninterrupted optimizer trajectory.
+[Recovery curves](runs/diag/week_schedule_32_42.png) · [Parent 32 comparison](/mnt/d/efficient-nn-runs/week_schedule_42/linear_parent32/comparison.json) · [Parent 42 comparison](/mnt/d/efficient-nn-runs/week_schedule_42/linear/comparison.json)
+
+Both linear endpoints retained the exact parent mask. The cycle-42
+constant-reference checkpoint had rotated from its production directory;
+a separate CPU comparison verified its preserved +1,000 snapshot
+file identities and all 51,453,729 masked coordinates against the
+parent and linear endpoint. [Preserved reference](/mnt/d/efficient-nn-runs/week_schedule_42/continuation.json)
 
 **Measured additional time.** On the exact saved 42a0 state, the +1,250
 holdout was 0.68976 CE and 83.67% top-1. The qualifying statistic uses
@@ -97,6 +131,59 @@ and Gupta observed little difference over 100–1,000 in their gradual
 pruning setup. GraNet found that cut size, regeneration and LR jointly
 affected recovery. None gives a universal cadence for signed wdw on this
 pretrained model. [RigL, Fig. 5](https://proceedings.mlr.press/v119/evci20a/evci20a.pdf#page=8) · [Zhu and Gupta, §3](https://arxiv.org/pdf/1710.01878#page=3) · [GraNet, §3](https://proceedings.neurips.cc/paper_files/paper/2021/file/5227b6aaf294f5f027273aebf16015f2-Paper.pdf)
+
+Eight cuts every 132 steps removed 1,875,952 gross and 937,976 net
+weights, matching the original four cuts to within three net weights.
+At the registered +1,000 extension endpoint the mean CE improved from
+0.69369 to 0.69050 and minimum top-1 improved from 83.81% to
+83.98%. The eight-cut trajectory still missed the 0.690 CE gate.
+Its candidate rate was 1.626M weights/h over 2,076 seconds against
+the registered 1.630M/h minimum; accepted removals from this branch
+were zero. Cold startup to initialization took 220 seconds versus
+76 seconds on the reference. A concurrent CPU-only mask audit read
+checkpoint data during startup, so that narrow rate difference does
+not isolate the effect of cadence. The quality miss is sufficient
+to retain four cuts. No no-cut control was needed at this endpoint.
+[Matched cadence comparison](/mnt/d/efficient-nn-runs/week_cadence_42/comparison.json)
+
+The last three window means on eight cuts improved from 0.69448 to
+0.69260 to 0.69050. The duration rule would stop here because the
+latest raw CE still exceeded the value two checks earlier. This is a
+trend stop and the window means have not plateaued. Before observing
+the next measurement we registered one more 250-step observation from
+the saved +1,000 state. To qualify, the next raw CE must be at most
+0.68803992 with top-1 at least 83.50%. A warm interval would bring
+the candidate's best-case rate to about 1.54M/h even if it passes.
+Score this as a diagnostic of recovery duration outside the registered
+cadence comparison. A pass justifies testing a one-interval allowance
+on another parent. A miss supports retaining the present production rule.
+
+The additional 250 steps produced raw CE 0.68652, inside the recorded
+0.68804 requirement. The three-check mean reached **0.68949** and
+minimum top-1 was **83.83%**. This recovered the eight-cut mask on this
+parent. The matching four-cut continuation remained at 0.69231. The
+standalone continuation cost 393 s including a cold reload and checkpoint
+save. The practical cadence decision still uses the original comparison
+and the weekly removal-rate requirement.
+[Four and eight cuts through +1,250](runs/diag/week_cadence_recovery_1250.png) · [Measured continuation](/mnt/d/efficient-nn-runs/week_cadence_42/followup_1250.json)
+
+The prospective production test grants **one additional 250-step interval
+in the whole campaign** for this specific disagreement at +1,000. All
+three window means must improve, the remaining CE miss must be smaller
+than the latest window improvement, the two-interval projection must reach
+the threshold, and the latest raw CE must be flat or improving. The last
+two raw CE observations must meet their point limit and the top-1 window
+must pass. In a replay of 19 other full trajectories the allowance added
+zero intervals. A match will record its gate decision and +1,250 result
+in `recovery_window_trial.json`. Further attempts then use the incumbent
+rule. The two neighboring windows share two measurements, so the result
+on a future parent is the relevant test of transfer.
+
+Production cycle 43 already accepted on its moving block with no extra
+steps. It removed 260,856 net weights in 19.7 minutes. Compression reached
+1.20852×, endpoint top-1 84.01%, with 244,836,598 live weights. The three-
+cycle rate was 0.562M accepted weights/h against 1.651M/h required at
+acceptance. [Accepted cycle 43](/mnt/d/efficient-nn-runs/week_moving_production/cycle_043/accepted.json)
 
 ### Recovery learning rate
 
@@ -264,6 +351,17 @@ past a first pass or past a still-improving near-miss. Changing the
 LR curve still requires a matched training branch. Reading multiple
 checkpoints along one LR curve gives the duration comparison directly.
 
+Section 4.1 of *One Shot vs. Iterative* compares patience-based
+retraining with fixed durations and retains the best validation
+checkpoint. The authors use shorter patience for iterative cuts than
+for one-shot pruning. Our closest analogue is spending another warm
+interval while the failing metric is moving toward its threshold and
+saving a checkpoint after a qualifying window. Whether to train past
+that first pass for a more stable next cut is a separate empirical
+question. The paper's epoch counts do not calibrate 250-step windows
+for signed-wdw selection on MobileNetV5.
+[One Shot vs. Iterative, §§4.1 and 5.2](https://journals.sagepub.com/doi/full/10.3233/FAIA251100)
+
 Through cycle 42 attempt 0 there are 18 standard extension trajectories.
 Four end early with the adaptive policy. Fourteen have measurements at
 all five offsets from 0 through +1,000. Seven of those 14 never pass,
@@ -325,6 +423,13 @@ before snapshot overhead. FP32 diagnostics took about 145 seconds per
 full pass. No timed end-to-end 2070 FP16 comparison on this campaign
 establishes that the worker can keep up. The present eval path defaults
 to BF16 when AMP is enabled. [Timing notes](docs/work-plan.md) · [Diagnostics](docs/experiment-log.md) · [Evaluator](src/sparsify/train/evaluate.py)
+
+Even an ideal overlap would improve this warm interval's throughput
+by about 1.17× (114.90 / 98.22). Applying that optimistic factor to
+the entire three-cycle rate of 0.777M/h gives 0.91M/h against
+1.636M/h required. The actual cycle also includes checkpoint writes,
+initialization and rejected cuts. Improving the number of accepted
+weights per attempt has more room to affect the weekly result.
 
 First test the 2070 as an advisory worker on frozen, identified snapshots
 with the same holdout and preprocessing. Record snapshot latency, eval

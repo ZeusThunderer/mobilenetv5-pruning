@@ -95,6 +95,7 @@ def train(
     recovery_max_loss: float | None = None,
     recovery_min_top1: float | None = None,
     recovery_max_steps: int | None = None,
+    recovery_window_trial: bool = False,
     recovery_schedule: dict | None = None,
     before_launch: Callable[[], None] | None = None,
 ) -> Path:
@@ -116,6 +117,8 @@ def train(
         )
     if recovery_max_steps is not None:
         options["recovery_max_steps"] = recovery_max_steps
+    if recovery_window_trial:
+        options["recovery_window_trial"] = True
     if recovery_schedule is not None:
         options["recovery_schedule"] = recovery_schedule
     if before_launch is not None:
@@ -237,6 +240,8 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget):
         "source": str(source.resolve()), "step": step, "attempt": attempt,
         "budget": budget, "recipe": recipe, "maximum_steps": maximum,
     }
+    if setting.get("window_trial"):
+        identity["window_trial_requested"] = True
     path = work / "recovery_plan.json"
     if path.is_file():
         plan = json.loads(path.read_text())
@@ -282,6 +287,8 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget):
         ceiling -= RECOVERY_INTERVAL
         reason = "two_early_recoveries"
     plan = {**identity, "planned_steps": ceiling, "plan_reason": reason, "recent": recent}
+    if setting.get("window_trial"):
+        plan["window_trial"] = not (root / "recovery_window_trial.json").exists()
     record(path, plan)
     return plan
 
@@ -289,6 +296,33 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget):
 def terminal_recovery(run: Path, step: int) -> dict:
     path = run / "ckpt" / f"step_{step:08d}" / "meta.json"
     return json.loads(path.read_text())["tracker"][RECOVERY_DECISION]
+
+
+def record_window_trial(root: Path, plan: dict, run: Path) -> None:
+    """Consume the one campaign-wide trial only if it purchased an extra interval."""
+    if not plan.get("window_trial") or not run.name.endswith("_ext"):
+        return
+    rows = [json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines() if line]
+    triggers = [row for row in rows if row["kind"] == RECOVERY_DECISION and row.get("window_trial")]
+    if not triggers:
+        return
+    if len(triggers) != 1 or triggers[0]["offset"] != RECOVERY_LOOKAHEAD or triggers[0]["status"] != "continue":
+        raise ValueError(f"Ambiguous window trial at {run}")
+    rows_by_step = {row["step"]: row for row in rows if row["kind"] == "holdout"}
+    followup = triggers[0]["step"] + RECOVERY_INTERVAL
+    result = {
+        "source": plan["source"], "run": str(run.resolve()), "trigger": triggers[0],
+        "followup_step": followup, "followup_holdout": rows_by_step.get(followup),
+        "passed_after_250": recovery_window_passes(
+            rows_by_step, followup, plan["recipe"]["max_loss"], plan["recipe"]["min_top1"],
+        ) if followup in rows_by_step else None,
+    }
+    path = root / "recovery_window_trial.json"
+    if path.exists():
+        if json.loads(path.read_text()) != result:
+            raise RuntimeError(f"A different window trial is already recorded at {path}")
+    else:
+        record(path, result)
 
 
 def recovery_summary(plan: dict, run: Path, step: int, reason: str) -> dict:
@@ -406,6 +440,8 @@ def recover(
                 options.update(gate, recovery_min_steps=500)
             if horizon is not None:
                 options["recovery_max_steps"] = extension_steps
+                if horizon.get("window_trial"):
+                    options["recovery_window_trial"] = True
                 options["before_launch"] = lambda: check_launch(
                     root, compute, extension_steps // RECOVERY_INTERVAL * RECOVERY_INTERVAL_SECONDS,
                 )
@@ -421,7 +457,11 @@ def recover(
                 return endpoint, end, run, "base_accepted_after_extension_safety_stop"
             if horizon is not None:
                 extension_end = max(holdout(extension_run, allow_past_stop=True))
+                record_window_trial(root, horizon, extension_run)
             return None, extension_end, extension_run, "extension_safety_stop"
+
+        if horizon is not None:
+            record_window_trial(root, horizon, extension_run)
 
         if acceptable(
             extension_run, extension_end, values["max_loss"], values["min_top1"]
@@ -718,7 +758,9 @@ def campaign(
             or (values.get("adaptive_recovery") and mode != "moving")
             or (dynamic is not None and (
                 not values.get("adaptive_recovery") or not isinstance(dynamic, dict)
-                or set(dynamic) != {"max_steps"} or type(dynamic["max_steps"]) is not int
+                or not {"max_steps"} <= set(dynamic) <= {"max_steps", "window_trial"}
+                or type(dynamic.get("window_trial", False)) is not bool
+                or type(dynamic["max_steps"]) is not int
                 or not INITIAL_RECOVERY_CEILING <= dynamic["max_steps"] <= MAX_RECOVERY_CEILING
                 or dynamic["max_steps"] % RECOVERY_INTERVAL
             ))

@@ -331,6 +331,7 @@ def ensure_training(
     recovery_max_loss: float | None = None,
     recovery_min_top1: float | None = None,
     recovery_max_steps: int | None = None,
+    recovery_window_trial: bool = False,
     recovery_schedule: dict | None = None,
     before_launch: Callable[[], None] | None = None,
 ) -> Path:
@@ -347,16 +348,22 @@ def ensure_training(
         "train.max_holdout_loss": max_recovery_loss,
         "train.min_holdout_top1": 0.82,
     }
-    recovery = None
-    if any(value is not None for value in (recovery_min_steps, recovery_max_loss, recovery_min_top1, recovery_max_steps)):
-        recovery = RecoveryGate(recovery_min_steps, recovery_max_loss, recovery_min_top1, recovery_max_steps)
-        if recovery.min_steps > steps:
-            raise ValueError("Recovery minimum exceeds the training interval")
-        options["train.recovery"] = {key: value for key, value in asdict(recovery).items() if value is not None}
-    if recovery_max_steps is not None and (
+    if (recovery_window_trial or recovery_max_steps is not None) and (
         recovery_max_steps != steps or moving_budget is not None or attenuation or selection is not None
     ):
         raise ValueError("Dynamic recovery requires an unmodified fixed-mask extension of the planned length")
+    recovery = None
+    if any(value is not None for value in (recovery_min_steps, recovery_max_loss, recovery_min_top1, recovery_max_steps)):
+        recovery = RecoveryGate(
+            recovery_min_steps, recovery_max_loss, recovery_min_top1, recovery_max_steps,
+            window_trial=recovery_window_trial,
+        )
+        if recovery.min_steps > steps:
+            raise ValueError("Recovery minimum exceeds the training interval")
+        options["train.recovery"] = {
+            key: value for key, value in asdict(recovery).items()
+            if value is not None and (key != "window_trial" or value)
+        }
     if recovery_schedule is not None:
         if lr is None or moving_budget is not None or attenuation or selection is not None:
             raise ValueError("Scheduled recovery requires an LR and an unmodified fixed-mask extension")

@@ -112,7 +112,8 @@ def test_dynamic_training_recovers_the_same_scheduled_trajectory_after_interrupt
                   "recovery_decay_steps": 1000, "min_lr_ratio": 0.5},
         "train": {"steps": 1250, "eval_every": 250, "ckpt_every": 1250, "keep_last": 1,
                   "max_holdout_loss": 0.72, "min_holdout_top1": 0.82,
-                  "recovery": vars(gate)},
+                  "recovery": {"min_steps": 500, "max_loss": 0.69, "min_top1": 0.835,
+                               "max_steps": 1250}},
     }
     launches = []
 
@@ -261,3 +262,92 @@ def test_campaign_resumes_publication_without_training_the_accepted_attempt_agai
     assert accepted["checkpoint"] == str(root / "fast_c001_a1/ckpt/step_00171750")
     assert accepted["recovery_horizon"]["plan_reason"] == "retained_ceiling"
     assert len(launched) == 3
+
+
+def test_window_trial_config_and_decision_are_validated_on_resume(tmp_path, monkeypatch, runner):
+    from sparsify.train.config import load, to_dict
+
+    monkeypatch.setattr(runner, "RUNS", tmp_path)
+    run = tmp_path / "window_trial"
+    source = tmp_path / "parent"
+    start = 170000
+    results = curve(
+        [0.696885, 0.697018, 0.689528, 0.691251, 0.690709, 0.686516],
+        [0.8345, 0.8369, 0.8405, 0.8398, 0.8402, 0.8383],
+        start=start,
+    )
+    first = start + 1000
+    end = start + 1250
+    options = {
+        "recovery_min_steps": 500,
+        "recovery_max_loss": 0.69,
+        "recovery_min_top1": 0.835,
+        "recovery_max_steps": 1250,
+    }
+    expected_recovery = {"min_steps": 500, "max_loss": 0.69, "min_top1": 0.835, "max_steps": 1250}
+    legacy_gate = RecoveryGate(**expected_recovery)
+    legacy_terminal = legacy_gate.decision(results, start, first, every=250)
+    assert legacy_terminal["status"] == "trend_stop"
+    launches = []
+
+    def checkpoint_meta(step):
+        return run / "ckpt" / f"step_{step:08d}" / "meta.json"
+
+    def launch(script, *args):
+        launches.append(args)
+        overrides = list(args[args.index("--set") + 1:]) + [f"init.ckpt={source}"]
+        config = to_dict(load(args[args.index("--config") + 1], overrides))
+        assert config["train"]["recovery"] == {**expected_recovery, "window_trial": True}
+        gate = RecoveryGate(**config["train"]["recovery"])
+        if len(launches) == 1:
+            assert "--resume" not in args
+            step = first
+            tracker = {}
+        else:
+            assert args[args.index("--resume") + 1] == "latest"
+            step = end
+            tracker = {COMPLETE_STEP: step, RECOVERY_DECISION: gate.decision(results, start, step, every=250)}
+        meta = checkpoint_meta(step)
+        meta.parent.mkdir(parents=True)
+        for part in ("model", "optimizer", "scheduler", "collector", "halt"):
+            (meta.parent / f"{part}.pt").touch()
+        meta.write_text(json.dumps({"step": step, "tracker": tracker}))
+        (run / "ckpt" / "latest").write_text(meta.parent.name)
+        (run / "config.json").write_text(json.dumps(config))
+        (run / "metrics.jsonl").write_text("".join(
+            json.dumps({"kind": "holdout", "step": at, **row}) + "\n"
+            for at, row in results.items() if at <= step
+        ))
+        if step == first:
+            raise InterruptedError("during the window trial")
+
+    monkeypatch.setattr(runner, "run_script", launch)
+    args = (run.name, source, None, end, 1250)
+    with pytest.raises(InterruptedError, match="during the window trial"):
+        runner.ensure_training(*args, recovery_window_trial=True, **options)
+
+    with pytest.raises(RuntimeError, match="Training inputs differ for train.recovery"):
+        runner.ensure_training(*args, **options)
+    saved = checkpoint_meta(first)
+    original = saved.read_text()
+    saved.write_text(json.dumps({"step": first, "tracker": {RECOVERY_DECISION: legacy_terminal}}))
+    with pytest.raises(RuntimeError, match="Dynamic recovery decision differs"):
+        runner.ensure_training(*args, recovery_window_trial=True, **options)
+    saved.write_text(original)
+
+    endpoint = runner.ensure_training(*args, recovery_window_trial=True, **options)
+    assert endpoint == checkpoint_meta(end).parent
+    assert runner.ensure_training(*args, recovery_window_trial=True, **options) == endpoint
+    assert len(launches) == 2
+
+
+@pytest.mark.parametrize("dynamic,change_mask", [(False, False), (True, True)])
+def test_window_trial_requires_a_dynamic_fixed_mask_extension(tmp_path, monkeypatch, runner, dynamic, change_mask):
+    monkeypatch.setattr(runner, "RUNS", tmp_path)
+    selection = tmp_path / "selection.json" if change_mask else None
+    with pytest.raises(ValueError, match="fixed-mask extension"):
+        runner.ensure_training(
+            "trial", tmp_path / "parent", selection, 171250, 1250,
+            recovery_min_steps=500, recovery_max_loss=0.69, recovery_min_top1=0.835,
+            recovery_max_steps=1250 if dynamic else None, recovery_window_trial=True,
+        )

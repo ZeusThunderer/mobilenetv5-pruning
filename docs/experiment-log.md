@@ -23,6 +23,38 @@ still qualified at +2,000. The median additional warm interval was
 accepted removals per hour has not been measured.
 [Window analysis](../report.md#one-trajectory-for-recovery-confirmation-and-plateau-detection)
 
+Cycle 42 accepted the third cut at +1,000 fixed-mask recovery steps,
+1.20723×, 84.01% endpoint top-1 and 260,427 net removals. The next
+two 1,250-step linear LR trials used the 5070 sequentially. Parent 32
+passed at +750, +1,000 and +1,250. Parent 42's larger first cut missed
+all windows. At +1,000 the linear and constant means were 0.68444 and
+0.68588 on parent 32, and 0.69352 and 0.69369 on parent 42. Both
+parents had to qualify to replace the incumbent. Retain the two
+production LRs and the dynamic duration policy.
+[Curves](../runs/diag/week_schedule_32_42.png) · [Matched windows and rates](../report.md#24-november-qualification-on-the-5070-ti)
+
+The matched cadence candidate used eight 132-step gradient windows and
+returned half of each cut. It removed 937,976 net versus 937,979 for
+four windows. At +1,000 of extension the mean CE and minimum top-1
+were 0.69050 and 83.98%, versus 0.69369 and 83.81% for the incumbent.
+The absolute mean-CE limit remained 0.690. Candidate time including
+startup was 2,076 s. Production resumed from the accepted 290500
+checkpoint. Its first new cycle froze a +1,250 ceiling and recorded all
+four 250-step cuts at LR 1.5e-5, applying the last defrost at 291625.
+[Cadence result](/mnt/d/efficient-nn-runs/week_cadence_42/comparison.json) · [Production plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_043/attempt_0/recovery_plan.json) · [Production mask events](/mnt/d/efficient-nn-runs/week_moving_production/fast_c043_a0_movingweek/metrics.jsonl)
+
+Cycle 43 accepted its base block at 1.20852× and 84.01% top-1.
+A separate 250-step continuation of the eight-cut branch reached
+window CE 0.68949 and minimum top-1 83.83%, preserving the verified
+mask. The original duration rule would have stopped at +1,000. A
+bounded prospective variant buys one interval if the three window
+means are improving fast enough, the last raw CE has stopped worsening
+and the top-1 gate already holds. The actual measured continuation
+passes under this rule. Nineteen other complete historical trajectories
+keep their prior +1,000 decisions. The campaign will record one
+prospective use before returning to ordinary decisions.
+[Recorded follow-up](/mnt/d/efficient-nn-runs/week_cadence_42/followup_1250.json) · [Recovery after four versus eight cuts](../runs/diag/week_cadence_recovery_1250.png)
+
 ## 2026-11-24 — Unattended weekly pruning
 
 The fixed-endpoint replay covers 31 cycles and includes time spent on
