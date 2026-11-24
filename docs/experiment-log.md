@@ -55,6 +55,14 @@ keep their prior +1,000 decisions. The campaign will record one
 prospective use before returning to ordinary decisions.
 [Recorded follow-up](/mnt/d/efficient-nn-runs/week_cadence_42/followup_1250.json) · [Recovery after four versus eight cuts](../runs/diag/week_cadence_recovery_1250.png)
 
+Cycles 44 and 45 passed after +750 and +1,000 steps, respectively,
+with a +1,250 ceiling. Two first-attempt acceptances increased the
+per-cut budget from 0.00135152 to 0.00202729 for cycle 45. It accepted
+385,122 net removals, reached 1.21172× and recorded endpoint top-1
+84.04%. Cycle 46 froze the one-use CE-window trial, a +1,250 ceiling,
+and the same larger budget. The trial quota was still available at
+launch. [Cycle 46 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_046/attempt_0/recovery_plan.json)
+
 ## 2026-11-24 — Unattended weekly pruning
 
 The fixed-endpoint replay covers 31 cycles and includes time spent on

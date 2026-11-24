@@ -42,6 +42,14 @@ the last accepted production checkpoint.
   cycle-42 checkpoint and froze a +1,250 initial ceiling. Four real
   250-step windows made 521,713 gross cuts and four returns restored
   260,857 before fixed-mask recovery.
+- [ ] Read the one prospective `recovery_window_trial.json` when the
+  first new improving window meets the trial conditions. Compare its actual
+  +1,250 window and occupied time with the +1,000 decision. If no
+  trajectory triggers, report exposure without treating it as a miss.
+- [ ] For a second matched cadence test, use an independent parent, the
+  same +1,250 allowance for both schedules and recorded end-to-end
+  accepted weights/hour. The first eight-cut recovery passed at +1,250
+  outside the original comparison.
 
 ## 24 November unattended campaign
 

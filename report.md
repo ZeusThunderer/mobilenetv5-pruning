@@ -4,6 +4,18 @@
 
 ### 24 November qualification on the 5070 Ti
 
+**Latest production measurement, 20:46 Moscow time.** Accepted cycle
+45 removed 385,122 net weights in 31.6 minutes. It passed at +1,000
+fixed-mask steps after the larger budget, reaching 1.21172× with
+244,190,224 live weights and endpoint top-1 84.04%. The last three
+cycles removed 907,230 in 1.345 occupied hours (0.674M/h against
+1.659M/h required for 20×). The ledger had charged 29.76 of 168
+hours when cycle 46 began. Cycle 46 loaded the +1,250 ceiling and
+the one-use allowance, with the unchanged four-cut cadence and two
+production learning rates. The allowance has yet to trigger on a
+new production trajectory.
+[Accepted model](/mnt/d/efficient-nn-runs/week_moving_production/cycle_045/accepted.json) · [Cycle 46 recovery plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_046/attempt_0/recovery_plan.json) · [Four versus eight cuts](runs/diag/week_cadence_recovery_1250.png)
+
 This series uses only the 5070 Ti for training and holdout evaluation.
 The accepted reference through cycle 41 was 1.20595× compression with
 245,357,881 live weights and endpoint top-1 83.64%. The subsequent 42a0
@@ -184,6 +196,16 @@ steps. It removed 260,856 net weights in 19.7 minutes. Compression reached
 1.20852×, endpoint top-1 84.01%, with 244,836,598 live weights. The three-
 cycle rate was 0.562M accepted weights/h against 1.651M/h required at
 acceptance. [Accepted cycle 43](/mnt/d/efficient-nn-runs/week_moving_production/cycle_043/accepted.json)
+
+Cycle 44 passed at +750 on the first attempt, saving 500 steps against
+its +1,250 ceiling. It removed 261,252 net weights, reaching 1.20981×
+with 244,575,346 live and endpoint top-1 83.91%. Cycles 42–44 removed
+782,535 weights in 2.59 occupied hours (0.302M/h versus 1.656M/h
+required). After two first-attempt successes the controller increased
+the per-cut positive-wdw budget by 50% for cycle 45. Cycle 45 started
+from accepted step 295250. Its settings had already been frozen when
+the one-use trend trial was deployed, so eligibility begins with the
+next newly configured cycle. [Cycle 44 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_044/accepted.json) · [Frozen cycle 45 settings](/mnt/d/efficient-nn-runs/week_moving_production/cycle_045/settings.json) · [Prospective-test deployment](/mnt/d/efficient-nn-runs/week_cadence_42/window_trial_deployment.json)
 
 ### Recovery learning rate
 
