@@ -6,6 +6,7 @@ import json
 import math
 import time
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from fast_pruning import record, train
 from pruning_campaign import complete_metric_lines
@@ -23,6 +24,18 @@ OFFSETS = (0, 250, 500, 750, 1000)
 
 def read_json(path):
     return json.loads(path.read_text())
+
+
+def verify_generated_recipe(recipe, path=None):
+    """Round-trip generated JSON through the same loader as scripts/train.py."""
+    if path is not None:
+        if to_dict(load(path)) != recipe:
+            raise ValueError(f"Training config round trip differs at {path}")
+        return
+    with TemporaryDirectory(prefix="efficient-nn-recipe-") as directory:
+        generated = Path(directory) / "recipe.json"
+        generated.write_text(json.dumps(recipe))
+        verify_generated_recipe(recipe, generated)
 
 
 def verify_parent(parent, reference, manifest):
