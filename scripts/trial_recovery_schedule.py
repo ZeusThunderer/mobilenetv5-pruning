@@ -179,11 +179,17 @@ def compare(candidate, reference, start, steps, *, safety_stop):
                     rows, end, MAX_MEAN_CE, MIN_TOP1, every=EVERY
                 ),
             }
+        first = next((offset for offset, row in windows.items() if row["passed"]), None)
+        confirmation = "no_first_pass"
+        if first is not None:
+            following = windows.get(first + EVERY)
+            confirmation = "unobserved" if following is None else (
+                "confirmed" if following["passed"] else "reversed"
+            )
         return {
             "observed_through_offset": max(rows) - start,
-            "first_passing_offset": next(
-                (offset for offset, row in windows.items() if row["passed"]), None
-            ),
+            "first_passing_offset": first,
+            "confirmation_after_250": confirmation,
             "windows": windows,
         }
 

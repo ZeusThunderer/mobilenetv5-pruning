@@ -12,6 +12,17 @@ a history-dependent maximum up to +1,750 have been configured for
 subsequent cycles. Cycle 42 was already frozen on the prior policy.
 [Continuation measurements](/mnt/d/efficient-nn-runs/week_schedule_42/tail.json) · [Research and tuning decisions](../report.md#24-november-qualification-on-the-5070-ti)
 
+The linear-LR qualification reports the next observed strict window
+after each arm's first pass as a separate persistence measurement.
+Through 42a1, 4 of 6 observable early extension passes still qualified
+250 steps later; both reversals were cycle-32 retries with the older
+1.5e-5 extension LR. Five further first passes have no following
+measurement. In base blocks, 20 of 23 observable passes at +1,750
+still qualified at +2,000. The median additional warm interval was
+114 seconds. The effect of promoting the later state on subsequent
+accepted removals per hour has not been measured.
+[Window analysis](../report.md#one-trajectory-for-recovery-confirmation-and-plateau-detection)
+
 ## 2026-11-24 — Unattended weekly pruning
 
 The fixed-endpoint replay covers 31 cycles and includes time spent on

@@ -46,6 +46,31 @@ model. Changing the root settings during the study applies the new policy
 to newly frozen cycles. Cycle 42 retains its original settings.
 [Recorded policy decision](/mnt/d/efficient-nn-runs/week_schedule_42/horizon_deployment.json)
 
+**Where recovery time goes.** On cycles 34, 39, 40, 41 and 42a0 the
+trainer evaluated the same optimizer step before and after starting a
+fixed-mask extension. The wall-clock gaps between these evaluations were
+212, 201, 201, 199 and 207 seconds. The next 50 optimizer steps took
+80–82 seconds as the new worker warmed up, compared with about 19–20
+seconds at steady throughput. Realizing savings here would require
+continuing the base block's in-memory state through its extension;
+the exact keep/resume checkpoint and gate must still refer to the
+same step. This cost matters when comparing spending one more warm
+250-step interval with abandoning a cut and loading the parent again.
+The new dynamic rule already uses the same process for every added
+interval inside one extension. [Cycle 41 moving metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c041_a0_movingweek/metrics.jsonl) · [Cycle 41 extension](/mnt/d/efficient-nn-runs/week_moving_production/fast_c041_a0_movingweek_ext/metrics.jsonl)
+
+Across 19 matched base endpoints and cold extension starts through
+42a1, the median absolute difference on the same step was 0.000334 CE
+and 0.07 percentage points top-1. Replacing only the extension's
+offset-zero observation with the base observation changed the +500 gate
+from pass to fail in two of 19 histories (20a0 and 34a0). Saving the
+base checkpoint still costs time with an in-memory handoff. In 42a0,
+the avoidable work was approximately 77 seconds of extension setup,
+71 seconds of initial evaluation and 63 seconds of additional training
+warmup. A change to this boundary needs an explicit definition of which
+measurement feeds the first window. This also applies to a second-card
+evaluator near the top-1 floor. [Cycle 34 base](/mnt/d/efficient-nn-runs/week_moving_production/fast_c034_a0_movingweek/metrics.jsonl) · [Cycle 34 extension](/mnt/d/efficient-nn-runs/week_moving_production/fast_c034_a0_movingweek_ext/metrics.jsonl)
+
 **What else can limit recovery?** The course notes describe pruning as
 regularization and recommend reconsidering dropout and decay as density
 changes. The instructor also cautioned that a plateau can depend on the
@@ -256,6 +281,20 @@ there improves accepted weights/hour enough to cover the extra work.
 Keep the saved first-pass model available for the incumbent policy.
 If stability at +250 is required by the trial, a failing subsequent
 checkpoint cannot qualify under that rule.
+
+The base blocks provide a larger check on persistence before switching
+to the lower extension LR. Through 42a2's +1,500 measurement, 23 base
+attempts passed the three-check window at +1,750 and had an observed
++2,000 window. Twenty still passed. In cycles 22, 25 and 26, attempt 0,
+mean CE went from 0.68642 to 0.69186, 0.68838 to 0.69246, and 0.68898
+to 0.69295 respectively. All three retained the top-1 floor. Another
+three attempts stopped at their passing +1,750 window, so their next
+window is unknown. The median observed cost of those 23 extra intervals
+was 114 seconds. These data measure persistence on one trajectory; they
+do not measure the subsequent pruning rate obtained by branching from
+the earlier versus later checkpoint. The base and extension observations
+use different LR regimes and should be reported separately.
+[Cycle 22 base metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c022_a0_movingweek/metrics.jsonl) · [Cycle 25](/mnt/d/efficient-nn-runs/week_moving_production/fast_c025_a0_movingweek/metrics.jsonl) · [Cycle 26](/mnt/d/efficient-nn-runs/week_moving_production/fast_c026_a0_movingweek/metrics.jsonl)
 
 Before a first pass, use the metric that still fails and its recent
 trend. A useful calculation is the CE required on the next holdout

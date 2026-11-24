@@ -113,10 +113,18 @@ def test_records_censored_reference_without_inventing_a_pair(monkeypatch):
     assert result["candidate"]["first_passing_offset"] == 1250
     assert result["reference"]["first_passing_offset"] is None
     assert result["reference"]["observed_through_offset"] == 1000
+    assert result["candidate"]["confirmation_after_250"] == "unobserved"
+    assert result["reference"]["confirmation_after_250"] == "no_first_pass"
     assert result["checks"]["passed_by_reference_deadline"] is False
     assert result["holdout"][-1]["reference"] is None
     assert result["holdout"][-1]["candidate"]["loss"] == 0.680
     assert result["matched_passed"] is False
+
+    stable = arm((0.689, 0.689, 0.689, 0.689, 0.689, 0.689))
+    reversal = arm((0.689, 0.689, 0.689, 0.700, 0.689, 0.689))
+    observed = compare(reversal, stable, 10000, 1250, safety_stop=False)
+    assert observed["candidate"]["confirmation_after_250"] == "reversed"
+    assert observed["reference"]["confirmation_after_250"] == "confirmed"
 
 
 def test_reference_may_have_loaded_the_preserved_alias(tmp_path, monkeypatch):
