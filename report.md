@@ -2,6 +2,77 @@
 
 ## Lecture audit and the 168-hour budget
 
+### 24 November qualification on the 5070 Ti
+
+This series uses only the 5070 Ti for training and holdout evaluation.
+The accepted reference through cycle 41 is 1.20595× compression with
+245,357,881 live weights and endpoint top-1 83.64%. The subsequent 42a0
+attempt reached three-check CE 0.69369 after 1,000 extension steps.
+Halving the budget on the same parent also missed the window. These
+observations motivate separating the optimization recipe, the time spent
+on a fixed mask, and the rate at which the mask changes.
+
+The first comparison continues the actual 42a0 optimizer and mask from
+its saved +1,000 endpoint through +1,250 at 7.5e-6. Two other trajectories
+linearly decrease LR from 1.0e-5 to 5.0e-6 over 1,000 steps and hold it
+there until +1,250. Each has its own archived constant-7.5e-6 reference
+from identical weights, data and optimizer state. Parent 32 already passed
+at +750; parent 42a0 did not pass by +1,000. Select the linear schedule
+only if it meets the preregistered timing and quality checks on both
+parents. A longer wait that rescues a rejected cut informs the ceiling
+decision independently of this LR comparison.
+[Qualification checklist](docs/plans/step4-restart.md#24-november-single-gpu-recovery-and-cadence-qualification)
+
+**Measured additional time.** On the exact saved 42a0 state, the +1,250
+holdout was 0.68976 CE and 83.67% top-1. The qualifying statistic uses
+three checks; its CE fell from 0.69369 at +1,000 to 0.69231 at +1,250,
+with minimum top-1 83.67%. This branch was still outside the mean-CE
+limit. The separately restarted probe took 7 min 54 s including loading,
+startup evaluation and the endpoint write. An in-process interval of
+250 steps on the reference took about 113–114 s including evaluation.
+[Constant-LR continuation](/mnt/d/efficient-nn-runs/week_schedule_42/tail.json)
+
+The chosen duration policy starts each unfamiliar recovery regime with a
++1,250 ceiling. It can finish as soon as +500 and considers another 250
+steps at a time from +1,000, using both the raw metrics and three-window
+trends to judge the metric that still fails. Across attempts it increases
+the ceiling when at least two comparable recent outcomes reach it while
+passing or improving, and reduces it after repeated early passes. The
+initial production upper bound for this experiment is +1,750. At +1,000
+the rule would have bought one more interval on three of seven unresolved
+complete histories through 42a0. One was the measured 42a0 probe.
+Neither a favorable trend nor reaching the ceiling promotes a failed
+model. Changing the root settings during the study applies the new policy
+to newly frozen cycles. Cycle 42 retains its original settings.
+[Recorded policy decision](/mnt/d/efficient-nn-runs/week_schedule_42/horizon_deployment.json)
+
+**What else can limit recovery?** The course notes describe pruning as
+regularization and recommend reconsidering dropout and decay as density
+changes. The instructor also cautioned that a plateau can depend on the
+LR used to measure it. The recovered control and cut both benefited from
+the earlier first LR reduction. In the dense-model 4,000-step experiment,
+changing AdamW weight decay from 0.05 to 0.01 improved final top-1 by
+0.11 pp, and the mean CE difference over the last three measurements was
+about −0.00012. Weakening augmentation gained 0.55 pp and is already in
+the live recipe. These results give little basis for changing weight
+decay, dropout or Adam moments simultaneously with recovery. A matched
+unchanged-mask branch that also deteriorates would justify measuring a
+clean train/holdout gap and testing one regularizer at the current density.
+[Course notes, pruning as regularization](starters/notes/2026-advanced-pruning.md) · [Instructor's reply](starters/supervisor-answers-2026-11-13.md) · [Dense-model trials](docs/experiment-log.md#2026-11-11--step-26-hyperparameter-branches-from-baseline-scriptssweepsstep2_branchessh)
+
+Cycles 40–42a0 used four fresh gradient windows at 250-step intervals.
+The score cutoffs were only 1.28–1.34 times the 1e-8 noise floor. The
+three attempts removed approximately 1.88–1.89M weights gross and returned
+half. Larger budgets therefore still reach many near-floor weights.
+A target-matched comparison can divide those removals among eight smaller
+fresh windows while retaining the final defrost at +1,125. It tests both
+more frequent mask updates and a shorter gradient estimate per update.
+RigL's interval ablation favored 100 updates in its setting, while Zhu
+and Gupta observed little difference over 100–1,000 in their gradual
+pruning setup. GraNet found that cut size, regeneration and LR jointly
+affected recovery. None gives a universal cadence for signed wdw on this
+pretrained model. [RigL, Fig. 5](https://proceedings.mlr.press/v119/evci20a/evci20a.pdf#page=8) · [Zhu and Gupta, §3](https://arxiv.org/pdf/1710.01878#page=3) · [GraNet, §3](https://proceedings.neurips.cc/paper_files/paper/2021/file/5227b6aaf294f5f027273aebf16015f2-Paper.pdf)
+
 ### Recovery learning rate
 
 With the same pruned parent and 1,000 recovery steps, the earlier

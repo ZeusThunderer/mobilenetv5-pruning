@@ -1,4 +1,5 @@
-"""YAML config with `--set a.b=value` overrides. Plain nested dicts accessed as attributes."""
+"""YAML and JSON configs with `--set a.b=value` overrides."""
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,10 +15,12 @@ def to_dict(ns):
 
 
 def load(path: str | Path, overrides: list[str] = ()) -> SimpleNamespace:
-    d = yaml.safe_load(Path(path).read_text())
+    path = Path(path)
+    text = path.read_text()
+    d = json.loads(text) if path.suffix.lower() == ".json" else yaml.safe_load(text)
     base = d.pop("base", None)
     if base:  # single inheritance: `base: base.yaml`
-        parent = to_dict(load(Path(path).parent / base))
+        parent = to_dict(load(path.parent / base))
         d = _merge(parent, d)
     for o in overrides:
         key, val = o.split("=", 1)

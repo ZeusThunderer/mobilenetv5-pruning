@@ -12,13 +12,19 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
 
 from pruning_pilot import GPU, check_recovery, complete_checkpoint, holdout
 
-from sparsify.train.recovery import COMPLETE_STEP, RecoveryGate
+from sparsify.train.recovery import (
+    COMPLETE_STEP,
+    RECOVERY_DECISION,
+    RECOVERY_INTERVAL,
+    RecoveryGate,
+)
 
 RUNS = Path("runs")
 MIN_FREE = 24 * 2**30
@@ -269,9 +275,23 @@ def prepare_training(
         checkpoint = complete_checkpoint(run, step)
         trim_metrics(run, step)
         results = holdout(run)  # Safety evidence through the committed checkpoint still applies.
-        if step == end:
+        if recovery is not None and recovery.max_steps is not None:
+            meta = json.loads((checkpoint / "meta.json").read_text())
+            tracker = meta.get("tracker") or {}
+            terminal = tracker.get(RECOVERY_DECISION)
+            if terminal is not None:
+                expected = recovery.decision(results, start, step, every=RECOVERY_INTERVAL)
+                if (
+                    terminal != expected or terminal["status"] == "continue"
+                    or (terminal["status"] == "passed") != (tracker.get(COMPLETE_STEP) == step)
+                ):
+                    raise RuntimeError(f"Dynamic recovery decision differs at {checkpoint}")
+                return checkpoint, ()
+            if step == end:
+                raise RuntimeError(f"Dynamic recovery endpoint lacks a decision at {checkpoint}")
+        elif step == end:
             return checkpoint, ()
-        if recovery is not None:
+        elif recovery is not None:
             meta = json.loads((checkpoint / "meta.json").read_text())
             if (meta.get("tracker") or {}).get(COMPLETE_STEP) == step:
                 if not recovery.passes(results, start, step, every=250):
@@ -310,8 +330,11 @@ def ensure_training(
     recovery_min_steps: int | None = None,
     recovery_max_loss: float | None = None,
     recovery_min_top1: float | None = None,
+    recovery_max_steps: int | None = None,
+    recovery_schedule: dict | None = None,
+    before_launch: Callable[[], None] | None = None,
 ) -> Path:
-    """Run to the configured endpoint or the first committed passing recovery window."""
+    """Return a committed endpoint, launching or resuming training if needed."""
     run = RUNS / name
     options = {
         "run": name,
@@ -325,11 +348,35 @@ def ensure_training(
         "train.min_holdout_top1": 0.82,
     }
     recovery = None
-    if any(value is not None for value in (recovery_min_steps, recovery_max_loss, recovery_min_top1)):
-        recovery = RecoveryGate(recovery_min_steps, recovery_max_loss, recovery_min_top1)
+    if any(value is not None for value in (recovery_min_steps, recovery_max_loss, recovery_min_top1, recovery_max_steps)):
+        recovery = RecoveryGate(recovery_min_steps, recovery_max_loss, recovery_min_top1, recovery_max_steps)
         if recovery.min_steps > steps:
             raise ValueError("Recovery minimum exceeds the training interval")
-        options["train.recovery"] = asdict(recovery)
+        options["train.recovery"] = {key: value for key, value in asdict(recovery).items() if value is not None}
+    if recovery_max_steps is not None and (
+        recovery_max_steps != steps or moving_budget is not None or attenuation or selection is not None
+    ):
+        raise ValueError("Dynamic recovery requires an unmodified fixed-mask extension of the planned length")
+    if recovery_schedule is not None:
+        if lr is None or moving_budget is not None or attenuation or selection is not None:
+            raise ValueError("Scheduled recovery requires an LR and an unmodified fixed-mask extension")
+        options.update({
+            "optim.schedule": "linear_recovery",
+            "optim.recovery_start_step": end - steps,
+            "optim.recovery_decay_steps": recovery_schedule["decay_steps"],
+            "optim.min_lr_ratio": recovery_schedule["min_lr_ratio"],
+        })
+    if recovery_max_steps is not None or recovery_schedule is not None:
+        options.update({
+            "prune.enabled": False,
+            "defrost.enabled": False,
+            "init.damage": None,
+            "init.selection_offsets": None,
+            "init.exchange_reserve": None,
+            "init.exchange_offset": None,
+            "init.attenuation_steps": None,
+            "init.attenuation_interval": None,
+        })
     config = "configs/restart_control.yaml"
     if moving_budget is not None:
         if selection is not None or steps != 2000 or attenuation:
@@ -369,6 +416,8 @@ def ensure_training(
     finished, resume = prepare_training(run, end - steps, end, recovery)
     if finished is not None:
         return finished
+    if before_launch is not None:
+        before_launch()
     run_script(
         "scripts/train.py",
         "--config",

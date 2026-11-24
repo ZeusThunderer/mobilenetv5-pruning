@@ -7,7 +7,7 @@ from ..models.params import density
 from . import checkpoint
 from .evaluate import evaluate
 from .loop import Hook
-from .recovery import COMPLETE_STEP, RecoveryGate
+from .recovery import COMPLETE_STEP, RECOVERY_DECISION, RECOVERY_INTERVAL, RecoveryGate
 
 
 def prune_hook(logger):
@@ -55,11 +55,15 @@ def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bo
     without an improvement of `min_delta`.
     `guard_at_start=False` records finite post-cut damage without stopping before recovery; periodic safety
     limits and nonfinite-value checks remain active.
-    A recovery gate saves and stops at the first eligible passing window, including after resuming training.
+    A recovery gate saves and stops at the first eligible pass. Dynamic extensions also save a terminal
+    trend decision. The retained holdout history follows the checkpoint on resume.
     """
     assert metric in ("top1", "loss"), metric
     if recovery is not None and (run_dir is None or "holdout" not in evals or every <= 0):
         raise ValueError("Recovery requires a checkpoint directory, a holdout loader and a positive eval_every")
+    dynamic_recovery = recovery is not None and recovery.max_steps is not None
+    if dynamic_recovery and every != RECOVERY_INTERVAL:
+        raise ValueError("Dynamic recovery requires holdout every 250 steps")
     primary = next(iter(evals))
     better = (lambda v, best: v >= best + min_delta) if metric == "top1" else (lambda v, best: v <= best - min_delta)
 
@@ -90,11 +94,25 @@ def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bo
             if run_dir is not None and checkpoint.exists(run_dir, state.step) is None:
                 checkpoint.save(state, run_dir, keep_last=state.cfg.train.keep_last)
         recovered = False
+        recovery_terminal = False
         if recovery is not None and not safety_stop:
-            history = [row for row in state.tracker.get("recovery_holdout", []) if row["step"] < state.step][-2:]
+            history_size = 4 if dynamic_recovery else 2
+            history = [row for row in state.tracker.get("recovery_holdout", [])
+                       if start <= row["step"] < state.step][-history_size:]
             history.append({"step": state.step, "loss": holdout["loss"], "top1": holdout["top1"]})
             state.tracker["recovery_holdout"] = history
-            recovered = track and recovery.passes({row["step"]: row for row in history}, start, state.step, every)
+            results = {row["step"]: row for row in history}
+            if dynamic_recovery and track:
+                decision = recovery.decision(results, start, state.step, every)
+                if decision is not None:
+                    logger.log(state.step, RECOVERY_DECISION, **decision)
+                    recovered = decision["status"] == "passed"
+                    recovery_terminal = decision["status"] != "continue"
+                    if recovery_terminal:
+                        state.tracker[RECOVERY_DECISION] = decision
+                        state.stop = True
+            elif track:
+                recovered = recovery.passes(results, start, state.step, every)
             if recovered:
                 state.tracker[COMPLETE_STEP] = state.step
                 state.stop = True
@@ -112,7 +130,7 @@ def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bo
         else:
             tr["bad"] += 1
         logger.log(state.step, "tracker", best=tr["best"], best_step=tr["best_step"], bad=tr["bad"])
-        if recovered and checkpoint.exists(run_dir, state.step) is None:
+        if (recovered or recovery_terminal) and checkpoint.exists(run_dir, state.step) is None:
             checkpoint.save(state, run_dir, keep_last=state.cfg.train.keep_last)
         if patience and tr["bad"] >= patience:
             print(f"early stop: no holdout {metric} improvement ≥ {min_delta} for {patience} evals "
@@ -139,7 +157,10 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
         if not evals:
             raise ValueError("Recovery requires a holdout loader")
         recovery = RecoveryGate(**vars(recovery))
-        if state.tracker.get(COMPLETE_STEP) == state.step:
+        decision = state.tracker.get(RECOVERY_DECISION)
+        if state.tracker.get(COMPLETE_STEP) == state.step or (
+            decision is not None and decision["offset"] == state.step - start
+        ):
             state.stop = True
     phase = start if recovery is not None else 0
     hooks = []

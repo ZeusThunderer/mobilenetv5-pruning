@@ -14,6 +14,7 @@ import math
 import os
 import shutil
 import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -30,9 +31,17 @@ from pruning_campaign import (
 from pruning_compute import ComputeBudget
 from pruning_pilot import complete_checkpoint, holdout, recovered
 
-from sparsify.train.recovery import recovery_window_passes
+from sparsify.train.recovery import (
+    RECOVERY_DECISION,
+    RECOVERY_INTERVAL,
+    RECOVERY_LOOKAHEAD,
+    recovery_window_passes,
+)
 
 MAX_BUDGET = 0.1
+INITIAL_RECOVERY_CEILING = 1250
+MAX_RECOVERY_CEILING = 2000
+RECOVERY_INTERVAL_SECONDS = 150
 
 
 class QualityStop(RuntimeError):
@@ -85,6 +94,9 @@ def train(
     recovery_min_steps: int | None = None,
     recovery_max_loss: float | None = None,
     recovery_min_top1: float | None = None,
+    recovery_max_steps: int | None = None,
+    recovery_schedule: dict | None = None,
+    before_launch: Callable[[], None] | None = None,
 ) -> Path:
     run_link(name, root)
     # A post-cut CE spike near 0.70 can recover by the 2k–3k endpoint. Keep
@@ -102,6 +114,12 @@ def train(
             recovery_max_loss=recovery_max_loss,
             recovery_min_top1=recovery_min_top1,
         )
+    if recovery_max_steps is not None:
+        options["recovery_max_steps"] = recovery_max_steps
+    if recovery_schedule is not None:
+        options["recovery_schedule"] = recovery_schedule
+    if before_launch is not None:
+        options["before_launch"] = before_launch
     return ensure_training(
         name, source, selection, step + steps, steps, **options
     ).resolve()
@@ -207,6 +225,129 @@ def effective_settings(root: Path, work: Path, state: dict) -> dict:
     return values
 
 
+def recovery_horizon(root, work, state, source, step, values, attempt, budget):
+    """Freeze a ceiling and the observations that selected it before starting a cut."""
+    setting = values["dynamic_recovery"]
+    maximum = setting["max_steps"]
+    recipe = {
+        key: values.get(key)
+        for key in ("max_loss", "min_top1", "training_lr", "extension_lr", "extension_schedule")
+    }
+    identity = {
+        "source": str(source.resolve()), "step": step, "attempt": attempt,
+        "budget": budget, "recipe": recipe, "maximum_steps": maximum,
+    }
+    path = work / "recovery_plan.json"
+    if path.is_file():
+        plan = json.loads(path.read_text())
+        ceilings = range(INITIAL_RECOVERY_CEILING, maximum + 1, RECOVERY_INTERVAL)
+        if any(plan.get(key) != value for key, value in identity.items()) or plan.get("planned_steps") not in ceilings:
+            raise RuntimeError(f"Recovery plan inputs differ at {path}")
+        return plan
+
+    cycle = state["cycle"] + 1
+    history = []
+    for number in range(max(1, cycle - 3), cycle + 1):
+        previous = root / f"cycle_{number:03d}"
+        prior_attempts = range(attempt if number == cycle else 3)
+        paths = [previous / f"attempt_{i}/result.json" for i in prior_attempts]
+        cursor_record = number == state["cycle"] and "recovery_horizon" in state
+        if number < cycle and not cursor_record:
+            paths.append(previous / "accepted.json")
+        rows = [json.loads(item.read_text()) for item in paths if item.is_file()]
+        if cursor_record:
+            rows.append(state)
+        for row in rows:
+            horizon = row.get("recovery_horizon")
+            if horizon is not None and (
+                horizon["recipe"] == recipe and budget / 2 <= row["budget"] <= budget * 2
+                and row["reason"] != "no_net_pruning"
+                and horizon["status"] in ("passed", "ceiling", "trend_stop", "plateau")
+            ):
+                history.append({
+                    "cycle": number, "attempt": horizon["attempt"], "budget": row["budget"],
+                    "steps": horizon["steps"], "planned_steps": horizon["planned_steps"],
+                    "status": horizon["status"], "censored": horizon["censored"],
+                })
+    recent = history[-3:]
+    ceiling = INITIAL_RECOVERY_CEILING if not recent else min(recent[-1]["planned_steps"], maximum)
+    comparable = [row for row in recent if row["planned_steps"] == ceiling]
+    late = [row["censored"] or (row["status"] == "passed" and row["steps"] == ceiling) for row in comparable]
+    early = [row["status"] == "passed" and row["steps"] <= ceiling - 2 * RECOVERY_INTERVAL for row in comparable]
+    reason = "initial_ceiling" if not recent else "retained_ceiling"
+    if sum(late) >= 2 and late[-1] and ceiling < maximum:
+        ceiling += RECOVERY_INTERVAL
+        reason = "two_late_or_censored_recoveries"
+    elif sum(early) >= 2 and early[-1] and ceiling > INITIAL_RECOVERY_CEILING:
+        ceiling -= RECOVERY_INTERVAL
+        reason = "two_early_recoveries"
+    plan = {**identity, "planned_steps": ceiling, "plan_reason": reason, "recent": recent}
+    record(path, plan)
+    return plan
+
+
+def terminal_recovery(run: Path, step: int) -> dict:
+    path = run / "ckpt" / f"step_{step:08d}" / "meta.json"
+    return json.loads(path.read_text())["tracker"][RECOVERY_DECISION]
+
+
+def recovery_summary(plan: dict, run: Path, step: int, reason: str) -> dict:
+    summary = {**plan, "status": reason, "run": run.name, "step": step, "steps": 0, "censored": False}
+    checkpoint = run / "ckpt" / f"step_{step:08d}"
+    if checkpoint.is_dir():
+        summary["checkpoint"] = str(checkpoint.resolve())
+    if run.name.endswith("_ext"):
+        if reason == "extension_safety_stop":
+            start = min(holdout(run, allow_past_stop=True))
+            summary.update(steps=step - start, status="safety_stop")
+        else:
+            outcome = terminal_recovery(run, step)
+            summary.update(status=outcome["status"], steps=outcome["offset"],
+                           censored=outcome["censored"], outcome=outcome)
+    return summary
+
+
+def recovery_time(plan: dict) -> int:
+    extra_intervals = (plan["planned_steps"] - RECOVERY_LOOKAHEAD) // RECOVERY_INTERVAL
+    return extra_intervals * RECOVERY_INTERVAL_SECONDS
+
+
+def pending_dynamic_acceptance(work: Path, state: dict) -> dict | None:
+    """Finish publishing a dynamic acceptance saved just before a launcher died."""
+    path = work / "accepted.json"
+    if not path.is_file():
+        return None
+    pending = json.loads(path.read_text())
+    if "recovery_horizon" not in pending or "previous_checkpoint" not in pending:
+        return None
+    chosen = Path(pending["checkpoint"]).resolve()
+    run, step = chosen.parents[1], pending["step"]
+    horizon = pending["recovery_horizon"]
+    if (
+        pending["initial"] != state["initial"] or pending["cycle"] != state["cycle"] + 1
+        or pending["previous_checkpoint"] != state["checkpoint"] or step <= state["step"]
+        or complete_checkpoint(run, step) != chosen or horizon["checkpoint"] != str(chosen)
+        or holdout(run)[step] != pending["holdout"] or compression(run, step) != pending["compression"]
+        or not acceptable(run, step, horizon["recipe"]["max_loss"], horizon["recipe"]["min_top1"])
+        or (horizon["status"] == "passed" and terminal_recovery(run, step) != horizon["outcome"])
+    ):
+        raise RuntimeError(f"Pending acceptance differs from its checkpoint or current parent at {path}")
+    return pending
+
+
+def cleanup_cycle(root: Path, chosen: Path, milestone: Path | None) -> None:
+    retained_roots = {chosen.parent}
+    if milestone is not None:
+        retained_roots.add(milestone.parent)
+    for checkpoint_root in root.glob("fast_c*/ckpt"):
+        if checkpoint_root.resolve() not in retained_roots:
+            shutil.rmtree(checkpoint_root)
+    for payload in root.glob("cycle_*/grads/fresh.pt"):
+        payload.unlink()
+    for payload in root.glob("cycle_*/attempt_*/selection.json"):
+        payload.unlink()
+
+
 def recover(
     name: str,
     root: Path,
@@ -217,6 +358,9 @@ def recover(
     *,
     moving_budget: float | None = None,
     attenuation: bool = False,
+    horizon: dict | None = None,
+    compute: ComputeBudget | None = None,
+    attempt_seconds: float = 0,
 ) -> tuple[Path | None, int, Path, str]:
     end = step + 2000
     run = RUNS / name
@@ -236,18 +380,23 @@ def recover(
             options["lr"] = values["training_lr"]
         if gate:
             options.update(gate, recovery_min_steps=1750)
+        if horizon is not None:
+            options["before_launch"] = lambda: check_launch(root, compute, attempt_seconds + recovery_time(horizon))
         endpoint = train(name, root, source, selection, step, 2000, **options)
         if gate:
             end = int(endpoint.name.removeprefix("step_"))
     except RuntimeError as exc:
         if "safety stop recorded" not in str(exc):
             raise
+        if horizon is not None:
+            end = max(holdout(run, allow_past_stop=True))
         return None, end, run, "base_safety_stop"
 
     base_ok = acceptable(run, end, values["max_loss"], values["min_top1"])
     extension = f"{name}_ext"
     extension_run = RUNS / extension
-    extension_end = end + 1000
+    extension_steps = horizon["planned_steps"] if horizon is not None else 1000
+    extension_end = end + extension_steps
     extension_ckpt = extension_run / "ckpt" / f"step_{extension_end:08d}"
     if not base_ok or extension_ckpt.exists():
         try:
@@ -255,7 +404,14 @@ def recover(
             options = {"lr": lr} if lr is not None else {}
             if gate:
                 options.update(gate, recovery_min_steps=500)
-            extended = train(extension, root, endpoint, None, end, 1000, **options)
+            if horizon is not None:
+                options["recovery_max_steps"] = extension_steps
+                options["before_launch"] = lambda: check_launch(
+                    root, compute, extension_steps // RECOVERY_INTERVAL * RECOVERY_INTERVAL_SECONDS,
+                )
+            if "extension_schedule" in values:
+                options["recovery_schedule"] = values["extension_schedule"]
+            extended = train(extension, root, endpoint, None, end, extension_steps, **options)
             if gate:
                 extension_end = int(extended.name.removeprefix("step_"))
         except RuntimeError as exc:
@@ -263,6 +419,8 @@ def recover(
                 raise
             if base_ok:
                 return endpoint, end, run, "base_accepted_after_extension_safety_stop"
+            if horizon is not None:
+                extension_end = max(holdout(extension_run, allow_past_stop=True))
             return None, extension_end, extension_run, "extension_safety_stop"
 
         if acceptable(
@@ -272,6 +430,11 @@ def recover(
             or holdout(extension_run)[extension_end]["loss"] < holdout(run)[end]["loss"]
         ):
             return extended, extension_end, extension_run, "extension_accepted"
+        if horizon is not None and not base_ok:
+            status = terminal_recovery(extension_run, extension_end)["status"]
+            if status == "passed":
+                raise RuntimeError(f"Recovery endpoint for {extension_run} failed its holdout gate")
+            return None, extension_end, extension_run, f"extension_{status}"
 
     if base_ok:
         return endpoint, end, run, "base_accepted"
@@ -288,6 +451,11 @@ def check_time(compute: ComputeBudget | None, attempt_seconds: float) -> float |
             f"below the {attempt_seconds / 3600:.2f} hour attempt allowance"
         )
     return remaining
+
+
+def check_launch(root: Path, compute: ComputeBudget | None, seconds: float) -> None:
+    check_time(compute, seconds)
+    check_resources(root)
 
 
 def replay_legacy_extension(
@@ -391,11 +559,16 @@ def replay_legacy_extension(
 def reanchor(root, work, name, state, values, compute, attempt_seconds):
     """Recover the accepted mask once and qualify one cut against matched training."""
 
-    def fixed_mask(label, source, start, steps, lr):
-        check_time(compute, attempt_seconds)
-        check_resources(root)
+    dynamic = values.get("dynamic_recovery") is not None
+
+    def fixed_mask(label, source, start, steps, lr, schedule=None):
         try:
-            return train(label, root, source, None, start, steps, lr=lr)
+            options = {"recovery_schedule": schedule} if schedule is not None else {}
+            if dynamic:
+                options["before_launch"] = lambda: check_launch(root, compute, attempt_seconds)
+            else:
+                check_launch(root, compute, attempt_seconds)
+            return train(label, root, source, None, start, steps, lr=lr, **options)
         except RuntimeError as exc:
             if "safety stop recorded" not in str(exc):
                 raise
@@ -423,19 +596,28 @@ def reanchor(root, work, name, state, values, compute, attempt_seconds):
     )
     if not same_density or not control_ok:
         raise QualityStop("Unchanged-mask control failed its density or quality check")
-    check_time(compute, attempt_seconds)
-    check_resources(root)
     budget = min(values["budget"], state.get("budget", values["budget"]))
     anchor_step = end
+    horizon = None
+    options = {}
+    if dynamic:
+        attempt = work / "attempt_3"
+        attempt.mkdir(exist_ok=True)
+        horizon = recovery_horizon(root, attempt, state, parent, anchor_step, values, 3, budget)
+        options.update(horizon=horizon, compute=compute, attempt_seconds=attempt_seconds)
+    else:
+        check_launch(root, compute, attempt_seconds)
     chosen, end, run, reason = recover(
-        name, root, parent, None, anchor_step, values, moving_budget=budget
+        name, root, parent, None, anchor_step, values, moving_budget=budget, **options
     )
+    outcome = recovery_summary(horizon, run, end, reason) if horizon is not None else None
+    outcome_field = {"recovery_horizon": outcome} if outcome is not None else {}
     if chosen is not None and compression(run, end) <= state["compression"]:
         chosen, reason = None, "no_net_pruning"
     if chosen is None:
         record(
             work / "reanchor.json",
-            {"budget": budget, "reason": reason, "passed": False},
+            {"budget": budget, "reason": reason, "passed": False, **outcome_field},
         )
         raise QualityStop(
             "One cut from the recovered parent missed quality or net compression"
@@ -451,6 +633,7 @@ def reanchor(root, work, name, state, values, compute, attempt_seconds):
             anchor_step + base_steps,
             end - anchor_step - base_steps,
             values.get("extension_lr"),
+            values.get("extension_schedule"),
         )
     reference_rows, cut_rows = holdout(RUNS / reference), holdout(run)
     steps = range(end - 500, end + 1, 250)
@@ -469,6 +652,7 @@ def reanchor(root, work, name, state, values, compute, attempt_seconds):
             "reference": reference,
             "step": end,
             "cut_run": run.name,
+            **outcome_field,
         },
     )
     if not paired:
@@ -515,13 +699,35 @@ def campaign(
         step = state["step"]
         work = root / f"cycle_{cycle:03d}"
         work.mkdir(exist_ok=True)
+        pending = pending_dynamic_acceptance(work, state)
+        if pending is not None:
+            record(cursor, pending)
+            if milestone is None:
+                milestone = twentyfold_checkpoint(root, pending)
+            cleanup_cycle(root, Path(pending["checkpoint"]), milestone)
+            state = pending
+            continue
         effective = work / "settings.json"
         values = effective_settings(root, work, state)
         mode = values.get("mode", "fixed")
+        dynamic = values.get("dynamic_recovery")
+        schedule = values.get("extension_schedule")
         if (
             mode not in ("fixed", "moving", "attenuation")
             or type(values.get("adaptive_recovery", False)) is not bool
             or (values.get("adaptive_recovery") and mode != "moving")
+            or (dynamic is not None and (
+                not values.get("adaptive_recovery") or not isinstance(dynamic, dict)
+                or set(dynamic) != {"max_steps"} or type(dynamic["max_steps"]) is not int
+                or not INITIAL_RECOVERY_CEILING <= dynamic["max_steps"] <= MAX_RECOVERY_CEILING
+                or dynamic["max_steps"] % RECOVERY_INTERVAL
+            ))
+            or (schedule is not None and (
+                not values.get("adaptive_recovery") or "extension_lr" not in values
+                or not isinstance(schedule, dict) or set(schedule) != {"decay_steps", "min_lr_ratio"}
+                or type(schedule["decay_steps"]) is not int or schedule["decay_steps"] <= 0
+                or type(schedule["min_lr_ratio"]) not in (int, float) or not 0 < schedule["min_lr_ratio"] <= 1
+            ))
             or (mode != "moving" and values["images"] not in (100000, 400000))
             or not 0 < values["budget"] <= MAX_BUDGET
             or (mode != "moving" and values["max_count"] < 1)
@@ -561,6 +767,7 @@ def campaign(
         retry_budget = controller["fallback_budget"] or values["budget"] / 2
         budgets = (values["budget"], retry_budget, retry_budget / 2)
         gradient = None
+        outcome = None
         clock = work / "compute_start.json"
         for attempt, budget in enumerate(budgets):
             attempt_work = work / f"attempt_{attempt}"
@@ -592,11 +799,17 @@ def campaign(
                         chosen, end, run, reason = replay
                         break
                 continue
+            horizon = None
+            options = {}
+            if dynamic is not None:
+                horizon = recovery_horizon(root, attempt_work, state, source, step, values, attempt, budget)
+                options.update(horizon=horizon, compute=compute, attempt_seconds=attempt_seconds)
             if compute is not None:
-                remaining = check_time(compute, attempt_seconds)
+                remaining = compute.checkpoint() if horizon is not None else check_time(compute, attempt_seconds)
                 if not clock.exists():
                     record(clock, {"remaining_seconds": remaining})
-            check_resources(root)
+            if horizon is None:
+                check_resources(root)
             selection = None
             if mode != "moving":
                 if gradient is None:
@@ -621,7 +834,9 @@ def campaign(
                 values,
                 moving_budget=budget if mode == "moving" else None,
                 attenuation=mode == "attenuation",
+                **options,
             )
+            outcome = recovery_summary(horizon, run, end, reason) if horizon is not None else None
             if (
                 chosen is not None
                 and mode == "moving"
@@ -631,7 +846,10 @@ def campaign(
                 reason = "no_net_pruning"
             if chosen is not None:
                 break
-            record(decision, {"budget": budget, "reason": reason, "run": run.name})
+            record(decision, {
+                "budget": budget, "reason": reason, "run": run.name,
+                **({"recovery_horizon": outcome} if outcome is not None else {}),
+            })
             print(f"Cycle {cycle} budget {budget:g} rejected ({reason})", flush=True)
         else:
             rescue_values = values
@@ -654,6 +872,7 @@ def campaign(
             chosen, end, run, reason, budget = reanchor(
                 root, work, name, state, rescue_values, compute, attempt_seconds
             )
+            outcome = json.loads((work / "reanchor.json").read_text()).get("recovery_horizon") if dynamic else None
         result = {
             "initial": state["initial"],
             "cycle": cycle,
@@ -670,6 +889,7 @@ def campaign(
             },
             "compression": compression(run, end),
             "holdout": holdout(run)[end],
+            **({"recovery_horizon": outcome, "previous_checkpoint": state["checkpoint"]} if outcome is not None else {}),
         }
         total = values.get("prunable_weights")
         if compute is not None and total is not None and state.get("compression"):
@@ -700,16 +920,7 @@ def campaign(
                 f"top-1 {result['holdout']['top1']:.2%}, {reason} from cut attempt {attempt + 1}"
             )
         print(summary, flush=True)
-        retained_roots = {chosen.parent}
-        if milestone is not None:
-            retained_roots.add(milestone.parent)
-        for checkpoint_root in root.glob("fast_c*/ckpt"):
-            if checkpoint_root.resolve() not in retained_roots:
-                shutil.rmtree(checkpoint_root)
-        for payload in root.glob("cycle_*/grads/fresh.pt"):
-            payload.unlink()
-        for payload in root.glob("cycle_*/attempt_*/selection.json"):
-            payload.unlink()
+        cleanup_cycle(root, chosen, milestone)
         state = result
 
 

@@ -1,5 +1,17 @@
 # Experiment log
 
+## 2026-11-24 — Single-GPU recovery horizon qualification
+
+The new 5070 Ti experiment retains the post-cut parent and exact
+constant-LR +1,000 optimizer state from cycle 42 attempt 0. The
+additional 250 steps reduced final-window mean CE from 0.69369 to
+0.69231. Last CE was 0.68976 and minimum three-check top-1 was 83.67%.
+The original gate rejected that window. The candidate did not enter the
+production cursor. A +1,250 initial ceiling, 250-step extensions and
+a history-dependent maximum up to +1,750 have been configured for
+subsequent cycles. Cycle 42 was already frozen on the prior policy.
+[Continuation measurements](/mnt/d/efficient-nn-runs/week_schedule_42/tail.json) · [Research and tuning decisions](../report.md#24-november-qualification-on-the-5070-ti)
+
 ## 2026-11-24 — Unattended weekly pruning
 
 The fixed-endpoint replay covers 31 cycles and includes time spent on

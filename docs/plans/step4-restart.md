@@ -1,5 +1,35 @@
 # Step 4 restart: measured cuts and recovery
 
+## 24 November single-GPU recovery and cadence qualification
+
+Use the 5070 Ti for training and all evaluations. Include trials in the
+168-hour ledger. Each attempt uses the original holdout gates and retains
+the last accepted production checkpoint.
+
+- [x] Pin two different post-cut parents with full constant-LR histories.
+  Parent 32 passed at +750 and +1,000 at 7.5e-6. Parent 42a0 missed
+  at all measured windows through +1,000. Preserve its +1,000 state for a
+  genuine +250 continuation and its pre-cut parent for cadence comparisons.
+- [x] Measure the constant-LR +1,250 window from the exact 42a0 endpoint.
+  Retain the preceding two measurements when scoring the new window.
+  Mean CE improved from 0.69369 to 0.69231; the 0.690 gate remained closed.
+- [ ] Run one 1,250-step linear trajectory on each parent using the same
+  mask, data and optimizer state as its constant-LR reference. Compare
+  first passing step, mean CE and minimum top-1 at +1,000. Require both
+  parents to qualify, with no later first pass and no regression in
+  either final-window metric, to replace constant LR. Score +1,250
+  separately for the horizon decision.
+- [x] Implement a production recovery ceiling that can grow or shrink
+  in 250-step increments using late passes, improving censored runs and
+  early passes. Verify the first 1,250-step cap, strict early acceptance,
+  plateau handling, historical restarts and weekly compute reservation.
+- [ ] Evaluate smaller, more frequent fresh positive-wdw cuts at matched
+  net removal before changing cadence. Keep final mask-update time,
+  growth ratio, optimizer, training data and quality gates comparable.
+- [ ] Record the selected settings and the evidence for retaining or
+  changing them. Verify the production cursor and actual optimizer or
+  prune event on the selected profile.
+
 ## 24 November unattended campaign
 
 - [x] Replay the strict holdout windows through cycle 31 and quantify

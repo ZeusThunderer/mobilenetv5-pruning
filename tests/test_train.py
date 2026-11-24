@@ -1,4 +1,5 @@
 """End-to-end loop on a tiny CNN + fake packed data (CPU, deterministic): pruning, defrost, checkpoint/resume."""
+import json
 from pathlib import Path
 
 import pytest
@@ -7,7 +8,7 @@ from torch import nn
 
 from sparsify.data.loaders import train_loader
 from sparsify.train import checkpoint
-from sparsify.train.config import load
+from sparsify.train.config import load, to_dict
 from sparsify.train.hooks import standard_hooks
 from sparsify.train.log import Logger
 from sparsify.train.loop import train
@@ -41,6 +42,18 @@ def _make(packed, run_dir):
     logger = Logger(run_dir, tensorboard=False)
     hooks = standard_hooks(state, logger, run_dir)
     return state, loader, sampler, hooks, logger
+
+
+def test_generated_json_recipe_preserves_optimizer_numbers(tmp_path):
+    base = load(ROOT / "configs/base.yaml", [*OVERRIDES, "optim.lr=1e-5",
+                "optim.eps=1e-8", "optim.warmup_steps=0"])
+    recipe = tmp_path / "recipe.json"
+    recipe.write_text(json.dumps(to_dict(base)))
+    cfg = load(recipe)
+    assert to_dict(cfg) == to_dict(base)
+    state = build_state(cfg, model=TinyNet(), num_classes=2)
+    assert state.optimizer.param_groups[0]["lr"] == 1e-5
+    assert state.optimizer.param_groups[0]["eps"] == 1e-8
 
 
 def _snapshot(state):

@@ -19,6 +19,23 @@ def aug_cfg(cfg) -> AugCfg:
 
 
 def lr_lambda(o):
+    if o.schedule == "linear_recovery":
+        anchor = getattr(o, "recovery_start_step", None)
+        duration = getattr(o, "recovery_decay_steps", None)
+        floor = o.min_lr_ratio
+        if type(anchor) is not int or anchor < 0:
+            raise ValueError("Linear recovery requires a nonnegative absolute step anchor")
+        if type(duration) is not int or duration <= 0:
+            raise ValueError("Linear recovery requires a positive decay duration")
+        if not 0 < floor <= 1:
+            raise ValueError("Linear recovery requires a minimum LR ratio in (0, 1]")
+
+        def recovery(step: int) -> float:
+            progress = min(1.0, max(0, step - anchor) / duration)
+            return 1 - (1 - floor) * progress
+
+        return recovery
+
     def f(step: int) -> float:
         if step < o.warmup_steps:
             return (step + 1) / o.warmup_steps
@@ -40,6 +57,8 @@ def apply_hparams(state) -> None:
     ld = getattr(o, "layer_decay", 1.0)
     depths = list(dict.fromkeys(g["name"].split("/", 1)[1] for g in opt.param_groups))
     f = lr_lambda(o)
+    if o.schedule == "linear_recovery" and (sch.last_epoch != state.step or state.step < o.recovery_start_step):
+        raise ValueError("Checkpoint step and scheduler position must agree at or after the recovery anchor")
     for g in opt.param_groups:
         g["lr_scale"] = ld ** (len(depths) - 1 - depths.index(g["name"].split("/", 1)[1]))
         g["initial_lr"] = o.lr * g["lr_scale"]
