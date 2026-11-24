@@ -12,10 +12,17 @@
 - [x] Verify the live transfer from the accepted cursor, reuse the
   completed in-flight cut and resume its recovery. Verify live TensorBoard
   can display its holdout while the training directory can be archived.
-- [ ] Verify the first cycle using the new adaptive recovery schedule.
+- [x] Verify the first cycle using the new adaptive recovery schedule.
+  Cycle 32 saved a qualifying +750 recovery checkpoint. Cycle 33 ran
+  the full policy, rejected its first attempt and accepted 307,413 net
+  removals on its second attempt at 1.18318×.
+- [x] Test a lower extension LR from identical weights, optimizer state
+  and mask for 1,000 steps. Both rates first passed at +750. Only
+  7.5e-6 still passed at +1,000. Cycle 34 adopted it for extensions.
 - [ ] Measure accepted weights per occupied hour on subsequent adaptive
   cycles, including retries. The controller reviews the trailing three
-  cycles and the remaining weekly allocation at each decision.
+  cycles and the remaining weekly allocation at each decision. Track
+  first passing steps and acceptance on branches using the lower LR.
 
 The [decision report](../../report.md) records thresholds, replay
 assumptions and host availability requirements.

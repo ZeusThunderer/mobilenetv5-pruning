@@ -28,6 +28,28 @@ first restart exposed a DrvFS sharing violation caused by TensorBoard's
 open event file. Verified the reader PID, retained the interrupted
 extension, relaunched from step 267000 and served its real holdout
 from a local event mirror at the same URL.
+Two fixed-horizon attempts showed passing intermediate extension windows
+and subsequent misses. A real replay of the first extension from the same
+larger cut stopped at +750. The controller verified its complete checkpoint,
+identical post-cut density, mean CE 0.68827 and minimum top-1 83.74%, then
+accepted cycle 32 (1.18173×, net 591,848) and launched cycle 33.
+Cycle 33's first cut completed its base block and the full 1,000-step
+extension. The final window averaged 0.69719 CE with minimum top-1
+83.81%. The rejection and accepted cursor were saved before the retry.
+The first diagnostic handoff hit systemd's two-start limit after earlier
+operator-initiated restarts. The main service resumed after the limit
+was reset. The recovery-LR comparison now checks the eight parent files
+by recorded inode, size and SHA-256 when the WSL service sees the same
+Windows drive under a different device number.
+Cycle 33's smaller retry passed in the base block, adding 307,413 net
+removals at 1.18318× with endpoint top-1 83.99%. The following
+diagnostic reused the archived 1.5e-5 extension from cycle 32 and
+trained 1,000 steps at 7.5e-6 from the identical parent. First pass was
++750 in both arms. Final mean CE improved from 0.69217 to 0.68588 and
+minimum top-1 from 83.45% to 83.73%. The prespecified rule passed.
+Cycle 34 loaded 7.5e-6 for future extensions and 1.5e-5 for the moving
+block. The diagnostic checkpoint was kept separate from the production
+cursor. [Paired LR result](/mnt/d/efficient-nn-runs/week_recovery_lr_32/comparison.json)
 [Replay](../scripts/replay_pruning_windows.py) · [Decision report](../report.md)
 
 ## 2026-11-23 — Qualified the moving profile and verified unattended continuation

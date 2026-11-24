@@ -2,6 +2,57 @@
 
 ## Lecture audit and the 168-hour budget
 
+### Recovery learning rate
+
+With the same pruned parent and 1,000 recovery steps, the earlier
+paired runs produced the following final three-check windows. Lowering
+AdamW's LR helped the pruned and unchanged-mask branches to a similar
+extent. The mean CE gap between the two branches was about 0.006 at both
+learning rates.
+
+| Branch | LR | Mean holdout CE | Minimum top-1 |
+| --- | ---: | ---: | ---: |
+| Pruned | 3e-5 | 0.69530 | 83.37% |
+| Pruned | 1.5e-5 | 0.68006 | 83.89% |
+| No new cut | 3e-5 | 0.68935 | 83.55% |
+| No new cut | 1.5e-5 | 0.67381 | 84.04% |
+
+The original optimizer sweep used a dense model. Over 4,000 steps,
+lowering weight decay from 0.05 to 0.01 and increasing AdamW β₂ from
+0.98 to 0.999 each moved final top-1 by at most 0.11 percentage
+points against the control. Those runs did not test recovery after a
+cut. The direct evidence for changing a recovery setting is stronger
+for LR. [Dense-model hyperparameter trials](docs/experiment-log.md#2026-11-11--step-26-hyperparameter-branches-from-baseline-scriptssweepsstep2_branchessh)
+
+The cycle-32 comparison tested 7.5e-6 against the completed 1.5e-5
+extension from the same weights, AdamW state, fixed mask, seed and
+training data position. Both arms ran the full 1,000 steps. The
+prespecified adoption rule required a passing final window, lower
+mean CE, minimum top-1 at least as high, and a first pass at least
+as early as the reference.
+[Earlier 3e-5 run](/mnt/d/efficient-nn-runs/week_moving_193k_extension/comparison.json) · [Earlier 1.5e-5 run](/mnt/d/efficient-nn-runs/week_moving_193k_tuned/comparison.json) · [Matched LR comparison](scripts/compare_recovery_lr.py)
+
+| Extension LR | First passing window | Mean CE at +1,000 | Minimum top-1 at +1,000 | Final decision |
+| --- | ---: | ---: | ---: | --- |
+| 1.5e-5 | +750 | 0.69217 | 83.45% | Failed |
+| 7.5e-6 | +750 | 0.68588 | 83.73% | Passed |
+
+Each final statistic uses the evaluations at +500, +750 and +1,000.
+The lower LR reduced mean CE by 0.00629 and raised minimum top-1 by
+0.28 percentage points. It retained a qualifying window through +1,000
+on this checkpoint. Both rates took 750 steps to the first pass.
+The candidate's final mask matched the preserved parent coordinate by
+coordinate. The reference has its original configuration and density
+logs; its final checkpoint had already rotated.
+
+Cycle 34 adopted 7.5e-6 for extra fixed-mask recovery. The four moving
+cuts and their base training use 1.5e-5. The production comparison to
+track is accepted weights per occupied hour, including rejected attempts,
+along with the fraction of extensions that qualify and the steps to their
+first passing window. The historical three-cycle rate going into cycle 34
+was 0.497M/hour. The result on one parent establishes no speedup yet.
+[Paired measurements](/mnt/d/efficient-nn-runs/week_recovery_lr_32/comparison.json) · [Holdout plot](runs/diag/week_recovery_lr32.png) · [Cycle 34 settings](/mnt/d/efficient-nn-runs/week_moving_production/cycle_034/settings.json)
+
 ### Unattended recovery policy, 24 November
 
 The historical replay through cycle 31 contains 36 attempts and 82,000
@@ -36,6 +87,33 @@ top-1 was 83.45% and the three-check mean CE exceeded 0.690. That attempt
 was rejected. There was no checkpoint at +750, so this observation adds
 zero accepted weights. Later quality after early acceptance remains a
 prospective question.
+
+When switching a running legacy cycle to the new schedule, the
+controller can reuse one complete base cut whose first extension had
+already shown a passing +500 or +750 window. It reruns only the extension,
+validates its parent and training settings, and requires an actual new
+checkpoint at the passing window with unchanged post-cut density. The
+original rejection remains recorded and the budget controller resets its
+first-attempt-success streak. A failed replay returns to the pending
+attempt without repeating the replay.
+
+The prospective replay of cycle 32's larger cut actually stopped at
++750. Its new three-point mean CE was **0.68827**, minimum top-1 **83.74%**
+and compression **1.18173×**. The production controller accepted 591,848
+net removals from the saved checkpoint and launched cycle 33 from step
+267750. Including both failed original windows, this cycle achieved
+0.39M/hour against a requirement of 1.60M/hour.
+[Cycle 32 decision](/mnt/d/efficient-nn-runs/week_moving_production/cycle_032/accepted.json) · [Prospective checkpoint](/mnt/d/efficient-nn-runs/week_moving_production/cycle_032/window_review.json)
+
+Cycle 33's first attempt missed the quality limits after the extension.
+Its retry halved the per-cut positive-wdw budget from 0.003204 to
+0.001602 and passed at the end of the base block. The last three holdouts
+averaged 0.68720 CE with minimum top-1 83.83%; endpoint top-1 was 83.99%.
+The checkpoint has 250,079,359 live weights, compression 1.18318×.
+Including the rejected branch and the handoff, the cycle removed 307,413
+net weights in 66.5 occupied minutes (0.277M/hour). At that point the
+remaining weekly target required 1.611M/hour.
+[Cycle 33 decision](/mnt/d/efficient-nn-runs/week_moving_production/cycle_033/accepted.json)
 
 The controller reviews the net rate across the last three accepted
 cycles, including time spent on rejected branches. It can raise the last

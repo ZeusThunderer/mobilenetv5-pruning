@@ -572,3 +572,80 @@ def test_adaptive_reanchor_after_exhaustion(campaign_files, monkeypatch, outcome
         assert status == 20 and after == before
     if outcome == "control":
         assert all(n != name for n, _ in calls)
+
+
+@pytest.mark.parametrize("prospective_loss", [0.685, 0.699])
+def test_upgraded_legacy_cut_needs_new_passing_checkpoint(
+    campaign_files, monkeypatch, prospective_loss
+):
+    fast, source, root, _, results, calls = campaign_files
+    seed_legacy_cursor(source, root)
+    state = json.loads((root / "accepted.json").read_text())
+    values = {"mode": "moving", "max_loss": 0.690, "min_top1": 0.835, "budget": 0.0125}
+    fast.record(root / "settings.json", {**values, "adaptive_recovery": True})
+    base = root / "fast_c008_a0"
+    parent = base / "ckpt/step_00172000"
+    parent.mkdir(parents=True)
+    fast.record(parent / "meta.json", {"step": 172000})
+    for component in ("model", "scheduler", "optimizer", "halt", "collector"):
+        (parent / f"{component}.pt").touch()
+    fast.record(
+        base / "config.json",
+        {
+            "init": {"ckpt": str(source)},
+            "prune": {"enabled": True, "budget_pos": 0.0125},
+            "defrost": {"enabled": True},
+            "train": {"steps": 2000},
+        },
+    )
+    old = root / "fast_c008_a0_ext"
+    old.mkdir()
+    fast.record(
+        old / "config.json",
+        {
+            "init": {"ckpt": str(parent)},
+            "prune": {"enabled": False},
+            "defrost": {"enabled": False},
+            "train": {"steps": 1000},
+        },
+    )
+    rows = [
+        {"kind": "holdout", "step": s, "top1": 0.84, "loss": 0.69}
+        for s in (172000, 172250, 172500)
+    ]
+    (old / "metrics.jsonl").write_text("\n".join(map(json.dumps, rows)))
+    work = root / "cycle_008"
+    attempt = work / "attempt_0"
+    attempt.mkdir(parents=True)
+    fast.record(work / "settings.json", values)
+    rejected = {"reason": "holdout_floor", "budget": 0.0125, "run": old.name}
+    fast.record(attempt / "result.json", rejected)
+    key = base.name + "_window"
+    results[key] = prospective_loss
+    original = fast.train
+
+    def train(name, root, parent, selection, start, steps, **options):
+        assert name == key and options["recovery_min_steps"] == 500
+        return original(name, root, parent, selection, start, 500)
+
+    monkeypatch.setattr(fast, "train", train)
+    monkeypatch.setattr(fast, "compression", lambda *_: 1.12)
+    if prospective_loss == 0.685:
+        fast.campaign(source, root, 8)
+        result = json.loads((root / "accepted.json").read_text())
+        assert (
+            result["reason"] == "legacy_extension_recovered"
+            and result["step"] == 172500
+        )
+        assert result["budget_controller"]["first_attempt_acceptances"] == 0
+    else:
+        for _ in range(2):
+            assert (
+                fast.replay_legacy_extension(
+                    root, work, state, values, rejected, 0, None, 0
+                )
+                is None
+            )
+        assert json.loads((root / "accepted.json").read_text()) == state
+    assert calls == [(key, parent)]
+    assert json.loads((attempt / "result.json").read_text()) == rejected

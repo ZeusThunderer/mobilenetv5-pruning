@@ -25,9 +25,10 @@ from pruning_campaign import (
     ensure_selection,
     ensure_training,
     run_link,
+    validate_training_inputs,
 )
 from pruning_compute import ComputeBudget
-from pruning_pilot import holdout, recovered
+from pruning_pilot import complete_checkpoint, holdout, recovered
 
 from sparsify.train.recovery import recovery_window_passes
 
@@ -289,6 +290,104 @@ def check_time(compute: ComputeBudget | None, attempt_seconds: float) -> float |
     return remaining
 
 
+def replay_legacy_extension(
+    root, work, state, values, rejected, attempt, compute, attempt_seconds
+):
+    """On a policy upgrade, replay one eligible saved cut's recovery before cutting again."""
+    decision = work / "window_review.json"
+    previous = json.loads(decision.read_text()) if decision.is_file() else {}
+    if previous and (previous["attempt"] != attempt or previous.get("passed") is False):
+        return None
+    name = f"fast_c{state['cycle'] + 1:03d}_a{attempt}{values.get('name_suffix', '')}"
+    if rejected["reason"] != "holdout_floor" or rejected["run"] != f"{name}_ext":
+        return None
+    start = state["step"] + 2000
+    base_run, old_extension = root / name, root / rejected["run"]
+    if not (base_run / "ckpt" / f"step_{start:08d}").is_dir():
+        return None
+    parent = complete_checkpoint(base_run, start)
+    budget = rejected["budget"]
+    validate_training_inputs(
+        base_run,
+        {
+            "init.ckpt": state["checkpoint"],
+            "prune.enabled": True,
+            "defrost.enabled": True,
+            "prune.budget_pos": budget,
+            "init.selection": None,
+            "train.steps": 2000,
+        },
+    )
+    inputs = {
+        "init.ckpt": str(parent),
+        "prune.enabled": False,
+        "defrost.enabled": False,
+        "init.selection": None,
+        "train.steps": 1000,
+    }
+    if "extension_lr" in values:
+        inputs["optim.lr"] = values["extension_lr"]
+    validate_training_inputs(old_extension, inputs)
+    limits = (values["max_loss"], values["min_top1"])
+    if not any(
+        acceptable(old_extension, start + delta, *limits) for delta in (500, 750)
+    ):
+        return None
+    record(
+        decision,
+        {"attempt": attempt, "budget": budget, "source": str(parent), "passed": None},
+    )
+    check_time(compute, attempt_seconds)
+    check_resources(root)
+    label = name + "_window"
+    try:
+        chosen = train(
+            label,
+            root,
+            parent,
+            None,
+            start,
+            1000,
+            lr=values.get("extension_lr"),
+            recovery_min_steps=500,
+            recovery_max_loss=limits[0],
+            recovery_min_top1=limits[1],
+        )
+    except RuntimeError as exc:
+        if "safety stop recorded" not in str(exc):
+            raise
+        record(
+            decision,
+            {
+                "attempt": attempt,
+                "budget": budget,
+                "passed": False,
+                "reason": "safety_stop",
+            },
+        )
+        return None
+    end = int(chosen.name.removeprefix("step_"))
+    run = root / label
+    ratio = compression(run, end)
+    passed = (
+        acceptable(run, end, *limits)
+        and ratio == compression(base_run, start)
+        and ratio > state["compression"]
+    )
+    record(
+        decision,
+        {
+            "attempt": attempt,
+            "budget": budget,
+            "source": str(parent),
+            "checkpoint": str(chosen),
+            "passed": passed,
+            "step": end,
+        },
+    )
+    return (chosen, end, run, "legacy_extension_recovered") if passed else None
+
+
 def reanchor(root, work, name, state, values, compute, attempt_seconds):
     """Recover the accepted mask once and qualify one cut against matched training."""
 
@@ -473,6 +572,25 @@ def campaign(
                     raise RuntimeError(
                         f"Recorded rejection budget differs at {attempt_work}"
                     )
+                if (
+                    mode == "moving"
+                    and not values.get("adaptive_recovery")
+                    and json.loads(settings.read_text()).get("adaptive_recovery")
+                    is True
+                ):
+                    replay = replay_legacy_extension(
+                        root,
+                        work,
+                        state,
+                        values,
+                        rejected,
+                        attempt,
+                        compute,
+                        attempt_seconds,
+                    )
+                    if replay is not None:
+                        chosen, end, run, reason = replay
+                        break
                 continue
             if compute is not None:
                 remaining = check_time(compute, attempt_seconds)
@@ -547,7 +665,7 @@ def campaign(
             "budget_controller": {
                 **controller,
                 "first_attempt_acceptances": controller["first_attempt_acceptances"] + 1
-                if attempt == 0
+                if attempt == 0 and reason != "legacy_extension_recovered"
                 else 0,
             },
             "compression": compression(run, end),
@@ -579,7 +697,7 @@ def campaign(
             summary += (
                 f", {result['net_removed']:,} net weights, {rate / 1e6:.2f}M/h"
                 f" (20x needs {required / 1e6:.2f}M/h), "
-                f"top-1 {result['holdout']['top1']:.2%}, {reason} on attempt {attempt + 1}"
+                f"top-1 {result['holdout']['top1']:.2%}, {reason} from cut attempt {attempt + 1}"
             )
         print(summary, flush=True)
         retained_roots = {chosen.parent}
