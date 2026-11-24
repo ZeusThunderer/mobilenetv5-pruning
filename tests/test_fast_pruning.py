@@ -272,6 +272,28 @@ def test_fast_campaign_compute_limit_leaves_accepted_checkpoint(campaign_files):
     assert Path(json.loads(cursor)["checkpoint"]).is_dir()
 
 
+def test_temporary_resource_wait_keeps_cursor_and_releases_compute_lease(
+    campaign_files, monkeypatch
+):
+    fast, source, root, *_ = campaign_files
+    seed_legacy_cursor(source, root)
+    before = (root / "accepted.json").read_text()
+
+    def unavailable(_):
+        raise fast.ResourceUnavailable("Less than 24 GiB free")
+
+    monkeypatch.setattr(fast, "check_resources", unavailable)
+    ledger = root / "compute.json"
+    assert (
+        fast.run_campaign(source, root, 8, compute=fast.ComputeBudget(ledger, 100))
+        == 75
+    )
+    assert json.loads((root / "status.json").read_text())["state"] == "resource_wait"
+    assert (root / "accepted.json").read_text() == before
+    with fast.ComputeBudget(ledger, 100) as budget:
+        assert budget.remaining_seconds > 0
+
+
 def test_fast_campaign_measures_net_rate_including_rejection(
     campaign_files, monkeypatch
 ):
@@ -349,6 +371,37 @@ def test_moving_campaign_keeps_a_budget_that_meets_the_observed_rate(campaign_fi
     )
 
 
+def test_adaptive_budget_reviews_weighted_time_across_three_cycles(campaign_files):
+    fast, source, root, _, _, _ = campaign_files
+    seed_legacy_cursor(source, root)
+    fast.record(
+        root / "settings.json",
+        {"mode": "moving", "adaptive_recovery": True, "budget": 0.05},
+    )
+    state = json.loads((root / "accepted.json").read_text()) | {
+        "accepted_weights_per_hour": 800000,
+        "required_weights_per_hour": 1500000,
+        "net_removed": 400000,
+        "cycle_compute_seconds": 1800,
+        "budget_controller": {"operator_budget": 0.05, "first_attempt_acceptances": 2},
+    }
+    for cycle in (5, 6):
+        d = root / f"cycle_{cycle:03}"
+        d.mkdir()
+        fast.record(
+            d / "accepted.json", {"net_removed": 800000, "cycle_compute_seconds": 1200}
+        )
+    decision = fast.effective_settings(root, root / "cycle_008", state)
+    assert decision["budget"] == state["budget"]
+    assert decision["budget_controller"]["review_rate_per_hour"] == pytest.approx(
+        2000000 * 3600 / 4200
+    )
+    state["cycle_compute_seconds"] = 3000
+    assert fast.effective_settings(root, root / "cycle_008", state)[
+        "budget"
+    ] == pytest.approx(0.01875)
+
+
 def test_attenuation_campaign_uses_audited_selection_during_recovery(
     campaign_files, monkeypatch
 ):
@@ -373,6 +426,35 @@ def test_attenuation_campaign_uses_audited_selection_during_recovery(
     assert json.loads((root / "accepted.json").read_text())["cycle"] == 1
 
 
+def test_adaptive_budget_can_increase_beyond_twentyfold_after_clean_accepts(
+    campaign_files,
+):
+    fast, source, root, *_ = campaign_files
+    seed_legacy_cursor(source, root)
+    fast.record(
+        root / "settings.json",
+        {"mode": "moving", "adaptive_recovery": True, "budget": 0.05},
+    )
+    state = json.loads((root / "accepted.json").read_text()) | {
+        "compression": 20.2,
+        "required_weights_per_hour": 0,
+        "accepted_weights_per_hour": 100000,
+        "attempt": 0,
+        "reason": "base_accepted",
+        "budget_controller": {"operator_budget": 0.05, "first_attempt_acceptances": 2},
+    }
+    for n in (5, 6):
+        d = root / f"cycle_{n:03}"
+        d.mkdir()
+        fast.record(d / "accepted.json", {"attempt": 0, "reason": "base_accepted"})
+    work = root / "cycle_008"
+    assert fast.effective_settings(root, work, state)["budget"] == pytest.approx(
+        0.01875
+    )
+    state["reason"] = "extension_accepted"
+    assert fast.effective_settings(root, work, state)["budget"] == state["budget"]
+
+
 def test_recovery_override_applies_only_after_the_cut(campaign_files, monkeypatch):
     fast, source, root, _, recoveries, _ = campaign_files
     save_settings(root / "settings.json", 0.05)
@@ -394,3 +476,99 @@ def test_recovery_override_applies_only_after_the_cut(campaign_files, monkeypatc
         json.loads((root / "accepted.json").read_text())["reason"]
         == "extension_accepted"
     )
+
+
+@pytest.mark.parametrize("extension", [False, True])
+def test_adaptive_recovery_publishes_actual_window(
+    campaign_files, monkeypatch, extension
+):
+    fast, source, root, _, results, _ = campaign_files
+    root.mkdir()
+    original = fast.train
+    calls = []
+    values = {"adaptive_recovery": True, "max_loss": 0.69, "min_top1": 0.835}
+    if extension:
+        results["cut"] = 0.695
+
+    def train(name, root, source, selection, start, steps, **options):
+        first = options["recovery_min_steps"]
+        assert options["recovery_max_loss"] == 0.69
+        assert options["recovery_min_top1"] == 0.835
+        calls.append((name, start, steps, first))
+        offset = steps if extension and name == "cut" else first
+        return original(name, root, source, selection, start, offset)
+
+    monkeypatch.setattr(fast, "train", train)
+    chosen, end, run, reason = fast.recover(
+        "cut", root, source, None, 170000, values, moving_budget=0.0045
+    )
+    assert end == (172500 if extension else 171750)
+    assert run.name == ("cut_ext" if extension else "cut")
+    assert int(chosen.name.split("_")[1]) == end
+    assert reason == ("extension_accepted" if extension else "base_accepted")
+    assert calls == [("cut", 170000, 2000, 1750)] + (
+        [("cut_ext", 172000, 1000, 500)] if extension else []
+    )
+
+
+@pytest.mark.parametrize("outcome", ["pass", "control", "paired", "cut", "upgrade"])
+def test_adaptive_reanchor_after_exhaustion(campaign_files, monkeypatch, outcome):
+    fast, source, root, _, results, calls = campaign_files
+    seed_legacy_cursor(source, root)
+    before = json.loads((root / "accepted.json").read_text())
+    values = {
+        "mode": "moving",
+        "budget": 0.05,
+        "max_loss": 0.69,
+        "min_top1": 0.835,
+        "adaptive_recovery": True,
+        "training_lr": 1.5e-5,
+    }
+    fast.record(root / "settings.json", values)
+    if outcome == "upgrade":
+        work = root / "cycle_008"
+        (work / "attempt_0").mkdir(parents=True)
+        fast.record(
+            work / "settings.json",
+            {**values, "adaptive_recovery": False, "budget": before["budget"]},
+        )
+    name = "fast_c008_reanchor"
+    for attempt in range(3):
+        results[f"fast_c008_a{attempt}"] = RuntimeError("safety stop recorded")
+    if outcome == "cut":
+        results[name] = RuntimeError("safety stop recorded")
+    if outcome == "control":
+        results[name + "_control"] = 0.695
+    if outcome == "paired":
+        results[name] = 0.68
+    original = fast.train
+
+    def train(name, root, parent, selection, start, steps, **options):
+        return original(name, root, parent, selection, start, steps)
+
+    monkeypatch.setattr(fast, "train", train)
+    monkeypatch.setattr(
+        fast, "compression", lambda run, _: 1.11 if run.name == name else 1.1
+    )
+    status = fast.run_campaign(source, root, 8)
+    after = json.loads((root / "accepted.json").read_text())
+    assert sum(n == name + "_control" for n, _ in calls) == 1
+    if outcome in ("pass", "upgrade"):
+        assert (
+            status == 0
+            and after["attempt"] == 3
+            and after["reason"] == "reanchor_base_accepted"
+        )
+        assert after["step"] == 174000 and after["budget"] == before["budget"]
+        assert (root / "cycle_008/reanchor.json").is_file()
+        if outcome == "upgrade":
+            assert not json.loads((work / "settings.json").read_text())[
+                "adaptive_recovery"
+            ]
+            assert json.loads((work / "reanchor_settings.json").read_text())[
+                "adaptive_recovery"
+            ]
+    else:
+        assert status == 20 and after == before
+    if outcome == "control":
+        assert all(n != name for n, _ in calls)

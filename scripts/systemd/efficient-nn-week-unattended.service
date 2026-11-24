@@ -1,0 +1,18 @@
+[Unit]
+Description=Resume the weekly Efficient NN pruning campaign
+StartLimitIntervalSec=2h
+StartLimitBurst=2
+
+[Service]
+Type=exec
+WorkingDirectory=%h/efficient-nn
+Environment=CUDA_VISIBLE_DEVICES=GPU-2517c6d1-5f5f-8406-5f85-b290e239c548
+ExecStart=/bin/bash scripts/pruning_week_unattended.sh
+Restart=on-failure
+RestartPreventExitStatus=20 21
+RestartSec=2min
+TimeoutStopSec=5min
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

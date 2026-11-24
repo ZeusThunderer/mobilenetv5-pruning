@@ -49,13 +49,43 @@ def main():
         "--mode", choices=("fixed", "moving", "attenuation"), default="fixed"
     )
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--first-compute-at", type=float, required=True)
+    parser.add_argument("--first-compute-at", type=float)
+    parser.add_argument(
+        "--resume-only",
+        action="store_true",
+        help="Require the existing weekly campaign and honour its stop reason",
+    )
     parser.add_argument("--prior-idle-seconds", type=float, default=0)
     args = parser.parse_args()
     root = args.out.resolve()
     ledger = root / "compute.json"
     cursor = root / "accepted.json"
-    existing = json.loads(cursor.read_text()) if cursor.exists() else None
+    existing = None
+    if args.resume_only:
+        for name in ("accepted.json", "compute.json", "settings.json", "status.json"):
+            if not (root / name).is_file():
+                print(f"Campaign resume requires {root / name}", flush=True)
+                return 21
+        status = json.loads((root / "status.json").read_text())["state"]
+        if status in ("quality_stop", "input_error", "compute_limit", "cycle_limit"):
+            print(f"Campaign already stopped: {status}", flush=True)
+            return {"quality_stop": 20, "input_error": 21}.get(status, 0)
+        if status not in ("running", "error", "resource_wait"):
+            print(f"Unknown campaign state: {status}", flush=True)
+            return 21
+        existing = json.loads(cursor.read_text())
+        if not isinstance(existing, dict) or any(
+            key not in existing for key in ("initial", "checkpoint", "cycle", "step")
+        ):
+            print("Campaign resume requires a complete accepted cursor", flush=True)
+            return 21
+        if json.loads((root / "settings.json").read_text()).get("mode") != args.mode:
+            print("Existing campaign mode differs from the service mode", flush=True)
+            return 21
+    elif cursor.exists():
+        existing = json.loads(cursor.read_text())
+    if not ledger.exists() and args.first_compute_at is None:
+        parser.error("A new ledger requires --first-compute-at")
     charged_seconds = (
         json.loads(ledger.read_text())["occupied_seconds"]
         if ledger.exists()

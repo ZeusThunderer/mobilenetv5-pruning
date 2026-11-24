@@ -387,6 +387,69 @@ def test_guard_requires_periodic_holdout(packed, tmp_path, splits, every):
         standard_hooks(s, lg, tmp_path, splits)
 
 
+def test_recovery_gate_stops_at_first_passing_window_after_resume(packed, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from sparsify.train import hooks
+
+    start = 170750
+    state, *_, logger = _make(packed, tmp_path)
+    state.cfg.train.eval_every = 250
+    state.cfg.train.ckpt_every = 2000
+    state.cfg.train.recovery = SimpleNamespace(min_steps=1000, max_loss=0.69, min_top1=0.835)
+    results = iter([0.68, 0.68, 0.701, 0.68, 0.68, 0.68])
+    monkeypatch.setattr(hooks, "evaluate", lambda *_: {"loss": next(results), "top1": 0.84, "top5": 0.96})
+    built = standard_hooks(state, logger, tmp_path, {"holdout": list}, start=start)
+    evaluation = next(hook for hook in built if hook.name == "eval")
+    periodic_checkpoint = next(hook for hook in built if hook.name == "ckpt")
+    assert not periodic_checkpoint.due(172000)
+    assert periodic_checkpoint.due(start + 2000)
+    state.step = start
+    evaluation.fn(state, track=False)
+    for offset in (250, 500, 750, 1000):
+        state.step = start + offset
+        evaluation.fn(state)
+        assert not state.stop
+        assert checkpoint.exists(tmp_path, state.step) is None
+
+    resume = checkpoint.save(state, tmp_path)
+    logger.close()
+    resumed, *_, logger = _make(packed, tmp_path)
+    resumed.cfg = state.cfg
+    checkpoint.load(resumed, resume)
+    evaluation = next(hook for hook in standard_hooks(resumed, logger, tmp_path, {"holdout": list}, start=start)
+                      if hook.name == "eval")
+    resumed.step += 250
+    evaluation.fn(resumed)
+    logger.close()
+    assert resumed.stop
+    assert checkpoint.exists(tmp_path, start + 1250) is not None
+
+
+def test_extension_recovery_can_finish_at_500_steps_with_its_initial_holdout(packed, tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from sparsify.train import hooks
+
+    start = 172500
+    state, *_, logger = _make(packed, tmp_path)
+    state.cfg.train.eval_every = 250
+    state.cfg.train.recovery = SimpleNamespace(min_steps=500, max_loss=0.69, min_top1=0.835)
+    monkeypatch.setattr(hooks, "evaluate", lambda *_: {"loss": 0.69, "top1": 0.835, "top5": 0.96})
+    evaluation = next(hook for hook in standard_hooks(state, logger, tmp_path, {"holdout": list}, start=start)
+                      if hook.name == "eval")
+    state.step = start
+    evaluation.fn(state, track=False)
+    state.step = start + 250
+    evaluation.fn(state)
+    assert not state.stop
+    state.step = start + 500
+    evaluation.fn(state)
+    logger.close()
+    assert state.stop
+    assert checkpoint.exists(tmp_path, start + 500) is not None
+
+
 def test_manual_trial_differs_only_by_selection_and_output():
     control = load(ROOT / 'configs/manual_control_164k.yaml')
     cut = load(ROOT / 'configs/manual_cut_164k.yaml')

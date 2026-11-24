@@ -1,0 +1,14 @@
+[Unit]
+Description=TensorBoard for the weekly Efficient NN pruning campaign
+
+[Service]
+Type=exec
+WorkingDirectory=%h/efficient-nn
+Environment=CUDA_VISIBLE_DEVICES=
+ExecStart=/bin/bash -c 'source scripts/env.sh && exec .venv/bin/python -u scripts/pruning_tensorboard.py --source /mnt/d/efficient-nn-runs/week_moving_production --mirror runs/.week_tensorboard --mount /mnt/d --archive-lock runs/.pruning_archive.lock --interval 15 --port 6006'
+KillMode=control-group
+Restart=on-failure
+RestartSec=30s
+
+[Install]
+WantedBy=default.target

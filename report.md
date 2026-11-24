@@ -1,8 +1,116 @@
-# MobileNetV5 pruning decision report · 20–23 November 2026
+# MobileNetV5 pruning decision report · 20–24 November 2026
 
 ## Lecture audit and the 168-hour budget
 
-**Active campaign, 23 November at 20:37 Moscow time.** The 5070 Ti has
+### Unattended recovery policy, 24 November
+
+The historical replay through cycle 31 contains 36 attempts and 82,000
+optimizer steps. Five attempts were rejected. Only cycle 21's first
+attempt missed solely because one image took one evaluation below the
+top-1 floor. The floor stays at 83.50%. The average CE limit remains
+0.690 across three evaluations, with a ceiling of 0.700 at each one.
+
+During a moving block the last mask change is at +1,125. The trainer can
+save at +1,750 if the measurements at +1,250, +1,500 and +1,750 pass.
+Otherwise it continues to +2,000. A separate recovery extension can save at
++500, +750 or +1,000 using its own evaluations and the same thresholds.
+Every published endpoint must have an actual checkpoint and a complete
+passing window. An adaptive moving block keeps the accepted parent and
+saves its endpoint, which removes the scheduled intermediate write of
+about 5 GiB at +1,000. An unexpected process death before its first
+checkpoint can require replaying that block from the accepted parent.
+
+On the recorded trajectories this would use 70,000 steps and save about
+1 h 49 min, including one avoided retry in cycle 25. That cut passed at
++1,750 and then missed the fixed +2,000 gate. The replay cannot establish
+quality or compression in later cycles after changing their parent. Even
+with the extra weights from cycle 25, the estimated historical rate of
+1.32M/hour falls short of the roughly 1.59M/hour required at deployment.
+The saved intermediate write is a separate change. Its contribution to
+net hourly throughput must be measured in production.
+
+Cycle 32 supplied a separate observation during handover. Its first cut
+still ran on the fixed schedule. The extension's +750 window averaged
+0.68784 CE with a minimum top-1 of 83.55%. At +1,000 the endpoint
+top-1 was 83.45% and the three-check mean CE exceeded 0.690. That attempt
+was rejected. There was no checkpoint at +750, so this observation adds
+zero accepted weights. Later quality after early acceptance remains a
+prospective question.
+
+The controller reviews the net rate across the last three accepted
+cycles, including time spent on rejected branches. It can raise the last
+accepted budget by 50% after two first-attempt successes when behind
+the remaining-time target. For example, going into cycle 21 the most
+recent cycle alone gave 1.35M/hour, while the last three gave 1.78M/hour
+against a 1.55M/hour requirement. The new rule would have held the cut.
+
+If all three budgets fail, the controller keeps the accepted cursor and
+trains that parent for 2,000 steps with the mask fixed. Only a parent
+with unchanged density and a passing window qualifies for one further cut.
+The candidate must gain compression, pass the absolute thresholds and
+pass three paired measurements against an unchanged-mask continuation
+from the recovered parent. The existing paired limits are +0.005 CE and
+−0.5 percentage points top-1. A failed comparison ends the campaign with
+the accepted model intact. All recovery and retry time counts against
+the same 168 hours.
+[Replay command](scripts/replay_pruning_windows.py) · [Controller](scripts/fast_pruning.py)
+
+The user unit `efficient-nn-week-unattended.service` holds the same GPU
+lock as the launch service and resumes the existing cursor and compute
+ledger. It releases the lock and waits ten minutes outside the compute
+budget if GPU memory or checkpoint space is temporarily insufficient.
+Unexpected process failures get a bounded systemd retry. A recorded
+quality stop, exhausted compute budget or invalid input is terminal.
+The first accepted 20× checkpoint remains protected during later pruning.
+Beyond 20×, two first-attempt acceptances in the base training blocks
+can trigger a larger cut while the compute allocation lasts.
+
+Windows Task Scheduler runs `Efficient NN Weekly Pruning Keepalive` as
+the current user with limited privileges. It keeps a foreground WSL client
+open while the campaign is running or waiting for resources, including
+with all project terminals closed. The task and the user unit are enabled.
+After a Windows reboot the task runs following the first Windows sign-in.
+Windows denied registration of a limited noninteractive task for this
+account (0x80070005). The test stopped at registration.
+The host must remain powered on and awake. TensorBoard also has an enabled
+user unit and listens on localhost:6006. During handover its previous
+data server held a DrvFS event file open and the interrupted-run archive
+rename failed. After closing that reader the new controller archived the
+empty extension and reloaded its completed step-267000 parent. TensorBoard
+now serves a local ext4 copy of the event files. The copy takes a shared
+lock, and archive renames take the exclusive lock. The live dashboard
+returned the extension's step-267000 holdout. Closing the browser has no
+effect on training. The campaign's status, charge and most recent
+accepted model are in `status.json`, `compute.json` and `accepted.json`.
+[Service](scripts/systemd/efficient-nn-week-unattended.service) · [Windows task](scripts/windows/register_pruning_keepalive.ps1) · [TensorBoard](http://localhost:6006/#timeseries)
+
+**Morning review, 24 November at 09:56 Moscow time.** Cycle 30 was accepted
+at **1.17617×**, with 251,569,591 weights still live. Its final holdout
+top-1 was **83.79%**, compared with 83.57% at cycle 12 and 84.30% at the
+dense start. Its final three checks averaged 0.68902 CE and reached a
+minimum top-1 of 83.53%. Cycle 31 started from this checkpoint with a
+positive wdw budget of 0.003204 per cut and LR 1.5e-5.
+
+| Accepted cycles | Net weights removed | Occupied time including retries | Net weights/hour |
+| --- | ---: | ---: | ---: |
+| 1–12, through the overnight check | 8,081,920 | 5 h 29 min | 1.47M |
+| 13–30, since the overnight check | 7,716,917 | 8 h 36 min | 0.90M |
+| 28–30, most recent three | 1,401,070 | 1 h 13 min | 1.16M |
+| 1–30, production total | 15,798,837 | 14 h 05 min | 1.12M |
+
+About 149 of the 168 occupied GPU hours remained, including the cost of
+qualification in the hours spent. Reaching 20× requires another
+236,775,118 net removals, or **1.59M/hour**. Cycles 18 and 19 each exceeded
+2.10M/hour. Cycle 21 then spent 95 minutes on three attempts. Its largest
+cut missed the minimum top-1 limit after extended recovery by one holdout
+image (83.49% versus 83.50%). Cycle 25 showed a different limit. At the
+same 2,000-step endpoint from the same parent, halving the cut budget
+lowered mean CE from 0.69246 to 0.68895, enough to pass the 0.690 ceiling.
+The observed overnight rate would require about 264 more GPU hours if it
+held. The current block continues under the existing quality limits.
+[Cycle 12](/mnt/d/efficient-nn-runs/week_moving_production/cycle_012/accepted.json) · [Cycle 30](/mnt/d/efficient-nn-runs/week_moving_production/cycle_030/accepted.json) · [Compute ledger](/mnt/d/efficient-nn-runs/week_moving_production/compute.json)
+
+**Launch check, 23 November at 20:37 Moscow time.** The 5070 Ti has
 accepted two production cycles on their first attempts, and the third
 is training from the latest checkpoint. The latest accepted model is at
 **1.11343× compression, 83.97% holdout top-1 and 0.67894 endpoint CE**.

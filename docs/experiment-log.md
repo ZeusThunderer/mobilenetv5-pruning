@@ -1,5 +1,35 @@
 # Experiment log
 
+## 2026-11-24 — Unattended weekly pruning
+
+The fixed-endpoint replay covers 31 cycles and includes time spent on
+rejected branches. Of the five rejections, one missed only because a
+single image put a holdout below the top-1 floor. Keeping all three
+quality checks and saving at the first eligible post-defrost window
+would have avoided 12,000 of 82,000 steps on these trajectories. The
+estimated time difference is 6,567 seconds. The larger cycle-25 cut
+passed at +1,750 and subsequently exceeded the CE limit at +2,000 and
++3,000. The effect on later cycles requires prospective measurement.
+
+The new policy allows a +1,750 moving endpoint and a +500 or +750
+extension endpoint in addition to the existing final windows. It counts
+retries in a three-cycle rate review. Three consecutive failed cut
+budgets trigger one unchanged-mask control and, if that control passes,
+one reanchored cut with a matched reference before promotion.
+
+Verified the compute-lease release and accepted-cursor retention on a
+resource wait, preservation of terminal states, and checkpoint restart
+semantics on CPU. The real current-user Windows task holds a foreground
+WSL process. The persistent user services are enabled for the existing
+weekly campaign and the local TensorBoard.
+During the live transfer the accepted cursor stayed at step 265000 and
+the controller reused the complete cycle-32 retry at step 267000. The
+first restart exposed a DrvFS sharing violation caused by TensorBoard's
+open event file. Verified the reader PID, retained the interrupted
+extension, relaunched from step 267000 and served its real holdout
+from a local event mirror at the same URL.
+[Replay](../scripts/replay_pruning_windows.py) · [Decision report](../report.md)
+
 ## 2026-11-23 — Qualified the moving profile and verified unattended continuation
 
 The recovered-parent 0.0045 comparison passed all three paired CE checks

@@ -19,6 +19,7 @@ from pathlib import Path
 
 from pruning_campaign import (
     RUNS,
+    ResourceUnavailable,
     check_resources,
     ensure_gradient,
     ensure_selection,
@@ -26,7 +27,9 @@ from pruning_campaign import (
     run_link,
 )
 from pruning_compute import ComputeBudget
-from pruning_pilot import holdout
+from pruning_pilot import holdout, recovered
+
+from sparsify.train.recovery import recovery_window_passes
 
 MAX_BUDGET = 0.1
 
@@ -64,14 +67,7 @@ def twentyfold_checkpoint(root: Path, accepted: dict) -> Path | None:
 
 
 def acceptable(run: Path, step: int, max_loss: float, min_top1: float) -> bool:
-    results = holdout(run)
-    steps = (step - 500, step - 250, step)
-    if any(s not in results for s in steps):
-        return False
-    window = [results[s] for s in steps]
-    return sum(row["loss"] for row in window) / len(window) <= max_loss and all(
-        row["loss"] <= 0.70 and row["top1"] >= min_top1 for row in window
-    )
+    return recovery_window_passes(holdout(run), step, max_loss, min_top1)
 
 
 def train(
@@ -85,6 +81,9 @@ def train(
     moving_budget: float | None = None,
     attenuation: bool = False,
     lr: float | None = None,
+    recovery_min_steps: int | None = None,
+    recovery_max_loss: float | None = None,
+    recovery_min_top1: float | None = None,
 ) -> Path:
     run_link(name, root)
     # A post-cut CE spike near 0.70 can recover by the 2k–3k endpoint. Keep
@@ -96,6 +95,12 @@ def train(
         options["attenuation"] = True
     if lr is not None:
         options["lr"] = lr
+    if recovery_min_steps is not None:
+        options.update(
+            recovery_min_steps=recovery_min_steps,
+            recovery_max_loss=recovery_max_loss,
+            recovery_min_top1=recovery_min_top1,
+        )
     return ensure_training(
         name, source, selection, step + steps, steps, **options
     ).resolve()
@@ -136,10 +141,39 @@ def effective_settings(root: Path, work: Path, state: dict) -> dict:
     fallback = None
     measured_rate = state.get("accepted_weights_per_hour")
     required_rate = state.get("required_weights_per_hour")
-    rate_calls_for_raise = values.get("mode", "fixed") == "fixed" or (
-        measured_rate is not None
-        and required_rate is not None
-        and measured_rate < required_rate
+    past_milestone = False
+    if values.get("adaptive_recovery") and state["cycle"] >= 3:
+        window = [state]
+        for offset in (1, 2):
+            prior = root / f"cycle_{state['cycle'] - offset:03d}" / "accepted.json"
+            if prior.is_file():
+                window.append(json.loads(prior.read_text()))
+        past_milestone = (
+            state.get("compression", 0) >= 20
+            and len(window) == 3
+            and all(
+                row.get("reason") == "base_accepted" and row.get("attempt") == 0
+                for row in window[:2]
+            )
+        )
+        if len(window) == 3 and all(
+            row.get("cycle_compute_seconds", 0) > 0
+            and row.get("net_removed") is not None
+            for row in window
+        ):
+            measured_rate = (
+                sum(row["net_removed"] for row in window)
+                * 3600
+                / sum(row["cycle_compute_seconds"] for row in window)
+            )
+    rate_calls_for_raise = (
+        values.get("mode", "fixed") == "fixed"
+        or past_milestone
+        or (
+            measured_rate is not None
+            and required_rate is not None
+            and measured_rate < required_rate
+        )
     )
     if last_budget is None:
         reason = "initial_budget"
@@ -163,6 +197,11 @@ def effective_settings(root: Path, work: Path, state: dict) -> dict:
         "reason": reason,
         "first_attempt_acceptances": streak,
         "fallback_budget": fallback,
+        **(
+            {"review_rate_per_hour": measured_rate}
+            if values.get("adaptive_recovery")
+            else {}
+        ),
     }
     return values
 
@@ -180,6 +219,12 @@ def recover(
 ) -> tuple[Path | None, int, Path, str]:
     end = step + 2000
     run = RUNS / name
+    gate = {}
+    if values.get("adaptive_recovery") and moving_budget is not None:
+        gate = {
+            "recovery_max_loss": values["max_loss"],
+            "recovery_min_top1": values["min_top1"],
+        }
     try:
         options = {}
         if attenuation:
@@ -188,7 +233,11 @@ def recover(
             options["moving_budget"] = moving_budget
         if "training_lr" in values:
             options["lr"] = values["training_lr"]
+        if gate:
+            options.update(gate, recovery_min_steps=1750)
         endpoint = train(name, root, source, selection, step, 2000, **options)
+        if gate:
+            end = int(endpoint.name.removeprefix("step_"))
     except RuntimeError as exc:
         if "safety stop recorded" not in str(exc):
             raise
@@ -203,7 +252,11 @@ def recover(
         try:
             lr = values.get("extension_lr")
             options = {"lr": lr} if lr is not None else {}
+            if gate:
+                options.update(gate, recovery_min_steps=500)
             extended = train(extension, root, endpoint, None, end, 1000, **options)
+            if gate:
+                extension_end = int(extended.name.removeprefix("step_"))
         except RuntimeError as exc:
             if "safety stop recorded" not in str(exc):
                 raise
@@ -222,6 +275,106 @@ def recover(
     if base_ok:
         return endpoint, end, run, "base_accepted"
     return None, extension_end, extension_run, "holdout_floor"
+
+
+def check_time(compute: ComputeBudget | None, attempt_seconds: float) -> float | None:
+    if compute is None:
+        return None
+    remaining = compute.checkpoint()
+    if remaining <= attempt_seconds:
+        raise ComputeStop(
+            f"{remaining / 3600:.2f} GPU hours remain, "
+            f"below the {attempt_seconds / 3600:.2f} hour attempt allowance"
+        )
+    return remaining
+
+
+def reanchor(root, work, name, state, values, compute, attempt_seconds):
+    """Recover the accepted mask once and qualify one cut against matched training."""
+
+    def fixed_mask(label, source, start, steps, lr):
+        check_time(compute, attempt_seconds)
+        check_resources(root)
+        try:
+            return train(label, root, source, None, start, steps, lr=lr)
+        except RuntimeError as exc:
+            if "safety stop recorded" not in str(exc):
+                raise
+            raise QualityStop(
+                f"Unchanged-mask branch {label} triggered a safety stop"
+            ) from exc
+
+    source, start = Path(state["checkpoint"]), state["step"]
+    control_name = f"{name}_control"
+    control_run = RUNS / control_name
+    lr = values.get("training_lr")
+    parent = fixed_mask(control_name, source, start, 2000, lr)
+    end = start + 2000
+    same_density = compression(control_run, end) == state["compression"]
+    control_ok = acceptable(control_run, end, values["max_loss"], values["min_top1"])
+    record(
+        work / "control.json",
+        {
+            "source": str(source),
+            "checkpoint": str(parent),
+            "same_density": same_density,
+            "passed": control_ok,
+            "holdout": holdout(control_run)[end],
+        },
+    )
+    if not same_density or not control_ok:
+        raise QualityStop("Unchanged-mask control failed its density or quality check")
+    check_time(compute, attempt_seconds)
+    check_resources(root)
+    budget = min(values["budget"], state.get("budget", values["budget"]))
+    anchor_step = end
+    chosen, end, run, reason = recover(
+        name, root, parent, None, anchor_step, values, moving_budget=budget
+    )
+    if chosen is not None and compression(run, end) <= state["compression"]:
+        chosen, reason = None, "no_net_pruning"
+    if chosen is None:
+        record(
+            work / "reanchor.json",
+            {"budget": budget, "reason": reason, "passed": False},
+        )
+        raise QualityStop(
+            "One cut from the recovered parent missed quality or net compression"
+        )
+    reference = f"{name}_paired"
+    base_steps = min(end - anchor_step, 2000)
+    base = fixed_mask(reference, parent, anchor_step, base_steps, lr)
+    if end > anchor_step + base_steps:
+        reference += "_ext"
+        fixed_mask(
+            reference,
+            base,
+            anchor_step + base_steps,
+            end - anchor_step - base_steps,
+            values.get("extension_lr"),
+        )
+    reference_rows, cut_rows = holdout(RUNS / reference), holdout(run)
+    steps = range(end - 500, end + 1, 250)
+    paired = all(
+        s in reference_rows
+        and s in cut_rows
+        and recovered(cut_rows[s], reference_rows[s])
+        for s in steps
+    )
+    record(
+        work / "reanchor.json",
+        {
+            "budget": budget,
+            "reason": reason,
+            "passed": paired,
+            "reference": reference,
+            "step": end,
+            "cut_run": run.name,
+        },
+    )
+    if not paired:
+        raise QualityStop("The reanchored cut missed the three paired control checks")
+    return chosen, end, run, f"reanchor_{reason}", budget
 
 
 def campaign(
@@ -268,6 +421,8 @@ def campaign(
         mode = values.get("mode", "fixed")
         if (
             mode not in ("fixed", "moving", "attenuation")
+            or type(values.get("adaptive_recovery", False)) is not bool
+            or (values.get("adaptive_recovery") and mode != "moving")
             or (mode != "moving" and values["images"] not in (100000, 400000))
             or not 0 < values["budget"] <= MAX_BUDGET
             or (mode != "moving" and values["max_count"] < 1)
@@ -320,12 +475,7 @@ def campaign(
                     )
                 continue
             if compute is not None:
-                remaining = compute.checkpoint()
-                if remaining <= attempt_seconds:
-                    raise ComputeStop(
-                        f"{remaining / 3600:.2f} GPU hours remain, "
-                        f"below the {attempt_seconds / 3600:.2f} hour attempt allowance"
-                    )
+                remaining = check_time(compute, attempt_seconds)
                 if not clock.exists():
                     record(clock, {"remaining_seconds": remaining})
             check_resources(root)
@@ -366,8 +516,25 @@ def campaign(
             record(decision, {"budget": budget, "reason": reason, "run": run.name})
             print(f"Cycle {cycle} budget {budget:g} rejected ({reason})", flush=True)
         else:
-            raise QualityStop(
-                f"Cycle {cycle} failed three budgets; accepted checkpoint retained"
+            rescue_values = values
+            if mode == "moving" and not values.get("adaptive_recovery"):
+                # An upgrade can arrive while an older cycle is training. All
+                # three frozen attempts stay intact. Only the new control and
+                # paired rescue may adopt the operator's new recovery policy.
+                rescue_policy = work / "reanchor_settings.json"
+                if rescue_policy.is_file():
+                    rescue_values = json.loads(rescue_policy.read_text())
+                elif json.loads(settings.read_text()).get("adaptive_recovery") is True:
+                    rescue_values = {**values, "adaptive_recovery": True}
+                    record(rescue_policy, rescue_values)
+            if not rescue_values.get("adaptive_recovery"):
+                raise QualityStop(
+                    f"Cycle {cycle} failed three budgets; accepted checkpoint retained"
+                )
+            attempt = len(budgets)
+            name = f"fast_c{cycle:03d}_reanchor{values.get('name_suffix', '')}"
+            chosen, end, run, reason, budget = reanchor(
+                root, work, name, state, rescue_values, compute, attempt_seconds
             )
         result = {
             "initial": state["initial"],
@@ -405,10 +572,16 @@ def campaign(
         record(cursor, result)
         if milestone is None:
             milestone = twentyfold_checkpoint(root, result)
-        print(
-            f"Accepted cycle {cycle}: {result['compression']:.5f}x at step {end}",
-            flush=True,
-        )
+        summary = f"Accepted cycle {cycle}: {result['compression']:.5f}x at step {end}"
+        rate = result.get("accepted_weights_per_hour")
+        required = result.get("required_weights_per_hour")
+        if rate is not None and required is not None:
+            summary += (
+                f", {result['net_removed']:,} net weights, {rate / 1e6:.2f}M/h"
+                f" (20x needs {required / 1e6:.2f}M/h), "
+                f"top-1 {result['holdout']['top1']:.2%}, {reason} on attempt {attempt + 1}"
+            )
+        print(summary, flush=True)
         retained_roots = {chosen.parent}
         if milestone is not None:
             retained_roots.add(milestone.parent)
@@ -455,6 +628,10 @@ def run_campaign(
             record(status, {**identity, "state": "quality_stop", "reason": str(exc)})
             print(exc, flush=True)
             return 20
+        except ResourceUnavailable as exc:
+            record(status, {**identity, "state": "resource_wait", "reason": str(exc)})
+            print(exc, flush=True)
+            return os.EX_TEMPFAIL
         except (ValueError, FileNotFoundError) as exc:
             record(status, {**identity, "state": "input_error", "reason": str(exc)})
             return 21

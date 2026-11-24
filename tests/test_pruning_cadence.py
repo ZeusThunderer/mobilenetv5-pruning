@@ -101,8 +101,57 @@ def test_week_launch_requires_the_observed_gate_and_remaining_time_rate():
     assert select_endpoint(result, 7200) is None
 
 
+@pytest.mark.parametrize(
+    ("state", "code"),
+    [
+        ("quality_stop", 20),
+        ("compute_limit", 0),
+        ("cycle_limit", 0),
+        ("input_error", 21),
+        ("unexpected", 21),
+    ],
+)
+def test_week_resume_only_honours_durable_stop(tmp_path, monkeypatch, state, code):
+    for name in ("accepted", "compute", "settings"):
+        (tmp_path / f"{name}.json").write_text("{}")
+    (tmp_path / "status.json").write_text(json.dumps({"state": state}))
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "week",
+            "--resume-only",
+            "--out",
+            str(tmp_path),
+            "--mode",
+            "moving",
+            "--comparison",
+            str(tmp_path / "unused"),
+        ],
+    )
+    assert week.main() == code
+
+
+def test_week_resume_only_requires_ledger(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "week",
+            "--resume-only",
+            "--out",
+            str(tmp_path),
+            "--comparison",
+            str(tmp_path / "unused"),
+        ],
+    )
+    assert week.main() == 21
+    assert not (tmp_path / "compute.json").exists()
+
+
+@pytest.mark.parametrize("resume_only", [False, True])
 def test_week_resume_keeps_later_cursor_and_does_not_reapply_initial_rate_gate(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, resume_only
 ):
     def endpoint(run, step):
         path = run / "ckpt" / f"step_{step:08d}"
@@ -127,10 +176,16 @@ def test_week_resume_keeps_later_cursor_and_does_not_reapply_initial_rate_gate(
             }
         )
     )
-    cursor = {"initial": str(initial), "checkpoint": str(latest), "step": 210000}
+    cursor = {
+        "initial": str(initial),
+        "checkpoint": str(latest),
+        "step": 210000,
+        "cycle": 6,
+    }
     (root / "accepted.json").write_text(json.dumps(cursor))
     (root / "settings.json").write_text('{"mode":"moving"}')
     (root / "compute.json").write_text('{"occupied_seconds": 518400}')
+    (root / "status.json").write_text('{"state":"running"}')
     monkeypatch.setattr(
         sys,
         "argv",
@@ -142,8 +197,7 @@ def test_week_resume_keeps_later_cursor_and_does_not_reapply_initial_rate_gate(
             str(root),
             "--mode",
             "moving",
-            "--first-compute-at",
-            "0",
+            *(["--resume-only"] if resume_only else ["--first-compute-at", "0"]),
         ],
     )
 

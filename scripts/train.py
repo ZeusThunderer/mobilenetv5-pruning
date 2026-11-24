@@ -40,6 +40,7 @@ def main() -> None:
         raise ValueError(f"Run {run_dir} already exists; use --resume latest or a new run name")
     run_dir.mkdir(parents=True, exist_ok=True)
     config_path = run_dir / "config.json"
+    recovery = getattr(cfg.train, "recovery", None)
     offsets = getattr(cfg.init, "selection_offsets", None)
     reserve = getattr(cfg.init, "exchange_reserve", None)
     exchange_offset = getattr(cfg.init, "exchange_offset", None)
@@ -69,7 +70,10 @@ def main() -> None:
     ):
         raise ValueError("Attenuation requires one audited cut and a valid in-training schedule")
     if a.resume and config_path.exists():
-        previous = json.loads(config_path.read_text())["init"]
+        previous_config = json.loads(config_path.read_text())
+        if previous_config["train"].get("recovery") != to_dict(recovery):
+            raise ValueError("Holdout recovery gate changed on resume")
+        previous = previous_config["init"]
         if (previous.get("selection_sha256"), previous.get("selection_offsets")) != (schedule_id, offsets):
             raise ValueError("Selection schedule changed on resume")
         if schedule_id is not None and previous.get("ckpt") != cfg.init.ckpt:
@@ -177,9 +181,10 @@ def main() -> None:
               before_step=before_step, after_backward=after_backward)
         trained_cleanly = True
     finally:
-        # An exception after a cut and before the optimizer step can leave the
-        # in-memory mask ahead of the step. Resume from the last committed state.
-        if ((trained_cleanly or (schedule is None and exchange is None and attenuation is None))
+        # A failed step can leave the mask or optimizer only partly updated.
+        # The loop handles a graceful signal by returning after a completed step.
+        save_after_error = recovery is None and schedule is None and exchange is None and attenuation is None
+        if ((trained_cleanly or save_after_error)
                 and cfg.train.save_final
                 and state.step > start and checkpoint.exists(run_dir, state.step) is None):
             checkpoint.save(state, run_dir, keep_last=cfg.train.keep_last)

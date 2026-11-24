@@ -3,6 +3,7 @@
 import argparse
 import importlib
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -243,6 +244,97 @@ def test_training_archives_same_inputs_after_interruption_before_checkpoint(
     assert (archived / "tb/old-events").read_text() == "archived"
 
 
+@pytest.mark.parametrize("staged", ["truncated", "compatible", "incompatible"])
+def test_training_handles_a_sole_staged_config(tmp_path, monkeypatch, runner, staged):
+    root = tmp_path / "campaign"
+    run = runner.run_link("cut", root)
+    source, selection = tmp_path / "parent", tmp_path / "selection.json"
+    snapshot = holdout_training_config(run, source, selection)
+    if staged == "incompatible":
+        snapshot["init"]["ckpt"] = str(tmp_path / "different_parent")
+    original = '{"init":' if staged == "truncated" else json.dumps(snapshot)
+    (run / "config.tmp").write_text(original)
+
+    def train(script, *arguments):
+        assert staged != "incompatible"
+        assert "--resume" not in arguments
+        (run / "metrics.jsonl").write_text('{"kind": "holdout", "step": 172000}\n')
+        save_checkpoint(run, 172000)
+
+    monkeypatch.setattr(runner, "run_script", train)
+    args = ("cut", source, selection, 172000, 2000)
+    if staged == "incompatible":
+        with pytest.raises(RuntimeError, match="Training inputs differ"):
+            runner.ensure_training(*args)
+        assert (run / "config.tmp").read_text() == original
+    else:
+        assert runner.ensure_training(*args).is_dir()
+        (archived,) = (root / ".interrupted").iterdir()
+        assert (archived / "config.tmp").read_text() == original
+
+
+@pytest.mark.parametrize("safety,staged", [(False, False), (True, False), (True, True)])
+def test_pre_checkpoint_retry_ignores_only_a_truncated_final_metric(tmp_path, runner, safety, staged):
+    run = tmp_path / "cut"
+    run.mkdir()
+    metrics = '{"kind": "holdout", "step": 170000}\n'
+    if safety:
+        metrics += '{"kind": "safety_stop", "step": 170250}\n'
+    metrics += '{"kind": "trai'
+    (run / "metrics.jsonl").write_text(metrics)
+    if staged:
+        (run / "ckpt/.step_00170250.tmp").mkdir(parents=True)
+
+    if safety:
+        with pytest.raises(RuntimeError, match="safety stop recorded"):
+            runner.prepare_training(run, 170000, 172000)
+        assert (run / "metrics.jsonl").read_text() == metrics
+    else:
+        assert runner.prepare_training(run, 170000, 172000) == (None, ())
+        (archived,) = (tmp_path / ".interrupted").iterdir()
+        assert (archived / "metrics.jsonl").read_text() == metrics
+
+
+@pytest.mark.parametrize("adaptive,crash", [(True, True), (True, False), (False, True)])
+def test_training_entrypoint_final_save_after_adaptive_step(tmp_path, monkeypatch, adaptive, crash):
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "scripts"))
+    entrypoint = importlib.import_module("train")
+    monkeypatch.chdir(tmp_path)
+    argv = [
+        "train", "--config", str(root / "configs/prune_moving.yaml"), "--set",
+        "init.ckpt=null", "data.eval_splits=[]", "train.eval_at_start=false",
+    ]
+    if adaptive:
+        argv.append("train.recovery={min_steps: 1750, max_loss: 0.69, min_top1: 0.835}")
+    monkeypatch.setattr(sys, "argv", argv)
+    state = SimpleNamespace(step=0, pruner=object(), collector=SimpleNamespace(reset=lambda: None))
+    monkeypatch.setattr(entrypoint, "build_state", lambda _: state)
+    monkeypatch.setattr(entrypoint.torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(entrypoint, "train_loader", lambda *_: (None, None))
+    monkeypatch.setattr(entrypoint, "standard_hooks", lambda *_, **__: [])
+    monkeypatch.setattr(entrypoint, "checkpoint", SimpleNamespace(
+        exists=lambda run, step: (run / f"ckpt/step_{step:08d}").is_dir() or None,
+        save=lambda state, run, **_: save_checkpoint(run, state.step),
+    ))
+    logger = entrypoint.Logger
+    monkeypatch.setattr(entrypoint, "Logger", lambda run: logger(run, tensorboard=False))
+
+    def train(state, *_, **__):
+        state.step = 2000 if crash else 500
+        state.stop = not crash
+        if crash:
+            raise RuntimeError("failed inside a training step")
+
+    monkeypatch.setattr(entrypoint, "train", train)
+    if crash:
+        with pytest.raises(RuntimeError, match="failed inside a training step"):
+            entrypoint.main()
+    else:
+        entrypoint.main()
+    assert (tmp_path / "runs/prune_moving/ckpt").exists() == (not adaptive or not crash)
+
+
 @pytest.mark.parametrize("stale_stop", [False, True])
 def test_training_resumes_complete_checkpoint_written_before_pointer(
     tmp_path,
@@ -291,6 +383,89 @@ def test_resume_uses_plain_checkpoint_when_evaluation_alias_exists(tmp_path, run
         None,
         ("--resume", "latest"),
     )
+
+
+@pytest.mark.parametrize("marked,passing", [(False, True), (True, True), (True, False)])
+def test_training_distinguishes_early_endpoint_from_interrupted_checkpoint(
+    tmp_path, monkeypatch, runner, marked, passing,
+):
+    run = runner.run_link("cut", tmp_path / "campaign")
+    source, selection = tmp_path / "parent", tmp_path / "selection.json"
+    config = holdout_training_config(run, source, selection)
+    config["train"]["recovery"] = {"min_steps": 1000, "max_loss": 0.69, "min_top1": 0.835}
+    (run / "config.json").write_text(json.dumps(config))
+    step = 171250
+    candidate = save_checkpoint(run, step)
+    if marked:
+        (candidate / "meta.json").write_text(json.dumps({
+            "step": step, "tracker": {"recovery_complete_step": step},
+        }))
+    (run / "metrics.jsonl").write_text("".join(
+        json.dumps({"kind": "holdout", "step": s, "loss": 0.68, "top1": 0.84 if passing else 0.83}) + "\n"
+        for s in (170750, 171000, step)
+    ))
+
+    def train(script, *args):
+        assert not marked
+        assert Path(args[args.index("--resume") + 1]).samefile(candidate)
+        save_checkpoint(run, 172000)
+
+    monkeypatch.setattr(runner, "run_script", train)
+    args = ("cut", source, selection, 172000, 2000)
+    options = {"recovery_min_steps": 1000, "recovery_max_loss": 0.69, "recovery_min_top1": 0.835}
+    if passing:
+        endpoint = runner.ensure_training(*args, **options)
+        assert endpoint == run / "ckpt" / f"step_{step if marked else 172000:08d}"
+    else:
+        with pytest.raises(RuntimeError, match="lacks a passing holdout window"):
+            runner.ensure_training(*args, **options)
+
+
+def test_training_recovers_early_checkpoint_after_exit_interrupts(tmp_path, monkeypatch, runner):
+    run = runner.run_link("cut", tmp_path / "campaign")
+    source, selection = tmp_path / "parent", tmp_path / "selection.json"
+    args = ("cut", source, selection, 172000, 2000)
+    options = {"recovery_min_steps": 1750, "recovery_max_loss": 0.69, "recovery_min_top1": 0.835}
+    step = 171750
+
+    def train(script, *arguments):
+        assert "--resume" not in arguments
+        config = holdout_training_config(run, source, selection)
+        config["train"]["recovery"] = {"min_steps": 1750, "max_loss": 0.69, "min_top1": 0.835}
+        (run / "config.json").write_text(json.dumps(config))
+        (run / "metrics.jsonl").write_text("".join(
+            json.dumps({"kind": "holdout", "step": s, "loss": 0.68, "top1": 0.84}) + "\n"
+            for s in (171250, 171500, step)
+        ))
+        endpoint = save_checkpoint(run, step)
+        (endpoint / "meta.json").write_text(json.dumps({
+            "step": step, "tracker": {"recovery_complete_step": step},
+        }))
+        raise InterruptedError("interrupted after checkpoint rename")
+
+    monkeypatch.setattr(runner, "run_script", train)
+    with pytest.raises(InterruptedError, match="after checkpoint rename"):
+        runner.ensure_training(*args, **options)
+    assert runner.ensure_training(*args, **options) == run / f"ckpt/step_{step:08d}"
+
+
+@pytest.mark.parametrize("adaptive,checkpoint_every", [(False, 1000), (True, 2000)])
+def test_moving_training_checkpoints_midway_only_in_legacy_mode(
+    tmp_path, monkeypatch, runner, adaptive, checkpoint_every,
+):
+    run = runner.run_link("moving", tmp_path / "campaign")
+    options = {"moving_budget": 0.0045}
+    if adaptive:
+        options.update(recovery_min_steps=1750, recovery_max_loss=0.69, recovery_min_top1=0.835)
+
+    def train(script, *arguments):
+        assert arguments[arguments.index("--config") + 1] == "configs/prune_moving.yaml"
+        assert f"train.ckpt_every={checkpoint_every}" in arguments
+        (run / "metrics.jsonl").write_text('{"kind": "holdout", "step": 172000}\n')
+        save_checkpoint(run, 172000)
+
+    monkeypatch.setattr(runner, "run_script", train)
+    assert runner.ensure_training("moving", tmp_path / "parent", None, 172000, 2000, **options).is_dir()
 
 
 @pytest.mark.parametrize(

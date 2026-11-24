@@ -7,6 +7,7 @@ from ..models.params import density
 from . import checkpoint
 from .evaluate import evaluate
 from .loop import Hook
+from .recovery import COMPLETE_STEP, RecoveryGate
 
 
 def prune_hook(logger):
@@ -45,7 +46,7 @@ def defrost_hook(logger):
 
 def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bool = False, patience: int = 0,
               min_delta: float = 0.0, metric: str = "top1", max_holdout_loss=None, min_holdout_top1=None,
-              guard_at_start: bool = True):
+              guard_at_start: bool = True, recovery: RecoveryGate | None = None, start: int = 0, every: int = 0):
     """Evaluate every split in `evals` (name → batches factory; the first one is the primary, normally holdout).
 
     Logs top-1/top-5/loss per split, `gap` = train10pc − holdout top-1, density. With `track=True` (periodic
@@ -54,8 +55,11 @@ def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bo
     without an improvement of `min_delta`.
     `guard_at_start=False` records finite post-cut damage without stopping before recovery; periodic safety
     limits and nonfinite-value checks remain active.
+    A recovery gate saves and stops at the first eligible passing window, including after resuming training.
     """
     assert metric in ("top1", "loss"), metric
+    if recovery is not None and (run_dir is None or "holdout" not in evals or every <= 0):
+        raise ValueError("Recovery requires a checkpoint directory, a holdout loader and a positive eval_every")
     primary = next(iter(evals))
     better = (lambda v, best: v >= best + min_delta) if metric == "top1" else (lambda v, best: v <= best - min_delta)
 
@@ -78,12 +82,24 @@ def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bo
             (max_holdout_loss is not None and holdout["loss"] > max_holdout_loss)
             or (min_holdout_top1 is not None and holdout["top1"] < min_holdout_top1)
         )
-        if holdout is not None and (invalid or ((track or guard_at_start) and exceeded)):
+        safety_stop = holdout is not None and (invalid or ((track or guard_at_start) and exceeded))
+        if safety_stop:
             state.stop = True
             logger.log(state.step, "safety_stop", loss=holdout["loss"], top1=holdout["top1"])
             print("safety stop: holdout limit crossed; checkpoint on exit", flush=True)
             if run_dir is not None and checkpoint.exists(run_dir, state.step) is None:
                 checkpoint.save(state, run_dir, keep_last=state.cfg.train.keep_last)
+        recovered = False
+        if recovery is not None and not safety_stop:
+            history = [row for row in state.tracker.get("recovery_holdout", []) if row["step"] < state.step][-2:]
+            history.append({"step": state.step, "loss": holdout["loss"], "top1": holdout["top1"]})
+            state.tracker["recovery_holdout"] = history
+            recovered = track and recovery.passes({row["step"]: row for row in history}, start, state.step, every)
+            if recovered:
+                state.tracker[COMPLETE_STEP] = state.step
+                state.stop = True
+                logger.log(state.step, "recovery_stop", loss=holdout["loss"], top1=holdout["top1"])
+                print(f"recovery complete at step {state.step}; checkpoint on exit", flush=True)
         if not track:
             return
         tr, v = state.tracker, res[primary][metric]
@@ -96,6 +112,8 @@ def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bo
         else:
             tr["bad"] += 1
         logger.log(state.step, "tracker", best=tr["best"], best_step=tr["best_step"], bad=tr["bad"])
+        if recovered and checkpoint.exists(run_dir, state.step) is None:
+            checkpoint.save(state, run_dir, keep_last=state.cfg.train.keep_last)
         if patience and tr["bad"] >= patience:
             print(f"early stop: no holdout {metric} improvement ≥ {min_delta} for {patience} evals "
                   f"(best {tr['best']:.4f} at step {tr['best_step']})", flush=True)
@@ -116,6 +134,14 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
     guarded = any(getattr(c.train, key, None) is not None for key in ("max_holdout_loss", "min_holdout_top1"))
     if guarded and (not evals or "holdout" not in evals or c.train.eval_every <= 0):
         raise ValueError("Holdout safety limits require a holdout loader and a positive eval_every")
+    recovery = getattr(c.train, "recovery", None)
+    if recovery is not None:
+        if not evals:
+            raise ValueError("Recovery requires a holdout loader")
+        recovery = RecoveryGate(**vars(recovery))
+        if state.tracker.get(COMPLETE_STEP) == state.step:
+            state.stop = True
+    phase = start if recovery is not None else 0
     hooks = []
     first_bounded_prune = None
     if state.pruner is not None:
@@ -143,6 +169,7 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
                                                   max_holdout_loss=getattr(t, "max_holdout_loss", None),
                                                   min_holdout_top1=getattr(t, "min_holdout_top1", None),
                                                   guard_at_start=getattr(t, "guard_at_start", True),
-                                                  metric=getattr(t, "track", "top1")), 0, "eval"))
-    hooks.append(Hook(c.train.ckpt_every, ckpt_hook(run_dir, c.train.keep_last), 0, "ckpt"))
+                                                  metric=getattr(t, "track", "top1"), recovery=recovery,
+                                                  start=start, every=t.eval_every), phase, "eval"))
+    hooks.append(Hook(c.train.ckpt_every, ckpt_hook(run_dir, c.train.keep_last), phase, "ckpt"))
     return hooks

@@ -6,18 +6,26 @@ holdout evaluations to pass before the next cut. Outputs are append-only and res
 """
 
 import argparse
+import fcntl
 import json
 import os
 import shutil
 import subprocess
 import sys
+from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
 
 from pruning_pilot import GPU, check_recovery, complete_checkpoint, holdout
 
+from sparsify.train.recovery import COMPLETE_STEP, RecoveryGate
+
 RUNS = Path("runs")
 MIN_FREE = 24 * 2**30
+
+
+class ResourceUnavailable(RuntimeError):
+    """The next training process must wait for GPU memory or checkpoint space."""
 
 
 def check_resources(root: Path) -> None:
@@ -34,9 +42,9 @@ def check_resources(root: Path) -> None:
         ).strip()
     )
     if free < 12 * 1024:
-        raise RuntimeError("RTX 5070 Ti has less than 12 GiB free")
+        raise ResourceUnavailable("RTX 5070 Ti has less than 12 GiB free")
     if shutil.disk_usage(root).free < MIN_FREE:
-        raise RuntimeError(f"Less than 24 GiB free at {root}")
+        raise ResourceUnavailable(f"Less than 24 GiB free at {root}")
 
 
 def run_script(path: str, *args: object) -> None:
@@ -177,9 +185,16 @@ def ensure_selection(
 
 def validate_training_inputs(run: Path, inputs: dict) -> None:
     path = run / "config.json"
+    staged = path.with_suffix(".tmp")
+    if not path.exists() and staged.is_file() and not staged.is_symlink() and set(run.iterdir()) == {staged}:
+        path = staged
     try:
         config = json.loads(path.read_text())
-    except (FileNotFoundError, json.JSONDecodeError) as exc:
+    except json.JSONDecodeError as exc:
+        if path == staged:
+            return  # Training cannot start before the staged config is renamed.
+        raise RuntimeError(f"Training inputs are unavailable at {path}") from exc
+    except FileNotFoundError as exc:
         raise RuntimeError(f"Training inputs are unavailable at {path}") from exc
     for key, expected in inputs.items():
         scope, _, field = key.partition(".")
@@ -200,25 +215,31 @@ def interruption_archive(run: Path) -> Path:
 def archive_interrupted_run(run: Path) -> None:
     target = run.resolve()
     archive = interruption_archive(run)
-    target.rename(archive)
-    target.mkdir()
+    # DrvFS refuses a directory rename while a reader has an event file open.
+    # The TensorBoard mirror holds the shared side only during its short copy.
+    with (RUNS / ".pruning_archive.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        target.rename(archive)
+        target.mkdir()
     print(f"Archived interrupted run {run} at {archive}", flush=True)
 
 
-def trim_metrics(run: Path, step: int) -> None:
-    path = run / "metrics.jsonl"
-    original = path.read_bytes()
-    lines = original.splitlines(keepends=True)
-    retained = []
+def complete_metric_lines(data: bytes):
+    lines = data.splitlines(keepends=True)
     for index, line in enumerate(lines):
         try:
             row = json.loads(line)
         except json.JSONDecodeError:
             if index != len(lines) - 1 or line.endswith(b"\n"):
                 raise
-            break  # An interrupted final write cannot have committed a checkpoint.
-        if row["step"] <= step:
-            retained.append(line)
+            break  # A terminated writer can leave a partial final row.
+        yield line, row
+
+
+def trim_metrics(run: Path, step: int) -> None:
+    path = run / "metrics.jsonl"
+    original = path.read_bytes()
+    retained = [line for line, row in complete_metric_lines(original) if row["step"] <= step]
     if retained and not retained[-1].endswith(b"\n"):
         retained[-1] += b"\n"
     updated = b"".join(retained)
@@ -232,9 +253,9 @@ def trim_metrics(run: Path, step: int) -> None:
 
 
 def prepare_training(
-    run: Path, start: int, end: int
+    run: Path, start: int, end: int, recovery: RecoveryGate | None = None,
 ) -> tuple[Path | None, tuple[str | Path, ...]]:
-    """Resume the newest complete checkpoint or archive a pre-checkpoint interruption."""
+    """Return a terminal checkpoint or prepare to resume an interrupted run."""
     checkpoint_dir = run / "ckpt"
     latest = checkpoint_dir / "latest"
     saved = sorted(
@@ -247,9 +268,15 @@ def prepare_training(
         step = int(step_name)
         checkpoint = complete_checkpoint(run, step)
         trim_metrics(run, step)
-        holdout(run)  # Safety evidence through the committed checkpoint still applies.
+        results = holdout(run)  # Safety evidence through the committed checkpoint still applies.
         if step == end:
             return checkpoint, ()
+        if recovery is not None:
+            meta = json.loads((checkpoint / "meta.json").read_text())
+            if (meta.get("tracker") or {}).get(COMPLETE_STEP) == step:
+                if not recovery.passes(results, start, step, every=250):
+                    raise RuntimeError(f"Recovery checkpoint lacks a passing holdout window at {checkpoint}")
+                return checkpoint, ()
         # The checkpoint writer renames the complete directory before updating latest.
         resume_from = (
             "latest"
@@ -260,11 +287,11 @@ def prepare_training(
     if latest.exists():
         raise RuntimeError(f"Missing checkpoint referenced by {latest}")
     if run.is_dir() and any(run.iterdir()):
-        # Retain legacy stop evidence unless a partial save shows the stop was interrupted.
-        if (run / "metrics.jsonl").is_file() and not any(
-            checkpoint_dir.glob(".step_*.tmp")
+        metrics = run / "metrics.jsonl"
+        if metrics.is_file() and any(
+            row["kind"] == "safety_stop" for _, row in complete_metric_lines(metrics.read_bytes())
         ):
-            holdout(run)
+            raise RuntimeError(f"{run}: safety stop recorded")
         archive_interrupted_run(run)
     return None, ()
 
@@ -280,7 +307,11 @@ def ensure_training(
     moving_budget: float | None = None,
     attenuation: bool = False,
     lr: float | None = None,
+    recovery_min_steps: int | None = None,
+    recovery_max_loss: float | None = None,
+    recovery_min_top1: float | None = None,
 ) -> Path:
+    """Run to the configured endpoint or the first committed passing recovery window."""
     run = RUNS / name
     options = {
         "run": name,
@@ -293,6 +324,12 @@ def ensure_training(
         "train.max_holdout_loss": max_recovery_loss,
         "train.min_holdout_top1": 0.82,
     }
+    recovery = None
+    if any(value is not None for value in (recovery_min_steps, recovery_max_loss, recovery_min_top1)):
+        recovery = RecoveryGate(recovery_min_steps, recovery_max_loss, recovery_min_top1)
+        if recovery.min_steps > steps:
+            raise ValueError("Recovery minimum exceeds the training interval")
+        options["train.recovery"] = asdict(recovery)
     config = "configs/restart_control.yaml"
     if moving_budget is not None:
         if selection is not None or steps != 2000 or attenuation:
@@ -300,7 +337,8 @@ def ensure_training(
                 "Moving-mask recovery requires a 2000-step unmodified source"
             )
         config = "configs/prune_moving.yaml"
-        options["train.ckpt_every"] = 1000
+        if recovery is None:
+            options["train.ckpt_every"] = 1000
         options["prune.budget_pos"] = moving_budget
     if attenuation:
         if selection is None or steps != 2000:
@@ -324,10 +362,11 @@ def ensure_training(
                 "init.ckpt": str(source),
                 "init.damage": None,
                 "init.selection_offsets": None,
+                "train.recovery": None,
                 **options,
             },
         )
-    finished, resume = prepare_training(run, end - steps, end)
+    finished, resume = prepare_training(run, end - steps, end, recovery)
     if finished is not None:
         return finished
     run_script(
@@ -344,6 +383,11 @@ def ensure_training(
         ),
     )
     holdout(run)
+    if recovery is not None:
+        finished, _ = prepare_training(run, end - steps, end, recovery)
+        if finished is None:
+            raise RuntimeError(f"Training exited before a recovery checkpoint or step {end} at {run}")
+        return finished
     return complete_checkpoint(run, end)
 
 

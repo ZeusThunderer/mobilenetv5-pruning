@@ -1,5 +1,25 @@
 # Step 4 restart: measured cuts and recovery
 
+## 24 November unattended campaign
+
+- [x] Replay the strict holdout windows through cycle 31 and quantify
+  one-image misses, saved steps and the remaining pace deficit.
+- [x] Verify early checkpoint identity, restoration after interruption,
+  the rolling rate decision, and a bounded unchanged-mask recovery after
+  three rejected budgets. Preserve the accepted checkpoint on failure.
+- [x] Enable the persistent training and TensorBoard units and the
+  current-user Windows task that holds WSL open after the terminal closes.
+- [x] Verify the live transfer from the accepted cursor, reuse the
+  completed in-flight cut and resume its recovery. Verify live TensorBoard
+  can display its holdout while the training directory can be archived.
+- [ ] Verify the first cycle using the new adaptive recovery schedule.
+- [ ] Measure accepted weights per occupied hour on subsequent adaptive
+  cycles, including retries. The controller reviews the trailing three
+  cycles and the remaining weekly allocation at each decision.
+
+The [decision report](../../report.md) records thresholds, replay
+assumptions and host availability requirements.
+
 ## 23 November execution checklist
 
 The first sections record the comparison and launch that preceded the cycle-9
