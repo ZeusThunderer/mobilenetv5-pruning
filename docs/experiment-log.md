@@ -27,6 +27,26 @@ CE 0.68859 and minimum top-1 83.69% over three checks. The weekly
 service reused that endpoint as the source of the fresh moving-mask
 attempt. [Recovery decision](/mnt/d/efficient-nn-runs/week_moving_production/cycle_050/control_extension.json) · [Attempt source and budget](/mnt/d/efficient-nn-runs/week_moving_production/cycle_050/attempt_3/recovery_plan.json)
 
+The reanchored cut finished at step 315250 with 816,556 net removals
+and mean holdout CE 0.68780. One of three paired CE gaps reached
++0.005394 against the +0.005 per-check limit. The campaign stopped
+at 06:44 Moscow time with cycle 49 retained. Cycle 50 used 3.61
+occupied hours, bringing the rate over cycles 46–50 to 0.415M
+accepted weights/h. [Pace report](../report.md#25-november-pace-after-the-cycle-50-decision) · [Paired decision](/mnt/d/efficient-nn-runs/week_moving_production/cycle_050/reanchor.json)
+
+At 11:37 Moscow time the enabled weekly service resumed with automatic
+handling of ordinary quality rejections. It selected the passing fixed-mask
+control from step 315250 (mean CE 0.68357, minimum top-1 83.90%) and
+launched a four-cut block with budget 0.002280697 per cut and LR 1.5e-5.
+The complete control lineage leads back to the cycle-49 accepted mask.
+The rejected 816,556 weights remain excluded from progress. Each further
+retry uses the same half budget for this cycle and a later control
+trajectory. [Retry plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_050/retry_001/plan.json) · [Controller and acceptance criteria](../report.md#leaving-the-weekly-run-unattended)
+
+The first new cut at step 315500 masked 216,214 positive weights after
+250 fresh gradient steps. Its summed wdw was 0.002280695. Production
+uses the 5070 Ti and the same weekly ledger. [Branch metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c050_reanchor_movingweek_r001/metrics.jsonl)
+
 ## 2026-11-24 — Single-GPU recovery horizon qualification
 
 The new 5070 Ti experiment retains the post-cut parent and exact

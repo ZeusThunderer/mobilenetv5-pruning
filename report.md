@@ -1,5 +1,66 @@
 # MobileNetV5 pruning decision report · 20–25 November 2026
 
+## 25 November pace after the cycle-50 decision
+
+At the 06:44 Moscow stop, cycle 49 was
+the last accepted model at **1.22341×**, with 241,856,479 live weights
+and endpoint holdout top-1 **83.80%**. The weekly ledger had charged
+35.38 of 168 hours. Reaching 20× requires 227,062,006 further net
+removals in 132.62 occupied hours, or **1.712M/h**.
+
+| Period | Net removals retained | Occupied hours | Million weights/hour |
+|---|---:|---:|---:|
+| Cycles 43–45, before the one-use recovery change | 907,230 | 1.45 | 0.624 |
+| Cycles 46–49, four accepted first attempts | 2,333,745 | 2.02 | 1.155 |
+| Cycle 50, including its retries, recovery and paired control | 0 | 3.61 | 0 |
+| Cycles 46–50 combined | 2,333,745 | 5.63 | **0.415** |
+
+Hours come from differences in the campaign compute ledger at the
+boundaries shown. This includes work charged between production cycles
+and excludes idle time. The successful stretch coincided with larger
+cuts. Cycle 49 needed the regular extension to +1,250 to retain 819,073
+net removals. Its mean CE fell from 0.69083 at +1,000 to 0.68923.
+The separate one-use extension rule did not trigger. The different
+budgets and parents prevent an attribution of the hourly change to
+the recovery rule alone. [Accepted removals over occupied time](runs/diag/week_pace_after_cycle_50.png) · [Weekly ledger](/mnt/d/efficient-nn-runs/week_moving_production/compute.json)
+
+The final cycle-50 candidate removed 816,556 net weights after defrost.
+Its three-check mean CE was 0.68780 and minimum top-1 was 83.75%,
+passing the absolute gate. The CE gaps versus the unchanged-mask
+control were +0.00391, **+0.00539** and +0.00340. Only the middle
+check exceeded the per-check +0.005 limit. All three paired top-1
+checks passed. The candidate therefore contributed zero accepted
+removals. Even crediting it hypothetically would bring cycles 46–50
+to only 0.560M/h. The paired decision closed this candidate. Its control
+had a mean CE of 0.68357 and the same 241,856,479 live weights as the
+accepted model. [Paired decision](/mnt/d/efficient-nn-runs/week_moving_production/cycle_050/reanchor.json) · [Cut holdout](/mnt/d/efficient-nn-runs/week_moving_production/fast_c050_reanchor_movingweek_ext/metrics.jsonl) · [Control holdout](/mnt/d/efficient-nn-runs/week_moving_production/fast_c050_reanchor_movingweek_paired_ext/metrics.jsonl)
+
+### Leaving the weekly run unattended
+
+The former controller returned exit 20 after this ordinary paired rejection.
+The service treats exit 20 as terminal. At 11:37 Moscow time on 25 November
+the existing weekly service resumed with automatic recovery enabled. It reused
+the qualified unchanged-mask control at step 315250. It selected a fresh
+four-cut block at a positive wdw budget of 0.002280697 per cut, half the
+failed budget. The data stream advances from that control. Each new rescue
+cut still needs real net removal, the original absolute window, and all three
+matched comparisons. [Durable retry decision](/mnt/d/efficient-nn-runs/week_moving_production/cycle_050/retry_001/plan.json) · [Training metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c050_reanchor_movingweek_r001/metrics.jsonl)
+
+At 11:46 Moscow time the new branch recorded its first prune event
+at step 315500. Its 250 fresh gradient steps selected **216,214 positive
+weights** with summed wdw 0.002280695. This is a gross cut before defrost
+and qualification. [Live TensorBoard](http://localhost:6006/#timeseries)
+
+- [x] Preserve the rejected comparison, its accepted parent and the 168-hour compute ledger.
+- [x] Persist each retry before launch. After another rejection, use a later control with the accepted mask. If it misses the absolute gate, continue fixed-mask recovery at LR 7.5e−6 in blocks of up to 1,250 steps, checking from +500. Only a qualifying control can seed the next cut.
+- [x] Check the service and the Windows keepalive task. The service is enabled, user lingering is enabled, and Windows has disabled automatic sleep and hibernation on AC. The interactive Windows task can keep WSL alive with the session locked. It requires a user sign-in after a Windows reboot.
+- [ ] Measure accepted net removals per occupied hour over the next complete cycles, including every rejected branch and control. Until a cut qualifies the accepted cursor remains at cycle 49.
+
+Hard safety failures on the unchanged mask and inconsistent checkpoint provenance
+stop training. A temporary resource shortage releases the GPU lock and retries
+after ten minutes. The known host-memory allocation failure on checkpoint load
+uses this same temporary-failure path. The weekly ledger bounds new work.
+
 ## 25 November resumption on the 5070 Ti
 
 The last accepted model is cycle 49 at 1.22341× and 83.80% holdout
@@ -8,8 +69,8 @@ control exceeded the mean-CE limit of 0.690. Continuing the saved control
 at LR 7.5e-6 brought it within the quality gate at the original density
 after 750 more steps. Its final three evaluations averaged 0.68859 CE with minimum
 top-1 83.69%. The weekly service loaded this checkpoint at step 312500
-for a fresh four-cut pruning block at LR 1.5e-5. Acceptance remains
-subject to its own holdout window and a matched control.
+for a fresh four-cut pruning block at LR 1.5e-5. The candidate passed
+its absolute holdout window before the paired control comparison.
 [Control recovery](/mnt/d/efficient-nn-runs/week_moving_production/cycle_050/control_extension.json) · [Pruning attempt](/mnt/d/efficient-nn-runs/week_moving_production/fast_c050_reanchor_movingweek/metrics.jsonl)
 
 ## Lecture audit and the 168-hour budget

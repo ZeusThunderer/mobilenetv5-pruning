@@ -149,7 +149,7 @@ def test_week_resume_only_requires_ledger(tmp_path, monkeypatch):
     assert not (tmp_path / "compute.json").exists()
 
 
-@pytest.mark.parametrize("resume_only", [False, True, "requested_control_extension"])
+@pytest.mark.parametrize("resume_only", [False, True, "requested_control_extension", "rejected_pair"])
 def test_week_resume_keeps_later_cursor_and_does_not_reapply_initial_rate_gate(
     tmp_path, monkeypatch, resume_only
 ):
@@ -198,6 +198,20 @@ def test_week_resume_keeps_later_cursor_and_does_not_reapply_initial_rate_gate(
         }))
         (work / "control_extension_request.json").write_text(json.dumps({
             "source": str(latest), "control_checkpoint": str(base), "max_steps": 1250,
+        }))
+    if resume_only == "rejected_pair":
+        (root / "status.json").write_text(json.dumps({
+            "state": "quality_stop", "reason": "The reanchored cut missed the three paired control checks",
+        }))
+        (root / "settings.json").write_text(json.dumps({
+            "mode": "moving", "adaptive_recovery": True, "dynamic_recovery": {"max_steps": 1250},
+            "extension_lr": 7.5e-6, "unattended_quality_recovery": True,
+        }))
+        work = root / "cycle_007"
+        work.mkdir()
+        (work / "control.json").write_text(json.dumps({"source": str(latest), "same_density": True}))
+        (work / "reanchor.json").write_text(json.dumps({
+            "passed": False, "reference": "cut_paired", "cut_run": "cut", "step": 214000,
         }))
     monkeypatch.setattr(
         sys,

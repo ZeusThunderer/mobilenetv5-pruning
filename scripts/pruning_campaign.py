@@ -54,7 +54,12 @@ def check_resources(root: Path) -> None:
 
 
 def run_script(path: str, *args: object) -> None:
-    subprocess.run([sys.executable, "-u", path, *map(str, args)], check=True)
+    try:
+        subprocess.run([sys.executable, "-u", path, *map(str, args)], check=True)
+    except subprocess.CalledProcessError as exc:
+        if path == "scripts/train.py" and exc.returncode == os.EX_TEMPFAIL:
+            raise ResourceUnavailable("Insufficient host memory for checkpoint loading") from exc
+        raise
 
 
 def run_link(name: str, root: Path) -> Path:

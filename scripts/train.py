@@ -7,9 +7,12 @@
         --set run=br_wd001 optim.weight_decay=0.01 train.steps=4000
 """
 import argparse
+import errno
 import hashlib
 import json
+import os
 import resource
+import sys
 from pathlib import Path
 
 import torch
@@ -25,6 +28,16 @@ from sparsify.train.hooks import standard_hooks
 from sparsify.train.log import Logger
 from sparsify.train.loop import Hook, train
 from sparsify.train.state import aug_cfg, build_state
+
+
+def load_training_checkpoint(state, path, *, branch=False):
+    try:
+        checkpoint.load(state, path, branch=branch)
+    except OSError as exc:
+        if exc.errno != errno.ENOMEM:
+            raise
+        print(f"Insufficient host memory to load checkpoint {path}: {exc}", file=sys.stderr, flush=True)
+        raise SystemExit(os.EX_TEMPFAIL) from exc
 
 
 def main() -> None:
@@ -106,9 +119,9 @@ def main() -> None:
     resume_path = None
     if a.resume:
         resume_path = checkpoint.resolve(run_dir, a.resume)
-        checkpoint.load(state, resume_path)
+        load_training_checkpoint(state, resume_path)
     elif init:
-        checkpoint.load(state, init, branch=True)
+        load_training_checkpoint(state, init, branch=True)
         logger.log(state.step, "init", ckpt=str(init))
     if not a.resume and getattr(cfg.prune, "fresh_window", False):
         if state.pruner is None or state.collector is None:

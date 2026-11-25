@@ -1,14 +1,45 @@
 """A failed paired gate must stop the campaign before another cut is selected."""
 
 import argparse
+import errno
 import importlib
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+
+
+def test_checkpoint_load_memory_shortage_waits_but_corruption_surfaces(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    trainer = importlib.import_module("train")
+    campaign = importlib.import_module("pruning_campaign")
+
+    def fail_load(*args, **kwargs):
+        raise OSError(errno.ENOMEM, "Cannot allocate memory")
+
+    monkeypatch.setattr(trainer.checkpoint, "load", fail_load)
+    with pytest.raises(SystemExit) as stopped:
+        trainer.load_training_checkpoint(None, tmp_path, branch=True)
+    assert stopped.value.code == os.EX_TEMPFAIL
+
+    def fail_child(command, **kwargs):
+        raise subprocess.CalledProcessError(stopped.value.code, command)
+
+    monkeypatch.setattr(campaign.subprocess, "run", fail_child)
+    with pytest.raises(campaign.ResourceUnavailable, match="checkpoint"):
+        campaign.run_script("scripts/train.py")
+
+    def corrupt(*args, **kwargs):
+        raise OSError(errno.EIO, "Input/output error")
+
+    monkeypatch.setattr(trainer.checkpoint, "load", corrupt)
+    with pytest.raises(OSError, match="Input/output error"):
+        trainer.load_training_checkpoint(None, tmp_path)
 
 
 def test_campaign_stops_before_next_cut_after_failed_gate(tmp_path, monkeypatch):

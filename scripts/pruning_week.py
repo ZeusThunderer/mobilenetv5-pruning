@@ -6,7 +6,7 @@ import math
 import time
 from pathlib import Path
 
-from fast_pruning import record, run_campaign
+from fast_pruning import record, run_campaign, unattended_recovery_enabled
 from pruning_compute import ComputeBudget
 from pruning_pilot import complete_checkpoint, holdout
 
@@ -68,6 +68,32 @@ def requested_control_extension(root, stop, cursor):
     )
 
 
+def recoverable_quality_stop(root, reason, cursor):
+    """Admit an existing ordinary rejection only when it belongs to this cursor."""
+    if not unattended_recovery_enabled(json.loads((root / "settings.json").read_text())):
+        return False
+    if not isinstance(cursor, dict) or type(cursor.get("cycle")) is not int or not cursor.get("checkpoint"):
+        return False
+    work = root / f"cycle_{cursor['cycle'] + 1:03d}"
+    try:
+        control = json.loads((work / "control.json").read_text())
+        if control.get("source") != cursor["checkpoint"] or control.get("same_density") is not True:
+            return False
+        if reason == "Unchanged-mask control failed its density or quality check":
+            return control.get("passed") is False
+        if reason == "Unchanged-mask control extension failed its density or quality check":
+            extension = json.loads((work / "control_extension.json").read_text())
+            return extension.get("passed") is False and extension.get("same_density") is True
+        decision = json.loads((work / "reanchor.json").read_text())
+        if decision.get("passed") is not False:
+            return False
+        if reason == "The reanchored cut missed the three paired control checks":
+            return bool(decision.get("reference") and decision.get("cut_run") and decision.get("step"))
+        return reason == "One cut from the recovered parent missed quality or net compression" and not decision.get("reference")
+    except (FileNotFoundError, json.JSONDecodeError):
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--comparison", type=Path, required=True)
@@ -94,14 +120,16 @@ def main():
                 return 21
         stop = json.loads((root / "status.json").read_text())
         status = stop["state"]
-        authorized = status == "quality_stop" and requested_control_extension(root, stop, json.loads(cursor.read_text()))
+        existing = json.loads(cursor.read_text())
+        authorized = status == "quality_stop" and (
+            requested_control_extension(root, stop, existing) or recoverable_quality_stop(root, stop.get("reason"), existing)
+        )
         if not authorized and status in ("quality_stop", "input_error", "compute_limit", "cycle_limit"):
             print(f"Campaign already stopped: {status}", flush=True)
             return {"quality_stop": 20, "input_error": 21}.get(status, 0)
         if not authorized and status not in ("running", "error", "resource_wait"):
             print(f"Unknown campaign state: {status}", flush=True)
             return 21
-        existing = json.loads(cursor.read_text())
         if not isinstance(existing, dict) or any(
             key not in existing for key in ("initial", "checkpoint", "cycle", "step")
         ):

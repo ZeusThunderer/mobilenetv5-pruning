@@ -81,14 +81,40 @@ def simulate_training(case, monkeypatch, *, failure=None):
             end = 312500
             if failure == "extension_density":
                 ratio = 2.50001
-            elif failure == "extension_window":
+            elif failure in ("extension_window", "multiple_refreshes"):
                 end, losses = 313000, (0.701, 0.681, 0.681)
+        elif failure == "multiple_refreshes" and label.startswith(name + "_r"):
+            if label == name + "_r001_refresh":
+                assert parent == root / (name + "_control_ext") / "ckpt/step_00313000"
+                losses = (0.694, 0.695, 0.694)
+            elif label == name + "_r002_refresh":
+                assert parent == root / (name + "_r001_refresh") / "ckpt/step_00314250"
+            else:
+                assert parent == root / (name + "_r002_refresh") / "ckpt/step_00315500"
+                if not label.endswith("_paired"):
+                    assert options["moving_budget"] == .002
+                    ratio = 2.52
+            if label.endswith("_refresh"):
+                assert options["lr"] == 7.5e-6 and options["recovery_max_steps"] == steps == 1250
+        elif "_r00" in label:
+            if "_r001" in label:
+                assert parent == root / (name + "_paired") / "ckpt/step_00314500"
+            elif "_r002" in label:
+                assert parent == root / (name + "_r001_paired") / "ckpt/step_00316500"
+            assert selection is None and start >= 314500
+            if label.endswith("_paired"):
+                losses = (0.670, 0.670, 0.670) if failure == "two_pairs" and "_r001" in label else losses
+            else:
+                assert options["moving_budget"] == 0.002
+                ratio = 2.52
         else:
             assert parent == root / (name + "_control_ext") / "ckpt/step_00312500"
             assert start == 312500 and selection is None
             if label == name:
                 ratio = 2.52
-            elif failure == "paired":
+            elif failure == "paired_density":
+                ratio = 2.50001
+            elif failure in ("paired", "two_pairs"):
                 losses = (0.674, 0.674, 0.674)
         checkpoint = run / "ckpt" / f"step_{end:08d}"
         if checkpoint.is_dir():
@@ -134,6 +160,89 @@ def simulate_training(case, monkeypatch, *, failure=None):
     monkeypatch.setattr(fast, "run_link", run_link)
     monkeypatch.setattr(fast, "ensure_training", ensure_training)
     return launches
+
+
+def test_unattended_uses_new_fixed_mask_parents_and_resumes_without_replaying_failures(
+    reanchor_case, monkeypatch,
+):
+    fast, root, work, source, _, state, values = reanchor_case
+    fast.record(root / "settings.json", {**values, "unattended_quality_recovery": True})
+    launches = simulate_training(reanchor_case, monkeypatch, failure="two_pairs")
+    write_record = fast.record
+    compute = fast.ComputeBudget(root / "compute.json", 168 * 3600)
+
+    def interrupt_after_retry_plan(path, value):
+        write_record(path, value)
+        if path == work / "retry.json" and value["round"] == 2:
+            raise InterruptedError("after choosing the second new parent")
+
+    with monkeypatch.context() as context:
+        context.setattr(fast, "record", interrupt_after_retry_plan)
+        with pytest.raises(InterruptedError):
+            fast.run_campaign(source, root, 50, compute=compute)
+    assert json.loads((root / "accepted.json").read_text()) == state
+    assert len(launches) == 6
+    assert fast.run_campaign(source, root, 50, compute=compute) == 0
+    assert len(launches) == len(set(launches)) == 8
+    accepted = json.loads((root / "accepted.json").read_text())
+    assert accepted["step"] == 318500 and accepted["cycle"] == 50 and accepted["budget"] == .002
+    assert accepted["retry_round"] == 2
+    assert accepted["previous_checkpoint"] == str(source)
+    assert accepted["recovery_horizon"]["checkpoint"] == accepted["checkpoint"]
+    assert not json.loads((work / "reanchor.json").read_text())["passed"]
+    assert json.loads((work / "retry_002/reanchor.json").read_text())["passed"]
+
+
+def test_unattended_advances_control_until_quality_recovers_before_trying_a_cut(reanchor_case, monkeypatch):
+    fast, root, work, source, name, _, values = reanchor_case
+    fast.record(root / "settings.json", {**values, "unattended_quality_recovery": True})
+    launches = simulate_training(reanchor_case, monkeypatch, failure="multiple_refreshes")
+    assert fast.run_campaign(source, root, 50, compute=fast.ComputeBudget(root / "compute.json", 168 * 3600)) == 0
+    assert launches == [name + phase for phase in (
+        "_control", "_control_ext", "_r001_refresh", "_r002_refresh", "_r002", "_r002_paired",
+    )]
+    assert json.loads((work / "retry.json").read_text())["round"] == 2
+    assert json.loads((root / "accepted.json").read_text())["step"] == 317500
+
+
+@pytest.mark.parametrize("failure", ["base_safety", "extension_density", "extension_safety", "base_provenance"])
+def test_unattended_does_not_retry_unsafe_or_changed_controls(reanchor_case, monkeypatch, failure):
+    fast, root, work, source, _, state, values = reanchor_case
+    fast.record(root / "settings.json", {**values, "unattended_quality_recovery": True})
+    simulate_training(reanchor_case, monkeypatch, failure=failure)
+    assert fast.run_campaign(source, root, 50, compute=fast.ComputeBudget(root / "compute.json", 168 * 3600)) == 20
+    assert json.loads((root / "accepted.json").read_text()) == state
+    assert not (work / "retry.json").exists()
+
+
+def test_unattended_passing_pair_must_keep_the_reference_mask(reanchor_case, monkeypatch):
+    fast, root, work, source, _, state, values = reanchor_case
+    fast.record(root / "settings.json", {**values, "unattended_quality_recovery": True})
+    simulate_training(reanchor_case, monkeypatch, failure="paired_density")
+    assert fast.run_campaign(source, root, 50, compute=fast.ComputeBudget(root / "compute.json", 168 * 3600)) == 21
+    assert json.loads((root / "accepted.json").read_text()) == state
+    assert not (work / "retry.json").exists()
+
+
+def test_unattended_retry_honours_remaining_compute_before_a_new_launch(reanchor_case, monkeypatch):
+    fast, root, work, source, _, state, values = reanchor_case
+    fast.record(root / "settings.json", {**values, "unattended_quality_recovery": True})
+    launches = simulate_training(reanchor_case, monkeypatch, failure="paired")
+    write_record = fast.record
+
+    def persist_retry_then_interrupt(path, value):
+        write_record(path, value)
+        if path == work / "retry.json":
+            raise InterruptedError("retry was saved")
+
+    with monkeypatch.context() as context:
+        context.setattr(fast, "record", persist_retry_then_interrupt)
+        with pytest.raises(InterruptedError):
+            fast.run_campaign(source, root, 50, compute=fast.ComputeBudget(root / "compute.json", 3600))
+    assert fast.run_campaign(source, root, 50, compute=fast.ComputeBudget(root / "compute.json", 0)) == 0
+    assert json.loads((root / "status.json").read_text())["state"] == "compute_limit"
+    assert json.loads((root / "accepted.json").read_text()) == state
+    assert len(launches) == 4
 
 
 def request_extension(case, **changes):

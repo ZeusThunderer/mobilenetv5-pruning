@@ -48,6 +48,15 @@ class QualityStop(RuntimeError):
     """Every budget in the cycle failed its holdout checks."""
 
 
+class RejectedCut(QualityStop):
+    """The accepted mask can continue from this unchanged-mask trajectory."""
+
+    def __init__(self, reason, control, *, advance):
+        super().__init__(reason)
+        self.control = control
+        self.advance = advance
+
+
 class ComputeStop(RuntimeError):
     """The remaining allocation cannot cover another attempt."""
 
@@ -597,7 +606,7 @@ def replay_legacy_extension(
 
 
 def reanchor(root, work, name, state, values, compute, attempt_seconds):
-    """Recover the accepted mask once and qualify one cut against matched training."""
+    """Qualify rescue cuts against matched training from an unchanged-mask parent."""
 
     dynamic = values.get("dynamic_recovery") is not None
 
@@ -617,6 +626,22 @@ def reanchor(root, work, name, state, values, compute, attempt_seconds):
                 f"Unchanged-mask branch {label} triggered a safety stop"
             ) from exc
 
+    unattended = values.get("unattended_quality_recovery") is True
+    retry_path = work / "retry.json"
+    if unattended and retry_path.is_file():
+        return retry_reanchor(root, work, name, state, values, compute, attempt_seconds, fixed_mask)
+    try:
+        parent, step = reanchor_control(work, name, state, values, fixed_mask)
+        result = qualify_reanchor_cut(root, work, name, state, values, compute, attempt_seconds, fixed_mask, parent, step)
+        return result, work
+    except RejectedCut as rejection:
+        if not unattended:
+            raise
+        save_retry(work, state, values, 1, rejection)
+    return retry_reanchor(root, work, name, state, values, compute, attempt_seconds, fixed_mask)
+
+
+def reanchor_control(work, name, state, values, fixed_mask):
     source, start = Path(state["checkpoint"]), state["step"]
     control_name = f"{name}_control"
     control_run = RUNS / control_name
@@ -638,7 +663,8 @@ def reanchor(root, work, name, state, values, compute, attempt_seconds):
     extension_request = work / "control_extension_request.json"
     if not same_density or (
         not control_ok and (
-            not dynamic or "extension_lr" not in values or not extension_request.is_file()
+            not values.get("dynamic_recovery") or "extension_lr" not in values
+            or not (extension_request.is_file() or values.get("unattended_quality_recovery"))
         )
     ):
         raise QualityStop("Unchanged-mask control failed its density or quality check")
@@ -649,6 +675,8 @@ def reanchor(root, work, name, state, values, compute, attempt_seconds):
             "control_checkpoint": str(parent),
             "max_steps": extension_steps,
         }
+        if not extension_request.is_file() and values.get("unattended_quality_recovery"):
+            record(extension_request, expected)
         try:
             request = json.loads(extension_request.read_text())
         except json.JSONDecodeError as exc:
@@ -692,13 +720,18 @@ def reanchor(root, work, name, state, values, compute, attempt_seconds):
             "same_density": same_density, "passed": same_density and control_ok,
             "holdout": holdout(extension_run)[end],
         })
-        if not same_density or not control_ok:
+        if not same_density:
             raise QualityStop("Unchanged-mask control extension failed its density or quality check")
+        if not control_ok:
+            raise RejectedCut("Unchanged-mask control extension failed its density or quality check", parent, advance=True)
+    return parent, end
+
+
+def qualify_reanchor_cut(root, work, name, state, values, compute, attempt_seconds, fixed_mask, parent, anchor_step):
     budget = min(values["budget"], state.get("budget", values["budget"]))
-    anchor_step = end
     horizon = None
     options = {}
-    if dynamic:
+    if values.get("dynamic_recovery"):
         attempt = work / "attempt_3"
         attempt.mkdir(exist_ok=True)
         horizon = recovery_horizon(root, attempt, state, parent, anchor_step, values, 3, budget)
@@ -717,15 +750,16 @@ def reanchor(root, work, name, state, values, compute, attempt_seconds):
             work / "reanchor.json",
             {"budget": budget, "reason": reason, "passed": False, **outcome_field},
         )
-        raise QualityStop(
-            "One cut from the recovered parent missed quality or net compression"
+        raise RejectedCut(
+            "One cut from the recovered parent missed quality or net compression", parent, advance=True
         )
     reference = f"{name}_paired"
     base_steps = min(end - anchor_step, 2000)
-    base = fixed_mask(reference, parent, anchor_step, base_steps, lr)
+    base = fixed_mask(reference, parent, anchor_step, base_steps, values.get("training_lr"))
+    control = base
     if end > anchor_step + base_steps:
         reference += "_ext"
-        fixed_mask(
+        control = fixed_mask(
             reference,
             base,
             anchor_step + base_steps,
@@ -735,6 +769,12 @@ def reanchor(root, work, name, state, values, compute, attempt_seconds):
         )
     reference_rows, cut_rows = holdout(RUNS / reference), holdout(run)
     steps = range(end - 500, end + 1, 250)
+    if values.get("unattended_quality_recovery"):
+        if verify_control_anchor(root, state, control) != end:
+            raise ValueError(f"Paired branches reached different steps at {work}")
+        for rows in (reference_rows, cut_rows):
+            if any(s not in rows or not all(math.isfinite(rows[s][key]) for key in ("loss", "top1")) for s in steps):
+                raise ValueError(f"Missing or nonfinite paired comparison at {work}")
     paired = all(
         s in reference_rows
         and s in cut_rows
@@ -754,8 +794,107 @@ def reanchor(root, work, name, state, values, compute, attempt_seconds):
         },
     )
     if not paired:
-        raise QualityStop("The reanchored cut missed the three paired control checks")
+        raise RejectedCut("The reanchored cut missed the three paired control checks", control, advance=False)
     return chosen, end, run, f"reanchor_{reason}", budget
+
+
+def unattended_recovery_enabled(settings):
+    enabled = settings.get("unattended_quality_recovery", False)
+    if type(enabled) is not bool or enabled and (
+        settings.get("mode") != "moving" or not settings.get("adaptive_recovery")
+        or not settings.get("dynamic_recovery") or not settings.get("extension_lr")
+    ):
+        raise ValueError("Unattended quality recovery requires moving cuts and bounded fixed-mask recovery")
+    return enabled
+
+
+def save_retry(work, state, values, number, rejection):
+    """Publish the next trajectory before retiring any superseded checkpoints."""
+    plan = {
+        "round": number, "accepted": state["checkpoint"], "control": str(rejection.control.resolve()),
+        "advance": rejection.advance, "reason": str(rejection),
+        "budget": min(values["budget"], state.get("budget", values["budget"])) / 2,
+    }
+    directory = work / f"retry_{number:03d}"
+    directory.mkdir(exist_ok=True)
+    path = directory / "plan.json"
+    if path.exists() and json.loads(path.read_text()) != plan:
+        raise ValueError(f"Conflicting retry plan at {path}")
+    record(path, plan)
+    record(work / "retry.json", plan)
+    print(f"Retry {number} after {rejection}. Control {plan['control']}, cut budget {plan['budget']:g}", flush=True)
+
+
+def verify_control_anchor(root, state, checkpoint):
+    """Verify the complete tip and its fixed-mask lineage back to the accepted model."""
+    accepted = Path(state["checkpoint"]).resolve()
+    tip = checkpoint.resolve()
+    step = int(tip.name.removeprefix("step_"))
+    if step <= state["step"] or complete_checkpoint(tip.parents[1], step) != tip:
+        raise ValueError(f"Invalid retry checkpoint at {tip}")
+    if compression(tip.parents[1], step) != state["compression"]:
+        raise ValueError(f"Retry control changed the accepted density at {tip}")
+    current, current_step = tip, step
+    while current != accepted:
+        run = current.parents[1]
+        if run.parent != root.resolve() or current.parent.name != "ckpt":
+            raise ValueError(f"Retry control falls outside the campaign at {current}")
+        validate_training_inputs(run, {
+            "prune.enabled": False, "defrost.enabled": False,
+            "init.damage": None, "init.selection": None, "init.selection_offsets": None,
+            "init.attenuation_steps": None, "init.exchange_reserve": None,
+        })
+        cfg = json.loads((run / "config.json").read_text())
+        current = Path(cfg["init"]["ckpt"]).resolve()
+        parent_step = state["step"] if current == accepted else int(current.name.removeprefix("step_"))
+        if not state["step"] <= parent_step < current_step:
+            raise ValueError(f"Retry control has an invalid training step at {current}")
+        current_step = parent_step
+    return step
+
+
+def retry_reanchor(root, work, name, state, values, compute, attempt_seconds, fixed_mask):
+    while True:
+        plan = json.loads((work / "retry.json").read_text())
+        number = plan["round"]
+        if type(number) is not int or number < 1:
+            raise ValueError(f"Invalid retry round at {work}")
+        directory = work / f"retry_{number:03d}"
+        if (plan["accepted"] != state["checkpoint"]
+            or json.loads((directory / "plan.json").read_text()) != plan
+            or plan["budget"] != min(values["budget"], state.get("budget", values["budget"])) / 2):
+            raise ValueError(f"Retry plan differs from the accepted cycle at {directory}")
+        parent = Path(plan["control"])
+        step = verify_control_anchor(root, state, parent)
+        # Keep the input of the current round, its outputs and the accepted cursor.
+        # Completed rounds retain all metrics and plans for audit.
+        for old in root.glob(f"{name}_r*/ckpt"):
+            index, _, phase = old.parent.name.removeprefix(f"{name}_r").partition("_")
+            if (index.isdecimal() and int(index) < number and phase in ("", "ext", "paired", "paired_ext", "refresh")
+                and old != parent.parent and not old.is_symlink() and not old.parent.is_symlink()):
+                shutil.rmtree(old)
+        label = f"{name}_r{number:03d}"
+        if plan["advance"] or not acceptable(parent.parents[1], step, values["max_loss"], values["min_top1"]):
+            parent = fixed_mask(
+                label + "_refresh", parent, step, 1250, values["extension_lr"],
+                recovery_min_steps=500, recovery_max_loss=values["max_loss"],
+                recovery_min_top1=values["min_top1"], recovery_max_steps=1250,
+            )
+            step = verify_control_anchor(root, state, parent)
+            if not acceptable(parent.parents[1], step, values["max_loss"], values["min_top1"]):
+                save_retry(work, state, values, number + 1, RejectedCut(
+                    "The unchanged mask needs further recovery on later training data", parent, advance=True,
+                ))
+                continue
+        try:
+            result = qualify_reanchor_cut(
+                root, directory, label, state, {**values, "budget": plan["budget"]},
+                compute, attempt_seconds, fixed_mask, parent, step,
+            )
+        except RejectedCut as rejection:
+            save_retry(work, state, values, number + 1, rejection)
+            continue
+        return result, directory
 
 
 def campaign(
@@ -868,6 +1007,7 @@ def campaign(
         budgets = (values["budget"], retry_budget, retry_budget / 2)
         gradient = None
         outcome = None
+        retry_round = None
         clock = work / "compute_start.json"
         for attempt, budget in enumerate(budgets):
             attempt_work = work / f"attempt_{attempt}"
@@ -969,10 +1109,16 @@ def campaign(
                 )
             attempt = len(budgets)
             name = f"fast_c{cycle:03d}_reanchor{values.get('name_suffix', '')}"
-            chosen, end, run, reason, budget = reanchor(
+            unattended = unattended_recovery_enabled(json.loads(settings.read_text()))
+            rescue_values = {**rescue_values, "unattended_quality_recovery": unattended}
+            if unattended_recovery_enabled(rescue_values) and compute is None:
+                raise ValueError("Unattended quality recovery requires a compute ledger")
+            (chosen, end, run, reason, budget), decision_work = reanchor(
                 root, work, name, state, rescue_values, compute, attempt_seconds
             )
-            outcome = json.loads((work / "reanchor.json").read_text()).get("recovery_horizon") if dynamic else None
+            if decision_work != work:
+                retry_round = json.loads((decision_work / "plan.json").read_text())["round"]
+            outcome = json.loads((decision_work / "reanchor.json").read_text()).get("recovery_horizon") if dynamic else None
         result = {
             "initial": state["initial"],
             "cycle": cycle,
@@ -981,6 +1127,7 @@ def campaign(
             "budget": budget,
             "attempt": attempt,
             "reason": reason,
+            **({"retry_round": retry_round} if retry_round is not None else {}),
             "budget_controller": {
                 **controller,
                 "first_attempt_acceptances": controller["first_attempt_acceptances"] + 1
