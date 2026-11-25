@@ -1,6 +1,9 @@
 # Course materials (lectures, transcripts, slides) — local only
 starters/
 
+# Local project memory and handoffs
+/memory/
+
 # Datasets and experiment outputs
 data/*
 !data/.gitkeep
