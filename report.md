@@ -1,4 +1,16 @@
-# MobileNetV5 pruning decision report · 20–24 November 2026
+# MobileNetV5 pruning decision report · 20–25 November 2026
+
+## 25 November resumption on the 5070 Ti
+
+The last accepted model is cycle 49 at 1.22341× and 83.80% holdout
+top-1. Cycle 50 stopped when its three cut attempts and the unchanged-mask
+control exceeded the mean-CE limit of 0.690. Continuing the saved control
+at LR 7.5e-6 brought it within the quality gate at the original density
+after 750 more steps. Its final three evaluations averaged 0.68859 CE with minimum
+top-1 83.69%. The weekly service loaded this checkpoint at step 312500
+for a fresh four-cut pruning block at LR 1.5e-5. Acceptance remains
+subject to its own holdout window and a matched control.
+[Control recovery](/mnt/d/efficient-nn-runs/week_moving_production/cycle_050/control_extension.json) · [Pruning attempt](/mnt/d/efficient-nn-runs/week_moving_production/fast_c050_reanchor_movingweek/metrics.jsonl)
 
 ## Lecture audit and the 168-hour budget
 

@@ -22,6 +22,11 @@ The first loader stopped before an optimizer step with host error
 GPU lock, archived the interrupted initialization and successfully
 loaded the same model and optimizer at step 311750.
 
+After 750 additional steps the control passed at step 312500 with mean
+CE 0.68859 and minimum top-1 83.69% over three checks. The weekly
+service reused that endpoint as the source of the fresh moving-mask
+attempt. [Recovery decision](/mnt/d/efficient-nn-runs/week_moving_production/cycle_050/control_extension.json) · [Attempt source and budget](/mnt/d/efficient-nn-runs/week_moving_production/cycle_050/attempt_3/recovery_plan.json)
+
 ## 2026-11-24 — Single-GPU recovery horizon qualification
 
 The new 5070 Ti experiment retains the post-cut parent and exact
