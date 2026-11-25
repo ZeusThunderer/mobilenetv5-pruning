@@ -1,5 +1,70 @@
 # MobileNetV5 pruning decision report · 20–25 November 2026
 
+## 25 November throughput review at 12:42 Moscow time
+
+Cycle 49 remained the accepted model at **1.22341×** and **83.80%** holdout
+top-1. The ledger left 131.58 occupied hours for 227,062,006 more net
+removals to reach 20×, requiring **1.726M accepted weights/hour**.
+The table uses changes in accepted live weights and differences in the
+weekly ledger, including retries and controls. The cycle-50 figures are
+an in-progress snapshot. [Accepted cursor](/mnt/d/efficient-nn-runs/week_moving_production/accepted.json) · [Weekly ledger](/mnt/d/efficient-nn-runs/week_moving_production/compute.json)
+
+| Period | Accepted net removals | Occupied hours | Million accepted weights/hour |
+|---|---:|---:|---:|
+| Cycles 38–41 | 3,201,268 | 1.78 | 1.794 |
+| Cycles 46–49 | 2,333,745 | 2.02 | 1.155 |
+| Cycle 50 through 12:42 | 0 | 4.65 | 0 |
+| Cycles 46–50 through 12:42 | 2,333,745 | 6.67 | 0.350 |
+
+All four cycles in 38–41 passed on their first attempts at the same
+0.690 mean-CE and 83.50% top-1 limits. Their endpoint top-1 ranged
+from 83.64% to 84.29%. Their parents were less sparse. This demonstrates
+the faster rate over four cycles on this machine. Sustaining it at the
+present density is still open. The entire weekly allocation through
+this review averaged 0.725M accepted weights/hour from the
+prequalification parent. [Cycle 38](/mnt/d/efficient-nn-runs/week_moving_production/cycle_038/accepted.json) · [Cycle 41](/mnt/d/efficient-nn-runs/week_moving_production/cycle_041/accepted.json)
+
+**What costs time.** On the original cycle-50 parent, halving the cut
+budget twice reduced the net removals from 817,122 to 431,533 to
+221,620. After the same 2,000 base steps and 1,000 additional steps,
+mean CE was 0.69374, 0.69160 and 0.69122 respectively. The two
+smaller attempts together took about 74 minutes from configuration
+write to rejection. On cycle 42 the third, smaller cut did pass, so
+there is a measured cost to unconditionally skipping it.
+[Cycle-50 attempts](/mnt/d/efficient-nn-runs/week_moving_production/cycle_050/attempt_2/result.json) · [Cycle-42 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_042/accepted.json)
+
+The latest rescue cut retained 432,175 net removals after defrost.
+At the end of 2,000 steps, mean CE was 0.69700 on the cut and
+0.69512 on its unchanged-mask control. All three direct comparisons
+passed with CE gaps of +0.00068, +0.00243 and +0.00254. Both
+branches missed the absolute gate. After 750 more steps at LR 7.5e−6,
+the cut passed its absolute gate with mean CE 0.68772 and minimum top-1
+83.65%. The matched comparison at that later endpoint was pending at
+12:42. [Cut](/mnt/d/efficient-nn-runs/week_moving_production/fast_c050_reanchor_movingweek_r001/metrics.jsonl) · [Unchanged-mask control](/mnt/d/efficient-nn-runs/week_moving_production/fast_c050_reanchor_movingweek_r001_paired/metrics.jsonl) · [Cut recovery](/mnt/d/efficient-nn-runs/week_moving_production/fast_c050_reanchor_movingweek_r001_ext/metrics.jsonl)
+
+For this cut size the weekly target allows **15.0 minutes per accepted
+block**. At batch size 64 and the observed warm throughput of about
+163 images/s, training 2,750 steps on each of the cut and control
+already takes about **36 minutes**, before holdout, loading and saving.
+The paired recovery procedure is appropriate for a disputed cut. A
+campaign that needs it routinely at this cut size falls behind even
+if every such candidate passes.
+
+**Next comparison.** Six of the seven accepted cycles 43–49 needed
+the lower-LR extension. Test moving the LR change from +2,000 to
++1,250, the first scheduled holdout after the last defrost at +1,125.
+Use one saved +1,250 prefix for both cut arms, with identical weights,
+mask, optimizer and data position. Use the same recorded +1,250 holdout
+for both arms. Keep the cut budget, the 250-step holdout grid and the
+existing three-measurement gates. Each paired comparison needs an
+unchanged-mask control on that arm's LR schedule. Compare time to a
+qualifying checkpoint and accepted net removals per occupied hour.
+If the earlier switch looks faster
+on one parent, verify it on another before changing routine runs.
+Cycle 49's 819,073 accepted removals would need 28.5 minutes at
+the current target rate. Its measured 33.0 minutes provide a concrete
+comparison for a cut of that size. [Cycle 49](/mnt/d/efficient-nn-runs/week_moving_production/cycle_049/accepted.json)
+
 ## 25 November pace after the cycle-50 decision
 
 At the 06:44 Moscow stop, cycle 49 was
