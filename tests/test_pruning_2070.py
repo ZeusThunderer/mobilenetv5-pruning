@@ -143,6 +143,22 @@ def test_benchmark_retries_only_cuda_oom_and_stops_at_smallest_microbatch():
     assert attempts == [(16, 2), (8, 2), (4, 2)]
 
 
+def test_single_loader_benchmark_retreats_if_primary_stops_reporting(tmp_path, monkeypatch):
+    path = tmp_path / "metrics.jsonl"
+    path.touch()
+    modified = path.stat().st_mtime
+    monkeypatch.setattr(worker.time, "time", lambda: modified + worker.PRIMARY_STALL_SECONDS + 1)
+    assert worker.primary_stalled({"metrics": str(path)})
+    calls = []
+
+    def attempt(batch, loaders):
+        calls.append((batch, loaders))
+        return {"status": "primary_slowdown"}
+
+    assert worker.benchmark(attempt, workers=1) == "diagnostics_only"
+    assert calls == [(16, 1)]
+
+
 def test_gpu_worker_lock_refuses_a_second_owner(tmp_path):
     path = tmp_path / "worker.lock"
     with worker.worker_lock(path), pytest.raises(RuntimeError, match="already active"), worker.worker_lock(path):

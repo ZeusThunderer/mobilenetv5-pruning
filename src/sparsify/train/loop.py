@@ -121,6 +121,8 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                     found_inf = scaler._found_inf_per_device(state.optimizer)
                     if not any(bool(flag) for flag in found_inf.values()):
                         break
+                    if not bool(torch.isfinite(step_loss)):
+                        raise FloatingPointError(f"FP16 forward pass produced non-finite loss at step {state.step + 1}")
                     scaler.step(state.optimizer)  # GradScaler skips the update when it found a nonfinite gradient.
                     scaler.update()
                     scale = scaler.get_scale()

@@ -31,10 +31,30 @@ recipe was fixed and tested through the trainer entry point; the second launch w
 5070 Ti baseline, then benchmarks and conditionally compares 7.5e-6 and 3.75e-6 on the same parent.
 The second GPU's results are advisory and its time is tracked separately.
 
+During the overlapping retry on D:, the first post-cut 5070 Ti evaluation took **142.1 seconds**,
+versus about **16 seconds** when warm, and the D: mount briefly returned ENOMEM. The 2070 was
+still loading its checkpoint. Stopping the auxiliary service restored main training to
+**165–166 images/s**. The one-loader follow-up on the WSL filesystem also slowed a primary
+holdout evaluation during staging, to **95.8 seconds**. It was stopped before a training
+measurement. Full-state staging from D: is the shared cost present in both attempts; lowering
+the loader count cannot remove it. Until that cost can be avoided, use the 2070 for diagnostics
+with model weights only. The worker now checks primary progress during staging as well as
+during training.
+
+Model-only FP16 evaluation on the 2070 finished its pass over 10,000 holdout images in
+195.2 seconds but produced non-finite CE and chance-level top-1. It is invalid even for
+screening this checkpoint. The FP16 evaluator now aborts on the first non-finite batch.
+The FP32 fallback was stopped when the primary holdout stalled again. The primary
+evaluation finished in **133.7 seconds**. Auxiliary FP32 quality and throughput remain
+unmeasured for this checkpoint.
+Keep concurrent 2070 work off while the current 5070 Ti campaign is active. Use FP32
+diagnostics in a separate slot when needed.
+
 - [x] Enable the profile and study for future cycles without altering the frozen cycle 68 inputs.
 - [x] Record cycle 67 and generate the baseline progress plot.
 - [ ] Verify the first combined run at the LR switch and at acceptance or rejection.
-- [ ] Record RTX 2070 throughput, peak memory and impact on the RTX 5070 Ti.
+- [x] Measure the cost of concurrent preparation on the RTX 2070 and withdraw it after primary slowdowns.
+- [ ] Obtain a finite 2070 FP32 diagnostic in a separate slot if it is still useful.
 - [ ] Compare two consecutive two-hour throughput reviews with the rate needed for 20×. Continue
   beyond 20× if reached while the weekly budget remains.
 

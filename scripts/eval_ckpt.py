@@ -6,6 +6,7 @@ Official val is the final test: report it, never tune on it. Results → <ckpt>/
 """
 import argparse
 import json
+import math
 import time
 from pathlib import Path
 
@@ -37,27 +38,37 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=10)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--no-compile", action="store_true")
+    ap.add_argument("--precision", choices=("bf16", "fp16", "fp32"), default="bf16")
     a = ap.parse_args()
 
     ck = Path(a.ckpt)
-    run_cfg = json.loads((ck.parents[1] / "config.json").read_text())
-    size = a.size or run_cfg["aug"]["img_size"]
-    crop = a.crop_pct if a.crop_pct is not None else run_cfg["aug"]["eval_crop_pct"]
+    aug = {}
+    if a.size is None or a.crop_pct is None:
+        aug = json.loads((ck.parents[1] / "config.json").read_text())["aug"]
+    size = a.size if a.size is not None else aug["img_size"]
+    crop = a.crop_pct if a.crop_pct is not None else aug["eval_crop_pct"]
 
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
     model = build_model(pretrained=False, grad_checkpointing=False)
-    model.load_state_dict(torch.load(ck / "model.pt", map_location="cpu", weights_only=True))
+    model.load_state_dict(torch.load(ck / "model.pt", map_location="cpu", weights_only=True, mmap=True))
     model = model.to(a.device).to(memory_format=torch.channels_last).eval()
     sp = density(prunable(model))
     fwd = model if a.no_compile else torch.compile(model)
-    autotune_headroom(4.0, a.device)
+    if not a.no_compile:
+        autotune_headroom(4.0, a.device)
+    amp_dtype = torch.float16 if a.precision == "fp16" else torch.bfloat16
     for split in a.split:
         t0 = time.time()
-        r = evaluate(fwd, batches(a.root, split, size, crop, a.batch_size, a.device, a.workers))
-        r.update(split=split, size=size, crop_pct=crop, sec=time.time() - t0, compression=sp["compression"],
+        r = evaluate(fwd, batches(a.root, split, size, crop, a.batch_size, a.device, a.workers),
+                     amp=a.precision != "fp32", amp_dtype=amp_dtype)
+        if not math.isfinite(r["loss"]):
+            raise FloatingPointError(f"Non-finite {split} loss in {a.precision}; no evaluation result saved")
+        r.update(split=split, size=size, crop_pct=crop, precision=a.precision,
+                 sec=time.time() - t0, compression=sp["compression"],
                  step=json.loads((ck / "meta.json").read_text())["step"])
-        out = ck / f"eval_{split}_c{round(crop * 100)}.json"
+        suffix = "" if a.precision == "bf16" else f"_{a.precision}"
+        out = ck / f"eval_{split}_c{round(crop * 100)}{suffix}.json"
         out.write_text(json.dumps(r, indent=2))
         print(f"{split}: top1 {r['top1']:.4f} top5 {r['top5']:.4f} loss {r['loss']:.4f} (n={r['n']}, "
               f"{r['sec']:.0f} s, ×{sp['compression']:.2f}) → {out}", flush=True)

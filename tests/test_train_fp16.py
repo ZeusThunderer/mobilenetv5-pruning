@@ -139,3 +139,19 @@ def test_fp16_overflow_retry_limit_preserves_successful_step_and_legacy_branch_l
     assert state.optimizer.state[param]["step"].item() == 1
     assert state.scaler.get_scale() == initial_scale / 4
     assert torch.equal(param, weights)
+
+
+def test_fp16_nonfinite_forward_is_rejected_without_retrying_or_saving(tmp_path):
+    state, loader, sampler = make_training(4, "train.precision=fp16", "collector.enabled=false")
+    with torch.no_grad():
+        state.model.classifier.weight.fill_(1e10)
+    with pytest.raises(FloatingPointError, match="forward pass"):
+        train(state, loader, sampler, 1, [Hook(1, pytest.fail)])
+    assert state.step == state.scheduler.last_epoch == 0
+    assert len(state.model.dtypes) == 1
+    logger = Logger(tmp_path, tensorboard=False)
+    samples = [(torch.full((1, 2, 1, 1), 255, dtype=torch.uint8), torch.tensor([0]))]
+    with pytest.raises(FloatingPointError, match="holdout forward pass"):
+        eval_hook(logger, {"holdout": lambda: samples})(state, track=False)
+    logger.close()
+    assert (tmp_path / "metrics.jsonl").read_text() == ""

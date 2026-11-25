@@ -67,11 +67,12 @@ def run_session(accepted, out, steps):
         return code
 
     measured = json.loads(benchmark_result.read_text())
-    last = measured["attempts"][-1]
+    attempts = measured["attempts"]
+    last = attempts[-1] if attempts else {}
     overlap = last.get("overlap") or {}
     slowdown = overlap.get("slowdown")
     if (
-        measured["status"] != "complete" or last["status"] != "complete"
+        measured["status"] != "complete" or last.get("status") != "complete"
         or slowdown is None or not math.isfinite(slowdown) or slowdown > SLOWDOWN_LIMIT
     ):
         record(state_path, state | {"status": "comparison_skipped", "benchmark_status": measured["status"]})

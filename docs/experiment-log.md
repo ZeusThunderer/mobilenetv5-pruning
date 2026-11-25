@@ -1,5 +1,18 @@
 # Experiment log
 
+## 2026-11-26 — Recovery rollout and second-GPU contention
+
+Cycle 67 accepted 95,058 net removals in 102.5 occupied minutes and reached 1.26125× with
+83.75% endpoint top-1. Cycle 68 retained its frozen inputs and recorded its first real cut.
+The integrated recovery and matched LR study are enabled for the next cycle. The final
+controller reload is tied to the next complete accepted checkpoint.
+
+Two concurrent RTX 2070 training preparations increased RTX 5070 Ti holdout time from about
+16 seconds to 142.1 and 95.8 seconds, respectively. Both were stopped before a steady
+training result on the 2070. Model-only FP16 evaluation produced NaN on the valid accepted
+checkpoint. The FP32 retry overlapped another primary evaluation stall and was stopped.
+Use a separate slot for further auxiliary diagnostics. [Live rollout details](../report.md#26-november-rollout-of-recovery-changes-and-rtx-2070-study)
+
 ## 2026-11-25 — Resume from the cycle-50 quality stop
 
 Cycle 49 accepted step 309750 at 1.22341× with 241,856,479 live

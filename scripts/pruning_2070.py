@@ -31,8 +31,13 @@ MIN_SPEED_SAMPLES = 3
 SLOWDOWN_LIMIT = 0.05
 SAMPLE_SECONDS = 30
 RECENT_SECONDS = 180
+PRIMARY_STALL_SECONDS = 120
 LOCK = Path("runs/.pruning_2070.lock")
 CHECKPOINT_FILES = ("meta.json", "model.pt", "optimizer.pt", "scheduler.pt", "halt.pt")
+
+
+class PrimaryStalled(RuntimeError):
+    """The primary campaign stopped reporting during side-worker preparation."""
 
 
 @contextmanager
@@ -58,7 +63,7 @@ def checkpoint_step(path, *, fp16=False):
     return step
 
 
-def pin_checkpoint(source, target):
+def pin_checkpoint(source, target, *, baseline=None, deadline=None):
     # Campaign rotation unlinks completed checkpoint directories. Links to these immutable
     # files keep both LR arms on the same parent and avoid reading it all before training.
     target.mkdir()
@@ -70,7 +75,13 @@ def pin_checkpoint(source, target):
         except OSError as exc:
             if exc.errno != errno.EXDEV:
                 raise
-            shutil.copyfile(origin, copy)
+            with origin.open("rb") as reader, copy.open("xb") as writer:
+                while chunk := reader.read(8 * 2**20):
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("Benchmark time exhausted during checkpoint staging")
+                    if primary_stalled(baseline, seconds=60):
+                        raise PrimaryStalled("Primary stalled during checkpoint staging")
+                    writer.write(chunk)
             drop_page_cache(copy, sync=True)
 
 
@@ -211,7 +222,14 @@ def wait_training(process, metrics, baseline, deadline):
                 process.wait(timeout=min(SAMPLE_SECONDS, remaining))
                 return None
             except subprocess.TimeoutExpired:
-                overlap = contention(baseline, metric_rows(metrics))
+                if primary_stalled(baseline):
+                    return "primary_slowdown"
+                try:
+                    overlap = contention(baseline, metric_rows(metrics))
+                except OSError as exc:
+                    if exc.errno != errno.ENOMEM:
+                        raise
+                    return "primary_slowdown"
                 if overlap and overlap["slowdown"] > SLOWDOWN_LIMIT:
                     return "primary_slowdown"
     finally:
@@ -220,6 +238,16 @@ def wait_training(process, metrics, baseline, deadline):
             with suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGKILL)
             process.wait()
+
+
+def primary_stalled(baseline, *, seconds=PRIMARY_STALL_SECONDS):
+    if baseline is None:
+        return False
+    try:
+        latest = Path(baseline["metrics"]).stat().st_mtime
+    except OSError as exc:
+        return exc.errno == errno.ENOMEM
+    return time.time() - latest > seconds
 
 
 def run_attempt(run, cfg, gpu, lock, baseline, deadline):
@@ -293,10 +321,9 @@ def run_attempt(run, cfg, gpu, lock, baseline, deadline):
     return result
 
 
-def benchmark(run):
+def benchmark(run, workers=2):
     microbatch_iter = iter(MICROBATCHES)
     microbatch = next(microbatch_iter)
-    workers = 2
     while microbatch is not None:
         result = run(microbatch, workers)
         status = result["status"]
@@ -349,7 +376,17 @@ def work(args):
         snapshot = out / "parent"
         if source.stat().st_dev != out.stat().st_dev:
             check_disk(out, source, campaign)
-        pin_checkpoint(source, snapshot)
+        baseline = primary_baseline(args.primary_metrics, campaign, now=time.time())
+        try:
+            pin_checkpoint(source, snapshot, baseline=baseline, deadline=deadline)
+        except (PrimaryStalled, TimeoutError) as exc:
+            status = "diagnostics_only" if isinstance(exc, PrimaryStalled) else "timeout"
+            record(out / "result.json", {
+                "status": status, "reason": str(exc), "attempts": [], "baseline": baseline,
+                "source": str(source),
+            })
+            print(f"RTX 2070 {status}: {exc}", flush=True)
+            return 0 if status == "diagnostics_only" else 1
         if checkpoint_step(snapshot) != start:
             raise RuntimeError("Pinned checkpoint step differs from the selected parent")
         baseline = primary_baseline(args.primary_metrics, campaign, now=time.time())
@@ -377,7 +414,7 @@ def work(args):
 
         try:
             if args.mode == "benchmark":
-                status = benchmark(attempt)
+                status = benchmark(attempt, workers=args.workers)
                 if status == "complete":
                     last = result["attempts"][-1]
                     if last["img_s"] is None:
@@ -428,7 +465,7 @@ def parse_args():
     parser.add_argument("--steps", type=int, help="Optimizer steps per arm (benchmark 100, comparisons 500)")
     parser.add_argument("--seconds", type=int, default=BENCHMARK_SECONDS, help="Total benchmark cap in seconds")
     parser.add_argument("--microbatch", type=int, choices=MICROBATCHES, default=16, help="Non-benchmark microbatch")
-    parser.add_argument("--workers", type=int, choices=(1, 2), default=2, help="Non-benchmark loader workers")
+    parser.add_argument("--workers", type=int, choices=(1, 2), default=2, help="Initial loader worker count")
     parser.add_argument("--lr", type=float, choices=(DEFAULT_LR, SMALL_LR), default=DEFAULT_LR)
     parser.add_argument("--eval-every", type=int, default=250, help="Optimizer steps between holdout checks")
     args = parser.parse_args()

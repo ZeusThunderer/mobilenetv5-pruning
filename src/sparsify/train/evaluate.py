@@ -1,3 +1,5 @@
+import math
+
 import torch
 import torch.nn.functional as F
 
@@ -31,7 +33,10 @@ def evaluate(model: torch.nn.Module, batches, *, amp: bool = True, per_sample: b
         top5 = logits.topk(min(5, logits.shape[1]), dim=1).indices
         c1 += int((top5[:, 0] == y).sum())
         c5 += int((top5 == y[:, None]).any(1).sum())
-        loss_sum += float(loss.sum())
+        batch_loss = float(loss.sum())
+        if amp and amp_dtype == torch.float16 and not math.isfinite(batch_loss):
+            raise FloatingPointError("FP16 holdout forward pass produced non-finite loss")
+        loss_sum += batch_loss
         n += len(y)
         if per_sample:
             losses.append(loss)
