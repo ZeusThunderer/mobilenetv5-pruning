@@ -149,7 +149,7 @@ def test_week_resume_only_requires_ledger(tmp_path, monkeypatch):
     assert not (tmp_path / "compute.json").exists()
 
 
-@pytest.mark.parametrize("resume_only", [False, True])
+@pytest.mark.parametrize("resume_only", [False, True, "requested_control_extension"])
 def test_week_resume_keeps_later_cursor_and_does_not_reapply_initial_rate_gate(
     tmp_path, monkeypatch, resume_only
 ):
@@ -186,6 +186,19 @@ def test_week_resume_keeps_later_cursor_and_does_not_reapply_initial_rate_gate(
     (root / "settings.json").write_text('{"mode":"moving"}')
     (root / "compute.json").write_text('{"occupied_seconds": 518400}')
     (root / "status.json").write_text('{"state":"running"}')
+    if resume_only == "requested_control_extension":
+        (root / "status.json").write_text(json.dumps({
+            "state": "quality_stop", "reason": "Unchanged-mask control failed its density or quality check",
+        }))
+        work = root / "cycle_007"
+        work.mkdir()
+        base = endpoint(root / "control", 212000)
+        (work / "control.json").write_text(json.dumps({
+            "source": str(latest), "checkpoint": str(base), "same_density": True, "passed": False,
+        }))
+        (work / "control_extension_request.json").write_text(json.dumps({
+            "source": str(latest), "control_checkpoint": str(base), "max_steps": 1250,
+        }))
     monkeypatch.setattr(
         sys,
         "argv",
@@ -214,6 +227,16 @@ def test_week_resume_keeps_later_cursor_and_does_not_reapply_initial_rate_gate(
 
     monkeypatch.setattr(week, "run_campaign", launch)
     assert week.main() == 0
+    if resume_only == "requested_control_extension":
+        request_path = work / "control_extension_request.json"
+        valid = request_path.read_text()
+        request_path.write_text("{")
+        assert week.main() == 20
+        request_path.write_text(json.dumps(json.loads(valid) | {"source": str(initial)}))
+        assert week.main() == 20
+        request_path.write_text(valid)
+        (work / "control_extension.json").write_text('{"passed":false}')
+        assert week.main() == 20
 
 
 def test_next_experiment_uses_comparable_passing_window():

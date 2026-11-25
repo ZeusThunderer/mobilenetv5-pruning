@@ -601,9 +601,10 @@ def reanchor(root, work, name, state, values, compute, attempt_seconds):
 
     dynamic = values.get("dynamic_recovery") is not None
 
-    def fixed_mask(label, source, start, steps, lr, schedule=None):
+    def fixed_mask(label, source, start, steps, lr, schedule=None, **options):
         try:
-            options = {"recovery_schedule": schedule} if schedule is not None else {}
+            if schedule is not None:
+                options["recovery_schedule"] = schedule
             if dynamic:
                 options["before_launch"] = lambda: check_launch(root, compute, attempt_seconds)
             else:
@@ -634,8 +635,65 @@ def reanchor(root, work, name, state, values, compute, attempt_seconds):
             "holdout": holdout(control_run)[end],
         },
     )
-    if not same_density or not control_ok:
+    extension_request = work / "control_extension_request.json"
+    if not same_density or (
+        not control_ok and (
+            not dynamic or "extension_lr" not in values or not extension_request.is_file()
+        )
+    ):
         raise QualityStop("Unchanged-mask control failed its density or quality check")
+    if not control_ok:
+        extension_steps = 1250
+        expected = {
+            "source": state["checkpoint"],
+            "control_checkpoint": str(parent),
+            "max_steps": extension_steps,
+        }
+        try:
+            request = json.loads(extension_request.read_text())
+        except json.JSONDecodeError as exc:
+            raise QualityStop(f"Invalid control extension request at {extension_request}") from exc
+        if request != expected or type(request["max_steps"]) is not int:
+            raise QualityStop(f"Control extension request differs from current inputs at {extension_request}")
+        try:
+            validate_training_inputs(control_run, {
+                "init.ckpt": state["checkpoint"],
+                "init.selection": None,
+                "init.damage": None,
+                "init.selection_offsets": None,
+                "prune.enabled": False,
+                "defrost.enabled": False,
+            })
+        except RuntimeError as exc:
+            raise QualityStop(f"Control extension is ineligible: {exc}") from exc
+
+        extension_name = f"{control_name}_ext"
+        extension_run = RUNS / extension_name
+        extension_result = work / "control_extension.json"
+        try:
+            parent = fixed_mask(
+                extension_name, parent, end, extension_steps, values["extension_lr"],
+                recovery_min_steps=500, recovery_max_loss=values["max_loss"],
+                recovery_min_top1=values["min_top1"], recovery_max_steps=extension_steps,
+            )
+        except QualityStop:
+            rows = holdout(extension_run, allow_past_stop=True)
+            stop_step = max(rows, default=end)
+            record(extension_result, {
+                **expected, "run": extension_name, "step": stop_step, "passed": False,
+                "reason": "safety_stop", "holdout": rows.get(stop_step),
+            })
+            raise
+        end = int(parent.name.removeprefix("step_"))
+        same_density = compression(extension_run, end) == state["compression"]
+        control_ok = acceptable(extension_run, end, values["max_loss"], values["min_top1"])
+        record(extension_result, {
+            **expected, "run": extension_name, "step": end, "checkpoint": str(parent),
+            "same_density": same_density, "passed": same_density and control_ok,
+            "holdout": holdout(extension_run)[end],
+        })
+        if not same_density or not control_ok:
+            raise QualityStop("Unchanged-mask control extension failed its density or quality check")
     budget = min(values["budget"], state.get("budget", values["budget"]))
     anchor_step = end
     horizon = None

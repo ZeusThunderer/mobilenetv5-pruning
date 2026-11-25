@@ -1,5 +1,27 @@
 # Experiment log
 
+## 2026-11-25 — Resume from the cycle-50 quality stop
+
+Cycle 49 accepted step 309750 at 1.22341× with 241,856,479 live
+weights and endpoint top-1 83.80%. Cycle 50 rejected three cuts.
+Their final extension windows averaged 0.69374, 0.69160 and 0.69122
+CE against the 0.690 limit. The control from the same accepted
+checkpoint kept the same density and reached 0.69430 mean CE with
+minimum top-1 83.56% at step 311750. The operator requested resumption.
+
+The 5070 Ti continuation starts from that complete control checkpoint
+with the mask fixed, recovery LR 7.5e-6, and a maximum of 1,250
+additional steps. Only a passing three-measurement window at the
+original density can anchor a new pruning attempt. The attempt must
+also clear its paired quality comparison before the accepted cursor
+advances. The opt-in names the accepted and control checkpoints and
+uses the existing weekly compute ledger. [Cycle 49](/mnt/d/efficient-nn-runs/week_moving_production/cycle_049/accepted.json) · [Base control](/mnt/d/efficient-nn-runs/week_moving_production/cycle_050/control.json)
+
+The first loader stopped before an optimizer step with host error
+`ENOMEM` while reading the checkpoint. The weekly service acquired the
+GPU lock, archived the interrupted initialization and successfully
+loaded the same model and optimizer at step 311750.
+
 ## 2026-11-24 — Single-GPU recovery horizon qualification
 
 The new 5070 Ti experiment retains the post-cut parent and exact

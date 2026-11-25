@@ -42,6 +42,32 @@ def meets_rate(endpoint, remaining):
     return measured is not None and math.isfinite(measured) and measured >= required
 
 
+def requested_control_extension(root, stop, cursor):
+    """Resume one specifically requested, unresolved unchanged-mask recovery."""
+    if stop.get("reason") != "Unchanged-mask control failed its density or quality check":
+        return False
+    if not isinstance(cursor, dict) or type(cursor.get("cycle")) is not int or not cursor.get("checkpoint"):
+        return False
+    work = root / f"cycle_{cursor['cycle'] + 1:03d}"
+    request_path = work / "control_extension_request.json"
+    control_path = work / "control.json"
+    if (work / "control_extension.json").exists():
+        return False
+    try:
+        request = json.loads(request_path.read_text())
+        control = json.loads(control_path.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return False
+    return (
+        isinstance(control, dict) and isinstance(request, dict) and type(request.get("max_steps")) is int
+        and control.get("passed") is False and control.get("same_density") is True
+        and control.get("source") == cursor["checkpoint"] and bool(control.get("checkpoint"))
+        and request == {
+            "source": cursor["checkpoint"], "control_checkpoint": control["checkpoint"], "max_steps": 1250,
+        }
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--comparison", type=Path, required=True)
@@ -66,11 +92,13 @@ def main():
             if not (root / name).is_file():
                 print(f"Campaign resume requires {root / name}", flush=True)
                 return 21
-        status = json.loads((root / "status.json").read_text())["state"]
-        if status in ("quality_stop", "input_error", "compute_limit", "cycle_limit"):
+        stop = json.loads((root / "status.json").read_text())
+        status = stop["state"]
+        authorized = status == "quality_stop" and requested_control_extension(root, stop, json.loads(cursor.read_text()))
+        if not authorized and status in ("quality_stop", "input_error", "compute_limit", "cycle_limit"):
             print(f"Campaign already stopped: {status}", flush=True)
             return {"quality_stop": 20, "input_error": 21}.get(status, 0)
-        if status not in ("running", "error", "resource_wait"):
+        if not authorized and status not in ("running", "error", "resource_wait"):
             print(f"Unknown campaign state: {status}", flush=True)
             return 21
         existing = json.loads(cursor.read_text())
