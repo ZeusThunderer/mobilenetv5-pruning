@@ -1,12 +1,13 @@
 """Step-based training loop with periodic hooks (seminar `Train`, but hooks fire every K steps, not per epoch).
 
-Per step: seed RNGs from (seed, step) → batch to GPU (+erasing/mixup) → fwd (bf16) → loss → backward →
-collector.collect() → optimizer.step() → halt.apply() → scheduler.step() → step += 1 → periodic hooks.
+Optimizer steps consume one effective batch. Periodic hooks and the scheduler advance only after a
+successful update. FP16 retries use the same microbatches and augmentation seeds at a reduced scale.
 """
 import signal
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from itertools import islice
 
 import torch
 
@@ -38,13 +39,35 @@ def soft_ce(logits: torch.Tensor, y: torch.Tensor, smoothing: float) -> torch.Te
     return torch.nn.functional.cross_entropy(logits, y, label_smoothing=smoothing)
 
 
+def configure_training(state):
+    train_cfg = state.cfg.train
+    state.precision = getattr(train_cfg, "precision", "bf16")
+    state.grad_accum_steps = getattr(train_cfg, "grad_accum_steps", 1)
+    state.fp16_max_retries = getattr(train_cfg, "fp16_max_retries", 8)
+    if state.precision not in ("bf16", "fp16"):
+        raise ValueError("Training precision must be bf16 or fp16")
+    if type(state.grad_accum_steps) is not int or state.grad_accum_steps < 1:
+        raise ValueError("Gradient accumulation requires a positive integer number of microbatches")
+    if type(state.fp16_max_retries) is not int or state.fp16_max_retries < 0:
+        raise ValueError("FP16 overflow retries must be a nonnegative integer")
+    state.scaler = torch.amp.GradScaler(state.device.type, init_scale=1024) if state.precision == "fp16" else None
+    return state
+
+
 def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None, log_every: int = 20,
           *, before_step=None, after_backward=None) -> None:
     cfg = state.cfg
-    steps_per_epoch = len(sampler.order(0)) // loader.batch_size
+    accumulation = state.grad_accum_steps
+    batch_size = loader.batch_size * accumulation
+    steps_per_epoch = len(sampler.order(0)) // batch_size
+    if not steps_per_epoch:
+        raise ValueError("Effective training batch exceeds the size of the dataset")
     smoothing = cfg.aug.smoothing
     clip = cfg.optim.clip_grad
-    amp = state.device.type == "cuda"
+    collect_until = getattr(cfg.train, "collect_until_step", None)
+    cuda = state.device.type == "cuda"
+    scaler = state.scaler
+    amp_dtype = torch.float16 if scaler is not None else torch.bfloat16
     end = max_steps
 
     old = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
@@ -60,24 +83,55 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
     try:
         while state.step < end and not state.stop:
             epoch, pos = divmod(state.step, steps_per_epoch)
-            sampler.set_position(epoch, pos * loader.batch_size)
+            sampler.set_position(epoch, pos * batch_size)
             t_wait = time.time()
-            for x, y in loader:
+            batches = iter(loader)
+            for _ in range(pos, steps_per_epoch):
+                microbatches = tuple(islice(batches, accumulation))
+                if len(microbatches) != accumulation:
+                    raise RuntimeError("Training loader ended before the effective batch was complete")
                 wait_acc += time.time() - t_wait
                 if before_step is not None:
                     event = before_step(state)
                     if event is not None and logger is not None:
                         logger.log(state.step, "damage", **event)
-                seed_step(cfg.seed, state.step)
-                x, y = state.gpu_train(x, y)
-                with torch.autocast(state.device.type, dtype=torch.bfloat16, enabled=amp):
-                    logits = state.fwd(x)
-                loss = soft_ce(logits, y, smoothing)
-                state.optimizer.zero_grad(set_to_none=True)
-                loss.backward()
+                for attempt in range(state.fp16_max_retries + 1):
+                    state.optimizer.zero_grad(set_to_none=True)
+                    for micro_step, (x, y) in enumerate(microbatches):
+                        seed_step(cfg.seed, state.step * accumulation + micro_step)
+                        x, y = state.gpu_train(x, y)
+                        with torch.autocast(state.device.type, dtype=amp_dtype, enabled=cuda or scaler is not None):
+                            logits = state.fwd(x)
+                        loss = soft_ce(logits, y, smoothing)
+                        if micro_step == 0:
+                            step_loss = loss.detach()
+                        else:
+                            step_loss = step_loss + loss.detach()
+                        if accumulation > 1:
+                            loss = loss / accumulation
+                        if scaler is not None:
+                            loss = scaler.scale(loss)
+                        loss.backward()
+                        del x, y, logits, loss
+                    if scaler is None:
+                        break
+                    scaler.unscale_(state.optimizer)
+                    # GradScaler already checked the gradients during unscale_. Read its result
+                    # before any consumer of the unscaled gradients sees a failed batch.
+                    found_inf = scaler._found_inf_per_device(state.optimizer)
+                    if not any(bool(flag) for flag in found_inf.values()):
+                        break
+                    scaler.step(state.optimizer)  # GradScaler skips the update when it found a nonfinite gradient.
+                    scaler.update()
+                    scale = scaler.get_scale()
+                    if logger is not None:
+                        logger.log(state.step, "fp16_overflow", attempt=attempt + 1, scale=scale)
+                    if attempt == state.fp16_max_retries:
+                        state.optimizer.zero_grad(set_to_none=True)
+                        raise FloatingPointError(f"FP16 overflow at step {state.step + 1} after {attempt + 1} attempts")
                 if after_backward is not None:
                     after_backward(state)
-                if state.collector is not None:
+                if state.collector is not None and (collect_until is None or state.step < collect_until):
                     state.collector.collect()
                 log_now = logger is not None and (state.step + 1) % log_every == 0
                 if clip:
@@ -85,11 +139,16 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                 elif log_now:  # pre-clip global grad norm, only on log steps (one extra pass over grads)
                     gnorm = torch.linalg.vector_norm(torch.stack(torch._foreach_norm(
                         [p.grad for p in state.model.parameters() if p.grad is not None])))
-                state.optimizer.step()
+                if scaler is None:
+                    state.optimizer.step()
+                else:
+                    scaler.step(state.optimizer)
+                    scaler.update()
+                    state.optimizer.zero_grad(set_to_none=True)  # leave room for holdout evaluation
                 state.halt.apply()
                 state.scheduler.step()
                 state.step += 1
-                loss_acc += loss.detach()
+                loss_acc += step_loss / accumulation if accumulation > 1 else step_loss
                 n_log += 1
                 if log_now:
                     loss_v = float(loss_acc) / n_log
@@ -97,15 +156,15 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                     g0 = state.optimizer.param_groups[0]
                     logger.log(state.step, "train", loss=loss_v, lr=g0["lr"] / g0.get("lr_scale", 1.0),
                                grad_norm=float(gnorm),
-                               img_s=n_log * loader.batch_size / dt, loader_wait=wait_acc / dt,
-                               gpu_mem_gb=torch.cuda.max_memory_allocated() / 2**30 if amp else 0.0)
+                               img_s=n_log * batch_size / dt, loader_wait=wait_acc / dt,
+                               gpu_mem_gb=torch.cuda.max_memory_allocated(state.device) / 2**30 if cuda else 0.0)
                     if not torch.isfinite(torch.tensor(loss_v)):
                         raise FloatingPointError(f"non-finite loss at step {state.step}")
                     t_log, n_log, loss_acc, wait_acc = time.time(), 0, 0.0, 0.0
                 for h in hooks:
                     if h.due(state.step):
                         h.fn(state)
-                if state.step >= end or state.stop or (state.step % steps_per_epoch == 0):
+                if state.step >= end or state.stop:
                     break
                 t_wait = time.time()
     finally:

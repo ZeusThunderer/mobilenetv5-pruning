@@ -10,6 +10,7 @@ import fcntl
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from collections.abc import Callable
@@ -34,6 +35,10 @@ class ResourceUnavailable(RuntimeError):
     """The next training process must wait for GPU memory or checkpoint space."""
 
 
+class TrialTimeLimit(RuntimeError):
+    """The elapsed allowance for an optional startup comparison was exhausted."""
+
+
 def check_resources(root: Path) -> None:
     free = int(
         subprocess.check_output(
@@ -53,9 +58,24 @@ def check_resources(root: Path) -> None:
         raise ResourceUnavailable(f"Less than 24 GiB free at {root}")
 
 
-def run_script(path: str, *args: object) -> None:
+def run_script(path: str, *args: object, timeout: float | None = None) -> None:
+    command = [sys.executable, "-u", path, *map(str, args)]
     try:
-        subprocess.run([sys.executable, "-u", path, *map(str, args)], check=True)
+        if timeout is None:
+            subprocess.run(command, check=True)
+        else:
+            with subprocess.Popen(command, start_new_session=True) as process:
+                try:
+                    code = process.wait(timeout=max(0, timeout - 20))
+                except subprocess.TimeoutExpired as exc:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    try:
+                        process.wait(timeout=min(20, timeout))
+                    except subprocess.TimeoutExpired:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    raise TrialTimeLimit("Comparison time allowance exhausted") from exc
+                if code:
+                    raise subprocess.CalledProcessError(code, command)
     except subprocess.CalledProcessError as exc:
         if path == "scripts/train.py" and exc.returncode == os.EX_TEMPFAIL:
             raise ResourceUnavailable("Insufficient host memory for checkpoint loading") from exc
@@ -264,7 +284,8 @@ def trim_metrics(run: Path, step: int) -> None:
 
 
 def prepare_training(
-    run: Path, start: int, end: int, recovery: RecoveryGate | None = None,
+    run: Path, start: int, end: int, recovery: RecoveryGate | None = None, *,
+    recovery_start: int | None = None,
 ) -> tuple[Path | None, tuple[str | Path, ...]]:
     """Return a terminal checkpoint or prepare to resume an interrupted run."""
     checkpoint_dir = run / "ckpt"
@@ -280,12 +301,13 @@ def prepare_training(
         checkpoint = complete_checkpoint(run, step)
         trim_metrics(run, step)
         results = holdout(run)  # Safety evidence through the committed checkpoint still applies.
+        anchor = start if recovery_start is None else recovery_start
         if recovery is not None and recovery.max_steps is not None:
             meta = json.loads((checkpoint / "meta.json").read_text())
             tracker = meta.get("tracker") or {}
             terminal = tracker.get(RECOVERY_DECISION)
             if terminal is not None:
-                expected = recovery.decision(results, start, step, every=RECOVERY_INTERVAL)
+                expected = recovery.decision(results, anchor, step, every=RECOVERY_INTERVAL)
                 if (
                     terminal != expected or terminal["status"] == "continue"
                     or (terminal["status"] == "passed") != (tracker.get(COMPLETE_STEP) == step)
@@ -299,7 +321,7 @@ def prepare_training(
         elif recovery is not None:
             meta = json.loads((checkpoint / "meta.json").read_text())
             if (meta.get("tracker") or {}).get(COMPLETE_STEP) == step:
-                if not recovery.passes(results, start, step, every=250):
+                if not recovery.passes(results, anchor, step, every=250):
                     raise RuntimeError(f"Recovery checkpoint lacks a passing holdout window at {checkpoint}")
                 return checkpoint, ()
         # The checkpoint writer renames the complete directory before updating latest.
@@ -338,6 +360,12 @@ def ensure_training(
     recovery_max_steps: int | None = None,
     recovery_window_trial: bool = False,
     recovery_schedule: dict | None = None,
+    gate: RecoveryGate | None = None,
+    recovery_prefix: dict | None = None,
+    step_lr: tuple[int, float] | None = None,
+    checkpoint_offset: int | None = None,
+    moving_cadence: int = 4,
+    timeout: Callable[[], float] | None = None,
     before_launch: Callable[[], None] | None = None,
 ) -> Path:
     """Return a committed endpoint, launching or resuming training if needed."""
@@ -357,18 +385,41 @@ def ensure_training(
         recovery_max_steps != steps or moving_budget is not None or attenuation or selection is not None
     ):
         raise ValueError("Dynamic recovery requires an unmodified fixed-mask extension of the planned length")
-    recovery = None
+    recovery = gate
     if any(value is not None for value in (recovery_min_steps, recovery_max_loss, recovery_min_top1, recovery_max_steps)):
+        if gate is not None:
+            raise ValueError("Supply one recovery gate")
         recovery = RecoveryGate(
             recovery_min_steps, recovery_max_loss, recovery_min_top1, recovery_max_steps,
             window_trial=recovery_window_trial,
         )
-        if recovery.min_steps > steps:
+    anchor = end - steps if recovery_prefix is None else recovery_prefix["start"]
+    if recovery is not None:
+        if recovery.min_steps > end - anchor:
             raise ValueError("Recovery minimum exceeds the training interval")
         options["train.recovery"] = {
             key: value for key, value in asdict(recovery).items()
-            if value is not None and (key != "window_trial" or value)
+            if value is not None and (key not in {"window_trial", "trend_offset"} or value)
         }
+    if gate is not None and gate.max_steps is not None and (
+        end - anchor != gate.trend_offset + (gate.grace_max_steps or gate.max_steps)
+    ):
+        raise ValueError("Training endpoint must match recovery ceiling")
+    if recovery_prefix is not None:
+        if gate is None or moving_budget is not None or attenuation or selection is not None:
+            raise ValueError("Recovery prefix requires an unchanged mask and an explicit gate")
+        options.update({"train.recovery_prefix": recovery_prefix, "train.eval_at_start": False})
+    if step_lr is not None:
+        if lr is None or recovery_schedule is not None:
+            raise ValueError("A step recovery schedule requires a base LR and an exclusive schedule")
+        options.update({
+            "optim.schedule": "step_recovery", "optim.recovery_switch_step": step_lr[0],
+            "optim.recovery_lr": step_lr[1],
+        })
+    if checkpoint_offset is not None:
+        if not 0 < checkpoint_offset < steps or checkpoint_offset % RECOVERY_INTERVAL:
+            raise ValueError("Saved prefix must be a scheduled evaluation before the end")
+        options.update({"train.checkpoint_offset": checkpoint_offset, "train.keep_last": 2})
     if recovery_schedule is not None:
         if lr is None or moving_budget is not None or attenuation or selection is not None:
             raise ValueError("Scheduled recovery requires an LR and an unmodified fixed-mask extension")
@@ -391,7 +442,7 @@ def ensure_training(
         })
     config = "configs/restart_control.yaml"
     if moving_budget is not None:
-        if selection is not None or steps != 2000 or attenuation:
+        if selection is not None or (steps != 2000 and gate is None) or attenuation:
             raise ValueError(
                 "Moving-mask recovery requires a 2000-step unmodified source"
             )
@@ -399,6 +450,16 @@ def ensure_training(
         if recovery is None:
             options["train.ckpt_every"] = 1000
         options["prune.budget_pos"] = moving_budget
+        if gate is not None:
+            options["train.collect_until_step"] = end - steps + 1125
+            options["defrost.rebase_on_branch"] = True
+        if moving_cadence == 8:
+            options.update({
+                "prune.every": 132, "prune.until_offset": 1056, "prune.max_count": 830640,
+                "defrost.every": 132, "defrost.offset": 69, "defrost.protect_ticks": 8,
+            })
+        elif moving_cadence != 4:
+            raise ValueError("Unsupported moving cadence")
     if attenuation:
         if selection is None or steps != 2000:
             raise ValueError(
@@ -425,11 +486,13 @@ def ensure_training(
                 **options,
             },
         )
-    finished, resume = prepare_training(run, end - steps, end, recovery)
+    kwargs = {"recovery_start": anchor} if recovery_prefix is not None else {}
+    finished, resume = prepare_training(run, end - steps, end, recovery, **kwargs)
     if finished is not None:
         return finished
     if before_launch is not None:
         before_launch()
+    launch_options = {"timeout": timeout()} if timeout is not None else {}
     run_script(
         "scripts/train.py",
         "--config",
@@ -442,10 +505,11 @@ def ensure_training(
             f"{key}={value if value is not None else 'null'}"
             for key, value in options.items()
         ),
+        **launch_options,
     )
     holdout(run)
     if recovery is not None:
-        finished, _ = prepare_training(run, end - steps, end, recovery)
+        finished, _ = prepare_training(run, end - steps, end, recovery, **kwargs)
         if finished is None:
             raise RuntimeError(f"Training exited before a recovery checkpoint or step {end} at {run}")
         return finished

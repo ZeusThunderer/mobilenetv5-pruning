@@ -3,6 +3,8 @@ import math
 import time
 from pathlib import Path
 
+import torch
+
 from ..models.params import density
 from . import checkpoint
 from .evaluate import evaluate
@@ -69,9 +71,10 @@ def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bo
 
     def fn(state, track: bool = True):
         res = {}
+        evaluate_options = {"amp_dtype": torch.float16} if getattr(state, "precision", "bf16") == "fp16" else {}
         for name, batches_fn in evals.items():
             t0 = time.time()
-            r = evaluate(state.fwd, batches_fn())
+            r = evaluate(state.fwd, batches_fn(), **evaluate_options)
             res[name] = r
             logger.log(state.step, name, top1=r["top1"], top5=r["top5"], loss=r["loss"], sec=time.time() - t0)
         if "train10pc" in res and "holdout" in res:
@@ -153,16 +156,18 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
     if guarded and (not evals or "holdout" not in evals or c.train.eval_every <= 0):
         raise ValueError("Holdout safety limits require a holdout loader and a positive eval_every")
     recovery = getattr(c.train, "recovery", None)
+    recovery_prefix = getattr(c.train, "recovery_prefix", None)
+    recovery_start = start if recovery_prefix is None else recovery_prefix.start
     if recovery is not None:
         if not evals:
             raise ValueError("Recovery requires a holdout loader")
         recovery = RecoveryGate(**vars(recovery))
         decision = state.tracker.get(RECOVERY_DECISION)
         if state.tracker.get(COMPLETE_STEP) == state.step or (
-            decision is not None and decision["offset"] == state.step - start
+            decision is not None and decision["offset"] == state.step - recovery_start - recovery.trend_offset
         ):
             state.stop = True
-    phase = start if recovery is not None else 0
+    phase = start if recovery is not None or getattr(c.train, "eval_relative", False) else 0
     hooks = []
     first_bounded_prune = None
     if state.pruner is not None:
@@ -191,6 +196,11 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
                                                   min_holdout_top1=getattr(t, "min_holdout_top1", None),
                                                   guard_at_start=getattr(t, "guard_at_start", True),
                                                   metric=getattr(t, "track", "top1"), recovery=recovery,
-                                                  start=start, every=t.eval_every), phase, "eval"))
+                                                  start=recovery_start, every=t.eval_every), phase, "eval"))
     hooks.append(Hook(c.train.ckpt_every, ckpt_hook(run_dir, c.train.keep_last), phase, "ckpt"))
+    prefix_offset = getattr(c.train, "checkpoint_offset", None)
+    if prefix_offset is not None:
+        prefix = start + prefix_offset
+        hooks.append(Hook(prefix_offset, ckpt_hook(run_dir, c.train.keep_last), start, "comparison_prefix",
+                          after=start, until=prefix))
     return hooks

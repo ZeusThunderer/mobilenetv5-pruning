@@ -33,8 +33,11 @@ from pruning_pilot import complete_checkpoint, holdout, recovered
 
 from sparsify.train.recovery import (
     RECOVERY_DECISION,
+    RECOVERY_GRACE_LIMIT,
+    RECOVERY_GRACE_V1,
     RECOVERY_INTERVAL,
     RECOVERY_LOOKAHEAD,
+    RecoveryGate,
     recovery_window_passes,
 )
 
@@ -42,6 +45,8 @@ MAX_BUDGET = 0.1
 INITIAL_RECOVERY_CEILING = 1250
 MAX_RECOVERY_CEILING = 2000
 RECOVERY_INTERVAL_SECONDS = 150
+PROFILE_OFFSETS = {"baseline": 2000, "early": 1250, "low": 0}
+PROFILE_BUDGET = 0.003848676770925521
 
 
 class QualityStop(RuntimeError):
@@ -106,6 +111,7 @@ def train(
     recovery_max_steps: int | None = None,
     recovery_window_trial: bool = False,
     recovery_schedule: dict | None = None,
+    training_options: dict | None = None,
     before_launch: Callable[[], None] | None = None,
 ) -> Path:
     run_link(name, root)
@@ -132,6 +138,8 @@ def train(
         options["recovery_schedule"] = recovery_schedule
     if before_launch is not None:
         options["before_launch"] = before_launch
+    if training_options:
+        options.update(training_options)
     return ensure_training(
         name, source, selection, step + steps, steps, **options
     ).resolve()
@@ -214,9 +222,15 @@ def effective_settings(root: Path, work: Path, state: dict) -> dict:
     ):
         reason = "operator_override"
         streak = 0
-    elif streak >= 2 and last_budget < MAX_BUDGET and rate_calls_for_raise:
-        reason = "raise_after_two_first_attempt_acceptances"
-        values["budget"] = min(1.5 * last_budget, MAX_BUDGET)
+    elif (
+        streak >= (3 if values.get("recovery_profile") else 2)
+        and last_budget < MAX_BUDGET and rate_calls_for_raise
+    ):
+        reason = (
+            "raise_after_three_first_attempt_acceptances"
+            if values.get("recovery_profile") else "raise_after_two_first_attempt_acceptances"
+        )
+        values["budget"] = min((1.25 if values.get("recovery_profile") else 1.5) * last_budget, MAX_BUDGET)
         fallback = last_budget
         streak = 0
     else:
@@ -237,7 +251,7 @@ def effective_settings(root: Path, work: Path, state: dict) -> dict:
     return values
 
 
-def recovery_horizon(root, work, state, source, step, values, attempt, budget):
+def recovery_horizon(root, work, state, source, step, values, attempt, budget, *, tested_steps=None):
     """Freeze a ceiling and the observations that selected it before starting a cut."""
     setting = values["dynamic_recovery"]
     maximum = setting["max_steps"]
@@ -245,12 +259,17 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget):
         key: values.get(key)
         for key in ("max_loss", "min_top1", "training_lr", "extension_lr", "extension_schedule")
     }
+    if values.get("recovery_profile"):
+        recipe.update(recovery_profile=values["recovery_profile"], cut_cadence=values.get("cut_cadence", 4),
+                      grace_policy=RECOVERY_GRACE_V1)
     identity = {
         "source": str(source.resolve()), "step": step, "attempt": attempt,
         "budget": budget, "recipe": recipe, "maximum_steps": maximum,
     }
     if setting.get("window_trial"):
         identity["window_trial_requested"] = True
+    if tested_steps is not None:
+        identity["tested_steps"] = tested_steps
     path = work / "recovery_plan.json"
     if path.is_file():
         plan = json.loads(path.read_text())
@@ -295,6 +314,8 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget):
     elif sum(early) >= 2 and early[-1] and ceiling > INITIAL_RECOVERY_CEILING:
         ceiling -= RECOVERY_INTERVAL
         reason = "two_early_recoveries"
+    if tested_steps is not None:
+        ceiling, reason = tested_steps, "qualified_profile_study"
     plan = {**identity, "planned_steps": ceiling, "plan_reason": reason, "recent": recent}
     if setting.get("window_trial"):
         plan["window_trial"] = not (root / "recovery_window_trial.json").exists()
@@ -339,7 +360,14 @@ def recovery_summary(plan: dict, run: Path, step: int, reason: str) -> dict:
     checkpoint = run / "ckpt" / f"step_{step:08d}"
     if checkpoint.is_dir():
         summary["checkpoint"] = str(checkpoint.resolve())
-    if run.name.endswith("_ext"):
+    if plan["recipe"].get("recovery_profile"):
+        if reason.endswith("safety_stop"):
+            summary.update(steps=max(0, step - plan["step"] - 2000), status="safety_stop")
+        else:
+            outcome = terminal_recovery(run, step)
+            summary.update(status=outcome["status"], steps=max(0, outcome["offset"]),
+                           censored=outcome["censored"], outcome=outcome)
+    elif run.name.endswith("_ext"):
         if reason == "extension_safety_stop":
             start = min(holdout(run, allow_past_stop=True))
             summary.update(steps=step - start, status="safety_stop")
@@ -351,7 +379,8 @@ def recovery_summary(plan: dict, run: Path, step: int, reason: str) -> dict:
 
 
 def recovery_time(plan: dict) -> int:
-    extra_intervals = (plan["planned_steps"] - RECOVERY_LOOKAHEAD) // RECOVERY_INTERVAL
+    limit = RECOVERY_GRACE_LIMIT if plan["recipe"].get("recovery_profile") else plan["planned_steps"]
+    extra_intervals = (limit - RECOVERY_LOOKAHEAD) // RECOVERY_INTERVAL
     return extra_intervals * RECOVERY_INTERVAL_SECONDS
 
 
@@ -382,7 +411,7 @@ def cleanup_cycle(root: Path, chosen: Path, milestone: Path | None) -> None:
     retained_roots = {chosen.parent}
     if milestone is not None:
         retained_roots.add(milestone.parent)
-    for checkpoint_root in root.glob("fast_c*/ckpt"):
+    for checkpoint_root in (*root.glob("fast_c*/ckpt"), *root.glob("fast_lr_c*/ckpt")):
         if checkpoint_root.resolve() not in retained_roots:
             shutil.rmtree(checkpoint_root)
     for payload in root.glob("cycle_*/grads/fresh.pt"):
@@ -405,6 +434,11 @@ def recover(
     compute: ComputeBudget | None = None,
     attempt_seconds: float = 0,
 ) -> tuple[Path | None, int, Path, str]:
+    if horizon is not None and values.get("recovery_profile") and moving_budget is not None:
+        return recover_in_process(
+            name, root, source, step, values, moving_budget, horizon,
+            before_launch=lambda: check_launch(root, compute, attempt_seconds + recovery_time(horizon)),
+        )
     end = step + 2000
     run = RUNS / name
     gate = {}
@@ -490,6 +524,49 @@ def recover(
     return None, extension_end, extension_run, "holdout_floor"
 
 
+def profile_lr(values: dict, start: int) -> tuple[float, tuple[int, float] | None]:
+    switch = PROFILE_OFFSETS[values["recovery_profile"]]
+    low = values["extension_lr"]
+    return (values["training_lr"], (start + switch, low)) if switch else (low, None)
+
+
+def recover_in_process(
+    name, root, parent, anchor, values, budget, horizon, *, before_launch=None,
+    checkpoint_offset=None, prefix=None, timeout=None,
+):
+    """Train through mask updates and the LR switch in one child with a continuous holdout history."""
+    run = RUNS / name
+    step = int(parent.name.removeprefix("step_"))
+    gate = RecoveryGate(
+        1750, values["max_loss"], values["min_top1"], horizon["planned_steps"], trend_offset=2000,
+        grace_policy=RECOVERY_GRACE_V1, grace_max_steps=RECOVERY_GRACE_LIMIT,
+    )
+    lr, step_lr = profile_lr(values, anchor)
+    cadence = values.get("cut_cadence", 4)
+    options = {
+        "gate": gate, "step_lr": step_lr, "recovery_prefix": prefix, "checkpoint_offset": checkpoint_offset,
+        "moving_cadence": cadence,
+        "timeout": timeout,
+    }
+    try:
+        checkpoint = train(
+            name, root, parent, None, step, anchor + 2000 + RECOVERY_GRACE_LIMIT - step,
+            moving_budget=None if prefix else budget * 4 / cadence, lr=lr,
+            before_launch=before_launch, training_options=options,
+        )
+    except RuntimeError as exc:
+        if "safety stop recorded" not in str(exc):
+            raise
+        return None, max(holdout(run, allow_past_stop=True)), run, "integrated_safety_stop"
+    end = int(checkpoint.name.removeprefix("step_"))
+    status = terminal_recovery(run, end)["status"]
+    if status != "passed":
+        return None, end, run, f"integrated_{status}"
+    if not acceptable(run, end, values["max_loss"], values["min_top1"]):
+        raise ValueError(f"Integrated recovery lacks passing quality: {checkpoint}")
+    return checkpoint, end, run, "base_accepted" if end <= anchor + 2000 else "extension_accepted"
+
+
 def check_time(compute: ComputeBudget | None, attempt_seconds: float) -> float | None:
     if compute is None:
         return None
@@ -503,8 +580,44 @@ def check_time(compute: ComputeBudget | None, attempt_seconds: float) -> float |
 
 
 def check_launch(root: Path, compute: ComputeBudget | None, seconds: float) -> None:
-    check_time(compute, seconds)
+    remaining = check_time(compute, seconds)
+    if remaining is not None:
+        review_progress(root, compute.limit_seconds, remaining)
     check_resources(root)
+
+
+def review_progress(root: Path, limit: float, remaining: float) -> dict | None:
+    settings = root / "settings.json"
+    cursor_path = root / "accepted.json"
+    if not settings.is_file() or not cursor_path.is_file():
+        return None
+    config = json.loads(settings.read_text())
+    cursor = json.loads(cursor_path.read_text())
+    total = config.get("prunable_weights")
+    if not config.get("recovery_profile") or not total or not cursor.get("compression"):
+        return None
+    live = round(total / cursor["compression"])
+    path = root / "throughput_review.json"
+    occupied = limit - remaining
+    previous = json.loads(path.read_text()) if path.is_file() else None
+    if previous is not None and occupied - previous["occupied_seconds"] < 7200:
+        return previous
+    rate = (
+        (previous["live_weights"] - live) * 3600 / (occupied - previous["occupied_seconds"])
+        if previous is not None else None
+    )
+    result = {
+        "occupied_seconds": occupied, "live_weights": live, "cycle": cursor["cycle"],
+        "net_per_hour": rate, "required_per_hour": max(0, live - total // 20) * 3600 / remaining if remaining else None,
+    }
+    journal = root / "throughput_reviews"
+    journal.mkdir(exist_ok=True)
+    record(journal / f"{int(occupied):09d}.json", result)
+    record(path, result)
+    if rate is not None and result["required_per_hour"] is not None:
+        print(f"Throughput review: {rate:,.0f} accepted weights/h from cycle {previous['cycle']} "
+              f"to {cursor['cycle']}; 20x requires {result['required_per_hour']:,.0f}/h", flush=True)
+    return result
 
 
 def replay_legacy_extension(
@@ -645,8 +758,11 @@ def reanchor_control(work, name, state, values, fixed_mask):
     source, start = Path(state["checkpoint"]), state["step"]
     control_name = f"{name}_control"
     control_run = RUNS / control_name
-    lr = values.get("training_lr")
-    parent = fixed_mask(control_name, source, start, 2000, lr)
+    if values.get("recovery_profile"):
+        lr, step_lr = profile_lr(values, start)
+        parent = fixed_mask(control_name, source, start, 2000, lr, training_options={"step_lr": step_lr})
+    else:
+        parent = fixed_mask(control_name, source, start, 2000, values.get("training_lr"))
     end = start + 2000
     same_density = compression(control_run, end) == state["compression"]
     control_ok = acceptable(control_run, end, values["max_loss"], values["min_top1"])
@@ -754,19 +870,20 @@ def qualify_reanchor_cut(root, work, name, state, values, compute, attempt_secon
             "One cut from the recovered parent missed quality or net compression", parent, advance=True
         )
     reference = f"{name}_paired"
-    base_steps = min(end - anchor_step, 2000)
-    base = fixed_mask(reference, parent, anchor_step, base_steps, values.get("training_lr"))
-    control = base
-    if end > anchor_step + base_steps:
-        reference += "_ext"
-        control = fixed_mask(
-            reference,
-            base,
-            anchor_step + base_steps,
-            end - anchor_step - base_steps,
-            values.get("extension_lr"),
-            values.get("extension_schedule"),
-        )
+    if values.get("recovery_profile"):
+        lr, step_lr = profile_lr(values, anchor_step)
+        control = fixed_mask(reference, parent, anchor_step, end - anchor_step, lr,
+                             training_options={"step_lr": step_lr})
+    else:
+        base_steps = min(end - anchor_step, 2000)
+        base = fixed_mask(reference, parent, anchor_step, base_steps, values.get("training_lr"))
+        control = base
+        if end > anchor_step + base_steps:
+            reference += "_ext"
+            control = fixed_mask(
+                reference, base, anchor_step + base_steps, end - anchor_step - base_steps,
+                values.get("extension_lr"), values.get("extension_schedule"),
+            )
     reference_rows, cut_rows = holdout(RUNS / reference), holdout(run)
     steps = range(end - 500, end + 1, 250)
     if values.get("unattended_quality_recovery"):
@@ -946,11 +1063,54 @@ def campaign(
             continue
         effective = work / "settings.json"
         values = effective_settings(root, work, state)
+        clock = work / "compute_start.json"
+        if compute is not None and values.get("recovery_profile") and not clock.exists():
+            record(clock, {"remaining_seconds": compute.checkpoint()})
+        study_candidate = None
+        if values.get("recovery_comparison") and not effective.exists():
+            if compute is None:
+                raise ValueError("Recovery comparison requires the weekly compute ledger")
+            from pruning_profile_study import study
+
+            lr_study = study(root, state, values, compute)
+            profile_result = lr_study["winner"]
+            if profile_result is not None:
+                values["recovery_profile"] = profile_result["profile"]
+                if lr_study["parent"] == state["checkpoint"]:
+                    study_candidate = profile_result
+                    values["budget"] = PROFILE_BUDGET
+            review = review_progress(root, compute.limit_seconds, compute.checkpoint())
+            if (
+                review and review["cycle"] > lr_study["cycle"]
+                and review["net_per_hour"] is not None
+                and 0 < review["required_per_hour"]
+                and review["net_per_hour"] < review["required_per_hour"]
+            ):
+                cadence_study = study(root, state, values, compute, cadence=True)
+                cadence = cadence_study["winner"]
+                if cadence:
+                    values["cut_cadence"] = cadence["cut_cadence"]
+                    if cadence_study["parent"] == state["checkpoint"]:
+                        study_candidate = cadence
+                        values["budget"] = PROFILE_BUDGET
+            if study_candidate is not None:
+                study_candidate = {**study_candidate, "parent": state["checkpoint"]}
+                record(work / "qualified_profile.json", study_candidate)
+        elif (work / "qualified_profile.json").is_file():
+            study_candidate = json.loads((work / "qualified_profile.json").read_text())
         mode = values.get("mode", "fixed")
         dynamic = values.get("dynamic_recovery")
+        profile = values.get("recovery_profile")
         schedule = values.get("extension_schedule")
         if (
             mode not in ("fixed", "moving", "attenuation")
+            or (profile is not None and (
+                not isinstance(profile, str) or profile not in PROFILE_OFFSETS
+                or not isinstance(dynamic, dict) or dynamic.get("max_steps") != RECOVERY_GRACE_LIMIT
+                or schedule is not None
+                or not 0 < values.get("extension_lr", 0) <= values.get("training_lr", 0)
+                or values.get("cut_cadence", 4) not in (4, 8)
+            ))
             or type(values.get("adaptive_recovery", False)) is not bool
             or (values.get("adaptive_recovery") and mode != "moving")
             or (dynamic is not None and (
@@ -1004,14 +1164,44 @@ def campaign(
             },
         )
         retry_budget = controller["fallback_budget"] or values["budget"] / 2
-        budgets = (values["budget"], retry_budget, retry_budget / 2)
+        budgets = (values["budget"], retry_budget)
+        if not profile:
+            budgets += (retry_budget / 2,)
+        elif compute is not None:
+            review = review_progress(root, compute.limit_seconds, compute.checkpoint())
+            if review and review["cycle"] == state["cycle"] and review["net_per_hour"] == 0:
+                # One cut may be in flight already. Use the unchanged mask to
+                # isolate stalled recovery before spending on another smaller cut.
+                diagnosis = work / "stall_diagnosis.json"
+                if not diagnosis.exists():
+                    record(diagnosis, review)
+                budgets = budgets[:1]
         gradient = None
         outcome = None
         retry_round = None
-        clock = work / "compute_start.json"
         for attempt, budget in enumerate(budgets):
             attempt_work = work / f"attempt_{attempt}"
             attempt_work.mkdir(exist_ok=True)
+            if attempt == 0 and study_candidate:
+                chosen = Path(study_candidate["checkpoint"]).resolve()
+                end = study_candidate["step"]
+                run = chosen.parents[1]
+                if (
+                    budget != PROFILE_BUDGET or study_candidate["profile"] != profile
+                    or study_candidate["parent"] != state["checkpoint"]
+                    or study_candidate["cut_cadence"] != values.get("cut_cadence", 4)
+                    or not run.is_relative_to(root.resolve())
+                    or complete_checkpoint(run, end) != chosen
+                    or compression(run, end) <= state["compression"]
+                    or not acceptable(run, end, values["max_loss"], values["min_top1"])
+                ):
+                    raise ValueError(f"Qualified profile checkpoint differs at {chosen}")
+                reason = "profile_study_accepted"
+                horizon = recovery_horizon(
+                    root, attempt_work, state, source, step, values, attempt, budget, tested_steps=1250,
+                )
+                outcome = recovery_summary(horizon, run, end, reason)
+                break
             decision = attempt_work / "result.json"
             if decision.exists():
                 rejected = json.loads(decision.read_text())

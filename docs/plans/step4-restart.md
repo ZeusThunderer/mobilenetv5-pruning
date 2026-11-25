@@ -655,3 +655,12 @@ The cycle-3 fallback accepted only 477,124 more weights after multiple paired br
 - [x] Start the 0.01 fallback cut directly from accepted step 166000 with the saved 400k gradient and reuse its completed sibling control.
 - [x] Queue paired evaluation, a 1,000-step recovery extension, one retry, and rotation of the continuation's superseded checkpoints.
 - [ ] Measure recovery at 168000 and, on acceptance, test the 100k-image refresh with the same budget.
+
+## 26 November recovery and second-GPU rollout
+
+- [x] Implement the bounded improving-window continuation and preserve its evaluation history on resume.
+- [x] Run mask updates, the LR change and fixed-mask recovery in one trainer with an absolute step schedule.
+- [x] Bound new LR and cadence comparisons to four occupied RTX 5070 Ti hours, including matched controls.
+- [x] Add fixed-mask RTX 2070 FP16 training, a resource and overlap benchmark, and an advisory LR comparison.
+- [ ] Record the first live integrated endpoint, the matched LR result, and the measured RTX 2070 effect.
+- [ ] Review two successive throughput windows and decide whether the qualified cadence needs to change.

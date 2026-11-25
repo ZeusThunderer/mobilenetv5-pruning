@@ -10,6 +10,7 @@ from ..pruning.collector import GradientsCollector
 from ..pruning.defroster import Defroster
 from ..pruning.halt import HaltWeights
 from ..pruning.pruner import SignedPruner
+from .loop import configure_training
 
 
 def aug_cfg(cfg) -> AugCfg:
@@ -19,6 +20,13 @@ def aug_cfg(cfg) -> AugCfg:
 
 
 def lr_lambda(o):
+    if o.schedule == "step_recovery":
+        switch = o.recovery_switch_step
+        low = o.recovery_lr
+        if type(switch) is not int or switch < 0 or not 0 < low <= o.lr:
+            raise ValueError("Recovery switch requires a nonnegative step and a positive lower LR")
+        return lambda step: low / o.lr if step >= switch else 1.0
+
     if o.schedule == "linear_recovery":
         anchor = getattr(o, "recovery_start_step", None)
         duration = getattr(o, "recovery_decay_steps", None)
@@ -57,8 +65,11 @@ def apply_hparams(state) -> None:
     ld = getattr(o, "layer_decay", 1.0)
     depths = list(dict.fromkeys(g["name"].split("/", 1)[1] for g in opt.param_groups))
     f = lr_lambda(o)
-    if o.schedule == "linear_recovery" and (sch.last_epoch != state.step or state.step < o.recovery_start_step):
-        raise ValueError("Checkpoint step and scheduler position must agree at or after the recovery anchor")
+    if o.schedule in ("linear_recovery", "step_recovery") and (
+        sch.last_epoch != state.step
+        or (o.schedule == "linear_recovery" and state.step < o.recovery_start_step)
+    ):
+        raise ValueError("Checkpoint step and scheduler position must agree with the recovery schedule")
     for g in opt.param_groups:
         g["lr_scale"] = ld ** (len(depths) - 1 - depths.index(g["name"].split("/", 1)[1]))
         g["initial_lr"] = o.lr * g["lr_scale"]
@@ -109,7 +120,7 @@ def build_state(cfg, model: torch.nn.Module | None = None, num_classes: int = 10
                                   eps=o.eps, fused=dev.type == "cuda")
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda(o))
     p, d = cfg.prune, cfg.defrost
-    return SimpleNamespace(
+    return configure_training(SimpleNamespace(
         cfg=cfg, device=dev, model=model,
         fwd=torch.compile(model) if getattr(cfg.model, "compile", False) else model,
         prunables=items, optimizer=optimizer, scheduler=scheduler,
@@ -122,4 +133,4 @@ def build_state(cfg, model: torch.nn.Module | None = None, num_classes: int = 10
         gpu_train=GpuBatch(aug_cfg(cfg), num_classes, device=str(dev)),
         step=0, removed_since_defrost=0, stop=False,
         tracker={"best": None, "best_step": None, "bad": 0},  # holdout top-1 for `best` checkpoints + early stop
-    )
+    ))

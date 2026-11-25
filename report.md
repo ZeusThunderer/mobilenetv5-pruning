@@ -1,4 +1,42 @@
-# MobileNetV5 pruning decision report · 20–25 November 2026
+# MobileNetV5 pruning decision report · 20–26 November 2026
+
+## 26 November rollout of recovery changes and RTX 2070 study
+
+Cycle 67 was accepted on its third attempt at **1.26125×** compression, with **234,600,187**
+live weights and **83.75% holdout top-1** at the endpoint. Including the failed attempts, it removed
+**95,058 weights in 102.5 occupied minutes**, or **56k/hour**. After about 50 of 168 occupied hours,
+20× still requires about **219.8M** net removals, or **1.86M/hour**. The last cycle falls well short
+of that rate. [Compression, holdout quality and cycle costs](runs/diag/week_profile_progress_20261126.png).
+
+The first, larger cut in cycle 67 hit its original +1,250-step recovery ceiling with three declining
+rolling CE means. Its final mean was **0.69038** and the final window's minimum top-1 was **83.83%**.
+The result qualified for another 250 steps under the revised policy. The campaign had already advanced
+to the third attempt's accepted checkpoint when the update was enabled. The historical first attempt
+remains a rejection, and its counterfactual recovery is unknown.
+
+The revised controller runs the cut, LR switch and fixed-mask recovery in one trainer. It preserves
+the holdout series and gives a qualifying improving window one more observation at a time through a
+hard +1,750-step recovery cap. Acceptance still requires a three-check mean CE at or below 0.690,
+every CE at or below 0.70 and every top-1 at or above 83.50%. The startup study compares switching
+from 1.5e-5 to 7.5e-6 at +2,000 or +1,250 steps and using 7.5e-6 throughout. It reuses the first
+1,250 steps where possible, charges controls to the weekly ledger and requires three matched holdout
+checks before adopting a candidate. Up to four occupied hours cover the LR and optional cadence
+comparisons together. With the updated policy, two failed cuts trigger an unchanged-mask control.
+
+The auxiliary RTX 2070 worker trains independent fixed-mask FP16 branches at effective batch 64, with
+microbatch fallback from 16 to 8 to 4. Its two-loader benchmark checks steady-state overlap with the
+5070 Ti and retries with one loader if the main trainer slows down by more than 5%. The first launch
+loaded the parent but failed before training because a training config field was missing. The worker
+recipe was fixed and tested through the trainer entry point; the second launch waits for a comparable
+5070 Ti baseline, then benchmarks and conditionally compares 7.5e-6 and 3.75e-6 on the same parent.
+The second GPU's results are advisory and its time is tracked separately.
+
+- [x] Enable the profile and study for future cycles without altering the frozen cycle 68 inputs.
+- [x] Record cycle 67 and generate the baseline progress plot.
+- [ ] Verify the first combined run at the LR switch and at acceptance or rejection.
+- [ ] Record RTX 2070 throughput, peak memory and impact on the RTX 5070 Ti.
+- [ ] Compare two consecutive two-hour throughput reviews with the rate needed for 20×. Continue
+  beyond 20× if reached while the weekly budget remains.
 
 ## 25 November throughput review at 12:42 Moscow time
 

@@ -1,6 +1,6 @@
 """Full-state checkpoints: one file per component, written to a temp dir and renamed atomically.
 
-Data position and all randomness are functions of (seed, step), so `step` is all the data state there is.
+Data position and augmentation seeds are derived from the run's batch configuration, seed and step.
 torch.save copies CUDA storages to host one at a time, so host RAM peak ≈ the largest single component file
 being pickled, not the whole checkpoint.
 """
@@ -14,7 +14,7 @@ import torch
 
 from ..oscache import drop_page_cache
 
-COMPONENTS = ("model", "optimizer", "scheduler", "collector", "halt", "pruner", "defroster", "exchange")
+COMPONENTS = ("model", "optimizer", "scheduler", "collector", "halt", "pruner", "defroster", "exchange", "scaler")
 
 
 def _obj(state, name):
@@ -91,11 +91,16 @@ def load(state, path: Path, *, branch: bool = False) -> None:
     the run-local bookkeeping alone: early-stop/best tracker. Always followed by `apply_hparams` (see state.py)."""
     from .state import apply_hparams
     path = Path(path)
+    fp16 = _obj(state, "scaler") is not None
+    if fp16 and not branch and not (path / "scaler.pt").is_file():
+        raise ValueError(f"FP16 resume requires saved scaler state: {path}")
+    # Transfer from mapped CPU storages so the smaller FP16 device doesn't hold duplicate component copies.
+    device = "cpu" if fp16 else state.device
     for c in COMPONENTS:
         obj, f = _obj(state, c), path / f"{c}.pt"
         if obj is None or not f.exists():
             continue
-        obj.load_state_dict(torch.load(f, map_location=state.device, weights_only=False))
+        obj.load_state_dict(torch.load(f, map_location=device, weights_only=False, mmap=fp16))
         drop_page_cache(f)
     meta = json.loads((path / "meta.json").read_text())
     state.step = meta["step"]

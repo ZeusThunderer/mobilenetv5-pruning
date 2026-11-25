@@ -24,7 +24,14 @@ def holdout(run, allow_past_stop=False):
     ]
     if not allow_past_stop and any(row["kind"] == "safety_stop" for row in rows):
         raise RuntimeError(f"{run}: safety stop recorded")
-    return {row["step"]: row for row in rows if row["kind"] == "holdout"}
+    config_path = run / "config.json"
+    prefix = (
+        json.loads(config_path.read_text()).get("train", {}).get("recovery_prefix")
+        if config_path.is_file() else None
+    )
+    history = {row["step"]: row for row in prefix["holdout"]} if prefix else {}
+    history.update((row["step"], row) for row in rows if row["kind"] == "holdout")
+    return history
 
 
 def recovered(result, reference):

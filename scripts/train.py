@@ -13,6 +13,7 @@ import json
 import os
 import resource
 import sys
+import time
 from pathlib import Path
 
 import torch
@@ -54,6 +55,7 @@ def main() -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     config_path = run_dir / "config.json"
     recovery = getattr(cfg.train, "recovery", None)
+    recovery_prefix = getattr(cfg.train, "recovery_prefix", None)
     offsets = getattr(cfg.init, "selection_offsets", None)
     reserve = getattr(cfg.init, "exchange_reserve", None)
     exchange_offset = getattr(cfg.init, "exchange_offset", None)
@@ -84,8 +86,23 @@ def main() -> None:
         raise ValueError("Attenuation requires one audited cut and a valid in-training schedule")
     if a.resume and config_path.exists():
         previous_config = json.loads(config_path.read_text())
+        previous_train = previous_config["train"]
+        previous_precision = previous_train.get("precision", "bf16")
+        precision = getattr(cfg.train, "precision", "bf16")
+        if previous_precision != precision:
+            raise ValueError("Training precision changed on resume")
+        if precision == "fp16":
+            previous_batch = previous_config["data"]["batch_size"] * previous_train.get("grad_accum_steps", 1)
+            batch = cfg.data.batch_size * getattr(cfg.train, "grad_accum_steps", 1)
+            if (previous_batch, previous_config["seed"]) != (batch, cfg.seed):
+                raise ValueError("Effective training batch or seed changed on FP16 resume")
         if previous_config["train"].get("recovery") != to_dict(recovery):
             raise ValueError("Holdout recovery gate changed on resume")
+        if previous_config["train"].get("recovery_prefix") != to_dict(recovery_prefix):
+            raise ValueError("Recovery history changed on resume")
+        for field in ("recovery_switch_step", "recovery_lr"):
+            if previous_config["optim"].get(field) != getattr(cfg.optim, field, None):
+                raise ValueError("Recovery LR phase changed on resume")
         previous = previous_config["init"]
         if (previous.get("selection_sha256"), previous.get("selection_offsets")) != (schedule_id, offsets):
             raise ValueError("Selection schedule changed on resume")
@@ -121,12 +138,32 @@ def main() -> None:
         resume_path = checkpoint.resolve(run_dir, a.resume)
         load_training_checkpoint(state, resume_path)
     elif init:
+        load_started = time.monotonic()
         load_training_checkpoint(state, init, branch=True)
-        logger.log(state.step, "init", ckpt=str(init))
+        logger.log(state.step, "init", ckpt=str(init), load_seconds=time.monotonic() - load_started)
     if not a.resume and getattr(cfg.prune, "fresh_window", False):
         if state.pruner is None or state.collector is None:
             raise ValueError("Fresh pruning windows require a pruner and gradient collector")
         state.collector.reset()
+    if init and not a.resume:
+        parent_tracker = json.loads((init / "meta.json").read_text()).get("tracker") or {}
+        inherited_interval = parent_tracker.get("protection_every", 250)
+        if cfg.prune.enabled and cfg.defrost.enabled and getattr(cfg.defrost, "rebase_on_branch", False):
+            state.halt.rebase_protection(inherited_interval, cfg.prune.every)
+            state.tracker["protection_every"] = cfg.prune.every
+        elif "protection_every" in parent_tracker:
+            state.tracker["protection_every"] = inherited_interval
+    if recovery_prefix is not None:
+        if (
+            recovery is None or not init or cfg.prune.enabled or cfg.defrost.enabled
+            or cfg.train.eval_at_start or cfg.init.damage or getattr(cfg.init, "selection", None)
+            or [row["step"] for row in recovery_prefix.holdout]
+            != list(range(recovery_prefix.start, start + 1, cfg.train.eval_every))
+            or not recovery_prefix.start < start
+        ):
+            raise ValueError("Recovery prefix requires consecutive prior evaluations ending at the fixed-mask source")
+        if not a.resume:
+            state.tracker["recovery_holdout"] = recovery_prefix.holdout[-5:]
     if not a.resume and cfg.init.damage:
         st = damage.apply(cfg.init.damage, state.halt)
         print(f"damage: {st}", flush=True)
@@ -188,7 +225,8 @@ def main() -> None:
     trained_cleanly = False
     try:
         if cfg.train.eval_at_start and evals and not a.resume:
-            autotune_headroom(3.0, str(state.device))
+            if getattr(cfg.model, "compile", False):
+                autotune_headroom(3.0, str(state.device))
             next(h for h in hooks if h.name == "eval").fn(state, track=False)
         train(state, loader, sampler, max_steps, hooks, logger, cfg.train.log_every,
               before_step=before_step, after_backward=after_backward)
@@ -196,7 +234,9 @@ def main() -> None:
     finally:
         # A failed step can leave the mask or optimizer only partly updated.
         # The loop handles a graceful signal by returning after a completed step.
-        save_after_error = recovery is None and schedule is None and exchange is None and attenuation is None
+        save_after_error = getattr(cfg.train, "save_on_error", True) and all(
+            action is None for action in (recovery, schedule, exchange, attenuation)
+        )
         if ((trained_cleanly or save_after_error)
                 and cfg.train.save_final
                 and state.step > start and checkpoint.exists(run_dir, state.step) is None):
@@ -204,7 +244,8 @@ def main() -> None:
         logger.close()
         me = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
         kids = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 2**20
-        gpu = torch.cuda.max_memory_allocated() / 2**30 if torch.cuda.is_available() else 0
+        gpu = (torch.cuda.max_memory_allocated(state.device) / 2**30
+               if torch.cuda.is_available() and state.device.type == "cuda" else 0)
         print(f"peak host RSS: main {me:.2f} GiB, largest child {kids:.2f} GiB | peak GPU alloc {gpu:.2f} GiB")
 
 
