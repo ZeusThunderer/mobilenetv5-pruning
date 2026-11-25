@@ -51,6 +51,16 @@ at step 315500. Its 250 fresh gradient steps selected **216,214 positive
 weights** with summed wdw 0.002280695. This is a gross cut before defrost
 and qualification. [Live TensorBoard](http://localhost:6006/#timeseries)
 
+The four cuts together masked 864,349 weights. Defrost restored 432,174,
+leaving 432,175 fewer than the accepted mask (0.179%). At the complete
+step-317250 checkpoint, the candidate's three-check mean CE was 0.69700
+and its minimum top-1 was 83.45%. These missed the respective 0.690 and
+83.50% limits. After the branch saved its endpoint and exited, systemd
+automatically restarted the updated controller at 12:04 Moscow time.
+It reused the step-317250 checkpoint and completed optimizer step 317300
+on the fixed mask at LR 7.5e−6. The first eligible three-measurement
+window ends at 317750. Cycle 49 remains the accepted result. [Branch measurements](/mnt/d/efficient-nn-runs/week_moving_production/fast_c050_reanchor_movingweek_r001/metrics.jsonl) · [Resumed training](/mnt/d/efficient-nn-runs/week_moving_production/fast_c050_reanchor_movingweek_r001_ext/metrics.jsonl)
+
 - [x] Preserve the rejected comparison, its accepted parent and the 168-hour compute ledger.
 - [x] Persist each retry before launch. After another rejection, use a later control with the accepted mask. If it misses the absolute gate, continue fixed-mask recovery at LR 7.5e−6 in blocks of up to 1,250 steps, checking from +500. Only a qualifying control can seed the next cut.
 - [x] Check the service and the Windows keepalive task. The service is enabled, user lingering is enabled, and Windows has disabled automatic sleep and hibernation on AC. The interactive Windows task can keep WSL alive with the session locked. It requires a user sign-in after a Windows reboot.

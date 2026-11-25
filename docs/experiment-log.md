@@ -47,6 +47,15 @@ The first new cut at step 315500 masked 216,214 positive weights after
 250 fresh gradient steps. Its summed wdw was 0.002280695. Production
 uses the 5070 Ti and the same weekly ledger. [Branch metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c050_reanchor_movingweek_r001/metrics.jsonl)
 
+At the end of the four cuts, 432,175 net removals remained after
+defrost. The three-check mean CE was 0.69700 and minimum top-1 was
+83.45%. The base block saved a complete step-317250 checkpoint.
+After that process exited, the old controller closed its compute ledger
+and systemd launched the deployed version at 12:04 Moscow time. The
+new trainer loaded exactly that endpoint and completed step 317300 at
+LR 7.5e-6. The accepted cursor still points to cycle 49.
+[Fixed-mask recovery measurements](/mnt/d/efficient-nn-runs/week_moving_production/fast_c050_reanchor_movingweek_r001_ext/metrics.jsonl)
+
 ## 2026-11-24 — Single-GPU recovery horizon qualification
 
 The new 5070 Ti experiment retains the post-cut parent and exact
