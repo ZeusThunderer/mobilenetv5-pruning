@@ -17,6 +17,128 @@ from sparsify.train.recovery import COMPLETE_STEP, RECOVERY_DECISION, RecoveryGa
 from sparsify.train.state import build_state, lr_lambda
 
 
+@pytest.mark.parametrize(
+    ("challenger_factor", "challenger_loss", "control_loss", "winner"),
+    [(1.30, 0.684, 0.681, True), (1.30, 0.688, 0.681, False),
+     (1.15, 0.684, 0.681, False), (1.30, 0.691, 0.690, False)],
+)
+def test_defrost_study_requires_throughput_and_paired_quality(
+    tmp_path, monkeypatch, challenger_factor, challenger_loss, control_loss, winner,
+):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    study = importlib.import_module("pruning_profile_study")
+    monkeypatch.setattr(study, "RUNS", tmp_path)
+    start, end = 10_000, 12_000
+    parent = tmp_path / "accepted" / f"step_{start:08d}"
+    state = {"cycle": 4, "checkpoint": str(parent), "step": start, "compression": 1.1, "budget": 0.002}
+    values = {
+        "budget": 0.002, "prunable_weights": 100_000, "recovery_profile": "baseline",
+        "cut_cadence": 8, "max_loss": 0.69, "min_top1": 0.835,
+        "training_lr": 1.5e-5, "extension_lr": 7.5e-6,
+    }
+    compute = SimpleNamespace(remaining_seconds=20_000)
+    compute.checkpoint = lambda: compute.remaining_seconds
+    calls = []
+
+    def metrics(name, loss, factor):
+        run = tmp_path / name
+        run.mkdir()
+        rows = [{"step": start, "kind": "init", "t": 0}]
+        rows += [
+            {"step": step, "kind": "holdout", "loss": loss, "top1": 0.84, "t": 10}
+            for step in (end - 500, end - 250, end)
+        ]
+        rows.append({"step": end, "kind": "sparsity", "compression": factor})
+        (run / "metrics.jsonl").write_text("\n".join(map(json.dumps, rows)) + "\n")
+        compute.remaining_seconds -= 1_000
+        return run
+
+    def recover(name, root, anchor, step, config, budget, horizon, **_):
+        assert root == tmp_path and anchor == parent and step == start
+        assert config["cut_cadence"] == 8 and budget == values["budget"]
+        ratio = config["defrost_ratio"]
+        calls.append(ratio)
+        loss, factor = (0.685, 1.20) if ratio == 0.5 else (challenger_loss, challenger_factor)
+        run = metrics(name, loss, factor)
+        chosen = run / "ckpt" / f"step_{end:08d}" if loss <= 0.69 else None
+        return chosen, end, run, "base_accepted" if chosen else "integrated_ceiling"
+
+    def control(name, root, anchor, selection, step, steps, **_):
+        assert root == tmp_path and anchor == parent and selection is None and step + steps == end
+        calls.append("control")
+        metrics(name, control_loss, state["compression"])
+
+    monkeypatch.setattr(study, "recover_in_process", recover)
+    monkeypatch.setattr(study, "train", control)
+    result = study.study(tmp_path, state, values, compute, defrost=True)
+    assert bool(result["winner"]) == winner
+    assert result["candidates"][0]["defrost_ratio"] == 0.5
+    assert calls == ([0.5, 0.35, "control"] if challenger_factor == 1.30 and challenger_loss <= 0.69
+                     else [0.5, 0.35])
+    assert study.study(tmp_path, state, values, compute, defrost=True) == result
+    assert len(calls) == (3 if challenger_factor == 1.30 and challenger_loss <= 0.69 else 2)
+
+
+@pytest.mark.parametrize("qualified", [False, True])
+def test_campaign_reuses_passed_study_branch_and_carries_only_qualified_ratio(tmp_path, monkeypatch, qualified):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    fast = importlib.import_module("fast_pruning")
+    study = importlib.import_module("pruning_profile_study")
+    root = tmp_path / "production"
+    root.mkdir()
+    monkeypatch.setattr(fast, "RUNS", root)
+    source = root / "fast_c004_a0" / "ckpt" / "step_00010000"
+    source.mkdir(parents=True)
+    ratio = 0.35 if qualified else 0.5
+    state = {"cycle": 4, "step": 10000, "initial": str(source), "checkpoint": str(source),
+             "budget": 0.002, "compression": 1.1}
+    fast.record(root / "accepted.json", state)
+    fast.record(root / "settings.json", {
+        "mode": "moving", "budget": 0.002, "recovery_profile": "baseline", "cut_cadence": 8,
+        "defrost_comparison": True, "adaptive_recovery": True, "dynamic_recovery": {"max_steps": 1750},
+        "training_lr": 1.5e-5, "extension_lr": 7.5e-6, "max_loss": 0.69, "min_top1": 0.835,
+        "prunable_weights": 100_000,
+    })
+
+    def endpoint(name, start, factor):
+        end = start + 2000
+        run = root / name
+        chosen = run / "ckpt" / f"step_{end:08d}"
+        chosen.mkdir(parents=True)
+        fast.record(chosen / "meta.json", {
+            "step": end, "tracker": {RECOVERY_DECISION: {"status": "passed", "offset": 0, "censored": False}},
+        })
+        for file in ("model", "optimizer", "scheduler", "collector", "halt"):
+            (chosen / f"{file}.pt").touch()
+        rows = [{"step": step, "kind": "holdout", "loss": 0.686, "top1": 0.84}
+                for step in (end - 500, end - 250, end)]
+        rows.append({"step": end, "kind": "sparsity", "compression": factor})
+        (run / "metrics.jsonl").write_text("\n".join(map(json.dumps, rows)) + "\n")
+        return chosen, end, run
+
+    chosen, end, _ = endpoint(f"fast_defrost_c004_{round(100 * ratio)}", state["step"], 1.2)
+    arm = {"checkpoint": str(chosen), "step": end, "defrost_ratio": ratio, "cut_cadence": 8,
+           "budget": state["budget"], "profile": "baseline"}
+    monkeypatch.setattr(study, "study", lambda _, _state, values, *_args, **_kwargs: {
+        "parent": str(source), "candidates": [arm], "winner": arm if qualified else None,
+        "recipe": study.defrost_recipe(values),
+    })
+    launched = []
+
+    def recover(name, root, parent, step, values, budget, horizon, **_):
+        launched.append((name, parent, values.get("defrost_ratio", 0.5)))
+        return *endpoint(name, step, 1.3), "base_accepted"
+
+    monkeypatch.setattr(fast, "recover_in_process", recover)
+    remaining = iter(range(36000, 35000, -1))
+    compute = SimpleNamespace(limit_seconds=36000, checkpoint=lambda: next(remaining))
+    fast.campaign(source, root, 6, compute=compute)
+    comparison = json.loads((root / "cycle_005/accepted.json").read_text())
+    assert comparison["reason"] == "defrost_study_accepted"
+    assert comparison["checkpoint"] == str(chosen)
+    assert launched == [("fast_c006_a0", chosen, ratio)]
+
+
 def test_lr_switch_is_anchored_to_optimizer_step_and_survives_scheduler_reload():
     options = SimpleNamespace(
         schedule="step_recovery", lr=1.5e-5, recovery_lr=7.5e-6, recovery_switch_step=1250,
@@ -109,10 +231,12 @@ def test_moving_recovery_recipe_and_fixed_prefix_gate_through_trainer_resume(tmp
     moving = campaign.ensure_training(
         "moving", source, None, end, 3250, moving_budget=0.0125,
         gate=gate, lr=1.5e-5, step_lr=(start + 1250, 7.5e-6), checkpoint_offset=1250,
+        moving_defrost_ratio=0.35,
     )
     assert len(launches) == 1
     assert moving.name == f"step_{start + 1750:08d}"
     moving_run = campaign.RUNS / "moving"
+    assert json.loads((moving_run / "config.json").read_text())["defrost"]["ratio"] == 0.35
     metrics = [json.loads(line) for line in (moving_run / "metrics.jsonl").read_text().splitlines()]
     assert [row["step"] - start for row in metrics if row["kind"] == "prune"] == [250, 500, 750, 1000]
     assert [row["step"] - start for row in metrics if row["kind"] == "defrost"] == [375, 625, 875, 1125]

@@ -8,6 +8,7 @@ holdout evaluations to pass before the next cut. Outputs are append-only and res
 import argparse
 import fcntl
 import json
+import math
 import os
 import shutil
 import signal
@@ -365,6 +366,7 @@ def ensure_training(
     step_lr: tuple[int, float] | None = None,
     checkpoint_offset: int | None = None,
     moving_cadence: int = 4,
+    moving_defrost_ratio: float | None = None,
     timeout: Callable[[], float] | None = None,
     before_launch: Callable[[], None] | None = None,
 ) -> Path:
@@ -441,6 +443,13 @@ def ensure_training(
             "init.attenuation_interval": None,
         })
     config = "configs/restart_control.yaml"
+    if moving_defrost_ratio is not None:
+        if (
+            moving_budget is None or type(moving_defrost_ratio) not in (int, float)
+            or not math.isfinite(moving_defrost_ratio) or not 0 < moving_defrost_ratio <= 1
+        ):
+            raise ValueError("Defrost ratio requires a moving cut and must be in (0, 1]")
+        options["defrost.ratio"] = moving_defrost_ratio
     if moving_budget is not None:
         if selection is not None or (steps != 2000 and gate is None) or attenuation:
             raise ValueError(

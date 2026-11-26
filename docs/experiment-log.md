@@ -1,5 +1,28 @@
 # Experiment log
 
+## 2026-11-26 — Lower-defrost throughput comparison
+
+The earlier learning-rate study found faster absolute recovery at constant 7.5e-6. Its
+three matched CE comparisons exceeded the +0.005 limit, so production retained the
+existing schedule. The eight-cut cadence qualified against the unchanged-mask control
+and entered production. Cycles 85–88 retained 1.55M weights in 1.61 occupied hours.
+That pace is below the 2.03M/h then required to reach 20×.
+[LR comparison](/mnt/d/efficient-nn-runs/week_moving_production/recovery_profile_study/lr.json) ·
+[Cadence comparison](/mnt/d/efficient-nn-runs/week_moving_production/recovery_profile_study/cadence.json)
+
+The optional comparison uses the same accepted parent, eight-cut cadence, signed positive-wdw
+budget, augmentation and recovery LR schedule with 50% and 35% defrost. Both arms must pass the
+existing three-check absolute gate. The 35% arm must also retain more accepted weights per occupied
+hour and pass all three matched checks against an unchanged-mask control. The campaign charges
+the comparison to its existing ledger, with a two-hour limit, and can reuse a passing 50% endpoint.
+Later cycles adopt 35% only under the qualified recipe and still apply their ordinary holdout gates.
+
+Cycle 89 accepted step 423250 at 1.30444× compression and 83.85% endpoint top-1. The
+controller reloaded from that checkpoint with the comparison enabled. Cycle 90 had already frozen
+its recipe and had only begun initialization. The service archived that interrupted startup and
+relaunched cycle 90 with the same inputs. The comparison is eligible at the next unfrozen cycle.
+[Accepted cycle 89](/mnt/d/efficient-nn-runs/week_moving_production/cycle_089/accepted.json)
+
 ## 2026-11-26 — Recovery rollout and second-GPU contention
 
 Cycle 67 accepted 95,058 net removals in 102.5 occupied minutes and reached 1.26125× with

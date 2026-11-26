@@ -167,6 +167,8 @@ def effective_settings(root: Path, work: Path, state: dict) -> dict:
             return frozen
 
     values = json.loads((root / "settings.json").read_text())
+    # The production ratio comes from the study and the frozen cycle settings.
+    values.pop("defrost_ratio", None)
     operator_budget = values["budget"]
     previous = state.get("budget_controller", {})
     previous_operator_budget = previous.get("operator_budget")
@@ -262,6 +264,8 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
     if values.get("recovery_profile"):
         recipe.update(recovery_profile=values["recovery_profile"], cut_cadence=values.get("cut_cadence", 4),
                       grace_policy=RECOVERY_GRACE_V1)
+    if "defrost_ratio" in values:
+        recipe["defrost_ratio"] = values["defrost_ratio"]
     identity = {
         "source": str(source.resolve()), "step": step, "attempt": attempt,
         "budget": budget, "recipe": recipe, "maximum_steps": maximum,
@@ -411,9 +415,10 @@ def cleanup_cycle(root: Path, chosen: Path, milestone: Path | None) -> None:
     retained_roots = {chosen.parent}
     if milestone is not None:
         retained_roots.add(milestone.parent)
-    for checkpoint_root in (*root.glob("fast_c*/ckpt"), *root.glob("fast_lr_c*/ckpt")):
-        if checkpoint_root.resolve() not in retained_roots:
-            shutil.rmtree(checkpoint_root)
+    for pattern in ("fast_c*/ckpt", "fast_lr_c*/ckpt", "fast_defrost_c*/ckpt"):
+        for checkpoint_root in root.glob(pattern):
+            if checkpoint_root.resolve() not in retained_roots:
+                shutil.rmtree(checkpoint_root)
     for payload in root.glob("cycle_*/grads/fresh.pt"):
         payload.unlink()
     for payload in root.glob("cycle_*/attempt_*/selection.json"):
@@ -548,6 +553,8 @@ def recover_in_process(
         "moving_cadence": cadence,
         "timeout": timeout,
     }
+    if prefix is None and "defrost_ratio" in values:
+        options["moving_defrost_ratio"] = values["defrost_ratio"]
     try:
         checkpoint = train(
             name, root, parent, None, step, anchor + 2000 + RECOVERY_GRACE_LIMIT - step,
@@ -1067,32 +1074,56 @@ def campaign(
         if compute is not None and values.get("recovery_profile") and not clock.exists():
             record(clock, {"remaining_seconds": compute.checkpoint()})
         study_candidate = None
-        if values.get("recovery_comparison") and not effective.exists():
+        defrost_comparison = values.get("defrost_comparison", False)
+        if type(defrost_comparison) is not bool or defrost_comparison and (
+            compute is None or values.get("mode") != "moving" or not values.get("recovery_profile")
+            or not values.get("adaptive_recovery") or not values.get("dynamic_recovery")
+            or not values.get("prunable_weights")
+        ):
+            raise ValueError("Defrost comparison requires moving-mask profile recovery and the weekly ledger")
+        if not effective.exists() and (values.get("recovery_comparison") or defrost_comparison):
             if compute is None:
                 raise ValueError("Recovery comparison requires the weekly compute ledger")
-            from pruning_profile_study import study
+            from pruning_profile_study import defrost_recipe, study
 
-            lr_study = study(root, state, values, compute)
-            profile_result = lr_study["winner"]
-            if profile_result is not None:
-                values["recovery_profile"] = profile_result["profile"]
-                if lr_study["parent"] == state["checkpoint"]:
-                    study_candidate = profile_result
-                    values["budget"] = PROFILE_BUDGET
-            review = review_progress(root, compute.limit_seconds, compute.checkpoint())
-            if (
-                review and review["cycle"] > lr_study["cycle"]
-                and review["net_per_hour"] is not None
-                and 0 < review["required_per_hour"]
-                and review["net_per_hour"] < review["required_per_hour"]
-            ):
-                cadence_study = study(root, state, values, compute, cadence=True)
-                cadence = cadence_study["winner"]
-                if cadence:
-                    values["cut_cadence"] = cadence["cut_cadence"]
-                    if cadence_study["parent"] == state["checkpoint"]:
-                        study_candidate = cadence
+            if values.get("recovery_comparison"):
+                lr_study = study(root, state, values, compute)
+                profile_result = lr_study["winner"]
+                if profile_result is not None:
+                    values["recovery_profile"] = profile_result["profile"]
+                    if lr_study["parent"] == state["checkpoint"]:
+                        study_candidate = profile_result
                         values["budget"] = PROFILE_BUDGET
+                review = review_progress(root, compute.limit_seconds, compute.checkpoint())
+                if (
+                    review and review["cycle"] > lr_study["cycle"]
+                    and review["net_per_hour"] is not None
+                    and 0 < review["required_per_hour"]
+                    and review["net_per_hour"] < review["required_per_hour"]
+                ):
+                    cadence_study = study(root, state, values, compute, cadence=True)
+                    cadence = cadence_study["winner"]
+                    if cadence:
+                        values["cut_cadence"] = cadence["cut_cadence"]
+                        if cadence_study["parent"] == state["checkpoint"]:
+                            study_candidate = cadence
+                            values["budget"] = PROFILE_BUDGET
+            if (
+                defrost_comparison and study_candidate is None and values.get("cut_cadence") == 8
+                and state.get("compression") and state.get("budget")
+            ):
+                defrost_study = study(root, state, values, compute, defrost=True)
+                if defrost_study["recipe"] == defrost_recipe(values):
+                    winner = defrost_study["winner"]
+                    if winner is not None:
+                        values["defrost_ratio"] = winner["defrost_ratio"]
+                    if defrost_study["parent"] == state["checkpoint"]:
+                        study_candidate = winner or next((
+                            item for item in defrost_study["candidates"]
+                            if item["defrost_ratio"] == 0.5 and item["checkpoint"]
+                        ), None)
+                        if study_candidate is not None:
+                            values["budget"] = study_candidate["budget"]
             if study_candidate is not None:
                 study_candidate = {**study_candidate, "parent": state["checkpoint"]}
                 record(work / "qualified_profile.json", study_candidate)
@@ -1113,6 +1144,10 @@ def campaign(
             ))
             or type(values.get("adaptive_recovery", False)) is not bool
             or (values.get("adaptive_recovery") and mode != "moving")
+            or ("defrost_ratio" in values and (
+                profile is None or mode != "moving" or type(values["defrost_ratio"]) not in (int, float)
+                or not 0 < values["defrost_ratio"] <= 1
+            ))
             or (dynamic is not None and (
                 not values.get("adaptive_recovery") or not isinstance(dynamic, dict)
                 or not {"max_steps"} <= set(dynamic) <= {"max_steps", "window_trial"}
@@ -1187,16 +1222,17 @@ def campaign(
                 end = study_candidate["step"]
                 run = chosen.parents[1]
                 if (
-                    budget != PROFILE_BUDGET or study_candidate["profile"] != profile
+                    budget != study_candidate.get("budget", PROFILE_BUDGET) or study_candidate["profile"] != profile
                     or study_candidate["parent"] != state["checkpoint"]
                     or study_candidate["cut_cadence"] != values.get("cut_cadence", 4)
+                    or study_candidate.get("defrost_ratio", 0.5) != values.get("defrost_ratio", 0.5)
                     or not run.is_relative_to(root.resolve())
                     or complete_checkpoint(run, end) != chosen
                     or compression(run, end) <= state["compression"]
                     or not acceptable(run, end, values["max_loss"], values["min_top1"])
                 ):
                     raise ValueError(f"Qualified profile checkpoint differs at {chosen}")
-                reason = "profile_study_accepted"
+                reason = "defrost_study_accepted" if "defrost_ratio" in study_candidate else "profile_study_accepted"
                 horizon = recovery_horizon(
                     root, attempt_work, state, source, step, values, attempt, budget, tested_steps=1250,
                 )

@@ -20,10 +20,18 @@ from pruning_pilot import complete_checkpoint, holdout, recovered
 
 ALLOWANCE = 4 * 3600
 PROFILE_ALLOWANCE = 2.5 * 3600
+DEFROST_ALLOWANCE = 2 * 3600
 
 
 def read(path):
     return json.loads(path.read_text())
+
+
+def defrost_recipe(values):
+    return {key: values.get(key) for key in (
+        "recovery_profile", "cut_cadence", "training_lr", "extension_lr", "max_loss", "min_top1",
+        "prunable_weights",
+    )}
 
 
 def matched_window(candidate, control, end):
@@ -41,28 +49,48 @@ def matched_window(candidate, control, end):
     return all(row["passed"] for row in rows), rows
 
 
-def study(root, state, values, compute, *, cadence=False):
+def study(root, state, values, compute, *, cadence=False, defrost=False):
     """Use the main GPU and its ledger. This study never publishes an accepted cursor."""
     result_dir = root / "recovery_profile_study"
     result_dir.mkdir(exist_ok=True)
-    label = f"{'cadence' if cadence else 'lr'}_c{state['cycle']:03d}"
-    completed = result_dir / ("cadence.json" if cadence else "lr.json")
+    kind = "defrost" if defrost else "cadence" if cadence else "lr"
+    label = f"{kind}_c{state['cycle']:03d}"
+    completed = result_dir / f"{kind}.json"
     if completed.is_file():
         return read(completed)
     plan_path = result_dir / f"{label}_plan.json"
     parent, start = Path(state["checkpoint"]), state["step"]
-    modes = (
-        [(values["recovery_profile"], 4), (values["recovery_profile"], 8)]
-        if cadence else [(profile, 4) for profile in ("baseline", "early", "low")]
-    )
-    prior_seconds = read(result_dir / "lr.json")["charged_seconds"] if cadence else 0
-    seconds = min(ALLOWANCE - prior_seconds, ALLOWANCE if cadence else PROFILE_ALLOWANCE)
+    if defrost:
+        if values.get("cut_cadence") != 8:
+            raise ValueError("Defrost study requires the eight-cut recipe")
+        modes = [(values["recovery_profile"], values["cut_cadence"], ratio) for ratio in (0.5, 0.35)]
+        budget = min(values["budget"], state["budget"])
+        seconds = DEFROST_ALLOWANCE
+    elif cadence:
+        modes = [(values["recovery_profile"], count, None) for count in (4, 8)]
+        budget = PROFILE_BUDGET
+        seconds = ALLOWANCE - read(result_dir / "lr.json")["charged_seconds"]
+    else:
+        modes = [(profile, 4, None) for profile in ("baseline", "early", "low")]
+        budget = PROFILE_BUDGET
+        seconds = PROFILE_ALLOWANCE
     left = compute.checkpoint()
+    inputs = {"parent": str(parent)}
+    if defrost:
+        inputs["recipe"] = defrost_recipe(values)
+        inputs["budget"] = budget
     if not plan_path.exists():
-        record(plan_path, {"parent": str(parent), "start_remaining": left})
+        record(plan_path, {**inputs, "start_remaining": left})
     plan = read(plan_path)
-    if plan["parent"] != str(parent):
-        raise ValueError("Recovery study parent changed")
+    if any(plan.get(key) != value for key, value in inputs.items()):
+        if not defrost:
+            raise ValueError(f"Recovery study inputs changed at {plan_path}")
+        result = {
+            **inputs, "cycle": state["cycle"], "charged_seconds": plan["start_remaining"] - left,
+            "candidates": [], "comparisons": [], "winner": None, "reason": "recipe_changed",
+        }
+        record(completed, result)
+        return result
     cutoff = plan["start_remaining"] - seconds
 
     def time_left():
@@ -90,12 +118,14 @@ def study(root, state, values, compute, *, cadence=False):
     comparisons = []
     winner = None
     try:
-        for profile, cut_cadence in modes:
-            arm = str(cut_cadence) if cadence else profile
+        for profile, cut_cadence, ratio in modes:
+            arm = str(round(100 * ratio)) if defrost else str(cut_cadence) if cadence else profile
             name = f"fast_{label}_{arm}"
             config = {**values, "recovery_profile": profile, "cut_cadence": cut_cadence}
+            if defrost:
+                config["defrost_ratio"] = ratio
             anchor, prefix, prefix_cost = parent, None, 0
-            if profile == "early" and not cadence:
+            if profile == "early" and kind == "lr":
                 baseline = RUNS / f"fast_{label}_baseline"
                 anchor = complete_checkpoint(baseline, start + 1250).resolve()
                 rows = holdout(baseline, allow_past_stop=True)
@@ -105,11 +135,11 @@ def study(root, state, values, compute, *, cadence=False):
                 prefix_cost += baseline_record["startup_seconds"]
 
             def run_candidate(name=name, anchor=anchor, config=config, prefix=prefix, profile=profile,
-                              cut_cadence=cut_cadence):
+                              cut_cadence=cut_cadence, ratio=ratio):
                 checkpoint, end, run, reason = recover_in_process(
-                    name, root, anchor, start, config, PROFILE_BUDGET, {"planned_steps": 1250},
+                    name, root, anchor, start, config, budget, {"planned_steps": 1250},
                     before_launch=before_launch, timeout=time_left, prefix=prefix,
-                    checkpoint_offset=1250 if profile == "baseline" and not cadence else None,
+                    checkpoint_offset=1250 if profile == "baseline" and kind == "lr" else None,
                 )
                 factor = compression(run, end)
                 total = values["prunable_weights"]
@@ -122,6 +152,7 @@ def study(root, state, values, compute, *, cadence=False):
                     "checkpoint": str(checkpoint) if checkpoint and net > 0 else None,
                     "reason": reason,
                     "startup_seconds": max(0, init.get("load_seconds", 0) + rows[min(rows)]["t"] - init["t"]),
+                    **({"defrost_ratio": ratio, "budget": budget} if defrost else {}),
                 }
 
             item = timed(result_dir / f"{label}_{arm}.json", run_candidate)
@@ -129,12 +160,20 @@ def study(root, state, values, compute, *, cadence=False):
                 **item, "net_per_hour": item["net_removed"] * 3600 / max(1, item["elapsed_seconds"] + prefix_cost),
             })
             # An early safety stop may prevent a usable prefix. Low-LR remains independent.
-            if not cadence and profile == "baseline" and item["reason"].endswith("safety_stop") and item["step"] <= start + 1250:
-                modes.remove(("early", 4))
+            if kind == "lr" and profile == "baseline" and item["reason"].endswith("safety_stop") and item["step"] <= start + 1250:
+                modes.remove(("early", 4, None))
     except (TrialTimeLimit, subprocess.CalledProcessError) as exc:
         print(f"Optional recovery study stopped: {exc}", flush=True)
 
-    for item in sorted(candidates, key=lambda c: c["net_per_hour"], reverse=True):
+    if defrost:
+        eligible = []
+        if len(candidates) == 2:
+            incumbent, challenger = candidates
+            if incumbent["checkpoint"] and challenger["net_per_hour"] > incumbent["net_per_hour"]:
+                eligible = [challenger]
+    else:
+        eligible = sorted(candidates, key=lambda c: c["net_per_hour"], reverse=True)
+    for item in eligible:
         if not item["checkpoint"]:
             continue
         if cadence and item["cut_cadence"] == 4:
@@ -154,8 +193,9 @@ def study(root, state, values, compute, *, cadence=False):
                 "candidate_passed": acceptable(RUNS / item["run"], end, values["max_loss"], values["min_top1"]),
             }
 
+        arm = item["run"].removeprefix(f"fast_{label}_")
         try:
-            pair = timed(result_dir / f"{label}_{item['cut_cadence'] if cadence else profile}_paired.json", run_control)
+            pair = timed(result_dir / f"{label}_{arm}_paired.json", run_control)
         except TrialTimeLimit:
             break
         except subprocess.CalledProcessError as exc:
@@ -169,7 +209,7 @@ def study(root, state, values, compute, *, cadence=False):
             winner = item
             break
     result = {
-        "parent": str(parent), "cycle": state["cycle"], "charged_seconds": plan["start_remaining"] - compute.checkpoint(),
+        **inputs, "cycle": state["cycle"], "charged_seconds": plan["start_remaining"] - compute.checkpoint(),
         "candidates": candidates, "comparisons": comparisons, "winner": winner,
     }
     record(completed, result)
