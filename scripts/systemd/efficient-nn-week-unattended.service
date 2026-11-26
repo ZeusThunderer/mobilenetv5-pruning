@@ -1,7 +1,7 @@
 [Unit]
 Description=Resume the weekly Efficient NN pruning campaign
-StartLimitIntervalSec=2h
-StartLimitBurst=2
+# Continue retrying failures at the interval configured by RestartSec.
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec

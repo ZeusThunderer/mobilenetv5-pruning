@@ -7,6 +7,16 @@ Cycle 67 accepted 95,058 net removals in 102.5 occupied minutes and reached 1.26
 The integrated recovery and matched LR study are enabled for the next cycle. The final
 controller reload is tied to the next complete accepted checkpoint.
 
+Cycle 68 accepted 95,076 net removals at step 365250, reaching 1.26176× compression
+and 83.66% endpoint top-1. At 02:56 Moscow time the planned service restart reached
+systemd's two-start limit after an earlier automatic restart from a trainer startup
+error. The service resumed from the complete cycle 68 checkpoint at 03:02. The
+installed unit now retries failures after two minutes without a cap on starts.
+Terminal quality and input-error exits stop the service. An isolated systemd test
+reproduced the third-start failure with the old unit settings and passed with the
+new settings. [Service unit](../scripts/systemd/efficient-nn-week-unattended.service) ·
+[Accepted cursor](/mnt/d/efficient-nn-runs/week_moving_production/accepted.json)
+
 Two concurrent RTX 2070 training preparations increased RTX 5070 Ti holdout time from about
 16 seconds to 142.1 and 95.8 seconds, respectively. Both were stopped before a steady
 training result on the 2070. Model-only FP16 evaluation produced NaN on the valid accepted
