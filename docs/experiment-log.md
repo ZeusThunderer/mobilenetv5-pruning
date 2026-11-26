@@ -28,6 +28,17 @@ parent's 1.18 GB `collector.pt`. It previously loaded and immediately cleared th
 Same-run resumes preserve an in-progress window. Fixed-mask branches still load their saved
 collector state. The trainer test exercises a fresh cut, fixed-mask continuation and resume.
 
+Cycle 90 accepted 451,851 net removals at step 426750 and reached 1.30705× with
+83.66% holdout top-1. The last three checks averaged 0.68789 CE with minimum top-1 83.52%.
+Its measured rate was 0.74M accepted removals per occupied hour, with 2.04M/h required for 20×.
+The 50% defrost arm then loaded that checkpoint on the 5070 Ti. Its initialization logged
+a fresh gradient window and a 67.8-second load. The first cut at 426882 removed 113,051 weights
+after 132 fresh gradient steps. The first defrost returned 56,526. Both arms use the same signed
+budget of 0.00117452294 per cut. The paired quality and end-to-end throughput results are pending.
+[Accepted cycle 90](/mnt/d/efficient-nn-runs/week_moving_production/cycle_090/accepted.json) ·
+[Study plan](/mnt/d/efficient-nn-runs/week_moving_production/recovery_profile_study/defrost_c090_plan.json) ·
+[50% arm metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_defrost_c090_50/metrics.jsonl)
+
 ## 2026-11-26 — Recovery rollout and second-GPU contention
 
 Cycle 67 accepted 95,058 net removals in 102.5 occupied minutes and reached 1.26125× with
