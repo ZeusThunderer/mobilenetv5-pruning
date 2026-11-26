@@ -23,6 +23,11 @@ its recipe and had only begun initialization. The service archived that interrup
 relaunched cycle 90 with the same inputs. The comparison is eligible at the next unfrozen cycle.
 [Accepted cycle 89](/mnt/d/efficient-nn-runs/week_moving_production/cycle_089/accepted.json)
 
+A new moving-mask branch now starts with an empty gradient window without reading the
+parent's 1.18 GB `collector.pt`. It previously loaded and immediately cleared that buffer.
+Same-run resumes preserve an in-progress window. Fixed-mask branches still load their saved
+collector state. The trainer test exercises a fresh cut, fixed-mask continuation and resume.
+
 ## 2026-11-26 — Recovery rollout and second-GPU contention
 
 Cycle 67 accepted 95,058 net removals in 102.5 occupied minutes and reached 1.26125× with

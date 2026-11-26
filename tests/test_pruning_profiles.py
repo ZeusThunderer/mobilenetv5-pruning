@@ -197,10 +197,22 @@ def test_moving_recovery_recipe_and_fixed_prefix_gate_through_trainer_resume(tmp
     source_cfg = load(root / "configs/restart_control.yaml")
     source_state = cpu_state(source_cfg)
     source_state.step = source_state.scheduler.last_epoch = start
+    source_state.collector.steps = 42
     with torch.no_grad():
         source_state.model.classifier.weight.copy_(torch.tensor([[0.05, 0.025], [-0.025, -0.05]]))
         source_state.model.classifier.bias.zero_()
+        for grad in source_state.collector.grads:
+            grad.fill_(0.1)
     source = checkpoint.save(source_state, tmp_path / "accepted")
+    torch_load = torch.load
+    collector_loads = []
+
+    def track_load(path, *args, **kwargs):
+        if Path(path).name == "collector.pt":
+            collector_loads.append(Path(path).resolve())
+        return torch_load(path, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "load", track_load)
     monkeypatch.setattr(trainer, "build_state", cpu_state)
     monkeypatch.setattr(trainer, "train_loader", sample_loader)
     monkeypatch.setattr(trainer, "paths", lambda *_: [tmp_path])
@@ -234,11 +246,14 @@ def test_moving_recovery_recipe_and_fixed_prefix_gate_through_trainer_resume(tmp
         moving_defrost_ratio=0.35,
     )
     assert len(launches) == 1
+    assert source / "collector.pt" not in collector_loads
     assert moving.name == f"step_{start + 1750:08d}"
     moving_run = campaign.RUNS / "moving"
     assert json.loads((moving_run / "config.json").read_text())["defrost"]["ratio"] == 0.35
     metrics = [json.loads(line) for line in (moving_run / "metrics.jsonl").read_text().splitlines()]
-    assert [row["step"] - start for row in metrics if row["kind"] == "prune"] == [250, 500, 750, 1000]
+    cuts = [row for row in metrics if row["kind"] == "prune"]
+    assert [row["step"] - start for row in cuts] == [250, 500, 750, 1000]
+    assert cuts[0]["collector_steps"] == 250
     assert [row["step"] - start for row in metrics if row["kind"] == "defrost"] == [375, 625, 875, 1125]
     rates = {row["step"]: row["lr"] for row in metrics if row["kind"] == "train"}
     assert rates[1250] == pytest.approx(1.5e-5)
@@ -250,6 +265,7 @@ def test_moving_recovery_recipe_and_fixed_prefix_gate_through_trainer_resume(tmp
     saved_collector = torch.load(prefix_source / "collector.pt", weights_only=True)["steps"]
     assert saved_collector > 0
     assert torch.load(moving / "collector.pt", weights_only=True)["steps"] == saved_collector
+    collector_loads.clear()
 
     moving_holdout = campaign.holdout(moving_run)
     prefix = {"start": start, "holdout": [moving_holdout[step] for step in range(start, prefix_step + 1, 250)]}
@@ -257,6 +273,7 @@ def test_moving_recovery_recipe_and_fixed_prefix_gate_through_trainer_resume(tmp
     fixed_options = {"gate": gate, "recovery_prefix": prefix, "lr": 1.5e-5, "step_lr": (prefix_step, 7.5e-6)}
     with pytest.raises(RuntimeError, match="Training exited before a recovery checkpoint"):
         campaign.ensure_training(*fixed_args, **fixed_options)
+    assert prefix_source / "collector.pt" in collector_loads
     fixed_run = campaign.RUNS / "fixed_prefix"
     intermediate = checkpoint.exists(fixed_run, start + 1500)
     history = json.loads((intermediate / "meta.json").read_text())["tracker"]["recovery_holdout"]
@@ -264,6 +281,7 @@ def test_moving_recovery_recipe_and_fixed_prefix_gate_through_trainer_resume(tmp
 
     resumed = campaign.ensure_training(*fixed_args, **fixed_options)
     assert "--resume" in launches[-1]
+    assert intermediate / "collector.pt" in collector_loads
     assert resumed.name == moving.name
     tracker = json.loads((resumed / "meta.json").read_text())["tracker"]
     assert tracker[COMPLETE_STEP] == start + 1750

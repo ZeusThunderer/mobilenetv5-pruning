@@ -31,9 +31,9 @@ from sparsify.train.loop import Hook, train
 from sparsify.train.state import aug_cfg, build_state
 
 
-def load_training_checkpoint(state, path, *, branch=False):
+def load_training_checkpoint(state, path, *, branch=False, fresh_gradients=False):
     try:
-        checkpoint.load(state, path, branch=branch)
+        checkpoint.load(state, path, branch=branch, fresh_gradients=fresh_gradients)
     except OSError as exc:
         if exc.errno != errno.ENOMEM:
             raise
@@ -134,16 +134,18 @@ def main() -> None:
     start = json.loads((init / "meta.json").read_text())["step"] if init else 0
     logger = Logger(run_dir)
     resume_path = None
+    fresh_window = not a.resume and getattr(cfg.prune, "fresh_window", False)
+    if fresh_window and (state.pruner is None or state.collector is None):
+        raise ValueError("Fresh pruning windows require a pruner and gradient collector")
     if a.resume:
         resume_path = checkpoint.resolve(run_dir, a.resume)
         load_training_checkpoint(state, resume_path)
     elif init:
         load_started = time.monotonic()
-        load_training_checkpoint(state, init, branch=True)
-        logger.log(state.step, "init", ckpt=str(init), load_seconds=time.monotonic() - load_started)
-    if not a.resume and getattr(cfg.prune, "fresh_window", False):
-        if state.pruner is None or state.collector is None:
-            raise ValueError("Fresh pruning windows require a pruner and gradient collector")
+        load_training_checkpoint(state, init, branch=True, fresh_gradients=fresh_window)
+        logger.log(state.step, "init", ckpt=str(init), load_seconds=time.monotonic() - load_started,
+                   fresh_gradient_window=fresh_window)
+    elif fresh_window:
         state.collector.reset()
     if init and not a.resume:
         parent_tracker = json.loads((init / "meta.json").read_text()).get("tracker") or {}
