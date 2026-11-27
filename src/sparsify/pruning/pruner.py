@@ -30,12 +30,23 @@ class SignedPruner:
 
     @torch.no_grad()
     def __call__(self, halt: HaltWeights, collector: GradientsCollector, step: int | None = None,
-                 *, optimizer=None, max_rms_wdw: float | None = None) -> dict:
+                 *, optimizer=None, max_rms_wdw: float | None = None, rms_backfill_cap: float | None = None) -> dict:
         n = len(halt.params)
         params, grads = halt.params, collector.grads
         excl = set(self.exclude)
         elig = [lambda i=i: torch.zeros_like(halt.masks[i]) if i in excl else halt.prunable(i) for i in range(n)]
         stats = {"step": step}
+        wider = None
+        if rms_backfill_cap is not None:
+            if max_rms_wdw is None or not math.isfinite(rms_backfill_cap) or rms_backfill_cap <= max_rms_wdw:
+                raise ValueError("The backfill RMS cap must exceed the primary cap")
+            wider = elig.copy()
+            stats.update(rms_backfill_cap=rms_backfill_cap, rms_backfill_n=0, rms_backfill_sum=0.0)
+
+        def in_band(i, p, v, lower, upper):
+            squared = p.float().square().mul_(v)
+            return halt.prunable(i) & (squared > lower) & (squared <= upper)
+
         if max_rms_wdw is not None:
             if not math.isfinite(max_rms_wdw) or max_rms_wdw <= 0:
                 raise ValueError("The RMS wdw cap must be finite and positive")
@@ -47,14 +58,19 @@ class SignedPruner:
                 if i in excl:
                     continue
                 moment = optimizer.state.get(p, {})
-                if "exp_avg_sq" not in moment or id(p) not in beta2 or float(moment["step"]) <= 0:
+                step_count = float(moment.get("step", 0))
+                if "exp_avg_sq" not in moment or id(p) not in beta2 or step_count <= 0:
                     raise ValueError("The RMS wdw screen requires initialized Adam second moments")
                 v = moment["exp_avg_sq"]
-                limit = max_rms_wdw ** 2 * (1 - beta2[id(p)] ** float(moment["step"]))
+                correction = 1 - beta2[id(p)] ** step_count
+                limit = max_rms_wdw ** 2 * correction
                 # Compare |w| sqrt(v_hat) with the cap in squared units, one tensor at a time.
                 elig[i] = lambda i=i, p=p, v=v, limit=limit: (
                     halt.prunable(i) & (v > 0) & (p.float().square().mul_(v) <= limit)
                 )
+                if wider is not None:
+                    upper = rms_backfill_cap ** 2 * correction
+                    wider[i] = lambda i=i, p=p, v=v, lo=limit, hi=upper: in_band(i, p, v, lo, hi)
             stats["max_rms_wdw"] = max_rms_wdw
         select = [torch.zeros_like(m) for m in halt.masks]
         for sign, budget in ((+1, self.budget_pos), (-1, self.budget_neg)):
@@ -68,6 +84,19 @@ class SignedPruner:
             for s, m in zip(select, masks, strict=True):
                 s |= m
             del masks
+            if sign > 0 and wider is not None and info["threshold"] is None:
+                left = budget - info["sum"]
+                count = None if self.max_count is None else self.max_count - info["n"]
+                if left > self.noise_floor and (count is None or count > 0):
+                    extra, more = select_budget(scores, wider, budget=left, max_count=count, floor=self.noise_floor)
+                    for s, m in zip(select, extra, strict=True):
+                        s |= m
+                    del extra
+                    stats.update(rms_backfill_n=more["n"], rms_backfill_sum=more["sum"],
+                                 rms_backfill_thr=more["threshold"])
+                    # The two disjoint bands have independent score cutoffs.
+                    info["n"] += more["n"]
+                    info["sum"] += more["sum"]
             stats.update({f"{key}_n": info["n"], f"{key}_sum": info["sum"], f"{key}_thr": info["threshold"]})
         halt.prune(select)
         self.history.append(stats)

@@ -81,6 +81,25 @@ def test_adam_rms_screen_preserves_signed_budget_and_protection():
         pruner(halt, collector, optimizer=torch.optim.SGD([p], lr=0.1), max_rms_wdw=0.2)
 
 
+@pytest.mark.parametrize(("budget", "count_cap", "expected", "extra"), [
+    (0.11, None, [0, 1, 2], 1), (0.081, 2, [0, 1], 0), (0.045, None, [0], 0),
+])
+def test_rms_backfill_spends_only_the_leftover_signed_budget(budget, count_cap, expected, extra):
+    p = nn.Parameter(torch.ones(7))
+    halt = HaltWeights([p])
+    halt.protect[0][5] = 1
+    collector = GradientsCollector([p], beta=0)
+    collector.grads[0].copy_(torch.tensor([0.039, 0.04, 0.02, 0.03, 0.01, 0.011, -0.012]))
+    opt = torch.optim.AdamW([p], betas=(0.9, 0.5))
+    opt.state[p] = {"step": torch.tensor(1.), "exp_avg_sq": torch.tensor([.01, .01, .04, .04, .2, .04, .04])}
+    pruner = SignedPruner(budget, noise_floor=.005, max_count=count_cap)
+    result = pruner(halt, collector, optimizer=opt, max_rms_wdw=.2, rms_backfill_cap=.4)
+    assert halt.masks[0].nonzero().flatten().tolist() == expected
+    assert result["rms_backfill_n"] == extra
+    assert result["pos_n"] == len(expected) and result["pos_sum"] <= budget
+    assert result["pos_sum"] == pytest.approx(float(collector.grads[0][expected].sum()))
+
+
 def test_collector_matches_manual_ema():
     p = nn.Parameter(torch.zeros(10, device=DEV))
     col = GradientsCollector([p], beta=0.25)

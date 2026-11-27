@@ -17,6 +17,8 @@ def prune_hook(logger):
         t0 = time.time()
         cap = getattr(state.cfg.prune, "max_rms_wdw", None)
         options = {} if cap is None else {"optimizer": state.optimizer, "max_rms_wdw": cap}
+        if getattr(state.cfg.prune, "rms_backfill_cap", None) is not None:
+            options["rms_backfill_cap"] = state.cfg.prune.rms_backfill_cap
         st = dict(state.pruner(state.halt, state.collector, step=state.step, **options))
         st["sec"] = time.time() - t0
         state.halt.tick()

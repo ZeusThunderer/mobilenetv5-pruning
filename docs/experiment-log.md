@@ -31,6 +31,23 @@ also runs an unchanged-mask sibling. Promotion requires every matched CE gap
 with a two-hour comparison allowance. A failed comparison publishes the
 passing incumbent. [Trial implementation](../scripts/pruning_profile_study.py)
 
+The conventional cycle-129 branch passed at step 547000, with 723,754 net
+removals in 1,605 seconds (1.62M/h), mean CE 0.68981 and minimum top-1
+83.86%. The screened branch made 1,739,379 gross cuts and restored 608,782.
+Its first cut removed 338,323 weights, versus 139,032 on the conventional
+branch. By its eighth cut it had exhausted the eligible cohort after spending
+0.002508 of the 0.006 signed budget. Four of eight cuts exhausted the cohort.
+[Incumbent and trial inputs](/mnt/d/efficient-nn-runs/week_moving_production/cycle_129/adam_rms_trial/plan.json) · [Screened branch](/mnt/d/efficient-nn-runs/week_moving_production/fast_rms_c129/metrics.jsonl)
+
+If this screen qualifies, the follow-up uses its next passing eight-cut
+branch that exhausts the eligible weights below 90% of budget on at least
+two cuts. It first spends the usual signed budget below the 5e-7 RMS
+threshold. Only when that pool is exhausted can it spend the remainder in
+the disjoint band up to 3e-6, respecting the original total and count cap.
+The follow-up tests the same budget against this incumbent, requires the same
+absolute and matched holdout limits, and charges at most two additional
+occupied hours to qualify the change.
+
 ## 2026-11-26 — Lower-defrost throughput comparison
 
 The earlier learning-rate study found faster absolute recovery at constant 7.5e-6. Its

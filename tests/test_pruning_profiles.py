@@ -80,9 +80,9 @@ def test_defrost_study_requires_throughput_and_paired_quality(
 
 
 @pytest.mark.parametrize("qualified", [False, True])
-@pytest.mark.parametrize("rms_passed", [False, True])
+@pytest.mark.parametrize(("rms_passed", "fill_passed"), [(False, False), (True, False), (True, True)])
 def test_campaign_reuses_passed_study_branch_and_carries_only_qualified_recipe(
-    tmp_path, monkeypatch, qualified, rms_passed,
+    tmp_path, monkeypatch, qualified, rms_passed, fill_passed,
 ):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     fast = importlib.import_module("fast_pruning")
@@ -98,7 +98,7 @@ def test_campaign_reuses_passed_study_branch_and_carries_only_qualified_recipe(
     fast.record(root / "accepted.json", state)
     fast.record(root / "settings.json", {
         "mode": "moving", "budget": 0.002, "recovery_profile": "baseline", "cut_cadence": 8,
-        "defrost_comparison": True, "adam_rms_comparison": True,
+        "defrost_comparison": True, "adam_rms_comparison": True, "adam_rms_backfill_comparison": True,
         "adaptive_recovery": True, "dynamic_recovery": {"max_steps": 1750},
         "training_lr": 1.5e-5, "extension_lr": 7.5e-6, "max_loss": 0.69, "min_top1": 0.835,
         "prunable_weights": 100_000,
@@ -128,29 +128,43 @@ def test_campaign_reuses_passed_study_branch_and_carries_only_qualified_recipe(
         "recipe": study.defrost_recipe(values),
     })
     launched = []
+    backfill_caps = []
 
     def recover(name, root, parent, step, values, budget, horizon, **_):
         launched.append((name, parent, values.get("defrost_ratio", 0.5), values.get("max_rms_wdw"), budget))
-        return *endpoint(name, step, 1.3 if len(launched) == 1 else 1.5), "base_accepted"
+        backfill_caps.append(values.get("rms_backfill_cap"))
+        result = endpoint(name, step, (1.3, 1.5, 1.7)[len(launched) - 1])
+        if "max_rms_wdw" in values:
+            with (result[2] / "metrics.jsonl").open("a") as f:
+                for tick in range(8):
+                    row = {"kind": "prune", "step": step + (1 + tick) * 132, "pos_sum": budget / 4,
+                           "pos_thr": None, "max_rms_wdw": values["max_rms_wdw"]}
+                    f.write(json.dumps(row) + "\n")
+        return *result, "base_accepted"
 
-    def compare(root, work, parent, values, compute, incumbent, budget, used, ceiling):
-        assert parent["checkpoint"] == str(chosen)
-        assert incumbent.parents[1].name == "fast_c006_a0" and used > 0
-        (work / "adam_rms_trial").mkdir()
-        name = "fast_rms_c006"
-        cp, end, _ = endpoint(name, parent["step"], 1.4)
-        decision = {"passed": rms_passed, "incumbent": str(incumbent), "recipe": study.rms_recipe(values),
-                    "candidate": {"step": end, "checkpoint": str(cp), "run": name}, "budget": 4 * budget,
+    def compare(root, work, parent, values, compute, incumbent, budget, used, ceiling, *, backfill):
+        assert incumbent.parents[1].name == ("fast_c007_a0" if backfill else "fast_c006_a0") and used > 0
+        if not backfill:
+            assert parent["checkpoint"] == str(chosen)
+        kind = "adam_rms_backfill" if backfill else "adam_rms"
+        (work / f"{kind}_trial").mkdir()
+        name = "fast_rms_fill_c007" if backfill else "fast_rms_c006"
+        cp, end, _ = endpoint(name, parent["step"], 1.6 if backfill else 1.4)
+        decision = {"passed": fill_passed if backfill else rms_passed,
+                    "incumbent": str(incumbent), "recipe": study.rms_recipe(values),
+                    "candidate": {"step": end, "checkpoint": str(cp), "run": name}, "budget": budget if backfill else 4 * budget,
                     "max_rms_wdw": study.RMS_WDW_CAP, "planned_steps": ceiling}
-        (root / "recovery_profile_study").mkdir()
-        fast.record(root / "recovery_profile_study/adam_rms.json", decision)
+        if backfill:
+            decision["rms_backfill_cap"] = study.RMS_BACKFILL_CAP
+        (root / "recovery_profile_study").mkdir(exist_ok=True)
+        fast.record(root / "recovery_profile_study" / f"{kind}.json", decision)
         return decision
 
     monkeypatch.setattr(fast, "recover_in_process", recover)
     monkeypatch.setattr(study, "compare_rms_cut", compare)
     remaining = iter(range(36000, 35000, -1))
     compute = SimpleNamespace(limit_seconds=36000, checkpoint=lambda: next(remaining))
-    fast.campaign(source, root, 7, compute=compute)
+    fast.campaign(source, root, 8, compute=compute)
     comparison = json.loads((root / "cycle_005/accepted.json").read_text())
     assert comparison["reason"] == "defrost_study_accepted"
     assert comparison["checkpoint"] == str(chosen)
@@ -159,6 +173,7 @@ def test_campaign_reuses_passed_study_branch_and_carries_only_qualified_recipe(
     assert (sixth["reason"] == "adam_rms_study_accepted") is rms_passed
     assert launched[1] == ("fast_c007_a0", Path(sixth["checkpoint"]), ratio,
                            study.RMS_WDW_CAP if rms_passed else None, 0.008 if rms_passed else 0.002)
+    assert backfill_caps == [None, None, study.RMS_BACKFILL_CAP if fill_passed else None]
 
 
 def test_lr_switch_is_anchored_to_optimizer_step_and_survives_scheduler_reload():
@@ -265,7 +280,7 @@ def test_moving_recovery_recipe_and_fixed_prefix_gate_through_trainer_resume(tmp
     moving = campaign.ensure_training(
         "moving", source, None, end, 3250, moving_budget=0.0125,
         gate=gate, lr=1.5e-5, step_lr=(start + 1250, 7.5e-6), checkpoint_offset=1250,
-        moving_defrost_ratio=0.35, max_rms_wdw=0.5,
+        moving_defrost_ratio=0.35, max_rms_wdw=0.5, rms_backfill_cap=0.8,
     )
     assert len(launches) == 1
     assert source / "collector.pt" not in collector_loads
@@ -276,7 +291,11 @@ def test_moving_recovery_recipe_and_fixed_prefix_gate_through_trainer_resume(tmp
     cuts = [row for row in metrics if row["kind"] == "prune"]
     assert [row["step"] - start for row in cuts] == [250, 500, 750, 1000]
     assert cuts[0]["collector_steps"] == 250
-    assert all(row["max_rms_wdw"] == 0.5 for row in cuts)
+    assert all(row["max_rms_wdw"] == 0.5 and row["rms_backfill_cap"] == 0.8 for row in cuts)
+    with pytest.raises(RuntimeError, match="prune.rms_backfill_cap"):
+        campaign.ensure_training("moving", source, None, end, 3250, moving_budget=0.0125, gate=gate,
+                                 lr=1.5e-5, step_lr=(start + 1250, 7.5e-6), checkpoint_offset=1250,
+                                 moving_defrost_ratio=0.35, max_rms_wdw=0.5)
     with pytest.raises(RuntimeError, match="prune.max_rms_wdw"):
         campaign.ensure_training("moving", source, None, end, 3250, moving_budget=0.0125, gate=gate,
                                  lr=1.5e-5, step_lr=(start + 1250, 7.5e-6), checkpoint_offset=1250,
@@ -327,8 +346,9 @@ def test_moving_recovery_recipe_and_fixed_prefix_gate_through_trainer_resume(tmp
     (1.11, 0.684, 0.682, False, False),
     (1.30, 0.691, 0.682, False, False),
 ])
+@pytest.mark.parametrize("backfill", [False, True])
 def test_rms_challenger_reuses_incumbent_and_requires_speed_and_paired_quality(
-    tmp_path, monkeypatch, factor, loss, control_loss, expect_control, passed,
+    tmp_path, monkeypatch, factor, loss, control_loss, expect_control, passed, backfill,
 ):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     study = importlib.import_module("pruning_profile_study")
@@ -356,13 +376,16 @@ def test_rms_challenger_reuses_incumbent_and_requires_speed_and_paired_quality(
     values = {"recovery_profile": "baseline", "cut_cadence": 8, "defrost_ratio": 0.35,
               "training_lr": 1.5e-5, "extension_lr": 7.5e-6, "max_loss": 0.69, "min_top1": 0.835,
               "prunable_weights": 100_000}
+    if backfill:
+        values["max_rms_wdw"] = 5e-7
     compute = SimpleNamespace(remaining_seconds=20_000, limit_seconds=100_000)
     compute.checkpoint = lambda: compute.remaining_seconds
     calls = []
     def challenger(name, root, parent, step, recipe, budget, horizon, **kwargs):
         assert str(parent) == state["checkpoint"] and step == start
         assert recipe["max_rms_wdw"] == 5e-7 and recipe["defrost_ratio"] == 0.35
-        assert budget == pytest.approx(0.012)
+        assert recipe.get("rms_backfill_cap") == (3e-6 if backfill else None)
+        assert budget == pytest.approx(0.003 if backfill else 0.012)
         calls.append("challenger")
         cp, run = endpoint(name, factor, loss)
         compute.remaining_seconds -= 1000
@@ -377,9 +400,9 @@ def test_rms_challenger_reuses_incumbent_and_requires_speed_and_paired_quality(
     monkeypatch.setattr(study, "recover_in_process", challenger)
     monkeypatch.setattr(study, "train", control)
     args = (root, work, state, values, compute, incumbent, 0.003, 1000, 1250)
-    result = study.compare_rms_cut(*args)
+    result = study.compare_rms_cut(*args, backfill=backfill)
     assert result["passed"] is passed
     assert result["charged_seconds"] == (2000 if expect_control else 1000)
     assert calls == (["challenger", "control"] if expect_control else ["challenger"])
-    assert study.compare_rms_cut(*args) == result
+    assert study.compare_rms_cut(*args, backfill=backfill) == result
     assert len(calls) == (2 if expect_control else 1)

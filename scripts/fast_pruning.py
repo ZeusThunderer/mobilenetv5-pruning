@@ -170,6 +170,7 @@ def effective_settings(root: Path, work: Path, state: dict) -> dict:
     # The production ratio comes from the study and the frozen cycle settings.
     values.pop("defrost_ratio", None)
     values.pop("max_rms_wdw", None)
+    values.pop("rms_backfill_cap", None)
     operator_budget = values["budget"]
     previous = state.get("budget_controller", {})
     previous_operator_budget = previous.get("operator_budget")
@@ -269,6 +270,8 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
         recipe["defrost_ratio"] = values["defrost_ratio"]
     if "max_rms_wdw" in values:
         recipe["max_rms_wdw"] = values["max_rms_wdw"]
+    if "rms_backfill_cap" in values:
+        recipe["rms_backfill_cap"] = values["rms_backfill_cap"]
     identity = {
         "source": str(source.resolve()), "step": step, "attempt": attempt,
         "budget": budget, "recipe": recipe, "maximum_steps": maximum,
@@ -418,12 +421,14 @@ def cleanup_cycle(root: Path, chosen: Path, milestone: Path | None) -> None:
     retained_roots = {chosen.parent}
     if milestone is not None:
         retained_roots.add(milestone.parent)
-    rms_decision = root / "recovery_profile_study" / "adam_rms.json"
-    if rms_decision.is_file():
+    for name in ("adam_rms.json", "adam_rms_backfill.json"):
+        rms_decision = root / "recovery_profile_study" / name
+        if not rms_decision.is_file():
+            continue
         comparison = json.loads(rms_decision.read_text())
         if comparison["passed"]:
             retained_roots.add(Path(comparison["incumbent"]).parent.resolve())
-    for pattern in ("fast_c*/ckpt", "fast_lr_c*/ckpt", "fast_defrost_c*/ckpt", "fast_rms_c*/ckpt"):
+    for pattern in ("fast_c*/ckpt", "fast_lr_c*/ckpt", "fast_defrost_c*/ckpt", "fast_rms_*/ckpt"):
         for checkpoint_root in root.glob(pattern):
             if checkpoint_root.resolve() not in retained_roots:
                 shutil.rmtree(checkpoint_root)
@@ -565,6 +570,8 @@ def recover_in_process(
         options["moving_defrost_ratio"] = values["defrost_ratio"]
     if prefix is None and "max_rms_wdw" in values:
         options["max_rms_wdw"] = values["max_rms_wdw"]
+        if "rms_backfill_cap" in values:
+            options["rms_backfill_cap"] = values["rms_backfill_cap"]
     try:
         checkpoint = train(
             name, root, parent, None, step, anchor + 2000 + RECOVERY_GRACE_LIMIT - step,
@@ -1086,6 +1093,9 @@ def campaign(
         study_candidate = None
         defrost_comparison = values.get("defrost_comparison", False)
         rms_comparison = values.get("adam_rms_comparison", False)
+        backfill_comparison = values.get("adam_rms_backfill_comparison", False)
+        if type(backfill_comparison) is not bool or (backfill_comparison and not rms_comparison):
+            raise ValueError("The RMS backfill comparison requires the primary RMS comparison")
         rms_decision = root / "recovery_profile_study" / "adam_rms.json"
         if type(rms_comparison) is not bool or rms_comparison and (
             compute is None or values.get("mode") != "moving" or not values.get("recovery_profile")
@@ -1152,6 +1162,12 @@ def campaign(
             comparison = json.loads(rms_decision.read_text())
             if comparison["passed"] and comparison["recipe"] == rms_recipe(values):
                 values["max_rms_wdw"] = comparison["max_rms_wdw"]
+                fill_path = rms_decision.with_name("adam_rms_backfill.json")
+                if backfill_comparison and fill_path.is_file():
+                    fill = json.loads(fill_path.read_text())
+                    if (fill["passed"] and fill["recipe"] == comparison["recipe"]
+                            and fill["max_rms_wdw"] == values["max_rms_wdw"]):
+                        values["rms_backfill_cap"] = fill["rms_backfill_cap"]
         mode = values.get("mode", "fixed")
         dynamic = values.get("dynamic_recovery")
         profile = values.get("recovery_profile")
@@ -1368,12 +1384,17 @@ def campaign(
             if decision_work != work:
                 retry_round = json.loads((decision_work / "plan.json").read_text())["round"]
             outcome = json.loads((decision_work / "reanchor.json").read_text()).get("recovery_horizon") if dynamic else None
-        if (rms_comparison and attempt == 0 and study_candidate is None and values.get("cut_cadence") == 8
-                and (not rms_decision.exists() or (work / "adam_rms_trial/plan.json").is_file())):
+        rms_trial = None
+        if rms_comparison and attempt == 0 and study_candidate is None and values.get("cut_cadence") == 8:
+            from pruning_profile_study import next_rms_trial
+
+            rms_trial = next_rms_trial(root, work, values, chosen, budget)
+        if rms_trial:
             from pruning_profile_study import compare_rms_cut
 
             used = json.loads(clock.read_text())["remaining_seconds"] - compute.checkpoint()
-            comparison = compare_rms_cut(root, work, state, values, compute, chosen, budget, used, horizon["planned_steps"])
+            comparison = compare_rms_cut(root, work, state, values, compute, chosen, budget, used,
+                                         horizon["planned_steps"], backfill=rms_trial == "adam_rms_backfill")
             if comparison["passed"]:
                 candidate = comparison["candidate"]
                 end, run = candidate["step"], RUNS / candidate["run"]
@@ -1381,9 +1402,11 @@ def campaign(
                 if (str(chosen) != candidate["checkpoint"] or compression(run, end) <= state["compression"]
                         or not acceptable(run, end, values["max_loss"], values["min_top1"])):
                     raise ValueError("RMS comparison differs from the passing checkpoint")
-                budget, reason = comparison["budget"], "adam_rms_study_accepted"
+                budget, reason = comparison["budget"], f"{rms_trial}_study_accepted"
                 recipe = {**values, "max_rms_wdw": comparison["max_rms_wdw"]}
-                trial_plan = recovery_horizon(root, work / "adam_rms_trial", state, source, step, recipe, 0, budget,
+                if "rms_backfill_cap" in comparison:
+                    recipe["rms_backfill_cap"] = comparison["rms_backfill_cap"]
+                trial_plan = recovery_horizon(root, work / f"{rms_trial}_trial", state, source, step, recipe, 0, budget,
                                               tested_steps=comparison["planned_steps"])
                 outcome = recovery_summary(trial_plan, run, end, reason)
         result = {

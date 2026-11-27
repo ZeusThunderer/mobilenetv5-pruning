@@ -89,6 +89,8 @@ def main() -> None:
         previous_train = previous_config["train"]
         if previous_config.get("prune", {}).get("max_rms_wdw") != getattr(cfg.prune, "max_rms_wdw", None):
             raise ValueError("Pruning RMS wdw cap changed on resume")
+        if previous_config.get("prune", {}).get("rms_backfill_cap") != getattr(cfg.prune, "rms_backfill_cap", None):
+            raise ValueError("Pruning RMS backfill cap changed on resume")
         previous_precision = previous_train.get("precision", "bf16")
         precision = getattr(cfg.train, "precision", "bf16")
         if previous_precision != precision:

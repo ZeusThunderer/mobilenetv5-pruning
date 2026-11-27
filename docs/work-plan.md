@@ -4,7 +4,14 @@ Window: 2026-11-08 → ~2026-11-22. Revised 2026-11-09 after the supervisor's an
 `starters/supervisor-answers-2026-11-09.md`; questions we sent: `starters/supervisor-questions.md`).
 Lecture method summary: `research-brief.md`. Checklists: `plans/roadmap.md`, `plans/step1-infrastructure.md`.
 
-**Current budget, 2026-11-23.** The operator allocated about one more week of compute.
+**Delivery deadline, 2026-11-27.** The operator set the end of December 2, Moscow
+time, as the deadline. At cycle 127 the remaining 199.35M net removals for 20×
+required 1.55M per wall-clock hour through midnight, or 2.46M per occupied
+hour within the existing 168-hour allocation. Cycles 118–127 averaged 0.737M
+accepted removals per occupied hour. The next comparison tests a larger positive
+budget with an Adam second-moment screen. [Protocol and measurements](experiment-log.md#2026-11-27--testing-an-adam-second-moment-screen-at-four-times-the-cut-budget)
+
+**Original allocation, 2026-11-23.** The operator allocated about one more week of compute.
 Plan for 168 occupied hours on the RTX 5070 Ti from the next run. Charge diagnostics,
 failed attempts, recovery, evaluation and checkpoint I/O. Exclude operator pauses. The
 RTX 2070 is reserved. Starting at 268,182,235 live weights, 20× needs at least

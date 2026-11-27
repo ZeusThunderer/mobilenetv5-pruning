@@ -28,6 +28,7 @@ ALLOWANCE = 4 * 3600
 PROFILE_ALLOWANCE = 2.5 * 3600
 DEFROST_ALLOWANCE = 2 * 3600
 RMS_WDW_CAP = 5e-7
+RMS_BACKFILL_CAP = 3e-6
 
 
 def read(path):
@@ -45,17 +46,43 @@ def rms_recipe(values):
     return {**defrost_recipe(values), "defrost_ratio": values.get("defrost_ratio", 0.5)}
 
 
-def compare_rms_cut(root, work, state, values, compute, incumbent, budget, incumbent_seconds, planned_steps):
+def next_rms_trial(root, work, values, incumbent, budget):
+    """Resume a frozen comparison, or test a wider band once the qualified screen runs short."""
+    studies = root / "recovery_profile_study"
+    if (work / "adam_rms_trial/plan.json").is_file() or not (studies / "adam_rms.json").is_file():
+        return "adam_rms"
+    if not values.get("adam_rms_backfill_comparison") or values.get("max_rms_wdw") != RMS_WDW_CAP:
+        return None
+    if (work / "adam_rms_backfill_trial/plan.json").is_file():
+        return "adam_rms_backfill"
+    if (studies / "adam_rms_backfill.json").is_file():
+        return None
+    rows = complete_metric_lines((incumbent.parents[1] / "metrics.jsonl").read_bytes())
+    cuts = [row for _, row in rows if row["kind"] == "prune" and row.get("max_rms_wdw") == RMS_WDW_CAP]
+    per_cut = budget * 4 / values["cut_cadence"]
+    exhausted = sum(row["pos_thr"] is None and row["pos_sum"] < 0.9 * per_cut for row in cuts)
+    return "adam_rms_backfill" if len(cuts) == values["cut_cadence"] and exhausted >= 2 else None
+
+
+def compare_rms_cut(root, work, state, values, compute, incumbent, budget, incumbent_seconds, planned_steps,
+                    *, backfill=False):
     """Challenge an already passing cut on the same parent. Charge both extra branches to this cycle."""
-    directory = work / "adam_rms_trial"
+    kind = "adam_rms_backfill" if backfill else "adam_rms"
+    directory = work / f"{kind}_trial"
     directory.mkdir(exist_ok=True)
-    decision = root / "recovery_profile_study" / "adam_rms.json"
+    decision = root / "recovery_profile_study" / f"{kind}.json"
     decision.parent.mkdir(exist_ok=True)
     parent, start = Path(state["checkpoint"]), state["step"]
     identity = {
         "parent": str(parent), "incumbent": str(incumbent), "base_budget": budget, "recipe": rms_recipe(values),
-        "budget": min(4 * budget, MAX_BUDGET), "max_rms_wdw": RMS_WDW_CAP, "planned_steps": planned_steps,
+        "budget": budget if backfill else min(4 * budget, MAX_BUDGET),
+        "max_rms_wdw": RMS_WDW_CAP, "planned_steps": planned_steps,
     }
+    screen = {"max_rms_wdw": RMS_WDW_CAP}
+    if backfill:
+        if values.get("max_rms_wdw") != RMS_WDW_CAP or "rms_backfill_cap" in values:
+            raise ValueError("RMS backfill requires a passing primary-screen incumbent")
+        screen["rms_backfill_cap"] = identity["rms_backfill_cap"] = RMS_BACKFILL_CAP
     if decision.exists():
         result = read(decision)
         if any(result.get(k) != v for k, v in identity.items()):
@@ -90,12 +117,13 @@ def compare_rms_cut(root, work, state, values, compute, incumbent, budget, incum
         check_launch(root, compute, 30)
 
     result = {**plan, "cycle": state["cycle"] + 1, "passed": False}
-    name = f"fast_rms_c{result['cycle']:03d}"
+    prefix = "fast_rms_fill" if backfill else "fast_rms"
+    name = f"{prefix}_c{result['cycle']:03d}"
     candidate_path = directory / "candidate.json"
     try:
         if not candidate_path.exists():
             chosen, end, run, reason = recover_in_process(
-                name, root, parent, start, {**values, "max_rms_wdw": RMS_WDW_CAP}, plan["budget"],
+                name, root, parent, start, {**values, **screen}, plan["budget"],
                 {"planned_steps": planned_steps}, before_launch=before_launch, timeout=time_left,
             )
             seconds = occupied() - plan["start_occupied"]

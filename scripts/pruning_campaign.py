@@ -368,6 +368,7 @@ def ensure_training(
     moving_cadence: int = 4,
     moving_defrost_ratio: float | None = None,
     max_rms_wdw: float | None = None,
+    rms_backfill_cap: float | None = None,
     timeout: Callable[[], float] | None = None,
     before_launch: Callable[[], None] | None = None,
 ) -> Path:
@@ -448,6 +449,10 @@ def ensure_training(
         if moving_budget is None or not math.isfinite(max_rms_wdw) or max_rms_wdw <= 0:
             raise ValueError("The RMS wdw screen requires a moving cut and a finite positive cap")
         options["prune.max_rms_wdw"] = max_rms_wdw
+    if rms_backfill_cap is not None:
+        if max_rms_wdw is None or not math.isfinite(rms_backfill_cap) or rms_backfill_cap <= max_rms_wdw:
+            raise ValueError("The backfill RMS cap must exceed the primary cap")
+        options["prune.rms_backfill_cap"] = rms_backfill_cap
     if moving_defrost_ratio is not None:
         if (
             moving_budget is None or type(moving_defrost_ratio) not in (int, float)
@@ -498,6 +503,7 @@ def ensure_training(
                 "init.selection_offsets": None,
                 "train.recovery": None,
                 "prune.max_rms_wdw": None,
+                "prune.rms_backfill_cap": None,
                 **options,
             },
         )
