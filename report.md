@@ -1,4 +1,24 @@
-# MobileNetV5 pruning decision report · 20–26 November 2026
+# MobileNetV5 pruning decision report · 20–27 November 2026
+
+## November 27 acceleration on the RTX 5070 Ti
+
+On cycle 129, a screen based on Adam's gradient history let us spend four
+times the signed positive-wdw budget. The screened branch removed 1,130,597
+weights after defrost in 23.3 occupied minutes. The conventional branch from
+the same weights removed 723,754 in 26.8 minutes. The resulting rates were
+2.915M and 1.623M removals/hour. Over the three matched holdouts, the largest
+drop against the unchanged-mask sibling was 0.04 percentage points of
+top-1, and the largest CE increase was 0.001913. The accepted endpoint was
+1.39190× compression at 84.01% holdout top-1. The full cycle, including
+both comparison branches, took 74.5 minutes and yielded 0.910M accepted
+removals/hour. [Experiment and matched holdouts](docs/experiment-log.md#2026-11-27--testing-an-adam-second-moment-screen-at-four-times-the-cut-budget)
+
+The local allocation runs through December 2 in Moscow. At 17:18 on
+November 27, 20× required 197.79M further accepted removals in 126.69
+calendar hours, or 1.56M/hour. The next production branch exhausted the
+eligible weights on all eight cuts and retained 419,587 net after defrost.
+It passed recovery at 0.981M/h. The follow-up compares a wider RMS band
+for the unspent budget on that same parent. [Cycle 130 comparison](/mnt/d/efficient-nn-runs/week_moving_production/cycle_130/adam_rms_backfill_trial/plan.json)
 
 ## 26 November rollout of recovery changes and RTX 2070 study
 

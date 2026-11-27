@@ -55,6 +55,28 @@ needed for 20×. The throughput denominator and study limits use occupied second
 from the persistent ledger, including failed branches, controls and checkpoint I/O.
 [Campaign settings](/mnt/d/efficient-nn-runs/week_moving_production/settings.json)
 
+Cycle 129 accepted the fourfold screened cut at step 546500, with 212,579,851
+live weights, 1.39190× compression and 84.01% endpoint top-1. The candidate
+removed 1,130,597 net weights in 1,396.36 occupied seconds, or 2.915M/h
+against the conventional branch's 1.623M/h. Its final three holdouts had
+mean CE 0.688936 and minimum top-1 84.00%. Relative to the unchanged-mask
+sibling, CE increased by 0.001913, 0.001770 and 0.000657. Top-1 fell by
+0.03, 0.04 and 0.01 percentage points. The whole qualifying cycle spent
+4,472.53 seconds across all three branches, yielding 0.910M accepted
+removals per occupied hour. At 17:18 Moscow time the service resumed from
+the complete winning checkpoint with 126.69 calendar hours left and
+197,785,378 further removals needed, about 1.56M per calendar hour.
+[Matched comparison](/mnt/d/efficient-nn-runs/week_moving_production/recovery_profile_study/adam_rms.json) · [Accepted cycle](/mnt/d/efficient-nn-runs/week_moving_production/cycle_129/accepted.json)
+
+On cycle 130 the first production cut selected 105,929 weights at step
+546632 from 132 fresh gradient steps. All eight cuts exhausted the strict
+pool. The branch removed 645,517 gross, restored 225,930 and passed the
+three holdouts at step 549250, with mean CE 0.688753 and 83.79% minimum
+top-1. Its 419,587 net removals took 1,539.62 occupied seconds, or
+0.981M/hour. The controller then launched the wider-band comparison from
+the same cycle-129 parent at the same 0.006 signed budget per cut.
+[Incumbent and follow-up plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_130/adam_rms_backfill_trial/plan.json)
+
 ## 2026-11-26 — Lower-defrost throughput comparison
 
 The earlier learning-rate study found faster absolute recovery at constant 7.5e-6. Its

@@ -4,9 +4,13 @@
 
 - [x] Measure recent accepted removals per occupied hour, verify the rollback
   checkpoint and find an above-floor eligibility screen suitable for a larger cut.
-- [ ] Compare a fourfold positive budget with the passing conventional cut from
+- [x] Compare a fourfold positive budget with the passing conventional cut from
   the same parent. Apply the absolute and paired holdout limits and account for
   the time spent qualifying the recipe.
+- [x] Deploy the calendar allocation through December 2, verify the service
+  loaded the explicit Moscow cutoff and preserve the original occupied-time ledger.
+- [ ] If the strict RMS screen runs out of eligible weights, compare spending
+  the remainder of the same budget in a wider RMS band on the same parent.
 - [ ] Verify that the next production child uses the winning recipe and record
   the accepted throughput against the remaining time to December 2.
 
