@@ -14,11 +14,13 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
 
+from pruning_compute import ACTIVE_DEADLINE, CHECKPOINT_GRACE_SECONDS, DeadlineReached
 from pruning_pilot import GPU, check_recovery, complete_checkpoint, holdout
 
 from sparsify.train.recovery import (
@@ -61,19 +63,30 @@ def check_resources(root: Path) -> None:
 
 def run_script(path: str, *args: object, timeout: float | None = None) -> None:
     command = [sys.executable, "-u", path, *map(str, args)]
+    deadline = ACTIVE_DEADLINE.get()
+    calendar_limited = False
+    if deadline is not None:
+        left = deadline - time.time()
+        if left <= 0:
+            raise DeadlineReached("The campaign deadline has passed")
+        if timeout is None or left <= timeout:
+            timeout, calendar_limited = left, True
     try:
         if timeout is None:
             subprocess.run(command, check=True)
         else:
             with subprocess.Popen(command, start_new_session=True) as process:
                 try:
-                    code = process.wait(timeout=max(0, timeout - 20))
+                    grace = min(timeout, CHECKPOINT_GRACE_SECONDS if calendar_limited else 20)
+                    code = process.wait(timeout=max(0, timeout - grace))
                 except subprocess.TimeoutExpired as exc:
                     os.killpg(process.pid, signal.SIGTERM)
                     try:
-                        process.wait(timeout=min(20, timeout))
+                        process.wait(timeout=grace)
                     except subprocess.TimeoutExpired:
                         os.killpg(process.pid, signal.SIGKILL)
+                    if calendar_limited:
+                        raise DeadlineReached("Stopped the last branch at the campaign deadline") from exc
                     raise TrialTimeLimit("Comparison time allowance exhausted") from exc
                 if code:
                     raise subprocess.CalledProcessError(code, command)

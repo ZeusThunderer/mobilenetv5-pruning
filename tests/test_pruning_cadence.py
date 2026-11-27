@@ -149,7 +149,14 @@ def test_week_resume_only_requires_ledger(tmp_path, monkeypatch):
     assert not (tmp_path / "compute.json").exists()
 
 
-@pytest.mark.parametrize("resume_only", [False, True, "requested_control_extension", "rejected_pair"])
+def test_week_rejects_ambiguous_calendar_cutoff(tmp_path, monkeypatch):
+    (tmp_path / "settings.json").write_text('{"run_until":"2026-12-03T00:00:00"}')
+    monkeypatch.setattr(sys, "argv", ["week", "--out", str(tmp_path), "--comparison", str(tmp_path / "unused")])
+    assert week.main() == 21
+    assert not (tmp_path / "compute.json").exists()
+
+
+@pytest.mark.parametrize("resume_only", [False, True, "requested_control_extension", "rejected_pair", "deadline"])
 def test_week_resume_keeps_later_cursor_and_does_not_reapply_initial_rate_gate(
     tmp_path, monkeypatch, resume_only
 ):
@@ -186,6 +193,11 @@ def test_week_resume_keeps_later_cursor_and_does_not_reapply_initial_rate_gate(
     (root / "settings.json").write_text('{"mode":"moving"}')
     (root / "compute.json").write_text('{"occupied_seconds": 518400}')
     (root / "status.json").write_text('{"state":"running"}')
+    if resume_only == "deadline":
+        (root / "settings.json").write_text('{"mode":"moving","run_until":"2026-12-03T00:00:00+03:00"}')
+        (root / "status.json").write_text('{"state":"compute_limit"}')
+        monkeypatch.setattr(week.time, "time", lambda: 1795500000)
+        monkeypatch.setattr("pruning_compute.time", lambda: 1795500000)
     if resume_only == "requested_control_extension":
         (root / "status.json").write_text(json.dumps({
             "state": "quality_stop", "reason": "Unchanged-mask control failed its density or quality check",
@@ -236,6 +248,11 @@ def test_week_resume_keeps_later_cursor_and_does_not_reapply_initial_rate_gate(
             3600,
         )
         assert compute.path == root / "compute.json"
+        if resume_only == "deadline":
+            assert compute.deadline == 1796245200
+            with compute:
+                assert compute.remaining_seconds == 745200
+                assert compute.occupied_seconds >= 518400
         assert json.loads((root / "accepted.json").read_text()) == cursor
         return 0
 

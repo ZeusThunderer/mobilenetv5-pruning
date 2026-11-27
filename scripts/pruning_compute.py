@@ -5,11 +5,37 @@ import json
 import logging
 import math
 import os
+from contextvars import ContextVar
 from pathlib import Path
 from threading import Event, Lock, Thread
-from time import monotonic
+from time import monotonic, time
 
 LOGGER = logging.getLogger(__name__)
+ACTIVE_DEADLINE = ContextVar("pruning_deadline", default=None)
+CHECKPOINT_GRACE_SECONDS = 120
+
+
+class DeadlineReached(RuntimeError):
+    """The calendar allocation ended while a campaign child was running."""
+
+
+def occupied_at(compute, remaining):
+    occupied = getattr(compute, "occupied_seconds", None)
+    if occupied is not None:
+        return occupied
+    return getattr(compute, "limit_seconds", 0) - remaining
+
+
+def meter_stamp(compute, remaining, field="remaining_seconds"):
+    return {field: remaining, "occupied_seconds": occupied_at(compute, remaining)}
+
+
+def charged_since(compute, stamp, remaining, field="remaining_seconds"):
+    # Legacy clocks stored only the remaining portion of the original occupied-time allocation.
+    start = stamp.get("occupied_seconds")
+    if start is None:
+        start = getattr(compute, "limit_seconds", 0) - stamp[field]
+    return occupied_at(compute, remaining) - start
 
 
 def _seconds(value, name: str) -> float:
@@ -34,9 +60,11 @@ class ComputeBudget:
         *,
         initial_charge_seconds: float = 0,
         heartbeat_seconds: float = 60,
+        deadline: float | None = None,
     ):
         self.path = Path(path).resolve()
         self.limit_seconds = _seconds(limit_seconds, "limit_seconds")
+        self.deadline = None if deadline is None else _seconds(deadline, "deadline")
         self._initial = _seconds(initial_charge_seconds, "initial_charge_seconds")
         self._interval = _seconds(heartbeat_seconds, "heartbeat_seconds")
         if self._interval == 0:
@@ -72,6 +100,7 @@ class ComputeBudget:
             self._stop.clear()
             self._thread = Thread(target=self._heartbeat, daemon=True)
             self._thread.start()
+            self._deadline_token = ACTIVE_DEADLINE.set(self.deadline)
         except BaseException:
             self._started = None
             self._lease.close()
@@ -88,6 +117,7 @@ class ComputeBudget:
                 raise
             exc.add_note(f"Could not checkpoint compute budget: {error}")
         finally:
+            ACTIVE_DEADLINE.reset(self._deadline_token)
             self._started = None
             self._lease.close()
 
@@ -97,15 +127,24 @@ class ComputeBudget:
         return self._prior + (monotonic() - self._started)
 
     @property
+    def occupied_seconds(self) -> float:
+        return self._occupied()
+
+    def _remaining(self, occupied):
+        if self.deadline is not None:
+            return max(0.0, self.deadline - time())
+        return max(0.0, self.limit_seconds - occupied)
+
+    @property
     def remaining_seconds(self) -> float:
-        return max(0.0, self.limit_seconds - self._occupied())
+        return self._remaining(self._occupied())
 
     def checkpoint(self) -> float:
         """Persist current occupied time and return the remaining allowance."""
         with self._write_lock:
             occupied = self._occupied()
             self._store(occupied)
-            return max(0.0, self.limit_seconds - occupied)
+            return self._remaining(occupied)
 
     def _store(self, occupied: float) -> None:
         staged = self.path.with_name(f".{self.path.name}.tmp")

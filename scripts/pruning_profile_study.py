@@ -22,6 +22,12 @@ from pruning_campaign import (
     TrialTimeLimit,
     complete_metric_lines,
 )
+from pruning_compute import (
+    CHECKPOINT_GRACE_SECONDS,
+    charged_since,
+    meter_stamp,
+    occupied_at,
+)
 from pruning_pilot import complete_checkpoint, holdout, recovered
 
 ALLOWANCE = 4 * 3600
@@ -90,7 +96,7 @@ def compare_rms_cut(root, work, state, values, compute, incumbent, budget, incum
         return result
 
     def occupied():
-        return compute.limit_seconds - compute.checkpoint()
+        return occupied_at(compute, compute.checkpoint())
 
     plan_path = directory / "plan.json"
     total = values["prunable_weights"]
@@ -107,7 +113,8 @@ def compare_rms_cut(root, work, state, values, compute, incumbent, budget, incum
         raise ValueError("RMS trial inputs changed while the comparison was running")
 
     def time_left():
-        left = min(compute.remaining_seconds, 2 * 3600 - (occupied() - plan["start_occupied"]))
+        reserve = CHECKPOINT_GRACE_SECONDS if getattr(compute, "deadline", None) is not None else 0
+        left = min(compute.remaining_seconds - reserve, 2 * 3600 - (occupied() - plan["start_occupied"]))
         if left <= 30:
             raise TrialTimeLimit("RMS comparison exhausted its two-hour allowance")
         return left
@@ -201,21 +208,21 @@ def study(root, state, values, compute, *, cadence=False, defrost=False):
         inputs["recipe"] = defrost_recipe(values)
         inputs["budget"] = budget
     if not plan_path.exists():
-        record(plan_path, {**inputs, "start_remaining": left})
+        record(plan_path, {**inputs, **meter_stamp(compute, left, "start_remaining")})
     plan = read(plan_path)
     if any(plan.get(key) != value for key, value in inputs.items()):
         if not defrost:
             raise ValueError(f"Recovery study inputs changed at {plan_path}")
         result = {
-            **inputs, "cycle": state["cycle"], "charged_seconds": plan["start_remaining"] - left,
+            **inputs, "cycle": state["cycle"], "charged_seconds": charged_since(compute, plan, left, "start_remaining"),
             "candidates": [], "comparisons": [], "winner": None, "reason": "recipe_changed",
         }
         record(completed, result)
         return result
-    cutoff = plan["start_remaining"] - seconds
 
     def time_left():
-        remaining = min(compute.remaining_seconds, compute.remaining_seconds - cutoff)
+        left = compute.remaining_seconds
+        remaining = min(left, seconds - charged_since(compute, plan, left, "start_remaining"))
         if remaining <= 30:
             raise TrialTimeLimit("No further recovery study time is available")
         return remaining
@@ -229,9 +236,9 @@ def study(root, state, values, compute, *, cadence=False, defrost=False):
             return read(path)
         timer = path.with_suffix(".clock.json")
         if not timer.exists():
-            record(timer, {"start_remaining": compute.checkpoint()})
+            record(timer, meter_stamp(compute, compute.checkpoint(), "start_remaining"))
         outcome = fn()
-        outcome["elapsed_seconds"] = read(timer)["start_remaining"] - compute.checkpoint()
+        outcome["elapsed_seconds"] = charged_since(compute, read(timer), compute.checkpoint(), "start_remaining")
         record(path, outcome)
         return outcome
 
@@ -330,7 +337,8 @@ def study(root, state, values, compute, *, cadence=False, defrost=False):
             winner = item
             break
     result = {
-        **inputs, "cycle": state["cycle"], "charged_seconds": plan["start_remaining"] - compute.checkpoint(),
+        **inputs, "cycle": state["cycle"],
+        "charged_seconds": charged_since(compute, plan, compute.checkpoint(), "start_remaining"),
         "candidates": candidates, "comparisons": comparisons, "winner": winner,
     }
     record(completed, result)

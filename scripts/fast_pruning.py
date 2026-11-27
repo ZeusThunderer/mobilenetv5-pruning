@@ -28,7 +28,14 @@ from pruning_campaign import (
     run_link,
     validate_training_inputs,
 )
-from pruning_compute import ComputeBudget
+from pruning_compute import (
+    CHECKPOINT_GRACE_SECONDS,
+    ComputeBudget,
+    DeadlineReached,
+    charged_since,
+    meter_stamp,
+    occupied_at,
+)
 from pruning_pilot import complete_checkpoint, holdout, recovered
 
 from sparsify.train.recovery import (
@@ -595,6 +602,10 @@ def check_time(compute: ComputeBudget | None, attempt_seconds: float) -> float |
     if compute is None:
         return None
     remaining = compute.checkpoint()
+    if getattr(compute, "deadline", None) is not None:
+        if remaining <= CHECKPOINT_GRACE_SECONDS:
+            raise ComputeStop("The calendar allocation has reached its final checkpoint window")
+        return remaining
     if remaining <= attempt_seconds:
         raise ComputeStop(
             f"{remaining / 3600:.2f} GPU hours remain, "
@@ -606,11 +617,11 @@ def check_time(compute: ComputeBudget | None, attempt_seconds: float) -> float |
 def check_launch(root: Path, compute: ComputeBudget | None, seconds: float) -> None:
     remaining = check_time(compute, seconds)
     if remaining is not None:
-        review_progress(root, compute.limit_seconds, remaining)
+        review_progress(root, compute, remaining)
     check_resources(root)
 
 
-def review_progress(root: Path, limit: float, remaining: float) -> dict | None:
+def review_progress(root: Path, compute: ComputeBudget, remaining: float) -> dict | None:
     settings = root / "settings.json"
     cursor_path = root / "accepted.json"
     if not settings.is_file() or not cursor_path.is_file():
@@ -622,17 +633,18 @@ def review_progress(root: Path, limit: float, remaining: float) -> dict | None:
         return None
     live = round(total / cursor["compression"])
     path = root / "throughput_review.json"
-    occupied = limit - remaining
+    occupied = occupied_at(compute, remaining)
+    required = max(0, live - total // 20) * 3600 / remaining if remaining else None
     previous = json.loads(path.read_text()) if path.is_file() else None
     if previous is not None and occupied - previous["occupied_seconds"] < 7200:
-        return previous
+        return {**previous, "required_per_hour": required}
     rate = (
         (previous["live_weights"] - live) * 3600 / (occupied - previous["occupied_seconds"])
         if previous is not None else None
     )
     result = {
         "occupied_seconds": occupied, "live_weights": live, "cycle": cursor["cycle"],
-        "net_per_hour": rate, "required_per_hour": max(0, live - total // 20) * 3600 / remaining if remaining else None,
+        "net_per_hour": rate, "required_per_hour": required,
     }
     journal = root / "throughput_reviews"
     journal.mkdir(exist_ok=True)
@@ -1089,7 +1101,7 @@ def campaign(
         values = effective_settings(root, work, state)
         clock = work / "compute_start.json"
         if compute is not None and values.get("recovery_profile") and not clock.exists():
-            record(clock, {"remaining_seconds": compute.checkpoint()})
+            record(clock, meter_stamp(compute, compute.checkpoint()))
         study_candidate = None
         defrost_comparison = values.get("defrost_comparison", False)
         rms_comparison = values.get("adam_rms_comparison", False)
@@ -1121,11 +1133,11 @@ def campaign(
                     if lr_study["parent"] == state["checkpoint"]:
                         study_candidate = profile_result
                         values["budget"] = PROFILE_BUDGET
-                review = review_progress(root, compute.limit_seconds, compute.checkpoint())
+                review = review_progress(root, compute, compute.checkpoint())
                 if (root / "recovery_profile_study" / "cadence.json").is_file() or (
                     review and review["cycle"] > lr_study["cycle"]
                     and review["net_per_hour"] is not None
-                    and 0 < review["required_per_hour"]
+                    and (review["required_per_hour"] or 0) > 0
                     and review["net_per_hour"] < review["required_per_hour"]
                 ):
                     cadence_study = study(root, state, values, compute, cadence=True)
@@ -1242,7 +1254,7 @@ def campaign(
         if not profile:
             budgets += (retry_budget / 2,)
         elif compute is not None:
-            review = review_progress(root, compute.limit_seconds, compute.checkpoint())
+            review = review_progress(root, compute, compute.checkpoint())
             if review and review["cycle"] == state["cycle"] and review["net_per_hour"] == 0:
                 # One cut may be in flight already. Use the unchanged mask to
                 # isolate stalled recovery before spending on another smaller cut.
@@ -1312,7 +1324,7 @@ def campaign(
             if compute is not None:
                 remaining = compute.checkpoint() if horizon is not None else check_time(compute, attempt_seconds)
                 if not clock.exists():
-                    record(clock, {"remaining_seconds": remaining})
+                    record(clock, meter_stamp(compute, remaining))
             if horizon is None:
                 check_resources(root)
             selection = None
@@ -1392,7 +1404,7 @@ def campaign(
         if rms_trial:
             from pruning_profile_study import compare_rms_cut
 
-            used = json.loads(clock.read_text())["remaining_seconds"] - compute.checkpoint()
+            used = charged_since(compute, json.loads(clock.read_text()), compute.checkpoint())
             comparison = compare_rms_cut(root, work, state, values, compute, chosen, budget, used,
                                          horizon["planned_steps"], backfill=rms_trial == "adam_rms_backfill")
             if comparison["passed"]:
@@ -1431,7 +1443,7 @@ def campaign(
         total = values.get("prunable_weights")
         if compute is not None and total is not None and state.get("compression"):
             remaining = compute.checkpoint()
-            used = json.loads(clock.read_text())["remaining_seconds"] - remaining
+            used = charged_since(compute, json.loads(clock.read_text()), remaining)
             live = round(total / result["compression"])
             net = round(total / state["compression"]) - live
             result.update(
@@ -1476,9 +1488,14 @@ def run_campaign(
     with (RUNS / ".fast_pruning.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         identity = {"pid": os.getpid(), "started": time.time()}
+        deadline = getattr(compute, "deadline", None)
+        if deadline is not None:
+            identity["deadline"] = deadline
         record(status, {**identity, "state": "running"})
         try:
             with compute if compute is not None else nullcontext():
+                if deadline is not None and compute.remaining_seconds <= CHECKPOINT_GRACE_SECONDS:
+                    raise ComputeStop("The calendar allocation has reached its final checkpoint window")
                 campaign(
                     start,
                     root,
@@ -1486,7 +1503,7 @@ def run_campaign(
                     compute=compute,
                     attempt_seconds=attempt_seconds,
                 )
-        except ComputeStop as exc:
+        except (ComputeStop, DeadlineReached) as exc:
             record(status, {**identity, "state": "compute_limit", "reason": str(exc)})
             print(exc, flush=True)
             return 0

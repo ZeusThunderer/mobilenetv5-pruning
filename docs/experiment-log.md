@@ -48,6 +48,13 @@ The follow-up tests the same budget against this incumbent, requires the same
 absolute and matched holdout limits, and charges at most two additional
 occupied hours to qualify the change.
 
+The operator extended the local 5070 Ti allocation through the end of December 2
+in Moscow (21:00 UTC December 2). The campaign settings store that absolute
+deadline. Each cycle uses seconds left on the calendar to calculate the rate
+needed for 20×. The throughput denominator and study limits use occupied seconds
+from the persistent ledger, including failed branches, controls and checkpoint I/O.
+[Campaign settings](/mnt/d/efficient-nn-runs/week_moving_production/settings.json)
+
 ## 2026-11-26 — Lower-defrost throughput comparison
 
 The earlier learning-rate study found faster absolute recovery at constant 7.5e-6. Its

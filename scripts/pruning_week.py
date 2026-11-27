@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import time
+from datetime import datetime
 from pathlib import Path
 
 from fast_pruning import record, run_campaign, unattended_recovery_enabled
@@ -14,7 +15,7 @@ PRUNABLE_WEIGHTS = 295_889_472
 WEEK_SECONDS = 168 * 3600
 
 
-def select_endpoint(comparison, charged_seconds, *, mode="fixed", resume=False):
+def select_endpoint(comparison, charged_seconds, *, mode="fixed", resume=False, deadline=None):
     if mode == "fixed":
         arm = comparison.get("once", {})
         window = arm.get("recovery", {}).get("2000", {})
@@ -30,7 +31,7 @@ def select_endpoint(comparison, charged_seconds, *, mode="fixed", resume=False):
         return None
     if resume:
         return endpoint
-    remaining = WEEK_SECONDS - charged_seconds
+    remaining = WEEK_SECONDS - charged_seconds if deadline is None else deadline - time.time()
     return endpoint if remaining > 0 and meets_rate(endpoint, remaining) else None
 
 
@@ -112,6 +113,19 @@ def main():
     root = args.out.resolve()
     ledger = root / "compute.json"
     cursor = root / "accepted.json"
+    settings = root / "settings.json"
+    config = json.loads(settings.read_text()) if settings.is_file() else {}
+    run_until = config.get("run_until")
+    deadline = None
+    if run_until is not None:
+        try:
+            end = datetime.fromisoformat(run_until)
+            if end.utcoffset() is None:
+                raise ValueError("Missing UTC offset")
+            deadline = end.timestamp()
+        except (ValueError, TypeError):
+            print("run_until requires an ISO 8601 date and time with a UTC offset", flush=True)
+            return 21
     existing = None
     if args.resume_only:
         for name in ("accepted.json", "compute.json", "settings.json", "status.json"):
@@ -124,6 +138,8 @@ def main():
         authorized = status == "quality_stop" and (
             requested_control_extension(root, stop, existing) or recoverable_quality_stop(root, stop.get("reason"), existing)
         )
+        if status == "compute_limit" and deadline is not None:
+            authorized = deadline > max(time.time(), stop.get("deadline", 0))
         if not authorized and status in ("quality_stop", "input_error", "compute_limit", "cycle_limit"):
             print(f"Campaign already stopped: {status}", flush=True)
             return {"quality_stop": 20, "input_error": 21}.get(status, 0)
@@ -135,7 +151,7 @@ def main():
         ):
             print("Campaign resume requires a complete accepted cursor", flush=True)
             return 21
-        if json.loads((root / "settings.json").read_text()).get("mode") != args.mode:
+        if config.get("mode") != args.mode:
             print("Existing campaign mode differs from the service mode", flush=True)
             return 21
     elif cursor.exists():
@@ -155,6 +171,7 @@ def main():
         charged_seconds,
         mode=args.mode,
         resume=existing is not None,
+        deadline=deadline,
     )
     if endpoint is None:
         print(
@@ -177,7 +194,6 @@ def main():
             raise ValueError(
                 "Existing campaign does not match the qualified start and accepted checkpoint"
             )
-    settings = root / "settings.json"
     root.mkdir(parents=True, exist_ok=True)
     if not settings.exists():
         method = {"mode": args.mode}
@@ -221,8 +237,10 @@ def main():
             },
         )
     compute = ComputeBudget(
-        ledger, WEEK_SECONDS, initial_charge_seconds=charged_seconds
+        ledger, WEEK_SECONDS, initial_charge_seconds=charged_seconds, deadline=deadline
     )
+    if deadline is not None:
+        print(f"Running until {run_until}. Calendar hours remaining: {max(0, deadline - time.time()) / 3600:.2f}", flush=True)
     if existing is None:
         print(
             f"Qualified {source} after {charged_seconds / 3600:.2f} occupied hours",
