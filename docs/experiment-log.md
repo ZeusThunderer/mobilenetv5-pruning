@@ -77,6 +77,32 @@ top-1. Its 419,587 net removals took 1,539.62 occupied seconds, or
 the same cycle-129 parent at the same 0.006 signed budget per cut.
 [Incumbent and follow-up plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_130/adam_rms_backfill_trial/plan.json)
 
+The wider-band branch spent the 0.006 budget on all eight cuts. Of its
+2,223,039 gross removals, 1,605,859 came from the wider band. Defrost
+restored 778,064 weights, leaving 1,444,975 net. It passed at step 549000
+in 1,384.93 occupied seconds, or 3.756M/h against 0.981M/h for the strict
+screen. Mean CE was 0.689788 and endpoint top-1 was 83.97%. Its three
+CE differences against an unchanged-mask sibling were −0.000540, −0.002562
+and −0.002097. Top-1 differences were +0.18, +0.20 and −0.01 percentage
+points. The campaign promoted the checkpoint at 1.401424×, with 211,134,876
+live weights. The complete cycle charged 4,386.85 seconds and yielded
+1.186M accepted removals/hour. The remaining 196,340,403 removals to 20×
+required 1.565M per calendar hour at acceptance.
+[Matched wider-band comparison](/mnt/d/efficient-nn-runs/week_moving_production/recovery_profile_study/adam_rms_backfill.json) · [Accepted cycle 130](/mnt/d/efficient-nn-runs/week_moving_production/cycle_130/accepted.json)
+
+Cycle 131 was the first ordinary production cycle with both RMS bands. All
+eight cuts spent the 0.006 signed budget. It removed 1,910,095 weights and
+restored 668,535. The resulting 1,241,560 net removals took 1,598.77
+occupied seconds including recovery, holdouts and checkpoint I/O, for
+2.796M/hour. The three acceptance holdouts had top-1 of 83.72%, 83.77%
+and 83.92%, and mean CE 0.688877. The complete checkpoint at step 552000
+had 209,893,316 live weights (1.409714×). Cycles 129–131 including both
+qualifications yielded 3,817,132 net removals in 2.905 occupied hours, or
+1.314M/hour. The 195,098,843 removals still needed for 20× required
+1.560M per calendar hour. After three first-attempt acceptances, the
+controller set cycle 132 to 0.0075 per cut and retained the qualified
+0.006 per cut as its fallback. [Accepted cycle 131](/mnt/d/efficient-nn-runs/week_moving_production/cycle_131/accepted.json) · [Cycle 132 settings](/mnt/d/efficient-nn-runs/week_moving_production/cycle_132/settings.json)
+
 ## 2026-11-26 — Lower-defrost throughput comparison
 
 The earlier learning-rate study found faster absolute recovery at constant 7.5e-6. Its

@@ -2,6 +2,15 @@
 
 ## November 27 acceleration on the RTX 5070 Ti
 
+The first ordinary production cycle using the two RMS bands removed
+**1,241,560 net weights in 26.6 minutes**, or **2.796M per occupied hour**.
+Cycles 118–127 averaged 0.737M/hour. The accepted cycle-131 checkpoint
+reached **1.40971× compression at 83.92% holdout top-1** with a three-check
+mean CE of 0.688877. At that point 20× required another 195.10M accepted
+removals, or **1.560M per calendar hour** through December 2. The three
+cycles including both qualification studies averaged 1.314M/hour.
+[Cycle 131 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_131/accepted.json)
+
 On cycle 129, a screen based on Adam's gradient history let us spend four
 times the signed positive-wdw budget. The screened branch removed 1,130,597
 weights after defrost in 23.3 occupied minutes. The conventional branch from
@@ -17,8 +26,12 @@ The local allocation runs through December 2 in Moscow. At 17:18 on
 November 27, 20× required 197.79M further accepted removals in 126.69
 calendar hours, or 1.56M/hour. The next production branch exhausted the
 eligible weights on all eight cuts and retained 419,587 net after defrost.
-It passed recovery at 0.981M/h. The follow-up compares a wider RMS band
-for the unspent budget on that same parent. [Cycle 130 comparison](/mnt/d/efficient-nn-runs/week_moving_production/cycle_130/adam_rms_backfill_trial/plan.json)
+It passed recovery at 0.981M/h. Spending the rest of each cut's budget in
+a wider RMS band on the same parent raised the rate to 3.756M/h. Across
+three matched holdouts its CE was lower each time and its largest top-1
+drop was 0.01 percentage points. Cycle 130 accepted 1.40142× compression
+and 83.97% top-1. Including the two comparison runs, this cycle yielded
+1.186M accepted removals/hour. [Cycle 130 comparison](/mnt/d/efficient-nn-runs/week_moving_production/recovery_profile_study/adam_rms_backfill.json)
 
 ## 26 November rollout of recovery changes and RTX 2070 study
 

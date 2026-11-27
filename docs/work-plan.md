@@ -10,8 +10,10 @@ through December 2. The allocation ends at 00:00 on December 3 in Moscow
 controller uses the remaining calendar hours to calculate the rate required for
 20× and charges actual occupied time for experiments and accepted throughput.
 At cycle 127 the remaining 199.35M net removals required 1.55M per calendar hour.
-Cycles 118–127 averaged 0.737M accepted removals per occupied hour. The next
-comparison tests a larger positive budget with an Adam second-moment screen.
+Cycles 118–127 averaged 0.737M accepted removals per occupied hour. A larger
+positive budget with two Adam second-moment bands passed the matched holdout
+checks. Its first ordinary production cycle reached 2.796M per occupied hour
+at 83.92% endpoint top-1. At cycle 131, 20× required 1.560M per calendar hour.
 [Protocol and measurements](experiment-log.md#2026-11-27--testing-an-adam-second-moment-screen-at-four-times-the-cut-budget)
 
 **Original allocation, 2026-11-23.** The operator allocated about one more week of compute.

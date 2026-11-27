@@ -9,10 +9,14 @@
   the time spent qualifying the recipe.
 - [x] Deploy the calendar allocation through December 2, verify the service
   loaded the explicit Moscow cutoff and preserve the original occupied-time ledger.
-- [ ] If the strict RMS screen runs out of eligible weights, compare spending
+- [x] If the strict RMS screen runs out of eligible weights, compare spending
   the remainder of the same budget in a wider RMS band on the same parent.
-- [ ] Verify that the next production child uses the winning recipe and record
+- [x] Verify that the next production child uses the winning recipe and record
   the accepted throughput against the remaining time to December 2.
+
+Cycle 131 retained 1,241,560 net removals at 2.796M/occupied hour with
+83.92% endpoint top-1. At 1.409714×, reaching 20× still required 1.560M
+removals per calendar hour. [Measurements and comparison costs](../experiment-log.md#2026-11-27--testing-an-adam-second-moment-screen-at-four-times-the-cut-budget)
 
 ## 24 November single-GPU recovery and cadence qualification
 
