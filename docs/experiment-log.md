@@ -1,5 +1,36 @@
 # Experiment log
 
+## 2026-11-27 — Testing an Adam second-moment screen at four times the cut budget
+
+At 15:35 Moscow time, cycle 127 had 214,145,576 live weights, 1.38172×
+compression and 84.11% endpoint holdout top-1. Cycles 118–127 averaged
+0.737M accepted removals per occupied hour. Reaching 20× by the end of
+December 2 required 199.35M more removals, or 1.55M per remaining wall-clock
+hour. The original 168-hour allocation had about 81 occupied hours left.
+Cycles 94 and 95 had individually reached 1.67M/h and 1.55M/h at budget
+0.002936. The conventional comparison returns to a budget of 0.003 in
+four-cut units, or 0.0015 for each of eight cuts. The complete cycle-127
+rollback is hard-linked on the checkpoint drive. [Cycle 127](</mnt/d/efficient-nn-runs/week_moving_production/cycle_127/accepted.json>) · [Rollback](</mnt/d/efficient-nn-runs/week_moving_production/deadline_20261202/rollback_c127/ckpt/step_00541250>)
+
+A small signed mean gradient can arise when large minibatch gradients cancel.
+The experimental selector limits `abs(w) * sqrt(v_hat)` to 5e-7, where
+`v_hat` is Adam's bias-corrected second moment. It then spends the signed
+positive-wdw budget in the existing order above the 1e-8 floor. A CPU screen
+sampled 1,150,609 entries in contiguous blocks from the cycle-127 checkpoint
+using its saved 69-step collector. At budgets 0.0015 conventional and 0.006
+screened, it estimated 136k and 349k eligible removals per tick. This estimates
+cohort size on one saved gradient. Holdout quality and recovery time require a
+training comparison. [Sample and estimates](../runs/diag/adam_rms_c127_sample.json)
+
+The first eligible passing production cut serves as the incumbent. Its
+challenger uses four times the budget, the same parent, eight fresh gradient
+windows, 35% defrost, augmentation and LR schedule. A challenger that beats
+the incumbent's occupied-hour rate and passes the three-check absolute gate
+also runs an unchanged-mask sibling. Promotion requires every matched CE gap
+≤0.005 and top-1 gap ≥−0.50 pp. The accepted cycle charges both extra branches,
+with a two-hour comparison allowance. A failed comparison publishes the
+passing incumbent. [Trial implementation](../scripts/pruning_profile_study.py)
+
 ## 2026-11-26 — Lower-defrost throughput comparison
 
 The earlier learning-rate study found faster absolute recovery at constant 7.5e-6. Its

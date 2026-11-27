@@ -15,7 +15,9 @@ from .recovery import COMPLETE_STEP, RECOVERY_DECISION, RECOVERY_INTERVAL, Recov
 def prune_hook(logger):
     def fn(state):
         t0 = time.time()
-        st = dict(state.pruner(state.halt, state.collector, step=state.step))  # copy: keep timing out of history
+        cap = getattr(state.cfg.prune, "max_rms_wdw", None)
+        options = {} if cap is None else {"optimizer": state.optimizer, "max_rms_wdw": cap}
+        st = dict(state.pruner(state.halt, state.collector, step=state.step, **options))
         st["sec"] = time.time() - t0
         state.halt.tick()
         removed = st["pos_n"] + st["neg_n"]

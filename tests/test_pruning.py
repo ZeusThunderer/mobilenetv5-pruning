@@ -62,6 +62,25 @@ def test_select_empty():
     assert info["n"] == 0 and not masks[0].any()
 
 
+def test_adam_rms_screen_preserves_signed_budget_and_protection():
+    p = nn.Parameter(torch.ones(8))
+    halt = HaltWeights([p])
+    halt.protect[0][4] = 1
+    collector = GradientsCollector([p], beta=0)
+    collector.grads[0].copy_(torch.tensor([0.011, 0.012, 0.013, -0.014, 0.015, 0.016, 0.017, 0.018]))
+    opt = torch.optim.AdamW([p], betas=(0.9, 0.5))
+    # Bias correction doubles v at step one. The cheapest signed choice exceeds the RMS cap.
+    opt.state[p] = {"step": torch.tensor(1.), "exp_avg_sq": torch.tensor([0.03, 0.01, 0.01, 0.01,
+                                                                          0.01, 0., float("nan"), 0.01])}
+    pruner = SignedPruner(0.026, noise_floor=0.01)
+    result = pruner(halt, collector, optimizer=opt, max_rms_wdw=0.2)
+    assert halt.masks[0].tolist() == [False, True, True, False, False, False, False, False]
+    assert result["pos_sum"] == pytest.approx(0.025)
+    assert result["max_rms_wdw"] == 0.2
+    with pytest.raises(ValueError, match="Adam"):
+        pruner(halt, collector, optimizer=torch.optim.SGD([p], lr=0.1), max_rms_wdw=0.2)
+
+
 def test_collector_matches_manual_ema():
     p = nn.Parameter(torch.zeros(10, device=DEV))
     col = GradientsCollector([p], beta=0.25)

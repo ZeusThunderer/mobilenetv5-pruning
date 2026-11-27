@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 
 from fast_pruning import (
+    MAX_BUDGET,
     PROFILE_BUDGET,
     acceptable,
     check_launch,
@@ -15,12 +16,18 @@ from fast_pruning import (
     recover_in_process,
     train,
 )
-from pruning_campaign import RUNS, TrialTimeLimit, complete_metric_lines
+from pruning_campaign import (
+    RUNS,
+    ResourceUnavailable,
+    TrialTimeLimit,
+    complete_metric_lines,
+)
 from pruning_pilot import complete_checkpoint, holdout, recovered
 
 ALLOWANCE = 4 * 3600
 PROFILE_ALLOWANCE = 2.5 * 3600
 DEFROST_ALLOWANCE = 2 * 3600
+RMS_WDW_CAP = 5e-7
 
 
 def read(path):
@@ -32,6 +39,92 @@ def defrost_recipe(values):
         "recovery_profile", "cut_cadence", "training_lr", "extension_lr", "max_loss", "min_top1",
         "prunable_weights",
     )}
+
+
+def rms_recipe(values):
+    return {**defrost_recipe(values), "defrost_ratio": values.get("defrost_ratio", 0.5)}
+
+
+def compare_rms_cut(root, work, state, values, compute, incumbent, budget, incumbent_seconds, planned_steps):
+    """Challenge an already passing cut on the same parent. Charge both extra branches to this cycle."""
+    directory = work / "adam_rms_trial"
+    directory.mkdir(exist_ok=True)
+    decision = root / "recovery_profile_study" / "adam_rms.json"
+    decision.parent.mkdir(exist_ok=True)
+    parent, start = Path(state["checkpoint"]), state["step"]
+    identity = {
+        "parent": str(parent), "incumbent": str(incumbent), "base_budget": budget, "recipe": rms_recipe(values),
+        "budget": min(4 * budget, MAX_BUDGET), "max_rms_wdw": RMS_WDW_CAP, "planned_steps": planned_steps,
+    }
+    if decision.exists():
+        result = read(decision)
+        if any(result.get(k) != v for k, v in identity.items()):
+            raise ValueError("RMS comparison differs from the frozen parent or recipe")
+        return result
+
+    def occupied():
+        return compute.limit_seconds - compute.checkpoint()
+
+    plan_path = directory / "plan.json"
+    total = values["prunable_weights"]
+    live = round(total / state["compression"])
+    if not plan_path.exists():
+        base_end = int(incumbent.name.removeprefix("step_"))
+        net = live - round(total / compression(incumbent.parents[1], base_end))
+        if net <= 0 or incumbent_seconds <= 0:
+            raise ValueError("RMS comparison requires a measured passing incumbent")
+        record(plan_path, {**identity, "start_occupied": occupied(), "incumbent_seconds": incumbent_seconds,
+                           "incumbent_net": net, "incumbent_per_hour": net * 3600 / incumbent_seconds})
+    plan = read(plan_path)
+    if any(plan.get(k) != v for k, v in identity.items()):
+        raise ValueError("RMS trial inputs changed while the comparison was running")
+
+    def time_left():
+        left = min(compute.remaining_seconds, 2 * 3600 - (occupied() - plan["start_occupied"]))
+        if left <= 30:
+            raise TrialTimeLimit("RMS comparison exhausted its two-hour allowance")
+        return left
+
+    def before_launch():
+        time_left()
+        check_launch(root, compute, 30)
+
+    result = {**plan, "cycle": state["cycle"] + 1, "passed": False}
+    name = f"fast_rms_c{result['cycle']:03d}"
+    candidate_path = directory / "candidate.json"
+    try:
+        if not candidate_path.exists():
+            chosen, end, run, reason = recover_in_process(
+                name, root, parent, start, {**values, "max_rms_wdw": RMS_WDW_CAP}, plan["budget"],
+                {"planned_steps": planned_steps}, before_launch=before_launch, timeout=time_left,
+            )
+            seconds = occupied() - plan["start_occupied"]
+            net = live - round(total / compression(run, end))
+            passed = chosen is not None and net > 0 and acceptable(run, end, values["max_loss"], values["min_top1"])
+            record(candidate_path, {"run": name, "step": end, "checkpoint": str(chosen) if passed else None,
+                                    "reason": reason, "net_removed": net, "seconds": seconds,
+                                    "per_hour": net * 3600 / seconds if passed and seconds > 0 else 0})
+        candidate = read(candidate_path)
+        result["candidate"] = candidate
+        if candidate["checkpoint"] and candidate["per_hour"] > plan["incumbent_per_hour"]:
+            end = candidate["step"]
+            if str(complete_checkpoint(RUNS / name, end).resolve()) != candidate["checkpoint"]:
+                raise ValueError("RMS candidate checkpoint differs from its measured endpoint")
+            lr, switch = profile_lr(values, start)
+            control = train(f"{name}_paired", root, parent, None, start, end - start, lr=lr,
+                            before_launch=before_launch, training_options={"step_lr": switch, "timeout": time_left})
+            passed, window = matched_window(holdout(RUNS / name), holdout(control.parents[1]), end)
+            result.update(control=str(control), window=window,
+                          passed=passed and compression(control.parents[1], end) == state["compression"])
+    except (TrialTimeLimit, subprocess.CalledProcessError, ResourceUnavailable) as exc:
+        result["reason"] = str(exc)
+    except RuntimeError as exc:
+        if "safety stop recorded" not in str(exc):
+            raise
+        result["reason"] = "control_safety_stop"
+    result["charged_seconds"] = occupied() - plan["start_occupied"]
+    record(decision, result)
+    return result
 
 
 def matched_window(candidate, control, end):

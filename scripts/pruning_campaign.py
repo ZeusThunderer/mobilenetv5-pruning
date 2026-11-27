@@ -367,6 +367,7 @@ def ensure_training(
     checkpoint_offset: int | None = None,
     moving_cadence: int = 4,
     moving_defrost_ratio: float | None = None,
+    max_rms_wdw: float | None = None,
     timeout: Callable[[], float] | None = None,
     before_launch: Callable[[], None] | None = None,
 ) -> Path:
@@ -443,6 +444,10 @@ def ensure_training(
             "init.attenuation_interval": None,
         })
     config = "configs/restart_control.yaml"
+    if max_rms_wdw is not None:
+        if moving_budget is None or not math.isfinite(max_rms_wdw) or max_rms_wdw <= 0:
+            raise ValueError("The RMS wdw screen requires a moving cut and a finite positive cap")
+        options["prune.max_rms_wdw"] = max_rms_wdw
     if moving_defrost_ratio is not None:
         if (
             moving_budget is None or type(moving_defrost_ratio) not in (int, float)
@@ -492,6 +497,7 @@ def ensure_training(
                 "init.damage": None,
                 "init.selection_offsets": None,
                 "train.recovery": None,
+                "prune.max_rms_wdw": None,
                 **options,
             },
         )

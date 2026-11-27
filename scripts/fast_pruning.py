@@ -169,6 +169,7 @@ def effective_settings(root: Path, work: Path, state: dict) -> dict:
     values = json.loads((root / "settings.json").read_text())
     # The production ratio comes from the study and the frozen cycle settings.
     values.pop("defrost_ratio", None)
+    values.pop("max_rms_wdw", None)
     operator_budget = values["budget"]
     previous = state.get("budget_controller", {})
     previous_operator_budget = previous.get("operator_budget")
@@ -266,6 +267,8 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
                       grace_policy=RECOVERY_GRACE_V1)
     if "defrost_ratio" in values:
         recipe["defrost_ratio"] = values["defrost_ratio"]
+    if "max_rms_wdw" in values:
+        recipe["max_rms_wdw"] = values["max_rms_wdw"]
     identity = {
         "source": str(source.resolve()), "step": step, "attempt": attempt,
         "budget": budget, "recipe": recipe, "maximum_steps": maximum,
@@ -415,7 +418,12 @@ def cleanup_cycle(root: Path, chosen: Path, milestone: Path | None) -> None:
     retained_roots = {chosen.parent}
     if milestone is not None:
         retained_roots.add(milestone.parent)
-    for pattern in ("fast_c*/ckpt", "fast_lr_c*/ckpt", "fast_defrost_c*/ckpt"):
+    rms_decision = root / "recovery_profile_study" / "adam_rms.json"
+    if rms_decision.is_file():
+        comparison = json.loads(rms_decision.read_text())
+        if comparison["passed"]:
+            retained_roots.add(Path(comparison["incumbent"]).parent.resolve())
+    for pattern in ("fast_c*/ckpt", "fast_lr_c*/ckpt", "fast_defrost_c*/ckpt", "fast_rms_c*/ckpt"):
         for checkpoint_root in root.glob(pattern):
             if checkpoint_root.resolve() not in retained_roots:
                 shutil.rmtree(checkpoint_root)
@@ -555,6 +563,8 @@ def recover_in_process(
     }
     if prefix is None and "defrost_ratio" in values:
         options["moving_defrost_ratio"] = values["defrost_ratio"]
+    if prefix is None and "max_rms_wdw" in values:
+        options["max_rms_wdw"] = values["max_rms_wdw"]
     try:
         checkpoint = train(
             name, root, parent, None, step, anchor + 2000 + RECOVERY_GRACE_LIMIT - step,
@@ -1075,6 +1085,13 @@ def campaign(
             record(clock, {"remaining_seconds": compute.checkpoint()})
         study_candidate = None
         defrost_comparison = values.get("defrost_comparison", False)
+        rms_comparison = values.get("adam_rms_comparison", False)
+        rms_decision = root / "recovery_profile_study" / "adam_rms.json"
+        if type(rms_comparison) is not bool or rms_comparison and (
+            compute is None or values.get("mode") != "moving" or not values.get("recovery_profile")
+            or not values.get("dynamic_recovery") or not values.get("prunable_weights")
+        ):
+            raise ValueError("Adam RMS comparison requires a metered moving-mask campaign with integrated recovery")
         if type(defrost_comparison) is not bool or defrost_comparison and (
             compute is None or values.get("mode") != "moving" or not values.get("recovery_profile")
             or not values.get("adaptive_recovery") or not values.get("dynamic_recovery")
@@ -1095,7 +1112,7 @@ def campaign(
                         study_candidate = profile_result
                         values["budget"] = PROFILE_BUDGET
                 review = review_progress(root, compute.limit_seconds, compute.checkpoint())
-                if (
+                if (root / "recovery_profile_study" / "cadence.json").is_file() or (
                     review and review["cycle"] > lr_study["cycle"]
                     and review["net_per_hour"] is not None
                     and 0 < review["required_per_hour"]
@@ -1129,6 +1146,12 @@ def campaign(
                 record(work / "qualified_profile.json", study_candidate)
         elif (work / "qualified_profile.json").is_file():
             study_candidate = json.loads((work / "qualified_profile.json").read_text())
+        if rms_comparison and not effective.exists() and rms_decision.is_file():
+            from pruning_profile_study import rms_recipe
+
+            comparison = json.loads(rms_decision.read_text())
+            if comparison["passed"] and comparison["recipe"] == rms_recipe(values):
+                values["max_rms_wdw"] = comparison["max_rms_wdw"]
         mode = values.get("mode", "fixed")
         dynamic = values.get("dynamic_recovery")
         profile = values.get("recovery_profile")
@@ -1345,6 +1368,24 @@ def campaign(
             if decision_work != work:
                 retry_round = json.loads((decision_work / "plan.json").read_text())["round"]
             outcome = json.loads((decision_work / "reanchor.json").read_text()).get("recovery_horizon") if dynamic else None
+        if (rms_comparison and attempt == 0 and study_candidate is None and values.get("cut_cadence") == 8
+                and (not rms_decision.exists() or (work / "adam_rms_trial/plan.json").is_file())):
+            from pruning_profile_study import compare_rms_cut
+
+            used = json.loads(clock.read_text())["remaining_seconds"] - compute.checkpoint()
+            comparison = compare_rms_cut(root, work, state, values, compute, chosen, budget, used, horizon["planned_steps"])
+            if comparison["passed"]:
+                candidate = comparison["candidate"]
+                end, run = candidate["step"], RUNS / candidate["run"]
+                chosen = complete_checkpoint(run, end).resolve()
+                if (str(chosen) != candidate["checkpoint"] or compression(run, end) <= state["compression"]
+                        or not acceptable(run, end, values["max_loss"], values["min_top1"])):
+                    raise ValueError("RMS comparison differs from the passing checkpoint")
+                budget, reason = comparison["budget"], "adam_rms_study_accepted"
+                recipe = {**values, "max_rms_wdw": comparison["max_rms_wdw"]}
+                trial_plan = recovery_horizon(root, work / "adam_rms_trial", state, source, step, recipe, 0, budget,
+                                              tested_steps=comparison["planned_steps"])
+                outcome = recovery_summary(trial_plan, run, end, reason)
         result = {
             "initial": state["initial"],
             "cycle": cycle,

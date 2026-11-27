@@ -5,6 +5,7 @@ wdw = w · g (g = EMA gradient). Zeroing w changes the loss by ≈ −wdw, so:
   * wdw < 0: removal should raise the loss by |wdw| — budget much smaller, but non-zero (else pruning crawls).
 Within each sign, smallest |wdw| above `noise_floor` go first (closest to "free").
 """
+import math
 from dataclasses import dataclass, field
 
 import torch
@@ -28,12 +29,33 @@ class SignedPruner:
         return [p.detach().float() * g for p, g in zip(halt.params, collector.grads, strict=True)]
 
     @torch.no_grad()
-    def __call__(self, halt: HaltWeights, collector: GradientsCollector, step: int | None = None) -> dict:
+    def __call__(self, halt: HaltWeights, collector: GradientsCollector, step: int | None = None,
+                 *, optimizer=None, max_rms_wdw: float | None = None) -> dict:
         n = len(halt.params)
         params, grads = halt.params, collector.grads
         excl = set(self.exclude)
         elig = [lambda i=i: torch.zeros_like(halt.masks[i]) if i in excl else halt.prunable(i) for i in range(n)]
         stats = {"step": step}
+        if max_rms_wdw is not None:
+            if not math.isfinite(max_rms_wdw) or max_rms_wdw <= 0:
+                raise ValueError("The RMS wdw cap must be finite and positive")
+            if optimizer is None:
+                raise ValueError("The RMS wdw screen requires Adam second moments")
+            beta2 = {id(p): group["betas"][1] for group in optimizer.param_groups
+                     if "betas" in group for p in group["params"]}
+            for i, p in enumerate(params):
+                if i in excl:
+                    continue
+                moment = optimizer.state.get(p, {})
+                if "exp_avg_sq" not in moment or id(p) not in beta2 or float(moment["step"]) <= 0:
+                    raise ValueError("The RMS wdw screen requires initialized Adam second moments")
+                v = moment["exp_avg_sq"]
+                limit = max_rms_wdw ** 2 * (1 - beta2[id(p)] ** float(moment["step"]))
+                # Compare |w| sqrt(v_hat) with the cap in squared units, one tensor at a time.
+                elig[i] = lambda i=i, p=p, v=v, limit=limit: (
+                    halt.prunable(i) & (v > 0) & (p.float().square().mul_(v) <= limit)
+                )
+            stats["max_rms_wdw"] = max_rms_wdw
         select = [torch.zeros_like(m) for m in halt.masks]
         for sign, budget in ((+1, self.budget_pos), (-1, self.budget_neg)):
             key = "pos" if sign > 0 else "neg"

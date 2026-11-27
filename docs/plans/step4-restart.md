@@ -1,5 +1,15 @@
 # Step 4 restart: measured cuts and recovery
 
+## December 2 compression deadline
+
+- [x] Measure recent accepted removals per occupied hour, verify the rollback
+  checkpoint and find an above-floor eligibility screen suitable for a larger cut.
+- [ ] Compare a fourfold positive budget with the passing conventional cut from
+  the same parent. Apply the absolute and paired holdout limits and account for
+  the time spent qualifying the recipe.
+- [ ] Verify that the next production child uses the winning recipe and record
+  the accepted throughput against the remaining time to December 2.
+
 ## 24 November single-GPU recovery and cadence qualification
 
 Use the 5070 Ti for training and all evaluations. Include trials in the
