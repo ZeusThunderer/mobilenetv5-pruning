@@ -34,6 +34,15 @@ budget buys fewer than its reserved slots, the selector gives the remaining slot
 probe records both raw smoothed holdout losses and the realized positive and negative counts for each
 dose. It reuses a positive holdout measurement only when all positive mask tensors match.
 
+Cycle 203 qualified the adaptive selector from the preserved cycle-202 parent at step 681250.
+Each of eight fresh 132-step windows selected its full target of 128,239 positives. The ceilings
+ranged from 4.63e-6 to 4.99e-6. The branch retained 666,840 weights after defrost in 1,077.4 occupied
+seconds, or 2.228M/hour, and finished at **1.46725× and 84.16% holdout top-1**. The three-check mean
+CE was 0.664775. Against the fixed-mask sibling, the worst CE increase was 0.000988 and the largest
+top-1 drop was 0.13 percentage points. Both arms together cost 36.46 calendar minutes, yielding
+**1.097M accepted removals/hour** against 1.807M/hour required at the start. Cycle 204 recalculated
+its target at 130,532 per cut. [Cycle 203 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_203/accepted.json) · [Matched holdouts](/mnt/d/efficient-nn-runs/week_moving_production/cycle_203/fast_c203_deadline_positive_pair.json)
+
 ## 2026-11-27 — Testing an Adam second-moment screen at four times the cut budget
 
 At 15:35 Moscow time, cycle 127 had 214,145,576 live weights, 1.38172×

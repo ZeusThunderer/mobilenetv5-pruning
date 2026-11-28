@@ -688,5 +688,5 @@ The cycle-3 fallback accepted only 477,124 more weights after multiple paired br
 - [x] Reproduce the fixed-ceiling shortage and replay its first three-cycle pace warning at cycle 137.
 - [x] Implement per-window adaptive selection, exact signed budgets and recurring calendar pace checks.
 - [x] Exercise fixed-parent qualification and interrupted cursor publication through the campaign entry point.
-- [ ] Qualify the first adaptive branch against its same-parent fixed-mask sibling on the RTX 5070 Ti.
+- [x] Qualify the first adaptive branch against its same-parent fixed-mask sibling on the RTX 5070 Ti.
 - [ ] Measure two consecutive nonoverlapping six-cycle windows and verify the next production cut.
