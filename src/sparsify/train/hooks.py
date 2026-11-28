@@ -19,6 +19,8 @@ def prune_hook(logger):
         options = {} if cap is None else {"optimizer": state.optimizer, "max_rms_wdw": cap}
         if getattr(state.cfg.prune, "rms_backfill_cap", None) is not None:
             options["rms_backfill_cap"] = state.cfg.prune.rms_backfill_cap
+        if getattr(state.cfg.prune, "adaptive_cut_target", None) is not None:
+            options.update(optimizer=state.optimizer, adaptive_cut_target=state.cfg.prune.adaptive_cut_target)
         st = dict(state.pruner(state.halt, state.collector, step=state.step, **options))
         st["sec"] = time.time() - t0
         state.halt.tick()
@@ -27,7 +29,7 @@ def prune_hook(logger):
         pc = state.cfg.prune
         if getattr(pc, "fresh_window", False):
             st["collector_steps"] = state.collector.steps
-            if removed:
+            if removed or "adaptive_cut_target" in options:
                 state.collector.reset()
         if getattr(pc, "target_compression", None):
             total = sum(p.numel() for p in state.halt.params)

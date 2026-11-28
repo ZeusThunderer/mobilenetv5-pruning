@@ -1,0 +1,343 @@
+"""Repeatedly qualify deadline-driven signed cuts and account for wall time between accepted checkpoints."""
+
+import json
+import math
+import os
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+from fast_pruning import (
+    ComputeStop,
+    acceptable,
+    check_launch,
+    compression,
+    profile_lr,
+    reanchor,
+    record,
+    recover_in_process,
+    recovery_horizon,
+    recovery_summary,
+    train,
+)
+from pruning_campaign import (
+    ResourceUnavailable,
+    TrialTimeLimit,
+    complete_metric_lines,
+    run_script,
+)
+from pruning_compute import DeadlineReached, charged_since, meter_stamp
+from pruning_pilot import complete_checkpoint, holdout
+from pruning_profile_study import matched_window
+
+RATIOS = (1 / 32, 1 / 16, 1 / 8)
+CADENCE = 8
+DEFROST = .35
+START_BUDGET = .006
+BUDGET_LIMIT = .05
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+def recent(root, cycle, count=12):
+    rows = []
+    for i in range(max(1, cycle - count + 1), cycle + 1):
+        path = root / f"cycle_{i:03d}/accepted.json"
+        if not path.exists():
+            continue
+        row = read(path)
+        if not row.get("cycle_compute_seconds") or "live_weights" not in row:
+            continue
+        if "accepted_at" not in row:
+            row["accepted_at"] = path.stat().st_mtime
+            prior = root / f"cycle_{i-1:03d}/accepted.json"
+            row["wall_start"] = prior.stat().st_mtime if prior.exists() else row["accepted_at"] - row["cycle_compute_seconds"]
+        rows.append(row)
+    return rows
+
+
+def window(rows, length, total, deadline):
+    if len(rows) < length:
+        return None
+    first, last = rows[-length], rows[-1]
+    if last["cycle"] - first["cycle"] != length - 1:
+        return None
+    start, end = first["wall_start"], last["accepted_at"]
+    if end <= start or deadline <= start:
+        return None
+    initial = first["live_weights"] + first["net_removed"]
+    rate = (initial - last["live_weights"]) * 3600 / (end - start)
+    required = max(0, initial - total // 20) * 3600 / (deadline - start)
+    return {"first": first["cycle"], "last": last["cycle"], "wall_seconds": end - start,
+            "rate": rate, "required": required, "on_pace": rate >= required}
+
+
+def pace(rows, total, deadline):
+    first, second = window(rows[:-6], 6, total, deadline), window(rows, 6, total, deadline)
+    adaptive = all(r.get("deadline_policy", {}).get("active") in ("positive", "mixed") for r in rows[-12:])
+    return {"three": window(rows, 3, total, deadline), "six": [first, second],
+            "sustained": bool(first and second and adaptive and first["on_pace"] and second["on_pace"])}
+
+
+def next_budget(budget, cuts):
+    limited = any(c.get("pos_limit") == "budget" and c["pos_available"] >= c["pos_target"] for c in cuts)
+    return min(BUDGET_LIMIT, budget * 1.25) if limited else budget
+
+
+def calibrated_ratio(baseline, losses, counts=None):
+    if set(losses) != set(RATIOS) or not all(math.isfinite(v) for v in (baseline, *losses.values())):
+        raise ValueError("Negative calibration requires three finite matched smoothed-loss measurements")
+    return max((k for k in RATIOS if losses[k] - baseline <= .0025 and (counts is None or counts[k] > 0)), default=0.)
+
+
+def pin_rollout(root, state):
+    directory = root / "deadline_adaptive"
+    directory.mkdir(exist_ok=True)
+    pin = directory / "rollback"
+    if pin.is_dir():
+        original = read(pin / "accepted.json")
+        complete_checkpoint(pin, original["step"])
+        return
+    cp = Path(state["checkpoint"])
+    if complete_checkpoint(cp.parents[1], state["step"]).resolve() != cp:
+        raise ValueError("Adaptive rollout needs the complete accepted checkpoint")
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        staging = Path(tmp) / "rollback"
+        output = staging / "ckpt" / cp.name
+        output.mkdir(parents=True)
+        for name in ("model.pt", "optimizer.pt", "scheduler.pt", "halt.pt", "pruner.pt",
+                     "collector.pt", "defroster.pt", "meta.json"):
+            os.link(cp / name, output / name)
+        config = cp.parents[1] / "config.json"
+        if config.is_file():
+            os.link(config, staging / "config.json")
+        record(staging / "accepted.json", state)
+        staging.rename(pin)
+
+
+def cycle_plan(root, work, state, settings, compute, rows):
+    path = work / "deadline_plan.json"
+    if path.is_file():
+        result = read(path)
+        if result["source"] != state["checkpoint"] or result["deadline"] != compute.deadline:
+            raise ValueError("Frozen deadline plan differs from accepted source or allocation")
+        return result
+    if not rows or rows[-1]["cycle"] != state["cycle"]:
+        raise ValueError("Deadline controller needs an accepted checkpoint with measured compute")
+    previous = state.get("deadline_policy", {})
+    now = time.time()
+    total = settings["prunable_weights"]
+    required = max(0, state["live_weights"] - total // 20) * 3600 / max(1, compute.deadline - now)
+    durations = sorted(r["cycle_compute_seconds"] for r in rows[-10:])
+    duration = durations[math.ceil(.75 * len(durations)) - 1]
+    target = max(1, math.ceil(1.25 * required * duration / (3600 * CADENCE * (1 - DEFROST))))
+    if required == 0:
+        target = previous.get("target", 1)
+    assessment = pace(rows, total, compute.deadline)
+    active = previous.get("active", "legacy")
+    last_trial = previous.get("last_trial", state["cycle"])
+    last_mixed = previous.get("last_mixed", 0)
+    off_pace = assessment["three"] and not assessment["three"]["on_pace"]
+    cycle = state["cycle"] + 1
+    qualify_positive = active == "legacy" and (not previous or cycle - last_trial >= 3)
+    qualify_mixed = bool(off_pace and active != "legacy" and state["cycle"] - last_trial >= 3
+                         and (not last_mixed or cycle - last_mixed >= 6))
+    plan = {"cycle": cycle, "source": state["checkpoint"], "deadline": compute.deadline, "active": active,
+            "required": required, "duration_p75": duration, "target": target,
+            "positive_budget": previous.get("next_budget", START_BUDGET),
+            "negative_ratio": previous.get("negative_ratio", 0), "legacy_budget": previous.get("legacy_budget", state["budget"]),
+            "last_trial": last_trial, "last_mixed": last_mixed, "qualify_positive": qualify_positive,
+            "qualify_mixed": qualify_mixed, "positive_qualified": previous.get("positive_qualified", False),
+            "recent_quality_misses": previous.get("recent_quality_misses", 0),
+            "wall_start": rows[-1]["accepted_at"], "pace_before": assessment}
+    record(path, plan)
+    return plan
+
+
+def cut_arm(root, work, state, settings, compute, label, mode, budget, target, ratio=0.):
+    directory = work / label
+    directory.mkdir(exist_ok=True)
+    receipt = directory / "arm.json"
+    identity = {"mode": mode, "source": state["checkpoint"], "budget_per_cut": budget, "target": target,
+                "negative_ratio": ratio}
+    if receipt.is_file():
+        result = read(receipt)
+        if any(result.get(k) != v for k, v in identity.items()):
+            raise ValueError("Saved deadline arm differs from frozen inputs")
+        return result
+    recipe = {**settings, "cut_cadence": CADENCE, "defrost_ratio": DEFROST}
+    if mode == "legacy":
+        recipe.update(max_rms_wdw=5e-7, rms_backfill_cap=3e-6)
+    else:
+        recipe.update(adaptive_cut_target=target, negative_budget=budget * ratio)
+    parent, anchor = Path(state["checkpoint"]), state["step"]
+    four = budget * CADENCE / 4
+    horizon = recovery_horizon(root, directory, state, parent, anchor, recipe, 0, four)
+    clock = directory / "clock.json"
+    if not clock.exists():
+        record(clock, meter_stamp(compute, compute.checkpoint()))
+    name = f"fast_c{state['cycle']+1:03d}_deadline_{label}"
+    chosen, step, run, reason = recover_in_process(
+        name, root, parent, anchor, recipe, four, horizon, before_launch=lambda: check_launch(root, compute, 0))
+    elapsed = charged_since(compute, read(clock), compute.checkpoint())
+    net = state["live_weights"] - round(settings["prunable_weights"] / compression(run, step)) if chosen else 0
+    passed = chosen is not None and net > 0 and acceptable(run, step, recipe["max_loss"], recipe["min_top1"])
+    cuts = [r for _, r in complete_metric_lines((run / "metrics.jsonl").read_bytes()) if r["kind"] == "prune"]
+    result = {**identity, "checkpoint": str(chosen) if passed else None, "run": run.name, "step": step, "reason": reason,
+              "net": net, "seconds": elapsed, "rate": net * 3600 / elapsed if passed and elapsed > 0 else 0,
+              "recovery": recovery_summary(horizon, run, step, reason),
+              "next_budget": next_budget(budget, cuts) if passed and mode != "legacy" else budget}
+    record(receipt, result)
+    return result
+
+
+def pair_arm(root, work, state, settings, compute, arm):
+    receipt = work / f"{arm['run']}_pair.json"
+    if receipt.exists():
+        result = read(receipt)
+        if result["checkpoint"] != arm["checkpoint"]:
+            raise ValueError("Matched control differs from the candidate checkpoint")
+        return result["passed"]
+    end = arm["step"]
+    lr, switch = profile_lr(settings, state["step"])
+    try:
+        control = train(f"fast_c{state['cycle']+1:03d}_deadline_control_{end}", root, Path(state["checkpoint"]),
+                        None, state["step"], end - state["step"], lr=lr, training_options={"step_lr": switch},
+                        before_launch=lambda: check_launch(root, compute, 0))
+        cut = Path(arm["checkpoint"]).parents[1]
+        passed, comparisons = matched_window(holdout(cut), holdout(control.parents[1]), end)
+        result = {"control": str(control), "window": comparisons,
+                  "passed": passed and compression(control.parents[1], end) == state["compression"]}
+    except RuntimeError as exc:
+        if "safety stop recorded" not in str(exc):
+            raise
+        result = {"passed": False, "reason": "control_safety_stop"}
+    record(receipt, {**result, "checkpoint": arm["checkpoint"], "source": state["checkpoint"]})
+    return result["passed"]
+
+
+def negative_probe(work, state, compute, root, budget, target):
+    path = work / "negative_calibration.json"
+    if not path.exists():
+        check_launch(root, compute, 0)
+        run_script("scripts/pruning_sign_probe.py", "--checkpoint", state["checkpoint"], "--output", path,
+                   "--budget", budget, "--target", target)
+    data = read(path)
+    if (data["source"], data["positive_budget"], data["target"]) != (state["checkpoint"], budget, target):
+        raise ValueError("Negative calibration differs from the frozen source or dose")
+    losses = {float(k): v for k, v in data["losses"].items()}
+    if not all(math.isfinite(v) for v in (data["baseline"], *losses.values())):
+        return 0.
+    return calibrated_ratio(data["baseline"], losses, {float(k): v for k, v in data["counts"].items()})
+
+
+def choose_arms(plan, cut, pair, probe):
+    active, budget, target = plan["active"], plan["positive_budget"], plan["target"]
+    last_trial, last_mixed = plan["last_trial"], plan["last_mixed"]
+    positive_ok = plan["positive_qualified"] and active == "positive" and not plan["qualify_positive"]
+    misses = 0
+    choices = []
+    prior_mixed = None
+    compare = plan["qualify_mixed"]
+    if active == "mixed" and not compare:
+        prior_mixed = cut("mixed", "mixed", budget, target, plan["negative_ratio"])
+        if prior_mixed["checkpoint"]:
+            choices.append(prior_mixed)
+        else:
+            compare = True
+    if not choices and (active != "legacy" or plan["qualify_positive"]):
+        retry = ("positive_retry", max(START_BUDGET, budget / 2), max(1, target // 2))
+        for label, dose, count in (("positive", budget, target), retry):
+            positive = cut(label, "positive", dose, count)
+            if positive["checkpoint"] and (positive_ok or pair(positive)):
+                choices.append(positive)
+                positive_ok = True
+                break
+            misses += 1
+        if plan["qualify_positive"]:
+            last_trial = plan["cycle"]
+        compare |= misses > 0 and misses + plan["recent_quality_misses"] >= 2
+    comparison_error = None
+    if compare:
+        try:
+            ratio = probe(budget, target)
+            if ratio:
+                mixed = (prior_mixed if prior_mixed and ratio == plan["negative_ratio"]
+                         else cut("mixed_trial", "mixed", budget, target, ratio))
+                if mixed["checkpoint"] and mixed["rate"] > max((a["rate"] for a in choices), default=0) and pair(mixed):
+                    choices.append(mixed)
+        except (ComputeStop, DeadlineReached, TrialTimeLimit, ResourceUnavailable, subprocess.CalledProcessError) as exc:
+            if not choices and isinstance(exc, (DeadlineReached, ComputeStop)):
+                raise
+            comparison_error = str(exc)
+        last_mixed = last_trial = plan["cycle"]
+    if not choices:
+        legacy = cut("legacy", "legacy", plan["legacy_budget"] * 4 / CADENCE, target)
+        if legacy["checkpoint"]:
+            choices.append(legacy)
+    chosen = max(choices, key=lambda a: a["rate"]) if choices else None
+    mode = chosen["mode"] if chosen else "legacy"
+    return chosen, {"active": mode, "target": target, "next_budget": chosen["next_budget"] if mode != "legacy" else budget,
+                    "negative_ratio": chosen["negative_ratio"] if mode == "mixed" else 0., "last_trial": last_trial,
+                    "last_mixed": last_mixed, "positive_qualified": positive_ok, "legacy_budget": plan["legacy_budget"],
+                    "comparison_error": comparison_error,
+                    "recent_quality_misses": 0 if compare or not misses else misses + plan["recent_quality_misses"]}
+
+
+def run_cycle(root, work, state, settings, compute):
+    if (compute is None or compute.deadline is None or settings.get("mode") != "moving"
+            or not settings.get("dynamic_recovery") or not settings.get("recovery_profile")):
+        raise ValueError("Adaptive deadline pruning needs metered moving-mask recovery and a calendar allocation")
+    pin_rollout(root, state)
+    clock = work / "compute_start.json"
+    if not clock.exists():
+        record(clock, meter_stamp(compute, compute.checkpoint()))
+    rows = recent(root, state["cycle"])
+    plan = cycle_plan(root, work, state, settings, compute, rows)
+    values = {**settings, "cut_cadence": CADENCE, "defrost_ratio": DEFROST}
+    for key in ("max_rms_wdw", "rms_backfill_cap", "adaptive_cut_target", "negative_budget"):
+        values.pop(key, None)
+    effective = work / "settings.json"
+    if not effective.exists():
+        record(effective, {**values, "deadline_adaptive": True, "adaptive_cut_target": plan["target"],
+                           "budget": plan["positive_budget"] * CADENCE / 4, "negative_budget":
+                           plan["positive_budget"] * plan["negative_ratio"]})
+    def cut(label, mode, budget, target, ratio=0.):
+        return cut_arm(root, work, state, values, compute, label, mode, budget, target, ratio)
+
+    chosen, policy = choose_arms(plan, cut, lambda arm: pair_arm(root, work, state, values, compute, arm),
+                                 lambda b, n: negative_probe(work, state, compute, root, b, n))
+    if chosen is None:
+        # Reuse the existing guarded fixed-mask rescue, including its paired quality checks.
+        rescue = {**values, "budget": plan["legacy_budget"], "max_rms_wdw": 5e-7, "rms_backfill_cap": 3e-6}
+        (cp, end, run, reason, used), decision_work = reanchor(
+            root, work, f"fast_c{plan['cycle']:03d}_deadline_rescue", state, rescue, compute, 0)
+        chosen = {"mode": "legacy", "checkpoint": str(cp), "run": run.name, "step": end, "reason": reason,
+                  "budget_per_cut": used * 4 / CADENCE, "recovery": read(decision_work / "reanchor.json")["recovery_horizon"]}
+        policy["legacy_budget"] = used
+    cp = Path(chosen["checkpoint"])
+    run, end = cp.parents[1], chosen["step"]
+    if (complete_checkpoint(run, end).resolve() != cp or not acceptable(run, end, values["max_loss"], values["min_top1"])
+            or compression(run, end) <= state["compression"]):
+        raise ValueError("Deadline candidate differs from its passing endpoint")
+    now = time.time()
+    total = settings["prunable_weights"]
+    live = round(total / compression(run, end))
+    net = state["live_weights"] - live
+    remaining = compute.checkpoint()
+    cost = charged_since(compute, read(clock), remaining)
+    result = {"initial": state["initial"], "cycle": plan["cycle"], "step": end, "checkpoint": str(cp),
+              "previous_checkpoint": state["checkpoint"], "budget": chosen["budget_per_cut"] * CADENCE / 4,
+              "attempt": chosen["recovery"]["attempt"], "reason": chosen["reason"], "compression": compression(run, end),
+              "holdout": holdout(run)[end], "recovery_horizon": chosen["recovery"], "live_weights": live, "net_removed": net,
+              "cycle_compute_seconds": cost, "accepted_weights_per_hour": net * 3600 / cost if cost > 0 else None,
+              "required_weights_per_hour": max(0, live - total // 20) * 3600 / remaining if remaining > 0 else None,
+              "wall_start": plan["wall_start"], "accepted_at": now, "deadline_policy": policy}
+    result["pace"] = pace([*rows, result], total, compute.deadline)
+    record(work / "accepted.json", result)
+    print(f"Accepted deadline cycle {plan['cycle']} ({policy['active']}): {net:,} net, {result['compression']:.5f}x, "
+          f"top-1 {result['holdout']['top1']:.2%}, pace {result['pace']}", flush=True)
+    return result

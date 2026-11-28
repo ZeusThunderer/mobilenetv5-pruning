@@ -340,6 +340,20 @@ def test_moving_recovery_recipe_and_fixed_prefix_gate_through_trainer_resume(tmp
     assert prefix_mask.any() and torch.equal(prefix_mask, resumed_mask)
     assert campaign.ensure_training(*fixed_args, **fixed_options) == resumed
     assert len(launches) == 3
+    adaptive = campaign.ensure_training(
+        "adaptive_cut", source, None, end, 3250, moving_budget=.006, gate=gate, lr=1.5e-5,
+        step_lr=(start + 1250, 7.5e-6), adaptive_cut_target=2, moving_negative_budget=.0005,
+    )
+    assert adaptive.is_dir()
+    rows = [json.loads(line) for line in (campaign.RUNS / "adaptive_cut/metrics.jsonl").read_text().splitlines()]
+    cuts = [row for row in rows if row["kind"] == "prune"]
+    assert cuts and all(row["cut_target"] == 2 and row["budget_neg"] == .0005 for row in cuts)
+    with pytest.raises(RuntimeError, match="prune.adaptive_cut_target"):
+        campaign.ensure_training("adaptive_cut", source, None, end, 3250, moving_budget=.006, gate=gate,
+                                 lr=1.5e-5, step_lr=(start + 1250, 7.5e-6), adaptive_cut_target=3,
+                                 moving_negative_budget=.0005)
+
+
 @pytest.mark.parametrize(("factor", "loss", "control_loss", "expect_control", "passed"), [
     (1.30, 0.684, 0.682, True, True),
     (1.30, 0.688, 0.681, True, False),

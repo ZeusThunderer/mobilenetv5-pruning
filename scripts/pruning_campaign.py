@@ -91,7 +91,7 @@ def run_script(path: str, *args: object, timeout: float | None = None) -> None:
                 if code:
                     raise subprocess.CalledProcessError(code, command)
     except subprocess.CalledProcessError as exc:
-        if path == "scripts/train.py" and exc.returncode == os.EX_TEMPFAIL:
+        if path in ("scripts/train.py", "scripts/pruning_sign_probe.py") and exc.returncode == os.EX_TEMPFAIL:
             raise ResourceUnavailable("Insufficient host memory for checkpoint loading") from exc
         raise
 
@@ -382,6 +382,8 @@ def ensure_training(
     moving_defrost_ratio: float | None = None,
     max_rms_wdw: float | None = None,
     rms_backfill_cap: float | None = None,
+    adaptive_cut_target: int | None = None,
+    moving_negative_budget: float = 0.0,
     timeout: Callable[[], float] | None = None,
     before_launch: Callable[[], None] | None = None,
 ) -> Path:
@@ -458,6 +460,14 @@ def ensure_training(
             "init.attenuation_interval": None,
         })
     config = "configs/restart_control.yaml"
+    if adaptive_cut_target is not None:
+        if type(adaptive_cut_target) is not int or adaptive_cut_target < 1 or moving_budget is None or max_rms_wdw is not None:
+            raise ValueError("Adaptive RMS selection requires an exclusive moving cut and a positive target")
+        if not math.isfinite(moving_negative_budget) or not 0 <= moving_negative_budget <= moving_budget / 8:
+            raise ValueError("Adaptive negative budget exceeds one eighth of the positive budget")
+        options.update({"prune.adaptive_cut_target": adaptive_cut_target, "prune.budget_neg": moving_negative_budget})
+    elif moving_negative_budget:
+        raise ValueError("A qualified negative budget requires adaptive RMS selection")
     if max_rms_wdw is not None:
         if moving_budget is None or not math.isfinite(max_rms_wdw) or max_rms_wdw <= 0:
             raise ValueError("The RMS wdw screen requires a moving cut and a finite positive cap")
@@ -517,6 +527,7 @@ def ensure_training(
                 "train.recovery": None,
                 "prune.max_rms_wdw": None,
                 "prune.rms_backfill_cap": None,
+                "prune.adaptive_cut_target": None,
                 **options,
             },
         )

@@ -1,5 +1,28 @@
 # Experiment log
 
+## 2026-11-28 — Depletion of the fixed Adam screen
+
+Cycle 197 spent 0.46% of the available positive signed budget across eight fresh windows. At the fixed ceiling of
+3e-6, only 1,186 to 1,669 weights passed selection per window. The unchanged-mask recoveries still had quality
+headroom. Cycle 200 ended at 1.46230×, 84.40% holdout top-1 and CE 0.66376 after retaining 7,702 removals.
+The last ten cycles averaged 26,642 accepted removals per calendar hour. At the cycle-200 endpoint, reaching
+20× by the end of December 2 required 1,795,788/hour. [Cycle 197 metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c197_a0_movingweek/metrics.jsonl) · [Cycle 200 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_200/accepted.json)
+
+Replaying the three-cycle decision after the wider band's qualification first detects the loss of pace at
+cycle 137. Cycles 134–136 averaged 1.584M/hour against 1.553M/hour required. Cycles 135–137 averaged
+1.253M/hour against 1.552M/hour required. Rates use the change in live weights after defrost over the time
+between accepted checkpoints, including retries and controls. [Historical replay](../runs/diag/deadline_controller_replay_20261128.json)
+
+The new selector calculates a feasible Adam ceiling separately at each 132-step signed-gradient refresh.
+The positive budget starts at 0.006 and can rise to 0.05 when it binds on a passing branch. The controller
+sets the desired gross count from remaining removals, remaining time, eight cuts, 35% defrost and the 75th
+percentile of recent cycle durations, with a 25% time margin. Each acceptance reviews the pace again.
+After three slow cycles or two quality misses, it can test a smaller negative budget on the same parent.
+Changing regimes requires an absolute holdout pass and matched CE and top-1 within 0.005 of a fixed-mask
+sibling. The two-sign challenger must improve accepted removals per occupied hour and each sign pays its
+own budget. Negative weights can account for at most one quarter of actual gross removals. Sustained
+pace requires two consecutive six-cycle windows that both meet their calendar rate for 20×.
+
 ## 2026-11-27 — Testing an Adam second-moment screen at four times the cut budget
 
 At 15:35 Moscow time, cycle 127 had 214,145,576 live weights, 1.38172×

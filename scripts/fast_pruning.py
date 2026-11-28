@@ -279,6 +279,8 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
         recipe["max_rms_wdw"] = values["max_rms_wdw"]
     if "rms_backfill_cap" in values:
         recipe["rms_backfill_cap"] = values["rms_backfill_cap"]
+    if "adaptive_cut_target" in values:
+        recipe.update(adaptive_cut_target=values["adaptive_cut_target"], negative_budget=values["negative_budget"])
     identity = {
         "source": str(source.resolve()), "step": step, "attempt": attempt,
         "budget": budget, "recipe": recipe, "maximum_steps": maximum,
@@ -428,6 +430,9 @@ def cleanup_cycle(root: Path, chosen: Path, milestone: Path | None) -> None:
     retained_roots = {chosen.parent}
     if milestone is not None:
         retained_roots.add(milestone.parent)
+    rollback = root / "deadline_adaptive/rollback/accepted.json"
+    if rollback.is_file():
+        retained_roots.add(Path(json.loads(rollback.read_text())["checkpoint"]).parent.resolve())
     for name in ("adam_rms.json", "adam_rms_backfill.json"):
         rms_decision = root / "recovery_profile_study" / name
         if not rms_decision.is_file():
@@ -575,6 +580,8 @@ def recover_in_process(
     }
     if prefix is None and "defrost_ratio" in values:
         options["moving_defrost_ratio"] = values["defrost_ratio"]
+    if prefix is None and "adaptive_cut_target" in values:
+        options.update(adaptive_cut_target=values["adaptive_cut_target"], moving_negative_budget=values["negative_budget"])
     if prefix is None and "max_rms_wdw" in values:
         options["max_rms_wdw"] = values["max_rms_wdw"]
         if "rms_backfill_cap" in values:
@@ -1098,6 +1105,16 @@ def campaign(
             state = pending
             continue
         effective = work / "settings.json"
+        frozen = json.loads((effective if effective.exists() else settings).read_text())
+        if (work / "deadline_plan.json").is_file() or (not effective.exists() and frozen.get("deadline_adaptive") is True):
+            from pruning_deadline import run_cycle
+
+            state = run_cycle(root, work, state, frozen, compute)
+            record(cursor, state)
+            if milestone is None:
+                milestone = twentyfold_checkpoint(root, state)
+            cleanup_cycle(root, Path(state["checkpoint"]), milestone)
+            continue
         values = effective_settings(root, work, state)
         clock = work / "compute_start.json"
         if compute is not None and values.get("recovery_profile") and not clock.exists():

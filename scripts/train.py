@@ -91,6 +91,11 @@ def main() -> None:
             raise ValueError("Pruning RMS wdw cap changed on resume")
         if previous_config.get("prune", {}).get("rms_backfill_cap") != getattr(cfg.prune, "rms_backfill_cap", None):
             raise ValueError("Pruning RMS backfill cap changed on resume")
+        target = getattr(cfg.prune, "adaptive_cut_target", None)
+        if previous_config.get("prune", {}).get("adaptive_cut_target") != target or target is not None and any(
+            previous_config["prune"].get(key) != getattr(cfg.prune, key) for key in ("budget_pos", "budget_neg", "max_count")
+        ):
+            raise ValueError("Adaptive pruning target or signed budget changed on resume")
         previous_precision = previous_train.get("precision", "bf16")
         precision = getattr(cfg.train, "precision", "bf16")
         if previous_precision != precision:

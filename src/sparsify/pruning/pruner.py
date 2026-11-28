@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 
 import torch
 
+from .adaptive import adaptive_masks
 from .collector import GradientsCollector
 from .halt import HaltWeights
 from .select import select_budget
@@ -30,7 +31,16 @@ class SignedPruner:
 
     @torch.no_grad()
     def __call__(self, halt: HaltWeights, collector: GradientsCollector, step: int | None = None,
-                 *, optimizer=None, max_rms_wdw: float | None = None, rms_backfill_cap: float | None = None) -> dict:
+                 *, optimizer=None, max_rms_wdw: float | None = None, rms_backfill_cap: float | None = None,
+                 adaptive_cut_target: int | None = None) -> dict:
+        if adaptive_cut_target is not None:
+            if max_rms_wdw is not None or rms_backfill_cap is not None:
+                raise ValueError("Adaptive RMS selection requires exclusive control of the ceiling")
+            selected, stats = adaptive_masks(self, halt, collector, optimizer, adaptive_cut_target)
+            halt.prune(selected)
+            stats["step"] = step
+            self.history.append(stats)
+            return stats
         n = len(halt.params)
         params, grads = halt.params, collector.grads
         excl = set(self.exclude)
