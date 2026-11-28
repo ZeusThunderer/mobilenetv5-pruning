@@ -1,4 +1,19 @@
-# MobileNetV5 pruning decision report · 20–27 November 2026
+# MobileNetV5 pruning decision report · 20–28 November 2026
+
+## November 28 adaptive pruning
+
+Cycles 203–208 retained **4,082,449 weights in 2.11 calendar hours**, including the initial paired-control
+run. The resulting **1.936M removals/hour** exceeded the **1.807M/hour** required for 20× at the start
+of the window. The preceding six cycles with the fixed Adam ceiling averaged 25,185/hour. Across all 18
+acceptance holdouts in the adaptive window, the lowest top-1 was **84.00%** and the highest three-check
+mean CE was **0.66496**. Cycle 208 reached **1.49253×**. [Window audit](runs/diag/deadline_adaptive_first_six_20261128.json)
+
+The fixed 3e-6 RMS ceiling was exhausting the pool of eligible weights even while most of each signed
+budget remained available. The selector now recalculates the lowest feasible ceiling with each fresh
+gradient. The controller sizes the requested count from the time left and reviews accepted progress
+after every cycle. At the initial same-parent qualification, the largest CE increase was 0.00099 and
+the largest top-1 drop was 0.13 percentage points. The second six-cycle window begins at cycle 209.
+[Matched holdouts](/mnt/d/efficient-nn-runs/week_moving_production/cycle_203/fast_c203_deadline_positive_pair.json)
 
 ## November 27 acceleration on the RTX 5070 Ti
 
