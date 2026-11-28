@@ -77,11 +77,13 @@ def test_negative_fraction_is_bounded_by_realized_gross_count_with_few_positives
     assert int(halt.masks[0].sum()) == 4
 
 
-def test_sign_probe_holds_positives_fixed_and_restores_parent(monkeypatch, tmp_path):
+@pytest.mark.parametrize(("negative_cost", "expected_negatives"), [(.00005, [2, 2, 2]), (.00012, [1, 2, 2])])
+def test_sign_probe_matches_each_realized_positive_cohort_and_restores_parent(monkeypatch, tmp_path, negative_cost,
+                                                                            expected_negatives):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     import pruning_sign_probe as probe
 
-    scores = [.0002] * 9 + [-.00005] * 3
+    scores = [.0002] * 9 + [-negative_cost] * 3
     halt, collector, optimizer = tensors(scores, list(range(1, 13)))
     p = halt.params[0]
     model = nn.ParameterList([p])
@@ -103,7 +105,7 @@ def test_sign_probe_holds_positives_fixed_and_restores_parent(monkeypatch, tmp_p
     def evaluate(_, batches, *, smoothing):
         assert smoothing == .1
         measured.append((p == 0).clone())
-        return {"loss": .68 + .0001 * sum(measured[-1][-3:]).item()}
+        return {"loss": .68 + .001 * int(measured[-1][:9].sum()) + .0001 * int(measured[-1][-3:].sum())}
     monkeypatch.setattr(probe, "build_state", lambda _: state)
     monkeypatch.setattr(probe, "load", lambda _: cfg)
     monkeypatch.setattr(probe, "load_training_checkpoint", lambda *a, **kw: None)
@@ -116,7 +118,12 @@ def test_sign_probe_holds_positives_fixed_and_restores_parent(monkeypatch, tmp_p
     monkeypatch.setattr(probe.grads, "grad_sums", fresh)
     monkeypatch.setattr(probe, "evaluate", evaluate)
     result = probe.measure(tmp_path / "run/ckpt/step_00008000", .006, 8)
-    assert int(measured[0].sum()) == 6 and len(measured) == 4
-    assert all(torch.equal(mask[:9], measured[0][:9]) for mask in measured)
-    assert all(n == 2 for n in result["counts"].values()) and torch.equal(p, torch.ones_like(p))
+    assert list(result["counts"].values()) == expected_negatives
+    for ratio, n in zip(probe.RATIOS, expected_negatives, strict=True):
+        pair = result["matched_holdouts"][ratio]
+        assert pair["positive_count"] == 8 - n and pair["positive_ce"] == pytest.approx(.68 + .001 * (8-n))
+        assert pair["mixed_ce"] - pair["positive_ce"] == pytest.approx(.0001 * n)
+        assert result["losses"][ratio] - result["baseline"] == pytest.approx(.0001 * n)
+    assert len(measured) == len(set(expected_negatives)) + len(probe.RATIOS)
+    assert torch.equal(p, torch.ones_like(p))
     assert result["training_images"] == 8000

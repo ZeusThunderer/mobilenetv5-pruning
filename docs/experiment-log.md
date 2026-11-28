@@ -23,6 +23,11 @@ sibling. The two-sign challenger must improve accepted removals per occupied hou
 own budget. Negative weights can account for at most one quarter of actual gross removals. Sustained
 pace requires two consecutive six-cycle windows that both meet their calendar rate for 20×.
 
+Calibration compares each proposed mixed mask with precisely its own positive weights. When a negative
+budget buys fewer than its reserved slots, the selector gives the remaining slots to positives. The
+probe records both raw smoothed holdout losses and the realized positive and negative counts for each
+dose. It reuses a positive holdout measurement only when all positive mask tensors match.
+
 ## 2026-11-27 — Testing an Adam second-moment screen at four times the cut budget
 
 At 15:35 Moscow time, cycle 127 had 214,145,576 live weights, 1.38172×
