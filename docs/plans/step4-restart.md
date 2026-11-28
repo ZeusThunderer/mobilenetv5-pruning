@@ -681,7 +681,7 @@ The cycle-3 fallback accepted only 477,124 more weights after multiple paired br
 - [x] Bound new LR and cadence comparisons to four occupied RTX 5070 Ti hours, including matched controls.
 - [x] Add fixed-mask RTX 2070 FP16 training, a resource and overlap benchmark, and an advisory LR comparison.
 - [ ] Record the first live integrated endpoint, the matched LR result, and the measured RTX 2070 effect.
-- [ ] Review two successive throughput windows and decide whether the qualified cadence needs to change.
+- [x] Review two successive throughput windows. Eight cuts per cycle met both calendar rates in cycles 203–214.
 
 ## 28 November adaptive RMS rollout
 
@@ -689,4 +689,6 @@ The cycle-3 fallback accepted only 477,124 more weights after multiple paired br
 - [x] Implement per-window adaptive selection, exact signed budgets and recurring calendar pace checks.
 - [x] Exercise fixed-parent qualification and interrupted cursor publication through the campaign entry point.
 - [x] Qualify the first adaptive branch against its same-parent fixed-mask sibling on the RTX 5070 Ti.
-- [ ] Measure two consecutive nonoverlapping six-cycle windows and verify the next production cut.
+- [x] Measure two consecutive nonoverlapping six-cycle windows and verify the next production cut.
+  Cycles 203–208 delivered 1.936M accepted removals/hour and 209–214 delivered 2.306M/hour.
+  Cycle 215 selected 129,607 positives at step 702382. [Window and checkpoint audit](../../runs/diag/deadline_adaptive_12_cycles_20261128.json)

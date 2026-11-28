@@ -43,6 +43,21 @@ top-1 drop was 0.13 percentage points. Both arms together cost 36.46 calendar mi
 **1.097M accepted removals/hour** against 1.807M/hour required at the start. Cycle 204 recalculated
 its target at 130,532 per cut. [Cycle 203 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_203/accepted.json) · [Matched holdouts](/mnt/d/efficient-nn-runs/week_moving_production/cycle_203/fast_c203_deadline_positive_pair.json)
 
+Cycles 203–208 removed 4,082,449 net in 2.109 calendar hours, or 1.936M/hour against 1.807M/hour
+required. Cycles 209–214 removed 4,098,405 in 1.777 hours, or 2.306M/hour against 1.804M/hour
+required. The six preceding legacy cycles averaged 25,185/hour. All 96 fresh 132-step cuts hit their
+per-cut targets and stayed within the 0.006 positive budget. Gross removals were 12,585,984, of which
+8,180,854 were retained. The measured ceilings ranged from 4.59e-6 to 7.47e-6. All 36 acceptance
+holdouts had top-1 at least 84.00%, the maximum individual CE was 0.676352, and
+the maximum three-check mean was 0.66971. The positive policy remained qualified in both windows.
+[Twelve-cycle audit](../runs/diag/deadline_adaptive_12_cycles_20261128.json) · [Throughput and quality](../runs/diag/deadline_adaptive_12_cycles_20261128.png)
+
+A direct count in the saved cycle-202 and cycle-214 models confirmed the decrease from 202,330,018
+to 194,149,164 nonzero conv and linear weights. Every masked weight in both checkpoints was zero.
+The production child for cycle 215 then selected 129,607 positives after 132 new training steps at
+step 702382. The user service was enabled with automatic restart and the December 2 Moscow deadline.
+[Cycle 215 training metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c215_deadline_positive/metrics.jsonl)
+
 ## 2026-11-27 — Testing an Adam second-moment screen at four times the cut budget
 
 At 15:35 Moscow time, cycle 127 had 214,145,576 live weights, 1.38172×

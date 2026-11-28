@@ -4,6 +4,11 @@ Window: 2026-11-08 → ~2026-11-22. Revised 2026-11-09 after the supervisor's an
 `starters/supervisor-answers-2026-11-09.md`; questions we sent: `starters/supervisor-questions.md`).
 Lecture method summary: `research-brief.md`. Checklists: `plans/roadmap.md`, `plans/step1-infrastructure.md`.
 
+**November 28 production decision.** Use the adaptive signed selector through the existing December 2
+deadline. Two successive six-cycle windows delivered 1.936M and 2.306M accepted removals per calendar
+hour. At cycle 214, 20× requires 1.795M/hour over the remaining 99.92 hours. The controller reviews
+the three-cycle rate and holdout gates after every acceptance. [Measured rates and quality](../report.md#november-28-adaptive-pruning)
+
 **Delivery deadline, 2026-11-27.** The operator authorized the local RTX 5070 Ti
 through December 2. The allocation ends at 00:00 on December 3 in Moscow
 (21:00 UTC on December 2) and supersedes the original 168-hour cap. The

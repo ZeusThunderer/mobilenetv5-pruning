@@ -2,18 +2,28 @@
 
 ## November 28 adaptive pruning
 
-Cycles 203–208 retained **4,082,449 weights in 2.11 calendar hours**, including the initial paired-control
-run. The resulting **1.936M removals/hour** exceeded the **1.807M/hour** required for 20× at the start
-of the window. The preceding six cycles with the fixed Adam ceiling averaged 25,185/hour. Across all 18
-acceptance holdouts in the adaptive window, the lowest top-1 was **84.00%** and the highest three-check
-mean CE was **0.66496**. Cycle 208 reached **1.49253×**. [Window audit](runs/diag/deadline_adaptive_first_six_20261128.json)
+Cycles 203–214 retained **8,180,854 weights in 3.89 calendar hours**, including the initial paired-control
+run. Compression rose from **1.46241× to 1.52403×**. The combined rate was **2.105M net removals/hour**.
+The preceding six cycles with the fixed Adam ceiling averaged 25,185/hour. [Throughput and quality plot](runs/diag/deadline_adaptive_12_cycles_20261128.png) · [Window audit](runs/diag/deadline_adaptive_12_cycles_20261128.json)
 
-The fixed 3e-6 RMS ceiling was exhausting the pool of eligible weights even while most of each signed
-budget remained available. The selector now recalculates the lowest feasible ceiling with each fresh
-gradient. The controller sizes the requested count from the time left and reviews accepted progress
-after every cycle. At the initial same-parent qualification, the largest CE increase was 0.00099 and
-the largest top-1 drop was 0.13 percentage points. The second six-cycle window begins at cycle 209.
-[Matched holdouts](/mnt/d/efficient-nn-runs/week_moving_production/cycle_203/fast_c203_deadline_positive_pair.json)
+| Accepted cycles | Net weights removed | Calendar hours | Actual removals/hour | Required for 20× | Lowest of 18 holdout top-1 checks |
+|---|---:|---:|---:|---:|---:|
+| 203–208 | 4,082,449 | 2.109 | 1.936M | 1.807M/hour | 84.00% |
+| 209–214 | 4,098,405 | 1.777 | 2.306M | 1.804M/hour | 84.03% |
+
+The old 3e-6 ceiling exhausted the eligible weights while leaving most of the signed budget available.
+All 96 adaptive cuts reached their requested counts. The lowest feasible Adam RMS ceilings ranged from
+4.59e-6 to 7.47e-6 as the weights and fresh gradients changed. The highest three-check mean CE across
+the 12 acceptances was 0.66971. At the initial same-parent qualification, the largest CE increase was
+0.00099 and the largest top-1 drop was 0.13 percentage points. [Matched holdouts](/mnt/d/efficient-nn-runs/week_moving_production/cycle_203/fast_c203_deadline_positive_pair.json)
+
+Cycle 214 ended at step 702250 with 194,149,164 nonzero weights and 84.03% holdout top-1.
+Reaching 20× still requires 179,354,691 removals, or 1.795M/hour over the remaining 99.92 hours
+through December 2 in Moscow. The controller recalculates the cut size and reviews pace at every
+acceptance. It can test the mixed-sign fallback when the three-cycle rate falls below the required
+pace or two quality misses accumulate. All 12 measured cycles used positive signed budgets.
+Cycle 215 continued from the verified checkpoint and selected 129,607 positives in its first
+fresh window. [Cycle 214 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_214/accepted.json) · [Cycle 215 metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c215_deadline_positive/metrics.jsonl)
 
 ## November 27 acceleration on the RTX 5070 Ti
 
