@@ -13,6 +13,12 @@ cycle 137. Cycles 134–136 averaged 1.584M/hour against 1.553M/hour required. C
 1.253M/hour against 1.552M/hour required. Rates use the change in live weights after defrost over the time
 between accepted checkpoints, including retries and controls. [Historical replay](../runs/diag/deadline_controller_replay_20261128.json)
 
+A CPU sample at the preserved cycle-199 parent covered 384,972 non-stem weights. Of 130,814 unprotected
+live positive scores above 1e-8, five passed the old RMS ceiling. At the projected per-cut count of 126,913
+and budget 0.006, the adaptive solver reached the sample target of 166 weights at a ceiling of 5.30e-6.
+This diagnostic used the saved 69-step gradient. The production quality decision uses fresh 132-step windows
+and a trained sibling control. [Checkpoint sample](../runs/diag/deadline_c199_pool_sample_20261128.json)
+
 The new selector calculates a feasible Adam ceiling separately at each 132-step signed-gradient refresh.
 The positive budget starts at 0.006 and can rise to 0.05 when it binds on a passing branch. The controller
 sets the desired gross count from remaining removals, remaining time, eight cuts, 35% defrost and the 75th

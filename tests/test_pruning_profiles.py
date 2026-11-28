@@ -267,9 +267,10 @@ def test_moving_recovery_recipe_and_fixed_prefix_gate_through_trainer_resume(tmp
         launches.append(args)
         with monkeypatch.context() as child:
             child.setattr(sys, "argv", ["train", "--config", str(root / config), *map(str, args)])
-            if "run=fixed_prefix" in args and "--resume" not in args:
+            if "--resume" not in args and ("run=fixed_prefix" in args or "run=adaptive_cut" in args):
+                stop = start + (1500 if "run=fixed_prefix" in args else 500)
                 def interrupted(state, loader, sampler, _end, *args, **kwargs):
-                    actual_train(state, loader, sampler, start + 1500, *args, **kwargs)
+                    actual_train(state, loader, sampler, stop, *args, **kwargs)
 
                 child.setattr(trainer, "train", interrupted)
             trainer.main()
@@ -340,18 +341,22 @@ def test_moving_recovery_recipe_and_fixed_prefix_gate_through_trainer_resume(tmp
     assert prefix_mask.any() and torch.equal(prefix_mask, resumed_mask)
     assert campaign.ensure_training(*fixed_args, **fixed_options) == resumed
     assert len(launches) == 3
-    adaptive = campaign.ensure_training(
-        "adaptive_cut", source, None, end, 3250, moving_budget=.006, gate=gate, lr=1.5e-5,
-        step_lr=(start + 1250, 7.5e-6), adaptive_cut_target=2, moving_negative_budget=.0005,
-    )
+    adaptive_args = ("adaptive_cut", source, None, end, 3250)
+    adaptive_recipe = {"moving_budget": .006, "gate": gate, "lr": 1.5e-5, "step_lr": (start + 1250, 7.5e-6),
+                       "adaptive_cut_target": 2, "moving_negative_budget": .0005, "moving_cadence": 8,
+                       "moving_defrost_ratio": .35, "checkpoint_offset": 500}
+    with pytest.raises(RuntimeError, match="Training exited before a recovery checkpoint"):
+        campaign.ensure_training(*adaptive_args, **adaptive_recipe)
+    partial = checkpoint.exists(campaign.RUNS / "adaptive_cut", start + 500)
+    adaptive = campaign.ensure_training(*adaptive_args, **adaptive_recipe)
+    assert partial / "collector.pt" in collector_loads and "--resume" in launches[-1]
     assert adaptive.is_dir()
     rows = [json.loads(line) for line in (campaign.RUNS / "adaptive_cut/metrics.jsonl").read_text().splitlines()]
     cuts = [row for row in rows if row["kind"] == "prune"]
-    assert cuts and all(row["cut_target"] == 2 and row["budget_neg"] == .0005 for row in cuts)
+    assert [r["step"] - start for r in cuts] == list(range(132, 1057, 132))
+    assert all(r["collector_steps"] == 132 and r["cut_target"] == 2 and r["budget_neg"] == .0005 for r in cuts)
     with pytest.raises(RuntimeError, match="prune.adaptive_cut_target"):
-        campaign.ensure_training("adaptive_cut", source, None, end, 3250, moving_budget=.006, gate=gate,
-                                 lr=1.5e-5, step_lr=(start + 1250, 7.5e-6), adaptive_cut_target=3,
-                                 moving_negative_budget=.0005)
+        campaign.ensure_training(*adaptive_args, **{**adaptive_recipe, "adaptive_cut_target": 3})
 
 
 @pytest.mark.parametrize(("factor", "loss", "control_loss", "expect_control", "passed"), [
