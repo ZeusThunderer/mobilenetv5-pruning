@@ -26,6 +26,18 @@ candidate endpoint. Every minute, the running controller checks the trailing cal
 an ordinary trainer, preserve the accepted parent and start a bounded comparison before another acceptance.
 The two-hour qualification allowance includes calibration, controls and failed attempts. [Controller](../scripts/pruning_bounded.py) · [Weight update](../src/sparsify/pruning/reconstruction.py)
 
+The 5070 Ti service loaded the replacement at 02:33 Moscow time on December 1. Its pinned source was cycle
+330, step 913500, at 2.012089× compression, 84.36% holdout top-1 and 0.66657 CE. The model file in the
+rollback directory and the accepted model file resolve to the same inode. The calibration worker loaded that
+parent for cycle 331. At cutover, the previous calendar hour had retained 741 removals and 20× required
+2.911M/hour for the remaining 45.44 hours. [Rollback receipt](/mnt/d/efficient-nn-runs/week_moving_production/bounded_pruning/rollback/accepted.json) · [First comparison](/mnt/d/efficient-nn-runs/week_moving_production/cycle_331/bounded_plan.json)
+
+Calibration used 8,000 augmented training images, with input statistics for all 234 eligible layers. At the pinned
+parent the positive signed budget bought 77,174 victims out of 3,247,495 eligible candidates. Their signed sum
+was 0.0029999822. The direct trainer applied exactly those 77,174 victims at step 913500 with the finite
+cycle-282 RMS ceiling. The candidate then entered its moving-mask and holdout recovery run.
+[Frozen mask measurements](/mnt/d/efficient-nn-runs/week_moving_production/cycle_331/bounded_base/calibration.json)
+
 ## 2026-11-28 — Depletion of the fixed Adam screen
 
 Cycle 197 spent 0.46% of the available positive signed budget across eight fresh windows. At the fixed ceiling of

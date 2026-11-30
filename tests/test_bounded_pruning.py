@@ -241,3 +241,43 @@ def test_risk_ineligible_lower_cost_member_can_still_be_a_survivor():
     layout = {"0.weight": rec.channel_pairs(rec.block_gram(x), 4)}
     edits, stats = rec.select_edits(state, layout, 2, .2)
     assert stats["pos_n"] == 1 and edits["0.weight"]["index"].tolist() == [1]
+
+
+@pytest.mark.parametrize("passes", [True, False])
+def test_failed_promotion_halves_actual_dose_and_restores_qualified_risk(policy, tmp_path, monkeypatch, passes):
+    meter = importlib.import_module("pruning_compute")
+    previous = {"target": 100, "budget": .003, "risk_cap": .001}
+    promoted = {"target": 125, "budget": .00375, "risk_cap": .00125}
+    state = {"cycle": 7, "checkpoint": "parent", "live_weights": 100000, "deadline_policy": {
+        "bounded": True, "active": "direct", "wins": 2, "dose": previous, "last_comparison": 0}}
+    work = tmp_path / "cycle_008"; work.mkdir()
+    settings = {"mode": "moving", "recovery_profile": "baseline", "prunable_weights": 200000}
+    attempts = []
+    now = time.time()
+    plan = {"dose": promoted, "methods": ["direct", "compensated"], "compare": True, "failures": []}
+    monkeypatch.setattr(policy, "pin_rollout", lambda *args: None)
+    monkeypatch.setattr(policy, "cycle_plan", lambda *args: plan)
+
+    def pack(root, directory, source, dose, compute, left):
+        assert 0 < left() <= 7200
+        return {"pack": "common.pt", "sha256": "shared", "risk_cap": dose["risk_cap"]}
+
+    def arm(root, work, state, settings, compute, label, method, budget, target, *, bounded_cut, timeout):
+        attempts.append((method, target, budget, bounded_cut["risk_cap"]))
+        return {"run": label, "checkpoint": label, "mode": method, "seconds": .01, "net": 1000,
+                "cuts": [{"pos_n": 74 if method == "direct" else 70, "pos_sum": .002}]}
+
+    monkeypatch.setattr(policy, "prepare_pack", pack)
+    monkeypatch.setattr(policy, "cut_arm", arm)
+    monkeypatch.setattr(policy, "qualify", lambda *args: passes and "smaller" in args[-2]["run"])
+    monkeypatch.setattr(policy, "publish", lambda *args: args[-1])
+    with meter.ComputeBudget(tmp_path / "meter.json", 10_000, deadline=now+20_000) as compute:
+        if passes:
+            result = policy.run_cycle(tmp_path, work, state, settings, compute)
+            assert result["comparison_complete"] and result["dose"] == {"target": 35, "budget": .001, "risk_cap": .001}
+        else:
+            with pytest.raises(policy.QualityStop, match="no qualified branch"):
+                policy.run_cycle(tmp_path, work, state, settings, compute)
+            assert len(policy.read(work / "bounded_blocker.json")["failures"]) == 4
+    assert [a[0] for a in attempts] == ["direct", "compensated"] * 2
+    assert all(a[1:] == (35, .001, .001) for a in attempts[2:])
