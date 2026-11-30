@@ -16,6 +16,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import asdict
 from pathlib import Path
 from uuid import uuid4
@@ -61,6 +62,33 @@ def check_resources(root: Path) -> None:
         raise ResourceUnavailable(f"Less than 24 GiB free at {root}")
 
 
+PACE_INTERRUPT = ContextVar("pruning_pace_interrupt", default=None)
+
+
+class PaceInterrupt(RuntimeError):
+    """A regular branch yielded its GPU to a persisted pace comparison."""
+
+
+def wait_training(process, seconds, check_alarm):
+    until = time.monotonic() + seconds
+    while True:
+        remaining = max(0., until - time.monotonic())
+        try:
+            return process.wait(timeout=min(60., remaining))
+        except subprocess.TimeoutExpired:
+            if remaining <= 60:
+                raise
+            if check_alarm():
+                # The actual trainer handles TERM by finishing the step and saving. Leave loader workers alive.
+                process.terminate()
+                try:
+                    process.wait(timeout=min(90., max(0., until - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+                raise PaceInterrupt("Yielded the ordinary training branch to the hourly comparison")
+
+
 def run_script(path: str, *args: object, timeout: float | None = None) -> None:
     command = [sys.executable, "-u", path, *map(str, args)]
     deadline = ACTIVE_DEADLINE.get()
@@ -78,7 +106,11 @@ def run_script(path: str, *args: object, timeout: float | None = None) -> None:
             with subprocess.Popen(command, start_new_session=True) as process:
                 try:
                     grace = min(timeout, CHECKPOINT_GRACE_SECONDS if calendar_limited else 20)
-                    code = process.wait(timeout=max(0, timeout - grace))
+                    check_alarm = PACE_INTERRUPT.get() if path == "scripts/train.py" else None
+                    if check_alarm:
+                        code = wait_training(process, max(0, timeout - grace), check_alarm)
+                    else:
+                        code = process.wait(timeout=max(0, timeout - grace))
                 except subprocess.TimeoutExpired as exc:
                     os.killpg(process.pid, signal.SIGTERM)
                     try:
@@ -91,7 +123,7 @@ def run_script(path: str, *args: object, timeout: float | None = None) -> None:
                 if code:
                     raise subprocess.CalledProcessError(code, command)
     except subprocess.CalledProcessError as exc:
-        if path in ("scripts/train.py", "scripts/pruning_sign_probe.py") and exc.returncode == os.EX_TEMPFAIL:
+        if path in ("scripts/train.py", "scripts/pruning_sign_probe.py", "scripts/pruning_reconstruction.py") and exc.returncode == os.EX_TEMPFAIL:
             raise ResourceUnavailable("Insufficient host memory for checkpoint loading") from exc
         raise
 
@@ -383,6 +415,8 @@ def ensure_training(
     max_rms_wdw: float | None = None,
     rms_backfill_cap: float | None = None,
     adaptive_cut_target: int | None = None,
+    bounded_cut: dict | None = None,
+    eval_relative: bool = False,
     moving_negative_budget: float = 0.0,
     timeout: Callable[[], float] | None = None,
     before_launch: Callable[[], None] | None = None,
@@ -400,6 +434,8 @@ def ensure_training(
         "train.max_holdout_loss": max_recovery_loss,
         "train.min_holdout_top1": 0.82,
     }
+    if eval_relative:
+        options["train.eval_relative"] = True
     if (recovery_window_trial or recovery_max_steps is not None) and (
         recovery_max_steps != steps or moving_budget is not None or attenuation or selection is not None
     ):
@@ -502,6 +538,13 @@ def ensure_training(
             })
         elif moving_cadence != 4:
             raise ValueError("Unsupported moving cadence")
+    if bounded_cut is not None:
+        if (moving_cadence != 8 or adaptive_cut_target is None or moving_negative_budget
+                or bounded_cut["method"] not in ("direct", "compensated")):
+            raise ValueError("Bounded pruning needs eight fresh positive cuts")
+        options.update({"prune.bounded_pack": bounded_cut["pack"], "prune.bounded_digest": bounded_cut["sha256"],
+                        "prune.bounded_method": bounded_cut["method"], "prune.bounded_risk_cap": bounded_cut["risk_cap"],
+                        "prune.until_offset": 924, "defrost.until_offset": 993, "train.collect_until_step": end - steps + 993})
     if attenuation:
         if selection is None or steps != 2000:
             raise ValueError(
@@ -528,6 +571,10 @@ def ensure_training(
                 "prune.max_rms_wdw": None,
                 "prune.rms_backfill_cap": None,
                 "prune.adaptive_cut_target": None,
+                "prune.bounded_pack": None,
+                "prune.bounded_digest": None,
+                "prune.bounded_method": None,
+                "prune.bounded_risk_cap": None,
                 **options,
             },
         )

@@ -85,7 +85,7 @@ def _ceiling(candidates, device, count, budget):
     return limit(lo), total
 
 
-def adaptive_masks(pruner, halt, collector, optimizer, target):
+def adaptive_masks(pruner, halt, collector, optimizer, target, *, risk_cap=None, allowed=None):
     if type(target) is not int or target < 1 or optimizer is None:
         raise ValueError("Adaptive cuts require a positive count and initialized Adam moments")
     budgets = (pruner.budget_pos, pruner.budget_neg)
@@ -94,7 +94,9 @@ def adaptive_masks(pruner, halt, collector, optimizer, target):
     count = min(target, pruner.max_count) if pruner.max_count is not None else target
     if count < 1:
         raise ValueError("Invalid adaptive count cap")
-    indices = [i for i in range(len(halt.params)) if i not in pruner.exclude]
+    if risk_cap is not None and (not math.isfinite(risk_cap) or risk_cap <= 0):
+        raise ValueError("Invalid qualified RMS ceiling")
+    indices = [i for i in range(len(halt.params)) if i not in pruner.exclude and (allowed is None or i in allowed)]
     betas = {id(p): group["betas"][1] for group in optimizer.param_groups for p in group["params"]}
     risks = []
     for i in indices:
@@ -111,19 +113,28 @@ def adaptive_masks(pruner, halt, collector, optimizer, target):
                         "limit": "disabled" if not budget or not n else "pool"}
         scores = [lambda i=i: halt.params[i].float() * collector.grads[i] * sign for i in indices]
 
+        def pool(i, risk):
+            ok = halt.prunable(i) & torch.isfinite(risk)
+            if allowed is not None:
+                ok &= allowed[i]
+            if risk_cap is not None:
+                ok &= risk <= risk_cap
+            return ok
+
         def candidates(ceiling=None):
             for j, i in enumerate(indices):
                 s, risk = scores[j](), risks[j]()
-                ok = halt.prunable(i) & torch.isfinite(risk) & torch.isfinite(s) & (s > pruner.noise_floor)
+                ok = pool(i, risk) & torch.isfinite(s) & (s > pruner.noise_floor)
                 if ceiling is not None:
                     ok &= risk <= ceiling
                 yield s[ok], risk[ok]
 
-        ceiling, available = _ceiling(candidates, halt.params[0].device, n, budget)
+        feasible, available = _ceiling(candidates, halt.params[0].device, n, budget)
+        ceiling = risk_cap if feasible is None else feasible
 
         def eligible(j):
             risk = risks[j]()
-            ok = halt.prunable(indices[j]) & torch.isfinite(risk) & torch.isfinite(scores[j]())
+            ok = pool(indices[j], risk) & torch.isfinite(scores[j]())
             return ok if ceiling is None else ok & (risk <= ceiling)
 
         filters = [lambda j=j: eligible(j) for j in range(len(indices))]
@@ -138,7 +149,7 @@ def adaptive_masks(pruner, halt, collector, optimizer, target):
         actual, spent, invalid = totals.tolist()
         if invalid or actual != info["n"] or actual > n or spent > budget or not math.isfinite(spent):
             raise RuntimeError("Adaptive selection disagrees with verified signed budget or eligibility")
-        if ceiling is not None and actual != n:
+        if feasible is not None and actual != n:
             raise RuntimeError("Adaptive selection failed to reach its feasible count")
         binding = "target" if actual == n else "pool" if actual == available else "budget"
         if binding == "target" and target > count and sign > 0:

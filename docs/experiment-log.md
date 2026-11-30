@@ -1,5 +1,31 @@
 # Experiment log
 
+## 2026-12-01 — Why the deadline controller stalled at 2.012×
+
+Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
+through 328 used the legacy selector. Cycles 316–327 removed 4,012 net weights over 6.817 hours. All 16 full
+positive trials and all 16 mixed trials in cycles 283–328 reached the safety stop. Seven reduced trials passed
+absolute quality and then missed their matched holdout limits. [Cycle 301 paired checks](/mnt/d/efficient-nn-runs/week_moving_production/cycle_301/fast_c301_deadline_positive_retry_pair.json)
+
+In cycle 328, the first five cuts removed 1,455,047 weights. The corresponding retry removed 1,494,710 while
+retaining the same 0.006 per-cut signed budget. The legacy branch was accepted with 251 net removals.
+The controller included failed arms in the duration that sized its next requested cut, imposed a budget floor
+on the retry and allowed the fallback to continue with any positive net removal. [Frozen plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_328/deadline_plan.json) · [Acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_328/accepted.json)
+
+Replay of the replacement's trailing-hour alarm from cycle 282 first triggers at 22:25 Moscow time on
+November 29, before cycle 283 was accepted. In all 16 failed positive trials, the reduced count and signed
+spend were at most half of every positive cut previously observed in that trial. Cycle 328 gives a cap of
+138,341 weights and 0.0029999872 signed spend. The last accepted positive recipe, cycle 282, supplies a finite
+RMS ceiling of 2.5607193e−5 for the new paired test.
+
+The new comparison uses one fresh training calibration at its accepted parent. It pairs input channels within
+64-channel blocks, using uncentred input second moments and 1% diagonal damping. Both branches start with
+identical victims and use seven further fresh-gradient cuts. The compensated branch adds the fitted contribution
+to the surviving member of each pair. A shared no-cut branch supplies the three matched holdouts at each
+candidate endpoint. Every minute, the running controller checks the trailing calendar hour. A stall can interrupt
+an ordinary trainer, preserve the accepted parent and start a bounded comparison before another acceptance.
+The two-hour qualification allowance includes calibration, controls and failed attempts. [Controller](../scripts/pruning_bounded.py) · [Weight update](../src/sparsify/pruning/reconstruction.py)
+
 ## 2026-11-28 — Depletion of the fixed Adam screen
 
 Cycle 197 spent 0.46% of the available positive signed budget across eight fresh windows. At the fixed ceiling of

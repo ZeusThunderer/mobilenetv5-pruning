@@ -430,9 +430,10 @@ def cleanup_cycle(root: Path, chosen: Path, milestone: Path | None) -> None:
     retained_roots = {chosen.parent}
     if milestone is not None:
         retained_roots.add(milestone.parent)
-    rollback = root / "deadline_adaptive/rollback/accepted.json"
-    if rollback.is_file():
-        retained_roots.add(Path(json.loads(rollback.read_text())["checkpoint"]).parent.resolve())
+    for campaign in ("deadline_adaptive", "bounded_pruning"):
+        rollback = root / campaign / "rollback/accepted.json"
+        if rollback.is_file():
+            retained_roots.add(Path(json.loads(rollback.read_text())["checkpoint"]).parent.resolve())
     for name in ("adam_rms.json", "adam_rms_backfill.json"):
         rms_decision = root / "recovery_profile_study" / name
         if not rms_decision.is_file():
@@ -582,6 +583,8 @@ def recover_in_process(
         options["moving_defrost_ratio"] = values["defrost_ratio"]
     if prefix is None and "adaptive_cut_target" in values:
         options.update(adaptive_cut_target=values["adaptive_cut_target"], moving_negative_budget=values["negative_budget"])
+        if "bounded_cut" in values:
+            options["bounded_cut"] = values["bounded_cut"]
     if prefix is None and "max_rms_wdw" in values:
         options["max_rms_wdw"] = values["max_rms_wdw"]
         if "rms_backfill_cap" in values:
@@ -1106,10 +1109,16 @@ def campaign(
             continue
         effective = work / "settings.json"
         frozen = json.loads((effective if effective.exists() else settings).read_text())
-        if (work / "deadline_plan.json").is_file() or (not effective.exists() and frozen.get("deadline_adaptive") is True):
-            from pruning_deadline import run_cycle
+        global_settings = json.loads(settings.read_text()) if effective.exists() else frozen
+        bounded = ((work / "bounded_plan.json").is_file() or global_settings.get("bounded_pruning") is True
+                   or (root / "bounded_pruning/rollback/accepted.json").is_file())
+        if bounded or (work / "deadline_plan.json").is_file() or (not effective.exists() and frozen.get("deadline_adaptive") is True):
+            if bounded:
+                from pruning_bounded import run_cycle
+            else:
+                from pruning_deadline import run_cycle
 
-            state = run_cycle(root, work, state, frozen, compute)
+            state = run_cycle(root, work, state, global_settings if bounded else frozen, compute)
             record(cursor, state)
             if milestone is None:
                 milestone = twentyfold_checkpoint(root, state)
@@ -1513,6 +1522,14 @@ def run_campaign(
             with compute if compute is not None else nullcontext():
                 if deadline is not None and compute.remaining_seconds <= CHECKPOINT_GRACE_SECONDS:
                     raise ComputeStop("The calendar allocation has reached its final checkpoint window")
+                settings_file = root / "settings.json"
+                if deadline is not None and settings_file.exists():
+                    config = json.loads(settings_file.read_text())
+                    if config.get("bounded_pruning") or (root / "bounded_pruning/rollback/accepted.json").is_file():
+                        from pruning_bounded import watch
+
+                        compute.on_heartbeat = lambda: watch(root, config["prunable_weights"], deadline)
+                        compute.on_heartbeat()
                 campaign(
                     start,
                     root,

@@ -2,6 +2,11 @@
 
 ## December 2 compression deadline
 
+- [x] Replay the 2.012× stall, verify that reductions cap actual signed spend and count, preserve the parent
+  across a restart and exercise an hourly alarm while the worker has no new acceptance.
+- [ ] Qualify ordinary and compensated cuts on the same live parent, record all paired outcomes, and
+  measure accepted removals per calendar hour through the Moscow cutoff. [December 1 experiments](../experiment-log.md#2026-12-01--why-the-deadline-controller-stalled-at-2012)
+
 - [x] Measure recent accepted removals per occupied hour, verify the rollback
   checkpoint and find an above-floor eligibility screen suitable for a larger cut.
 - [x] Compare a fourfold positive budget with the passing conventional cut from

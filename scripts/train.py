@@ -87,6 +87,9 @@ def main() -> None:
     if a.resume and config_path.exists():
         previous_config = json.loads(config_path.read_text())
         previous_train = previous_config["train"]
+        for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap"):
+            if previous_config.get("prune", {}).get(key) != getattr(cfg.prune, key, None):
+                raise ValueError(f"Bounded pruning {key} changed on resume")
         if previous_config.get("prune", {}).get("max_rms_wdw") != getattr(cfg.prune, "max_rms_wdw", None):
             raise ValueError("Pruning RMS wdw cap changed on resume")
         if previous_config.get("prune", {}).get("rms_backfill_cap") != getattr(cfg.prune, "rms_backfill_cap", None):
@@ -164,6 +167,28 @@ def main() -> None:
             state.tracker["protection_every"] = cfg.prune.every
         elif "protection_every" in parent_tracker:
             state.tracker["protection_every"] = inherited_interval
+    if getattr(cfg.prune, "bounded_pack", None):
+        from sparsify.pruning.reconstruction import apply_initial
+
+        if (not init or not cfg.prune.enabled or not cfg.prune.fresh_window or cfg.init.damage
+                or getattr(cfg.init, "selection", None) or cfg.prune.budget_neg):
+            raise ValueError("Bounded cuts require an unmodified parent with fresh positive gradients")
+        with open(cfg.prune.bounded_pack, "rb") as f:
+            digest = hashlib.file_digest(f, "sha256").hexdigest()
+        if digest != cfg.prune.bounded_digest:
+            raise ValueError("Reconstruction calibration checksum changed")
+        pack = torch.load(cfg.prune.bounded_pack, map_location=state.device, weights_only=True)
+        if (pack["source"], pack["target"], pack["budget"], pack["risk_cap"]) != (
+            str(init.resolve()), cfg.prune.adaptive_cut_target, cfg.prune.budget_pos, cfg.prune.bounded_risk_cap
+        ):
+            raise ValueError("Reconstruction calibration belongs to a different parent or dose")
+        state.channel_pairs = pack["layout"]
+        apply_initial(state, state.channel_pairs, pack["edits"], pack["stats"], cfg.prune.bounded_method, digest,
+                      resume=bool(a.resume))
+        if not a.resume:
+            logger.log(state.step, "prune", **pack["stats"], method=cfg.prune.bounded_method,
+                       first_mask_sha256=digest, collector_source="fresh_parent_training_images")
+        del pack
     if recovery_prefix is not None:
         if (
             recovery is None or not init or cfg.prune.enabled or cfg.defrost.enabled

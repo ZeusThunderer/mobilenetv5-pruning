@@ -4,6 +4,11 @@ Window: 2026-11-08 → ~2026-11-22. Revised 2026-11-09 after the supervisor's an
 `starters/supervisor-answers-2026-11-09.md`; questions we sent: `starters/supervisor-questions.md`).
 Lecture method summary: `research-brief.md`. Checklists: `plans/roadmap.md`, `plans/step1-infrastructure.md`.
 
+**December 1 production decision.** Retire the depleted legacy fallback and qualify deletion with activation-based
+weight compensation against ordinary deletion from a common accepted parent. Use realized count and signed spend
+for retries, a shared no-cut control for qualification and hourly feedback throughout the allocation.
+Cycles 316–327 delivered 589 accepted removals per calendar hour. [Diagnosis and qualification](experiment-log.md#2026-12-01--why-the-deadline-controller-stalled-at-2012)
+
 **November 28 production decision.** Use the adaptive signed selector through the existing December 2
 deadline. Two successive six-cycle windows delivered 1.936M and 2.306M accepted removals per calendar
 hour. At cycle 214, 20× requires 1.795M/hour over the remaining 99.92 hours. The controller reviews

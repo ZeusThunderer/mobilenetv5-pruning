@@ -77,7 +77,8 @@ def window(rows, length, total, deadline):
 
 def pace(rows, total, deadline):
     first, second = window(rows[:-6], 6, total, deadline), window(rows, 6, total, deadline)
-    adaptive = all(r.get("deadline_policy", {}).get("active") in ("positive", "mixed") for r in rows[-12:])
+    adaptive = all(r.get("deadline_policy", {}).get("active") in ("positive", "mixed", "direct", "compensated")
+                   for r in rows[-12:])
     return {"three": window(rows, 3, total, deadline), "six": [first, second],
             "sustained": bool(first and second and adaptive and first["on_pace"] and second["on_pace"])}
 
@@ -93,8 +94,8 @@ def calibrated_ratio(baseline, losses, counts=None):
     return max((k for k in RATIOS if losses[k] - baseline <= .0025 and (counts is None or counts[k] > 0)), default=0.)
 
 
-def pin_rollout(root, state):
-    directory = root / "deadline_adaptive"
+def pin_rollout(root, state, campaign="deadline_adaptive"):
+    directory = root / campaign
     directory.mkdir(exist_ok=True)
     pin = directory / "rollback"
     if pin.is_dir():
@@ -157,12 +158,14 @@ def cycle_plan(root, work, state, settings, compute, rows):
     return plan
 
 
-def cut_arm(root, work, state, settings, compute, label, mode, budget, target, ratio=0.):
+def cut_arm(root, work, state, settings, compute, label, mode, budget, target, ratio=0., *, bounded_cut=None, timeout=None):
     directory = work / label
     directory.mkdir(exist_ok=True)
     receipt = directory / "arm.json"
     identity = {"mode": mode, "source": state["checkpoint"], "budget_per_cut": budget, "target": target,
                 "negative_ratio": ratio}
+    if bounded_cut:
+        identity["bounded_cut"] = bounded_cut
     if receipt.is_file():
         result = read(receipt)
         if any(result.get(k) != v for k, v in identity.items()):
@@ -173,6 +176,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         recipe.update(max_rms_wdw=5e-7, rms_backfill_cap=3e-6)
     else:
         recipe.update(adaptive_cut_target=target, negative_budget=budget * ratio)
+        if bounded_cut:
+            recipe["bounded_cut"] = bounded_cut
     parent, anchor = Path(state["checkpoint"]), state["step"]
     four = budget * CADENCE / 4
     horizon = recovery_horizon(root, directory, state, parent, anchor, recipe, 0, four)
@@ -180,8 +185,10 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
     name = f"fast_c{state['cycle']+1:03d}_deadline_{label}"
-    chosen, step, run, reason = recover_in_process(
-        name, root, parent, anchor, recipe, four, horizon, before_launch=lambda: check_launch(root, compute, 0))
+    launch = {"before_launch": lambda: check_launch(root, compute, 0)}
+    if timeout is not None:
+        launch["timeout"] = timeout
+    chosen, step, run, reason = recover_in_process(name, root, parent, anchor, recipe, four, horizon, **launch)
     elapsed = charged_since(compute, read(clock), compute.checkpoint())
     net = state["live_weights"] - round(settings["prunable_weights"] / compression(run, step)) if chosen else 0
     passed = chosen is not None and net > 0 and acceptable(run, step, recipe["max_loss"], recipe["min_top1"])
@@ -190,6 +197,11 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
               "net": net, "seconds": elapsed, "rate": net * 3600 / elapsed if passed and elapsed > 0 else 0,
               "recovery": recovery_summary(horizon, run, step, reason),
               "next_budget": next_budget(budget, cuts) if passed and mode != "legacy" else budget}
+    if bounded_cut:
+        result["cuts"] = [{k: row[k] for k in ("step", "pos_n", "pos_sum", "pos_rms_ceiling")} for row in cuts]
+        if passed and (len(cuts) != CADENCE or cuts[0].get("first_mask_sha256") != bounded_cut["sha256"]
+                       or any(row.get("method") != mode for row in cuts)):
+            raise ValueError("Bounded candidate did not exercise the frozen eight-cut recipe")
     record(receipt, result)
     return result
 
@@ -318,13 +330,17 @@ def run_cycle(root, work, state, settings, compute):
         chosen = {"mode": "legacy", "checkpoint": str(cp), "run": run.name, "step": end, "reason": reason,
                   "budget_per_cut": used * 4 / CADENCE, "recovery": read(decision_work / "reanchor.json")["recovery_horizon"]}
         policy["legacy_budget"] = used
+    return publish(root, work, state, values, compute, clock, rows, plan, chosen, policy)
+
+
+def publish(root, work, state, values, compute, clock, rows, plan, chosen, policy):
     cp = Path(chosen["checkpoint"])
     run, end = cp.parents[1], chosen["step"]
     if (complete_checkpoint(run, end).resolve() != cp or not acceptable(run, end, values["max_loss"], values["min_top1"])
             or compression(run, end) <= state["compression"]):
         raise ValueError("Deadline candidate differs from its passing endpoint")
     now = time.time()
-    total = settings["prunable_weights"]
+    total = values["prunable_weights"]
     live = round(total / compression(run, end))
     net = state["live_weights"] - live
     remaining = compute.checkpoint()
@@ -336,7 +352,18 @@ def run_cycle(root, work, state, settings, compute):
               "cycle_compute_seconds": cost, "accepted_weights_per_hour": net * 3600 / cost if cost > 0 else None,
               "required_weights_per_hour": max(0, live - total // 20) * 3600 / remaining if remaining > 0 else None,
               "wall_start": plan["wall_start"], "accepted_at": now, "deadline_policy": policy}
+    result["calendar_weights_per_hour"] = net * 3600 / max(1., now - plan["wall_start"])
     result["pace"] = pace([*rows, result], total, compute.deadline)
+    if policy.get("bounded"):
+        start = read(root / "bounded_pruning/rollback/accepted.json")
+        net_since_start = start["live_weights"] - live
+        seconds = max(1., now - start["accepted_at"])
+        result["pace"]["last_two_windows_on_pace"] = result["pace"].pop("sustained")
+        result["rollout"] = {"first_parent_cycle": start["cycle"], "net": net_since_start, "calendar_seconds": seconds,
+                             "calendar_weights_per_hour": net_since_start * 3600 / seconds}
+        result["deadline_outlook"] = ("target_reached" if live <= total // 20 else "deadline_reached" if remaining <= 0
+                                      else "on_pace_so_far" if result["calendar_weights_per_hour"] >= result["required_weights_per_hour"]
+                                      else "below_required_rate")
     record(work / "accepted.json", result)
     print(f"Accepted deadline cycle {plan['cycle']} ({policy['active']}): {net:,} net, {result['compression']:.5f}x, "
           f"top-1 {result['holdout']['top1']:.2%}, pace {result['pace']}", flush=True)

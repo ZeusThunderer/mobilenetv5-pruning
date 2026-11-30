@@ -21,7 +21,19 @@ def prune_hook(logger):
             options["rms_backfill_cap"] = state.cfg.prune.rms_backfill_cap
         if getattr(state.cfg.prune, "adaptive_cut_target", None) is not None:
             options.update(optimizer=state.optimizer, adaptive_cut_target=state.cfg.prune.adaptive_cut_target)
-        st = dict(state.pruner(state.halt, state.collector, step=state.step, **options))
+        method = getattr(state.cfg.prune, "bounded_method", None)
+        if method:
+            from ..pruning.reconstruction import apply_edits, select_edits
+
+            if state.collector.steps <= 0:
+                raise ValueError("Bounded pruning requires fresh training gradients")
+            edits, st = select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
+                                     state.cfg.prune.bounded_risk_cap)
+            apply_edits(state, state.channel_pairs, edits, st, method)
+            st.update(step=state.step, method=method)
+            state.pruner.history.append(dict(st))
+        else:
+            st = dict(state.pruner(state.halt, state.collector, step=state.step, **options))
         st["sec"] = time.time() - t0
         state.halt.tick()
         removed = st["pos_n"] + st["neg_n"]
@@ -181,7 +193,7 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
         if prune_until is None:
             hooks.append(Hook(c.prune.every, prune_hook(logger), 0, "prune"))
         else:
-            first_bounded_prune = start + c.prune.every
+            first_bounded_prune = start if getattr(c.prune, "bounded_method", None) else start + c.prune.every
             hooks.append(Hook(c.prune.every, prune_hook(logger), start, "prune",
                               after=start, until=start + prune_until))
     if state.defroster is not None:

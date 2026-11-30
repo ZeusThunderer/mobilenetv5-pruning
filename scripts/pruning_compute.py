@@ -72,6 +72,7 @@ class ComputeBudget:
         self._started = None
         self._stop = Event()
         self._write_lock = Lock()
+        self.on_heartbeat = None
 
     def __enter__(self):
         if self._started is not None:
@@ -159,5 +160,7 @@ class ComputeBudget:
         while not self._stop.wait(self._interval):
             try:
                 self.checkpoint()
+                if self.on_heartbeat is not None:
+                    self.on_heartbeat()
             except OSError:
                 LOGGER.exception("Could not checkpoint compute budget at %s", self.path)
