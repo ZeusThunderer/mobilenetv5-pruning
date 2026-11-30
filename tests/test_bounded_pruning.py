@@ -34,6 +34,22 @@ def test_tiny_acceptance_and_no_new_acceptance_leave_rolling_hour_stalled(policy
     assert policy.hourly_pace(rows, 7101, 200000, 10701)["net"] == 0
 
 
+def test_status_charges_failed_and_idle_tail_through_the_deadline(policy, tmp_path):
+    rollback = tmp_path / "bounded_pruning/rollback"; rollback.mkdir(parents=True)
+    state = {"cycle": 2, "step": 1750, "accepted_at": 3600, "live_weights": 170000, "compression": 2.,
+             "holdout": {"top1": .842, "loss": .68}, "checkpoint": "best"}
+    policy.record(rollback / "accepted.json", {**state, "cycle": 1, "accepted_at": 0, "live_weights": 180000})
+    policy.record(tmp_path / "accepted.json", state)
+    policy.record(tmp_path / "status.json", {"state": "quality_stop", "reason": "exhausted", "deadline": 14400})
+    policy.record(tmp_path / "settings.json", {"prunable_weights": 340000})
+    at = policy.campaign_status(tmp_path, 7200)
+    assert at["rollout"]["calendar_weights_per_hour"] == 5000
+    assert at["rollout"]["seconds_since_acceptance"] == 3600 and at["state"] == "quality_stop"
+    end = policy.campaign_status(tmp_path, 27000)
+    assert end["rollout"]["calendar_weights_per_hour"] == 2500
+    assert end["remaining_hours"] == 0 and end["required_per_hour"] is None
+
+
 def tiny_state():
     model = nn.Sequential(nn.Linear(4, 2, bias=False))
     with torch.no_grad():

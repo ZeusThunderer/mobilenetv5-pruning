@@ -38,6 +38,10 @@ was 0.0029999822. The direct trainer applied exactly those 77,174 victims at ste
 cycle-282 RMS ceiling. The candidate then entered its moving-mask and holdout recovery run.
 [Frozen mask measurements](/mnt/d/efficient-nn-runs/week_moving_production/cycle_331/bounded_base/calibration.json)
 
+Run `source scripts/env.sh`, then `.venv/bin/python scripts/pruning_bounded.py --status /mnt/d/efficient-nn-runs/week_moving_production`
+to read the latest accepted quality, rolling hour, remaining deadline rate and cumulative calendar rate.
+The cumulative rate charges time since the most recent acceptance and stops its clock at the authorized cutoff.
+
 ## 2026-11-28 — Depletion of the fixed Adam screen
 
 Cycle 197 spent 0.46% of the available positive signed budget across eight fresh windows. At the fixed ceiling of

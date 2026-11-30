@@ -42,6 +42,15 @@ def read(path):
     return json.loads(path.read_text())
 
 
+def rollout_progress(root, state, now):
+    start = read(root / "bounded_pruning/rollback/accepted.json")
+    net = start["live_weights"] - state["live_weights"]
+    seconds = max(0., now - start["accepted_at"])
+    return {"first_parent_cycle": start["cycle"], "net": net, "calendar_seconds": seconds,
+            "calendar_weights_per_hour": net * 3600 / seconds if seconds else 0.,
+            "seconds_since_acceptance": max(0., now - state["accepted_at"])}
+
+
 def recent(root, cycle, count=12):
     rows = []
     for i in range(max(1, cycle - count + 1), cycle + 1):
@@ -355,12 +364,8 @@ def publish(root, work, state, values, compute, clock, rows, plan, chosen, polic
     result["calendar_weights_per_hour"] = net * 3600 / max(1., now - plan["wall_start"])
     result["pace"] = pace([*rows, result], total, compute.deadline)
     if policy.get("bounded"):
-        start = read(root / "bounded_pruning/rollback/accepted.json")
-        net_since_start = start["live_weights"] - live
-        seconds = max(1., now - start["accepted_at"])
         result["pace"]["last_two_windows_on_pace"] = result["pace"].pop("sustained")
-        result["rollout"] = {"first_parent_cycle": start["cycle"], "net": net_since_start, "calendar_seconds": seconds,
-                             "calendar_weights_per_hour": net_since_start * 3600 / seconds}
+        result["rollout"] = rollout_progress(root, result, now)
         result["deadline_outlook"] = ("target_reached" if live <= total // 20 else "deadline_reached" if remaining <= 0
                                       else "on_pace_so_far" if result["calendar_weights_per_hour"] >= result["required_weights_per_hour"]
                                       else "below_required_rate")

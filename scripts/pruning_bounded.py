@@ -1,4 +1,6 @@
 """Deadline campaign using measured cut doses, shared controls and a persistent hourly alarm."""
+import argparse
+import json
 import math
 import time
 from pathlib import Path
@@ -20,7 +22,14 @@ from pruning_campaign import (
     run_script,
 )
 from pruning_compute import CHECKPOINT_GRACE_SECONDS, charged_since, meter_stamp
-from pruning_deadline import cut_arm, pin_rollout, publish, read, recent
+from pruning_deadline import (
+    cut_arm,
+    pin_rollout,
+    publish,
+    read,
+    recent,
+    rollout_progress,
+)
 from pruning_pilot import holdout
 from pruning_profile_study import matched_window
 
@@ -65,7 +74,27 @@ def watch(root, total, deadline):
     path = root / "bounded_pace.json"
     previous = read(path) if path.is_file() else {}
     snapshot["last_alarm"] = snapshot["at"] if snapshot["stalled"] else previous.get("last_alarm", 0)
+    if (root / "bounded_pruning/rollback/accepted.json").is_file():
+        snapshot["rollout"] = rollout_progress(root, state, min(snapshot["at"], deadline))
     record(path, {**snapshot, "accepted_cycle": state["cycle"]})
+
+
+def campaign_status(root, now):
+    """Include every calendar second after the last acceptance, even if a trial or the service stopped."""
+    status = read(root / "status.json")
+    state = read(root / "accepted.json")
+    deadline = status["deadline"]
+    total = read(root / "settings.json")["prunable_weights"]
+    at = min(now, deadline)
+    remaining = max(0., deadline - at) / 3600
+    needed = max(0, state["live_weights"] - total // 20)
+    hour = hour_at(root, state, total, deadline, at)
+    return {"as_of": at, "state": status["state"], "reason": status.get("reason"),
+            "cycle": state["cycle"], "step": state["step"], "checkpoint": state["checkpoint"],
+            "compression": state["compression"], "holdout": state["holdout"], "live_weights": state["live_weights"],
+            "remaining_net_removals": needed, "remaining_hours": remaining,
+            "required_per_hour": needed / remaining if remaining else None, "last_hour_net": hour["net"],
+            "rollout": rollout_progress(root, state, at)}
 
 
 def bootstrap(root, state):
@@ -319,3 +348,10 @@ def run_cycle(root, work, state, settings, compute):
     entire_cycle = work / "compute_start.json"
     return publish(root, work, state, settings, compute, entire_cycle if entire_cycle.exists() else clock,
                    recent(root, state["cycle"]), plan, chosen, policy)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Read accepted quality and calendar throughput through the campaign cutoff")
+    parser.add_argument("--status", metavar="CAMPAIGN_ROOT", type=Path, required=True)
+    args = parser.parse_args()
+    print(json.dumps(campaign_status(args.status, time.time()), indent=2))
