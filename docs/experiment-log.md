@@ -61,6 +61,11 @@ at 120,000 and admits both at the 38,587-weight retry. The controller now record
 and limits a promotion to 1.25 times the passing peak count and signed spend. It recovers those quantities from
 the original arm receipts when it loads an older accepted checkpoint.
 
+The no-cut extension evaluated its starting checkpoint a second time. At step 915250 the original holdout
+CE was 0.674270 and the repeat was 0.673667. All candidate comparisons now use the original measurement
+at each shared step. Replaying both base qualification windows against that reference confirms both rejections.
+[Original control](/mnt/d/efficient-nn-runs/week_moving_production/fast_c331_bounded_control_913500_915250/metrics.jsonl) · [Control extension](/mnt/d/efficient-nn-runs/week_moving_production/fast_c331_bounded_control_915250_916000/metrics.jsonl)
+
 ## 2026-11-28 — Depletion of the fixed Adam screen
 
 Cycle 197 spent 0.46% of the available positive signed budget across eight fresh windows. At the fixed ceiling of

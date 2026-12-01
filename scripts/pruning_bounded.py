@@ -234,22 +234,31 @@ def prepare_pack(root, directory, source, dose, compute, time_left):
     return {"pack": str(path), "sha256": data["sha256"], "risk_cap": dose["risk_cap"]}
 
 
+def control_reference(segments):
+    reference = {}
+    for segment in segments:
+        for step, row in holdout(Path(segment["checkpoint"]).parents[1]).items():
+            # An extension re-evaluates its starting checkpoint. Every arm must see the first measurement.
+            if step <= segment["end"]:
+                reference.setdefault(step, row)
+    return reference
+
+
 def qualify(root, work, state, settings, compute, arm, time_left):
     path = work / f"{arm['run']}_pair.json"
-    if path.exists():
-        result = read(path)
-        if (result["source"], result["checkpoint"]) != (state["checkpoint"], arm["checkpoint"]):
+    cached = read(path) if path.is_file() else {}
+    if cached:
+        if (cached["source"], cached["checkpoint"]) != (state["checkpoint"], arm["checkpoint"]):
             raise ValueError("Saved comparison belongs to a different candidate")
-        return result["passed"]
+        if cached.get("first_control_per_step") or len(cached.get("controls", [])) <= 1:
+            return cached["passed"]
     controls = work / "bounded_controls.json"
-    segments = read(controls) if controls.is_file() else []
+    segments = cached["controls"] if cached else (read(controls) if controls.is_file() else [])
     source, start = Path(state["checkpoint"]), state["step"]
-    reference = {}
     for segment in segments:
         if segment["source"] != str(source):
             raise ValueError("Broken shared-control checkpoint chain")
         source, start = Path(segment["checkpoint"]), segment["end"]
-        reference.update(holdout(source.parents[1]))
     end = arm["step"]
     if end > start:
         lr, switch = profile_lr(settings, state["step"])
@@ -267,10 +276,12 @@ def qualify(root, work, state, settings, compute, arm, time_left):
             raise ValueError("Shared control changed the parent mask")
         segments.append({"source": str(source), "checkpoint": str(checkpoint), "end": end})
         record(controls, segments)
-        reference.update(holdout(checkpoint.parents[1]))
-    passed, window = matched_window(holdout(Path(arm["checkpoint"]).parents[1]), reference, end)
-    record(path, {"source": state["checkpoint"], "checkpoint": arm["checkpoint"], "controls": segments,
-                  "window": window, "passed": passed})
+    passed, window = matched_window(holdout(Path(arm["checkpoint"]).parents[1]), control_reference(segments), end)
+    result = {"source": state["checkpoint"], "checkpoint": arm["checkpoint"], "controls": segments,
+              "first_control_per_step": True, "window": window, "passed": passed}
+    if cached and (passed != cached["passed"] or window != cached["window"]):
+        result["previous_comparison"] = {"window": cached["window"], "passed": cached["passed"]}
+    record(path, result)
     return passed
 
 

@@ -168,6 +168,34 @@ def test_promotion_uses_real_cuts_and_recovers_old_receipts(policy, tmp_path):
     assert policy.cycle_plan(tmp_path, work, state, settings, compute) == plan
 
 
+@pytest.mark.parametrize("old_receipt", [False, True])
+def test_extended_control_keeps_first_holdout_at_the_shared_step(policy, tmp_path, old_receipt):
+    def endpoint(name, scores):
+        run = tmp_path / name; run.mkdir()
+        (run / "metrics.jsonl").write_text("".join(
+            json.dumps({"kind": "holdout", "step": step, "loss": ce, "top1": .84}) + "\n" for step, ce in scores))
+        return str(run / "ckpt" / f"step_{scores[-1][0]:08d}")
+
+    parent = str(tmp_path / "source")
+    first = endpoint("first", [(500, .670), (750, .670), (1000, .670)])
+    second = endpoint("extension", [(1000, .6711), (1250, .670)])
+    cut = endpoint("candidate", [(500, .674), (750, .674), (1000, .6755)])
+    segments = [{"source": parent, "checkpoint": first, "end": 1000}, {"source": first, "checkpoint": second, "end": 1250}]
+    policy.record(tmp_path / "bounded_controls.json", segments)
+    receipt = tmp_path / "candidate_pair.json"
+    if old_receipt:
+        policy.record(receipt, {"source": parent, "checkpoint": cut, "controls": segments,
+                                "passed": True, "window": [{"step": 1000, "ce_gap": .0044}]})
+    arm = {"run": "candidate", "checkpoint": cut, "step": 1000}
+    args = (tmp_path, tmp_path, {"checkpoint": parent, "step": 0}, {}, None, arm, None)
+    assert not policy.qualify(*args)
+    result = policy.read(receipt)
+    assert result["window"][-1]["ce_gap"] == pytest.approx(.0055)
+    if old_receipt:
+        assert result["previous_comparison"]["passed"]
+    assert not policy.qualify(*args) and policy.read(receipt) == result
+
+
 @pytest.mark.parametrize("alarm", [False, True])
 def test_campaign_switches_from_partial_legacy_and_publishes_matched_result_once(policy, tmp_path, monkeypatch, alarm):
     fast = importlib.import_module("fast_pruning")
