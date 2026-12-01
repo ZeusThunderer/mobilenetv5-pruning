@@ -1,5 +1,16 @@
 # Step 4 restart: measured cuts and recovery
 
+## December 2 48-hour target
+
+- [x] Replay the production dose reductions and estimate the cut size required for 20×.
+- [x] Schedule a larger block-reconstruction challenger from the latest accepted model. Preserve the
+  qualified recipe as the fallback when the larger trial fails. Require the existing paired holdouts
+  before promoting a challenger. Leave healthy routine work running while the hourly pace is low.
+- [ ] Observe a complete production qualification and record its realized signed dose, paired quality
+  and net removals per calendar hour.
+- [ ] Verify a complete accepted checkpoint at or below 14,794,473 nonzero conv and linear weights
+  by December 4 at 01:35:45 Moscow time.
+
 ## December 2 compression deadline
 
 - [x] Replay the 2.012× stall, verify that reductions cap actual signed spend and count, preserve the parent

@@ -1,5 +1,21 @@
 # Experiment log
 
+## 2026-12-02 — Test cuts sized for the 48-hour target
+
+The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero
+weights at 2.094×. Reaching 20× in 48 hours required 2.636M net removals per calendar hour.
+With eight cuts, 35% defrost and roughly 1,270 seconds per routine cycle, this requires
+about 179,000 gross removals per cut before comparison costs. Cycle 367 calibration found
+3.33M eligible positive scores under the existing finite risk cap.
+
+The prior controller discarded a qualified 75,367-weight dose after a larger proposal failed
+and tested half the challenger instead. At cycle 352 its hourly alarm also requalified the
+incumbent and accepted a half dose. The 48-hour policy reserves the previously qualified recipe
+for recovery after a failed promotion. It also accounts for the time spent qualifying new cuts.
+The experimental method keeps a survivor in each occupied input block, selects deletions from
+fresh FP32 signed training gradients, and fits eligible survivors against the block's activation
+Gram matrix. It uses the same absolute gates and three matched holdouts for qualification.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

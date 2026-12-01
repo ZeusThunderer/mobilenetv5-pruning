@@ -540,7 +540,7 @@ def ensure_training(
             raise ValueError("Unsupported moving cadence")
     if bounded_cut is not None:
         if (moving_cadence != 8 or adaptive_cut_target is None or moving_negative_budget
-                or bounded_cut["method"] not in ("direct", "compensated")):
+                or bounded_cut["method"] not in ("direct", "compensated", "block")):
             raise ValueError("Bounded pruning needs eight fresh positive cuts")
         options.update({"prune.bounded_pack": bounded_cut["pack"], "prune.bounded_digest": bounded_cut["sha256"],
                         "prune.bounded_method": bounded_cut["method"], "prune.bounded_risk_cap": bounded_cut["risk_cap"],

@@ -5,6 +5,7 @@ import torch
 from torch.nn.functional import pad
 
 from .adaptive import adaptive_masks
+from .block_reconstruction import fit_block_survivors
 
 BLOCK = 64
 
@@ -47,7 +48,7 @@ def matrix(tensor):
 
 
 @torch.no_grad()
-def select_edits(state, layout, target, risk_cap):
+def select_edits(state, layout, target, risk_cap, *, block=False):
     pruner, halt = state.pruner, state.halt
     if pruner.budget_neg:
         raise ValueError("Reconstruction requires a positive-only signed budget")
@@ -56,8 +57,21 @@ def select_edits(state, layout, target, risk_cap):
     for i, item in enumerate(state.prunables):
         if item.name not in layout or i in pruner.exclude:
             continue
-        partner, gain = layout[item.name]
         weights = matrix(item.param)
+        if block:
+            gram = layout[item.name]
+            live = matrix(halt.prunable(i)) & torch.isfinite(weights) & (weights != 0)
+            # Keep one adjustable survivor per occupied input block.
+            width = weights.shape[1]
+            pad_width = -width % BLOCK
+            diagonal = gram.diagonal(dim1=1, dim2=2).clamp_min(0).sqrt().flatten()[:width]
+            importance = (weights.abs() * diagonal).masked_fill(~live, -torch.inf)
+            reserve = pad(importance, (0, pad_width), value=-torch.inf).reshape(len(weights), -1, BLOCK)
+            anchors = reserve.argmax(dim=-1) + torch.arange(reserve.shape[1], device=weights.device) * BLOCK
+            keep = live.scatter(1, anchors.clamp_max(width - 1), False)
+            allowed[i] = keep.reshape(item.param.shape)
+            continue
+        partner, gain = layout[item.name]
         other = partner.clamp_min(0)
         live = matrix(halt.prunable(i)) & torch.isfinite(weights) & (weights != 0)
         scores = weights * matrix(state.collector.grads[i])
@@ -80,48 +94,72 @@ def select_edits(state, layout, target, risk_cap):
         weights = matrix(item.param)
         row, col = matrix(mask).nonzero(as_tuple=True)
         if row.numel():
-            other = layout[item.name][0][col]
             edits[item.name] = {"index": row * weights.shape[1] + col, "value": weights[row, col],
-                                "survivor_value": weights[row, other], "wdw": weights[row, col] * matrix(grad)[row, col]}
+                                "wdw": weights[row, col] * matrix(grad)[row, col]}
+            if not block:
+                other = layout[item.name][0][col]
+                edits[item.name]["survivor_value"] = weights[row, other]
     stats.update(risk_cap=risk_cap, noise_floor=pruner.noise_floor)
     return edits, stats
 
 
 @torch.no_grad()
 def apply_edits(state, layout, edits, stats, method):
-    if method not in ("direct", "compensated"):
+    if method not in ("direct", "compensated", "block"):
         raise ValueError("Unknown reconstruction method")
     pending, count, spent = [], 0, 0.
     by_name = {item.name: (i, item) for i, item in enumerate(state.prunables)}
     for name, edit in edits.items():
         i, item = by_name[name]
-        if i in state.pruner.exclude or item.group == "stem" or item.param.ndim not in (2, 4):
+        if i in state.pruner.exclude or item.group == "stem" or not (
+            item.param.ndim == 2 or item.param.ndim == 4 and item.param.shape[2:] == (1, 1)
+        ):
             raise ValueError(f"Ineligible reconstruction layer {name}")
         w, mask = matrix(item.param), matrix(state.halt.masks[i])
         protect = matrix(state.halt.protect[i])
-        index, original, survivor, score = (edit[k] for k in ("index", "value", "survivor_value", "wdw"))
+        index, original, score = (edit[k] for k in ("index", "value", "wdw"))
+        if index.dtype != torch.long or not torch.all((index >= 0) & (index < w.numel())):
+            raise ValueError(f"Invalid reconstruction indexes in {name}")
         row, col = index // w.shape[1], index % w.shape[1]
+        if (not torch.equal(w[row, col], original) or (mask[row, col] | (protect[row, col] != 0)).any()
+                or not torch.all(torch.isfinite(score) & (score > state.pruner.noise_floor))
+                or not torch.all(torch.isfinite(original) & (original != 0))):
+            raise ValueError(f"Stale, protected or invalid reconstruction selection in {name}")
+        count += index.numel()
+        spent += float(score.sum(dtype=torch.float64))
+        if method == "block":
+            if index.unique().numel() != index.numel() or name not in layout:
+                raise ValueError(f"Duplicate or uncalibrated reconstruction selection in {name}")
+            pending.append((w, mask, row, col, protect, layout[name]))
+            continue
+        survivor = edit["survivor_value"]
         partner, gain = layout[name]
         other = partner[col]
         coords = torch.cat((index, row * w.shape[1] + other))
-        if (index.dtype != torch.long or not torch.all((index >= 0) & (index < w.numel()))
-                or not torch.all((other >= 0) & (other < w.shape[1])) or coords.unique().numel() != coords.numel()
-                or not torch.equal(w[row, col], original) or not torch.equal(w[row, other], survivor)
-                or (mask[row, col] | mask[row, other] | (protect[row, col] != 0) | (protect[row, other] != 0)).any()
-                or not torch.all(torch.isfinite(score) & (score > state.pruner.noise_floor))
-                or not torch.all((original != 0) & (survivor != 0))):
+        if (not torch.all((other >= 0) & (other < w.shape[1])) or coords.unique().numel() != coords.numel()
+                or not torch.equal(w[row, other], survivor)
+                or (mask[row, other] | (protect[row, other] != 0)).any()
+                or not torch.all(survivor != 0)):
             raise ValueError(f"Stale, protected or overlapping reconstruction selection in {name}")
         fitted = survivor + original * gain[col] if method == "compensated" else survivor
         if not torch.all(torch.isfinite(fitted) & (fitted != 0)):
             raise ValueError(f"Invalid reconstruction survivor in {name}")
         pending.append((w, mask, row, col, other, fitted))
-        count += index.numel()
-        spent += float(score.sum(dtype=torch.float64))
     if (count != stats["pos_n"] or count > stats["cut_target"] or spent > state.pruner.budget_pos
             or not math.isclose(spent, stats["pos_sum"], rel_tol=1e-10, abs_tol=1e-15)):
         raise ValueError("Reconstruction selection differs from the verified signed dose")
     for w, mask, row, col, other, fitted in pending:
-        if method == "compensated":
+        if method == "block":
+            rows, inverse = row.unique(return_inverse=True)
+            weights = w[rows]
+            victims = torch.zeros_like(weights, dtype=torch.bool)
+            victims[inverse, col] = True
+            survivors = ~(mask[rows] | victims) & (other[rows] == 0) & (weights != 0)
+            fitted = fit_block_survivors(weights, victims, survivors, fitted)
+            if not torch.isfinite(fitted).all():
+                raise ValueError("Block reconstruction produced nonfinite survivor weights")
+            w[rows] = fitted
+        elif method == "compensated":
             w[row, other] = fitted
         w[row, col] = 0
         mask[row, col] = True

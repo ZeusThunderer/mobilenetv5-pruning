@@ -28,7 +28,7 @@ def prune_hook(logger):
             if state.collector.steps <= 0:
                 raise ValueError("Bounded pruning requires fresh training gradients")
             edits, st = select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
-                                     state.cfg.prune.bounded_risk_cap)
+                                     state.cfg.prune.bounded_risk_cap, block=method == "block")
             apply_edits(state, state.channel_pairs, edits, st, method)
             st.update(step=state.step, method=method)
             state.pruner.history.append(dict(st))

@@ -180,7 +180,7 @@ def main() -> None:
         pack = torch.load(cfg.prune.bounded_pack, map_location=state.device, weights_only=True)
         if (pack["source"], pack["target"], pack["budget"], pack["risk_cap"]) != (
             str(init.resolve()), cfg.prune.adaptive_cut_target, cfg.prune.budget_pos, cfg.prune.bounded_risk_cap
-        ):
+        ) or pack.get("block", False) != (cfg.prune.bounded_method == "block"):
             raise ValueError("Reconstruction calibration belongs to a different parent or dose")
         state.channel_pairs = pack["layout"]
         apply_initial(state, state.channel_pairs, pack["edits"], pack["stats"], cfg.prune.bounded_method, digest,

@@ -1,5 +1,5 @@
 [Unit]
-Description=Record accepted pruning quality and calendar throughput at the December 2 cutoff
+Description=Record accepted pruning quality and calendar throughput at the campaign cutoff
 
 [Service]
 Type=oneshot

@@ -36,6 +36,7 @@ from pruning_profile_study import matched_window
 
 METHODS = ("direct", "compensated")
 COMPARE_SECONDS = 7200
+PACE_TRIAL_SECONDS = 3000
 
 
 def cut_measurements(events, dose):
@@ -161,7 +162,7 @@ def realized_limits(entry):
             "budget": min(dose["budget"], measured["peak_spend"]), "risk_cap": min(dose["risk_cap"], measured["risk_cap"])}
 
 
-def eligible_methods(dose, failures):
+def eligible_methods(dose, failures, methods=METHODS):
     retired = set()
     for entry in failures:
         failed = realized_limits(entry)
@@ -170,7 +171,7 @@ def eligible_methods(dose, failures):
         if (dose["target"] >= failed["target"] and dose["risk_cap"] >= failed["risk_cap"]
                 and (same_spend or dose["budget"] >= failed["budget"])):
             retired.add(entry["method"])
-    return [method for method in METHODS if method not in retired]
+    return [method for method in methods if method not in retired]
 
 
 def measured_history(root, state, failures):
@@ -202,51 +203,87 @@ def measured_history(root, state, failures):
     return winner
 
 
+def pace_challenger(root, state, pace, failures):
+    """Propose a pace-sized trial, bracketed by this recipe's recent measured failures."""
+    previous = state["deadline_policy"]
+    incumbent = previous["dose"]
+    if pace["on_pace"] or state["cycle"] - previous.get("pace_trial_failed_cycle", -100) < 2:
+        return None
+    rows = recent(root, state["cycle"], 8)
+    regular = [r for r in rows if r.get("deadline_policy", {}).get("bounded")
+               and not r["deadline_policy"]["comparison_complete"] and r.get("cycle_compute_seconds")]
+    durations = sorted(r["cycle_compute_seconds"] for r in regular)
+    seconds = durations[len(durations) // 2] if durations else 1300
+    # Eight cuts with 35% defrost. Allow for one qualification per four cycles.
+    requested = math.ceil(pace["required"] * (seconds + 300) / (3600 * 8 * .65))
+    count = min(830640, max(requested, math.ceil(incumbent["target"] * 1.25)))
+    limit = min((realized_limits(f)["target"] for f in failures if f["method"] == "block"
+                 and f.get("cycle", 0) >= state["cycle"] - 6), default=None)
+    if limit is not None and count >= limit:
+        count = math.isqrt(incumbent["target"] * limit)
+    if count < incumbent["target"] * 1.15:
+        return None
+    multiple = count / incumbent["target"]
+    return {"target": count, "budget": min(.05, incumbent["budget"] * multiple ** 1.5),
+            "risk_cap": incumbent["risk_cap"]}
+
+
 def cycle_plan(root, work, state, settings, compute):
     path = work / "bounded_plan.json"
     if path.exists():
         plan = read(path)
-        if plan["source"] != state["checkpoint"] or plan["deadline"] != compute.deadline:
+        if plan["source"] != state["checkpoint"] or plan["deadline"] > compute.deadline:
             raise ValueError("Bounded cycle parent or deadline changed")
         return plan
     previous = state.get("deadline_policy", {})
     now = time.time()
     pace = hour_at(root, state, settings["prunable_weights"], compute.deadline, now)
     alarm = read(root / "bounded_pace.json").get("last_alarm", 0) if (root / "bounded_pace.json").exists() else 0
-    evidence = {}
+    evidence, pace_trial = {}, None
     if previous.get("bounded"):
         dose = previous["dose"]
         failures = [dict(r) for r in previous["failures"] if abs(r["live"] - state["live_weights"]) <= .02 * r["live"]]
         measured = measured_history(root, state, failures)
         checked = previous["last_comparison"]
         compare = previous.get("needs_comparison", False) or (pace["stalled"] or alarm > checked) and now - checked >= 3600
-        if previous["wins"] >= 2 and not pace["on_pace"]:
+        if settings.get("pace_driven_pruning"):
+            compare, candidates = False, [previous["active"]]
+            proposal = pace_challenger(root, state, pace, failures)
+            if proposal:
+                pace_trial = {"incumbent": {"dose": dose, "method": previous["active"]}}
+                dose, compare, candidates = proposal, True, ["block"]
+        elif previous["wins"] >= 2 and not pace["on_pace"]:
             realized = realized_limits({"dose": dose, "measured": measured})
             larger = {"target": min(830640, math.ceil(realized["target"] * 1.25)),
                       "budget": min(.05, realized["budget"] * 1.25),
                       "risk_cap": dose["risk_cap"] * (1.25 if previous.get("risk_limited") else 1.)}
             if larger != dose and eligible_methods(larger, failures):
                 dose, compare = larger, True
-        candidates = eligible_methods(dose, failures) if compare else [previous["active"]]
+        if not settings.get("pace_driven_pruning"):
+            candidates = eligible_methods(dose, failures) if compare else [previous["active"]]
     else:
         dose, evidence = bootstrap(root, state)
         candidates, compare, failures = list(METHODS), True, []
     plan = {"cycle": state["cycle"] + 1, "source": state["checkpoint"], "deadline": compute.deadline,
             "wall_start": state["accepted_at"], "dose": dose, "methods": candidates, "compare": compare,
             "failures": failures, "bootstrap": evidence, "pace_before": pace}
+    if settings.get("pace_driven_pruning"):
+        plan.update(pace_driven=True, pace_trial=pace_trial)
     record(path, plan)
     return plan
 
 
-def prepare_pack(root, directory, source, dose, compute, time_left):
+def prepare_pack(root, directory, source, dose, compute, time_left, *, block=False):
     path = directory / "calibration.pt"
     receipt = path.with_suffix(".json")
     if not receipt.exists():
         check_launch(root, compute, 0)
+        options = ("--block",) if block else ()
         run_script("scripts/pruning_reconstruction.py", "--checkpoint", source, "--output", path, "--budget",
-                   dose["budget"], "--target", dose["target"], "--risk-cap", dose["risk_cap"], timeout=time_left())
+                   dose["budget"], "--target", dose["target"], "--risk-cap", dose["risk_cap"], *options, timeout=time_left())
     data = read(receipt)
-    if not path.is_file() or data["source"] != source or any(data[k] != v for k, v in dose.items()):
+    if (not path.is_file() or data["source"] != source or data.get("block", False) != block
+            or any(data[k] != v for k, v in dose.items())):
         raise ValueError("Frozen reconstruction inputs do not match this branch")
     if data["initial_cut"]["pos_n"] <= 0 or data["initial_cut"]["pos_sum"] <= 0:
         raise QualityStop(f"No eligible signed victim in the frozen first cut at {receipt}")
@@ -328,9 +365,10 @@ def run_cycle(root, work, state, settings, compute):
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
     stamp = read(clock)
+    limit_seconds = COMPARE_SECONDS
 
     def time_left():
-        remaining = COMPARE_SECONDS - charged_since(compute, stamp, compute.checkpoint())
+        remaining = limit_seconds - charged_since(compute, stamp, compute.checkpoint())
         remaining = min(remaining, compute.remaining_seconds - CHECKPOINT_GRACE_SECONDS)
         if remaining <= 20:
             raise TrialTimeLimit("Bounded comparison reached its GPU time or calendar limit")
@@ -342,6 +380,7 @@ def run_cycle(root, work, state, settings, compute):
     elif settings["bounded_plan"] != plan:
         raise ValueError("Frozen bounded settings differ from the cycle plan")
     dose, methods, compare = plan["dose"], plan["methods"], plan["compare"]
+    trial = plan.get("pace_trial")
     previous = state.get("deadline_policy", {})
     failures, winners = list(plan["failures"]), []
     reason = "no candidate passed absolute and matched holdout quality"
@@ -374,13 +413,18 @@ def run_cycle(root, work, state, settings, compute):
             return []
         directory = work / f"bounded_{pack_label}"
         directory.mkdir(exist_ok=True)
-        shared = prepare_pack(root, directory, state["checkpoint"], dose, compute, time_left)
         misses = []
         for method in methods:
             if monitor and check_alarm():
                 raise PaceInterrupt("Hourly pace alarm at training boundary")
             token = PACE_INTERRUPT.set(check_alarm if monitor else None)
             try:
+                if method == "block":
+                    block_dir = directory if methods == ["block"] else directory / "block"
+                    block_dir.mkdir(exist_ok=True)
+                    shared = prepare_pack(root, block_dir, state["checkpoint"], dose, compute, time_left, block=True)
+                else:
+                    shared = prepare_pack(root, directory, state["checkpoint"], dose, compute, time_left)
                 cached = work / f"bounded_regular_{method}/arm.json"
                 arm_label = "regular" if label == "alarm" and cached.is_file() else label
                 arm = cut_arm(root, work, state, settings, compute, f"bounded_{arm_label}_{method}", method,
@@ -392,6 +436,7 @@ def run_cycle(root, work, state, settings, compute):
                 winners.append(arm)
             else:
                 failures.append({"method": method, "dose": dose, "live": state["live_weights"], "run": arm["run"],
+                                 "cycle": state["cycle"] + 1,
                                  "measured": cut_measurements(arm["cuts"], dose)})
                 misses.extend(arm["cuts"])
             completed.append((method, dose))
@@ -405,10 +450,10 @@ def run_cycle(root, work, state, settings, compute):
 
     if not compare and not transition.exists():
         try:
-            misses = run_round("regular", "base", False, monitor=True)
+            misses = run_round("regular", "base", False, monitor=not plan.get("pace_driven"))
             if not winners:
                 request_comparison("regular_quality", failed_cuts=misses)
-            elif check_alarm():
+            elif not plan.get("pace_driven") and check_alarm():
                 winners.clear()
         except (PaceInterrupt, TrialTimeLimit) as exc:
             request_comparison(str(exc))
@@ -435,15 +480,40 @@ def run_cycle(root, work, state, settings, compute):
                 if (arm["source"], arm["mode"]) != (state["checkpoint"], previous["active"]):
                     raise ValueError("Saved regular arm belongs to a different parent or method")
                 costs[arm["run"]] = arm["seconds"]
-        compare, methods = True, eligible_methods(dose, failures)
+        choices = (*METHODS, "block") if previous.get("active") == "block" else METHODS
+        compare, methods = True, eligible_methods(dose, failures, choices)
         winners.clear()
         completed.clear()
     try:
-        if compare:
+        if trial:
+            trial_error = None
+            limit_seconds = PACE_TRIAL_SECONDS
+            try:
+                run_round("base", "base", True)
+            except (TrialTimeLimit, QualityStop) as exc:
+                trial_error = str(exc)
+            limit_seconds = COMPARE_SECONDS
+            if not winners:
+                if trial_error:
+                    failures.append({"method": "block", "dose": dose, "live": state["live_weights"],
+                                     "cycle": state["cycle"] + 1, "reason": trial_error})
+                record(work / "bounded_pace_trial.json",
+                       {"source": state["checkpoint"], "dose": dose, "passed": False,
+                        "reason": trial_error or "challenger missed the holdout gates"})
+                incumbent = trial["incumbent"]
+                dose, methods = incumbent["dose"], [incumbent["method"]]
+                compare = False
+                misses = run_round("incumbent", "incumbent", False)
+                if not winners and misses:
+                    dose = reduced(misses)
+                    compare, methods = True, [incumbent["method"]]
+                    run_round("smaller", "smaller", True)
+        elif compare:
             misses = prior_misses + run_round(first_label, first_pack, True)
             if not winners and first_label != "smaller" and misses:
                 dose = reduced(misses)
-                methods = eligible_methods(dose, failures)
+                choices = (*METHODS, "block") if previous.get("active") == "block" else METHODS
+                methods = eligible_methods(dose, failures, choices)
                 run_round("smaller", "smaller", True)
     except TrialTimeLimit as exc:
         reason = str(exc)
@@ -467,6 +537,11 @@ def run_cycle(root, work, state, settings, compute):
               "comparison_complete": compare and not incomplete, "needs_comparison": incomplete,
               "risk_limited": any(c["pos_n"] < dose["target"] and c["pos_sum"] < .99 * dose["budget"] for c in chosen["cuts"]),
               "comparison_rates_including_shared_cost": rates}
+    if plan.get("pace_driven"):
+        failed_cycle = (state["cycle"] + 1 if trial and (work / "bounded_pace_trial.json").exists()
+                        else previous.get("pace_trial_failed_cycle"))
+        if failed_cycle is not None:
+            policy["pace_trial_failed_cycle"] = failed_cycle
     entire_cycle = work / "compute_start.json"
     return publish(root, work, state, settings, compute, entire_cycle if entire_cycle.exists() else clock,
                    recent(root, state["cycle"]), plan, chosen, policy)

@@ -28,7 +28,7 @@ def sample_inputs(module, data):
     return x[::max(1, len(x) // 256)][:256]
 
 
-def prepare(parent, output, budget, target, risk_cap):
+def prepare(parent, output, budget, target, risk_cap, *, block=False):
     cfg = load(parent.parents[1] / "config.json")
     cfg.model.pretrained, cfg.model.head, cfg.device = False, None, "cuda:0"
     cfg.prune.enabled = cfg.collector.enabled = True
@@ -81,12 +81,11 @@ def prepare(parent, output, budget, target, risk_cap):
         dest.copy_(p.grad).div_(n)
     for p in state.model.parameters():
         p.grad = None
-    layout = {name: channel_pairs(g, widths[name]) for name, g in grams.items()}
-    grams.clear()
+    layout = grams if block else {name: channel_pairs(g, widths[name]) for name, g in grams.items()}
     state.pruner.budget_pos, state.pruner.budget_neg, state.pruner.max_count = budget, 0., target
-    edits, stats = select_edits(state, layout, target, risk_cap)
-    identity = {"source": str(parent), "target": target, "budget": budget, "risk_cap": risk_cap}
-    payload = {**identity, "layout": {k: tuple(x.cpu() for x in v) for k, v in layout.items()},
+    edits, stats = select_edits(state, layout, target, risk_cap, block=block)
+    identity = {"source": str(parent), "target": target, "budget": budget, "risk_cap": risk_cap, "block": block}
+    payload = {**identity, "layout": {k: v.cpu() if block else tuple(x.cpu() for x in v) for k, v in layout.items()},
                "edits": {k: {field: x.cpu() for field, x in v.items()} for k, v in edits.items()}, "stats": stats}
     tmp = output.with_suffix(".partial")
     torch.save(payload, tmp)
@@ -104,5 +103,6 @@ if __name__ == "__main__":
     parser.add_argument("--budget", type=float, required=True)
     parser.add_argument("--target", type=int, required=True)
     parser.add_argument("--risk-cap", type=float, required=True)
+    parser.add_argument("--block", action="store_true", help="Fit all available survivors inside 64-input blocks")
     args = parser.parse_args()
-    prepare(args.checkpoint.resolve(), args.output, args.budget, args.target, args.risk_cap)
+    prepare(args.checkpoint.resolve(), args.output, args.budget, args.target, args.risk_cap, block=args.block)
