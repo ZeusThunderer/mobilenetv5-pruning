@@ -511,12 +511,14 @@ def test_control_checks_saved_mask_positions_and_resumes_only_a_verified_count_s
         assert policy.qualify(root, work, state, {}, None, arm, None)
         assert policy.read(work / "bounded_controls.json")[0]["mask_positions_verified"]
 
-def test_pace_plan_targets_deadline_and_retains_incumbent_on_failed_promotion(policy, tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", ["quality", "child_exit", "throughput"])
+def test_pace_plan_targets_deadline_and_retains_incumbent_on_failed_promotion(policy, tmp_path, monkeypatch, failure):
     meter = importlib.import_module("pruning_compute")
+    from subprocess import CalledProcessError
     now = time.time()
     dose = {"target": 35098, "budget": .001082, "risk_cap": .0000256}
     state = {"cycle": 7, "step": 1000, "checkpoint": "parent", "accepted_at": now - 60,
-             "live_weights": 141304641, "deadline_policy": {
+             "live_weights": 141304641, "net_removed": 182512, "deadline_policy": {
                  "bounded": True, "active": "direct", "wins": 2, "dose": dose, "failures": [],
                  "last_comparison": now, "measured": {"peak_count": 35098, "peak_spend": .00108199,
                  "risk_cap": .0000256}}}
@@ -532,28 +534,38 @@ def test_pace_plan_targets_deadline_and_retains_incumbent_on_failed_promotion(po
     attempts = []
 
     def pack(root, directory, source, tier, compute, left, *, block=False):
-        cap = 3000 if directory.name == "bounded_base" else 7200
+        cap = 3000 if block else 7200
         assert 0 < left() <= cap
-        assert block is (directory.name == "bounded_base")
+        assert directory.relative_to(work).as_posix() == ("bounded_base/block" if block else "bounded_incumbent")
         return {"pack": directory.name, "sha256": directory.name, "risk_cap": tier["risk_cap"]}
 
     def arm(root, work, state, settings, compute, label, method, budget, target, *, bounded_cut, timeout):
         attempts.append((label, method, budget, target))
-        return {"run": label, "checkpoint": label, "mode": method, "seconds": 50., "net": 5 * target,
+        if failure == "child_exit" and method == "block":
+            raise CalledProcessError(1, ["train"])
+        if method == "direct" and sum(a[1] == "direct" for a in attempts) == 1:
+            raise InterruptedError("restart during the incumbent branch")
+        net = 1 if failure == "throughput" and method == "block" else 5 * target
+        return {"run": label, "checkpoint": label, "mode": method, "seconds": 50., "net": net,
                 "cuts": [{"pos_n": target, "pos_sum": budget, "pos_rms_ceiling": dose["risk_cap"]}]}
 
     monkeypatch.setattr(policy, "prepare_pack", pack)
     monkeypatch.setattr(policy, "cut_arm", arm)
-    monkeypatch.setattr(policy, "qualify", lambda *args: False)
+    monkeypatch.setattr(policy, "qualify", lambda *args: failure == "throughput")
     with meter.ComputeBudget(tmp_path / "meter.json", 10_000, deadline=now+48*3600) as compute:
+        with pytest.raises(InterruptedError, match="restart"):
+            policy.run_cycle(tmp_path, work, state, settings, compute)
         result = policy.run_cycle(tmp_path, work, state, settings, compute)
         plan = policy.read(work / "bounded_plan.json")
     assert plan["dose"]["target"] >= 175_000
     assert attempts[0] == ("bounded_base_block", "block", plan["dose"]["budget"], plan["dose"]["target"])
     assert attempts[1] == ("bounded_incumbent_direct", "direct", dose["budget"], dose["target"])
+    assert attempts[2:] == [attempts[1]]
     assert (result["active"], result["dose"]) == ("direct", dose)
     assert result["pace_trial_failed_cycle"] == 8
     assert result["failures"][-1]["cycle"] == 8
+    expected_reason = {"quality": "holdout", "child_exit": "Challenger process exited with status 1", "throughput": "throughput"}
+    assert policy.read(work / "bounded_pace_trial.json")["reason"] == expected_reason[failure]
 
 
 def test_frozen_plan_survives_authorized_deadline_extension(policy, tmp_path):

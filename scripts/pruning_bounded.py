@@ -2,6 +2,7 @@
 import argparse
 import json
 import math
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -223,7 +224,8 @@ def pace_challenger(root, state, pace, failures):
         return None
     rows = recent(root, state["cycle"], 8)
     regular = [r for r in rows if r.get("deadline_policy", {}).get("bounded")
-               and not r["deadline_policy"]["comparison_complete"] and r.get("cycle_compute_seconds")]
+               and not r["deadline_policy"]["comparison_complete"] and r.get("cycle_compute_seconds")
+               and r["deadline_policy"].get("pace_trial_failed_cycle") != r["cycle"]]
     durations = sorted(r["cycle_compute_seconds"] for r in regular)
     seconds = durations[len(durations) // 2] if durations else 1300
     # Eight cuts with 35% defrost. Allow for one qualification per four cycles.
@@ -236,8 +238,11 @@ def pace_challenger(root, state, pace, failures):
     if count < incumbent["target"] * 1.15:
         return None
     multiple = count / incumbent["target"]
-    return {"target": count, "budget": min(.05, incumbent["budget"] * multiple ** 1.5),
+    dose = {"target": count, "budget": min(.05, incumbent["budget"] * multiple ** 1.5),
             "risk_cap": incumbent["risk_cap"]}
+    incumbent_net = state.get("net_removed", 0)
+    return dose, {"minimum_net": math.ceil(incumbent_net * 1.15),
+                  "minimum_arm_rate": incumbent_net * 3600 / seconds}
 
 
 def cycle_plan(root, work, state, settings, compute):
@@ -262,8 +267,9 @@ def cycle_plan(root, work, state, settings, compute):
             compare, candidates = False, [previous["active"]]
             proposal = pace_challenger(root, state, pace, failures)
             if proposal:
-                pace_trial = {"incumbent": {"dose": dose, "method": previous["active"]}}
-                dose, compare, candidates = proposal, True, ["block"]
+                challenger, minimum = proposal
+                pace_trial = {**minimum, "incumbent": {"dose": dose, "method": previous["active"]}}
+                dose, compare, candidates = challenger, True, ["block"]
         elif previous["wins"] >= 2 and not pace["on_pace"]:
             realized = realized_limits({"dose": dose, "measured": measured})
             larger = {"target": min(830640, math.ceil(realized["target"] * 1.25)),
@@ -398,6 +404,7 @@ def run_cycle(root, work, state, settings, compute):
     reason = "no candidate passed absolute and matched holdout quality"
     completed, costs = [], {}
     transition = work / "bounded_transition.json"
+    trial_rejection = work / "bounded_pace_trial.json"
 
     def request_comparison(cause, *, failed_cuts=None):
         if not transition.exists():
@@ -420,11 +427,13 @@ def run_cycle(root, work, state, settings, compute):
             return True
         return False
 
-    def run_round(label, pack_label, paired, *, monitor=False):
+    def run_round(label, pack_label, paired, *, monitor=False, promoting=False):
         if not methods:
             return []
         directory = work / f"bounded_{pack_label}"
         directory.mkdir(exist_ok=True)
+        old_receipt = directory / "calibration.json"
+        legacy_block = old_receipt.is_file() and read(old_receipt).get("block", False)
         misses = []
         for method in methods:
             if monitor and check_alarm():
@@ -432,11 +441,15 @@ def run_cycle(root, work, state, settings, compute):
             token = PACE_INTERRUPT.set(check_alarm if monitor else None)
             try:
                 if method == "block":
-                    block_dir = directory if methods == ["block"] else directory / "block"
+                    # The ordinary method and block fitting use different packs, even if a
+                    # restart changes which methods remain eligible at this same dose.
+                    block_dir = directory if legacy_block else directory / "block"
                     block_dir.mkdir(exist_ok=True)
                     shared = prepare_pack(root, block_dir, state["checkpoint"], dose, compute, time_left, block=True)
                 else:
-                    shared = prepare_pack(root, directory, state["checkpoint"], dose, compute, time_left)
+                    pair_dir = directory / "pair" if legacy_block else directory
+                    pair_dir.mkdir(exist_ok=True)
+                    shared = prepare_pack(root, pair_dir, state["checkpoint"], dose, compute, time_left)
                 cached = work / f"bounded_regular_{method}/arm.json"
                 arm_label = "regular" if label == "alarm" and cached.is_file() else label
                 arm = cut_arm(root, work, state, settings, compute, f"bounded_{arm_label}_{method}", method,
@@ -444,11 +457,14 @@ def run_cycle(root, work, state, settings, compute):
             finally:
                 PACE_INTERRUPT.reset(token)
             costs[arm["run"]] = arm["seconds"]
-            if arm["checkpoint"] and (not paired or qualify(root, work, state, settings, compute, arm, time_left)):
+            faster = not promoting or (arm["net"] >= trial.get("minimum_net", 0)
+                                       and arm["net"] * 3600 / max(.001, arm["seconds"]) >= trial.get("minimum_arm_rate", 0))
+            if arm["checkpoint"] and faster and (not paired or qualify(root, work, state, settings, compute, arm, time_left)):
                 winners.append(arm)
             else:
                 failures.append({"method": method, "dose": dose, "live": state["live_weights"], "run": arm["run"],
                                  "cycle": state["cycle"] + 1,
+                                 "reason": "throughput" if arm["checkpoint"] and not faster else "holdout",
                                  "measured": cut_measurements(arm["cuts"], dose)})
                 misses.extend(arm["cuts"])
             completed.append((method, dose))
@@ -498,20 +514,32 @@ def run_cycle(root, work, state, settings, compute):
         completed.clear()
     try:
         if trial:
-            trial_error = None
-            limit_seconds = PACE_TRIAL_SECONDS
-            try:
-                run_round("base", "base", True)
-            except (TrialTimeLimit, QualityStop) as exc:
-                trial_error = str(exc)
-            limit_seconds = COMPARE_SECONDS
+            identity = {"source": state["checkpoint"], "dose": dose, "passed": False}
+            if trial_rejection.is_file():
+                saved = read(trial_rejection)
+                if any(saved.get(key) != value for key, value in identity.items()):
+                    raise ValueError("Saved pace trial belongs to a different candidate")
+                failures = saved.get("failures", failures)
+                costs.update(saved.get("arm_seconds", {}))
+            else:
+                trial_error = None
+                limit_seconds = PACE_TRIAL_SECONDS
+                try:
+                    run_round("base", "base", True, promoting=True)
+                except (TrialTimeLimit, QualityStop) as exc:
+                    trial_error = str(exc)
+                except subprocess.CalledProcessError as exc:
+                    if exc.returncode in (-15, 143):
+                        raise
+                    trial_error = f"Challenger process exited with status {exc.returncode}"
+                limit_seconds = COMPARE_SECONDS
+                if not winners:
+                    if trial_error:
+                        failures.append({"method": "block", "dose": dose, "live": state["live_weights"],
+                                         "cycle": state["cycle"] + 1, "reason": trial_error})
+                    record(trial_rejection, {**identity, "failures": failures, "arm_seconds": costs,
+                                             "reason": trial_error or failures[-1]["reason"]})
             if not winners:
-                if trial_error:
-                    failures.append({"method": "block", "dose": dose, "live": state["live_weights"],
-                                     "cycle": state["cycle"] + 1, "reason": trial_error})
-                record(work / "bounded_pace_trial.json",
-                       {"source": state["checkpoint"], "dose": dose, "passed": False,
-                        "reason": trial_error or "challenger missed the holdout gates"})
                 incumbent = trial["incumbent"]
                 dose, methods = incumbent["dose"], [incumbent["method"]]
                 compare = False
@@ -550,7 +578,7 @@ def run_cycle(root, work, state, settings, compute):
               "risk_limited": any(c["pos_n"] < dose["target"] and c["pos_sum"] < .99 * dose["budget"] for c in chosen["cuts"]),
               "comparison_rates_including_shared_cost": rates}
     if plan.get("pace_driven"):
-        failed_cycle = (state["cycle"] + 1 if trial and (work / "bounded_pace_trial.json").exists()
+        failed_cycle = (state["cycle"] + 1 if trial and trial_rejection.is_file()
                         else previous.get("pace_trial_failed_cycle"))
         if failed_cycle is not None:
             policy["pace_trial_failed_cycle"] = failed_cycle
