@@ -22,7 +22,7 @@ def policy(monkeypatch):
 
 
 def test_retry_halves_the_realized_count_and_signed_spend(policy):
-    events = [{"pos_n": n, "pos_sum": s} for n, s in [(297038, .00599), (276682, .00598)]]
+    events = [{"pos_n": n, "pos_sum": s, "pos_rms_ceiling": None} for n, s in [(297038, .00599), (276682, .00598)]]
     dose = policy.smaller_dose(events, {"target": 605889, "budget": .006, "risk_cap": .000025})
     assert dose == {"target": 138341, "budget": .00299, "risk_cap": .000025}
 

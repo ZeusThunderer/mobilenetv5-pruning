@@ -43,9 +43,10 @@ def cut_measurements(events, dose):
         return None
     counts = [r["pos_n"] for r in observed]
     spends = [r["pos_sum"] for r in observed]
+    ceilings = [r.get("pos_rms_ceiling") for r in observed]
     return {"cuts": len(observed), "min_count": min(counts), "peak_count": max(counts),
             "min_spend": min(spends), "peak_spend": max(spends),
-            "risk_cap": max(r.get("pos_rms_ceiling", dose["risk_cap"]) for r in observed)}
+            "risk_cap": max(cap if cap is not None and 0 < cap < math.inf else dose["risk_cap"] for cap in ceilings)}
 
 
 def smaller_dose(events, previous):

@@ -17,6 +17,8 @@ November 29, before cycle 283 was accepted. In all 16 failed positive trials, th
 spend were at most half of every positive cut previously observed in that trial. Cycle 328 gives a cap of
 138,341 weights and 0.0029999872 signed spend. The last accepted positive recipe, cycle 282, supplies a finite
 RMS ceiling of 2.5607193e−5 for the new paired test.
+All 16 failed historical arms contain cuts with a null RMS ceiling. Replaying those records preserves the
+finite cycle-282 ceiling and verifies the half-count and half-spend limits for every positive cut.
 
 The new comparison uses one fresh training calibration at its accepted parent. It pairs input channels within
 64-channel blocks, using uncentred input second moments and 1% diagonal damping. Both branches start with
