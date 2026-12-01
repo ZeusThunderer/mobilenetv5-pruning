@@ -42,6 +42,25 @@ Run `source scripts/env.sh`, then `.venv/bin/python scripts/pruning_bounded.py -
 to read the latest accepted quality, rolling hour, remaining deadline rate and cumulative calendar rate.
 The cumulative rate charges time since the most recent acceptance and stops its clock at the authorized cutoff.
 
+The ordinary branch removed 701,292 weights across eight cuts and retained 455,840 after defrost.
+It reached the absolute recovery gate at step 915250 with 83.75% endpoint top-1 and 0.68587 CE.
+The three CE increases against its no-cut control were 0.00653, 0.00473 and 0.01160. The allowed
+increase was 0.005 at each check. Top-1 remained within 0.12 percentage points of the control at
+all three checks. The controller rejected this branch. [Direct arm](/mnt/d/efficient-nn-runs/week_moving_production/cycle_331/bounded_base_direct/arm.json) · [Paired holdouts](/mnt/d/efficient-nn-runs/week_moving_production/cycle_331/fast_c331_deadline_bounded_base_direct_pair.json)
+
+Compensated deletion retained 457,163 provisional removals and reached its three-check absolute window after
+2,500 steps. The largest matched CE increase was 0.006406, above the 0.005 limit. Both methods therefore
+returned to the cycle-330 parent with a cap of 38,587 weights and a signed budget of 0.001499966 per cut.
+The first qualification used separate absolute endpoints for the two methods and a shared control evaluated
+at the same steps as each candidate. [Compensated matched holdouts](/mnt/d/efficient-nn-runs/week_moving_production/cycle_331/fast_c331_deadline_bounded_base_compensated_pair.json)
+
+The base dose requested 138,341 weights, but the largest actual direct and compensated cuts were 102,709 and
+108,110. Comparing future proposals to the requested count alone would have admitted a repeat of both failures
+at 120,000 weights and the same spend. A replay against the eight recorded cuts of each method excludes both
+at 120,000 and admits both at the 38,587-weight retry. The controller now records realized ranges on each arm
+and limits a promotion to 1.25 times the passing peak count and signed spend. It recovers those quantities from
+the original arm receipts when it loads an older accepted checkpoint.
+
 ## 2026-11-28 — Depletion of the fixed Adam screen
 
 Cycle 197 spent 0.46% of the available positive signed budget across eight fresh windows. At the fixed ceiling of

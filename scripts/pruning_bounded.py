@@ -37,12 +37,23 @@ METHODS = ("direct", "compensated")
 COMPARE_SECONDS = 7200
 
 
-def smaller_dose(events, previous):
-    observed = [r for r in events if r["pos_n"] > 0 and math.isfinite(r["pos_sum"]) and r["pos_sum"] > 0]
+def cut_measurements(events, dose):
+    observed = [r for r in events if r["pos_n"] > 0 and 0 < r["pos_sum"] < math.inf]
     if not observed:
+        return None
+    counts = [r["pos_n"] for r in observed]
+    spends = [r["pos_sum"] for r in observed]
+    return {"cuts": len(observed), "min_count": min(counts), "peak_count": max(counts),
+            "min_spend": min(spends), "peak_spend": max(spends),
+            "risk_cap": max(r.get("pos_rms_ceiling", dose["risk_cap"]) for r in observed)}
+
+
+def smaller_dose(events, previous):
+    measured = cut_measurements(events, previous)
+    if not measured:
         raise QualityStop("Bounded pruning has no realized positive cut to reduce")
-    return {"target": max(1, min(previous["target"], min(r["pos_n"] for r in observed)) // 2),
-            "budget": min(previous["budget"], min(r["pos_sum"] for r in observed)) / 2,
+    return {"target": max(1, min(previous["target"], measured["min_count"]) // 2),
+            "budget": min(previous["budget"], measured["min_spend"]) / 2,
             "risk_cap": previous["risk_cap"]}
 
 
@@ -123,9 +134,53 @@ def bootstrap(root, state):
     raise ValueError("Bounded rollout needs a measured failed cut and an accepted finite RMS ceiling")
 
 
+def realized_limits(entry):
+    dose, measured = entry["dose"], entry.get("measured")
+    if not measured:
+        return dose
+    return {"target": min(dose["target"], measured["peak_count"]),
+            "budget": min(dose["budget"], measured["peak_spend"]), "risk_cap": min(dose["risk_cap"], measured["risk_cap"])}
+
+
 def eligible_methods(dose, failures):
-    return [method for method in METHODS if not any(
-        entry["method"] == method and all(dose[k] >= entry["dose"][k] for k in dose) for entry in failures)]
+    retired = set()
+    for entry in failures:
+        failed = realized_limits(entry)
+        # A discrete weight leaves a small unspent residual even when the signed budget binds.
+        same_spend = math.isclose(dose["budget"], failed["budget"], rel_tol=1e-4)
+        if (dose["target"] >= failed["target"] and dose["risk_cap"] >= failed["risk_cap"]
+                and (same_spend or dose["budget"] >= failed["budget"])):
+            retired.add(entry["method"])
+    return [method for method in METHODS if method not in retired]
+
+
+def measured_history(root, state, failures):
+    """Recover measurements from the pinned arm receipts of controllers predating measured promotion."""
+    previous = state["deadline_policy"]
+    winner = previous.get("measured")
+    missing = [entry for entry in failures if "measured" not in entry]
+    row = state
+    while row.get("deadline_policy", {}).get("bounded") and (missing or (row is state and winner is None)):
+        work = root / f"cycle_{row['cycle']:03d}"
+        parent = row.get("previous_checkpoint")
+        parent_live = row["live_weights"] + row.get("net_removed", 0)
+        for path in work.glob("bounded_*_*/arm.json"):
+            arm = read(path)
+            if not parent or arm["source"] != parent:
+                continue
+            tier = {"target": arm["target"], "budget": arm["budget_per_cut"], "risk_cap": arm["bounded_cut"]["risk_cap"]}
+            if (row is state and arm["checkpoint"] == row["checkpoint"]
+                    and arm["mode"] == previous["active"] and tier == previous["dose"]):
+                winner = cut_measurements(arm["cuts"], tier)
+            for entry in missing[:]:
+                if (entry["live"], entry["method"], entry["dose"]) == (parent_live, arm["mode"], tier):
+                    entry.update(run=arm["run"], measured=cut_measurements(arm["cuts"], tier))
+                    missing.remove(entry)
+        prior = root / f"cycle_{row['cycle']-1:03d}/accepted.json"
+        if not missing or not prior.is_file():
+            break
+        row = read(prior)
+    return winner
 
 
 def cycle_plan(root, work, state, settings, compute):
@@ -142,11 +197,14 @@ def cycle_plan(root, work, state, settings, compute):
     evidence = {}
     if previous.get("bounded"):
         dose = previous["dose"]
-        failures = [r for r in previous["failures"] if abs(r["live"] - state["live_weights"]) <= .02 * r["live"]]
+        failures = [dict(r) for r in previous["failures"] if abs(r["live"] - state["live_weights"]) <= .02 * r["live"]]
+        measured = measured_history(root, state, failures)
         checked = previous["last_comparison"]
         compare = previous.get("needs_comparison", False) or (pace["stalled"] or alarm > checked) and now - checked >= 3600
         if previous["wins"] >= 2 and not pace["on_pace"]:
-            larger = {"target": min(830640, math.ceil(dose["target"] * 1.25)), "budget": min(.05, dose["budget"] * 1.25),
+            realized = realized_limits({"dose": dose, "measured": measured})
+            larger = {"target": min(830640, math.ceil(realized["target"] * 1.25)),
+                      "budget": min(.05, realized["budget"] * 1.25),
                       "risk_cap": dose["risk_cap"] * (1.25 if previous.get("risk_limited") else 1.)}
             if larger != dose and eligible_methods(larger, failures):
                 dose, compare = larger, True
@@ -286,7 +344,8 @@ def run_cycle(root, work, state, settings, compute):
             if arm["checkpoint"] and (not paired or qualify(root, work, state, settings, compute, arm, time_left)):
                 winners.append(arm)
             else:
-                failures.append({"method": method, "dose": dose, "live": state["live_weights"]})
+                failures.append({"method": method, "dose": dose, "live": state["live_weights"], "run": arm["run"],
+                                 "measured": cut_measurements(arm["cuts"], dose)})
                 misses.extend(arm["cuts"])
             completed.append((method, dose))
         return misses
@@ -341,6 +400,7 @@ def run_cycle(root, work, state, settings, compute):
     if previous.get("active") == chosen["mode"] and previous.get("dose") == dose:
         wins += previous["wins"]
     policy = {"bounded": True, "active": chosen["mode"], "dose": dose, "failures": failures, "wins": 0 if incomplete else wins,
+              "measured": cut_measurements(chosen["cuts"], dose),
               "last_comparison": time.time() if compare else previous["last_comparison"],
               "comparison_complete": compare and not incomplete, "needs_comparison": incomplete,
               "risk_limited": any(c["pos_n"] < dose["target"] and c["pos_sum"] < .99 * dose["budget"] for c in chosen["cuts"]),

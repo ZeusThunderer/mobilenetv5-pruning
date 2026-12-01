@@ -133,6 +133,41 @@ def test_promotion_needs_two_wins_and_retires_failed_doses_across_restart(policy
     assert larger["dose"] == failed
 
 
+def test_promotion_uses_real_cuts_and_recovers_old_receipts(policy, tmp_path):
+    source = str(tmp_path / "source")
+    endpoint = str(tmp_path / "winner/ckpt/step_00005000")
+    now = time.time()
+    accepted = {"target": 1000, "budget": .01, "risk_cap": .001}
+    failed = {"target": 2000, "budget": .02, "risk_cap": .001}
+    old_failure = {"method": "direct", "dose": failed, "live": 201000}
+    win = {"bounded": True, "active": "compensated", "wins": 2, "dose": accepted,
+           "last_comparison": now, "failures": [old_failure]}
+    state = {"cycle": 2, "accepted_at": now - 5, "live_weights": 200000, "net_removed": 1000,
+             "previous_checkpoint": source, "checkpoint": endpoint, "deadline_policy": win}
+    cycle = tmp_path / "cycle_002"; cycle.mkdir()
+    for mode, dose, sizes, budget, cp in [
+        ("direct", failed, [75, 120], .0035, "rejected"),
+        ("compensated", accepted, [80, 100], .003, endpoint),
+    ]:
+        arm = cycle / f"bounded_base_{mode}"; arm.mkdir()
+        policy.record(arm / "arm.json", {"mode": mode, "run": "winner" if cp == endpoint else "other",
+                      "source": source, "target": dose["target"], "budget_per_cut": dose["budget"],
+                      "bounded_cut": {"risk_cap": dose["risk_cap"]}, "checkpoint": cp,
+                      "cuts": [{"pos_n": n, "pos_sum": budget, "pos_rms_ceiling": .001} for n in sizes]})
+    work = tmp_path / "cycle_003"; work.mkdir()
+    settings = {"prunable_weights": 400000}
+    compute = SimpleNamespace(deadline=now + 7200)
+    plan = policy.cycle_plan(tmp_path, work, state, settings, compute)
+    assert plan["compare"] and plan["methods"] == ["compensated"]
+    assert plan["dose"] == {"target": 125, "budget": pytest.approx(.00375), "risk_cap": .001}
+    assert plan["failures"][0]["measured"]["peak_count"] == 120
+    assert plan["failures"][0]["dose"] == failed
+    nearly_identical = {"target": 130, "budget": .00349995, "risk_cap": .001}
+    assert policy.eligible_methods(nearly_identical, plan["failures"]) == ["compensated"]
+    assert policy.eligible_methods({"target": 50, "budget": .0015, "risk_cap": .001}, plan["failures"]) == list(policy.METHODS)
+    assert policy.cycle_plan(tmp_path, work, state, settings, compute) == plan
+
+
 @pytest.mark.parametrize("alarm", [False, True])
 def test_campaign_switches_from_partial_legacy_and_publishes_matched_result_once(policy, tmp_path, monkeypatch, alarm):
     fast = importlib.import_module("fast_pruning")
@@ -216,6 +251,7 @@ def test_campaign_switches_from_partial_legacy_and_publishes_matched_result_once
             fast.campaign(parent, tmp_path, 2, compute=compute)
         saved = policy.read(second / "accepted.json")
         assert saved["deadline_policy"]["bounded"] and saved["deadline_policy"]["comparison_complete"]
+        assert saved["deadline_policy"]["measured"]["peak_count"] == 12
         assert saved["calendar_weights_per_hour"] < saved["accepted_weights_per_hour"]
         assert policy.read(tmp_path / "accepted.json") == state
         monkeypatch.setattr(fast, "record", policy.record)
@@ -291,6 +327,7 @@ def test_failed_promotion_halves_actual_dose_and_restores_qualified_risk(policy,
         if passes:
             result = policy.run_cycle(tmp_path, work, state, settings, compute)
             assert result["comparison_complete"] and result["dose"] == {"target": 35, "budget": .001, "risk_cap": .001}
+            assert [r["measured"]["peak_count"] for r in result["failures"]] == [74, 70]
         else:
             with pytest.raises(policy.QualityStop, match="no qualified branch"):
                 policy.run_cycle(tmp_path, work, state, settings, compute)
