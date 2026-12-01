@@ -7,7 +7,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from fast_pruning import record, run_campaign, unattended_recovery_enabled
+from fast_pruning import compression, record, run_campaign, unattended_recovery_enabled
 from pruning_compute import ComputeBudget
 from pruning_pilot import complete_checkpoint, holdout
 
@@ -95,6 +95,33 @@ def recoverable_quality_stop(root, reason, cursor):
         return False
 
 
+def verified_legacy_control_stop(root, cursor):
+    """Recheck a count-based rejection against the saved control for this exact parent."""
+    from pruning_bounded import read, same_checkpoint_masks
+
+    try:
+        cycle = cursor["cycle"] + 1
+        work = root / f"cycle_{cycle:03d}"
+        if read(work / "bounded_plan.json")["source"] != cursor["checkpoint"]:
+            return False
+        chain = work / "bounded_controls.json"
+        segments = read(chain) if chain.is_file() else []
+        source, start = (segments[-1]["checkpoint"], segments[-1]["end"]) if segments else (cursor["checkpoint"], cursor["step"])
+        for path in work.glob("bounded_*_*/arm.json"):
+            arm = read(path)
+            end = arm["step"]
+            if not arm["checkpoint"] or arm["source"] != cursor["checkpoint"] or end <= start:
+                continue
+            run = root / f"fast_c{cycle:03d}_bounded_control_{start}_{end}"
+            endpoint = run / "ckpt" / f"step_{end:08d}"
+            if ((endpoint / "halt.pt").is_file() and read(run / "config.json")["init"]["ckpt"] == source
+                    and compression(run, end) != cursor["compression"]):
+                return same_checkpoint_masks(Path(cursor["checkpoint"]), endpoint)
+    except (OSError, KeyError, ValueError, TypeError, StopIteration, RuntimeError):
+        return False
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--comparison", type=Path, required=True)
@@ -138,6 +165,8 @@ def main():
         authorized = status == "quality_stop" and (
             requested_control_extension(root, stop, existing) or recoverable_quality_stop(root, stop.get("reason"), existing)
         )
+        if status == "input_error" and config.get("bounded_pruning") and stop.get("reason") == "Shared control changed the parent mask":
+            authorized = verified_legacy_control_stop(root, existing)
         if status == "compute_limit" and deadline is not None:
             authorized = deadline > max(time.time(), stop.get("deadline", 0))
         if not authorized and status in ("quality_stop", "input_error", "compute_limit", "cycle_limit"):

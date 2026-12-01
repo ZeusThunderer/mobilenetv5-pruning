@@ -119,6 +119,16 @@ observed count and signed spend across the failed cuts. A resumed comparison reu
 clock, arm costs, and failure measurements. The two-hour limit includes the originating regular
 quality failure. Existing lower-dose trials resume at their saved dose.
 
+The cycle-340 no-cut control stopped the service at 10:14 Moscow time. Training increased the count of
+nonzero weights from 144,498,618 to 144,499,361. Direct comparison of both saved checkpoints found
+zero changed mask positions and zero changed protection counters across 295,889,472 entries in 283
+tensors. The parent had 8,212 trainable weights equal to zero and the control had 7,469. The old
+identity check used a compression ratio, so this regrowth was sufficient to stop the controller.
+The replacement checks the saved boolean masks position by position and retains actual nonzero counts
+for compression and throughput. Replay of the smaller ordinary branch against that control passed
+all three paired holdouts. Its largest CE increase was 0.003844 and its largest top-1 drop was
+0.30 percentage points. [Control metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c340_bounded_control_929250_931000/metrics.jsonl)
+
 ## 2026-11-28 — Depletion of the fixed Adam screen
 
 Cycle 197 spent 0.46% of the available positive signed budget across eight fresh windows. At the fixed ceiling of

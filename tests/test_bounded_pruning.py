@@ -233,8 +233,9 @@ def test_campaign_switches_from_partial_legacy_and_publishes_matched_result_once
         run = tmp_path / name
         cp = run / "ckpt" / f"step_{step:08d}"
         cp.mkdir(parents=True)
-        for component in ("model", "optimizer", "scheduler", "collector", "halt", "pruner", "defroster"):
+        for component in ("model", "optimizer", "scheduler", "collector", "pruner", "defroster"):
             (cp / f"{component}.pt").write_bytes(b"ok")
+        torch.save({"masks": [torch.tensor([False, True])]}, cp / "halt.pt")
         policy.record(cp / "meta.json", {"step": step, "tracker": {
             fast.RECOVERY_DECISION: {"status": "passed", "offset": -250, "censored": False}}})
         rows = [{"kind": "holdout", "step": s, "loss": .681, "top1": .84} for s in range(step-500, step+1, 250)]
@@ -285,7 +286,8 @@ def test_campaign_switches_from_partial_legacy_and_publishes_matched_result_once
     def control(name, root, source, selection, start, steps, **kwargs):
         calls.append("control")
         assert source == parent and selection is None and steps == 1750
-        return endpoint(name, start + steps, 1.25)
+        # A trainable zero in the fixed mask becomes nonzero during control training.
+        return endpoint(name, start + steps, 1.249)
 
     def interrupt(path, result):
         if path == tmp_path / "accepted.json":
@@ -465,3 +467,41 @@ def test_regular_failure_preserves_an_eligible_alternative_at_the_same_dose(poli
         seconds = 60 if alternative == "fails" else 70
         assert result["comparison_rates_including_shared_cost"]["direct"] == pytest.approx(size * 4 * 3600 / seconds)
     assert result["comparison_complete"]
+
+
+@pytest.mark.parametrize("swapped", [False, True])
+def test_control_checks_saved_mask_positions_and_resumes_only_a_verified_count_stop(policy, tmp_path, monkeypatch, swapped):
+    week = importlib.import_module("pruning_week")
+    root = tmp_path
+    work = root / "cycle_008"
+    work.mkdir()
+    parent = root / "parent"
+    parent.mkdir()
+    mask = torch.tensor([True, False, False])
+    torch.save({"masks": [mask]}, parent / "halt.pt")
+    state = {"cycle": 7, "checkpoint": str(parent), "step": 1000, "compression": 2.}
+    policy.record(work / "bounded_plan.json", {"source": str(parent)})
+    run = root / "fast_c008_bounded_control_1000_2000"
+    endpoint = run / "ckpt/step_00002000"
+    endpoint.mkdir(parents=True)
+    torch.save({"masks": [mask.roll(1) if swapped else mask]}, endpoint / "halt.pt")
+    policy.record(run / "config.json", {"init": {"ckpt": str(parent)}})
+    (run / "metrics.jsonl").write_text(json.dumps({"kind": "sparsity", "step": 2000, "compression": 1.9}) + "\n")
+    directory = work / "bounded_smaller_direct"
+    directory.mkdir()
+    arm = {"source": str(parent), "run": "candidate", "checkpoint": str(root / "candidate/ckpt/step_00002000"), "step": 2000}
+    policy.record(directory / "arm.json", arm)
+    assert week.verified_legacy_control_stop(root, state) is (not swapped)
+    assert not week.verified_legacy_control_stop(root, {**state, "checkpoint": str(root / "elsewhere")})
+    monkeypatch.setattr(policy, "profile_lr", lambda *args: (.001, None))
+    monkeypatch.setattr(policy, "train", lambda *args, **kwargs: endpoint)
+    monkeypatch.setattr(policy, "holdout", lambda *args: {})
+    monkeypatch.setattr(policy, "matched_window", lambda *args: (True, []))
+    if swapped:
+        # Equal realized compression can also hide a swap of two mask positions.
+        (run / "metrics.jsonl").write_text(json.dumps({"kind": "sparsity", "step": 2000, "compression": 2.}) + "\n")
+        with pytest.raises(ValueError, match="pruning-mask positions"):
+            policy.qualify(root, work, state, {}, None, arm, None)
+    else:
+        assert policy.qualify(root, work, state, {}, None, arm, None)
+        assert policy.read(work / "bounded_controls.json")[0]["mask_positions_verified"]

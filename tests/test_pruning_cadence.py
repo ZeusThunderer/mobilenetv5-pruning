@@ -156,7 +156,7 @@ def test_week_rejects_ambiguous_calendar_cutoff(tmp_path, monkeypatch):
     assert not (tmp_path / "compute.json").exists()
 
 
-@pytest.mark.parametrize("resume_only", [False, True, "requested_control_extension", "rejected_pair", "deadline"])
+@pytest.mark.parametrize("resume_only", [False, True, "requested_control_extension", "rejected_pair", "legacy_control", "deadline"])
 def test_week_resume_keeps_later_cursor_and_does_not_reapply_initial_rate_gate(
     tmp_path, monkeypatch, resume_only
 ):
@@ -193,6 +193,10 @@ def test_week_resume_keeps_later_cursor_and_does_not_reapply_initial_rate_gate(
     (root / "settings.json").write_text('{"mode":"moving"}')
     (root / "compute.json").write_text('{"occupied_seconds": 518400}')
     (root / "status.json").write_text('{"state":"running"}')
+    if resume_only == "legacy_control":
+        (root / "settings.json").write_text('{"mode":"moving","bounded_pruning":true}')
+        (root / "status.json").write_text(json.dumps({"state": "input_error", "reason": "Shared control changed the parent mask"}))
+        monkeypatch.setattr(week, "verified_legacy_control_stop", lambda path, state: (path, state) == (root, cursor))
     if resume_only == "deadline":
         (root / "settings.json").write_text('{"mode":"moving","run_until":"2026-12-03T00:00:00+03:00"}')
         (root / "status.json").write_text('{"state":"compute_limit"}')
@@ -258,6 +262,12 @@ def test_week_resume_keeps_later_cursor_and_does_not_reapply_initial_rate_gate(
 
     monkeypatch.setattr(week, "run_campaign", launch)
     assert week.main() == 0
+    if resume_only == "legacy_control":
+        monkeypatch.setattr(week, "verified_legacy_control_stop", lambda *_: False)
+        assert week.main() == 21
+        monkeypatch.setattr(week, "verified_legacy_control_stop", lambda *_: True)
+        (root / "status.json").write_text(json.dumps({"state": "input_error", "reason": "Shared control changed pruning-mask positions"}))
+        assert week.main() == 21
     if resume_only == "requested_control_extension":
         request_path = work / "control_extension_request.json"
         valid = request_path.read_text()

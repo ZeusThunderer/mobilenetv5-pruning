@@ -263,6 +263,18 @@ def control_reference(segments):
     return reference
 
 
+def same_checkpoint_masks(parent, control):
+    """Compare frozen positions. Trainable zeros can regrow under a fixed mask."""
+    import torch
+
+    def masks(checkpoint):
+        return torch.load(checkpoint / "halt.pt", map_location="cpu", weights_only=True, mmap=True)["masks"]
+
+    before, after = masks(parent), masks(control)
+    return bool(before) and len(before) == len(after) and all(
+        a.dtype == b.dtype == torch.bool and torch.equal(a, b) for a, b in zip(before, after, strict=True))
+
+
 def qualify(root, work, state, settings, compute, arm, time_left):
     path = work / f"{arm['run']}_pair.json"
     cached = read(path) if path.is_file() else {}
@@ -291,9 +303,10 @@ def qualify(root, work, state, settings, compute, arm, time_left):
             record(path, {"source": state["checkpoint"], "checkpoint": arm["checkpoint"],
                           "passed": False, "reason": "control_safety_stop"})
             return False
-        if compression(checkpoint.parents[1], end) != state["compression"]:
-            raise ValueError("Shared control changed the parent mask")
-        segments.append({"source": str(source), "checkpoint": str(checkpoint), "end": end})
+        if not same_checkpoint_masks(Path(state["checkpoint"]), checkpoint):
+            raise ValueError("Shared control changed pruning-mask positions")
+        segments.append({"source": str(source), "checkpoint": str(checkpoint), "end": end,
+                         "mask_positions_verified": True, "compression": compression(checkpoint.parents[1], end)})
         record(controls, segments)
     passed, window = matched_window(holdout(Path(arm["checkpoint"]).parents[1]), control_reference(segments), end)
     result = {"source": state["checkpoint"], "checkpoint": arm["checkpoint"], "controls": segments,
