@@ -1,0 +1,10 @@
+[Unit]
+Description=Save the December 2 pruning result after the final checkpoint window
+
+[Timer]
+OnCalendar=2026-12-03 00:03:00 Europe/Moscow
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

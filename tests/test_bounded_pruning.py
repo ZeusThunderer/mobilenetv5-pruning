@@ -50,6 +50,32 @@ def test_status_charges_failed_and_idle_tail_through_the_deadline(policy, tmp_pa
     assert end["remaining_hours"] == 0 and end["required_per_hour"] is None
 
 
+def test_cutoff_report_uses_the_checkpoint_accepted_by_midnight(policy, tmp_path):
+    root = tmp_path
+    rollback = root / "bounded_pruning/rollback"; rollback.mkdir(parents=True)
+    parent = {"cycle": 1, "step": 1750, "accepted_at": 2000, "live_weights": 170000, "compression": 2.,
+              "holdout": {"top1": .842, "loss": .68}, "checkpoint": "best-by-cutoff"}
+    pinned = {**parent, "cycle": 0, "accepted_at": 1000, "live_weights": 180000}
+    policy.record(rollback / "accepted.json", pinned)
+    cycle = root / "cycle_001"; cycle.mkdir()
+    policy.record(cycle / "accepted.json", parent)
+    policy.record(root / "accepted.json", {**parent, "cycle": 2, "step": 3500, "accepted_at": 8200,
+                                          "checkpoint": "after-cutoff", "live_weights": 160000})
+    policy.record(root / "status.json", {"state": "compute_limit", "deadline": 8000})
+    policy.record(root / "settings.json", {"prunable_weights": 340000})
+    with pytest.raises(ValueError, match="cutoff"):
+        policy.save_cutoff_report(root, 7999)
+    report = root / "bounded_pruning/deadline_report.json"
+    assert not report.exists()
+    assert policy.save_cutoff_report(root, 8300) == report
+    saved = policy.read(report)
+    assert saved["cycle"] == 1 and saved["checkpoint"] == parent["checkpoint"]
+    assert saved["as_of"] == 8000 and saved["rollout"]["calendar_weights_per_hour"] == pytest.approx(10000 * 3600 / 7000)
+    assert saved["rollout"]["seconds_since_acceptance"] == 6000
+    policy.save_cutoff_report(root, 8500)
+    assert policy.read(report) == saved
+
+
 def tiny_state():
     model = nn.Sequential(nn.Linear(4, 2, bias=False))
     with torch.no_grad():

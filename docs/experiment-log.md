@@ -43,6 +43,9 @@ cycle-282 RMS ceiling. The candidate then entered its moving-mask and holdout re
 Run `source scripts/env.sh`, then `.venv/bin/python scripts/pruning_bounded.py --status /mnt/d/efficient-nn-runs/week_moving_production`
 to read the latest accepted quality, rolling hour, remaining deadline rate and cumulative calendar rate.
 The cumulative rate charges time since the most recent acceptance and stops its clock at the authorized cutoff.
+The user service `efficient-nn-bounded-cutoff.timer` schedules a CPU-only snapshot at 00:03 Moscow time on
+December 3. It saves `bounded_pruning/deadline_report.json` in the campaign directory using the last checkpoint
+accepted by midnight and the full interval through midnight, including an idle tail if training stopped early.
 
 The ordinary branch removed 701,292 weights across eight cuts and retained 455,840 after defrost.
 It reached the absolute recovery gate at step 915250 with 83.75% endpoint top-1 and 0.68587 CE.

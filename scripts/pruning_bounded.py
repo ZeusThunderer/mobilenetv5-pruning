@@ -2,6 +2,7 @@
 import argparse
 import json
 import math
+import tempfile
 import time
 from pathlib import Path
 
@@ -98,6 +99,11 @@ def campaign_status(root, now):
     deadline = status["deadline"]
     total = read(root / "settings.json")["prunable_weights"]
     at = min(now, deadline)
+    while state["accepted_at"] > at:
+        prior = root / f"cycle_{state['cycle']-1:03d}/accepted.json"
+        if not prior.is_file():
+            raise ValueError("No recorded acceptance before the requested reporting time")
+        state = read(prior)
     remaining = max(0., deadline - at) / 3600
     needed = max(0, state["live_weights"] - total // 20)
     hour = hour_at(root, state, total, deadline, at)
@@ -107,6 +113,18 @@ def campaign_status(root, now):
             "remaining_net_removals": needed, "remaining_hours": remaining,
             "required_per_hour": needed / remaining if remaining else None, "last_hour_net": hour["net"],
             "rollout": rollout_progress(root, state, at)}
+
+
+def save_cutoff_report(root, now):
+    status = campaign_status(root, now)
+    if status["remaining_hours"] > 0:
+        raise ValueError("The campaign cutoff has not arrived")
+    path = root / "bounded_pruning/deadline_report.json"
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        staged = Path(directory) / path.name
+        staged.write_text(json.dumps(status, indent=2))
+        staged.replace(path)
+    return path
 
 
 def bootstrap(root, state):
@@ -424,6 +442,11 @@ def run_cycle(root, work, state, settings, compute):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Read accepted quality and calendar throughput through the campaign cutoff")
-    parser.add_argument("--status", metavar="CAMPAIGN_ROOT", type=Path, required=True)
+    output = parser.add_mutually_exclusive_group(required=True)
+    output.add_argument("--status", metavar="CAMPAIGN_ROOT", type=Path)
+    output.add_argument("--save-cutoff", metavar="CAMPAIGN_ROOT", type=Path)
     args = parser.parse_args()
-    print(json.dumps(campaign_status(args.status, time.time()), indent=2))
+    if args.save_cutoff is not None:
+        print(save_cutoff_report(args.save_cutoff, time.time()))
+    else:
+        print(json.dumps(campaign_status(args.status, time.time()), indent=2))
