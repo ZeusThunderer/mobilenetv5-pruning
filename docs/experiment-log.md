@@ -97,6 +97,15 @@ failure and tested only ordinary deletion at 60,293 in cycle 335. Its worst matc
 and largest top-1 drop was 0.06 percentage points. Cycle 336 finished at 2.03322× and cycle 337 proposed
 75,367 weights per cut. [Six-cycle quality and throughput](../report.md#december-1-deadline-campaign) · [Next frozen plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_337/bounded_plan.json)
 
+At 09:22:28 Moscow time the replacement had run for the same 24,540.326 seconds as cycles 316–327.
+It had accepted 2,312,316 net removals from the cycle-330 parent, compared with 4,012 in the old interval.
+The hourly alarm fired during a live shared-mask comparison. Cycle 339 published 20.8 seconds beyond the
+comparison cutoff and is excluded from that count. Its base cut of 94,209 missed the paired CE limit
+at +0.006720 and +0.005269. The retry halved the realized count and spend to 47,104 and 0.001830973.
+Both methods retained 244,944 net and passed three paired holdouts. Compensation took 1,081.2 seconds
+and ordinary deletion took 1,129.8 seconds. Cycle 340 selected compensation for routine recovery.
+[Equal-duration replay](../runs/diag/bounded_equal_stall_window_20261201.json) · [Cycle 339 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_339/accepted.json) · [Cycle 340 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_340/bounded_plan.json)
+
 ## 2026-11-28 — Depletion of the fixed Adam screen
 
 Cycle 197 spent 0.46% of the available positive signed budget across eight fresh windows. At the fixed ceiling of

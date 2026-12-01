@@ -38,6 +38,18 @@ Cycle 336 reached **2.03322×**, 83.77% holdout top-1 and 0.67864 CE. The six-cy
 accepted removals/hour**. Reaching 20× required 3,195,752/hour at this checkpoint. Cycle 337 raised the
 cap to 75,367 for another paired qualification. [Cycle 336 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_336/accepted.json) · [Cycle 333 compensation](/mnt/d/efficient-nn-runs/week_moving_production/cycle_333/fast_c333_deadline_bounded_base_compensated_pair.json) · [Cycle 335 matched holdouts](/mnt/d/efficient-nn-runs/week_moving_production/cycle_335/fast_c335_deadline_bounded_base_direct_pair.json)
 
+The old stall lasted exactly 24,540.326 seconds, from the acceptance of cycle 315 to cycle 327.
+Over the same duration from cycle 330, the replacement removed **2,312,316 net weights versus 4,012**
+or **339,211 versus 589 per calendar hour**. The comparison includes 77.5 minutes after the last new
+acceptance. At 09:15 the running controller recorded zero accepted removals in the trailing hour while
+the reduced-dose comparison was still on the GPU. [Equal-duration audit](runs/diag/bounded_equal_stall_window_20261201.json) · [Recorded hourly alarm](runs/diag/bounded_c339_no_acceptance_alarm_20261201.json)
+
+Cycle 339 published 20.8 seconds after that audit window. The proposed 94,209-weight cut exceeded the
+paired CE allowance at two checks. Both methods passed at 47,104 and removed 244,944 weights net.
+Compensation finished 48.7 seconds sooner and became the production method. The accepted model reached
+**2.04770× and 83.86% holdout top-1**. The nine-cycle average was **374,826 net/hour**, against
+3,358,492/hour required for 20×. [Cycle 339 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_339/accepted.json) · [Rejected candidate](/mnt/d/efficient-nn-runs/week_moving_production/cycle_339/fast_c339_deadline_bounded_base_direct_pair.json) · [Qualified compensation](/mnt/d/efficient-nn-runs/week_moving_production/cycle_339/fast_c339_deadline_bounded_smaller_compensated_pair.json)
+
 ## November 28 adaptive pruning
 
 Cycles 203–214 retained **8,180,854 weights in 3.89 calendar hours**, including the initial paired-control
