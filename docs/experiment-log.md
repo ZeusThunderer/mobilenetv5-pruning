@@ -129,6 +129,13 @@ for compression and throughput. Replay of the smaller ordinary branch against th
 all three paired holdouts. Its largest CE increase was 0.003844 and its largest top-1 drop was
 0.30 percentage points. [Control metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c340_bounded_control_929250_931000/metrics.jsonl)
 
+The service restarted at 10:23 and verified the saved control before resuming the compensated branch.
+Both methods applied the same first 23,552 victims with signed spend 0.000597992 at step 929250.
+At step 930000 the no-cut control had 0.674437 CE, smaller ordinary deletion had 0.676354 and smaller
+compensation had 0.676281. Both smaller branches passed the three paired holdouts at the endpoint.
+Cycle 340 accepted the ordinary checkpoint at 10:43 with 122,472 net, 2.04943× and 83.74% top-1.
+The 81.07 minutes between acceptances include the repair and yielded 90,642/hour. [Mask digests](../runs/diag/bounded_c340_control_masks_20261201.json) · [Matched compensation](/mnt/d/efficient-nn-runs/week_moving_production/cycle_340/fast_c340_deadline_bounded_smaller_compensated_pair.json)
+
 ## 2026-11-28 — Depletion of the fixed Adam screen
 
 Cycle 197 spent 0.46% of the available positive signed budget across eight fresh windows. At the fixed ceiling of

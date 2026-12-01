@@ -50,6 +50,20 @@ Compensation finished 48.7 seconds sooner and became the production method. The 
 **2.04770× and 83.86% holdout top-1**. The nine-cycle average was **374,826 net/hour**, against
 3,358,492/hour required for 20×. [Cycle 339 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_339/accepted.json) · [Rejected candidate](/mnt/d/efficient-nn-runs/week_moving_production/cycle_339/fast_c339_deadline_bounded_base_direct_pair.json) · [Qualified compensation](/mnt/d/efficient-nn-runs/week_moving_production/cycle_339/fast_c339_deadline_bounded_smaller_compensated_pair.json)
 
+Cycle 340 exposed two causes of delay. After a compensated cut hit 0.73668 CE, the controller halved
+the ordinary cut as well. The failure ledger still permitted ordinary deletion at 47,104. Future
+regular failures now trigger a paired test of any eligible alternative at the original size.
+The reduced-dose no-cut control then stopped the service when 743 trainable zeros regrew. Both saved
+checkpoints had identical masks and protection counters over all 295,889,472 entries. The controller
+now checks the mask tensors directly. [Saved mask comparison](runs/diag/bounded_c340_control_masks_20261201.json) · [Control receipt](/mnt/d/efficient-nn-runs/week_moving_production/cycle_340/bounded_controls.json)
+
+The service resumed at 10:23 Moscow time and reused the completed ordinary branch and control. Both
+23,552-weight branches passed their three paired checks. Ordinary deletion retained 122,472 weights
+and compensation retained 117,315. Cycle 340 accepted the ordinary model at **2.04943×, 83.74% holdout
+top-1 and 0.67309 CE**. From cycle 330, the ten cycles delivered **2,679,732 net in 8.174 calendar
+hours**, or **327,848/hour** including the stop and repair. The required rate at acceptance was
+**3,476,967/hour**. [Cycle 340 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_340/accepted.json)
+
 ## November 28 adaptive pruning
 
 Cycles 203–214 retained **8,180,854 weights in 3.89 calendar hours**, including the initial paired-control
