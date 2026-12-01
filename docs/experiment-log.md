@@ -16,6 +16,25 @@ The experimental method keeps a survivor in each occupied input block, selects d
 fresh FP32 signed training gradients, and fits eligible survivors against the block's activation
 Gram matrix. It uses the same absolute gates and three matched holdouts for qualification.
 
+The service switched at the complete cycle-367 checkpoint at 01:53 Moscow time. The preceding
+policy had accepted 182,512 net removals at that cycle. Its 2.09669× parent and all eight checkpoint
+components were pinned for the 48-hour run. The new policy froze 219,884 weights per cut with signed
+budget 0.01696706. The first calibration admitted 7,010,250 positive candidates under the finite
+RMS cap and applied all 219,884 selected victims. Across eight cuts the branch removed 1,759,072
+weights and returned 615,672, leaving **1,143,400 accepted net removals**. The first holdout measured
+84.02% top-1 and 0.66957 CE. The three acceptance checks averaged 0.67886 CE, with at least 83.74%
+top-1 and at most 0.68749 CE. Its largest paired CE increase was 0.001632 and its largest paired
+top-1 drop was 0.37 percentage points. The saved no-cut mask matched the parent exactly.
+[Cycle 368 paired checks](/mnt/d/efficient-nn-runs/week_moving_production/cycle_368/fast_c368_deadline_bounded_base_block_pair.json)
+
+Cycle 368 published at **02:32:45 Moscow time**, at **2.11382×, 83.79% top-1 and 0.67152 CE**.
+The branch produced 3.687M net removals per occupied hour. Including the same-parent control,
+calibration and service boundary, it produced **1.729M per calendar hour**, against **2.661M/hour**
+required at acceptance. The controller started cycle 369's 274,855-weight challenger from the newly
+accepted parent, with a frozen fallback at the qualified 219,884. One qualification establishes the
+result at this parent. The following cycles measure whether that rate holds as density changes.
+[Acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_368/accepted.json) · [Next trial and fallback](/mnt/d/efficient-nn-runs/week_moving_production/cycle_369/bounded_plan.json)
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

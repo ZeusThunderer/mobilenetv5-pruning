@@ -6,8 +6,10 @@
 - [x] Schedule a larger block-reconstruction challenger from the latest accepted model. Preserve the
   qualified recipe as the fallback when the larger trial fails. Require the existing paired holdouts
   before promoting a challenger. Leave healthy routine work running while the hourly pace is low.
-- [ ] Observe a complete production qualification and record its realized signed dose, paired quality
-  and net removals per calendar hour.
+- [x] Observe a complete production qualification and record its realized signed dose, paired quality
+  and net removals per calendar hour. Cycle 368 accepted 1,143,400 net removals at 1.729M/hour and
+  passed all three paired checks. [Experiment log](../experiment-log.md#2026-12-02--test-cuts-sized-for-the-48-hour-target)
+- [ ] Observe a repeat of the qualified dose or a larger passing trial, with the new accepted rate.
 - [ ] Verify a complete accepted checkpoint at or below 14,794,473 nonzero conv and linear weights
   by December 4 at 01:35:45 Moscow time.
 
