@@ -93,27 +93,39 @@ def watch(root, total, deadline):
     record(path, {**snapshot, "accepted_cycle": state["cycle"]})
 
 
-def campaign_status(root, now):
-    """Include every calendar second after the last acceptance, even if a trial or the service stopped."""
-    status = read(root / "status.json")
-    state = read(root / "accepted.json")
-    deadline = status["deadline"]
-    total = read(root / "settings.json")["prunable_weights"]
-    at = min(now, deadline)
+def accepted_by(root, state, at):
     while state["accepted_at"] > at:
         prior = root / f"cycle_{state['cycle']-1:03d}/accepted.json"
         if not prior.is_file():
             raise ValueError("No recorded acceptance before the requested reporting time")
         state = read(prior)
+    return state
+
+
+def campaign_status(root, now):
+    """Include every calendar second after the last acceptance, even if a trial or the service stopped."""
+    status = read(root / "status.json")
+    settings = read(root / "settings.json")
+    deadline, total = status["deadline"], settings["prunable_weights"]
+    at = min(now, deadline)
+    state = accepted_by(root, read(root / "accepted.json"), at)
     remaining = max(0., deadline - at) / 3600
     needed = max(0, state["live_weights"] - total // 20)
     hour = hour_at(root, state, total, deadline, at)
-    return {"as_of": at, "state": status["state"], "reason": status.get("reason"),
+    result = {"as_of": at, "state": status["state"], "reason": status.get("reason"),
             "cycle": state["cycle"], "step": state["step"], "checkpoint": state["checkpoint"],
             "compression": state["compression"], "holdout": state["holdout"], "live_weights": state["live_weights"],
             "remaining_net_removals": needed, "remaining_hours": remaining,
             "required_per_hour": needed / remaining if remaining else None, "last_hour_net": hour["net"],
             "rollout": rollout_progress(root, state, at)}
+    started = settings.get("goal_started_at")
+    if started is not None and started <= at:
+        parent = accepted_by(root, state, started)
+        net, seconds = parent["live_weights"] - state["live_weights"], at - started
+        result["goal_window"] = {"started_at": started, "first_parent_cycle": parent["cycle"], "net": net,
+                                 "calendar_seconds": seconds, "calendar_weights_per_hour": net * 3600 / seconds if seconds else 0.,
+                                 "target_live_weights": total // 20, "target_achieved": needed == 0}
+    return result
 
 
 def save_cutoff_report(root, now):

@@ -57,12 +57,14 @@ def test_cutoff_report_uses_the_checkpoint_accepted_by_midnight(policy, tmp_path
               "holdout": {"top1": .842, "loss": .68}, "checkpoint": "best-by-cutoff"}
     pinned = {**parent, "cycle": 0, "accepted_at": 1000, "live_weights": 180000}
     policy.record(rollback / "accepted.json", pinned)
+    cycle_zero = root / "cycle_000"; cycle_zero.mkdir()
+    policy.record(cycle_zero / "accepted.json", pinned)
     cycle = root / "cycle_001"; cycle.mkdir()
     policy.record(cycle / "accepted.json", parent)
     policy.record(root / "accepted.json", {**parent, "cycle": 2, "step": 3500, "accepted_at": 8200,
                                           "checkpoint": "after-cutoff", "live_weights": 160000})
     policy.record(root / "status.json", {"state": "compute_limit", "deadline": 8000})
-    policy.record(root / "settings.json", {"prunable_weights": 340000})
+    policy.record(root / "settings.json", {"prunable_weights": 340000, "goal_started_at": 1500})
     with pytest.raises(ValueError, match="cutoff"):
         policy.save_cutoff_report(root, 7999)
     report = root / "bounded_pruning/deadline_report.json"
@@ -72,6 +74,9 @@ def test_cutoff_report_uses_the_checkpoint_accepted_by_midnight(policy, tmp_path
     assert saved["cycle"] == 1 and saved["checkpoint"] == parent["checkpoint"]
     assert saved["as_of"] == 8000 and saved["rollout"]["calendar_weights_per_hour"] == pytest.approx(10000 * 3600 / 7000)
     assert saved["rollout"]["seconds_since_acceptance"] == 6000
+    assert saved["goal_window"] == {"started_at": 1500, "first_parent_cycle": 0, "net": 10000,
+                                    "calendar_seconds": 6500, "calendar_weights_per_hour": pytest.approx(10000 * 3600 / 6500),
+                                    "target_live_weights": 17000, "target_achieved": False}
     policy.save_cutoff_report(root, 8500)
     assert policy.read(report) == saved
 
