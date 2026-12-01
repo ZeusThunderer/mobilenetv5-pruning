@@ -90,6 +90,13 @@ control chain. The interrupted startup had no training records. Cycle 332 applie
 victims from the accepted model at step 915250, with signed spend 0.0014999581.
 [Acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_331/accepted.json) · [Ordinary comparison](/mnt/d/efficient-nn-runs/week_moving_production/cycle_331/fast_c331_deadline_bounded_smaller_direct_pair.json) · [Compensated comparison](/mnt/d/efficient-nn-runs/week_moving_production/cycle_331/fast_c331_deadline_bounded_smaller_compensated_pair.json) · [Next cycle calibration](/mnt/d/efficient-nn-runs/week_moving_production/cycle_332/bounded_base/calibration.json)
 
+Cycles 331–336 delivered 1,528,492 accepted net removals over 4.534 calendar hours. Successive two-cycle
+windows averaged 177,549, 388,719 and 635,281/hour. In cycle 333 the 48,234-weight ordinary method passed
+all three paired checks and compensation exceeded the CE limit at one check. The controller retained that
+failure and tested only ordinary deletion at 60,293 in cycle 335. Its worst matched CE increase was 0.00360
+and largest top-1 drop was 0.06 percentage points. Cycle 336 finished at 2.03322× and cycle 337 proposed
+75,367 weights per cut. [Six-cycle quality and throughput](../report.md#december-1-deadline-campaign) · [Next frozen plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_337/bounded_plan.json)
+
 ## 2026-11-28 — Depletion of the fixed Adam screen
 
 Cycle 197 spent 0.46% of the available positive signed budget across eight fresh windows. At the fixed ceiling of

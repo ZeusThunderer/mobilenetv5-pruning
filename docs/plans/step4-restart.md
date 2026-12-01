@@ -8,6 +8,8 @@
 - [x] Qualify ordinary and compensated cuts on the same live parent and record all four paired outcomes.
   At cycle 331 both reduced candidates passed with 200,656 net removals. The complete comparison
   delivered 104,351 per calendar hour and cycle 332 started from the winning ordinary checkpoint.
+- [x] Observe two automatic size increases and retirement of a failed method on the production card.
+  The first six accepted cycles delivered 337,121 net/hour over 4.534 calendar hours.
 - [ ] Measure accepted removals per calendar hour through the Moscow cutoff. [December 1 experiments](../experiment-log.md#2026-12-01--why-the-deadline-controller-stalled-at-2012)
 
 - [x] Measure recent accepted removals per occupied hour, verify the rollback

@@ -22,6 +22,22 @@ accepted at **2.01484× compression, 83.87% holdout top-1 and 0.67657 CE**. From
 the complete comparison took 1.923 calendar hours and delivered **104,351 accepted removals/hour**.
 Reaching 20× required **3.035M/hour** at acceptance. [Accepted checkpoint and rate](/mnt/d/efficient-nn-runs/week_moving_production/cycle_331/accepted.json) · [Compensated measurements](/mnt/d/efficient-nn-runs/week_moving_production/cycle_331/fast_c331_deadline_bounded_smaller_compensated_pair.json)
 
+By 07:05 Moscow time, six consecutive cycles had removed **1,528,492 weights net in 4.534 calendar hours**.
+The controller increased the per-cut cap twice after two passing cycles. The 48,234-weight compensated trial
+missed a matched CE check by 0.00081. The next increase tested ordinary deletion alone and passed all three
+matched checks. The rates below include all calibration, qualification, checkpointing and failed work.
+
+| Accepted cycles | Per-cut cap | Net weights removed | Calendar hours | Net removals/hour | Lowest acceptance top-1 |
+|---|---:|---:|---:|---:|---:|
+| 331–332 | 38,587 | 401,312 | 2.260 | 177,549 | 83.74% |
+| 333–334 | 48,234 | 500,140 | 1.287 | 388,719 | 83.72% |
+| 335–336 | 60,293 | 627,040 | 0.987 | 635,281 | 83.77% |
+
+Across all 18 acceptance checks, peak CE was 0.68537 and the highest three-check mean was 0.67767.
+Cycle 336 reached **2.03322×**, 83.77% holdout top-1 and 0.67864 CE. The six-cycle average was **337,121
+accepted removals/hour**. Reaching 20× required 3,195,752/hour at this checkpoint. Cycle 337 raised the
+cap to 75,367 for another paired qualification. [Cycle 336 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_336/accepted.json) · [Cycle 333 compensation](/mnt/d/efficient-nn-runs/week_moving_production/cycle_333/fast_c333_deadline_bounded_base_compensated_pair.json) · [Cycle 335 matched holdouts](/mnt/d/efficient-nn-runs/week_moving_production/cycle_335/fast_c335_deadline_bounded_base_direct_pair.json)
+
 ## November 28 adaptive pruning
 
 Cycles 203–214 retained **8,180,854 weights in 3.89 calendar hours**, including the initial paired-control
