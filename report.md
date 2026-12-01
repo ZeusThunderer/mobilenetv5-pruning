@@ -1,4 +1,26 @@
-# MobileNetV5 pruning decision report · 20–28 November 2026
+# MobileNetV5 pruning decision report · 20 November–1 December 2026
+
+## December 1 deadline campaign
+
+Cycles 316–327 removed 4,012 net weights in 6.817 hours, or 589 per calendar hour. In cycle 328 the
+nominal half-size retry removed more weights across its first five cuts than the full trial. The old
+controller counted the requested mask size when reducing a failed trial and accepted a fallback that
+removed just 251 weights. The replacement uses the observed count and signed spend for each cut, keeps
+a finite risk ceiling, and checks accepted progress every minute against the available calendar time.
+[Failure replay and controller decisions](docs/experiment-log.md#2026-12-01--why-the-deadline-controller-stalled-at-2012)
+
+The local RTX 5070 Ti started the comparison from cycle 330 at **2.01209× compression and 84.36%
+holdout top-1**. The first 77,174 victims were identical for ordinary and activation-compensated
+deletion. Both branches exceeded the paired loss limit. The reduced ordinary branch passed at 38,587
+weights per cut and retained 200,656 net after defrost. Across its three matched checks, its largest
+CE increase was 0.00230 and its largest top-1 drop was 0.09 percentage points. The permitted increases
+and drops were 0.005 CE and 0.50 percentage points. [Ordinary reduced-dose measurements](/mnt/d/efficient-nn-runs/week_moving_production/cycle_331/fast_c331_deadline_bounded_smaller_direct_pair.json)
+
+Reduced compensated deletion retained the same 200,656 weights and beat the no-cut control's CE at all
+three checks. Ordinary deletion finished 25.1 seconds sooner and won on throughput. Cycle 331 was
+accepted at **2.01484× compression, 83.87% holdout top-1 and 0.67657 CE**. From the pinned parent,
+the complete comparison took 1.923 calendar hours and delivered **104,351 accepted removals/hour**.
+Reaching 20× required **3.035M/hour** at acceptance. [Accepted checkpoint and rate](/mnt/d/efficient-nn-runs/week_moving_production/cycle_331/accepted.json) · [Compensated measurements](/mnt/d/efficient-nn-runs/week_moving_production/cycle_331/fast_c331_deadline_bounded_smaller_compensated_pair.json)
 
 ## November 28 adaptive pruning
 

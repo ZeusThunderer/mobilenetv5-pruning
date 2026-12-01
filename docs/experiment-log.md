@@ -68,6 +68,25 @@ CE was 0.674270 and the repeat was 0.673667. All candidate comparisons now use t
 at each shared step. Replaying both base qualification windows against that reference confirms both rejections.
 [Original control](/mnt/d/efficient-nn-runs/week_moving_production/fast_c331_bounded_control_913500_915250/metrics.jsonl) · [Control extension](/mnt/d/efficient-nn-runs/week_moving_production/fast_c331_bounded_control_915250_916000/metrics.jsonl)
 
+Cycle 331 completed at 04:28:50 Moscow time. The reduced methods used the same first 38,587 victims, each
+applied eight cuts of 38,587, and each retained 200,656 weights after defrost. Both passed all three
+absolute and paired checks. Ordinary deletion took 1,186.4 seconds and compensation took 1,211.5 seconds.
+Compensation had lower loss than the no-cut control at each check. Under the declared throughput rule
+ordinary deletion won and its eight-component checkpoint became the accepted parent for cycle 332.
+
+| Reduced method | CE difference at the three matched checks | Lowest top-1 | Endpoint top-1 |
+|---|---|---:|---:|
+| Ordinary | +0.00134, +0.00196, +0.00230 | 83.76% | 83.87% |
+| Compensated | −0.00597, −0.00243, −0.00039 | 83.78% | 83.78% |
+
+Compression increased from 2.01209× to 2.01484×. The complete comparison occupied 6,854 seconds of the
+7,200-second allowance. The 6,922 seconds between acceptances include the deployment boundary and yielded
+104,351 accepted removals per calendar hour. Reaching 20× required 3,034,526/hour at acceptance. The
+live service reloaded at the completed ordinary endpoint and reused its saved result, original clock and
+control chain. The interrupted startup had no training records. Cycle 332 applied 38,587 newly calibrated
+victims from the accepted model at step 915250, with signed spend 0.0014999581.
+[Acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_331/accepted.json) · [Ordinary comparison](/mnt/d/efficient-nn-runs/week_moving_production/cycle_331/fast_c331_deadline_bounded_smaller_direct_pair.json) · [Compensated comparison](/mnt/d/efficient-nn-runs/week_moving_production/cycle_331/fast_c331_deadline_bounded_smaller_compensated_pair.json) · [Next cycle calibration](/mnt/d/efficient-nn-runs/week_moving_production/cycle_332/bounded_base/calibration.json)
+
 ## 2026-11-28 — Depletion of the fixed Adam screen
 
 Cycle 197 spent 0.46% of the available positive signed budget across eight fresh windows. At the fixed ceiling of

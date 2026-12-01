@@ -5,7 +5,9 @@
 - [x] Replay the 2.012× stall, verify that reductions cap actual signed spend and count, preserve the parent
   across a restart and exercise an hourly alarm while the worker has no new acceptance.
 - [x] Pin cycle 330 and deploy the replacement to the local 5070 Ti at its accepted checkpoint boundary.
-- [ ] Qualify ordinary and compensated cuts on the same live parent and record all paired outcomes.
+- [x] Qualify ordinary and compensated cuts on the same live parent and record all four paired outcomes.
+  At cycle 331 both reduced candidates passed with 200,656 net removals. The complete comparison
+  delivered 104,351 per calendar hour and cycle 332 started from the winning ordinary checkpoint.
 - [ ] Measure accepted removals per calendar hour through the Moscow cutoff. [December 1 experiments](../experiment-log.md#2026-12-01--why-the-deadline-controller-stalled-at-2012)
 
 - [x] Measure recent accepted removals per occupied hour, verify the rollback
