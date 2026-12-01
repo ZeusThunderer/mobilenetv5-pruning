@@ -106,6 +106,19 @@ Both methods retained 244,944 net and passed three paired holdouts. Compensation
 and ordinary deletion took 1,129.8 seconds. Cycle 340 selected compensation for routine recovery.
 [Equal-duration replay](../runs/diag/bounded_equal_stall_window_20261201.json) · [Cycle 339 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_339/accepted.json) · [Cycle 340 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_340/bounded_plan.json)
 
+Cycle 340's regular compensated branch hit the hard stop at step 930000 with holdout CE 0.73668 and
+82.94% top-1 after six cuts of 47,104. The controller saved the failed checkpoint and halved the dose
+for both methods. Replaying its failure ledger at that parent shows that ordinary deletion still
+qualified for a trial at 47,104. Its previous pass at that size was on the cycle-338 parent. The
+cycle-340 transition had already frozen the 23,552-weight retry when this was found.
+[Rejected arm](/mnt/d/efficient-nn-runs/week_moving_production/cycle_340/bounded_regular_compensated/arm.json) · [Frozen retry](/mnt/d/efficient-nn-runs/week_moving_production/cycle_340/bounded_transition.json)
+
+The corrected recovery path gives an eligible alternative the original frozen victims and requires
+all three paired holdouts. If neither method qualifies, the single smaller trial uses half the lowest
+observed count and signed spend across the failed cuts. A resumed comparison reuses the original
+clock, arm costs, and failure measurements. The two-hour limit includes the originating regular
+quality failure. Existing lower-dose trials resume at their saved dose.
+
 ## 2026-11-28 — Depletion of the fixed Adam screen
 
 Cycle 197 spent 0.46% of the available positive signed budget across eight fresh windows. At the fixed ceiling of

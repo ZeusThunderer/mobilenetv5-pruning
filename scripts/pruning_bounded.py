@@ -335,10 +335,12 @@ def run_cycle(root, work, state, settings, compute):
     completed, costs = [], {}
     transition = work / "bounded_transition.json"
 
-    def request_comparison(cause, next_dose):
+    def request_comparison(cause, *, failed_cuts=None):
         if not transition.exists():
-            record(transition, {"source": state["checkpoint"], "cause": cause, "dose": next_dose,
-                                "failures": failures, "stamp": meter_stamp(compute, compute.checkpoint())})
+            checkpoint = meter_stamp(compute, compute.checkpoint())
+            record(transition, {"source": state["checkpoint"], "cause": cause, "dose": dose,
+                                "failed_cuts": failed_cuts or [], "failures": failures, "arm_seconds": costs,
+                                "stamp": stamp if failed_cuts is not None else checkpoint})
 
     def check_alarm():
         if transition.exists():
@@ -350,11 +352,13 @@ def run_cycle(root, work, state, settings, compute):
         path = root / "bounded_pace.json"
         latched = path.is_file() and read(path)["last_alarm"] > previous["last_comparison"]
         if snapshot["stalled"] or latched:
-            request_comparison("hourly_pace", dose)
+            request_comparison("hourly_pace")
             return True
         return False
 
     def run_round(label, pack_label, paired, *, monitor=False):
+        if not methods:
+            return []
         directory = work / f"bounded_{pack_label}"
         directory.mkdir(exist_ok=True)
         shared = prepare_pack(root, directory, state["checkpoint"], dose, compute, time_left)
@@ -390,25 +394,40 @@ def run_cycle(root, work, state, settings, compute):
         try:
             misses = run_round("regular", "base", False, monitor=True)
             if not winners:
-                request_comparison("quality", reduced(misses))
+                request_comparison("regular_quality", failed_cuts=misses)
             elif check_alarm():
                 winners.clear()
         except (PaceInterrupt, TrialTimeLimit) as exc:
-            request_comparison(str(exc), dose)
+            request_comparison(str(exc))
 
     first_label, first_pack = "base", "base"
+    prior_misses = []
     if transition.exists():
         recovery = read(transition)
         if recovery["source"] != state["checkpoint"]:
             raise ValueError("Pace comparison belongs to a different parent")
         stamp, dose, failures = recovery["stamp"], recovery["dose"], list(recovery["failures"])
-        first_label, first_pack = ("smaller", "smaller") if recovery["cause"] == "quality" else ("alarm", "base")
+        prior_misses = recovery.get("failed_cuts", [])
+        if recovery["cause"] == "quality":
+            # Older controllers already froze a reduced dose when a regular arm failed.
+            first_label, first_pack = "smaller", "smaller"
+        elif recovery["cause"] != "regular_quality":
+            first_label = "alarm"
+        if "arm_seconds" in recovery:
+            costs.update(recovery["arm_seconds"])
+        else:
+            receipt = work / f"bounded_regular_{previous['active']}/arm.json"
+            if receipt.is_file():
+                arm = read(receipt)
+                if (arm["source"], arm["mode"]) != (state["checkpoint"], previous["active"]):
+                    raise ValueError("Saved regular arm belongs to a different parent or method")
+                costs[arm["run"]] = arm["seconds"]
         compare, methods = True, eligible_methods(dose, failures)
         winners.clear()
         completed.clear()
     try:
         if compare:
-            misses = run_round(first_label, first_pack, True)
+            misses = prior_misses + run_round(first_label, first_pack, True)
             if not winners and first_label != "smaller" and misses:
                 dose = reduced(misses)
                 methods = eligible_methods(dose, failures)

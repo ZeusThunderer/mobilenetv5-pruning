@@ -388,3 +388,80 @@ def test_failed_promotion_halves_actual_dose_and_restores_qualified_risk(policy,
             assert len(policy.read(work / "bounded_blocker.json")["failures"]) == 4
     assert [a[0] for a in attempts] == ["direct", "compensated"] * 2
     assert all(a[1:] == (35, .001, .001) for a in attempts[2:])
+
+
+@pytest.mark.parametrize("alternative", ["passes", "fails", "retired", "legacy_transition"])
+def test_regular_failure_preserves_an_eligible_alternative_at_the_same_dose(policy, tmp_path, monkeypatch, alternative):
+    meter = importlib.import_module("pruning_compute")
+    now = time.time()
+    dose = {"target": 100, "budget": .003, "risk_cap": .001}
+    live = 100000
+    active = "compensated"
+    prior_failures = [{"method": "direct", "live": live, "dose": dose}] if alternative == "retired" else []
+    state = {"cycle": 7, "checkpoint": "parent", "live_weights": live, "deadline_policy": {
+        "bounded": True, "active": active, "wins": 1, "dose": dose, "last_comparison": now}}
+    work = tmp_path / "cycle_008"; work.mkdir()
+    settings = {"mode": "moving", "recovery_profile": "baseline", "prunable_weights": 200000}
+    plan = {"dose": dose, "methods": [active], "compare": False, "failures": prior_failures}
+    monkeypatch.setattr(policy, "pin_rollout", lambda *args: None)
+    monkeypatch.setattr(policy, "cycle_plan", lambda *args: plan)
+    monkeypatch.setattr(policy, "publish", lambda *args: args[-1])
+    monkeypatch.setattr(policy, "charged_since", lambda *args: 100.)
+    attempts = []
+
+    def pack(root, directory, source, tier, compute, left):
+        return {"pack": directory.name, "sha256": directory.name, "risk_cap": tier["risk_cap"]}
+
+    def arm(root, work, state, settings, compute, label, method, budget, target, *, bounded_cut, timeout):
+        attempts.append((method, target, budget, bounded_cut["sha256"]))
+        n, spend, seconds, checkpoint = target, budget, 10., label
+        if "regular" in label:
+            n, spend, seconds, checkpoint = 70, .002, 20., None
+        elif target == 100:
+            n, spend = 54, .0015
+        return {"run": label, "checkpoint": checkpoint, "mode": method, "seconds": seconds, "net": n * 4,
+                "cuts": [{"pos_n": n, "pos_sum": spend, "pos_rms_ceiling": .001}]}
+
+    def qualify(root, work, state, settings, compute, candidate, left):
+        return alternative == "passes" or "smaller" in candidate["run"]
+
+    monkeypatch.setattr(policy, "prepare_pack", pack)
+    monkeypatch.setattr(policy, "cut_arm", arm)
+    monkeypatch.setattr(policy, "qualify", qualify)
+    record = policy.record
+
+    def interrupt(path, data):
+        record(path, data)
+        if path.name == "bounded_transition.json":
+            raise InterruptedError("reload after the regular branch failure")
+
+    with meter.ComputeBudget(tmp_path / "meter.json", 10_000, deadline=now+20_000) as compute:
+        if alternative == "legacy_transition":
+            directory = work / "bounded_regular_compensated"
+            directory.mkdir()
+            record(directory / "arm.json", {"source": "parent", "mode": active, "run": directory.name, "seconds": 20.})
+            record(work / "bounded_transition.json", {"source": "parent", "cause": "quality",
+                   "dose": {**dose, "target": 35, "budget": .001}, "failures": [],
+                   "stamp": policy.meter_stamp(compute, compute.checkpoint())})
+        else:
+            monkeypatch.setattr(policy, "record", interrupt)
+            with pytest.raises(InterruptedError, match="reload"):
+                policy.run_cycle(tmp_path, work, state, settings, compute)
+            assert policy.read(work / "bounded_transition.json")["stamp"] == policy.read(work / "bounded_clock.json")
+            monkeypatch.setattr(policy, "record", record)
+        result = policy.run_cycle(tmp_path, work, state, settings, compute)
+    original = [(active, 100, .003, "bounded_base")]
+    if alternative in ("passes", "fails"):
+        original.append(("direct", 100, .003, "bounded_base"))
+    if alternative == "legacy_transition":
+        original = []
+    size, spend = (27, .00075) if alternative == "fails" else (35, .001)
+    if alternative == "passes":
+        assert result["dose"] == dose and result["active"] == "direct" and attempts == original
+        assert result["comparison_rates_including_shared_cost"]["direct"] == pytest.approx(54 * 4 * 3600 / 80)
+    else:
+        assert result["dose"] == {**dose, "target": size, "budget": spend}
+        assert attempts == original + [(m, size, spend, "bounded_smaller") for m in policy.METHODS]
+        seconds = 60 if alternative == "fails" else 70
+        assert result["comparison_rates_including_shared_cost"]["direct"] == pytest.approx(size * 4 * 3600 / seconds)
+    assert result["comparison_complete"]
