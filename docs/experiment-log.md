@@ -136,6 +136,38 @@ compensation had 0.676281. Both smaller branches passed the three paired holdout
 Cycle 340 accepted the ordinary checkpoint at 10:43 with 122,472 net, 2.04943× and 83.74% top-1.
 The 81.07 minutes between acceptances include the repair and yielded 90,642/hour. [Mask digests](../runs/diag/bounded_c340_control_masks_20261201.json) · [Matched compensation](/mnt/d/efficient-nn-runs/week_moving_production/cycle_340/fast_c340_deadline_bounded_smaller_compensated_pair.json)
 
+Cycle 341 retained the 23,552-weight cap for the alternate method after ordinary deletion hit the
+hard stop. Its frozen transition kept the first mask, original clock and four measured cuts. Both
+methods failed at that dose. The least signed spend across the failed cuts was 0.0007261781, so the
+single reduced pair used 11,776 and 0.0003630891 per cut. Ordinary deletion also hit the hard stop
+at the smaller dose. Compensation passed on the same initial victims, with all eight cuts applied
+and 61,232 fewer nonzero weights after defrost. The no-cut sibling passed the position-by-position mask check.
+[Transition](/mnt/d/efficient-nn-runs/week_moving_production/cycle_341/bounded_transition.json) · [Absolute and matched outcomes](../report.md#december-1-deadline-campaign)
+
+The 17 preceding bounded cut runs without a hard stop and seven bounded controls all had a maximum
+sampled gradient norm below 500. The first three new hard stops peaked at 847, 669 and 4,469. Earlier
+legacy runs also show successful trajectories with isolated large gradients. The 500-update diagnostic
+therefore compares the same failed ordinary recipe with and without clipping, using a pinned copy of
+the identical source and masks. The threshold of 128 is the next power of two above 112.72, the
+largest of 225 previously logged no-cut norms. [Historical norm audit](../runs/diag/bounded_gradient_excursions_20261201.json) · [Frozen replay inputs](/mnt/d/efficient-nn-runs/week_moving_production/bounded_pruning/stability_c340/frozen/plan.json)
+
+Both 500-update replays completed all four scheduled cuts. At the original hard-stop step, clipping
+at 128 produced 83.85% top-1 and CE 0.67605. Repeating the same inputs with the original unclipped
+optimizer produced 83.81% and CE 0.67697. With norms sampled every 50 updates, both replays peaked
+at 11.54, compared with 668.87 in the original run. The failure did not repeat,
+so these measurements give no basis for promoting clipping. The two replays occupied 990.85 seconds.
+Together with the original cycle-341 comparison they used 5,675.92 of the 7,200 allowed seconds.
+The transient units returned the GPU to the enabled production service at both checkpoint
+boundaries. [Matched inputs and measurements](../runs/diag/bounded_c340_clip_prefix_comparison_20261201.json)
+
+Cycle 342 repeated the qualified compensated recipe from cycle 341 and accepted another 61,232 net
+at step 934500. The audit reconciled all 96 winning cuts against their signed budgets, counts and
+finite risk ceilings, all 36 absolute holdouts and the seven paired winner receipts. Checkpoint
+differences and the 12 intervals between acceptances telescope to 2,802,196 net in 9.947 hours.
+The first six cycles averaged 337,121/hour and the next six 235,296/hour. The 5070 Ti controller
+then scheduled a paired qualification of compensation at 14,720 following two 11,776-weight passes.
+[Window audit](../runs/diag/bounded_c331_c342_windows_20261201.json) · [Cycle 343 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_343/bounded_plan.json)
+
 ## 2026-11-28 — Depletion of the fixed Adam screen
 
 Cycle 197 spent 0.46% of the available positive signed budget across eight fresh windows. At the fixed ceiling of

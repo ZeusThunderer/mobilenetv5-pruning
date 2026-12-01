@@ -64,6 +64,46 @@ top-1 and 0.67309 CE**. From cycle 330, the ten cycles delivered **2,679,732 net
 hours**, or **327,848/hour** including the stop and repair. The required rate at acceptance was
 **3,476,967/hour**. [Cycle 340 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_340/accepted.json)
 
+All four cycle-341 trials started at step 931000. At 23,552 weights per cut, ordinary deletion hit
+0.84865 CE after 500 updates. The corrected controller then tested compensation with the same initial
+victims. It hit 0.80286 CE after 1,750 updates. At the single smaller size of 11,776, ordinary
+deletion reached 1.85847 CE and 68.25% top-1 after 1,000 updates. At the identical step the no-cut
+sibling measured 0.67833 CE and 83.93% top-1. The largest sampled gradient norms on those three
+failed trajectories were 669, 4,469 and 15,125 respectively. [Matched gradient and loss traces](runs/diag/bounded_c341_stability_20261201.png) · [Measurements](runs/diag/bounded_c341_stability_20261201.json)
+
+The smaller compensated branch peaked at a sampled norm of 19.5, qualified at all three paired
+holdouts, and removed **61,232 weights net at 2.05030×, 84.26% top-1 and 0.67357 CE**. The largest
+matched CE increase was 0.001874 and the largest top-1 drop was 0.14 percentage points. The cycle
+yielded 47,039 net removals/hour. Across eleven cycles the calendar rate was **289,271/hour** against
+**3,601,103/hour** required. [Accepted checkpoint](/mnt/d/efficient-nn-runs/week_moving_production/cycle_341/accepted.json) · [Paired holdouts](/mnt/d/efficient-nn-runs/week_moving_production/cycle_341/fast_c341_deadline_bounded_smaller_compensated_pair.json)
+
+Two 500-update replays of the original ordinary failure passed the short diagnostic. A gradient
+cap of 128 gave 83.85% top-1 and 0.67605 CE. Repeating the same inputs with the original optimizer
+gave 83.81% and 0.67697 CE. The original hard stop failed to reproduce. Production retained its
+qualified optimizer. [Matched replay measurements](runs/diag/bounded_c340_clip_prefix_comparison_20261201.json)
+
+Cycle 342 accepted another 61,232 net removals at **2.05117×, 83.81% top-1 and 0.67248 CE**.
+The first two disjoint six-cycle windows cover 9.947 calendar hours and 2,802,196 accepted removals.
+The second window was **30.2% slower**. The first 500-update diagnostic and the cycle-340 service
+repair are included in wall time. [Accepted progress and hourly rate](runs/diag/bounded_c331_c342_windows_20261201.png) · [Window measurements](runs/diag/bounded_c331_c342_windows_20261201.json)
+
+| Accepted cycles | Net weights removed | Calendar hours | Net removals/hour | Required for 20× at window end | Lowest of 18 acceptance top-1 checks |
+|---|---:|---:|---:|---:|---:|
+| 331–336 | 1,528,492 | 4.534 | 337,121 | 3,195,752/hour | 83.72% |
+| 337–342 | 1,273,704 | 5.413 | 235,296 | 3,647,239/hour | 83.51% |
+
+Across the 36 acceptance holdouts, the highest individual CE was 0.68886 and the highest three-check
+mean was 0.68190. Seven winners qualified against a same-parent no-cut control. The other five
+repeated an already qualified recipe and passed their absolute checks. Even counting only time spent
+in the twelve winning branches gives **772,866 removals/hour**. The measured calendar rate was
+**281,708/hour**, about one thirteenth of the pace needed at cycle 342.
+[Cycle 342 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_342/accepted.json)
+
+The winning branches retained 64.97% of their gross cuts after defrost. Even if every branch could
+finish in the fastest observed 1,049 seconds, meeting the deadline at that retention would take
+about **205,000 weights per cut**, before charging calibration, controls or retries. The next
+paired candidate uses **14,720 per cut**. [Cycle 343 proposal](/mnt/d/efficient-nn-runs/week_moving_production/cycle_343/bounded_plan.json)
+
 ## November 28 adaptive pruning
 
 Cycles 203–214 retained **8,180,854 weights in 3.89 calendar hours**, including the initial paired-control

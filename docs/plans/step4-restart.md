@@ -12,6 +12,12 @@
   The first six accepted cycles delivered 337,121 net/hour over 4.534 calendar hours.
 - [x] Verify that the no-cut control can regrow trainable zeros with an identical pruning mask.
   The service resumed from the completed cycle-340 comparison and accepted 122,472 removals.
+- [x] Exercise the alternate method at the original realized dose after a regular branch fails.
+  At cycle 341 both methods failed at 23,552 weights. The single reduced compensated branch
+  passed its three matched checks at 11,776 and removed 61,232 weights net.
+- [x] Measure two disjoint six-cycle windows with actual nonzero counts and complete elapsed time.
+  At cycle 342 they averaged 337,121 and 235,296/hour. Both missed the pace for 20×.
+  [Window audit](../../runs/diag/bounded_c331_c342_windows_20261201.json)
 - [ ] Measure accepted removals per calendar hour through the Moscow cutoff. [December 1 experiments](../experiment-log.md#2026-12-01--why-the-deadline-controller-stalled-at-2012)
 
 - [x] Measure recent accepted removals per occupied hour, verify the rollback
