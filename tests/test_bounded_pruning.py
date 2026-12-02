@@ -1317,6 +1317,40 @@ def test_ce_split_continuation_reuses_the_same_schedule_and_two_saved_masks(
     assert policy.paired_tail_checkpoint_plan(tmp_path, work, state, deadline, reason, now=now) is None
 
 
+def test_trimmed_ce_split_keeps_more_net_weights_removed_and_reuses_the_saved_control(policy, tmp_path, monkeypatch):
+    now = time.time()
+    deadline = now + 36 * 3600
+    anchor, base_run = 1005250, "fast_c380_full"
+    state = {"checkpoint": str(tmp_path / "parent/ckpt/start"), "cycle": 379, "live_weights": 127425930}
+    directory = tmp_path / "bounded_split_early_ce_curvature"
+    directory.mkdir()
+    frozen_pack = tmp_path / "frozen"
+    dose = {"target": 131000, "budget": .0084835303347286, "risk_cap": .0000256}
+    plan = {"cut_cadence": 16, "dose": dose, "anchor_step": anchor, "minimum_net": 1335152,
+            "frozen_pack_directory": str(frozen_pack)}
+    reason = "Earlier CE switch failed: matched holdout"
+    tail = {"source": state["checkpoint"], "failed_match": reason, "checkpoint": "candidate",
+            "net": 1362400, "run": base_run, "start": anchor + 2500, "end": anchor + 3250,
+            "arm_directory": str(directory), "reference_checkpoint": "no-cut"}
+    policy.record(tmp_path / policy.CE_SPLIT_TAIL_PLAN, {**tail, "admitted_at": now - 1100})
+    policy.record(tmp_path / policy.CE_SPLIT_TAIL_RESULT, {"source": state["checkpoint"], "checkpoint": "candidate",
+                  "reason": "Saved split continuation failed the absolute holdout gate"})
+    policy.record(tmp_path / policy.EARLY_CE_SPLIT_PLAN, plan)
+    policy.record(tmp_path / "bounded_settings.json", {"prunable_weights": 295889472})
+    policy.record(directory / "arm.json", {"cuts": [{"pos_sum": .006}] * 15 + [{"pos_sum": .01188}],
+                  "finished_at": now - 1430, "bounded_cut": {"sha256": "exact"}, "source": "anchor checkpoint"})
+    policy.record(directory / "phase_clock.json", {"wall_start": now - 2860})
+    monkeypatch.setattr(policy, "paired_tail_checkpoint_plan", lambda *a, **k: tail if k.get("allow_completed") else None)
+    monkeypatch.setattr(policy, "holdout", lambda path: {anchor + 2250: {"t": now - 1587}, anchor + 2500: {"t": now - 1478}})
+    monkeypatch.setattr(policy, "measured_pack_setup_seconds", lambda *a: 138.)
+    new = policy.trimmed_ce_split_plan(tmp_path, tmp_path, state, deadline, reason, now=now)
+    assert new["cut_cadence"] == 15 and new["dose"] == dose and new["defrost_ratio"] == .30
+    assert new["minimum_net"] == 1375500 and new["control_end"] == anchor + 2250
+    assert new["reference_checkpoint"] == "no-cut" and new["calibration_seconds"] == 138.
+    assert policy.trimmed_ce_split_plan(tmp_path, tmp_path, state, now + 33 * 3600, reason, now=now) is None
+    assert policy.trimmed_ce_split_plan(tmp_path, tmp_path, state, deadline, "different stop", now=now) is None
+
+
 def test_earlier_ce_split_keeps_first_mask_and_moves_only_the_recovery_switch(policy, tmp_path, monkeypatch):
     deadline = time.time() + 38 * 3600
     anchor = str(tmp_path / "anchor/ckpt/start")

@@ -100,6 +100,9 @@ INTERMEDIATE_CE_SPLIT_RESULT = "bounded_split_intermediate_ce_result.json"
 CE_SPLIT_TAIL_PLAN = "bounded_ce_split_paired_tail.json"
 CE_SPLIT_TAIL_RESULT = "bounded_ce_split_paired_tail_result.json"
 CE_SPLIT_MATCH_FAILURES = {"Earlier CE switch failed: matched holdout", "Intermediate CE switch failed: matched holdout"}
+TRIMMED_CE_SPLIT_PLAN = "bounded_split_trimmed_ce.json"
+TRIMMED_CE_SPLIT_RESULT = "bounded_split_trimmed_ce_result.json"
+TRIMMED_CE_SPLIT_SECONDS = 1500
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -1601,8 +1604,8 @@ def qualify_saved_dropout(root, work, state, settings, compute, cycle_clock, req
 
 
 def run_full_split_trial(root, work, state, recipe, compute, request, directory, seconds, *, pruning_config=None,
-                         total_clock=None, frozen_pack=None):
-    """Run a carried 16-cut arm and commission its control only after quality and pace screening."""
+                         total_clock=None, frozen_pack=None, existing_only=False, calibration_seconds=0.):
+    """Run a carried cut arm and qualify it after absolute quality and pace screening."""
     recipe = {**recipe, "bounded_minimum_net": request["minimum_net"]}
     directory.mkdir(exist_ok=True)
     phase_clock = directory / "phase_clock.json"
@@ -1628,7 +1631,7 @@ def run_full_split_trial(root, work, state, recipe, compute, request, directory,
                                        block=True, curvature=True, **options)
     arm = cut_arm(root, work, state, recipe, compute, directory.name, "curvature", dose["budget"], dose["target"],
                   bounded_cut={**pack, "method": "curvature", "budget_carry": True}, timeout=time_left)
-    elapsed = arm["finished_at"] - start["wall_start"]
+    elapsed = arm["finished_at"] - start["wall_start"] + calibration_seconds
     rate = arm["net"] * 3600 / elapsed if elapsed > 0 else 0.
     required = (state["live_weights"] - recipe["prunable_weights"] // 20) * 3600 / max(1, compute.deadline - time.time())
     if not arm["checkpoint"]:
@@ -1636,7 +1639,8 @@ def run_full_split_trial(root, work, state, recipe, compute, request, directory,
     if (len(arm["cuts"]) != cadence or not all(cut["pos_n"] > 0 for cut in arm["cuts"])
             or arm["net"] < request["minimum_net"] or rate < max(required, request["minimum_arm_rate"])):
         raise QualityStop("throughput")
-    if not qualify(root, work, state, recipe, compute, arm, time_left):
+    options = {"existing_only": True} if existing_only else {}
+    if not qualify(root, work, state, recipe, compute, arm, time_left, **options):
         raise QualityStop("matched holdout")
     return arm, rate
 
@@ -2353,6 +2357,84 @@ def run_early_ce_split(root, work, state, settings, compute, cycle_clock, reques
                                    calibration_source=anchor["checkpoint"])
 
 
+def trimmed_ce_split_plan(root, work, state, deadline, reason, *, now=None):
+    """Drop the expensive final cut and retain more net removals by reducing returns."""
+    now = time.time() if now is None else now
+    result = work / CE_SPLIT_TAIL_RESULT
+    if (reason != "Earlier CE switch failed: matched holdout" or deadline is None
+            or deadline - now < TRIMMED_CE_SPLIT_SECONDS + CHECKPOINT_GRACE_SECONDS
+            or (work / TRIMMED_CE_SPLIT_RESULT).is_file() or not result.is_file()):
+        return None
+    frozen, terminal = read(work / CE_SPLIT_TAIL_PLAN), read(result)
+    if ((terminal["source"], terminal["checkpoint"]) != (state["checkpoint"], frozen["checkpoint"])
+            or terminal["reason"] not in {"Saved split continuation failed the absolute holdout gate",
+                                           "Saved paired tail failed matched holdout"}):
+        return None
+    tail = paired_tail_checkpoint_plan(root, work, state, deadline, reason, now=frozen["admitted_at"], allow_completed=True)
+    if tail is None or any(frozen[key] != value for key, value in tail.items() if key != "allowance"):
+        return None
+    early = read(work / EARLY_CE_SPLIT_PLAN)
+    directory = Path(tail["arm_directory"])
+    arm, phase = read(directory / "arm.json"), read(directory / "phase_clock.json")
+    dose, cadence = early["dose"], early["cut_cadence"]
+    spends = [cut["pos_sum"] for cut in arm["cuts"]]
+    if (cadence != SPLIT_CADENCE or len(spends) != cadence or spends[-1] != max(spends)
+            or spends[-1] < 1.10 * dose["budget"]):
+        return None
+    cadence, ratio = cadence - 1, .30
+    target = dose["target"]
+    net = cadence * (target - round(ratio * target))
+    cutoff = early["anchor_step"] + 2250
+    history = holdout(root / tail["run"])
+    if net < max(early["minimum_net"], tail["net"]) or cutoff > tail["start"] or cutoff not in history:
+        return None
+    pack = Path(early["frozen_pack_directory"])
+    setup = measured_pack_setup_seconds(pack, arm["source"], arm["bounded_cut"]["sha256"])
+    paid = history[cutoff]["t"] - phase["wall_start"] + arm["finished_at"] - history[tail["start"]]["t"]
+    remaining = state["live_weights"] - read(work / "bounded_settings.json")["prunable_weights"] // 20
+    required = remaining * 3600 / (deadline - now - TRIMMED_CE_SPLIT_SECONDS)
+    if not 0 < setup < math.inf or not 0 < paid < TRIMMED_CE_SPLIT_SECONDS or net * 3600 < required * (paid + setup):
+        return None
+    return {**early, "cut_cadence": cadence, "defrost_ratio": ratio, "minimum_net": net, "control_end": cutoff,
+            "calibration_seconds": setup, "reference_checkpoint": tail["reference_checkpoint"], "failed_match": reason}
+
+
+def run_trimmed_ce_split(root, work, state, settings, compute, cycle_clock, request):
+    result = work / TRIMMED_CE_SPLIT_RESULT
+    if result.is_file():
+        raise QualityStop(read(result)["reason"])
+    if trimmed_ce_split_plan(root, work, state, compute.deadline, request["failed_match"]) != request:
+        raise QualityStop("Trimmed split no longer matches the verified cuts, control or pace")
+    anchor = {**state, "checkpoint": request["anchor_checkpoint"], "step": request["anchor_step"]}
+    recipe = {**settings, "cut_cadence": request["cut_cadence"], "defrost_ratio": request["defrost_ratio"],
+              "recovery_profile": "early", "bounded_label_smoothing": request["bounded_label_smoothing"],
+              "recovery_smoothing_switch": request["recovery_smoothing_switch"],
+              "recovery_ceiling_updates": request["control_end"] - anchor["step"]}
+    schedule, suffix = control_schedule(recipe, anchor["step"])
+    control = [row for row in read(work / f"bounded_controls{suffix}.json") if row["checkpoint"] == request["reference_checkpoint"]]
+    if (schedule.get("control_schedule") != request["control_schedule"] or len(control) != 1
+            or (verified_control_end(control, anchor, schedule) or 0) < request["control_end"]):
+        raise QualityStop("Trimmed split lacks its verified no-cut control")
+    pruning_config = Path(state["checkpoint"]).parents[1] / "config.json"
+    directory = work / "bounded_split_trimmed_ce_curvature"
+    try:
+        pack = prepare_pack(root, Path(request["frozen_pack_directory"]), anchor["checkpoint"], request["dose"],
+                            compute, lambda: 0., block=True, curvature=True, pruning_config=pruning_config)
+        arm, rate = run_full_split_trial(root, work, anchor, recipe, compute, request, directory, TRIMMED_CE_SPLIT_SECONDS,
+                                        frozen_pack=pack, existing_only=True, calibration_seconds=request["calibration_seconds"])
+        if (arm["net"] != request["minimum_net"]
+                or not retains_cut_dose(arm["cuts"], request["dose"]["target"], request["cut_cadence"], 1.)):
+            raise QualityStop("Trimmed split did not deliver the full planned cuts and returns")
+    except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+            raise
+        message = f"Trimmed split failed: {exc}"
+        record(result, {"source": state["checkpoint"], "reason": message})
+        raise QualityStop(message) from exc
+    return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock, request, arm, rate,
+                                   calibration_source=anchor["checkpoint"], saved_reference=True)
+
+
 def run_post_stop_split(root, work, state, settings, compute, cycle_clock, request):
     blocker = work / "bounded_blocker.json"
     if request.get("before_reduction"):
@@ -2366,6 +2448,9 @@ def run_post_stop_split(root, work, state, settings, compute, cycle_clock, reque
     if (request["source"], request["cycle"], request["deadline"], request["original_stop"]) != (
             state["checkpoint"], state["cycle"] + 1, compute.deadline, original_stop):
         raise ValueError("Terminal split request differs from the accepted cursor or stopped comparison")
+    trimmed = work / TRIMMED_CE_SPLIT_PLAN
+    if trimmed.is_file():
+        return run_trimmed_ce_split(root, work, state, settings, compute, cycle_clock, read(trimmed))
     ce_tail = work / CE_SPLIT_TAIL_PLAN
     if ce_tail.is_file() and not (work / CE_SPLIT_TAIL_RESULT).is_file():
         return run_paired_tail_trial(root, work, state, settings, compute, cycle_clock, read(ce_tail))
@@ -2463,7 +2548,7 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
                             calibration_source=None):
     cycle = state["cycle"] + 1
     dose, cadence = request["dose"], request["cut_cadence"]
-    ratio = state["deadline_policy"].get("defrost_ratio", DEFROST)
+    ratio = arm.get("defrost_ratio", state["deadline_policy"].get("defrost_ratio", DEFROST))
     policy = {"bounded": True, "active": "curvature", "dose": dose, "failures": [], "wins": 1,
               "measured": cut_measurements(arm["cuts"], dose, cadence=cadence), "comparison_complete": True,
               "last_comparison": time.time(), "needs_comparison": False, "risk_limited": False,
