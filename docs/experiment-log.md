@@ -446,8 +446,8 @@ them, for 1,375,500 net. A 0.5% cap per output row filled the first 13 cuts. The
 filled 117,445 and 119,526, leaving 1,357,979 provisional net. The cycle-wide signed budget
 was 0.127252955. Under the recorded gradients, the 15 cheapest target sets would have used
 0.124389646. The initial pack spent 0.005421114 above its cheapest full set, and the 14th
-cut also hit the 1.5× individual cap. These calculations fix the measured gradients.
-They do not model how different selections change later gradients.
+cut also hit the 1.5× individual cap. These calculations use the measured gradient sequence.
+A different mask can change the gradients at later cuts.
 [Fixed-cap metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c380_deadline_bounded_row_capped_split_curvature/metrics.jsonl)
 
 The adaptive row cap keeps 0.5% when it fills the target and tries 1% then 2% with the same
@@ -455,15 +455,33 @@ fresh gradient when it underfills. The next comparison filled the 13th cut at 1%
 14th took 122,339 at 2%. The 15th filled at 0.5%. At the 14th cut the cheapest full target cost
 0.015037348. The individual ceiling was 0.012725296 and another 0.006621731 of prefix credit
 was available. The branch stopped with 1,369,437 provisional net, 6,063 below the floor.
-Neither row-cap branch published a checkpoint.
+Both comparisons ended before publishing a checkpoint.
 [Adaptive metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c380_deadline_bounded_row_adaptive_split_curvature/metrics.jsonl)
 
 Commit `365bf3b` enables a 2× individual limit only after the widest configured row cap
 underfills at the ordinary 1.5× limit. It charges every deletion to the original cumulative
 signed budget. The retry started at 16:10 Moscow time with the frozen first selection, no-cut
 reference, positive score and RMS limits, and unchanged holdout gates. The 625 CPU tests and
-Ruff passed. The live retry still needs its full counts and three absolute and paired checks.
+Ruff passed.
 [Late budget plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_380/bounded_row_carry_split.json)
+
+The retry filled all 15 cuts at the 0.5% cap, spending 0.109541200 under the original
+0.127252955 signed limit. The saved model had 126,050,430 nonzero conv and linear weights
+at 2.34739×, with every halted coordinate zero. Its final window reached 83.34%, 83.77% and
+83.47% top-1. Two points missed the 83.50% floor. The controller automatically moved to a
+fixed-mask recovery of the classifier, norms and LayerScale. Warm training rose from 166
+to 196 images/s following about 176 seconds of graph rebuilding. The three absolute checks
+passed at 83.51%, 83.50%, and 83.69%. The paired CE gaps were +0.010388, +0.011827 and
++0.010112 against the +0.005 limit. Cycle 379 remained the accepted model at 2.32205×.
+[Affine pair](/mnt/d/efficient-nn-runs/week_moving_production/cycle_380/fast_c380_deadline_bounded_row_carry_split_curvature_row_affine_1008500_pair.json)
+
+At 16:59 the next trial began calibrating both curvature rankings from the same labelled
+training gradient. One ranking increases the penalty on a weak positive effect relative
+to its Adam RMS. The comparison records victim overlap and both realized signed spends
+at 131,000 weights. The live candidate must deliver the same 1,375,500 net and pass the
+original absolute and paired holdouts. Those gates now share the training decision, so an
+absolute pass can continue within the ceiling while the paired window remains incomplete.
+[New ranking plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_380/bounded_row_strength_split.json)
 
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
