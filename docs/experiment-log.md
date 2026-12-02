@@ -494,6 +494,14 @@ now checks the saved mask delta when confirming that a failed trial applied its 
 dose. Publication still requires the measured nonzero floor and both holdout gates.
 [Stopped checkpoint metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c380_deadline_bounded_row_compensation_split_curvature/metrics.jsonl)
 
+An opt-in training forward caches dense 1×1 convolution outputs in MobileNetV5's late
+stages. A BF16 full-model graph trace at 64×224×224 showed 279 forward convolution
+replays in the baseline backward graph, 163 with stage 3 caching, and 61 with stages 2
+and 3 caching. All three kept 282 convolution-gradient operators. The CPU regression
+matched logits, parameter gradients and post-backward RNG. Calibration and holdout use
+the original forward path. GPU timings, peak memory and holdout quality still need
+qualification.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

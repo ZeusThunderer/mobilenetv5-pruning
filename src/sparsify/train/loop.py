@@ -164,7 +164,7 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                         seed_step(cfg.seed, state.step * accumulation + micro_step)
                         x, y = state.gpu_train(x, y)
                         with torch.autocast(state.device.type, dtype=amp_dtype, enabled=cuda or scaler is not None):
-                            logits = state.fwd(x)
+                            logits = getattr(state, "training_forward", state.fwd)(x)
                         loss = soft_ce(logits, y, smoothing)
                         if micro_step == 0:
                             step_loss = loss.detach()

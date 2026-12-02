@@ -1,7 +1,7 @@
 """Where does a training step's time go? Phase timings (CUDA-synchronized) + loader-only throughput.
 
     uv run python scripts/profile_step.py --config configs/prune.yaml --init runs/prune1b/ckpt/step_00432000 \
-        [--steps 60] [--set model.grad_checkpointing=false ...]
+        [--steps 60] [--set model.selective_checkpoint_stages=[3] ...]
 
 Phases per step: loader wait, H2D + GPU aug, forward, backward, collector EMA, optimizer step, mask re-apply.
 Synchronizing after each phase removes CPU/GPU overlap, so the phase sum is a bit above the free-running step time
@@ -14,6 +14,7 @@ from pathlib import Path
 import torch
 
 from sparsify.data.loaders import train_loader
+from sparsify.data.seeding import seed_step
 from sparsify.train import checkpoint
 from sparsify.train.config import load
 from sparsify.train.loop import soft_ce
@@ -36,8 +37,8 @@ def main() -> None:
     torch.backends.cudnn.benchmark = True
 
     loader, sampler = train_loader(cfg.data.root, aug_cfg(cfg), cfg.data.batch_size, cfg.seed, cfg.data.workers)
-    sampler.set_position(0, 0)
     if a.loader_only:
+        sampler.set_position(0, 0)
         it, n, t0 = iter(loader), 0, None
         for i in range(a.warmup + a.steps):
             if i == a.warmup:
@@ -50,7 +51,10 @@ def main() -> None:
     state = build_state(cfg)
     checkpoint.load(state, Path(a.init), branch=True)
     state.model.train()
+    forward = getattr(state, "training_forward", state.fwd)
     dev = state.device
+    steps_per_epoch = len(sampler.order(0)) // cfg.data.batch_size
+    epoch, position = divmod(state.step, steps_per_epoch)
     names = ("wait", "h2d_aug", "forward", "backward", "collector", "optimizer", "mask")
     acc = dict.fromkeys(names, 0.0)
 
@@ -58,21 +62,30 @@ def main() -> None:
         torch.cuda.synchronize(dev)
         return time.perf_counter()
 
+    sampler.set_position(epoch, position * cfg.data.batch_size)
     it = iter(loader)
+    warmup_start = sync()
     for i in range(a.warmup + a.steps):
         if i == a.warmup:
             acc = dict.fromkeys(names, 0.0)
             t_all = sync()
         t = sync()
-        x, y = next(it)
+        batch = next(it, None)
+        if batch is None:
+            epoch += 1
+            sampler.set_position(epoch, 0)
+            it = iter(loader)
+            batch = next(it)
+        x, y = batch
         t1 = sync(); acc["wait"] += t1 - t
+        seed_step(cfg.seed, state.step + i)
         x, y = state.gpu_train(x, y)
         t2 = sync(); acc["h2d_aug"] += t2 - t1
+        state.optimizer.zero_grad(set_to_none=True)
         with torch.autocast(dev.type, dtype=torch.bfloat16):
-            logits = state.fwd(x)
+            logits = forward(x)
         loss = soft_ce(logits, y, cfg.aug.smoothing)
         t3 = sync(); acc["forward"] += t3 - t2
-        state.optimizer.zero_grad(set_to_none=True)
         loss.backward()
         t4 = sync(); acc["backward"] += t4 - t3
         if state.collector is not None:
@@ -85,10 +98,12 @@ def main() -> None:
     total = sync() - t_all
     n = a.steps
     print(f"{n} steps, bs {cfg.data.batch_size}, grad_ckpt {cfg.model.grad_checkpointing}, "
+          f"selective stages {getattr(cfg.model, 'selective_checkpoint_stages', None)}, "
           f"compile {cfg.model.compile}: {n * cfg.data.batch_size / total:.0f} img/s (synchronized)")
     for k in names:
         print(f"  {k:10s} {1e3 * acc[k] / n:7.1f} ms  {100 * acc[k] / total:5.1f} %")
-    print(f"  peak GPU {torch.cuda.max_memory_allocated(dev) / 2**30:.2f} GiB")
+    print(f"  warmup {t_all - warmup_start:.1f} s, peak GPU allocated {torch.cuda.max_memory_allocated(dev) / 2**30:.2f} GiB, "
+          f"reserved {torch.cuda.max_memory_reserved(dev) / 2**30:.2f} GiB")
 
 
 if __name__ == "__main__":

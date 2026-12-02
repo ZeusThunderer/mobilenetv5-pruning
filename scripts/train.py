@@ -213,6 +213,10 @@ def main() -> None:
             raise ValueError("Recovery history changed on resume")
         if previous_config.get("model", {}).get("drop_rate", cfg.model.drop_rate) != cfg.model.drop_rate:
             raise ValueError("Classifier dropout changed on resume")
+        if previous_config.get("model", {}).get("selective_checkpoint_stages") != getattr(
+            cfg.model, "selective_checkpoint_stages", None
+        ):
+            raise ValueError("Selective activation checkpointing stages changed on resume")
         if previous_config.get("aug", {}).get("smoothing", cfg.aug.smoothing) != cfg.aug.smoothing:
             raise ValueError("Label smoothing changed on resume")
         if previous_train.get("label_smoothing_switch") != to_dict(getattr(cfg.train, "label_smoothing_switch", None)):

@@ -140,9 +140,19 @@ def build_state(cfg, model: torch.nn.Module | None = None, num_classes: int = 10
         if p.enabled or d.enabled:
             raise ValueError("Classifier-only recovery requires a fixed mask")
         freeze_encoder(model, include_affine=recovery_affine)
+    compile_model = getattr(cfg.model, "compile", False)
+    forward = torch.compile(model) if compile_model else model
+    stages = getattr(cfg.model, "selective_checkpoint_stages", None)
+    training = {}
+    if stages is not None:
+        from ..models.mnv5 import SelectiveCheckpointForward
+
+        if head_only or getattr(cfg.train, "head_only_after", None) is not None:
+            raise ValueError("Selective activation checkpointing requires full-model training")
+        selective_forward = SelectiveCheckpointForward(model, stages=stages)
+        training["training_forward"] = torch.compile(selective_forward) if compile_model else selective_forward
     return configure_training(SimpleNamespace(
-        cfg=cfg, device=dev, model=model,
-        fwd=torch.compile(model) if getattr(cfg.model, "compile", False) else model,
+        cfg=cfg, device=dev, model=model, fwd=forward,
         prunables=items, optimizer=optimizer, scheduler=scheduler,
         collector=GradientsCollector(params, cfg.collector.beta) if cfg.collector.enabled else None,
         halt=HaltWeights(params),
@@ -153,4 +163,5 @@ def build_state(cfg, model: torch.nn.Module | None = None, num_classes: int = 10
         gpu_train=GpuBatch(aug_cfg(cfg), num_classes, device=str(dev)),
         step=0, removed_since_defrost=0, stop=False,
         tracker={"best": None, "best_step": None, "bad": 0},  # holdout top-1 for `best` checkpoints + early stop
+        **training,
     ))

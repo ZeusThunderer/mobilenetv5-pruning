@@ -1,6 +1,15 @@
 """MobileNetV5-300M: Gemma 3n encoder weights in the timm classifier (only the 2048→1000 head is new)."""
+from functools import partial
+
 import timm
 import torch
+from timm.models._manipulate import checkpoint_seq
+from timm.models.mobilenetv5 import MobileNetV5
+from torch.utils.checkpoint import (
+    CheckpointPolicy,
+    checkpoint,
+    create_selective_checkpoint_contexts,
+)
 
 
 def build_model(num_classes: int = 1000, pretrained: bool = True, drop_rate: float = 0.0,
@@ -17,6 +26,54 @@ def build_model(num_classes: int = 1000, pretrained: bool = True, drop_rate: flo
     if grad_checkpointing:
         model.set_grad_checkpointing(True)
     return model
+
+
+def _pointwise_checkpoint_policy(ctx, op, *args, **kwargs):
+    if op == torch.ops.aten.convolution.default:
+        groups = args[8]
+    elif op == torch.ops.aten.conv2d.default:
+        groups = args[6] if len(args) > 6 else kwargs.get("groups", 1)
+    else:
+        return CheckpointPolicy.PREFER_RECOMPUTE
+    if groups == 1 and tuple(args[1].shape[-2:]) == (1, 1):
+        return CheckpointPolicy.MUST_SAVE
+    return CheckpointPolicy.PREFER_RECOMPUTE
+
+
+_POINTWISE_CHECKPOINT_CONTEXT = partial(create_selective_checkpoint_contexts, _pointwise_checkpoint_policy)
+
+
+class SelectiveCheckpointForward(torch.nn.Module):
+    """Cache dense pointwise convolutions during checkpointing of the selected late stages."""
+
+    def __init__(self, model: MobileNetV5, *, stages: tuple[int, ...] | list[int]):
+        super().__init__()
+        if (not isinstance(stages, (tuple, list)) or not stages
+                or any(type(stage) is not int or stage not in (2, 3) for stage in stages)
+                or len(set(stages)) != len(stages)):
+            raise ValueError("Selective checkpointing stages must be a nonempty selection of 2 and 3")
+        if (not isinstance(model, MobileNetV5) or not model.grad_checkpointing
+                or model.msfa is None or len(model.blocks) != 4):
+            raise ValueError("Selective checkpointing requires MobileNetV5-300M with gradient checkpointing")
+        self.model = model
+        self.stages = tuple(stages)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        model = self.model
+        if not model.training or not torch.is_grad_enabled():
+            return model(x)
+        # Match timm's feature taps, whose indices count the stem as stage zero.
+        x = model.conv_stem(x)
+        intermediates = [x] if 0 in model.msfa_indices else []
+        for stage, blocks in enumerate(model.blocks):
+            if stage in self.stages:
+                for block in blocks:
+                    x = checkpoint(block, x, use_reentrant=False, context_fn=_POINTWISE_CHECKPOINT_CONTEXT)
+            else:
+                x = checkpoint_seq(blocks, x)
+            if stage + 1 in model.msfa_indices:
+                intermediates.append(x)
+        return model.forward_head(model.msfa(intermediates))
 
 
 def _dead_pixel_prehook(mod, args):
