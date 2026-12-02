@@ -138,6 +138,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         ROW_CARRY_SPLIT_PLAN,
         ROW_COMPENSATION_SPLIT_PLAN,
         ROW_LOCAL_COMPENSATION_PLAN,
+        ROW_MINIMUM_SPEND_PLAN,
         ROW_PROJECTED_SPLIT_PLAN,
         ROW_RECENT_DEFROST_PLAN,
         ROW_REFRESH_SPLIT_PLAN,
@@ -165,6 +166,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         row_carry_split_plan,
         row_compensation_split_plan,
         row_local_compensation_plan,
+        row_minimum_spend_plan,
         row_projected_split_plan,
         row_recent_defrost_plan,
         row_refresh_split_plan,
@@ -211,6 +213,13 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         if recovered_anchor_reference_evidence(root, work, cursor, deadline, reason) is not None:
             return True
         if plain_ce_reference_evidence(root, work, cursor, deadline, reason) is not None:
+            return True
+        minimum_spend = row_minimum_spend_plan(root, work, cursor, deadline, reason)
+        if minimum_spend is not None:
+            path = work / ROW_MINIMUM_SPEND_PLAN
+            if path.is_file():
+                return json.loads(path.read_text()) == minimum_spend
+            record(path, minimum_spend)
             return True
         localized = row_local_compensation_plan(root, work, cursor, deadline, reason)
         if localized is not None:

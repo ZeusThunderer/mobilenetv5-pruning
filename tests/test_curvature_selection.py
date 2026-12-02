@@ -17,6 +17,20 @@ def test_selects_lowest_curvature_when_budget_does_not_bind():
     assert set(selected.tolist()) == {1, 3}
 
 
+def test_minimum_spend_breaks_equal_cost_ties_by_curvature_then_index():
+    score = torch.tensor([1., 2**-24, 1., 2., 1.], dtype=torch.float32)
+    curvature = torch.tensor([60., 100., 0., 1., 0.])
+    stats = {}
+    ordinary = curvature_selection.ranked_signed_prefix(score, curvature, 2, 3.)
+    cheapest = curvature_selection.ranked_signed_prefix(score, curvature, 2, 3., stats=stats,
+                                                         minimize_signed_spend=True)
+    assert set(ordinary.tolist()) == {2, 4}
+    assert set(cheapest.tolist()) == {1, 2}
+    assert score[cheapest].sum().item() == 1.
+    assert score[cheapest].sum(dtype=torch.float64).item() == stats["pos_min_target_spend"] == 1. + 2**-24
+    assert stats["pos_min_half_spend"] == 2**-24
+
+
 def test_rank_tradeoff_improves_on_cheapest_prefix_without_undershooting_count():
     score = torch.tensor([1., 2., 4., 6.])
     curvature = torch.tensor([12., 5., 1., 0.])
@@ -33,13 +47,15 @@ def test_joint_budget_can_cover_more_than_equal_per_item_allowance():
     assert score[selected].sum(dtype=torch.float64).item() <= 6.
 
 
-def test_unaffordable_target_returns_exact_cheapest_prefix_in_fp64():
+@pytest.mark.parametrize("minimize_signed_spend", [False, True])
+def test_unaffordable_target_returns_exact_cheapest_prefix_in_fp64(minimize_signed_spend):
     # The stored FP32 values sum exactly to the rounded budget in FP32, but
     # their FP64 accumulation exceeds it by one unit of the smaller cost.
     score = torch.tensor([1.0, 2**-24], dtype=torch.float32)
     curvature = torch.tensor([0., 50.])
     assert score.sum().item() == 1.
-    selected = curvature_selection.ranked_signed_prefix(score, curvature, target=2, budget=1.)
+    selected = curvature_selection.ranked_signed_prefix(score, curvature, target=2, budget=1.,
+                                                         minimize_signed_spend=minimize_signed_spend)
     assert selected.tolist() == [1]
 
 
@@ -76,15 +92,18 @@ def test_signed_budget_carry_preserves_the_charged_prefix_and_improves_later_cou
     assert len(selected) == 2 and without_credit["budget_pos"] == pytest.approx(nominal)
 
 
-def test_late_cut_can_use_saved_credit_with_a_larger_individual_limit():
+@pytest.mark.parametrize("minimize_signed_spend", [False, True])
+def test_late_cut_can_use_saved_credit_with_a_larger_individual_limit(minimize_signed_spend):
     nominal, prior_spend = .0084835303347286, .09942239771673922
     score = torch.tensor([.005, .005, .00503734])
     curvature = torch.ones_like(score)
     current, expanded = {}, {}
     original = curvature_selection.ranked_signed_prefix(score, curvature, 3, nominal, stats=current,
-                                                         budget_window=(14, prior_spend))
+                                                         budget_window=(14, prior_spend),
+                                                         minimize_signed_spend=minimize_signed_spend)
     full = curvature_selection.ranked_signed_prefix(score, curvature, 3, nominal, stats=expanded,
-                                                     budget_window=(14, prior_spend), carry_multiplier=2.)
+                                                     budget_window=(14, prior_spend), carry_multiplier=2.,
+                                                     minimize_signed_spend=minimize_signed_spend)
     assert len(original) == 2 and len(full) == 3
     assert current["budget_pos"] == pytest.approx(1.5 * nominal)
     assert prior_spend + expanded["budget_pos"] <= 14 * nominal

@@ -57,7 +57,8 @@ def prune_hook(logger, *, start=0):
                 window = len(steps) + 1, math.fsum(row["pos_sum"] for row in previous)
             row_cut_fraction = getattr(state.cfg.prune, "row_cut_fraction", None)
             row_options = {"row_cut_fraction": row_cut_fraction} if row_cut_fraction is not None else {}
-            ranking = ({"emphasize_signed_strength": True} if getattr(state.cfg.prune, "emphasize_signed_strength", False) else {})
+            ranking = {key: True for key in ("emphasize_signed_strength", "minimize_signed_spend")
+                       if getattr(state.cfg.prune, key, False)}
             edits, st = select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
                                      state.cfg.prune.bounded_risk_cap, block=method in BLOCK_METHODS,
                                      curvature=method == "curvature", budget_window=window,

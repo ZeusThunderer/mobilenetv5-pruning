@@ -646,6 +646,11 @@ def ensure_training(
             raise ValueError("Signed-strength ranking requires bounded curvature")
         if strength:
             options["prune.emphasize_signed_strength"] = True
+        minimum_spend = bounded_cut.get("minimize_signed_spend", False)
+        if type(minimum_spend) is not bool or minimum_spend and bounded_cut["method"] != "curvature":
+            raise ValueError("Minimum signed spend requires bounded curvature")
+        if minimum_spend:
+            options["prune.minimize_signed_spend"] = True
         refresh = bounded_cut.get("refresh_reconstruction", False)
         if type(refresh) is not bool or refresh and bounded_cut["method"] != "curvature":
             raise ValueError("Refreshing the reconstruction requires bounded curvature")
@@ -730,6 +735,7 @@ def ensure_training(
                 "prune.row_cut_fraction": None,
                 "prune.row_cut_fraction_max": None,
                 "prune.emphasize_signed_strength": None,
+                "prune.minimize_signed_spend": None,
                 "prune.refresh_reconstruction": None,
                 "prune.limit_compensation": None,
                 "prune.project_compensation": None,

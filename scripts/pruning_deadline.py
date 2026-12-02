@@ -178,7 +178,8 @@ def resolved_bounded_cut(cut, source, budget, target):
 
     receipt = calibration_receipt(Path(cut["pack"]), source, budget, target, cut["risk_cap"],
                                   block=True, curvature=cut["method"] == "curvature", row_cut_fraction=cut.get("row_cut_fraction"),
-                                  emphasize_signed_strength=cut.get("emphasize_signed_strength", False))
+                                  emphasize_signed_strength=cut.get("emphasize_signed_strength", False),
+                                  minimize_signed_spend=cut.get("minimize_signed_spend", False))
     return {**cut, "sha256": receipt["sha256"]}
 
 
@@ -322,7 +323,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         repair_recent = bounded_cut.get("repair_recent_defrost", False)
         fields = ("pos_limit", "pos_available", "pos_target", "pos_min_target_spend", "pos_min_half_spend", "budget_pos",
                   "collector_steps", "neg_n", "pos_carry_min_spend", "pos_carry_multiplier", "row_cut_fraction",
-                  "row_cut_base_shortfall", "emphasize_signed_strength", "reconstruction_refresh_layers",
+                  "row_cut_base_shortfall", "emphasize_signed_strength", "minimize_signed_spend", "reconstruction_refresh_layers",
                   "compensation_limited_rows", "compensation_reverted_rows", "compensation_projected_cost",
                   "compensation_unlimited_cost", "compensation_projected_rows", "compensation_local_blocks",
                   "compensation_local_survivors")
@@ -334,6 +335,13 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
             raise ValueError("Bounded candidate cuts have a different row limit")
         if any(row.get("emphasize_signed_strength", False) != bounded_cut.get("emphasize_signed_strength", False) for row in cuts):
             raise ValueError("Bounded candidate cuts have a different signed-strength ranking")
+        minimum_spend = bounded_cut.get("minimize_signed_spend", False)
+        if any(row.get("minimize_signed_spend", False) != minimum_spend for row in cuts) or minimum_spend and any(
+            row["pos_n"] == target and (not isinstance(row.get("pos_min_target_spend"), (int, float))
+                                        or not math.isclose(row["pos_sum"], row["pos_min_target_spend"], rel_tol=0., abs_tol=1e-14))
+            for row in cuts
+        ):
+            raise ValueError("Bounded candidate cuts did not follow the minimum signed spend rule")
         if bounded_cut.get("refresh_reconstruction") and cuts:
             layers = read(Path(identity["bounded_cut"]["pack"]).with_suffix(".json"))["layers"]
             if any(row.get("reconstruction_refresh_layers") != layers for row in cuts[1:]):

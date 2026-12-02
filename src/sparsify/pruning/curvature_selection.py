@@ -36,7 +36,8 @@ def budget_with_carry(nominal, slot, spent, minimum_spend, *, multiplier=1.5):
 
 
 @torch.no_grad()
-def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget_window=None, carry_multiplier=1.5):
+def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget_window=None, carry_multiplier=1.5,
+                         minimize_signed_spend=False):
     """Return unique indices of at most target cost-positive pruning candidates.
 
     Spend is measured in the original signed-score units and accumulated in
@@ -48,6 +49,9 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
     lowest total curvature. This compares supported rankings without solving
     the general constrained subset problem. Resolve ranking ties by true
     signed cost, then by input index. The returned order is unspecified.
+
+    ``minimize_signed_spend`` selects the cheapest feasible full set, breaking
+    equal-cost ties by curvature and then by input index.
 
     When supplied, ``stats`` receives exact minimum signed costs for the full
     target and half target in this candidate pool. Missing capacity is ``None``.
@@ -97,6 +101,9 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
         while affordable and float(cost[cheapest[:affordable]].sum()) > budget:
             affordable -= 1
         return cheapest[:affordable]
+
+    if minimize_signed_spend:
+        return _smallest(cost, count, curvature)
 
     risk = curvature.double()
     risk = risk / risk.max().clamp_min(torch.finfo(risk.dtype).tiny)

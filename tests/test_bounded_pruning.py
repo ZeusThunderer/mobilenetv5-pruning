@@ -1155,6 +1155,50 @@ def test_recent_return_receipt_proves_one_fresh_window_and_the_exact_return_coun
         assert not deadline.recent_defrost_matches([{**valid, **fields}], cuts, .3, 33)
 
 
+def test_minimum_spend_retry_requires_feasibility_at_each_original_signed_prefix(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_380"
+    run = tmp_path / "fast_c380_deadline_bounded_row_recent_defrost_split_curvature"
+    pack = work / "pack"
+    run.mkdir()
+    pack.mkdir(parents=True)
+    reason = policy.ROW_RECENT_DEFROST_NET_FAILURE
+    state = {"checkpoint": "accepted"}
+    base = {"cycle": 380, "anchor_step": 100, "anchor_checkpoint": "anchor", "cut_cadence": 15, "minimum_net": 105,
+            "dose": {"target": 10, "risk_cap": .001, "budget": .01}, "carry_multiplier": 2., "defrost_ratio": .3,
+            "failed_projection": "quality", "frozen_row_pack": str(pack), "row_calibration_seconds": 100.}
+    policy.record(work / policy.ROW_RECENT_DEFROST_PLAN, base)
+    policy.record(work / policy.ROW_RECENT_DEFROST_RESULT, {"source": "accepted", "reason": reason})
+    policy.record(pack / "calibration.json", {"source": "anchor", "sha256": "digest"})
+    policy.record(run / "config.json", {"init": {"ckpt": "anchor"}, "prune": {"bounded_digest": "digest"},
+                                        "defrost": {"repair_recent": True}})
+    monkeypatch.setattr(policy, "row_recent_defrost_plan", lambda *a, **k: base)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda *a: None)
+    monkeypatch.setattr(policy, "row_cut_limits_match", lambda *a: True)
+    monkeypatch.setattr(policy, "carried_cuts_fit_budget", lambda *a, **k: True)
+    events = []
+    for i, cheapest in enumerate([.002, *[.01] * 13, .015]):
+        step = 100 + i * 64
+        events.extend([{"kind": "prune", "step": step, "pos_n": 9 if i == 14 else 10, "pos_limit": "budget",
+                        "pos_sum": .010, "pos_min_target_spend": cheapest, "collector_steps": 64, "first_mask_sha256": "digest"},
+                       {"kind": "defrost", "step": step + 33, "restored": 3, "target": 3, "recent_cut_step": step,
+                        "recent_gradient_steps": 33, "recent_restarted": 3, "recent_signed_benefit": .002}])
+    events.append({"kind": "bounded_net_shortfall", "step": 100 + 14 * 64 + 33, "maximum_net": 104, "minimum_net": 105})
+
+    def write_metrics():
+        (run / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in events))
+
+    write_metrics()
+    req = policy.row_minimum_spend_plan(tmp_path, work, state, 100., reason)
+    assert req["dose"] == base["dose"] and req["minimum_net"] == 105 and req["recorded_net_shortfall"] == 1
+    assert req["minimize_signed_spend"] and req["localize_compensation"] and "frozen_row_pack" not in req
+    assert req["recorded_cheapest_total"] == pytest.approx(.147)
+    assert req["recorded_frozen_first_total"] == pytest.approx(.155)
+    events[2]["pos_min_target_spend"] = .019
+    events[-3]["pos_min_target_spend"] = .006
+    write_metrics()
+    assert policy.row_minimum_spend_plan(tmp_path, work, state, 100., reason) is None
+
+
 def test_full_dose_retry_distinguishes_trainable_zeros_from_missing_cuts(policy, tmp_path, monkeypatch):
     work = tmp_path / "cycle_380"
     phase = work / "bounded_row_compensation_split_curvature"

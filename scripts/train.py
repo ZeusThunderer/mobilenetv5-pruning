@@ -64,6 +64,7 @@ def loaded_calibration_digest(state, source, path, *, resume):
     curvature = prune.bounded_method == "curvature"
     row_cap = getattr(prune, "row_cut_fraction", None)
     strength = getattr(prune, "emphasize_signed_strength", False)
+    minimum_spend = getattr(prune, "minimize_signed_spend", False)
     dose = prune.budget_pos, prune.adaptive_cut_target, prune.bounded_risk_cap
     if not path.with_suffix(".json").is_file() and not resume:
         previous = load(source.parents[1] / "config.json")
@@ -78,10 +79,12 @@ def loaded_calibration_digest(state, source, path, *, resume):
         options = {"row_cut_fraction": row_cap, "label_smoothing": cfg.aug.smoothing} if row_cap is not None else {}
         if strength:
             options["emphasize_signed_strength"] = True
+        if minimum_spend:
+            options["minimize_signed_spend"] = True
         gradients, selection = prepare_loaded(state, source.resolve(), path, *dose, block=True, curvature=curvature, **options)
         print(f"Loaded-state calibration seconds gradients {gradients:.1f}, selection and write {selection:.1f}", flush=True)
     receipt = calibration_receipt(path, source, *dose, block=True, curvature=curvature, row_cut_fraction=row_cap,
-                                  emphasize_signed_strength=strength)
+                                  emphasize_signed_strength=strength, minimize_signed_spend=minimum_spend)
     if receipt["initial_cut"]["pos_n"] <= 0 or receipt["initial_cut"]["pos_sum"] <= 0:
         raise QualityStop("Loaded-state calibration has no eligible positive signed victim")
     return receipt["sha256"]
@@ -109,6 +112,8 @@ def verified_bounded_pack(state, source, path, digest):
         raise ValueError("Reconstruction calibration has a different row cut limit")
     if pack.get("emphasize_signed_strength", False) != getattr(prune, "emphasize_signed_strength", False):
         raise ValueError("Reconstruction calibration has a different signed-strength ranking")
+    if pack.get("minimize_signed_spend", False) != getattr(prune, "minimize_signed_spend", False):
+        raise ValueError("Reconstruction calibration has a different signed-spend ranking")
     if getattr(prune, "refresh_reconstruction", False) and prune.bounded_method != "curvature":
         raise ValueError("Refreshing the reconstruction requires bounded curvature")
     if getattr(prune, "limit_compensation", False) and prune.bounded_method != "curvature":
@@ -195,7 +200,7 @@ def main() -> None:
         for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap", "loaded_calibration",
                     "bounded_budget_carry", "bounded_budget_carry_multiplier", "row_cut_fraction", "row_cut_fraction_max",
                     "emphasize_signed_strength", "refresh_reconstruction", "limit_compensation", "project_compensation",
-                    "localize_compensation"):
+                    "localize_compensation", "minimize_signed_spend"):
             if previous_config.get("prune", {}).get(key) != getattr(cfg.prune, key, None):
                 raise ValueError(f"Bounded pruning {key} changed on resume")
         if pack_path:

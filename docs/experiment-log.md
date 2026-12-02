@@ -528,6 +528,18 @@ same removal count and signed spend. It also checks the receipt counts only rows
 projected values were actually applied. The branch requires a complete full-dose
 quality stop from the recent-victim trial and its GPU qualification is pending.
 
+The recent-victim trial reached all 15 windows and returned all 578,738 allotted
+weights. Its signed budget was exhausted at 1,350,387 net mask removals, 25,113
+below target. The last three cuts underfilled. On these measured gradient snapshots,
+the first frozen selection plus the cheapest full sets later would have spent
+0.132448130 against the original 0.127252955 limit. The cheapest full sets in all
+15 windows would have spent 0.127017965 and fit every original cumulative and
+individual ceiling. The next comparison takes a new train-only first selection and
+prioritizes exact minimum FP64 signed spend subject to the same eligibility, dose,
+return count and holdout checks. Curvature resolves equal-cost ties, and survivor
+projection stays in the cut input blocks. The measured frontier cannot establish
+affordability on the new training trajectory.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
