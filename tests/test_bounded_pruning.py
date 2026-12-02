@@ -1216,6 +1216,60 @@ def test_switched_recovery_applies_plain_ce_to_both_saved_masks(policy, tmp_path
     assert result["passed"] and [row["step"] for row in result["window"]] == [1008250, 1008500, 1008750]
 
 
+def test_earlier_ce_split_keeps_first_mask_and_moves_only_the_recovery_switch(policy, tmp_path, monkeypatch):
+    deadline = time.time() + 38 * 3600
+    anchor = str(tmp_path / "anchor/ckpt/start")
+    first_cut = str(tmp_path / "cut/ckpt/start")
+    state = {"checkpoint": str(tmp_path / "accepted/ckpt/start"), "deadline_policy": {}}
+    for source in (anchor, first_cut):
+        run = Path(source).parents[1]
+        run.mkdir()
+        policy.record(run / "config.json", {"aug": {"smoothing": .1}})
+    pack_dir = tmp_path / "pack"
+    pack_dir.mkdir()
+    (pack_dir / "calibration.pt").write_bytes(b"first mask")
+    late = {"switch_to_plain": True, "checkpoint": first_cut, "failed_match": "late", "run": "cut",
+            "start": 1008000, "end": 1008750, "arm_directory": str(pack_dir)}
+    policy.record(tmp_path / policy.SWITCHED_CE_TAIL, late)
+    policy.record(tmp_path / policy.SWITCHED_CE_TAIL_RESULT, {"source": state["checkpoint"], "checkpoint": first_cut,
+                  "reason": "Comparison time allowance exhausted"})
+    original = {"cycle": 380, "anchor_checkpoint": anchor, "anchor_step": 1005250, "cut_cadence": 16,
+                "control_end": 1008250, "dose": {"target": 131000, "budget": .0084, "risk_cap": .000025}}
+    policy.record(tmp_path / policy.RECOVERED_ANCHOR_PLAN, original)
+    settings = {"max_loss": .69, "min_top1": .835, "training_lr": 1.5e-5, "extension_lr": 7.5e-6}
+    policy.record(tmp_path / "bounded_settings.json", settings)
+    cuts = {step: {"loss": .625, "top1": .836} for step in (1008250, 1008500, 1008750)}
+    refs = {step: {"loss": loss, "top1": .838} for step, loss in zip(cuts, (.622, .622, .619), strict=True)}
+    monkeypatch.setattr(policy, "paired_tail_checkpoint_plan", lambda *a, **k: late if k["allow_completed"] else None)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda *args: Path(first_cut))
+    monkeypatch.setattr(policy, "holdout", lambda path: cuts if path.name.startswith("cut_") else refs)
+    plan = policy.early_ce_split_plan(tmp_path, tmp_path, state, deadline)
+    assert plan["dose"] == original["dose"] and plan["frozen_pack_directory"] == str(pack_dir)
+    assert plan["bounded_label_smoothing"] == .1 and plan["recovery_smoothing_switch"] == {"offset": 1000, "value": 0.}
+    assert plan["control_schedule"]["label_smoothing_switch"] == {"step": 1006250, "value": 0.}
+    refs[1008750]["loss"] = .614
+    assert policy.early_ce_split_plan(tmp_path, tmp_path, state, deadline) is None
+    refs[1008750]["loss"] = .619
+
+    def first_pack(root, directory, source, dose, *args, **kwargs):
+        assert (directory, source, dose) == (pack_dir, anchor, original["dose"])
+        return {"pack": str(pack_dir / "calibration.pt"), "sha256": "first-mask"}
+
+    def split(root, work, state, recipe, compute, request, directory, seconds, **options):
+        assert state["checkpoint"] == anchor and seconds == policy.EARLY_CE_SPLIT_SECONDS
+        assert options["frozen_pack"]["sha256"] == "first-mask"
+        assert recipe["bounded_label_smoothing"] == .1 and recipe["defrost_ratio"] == .35
+        assert recipe["recovery_smoothing_switch"] == {"offset": 1000, "value": 0.}
+        return {"checkpoint": "candidate"}, 3.2e6
+
+    monkeypatch.setattr(policy, "prepare_pack", first_pack)
+    monkeypatch.setattr(policy, "run_full_split_trial", split)
+    monkeypatch.setattr(policy, "publish_post_stop_split", lambda *args, **kwargs: args[-2:])
+    assert policy.run_early_ce_split(tmp_path, tmp_path, state, settings, SimpleNamespace(deadline=deadline), None, plan) == (
+        {"checkpoint": "candidate"}, 3.2e6,
+    )
+
+
 def test_plain_ce_switch_is_eligible_only_after_the_full_plain_cut_cannot_deliver(policy, tmp_path):
     start = 1005250
     target, cadence = 131000, 16
