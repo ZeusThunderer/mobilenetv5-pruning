@@ -1172,6 +1172,80 @@ def test_paired_tail_ages_out_only_failed_pairs_from_an_already_saved_cut(policy
     assert parent == state and publication == {"calibration_source": anchor, "saved_reference": True, "extension_from": 1008000}
 
 
+def test_switched_recovery_applies_plain_ce_to_both_saved_masks(policy, tmp_path, monkeypatch):
+    now = time.time()
+    parent, control = tmp_path / "control", tmp_path / "continued_control"
+    arm = {"checkpoint": str(tmp_path / "cut/ckpt/start"), "net": 1362400, "run": "cut"}
+    directory = tmp_path / "recovered"
+    directory.mkdir()
+    policy.record(directory / "arm.json", arm)
+    request = {"cycle": 380, "anchor_step": 1005250, "minimum_net": 1335152, "anchor_checkpoint": "anchor"}
+    policy.record(tmp_path / policy.RECOVERED_ANCHOR_PLAN, request)
+    plan = {"source": "accepted", "anchor_checkpoint": "anchor", "failed_match": "failed match", "plain_ce": False,
+            "arm_directory": str(directory), "start": 1008000, "end": 1008750, "allowance": 1550,
+            "arm_seconds": 1662, "checkpoint": arm["checkpoint"], "switch_to_plain": True,
+            "reference_checkpoint": str(parent)}
+    settings = {"training_lr": 1.5e-5, "extension_lr": 7.5e-6}
+    continued_cut = tmp_path / "continued_cut/ckpt/end"
+    monkeypatch.setattr(policy, "paired_tail_checkpoint_plan", lambda *a, **k: plan if k["switch_to_plain"] else None)
+    monkeypatch.setattr(policy, "meter_stamp", lambda *args: {"occupied_seconds": 0.})
+    monkeypatch.setattr(policy, "charged_since", lambda *args: 900.)
+
+    def continue_cut(root, state, recipe, compute, trial, end, minimum, time_left):
+        assert recipe["bounded_label_smoothing"] == 0. and trial == arm
+        assert end == 1008750 and minimum == 1335152
+        return {**arm, "checkpoint": str(continued_cut), "step": end}
+
+    def train_control(name, root, source, selection, start, updates, **options):
+        assert name == "fast_c380_bounded_switched_ce_control_1008000_1008750"
+        assert (source, selection, start, updates) == (parent, None, 1008000, 750)
+        assert options["training_options"]["label_smoothing"] == 0.
+        assert options["training_options"]["step_lr"] == (1006500, 7.5e-6)
+        return control
+
+    monkeypatch.setattr(policy, "continue_saved_split", continue_cut)
+    monkeypatch.setattr(policy, "train", train_control)
+    monkeypatch.setattr(policy, "same_checkpoint_masks", lambda a, b: (a, b) == (parent, control))
+    monkeypatch.setattr(policy, "holdout", lambda path: {s: {"loss": .634, "top1": .839} for s in (1008250, 1008500, 1008750)})
+    monkeypatch.setattr(policy, "publish_post_stop_split", lambda *args, **kwargs: args[3])
+    state = {"checkpoint": "accepted"}
+    compute = SimpleNamespace(deadline=now + 18000, checkpoint=lambda: 18000)
+    production = policy.run_paired_tail_trial(tmp_path, tmp_path, state, settings, compute, None, plan)
+    assert production["post_stop_recovery_smoothing"] == 0. and "bounded_label_smoothing" not in production
+    result = policy.read(tmp_path / "cut_switched_pair.json")
+    assert result["passed"] and [row["step"] for row in result["window"]] == [1008250, 1008500, 1008750]
+
+
+def test_plain_ce_switch_is_eligible_only_after_the_full_plain_cut_cannot_deliver(policy, tmp_path):
+    start = 1005250
+    target, cadence = 131000, 16
+    dose = {"target": target}
+    request = {"anchor_step": start, "cut_cadence": cadence, "dose": dose, "minimum_net": 1335152}
+    init = {"step": start, "kind": "init", "ckpt": "anchor"}
+    counts = [131000] * 3 + [114626, 103415, 79159, 77812, 68884, 80012, 69526, 68000, 64000]
+    cuts = [{"step": start + 64 * i, "kind": "prune", "pos_n": count, "neg_n": 0, "pos_target": target}
+            for i, count in enumerate(counts)]
+    returns = [{"step": start + 64 * i + 33, "kind": "defrost", "restored": round(.35 * count)}
+               for i, count in enumerate(counts)]
+    samples = [{"kind": "holdout", "step": start+offset, "loss": .631, "top1": .836} for offset in (250, 500)]
+    smoothed = {row["step"]: {"loss": .699, "top1": .834} for row in samples}
+    path = tmp_path / "metrics.jsonl"
+
+    def evidence(n):
+        path.write_text("".join(json.dumps(row) + "\n" for row in [init, *cuts[:n], *returns[:n], *samples]))
+        return policy.plain_ce_cut_shortfall(path, request, "anchor", smoothed)
+
+    assert evidence(9) is None
+    qualified = evidence(12)
+    assert qualified["maximum_net"] == sum(counts) - sum(r["restored"] for r in returns) + 4 * target
+    assert qualified["cuts"] == 12
+    init["ckpt"] = "foreign"
+    assert evidence(12) is None
+    init["ckpt"] = "anchor"
+    samples[1]["top1"] = .825
+    assert evidence(12) is None
+
+
 def test_reduced_dropout_uses_its_own_control_identity(policy):
     settings = {"recovery_profile": "early", "training_lr": 1.5e-5, "extension_lr": 7.5e-6}
     old, legacy_suffix = policy.control_schedule(settings, 1002750)
