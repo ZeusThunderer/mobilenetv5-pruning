@@ -3014,6 +3014,11 @@ def run_row_capped_split(root, work, state, settings, compute, cycle_clock, requ
             recipe["carry_multiplier"] = request["carry_multiplier"]
         if signed_strength:
             recipe["emphasize_signed_strength"] = True
+            reference = control_reference(controls)
+            recipe["paired_holdout"] = [
+                {"step": step, "loss": reference[step]["loss"], "top1": reference[step]["top1"]}
+                for step in range(anchor["step"] + 1250, request["control_end"] + 1, RECOVERY_INTERVAL)
+            ]
         elif adaptive:
             pack = prepare_pack(root, Path(request["frozen_row_pack"]), anchor["checkpoint"], request["dose"], compute,
                                 lambda: 0., block=True, curvature=True, pruning_config=pruning_config,

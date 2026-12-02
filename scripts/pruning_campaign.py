@@ -536,6 +536,11 @@ def ensure_training(
         end - anchor != gate.trend_offset + (gate.grace_max_steps or gate.max_steps)
     ):
         raise ValueError("Training endpoint must match recovery ceiling")
+    if recovery is not None and recovery.paired_holdout is not None:
+        every = RECOVERY_INTERVAL
+        first = anchor + max(0, math.ceil(recovery.min_steps / every) - 2) * every
+        if [row["step"] for row in recovery.paired_holdout] != list(range(first, end + 1, every)):
+            raise ValueError("Saved control must cover every possible three-point recovery window")
     if recovery_prefix is not None:
         if gate is None or moving_budget is not None or attenuation or selection is not None:
             raise ValueError("Recovery prefix requires an unchanged mask and an explicit gate")

@@ -258,6 +258,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         identity["bounded_minimum_net"] = settings["bounded_minimum_net"]
     if "recovery_ceiling_updates" in settings:
         identity["recovery_ceiling_updates"] = settings["recovery_ceiling_updates"]
+    if "paired_holdout" in settings:
+        identity["paired_holdout"] = settings["paired_holdout"]
     if settings.get("stop_infeasible_recovery"):
         identity["stop_infeasible_recovery"] = True
     if receipt.is_file():

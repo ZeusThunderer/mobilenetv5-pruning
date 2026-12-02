@@ -394,6 +394,27 @@ def test_carried_budget_training_launch_keeps_same_nominal_budget_and_cadence(
                                             "pack": "pack.pt", "budget_carry": True})
 
 
+def test_training_launch_carries_the_exact_saved_control_window(tmp_path, monkeypatch, runner):
+    from sparsify.train.config import load
+    from sparsify.train.recovery import RecoveryGate
+
+    rows = [{"step": step, "loss": .63, "top1": .839} for step in range(171250, 172251, 250)]
+    gate = RecoveryGate(1750, .69, .835, 1000, trend_offset=1250, paired_holdout=rows)
+
+    def launch(script, flag, config, *args):
+        configs = Path(__file__).resolve().parents[1] / config
+        parsed = load(configs, [str(arg) for arg in args if str(arg).startswith("train.recovery=")])
+        assert parsed.train.recovery.paired_holdout == rows
+        raise InterruptedError("verified paired recovery launch")
+
+    monkeypatch.setattr(runner, "run_script", launch)
+    with pytest.raises(InterruptedError, match="verified paired recovery launch"):
+        runner.ensure_training("paired", tmp_path / "parent", None, 172250, 2250, gate=gate, moving_budget=.002)
+    gate = RecoveryGate(1750, .69, .835, 1000, trend_offset=1250, paired_holdout=rows[1:])
+    with pytest.raises(ValueError, match="every possible"):
+        runner.ensure_training("paired", tmp_path / "parent", None, 172250, 2250, gate=gate, moving_budget=.002)
+
+
 def test_split_schedule_preserves_the_earliest_recut_age(runner):
     from sparsify.pruning.halt import HaltWeights
 

@@ -46,6 +46,22 @@ def test_dynamic_recovery_keeps_pre_lookahead_windows_eligible():
     assert gate.decision(curve([0.7] * 4), 170000, 170750, every=250) is None
 
 
+def test_absolute_pass_keeps_training_until_the_frozen_paired_window_also_passes():
+    start = 170000
+    current = curve([.68] * 6, start=start)
+    reference = [{"step": step, "loss": .67 if step == start + 500 else .678, "top1": .839}
+                 for step in range(start + 500, start + 1251, 250)]
+    gate = RecoveryGate(1000, .69, .835, max_steps=1250, paired_holdout=reference)
+    assert gate.decision(current, start, start + 1000, 250) == {
+        "offset": 1000, "status": "continue", "censored": False, "paired_holdout_passed": False,
+    }
+    assert gate.decision(current, start, start + 1250, 250)["status"] == "passed"
+    current[start + 1250] = {"loss": .69, "top1": .84}
+    assert gate.decision(current, start, start + 1250, 250) == {
+        "offset": 1250, "status": "ceiling", "censored": True, "paired_holdout_passed": False,
+    }
+
+
 @pytest.mark.parametrize(("loss", "top1"), [(.701, .84), (.689, .834)])
 def test_fixed_ceiling_stops_only_when_a_bad_sample_cannot_age_out(loss, top1):
     start = 170000

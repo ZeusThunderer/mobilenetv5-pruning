@@ -9,6 +9,8 @@ import sys
 import time
 from pathlib import Path
 
+from sparsify.train.recovery import paired_holdout_passes
+
 RUNS = Path("runs")
 LARGE = RUNS / "restart_cut_large"
 CONTROL = RUNS / "restart_control"
@@ -35,10 +37,7 @@ def holdout(run, allow_past_stop=False):
 
 
 def recovered(result, reference):
-    return (
-        result["loss"] <= reference["loss"] + 0.005
-        and result["top1"] >= reference["top1"] - 0.005
-    )
+    return paired_holdout_passes(result, reference)
 
 
 def complete_checkpoint(run, step, *, tag=None):

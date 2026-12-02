@@ -13,6 +13,10 @@ RAW_LOSS_LIMIT = 0.70
 GRACE_MIN_TOP1 = 0.835
 
 
+def paired_holdout_passes(candidate, reference):
+    return candidate["loss"] <= reference["loss"] + .005 and candidate["top1"] >= reference["top1"] - .005
+
+
 def recovery_window_passes(
     results: dict[int, dict], step: int, max_loss: float, min_top1: float, *, every: int = 250,
 ) -> bool:
@@ -40,8 +44,16 @@ class RecoveryGate:
     grace_max_steps: int | None = None
     trend_offset: int = 0
     stop_infeasible: bool = False
+    paired_holdout: list[dict] | None = None
 
     def __post_init__(self) -> None:
+        if self.paired_holdout is not None and (self.max_steps is None or self.grace_max_steps is not None
+                or not isinstance(self.paired_holdout, list) or not self.paired_holdout
+                or not all(isinstance(row, dict) and row.keys() == {"step", "loss", "top1"}
+                           and type(row["step"]) is int and row["step"] >= 0
+                           and all(type(row[key]) in (int, float) and math.isfinite(row[key]) for key in ("loss", "top1"))
+                           for row in self.paired_holdout)):
+            raise ValueError("A paired recovery window requires a finite reference and a fixed recovery ceiling")
         if type(self.window_trial) is not bool or (self.window_trial and self.max_steps is None):
             raise ValueError("Window trial requires a dynamic recovery ceiling")
         if type(self.stop_infeasible) is not bool or self.stop_infeasible and (
@@ -75,6 +87,15 @@ class RecoveryGate:
             raise ValueError("Invalid recovery grace step limit")
 
     def passes(self, results: dict[int, dict], start: int, step: int, every: int) -> bool:
+        if not self._absolute_passes(results, start, step, every):
+            return False
+        if self.paired_holdout is None:
+            return True
+        reference = {row["step"]: row for row in self.paired_holdout}
+        return all(s in reference and paired_holdout_passes(results[s], reference[s])
+                   for s in range(step - 2 * every, step + 1, every))
+
+    def _absolute_passes(self, results, start, step, every):
         return (
             step - start >= max(self.min_steps, 2 * every)
             and recovery_window_passes(results, step, self.max_loss, self.min_top1, every=every)
@@ -114,6 +135,10 @@ class RecoveryGate:
             raise ValueError("Dynamic recovery evaluation exceeds the grace step limit")
         if self.passes(results, start, step, every):
             return {"offset": offset, "status": "passed", "censored": False}
+        if self.paired_holdout is not None and self._absolute_passes(results, start, step, every):
+            stopped = offset >= self.max_steps
+            return {"offset": offset, "status": "ceiling" if stopped else "continue", "censored": stopped,
+                    "paired_holdout_passed": False}
         end = start + self.trend_offset + self.max_steps
         if self.stop_infeasible and end - 2 * every <= step < end:
             # Every remaining three-sample window contains these observed steps.
