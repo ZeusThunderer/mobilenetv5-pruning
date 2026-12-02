@@ -278,6 +278,15 @@ same frozen pack, and suppresses repeat trials in the same density band. Qualifi
 on the current GPU remains pending.
 [Cycle 378 training](/mnt/d/efficient-nn-runs/week_moving_production/fast_c378_deadline_bounded_regular_curvature/metrics.jsonl) · [Earlier matched test](/mnt/d/efficient-nn-runs/week_moving_production/recovery_profile_study/lr_c068_early_paired.json)
 
+Cycle 379 accepted **1,120,970 net removals** at **2.32205× and 83.96% top-1** after +2,500
+updates. The final three checks averaged CE 0.688363, with minimum top-1 of 83.55%. Three
+cuts fell short of the count target at the signed budget. The complete cycle ran at 2.668M/hour, and cycles
+378–379 together reached 2.432M/hour. The verified boundary reload retained the accepted
+source, dose and original compute clock. It started the earlier-LR candidate in cycle 380.
+The trainer froze the +1,250 switch at step 1004000 and logged all 219,884 weights in its
+first cut. Its throughput and paired holdouts remain pending.
+[Cycle 379 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_379/accepted.json) · [Cycle 380 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_380/bounded_plan.json)
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
