@@ -1058,14 +1058,17 @@ def control_reference(segments):
     return reference
 
 
+def checkpoint_masks(checkpoint):
+    import torch
+
+    return torch.load(checkpoint / "halt.pt", map_location="cpu", weights_only=True, mmap=True)["masks"]
+
+
 def same_checkpoint_masks(parent, control):
     """Compare frozen positions. Trainable zeros can regrow under a fixed mask."""
     import torch
 
-    def masks(checkpoint):
-        return torch.load(checkpoint / "halt.pt", map_location="cpu", weights_only=True, mmap=True)["masks"]
-
-    before, after = masks(parent), masks(control)
+    before, after = checkpoint_masks(parent), checkpoint_masks(control)
     return bool(before) and len(before) == len(after) and all(
         a.dtype == b.dtype == torch.bool and torch.equal(a, b) for a, b in zip(before, after, strict=True))
 
@@ -3231,8 +3234,24 @@ def verified_row_split_net(root, work, state, base, phase, pack_dir):
     if arm["checkpoint"] and checkpoint.resolve() != Path(arm["checkpoint"]).resolve():
         return False
     settings = read(work / "bounded_settings.json")
-    live = round(settings["prunable_weights"] / compression(run, arm["step"]))
-    return state["live_weights"] - live == base["minimum_net"]
+    total = settings["prunable_weights"]
+    live = round(total / compression(run, arm["step"]))
+    if state["live_weights"] - live == base["minimum_net"]:
+        return True
+
+    # A fully applied mask dose may differ from measured nonzeros when trainable
+    # zeros change. Require the exact saved mask delta before retrying. Publication
+    # still requires the ordinary measured nonzero floor and both holdout gates.
+    import torch
+
+    before, after = checkpoint_masks(Path(state["checkpoint"])), checkpoint_masks(checkpoint)
+    if (not before or len(before) != len(after) or sum(a.numel() for a in before) != total
+            or any(a.dtype != torch.bool or b.dtype != torch.bool or a.shape != b.shape
+                   for a, b in zip(before, after, strict=True))):
+        return False
+    halted_before, halted_after = (sum(int(torch.count_nonzero(mask)) for mask in masks) for masks in (before, after))
+    return (halted_after - halted_before == base["minimum_net"]
+            and state["live_weights"] <= total - halted_before and live <= total - halted_after)
 
 
 def row_compensation_split_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):

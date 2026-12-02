@@ -1120,6 +1120,38 @@ def test_limited_compensation_retry_preserves_the_full_dose_and_reference(policy
     }
 
 
+def test_full_dose_retry_distinguishes_trainable_zeros_from_missing_cuts(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_380"
+    phase = work / "bounded_row_compensation_split_curvature"
+    run = tmp_path / f"fast_c380_deadline_{phase.name}"
+    parent, candidate = tmp_path / "accepted", run / "ckpt" / "step_00001800"
+    for path in (parent, candidate, phase):
+        path.mkdir(parents=True)
+    torch.save({"masks": [torch.arange(100) < 20]}, parent / "halt.pt")
+    torch.save({"masks": [torch.arange(100) < 32]}, candidate / "halt.pt")
+    state = {"checkpoint": str(parent), "live_weights": 76}
+    plan = {"cycle": 380, "anchor_checkpoint": "anchor", "anchor_step": 50, "control_end": 1800,
+            "cut_cadence": 2, "dose": {"target": 8, "budget": .008, "risk_cap": .01}, "minimum_net": 12}
+    policy.record(work / "bounded_settings.json", {"prunable_weights": 100})
+    policy.record(phase / "calibration.json", {"sha256": "digest", "emphasize_signed_strength": True})
+    policy.record(phase / "arm.json", {"source": "anchor", "run": run.name, "target": 8, "budget_per_cut": .008,
+                                       "step": 1800, "checkpoint": None, "cuts": [],
+                                       "bounded_cut": {"sha256": "digest", "emphasize_signed_strength": True}})
+    monkeypatch.setattr(policy, "row_cut_limits_match", lambda *a: True)
+    monkeypatch.setattr(policy, "retains_cut_dose", lambda *a: True)
+    monkeypatch.setattr(policy, "carried_cuts_fit_budget", lambda *a, **k: True)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda *a: candidate)
+    monkeypatch.setattr(policy, "compression", lambda *a: 100 / 65)
+    assert policy.verified_row_split_net(tmp_path, work, state, plan, phase, phase)
+
+    torch.save({"masks": [torch.arange(100) < 31]}, candidate / "halt.pt")
+    assert not policy.verified_row_split_net(tmp_path, work, state, plan, phase, phase)
+
+    torch.save({"masks": [torch.arange(100) < 32]}, candidate / "halt.pt")
+    monkeypatch.setattr(policy, "compression", lambda *a: 100 / 69)
+    assert not policy.verified_row_split_net(tmp_path, work, state, plan, phase, phase)
+
+
 def test_wrong_anchor_calibration_can_retry_only_before_any_training_or_cut(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"

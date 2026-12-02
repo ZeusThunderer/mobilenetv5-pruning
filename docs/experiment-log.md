@@ -483,6 +483,17 @@ original absolute and paired holdouts. Those gates now share the training decisi
 absolute pass can continue within the ceiling while the paired window remains incomplete.
 [New ranking plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_380/bounded_row_strength_split.json)
 
+At 18:01 Moscow time the signed-limited reconstruction trial saved step 1007000. It
+filled all fifteen cuts and spent 0.120663824 of the 0.127252955 signed allowance. Its
+first required holdout was 83.37% top-1 and 0.628702 CE, a 0.008684 CE increase against
+the no-cut control. The checkpoint had 126,050,443 nonzero weights and 169,835,205
+halted positions. Every halted position was zero. Compared with C379, its saved mask
+retained 1,375,500 removals and 13 trainable zeros regrew, so actual nonzero removals
+were 1,375,487. The restart had required exact equality between these two counts. It
+now checks the saved mask delta when confirming that a failed trial applied its full
+dose. Publication still requires the measured nonzero floor and both holdout gates.
+[Stopped checkpoint metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c380_deadline_bounded_row_compensation_split_curvature/metrics.jsonl)
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
