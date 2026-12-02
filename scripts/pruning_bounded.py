@@ -1363,11 +1363,12 @@ def match_saved_full_split(root, work, state, recipe, compute, arm, plan, *, pat
     if not path.is_file():
         record(path, {**plan, "clock": meter_stamp(compute, compute.checkpoint())})
     frozen = read(path)
+    phase_limit = min(frozen.get("phase_limit", seconds), seconds + CHECKPOINT_GRACE_SECONDS)
 
     def time_left():
         remaining = compute.checkpoint()
         available = min(frozen["allowance"] - charged_since(compute, frozen["clock"], remaining),
-                        seconds - charged_since(compute, phase, remaining),
+                        phase_limit - charged_since(compute, phase, remaining),
                         remaining - CHECKPOINT_GRACE_SECONDS)
         if available <= 20:
             raise TrialTimeLimit("Saved candidate's reference reached its time allowance")
@@ -1377,7 +1378,7 @@ def match_saved_full_split(root, work, state, recipe, compute, arm, plan, *, pat
         raise QualityStop("matched holdout")
     remaining = compute.checkpoint()
     if (charged_since(compute, frozen["clock"], remaining) > frozen["allowance"]
-            or charged_since(compute, phase, remaining) > seconds):
+            or charged_since(compute, phase, remaining) > phase_limit):
         raise TrialTimeLimit("Saved candidate's reference exceeded its time allowance")
     return arm["net"] * 3600 / frozen["arm_seconds"]
 
@@ -1583,14 +1584,18 @@ def anchored_reference_plan(root, work, state, deadline, now, request, arm, dire
     arm_seconds = arm["finished_at"] - read(directory / "phase_clock.json")["wall_start"]
     if estimate is None or not 0 < arm_seconds <= seconds:
         return None
-    occupied_left = seconds - (read(root / "compute.json")["occupied_seconds"] - phase["occupied_seconds"])
+    spent = read(root / "compute.json")["occupied_seconds"] - phase["occupied_seconds"]
     required = max(request["minimum_arm_rate"], (state["live_weights"] - timing_recipe["prunable_weights"] // 20)
                    * 3600 / (deadline - now))
-    allowance = saved_reference_allowance(net=arm["net"], required=required, reference_seconds=estimate,
-                                          occupied_left=occupied_left, remaining=deadline - now)
-    if allowance is None:
-        return None
-    return arm, {**identity, "allowance": allowance, "estimate": estimate, "arm_seconds": arm_seconds}
+    # A complete candidate may spend one checkpoint grace period on its remaining
+    # comparison if the full reference is still useful at deadline pace.
+    for phase_limit in (seconds, seconds + CHECKPOINT_GRACE_SECONDS):
+        allowance = saved_reference_allowance(net=arm["net"], required=required, reference_seconds=estimate,
+                                              occupied_left=phase_limit - spent, remaining=deadline - now)
+        if allowance is not None:
+            return arm, {**identity, "allowance": allowance, "estimate": estimate, "arm_seconds": arm_seconds,
+                         "phase_limit": phase_limit}
+    return None
 
 
 def run_recovered_anchor_split(root, work, state, settings, compute, cycle_clock, request):

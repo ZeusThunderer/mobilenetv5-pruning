@@ -1022,6 +1022,10 @@ def test_saved_recovered_anchor_uses_forward_budget_and_the_exact_anchor_for_qua
         root, work, state, settings, SimpleNamespace(deadline=deadline), None, request,
     )
     assert accepted_from == state and publication == {"calibration_source": anchor, "saved_reference": True}
+    policy.record(root / "compute.json", {"occupied_seconds": 2200})
+    _, extended = policy.recovered_anchor_reference_evidence(root, work, state, deadline, reason, now=now)
+    assert 1550 <= extended["allowance"] <= 1620
+    assert extended["phase_limit"] == policy.RECOVERED_ANCHOR_SECONDS + policy.CHECKPOINT_GRACE_SECONDS
     policy.record(root / "compute.json", {"occupied_seconds": 2400})
     assert policy.recovered_anchor_reference_evidence(root, work, state, deadline, reason, now=now) is None
 
