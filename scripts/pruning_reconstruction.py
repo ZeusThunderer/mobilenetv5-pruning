@@ -28,7 +28,7 @@ from sparsify.train.state import aug_cfg, build_state
 
 
 def _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
-                     maximize_agreeing_panels):
+                     maximize_agreeing_panels, activation_residual=False):
     if type(minimize_signed_spend) is not bool or minimize_signed_spend and not curvature:
         raise ValueError("Minimum signed spend requires curvature ranking and a boolean setting")
     if (type(signed_spend_margin) not in (int, float) or not math.isfinite(signed_spend_margin)
@@ -40,6 +40,10 @@ def _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, pref
         raise ValueError("Panel agreement preference requires curvature ranking and a positive signed spend margin")
     if type(maximize_agreeing_panels) is not bool or maximize_agreeing_panels and not prefer_agreeing_panels:
         raise ValueError("Maximizing panel agreement requires panel agreement preference and a positive signed spend margin")
+    if type(activation_residual) is not bool or activation_residual and (
+        not curvature or not signed_spend_margin or prefer_agreeing_panels
+    ):
+        raise ValueError("Activation residual ranking requires bounded curvature and a positive signed spend margin")
     options = {"minimize_signed_spend": True} if minimize_signed_spend else {}
     if signed_spend_margin:
         options["signed_spend_margin"] = float(signed_spend_margin)
@@ -47,15 +51,18 @@ def _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, pref
         options["prefer_agreeing_panels"] = True
     if maximize_agreeing_panels:
         options["maximize_agreeing_panels"] = True
+    if activation_residual:
+        options["activation_residual"] = True
     return options
 
 
 def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, block, images, unobserved, curvature=False,
                 model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None,
                 emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.,
-                prefer_agreeing_panels=False, panel_agreement=None, maximize_agreeing_panels=False):
+                prefer_agreeing_panels=False, panel_agreement=None, maximize_agreeing_panels=False,
+                activation_residual=False, measure_activation_energy=False):
     ranking = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
-                               maximize_agreeing_panels)
+                               maximize_agreeing_panels, activation_residual)
     if prefer_agreeing_panels and panel_agreement is None:
         raise ValueError("Panel agreement preference requires observed training panels")
     if panel_agreement is not None and not curvature:
@@ -69,6 +76,14 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
     if emphasize_signed_strength:
         options["emphasize_signed_strength"] = True
     edits, stats = select_edits(state, layout, target, risk_cap, block=block, curvature=curvature, **options)
+    if measure_activation_energy:
+        widths = {item.name: item.param.shape[1] for item in state.prunables}
+        energy = []
+        for name, edit in edits.items():
+            diagonal = layout[name].diagonal(dim1=-2, dim2=-1).flatten()
+            column = edit["index"] % widths[name]
+            energy.append((edit["value"].double().square() * diagonal[column].double()).sum())
+        stats["activation_energy"] = float(torch.stack(energy).sum()) if energy else 0.
     identity = {"source": str(parent), "target": target, "budget": budget, "risk_cap": risk_cap, "block": block}
     if curvature:
         identity["curvature"] = True
@@ -131,9 +146,10 @@ def _agreeing_panels(weight, midpoint, total):
 def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block, curvature=False, also=None,
                        model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None,
                        emphasize_signed_strength=False, baseline_output=None, minimize_signed_spend=False,
-                       signed_spend_margin=0., prefer_agreeing_panels=False, maximize_agreeing_panels=False):
+                       signed_spend_margin=0., prefer_agreeing_panels=False, maximize_agreeing_panels=False,
+                       activation_residual=False):
     ranking = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
-                               maximize_agreeing_panels)
+                               maximize_agreeing_panels, activation_residual)
     cfg = state.cfg
     restored = time.monotonic()
     autotune_headroom(3., cfg.device)
@@ -221,12 +237,17 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
         options["row_cut_fraction"] = row_cut_fraction
     if emphasize_signed_strength:
         options["emphasize_signed_strength"] = True
+    if activation_residual:
+        options["measure_activation_energy"] = True
     # Publish the fallback first. A completed primary receipt means both packs were written.
     if also is not None:
         freeze_pack(state, layout, parent, *also, **options)
     if baseline_output is not None:
-        comparison_options = (("prefer_agreeing_panels", "maximize_agreeing_panels") if prefer_agreeing_panels
-                              else ("emphasize_signed_strength",))
+        if activation_residual:
+            comparison_options = ("activation_residual",)
+        else:
+            comparison_options = (("prefer_agreeing_panels", "maximize_agreeing_panels") if prefer_agreeing_panels
+                                  else ("emphasize_signed_strength",))
         baseline_options = {key: value for key, value in options.items() if key not in comparison_options}
         freeze_pack(state, layout, parent, baseline_output, budget, target, risk_cap, **baseline_options)
     freeze_pack(state, layout, parent, output, budget, target, risk_cap, **options)
@@ -268,15 +289,16 @@ def prepare_loaded(state, parent, output, budget, target, risk_cap, *, block, cu
 def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=False, also=None, model_drop_rate=None,
             pruning_config=None, label_smoothing=None, row_cut_fraction=None, emphasize_signed_strength=False,
             baseline_output=None, minimize_signed_spend=False, signed_spend_margin=0., prefer_agreeing_panels=False,
-            maximize_agreeing_panels=False):
+            maximize_agreeing_panels=False, activation_residual=False):
     options = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
-                               maximize_agreeing_panels)
+                               maximize_agreeing_panels, activation_residual)
     from train import load_training_checkpoint
 
     if curvature and not block:
         raise ValueError("Curvature ranking requires block reconstruction")
     if baseline_output is not None and (
-        not (emphasize_signed_strength or prefer_agreeing_panels) or not curvature or output.resolve() == baseline_output.resolve()
+        not (emphasize_signed_strength or prefer_agreeing_panels or activation_residual)
+        or not curvature or output.resolve() == baseline_output.resolve()
     ):
         raise ValueError("A ranking comparison requires distinct output paths for both curvature recipes")
     if row_cut_fraction is not None:
@@ -338,6 +360,8 @@ if __name__ == "__main__":
     parser.add_argument("--prefer-agreeing-panels", action="store_true", help="Prefer victims with positive signed scores in both training panels")
     parser.add_argument("--maximize-agreeing-panels", action="store_true",
                         help="Maximize agreeing victims within the signed spend margin")
+    parser.add_argument("--activation-residual", action="store_true",
+                        help="Rank the first cut by the estimated perturbation of layer outputs")
     parser.add_argument("--baseline-output", type=Path, help="Save the original curvature ranking from the same gradients")
     parser.add_argument("--also", nargs=4, metavar=("OUTPUT", "BUDGET", "TARGET", "RISK_CAP"),
                         help="Freeze another selection using exactly the same parent and training gradients")
@@ -346,7 +370,7 @@ if __name__ == "__main__":
         parser.error("--minimize-signed-spend requires --curvature")
     try:
         ranking = _ranking_options(args.minimize_signed_spend, args.curvature, args.signed_spend_margin,
-                                   args.prefer_agreeing_panels, args.maximize_agreeing_panels)
+                                   args.prefer_agreeing_panels, args.maximize_agreeing_panels, args.activation_residual)
     except ValueError as exc:
         parser.error(str(exc))
     also = None

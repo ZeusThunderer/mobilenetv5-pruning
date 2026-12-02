@@ -655,6 +655,15 @@ a failed arm now keep the signed budget intact and offer 85% of its count for a
 matched fallback. Previously one four-weight underfill could set the next
 target to two even after 14 successful full-size selections.
 
+If the frozen comparator misses qualification, the next first-cut screen uses
+the estimated squared change in layer output to rank candidates. It discounts
+the activation-weighted squared victim by the observed correlation with its
+protected survivor. One fresh labelled training pass freezes both that ranking
+and the Adam-ranked comparison. The trial starts only at the same full count
+and signed ceiling with at least 15% lower measured activation energy. The
+remaining cuts still use the existing minimum-spend selector and all holdout
+requirements apply.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

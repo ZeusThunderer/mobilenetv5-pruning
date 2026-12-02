@@ -339,6 +339,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                   "collector_steps", "neg_n", "pos_carry_min_spend", "pos_carry_multiplier", "row_cut_fraction",
                   "row_cut_base_shortfall", "emphasize_signed_strength", "minimize_signed_spend", "signed_spend_margin",
                   "prefer_agreeing_panels", "maximize_agreeing_panels", "panel_agreement_selected", "panel_agreement_available",
+                  "activation_residual", "activation_energy",
                   "reconstruction_refresh_layers",
                   "compensation_limited_rows", "compensation_reverted_rows", "compensation_projected_cost",
                   "compensation_unlimited_cost", "compensation_projected_rows", "compensation_local_blocks",
@@ -362,6 +363,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                 raise ValueError("Bounded candidate did not preserve the training panel ranking on the first cut")
             if row.get("maximize_agreeing_panels", False) != (i == 0 and bounded_cut.get("maximize_agreeing_panels", False)):
                 raise ValueError("Bounded candidate did not maximize agreement on the first cut as configured")
+            if row.get("activation_residual", False) != (i == 0 and bounded_cut.get("activation_residual", False)):
+                raise ValueError("Bounded candidate did not preserve the first-cut activation ranking")
             if minimum_spend and row["pos_n"] == target:
                 minimum = row.get("pos_min_target_spend")
                 if (not isinstance(minimum, (int, float)) or not math.isfinite(minimum)

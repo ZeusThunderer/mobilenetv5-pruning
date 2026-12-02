@@ -166,6 +166,8 @@ ROW_FULL_ABSOLUTE_FAILURE = "Row-capped full-model recovery failed: absolute rec
 ROW_LOW_ABSOLUTE_FAILURE = "Row-capped lower-LR recovery failed: absolute recovery or net count"
 ROW_PANEL_BASELINE_PLAN = "bounded_row_panel_baseline_split.json"
 ROW_PANEL_BASELINE_RESULT = "bounded_row_panel_baseline_split_result.json"
+ROW_ACTIVATION_SPLIT_PLAN = "bounded_row_activation_split.json"
+ROW_ACTIVATION_SPLIT_RESULT = "bounded_row_activation_split_result.json"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -404,6 +406,7 @@ def routine_cycles(rows, state):
             and r["deadline_policy"].get("signed_spend_margin", 0.) == policy.get("signed_spend_margin", 0.)
             and r["deadline_policy"].get("prefer_agreeing_panels", False) == policy.get("prefer_agreeing_panels", False)
             and r["deadline_policy"].get("maximize_agreeing_panels", False) == policy.get("maximize_agreeing_panels", False)
+            and r["deadline_policy"].get("activation_residual", False) == policy.get("activation_residual", False)
             and r["deadline_policy"].get("first_cut_only_spend_margin", False) == policy.get("first_cut_only_spend_margin", False)
             and r["deadline_policy"].get("defrost_ratio", DEFROST) == policy.get("defrost_ratio", DEFROST)
             and r["deadline_policy"].get("recovery_profile", "baseline") == profile
@@ -1002,7 +1005,7 @@ def qualified_dose_retry(state, policy, chosen, plan):
               "refresh_reconstruction": False, "limit_compensation": False, "project_compensation": False,
               "repair_recent_defrost": False, "localize_compensation": False, "minimize_signed_spend": False,
               "signed_spend_margin": 0., "prefer_agreeing_panels": False, "first_cut_only_spend_margin": False,
-              "maximize_agreeing_panels": False}
+              "maximize_agreeing_panels": False, "activation_residual": False}
     if any(previous.get(key, default) != policy.get(key, default) for key, default in fields.items()):
         return None
     return {"dose": prior, "method": previous["active"], "fallback_seconds": chosen["seconds"]}
@@ -1118,7 +1121,8 @@ def cycle_plan(root, work, state, settings, compute):
             plan["gradient_cap"] = previous["gradient_cap"]
         requested = settings.get("pace_loaded_calibration_trial")
         armed = type(requested) is int and previous.get("loaded_trial_cycle", 0) < requested <= plan["cycle"]
-        if (not compare and not dose_retry and loaded_calibration_uses_same_training_inputs(state, settings)
+        if (not compare and not dose_retry and not settings.get("activation_residual")
+                and loaded_calibration_uses_same_training_inputs(state, settings)
                 and candidates[0] in BLOCK_METHODS):
             loaded = loaded_calibration_trial(root, state, settings, pace) if armed else None
             qualified = previous.get("loaded_calibration_qualified")
@@ -1147,7 +1151,8 @@ def cycle_plan(root, work, state, settings, compute):
 def prepare_pack(root, directory, source, dose, compute, time_left, *, block=False, curvature=False, also=None,
                  model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None,
                  emphasize_signed_strength=False, baseline_output=None, minimize_signed_spend=False, signed_spend_margin=0.,
-                 prefer_agreeing_panels=False, maximize_agreeing_panels=False, filename="calibration.pt"):
+                 prefer_agreeing_panels=False, maximize_agreeing_panels=False, filename="calibration.pt",
+                 activation_residual=False):
     path = directory / filename
     receipt = path.with_suffix(".json")
     if not receipt.exists():
@@ -1173,6 +1178,8 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
             options += ("--prefer-agreeing-panels",)
         if maximize_agreeing_panels:
             options += ("--maximize-agreeing-panels",)
+        if activation_residual:
+            options += ("--activation-residual",)
         if baseline_output is not None:
             options += ("--baseline-output", baseline_output)
         if also:
@@ -1194,6 +1201,7 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
             or data.get("signed_spend_margin", 0.) != signed_spend_margin
             or data.get("prefer_agreeing_panels", False) != prefer_agreeing_panels
             or data.get("maximize_agreeing_panels", False) != maximize_agreeing_panels
+            or data.get("activation_residual", False) != activation_residual
             or data.get("pruning_config") != (str(pruning_config.resolve()) if pruning_config is not None else None)
             or any(data[k] != v for k, v in dose.items())):
         raise ValueError("Frozen reconstruction inputs do not match this branch")
@@ -1212,6 +1220,8 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
         cut["prefer_agreeing_panels"] = True
     if maximize_agreeing_panels:
         cut["maximize_agreeing_panels"] = True
+    if activation_residual:
+        cut["activation_residual"] = True
     return cut
 
 
@@ -1906,6 +1916,10 @@ def run_full_split_trial(root, work, state, recipe, compute, request, directory,
         options.update(prefer_agreeing_panels=True, baseline_output=panel_baseline)
         if recipe.get("maximize_agreeing_panels"):
             options["maximize_agreeing_panels"] = True
+    activation_baseline = None
+    if frozen_pack is None and recipe.get("activation_residual"):
+        activation_baseline = directory / "calibration_activation_baseline.pt"
+        options.update(activation_residual=True, baseline_output=activation_baseline)
     if pruning_config is not None:
         options["pruning_config"] = pruning_config
     pack = frozen_pack or prepare_pack(root, directory, state["checkpoint"], dose, compute, time_left,
@@ -1918,6 +1932,8 @@ def run_full_split_trial(root, work, state, recipe, compute, request, directory,
         compare_strength_packs(directory, Path(pack["pack"]), baseline, dose["target"])
     if panel_baseline is not None:
         compare_training_panels(directory, Path(pack["pack"]), panel_baseline, dose["target"])
+    if activation_baseline is not None:
+        compare_activation_energy(directory, Path(pack["pack"]), activation_baseline, dose["target"])
     cut = {**pack, "method": "curvature", "budget_carry": True}
     if "row_cut_fraction_max" in recipe:
         cut["row_cut_fraction_max"] = recipe["row_cut_fraction_max"]
@@ -1993,6 +2009,32 @@ def compare_training_panels(directory, candidate, baseline, target):
                                                "baseline_signed_spend": reference["pos_sum"]})
     if agreement - original < math.ceil(.01 * target):
         raise QualityStop("The panel preference did not improve fresh sign agreement by one percentage point")
+
+
+def compare_activation_energy(directory, candidate, baseline, target):
+    first, control = (read(path.with_suffix(".json")) for path in (candidate, baseline))
+    fields = ("source", "target", "budget", "risk_cap", "pruning_config", "row_cut_fraction", "label_smoothing",
+              "emphasize_signed_strength", "minimize_signed_spend", "signed_spend_margin", "training_images",
+              "block", "curvature", "model_drop_rate", "prefer_agreeing_panels", "maximize_agreeing_panels")
+    selected, reference = first["initial_cut"], control["initial_cut"]
+    cap = reference["budget_pos"]
+    if (any(first.get(key) != control.get(key) for key in fields) or first["training_images"] != 8000
+            or first.get("activation_residual") is not True or control.get("activation_residual")
+            or first["sha256"] == control["sha256"] or selected["budget_pos"] != cap or not 0 < cap <= first["budget"]
+            or any(row["pos_n"] != target or not 0 < row["pos_sum"] <= cap
+                   or not 0 <= row["activation_energy"] < math.inf for row in (selected, reference))):
+        raise QualityStop("Activation comparison lacks equivalent full-dose calibrations")
+    for path, receipt in ((candidate, first), (baseline, control)):
+        if not path.is_file():
+            raise QualityStop("Activation comparison lacks a frozen calibration pack")
+        with path.open("rb") as pack:
+            if hashlib.file_digest(pack, "sha256").hexdigest() != receipt["sha256"]:
+                raise QualityStop("Activation comparison calibration checksum changed")
+    measured = {"target": target, "signed_ceiling": cap, "candidate": selected["activation_energy"],
+                "baseline": reference["activation_energy"]}
+    record(directory / "activation_energy.json", measured)
+    if measured["baseline"] <= 0 or measured["candidate"] > .85 * measured["baseline"]:
+        raise QualityStop("The activation ranking did not reduce the measured energy by 15 percent")
 
 
 def run_split_dropout(root, work, state, settings, compute, cycle_clock, request):
@@ -3250,7 +3292,12 @@ def run_row_capped_split(root, work, state, settings, compute, cycle_clock, requ
     prefer_panels = request.get("prefer_agreeing_panels", False)
     maximize_panels = request.get("maximize_agreeing_panels", False)
     panel_baseline = request.get("frozen_panel_baseline")
-    if panel_baseline:
+    activation_residual = request.get("activation_residual")
+    if activation_residual:
+        result, name = work / ROW_ACTIVATION_SPLIT_RESULT, "bounded_row_activation_split_curvature"
+        expected = row_activation_split_plan(root, work, state, compute.deadline, request["failed_panel_baseline"],
+                                             allow_completed=True)
+    elif panel_baseline:
         result, name = work / ROW_PANEL_BASELINE_RESULT, "bounded_row_panel_baseline_split_curvature"
         expected = row_panel_baseline_plan(root, work, state, compute.deadline, request["failed_lower_lr"], allow_completed=True)
     elif maximize_panels:
@@ -3341,6 +3388,8 @@ def run_row_capped_split(root, work, state, settings, compute, cycle_clock, requ
             recipe["prefer_agreeing_panels"] = True
         if maximize_panels:
             recipe["maximize_agreeing_panels"] = True
+        if activation_residual:
+            recipe["activation_residual"] = True
         if request.get("first_cut_only_spend_margin"):
             recipe["first_cut_only_spend_margin"] = True
         if panel_baseline:
@@ -3364,7 +3413,7 @@ def run_row_capped_split(root, work, state, settings, compute, cycle_clock, requ
     except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
         if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
             raise
-        prefix = ("Frozen signed comparator" if panel_baseline else
+        prefix = ("Activation residual ranking" if activation_residual else "Frozen signed comparator" if panel_baseline else
                   "Maximum training panel agreement" if maximize_panels else "Training gradient panels" if prefer_panels else
                   "Signed spend margin" if spend_margin else
                   "Minimum signed spend" if minimum_spend else
@@ -3917,6 +3966,28 @@ def row_panel_baseline_plan(root, work, state, deadline, reason, *, now=None, al
             "prefer_agreeing_panels": False, "maximize_agreeing_panels": False}
 
 
+def row_activation_split_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
+    now = time.time() if now is None else now
+    result = work / ROW_PANEL_BASELINE_RESULT
+    if (reason not in {"Frozen signed comparator failed: absolute holdout", "Frozen signed comparator failed: matched holdout",
+                       "Frozen signed comparator failed: Bounded cut cannot reach its frozen net minimum"}
+            or deadline is None or deadline - now < ROW_CAPPED_SPLIT_SECONDS + CHECKPOINT_GRACE_SECONDS
+            or not result.is_file() or ((work / ROW_ACTIVATION_SPLIT_RESULT).is_file() and not allow_completed)
+            or (work / "accepted.json").is_file()):
+        return None
+    failure, prior = read(result), read(work / ROW_PANEL_BASELINE_PLAN)
+    if ((failure["source"], failure["reason"]) != (state["checkpoint"], reason)
+            or row_panel_baseline_plan(root, work, state, deadline, prior["failed_lower_lr"], now=now,
+                                       allow_completed=True) != prior):
+        return None
+    defrost = prior["defrost_ratio"]
+    target, cadence = prior["dose"]["target"], prior["cut_cadence"]
+    if prior["minimum_net"] != cadence * (target - round(defrost * target)):
+        return None
+    base = {key: value for key, value in prior.items() if not key.startswith("panel_baseline_") and key != "frozen_panel_baseline"}
+    return {**base, "activation_residual": True, "failed_panel_baseline": reason}
+
+
 def run_post_stop_split(root, work, state, settings, compute, cycle_clock, request):
     blocker = work / "bounded_blocker.json"
     if request.get("before_reduction"):
@@ -3942,6 +4013,9 @@ def run_post_stop_split(root, work, state, settings, compute, cycle_clock, reque
     row_spend_margin = work / ROW_SPEND_MARGIN_PLAN
     row_training_panel = work / ROW_TRAINING_PANEL_PLAN
     row_maximum_panel = work / ROW_MAXIMUM_PANEL_PLAN
+    row_activation = work / ROW_ACTIVATION_SPLIT_PLAN
+    if row_activation.is_file():
+        return run_row_capped_split(root, work, state, settings, compute, cycle_clock, read(row_activation), adaptive=True)
     row_panel_baseline = work / ROW_PANEL_BASELINE_PLAN
     if row_panel_baseline.is_file():
         return run_row_capped_split(root, work, state, settings, compute, cycle_clock, read(row_panel_baseline), adaptive=True)
@@ -4152,6 +4226,8 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
         policy["prefer_agreeing_panels"] = True
     if arm.get("bounded_cut", {}).get("maximize_agreeing_panels"):
         policy["maximize_agreeing_panels"] = True
+    if arm.get("bounded_cut", {}).get("activation_residual"):
+        policy["activation_residual"] = True
     if arm.get("bounded_cut", {}).get("first_cut_only_spend_margin"):
         policy["first_cut_only_spend_margin"] = True
     if "bounded_grad_clip" in settings:
@@ -4174,7 +4250,7 @@ def run_cycle(root, work, state, settings, compute):
     for key in ("row_cut_fraction", "row_cut_fraction_max", "carry_multiplier", "emphasize_signed_strength",
                 "refresh_reconstruction", "limit_compensation", "project_compensation", "repair_recent_defrost",
                 "localize_compensation", "minimize_signed_spend", "signed_spend_margin", "prefer_agreeing_panels",
-                "first_cut_only_spend_margin", "maximize_agreeing_panels"):
+                "first_cut_only_spend_margin", "maximize_agreeing_panels", "activation_residual"):
         if key in state.get("deadline_policy", {}):
             settings = {**settings, key: state["deadline_policy"][key]}
     settings = cutting_settings_from_fixed_recovery(state, settings)
@@ -4324,6 +4400,8 @@ def run_cycle(root, work, state, settings, compute):
                             options["prefer_agreeing_panels"] = True
                         if maximize_panels:
                             options["maximize_agreeing_panels"] = True
+                        if method == "curvature" and recipe.get("activation_residual"):
+                            options["activation_residual"] = True
                         shared = prepare_pack(root, block_dir, state["checkpoint"], dose, compute, time_left,
                                               block=True, **options, **pack_options)
                 else:
@@ -4906,6 +4984,8 @@ def run_cycle(root, work, state, settings, compute):
         policy["prefer_agreeing_panels"] = True
     if chosen.get("bounded_cut", {}).get("maximize_agreeing_panels"):
         policy["maximize_agreeing_panels"] = True
+    if chosen.get("bounded_cut", {}).get("activation_residual"):
+        policy["activation_residual"] = True
     if chosen.get("bounded_cut", {}).get("first_cut_only_spend_margin"):
         policy["first_cut_only_spend_margin"] = True
     if "budget_carry_changed_cycle" in previous:

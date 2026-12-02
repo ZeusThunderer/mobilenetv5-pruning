@@ -132,6 +132,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         POST_STOP_SPLIT_PLAN,
         RECOVERED_ANCHOR_PLAN,
         RECOVERED_ANCHOR_REPAIR,
+        ROW_ACTIVATION_SPLIT_PLAN,
         ROW_ADAPTIVE_SPLIT_PLAN,
         ROW_AFFINE_RECOVERY_PLAN,
         ROW_CAPPED_SPLIT_PLAN,
@@ -166,6 +167,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         recovered_anchor_plan,
         recovered_anchor_reference_evidence,
         recovered_anchor_repair,
+        row_activation_split_plan,
         row_adaptive_split_plan,
         row_affine_recovery_plan,
         row_capped_split_plan,
@@ -225,6 +227,13 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         if recovered_anchor_reference_evidence(root, work, cursor, deadline, reason) is not None:
             return True
         if plain_ce_reference_evidence(root, work, cursor, deadline, reason) is not None:
+            return True
+        activation = row_activation_split_plan(root, work, cursor, deadline, reason)
+        if activation is not None:
+            path = work / ROW_ACTIVATION_SPLIT_PLAN
+            if path.is_file():
+                return json.loads(path.read_text()) == activation
+            record(path, activation)
             return True
         panel_baseline = row_panel_baseline_plan(root, work, cursor, deadline, reason)
         if panel_baseline is not None:

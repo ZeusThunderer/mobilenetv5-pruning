@@ -1257,6 +1257,33 @@ def test_training_panel_preflight_requires_a_real_improvement_at_the_same_dose(p
         policy.compare_training_panels(tmp_path, candidate, baseline, 100)
 
 
+def test_activation_preflight_requires_a_full_dose_and_measured_energy_savings(policy, tmp_path):
+    baseline, candidate = tmp_path / "baseline.pt", tmp_path / "activation.pt"
+    baseline.write_bytes(b"baseline")
+    candidate.write_bytes(b"activation")
+    common = {"source": "anchor", "training_images": 8000, "target": 100, "budget": .01}
+    initial = {"budget_pos": .0075, "pos_sum": .006, "pos_n": 100, "activation_energy": 100.}
+    policy.record(baseline.with_suffix(".json"), {**common, "sha256": hashlib.sha256(b"baseline").hexdigest(),
+                  "initial_cut": initial})
+    activation = {**common, "sha256": hashlib.sha256(b"activation").hexdigest(), "activation_residual": True,
+                  "initial_cut": {**initial, "activation_energy": 84.9}}
+    policy.record(candidate.with_suffix(".json"), activation)
+    policy.compare_activation_energy(tmp_path, candidate, baseline, 100)
+    assert policy.read(tmp_path / "activation_energy.json")["candidate"] == 84.9
+    baseline.write_bytes(b"changed")
+    with pytest.raises(policy.QualityStop, match="checksum changed"):
+        policy.compare_activation_energy(tmp_path, candidate, baseline, 100)
+    baseline.write_bytes(b"baseline")
+    activation["initial_cut"]["activation_energy"] = 85.1
+    policy.record(candidate.with_suffix(".json"), activation)
+    with pytest.raises(policy.QualityStop, match="15 percent"):
+        policy.compare_activation_energy(tmp_path, candidate, baseline, 100)
+    activation["initial_cut"]["pos_n"] = 99
+    policy.record(candidate.with_suffix(".json"), activation)
+    with pytest.raises(policy.QualityStop, match="full-dose calibrations"):
+        policy.compare_activation_energy(tmp_path, candidate, baseline, 100)
+
+
 def test_maximum_panel_retry_uses_the_minimum_path_headroom_only_on_the_first_cut(policy, tmp_path, monkeypatch):
     reason = policy.ROW_PANEL_SCREEN_FAILURE
     state = {"checkpoint": "accepted"}

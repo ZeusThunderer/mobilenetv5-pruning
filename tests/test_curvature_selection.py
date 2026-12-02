@@ -212,6 +212,29 @@ def test_weak_signed_scores_are_penalized_without_changing_their_budget_cost():
     assert float(cost[selected].sum(dtype=torch.float64)) <= budget
 
 
+def test_activation_residual_ranking_changes_the_full_cut_within_the_same_signed_offer():
+    parameter = torch.nn.Parameter(torch.tensor([[1., 2., 3., 100.]]))
+    optimizer = torch.optim.Adam([parameter])
+    risk = torch.tensor([[.7, .3, .1, 1.]])
+    optimizer.state[parameter]["step"] = torch.tensor(1.)
+    optimizer.state[parameter]["exp_avg_sq"] = (.001 * (risk / parameter.detach()).square())
+    state = SimpleNamespace(
+        halt=HaltWeights([parameter]), optimizer=optimizer, pruner=SignedPruner(.025),
+        collector=SimpleNamespace(grads=[.01 / parameter.detach()]),
+        prunables=[SimpleNamespace(name="head", param=parameter)],
+    )
+    gram = torch.zeros(1, reconstruction.BLOCK, reconstruction.BLOCK)
+    gram[0, :4, :4] = torch.eye(4)
+    settings = {"block": True, "curvature": True, "minimize_signed_spend": True, "signed_spend_margin": .001}
+    old, baseline = reconstruction.select_edits(state, {"head": gram}, 2, 1., **settings)
+    new, residual = reconstruction.select_edits(state, {"head": gram}, 2, 1., activation_residual=True, **settings)
+    assert old["head"]["index"].tolist() == [1, 2]
+    assert new["head"]["index"].tolist() == [0, 1]
+    assert residual["pos_n"] == baseline["pos_n"] == 2
+    assert residual["budget_pos"] == baseline["budget_pos"]
+    assert residual["pos_sum"] <= residual["budget_pos"]
+
+
 def test_current_activations_improve_the_survivor_fit_without_mutating_the_parent():
     model = torch.nn.Sequential(torch.nn.Linear(2, 1, bias=False))
     x = torch.linspace(-1., 1., 64).repeat(2, 1).T.contiguous()
