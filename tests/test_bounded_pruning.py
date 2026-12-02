@@ -1272,7 +1272,8 @@ def test_longer_cadence_uses_a_matched_recovery_at_the_existing_dose(
     policy.record(tmp_path / "cycle_380/accepted.json", {"checkpoint": "parent", "step": anchor})
     policy.record(work / f"{run}_pair.json", pair)
     rows = [{"kind": "prune", "step": anchor + i * 64, "pos_n": 131000, "sec": 11.} for i in range(15)]
-    rows += [{"kind": "holdout", "step": r["step"], "t": 1000 + i * 110, "loss": .628, "top1": .839}
+    minimum_top1 = .839 if steps == 1750 else .8353
+    rows += [{"kind": "holdout", "step": r["step"], "t": 1000 + i * 110, "loss": .628, "top1": minimum_top1}
              for i, r in enumerate(pair["window"])]
     (run_dir / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
     chosen, trial = policy.longer_matched_cadence(tmp_path, saved, required)
@@ -1280,6 +1281,10 @@ def test_longer_cadence_uses_a_matched_recovery_at_the_existing_dose(
     assert trial["minimum_net"] == (98 * expected_cadence * 91700 + 99) // 100
     assert trial["minimum_arm_rate"] >= required
     assert trial.get("recovery_smoothing_switch") == ({"offset": 1500, "value": 0.} if smoothing else None)
+    below_floor = [{**row, "top1": .8349} if row["kind"] == "holdout" else row for row in rows]
+    (run_dir / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in below_floor))
+    assert policy.longer_matched_cadence(tmp_path, saved, required) is None
+    (run_dir / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
     pair["window"][-1]["ce_gap"] = .0051
     policy.record(work / f"{run}_pair.json", pair)
     assert policy.longer_matched_cadence(tmp_path, saved, required) is None

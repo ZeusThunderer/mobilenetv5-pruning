@@ -797,6 +797,8 @@ trainer stops that comparison at the cut that proves the shortfall.
 If the qualifying run uses smoothing through the cuts, a longer comparison
 keeps that objective until the last return. The candidate and its no-cut
 control switch to plain CE at the same scheduled evaluation afterward.
+Compact sizing uses the 83.50% absolute top-1 floor when screening the
+three verified holdouts from a source that already passed the paired gates.
 
 A close three-check paired miss can receive one same-mask continuation
 when the observed CE gap is at most 0.0075 and the no-cut control is complete.

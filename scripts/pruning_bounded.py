@@ -767,7 +767,7 @@ def longer_matched_cadence(root, state, required):
             or any(not 0 < row.get("sec", 0.) < math.inf for row in cuts[1:])):
         return None
     holdouts = {row["step"]: row for row in events if row["kind"] == "holdout"}
-    if not recovery_window_passes(holdouts, end, .685, .8355 if compact else .836):
+    if not recovery_window_passes(holdouts, end, .685, .835 if compact else .836):
         return None
     intervals = [holdouts[b]["t"] - holdouts[a]["t"] for a, b in pairwise(steps)]
     if not all(0 < seconds < math.inf for seconds in intervals):
