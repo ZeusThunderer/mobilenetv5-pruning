@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import random
 import time
@@ -26,16 +27,24 @@ from sparsify.train.loop import soft_ce
 from sparsify.train.state import aug_cfg, build_state
 
 
-def _signed_spend_options(minimize_signed_spend, curvature):
+def _signed_spend_options(minimize_signed_spend, curvature, signed_spend_margin):
     if type(minimize_signed_spend) is not bool or minimize_signed_spend and not curvature:
         raise ValueError("Minimum signed spend requires curvature ranking and a boolean setting")
-    return {"minimize_signed_spend": True} if minimize_signed_spend else {}
+    if (type(signed_spend_margin) not in (int, float) or not math.isfinite(signed_spend_margin)
+            or signed_spend_margin < 0):
+        raise ValueError("Signed spend margin must be finite and nonnegative")
+    if signed_spend_margin and not minimize_signed_spend:
+        raise ValueError("Positive signed spend margin requires minimum signed spend")
+    options = {"minimize_signed_spend": True} if minimize_signed_spend else {}
+    if signed_spend_margin:
+        options["signed_spend_margin"] = float(signed_spend_margin)
+    return options
 
 
 def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, block, images, unobserved, curvature=False,
                 model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None,
-                emphasize_signed_strength=False, minimize_signed_spend=False):
-    spend_options = _signed_spend_options(minimize_signed_spend, curvature)
+                emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.):
+    spend_options = _signed_spend_options(minimize_signed_spend, curvature, signed_spend_margin)
     state.pruner.budget_pos, state.pruner.budget_neg, state.pruner.max_count = budget, 0., target
     options = dict(spend_options)
     if row_cut_fraction is not None:
@@ -69,8 +78,8 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
 
 
 def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvature, row_cut_fraction=None,
-                        emphasize_signed_strength=False, minimize_signed_spend=False):
-    spend_options = _signed_spend_options(minimize_signed_spend, curvature)
+                        emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.):
+    spend_options = _signed_spend_options(minimize_signed_spend, curvature, signed_spend_margin)
     receipt = json.loads(path.with_suffix(".json").read_text())
     expected = {"source": str(Path(source).resolve()), "budget": budget, "target": target, "risk_cap": risk_cap}
     if (not isinstance(receipt, dict) or not path.is_file()
@@ -78,7 +87,9 @@ def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvat
             or receipt.get("block", False) != block or receipt.get("curvature", False) != curvature
             or receipt.get("row_cut_fraction") != row_cut_fraction
             or receipt.get("emphasize_signed_strength", False) != emphasize_signed_strength
-            or receipt.get("minimize_signed_spend", False) is not spend_options.get("minimize_signed_spend", False)):
+            or receipt.get("minimize_signed_spend", False) is not spend_options.get("minimize_signed_spend", False)
+            or type(receipt.get("signed_spend_margin", 0.)) not in (int, float)
+            or receipt.get("signed_spend_margin", 0.) != spend_options.get("signed_spend_margin", 0.)):
         raise ValueError("Frozen reconstruction inputs do not match this branch")
     digest = receipt.get("sha256")
     if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
@@ -88,8 +99,9 @@ def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvat
 
 def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block, curvature=False, also=None,
                        model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None,
-                       emphasize_signed_strength=False, baseline_output=None, minimize_signed_spend=False):
-    spend_options = _signed_spend_options(minimize_signed_spend, curvature)
+                       emphasize_signed_strength=False, baseline_output=None, minimize_signed_spend=False,
+                       signed_spend_margin=0.):
+    spend_options = _signed_spend_options(minimize_signed_spend, curvature, signed_spend_margin)
     cfg = state.cfg
     restored = time.monotonic()
     autotune_headroom(3., cfg.device)
@@ -165,9 +177,9 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
 
 def prepare_loaded(state, parent, output, budget, target, risk_cap, *, block, curvature=False,
                    row_cut_fraction=None, label_smoothing=None, emphasize_signed_strength=False,
-                   minimize_signed_spend=False):
+                   minimize_signed_spend=False, signed_spend_margin=0.):
     """Calibrate on a restored training branch and leave its optimizer and fresh gradient window intact."""
-    spend_options = _signed_spend_options(minimize_signed_spend, curvature)
+    spend_options = _signed_spend_options(minimize_signed_spend, curvature, signed_spend_margin)
     if state.collector is None or state.collector.steps or any(p.grad is not None for p in state.model.parameters()):
         raise ValueError("Loaded-state calibration requires a fresh training branch")
     buffers = [(value, value.detach().clone()) for value in state.model.buffers()]
@@ -193,8 +205,8 @@ def prepare_loaded(state, parent, output, budget, target, risk_cap, *, block, cu
 
 def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=False, also=None, model_drop_rate=None,
             pruning_config=None, label_smoothing=None, row_cut_fraction=None, emphasize_signed_strength=False,
-            baseline_output=None, minimize_signed_spend=False):
-    options = _signed_spend_options(minimize_signed_spend, curvature)
+            baseline_output=None, minimize_signed_spend=False, signed_spend_margin=0.):
+    options = _signed_spend_options(minimize_signed_spend, curvature, signed_spend_margin)
     from train import load_training_checkpoint
 
     if curvature and not block:
@@ -255,12 +267,18 @@ if __name__ == "__main__":
     parser.add_argument("--row-cut-fraction", type=float, help="Limit victims per output by its live input count")
     parser.add_argument("--emphasize-signed-strength", action="store_true", help="Penalize weak signed effects in curvature ranking")
     parser.add_argument("--minimize-signed-spend", action="store_true", help="Prioritize minimum signed spend for curvature cuts")
+    parser.add_argument("--signed-spend-margin", type=float, default=0.,
+                        help="Allow this much signed spend above the minimum")
     parser.add_argument("--baseline-output", type=Path, help="Save the original curvature ranking from the same gradients")
     parser.add_argument("--also", nargs=4, metavar=("OUTPUT", "BUDGET", "TARGET", "RISK_CAP"),
                         help="Freeze another selection using exactly the same parent and training gradients")
     args = parser.parse_args()
     if args.minimize_signed_spend and not args.curvature:
         parser.error("--minimize-signed-spend requires --curvature")
+    try:
+        spend_options = _signed_spend_options(args.minimize_signed_spend, args.curvature, args.signed_spend_margin)
+    except ValueError as exc:
+        parser.error(str(exc))
     also = None
     if args.also:
         output, budget, target, risk_cap = args.also
@@ -271,4 +289,4 @@ if __name__ == "__main__":
             block=args.block, curvature=args.curvature, also=also, model_drop_rate=args.model_drop_rate,
             pruning_config=args.pruning_config, label_smoothing=args.label_smoothing, row_cut_fraction=args.row_cut_fraction,
             emphasize_signed_strength=args.emphasize_signed_strength, baseline_output=args.baseline_output,
-            **_signed_spend_options(args.minimize_signed_spend, args.curvature))
+            **spend_options)

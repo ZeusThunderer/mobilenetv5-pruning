@@ -1210,6 +1210,40 @@ def test_minimum_spend_retry_requires_feasibility_at_each_original_signed_prefix
     assert policy.row_minimum_spend_plan(tmp_path, work, state, 100., reason) is None
 
 
+def test_spend_margin_is_funded_by_saved_prefix_credit_after_a_narrow_paired_miss(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_380"
+    phase = work / "bounded_row_minimum_spend_split_curvature"
+    phase.mkdir(parents=True)
+    state = {"checkpoint": "accepted"}
+    reason = "Minimum signed spend failed: matched holdout"
+    base = {"failed_recent_defrost": "net guard", "reference_checkpoint": str(tmp_path / "control/ckpt/step_1800"),
+            "dose": {"target": 10, "budget": .01}, "carry_multiplier": 2.}
+    policy.record(work / policy.ROW_MINIMUM_SPEND_PLAN, base)
+    policy.record(work / policy.ROW_MINIMUM_SPEND_RESULT, {"source": "accepted", "reason": reason})
+    cuts = [{"pos_sum": cost, "pos_min_target_spend": cost} for cost in (.005, .009)]
+    policy.record(phase / "arm.json", {"run": "minimum", "step": 1800, "cuts": cuts})
+    monkeypatch.setattr(policy, "row_minimum_spend_plan", lambda *a, **k: base)
+    monkeypatch.setattr(policy, "verified_row_split_net", lambda *a, **k: True)
+    candidate, reference = {"loss": .6276, "top1": .8351}, {"loss": .62, "top1": .8361}
+    monkeypatch.setattr(policy, "holdout", lambda path, **k: {1800: candidate if path.name == "minimum" else reference})
+    plan = policy.row_spend_margin_plan(tmp_path, work, state, 100., reason)
+    assert plan["signed_spend_margin"] == pytest.approx(.0024, abs=1e-8)
+    assert plan["recorded_minimum_spend"] == pytest.approx(.014)
+    candidate["top1"] = .834
+    assert policy.row_spend_margin_plan(tmp_path, work, state, 100., reason) is None
+
+
+def test_spend_margin_receipt_verifies_the_first_cap_and_full_signed_prefix(policy):
+    margin = .001
+    row = {"pos_n": 10, "pos_sum": .0049, "pos_rms_ceiling": .0001, "neg_n": 0, "signed_spend_margin": margin}
+    first = {**row, "budget_pos": .005, "pos_min_target_spend": .004}
+    second = {**row, "budget_pos": .010, "pos_carry_min_spend": .009, "pos_sum": .0097}
+    assert policy.carried_cuts_fit_budget([first, second], .01, 10, .0002, signed_spend_margin=margin)
+    assert not policy.carried_cuts_fit_budget([first, second], .01, 10, .0002)
+    first["budget_pos"] = .006
+    assert not policy.carried_cuts_fit_budget([first, second], .01, 10, .0002, signed_spend_margin=margin)
+
+
 def test_full_dose_retry_distinguishes_trainable_zeros_from_missing_cuts(policy, tmp_path, monkeypatch):
     work = tmp_path / "cycle_380"
     phase = work / "bounded_row_compensation_split_curvature"

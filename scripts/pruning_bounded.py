@@ -139,6 +139,8 @@ ROW_LOCAL_COMPENSATION_PLAN = "bounded_row_local_compensation_split.json"
 ROW_LOCAL_COMPENSATION_RESULT = "bounded_row_local_compensation_split_result.json"
 ROW_MINIMUM_SPEND_PLAN = "bounded_row_minimum_spend_split.json"
 ROW_MINIMUM_SPEND_RESULT = "bounded_row_minimum_spend_split_result.json"
+ROW_SPEND_MARGIN_PLAN = "bounded_row_spend_margin_split.json"
+ROW_SPEND_MARGIN_RESULT = "bounded_row_spend_margin_split_result.json"
 ROW_RECENT_DEFROST_NET_FAILURE = "Recent-victim defrost failed: Bounded cut cannot reach its frozen net minimum"
 ROW_CAPPED_NET_FAILURE = "Row-capped split failed: Bounded cut cannot reach its frozen net minimum"
 ROW_ADAPTIVE_NET_FAILURE = "Adaptive row-capped split failed: Bounded cut cannot reach its frozen net minimum"
@@ -372,6 +374,7 @@ def routine_cycles(rows, state):
             and r["deadline_policy"].get("repair_recent_defrost", False) == policy.get("repair_recent_defrost", False)
             and r["deadline_policy"].get("localize_compensation", False) == policy.get("localize_compensation", False)
             and r["deadline_policy"].get("minimize_signed_spend", False) == policy.get("minimize_signed_spend", False)
+            and r["deadline_policy"].get("signed_spend_margin", 0.) == policy.get("signed_spend_margin", 0.)
             and r["deadline_policy"].get("defrost_ratio", DEFROST) == policy.get("defrost_ratio", DEFROST)
             and r["deadline_policy"].get("recovery_profile", "baseline") == profile
             and r["deadline_policy"].get("gradient_cap") == cap]
@@ -876,6 +879,8 @@ def loaded_calibration_trial(root, state, settings, pace):
         request["localize_compensation"] = True
     if settings.get("minimize_signed_spend"):
         request["minimize_signed_spend"] = True
+    if settings.get("signed_spend_margin"):
+        request["signed_spend_margin"] = settings["signed_spend_margin"]
     return request
 
 
@@ -895,7 +900,8 @@ def qualified_dose_retry(state, policy, chosen, plan):
               "bounded_label_smoothing": None, "recovery_smoothing_switch": None, "row_cut_fraction": None,
               "row_cut_fraction_max": None, "carry_multiplier": None, "emphasize_signed_strength": False,
               "refresh_reconstruction": False, "limit_compensation": False, "project_compensation": False,
-              "repair_recent_defrost": False, "localize_compensation": False, "minimize_signed_spend": False}
+              "repair_recent_defrost": False, "localize_compensation": False, "minimize_signed_spend": False,
+              "signed_spend_margin": 0.}
     if any(previous.get(key, default) != policy.get(key, default) for key, default in fields.items()):
         return None
     return {"dose": prior, "method": previous["active"], "fallback_seconds": chosen["seconds"]}
@@ -1027,6 +1033,7 @@ def cycle_plan(root, work, state, settings, compute):
                   and qualified.get("repair_recent_defrost", False) == settings.get("repair_recent_defrost", False)
                   and qualified.get("localize_compensation", False) == settings.get("localize_compensation", False)
                   and qualified.get("minimize_signed_spend", False) == settings.get("minimize_signed_spend", False)
+                  and qualified.get("signed_spend_margin", 0.) == settings.get("signed_spend_margin", 0.)
                   and compute.deadline - now >= qualified["seconds"] + EARLY_RESERVE_SECONDS + CHECKPOINT_GRACE_SECONDS):
                 plan["loaded_calibration"] = qualified
     record(path, plan)
@@ -1035,7 +1042,7 @@ def cycle_plan(root, work, state, settings, compute):
 
 def prepare_pack(root, directory, source, dose, compute, time_left, *, block=False, curvature=False, also=None,
                  model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None,
-                 emphasize_signed_strength=False, baseline_output=None, minimize_signed_spend=False):
+                 emphasize_signed_strength=False, baseline_output=None, minimize_signed_spend=False, signed_spend_margin=0.):
     path = directory / "calibration.pt"
     receipt = path.with_suffix(".json")
     if not receipt.exists():
@@ -1055,6 +1062,8 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
             options += ("--emphasize-signed-strength",)
         if minimize_signed_spend:
             options += ("--minimize-signed-spend",)
+        if signed_spend_margin:
+            options += ("--signed-spend-margin", signed_spend_margin)
         if baseline_output is not None:
             options += ("--baseline-output", baseline_output)
         if also:
@@ -1073,6 +1082,7 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
             or data.get("row_cut_fraction") != row_cut_fraction
             or data.get("emphasize_signed_strength", False) != emphasize_signed_strength
             or data.get("minimize_signed_spend", False) != minimize_signed_spend
+            or data.get("signed_spend_margin", 0.) != signed_spend_margin
             or data.get("pruning_config") != (str(pruning_config.resolve()) if pruning_config is not None else None)
             or any(data[k] != v for k, v in dose.items())):
         raise ValueError("Frozen reconstruction inputs do not match this branch")
@@ -1085,6 +1095,8 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
         cut["emphasize_signed_strength"] = True
     if minimize_signed_spend:
         cut["minimize_signed_spend"] = True
+    if signed_spend_margin:
+        cut["signed_spend_margin"] = signed_spend_margin
     return cut
 
 
@@ -1771,6 +1783,8 @@ def run_full_split_trial(root, work, state, recipe, compute, request, directory,
             options["baseline_output"] = baseline
     if recipe.get("minimize_signed_spend"):
         options["minimize_signed_spend"] = True
+    if recipe.get("signed_spend_margin"):
+        options["signed_spend_margin"] = recipe["signed_spend_margin"]
     if pruning_config is not None:
         options["pruning_config"] = pruning_config
     pack = frozen_pack or prepare_pack(root, directory, state["checkpoint"], dose, compute, time_left,
@@ -3060,7 +3074,11 @@ def run_row_capped_split(root, work, state, settings, compute, cycle_clock, requ
     repair_recent = request.get("repair_recent_defrost", False)
     localize_compensation = request.get("localize_compensation", False)
     minimum_spend = request.get("minimize_signed_spend", False)
-    if minimum_spend:
+    spend_margin = request.get("signed_spend_margin", 0.)
+    if spend_margin:
+        result, name = work / ROW_SPEND_MARGIN_RESULT, "bounded_row_spend_margin_split_curvature"
+        expected = row_spend_margin_plan(root, work, state, compute.deadline, request["failed_minimum_spend"], allow_completed=True)
+    elif minimum_spend:
         result, name = work / ROW_MINIMUM_SPEND_RESULT, "bounded_row_minimum_spend_split_curvature"
         expected = row_minimum_spend_plan(root, work, state, compute.deadline, request["failed_recent_defrost"], allow_completed=True)
     elif localize_compensation:
@@ -3133,6 +3151,8 @@ def run_row_capped_split(root, work, state, settings, compute, cycle_clock, requ
             recipe["localize_compensation"] = True
         if minimum_spend:
             recipe["minimize_signed_spend"] = True
+        if spend_margin:
+            recipe["signed_spend_margin"] = spend_margin
         if adaptive and (refresh or not signed_strength) and not minimum_spend:
             pack = prepare_pack(root, Path(request["frozen_row_pack"]), anchor["checkpoint"], request["dose"], compute,
                                 lambda: 0., block=True, curvature=True, pruning_config=pruning_config,
@@ -3144,7 +3164,8 @@ def run_row_capped_split(root, work, state, settings, compute, cycle_clock, requ
     except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
         if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
             raise
-        prefix = ("Minimum signed spend" if minimum_spend else "Local projected reconstruction" if localize_compensation else
+        prefix = ("Signed spend margin" if spend_margin else "Minimum signed spend" if minimum_spend else
+                  "Local projected reconstruction" if localize_compensation else
                   "Recent-victim defrost" if repair_recent else
                   "Projected reconstruction" if project_compensation else
                   "Signed-limited reconstruction" if limit_compensation else
@@ -3296,9 +3317,14 @@ def verified_row_split_net(root, work, state, base, phase, pack_dir):
             or cut.get("project_compensation", False) != base.get("project_compensation", False)
             or cut.get("repair_recent_defrost", False) != base.get("repair_recent_defrost", False)
             or cut.get("localize_compensation", False) != base.get("localize_compensation", False)
+            or cut.get("minimize_signed_spend", False) != base.get("minimize_signed_spend", False)
+            or cut.get("signed_spend_margin", 0.) != base.get("signed_spend_margin", 0.)
+            or frozen.get("minimize_signed_spend", False) != base.get("minimize_signed_spend", False)
+            or frozen.get("signed_spend_margin", 0.) != base.get("signed_spend_margin", 0.)
             or not row_cut_limits_match(arm["cuts"], cut) or not retains_cut_dose(arm["cuts"], dose["target"], cadence, 1.)
             or not carried_cuts_fit_budget(arm["cuts"], dose["budget"], dose["target"], dose["risk_cap"],
-                                          carry_multiplier=base.get("carry_multiplier"))):
+                                          carry_multiplier=base.get("carry_multiplier"),
+                                          signed_spend_margin=base.get("signed_spend_margin", 0.))):
         return False
     if not base["anchor_step"] + 1750 <= arm["step"] <= base["control_end"]:
         return False
@@ -3439,6 +3465,41 @@ def row_minimum_spend_plan(root, work, state, deadline, reason, *, now=None, all
             "recorded_signed_limit": limit, "recorded_net_shortfall": base["minimum_net"] - net}
 
 
+def row_spend_margin_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
+    result = work / ROW_MINIMUM_SPEND_RESULT
+    if (reason != "Minimum signed spend failed: matched holdout" or not result.is_file()
+            or ((work / ROW_SPEND_MARGIN_RESULT).is_file() and not allow_completed)):
+        return None
+    failed, base = read(result), read(work / ROW_MINIMUM_SPEND_PLAN)
+    phase = work / "bounded_row_minimum_spend_split_curvature"
+    if ((failed["source"], failed["reason"]) != (state["checkpoint"], reason)
+            or row_minimum_spend_plan(root, work, state, deadline, base["failed_recent_defrost"], now=now,
+                                       allow_completed=True) != base
+            or not verified_row_split_net(root, work, state, base, phase, phase)):
+        return None
+    arm = read(phase / "arm.json")
+    results = holdout(root / arm["run"], allow_past_stop=True)
+    reference = holdout(Path(base["reference_checkpoint"]).parents[1])
+    candidate, control = results.get(arm["step"]), reference.get(arm["step"])
+    if not candidate or not control:
+        return None
+    gap = candidate["loss"] - control["loss"]
+    if not (.005 < gap <= .01 and candidate["top1"] >= .835 and candidate["top1"] >= control["top1"] - .005):
+        return None
+    spends = [row["pos_sum"] for row in arm["cuts"]]
+    if any(not math.isclose(cost, row["pos_min_target_spend"], rel_tol=0., abs_tol=1e-14)
+           for cost, row in zip(spends, arm["cuts"], strict=True)):
+        return None
+    nominal = base["dose"]["budget"]
+    prefix_margin = min((slot * nominal - math.fsum(spends[:slot])) / slot for slot in range(1, len(spends) + 1))
+    individual_margin = min(.05, base["carry_multiplier"] * nominal) - max(spends)
+    margin = math.floor(.8 * min(prefix_margin, individual_margin) * 1e8) / 1e8
+    if margin <= 0:
+        return None
+    return {**base, "signed_spend_margin": margin, "failed_minimum_spend": reason,
+            "recorded_minimum_spend": math.fsum(spends), "recorded_ce_gap": gap}
+
+
 def run_post_stop_split(root, work, state, settings, compute, cycle_clock, request):
     blocker = work / "bounded_blocker.json"
     if request.get("before_reduction"):
@@ -3461,6 +3522,9 @@ def run_post_stop_split(root, work, state, settings, compute, cycle_clock, reque
     row_recent_defrost = work / ROW_RECENT_DEFROST_PLAN
     row_local_compensation = work / ROW_LOCAL_COMPENSATION_PLAN
     row_minimum_spend = work / ROW_MINIMUM_SPEND_PLAN
+    row_spend_margin = work / ROW_SPEND_MARGIN_PLAN
+    if row_spend_margin.is_file():
+        return run_row_capped_split(root, work, state, settings, compute, cycle_clock, read(row_spend_margin), adaptive=True)
     if row_minimum_spend.is_file():
         return run_row_capped_split(root, work, state, settings, compute, cycle_clock, read(row_minimum_spend), adaptive=True)
     if row_local_compensation.is_file():
@@ -3648,6 +3712,8 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
         policy["localize_compensation"] = True
     if arm.get("bounded_cut", {}).get("minimize_signed_spend"):
         policy["minimize_signed_spend"] = True
+    if margin := arm.get("bounded_cut", {}).get("signed_spend_margin"):
+        policy["signed_spend_margin"] = margin
     if "bounded_grad_clip" in settings:
         policy["gradient_cap"] = settings["bounded_grad_clip"]
     entire_cycle = work / "compute_start.json"
@@ -3667,7 +3733,7 @@ def run_cycle(root, work, state, settings, compute):
         settings = {**settings, "recovery_smoothing_switch": state["deadline_policy"]["recovery_smoothing_switch"]}
     for key in ("row_cut_fraction", "row_cut_fraction_max", "carry_multiplier", "emphasize_signed_strength",
                 "refresh_reconstruction", "limit_compensation", "project_compensation", "repair_recent_defrost",
-                "localize_compensation", "minimize_signed_spend"):
+                "localize_compensation", "minimize_signed_spend", "signed_spend_margin"):
         if key in state.get("deadline_policy", {}):
             settings = {**settings, key: state["deadline_policy"][key]}
     settings = cutting_settings_from_fixed_recovery(state, settings)
@@ -3782,6 +3848,7 @@ def run_cycle(root, work, state, settings, compute):
                     options = {"curvature": True} if method == "curvature" else {}
                     strength = method == "curvature" and recipe.get("emphasize_signed_strength", False)
                     minimum_spend = method == "curvature" and recipe.get("minimize_signed_spend", False)
+                    spend_margin = recipe.get("signed_spend_margin", 0.) if minimum_spend else 0.
                     if promoting and not shared_trial_pack and trial["incumbent"]["method"] == method:
                         options["also"] = (work / "bounded_incumbent" / method, trial["incumbent"]["dose"])
                     if loaded_calibration:
@@ -3793,6 +3860,8 @@ def run_cycle(root, work, state, settings, compute):
                             shared["emphasize_signed_strength"] = True
                         if minimum_spend:
                             shared["minimize_signed_spend"] = True
+                        if spend_margin:
+                            shared["signed_spend_margin"] = spend_margin
                     else:
                         if method == "curvature" and "row_cut_fraction" in recipe:
                             options["row_cut_fraction"] = recipe["row_cut_fraction"]
@@ -3800,6 +3869,8 @@ def run_cycle(root, work, state, settings, compute):
                             options["emphasize_signed_strength"] = True
                         if minimum_spend:
                             options["minimize_signed_spend"] = True
+                        if spend_margin:
+                            options["signed_spend_margin"] = spend_margin
                         shared = prepare_pack(root, block_dir, state["checkpoint"], dose, compute, time_left,
                                               block=True, **options, **pack_options)
                 else:
@@ -4369,6 +4440,8 @@ def run_cycle(root, work, state, settings, compute):
         policy["localize_compensation"] = True
     if chosen.get("bounded_cut", {}).get("minimize_signed_spend"):
         policy["minimize_signed_spend"] = True
+    if margin := chosen.get("bounded_cut", {}).get("signed_spend_margin"):
+        policy["signed_spend_margin"] = margin
     if "budget_carry_changed_cycle" in previous:
         policy["budget_carry_changed_cycle"] = previous["budget_carry_changed_cycle"]
     if chosen["budget_carry"] != previous.get("budget_carry", False):

@@ -142,6 +142,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         ROW_PROJECTED_SPLIT_PLAN,
         ROW_RECENT_DEFROST_PLAN,
         ROW_REFRESH_SPLIT_PLAN,
+        ROW_SPEND_MARGIN_PLAN,
         ROW_STRENGTH_SPLIT_PLAN,
         SWITCHED_CE_TAIL,
         TRIMMED_CE_SPLIT_PLAN,
@@ -170,6 +171,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         row_projected_split_plan,
         row_recent_defrost_plan,
         row_refresh_split_plan,
+        row_spend_margin_plan,
         row_strength_split_plan,
         saved_split_count_miss,
         split_dropout_plan,
@@ -213,6 +215,13 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         if recovered_anchor_reference_evidence(root, work, cursor, deadline, reason) is not None:
             return True
         if plain_ce_reference_evidence(root, work, cursor, deadline, reason) is not None:
+            return True
+        spend_margin = row_spend_margin_plan(root, work, cursor, deadline, reason)
+        if spend_margin is not None:
+            path = work / ROW_SPEND_MARGIN_PLAN
+            if path.is_file():
+                return json.loads(path.read_text()) == spend_margin
+            record(path, spend_margin)
             return True
         minimum_spend = row_minimum_spend_plan(root, work, cursor, deadline, reason)
         if minimum_spend is not None:

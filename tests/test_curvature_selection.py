@@ -31,6 +31,38 @@ def test_minimum_spend_breaks_equal_cost_ties_by_curvature_then_index():
     assert stats["pos_min_half_spend"] == 2**-24
 
 
+def test_positive_spend_margin_buys_lower_curvature_within_the_exact_offer():
+    score = torch.tensor([1., 2., 4., 6.])
+    curvature = torch.tensor([12., 5., 1., 0.])
+    stats = {}
+    selected = curvature_selection.ranked_signed_prefix(score, curvature, 2, 8., stats=stats,
+                                                         minimize_signed_spend=True, signed_spend_margin=3.)
+    assert set(selected.tolist()) == {1, 2}
+    assert score[selected].sum(dtype=torch.float64).item() == stats["budget_pos"] == 6.
+    assert stats["pos_min_target_spend"] == 3.
+    assert stats["signed_spend_margin"] == 3.
+
+
+@pytest.mark.parametrize(("slot", "spent", "expected"), [(2, .02734375, .00390625), (4, 0., .0234375)])
+def test_spend_margin_respects_earned_prefix_and_individual_cap(slot, spent, expected):
+    score = torch.tensor([1., 2., 4., 6.]) / 1024
+    curvature = torch.tensor([12., 5., 1., 0.])
+    stats = {}
+    selected = curvature_selection.ranked_signed_prefix(score, curvature, 2, .015625, stats=stats,
+                                                         budget_window=(slot, spent), minimize_signed_spend=True,
+                                                         signed_spend_margin=.0625)
+    assert len(selected) == 2
+    assert stats["budget_pos"] == expected
+    assert score[selected].sum(dtype=torch.float64).item() <= expected
+    assert stats["pos_carry_min_spend"] == 3. / 1024
+
+
+@pytest.mark.parametrize("margin", [-1., float("nan"), float("inf"), True, .01])
+def test_invalid_spend_margin_is_rejected(margin):
+    with pytest.raises(ValueError, match="signed spend margin"):
+        curvature_selection.ranked_signed_prefix(torch.ones(1), torch.ones(1), 1, 1., signed_spend_margin=margin)
+
+
 def test_rank_tradeoff_improves_on_cheapest_prefix_without_undershooting_count():
     score = torch.tensor([1., 2., 4., 6.])
     curvature = torch.tensor([12., 5., 1., 0.])

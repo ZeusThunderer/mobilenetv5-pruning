@@ -550,6 +550,16 @@ Same-dose recovery also preserves the verified first pack's row cap, ranking and
 settings. Copying only the digest and budget had left recovery without the base row cap
 needed to validate the same selection.
 
+The minimum-spend trial filled all 15 cuts and returns, leaving 1,375,500 provisional
+net removals. It spent 0.116593369, leaving 0.010659586 of cumulative signed allowance.
+It reached 83.51% top-1 and 0.627652 CE at the first qualifying step. The paired CE gap
+of 0.007634 missed the 0.005 limit, so the accepted checkpoint remained C379. The next
+fixed-dose experiment spends up to 0.00056851 above the cheapest set per cut to favor
+lower curvature. The margin uses 80% of the smallest observed spare allowance per
+cut across all original prefixes and individual limits. Fresh selection must again
+fit the original ceilings and all holdout checks. The measured safety margin comes
+from the previous trajectory.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

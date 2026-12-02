@@ -121,7 +121,7 @@ def curvature_penalty(scores, rms, discount, *, emphasize_signed_strength=False)
 
 
 def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=None, row_cut_fraction=None, carry_multiplier=1.5,
-                           emphasize_signed_strength=False, minimize_signed_spend=False):
+                           emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.):
     from .curvature_selection import budget_with_carry, ranked_signed_prefix
 
     pruner, halt = state.pruner, state.halt
@@ -173,14 +173,17 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
     if not candidates:
         if budget_window is not None:
             slot, spent = budget_window
-            stats.update(budget_pos=budget_with_carry(pruner.budget_pos, slot, spent, 0., multiplier=carry_multiplier),
+            stats.update(budget_pos=budget_with_carry(pruner.budget_pos, slot, spent, 0., multiplier=carry_multiplier,
+                                                      signed_spend_margin=signed_spend_margin),
                          pos_carry_min_spend=0.)
+        if signed_spend_margin:
+            stats["signed_spend_margin"] = signed_spend_margin
         return {}, stats
     score = torch.cat([c[3] for c in candidates])
     penalty = torch.cat([c[5] for c in candidates])
     chosen = ranked_signed_prefix(score, penalty, count, pruner.budget_pos, stats=stats,
                                   budget_window=budget_window, carry_multiplier=carry_multiplier,
-                                  minimize_signed_spend=minimize_signed_spend).sort().values
+                                  minimize_signed_spend=minimize_signed_spend, signed_spend_margin=signed_spend_margin).sort().values
     if not chosen.numel():
         return {}, {**stats, "pos_limit": "budget"}
     offsets = torch.as_tensor(sizes, device=score.device).cumsum(0)
@@ -202,7 +205,8 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
 
 @torch.no_grad()
 def select_edits(state, layout, target, risk_cap, *, block=False, curvature=False, budget_window=None,
-                 row_cut_fraction=None, carry_multiplier=1.5, emphasize_signed_strength=False, minimize_signed_spend=False):
+                 row_cut_fraction=None, carry_multiplier=1.5, emphasize_signed_strength=False, minimize_signed_spend=False,
+                 signed_spend_margin=0.):
     pruner, halt = state.pruner, state.halt
     if pruner.budget_neg:
         raise ValueError("Reconstruction requires a positive-only signed budget")
@@ -215,13 +219,16 @@ def select_edits(state, layout, target, risk_cap, *, block=False, curvature=Fals
         raise ValueError("Signed-strength ranking requires bounded curvature")
     if type(minimize_signed_spend) is not bool or minimize_signed_spend and not curvature:
         raise ValueError("Minimum signed spend requires bounded curvature")
+    if (type(signed_spend_margin) not in (int, float) or not math.isfinite(signed_spend_margin)
+            or signed_spend_margin < 0 or signed_spend_margin and not minimize_signed_spend):
+        raise ValueError("A signed spend margin requires bounded minimum-spend curvature")
     if curvature:
         if not block:
             raise ValueError("Curvature ranking requires block activation statistics")
         return select_curvature_edits(state, layout, target, risk_cap, budget_window=budget_window,
                                       row_cut_fraction=row_cut_fraction, carry_multiplier=carry_multiplier,
                                       emphasize_signed_strength=emphasize_signed_strength,
-                                      minimize_signed_spend=minimize_signed_spend)
+                                      minimize_signed_spend=minimize_signed_spend, signed_spend_margin=signed_spend_margin)
     if budget_window is not None:
         raise ValueError("Signed budget carry requires curvature ranking")
     allowed = {}

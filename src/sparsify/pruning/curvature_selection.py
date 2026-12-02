@@ -30,14 +30,18 @@ def carried_budget_cap(nominal, slot, spent, *, multiplier=1.5):
     return min(.05, multiplier * nominal, slot * nominal - spent)
 
 
-def budget_with_carry(nominal, slot, spent, minimum_spend, *, multiplier=1.5):
+def budget_with_carry(nominal, slot, spent, minimum_spend, *, multiplier=1.5, signed_spend_margin=0.):
     """Leave room for curvature ranking and carry surplus budget into later cuts."""
-    return min(carried_budget_cap(nominal, slot, spent, multiplier=multiplier), max(.60 * nominal, 1.02 * minimum_spend))
+    if type(signed_spend_margin) not in (int, float) or not 0 <= signed_spend_margin < math.inf:
+        raise ValueError("Invalid signed spend margin")
+    offer = (minimum_spend + signed_spend_margin if signed_spend_margin
+             else max(.60 * nominal, 1.02 * minimum_spend))
+    return min(carried_budget_cap(nominal, slot, spent, multiplier=multiplier), offer)
 
 
 @torch.no_grad()
 def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget_window=None, carry_multiplier=1.5,
-                         minimize_signed_spend=False):
+                         minimize_signed_spend=False, signed_spend_margin=0.):
     """Return unique indices of at most target cost-positive pruning candidates.
 
     Spend is measured in the original signed-score units and accumulated in
@@ -51,7 +55,9 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
     signed cost, then by input index. The returned order is unspecified.
 
     ``minimize_signed_spend`` selects the cheapest feasible full set, breaking
-    equal-cost ties by curvature and then by input index.
+    equal-cost ties by curvature and then by input index. A positive
+    ``signed_spend_margin`` instead lets curvature ranking use up to the exact
+    minimum plus that margin, within the original signed budget ceilings.
 
     When supplied, ``stats`` receives exact minimum signed costs for the full
     target and half target in this candidate pool. Missing capacity is ``None``.
@@ -61,6 +67,9 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
         raise ValueError("Expected matching compact FP32 scores and floating-point curvatures")
     if type(target) is not int or target < 0 or not math.isfinite(budget) or budget < 0:
         raise ValueError("Target and signed budget must be finite and nonnegative")
+    if (type(signed_spend_margin) not in (int, float) or not 0 <= signed_spend_margin < math.inf
+            or signed_spend_margin and not minimize_signed_spend):
+        raise ValueError("A positive signed spend margin requires minimum signed spend mode")
     if not ((torch.isfinite(score) & (score > 0) & torch.isfinite(curvature) & (curvature >= 0)).all()):
         raise ValueError("Scores must be finite and positive and curvatures finite and nonnegative")
 
@@ -68,11 +77,11 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
     half = target // 2
     if stats is not None:
         stats.update(pos_min_target_spend=0. if target == 0 else None, pos_min_half_spend=0. if half == 0 else None)
-    if not count or not budget and stats is None:
+    if (not count and not signed_spend_margin) or (not budget and stats is None):
         return torch.empty(0, dtype=torch.long, device=score.device)
 
     cost = score.double()
-    cheapest = _smallest(cost, count)
+    cheapest = _smallest(cost, count) if count else torch.empty(0, dtype=torch.long, device=score.device)
     cheapest_scores = cost[cheapest]
     minimum = cheapest_scores.sum()
     if stats is not None and 0 < half < count:
@@ -87,11 +96,18 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
         stats["pos_min_target_spend"] = cheapest_spend
     if budget_window is not None:
         slot, spent = budget_window
-        budget = budget_with_carry(budget, slot, spent, cheapest_spend, multiplier=carry_multiplier)
+        budget = budget_with_carry(budget, slot, spent, cheapest_spend, multiplier=carry_multiplier,
+                                   signed_spend_margin=signed_spend_margin)
         if budget < 0 or stats is None:
             raise ValueError("Invalid signed budget carry")
         stats["budget_pos"] = budget
         stats["pos_carry_min_spend"] = cheapest_spend
+    elif signed_spend_margin:
+        budget = min(budget, cheapest_spend + signed_spend_margin)
+    if signed_spend_margin and stats is not None:
+        stats.update(budget_pos=budget, signed_spend_margin=signed_spend_margin)
+    if not count:
+        return cheapest
     if cheapest_spend > budget:
         # Sort only the cheapest target candidates. Their full-pool boundary
         # ties have already been resolved by original index.
@@ -103,7 +119,9 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
         return cheapest[:affordable]
 
     if minimize_signed_spend:
-        return _smallest(cost, count, curvature)
+        cheapest = _smallest(cost, count, curvature)
+        if not signed_spend_margin:
+            return cheapest
 
     risk = curvature.double()
     risk = risk / risk.max().clamp_min(torch.finfo(risk.dtype).tiny)

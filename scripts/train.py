@@ -10,6 +10,7 @@ import argparse
 import errno
 import hashlib
 import json
+import math
 import os
 import resource
 import sys
@@ -65,6 +66,7 @@ def loaded_calibration_digest(state, source, path, *, resume):
     row_cap = getattr(prune, "row_cut_fraction", None)
     strength = getattr(prune, "emphasize_signed_strength", False)
     minimum_spend = getattr(prune, "minimize_signed_spend", False)
+    spend_margin = getattr(prune, "signed_spend_margin", 0.)
     dose = prune.budget_pos, prune.adaptive_cut_target, prune.bounded_risk_cap
     if not path.with_suffix(".json").is_file() and not resume:
         previous = load(source.parents[1] / "config.json")
@@ -81,10 +83,13 @@ def loaded_calibration_digest(state, source, path, *, resume):
             options["emphasize_signed_strength"] = True
         if minimum_spend:
             options["minimize_signed_spend"] = True
+        if spend_margin:
+            options["signed_spend_margin"] = spend_margin
         gradients, selection = prepare_loaded(state, source.resolve(), path, *dose, block=True, curvature=curvature, **options)
         print(f"Loaded-state calibration seconds gradients {gradients:.1f}, selection and write {selection:.1f}", flush=True)
     receipt = calibration_receipt(path, source, *dose, block=True, curvature=curvature, row_cut_fraction=row_cap,
-                                  emphasize_signed_strength=strength, minimize_signed_spend=minimum_spend)
+                                  emphasize_signed_strength=strength, minimize_signed_spend=minimum_spend,
+                                  signed_spend_margin=spend_margin)
     if receipt["initial_cut"]["pos_n"] <= 0 or receipt["initial_cut"]["pos_sum"] <= 0:
         raise QualityStop("Loaded-state calibration has no eligible positive signed victim")
     return receipt["sha256"]
@@ -114,6 +119,16 @@ def verified_bounded_pack(state, source, path, digest):
         raise ValueError("Reconstruction calibration has a different signed-strength ranking")
     if pack.get("minimize_signed_spend", False) != getattr(prune, "minimize_signed_spend", False):
         raise ValueError("Reconstruction calibration has a different signed-spend ranking")
+    margin = getattr(prune, "signed_spend_margin", 0.)
+    if pack.get("signed_spend_margin", 0.) != margin:
+        raise ValueError("Reconstruction calibration has a different signed-spend margin")
+    if margin:
+        stats = pack["stats"]
+        minimum = stats["pos_min_target_spend"]
+        if (type(margin) not in (int, float) or not 0 < margin < math.inf or not pack.get("minimize_signed_spend")
+                or stats.get("signed_spend_margin") != margin or type(minimum) not in (int, float)
+                or not math.isfinite(minimum) or stats["pos_sum"] > min(prune.budget_pos, minimum + margin)):
+            raise ValueError("Frozen first cut exceeds the verified signed-spend margin")
     if getattr(prune, "refresh_reconstruction", False) and prune.bounded_method != "curvature":
         raise ValueError("Refreshing the reconstruction requires bounded curvature")
     if getattr(prune, "limit_compensation", False) and prune.bounded_method != "curvature":
@@ -200,7 +215,7 @@ def main() -> None:
         for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap", "loaded_calibration",
                     "bounded_budget_carry", "bounded_budget_carry_multiplier", "row_cut_fraction", "row_cut_fraction_max",
                     "emphasize_signed_strength", "refresh_reconstruction", "limit_compensation", "project_compensation",
-                    "localize_compensation", "minimize_signed_spend"):
+                    "localize_compensation", "minimize_signed_spend", "signed_spend_margin"):
             if previous_config.get("prune", {}).get(key) != getattr(cfg.prune, key, None):
                 raise ValueError(f"Bounded pruning {key} changed on resume")
         if pack_path:

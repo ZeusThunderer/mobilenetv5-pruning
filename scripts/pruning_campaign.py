@@ -651,6 +651,11 @@ def ensure_training(
             raise ValueError("Minimum signed spend requires bounded curvature")
         if minimum_spend:
             options["prune.minimize_signed_spend"] = True
+        margin = bounded_cut.get("signed_spend_margin", 0.)
+        if type(margin) not in (int, float) or not 0 <= margin < math.inf or margin and not minimum_spend:
+            raise ValueError("A signed spend margin requires bounded minimum-spend curvature")
+        if margin:
+            options["prune.signed_spend_margin"] = margin
         refresh = bounded_cut.get("refresh_reconstruction", False)
         if type(refresh) is not bool or refresh and bounded_cut["method"] != "curvature":
             raise ValueError("Refreshing the reconstruction requires bounded curvature")
@@ -736,6 +741,7 @@ def ensure_training(
                 "prune.row_cut_fraction_max": None,
                 "prune.emphasize_signed_strength": None,
                 "prune.minimize_signed_spend": None,
+                "prune.signed_spend_margin": None,
                 "prune.refresh_reconstruction": None,
                 "prune.limit_compensation": None,
                 "prune.project_compensation": None,

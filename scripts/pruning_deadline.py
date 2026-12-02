@@ -179,7 +179,8 @@ def resolved_bounded_cut(cut, source, budget, target):
     receipt = calibration_receipt(Path(cut["pack"]), source, budget, target, cut["risk_cap"],
                                   block=True, curvature=cut["method"] == "curvature", row_cut_fraction=cut.get("row_cut_fraction"),
                                   emphasize_signed_strength=cut.get("emphasize_signed_strength", False),
-                                  minimize_signed_spend=cut.get("minimize_signed_spend", False))
+                                  minimize_signed_spend=cut.get("minimize_signed_spend", False),
+                                  signed_spend_margin=cut.get("signed_spend_margin", 0.))
     return {**cut, "sha256": receipt["sha256"]}
 
 
@@ -204,10 +205,12 @@ def row_cut_limits_match(cuts, cut):
     return True
 
 
-def carried_cuts_fit_budget(cuts, budget, target, risk_cap, *, carry_multiplier=None):
+def carried_cuts_fit_budget(cuts, budget, target, risk_cap, *, carry_multiplier=None, signed_spend_margin=0.):
     spends = []
     for slot, row in enumerate(cuts, 1):
         expected = budget
+        if row.get("signed_spend_margin", 0.) != signed_spend_margin:
+            return False
         used_multiplier = row.get("pos_carry_multiplier")
         if used_multiplier is not None and (slot == 1 or used_multiplier != carry_multiplier
                                              or not row.get("row_cut_base_shortfall")):
@@ -216,7 +219,13 @@ def carried_cuts_fit_budget(cuts, budget, target, risk_cap, *, carry_multiplier=
             minimum = row.get("pos_carry_min_spend")
             if not isinstance(minimum, (int, float)) or not 0 <= minimum < math.inf:
                 return False
-            expected = budget_with_carry(budget, slot, math.fsum(spends), minimum, multiplier=used_multiplier or 1.5)
+            expected = budget_with_carry(budget, slot, math.fsum(spends), minimum, multiplier=used_multiplier or 1.5,
+                                         signed_spend_margin=signed_spend_margin)
+        elif signed_spend_margin:
+            minimum = row.get("pos_min_target_spend")
+            if not isinstance(minimum, (int, float)) or not 0 <= minimum < math.inf:
+                return False
+            expected = min(budget, minimum + signed_spend_margin)
         effective = row.get("budget_pos")
         if (not isinstance(effective, (int, float)) or not math.isclose(effective, expected, rel_tol=1e-12, abs_tol=1e-15)
                 or not bounded_cut_fits_limits(row, effective, target, risk_cap)):
@@ -323,7 +332,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         repair_recent = bounded_cut.get("repair_recent_defrost", False)
         fields = ("pos_limit", "pos_available", "pos_target", "pos_min_target_spend", "pos_min_half_spend", "budget_pos",
                   "collector_steps", "neg_n", "pos_carry_min_spend", "pos_carry_multiplier", "row_cut_fraction",
-                  "row_cut_base_shortfall", "emphasize_signed_strength", "minimize_signed_spend", "reconstruction_refresh_layers",
+                  "row_cut_base_shortfall", "emphasize_signed_strength", "minimize_signed_spend", "signed_spend_margin",
+                  "reconstruction_refresh_layers",
                   "compensation_limited_rows", "compensation_reverted_rows", "compensation_projected_cost",
                   "compensation_unlimited_cost", "compensation_projected_rows", "compensation_local_blocks",
                   "compensation_local_survivors")
@@ -336,12 +346,15 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         if any(row.get("emphasize_signed_strength", False) != bounded_cut.get("emphasize_signed_strength", False) for row in cuts):
             raise ValueError("Bounded candidate cuts have a different signed-strength ranking")
         minimum_spend = bounded_cut.get("minimize_signed_spend", False)
-        if any(row.get("minimize_signed_spend", False) != minimum_spend for row in cuts) or minimum_spend and any(
-            row["pos_n"] == target and (not isinstance(row.get("pos_min_target_spend"), (int, float))
-                                        or not math.isclose(row["pos_sum"], row["pos_min_target_spend"], rel_tol=0., abs_tol=1e-14))
-            for row in cuts
-        ):
-            raise ValueError("Bounded candidate cuts did not follow the minimum signed spend rule")
+        margin = bounded_cut.get("signed_spend_margin", 0.)
+        for row in cuts:
+            if row.get("minimize_signed_spend", False) != minimum_spend or row.get("signed_spend_margin", 0.) != margin:
+                raise ValueError("Bounded candidate cuts have a different signed-spend ranking")
+            if minimum_spend and row["pos_n"] == target:
+                minimum = row.get("pos_min_target_spend")
+                if (not isinstance(minimum, (int, float)) or not math.isfinite(minimum)
+                        or not minimum - 1e-14 <= row["pos_sum"] <= minimum + margin + 1e-14):
+                    raise ValueError("Bounded candidate cuts did not follow the signed-spend cap")
         if bounded_cut.get("refresh_reconstruction") and cuts:
             layers = read(Path(identity["bounded_cut"]["pack"]).with_suffix(".json"))["layers"]
             if any(row.get("reconstruction_refresh_layers") != layers for row in cuts[1:]):
@@ -375,7 +388,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
             cut_steps = list(range(anchor, anchor + cadence * interval, interval))
             returns = [row for row in events if row["kind"] == "defrost"]
             valid_budget = (carried_cuts_fit_budget(cuts, budget, target, bounded_cut["risk_cap"],
-                                                    carry_multiplier=bounded_cut.get("carry_multiplier")) if carry
+                                                    carry_multiplier=bounded_cut.get("carry_multiplier"), signed_spend_margin=margin) if carry
                             else all(bounded_cut_fits_limits(row, budget, target, bounded_cut["risk_cap"]) for row in cuts))
             if ([row["step"] for row in cuts] != [planned for planned in cut_steps if planned <= step]
                     or [row["step"] for row in returns] != [s + return_offset for s in cut_steps if s + return_offset <= step]
