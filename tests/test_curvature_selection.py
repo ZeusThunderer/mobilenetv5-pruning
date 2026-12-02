@@ -1,3 +1,4 @@
+from itertools import combinations
 from types import SimpleNamespace
 
 import pytest
@@ -41,6 +42,55 @@ def test_positive_spend_margin_buys_lower_curvature_within_the_exact_offer():
     assert score[selected].sum(dtype=torch.float64).item() == stats["budget_pos"] == 6.
     assert stats["pos_min_target_spend"] == 3.
     assert stats["signed_spend_margin"] == 3.
+
+
+@pytest.mark.parametrize(("budget_units", "window"), [(4, None), (7, None), (8, None), (8, (2, 11 / 1024))])
+def test_maximum_panel_agreement_matches_exhaustive_signed_budget_search(budget_units, window):
+    score = torch.tensor([1., 1., 2., 2., 3., 4., 5.]) / 1024
+    curvature = torch.tensor([4., 0., 2., 1., 0., 3., 0.])
+    agreement = torch.tensor([False, False, True, True, False, True, True])
+    target, budget = 3, budget_units / 1024
+    stats = {}
+    selected = curvature_selection.ranked_signed_prefix(
+        score, curvature, target, budget, stats=stats, budget_window=window,
+        minimize_signed_spend=True, signed_spend_margin=1., maximize_agreement=agreement,
+    )
+    expected_budget = budget if window is None else min(1.5 * budget, window[0] * budget - window[1])
+    assert stats["budget_pos"] == expected_budget
+    feasible = [list(group) for group in combinations(range(len(score)), target)
+                if score[list(group)].sum(dtype=torch.float64).item() <= expected_budget]
+    optimum = min(feasible, key=lambda group: (-int(agreement[group].sum()),
+                                               score[group].sum(dtype=torch.float64).item(),
+                                               curvature[group].sum(dtype=torch.float64).item(), group))
+    assert selected.tolist() == optimum
+
+
+def test_agreement_preserves_fp64_spend_and_partial_count():
+    score = torch.tensor([1., 2**-24, 2**-25])
+    agreement = torch.tensor([True, False, False])
+    for budget, expected in ((1., [1, 2]), (2**-24, [2])):
+        selected = curvature_selection.ranked_signed_prefix(
+            score, torch.zeros_like(score), 2, budget, minimize_signed_spend=True,
+            signed_spend_margin=1., maximize_agreement=agreement,
+        )
+        assert selected.tolist() == expected
+        assert score[selected].sum(dtype=torch.float64).item() <= budget
+
+
+def test_maximum_agreement_requires_an_eligible_boolean_panel_vector_and_margin():
+    score = torch.ones(3)
+    for panel in (torch.ones(3), torch.ones(2, dtype=torch.bool)):
+        with pytest.raises(ValueError, match="agreement"):
+            curvature_selection.ranked_signed_prefix(score, score, 1, 1., minimize_signed_spend=True,
+                                                     signed_spend_margin=1., maximize_agreement=panel)
+    panel = torch.ones(3, dtype=torch.bool)
+    with pytest.raises(ValueError, match="agreement"):
+        curvature_selection.ranked_signed_prefix(score, score, 1, 1., minimize_signed_spend=True,
+                                                 maximize_agreement=panel)
+    score[0] = torch.inf
+    with pytest.raises(ValueError, match="finite"):
+        curvature_selection.ranked_signed_prefix(score, torch.ones_like(score), 1, 1., minimize_signed_spend=True,
+                                                 signed_spend_margin=1., maximize_agreement=panel)
 
 
 @pytest.mark.parametrize(("slot", "spent", "expected"), [(2, .02734375, .00390625), (4, 0., .0234375)])

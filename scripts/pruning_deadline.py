@@ -181,7 +181,9 @@ def resolved_bounded_cut(cut, source, budget, target):
                                   emphasize_signed_strength=cut.get("emphasize_signed_strength", False),
                                   minimize_signed_spend=cut.get("minimize_signed_spend", False),
                                   signed_spend_margin=cut.get("signed_spend_margin", 0.),
-                                  prefer_agreeing_panels=cut.get("prefer_agreeing_panels", False))
+                                  prefer_agreeing_panels=cut.get("prefer_agreeing_panels", False),
+                                  maximize_agreeing_panels=cut.get("maximize_agreeing_panels", False),
+                                  pruning_config=cut.get("pruning_config"))
     return {**cut, "sha256": receipt["sha256"]}
 
 
@@ -336,7 +338,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         fields = ("pos_limit", "pos_available", "pos_target", "pos_min_target_spend", "pos_min_half_spend", "budget_pos",
                   "collector_steps", "neg_n", "pos_carry_min_spend", "pos_carry_multiplier", "row_cut_fraction",
                   "row_cut_base_shortfall", "emphasize_signed_strength", "minimize_signed_spend", "signed_spend_margin",
-                  "prefer_agreeing_panels", "panel_agreement_selected", "panel_agreement_available", "reconstruction_refresh_layers",
+                  "prefer_agreeing_panels", "maximize_agreeing_panels", "panel_agreement_selected", "panel_agreement_available",
+                  "reconstruction_refresh_layers",
                   "compensation_limited_rows", "compensation_reverted_rows", "compensation_projected_cost",
                   "compensation_unlimited_cost", "compensation_projected_rows", "compensation_local_blocks",
                   "compensation_local_survivors")
@@ -357,6 +360,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                 raise ValueError("Bounded candidate cuts have a different signed-spend ranking")
             if row.get("prefer_agreeing_panels", False) != (i == 0 and bounded_cut.get("prefer_agreeing_panels", False)):
                 raise ValueError("Bounded candidate did not preserve the training panel ranking on the first cut")
+            if row.get("maximize_agreeing_panels", False) != (i == 0 and bounded_cut.get("maximize_agreeing_panels", False)):
+                raise ValueError("Bounded candidate did not maximize agreement on the first cut as configured")
             if minimum_spend and row["pos_n"] == target:
                 minimum = row.get("pos_min_target_spend")
                 if (not isinstance(minimum, (int, float)) or not math.isfinite(minimum)

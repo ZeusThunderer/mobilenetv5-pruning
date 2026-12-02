@@ -1149,6 +1149,31 @@ def test_training_panel_preflight_requires_a_real_improvement_at_the_same_dose(p
         policy.compare_training_panels(tmp_path, candidate, baseline, 100)
 
 
+def test_maximum_panel_retry_uses_the_minimum_path_headroom_only_on_the_first_cut(policy, tmp_path, monkeypatch):
+    reason = policy.ROW_PANEL_SCREEN_FAILURE
+    state = {"checkpoint": "accepted"}
+    base = {"anchor_checkpoint": "anchor", "failed_spend_margin": "shortfall", "dose": {"target": 100, "budget": .01},
+            "cut_cadence": 2, "signed_spend_margin": .001, "prefer_agreeing_panels": True}
+    policy.record(tmp_path / policy.ROW_TRAINING_PANEL_PLAN, base)
+    policy.record(tmp_path / policy.ROW_TRAINING_PANEL_RESULT, {"source": "accepted", "reason": reason})
+    phase = tmp_path / "bounded_row_training_panel_split_curvature"
+    phase.mkdir()
+    stats = {"pos_n": 100, "panel_agreement_selected": 60}
+    receipt = {"source": "anchor", "target": 100, "signed_spend_margin": .001, "initial_cut": stats}
+    for name in ("calibration", "calibration_panel_baseline"):
+        (phase / f"{name}.pt").touch()
+    policy.record(phase / "calibration_panel_baseline.json", receipt)
+    policy.record(phase / "calibration.json", {**receipt, "prefer_agreeing_panels": True})
+    policy.record(phase / "panel_agreement.json", {"target": 100, "candidate_agreement": 60, "baseline_agreement": 60})
+    minimum = tmp_path / "bounded_row_minimum_spend_split_curvature"
+    minimum.mkdir()
+    policy.record(minimum / "arm.json", {"cuts": [{"pos_sum": .003}, {"pos_sum": .007}]})
+    monkeypatch.setattr(policy, "row_training_panel_plan", lambda *a, **k: base)
+    plan = policy.row_maximum_panel_plan(tmp_path, tmp_path, state, 100., reason)
+    assert plan["maximize_agreeing_panels"] and plan["first_cut_only_spend_margin"]
+    assert plan["signed_spend_margin"] == pytest.approx(.0056, abs=1e-8) and plan["soft_panel_gain"] == 0
+
+
 def test_limited_compensation_retry_preserves_the_full_dose_and_reference(policy, tmp_path, monkeypatch):
     state = {"checkpoint": "accepted"}
     previous_stop = "Strength-ranked row-capped split failed: matched holdout"
@@ -2859,7 +2884,8 @@ def test_qualified_one_restore_keeps_accelerating_routine_cycles(policy, tmp_pat
 
 
 @pytest.mark.parametrize("row_cap", [None, .005])
-def test_loaded_calibration_keeps_the_receipt_digest_across_resume(policy, tmp_path, monkeypatch, row_cap):
+@pytest.mark.parametrize("override_pruning", [False, True])
+def test_loaded_calibration_keeps_the_receipt_digest_across_resume(policy, tmp_path, monkeypatch, row_cap, override_pruning):
     calibration = importlib.import_module("pruning_reconstruction")
     trainer = importlib.import_module("train")
     deadline = importlib.import_module("pruning_deadline")
@@ -2872,16 +2898,25 @@ def test_loaded_calibration_keeps_the_receipt_digest_across_resume(policy, tmp_p
                            "aug": {"mixup": 0, "cutmix": 0, "re_prob": 0, "smoothing": .1},
                            "model": {"drop_rate": 0., "drop_path_rate": 0., "grad_checkpointing": False, "compile": False},
                            "prune": {"bounded_method": "curvature" if row_cap else "block", "bounded_risk_cap": 1.,
-                                     "budget_pos": .02, "row_cut_fraction": row_cap, "noise_floor": 1e-8,
-                                     "adaptive_cut_target": 1, "exclude_groups": ["stem"]}})
+                                     "budget_pos": .02, "row_cut_fraction": row_cap, "noise_floor": 0. if override_pruning else 1e-8,
+                                     "adaptive_cut_target": 1, "exclude_groups": [] if override_pruning else ["stem"]}})
     state = tiny_state()
     state.cfg = load(config)
+    pruning_config = tmp_path / "pruning.json" if override_pruning else None
+    if pruning_config is not None:
+        policy.record(pruning_config, {"prune": {"noise_floor": 1e-8, "exclude_groups": ["stem"]}})
+        state.cfg.prune.loaded_pruning_config = str(pruning_config)
+        state.cfg.prune.noise_floor, state.cfg.prune.exclude_groups = 1e-8, ["stem"]
+        settings = {"pruning_calibration_config": str(pruning_config), "bounded_label_smoothing": .1}
+        assert policy.loaded_calibration_uses_same_training_inputs({"checkpoint": str(source)}, settings)
+        assert not policy.loaded_calibration_uses_same_training_inputs({"checkpoint": str(source)}, {**settings, "bounded_label_smoothing": 0.})
     path = tmp_path / "calibration.pt"
     prepared = []
 
     def prepare(loaded, parent, output, budget, target, risk_cap, **options):
         prepared.append(parent)
         assert options.get("row_cut_fraction") == row_cap
+        assert options.get("pruning_config") == pruning_config
         if row_cap:
             assert options["label_smoothing"] == .1
         layout = {"0.weight": calibration.block_gram(torch.ones(8, 4))}
@@ -2896,6 +2931,10 @@ def test_loaded_calibration_keeps_the_receipt_digest_across_resume(policy, tmp_p
     assert trainer.loaded_calibration_digest(state, source, path, resume=True) == digest
     assert prepared == [source]
     cut = {"pack": str(path), "risk_cap": 1., "method": state.cfg.prune.bounded_method, "loaded_calibration": True}
+    if pruning_config is not None:
+        cut["pruning_config"] = str(pruning_config)
+        with pytest.raises(ValueError, match="different|do not match"):
+            deadline.resolved_bounded_cut({**cut, "pruning_config": str(config)}, str(source), .02, 1)
     if row_cap:
         cut["row_cut_fraction"] = row_cap
         with pytest.raises(ValueError, match="different|do not match"):

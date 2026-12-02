@@ -25,6 +25,50 @@ def _totals(cost, risk, selected):
     return spend, curvature
 
 
+def _most_agreement(cost, curvature, count, budget, cheapest, agreement):
+    agreeing = agreement.nonzero().flatten()
+    disagreeing = (~agreement).nonzero().flatten()
+    lower = int(agreement[cheapest].sum())
+    upper = min(count, agreeing.numel())
+    if lower == upper:
+        return cheapest
+
+    agree_cost, disagree_cost = cost[agreeing], cost[disagreeing]
+    agree_prefix = agree_cost.topk(upper, largest=False).values.cumsum(0)
+    disagree_prefix = disagree_cost.topk(count - lower, largest=False).values.cumsum(0)
+    agree_prefix = torch.cat((cost.new_zeros(1), agree_prefix))
+    disagree_prefix = torch.cat((cost.new_zeros(1), disagree_prefix))
+
+    def subset(agree_count):
+        parts = []
+        for indices, values, n in ((agreeing, agree_cost, agree_count),
+                                   (disagreeing, disagree_cost, count - agree_count)):
+            if n:
+                parts.append(indices[_smallest(values, n, curvature[indices])])
+        return torch.cat(parts).sort().values
+
+    # Each extra agreement replaces a disagreeing cost with the next agreeing
+    # cost. Beyond the cheapest set, these marginal costs are nonnegative.
+    floor = lower
+    rounding = math.ulp(budget) * (count + 1)
+    while lower < upper:
+        middle = (lower + upper + 1) // 2
+        spend = float(agree_prefix[middle] + disagree_prefix[count - middle])
+        if abs(spend - budget) <= rounding:
+            spend = float(cost[subset(middle)].sum())
+        if spend <= budget:
+            lower = middle
+        else:
+            upper = middle - 1
+
+    while lower > floor:
+        chosen = subset(lower)
+        if float(cost[chosen].sum()) <= budget:
+            return chosen
+        lower -= 1
+    return cheapest
+
+
 def carried_budget_cap(nominal, slot, spent, *, multiplier=1.5):
     """The signed budget available at this cut, including unspent earlier allowance."""
     return min(.05, multiplier * nominal, slot * nominal - spent)
@@ -41,7 +85,7 @@ def budget_with_carry(nominal, slot, spent, minimum_spend, *, multiplier=1.5, si
 
 @torch.no_grad()
 def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget_window=None, carry_multiplier=1.5,
-                         minimize_signed_spend=False, signed_spend_margin=0.):
+                         minimize_signed_spend=False, signed_spend_margin=0., maximize_agreement: torch.Tensor | None = None):
     """Return unique indices of at most target cost-positive pruning candidates.
 
     Spend is measured in the original signed-score units and accumulated in
@@ -58,6 +102,8 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
     equal-cost ties by curvature and then by input index. A positive
     ``signed_spend_margin`` instead lets curvature ranking use up to the exact
     minimum plus that margin, within the original signed budget ceilings.
+    A boolean ``maximize_agreement`` vector in that mode prioritizes the most
+    agreeing candidates, then the least signed spend at that count.
 
     When supplied, ``stats`` receives exact minimum signed costs for the full
     target and half target in this candidate pool. Missing capacity is ``None``.
@@ -70,6 +116,11 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
     if (type(signed_spend_margin) not in (int, float) or not 0 <= signed_spend_margin < math.inf
             or signed_spend_margin and not minimize_signed_spend):
         raise ValueError("A positive signed spend margin requires minimum signed spend mode")
+    if maximize_agreement is not None and (
+            not minimize_signed_spend or not signed_spend_margin or not isinstance(maximize_agreement, torch.Tensor)
+            or maximize_agreement.shape != score.shape or maximize_agreement.device != score.device
+            or maximize_agreement.dtype != torch.bool):
+        raise ValueError("Maximum agreement requires a matching boolean vector and a positive signed spend margin")
     if not ((torch.isfinite(score) & (score > 0) & torch.isfinite(curvature) & (curvature >= 0)).all()):
         raise ValueError("Scores must be finite and positive and curvatures finite and nonnegative")
 
@@ -82,6 +133,9 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
 
     cost = score.double()
     cheapest = _smallest(cost, count) if count else torch.empty(0, dtype=torch.long, device=score.device)
+    if maximize_agreement is not None:
+        # Match the coordinate order used to audit the stored spend.
+        cheapest = cheapest.sort().values
     cheapest_scores = cost[cheapest]
     minimum = cheapest_scores.sum()
     if stats is not None and 0 < half < count:
@@ -117,6 +171,12 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
         while affordable and float(cost[cheapest[:affordable]].sum()) > budget:
             affordable -= 1
         return cheapest[:affordable]
+
+    if maximize_agreement is not None:
+        curvature_seed = _smallest(cost, count, curvature).sort().values
+        if float(cost[curvature_seed].sum()) <= budget:
+            cheapest = curvature_seed
+        return _most_agreement(cost, curvature, count, budget, cheapest, maximize_agreement)
 
     if minimize_signed_spend:
         cheapest = _smallest(cost, count, curvature)

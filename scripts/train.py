@@ -68,15 +68,20 @@ def loaded_calibration_digest(state, source, path, *, resume):
     minimum_spend = getattr(prune, "minimize_signed_spend", False)
     spend_margin = getattr(prune, "signed_spend_margin", 0.)
     prefer_panels = getattr(prune, "prefer_agreeing_panels", False)
+    maximize_panels = getattr(prune, "maximize_agreeing_panels", False)
+    pruning_config = getattr(prune, "loaded_pruning_config", None)
+    if pruning_config is not None:
+        pruning_config = Path(pruning_config).resolve()
     dose = prune.budget_pos, prune.adaptive_cut_target, prune.bounded_risk_cap
     if not path.with_suffix(".json").is_file() and not resume:
         previous = load(source.parents[1] / "config.json")
+        effective_pruning = previous.prune if pruning_config is None else load(pruning_config).prune
         model_options = ("drop_rate", "drop_path_rate", "grad_checkpointing", "compile")
         if (vars(cfg.aug) != vars(previous.aug) or any(getattr(cfg.aug, key) for key in ("mixup", "cutmix", "re_prob"))
                 or cfg.data.batch_size != previous.data.batch_size
                 or Path(cfg.data.root).resolve() != Path(previous.data.root).resolve()
-                or cfg.optim.betas != previous.optim.betas or prune.noise_floor != previous.prune.noise_floor
-                or prune.exclude_groups != previous.prune.exclude_groups
+                or cfg.optim.betas != previous.optim.betas or prune.noise_floor != effective_pruning.noise_floor
+                or prune.exclude_groups != effective_pruning.exclude_groups
                 or any(getattr(cfg.model, k) != getattr(previous.model, k) for k in model_options)):
             raise ValueError("Loaded-state calibration would change the standalone calibration recipe")
         options = {"row_cut_fraction": row_cap, "label_smoothing": cfg.aug.smoothing} if row_cap is not None else {}
@@ -88,11 +93,16 @@ def loaded_calibration_digest(state, source, path, *, resume):
             options["signed_spend_margin"] = spend_margin
         if prefer_panels:
             options["prefer_agreeing_panels"] = True
+        if maximize_panels:
+            options["maximize_agreeing_panels"] = True
+        if pruning_config is not None:
+            options["pruning_config"] = pruning_config
         gradients, selection = prepare_loaded(state, source.resolve(), path, *dose, block=True, curvature=curvature, **options)
         print(f"Loaded-state calibration seconds gradients {gradients:.1f}, selection and write {selection:.1f}", flush=True)
     receipt = calibration_receipt(path, source, *dose, block=True, curvature=curvature, row_cut_fraction=row_cap,
                                   emphasize_signed_strength=strength, minimize_signed_spend=minimum_spend,
-                                  signed_spend_margin=spend_margin, prefer_agreeing_panels=prefer_panels)
+                                  signed_spend_margin=spend_margin, prefer_agreeing_panels=prefer_panels,
+                                  maximize_agreeing_panels=maximize_panels, pruning_config=pruning_config)
     if receipt["initial_cut"]["pos_n"] <= 0 or receipt["initial_cut"]["pos_sum"] <= 0:
         raise QualityStop("Loaded-state calibration has no eligible positive signed victim")
     return receipt["sha256"]
@@ -106,6 +116,9 @@ def verified_bounded_pack(state, source, path, digest):
         if hashlib.file_digest(f, "sha256").hexdigest() != digest:
             raise ValueError("Reconstruction calibration checksum changed")
     pack = torch.load(path, map_location=state.device, weights_only=True)
+    loaded_pruning_config = getattr(prune, "loaded_pruning_config", None)
+    if loaded_pruning_config is not None and pack.get("pruning_config") != str(Path(loaded_pruning_config).resolve()):
+        raise ValueError("Loaded calibration has a different effective pruning config")
     if (pack["source"], pack["target"], pack["budget"], pack["risk_cap"]) != (
         str(source.resolve()), prune.adaptive_cut_target, prune.budget_pos, prune.bounded_risk_cap
     ) or (pack.get("block", False), pack.get("curvature", False)) != (
@@ -129,6 +142,8 @@ def verified_bounded_pack(state, source, path, digest):
         raise ValueError("Reconstruction calibration has a different signed-spend margin")
     if pack.get("prefer_agreeing_panels", False) != getattr(prune, "prefer_agreeing_panels", False):
         raise ValueError("Reconstruction calibration has a different training gradient panel ranking")
+    if pack.get("maximize_agreeing_panels", False) != getattr(prune, "maximize_agreeing_panels", False):
+        raise ValueError("Reconstruction calibration has a different maximum panel agreement setting")
     if pack.get("prefer_agreeing_panels"):
         stats = pack["stats"]
         if (not margin or stats.get("prefer_agreeing_panels") is not True
@@ -175,6 +190,8 @@ def main() -> None:
     carries_budget = getattr(cfg.prune, "bounded_budget_carry", False)
     if loaded_calibration and not pack_path:
         raise ValueError("Loaded-state calibration requires a frozen output path")
+    if getattr(cfg.prune, "loaded_pruning_config", None) is not None and not loaded_calibration:
+        raise ValueError("A loaded calibration pruning config requires loaded-state calibration")
     if type(carries_budget) is not bool or carries_budget and (
             not pack_path or cfg.prune.bounded_method != "curvature" or cfg.prune.every not in (132, 64)):
         raise ValueError("Signed budget carry requires a bounded eight- or sixteen-cut curvature branch")
@@ -229,7 +246,7 @@ def main() -> None:
                     "bounded_budget_carry", "bounded_budget_carry_multiplier", "row_cut_fraction", "row_cut_fraction_max",
                     "emphasize_signed_strength", "refresh_reconstruction", "limit_compensation", "project_compensation",
                     "localize_compensation", "minimize_signed_spend", "signed_spend_margin", "prefer_agreeing_panels",
-                    "first_cut_only_spend_margin"):
+                    "first_cut_only_spend_margin", "maximize_agreeing_panels", "loaded_pruning_config"):
             if previous_config.get("prune", {}).get(key) != getattr(cfg.prune, key, None):
                 raise ValueError(f"Bounded pruning {key} changed on resume")
         if pack_path:

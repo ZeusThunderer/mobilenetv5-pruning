@@ -587,6 +587,21 @@ in the share of selected victims that agree across the two training halves. This
 screen retains the full gradient and all signed ceilings. The heldout quality outcome
 still depends on the matched recovery window.
 
+The two-panel screen improved agreement from 66,905 to 67,349 of 131,000 victims
+at the same signed ceiling. That 0.34-point gain missed the one-point screen and
+the training arm did not start. The next comparison directly maximizes agreeing
+victim count within the budget. It uses sorted FP64 costs in each agreement group
+to find the affordable full-count frontier. The enlarged margin applies only to
+the first cut and comes from 80% of the smallest unused original signed prefix
+in the verified minimum-spend trial. The live cuts still prioritize minimum spend.
+
+The one-restore calibration path can now use a verified pruning config when the
+fixed-mask parent has different pruning settings. In C380 the anchor recorded a
+zero score floor and no exclusions, while the actual pruning recipe used a score
+floor of 1e-8 and excluded the stem. The loaded receipt binds the effective recipe
+and still matches the parent's training-data, model and augmentation settings. Its
+live speed and quality benefit with this override are unmeasured.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

@@ -24,6 +24,7 @@ from uuid import uuid4
 from pruning_compute import ACTIVE_DEADLINE, CHECKPOINT_GRACE_SECONDS, DeadlineReached
 from pruning_pilot import GPU, check_recovery, complete_checkpoint, holdout
 
+from sparsify.train.config import load
 from sparsify.train.recovery import (
     COMPLETE_STEP,
     RECOVERY_DECISION,
@@ -666,6 +667,11 @@ def ensure_training(
             raise ValueError("Training gradient panels require signed budget room")
         if prefer_panels:
             options["prune.prefer_agreeing_panels"] = True
+        maximize_panels = bounded_cut.get("maximize_agreeing_panels", False)
+        if type(maximize_panels) is not bool or maximize_panels and not prefer_panels:
+            raise ValueError("Maximum panel agreement requires training gradient panels")
+        if maximize_panels:
+            options["prune.maximize_agreeing_panels"] = True
         refresh = bounded_cut.get("refresh_reconstruction", False)
         if type(refresh) is not bool or refresh and bounded_cut["method"] != "curvature":
             raise ValueError("Refreshing the reconstruction requires bounded curvature")
@@ -699,6 +705,11 @@ def ensure_training(
                         "defrost.until_offset": last_return, "train.collect_until_step": end - steps + last_return})
         if local_calibration:
             options["prune.loaded_calibration"] = True
+            if pruning_config := bounded_cut.get("pruning_config"):
+                path = Path(pruning_config).resolve()
+                pruning = load(path).prune
+                options.update({"prune.loaded_pruning_config": str(path), "prune.noise_floor": pruning.noise_floor,
+                                "prune.exclude_groups": pruning.exclude_groups})
         if bounded_cut.get("budget_carry"):
             if bounded_cut["method"] != "curvature":
                 raise ValueError("Signed budget carry requires a bounded curvature branch")
@@ -745,6 +756,7 @@ def ensure_training(
                 "prune.bounded_method": None,
                 "prune.bounded_risk_cap": None,
                 "prune.loaded_calibration": None,
+                "prune.loaded_pruning_config": None,
                 "prune.bounded_budget_carry": None,
                 "prune.bounded_budget_carry_multiplier": None,
                 "prune.row_cut_fraction": None,
@@ -754,6 +766,7 @@ def ensure_training(
                 "prune.signed_spend_margin": None,
                 "prune.first_cut_only_spend_margin": None,
                 "prune.prefer_agreeing_panels": None,
+                "prune.maximize_agreeing_panels": None,
                 "prune.refresh_reconstruction": None,
                 "prune.limit_compensation": None,
                 "prune.project_compensation": None,
