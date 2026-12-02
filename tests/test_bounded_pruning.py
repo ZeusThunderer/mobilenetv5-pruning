@@ -577,3 +577,20 @@ def test_frozen_plan_survives_authorized_deadline_extension(policy, tmp_path):
     assert policy.cycle_plan(tmp_path, tmp_path, state, {}, extended) == frozen
     with pytest.raises(ValueError, match="deadline"):
         policy.cycle_plan(tmp_path, tmp_path, state, {}, SimpleNamespace(deadline=now))
+
+
+@pytest.mark.parametrize(("seconds_per_cycle", "needs_challenger"), [(1350, False), (1750, True)])
+def test_pace_does_not_interrupt_qualified_recipe_when_complete_cycles_meet_rate(
+    policy, tmp_path, monkeypatch, seconds_per_cycle, needs_challenger,
+):
+    dose = {"target": 219884, "budget": .016967, "risk_cap": .0000256}
+    previous = {"bounded": True, "active": "block", "dose": dose, "comparison_complete": False}
+    rows = [{"cycle": cycle, "accepted_at": cycle * seconds_per_cycle,
+             "wall_start": (cycle - 1) * seconds_per_cycle, "net_removed": 1143400,
+             "cycle_compute_seconds": seconds_per_cycle, "deadline_policy": previous}
+            for cycle in (370, 371)]
+    monkeypatch.setattr(policy, "recent", lambda *args: rows)
+    # Only two indivisible acceptances fell inside the wall-clock hour.
+    pace = {"on_pace": False, "required": 2_690_000, "net": 2_286_800}
+    proposal = policy.pace_challenger(tmp_path, rows[-1], pace, [])
+    assert (proposal is not None) == needs_challenger

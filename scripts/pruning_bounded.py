@@ -226,6 +226,17 @@ def pace_challenger(root, state, pace, failures):
     regular = [r for r in rows if r.get("deadline_policy", {}).get("bounded")
                and not r["deadline_policy"]["comparison_complete"] and r.get("cycle_compute_seconds")
                and r["deadline_policy"].get("pace_trial_failed_cycle") != r["cycle"]]
+    steady = regular[-2:]
+    if len(steady) == 2 and [r["cycle"] for r in steady] == [state["cycle"] - 1, state["cycle"]] and all(
+        (r["deadline_policy"]["active"], r["deadline_policy"]["dose"]) == (previous["active"], incumbent)
+        for r in steady
+    ):
+        # A rolling hour can exclude a whole acceptance just across its boundary.
+        # Time both complete cycles using wall time, including their startup delays.
+        elapsed = steady[-1]["accepted_at"] - steady[0]["wall_start"]
+        net = sum(r["net_removed"] for r in steady)
+        if elapsed > 0 and net * 3600 >= pace["required"] * elapsed:
+            return None
     durations = sorted(r["cycle_compute_seconds"] for r in regular)
     seconds = durations[len(durations) // 2] if durations else 1300
     # Eight cuts with 35% defrost. Allow for one qualification per four cycles.

@@ -35,6 +35,19 @@ accepted parent, with a frozen fallback at the qualified 219,884. One qualificat
 result at this parent. The following cycles measure whether that rate holds as density changes.
 [Acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_368/accepted.json) · [Next trial and fallback](/mnt/d/efficient-nn-runs/week_moving_production/cycle_369/bounded_plan.json)
 
+Cycle 369's 274,855-weight candidate retained 1,429,248 net and reached the absolute recovery
+gate at 2,750 updates. Top-1 was 83.85% and CE was 0.67287. The preceding 219,884-weight cycle
+had reached its gate after 1,750 updates. The larger candidate yielded 3.085M per occupied hour,
+below the frozen 3.169M floor. The controller saved that throughput rejection and resumed the
+qualified 219,884-weight recipe from the same parent. It spent no GPU time on a matched control
+for the slower proposal. [Candidate receipt](/mnt/d/efficient-nn-runs/week_moving_production/cycle_369/bounded_base_block/arm.json) · [Throughput decision](/mnt/d/efficient-nn-runs/week_moving_production/cycle_369/bounded_pace_trial.json)
+
+The promotion check also measures the two latest complete routine cycles at the same dose and
+method. At 1,143,400 removals every 1,350 seconds, ordinary throughput is 3.049M/hour. A rolling
+hour can contain only two checkpoint acceptances and report 2.287M. The new check retains the
+qualified recipe in that case and permits a comparison when the two complete cycles together
+miss the required rate. The live calendar figures continue to charge every failed comparison.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
