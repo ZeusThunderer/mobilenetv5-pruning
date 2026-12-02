@@ -365,6 +365,9 @@ def test_proven_net_shortfall_is_a_terminal_quality_decision(tmp_path, monkeypat
     metrics = tmp_path / "metrics.jsonl"
     proof = {"kind": "bounded_net_shortfall", "step": 1250, "maximum_net": 390, "minimum_net": 400}
     metrics.write_text(json.dumps(proof) + "\n")
+    saved = tmp_path / "ckpt" / "step_00001250"
+    saved.mkdir(parents=True)
+    (saved.parent / "latest").write_text(saved.name)
     with pytest.raises(QualityStop, match="frozen net minimum"):
         runner.prepare_training(tmp_path, 1000, 3000)
     assert json.loads(metrics.read_text()) == proof

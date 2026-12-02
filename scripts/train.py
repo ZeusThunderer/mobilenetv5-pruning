@@ -385,7 +385,8 @@ def main() -> None:
               before_step=before_step, after_backward=after_backward)
         trained_cleanly = True
     except BoundedNetShortfall as exc:
-        save_after_error = False
+        # This guard runs after a complete cut or return, so its mask can still support a new branch.
+        save_after_error = getattr(cfg.prune, "bounded_budget_carry_multiplier", None) is not None
         print(exc, file=sys.stderr, flush=True)
         raise SystemExit(os.EX_PROTOCOL) from exc
     finally:
