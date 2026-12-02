@@ -1389,6 +1389,93 @@ def test_repeated_signed_budget_underfill_switches_to_a_same_total_dose_trial(po
     assert policy.pace_challenger(tmp_path, rows[-1], pace, [], "curvature") is None
 
 
+def test_signed_budget_carry_needs_complete_affordable_snapshots(policy):
+    nominal = .0169670606694572
+    dose = {"target": 219884, "budget": nominal, "risk_cap": .0000256}
+    policy_state = {"dose": dose, "active": "curvature", "measured": {
+        "budget_underfills": 4, "frozen_first_spend": nominal,
+        "minimum_cut_spends": [.013, .010, .010, .010, .01976, .018, .022, .020],
+    }}
+    rows = [{"cycle": i, "accepted_at": (i + 1) * 1450, "wall_start": i * 1450,
+             "net_removed": 1080000, "deadline_policy": policy_state, "live_weights": 125000000}
+            for i in (380, 381)]
+    trial_dose, proposal = policy.budget_carry_proposal(rows, rows[-1], 2.7e6)
+    assert trial_dose == dose and proposal["reference_cycles"] == [380, 381] and proposal["budget_carry"]
+    assert proposal["minimum_net"] > 1137000
+    assert policy.budget_carry_proposal(rows, rows[-1], 3.2e6) is None
+    policy_state["measured"]["minimum_cut_spends"][1] = .02  # The first full cut spent its whole allocation.
+    assert policy.budget_carry_proposal(rows, rows[-1], 2.7e6) is None
+
+
+def test_carried_cut_receipt_rejects_spending_unearned_budget(policy):
+    deadline = importlib.import_module("pruning_deadline")
+    limits = (.02, 3, .0000256)
+    cuts = [{"budget_pos": budget, "pos_sum": spent, "pos_n": 3, "neg_n": 0, "pos_rms_ceiling": .00002,
+             "pos_carry_min_spend": minimum}
+            for budget, spent, minimum in ((.02, .02, None), (.012, .012, .010), (.02754, .027, .027))]
+    assert deadline.carried_cuts_fit_budget(cuts, *limits)
+    cuts[2].update(budget_pos=.027, pos_sum=.027)
+    assert not deadline.carried_cuts_fit_budget(cuts, *limits)
+    cuts[2].update(budget_pos=.029, pos_sum=.028)
+    assert not deadline.carried_cuts_fit_budget(cuts, *limits)
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_carried_cut_comparison_keeps_the_same_dose_and_frozen_fallback(policy, tmp_path, monkeypatch, accepted):
+    meter = importlib.import_module("pruning_compute")
+    now = time.time()
+    dose = {"target": 219884, "budget": .0169670606694572, "risk_cap": .0000256}
+    previous = {"active": "curvature", "dose": dose, "bounded": True, "wins": 4,
+                "last_comparison": now, "comparison_complete": False, "failures": []}
+    state = {"cycle": 382, "checkpoint": "parent", "live_weights": 125000000, "deadline_policy": previous}
+    settings = {"mode": "moving", "recovery_profile": "baseline", "pace_driven_pruning": True}
+    trial = {"budget_carry": True, "minimum_net": 1137000, "minimum_arm_rate": 2.7e6,
+             "reference_cycles": [381, 382], "incumbent": {"method": "curvature", "dose": dose}}
+    plan = {"cycle": 383, "source": "parent", "wall_start": now - 1200, "methods": ["curvature"],
+            "dose": dose, "compare": True, "failures": [], "budget_carry": True, "pace_trial": trial,
+            "pace_driven": True}
+    monkeypatch.setattr(policy, "cycle_plan", lambda *args: plan)
+    monkeypatch.setattr(policy, "pin_rollout", lambda *args: None)
+    monkeypatch.setattr(policy, "recent", lambda *args: [])
+    monkeypatch.setattr(policy, "publish", lambda *args: args[-1])
+    preparations, calls, comparisons = [], [], []
+
+    def pack(root, directory, source, tier, compute, left, **options):
+        assert source == "parent" and tier == dose and options.get("also") is None
+        path = directory / "calibration.pt"
+        preparations.append(path)
+        policy.record(path.with_suffix(".json"), {"initial_cut": {"pos_n": dose["target"]}})
+        return {"pack": str(path), "sha256": "shared", "risk_cap": dose["risk_cap"]}
+
+    def arm(root, work, state, recipe, compute, label, method, budget, target, *, bounded_cut, timeout):
+        carried = bounded_cut.get("budget_carry", False)
+        calls.append(carried)
+        assert recipe["recovery_profile"] == "baseline" and recipe["cut_cadence"] == 8 and method == "curvature"
+        assert budget == dose["budget"] and target == dose["target"] and dose["risk_cap"] == bounded_cut["risk_cap"]
+        assert Path(bounded_cut["pack"]) == preparations[0] and bounded_cut["sha256"] == "shared"
+        assert ("budget_carry" in label) == carried
+        cuts = [{"pos_n": target, "pos_sum": budget, "pos_rms_ceiling": bounded_cut["risk_cap"]} for _ in range(8)]
+        return {"run": label, "mode": method, "net": 1143400, "seconds": 1000., "cuts": cuts,
+                "checkpoint": "winner", "finished_at": now}
+
+    def qualify(root, work, state, recipe, compute, candidate, left):
+        comparisons.append(candidate["run"])
+        return accepted
+
+    monkeypatch.setattr(policy, "prepare_pack", pack)
+    monkeypatch.setattr(policy, "cut_arm", arm)
+    monkeypatch.setattr(policy, "qualify", qualify)
+    with meter.ComputeBudget(tmp_path / "ledger.json", 10000, deadline=now+48*3600) as compute:
+        result = policy.run_cycle(tmp_path, tmp_path, state, settings, compute)
+    assert len(set(preparations)) == 1 and len(comparisons) == 1
+    assert calls == ([True] if accepted else [True, False]) and result["dose"] == dose
+    assert result.get("budget_carry", False) == accepted
+    if accepted:
+        assert result["budget_carry_changed_cycle"] == 383
+    else:
+        assert result["budget_carry_failed_live"] == state["live_weights"] and not result["failures"]
+
+
 def test_slow_late_recovery_does_not_trigger_a_larger_positive_cut(policy, tmp_path, monkeypatch):
     dose = {"target": 219884, "budget": .0169670606694572, "risk_cap": .0000256}
     prior = {"bounded": True, "active": "curvature", "dose": dose, "comparison_complete": False}

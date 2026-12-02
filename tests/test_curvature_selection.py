@@ -49,6 +49,27 @@ def test_signed_affordability_reports_the_full_and_half_frontiers(target, minimu
     assert stats["pos_min_half_spend"] == half
 
 
+def test_signed_budget_carry_preserves_the_charged_prefix_and_improves_later_count():
+    curvature = torch.tensor([1., 2., 4., 0.])
+    nominal = 0.02
+    spent = nominal
+    for slot, scores, expected in ((2, [.001, .003, .005, .006], .012),
+                                   (3, [.001, .003, .005, .006], .012),
+                                   (4, [.007, .008, .01, .012], .0255)):
+        stats = {"budget_pos": nominal}
+        selected = curvature_selection.ranked_signed_prefix(torch.tensor(scores), curvature, 3, nominal,
+                                                             stats=stats, budget_window=(slot, spent))
+        assert len(selected) == 3
+        assert stats["budget_pos"] == pytest.approx(expected)
+        spent += float(torch.tensor(scores)[selected].sum(dtype=torch.float64))
+        assert spent <= slot * nominal
+
+    without_credit = {}
+    selected = curvature_selection.ranked_signed_prefix(torch.tensor([.007, .008, .01, .012]), curvature, 3, nominal,
+                                                         stats=without_credit, budget_window=(4, 3 * nominal))
+    assert len(selected) == 2 and without_credit["budget_pos"] == pytest.approx(nominal)
+
+
 def test_equal_curvature_prefers_cheaper_items_and_then_original_index():
     score = torch.tensor([3., 1., 2., 1.])
     selected = curvature_selection.ranked_signed_prefix(score, torch.zeros_like(score), target=2, budget=6.)

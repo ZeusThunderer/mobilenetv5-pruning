@@ -60,8 +60,8 @@ def block_candidates(weights, live, gram):
     return live.scatter(1, columns, False), anchors, diagonal
 
 
-def select_curvature_edits(state, layout, target, risk_cap):
-    from .curvature_selection import ranked_signed_prefix
+def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=None):
+    from .curvature_selection import budget_with_carry, ranked_signed_prefix
 
     pruner, halt = state.pruner, state.halt
     betas = {id(p): g["betas"][1] for g in state.optimizer.param_groups for p in g["params"]}
@@ -100,10 +100,14 @@ def select_curvature_edits(state, layout, target, risk_cap):
     stats.update(pos_n=0, pos_sum=0., pos_thr=None, pos_rms_ceiling=None, pos_available=sum(sizes), pos_limit="pool",
                  pos_min_target_spend=None, pos_min_half_spend=None)
     if not candidates:
+        if budget_window is not None:
+            slot, spent = budget_window
+            stats.update(budget_pos=budget_with_carry(pruner.budget_pos, slot, spent, 0.), pos_carry_min_spend=0.)
         return {}, stats
     score = torch.cat([c[3] for c in candidates])
     penalty = torch.cat([c[5] for c in candidates])
-    chosen = ranked_signed_prefix(score, penalty, count, pruner.budget_pos, stats=stats).sort().values
+    chosen = ranked_signed_prefix(score, penalty, count, pruner.budget_pos, stats=stats,
+                                  budget_window=budget_window).sort().values
     if not chosen.numel():
         return {}, {**stats, "pos_limit": "budget"}
     offsets = torch.as_tensor(sizes, device=score.device).cumsum(0)
@@ -124,14 +128,16 @@ def select_curvature_edits(state, layout, target, risk_cap):
 
 
 @torch.no_grad()
-def select_edits(state, layout, target, risk_cap, *, block=False, curvature=False):
+def select_edits(state, layout, target, risk_cap, *, block=False, curvature=False, budget_window=None):
     pruner, halt = state.pruner, state.halt
     if pruner.budget_neg:
         raise ValueError("Reconstruction requires a positive-only signed budget")
     if curvature:
         if not block:
             raise ValueError("Curvature ranking requires block activation statistics")
-        return select_curvature_edits(state, layout, target, risk_cap)
+        return select_curvature_edits(state, layout, target, risk_cap, budget_window=budget_window)
+    if budget_window is not None:
+        raise ValueError("Signed budget carry requires curvature ranking")
     allowed = {}
     betas = {id(p): g["betas"][1] for g in state.optimizer.param_groups for p in g["params"]}
     for i, item in enumerate(state.prunables):
@@ -176,7 +182,7 @@ def select_edits(state, layout, target, risk_cap, *, block=False, curvature=Fals
 
 
 @torch.no_grad()
-def apply_edits(state, layout, edits, stats, method):
+def apply_edits(state, layout, edits, stats, method, *, budget_limit=None):
     if method not in ("direct", "compensated", *BLOCK_METHODS):
         raise ValueError("Unknown reconstruction method")
     block_fit = method in BLOCK_METHODS
@@ -218,7 +224,8 @@ def apply_edits(state, layout, edits, stats, method):
         if not torch.all(torch.isfinite(fitted) & (fitted != 0)):
             raise ValueError(f"Invalid reconstruction survivor in {name}")
         pending.append((w, mask, row, col, other, fitted))
-    if (count != stats["pos_n"] or count > stats["cut_target"] or spent > state.pruner.budget_pos
+    limit = state.pruner.budget_pos if budget_limit is None else budget_limit
+    if (count != stats["pos_n"] or count > stats["cut_target"] or not 0 <= spent <= limit
             or not math.isclose(spent, stats["pos_sum"], rel_tol=1e-10, abs_tol=1e-15)):
         raise ValueError("Reconstruction selection differs from the verified signed dose")
     for w, mask, row, col, other, fitted in pending:

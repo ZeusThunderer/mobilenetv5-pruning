@@ -577,6 +577,10 @@ def ensure_training(
                         "defrost.until_offset": last_return, "train.collect_until_step": end - steps + last_return})
         if local_calibration:
             options["prune.loaded_calibration"] = True
+        if bounded_cut.get("budget_carry"):
+            if moving_cadence != 8 or bounded_cut["method"] != "curvature":
+                raise ValueError("Signed budget carry requires a bounded eight-cut curvature branch")
+            options["prune.bounded_budget_carry"] = True
     if attenuation:
         if selection is None or steps != 2000:
             raise ValueError(
@@ -608,6 +612,7 @@ def ensure_training(
                 "prune.bounded_method": None,
                 "prune.bounded_risk_cap": None,
                 "prune.loaded_calibration": None,
+                "prune.bounded_budget_carry": None,
                 "optim.clip_grad_before_collect": False,
                 **options,
             },

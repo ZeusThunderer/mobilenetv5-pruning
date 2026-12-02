@@ -105,8 +105,12 @@ def main() -> None:
     cfg = load(a.config, a.set + ([f"init.ckpt={a.init}"] if a.init else []))
     loaded_calibration = getattr(cfg.prune, "loaded_calibration", False)
     pack_path = getattr(cfg.prune, "bounded_pack", None)
+    carries_budget = getattr(cfg.prune, "bounded_budget_carry", False)
     if loaded_calibration and not pack_path:
         raise ValueError("Loaded-state calibration requires a frozen output path")
+    if type(carries_budget) is not bool or carries_budget and (
+            not pack_path or cfg.prune.bounded_method != "curvature" or cfg.prune.every != 132):
+        raise ValueError("Signed budget carry requires a bounded eight-cut curvature branch")
     run_dir = Path("runs") / cfg.run
     if not a.resume and (run_dir / "metrics.jsonl").exists():
         raise ValueError(f"Run {run_dir} already exists; use --resume latest or a new run name")
@@ -145,7 +149,8 @@ def main() -> None:
     if a.resume and config_path.exists():
         previous_config = json.loads(config_path.read_text())
         previous_train = previous_config["train"]
-        for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap", "loaded_calibration"):
+        for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap", "loaded_calibration",
+                    "bounded_budget_carry"):
             if previous_config.get("prune", {}).get(key) != getattr(cfg.prune, key, None):
                 raise ValueError(f"Bounded pruning {key} changed on resume")
         if pack_path:

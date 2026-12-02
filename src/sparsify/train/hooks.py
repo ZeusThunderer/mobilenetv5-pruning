@@ -12,7 +12,7 @@ from .loop import Hook
 from .recovery import COMPLETE_STEP, RECOVERY_DECISION, RECOVERY_INTERVAL, RecoveryGate
 
 
-def prune_hook(logger):
+def prune_hook(logger, *, start=0):
     def fn(state):
         t0 = time.time()
         cap = getattr(state.cfg.prune, "max_rms_wdw", None)
@@ -31,10 +31,17 @@ def prune_hook(logger):
 
             if state.collector.steps <= 0:
                 raise ValueError("Bounded pruning requires fresh training gradients")
+            window = None
+            if getattr(state.cfg.prune, "bounded_budget_carry", False):
+                steps = list(range(start, state.step, state.cfg.prune.every))
+                previous = state.pruner.history[-len(steps):]
+                if not steps or [row["step"] for row in previous] != steps:
+                    raise ValueError("Signed budget carry requires the complete current cut history")
+                window = len(steps) + 1, math.fsum(row["pos_sum"] for row in previous)
             edits, st = select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
                                      state.cfg.prune.bounded_risk_cap, block=method in BLOCK_METHODS,
-                                     curvature=method == "curvature")
-            apply_edits(state, state.channel_pairs, edits, st, method)
+                                     curvature=method == "curvature", budget_window=window)
+            apply_edits(state, state.channel_pairs, edits, st, method, budget_limit=st["budget_pos"] if window else None)
             st.update(step=state.step, method=method)
             state.pruner.history.append(dict(st))
         else:
@@ -199,7 +206,7 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
             hooks.append(Hook(c.prune.every, prune_hook(logger), 0, "prune"))
         else:
             first_bounded_prune = start if getattr(c.prune, "bounded_method", None) else start + c.prune.every
-            hooks.append(Hook(c.prune.every, prune_hook(logger), start, "prune",
+            hooks.append(Hook(c.prune.every, prune_hook(logger, start=start), start, "prune",
                               after=start, until=start + prune_until))
     if state.defroster is not None:
         defrost_until = getattr(c.defrost, "until_offset", None)

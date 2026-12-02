@@ -41,6 +41,7 @@ from pruning_deadline import (
 from pruning_pilot import holdout
 from pruning_profile_study import matched_window
 
+from sparsify.pruning.curvature_selection import budget_with_carry
 from sparsify.pruning.reconstruction import BLOCK_METHODS
 from sparsify.train.recovery import RECOVERY_INTERVAL, recovery_window_passes
 
@@ -76,10 +77,12 @@ def cut_measurements(events, dose, *, cadence=CADENCE):
         minimums = [row.get("pos_min_target_spend") for row in events]
         if all(value is not None and 0 < value < math.inf for value in minimums):
             prefix_deficit = max(math.fsum(minimums[:i]) - i * dose["budget"] for i in range(1, cadence + 1))
-            result.update(minimum_cycle_spend=math.fsum(minimums), maximum_cut_minimum_spend=max(minimums),
+            result.update(minimum_cut_spends=minimums, minimum_cycle_spend=math.fsum(minimums),
+                          maximum_cut_minimum_spend=max(minimums),
                           budget_prefix_deficit=max(0., prefix_deficit))
             if events[0]["pos_n"] == dose["target"]:
                 first_extra = events[0]["pos_sum"] - minimums[0]
+                result["frozen_first_spend"] = events[0]["pos_sum"]
                 result["frozen_first_budget_prefix_deficit"] = max(0., prefix_deficit + first_extra)
         half_minimums = [row.get("pos_min_half_spend") for row in events]
         if all(value is not None and 0 < value < math.inf for value in half_minimums):
@@ -261,6 +264,7 @@ def routine_cycles(rows, state):
             and r["deadline_policy"].get("loaded_trial_cycle") != r["cycle"]
             and r["deadline_policy"]["active"] == policy["active"]
             and r["deadline_policy"].get("cut_cadence", CADENCE) == cadence
+            and r["deadline_policy"].get("budget_carry", False) == policy.get("budget_carry", False)
             and r["deadline_policy"].get("recovery_profile", "baseline") == profile
             and r["deadline_policy"].get("gradient_cap") == cap]
 
@@ -330,6 +334,7 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
     cadence = previous.get("cut_cadence", CADENCE)
     if (state["cycle"] - previous.get("recovery_profile_changed_cycle", -2) < 2
             or state["cycle"] - previous.get("cut_cadence_changed_cycle", -2) < 2
+            or state["cycle"] - previous.get("budget_carry_changed_cycle", -2) < 2
             or state["cycle"] - previous.get("loaded_trial_cycle", -2) < 2
             or any(f["method"] == method and f.get("cycle", 0) > state["cycle"] - 2 for f in failures)):
         return None
@@ -361,7 +366,10 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
         if (accepted_extension_steps(steady[0]) >= 3 * RECOVERY_INTERVAL and extension == 0
                 and latest_seconds > 0 and steady[-1]["net_removed"] * 3600 >= pace["required"] * latest_seconds):
             return None
-        if cadence == CADENCE and method == previous["active"] == "curvature":
+        if cadence == CADENCE and method == previous["active"] == "curvature" and not previous.get("budget_carry"):
+            carry = budget_carry_proposal(steady, state, pace["required"])
+            if carry:
+                return carry
             split = split_cadence_proposal(steady, state, pace["required"])
             if split:
                 return split
@@ -389,6 +397,35 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
     incumbent_net = state.get("net_removed", 0)
     return dose, {"minimum_net": math.ceil(incumbent_net * 1.15),
                   "minimum_arm_rate": incumbent_net * 3600 / seconds}
+
+
+def budget_carry_proposal(steady, state, required):
+    policy = state["deadline_policy"]
+    rejected = policy.get("budget_carry_failed_live", 0)
+    if rejected and abs(rejected - state["live_weights"]) <= .05 * rejected:
+        return None
+    dose = policy["dose"]
+    nominal = dose["budget"]
+    for row in steady:
+        measured = row["deadline_policy"].get("measured") or {}
+        spends = measured.get("minimum_cut_spends", [])
+        first = measured.get("frozen_first_spend")
+        if not measured.get("budget_underfills") or len(spends) != CADENCE or first is None:
+            return None
+        charge = [first]
+        for slot, minimum in enumerate(spends[1:], 2):
+            cap = budget_with_carry(nominal, slot, math.fsum(charge), minimum)
+            if cap < minimum:
+                return None
+            # A hypothetical donor spends its whole allowance in this replay.
+            charge.append(cap)
+    nominal_net = CADENCE * (dose["target"] - round(DEFROST * dose["target"]))
+    minimum_net = math.ceil(.995 * nominal_net)
+    seconds = max(r["accepted_at"] - r["wall_start"] for r in steady)
+    if minimum_net <= max(r["net_removed"] for r in steady) or minimum_net * 3600 < required * seconds:
+        return None
+    return dose, {"budget_carry": True, "minimum_net": minimum_net, "minimum_arm_rate": required,
+                  "reference_cycles": [r["cycle"] for r in steady]}
 
 
 def split_cadence_proposal(steady, state, required):
@@ -444,6 +481,7 @@ def cycle_plan(root, work, state, settings, compute):
         return plan
     previous = state.get("deadline_policy", {})
     cadence = previous.get("cut_cadence", CADENCE)
+    carry_budget = previous.get("budget_carry", False)
     now = time.time()
     pace = hour_at(root, state, settings["prunable_weights"], compute.deadline, now)
     alarm = read(root / "bounded_pace.json").get("last_alarm", 0) if (root / "bounded_pace.json").exists() else 0
@@ -465,13 +503,16 @@ def cycle_plan(root, work, state, settings, compute):
             if proposal:
                 challenger, minimum = proposal
                 split = "cut_cadence" in minimum
-                guarded = split or "recovery_profile" in minimum
+                guarded = split or "recovery_profile" in minimum or minimum.get("budget_carry")
                 if not guarded or compute.deadline - now >= PACE_TRIAL_SECONDS + EARLY_RESERVE_SECONDS:
                     incumbent = {"dose": dose, "method": previous["active"]}
                     if split or cadence != CADENCE:
                         incumbent["cut_cadence"] = cadence
+                    if carry_budget:
+                        incumbent["budget_carry"] = True
                     pace_trial = {**minimum, "incumbent": incumbent}
                     cadence = minimum.get("cut_cadence", cadence)
+                    carry_budget = minimum.get("budget_carry", carry_budget)
                     dose, compare, candidates = challenger, True, [method]
         elif previous["wins"] >= 2 and not pace["on_pace"]:
             realized = realized_limits({"dose": dose, "measured": measured})
@@ -490,6 +531,8 @@ def cycle_plan(root, work, state, settings, compute):
             "failures": failures, "bootstrap": evidence, "pace_before": pace}
     if cadence != CADENCE:
         plan["cut_cadence"] = cadence
+    if carry_budget:
+        plan["budget_carry"] = True
     if settings.get("pace_driven_pruning"):
         plan.update(pace_driven=True, pace_trial=pace_trial)
         if settings.get("pace_early_profile_recovery") or "recovery_profile" in previous:
@@ -646,6 +689,7 @@ def run_cycle(root, work, state, settings, compute):
     if "gradient_cap" in plan:
         settings = {**settings, "bounded_grad_clip": plan["gradient_cap"]}
     cadence = plan.get("cut_cadence", CADENCE)
+    carry_budget = plan.get("budget_carry", False)
     if not effective.exists():
         record(effective, {**settings, "cut_cadence": cadence, "defrost_ratio": DEFROST, "bounded_plan": plan})
     elif settings["bounded_plan"] != plan:
@@ -654,7 +698,9 @@ def run_cycle(root, work, state, settings, compute):
     trial = plan.get("pace_trial")
     split_trial = bool(trial and "cut_cadence" in trial)
     profile_trial = trial.get("recovery_profile") if trial else None
-    guarded_trial = split_trial or profile_trial is not None
+    carry_trial = bool(trial and trial.get("budget_carry"))
+    guarded_trial = split_trial or profile_trial is not None or carry_trial
+    shared_trial_pack = profile_trial is not None or carry_trial
     previous = state.get("deadline_policy", {})
     failures, winners = list(plan["failures"]), []
     reason = "no candidate passed absolute and matched holdout quality"
@@ -711,7 +757,7 @@ def run_cycle(root, work, state, settings, compute):
                     block_dir = directory if method == "block" and legacy_block else directory / method
                     block_dir.mkdir(exist_ok=True)
                     options = {"curvature": True} if method == "curvature" else {}
-                    if promoting and not profile_trial and trial["incumbent"]["method"] == method:
+                    if promoting and not shared_trial_pack and trial["incumbent"]["method"] == method:
                         options["also"] = (work / "bounded_incumbent" / method, trial["incumbent"]["dose"])
                     if loaded_calibration:
                         shared = {"pack": str(block_dir / "calibration.pt"), "risk_cap": dose["risk_cap"],
@@ -723,14 +769,17 @@ def run_cycle(root, work, state, settings, compute):
                     pair_dir = directory / "pair" if legacy_block else directory
                     pair_dir.mkdir(exist_ok=True)
                     shared = prepare_pack(root, pair_dir, state["checkpoint"], dose, compute, time_left)
-                if promoting and split_trial:
+                if promoting and (split_trial or carry_trial):
                     initial = read(Path(shared["pack"]).with_suffix(".json"))["initial_cut"]
                     if initial["pos_n"] != dose["target"]:
                         raise QualityStop("The pace trial could not fill its first signed-budget cut")
                 cached = work / f"bounded_regular_{method}/arm.json"
                 arm_label = "regular" if label == "alarm" and cached.is_file() else label
+                cut = {**shared, "method": method}
+                if carry_budget and method == "curvature":
+                    cut["budget_carry"] = True
                 arm = cut_arm(root, work, state, recipe, compute, f"bounded_{arm_label}_{method}", method,
-                              dose["budget"], dose["target"], bounded_cut={**shared, "method": method}, timeout=time_left)
+                              dose["budget"], dose["target"], bounded_cut=cut, timeout=time_left)
             finally:
                 PACE_INTERRUPT.reset(token)
             costs[arm["run"]] = arm["seconds"]
@@ -742,13 +791,13 @@ def run_cycle(root, work, state, settings, compute):
             full = not (retaining or promoting and split_trial) or all(cut["pos_n"] == dose["target"] for cut in arm["cuts"])
             if promoting and split_trial:
                 full &= len(arm["cuts"]) == cadence
-            if promoting and profile_trial:
+            if promoting and shared_trial_pack:
                 full &= len(arm["cuts"]) == cadence and all(cut["pos_n"] > 0 for cut in arm["cuts"])
             if (arm["checkpoint"] and faster and full
                     and (not paired or qualify(root, work, state, recipe, compute, arm, time_left))):
                 winners.append({**arm, "recovery_profile": recipe["recovery_profile"],
                                 "gradient_cap": recipe.get("bounded_grad_clip"),
-                                "loaded_calibration": loaded_calibration})
+                                "loaded_calibration": loaded_calibration, "budget_carry": cut.get("budget_carry", False)})
             else:
                 reason = "holdout"
                 if arm["checkpoint"]:
@@ -1033,6 +1082,8 @@ def run_cycle(root, work, state, settings, compute):
                 identity["cut_cadence"] = cadence
             if profile_trial:
                 identity["recovery_profile"] = profile_trial
+            if carry_trial:
+                identity["budget_carry"] = True
             if trial_rejection.is_file():
                 saved = read(trial_rejection)
                 if any(saved.get(key) != value for key, value in identity.items()):
@@ -1047,6 +1098,8 @@ def run_cycle(root, work, state, settings, compute):
                 earlier_failures = len(failures)
                 try:
                     label = f"pace_{profile_trial}" if profile_trial else "base"
+                    if carry_trial:
+                        label = "pace_budget_carry"
                     run_round(label, "base", True, promoting=True, recovery_profile=profile_trial)
                 except (TrialTimeLimit, QualityStop) as exc:
                     trial_error = str(exc)
@@ -1074,8 +1127,9 @@ def run_cycle(root, work, state, settings, compute):
                 incumbent = trial["incumbent"]
                 dose, methods = incumbent["dose"], [incumbent["method"]]
                 cadence = incumbent.get("cut_cadence", CADENCE)
+                carry_budget = incumbent.get("budget_carry", False)
                 compare = False
-                pack_label = "base" if profile_trial else "incumbent"
+                pack_label = "base" if shared_trial_pack else "incumbent"
                 misses = run_round("incumbent", pack_label, False)
                 if not winners and misses:
                     if incumbent["method"] in BLOCK_METHODS:
@@ -1132,6 +1186,16 @@ def run_cycle(root, work, state, settings, compute):
         policy["cut_cadence_changed_cycle"] = previous["cut_cadence_changed_cycle"]
     if cadence != previous.get("cut_cadence", CADENCE):
         policy.update(failures=[], wins=1, cut_cadence_changed_cycle=state["cycle"] + 1)
+    if chosen["budget_carry"]:
+        policy["budget_carry"] = True
+    if "budget_carry_changed_cycle" in previous:
+        policy["budget_carry_changed_cycle"] = previous["budget_carry_changed_cycle"]
+    if chosen["budget_carry"] != previous.get("budget_carry", False):
+        policy.update(failures=[], wins=1, budget_carry_changed_cycle=state["cycle"] + 1)
+    if carry_trial and trial_rejection.is_file():
+        policy["budget_carry_failed_live"] = state["live_weights"]
+    elif "budget_carry_failed_live" in previous:
+        policy["budget_carry_failed_live"] = previous["budget_carry_failed_live"]
     if split_trial and trial_rejection.is_file():
         policy["split_cadence_failed_live"] = state["live_weights"]
     elif "split_cadence_failed_live" in previous:

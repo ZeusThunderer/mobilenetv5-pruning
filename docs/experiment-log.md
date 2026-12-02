@@ -302,6 +302,16 @@ observed count within the same total at those frozen scores. A training trial st
 to establish affordability on its own gradients and pass the existing quality gates.
 [Cycle 379 cuts](/mnt/d/efficient-nn-runs/week_moving_production/fast_c379_deadline_bounded_regular_curvature/metrics.jsonl)
 
+The next controller can qualify carrying unused signed budget into later curvature cuts.
+It keeps the frozen first mask, eight-cut cadence, count limit, and RMS risk cap. A later
+cut can use up to 1.5 times its nominal signed budget, limited by the signed budget
+earned by that point minus earlier actual spend. The completed cycle stays within the
+original total budget. The controller needs two comparable accepted cycles with complete
+minimum-cost measurements and evidence that reallocating spend can fill the count at
+deadline pace. A trial must verify every cut and pass calendar throughput, absolute
+holdout, and paired fixed-mask checks before the controller adopts it. The current GPU
+has yet to qualify this change.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
