@@ -1133,7 +1133,8 @@ def qualified_dose_retry(state, policy, chosen, plan):
               "refresh_reconstruction": False, "limit_compensation": False, "project_compensation": False,
               "repair_recent_defrost": False, "localize_compensation": False, "minimize_signed_spend": False,
               "signed_spend_margin": 0., "prefer_agreeing_panels": False, "first_cut_only_spend_margin": False,
-              "maximize_agreeing_panels": False, "activation_residual": False, "live_activation_residual": False}
+              "maximize_agreeing_panels": False, "activation_residual": False, "live_activation_residual": False,
+              "live_panel_floor": None, "risk_backfill_caps": None}
     if any(previous.get(key, default) != policy.get(key, default) for key, default in fields.items()):
         return None
     return {"dose": prior, "method": previous["active"], "fallback_seconds": chosen["seconds"]}
@@ -4172,6 +4173,23 @@ def live_activation_spend_replay(cuts, nominal, max_multiplier):
     return math.fsum(spent)
 
 
+def full_count_minimum_spend_replay(cuts, dose, cadence, multiplier):
+    """Prove that the recorded pools could fill after removing live activation premiums."""
+    target, nominal = dose["target"], dose["budget"]
+    if (len(cuts) != cadence or not cuts or cuts[0]["pos_n"] != target
+            or not any(row["pos_n"] < target and row.get("pos_limit") == "budget" for row in cuts[1:])
+            or not 0 < cuts[0]["pos_sum"] <= nominal):
+        return None
+    spent = [cuts[0]["pos_sum"]]
+    for slot, row in enumerate(cuts[1:], 2):
+        minimum = row.get("pos_min_target_spend")
+        if (type(minimum) not in (int, float) or not 0 < minimum < math.inf
+                or minimum > budget_with_carry(nominal, slot, math.fsum(spent), minimum, multiplier=multiplier)):
+            return None
+        spent.append(minimum)
+    return math.fsum(spent)
+
+
 def continuous_ce_plan(root, work, state, settings, deadline, *, observed_cuts=None):
     """Keep the recovered CE objective after an established full-count recipe runs out of budget."""
     plan_path = work / "bounded_plan.json"
@@ -5052,10 +5070,12 @@ def run_cycle(root, work, state, settings, compute):
 
     def run_round(label, pack_label, paired, *, monitor=False, promoting=False, retaining=False, minimum_net=0,
                   minimum_rate=0., recovery_profile=None, gradient_cap=None, frozen_cut=None,
-                  loaded_calibration=False, retained_fraction=1.):
+                  loaded_calibration=False, retained_fraction=1., minimum_live_spend=False):
         if not methods:
             return []
         recipe = {**settings, "cut_cadence": cadence, "defrost_ratio": defrost_ratio}
+        if minimum_live_spend:
+            recipe.update(live_activation_residual=False, first_cut_only_spend_margin=True)
         if recovery_profile is not None:
             recipe["recovery_profile"] = recovery_profile
         if promoting and "recovery_smoothing_switch" in trial:
@@ -5229,7 +5249,7 @@ def run_cycle(root, work, state, settings, compute):
 
     def reduced(events):
         keep_supported = (plan.get("pace_driven") and settings.get("minimize_signed_spend")
-                          and cadence == TRIMMED_SPLIT_CADENCE)
+                          and cadence in (TRIMMED_SPLIT_CADENCE, LONG_PLAIN_CE_CADENCE, *COMPACT_PLAIN_CE_CADENCES))
         smaller = smaller_dose(events, dose, cadence=cadence, keep_well_supported=keep_supported)
         # A failed attempt can include an experimental, higher RMS cap. Only a passing tier can become the fallback.
         smaller["risk_cap"] = min(smaller["risk_cap"], previous.get("dose", dose)["risk_cap"])
@@ -5242,6 +5262,56 @@ def run_cycle(root, work, state, settings, compute):
         pair = read(path)
         return (pair.get("source") == state["checkpoint"] and pair.get("passed") is False
                 and len(pair.get("window", [])) == 3)
+
+    def try_minimum_spend_replay(incumbent, label, pack_label):
+        nonlocal methods, limit_seconds
+        if incumbent != "curvature" or not carry_budget or not settings.get("live_activation_residual"):
+            return
+        receipt = work / f"bounded_{label}_{incumbent}/arm.json"
+        if not receipt.is_file():
+            return
+        arm = read(receipt)
+        cut = arm.get("bounded_cut", {})
+        if ((arm["source"], arm["target"], arm["budget_per_cut"], cut.get("risk_cap")) != (
+                state["checkpoint"], dose["target"], dose["budget"], dose["risk_cap"],
+            ) or not cut.get("live_activation_residual") or not cut.get("sha256") or not 0 < arm["seconds"] < math.inf):
+            return
+        replayed = full_count_minimum_spend_replay(arm["cuts"], dose, cadence, cut.get("carry_multiplier", 1.5))
+        if replayed is None:
+            return
+        path = work / "bounded_minimum_live_spend_retry.json"
+        identity = {"source": state["checkpoint"], "failed_run": arm["run"], "dose": dose,
+                    "first_mask_sha256": cut["sha256"], "cut_cadence": cadence, "replayed_signed_spend": replayed}
+        if path.is_file():
+            retry = read(path)
+            if any(retry.get(key) != value for key, value in identity.items()):
+                raise ValueError("Saved minimum-spend retry belongs to a different candidate")
+            if "rejection" in retry:
+                costs.update(retry["arm_seconds"])
+                return
+        else:
+            allowance = 2 * arm["seconds"] + 300
+            if time_left() < allowance + CHECKPOINT_GRACE_SECONDS:
+                return
+            retry = {**identity, "limit_seconds": charged_since(compute, stamp, compute.checkpoint()) + allowance}
+            record(path, retry)
+        methods = [incumbent]
+        old_limit, before, earlier = limit_seconds, len(failures), set(costs)
+        limit_seconds = min(limit_seconds, retry["limit_seconds"])
+        frozen = {key: value for key, value in cut.items() if key not in ("live_activation_residual", "loaded_calibration")}
+        try:
+            run_round("replay_minimum", pack_label, True, retaining=True, frozen_cut=frozen, minimum_live_spend=True)
+            reason = None if winners else failures[-1]["reason"]
+        except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
+            if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+                raise
+            reason = str(exc)
+        finally:
+            limit_seconds = old_limit
+        if reason is not None:
+            del failures[before:]
+            record(path, {**retry, "rejection": reason,
+                          "arm_seconds": {name: seconds for name, seconds in costs.items() if name not in earlier}})
 
     def try_recovery_change(incumbent, label, pack_label):
         nonlocal methods, limit_seconds, calendar_reserve_seconds
@@ -5379,6 +5449,9 @@ def run_cycle(root, work, state, settings, compute):
     def recover_qualified_dose(incumbent, misses, label, pack_label):
         nonlocal dose, methods, compare, defrost_ratio, rejected_defrost
         compare = True
+        try_minimum_spend_replay(incumbent, label, pack_label)
+        if winners:
+            return
         while defrost_ratio < DEFROST:
             rejected_defrost = defrost_ratio
             fallback_ratio = DEFROST

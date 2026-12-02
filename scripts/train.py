@@ -173,7 +173,7 @@ def verified_bounded_pack(state, source, path, digest):
     if risk_caps is not None:
         from sparsify.pruning.curvature_selection import risk_backfill_valid
 
-        if not (getattr(prune, "live_activation_residual", False)
+        if not (getattr(prune, "bounded_budget_carry", False) and getattr(prune, "minimize_signed_spend", False)
                 and risk_backfill_valid(prune.bounded_risk_cap, risk_caps)):
             raise ValueError("Invalid bounded live risk backfill")
     if pack.get("prefer_agreeing_panels"):

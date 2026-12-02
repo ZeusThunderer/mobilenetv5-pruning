@@ -732,9 +732,9 @@ def ensure_training(
         if risk_caps is not None:
             from sparsify.pruning.curvature_selection import risk_backfill_valid
 
-            if not (bounded_cut.get("budget_carry") and live_activation
+            if not (bounded_cut.get("budget_carry") and minimum_spend
                     and risk_backfill_valid(bounded_cut["risk_cap"], risk_caps)):
-                raise ValueError("Risk backfill requires finite tiers within the carried activation recipe")
+                raise ValueError("Risk backfill requires finite tiers within a carried signed budget")
             options["prune.bounded_risk_backfill_caps"] = list(risk_caps)
         panel_floor = bounded_cut.get("live_panel_floor")
         if panel_floor is not None:

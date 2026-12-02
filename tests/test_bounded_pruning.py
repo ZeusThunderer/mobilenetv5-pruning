@@ -1507,6 +1507,18 @@ def test_full_cut_evidence_prevents_a_single_underfill_from_halving_the_split_do
     assert policy.smaller_dose([full] * 14 + [short], dose)["target"] == 2
 
 
+def test_minimum_spend_replay_requires_feasibility_at_each_signed_prefix(policy):
+    dose = {"target": 100, "budget": .01}
+    cuts = [{"pos_n": 100, "pos_sum": .01},
+            {"pos_n": 100, "pos_sum": .008, "pos_min_target_spend": .004},
+            {"pos_n": 98, "pos_sum": .012, "pos_min_target_spend": .0125, "pos_limit": "budget"},
+            {"pos_n": 100, "pos_sum": .01, "pos_min_target_spend": .01}]
+    assert policy.full_count_minimum_spend_replay(cuts, dose, 4, 1.5) == pytest.approx(.0365)
+    cuts[2]["pos_min_target_spend"] = .0161
+    assert policy.full_count_minimum_spend_replay(cuts, dose, 4, 1.5) is None
+    assert policy.full_count_minimum_spend_replay(cuts, dose, 4, 2.) is None
+
+
 def test_full_model_lr_failure_retries_the_proven_lower_rate_on_the_same_mask(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"
