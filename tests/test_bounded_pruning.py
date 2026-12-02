@@ -989,6 +989,77 @@ def test_control_coverage_caps_the_real_training_recipe_without_relaxing_quality
     assert fast.recovery_summary(horizon, run, step, reason)["outcome"]["offset"] == 500
 
 
+def test_saved_split_count_miss_requires_actual_pace_and_all_three_quality_checks(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_380"
+    label = "bounded_post_stop_split_curvature"
+    directory = work / label
+    directory.mkdir(parents=True)
+    run = root / f"fast_c380_deadline_{label}"
+    endpoint = run / "ckpt" / "step_01005250"
+    endpoint.mkdir(parents=True)
+    (endpoint / "meta.json").write_text('{"step":1005250}')
+    for key in ("model", "optimizer", "scheduler", "collector", "halt"):
+        (endpoint / f"{key}.pt").write_bytes(b"complete fixture")
+    now = time.time()
+    deadline = now + 39 * 3600
+    state = {"cycle": 379, "step": 1002750, "checkpoint": "parent", "live_weights": 127425930, "net_removed": 1120970}
+    settings = {"mode": "moving", "prunable_weights": 295889472, "max_loss": .69, "min_top1": .835,
+                "training_lr": 1.5e-5, "extension_lr": 7.5e-6}
+    policy.record(work / "bounded_settings.json", settings)
+    schedule, suffix = policy.control_schedule({**settings, "recovery_profile": "early"}, state["step"])
+    dose = {"target": 131000, "budget": .0084835303, "risk_cap": .0000256}
+    request = {"source": "parent", "cycle": 380, "deadline": deadline, "dose": dose,
+               "minimum_net": 1335152, "minimum_arm_rate": 2.82e6, "cut_cadence": 16, "control_end": 1005250, **schedule}
+    policy.record(work / policy.POST_STOP_SPLIT_PLAN, request)
+    reason = "Bounded terminal split failed: throughput"
+    policy.record(work / policy.POST_STOP_SPLIT_RESULT, {"source": "parent", "run": run.name, "reason": reason, "passed": False})
+    policy.record(directory / "phase_clock.json", {"wall_start": now - 1599})
+    cap = {"method": "curvature", "risk_cap": dose["risk_cap"], "sha256": "exact"}
+    policy.record(directory / "calibration.json", {"sha256": "exact"})
+    cuts = [{"step": state["step"] + i * 64, "pos_n": dose["target"] - bool(i), "pos_sum": dose["budget"]}
+            for i in range(16)]
+    arm = {"source": "parent", "run": run.name, "checkpoint": str(endpoint), "bounded_cut": cap, "step": 1005250,
+           "net": 1332983, "finished_at": now, "mode": "curvature", "cuts": cuts, "budget_per_cut": dose["budget"],
+           "target": dose["target"], "cut_cadence": 16, "recovery_profile": "early"}
+    policy.record(directory / "arm.json", arm)
+    policy.record(work / f"bounded_controls{suffix}.json", [{"source": "parent"}])
+    monkeypatch.setattr(policy, "verified_control_end", lambda *args: 1005250)
+    monkeypatch.setattr(policy, "compression", lambda *args: settings["prunable_weights"] / (state["live_weights"] - arm["net"]))
+    steps = (1004750, 1005000, 1005250)
+    stats = {step: {"loss": .685, "top1": .839} for step in steps}
+    controls = {step: {"loss": .683, "top1": .84} for step in steps}
+    monkeypatch.setattr(policy, "holdout", lambda *args: stats)
+    monkeypatch.setattr(policy, "control_reference", lambda *args: controls)
+    result = policy.saved_split_count_miss(root, work, state, deadline, reason, now=now)
+    assert result[:2] == (arm, pytest.approx(3e6, rel=.05))
+    assert len(result[2]) == 3 and all(row["passed"] for row in result[2])
+    blocker = work / "bounded_blocker.json"
+    policy.record(blocker, {"source": "parent", "reason": "Comparison limit"})
+    request["original_stop"] = f"Bounded pruning has no qualified branch: Comparison limit. See {blocker}"
+    state.update(deadline_policy={"active": "curvature"}, accepted_at=now - 8000)
+    cycle_clock = work / "bounded_clock.json"
+    monkeypatch.setattr(policy, "prepare_pack", lambda *args, **kwargs: pytest.fail("must reuse the saved endpoint"))
+    monkeypatch.setattr(policy, "qualify", lambda *args, existing_only=False: existing_only)
+
+    def publish(root, work, state, settings, compute, clock, rows, plan, chosen, accepted_policy):
+        assert clock == cycle_clock and plan["wall_start"] == state["accepted_at"] and chosen == arm
+        return accepted_policy
+
+    monkeypatch.setattr(policy, "publish", publish)
+    published = policy.run_post_stop_split(root, work, state, settings, SimpleNamespace(deadline=deadline), cycle_clock, request)
+    assert published["post_stop_split"]["accepted_after_count_miss"]
+    assert policy.read(work / policy.POST_STOP_SPLIT_RESULT)["passed"] is False
+    controls[steps[0]]["loss"] = .679
+    assert policy.saved_split_count_miss(root, work, state, deadline, reason, now=now) is None
+    controls[steps[0]]["loss"] = .683
+    stats[steps[0]]["top1"] = .834
+    assert policy.saved_split_count_miss(root, work, state, deadline, reason, now=now) is None
+    stats[steps[0]]["top1"] = .839
+    policy.record(directory / "phase_clock.json", {"wall_start": now - 1900})
+    assert policy.saved_split_count_miss(root, work, state, deadline, reason, now=now) is None
+
+
 def test_qualified_recovery_profile_is_frozen_for_later_routine_cycles(policy, tmp_path, monkeypatch):
     now = time.time()
     dose = {"target": 219884, "budget": .016967, "risk_cap": .0000256}

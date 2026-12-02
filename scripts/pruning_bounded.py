@@ -883,6 +883,18 @@ def completed_block_comparison(root, work, state):
     return None
 
 
+def verified_control_end(segments, state, schedule):
+    source, end = state["checkpoint"], state["step"]
+    for segment in segments:
+        cp = Path(segment["checkpoint"])
+        if (segment["source"] != source or segment.get("control_schedule") != schedule.get("control_schedule")
+                or segment.get("mask_positions_verified") is not True or segment["end"] <= end
+                or complete_checkpoint(cp.parent.parent, segment["end"]).resolve() != cp.resolve()):
+            return None
+        source, end = str(cp), segment["end"]
+    return end
+
+
 def post_stop_split_plan(root, work, state, settings, deadline, reason, *, now=None, before_reduction=False):
     """Admit one new comparison with a reusable early-LR control after same-dose recovery fails."""
     now = time.time() if now is None else now
@@ -930,14 +942,9 @@ def post_stop_split_plan(root, work, state, settings, deadline, reason, *, now=N
     segments = read(controls)
     if not segments or segments != result.get("controls"):
         return None
-    source, end = state["checkpoint"], state["step"]
-    for segment in segments:
-        cp = Path(segment["checkpoint"])
-        if (segment["source"] != source or segment.get("control_schedule") != schedule.get("control_schedule")
-                or segment.get("mask_positions_verified") is not True or segment["end"] <= end
-                or complete_checkpoint(cp.parent.parent, segment["end"]).resolve() != cp.resolve()):
-            return None
-        source, end = str(cp), segment["end"]
+    end = verified_control_end(segments, state, schedule)
+    if end is None:
+        return None
     coverage = min(early["step"], end)
     reference = control_reference(segments)
     if coverage - state["step"] < 2000 or not all(step in reference for step in steps):
@@ -966,6 +973,64 @@ def post_stop_split_plan(root, work, state, settings, deadline, reason, *, now=N
             "dose": challenger, "control_end": coverage, "control_schedule": schedule["control_schedule"], **screen, **evidence}
 
 
+def saved_split_count_miss(root, work, state, deadline, reason, *, now=None):
+    """Verify whether an endpoint that fell short on count is already on pace and paired-quality safe."""
+    now = time.time() if now is None else now
+    outcome = work / POST_STOP_SPLIT_RESULT
+    if (reason != "Bounded terminal split failed: throughput" or deadline is None or now >= deadline
+            or not outcome.is_file() or (work / "accepted.json").exists()):
+        return None
+    result, request = read(outcome), read(work / POST_STOP_SPLIT_PLAN)
+    cycle = state["cycle"] + 1
+    expected_run = f"fast_c{cycle:03d}_deadline_bounded_post_stop_split_curvature"
+    if ((result.get("source"), result.get("run"), result.get("reason"), result.get("passed")) != (
+            state["checkpoint"], expected_run, reason, False)
+            or (request.get("source"), request.get("cycle"), request.get("deadline"), request.get("cut_cadence")) != (
+                state["checkpoint"], cycle, deadline, SPLIT_CADENCE)):
+        return None
+    directory = work / "bounded_post_stop_split_curvature"
+    arm, phase = read(directory / "arm.json"), read(directory / "phase_clock.json")
+    dose, cadence = request["dose"], request["cut_cadence"]
+    if ((arm["source"], arm["run"], arm["mode"], arm["target"], arm["budget_per_cut"], arm["cut_cadence"], arm["recovery_profile"]) != (
+            state["checkpoint"], expected_run, "curvature", dose["target"], dose["budget"], cadence, "early")
+            or not arm["checkpoint"] or not 0 < arm["net"] < request["minimum_net"]
+            or not state["step"] + 1750 <= arm["step"] <= request["control_end"]
+            or arm["bounded_cut"].get("risk_cap") != dose["risk_cap"]
+            or arm["bounded_cut"].get("sha256") != read(directory / "calibration.json")["sha256"]):
+        return None
+    anchor, interval = state["step"], BOUNDED_SCHEDULE[cadence][0]
+    if ([cut["step"] for cut in arm["cuts"]] != [anchor + i * interval for i in range(cadence)]
+            or any(not 0 < cut["pos_n"] <= dose["target"] or not 0 < cut["pos_sum"] <= dose["budget"] for cut in arm["cuts"])):
+        return None
+    settings = read(work / "bounded_settings.json")
+    run, end = root / expected_run, arm["step"]
+    endpoint = complete_checkpoint(run, end)
+    if endpoint.resolve() != Path(arm["checkpoint"]).resolve():
+        return None
+    total = settings["prunable_weights"]
+    actual_net = state["live_weights"] - round(total / compression(run, end))
+    if actual_net != arm["net"] or actual_net <= state.get("net_removed", 0):
+        return None
+    duration = arm["finished_at"] - phase["wall_start"]
+    required = (state["live_weights"] - total // 20) * 3600 / (deadline - now)
+    if not 0 < duration <= POST_STOP_SPLIT_SECONDS or actual_net * 3600 < max(required, request["minimum_arm_rate"]) * duration:
+        return None
+    candidate = holdout(run)
+    if not recovery_window_passes(candidate, end, settings["max_loss"], settings["min_top1"]):
+        return None
+    recipe = {**settings, "recovery_profile": "early"}
+    schedule, suffix = control_schedule(recipe, anchor)
+    controls = work / f"bounded_controls{suffix}.json"
+    if schedule.get("control_schedule") != request["control_schedule"] or not controls.is_file():
+        return None
+    segments = read(controls)
+    covered = verified_control_end(segments, state, schedule)
+    if covered is None or covered < end:
+        return None
+    passed, window = matched_window(candidate, control_reference(segments), end)
+    return (arm, actual_net * 3600 / duration, window) if passed else None
+
+
 def run_post_stop_split(root, work, state, settings, compute, cycle_clock, request):
     blocker = work / "bounded_blocker.json"
     if request.get("before_reduction"):
@@ -981,7 +1046,16 @@ def run_post_stop_split(root, work, state, settings, compute, cycle_clock, reque
         raise ValueError("Terminal split request differs from the accepted cursor or stopped comparison")
     result_path = work / POST_STOP_SPLIT_RESULT
     if result_path.exists():
-        raise QualityStop(read(result_path)["reason"])
+        reason = read(result_path)["reason"]
+        saved = saved_split_count_miss(root, work, state, compute.deadline, reason)
+        if saved is None:
+            raise QualityStop(reason)
+        arm, rate, _ = saved
+        recipe = {**settings, "recovery_profile": "early"}
+        if not qualify(root, work, state, recipe, compute, arm, None, existing_only=True):
+            raise QualityStop(reason)
+        return publish_post_stop_split(root, work, state, settings, compute, cycle_clock, request, arm, rate,
+                                       accepted_after_count_miss=True)
     directory = work / "bounded_post_stop_split_curvature"
     directory.mkdir(exist_ok=True)
     phase_clock = directory / "phase_clock.json"
@@ -1032,15 +1106,23 @@ def run_post_stop_split(root, work, state, settings, compute, cycle_clock, reque
                              "run": directory.name if arm is None else arm["run"], "candidate_rate": rate})
         raise QualityStop(message)
 
+    return publish_post_stop_split(root, work, state, settings, compute, cycle_clock, request, arm, rate)
+
+
+def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, request, arm, rate, *, accepted_after_count_miss=False):
     cycle = state["cycle"] + 1
+    dose, cadence = request["dose"], request["cut_cadence"]
+    ratio = state["deadline_policy"].get("defrost_ratio", DEFROST)
     policy = {"bounded": True, "active": "curvature", "dose": dose, "failures": [], "wins": 1,
               "measured": cut_measurements(arm["cuts"], dose, cadence=cadence), "comparison_complete": True,
               "last_comparison": time.time(), "needs_comparison": False, "risk_limited": False,
               "recovery_profile": "early", "defrost_ratio": ratio, "cut_cadence": cadence,
               "cut_cadence_changed_cycle": cycle, "recovery_profile_changed_cycle": cycle,
               "post_stop_split": {"run": arm["run"], "candidate_rate": rate, "control_end": request["control_end"]}}
-    if "bounded_grad_clip" in recipe:
-        policy["gradient_cap"] = recipe["bounded_grad_clip"]
+    if accepted_after_count_miss:
+        policy["post_stop_split"]["accepted_after_count_miss"] = True
+    if "bounded_grad_clip" in settings:
+        policy["gradient_cap"] = settings["bounded_grad_clip"]
     entire_cycle = work / "compute_start.json"
     return publish(root, work, state, settings, compute, entire_cycle if entire_cycle.exists() else cycle_clock,
                    recent(root, state["cycle"]), {"cycle": cycle, "wall_start": state["accepted_at"]}, arm, policy)

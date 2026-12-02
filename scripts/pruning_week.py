@@ -123,14 +123,18 @@ def verified_legacy_control_stop(root, cursor):
 
 
 def request_post_stop_split(root, config, cursor, reason, deadline):
-    from pruning_bounded import POST_STOP_SPLIT_PLAN, post_stop_split_plan
+    from pruning_bounded import (
+        POST_STOP_SPLIT_PLAN,
+        post_stop_split_plan,
+        saved_split_count_miss,
+    )
 
     try:
         cycle = cursor["cycle"] + 1
         work = root / f"cycle_{cycle:03d}"
         plan = post_stop_split_plan(root, work, cursor, config, deadline, reason)
         if plan is None:
-            return False
+            return saved_split_count_miss(root, work, cursor, deadline, reason) is not None
         path = work / POST_STOP_SPLIT_PLAN
         if path.is_file():
             prior = json.loads(path.read_text())

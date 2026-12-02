@@ -416,6 +416,15 @@ and the existing matched trial before adopting carry. The active trial keeps its
 budgets. Its +1,000 check was 83.34% and CE 0.705639. Its endpoint has yet to qualify.
 [Live sixteen-cut metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c380_deadline_bounded_post_stop_split_curvature/metrics.jsonl)
 
+A completed endpoint that misses the count floor can be rechecked without another
+training run. The controller preserves the original trial result and recomputes the
+actual net count from the endpoint's sparsity. It requires more removals than the
+incumbent, an actual marginal rate meeting both the original and current deadline
+requirements, the ordinary absolute quality gate and all three existing paired checks.
+It also verifies the original budget, frozen pack and completed cut schedule. An
+accepted endpoint still carries the full cycle cost. This path remains conditional
+on C380's final quality and measured time.
+
 The C380 block comparison completed all eight cuts and returns with 1,114,342 provisional
 net removals. Three windows filled fewer than 219,884. A rule requiring every window to
 hit its target would discard this endpoint even if it passed recovery. A same-dose selector
