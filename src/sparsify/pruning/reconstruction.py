@@ -97,12 +97,13 @@ def select_curvature_edits(state, layout, target, risk_cap):
              "neg_target": count // 4, "neg_limit": "disabled", "pos_target": count,
              "risk_cap": risk_cap, "noise_floor": pruner.noise_floor}
     sizes = [c[2].numel() for c in candidates]
-    stats.update(pos_n=0, pos_sum=0., pos_thr=None, pos_rms_ceiling=None, pos_available=sum(sizes), pos_limit="pool")
+    stats.update(pos_n=0, pos_sum=0., pos_thr=None, pos_rms_ceiling=None, pos_available=sum(sizes), pos_limit="pool",
+                 pos_min_target_spend=None, pos_min_half_spend=None)
     if not candidates:
         return {}, stats
     score = torch.cat([c[3] for c in candidates])
     penalty = torch.cat([c[5] for c in candidates])
-    chosen = ranked_signed_prefix(score, penalty, count, pruner.budget_pos).sort().values
+    chosen = ranked_signed_prefix(score, penalty, count, pruner.budget_pos, stats=stats).sort().values
     if not chosen.numel():
         return {}, {**stats, "pos_limit": "budget"}
     offsets = torch.as_tensor(sizes, device=score.device).cumsum(0)

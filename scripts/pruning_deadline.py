@@ -241,10 +241,9 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
               "recovery": recovery_summary(horizon, run, step, reason),
               "next_budget": next_budget(budget, cuts) if passed and mode != "legacy" else budget}
     if bounded_cut:
-        result["cuts"] = [{k: row[k] for k in ("step", "pos_n", "pos_sum", "pos_rms_ceiling")} for row in cuts]
-        for saved, row in zip(result["cuts"], cuts, strict=True):
-            if "pos_limit" in row:
-                saved["pos_limit"] = row["pos_limit"]
+        fields = ("pos_limit", "pos_available", "pos_target", "pos_min_target_spend", "pos_min_half_spend")
+        result["cuts"] = [{key: row[key] for key in ("step", "pos_n", "pos_sum", "pos_rms_ceiling")}
+                          | {key: row[key] for key in fields if key in row} for row in cuts]
         if passed and len(cuts) != cadence:
             raise ValueError("Bounded candidate did not exercise the frozen cut count")
         if cuts and (passed or cadence != CADENCE or bounded_cut.get("loaded_calibration")) and (

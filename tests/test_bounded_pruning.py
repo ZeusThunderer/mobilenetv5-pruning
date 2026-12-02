@@ -168,6 +168,30 @@ def test_unaffordable_target_keeps_finite_risk_and_protected_donors():
     assert not state.halt.masks[0][0].any()
 
 
+def test_cycle_spend_frontier_requires_measurements_from_each_cut(policy):
+    dose = {"target": 100, "budget": .003, "risk_cap": .001}
+    events = [{"pos_n": 95, "pos_sum": .0029, "pos_limit": "budget", "pos_rms_ceiling": .001,
+               "pos_min_target_spend": .0032, "pos_min_half_spend": .0013},
+              {"pos_n": 100, "pos_sum": .00299, "pos_limit": "target", "pos_rms_ceiling": .001,
+               "pos_min_target_spend": .0024, "pos_min_half_spend": .0009}]
+    measured = policy.cut_measurements(events, dose, cadence=2)
+    assert measured["budget_underfills"] == 1
+    assert measured["minimum_cycle_spend"] == pytest.approx(.0056)
+    assert measured["maximum_cut_minimum_spend"] == .0032
+    assert measured["maximum_half_cut_minimum_spend"] == .0013
+    assert measured["budget_prefix_deficit"] == pytest.approx(.0002)
+    assert "frozen_first_budget_prefix_deficit" not in measured
+
+    with_frozen_first = policy.cut_measurements(events[::-1], dose, cadence=2)
+    assert with_frozen_first["budget_prefix_deficit"] == 0.
+    assert with_frozen_first["frozen_first_budget_prefix_deficit"] == pytest.approx(.00019)
+
+    events[-1].pop("pos_min_target_spend")
+    events[-1].pop("pos_min_half_spend")
+    measured = policy.cut_measurements(events, dose, cadence=2)
+    assert "minimum_cycle_spend" not in measured and "maximum_half_cut_minimum_spend" not in measured
+
+
 def test_promotion_needs_two_wins_and_retires_failed_doses_across_restart(policy, tmp_path):
     now = time.time()
     dose = {"target": 100, "budget": .003, "risk_cap": .001}

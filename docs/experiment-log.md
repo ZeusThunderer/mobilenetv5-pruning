@@ -287,6 +287,21 @@ The trainer froze the +1,250 switch at step 1004000 and logged all 219,884 weigh
 first cut. Its throughput and paired holdouts remain pending.
 [Cycle 379 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_379/accepted.json) · [Cycle 380 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_380/bounded_plan.json)
 
+At cycle 379's elapsed time, filling every cut would have raised throughput from
+2.668M to 2.722M/hour. The gain would have allowed about eleven additional seconds before
+the cycle fell below pace again. Cycle 378 would still have fallen below pace. The signed
+costs already selected at the three short cycle-379 cuts imply lower bounds of +16.37%,
++2.05%, and +23.21% on the additional budget required at those snapshots and RMS cap.
+
+The curvature selector now records the cheapest signed spend for the full and half count
+at the current finite RMS cap. It reuses the candidate prefix already built by the solver.
+The accepted receipt sums complete-window measurements and records the largest deficit
+against the cumulative budget, including the case where the frozen first cut keeps its
+actual spend. These values show whether moving spend between windows could fill the
+observed count within the same total at those frozen scores. A training trial still needs
+to establish affordability on its own gradients and pass the existing quality gates.
+[Cycle 379 cuts](/mnt/d/efficient-nn-runs/week_moving_production/fast_c379_deadline_bounded_regular_curvature/metrics.jsonl)
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

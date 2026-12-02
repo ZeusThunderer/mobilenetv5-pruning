@@ -59,7 +59,7 @@ LOADED_CALIBRATION_RATE_GAIN = 1.02
 LOADED_CALIBRATION_CONTROL_SECONDS = 1250
 
 
-def cut_measurements(events, dose):
+def cut_measurements(events, dose, *, cadence=CADENCE):
     observed = [r for r in events if r["pos_n"] > 0 and 0 < r["pos_sum"] < math.inf]
     if not observed:
         return None
@@ -72,6 +72,18 @@ def cut_measurements(events, dose):
     underfills = sum(r.get("pos_limit") == "budget" and r["pos_n"] < dose["target"] for r in events)
     if underfills:
         result["budget_underfills"] = underfills
+    if len(events) == cadence:
+        minimums = [row.get("pos_min_target_spend") for row in events]
+        if all(value is not None and 0 < value < math.inf for value in minimums):
+            prefix_deficit = max(math.fsum(minimums[:i]) - i * dose["budget"] for i in range(1, cadence + 1))
+            result.update(minimum_cycle_spend=math.fsum(minimums), maximum_cut_minimum_spend=max(minimums),
+                          budget_prefix_deficit=max(0., prefix_deficit))
+            if events[0]["pos_n"] == dose["target"]:
+                first_extra = events[0]["pos_sum"] - minimums[0]
+                result["frozen_first_budget_prefix_deficit"] = max(0., prefix_deficit + first_extra)
+        half_minimums = [row.get("pos_min_half_spend") for row in events]
+        if all(value is not None and 0 < value < math.inf for value in half_minimums):
+            result["maximum_half_cut_minimum_spend"] = max(half_minimums)
     return result
 
 
@@ -1098,7 +1110,7 @@ def run_cycle(root, work, state, settings, compute):
     if previous.get("active") == chosen["mode"] and previous.get("dose") == dose:
         wins += previous["wins"]
     policy = {"bounded": True, "active": chosen["mode"], "dose": dose, "failures": failures, "wins": 0 if incomplete else wins,
-              "measured": cut_measurements(chosen["cuts"], dose),
+              "measured": cut_measurements(chosen["cuts"], dose, cadence=cadence),
               "last_comparison": time.time() if compare else previous["last_comparison"],
               "comparison_complete": compare and not incomplete, "needs_comparison": incomplete,
               "risk_limited": any(c["pos_n"] < dose["target"] and c["pos_sum"] < .99 * dose["budget"] for c in chosen["cuts"]),

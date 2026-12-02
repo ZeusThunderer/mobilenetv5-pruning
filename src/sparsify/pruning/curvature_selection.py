@@ -26,7 +26,7 @@ def _totals(cost, risk, selected):
 
 
 @torch.no_grad()
-def ranked_signed_prefix(score, curvature, target, budget):
+def ranked_signed_prefix(score, curvature, target, budget, *, stats=None):
     """Return unique indices of at most target cost-positive pruning candidates.
 
     Spend is measured in the original signed-score units and accumulated in
@@ -38,6 +38,9 @@ def ranked_signed_prefix(score, curvature, target, budget):
     lowest total curvature. This compares supported rankings without solving
     the general constrained subset problem. Resolve ranking ties by true
     signed cost, then by input index. The returned order is unspecified.
+
+    When supplied, ``stats`` receives exact minimum signed costs for the full
+    target and half target in this candidate pool. Missing capacity is ``None``.
     """
     if (score.ndim != 1 or score.dtype != torch.float32 or curvature.shape != score.shape
             or curvature.device != score.device or not curvature.is_floating_point()):
@@ -48,12 +51,26 @@ def ranked_signed_prefix(score, curvature, target, budget):
         raise ValueError("Scores must be finite and positive and curvatures finite and nonnegative")
 
     count = min(target, score.numel())
-    if not count or not budget:
+    half = target // 2
+    if stats is not None:
+        stats.update(pos_min_target_spend=0. if target == 0 else None, pos_min_half_spend=0. if half == 0 else None)
+    if not count or not budget and stats is None:
         return torch.empty(0, dtype=torch.long, device=score.device)
 
     cost = score.double()
     cheapest = _smallest(cost, count)
-    cheapest_spend = float(cost[cheapest].sum())
+    cheapest_scores = cost[cheapest]
+    minimum = cheapest_scores.sum()
+    if stats is not None and 0 < half < count:
+        half_minimum = cheapest_scores.topk(half, largest=False, sorted=False).values.sum()
+        cheapest_spend, half_spend = torch.stack((minimum, half_minimum)).tolist()
+        stats["pos_min_half_spend"] = half_spend
+    else:
+        cheapest_spend = float(minimum)
+        if stats is not None and half == count:
+            stats["pos_min_half_spend"] = cheapest_spend
+    if stats is not None and count == target:
+        stats["pos_min_target_spend"] = cheapest_spend
     if cheapest_spend > budget:
         # Sort only the cheapest target candidates. Their full-pool boundary
         # ties have already been resolved by original index.

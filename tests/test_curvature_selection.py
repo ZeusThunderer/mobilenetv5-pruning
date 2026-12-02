@@ -37,6 +37,18 @@ def test_unaffordable_target_returns_exact_cheapest_prefix_in_fp64():
     assert selected.tolist() == [1]
 
 
+@pytest.mark.parametrize(("target", "minimum", "half"), [(3, 9., 1.), (7, None, 9.), (10, None, None), (0, 0., 0.)])
+def test_signed_affordability_reports_the_full_and_half_frontiers(target, minimum, half):
+    scores = torch.tensor([5., 1., 3., 7.])
+    curvature = torch.tensor([1., 2., 4., 0.])
+    stats = {}
+    baseline = curvature_selection.ranked_signed_prefix(scores, curvature, target, 7.)
+    selected = curvature_selection.ranked_signed_prefix(scores, curvature, target, 7., stats=stats)
+    assert torch.equal(selected, baseline)
+    assert stats["pos_min_target_spend"] == minimum
+    assert stats["pos_min_half_spend"] == half
+
+
 def test_equal_curvature_prefers_cheaper_items_and_then_original_index():
     score = torch.tensor([3., 1., 2., 1.])
     selected = curvature_selection.ranked_signed_prefix(score, torch.zeros_like(score), target=2, budget=6.)
