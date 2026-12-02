@@ -18,6 +18,7 @@ from fast_pruning import (
     compression,
     profile_lr,
     record,
+    recovery_smoothing_switch,
     terminal_recovery,
     train,
     verify_control_anchor,
@@ -306,6 +307,7 @@ def routine_cycles(rows, state):
             and r["deadline_policy"].get("budget_carry", False) == policy.get("budget_carry", False)
             and r["deadline_policy"].get("bounded_drop_rate") == policy.get("bounded_drop_rate")
             and r["deadline_policy"].get("bounded_label_smoothing") == policy.get("bounded_label_smoothing")
+            and r["deadline_policy"].get("recovery_smoothing_switch") == policy.get("recovery_smoothing_switch")
             and r["deadline_policy"].get("defrost_ratio", DEFROST) == policy.get("defrost_ratio", DEFROST)
             and r["deadline_policy"].get("recovery_profile", "baseline") == profile
             and r["deadline_policy"].get("gradient_cap") == cap]
@@ -399,7 +401,7 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
     cadence = previous.get("cut_cadence", CADENCE)
     defrost_ratio = previous.get("defrost_ratio", DEFROST)
     if not pace["on_pace"] and method == previous["active"] == "curvature":
-        split_defrost = matched_split_lower_defrost(state, pace["required"])
+        split_defrost = matched_split_lower_defrost(state, pace["required"], switched_ce_cut_seconds(root, state))
         if split_defrost is not None:
             return split_defrost
     if (state["cycle"] - previous.get("recovery_profile_changed_cycle", -2) < 2
@@ -482,11 +484,28 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
                   "minimum_arm_rate": incumbent_net * 3600 / seconds}
 
 
-def matched_split_lower_defrost(state, required):
+def switched_ce_cut_seconds(root, state):
+    policy = state["deadline_policy"].get("post_stop_split", {})
+    if policy.get("recovery_label_smoothing") != 0.:
+        return None
+    path = root / f"cycle_{state['cycle']:03d}" / SWITCHED_CE_TAIL
+    if not path.is_file():
+        return None
+    plan = read(path)
+    if ((plan["source"], plan["end"], plan["net"], plan["switch_to_plain"], plan["start"]) != (
+            state["previous_checkpoint"], state["step"], state["net_removed"], True, policy["extension_from"])):
+        return None
+    seconds = plan["arm_seconds"]
+    return seconds if 0 < seconds < math.inf else None
+
+
+def matched_split_lower_defrost(state, required, switched_cut_seconds=None):
     """Use a fully delivered, matched split as the reference for an immediate 25% trial."""
     policy = state["deadline_policy"]
     measured = policy.get("measured") or {}
     rate = policy.get("post_stop_split", {}).get("candidate_rate", 0.)
+    if switched_cut_seconds is not None:
+        rate = state["net_removed"] * 3600 / switched_cut_seconds
     rejected = policy.get("lower_defrost_failed_live", 0)
     dose, cadence = policy["dose"], policy.get("cut_cadence", CADENCE)
     if (cadence != SPLIT_CADENCE or not policy.get("budget_carry") or not policy.get("comparison_complete")
@@ -503,9 +522,16 @@ def matched_split_lower_defrost(state, required):
     # Leave room for the variation in startup and training time on the next parent.
     if rate * projected_net < 1.05 * minimum_rate * observed_net:
         return None
-    return dose, {"defrost_ratio": ratio, "minimum_net": math.ceil(.98 * projected_net),
-                  "minimum_arm_rate": minimum_rate, "reference_cycles": [state["cycle"]],
-                  "comparison_seconds": MATCHED_SPLIT_DEFROST_SECONDS}
+    proposal = {"defrost_ratio": ratio, "minimum_net": math.ceil(.98 * projected_net),
+                "minimum_arm_rate": minimum_rate, "reference_cycles": [state["cycle"]],
+                "comparison_seconds": MATCHED_SPLIT_DEFROST_SECONDS}
+    if switched_cut_seconds is not None:
+        interval, offset, _ = BOUNDED_SCHEDULE[cadence]
+        last_return = (cadence - 1) * interval + offset
+        proposal["recovery_smoothing_switch"] = {
+            "offset": RECOVERY_INTERVAL * math.ceil(last_return / RECOVERY_INTERVAL), "value": 0.,
+        }
+    return dose, proposal
 
 
 def lower_defrost_proposal(regular, state, required):
@@ -694,7 +720,7 @@ def qualified_dose_retry(state, policy, chosen, plan):
         return None
     fields = {"active": None, "cut_cadence": CADENCE, "budget_carry": False, "defrost_ratio": DEFROST,
               "recovery_profile": "baseline", "gradient_cap": None, "bounded_drop_rate": None,
-              "bounded_label_smoothing": None}
+              "bounded_label_smoothing": None, "recovery_smoothing_switch": None}
     if any(previous.get(key, default) != policy.get(key, default) for key, default in fields.items()):
         return None
     return {"dose": prior, "method": previous["active"], "fallback_seconds": chosen["seconds"]}
@@ -858,8 +884,9 @@ def control_schedule(settings, start):
     cap = settings.get("bounded_grad_clip")
     drop_rate = settings.get("bounded_drop_rate")
     smoothing = settings.get("bounded_label_smoothing")
+    switch_smoothing = recovery_smoothing_switch(settings, start)
     schedule, suffix = {}, ""
-    if profile != "baseline" or cap is not None or drop_rate is not None or smoothing is not None:
+    if profile != "baseline" or cap is not None or drop_rate is not None or smoothing is not None or switch_smoothing:
         lr, switch = profile_lr(settings, start)
         schedule = {"control_schedule": {"profile": profile, "initial_lr": lr,
                                          "switch": list(switch) if switch else None}}
@@ -869,6 +896,7 @@ def control_schedule(settings, start):
             schedule["control_schedule"]["model_drop_rate"] = drop_rate
         if smoothing is not None:
             schedule["control_schedule"]["label_smoothing"] = smoothing
+        schedule["control_schedule"].update(switch_smoothing)
         digest = hashlib.sha256(json.dumps(schedule, sort_keys=True).encode()).hexdigest()[:12]
         suffix = f"_{profile}_{digest}"
     return schedule, suffix
@@ -903,7 +931,8 @@ def qualify(root, work, state, settings, compute, arm, time_left, *, existing_on
     if end > start:
         lr, switch = profile_lr(settings, state["step"])
         try:
-            options = {"step_lr": switch, "timeout": time_left, "eval_relative": True}
+            options = {"step_lr": switch, "timeout": time_left, "eval_relative": True,
+                       **recovery_smoothing_switch(settings, state["step"])}
             if cap is not None:
                 options["grad_clip"] = cap
             if "bounded_drop_rate" in settings:
@@ -1202,7 +1231,8 @@ def continue_saved_split(root, state, recipe, compute, trial, end, minimum_net, 
     prefix = {"start": state["step"], "holdout": [history[step] for step in sorted(history)]}
     updates = end - state["step"]
     gate = RecoveryGate(updates, recipe["max_loss"], recipe["min_top1"], 1000, trend_offset=updates - 1000)
-    options = {"gate": gate, "step_lr": step_lr, "recovery_prefix": prefix, "timeout": time_left}
+    options = {"gate": gate, "step_lr": step_lr, "recovery_prefix": prefix, "timeout": time_left,
+               **recovery_smoothing_switch(recipe, state["step"])}
     for key, option in (("bounded_grad_clip", "grad_clip"), ("bounded_drop_rate", "model_drop_rate"),
                         ("bounded_label_smoothing", "label_smoothing")):
         if key in recipe:
@@ -2168,6 +2198,8 @@ def run_cycle(root, work, state, settings, compute):
         settings = {**settings, "bounded_drop_rate": state["deadline_policy"]["bounded_drop_rate"]}
     if "bounded_label_smoothing" in state.get("deadline_policy", {}):
         settings = {**settings, "bounded_label_smoothing": state["deadline_policy"]["bounded_label_smoothing"]}
+    if "recovery_smoothing_switch" in state.get("deadline_policy", {}):
+        settings = {**settings, "recovery_smoothing_switch": state["deadline_policy"]["recovery_smoothing_switch"]}
     if compute is None or compute.deadline is None or settings.get("mode") != "moving" or not settings.get("recovery_profile"):
         raise ValueError("Bounded pruning needs metered moving-mask recovery with a calendar deadline")
     pin_rollout(root, state, "bounded_pruning")
@@ -2247,6 +2279,8 @@ def run_cycle(root, work, state, settings, compute):
         recipe = {**settings, "cut_cadence": cadence, "defrost_ratio": defrost_ratio}
         if recovery_profile is not None:
             recipe["recovery_profile"] = recovery_profile
+        if promoting and "recovery_smoothing_switch" in trial:
+            recipe["recovery_smoothing_switch"] = trial["recovery_smoothing_switch"]
         if gradient_cap is not None:
             recipe = {**recipe, "bounded_grad_clip": gradient_cap}
         directory = work / f"bounded_{pack_label}"
@@ -2311,6 +2345,7 @@ def run_cycle(root, work, state, settings, compute):
                     and (not paired or qualify(root, work, state, recipe, compute, arm, time_left))):
                 winners.append({**arm, "recovery_profile": recipe["recovery_profile"],
                                 "gradient_cap": recipe.get("bounded_grad_clip"),
+                                "recovery_smoothing_switch": recipe.get("recovery_smoothing_switch"),
                                 "loaded_calibration": loaded_calibration, "budget_carry": cut.get("budget_carry", False),
                                 "defrost_ratio": defrost_ratio})
             else:
@@ -2678,6 +2713,8 @@ def run_cycle(root, work, state, settings, compute):
                 identity["budget_carry"] = True
             if defrost_trial:
                 identity["defrost_ratio"] = defrost_ratio
+            if "recovery_smoothing_switch" in trial:
+                identity["recovery_smoothing_switch"] = trial["recovery_smoothing_switch"]
             if trial_rejection.is_file():
                 saved = read(trial_rejection)
                 if any(saved.get(key) != value for key, value in identity.items()):
@@ -2774,6 +2811,9 @@ def run_cycle(root, work, state, settings, compute):
         policy["bounded_drop_rate"] = settings["bounded_drop_rate"]
     if "bounded_label_smoothing" in settings:
         policy["bounded_label_smoothing"] = settings["bounded_label_smoothing"]
+    smoothing_switch = chosen.get("recovery_smoothing_switch", settings.get("recovery_smoothing_switch"))
+    if smoothing_switch is not None:
+        policy["recovery_smoothing_switch"] = smoothing_switch
     if chosen.get("used_saved_early"):
         policy["used_saved_early"] = chosen["run"]
     if chosen["loaded_calibration"]:

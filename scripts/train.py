@@ -190,6 +190,8 @@ def main() -> None:
             raise ValueError("Classifier dropout changed on resume")
         if previous_config.get("aug", {}).get("smoothing", cfg.aug.smoothing) != cfg.aug.smoothing:
             raise ValueError("Label smoothing changed on resume")
+        if previous_train.get("label_smoothing_switch") != to_dict(getattr(cfg.train, "label_smoothing_switch", None)):
+            raise ValueError("Label smoothing switch changed on resume")
         for field in ("recovery_switch_step", "recovery_lr"):
             if previous_config["optim"].get(field) != getattr(cfg.optim, field, None):
                 raise ValueError("Recovery LR phase changed on resume")

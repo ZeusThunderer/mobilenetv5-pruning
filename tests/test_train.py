@@ -1,12 +1,15 @@
 """End-to-end loop on a tiny CNN + fake packed data (CPU, deterministic): pruning, defrost, checkpoint/resume."""
 import json
+import math
 from pathlib import Path
 
 import pytest
 import torch
 from torch import nn
+from torch.utils.data import DataLoader, TensorDataset
 
 from sparsify.data.loaders import train_loader
+from sparsify.data.seeding import EpochSampler, SeededDataset
 from sparsify.train import checkpoint
 from sparsify.train.config import load, to_dict
 from sparsify.train.hooks import standard_hooks
@@ -90,6 +93,53 @@ def test_resume_is_bit_identical(packed, tmp_path):
         for a, b in zip(a_list, b_list):
             assert torch.equal(a, b)
     assert s3.pruner.history[-1] == s1.pruner.history[-1]
+
+
+@pytest.mark.parametrize("mixup", [False, True])
+@pytest.mark.parametrize(("start", "expected_smoothing"), [(0, [0.1, 0.1, 0.4, 0.4]), (3, [0.4])])
+def test_training_label_smoothing_switch(tmp_path, mixup, start, expected_smoothing):
+    cfg = load(ROOT / "configs/base.yaml", [
+        *OVERRIDES, "optim.lr=0", "aug.re_prob=0", "aug.mixup_prob=0", "aug.smoothing=0.1",
+        "train.label_smoothing_switch={step: 2, value: 0.4}",
+    ])
+    model = TinyNet()
+    with torch.no_grad():
+        model.classifier.weight.zero_()
+        model.classifier.bias.copy_(torch.tensor([1., -1.]))
+    state = build_state(cfg, model=model, num_classes=2)
+    if not mixup:
+        state.gpu_train = lambda x, y: (x.float(), y)
+    dataset = SeededDataset(TensorDataset(torch.zeros(16, 3, 32, 32, dtype=torch.uint8),
+                                          torch.zeros(16, dtype=torch.long)), cfg.seed)
+    sampler = EpochSampler(len(dataset), cfg.seed)
+    loader = DataLoader(dataset, sampler=sampler, batch_size=4)
+    state.step = start
+    logger = Logger(tmp_path, tensorboard=False)
+    try:
+        train(state, loader, sampler, 4, [], logger, log_every=1)
+    finally:
+        logger.close()
+
+    # Fixed logits [1, -1] and class 0 yield CE = log(1 + exp(-2)) + smoothing.
+    metrics = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
+    assert [row["loss"] for row in metrics if row["kind"] == "train"] == pytest.approx(
+        [math.log1p(math.exp(-2)) + smoothing for smoothing in expected_smoothing]
+    )
+    assert cfg.aug.smoothing == 0.1
+    assert to_dict(cfg.train.label_smoothing_switch) == {"step": 2, "value": 0.4}
+
+
+@pytest.mark.parametrize("switch", [
+    True, {}, {"step": 0, "value": 0.1}, {"step": True, "value": 0.1}, {"step": 2.0, "value": 0.1},
+    {"step": 2, "value": True}, {"step": 2, "value": "0.1"}, {"step": 2, "value": 1},
+    {"step": 2, "value": -0.1}, {"step": 2, "value": float("inf")}, {"step": 2, "value": float("nan")},
+])
+def test_training_rejects_invalid_label_smoothing_switch(packed, tmp_path, switch):
+    state, loader, sampler, *_ = _make(packed, tmp_path)
+    state.cfg.train.label_smoothing_switch = switch
+    with pytest.raises(ValueError, match="label_smoothing_switch"):
+        train(state, loader, sampler, 1, [])
+    assert state.step == 0
 
 
 def test_masked_weights_are_zero_and_logged(packed, tmp_path):

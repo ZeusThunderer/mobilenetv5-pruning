@@ -6,9 +6,10 @@ successful update. FP16 retries use the same microbatches and augmentation seeds
 import math
 import signal
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from itertools import islice
+from types import SimpleNamespace
 
 import torch
 
@@ -40,6 +41,22 @@ def soft_ce(logits: torch.Tensor, y: torch.Tensor, smoothing: float) -> torch.Te
     return torch.nn.functional.cross_entropy(logits, y, label_smoothing=smoothing)
 
 
+def _label_smoothing_switch(train_cfg) -> tuple[int, float] | None:
+    switch = getattr(train_cfg, "label_smoothing_switch", None)
+    if switch is None:
+        return None
+    if isinstance(switch, SimpleNamespace):
+        switch = vars(switch)
+    if not isinstance(switch, Mapping) or switch.keys() != {"step", "value"}:
+        raise ValueError("train.label_smoothing_switch requires a mapping with step and value")
+    step, value = switch["step"], switch["value"]
+    if type(step) is not int or step <= 0:
+        raise ValueError("train.label_smoothing_switch.step must be a positive absolute integer step")
+    if type(value) not in (int, float) or not 0 <= value < 1:
+        raise ValueError("train.label_smoothing_switch.value must be finite and in [0, 1)")
+    return step, float(value)
+
+
 def configure_training(state):
     train_cfg = state.cfg.train
     state.precision = getattr(train_cfg, "precision", "bf16")
@@ -64,6 +81,7 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
     if not steps_per_epoch:
         raise ValueError("Effective training batch exceeds the size of the dataset")
     smoothing = cfg.aug.smoothing
+    smoothing_switch = _label_smoothing_switch(cfg.train)
     clip = cfg.optim.clip_grad
     clip_before_collect = getattr(cfg.optim, "clip_grad_before_collect", False)
     if type(clip_before_collect) is not bool:
@@ -97,6 +115,14 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                 if len(microbatches) != accumulation:
                     raise RuntimeError("Training loader ended before the effective batch was complete")
                 wait_acc += time.time() - t_wait
+                if smoothing_switch is not None and state.step >= smoothing_switch[0]:
+                    switch_step, smoothing = smoothing_switch
+                    mixup = getattr(state.gpu_train, "mix", None)
+                    if hasattr(mixup, "label_smoothing"):
+                        mixup.label_smoothing = smoothing
+                    if logger is not None:
+                        logger.log(state.step, "label_smoothing_switch", configured_step=switch_step, value=smoothing)
+                    smoothing_switch = None
                 if before_step is not None:
                     event = before_step(state)
                     if event is not None and logger is not None:

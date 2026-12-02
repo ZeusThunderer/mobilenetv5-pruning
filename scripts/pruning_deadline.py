@@ -230,6 +230,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         identity["model_drop_rate"] = settings["bounded_drop_rate"]
     if "bounded_label_smoothing" in settings:
         identity["label_smoothing"] = settings["bounded_label_smoothing"]
+    if "recovery_smoothing_switch" in settings:
+        identity["recovery_smoothing_switch"] = settings["recovery_smoothing_switch"]
     if "recovery_ceiling_updates" in settings:
         identity["recovery_ceiling_updates"] = settings["recovery_ceiling_updates"]
     if settings.get("stop_infeasible_recovery"):
@@ -240,6 +242,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         result = read(receipt)
         if (result.get("cut_cadence", CADENCE) != cadence or result.get("defrost_ratio", DEFROST) != defrost_ratio
                 or result.get("recovery_profile", settings.get("recovery_profile")) != settings.get("recovery_profile")
+                or result.get("recovery_smoothing_switch") != settings.get("recovery_smoothing_switch")
                 or any(result.get(k) != v for k, v in identity.items())):
             raise ValueError("Saved deadline arm differs from frozen inputs")
         return result

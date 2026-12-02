@@ -283,6 +283,8 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
         recipe["bounded_grad_clip"] = values["bounded_grad_clip"]
     if "bounded_label_smoothing" in values:
         recipe["bounded_label_smoothing"] = values["bounded_label_smoothing"]
+    if "recovery_smoothing_switch" in values:
+        recipe["recovery_smoothing_switch"] = values["recovery_smoothing_switch"]
     if "recovery_ceiling_updates" in values:
         recipe["recovery_ceiling_updates"] = values["recovery_ceiling_updates"]
     if values.get("stop_infeasible_recovery"):
@@ -571,6 +573,11 @@ def profile_lr(values: dict, start: int) -> tuple[float, tuple[int, float] | Non
     return (values["training_lr"], (start + switch, low)) if switch else (low, None)
 
 
+def recovery_smoothing_switch(values: dict, start: int) -> dict:
+    switch = values.get("recovery_smoothing_switch")
+    return {"label_smoothing_switch": {"step": start + switch["offset"], "value": switch["value"]}} if switch else {}
+
+
 def recover_in_process(
     name, root, parent, anchor, values, budget, horizon, *, before_launch=None,
     checkpoint_offset=None, prefix=None, timeout=None,
@@ -597,6 +604,7 @@ def recover_in_process(
         "gate": gate, "step_lr": step_lr, "recovery_prefix": prefix, "checkpoint_offset": checkpoint_offset,
         "moving_cadence": cadence,
         "timeout": timeout,
+        **recovery_smoothing_switch(values, anchor),
     }
     if "bounded_grad_clip" in values:
         options["grad_clip"] = values["bounded_grad_clip"]

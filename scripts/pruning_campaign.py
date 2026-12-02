@@ -437,6 +437,7 @@ def ensure_training(
     grad_clip: float | None = None,
     model_drop_rate: float | None = None,
     label_smoothing: float | None = None,
+    label_smoothing_switch: dict | None = None,
     timeout: Callable[[], float] | None = None,
     before_launch: Callable[[], None] | None = None,
 ) -> Path:
@@ -463,6 +464,13 @@ def ensure_training(
         if type(label_smoothing) not in (int, float) or not 0 <= label_smoothing < 1:
             raise ValueError("Invalid label smoothing")
         options["aug.smoothing"] = label_smoothing
+    if label_smoothing_switch is not None:
+        if not isinstance(label_smoothing_switch, dict) or label_smoothing_switch.keys() != {"step", "value"}:
+            raise ValueError("Invalid training label smoothing switch")
+        step, value = label_smoothing_switch["step"], label_smoothing_switch["value"]
+        if type(step) is not int or step <= 0 or type(value) not in (int, float) or not 0 <= value < 1:
+            raise ValueError("Invalid training label smoothing switch")
+        options["train.label_smoothing_switch"] = {"step": step, "value": value}
     if grad_clip is not None:
         if type(grad_clip) not in (int, float) or not math.isfinite(grad_clip) or grad_clip <= 0:
             raise ValueError("Training grad_clip must be positive and finite")
@@ -614,6 +622,7 @@ def ensure_training(
                 "init.damage": None,
                 "init.selection_offsets": None,
                 "train.recovery": None,
+                "train.label_smoothing_switch": None,
                 "prune.max_rms_wdw": None,
                 "prune.rms_backfill_cap": None,
                 "prune.adaptive_cut_target": None,

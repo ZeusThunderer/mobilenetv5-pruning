@@ -335,7 +335,8 @@ def test_split_bounded_training_launches_with_the_exact_staggered_offsets(tmp_pa
         assert script == "scripts/train.py" and flag == "--config" and config == "configs/prune_moving.yaml"
         expected = {"prune.every=64", "prune.until_offset=960", "defrost.every=64", "defrost.offset=33",
                     "defrost.until_offset=993", "defrost.protect_ticks=17", "train.collect_until_step=170993",
-                    "prune.budget_pos=0.002", "defrost.ratio=0.35", "prune.bounded_method=curvature"}
+                    "prune.budget_pos=0.002", "defrost.ratio=0.35", "prune.bounded_method=curvature",
+                    "train.label_smoothing_switch={'step': 171000, 'value': 0.0}"}
         assert expected <= set(args)
         raise InterruptedError("verified split schedule")
 
@@ -344,6 +345,7 @@ def test_split_bounded_training_launches_with_the_exact_staggered_offsets(tmp_pa
         runner.ensure_training("split", tmp_path / "parent", None, 172000, 2000,
                                gate=RecoveryGate(1750, .69, .835), moving_cadence=16, moving_budget=.002,
                                adaptive_cut_target=40, moving_defrost_ratio=.35,
+                               label_smoothing_switch={"step": 171000, "value": 0.},
                                bounded_cut={"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt"})
 
 

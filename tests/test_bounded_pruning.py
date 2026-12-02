@@ -2420,6 +2420,23 @@ def test_fully_matched_split_can_try_lower_defrost_on_the_next_parent(policy, tm
         altered = {**state, "deadline_policy": {**prior, **changed}}
         assert policy.pace_challenger(tmp_path, altered, pace, [], "curvature") is None
     assert policy.pace_challenger(tmp_path, state, {**pace, "required": 2.8e6}, [], "curvature") is None
+    switched = {**state, "previous_checkpoint": "old", "step": 1008750, "deadline_policy": {
+        **prior, "post_stop_split": {"candidate_rate": 2.15e6, "recovery_label_smoothing": 0., "extension_from": 1008000},
+    }}
+    directory = tmp_path / "cycle_380"
+    directory.mkdir()
+    assert policy.pace_challenger(tmp_path, switched, pace, [], "curvature") is None
+    receipt = {"source": "old", "start": 1008000, "end": 1008750, "net": 1362400,
+               "switch_to_plain": True, "arm_seconds": 1661.79}
+    policy.record(directory / policy.SWITCHED_CE_TAIL, receipt)
+    _, proposed = policy.pace_challenger(tmp_path, switched, pace, [], "curvature")
+    assert proposed["defrost_ratio"] == .25 and proposed["recovery_smoothing_switch"] == {"offset": 1000, "value": 0.}
+    recovery = {"recovery_smoothing_switch": proposed["recovery_smoothing_switch"], "recovery_profile": "early",
+                "training_lr": 1.5e-5, "extension_lr": 7.5e-6}
+    schedule, suffix = policy.control_schedule(recovery, switched["step"])
+    assert schedule["control_schedule"]["label_smoothing_switch"] == {"step": 1009750, "value": 0.} and suffix
+    policy.record(directory / policy.SWITCHED_CE_TAIL, {**receipt, "end": 1008500})
+    assert policy.pace_challenger(tmp_path, switched, pace, [], "curvature") is None
 
 
 def test_sixteen_cut_low_dropout_can_qualify_fewer_returns_at_the_same_dose(policy, tmp_path, monkeypatch):
@@ -2512,7 +2529,7 @@ def test_carried_cut_receipt_rejects_spending_unearned_budget(policy):
 
 
 @pytest.mark.parametrize("accepted", [True, False])
-@pytest.mark.parametrize("variant", ["budget_carry", "defrost_ratio"])
+@pytest.mark.parametrize("variant", ["budget_carry", "defrost_ratio", "switched_defrost"])
 def test_same_dose_comparison_keeps_the_frozen_fallback(policy, tmp_path, monkeypatch, accepted, variant):
     meter = importlib.import_module("pruning_compute")
     now = time.time()
@@ -2521,7 +2538,11 @@ def test_same_dose_comparison_keeps_the_frozen_fallback(policy, tmp_path, monkey
                 "last_comparison": now, "comparison_complete": False, "failures": []}
     state = {"cycle": 382, "checkpoint": "parent", "live_weights": 125000000, "deadline_policy": previous}
     settings = {"mode": "moving", "recovery_profile": "baseline", "pace_driven_pruning": True}
-    settings_change = {variant: True if variant == "budget_carry" else .25}
+    field = "defrost_ratio" if variant == "switched_defrost" else variant
+    settings_change = {field: True if variant == "budget_carry" else .25}
+    switch = {"offset": 1000, "value": 0.} if variant == "switched_defrost" else None
+    if switch is not None:
+        settings_change["recovery_smoothing_switch"] = switch
     trial = {**settings_change, "minimum_net": 1137000, "minimum_arm_rate": 2.7e6,
              "reference_cycles": [381, 382], "incumbent": {"method": "curvature", "dose": dose}}
     plan = {"cycle": 383, "source": "parent", "wall_start": now - 1200, "methods": ["curvature"],
@@ -2543,6 +2564,7 @@ def test_same_dose_comparison_keeps_the_frozen_fallback(policy, tmp_path, monkey
     def arm(root, work, state, recipe, compute, label, method, budget, target, *, bounded_cut, timeout):
         candidate = bounded_cut.get("budget_carry", False) or recipe.get("defrost_ratio") == .25
         calls.append(candidate)
+        assert recipe.get("recovery_smoothing_switch") == (switch if candidate else None)
         assert recipe["recovery_profile"] == "baseline" and recipe["cut_cadence"] == 8 and method == "curvature"
         assert budget == dose["budget"] and target == dose["target"] and dose["risk_cap"] == bounded_cut["risk_cap"]
         assert Path(bounded_cut["pack"]) == preparations[0] and bounded_cut["sha256"] == "shared"
@@ -2562,9 +2584,10 @@ def test_same_dose_comparison_keeps_the_frozen_fallback(policy, tmp_path, monkey
         result = policy.run_cycle(tmp_path, tmp_path, state, settings, compute)
     assert len(set(preparations)) == 1 and len(comparisons) == 1
     assert calls == ([True] if accepted else [True, False]) and result["dose"] == dose
-    assert (result.get(variant) == settings_change[variant]) == accepted
+    assert (result.get(field) == settings_change[field]) == accepted
+    assert result.get("recovery_smoothing_switch") == (switch if accepted else None)
     if accepted:
-        assert result[f"{variant}_changed_cycle"] == 383
+        assert result[f"{field}_changed_cycle"] == 383
     else:
         failure_key = "budget_carry_failed_live" if variant == "budget_carry" else "lower_defrost_failed_live"
         assert result[failure_key] == state["live_weights"] and not result["failures"]
