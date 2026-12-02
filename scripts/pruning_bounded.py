@@ -182,7 +182,7 @@ SCORE_POOL_RESULT = "bounded_continuous_ce_score_pool_result.json"
 SCORE_PANEL_PLAN = "bounded_continuous_ce_score_panels.json"
 SCORE_PANEL_RESULT = "bounded_continuous_ce_score_panels_result.json"
 SIGNED_ALLOCATION_PLAN = "bounded_continuous_ce_signed_allocation.json"
-SIGNED_ALLOCATION_RESULT = "bounded_continuous_ce_signed_allocation_result.json"
+SIGNED_ALLOCATION_RESULT = "bounded_continuous_ce_signed_allocation_exact_result.json"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -4631,7 +4631,7 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
     if panel_backfill:
         result_name, branch = SCORE_PANEL_RESULT, "bounded_continuous_ce_score_panels"
     if signed_allocation:
-        result_name, branch = SIGNED_ALLOCATION_RESULT, "bounded_continuous_ce_signed_allocation"
+        result_name, branch = SIGNED_ALLOCATION_RESULT, "bounded_continuous_ce_signed_allocation_exact"
     result = work / result_name
     if result.is_file():
         raise QualityStop(read(result)["reason"])

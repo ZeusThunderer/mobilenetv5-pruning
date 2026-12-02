@@ -317,6 +317,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         recipe.update(adaptive_cut_target=target, negative_budget=budget * ratio)
         if bounded_cut:
             recipe["bounded_cut"] = bounded_cut
+            recipe["bounded_budget_per_cut"] = budget
     parent, anchor = Path(state["checkpoint"]), state["step"]
     four = budget * cadence / 4
     horizon = recovery_horizon(root, directory, state, parent, anchor, recipe, 0, four)

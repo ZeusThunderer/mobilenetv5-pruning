@@ -639,7 +639,7 @@ def recover_in_process(
     try:
         checkpoint = train(
             name, root, parent, None, step, anchor + ceiling - step,
-            moving_budget=None if prefix else budget * 4 / cadence, lr=lr,
+            moving_budget=None if prefix else values.get("bounded_budget_per_cut", budget * 4 / cadence), lr=lr,
             before_launch=before_launch, training_options=options,
         )
     except RuntimeError as exc:

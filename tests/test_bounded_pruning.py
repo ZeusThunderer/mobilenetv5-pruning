@@ -2590,11 +2590,12 @@ def test_control_coverage_caps_the_real_training_recipe_without_relaxing_quality
     parent = tmp_path / f"step_{start:08d}"
     settings = {"max_loss": .69, "min_top1": .835, "training_lr": 1.5e-5, "extension_lr": 7.5e-6,
                 "recovery_profile": "early", "cut_cadence": cadence, "recovery_ceiling_updates": 2500,
-                "bounded_cut": {"method": "curvature"}}
+                "bounded_cut": {"method": "curvature"}, "bounded_budget_per_cut": .03}
 
     def train(name, root, source, selection, step, steps, **kwargs):
         gate = kwargs["training_options"]["gate"]
         assert gate.min_steps == minimum
+        assert kwargs["moving_budget"] == .03
         assert steps == 2500 and kwargs["training_options"]["step_lr"] == (start + 1250, 7.5e-6)
         history = {start + offset: {"loss": .701, "top1": .84} for offset in range(1500, 2501, 250)}
         assert gate.decision(history, start, start + 2250, 250) is None
