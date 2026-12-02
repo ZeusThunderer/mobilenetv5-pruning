@@ -42,7 +42,7 @@ from pruning_pilot import holdout
 from pruning_profile_study import matched_window
 
 from sparsify.pruning.reconstruction import BLOCK_METHODS
-from sparsify.train.recovery import recovery_window_passes
+from sparsify.train.recovery import RECOVERY_INTERVAL, recovery_window_passes
 
 METHODS = ("direct", "compensated")
 COMPARE_SECONDS = 7200
@@ -319,7 +319,9 @@ def pace_challenger(root, state, pace, failures, method="block"):
             split = split_cadence_proposal(steady, state, pace["required"])
             if split:
                 return split
-    if pace["on_pace"]:
+    recovery = state.get("recovery_horizon", {}).get("outcome") or {}
+    # Keep the qualified dose after a long holdout recovery.
+    if pace["on_pace"] or recovery.get("status") == "passed" and recovery.get("offset", 0) >= 3 * RECOVERY_INTERVAL:
         return None
     durations = sorted(r["cycle_compute_seconds"] for r in regular)
     seconds = durations[len(durations) // 2] if durations else 1300

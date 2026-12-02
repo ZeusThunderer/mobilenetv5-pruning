@@ -232,7 +232,7 @@ still resident between checks. At the seventh cut, the selector spent 0.01696692
 0.01696706067 and removed 217,615 of the requested 219,884. There were 2,187,110 eligible
 positive candidates. The other seven cuts filled. [Cycle 378 metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c378_deadline_bounded_regular_curvature/metrics.jsonl)
 
-When two matching routine cycles both underfill the signed budget and their complete calendar
+When two matching routine cycles both fall short of the cut count under the signed budget and their complete calendar
 rate falls below pace, the controller can test 16 smaller cuts before increasing the requested
 dose. It halves the per-cut count and signed budget, preserves the finite Adam RMS cap, and
 shares calibration with the incumbent. Cuts are 64 updates apart with staggered returns ending
@@ -243,6 +243,12 @@ same absolute and matched holdout gates before the schedule can become routine. 
 trial and control remain charged to calendar progress. Rejection restores the full incumbent
 recipe and suppresses another split trial in the same density band. The strategy is waiting for
 its first GPU comparison.
+
+A decision replay using the cycle-378 recovery timings projected a request for 274,855 weights
+after a late quality recovery, up from 219,884. A passing recovery at least three evaluation intervals
+past +2,000 now keeps the current cut dose. The shortfall in this case came from extra training
+and holdout checks. The measured affordability path can still compare schedules when two routine
+cycles show repeated budget underfill and the split has a projected rate advantage.
 
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 

@@ -1357,6 +1357,16 @@ def test_repeated_signed_budget_underfill_switches_to_a_same_total_dose_trial(po
     assert policy.pace_challenger(tmp_path, rows[-1], pace, [], "curvature") is None
 
 
+def test_slow_late_recovery_does_not_trigger_a_larger_positive_cut(policy, tmp_path, monkeypatch):
+    dose = {"target": 219884, "budget": .0169670606694572, "risk_cap": .0000256}
+    prior = {"bounded": True, "active": "curvature", "dose": dose, "comparison_complete": False}
+    rows = [{"cycle": i, "accepted_at": i * 1750, "wall_start": (i - 1) * 1750, "net_removed": 1141925,
+             "cycle_compute_seconds": 1750, "deadline_policy": prior} for i in (377, 378)]
+    rows[-1]["recovery_horizon"] = {"outcome": {"offset": 1250, "status": "passed"}}
+    monkeypatch.setattr(policy, "recent", lambda *args: rows)
+    assert policy.pace_challenger(tmp_path, rows[-1], {"on_pace": False, "required": 2.7e6}, [], "curvature") is None
+
+
 @pytest.mark.parametrize("outcome", ["accepted", "resumed_arm", "underfill", "first_cut", "paired_miss", "slow", "restart"])
 def test_split_trial_publishes_only_the_qualified_cadence_or_restores_eight(policy, tmp_path, monkeypatch, outcome):
     meter = importlib.import_module("pruning_compute")
