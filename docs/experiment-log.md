@@ -118,6 +118,23 @@ was zero. Cycles 370–373 accepted **4,572,904 net removals at 3.134M per calen
 checkpoint, and cycle 374 froze the same dose and method. The remaining deadline rate was
 **2.673M/hour** at 04:54 Moscow time. [Cycle 373 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_373/accepted.json) · [Cycle 374 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_374/bounded_plan.json)
 
+Cycle 374 was the fifth consecutive routine acceptance at 219,884. It accepted **1,143,400**
+more net removals at **2.22274× and 83.54% top-1**. The three acceptance checks averaged CE
+0.68929, and the complete cycle delivered **3.261M/hour**. Cycles 370–374 accepted 5,716,304
+net removals over 6,514.43 seconds, or **3.159M/calendar hour**.
+[Cycle 374 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_374/accepted.json)
+
+A startup audit measured 44.6–50.4 seconds in the standalone calibration build and partial
+restore, followed by 39.4–54.3 seconds in the full training restore. An isolated replay used
+one full restore from the pinned cycle-373 parent on the 5070 Ti. The replay matched all 234
+activation Gram tensors but selected only 126,032 of the same 219,884 coordinates. It occupied
+153.57 seconds, including the comparison. Two earlier standalone passes from cycle 368, both
+with the same finite risk cap, also matched all 234 Gram tensors. Their saved masks shared
+66,266 coordinates and every shared weight matched. The signed scores differed on all 66,266.
+The one-restore optimization requires a live matched holdout trial before use. Production
+resumed the qualified recipe from the complete cycle-374 checkpoint.
+[One-restore GPU replay](/mnt/d/efficient-nn-runs/week_moving_production/bounded_pruning/load_once_c373_proof/loaded-proof.json)
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
