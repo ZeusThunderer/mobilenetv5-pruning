@@ -1524,6 +1524,7 @@ def qualify_saved_dropout(root, work, state, settings, compute, cycle_clock, req
 
 def run_full_split_trial(root, work, state, recipe, compute, request, directory, seconds, *, pruning_config=None,
                          total_clock=None, frozen_pack=None):
+    recipe = {**recipe, "bounded_minimum_net": request["minimum_net"]}
     """Run a carried 16-cut arm and commission its control only after quality and pace screening."""
     directory.mkdir(exist_ok=True)
     phase_clock = directory / "phase_clock.json"
@@ -2390,6 +2391,8 @@ def run_cycle(root, work, state, settings, compute):
             recipe["recovery_profile"] = recovery_profile
         if promoting and "recovery_smoothing_switch" in trial:
             recipe["recovery_smoothing_switch"] = trial["recovery_smoothing_switch"]
+        if promoting and trial.get("minimum_net"):
+            recipe["bounded_minimum_net"] = trial["minimum_net"]
         if gradient_cap is not None:
             recipe = {**recipe, "bounded_grad_clip": gradient_cap}
         directory = work / f"bounded_{pack_label}"

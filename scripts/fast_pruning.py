@@ -285,6 +285,8 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
         recipe["bounded_label_smoothing"] = values["bounded_label_smoothing"]
     if "recovery_smoothing_switch" in values:
         recipe["recovery_smoothing_switch"] = values["recovery_smoothing_switch"]
+    if "bounded_minimum_net" in values:
+        recipe["bounded_minimum_net"] = values["bounded_minimum_net"]
     if "recovery_ceiling_updates" in values:
         recipe["recovery_ceiling_updates"] = values["recovery_ceiling_updates"]
     if values.get("stop_infeasible_recovery"):
@@ -618,6 +620,8 @@ def recover_in_process(
         options.update(adaptive_cut_target=values["adaptive_cut_target"], moving_negative_budget=values["negative_budget"])
         if "bounded_cut" in values:
             options["bounded_cut"] = values["bounded_cut"]
+            if "bounded_minimum_net" in values:
+                options["bounded_minimum_net"] = values["bounded_minimum_net"]
     if prefix is None and "max_rms_wdw" in values:
         options["max_rms_wdw"] = values["max_rms_wdw"]
         if "rms_backfill_cap" in values:

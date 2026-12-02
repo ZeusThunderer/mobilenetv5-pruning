@@ -25,7 +25,7 @@ from sparsify.pruning.exchange import FixedDensityExchange
 from sparsify.train import checkpoint
 from sparsify.train.config import load, to_dict
 from sparsify.train.evaluate import autotune_headroom
-from sparsify.train.hooks import standard_hooks
+from sparsify.train.hooks import BoundedNetShortfall, standard_hooks
 from sparsify.train.log import Logger
 from sparsify.train.loop import Hook, train
 from sparsify.train.recovery import RECOVERY_INTERVAL
@@ -192,6 +192,8 @@ def main() -> None:
             raise ValueError("Label smoothing changed on resume")
         if previous_train.get("label_smoothing_switch") != to_dict(getattr(cfg.train, "label_smoothing_switch", None)):
             raise ValueError("Label smoothing switch changed on resume")
+        if previous_train.get("bounded_minimum_net") != getattr(cfg.train, "bounded_minimum_net", None):
+            raise ValueError("Bounded minimum net removals changed on resume")
         for field in ("recovery_switch_step", "recovery_lr"):
             if previous_config["optim"].get(field) != getattr(cfg.optim, field, None):
                 raise ValueError("Recovery LR phase changed on resume")
@@ -355,6 +357,9 @@ def main() -> None:
         hooks.insert(0, Hook(attenuation_interval, attenuation_hook, start, "attenuation",
                              after=start, until=start + attenuation_steps))
     trained_cleanly = False
+    save_after_error = getattr(cfg.train, "save_on_error", True) and all(
+        action is None for action in (recovery, schedule, exchange, attenuation)
+    )
     try:
         if cfg.train.eval_at_start and evals and not a.resume:
             if getattr(cfg.model, "compile", False):
@@ -363,12 +368,13 @@ def main() -> None:
         train(state, loader, sampler, max_steps, hooks, logger, cfg.train.log_every,
               before_step=before_step, after_backward=after_backward)
         trained_cleanly = True
+    except BoundedNetShortfall as exc:
+        save_after_error = False
+        print(exc, file=sys.stderr, flush=True)
+        raise SystemExit(os.EX_PROTOCOL) from exc
     finally:
         # A failed step can leave the mask or optimizer only partly updated.
         # The loop handles a graceful signal by returning after a completed step.
-        save_after_error = getattr(cfg.train, "save_on_error", True) and all(
-            action is None for action in (recovery, schedule, exchange, attenuation)
-        )
         if ((trained_cleanly or save_after_error)
                 and cfg.train.save_final
                 and state.step > start and checkpoint.exists(run_dir, state.step) is None):

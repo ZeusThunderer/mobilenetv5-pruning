@@ -137,6 +137,10 @@ def run_script(path: str, *args: object, timeout: float | None = None) -> None:
             from fast_pruning import QualityStop
 
             raise QualityStop("No eligible signed victim in the trainer-owned calibration") from exc
+        if path == "scripts/train.py" and exc.returncode == os.EX_PROTOCOL:
+            from fast_pruning import QualityStop
+
+            raise QualityStop("Bounded cut cannot reach its frozen net minimum") from exc
         raise
 
 
@@ -347,6 +351,13 @@ def prepare_training(
     recovery_start: int | None = None,
 ) -> tuple[Path | None, tuple[str | Path, ...]]:
     """Return a terminal checkpoint or prepare to resume an interrupted run."""
+    metrics = run / "metrics.jsonl"
+    if metrics.is_file() and any(
+        row["kind"] == "bounded_net_shortfall" for _, row in complete_metric_lines(metrics.read_bytes())
+    ):
+        from fast_pruning import QualityStop
+
+        raise QualityStop(f"Bounded cut cannot reach its frozen net minimum at {run}")
     checkpoint_dir = run / "ckpt"
     latest = checkpoint_dir / "latest"
     saved = sorted(
@@ -396,7 +407,6 @@ def prepare_training(
     if latest.exists():
         raise TrainingInputsError(f"Missing checkpoint referenced by {latest}")
     if run.is_dir() and any(run.iterdir()):
-        metrics = run / "metrics.jsonl"
         if metrics.is_file() and any(
             row["kind"] == "safety_stop" for _, row in complete_metric_lines(metrics.read_bytes())
         ):
@@ -438,6 +448,7 @@ def ensure_training(
     model_drop_rate: float | None = None,
     label_smoothing: float | None = None,
     label_smoothing_switch: dict | None = None,
+    bounded_minimum_net: int | None = None,
     timeout: Callable[[], float] | None = None,
     before_launch: Callable[[], None] | None = None,
 ) -> Path:
@@ -471,6 +482,11 @@ def ensure_training(
         if type(step) is not int or step <= 0 or type(value) not in (int, float) or not 0 <= value < 1:
             raise ValueError("Invalid training label smoothing switch")
         options["train.label_smoothing_switch"] = {"step": step, "value": value}
+    if bounded_minimum_net is not None:
+        if (type(bounded_minimum_net) is not int or bounded_minimum_net <= 0 or bounded_cut is None
+                or moving_budget is None or moving_negative_budget):
+            raise ValueError("A net floor requires a bounded positive moving cut")
+        options["train.bounded_minimum_net"] = bounded_minimum_net
     if grad_clip is not None:
         if type(grad_clip) not in (int, float) or not math.isfinite(grad_clip) or grad_clip <= 0:
             raise ValueError("Training grad_clip must be positive and finite")
@@ -623,6 +639,7 @@ def ensure_training(
                 "init.selection_offsets": None,
                 "train.recovery": None,
                 "train.label_smoothing_switch": None,
+                "train.bounded_minimum_net": None,
                 "prune.max_rms_wdw": None,
                 "prune.rms_backfill_cap": None,
                 "prune.adaptive_cut_target": None,

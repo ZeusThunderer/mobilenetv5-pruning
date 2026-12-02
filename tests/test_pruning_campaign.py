@@ -336,7 +336,7 @@ def test_split_bounded_training_launches_with_the_exact_staggered_offsets(tmp_pa
         expected = {"prune.every=64", "prune.until_offset=960", "defrost.every=64", "defrost.offset=33",
                     "defrost.until_offset=993", "defrost.protect_ticks=17", "train.collect_until_step=170993",
                     "prune.budget_pos=0.002", "defrost.ratio=0.35", "prune.bounded_method=curvature",
-                    "train.label_smoothing_switch={'step': 171000, 'value': 0.0}"}
+                    "train.label_smoothing_switch={'step': 171000, 'value': 0.0}", "train.bounded_minimum_net=400"}
         assert expected <= set(args)
         raise InterruptedError("verified split schedule")
 
@@ -345,8 +345,29 @@ def test_split_bounded_training_launches_with_the_exact_staggered_offsets(tmp_pa
         runner.ensure_training("split", tmp_path / "parent", None, 172000, 2000,
                                gate=RecoveryGate(1750, .69, .835), moving_cadence=16, moving_budget=.002,
                                adaptive_cut_target=40, moving_defrost_ratio=.35,
+                               bounded_minimum_net=400,
                                label_smoothing_switch={"step": 171000, "value": 0.},
                                bounded_cut={"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt"})
+
+
+def test_proven_net_shortfall_is_a_terminal_quality_decision(tmp_path, monkeypatch, runner):
+    import os
+    import subprocess
+
+    from fast_pruning import QualityStop
+
+    def failed(command, **kwargs):
+        raise subprocess.CalledProcessError(os.EX_PROTOCOL, command)
+
+    monkeypatch.setattr(runner.subprocess, "run", failed)
+    with pytest.raises(QualityStop, match="frozen net minimum"):
+        runner.run_script("scripts/train.py")
+    metrics = tmp_path / "metrics.jsonl"
+    proof = {"kind": "bounded_net_shortfall", "step": 1250, "maximum_net": 390, "minimum_net": 400}
+    metrics.write_text(json.dumps(proof) + "\n")
+    with pytest.raises(QualityStop, match="frozen net minimum"):
+        runner.prepare_training(tmp_path, 1000, 3000)
+    assert json.loads(metrics.read_text()) == proof
 
 
 @pytest.mark.parametrize(("cadence", "interval", "last_cut"), [(8, 132, 924), (16, 64, 960)])

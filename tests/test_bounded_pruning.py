@@ -2621,11 +2621,12 @@ def test_carried_cut_receipt_rejects_spending_unearned_budget(policy):
     assert not deadline.carried_cuts_fit_budget(cuts, *limits)
 
 
-@pytest.mark.parametrize("accepted", [True, False])
+@pytest.mark.parametrize("outcome", [True, False, "shortfall"])
 @pytest.mark.parametrize("variant", ["budget_carry", "defrost_ratio", "switched_defrost"])
-def test_same_dose_comparison_keeps_the_frozen_fallback(policy, tmp_path, monkeypatch, accepted, variant):
+def test_same_dose_comparison_keeps_the_frozen_fallback(policy, tmp_path, monkeypatch, outcome, variant):
     meter = importlib.import_module("pruning_compute")
     now = time.time()
+    accepted = outcome is True
     dose = {"target": 219884, "budget": .0169670606694572, "risk_cap": .0000256}
     previous = {"active": "curvature", "dose": dose, "bounded": True, "wins": 4,
                 "last_comparison": now, "comparison_complete": False, "failures": []}
@@ -2658,10 +2659,13 @@ def test_same_dose_comparison_keeps_the_frozen_fallback(policy, tmp_path, monkey
         candidate = bounded_cut.get("budget_carry", False) or recipe.get("defrost_ratio") == .25
         calls.append(candidate)
         assert recipe.get("recovery_smoothing_switch") == (switch if candidate else None)
+        assert recipe.get("bounded_minimum_net") == (trial["minimum_net"] if candidate else None)
         assert recipe["recovery_profile"] == "baseline" and recipe["cut_cadence"] == 8 and method == "curvature"
         assert budget == dose["budget"] and target == dose["target"] and dose["risk_cap"] == bounded_cut["risk_cap"]
         assert Path(bounded_cut["pack"]) == preparations[0] and bounded_cut["sha256"] == "shared"
         assert (("pace_budget_carry" if variant == "budget_carry" else "pace_lower_defrost") in label) == candidate
+        if candidate and outcome == "shortfall":
+            raise policy.QualityStop("Bounded cut cannot reach its frozen net minimum")
         cuts = [{"pos_n": target, "pos_sum": budget, "pos_rms_ceiling": bounded_cut["risk_cap"]} for _ in range(8)]
         return {"run": label, "mode": method, "net": 1143400, "seconds": 1000., "cuts": cuts,
                 "checkpoint": "winner", "finished_at": now}
@@ -2675,7 +2679,7 @@ def test_same_dose_comparison_keeps_the_frozen_fallback(policy, tmp_path, monkey
     monkeypatch.setattr(policy, "qualify", qualify)
     with meter.ComputeBudget(tmp_path / "ledger.json", 10000, deadline=now+48*3600) as compute:
         result = policy.run_cycle(tmp_path, tmp_path, state, settings, compute)
-    assert len(set(preparations)) == 1 and len(comparisons) == 1
+    assert len(set(preparations)) == 1 and len(comparisons) == (0 if outcome == "shortfall" else 1)
     assert calls == ([True] if accepted else [True, False]) and result["dose"] == dose
     assert (result.get(field) == settings_change[field]) == accepted
     assert result.get("recovery_smoothing_switch") == (switch if accepted else None)
@@ -2684,6 +2688,9 @@ def test_same_dose_comparison_keeps_the_frozen_fallback(policy, tmp_path, monkey
     else:
         failure_key = "budget_carry_failed_live" if variant == "budget_carry" else "lower_defrost_failed_live"
         assert result[failure_key] == state["live_weights"] and not result["failures"]
+        if outcome == "shortfall":
+            rejection = policy.read(tmp_path / "bounded_pace_trial.json")
+            assert rejection["reason"] == "Bounded cut cannot reach its frozen net minimum"
 
 
 @pytest.mark.parametrize("pace_driven", [True, False])

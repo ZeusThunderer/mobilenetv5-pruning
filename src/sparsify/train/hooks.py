@@ -12,6 +12,10 @@ from .loop import Hook
 from .recovery import COMPLETE_STEP, RECOVERY_DECISION, RECOVERY_INTERVAL, RecoveryGate
 
 
+class BoundedNetShortfall(RuntimeError):
+    """The remaining scheduled cuts cannot reach the branch's net removal floor."""
+
+
 def prune_hook(logger, *, start=0):
     def fn(state):
         t0 = time.time()
@@ -73,6 +77,62 @@ def defrost_hook(logger):
                              step=state.step)
         state.removed_since_defrost = 0
         logger.log(state.step, "defrost", **{k: v for k, v in st.items() if k != "step"})
+    return fn
+
+
+def _bounded_history(history, start, step, *, schedule=None):
+    if not isinstance(history, list):
+        return None
+    rows = {}
+    previous = start - 1
+    for row in history:
+        when = row.get("step") if isinstance(row, dict) else None
+        if type(when) is not int:
+            return None
+        if not start <= when <= step or (schedule is not None and not schedule.due(when)):
+            continue
+        if when <= previous:
+            return None
+        rows[when] = row
+        previous = when
+    return rows
+
+
+def _bounded_net_guard(logger, cuts, prune, defrost, target, minimum):
+    def fn(state):
+        step = state.step
+        if not (prune.due(step) or (defrost is not None and defrost.due(step))):
+            return
+        # The first cut is applied at branch creation. Later cuts run in the prune hook.
+        completed = cuts[:(step - cuts.start) // cuts.step + 1]
+        removed = _bounded_history(state.pruner.history, cuts.start, step)
+        if removed is None or removed.keys() != set(completed):
+            return
+        gross = 0
+        for row in removed.values():
+            positive = row.get("pos_n")
+            negative = row.get("neg_n")
+            if type(positive) is not int or not 0 <= positive <= target or type(negative) is not int or negative != 0:
+                return
+            gross += positive
+
+        restored = 0
+        if defrost is not None:
+            returned = _bounded_history(state.defroster.history, cuts.start + 1, step, schedule=defrost)
+            if returned is None:
+                return
+            # Defroster leaves no history entry for a zero-target no-op.
+            for row in returned.values():
+                count = row.get("restored")
+                limit = row.get("target", count)
+                if type(count) is not int or type(limit) is not int or not 0 <= count <= limit:
+                    return
+                restored += count
+
+        maximum = gross - restored + (len(cuts) - len(completed)) * target
+        if maximum < minimum:
+            logger.log(step, "bounded_net_shortfall", maximum_net=maximum, minimum_net=minimum)
+            raise BoundedNetShortfall(f"Bounded pruning maximum net {maximum} is below minimum {minimum}")
     return fn
 
 
@@ -201,23 +261,34 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
     phase = start if recovery is not None or getattr(c.train, "eval_relative", False) else 0
     hooks = []
     first_bounded_prune = None
+    prune = defrost = None
     if state.pruner is not None:
         prune_until = getattr(c.prune, "until_offset", None)
         if prune_until is None:
             hooks.append(Hook(c.prune.every, prune_hook(logger), 0, "prune"))
         else:
             first_bounded_prune = start if getattr(c.prune, "bounded_method", None) else start + c.prune.every
-            hooks.append(Hook(c.prune.every, prune_hook(logger, start=start), start, "prune",
-                              after=start, until=start + prune_until))
+            prune = Hook(c.prune.every, prune_hook(logger, start=start), start, "prune",
+                         after=start, until=start + prune_until)
+            hooks.append(prune)
     if state.defroster is not None:
         defrost_until = getattr(c.defrost, "until_offset", None)
         if defrost_until is None:
-            hooks.append(Hook(c.defrost.every, defrost_hook(logger), c.defrost.offset, "defrost"))
+            defrost = Hook(c.defrost.every, defrost_hook(logger), c.defrost.offset, "defrost")
         else:
             # A staggered return belongs to a preceding prune, including on resume.
             after = max(start, first_bounded_prune - 1) if first_bounded_prune is not None else start
-            hooks.append(Hook(c.defrost.every, defrost_hook(logger), start + c.defrost.offset,
-                              "defrost", after=after, until=start + defrost_until))
+            defrost = Hook(c.defrost.every, defrost_hook(logger), start + c.defrost.offset,
+                           "defrost", after=after, until=start + defrost_until)
+        hooks.append(defrost)
+    minimum = getattr(c.train, "bounded_minimum_net", None)
+    if type(minimum) is int and minimum > 0 and prune is not None and first_bounded_prune == start:
+        target = getattr(c.prune, "adaptive_cut_target", None)
+        if (type(target) is int and target > 0 and state.pruner.budget_neg == 0
+                and type(prune.every) is int and prune.every > 0 and type(prune.until) is int and prune.until >= start):
+            cuts = range(start, prune.until + 1, prune.every)
+            hooks.append(Hook(1, _bounded_net_guard(logger, cuts, prune, defrost, target, minimum),
+                              name="bounded_net", after=start))
     if evals:
         t = c.train
         hooks.append(Hook(t.eval_every, eval_hook(logger, evals, run_dir, save_best=getattr(t, "save_best", False),
