@@ -646,6 +646,11 @@ def ensure_training(
             raise ValueError("Signed-strength ranking requires bounded curvature")
         if strength:
             options["prune.emphasize_signed_strength"] = True
+        refresh = bounded_cut.get("refresh_reconstruction", False)
+        if type(refresh) is not bool or refresh and bounded_cut["method"] != "curvature":
+            raise ValueError("Refreshing the reconstruction requires bounded curvature")
+        if refresh:
+            options["prune.refresh_reconstruction"] = True
         digest = None if local_calibration else bounded_cut["sha256"]
         options.update({"prune.bounded_pack": bounded_cut["pack"], "prune.bounded_digest": digest,
                         "prune.bounded_method": bounded_cut["method"], "prune.bounded_risk_cap": bounded_cut["risk_cap"],
@@ -705,6 +710,7 @@ def ensure_training(
                 "prune.row_cut_fraction": None,
                 "prune.row_cut_fraction_max": None,
                 "prune.emphasize_signed_strength": None,
+                "prune.refresh_reconstruction": None,
                 "optim.clip_grad_before_collect": False,
                 **options,
             },

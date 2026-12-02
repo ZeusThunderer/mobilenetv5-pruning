@@ -30,6 +30,7 @@ def prune_hook(logger, *, start=0):
             from ..pruning.reconstruction import (
                 BLOCK_METHODS,
                 apply_edits,
+                refresh_block_layout,
                 select_edits,
             )
 
@@ -69,7 +70,12 @@ def prune_hook(logger, *, start=0):
                     if stats["pos_n"] > st["pos_n"]:
                         edits, st = wider, {**stats, "row_cut_base_shortfall": shortfall,
                                            "pos_carry_multiplier": carry_multiplier}
-            apply_edits(state, state.channel_pairs, edits, st, method, budget_limit=st["budget_pos"] if window else None)
+            layout = state.channel_pairs
+            if getattr(state.cfg.prune, "refresh_reconstruction", False):
+                layout = refresh_block_layout(state.model, layout, state.reconstruction_inputs,
+                                              dtype=torch.float16 if state.scaler is not None else torch.bfloat16)
+                st["reconstruction_refresh_layers"] = len(layout)
+            apply_edits(state, layout, edits, st, method, budget_limit=st["budget_pos"] if window else None)
             st.update(step=state.step, method=method)
             state.pruner.history.append(dict(st))
         else:

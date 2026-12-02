@@ -126,6 +126,8 @@ ROW_CARRY_SPLIT_PLAN = "bounded_row_carry_split.json"
 ROW_CARRY_SPLIT_RESULT = "bounded_row_carry_split_result.json"
 ROW_STRENGTH_SPLIT_PLAN = "bounded_row_strength_split.json"
 ROW_STRENGTH_SPLIT_RESULT = "bounded_row_strength_split_result.json"
+ROW_REFRESH_SPLIT_PLAN = "bounded_row_refresh_split.json"
+ROW_REFRESH_SPLIT_RESULT = "bounded_row_refresh_split_result.json"
 ROW_CAPPED_NET_FAILURE = "Row-capped split failed: Bounded cut cannot reach its frozen net minimum"
 ROW_ADAPTIVE_NET_FAILURE = "Adaptive row-capped split failed: Bounded cut cannot reach its frozen net minimum"
 ROW_AFFINE_RECOVERY_PLAN = "bounded_row_affine_recovery.json"
@@ -352,6 +354,7 @@ def routine_cycles(rows, state):
             and r["deadline_policy"].get("row_cut_fraction_max") == policy.get("row_cut_fraction_max")
             and r["deadline_policy"].get("carry_multiplier") == policy.get("carry_multiplier")
             and r["deadline_policy"].get("emphasize_signed_strength", False) == policy.get("emphasize_signed_strength", False)
+            and r["deadline_policy"].get("refresh_reconstruction", False) == policy.get("refresh_reconstruction", False)
             and r["deadline_policy"].get("defrost_ratio", DEFROST) == policy.get("defrost_ratio", DEFROST)
             and r["deadline_policy"].get("recovery_profile", "baseline") == profile
             and r["deadline_policy"].get("gradient_cap") == cap]
@@ -830,6 +833,8 @@ def loaded_calibration_trial(root, state, settings, pace):
             request["carry_multiplier"] = settings["carry_multiplier"]
     if settings.get("emphasize_signed_strength"):
         request["emphasize_signed_strength"] = True
+    if settings.get("refresh_reconstruction"):
+        request["refresh_reconstruction"] = True
     return request
 
 
@@ -847,7 +852,8 @@ def qualified_dose_retry(state, policy, chosen, plan):
     fields = {"active": None, "cut_cadence": CADENCE, "budget_carry": False, "defrost_ratio": DEFROST,
               "recovery_profile": "baseline", "gradient_cap": None, "bounded_drop_rate": None,
               "bounded_label_smoothing": None, "recovery_smoothing_switch": None, "row_cut_fraction": None,
-              "row_cut_fraction_max": None, "carry_multiplier": None, "emphasize_signed_strength": False}
+              "row_cut_fraction_max": None, "carry_multiplier": None, "emphasize_signed_strength": False,
+              "refresh_reconstruction": False}
     if any(previous.get(key, default) != policy.get(key, default) for key, default in fields.items()):
         return None
     return {"dose": prior, "method": previous["active"], "fallback_seconds": chosen["seconds"]}
@@ -973,6 +979,7 @@ def cycle_plan(root, work, state, settings, compute):
                   and qualified.get("row_cut_fraction_max") == settings.get("row_cut_fraction_max")
                   and qualified.get("carry_multiplier") == settings.get("carry_multiplier")
                   and qualified.get("emphasize_signed_strength", False) == settings.get("emphasize_signed_strength", False)
+                  and qualified.get("refresh_reconstruction", False) == settings.get("refresh_reconstruction", False)
                   and compute.deadline - now >= qualified["seconds"] + EARLY_RESERVE_SECONDS + CHECKPOINT_GRACE_SECONDS):
                 plan["loaded_calibration"] = qualified
     record(path, plan)
@@ -1702,7 +1709,7 @@ def run_full_split_trial(root, work, state, recipe, compute, request, directory,
     if "row_cut_fraction" in recipe:
         options["row_cut_fraction"] = recipe["row_cut_fraction"]
     baseline = None
-    if recipe.get("emphasize_signed_strength"):
+    if frozen_pack is None and recipe.get("emphasize_signed_strength"):
         baseline = directory / "calibration_baseline.pt"
         options.update(emphasize_signed_strength=True, baseline_output=baseline)
     if pruning_config is not None:
@@ -1720,6 +1727,8 @@ def run_full_split_trial(root, work, state, recipe, compute, request, directory,
         cut["row_cut_fraction_max"] = recipe["row_cut_fraction_max"]
     if "carry_multiplier" in recipe:
         cut["carry_multiplier"] = recipe["carry_multiplier"]
+    if recipe.get("refresh_reconstruction"):
+        cut["refresh_reconstruction"] = True
     arm = cut_arm(root, work, state, recipe, compute, directory.name, "curvature", dose["budget"], dose["target"],
                   bounded_cut=cut, timeout=time_left)
     elapsed = arm["finished_at"] - start["wall_start"] + calibration_seconds
@@ -2978,7 +2987,11 @@ def row_carry_split_plan(root, work, state, deadline, reason, *, now=None, allow
 def run_row_capped_split(root, work, state, settings, compute, cycle_clock, request, *, adaptive=False):
     use_credit = "carry_multiplier" in request
     signed_strength = request.get("emphasize_signed_strength", False)
-    if signed_strength:
+    refresh = request.get("refresh_reconstruction", False)
+    if refresh:
+        result, name = work / ROW_REFRESH_SPLIT_RESULT, "bounded_row_refresh_split_curvature"
+        expected = row_refresh_split_plan(root, work, state, compute.deadline, request["failed_strength"], allow_completed=True)
+    elif signed_strength:
         result, name = work / ROW_STRENGTH_SPLIT_RESULT, "bounded_row_strength_split_curvature"
         expected = row_strength_split_plan(root, work, state, compute.deadline, request["failed_affine"], allow_completed=True)
     elif use_credit:
@@ -3019,17 +3032,21 @@ def run_row_capped_split(root, work, state, settings, compute, cycle_clock, requ
                 {"step": step, "loss": reference[step]["loss"], "top1": reference[step]["top1"]}
                 for step in range(anchor["step"] + 1250, request["control_end"] + 1, RECOVERY_INTERVAL)
             ]
-        elif adaptive:
+        if refresh:
+            recipe["refresh_reconstruction"] = True
+        if adaptive and (refresh or not signed_strength):
             pack = prepare_pack(root, Path(request["frozen_row_pack"]), anchor["checkpoint"], request["dose"], compute,
                                 lambda: 0., block=True, curvature=True, pruning_config=pruning_config,
-                                label_smoothing=request["bounded_label_smoothing"], row_cut_fraction=request["row_cut_fraction"])
+                                label_smoothing=request["bounded_label_smoothing"], row_cut_fraction=request["row_cut_fraction"],
+                                emphasize_signed_strength=signed_strength)
             options = {"frozen_pack": pack, "calibration_seconds": request["row_calibration_seconds"]}
         arm, rate = run_full_split_trial(root, work, anchor, recipe, compute, request, directory, ROW_CAPPED_SPLIT_SECONDS,
                                         pruning_config=pruning_config, existing_only=True, retain_faster_full_dose=True, **options)
     except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
         if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
             raise
-        prefix = ("Strength-ranked row-capped split" if signed_strength else "Row-capped split with extra carry" if use_credit else
+        prefix = ("Fresh-activation reconstruction" if refresh else "Strength-ranked row-capped split" if signed_strength else
+                  "Row-capped split with extra carry" if use_credit else
                   "Adaptive row-capped split" if adaptive else "Row-capped split")
         message = f"{prefix} failed: {exc}"
         record(result, {"source": state["checkpoint"], "reason": message,
@@ -3142,6 +3159,42 @@ def row_strength_split_plan(root, work, state, deadline, reason, *, now=None, al
     return {**base, "emphasize_signed_strength": True, "failed_affine": reason}
 
 
+def row_refresh_split_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
+    result = work / ROW_STRENGTH_SPLIT_RESULT
+    if (reason not in {"Strength-ranked row-capped split failed: absolute holdout",
+                       "Strength-ranked row-capped split failed: matched holdout"}
+            or not result.is_file() or ((work / ROW_REFRESH_SPLIT_RESULT).is_file() and not allow_completed)):
+        return None
+    failed, base = read(result), read(work / ROW_STRENGTH_SPLIT_PLAN)
+    if ((failed["source"], failed["reason"]) != (state["checkpoint"], reason)
+            or row_strength_split_plan(root, work, state, deadline, base["failed_affine"], now=now, allow_completed=True) != base):
+        return None
+    phase = work / "bounded_row_strength_split_curvature"
+    arm, frozen = read(phase / "arm.json"), read(phase / "calibration.json")
+    run = root / f"fast_c{base['cycle']:03d}_deadline_{phase.name}"
+    dose, cadence = base["dose"], base["cut_cadence"]
+    cut = arm["bounded_cut"]
+    if ((arm["source"], arm["run"], arm["target"], arm["budget_per_cut"], cut["sha256"])
+            != (base["anchor_checkpoint"], run.name, dose["target"], dose["budget"], frozen["sha256"])
+            or not cut.get("emphasize_signed_strength") or not frozen.get("emphasize_signed_strength")
+            or not row_cut_limits_match(arm["cuts"], cut) or not retains_cut_dose(arm["cuts"], dose["target"], cadence, 1.)
+            or not carried_cuts_fit_budget(arm["cuts"], dose["budget"], dose["target"], dose["risk_cap"],
+                                          carry_multiplier=base.get("carry_multiplier"))):
+        return None
+    if not base["anchor_step"] + 1750 <= arm["step"] <= base["control_end"]:
+        return None
+    checkpoint = complete_checkpoint(run, arm["step"])
+    settings = read(work / "bounded_settings.json")
+    if ((arm["checkpoint"] and checkpoint.resolve() != Path(arm["checkpoint"]).resolve())
+            or state["live_weights"] - round(settings["prunable_weights"] / compression(run, arm["step"])) != base["minimum_net"]):
+        return None
+    seconds = (phase / "calibration.json").stat().st_mtime - read(phase / "phase_clock.json")["wall_start"]
+    if not 0 < seconds < ROW_CAPPED_SPLIT_SECONDS:
+        return None
+    return {**base, "refresh_reconstruction": True, "failed_strength": reason,
+            "frozen_row_pack": str(phase), "row_calibration_seconds": seconds}
+
+
 def run_post_stop_split(root, work, state, settings, compute, cycle_clock, request):
     blocker = work / "bounded_blocker.json"
     if request.get("before_reduction"):
@@ -3158,6 +3211,9 @@ def run_post_stop_split(root, work, state, settings, compute, cycle_clock, reque
     row_split = work / ROW_CAPPED_SPLIT_PLAN
     row_affine = work / ROW_AFFINE_RECOVERY_PLAN
     row_strength = work / ROW_STRENGTH_SPLIT_PLAN
+    row_refresh = work / ROW_REFRESH_SPLIT_PLAN
+    if row_refresh.is_file():
+        return run_row_capped_split(root, work, state, settings, compute, cycle_clock, read(row_refresh), adaptive=True)
     if row_strength.is_file():
         return run_row_capped_split(root, work, state, settings, compute, cycle_clock, read(row_strength), adaptive=True)
     if row_affine.is_file():
@@ -3321,6 +3377,8 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
             policy["carry_multiplier"] = multiplier
     if arm.get("bounded_cut", {}).get("emphasize_signed_strength"):
         policy["emphasize_signed_strength"] = True
+    if arm.get("bounded_cut", {}).get("refresh_reconstruction"):
+        policy["refresh_reconstruction"] = True
     if "bounded_grad_clip" in settings:
         policy["gradient_cap"] = settings["bounded_grad_clip"]
     entire_cycle = work / "compute_start.json"
@@ -3338,7 +3396,7 @@ def run_cycle(root, work, state, settings, compute):
         settings = {**settings, "bounded_label_smoothing": state["deadline_policy"]["bounded_label_smoothing"]}
     if "recovery_smoothing_switch" in state.get("deadline_policy", {}):
         settings = {**settings, "recovery_smoothing_switch": state["deadline_policy"]["recovery_smoothing_switch"]}
-    for key in ("row_cut_fraction", "row_cut_fraction_max", "carry_multiplier", "emphasize_signed_strength"):
+    for key in ("row_cut_fraction", "row_cut_fraction_max", "carry_multiplier", "emphasize_signed_strength", "refresh_reconstruction"):
         if key in state.get("deadline_policy", {}):
             settings = {**settings, key: state["deadline_policy"][key]}
     settings = cutting_settings_from_fixed_recovery(state, settings)
@@ -3479,6 +3537,8 @@ def run_cycle(root, work, state, settings, compute):
                 cached = work / f"bounded_regular_{method}/arm.json"
                 arm_label = "regular" if label == "alarm" and cached.is_file() else label
                 cut = {**shared, "method": method}
+                if method == "curvature" and recipe.get("refresh_reconstruction"):
+                    cut["refresh_reconstruction"] = True
                 if method == "curvature" and "row_cut_fraction_max" in recipe:
                     cut["row_cut_fraction_max"] = recipe["row_cut_fraction_max"]
                     if carry_budget and "carry_multiplier" in recipe:
@@ -4013,6 +4073,8 @@ def run_cycle(root, work, state, settings, compute):
             policy["carry_multiplier"] = multiplier
     if chosen.get("bounded_cut", {}).get("emphasize_signed_strength"):
         policy["emphasize_signed_strength"] = True
+    if chosen.get("bounded_cut", {}).get("refresh_reconstruction"):
+        policy["refresh_reconstruction"] = True
     if "budget_carry_changed_cycle" in previous:
         policy["budget_carry_changed_cycle"] = previous["budget_carry_changed_cycle"]
     if chosen["budget_carry"] != previous.get("budget_carry", False):

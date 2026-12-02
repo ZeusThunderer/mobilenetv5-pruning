@@ -105,6 +105,8 @@ def verified_bounded_pack(state, source, path, digest):
         raise ValueError("Reconstruction calibration has a different row cut limit")
     if pack.get("emphasize_signed_strength", False) != getattr(prune, "emphasize_signed_strength", False):
         raise ValueError("Reconstruction calibration has a different signed-strength ranking")
+    if getattr(prune, "refresh_reconstruction", False) and prune.bounded_method != "curvature":
+        raise ValueError("Refreshing the reconstruction requires bounded curvature")
     row_limit = getattr(prune, "row_cut_fraction_max", None)
     if row_limit is not None and (pack.get("row_cut_fraction") is None or prune.bounded_method != "curvature"
                                   or type(row_limit) not in (float, int)
@@ -173,7 +175,7 @@ def main() -> None:
         previous_train = previous_config["train"]
         for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap", "loaded_calibration",
                     "bounded_budget_carry", "bounded_budget_carry_multiplier", "row_cut_fraction", "row_cut_fraction_max",
-                    "emphasize_signed_strength"):
+                    "emphasize_signed_strength", "refresh_reconstruction"):
             if previous_config.get("prune", {}).get(key) != getattr(cfg.prune, key, None):
                 raise ValueError(f"Bounded pruning {key} changed on resume")
         if pack_path:

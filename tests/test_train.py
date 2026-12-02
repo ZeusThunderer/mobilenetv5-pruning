@@ -14,7 +14,7 @@ from sparsify.train import checkpoint
 from sparsify.train.config import load, to_dict
 from sparsify.train.hooks import standard_hooks
 from sparsify.train.log import Logger
-from sparsify.train.loop import train
+from sparsify.train.loop import Hook, train
 from sparsify.train.state import aug_cfg, build_state
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -57,6 +57,21 @@ def test_generated_json_recipe_preserves_optimizer_numbers(tmp_path):
     state = build_state(cfg, model=TinyNet(), num_classes=2)
     assert state.optimizer.param_groups[0]["lr"] == 1e-5
     assert state.optimizer.param_groups[0]["eps"] == 1e-8
+
+
+def test_fresh_reconstruction_uses_only_the_current_augmented_training_batch(packed):
+    cfg = load(ROOT / "configs/base.yaml", [*OVERRIDES, f"data.root={packed}", "prune.refresh_reconstruction=true"])
+    state = build_state(cfg, model=TinyNet(), num_classes=2)
+    loader, sampler = train_loader(packed, aug_cfg(cfg), 4, cfg.seed, workers=0)
+    order = []
+
+    def observe(current):
+        order.append((current.step, tuple(current.reconstruction_inputs.shape)))
+        assert not current.reconstruction_inputs.requires_grad
+
+    train(state, loader, sampler, 5, [Hook(2, observe, name="prune")])
+    assert order == [(2, (4, 3, 32, 32)), (4, (4, 3, 32, 32))]
+    assert not hasattr(state, "reconstruction_inputs")
 
 
 def test_classifier_only_recovery_updates_head_with_the_encoder_and_mask_fixed(packed, tmp_path):

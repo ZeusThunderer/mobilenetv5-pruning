@@ -9,6 +9,7 @@ from .block_reconstruction import fit_block_survivors
 
 BLOCK = 64
 BLOCK_METHODS = ("block", "curvature")
+INITIAL_LAYOUT_BATCHES = 8
 
 
 def block_gram(samples):
@@ -17,6 +18,48 @@ def block_gram(samples):
     x = x.reshape(x.shape[0], -1, BLOCK).transpose(0, 1)
     with torch.autocast(x.device.type, enabled=False):
         return x.transpose(1, 2).bmm(x)
+
+
+def sample_inputs(module, data):
+    x = data[0].detach()
+    if isinstance(module, torch.nn.Conv2d):
+        n, _, h, w = x.shape
+        stride = max(1, n * h * w // 256)
+        p = torch.arange(0, n * h * w, stride, device=x.device)[:256]
+        return x[p // (h * w), :, p // w % h, p % w]
+    x = x.reshape(-1, x.shape[-1])
+    return x[::max(1, len(x) // 256)][:256]
+
+
+@torch.no_grad()
+def refresh_block_layout(model, layout, training_inputs, *, dtype=torch.bfloat16):
+    """Mix the frozen input moments with equally weighted observations from the current batch."""
+    fresh = {}
+    handles = []
+    buffers = [(value, value.clone()) for value in model.buffers()]
+    devices = [training_inputs.device] if training_inputs.is_cuda else []
+
+    def capture(name):
+        def hook(module, inputs):
+            fresh[name] = block_gram(sample_inputs(module, inputs))
+        return hook
+
+    try:
+        for name, module in model.named_modules():
+            weight = f"{name}.weight"
+            if weight in layout:
+                handles.append(module.register_forward_pre_hook(capture(weight)))
+        with torch.random.fork_rng(devices=devices), torch.autocast(training_inputs.device.type, dtype=dtype,
+                                                                  enabled=training_inputs.is_cuda):
+            model(training_inputs)
+    finally:
+        for handle in handles:
+            handle.remove()
+        for value, saved in buffers:
+            value.copy_(saved)
+    if fresh.keys() != layout.keys():
+        raise ValueError("The current training batch did not cover the frozen reconstruction layers")
+    return {name: layout[name].add(gram, alpha=INITIAL_LAYOUT_BATCHES) for name, gram in fresh.items()}
 
 
 def channel_pairs(gram, width):

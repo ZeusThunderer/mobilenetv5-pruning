@@ -13,22 +13,17 @@ from fast_pruning import record
 
 from sparsify.data.packed import PackedImageNet
 from sparsify.diagnostics import grads
-from sparsify.pruning.reconstruction import block_gram, channel_pairs, select_edits
+from sparsify.pruning.reconstruction import (
+    INITIAL_LAYOUT_BATCHES,
+    block_gram,
+    channel_pairs,
+    sample_inputs,
+    select_edits,
+)
 from sparsify.train.config import load
 from sparsify.train.evaluate import autotune_headroom
 from sparsify.train.loop import soft_ce
 from sparsify.train.state import aug_cfg, build_state
-
-
-def sample_inputs(module, data):
-    x = data[0].detach()
-    if isinstance(module, torch.nn.Conv2d):
-        n, _, h, w = x.shape
-        stride = max(1, n * h * w // 256)
-        p = torch.arange(0, n * h * w, stride, device=x.device)[:256]
-        return x[p // (h * w), :, p // w % h, p % w]
-    x = x.reshape(-1, x.shape[-1])
-    return x[::max(1, len(x) // 256)][:256]
 
 
 def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, block, images, unobserved, curvature=False,
@@ -113,7 +108,7 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
     def forward(x):
         nonlocal calls
         calls += 1
-        if calls <= 8:
+        if calls <= INITIAL_LAYOUT_BATCHES:
             return state.model(x)
         while handles:
             handles.pop().remove()

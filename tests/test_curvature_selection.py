@@ -105,6 +105,23 @@ def test_weak_signed_scores_are_penalized_without_changing_their_budget_cost():
     assert float(cost[selected].sum(dtype=torch.float64)) <= budget
 
 
+def test_current_activations_improve_the_survivor_fit_without_mutating_the_parent():
+    model = torch.nn.Sequential(torch.nn.Linear(2, 1, bias=False))
+    x = torch.linspace(-1., 1., 64).repeat(2, 1).T.contiguous()
+    layout = {"0.weight": reconstruction.block_gram(torch.eye(2))}
+    head = model[0].weight.detach().clone()
+    rng = torch.random.get_rng_state()
+    fixed_gram = layout["0.weight"].clone()
+    actual = reconstruction.refresh_block_layout(model, layout, x)["0.weight"]
+    weights = torch.tensor([[2., 1.]])
+    victims, survivors = torch.tensor([[True, False]]), torch.tensor([[False, True]])
+    fit = reconstruction.fit_block_survivors
+    error = lambda fitted: (x @ (weights - fitted).T).square().mean()
+    assert error(fit(weights, victims, survivors, actual)) < .05 * error(fit(weights, victims, survivors, fixed_gram))
+    assert torch.equal(model[0].weight, head) and torch.equal(layout["0.weight"], fixed_gram)
+    assert torch.equal(torch.random.get_rng_state(), rng) and not model[0]._forward_pre_hooks
+
+
 @pytest.mark.parametrize(("scores", "target", "budget"), [([], 5, 3.), ([1.], 0, 3.), ([1.], 1, 0.)])
 def test_empty_selection(scores, target, budget):
     score = torch.tensor(scores)

@@ -108,6 +108,8 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
     if clip_before_collect and (type(clip) not in (int, float) or not math.isfinite(clip) or clip <= 0):
         raise ValueError("optim.clip_grad must be positive and finite when clipping before collection")
     collect_until = getattr(cfg.train, "collect_until_step", None)
+    refresh = getattr(getattr(cfg, "prune", None), "refresh_reconstruction", False)
+    refreshing_prune = next((h for h in hooks if h.name == "prune"), None) if refresh else None
     cuda = state.device.type == "cuda"
     scaler = state.scaler
     amp_dtype = torch.float16 if scaler is not None else torch.bfloat16
@@ -134,6 +136,7 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                 if len(microbatches) != accumulation:
                     raise RuntimeError("Training loader ended before the effective batch was complete")
                 wait_acc += time.time() - t_wait
+                capture_batch = refreshing_prune is not None and refreshing_prune.due(state.step + 1)
                 if classifier_step is not None and state.step >= classifier_step:
                     freeze_encoder(state.model, include_affine=getattr(cfg.train, "recovery_affine", False))
                     if getattr(cfg.model, "compile", False):
@@ -172,6 +175,8 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                         if scaler is not None:
                             loss = scaler.scale(loss)
                         loss.backward()
+                        if capture_batch and micro_step + 1 == accumulation:
+                            reconstruction_inputs = x.detach()
                         del x, y, logits, loss
                     if scaler is None:
                         break
@@ -228,7 +233,15 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                     t_log, n_log, loss_acc, wait_acc = time.time(), 0, 0.0, 0.0
                 for h in hooks:
                     if h.due(state.step):
-                        h.fn(state)
+                        if h is refreshing_prune:
+                            state.reconstruction_inputs = reconstruction_inputs
+                            try:
+                                h.fn(state)
+                            finally:
+                                del state.reconstruction_inputs
+                                del reconstruction_inputs
+                        else:
+                            h.fn(state)
                 if state.step >= end or state.stop:
                     break
                 t_wait = time.time()
