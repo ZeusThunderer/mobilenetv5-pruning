@@ -2985,6 +2985,22 @@ def test_fully_matched_split_can_try_lower_defrost_on_the_next_parent(policy, tm
     assert policy.pace_challenger(tmp_path, switched, pace, [], "curvature") is None
 
 
+def test_full_row_limited_cycle_can_qualify_fewer_returns_immediately(policy):
+    dose = {"target": 131000, "budget": .0084835303347286, "risk_cap": .0000256}
+    split = {"candidate_rate": 3.34e6, "saved_reference": True}
+    prior = {"dose": dose, "cut_cadence": 15, "budget_carry": True, "defrost_ratio": .3,
+             "comparison_complete": True, "row_cut_fraction": .005, "row_cut_fraction_max": .02,
+             "post_stop_split": split, "measured": {"cuts": 15, "min_count": 131000}}
+    state = {"cycle": 380, "net_removed": 1375500, "live_weights": 126050430, "deadline_policy": prior}
+    chosen, trial = policy.matched_split_lower_defrost(state, 3.35e6)
+    assert chosen == dose and trial["reference_cycles"] == [380] and trial["defrost_ratio"] == .25
+    assert trial["minimum_net"] == math.ceil(.98 * 1473750) and trial["minimum_arm_rate"] == pytest.approx(3.4068e6)
+    assert policy.matched_split_lower_defrost({**state, "net_removed": 1375499}, 3.35e6) is None
+    for changed in ({"saved_reference": False}, {"recovery_affine": True}, {"candidate_rate": 3.1e6}):
+        altered = {**state, "deadline_policy": {**prior, "post_stop_split": {**split, **changed}}}
+        assert policy.matched_split_lower_defrost(altered, 3.35e6) is None
+
+
 def test_frozen_first_mask_rate_uses_measured_calibration_for_the_next_cycle(policy, tmp_path):
     target, net = 131000, 1362400
     dose = {"target": target, "budget": .0084835303347286, "risk_cap": .0000256}

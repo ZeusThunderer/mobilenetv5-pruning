@@ -595,16 +595,22 @@ def matched_split_lower_defrost(state, required, switched_cut_seconds=None, *, c
     elif 0 < rate < math.inf and calibration_seconds:
         arm_seconds = state["net_removed"] * 3600 / rate
         rate = state["net_removed"] * 3600 / (arm_seconds + calibration_seconds)
-    ratio = LOWER_DEFROST[DEFROST]
     dose, cadence = policy["dose"], policy.get("cut_cadence", CADENCE)
-    if (cadence != SPLIT_CADENCE or not policy.get("budget_carry") or not policy.get("comparison_complete")
-            or policy.get("defrost_ratio", DEFROST) != DEFROST or not 0 < rate < 1.05 * required
+    incumbent = policy.get("defrost_ratio", DEFROST)
+    eligible = ((cadence, incumbent) == (SPLIT_CADENCE, DEFROST)
+                or ((cadence, incumbent) == (TRIMMED_SPLIT_CADENCE, TRIMMED_DEFROST)
+                    and policy.get("row_cut_fraction") and split.get("saved_reference") is True
+                    and not split.get("recovery_affine")))
+    if not eligible:
+        return None
+    ratio = LOWER_DEFROST[incumbent]
+    if (not policy.get("budget_carry") or not policy.get("comparison_complete") or not 0 < rate < 1.05 * required
             or measured.get("cuts") != cadence or measured.get("min_count") != dose["target"]
             or recently_rejected_defrost(state, ratio)):
         return None
     target = dose["target"]
     observed_net = state["net_removed"]
-    if observed_net != cadence * (target - round(DEFROST * target)):
+    if observed_net != cadence * (target - round(incumbent * target)):
         return None
     projected_net = cadence * (target - round(ratio * target))
     minimum_rate = max(required, 1.02 * rate)
@@ -829,7 +835,8 @@ def qualified_dose_retry(state, policy, chosen, plan):
         return None
     fields = {"active": None, "cut_cadence": CADENCE, "budget_carry": False, "defrost_ratio": DEFROST,
               "recovery_profile": "baseline", "gradient_cap": None, "bounded_drop_rate": None,
-              "bounded_label_smoothing": None, "recovery_smoothing_switch": None}
+              "bounded_label_smoothing": None, "recovery_smoothing_switch": None, "row_cut_fraction": None,
+              "row_cut_fraction_max": None}
     if any(previous.get(key, default) != policy.get(key, default) for key, default in fields.items()):
         return None
     return {"dose": prior, "method": previous["active"], "fallback_seconds": chosen["seconds"]}
