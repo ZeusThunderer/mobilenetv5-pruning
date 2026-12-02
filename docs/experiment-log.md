@@ -816,6 +816,21 @@ opening calibration on the same smoothing objective, carries the same
 per-cut target and signed allowance, and matches the no-cut control to
 the same smoothing change. The original holdout limits apply.
 
+The risk-tier candidate passed absolute recovery at update 3,250 with
+83.60% top-1 and CE 0.624240. A tensor scan verified 124,674,930 nonzeros
+and a compression of 2.37329×. All three paired top-1 gaps passed. The
+paired CE gaps were 0.008737, 0.009591 and 0.006533, so the candidate
+was not published. Two gaps also exceeded the same-mask continuation
+screen. C380 remains the accepted checkpoint. [Matched C381 receipt](/mnt/d/efficient-nn-runs/week_moving_production/cycle_381/fast_c381_deadline_bounded_continuous_ce_allocation_risk_pair.json)
+
+A single smoothed train-only calibration filled 131,000 at all three
+measured Adam caps and the 0.030 offer. The 10% wider tier spent
+0.02035888 and reduced estimated activation energy from 100.15 million
+to 4.40 million with the same 0.5% row limit. The comparison uses that
+opening mask and holds the 25% tier in reserve for later underfills.
+It switches from 0.1 smoothing to plain CE at update 1,000 like the
+accepted C380 recipe, with a matching no-cut control and the same gates.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

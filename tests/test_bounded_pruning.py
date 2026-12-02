@@ -1431,7 +1431,7 @@ def test_smoothed_allocation_is_qualified_against_the_frozen_parent_recipe(polic
     pack.write_bytes(b"matched")
     digest = hashlib.sha256(b"matched").hexdigest()
     tier = {"pack": str(pack), "count": 100, "target": 100, "signed_spend": .025, "budget": .03, "risk_cap": .001,
-            "exact_minimum": .022, "noise_floor": 1e-8, "activation_energy": 7., "sha256": digest}
+            "exact_minimum": .022, "noise_floor": 1e-8, "activation_energy": 7., "sha256": digest, "row_cut_fraction": .005}
     policy.record(probe / "complete.json", {"source": "parent", "deadline": deadline, "count": 1})
     policy.record(probe / "tiers.json", [tier])
     receipt = {"source": "parent", "target": 100, "budget": .03, "risk_cap": .001, "sha256": digest,
@@ -1441,7 +1441,17 @@ def test_smoothed_allocation_is_qualified_against_the_frozen_parent_recipe(polic
     plan = policy.smoothed_allocation_plan(tmp_path, work, state, settings, deadline)
     assert plan["dose"] == dose and plan["risk_backfill_caps"] == [.0011, .00125]
     assert plan["smoothing"] == .1 and plan["smoothing_switch"] == switch
-    policy.record(pack.with_suffix(".json"), {**receipt, "label_smoothing": 0.})
+    alternative = probe / "tier_02.pt"
+    alternative.write_bytes(b"lower energy")
+    alternative_digest = hashlib.sha256(b"lower energy").hexdigest()
+    wider = {**tier, "pack": str(alternative), "risk_cap": .0011, "activation_energy": .3, "sha256": alternative_digest}
+    policy.record(probe / "complete.json", {"source": "parent", "deadline": deadline, "count": 2})
+    policy.record(probe / "tiers.json", [tier, wider])
+    policy.record(alternative.with_suffix(".json"), {**receipt, "risk_cap": .0011, "sha256": alternative_digest})
+    plan = policy.smoothed_allocation_plan(tmp_path, work, state, settings, deadline)
+    assert plan["dose"]["risk_cap"] == .0011 and plan["risk_backfill_caps"] == [.00125]
+    policy.record(alternative.with_suffix(".json"), {**receipt, "risk_cap": .0011, "sha256": alternative_digest,
+                                                    "label_smoothing": 0.})
     assert policy.smoothed_allocation_plan(tmp_path, work, state, settings, deadline) is None
 
 

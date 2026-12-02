@@ -4568,7 +4568,12 @@ def smoothed_allocation_plan(root, work, state, settings, deadline):
                   and 0 <= row["activation_energy"] < math.inf]
     if not candidates:
         return None
-    tier = min(candidates, key=lambda row: (row["risk_cap"], row["activation_energy"]))
+    original = min(candidates, key=lambda row: (row["risk_cap"], row["activation_energy"]))
+    lower_energy = [row for row in candidates if row["risk_cap"] > original["risk_cap"]
+                    and row["activation_energy"] < .10 * original["activation_energy"]
+                    and row["signed_spend"] <= original["signed_spend"]
+                    and row["row_cut_fraction"] <= original["row_cut_fraction"]]
+    tier = min(lower_energy, key=lambda row: (row["risk_cap"], row["activation_energy"]), default=original)
     pack = Path(tier["pack"])
     if pack.parent != probe or not pack.is_file() or not pack.with_suffix(".json").is_file():
         return None
