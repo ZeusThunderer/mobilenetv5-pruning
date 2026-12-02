@@ -84,6 +84,8 @@ RECOVERED_ANCHOR_REFERENCE_RESULT = "bounded_split_recovered_anchor_reference_re
 PLAIN_CE_TRIAL_SECONDS = 3600
 PLAIN_CE_TRIAL_PLAN = "bounded_split_plain_ce.json"
 PLAIN_CE_TRIAL_RESULT = "bounded_split_plain_ce_result.json"
+PLAIN_CE_REFERENCE_PLAN = "bounded_split_plain_ce_reference.json"
+PLAIN_CE_REFERENCE_RESULT = "bounded_split_plain_ce_reference_result.json"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -1566,18 +1568,23 @@ def recovered_anchor_reference_evidence(root, work, state, deadline, reason, *, 
     if endpoint is None:
         return None
     arm, _ = endpoint
-    identity = {"source": state["checkpoint"], "anchor": trial["checkpoint"], "checkpoint": arm["checkpoint"],
+    return anchored_reference_plan(root, work, state, deadline, now, request, arm, directory, phase,
+                                   work / RECOVERED_ANCHOR_REFERENCE_PLAN, RECOVERED_ANCHOR_SECONDS)
+
+
+def anchored_reference_plan(root, work, state, deadline, now, request, arm, directory, phase, path, seconds):
+    identity = {"source": state["checkpoint"], "anchor": request["anchor_checkpoint"], "checkpoint": arm["checkpoint"],
                 "deadline": deadline, "end": arm["step"], "net": arm["net"]}
-    path = work / RECOVERED_ANCHOR_REFERENCE_PLAN
     if path.is_file():
         saved = read(path)
         return (arm, saved) if all(saved.get(key) == value for key, value in identity.items()) else None
-    estimate = full_reference_duration(work, state, recipe, arm["step"] - trial["step"])
+    timing_recipe = {**read(work / "bounded_settings.json"), "recovery_profile": "early"}
+    estimate = full_reference_duration(work, state, timing_recipe, arm["step"] - request["anchor_step"])
     arm_seconds = arm["finished_at"] - read(directory / "phase_clock.json")["wall_start"]
-    if estimate is None or not 0 < arm_seconds <= RECOVERED_ANCHOR_SECONDS:
+    if estimate is None or not 0 < arm_seconds <= seconds:
         return None
-    occupied_left = RECOVERED_ANCHOR_SECONDS - (read(root / "compute.json")["occupied_seconds"] - phase["occupied_seconds"])
-    required = max(request["minimum_arm_rate"], (state["live_weights"] - recipe["prunable_weights"] // 20)
+    occupied_left = seconds - (read(root / "compute.json")["occupied_seconds"] - phase["occupied_seconds"])
+    required = max(request["minimum_arm_rate"], (state["live_weights"] - timing_recipe["prunable_weights"] // 20)
                    * 3600 / (deadline - now))
     allowance = saved_reference_allowance(net=arm["net"], required=required, reference_seconds=estimate,
                                           occupied_left=occupied_left, remaining=deadline - now)
@@ -1639,13 +1646,13 @@ def run_recovered_anchor_split(root, work, state, settings, compute, cycle_clock
                                    calibration_source=anchor["checkpoint"])
 
 
-def plain_ce_trial_plan(root, work, state, deadline, reason, *, now=None):
+def plain_ce_trial_plan(root, work, state, deadline, reason, *, now=None, allow_terminal=False):
     """Try train-only CE gradients aligned with the holdout objective after failed recovery."""
     failures = {"Recovered-anchor split failed: absolute holdout", "Recovered-anchor split failed: matched holdout",
                 "Saved recovered-anchor reference failed: matched holdout"}
     now = time.time() if now is None else now
     if (reason not in failures or deadline is None or deadline - now < PLAIN_CE_TRIAL_SECONDS + CHECKPOINT_GRACE_SECONDS
-            or (work / "accepted.json").is_file() or (work / PLAIN_CE_TRIAL_RESULT).is_file()
+            or (work / "accepted.json").is_file() or ((work / PLAIN_CE_TRIAL_RESULT).is_file() and not allow_terminal)
             or "bounded_label_smoothing" in state.get("deadline_policy", {})):
         return None
     request = read(work / RECOVERED_ANCHOR_PLAN)
@@ -1678,11 +1685,39 @@ def plain_ce_trial_plan(root, work, state, deadline, reason, *, now=None):
     return {**request, **schedule, "bounded_label_smoothing": 0., "failed_anchor_recovery": reason}
 
 
+def plain_ce_reference_evidence(root, work, state, deadline, reason, *, now=None):
+    now = time.time() if now is None else now
+    if (reason != "Plain-CE split failed: throughput" or deadline is None or now >= deadline
+            or (work / "accepted.json").is_file() or (work / PLAIN_CE_REFERENCE_RESULT).is_file()):
+        return None
+    request, result = read(work / PLAIN_CE_TRIAL_PLAN), read(work / PLAIN_CE_TRIAL_RESULT)
+    if ((result["source"], result["anchor"], result["reason"]) != (
+            state["checkpoint"], request["anchor_checkpoint"], reason)
+            or plain_ce_trial_plan(root, work, state, deadline, request["failed_anchor_recovery"], now=now,
+                                   allow_terminal=True) != request):
+        return None
+    trial = {**state, "checkpoint": request["anchor_checkpoint"], "step": request["anchor_step"]}
+    recipe = {**read(work / "bounded_settings.json"), "recovery_profile": "early",
+              "bounded_label_smoothing": request["bounded_label_smoothing"]}
+    directory = work / "bounded_split_plain_ce_curvature"
+    pruning_config = str((Path(state["checkpoint"]).parent.parent / "config.json").resolve())
+    endpoint = verified_full_split_endpoint(root, trial, directory, request, recipe, pruning_config=pruning_config)
+    if endpoint is None:
+        return None
+    arm, _ = endpoint
+    return anchored_reference_plan(root, work, state, deadline, now, request, arm, directory, read(directory / "phase_clock.json"),
+                                   work / PLAIN_CE_REFERENCE_PLAN, PLAIN_CE_TRIAL_SECONDS)
+
+
 def run_plain_ce_trial(root, work, state, settings, compute, cycle_clock, request):
     result_path = work / PLAIN_CE_TRIAL_RESULT
+    saved = None
     if result_path.exists():
-        raise QualityStop(read(result_path)["reason"])
-    if plain_ce_trial_plan(root, work, state, compute.deadline, request["failed_anchor_recovery"]) != request:
+        reason = read(result_path)["reason"]
+        saved = plain_ce_reference_evidence(root, work, state, compute.deadline, reason)
+        if saved is None:
+            raise QualityStop(reason)
+    elif plain_ce_trial_plan(root, work, state, compute.deadline, request["failed_anchor_recovery"]) != request:
         raise QualityStop("Saved plain-CE comparison differs from the verified source and failed recovery")
     anchor = {**state, "checkpoint": request["anchor_checkpoint"], "step": request["anchor_step"]}
     recipe = {**settings, "cut_cadence": request["cut_cadence"], "defrost_ratio": state["deadline_policy"].get("defrost_ratio", DEFROST),
@@ -1691,17 +1726,26 @@ def run_plain_ce_trial(root, work, state, settings, compute, cycle_clock, reques
               "stop_infeasible_recovery": request.get("stop_infeasible_recovery", False)}
     directory = work / "bounded_split_plain_ce_curvature"
     pruning_config = Path(state["checkpoint"]).parent.parent / "config.json"
+    publication = {"calibration_source": anchor["checkpoint"]}
     try:
-        arm, rate = run_full_split_trial(root, work, anchor, recipe, compute, request, directory, PLAIN_CE_TRIAL_SECONDS,
-                                        pruning_config=pruning_config)
+        if saved is None:
+            arm, rate = run_full_split_trial(root, work, anchor, recipe, compute, request, directory, PLAIN_CE_TRIAL_SECONDS,
+                                            pruning_config=pruning_config)
+        else:
+            arm, plan = saved
+            rate = match_saved_full_split(root, work, anchor, recipe, compute, arm, plan, path=work / PLAIN_CE_REFERENCE_PLAN,
+                                         phase=read(directory / "phase_clock.json"), seconds=PLAIN_CE_TRIAL_SECONDS)
+            publication["saved_reference"] = True
     except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
         if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
             raise
-        message = f"Plain-CE split failed: {exc}"
+        if saved is not None:
+            result_path = work / PLAIN_CE_REFERENCE_RESULT
+        comparison = "Saved plain-CE reference" if saved is not None else "Plain-CE split"
+        message = f"{comparison} failed: {exc}"
         record(result_path, {"source": state["checkpoint"], "anchor": anchor["checkpoint"], "reason": message})
         raise QualityStop(message) from exc
-    return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock, request, arm, rate,
-                                   calibration_source=anchor["checkpoint"])
+    return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock, request, arm, rate, **publication)
 
 
 def run_post_stop_split(root, work, state, settings, compute, cycle_clock, request):

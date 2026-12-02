@@ -1043,12 +1043,13 @@ def test_plain_ce_trial_keeps_the_same_dose_and_anchor_after_verified_quality_fa
     directory.mkdir(parents=True)
     now = time.time()
     deadline = now + 38 * 3600
-    state = {"checkpoint": str(root / "parent/ckpt/step_01002750"), "step": 1002750, "cycle": 379, "deadline_policy": {}}
+    state = {"checkpoint": str(root / "parent/ckpt/step_01002750"), "step": 1002750, "cycle": 379,
+             "live_weights": 127425930, "deadline_policy": {}}
     anchor = str(root / "fixed/ckpt/step_01005250")
-    settings = {"training_lr": 1.5e-5, "extension_lr": 7.5e-6}
+    settings = {"training_lr": 1.5e-5, "extension_lr": 7.5e-6, "prunable_weights": 295889472}
     dose = {"budget": .0084835303, "target": 131000, "risk_cap": .0000256}
     request = {"anchor_checkpoint": anchor, "anchor_step": 1005250, "cycle": 380, "failed_dropout": "quality",
-               "dose": dose, "cut_cadence": 16, "control_end": 1008250, "budget_carry": True}
+               "dose": dose, "cut_cadence": 16, "control_end": 1008250, "budget_carry": True, "minimum_arm_rate": 2.82e6}
     reason = "Recovered-anchor split failed: absolute holdout"
     policy.record(work / policy.RECOVERED_ANCHOR_PLAN, request)
     policy.record(work / policy.RECOVERED_ANCHOR_REPAIR, {"source": state["checkpoint"]})
@@ -1071,6 +1072,33 @@ def test_plain_ce_trial_keeps_the_same_dose_and_anchor_after_verified_quality_fa
     assert recipe["bounded_label_smoothing"] == 0. and recipe["recovery_ceiling_updates"] == 3000
     policy.record(directory / "arm.json", {**arm, "budget_per_cut": dose["budget"] / 2})
     assert policy.plain_ce_trial_plan(root, work, state, deadline, reason, now=now) is None
+    policy.record(directory / "arm.json", arm)
+
+    plain_dir = work / "bounded_split_plain_ce_curvature"
+    plain_dir.mkdir()
+    policy.record(work / policy.PLAIN_CE_TRIAL_PLAN, plan)
+    stop = "Plain-CE split failed: throughput"
+    policy.record(work / policy.PLAIN_CE_TRIAL_RESULT, {"source": state["checkpoint"], "anchor": anchor, "reason": stop})
+    policy.record(plain_dir / "phase_clock.json", {"wall_start": now - 1750, "occupied_seconds": 200})
+    policy.record(root / "compute.json", {"occupied_seconds": 1950})
+    saved = {"checkpoint": "passing cut", "step": 1008250, "net": 1362400, "finished_at": now}
+    monkeypatch.setattr(policy, "verified_full_split_endpoint", lambda *args, **kwargs: (saved, {}))
+    monkeypatch.setattr(policy, "full_reference_duration", lambda work, state, recipe, updates: 1550 if updates == 3000 else None)
+    _, remaining = policy.plain_ce_reference_evidence(root, work, state, deadline, stop, now=now)
+    assert 1550 < remaining["allowance"] < 1750
+
+    def match(root, work, reference, recipe, compute, arm, saved, *, path, phase, seconds):
+        assert reference["checkpoint"] == anchor and recipe["bounded_label_smoothing"] == 0.
+        assert path.name == policy.PLAIN_CE_REFERENCE_PLAN and phase["occupied_seconds"] == 200
+        return 2.8e6
+
+    monkeypatch.setattr(policy, "match_saved_full_split", match)
+    monkeypatch.setattr(policy, "run_full_split_trial", lambda *args, **kwargs: pytest.fail("The cut is already saved"))
+    published_parent, recipe, metadata = policy.run_plain_ce_trial(
+        root, work, state, settings, SimpleNamespace(deadline=deadline), None, plan,
+    )
+    assert published_parent == state and metadata == {"calibration_source": anchor, "saved_reference": True}
+    assert policy.plain_ce_reference_evidence(root, work, state, deadline, "Plain-CE split failed: absolute holdout", now=now) is None
 
 
 def test_reduced_dropout_uses_its_own_control_identity(policy):
