@@ -30,6 +30,17 @@ def test_pace_counts_idle_and_requires_two_distinct_passing_windows(policy):
     assert not policy.pace(rows, 20000, 100 * 3600)["sustained"]
 
 
+def test_sustained_pace_counts_qualified_block_and_curvature_cycles(policy):
+    rows = observations(12)
+    for row in rows[:6]:
+        row["deadline_policy"] = {"bounded": True, "active": "block"}
+    for row in rows[6:]:
+        row["deadline_policy"] = {"bounded": True, "active": "curvature"}
+    review = policy.pace(rows, 20000, 100 * 3600)
+    assert all(window["on_pace"] for window in review["six"])
+    assert review["sustained"]
+
+
 def test_only_full_pool_budget_shortfall_raises_the_signed_budget(policy):
     assert policy.next_budget(.006, [{"pos_limit": "pool"}]) == .006
     assert policy.next_budget(.006, [{"pos_limit": "target"}]) == .006

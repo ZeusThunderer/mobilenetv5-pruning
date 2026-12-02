@@ -79,7 +79,7 @@ def test_packed_read_drops_page_cache(packed, monkeypatch):
         assert off % pk.PAGE == 0 and n % pk.PAGE == 0 and off <= o and o + length <= off + n
 
 
-def test_memmap_drop_cache_rereads_same_data(tmp_path):
+def test_memmap_cache_policy_preserves_images_and_labels(tmp_path):
     import numpy as np
 
     from sparsify.data.memmap import MemmapImages, paths
@@ -87,7 +87,12 @@ def test_memmap_drop_cache_rereads_same_data(tmp_path):
     img, lab = paths(tmp_path, "x", 8, 1.0)
     np.random.default_rng(0).integers(0, 255, (10, 8, 8, 3), dtype=np.uint8).tofile(img)
     np.save(lab, np.arange(10))
-    mm = MemmapImages(tmp_path, "x", 8, 1.0, drop_cache=True)
-    a = torch.cat([x for x, _ in mm.batches(4, device="cpu")])
-    b = torch.cat([x for x, _ in mm.batches(4, device="cpu")])  # after release: pages re-read from the file
-    assert torch.equal(a, b) and a.shape == (10, 3, 8, 8)
+    cold = MemmapImages(tmp_path, "x", 8, 1.0, drop_cache=True)
+    cached = MemmapImages(tmp_path, "x", 8, 1.0)
+    expected = list(cold.batches(4, device="cpu"))
+    for reader in (cold, cached, cached):
+        batches = list(reader.batches(4, device="cpu"))
+        assert sum(len(y) for _, y in batches) == 10
+        for (images, labels), (reference_images, reference_labels) in zip(batches, expected, strict=True):
+            assert torch.equal(images, reference_images)
+            assert torch.equal(labels, reference_labels)

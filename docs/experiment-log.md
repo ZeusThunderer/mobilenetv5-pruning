@@ -200,6 +200,23 @@ cycle 377 at the qualified curvature dose. The one-restore trial is requested fo
 and requires a second on-pace routine acceptance at cycle 377.
 [Cycle 376 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_376/accepted.json) · [Cycle 377 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_377/bounded_plan.json)
 
+A CPU sample of 3,681,664 positions used cycle 376's saved 69-step gradient and the next
+calibration's activation diagonals. At about 65.7M free live weights after random thinning,
+the signed budget could buy an estimated 190,800 cuts under the current finite risk cap.
+Widening the anchor blocks from 64 to 128 inputs raised that estimate to 191,920. A 25% higher
+risk cap at width 64 raised it to 253,600 at the same signed budget. Near 13.1M free live weights
+the corresponding estimates were 72,240, 75,920 and 100,240. The sample holds the gradient fixed
+and estimates affordability. Recovery and holdout quality under these changes remain unmeasured.
+[Signed affordability sample](../runs/diag/goal48_c376_signed_frontier.json)
+
+Cycle 377's +750 holdout took 103.61 seconds, compared with a 15.63-second warm median over
+67 routine and accepted-arm evaluations following initialization. A low-priority sequential CPU
+read of the 1.4 GiB holdout file took 103.02 seconds and populated the file cache. A concurrent
+read preceded the +1,000 holdout and coincided with increased training-loader wait, so no more
+live prewarming was attempted. The trainer now retains reclaimable file-cache pages for holdout
+evaluations at intervals up to 250 steps. Verified inputs include the same image and label bytes
+in the same batch order across both cache policies. The first production measurement is pending.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

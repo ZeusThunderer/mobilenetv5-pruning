@@ -253,7 +253,14 @@ def test_moving_recovery_recipe_and_fixed_prefix_gate_through_trainer_resume(tmp
     monkeypatch.setattr(trainer, "build_state", cpu_state)
     monkeypatch.setattr(trainer, "train_loader", sample_loader)
     monkeypatch.setattr(trainer, "paths", lambda *_: [tmp_path])
-    monkeypatch.setattr(trainer, "MemmapImages", lambda *_args, **_kwargs: UnusedHoldout())
+    holdout_drop_cache = []
+
+    def memmap(_root, split, _size, _crop, *, drop_cache):
+        assert split == "holdout"
+        holdout_drop_cache.append(drop_cache)
+        return UnusedHoldout()
+
+    monkeypatch.setattr(trainer, "MemmapImages", memmap)
     monkeypatch.setattr(trainer, "Logger", lambda folder: Logger(folder, tensorboard=False))
     monkeypatch.setattr(hooks, "evaluate", lambda *_: {
         "top1": 0.84, "top5": 0.96, "loss": 0.68 if state.step >= start + 1250 else 0.695,
@@ -284,6 +291,7 @@ def test_moving_recovery_recipe_and_fixed_prefix_gate_through_trainer_resume(tmp
         moving_defrost_ratio=0.35, max_rms_wdw=0.5, rms_backfill_cap=0.8,
     )
     assert len(launches) == 1
+    assert holdout_drop_cache == [False]
     assert source / "collector.pt" not in collector_loads
     assert moving.name == f"step_{start + 1750:08d}"
     moving_run = campaign.RUNS / "moving"

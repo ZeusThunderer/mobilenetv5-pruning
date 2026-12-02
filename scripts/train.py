@@ -28,6 +28,7 @@ from sparsify.train.evaluate import autotune_headroom
 from sparsify.train.hooks import standard_hooks
 from sparsify.train.log import Logger
 from sparsify.train.loop import Hook, train
+from sparsify.train.recovery import RECOVERY_INTERVAL
 from sparsify.train.state import aug_cfg, build_state
 
 
@@ -306,7 +307,9 @@ def main() -> None:
         if not paths(cfg.data.root, split, cfg.aug.img_size, cfg.aug.eval_crop_pct)[0].exists():
             print(f"warning: no {split} memmap at crop {cfg.aug.eval_crop_pct} (scripts/predecode.py); skipped")
             continue
-        mm = MemmapImages(cfg.data.root, split, cfg.aug.img_size, cfg.aug.eval_crop_pct, drop_cache=True)
+        # Frequent safety checks reuse these file-backed, reclaimable pages.
+        frequent_holdout = split == "holdout" and 0 < cfg.train.eval_every <= RECOVERY_INTERVAL
+        mm = MemmapImages(cfg.data.root, split, cfg.aug.img_size, cfg.aug.eval_crop_pct, drop_cache=not frequent_holdout)
         evals[split] = lambda mm=mm: mm.batches(cfg.data.eval_batch_size, str(state.device))
     hooks = standard_hooks(state, logger, run_dir, evals, start=start)
     before_step = schedule.apply_due if schedule is not None else None

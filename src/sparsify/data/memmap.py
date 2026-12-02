@@ -17,9 +17,10 @@ def paths(root: str | Path, split: str, size: int, crop_pct: float) -> tuple[Pat
 
 
 class MemmapImages:
-    """`drop_cache=True` releases the pages after every full pass (`batches`): a training run evaluates every
-    ~15 min, and keeping holdout + train10pc resident costs ~2.9 GB of WSL RAM for a ~1 s re-read per split.
-    Keep the default (cached) for diagnostics that loop over the split many times in a row."""
+    """With `drop_cache=True`, release file-cache pages at the end of each batch iterator.
+
+    The default leaves those pages available for repeated evaluations and for OS memory reclamation.
+    """
 
     def __init__(self, root: str | Path, split: str, size: int = 224, crop_pct: float = 1.0,
                  drop_cache: bool = False):

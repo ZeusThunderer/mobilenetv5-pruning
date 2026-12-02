@@ -31,6 +31,8 @@ from pruning_compute import DeadlineReached, charged_since, meter_stamp
 from pruning_pilot import complete_checkpoint, holdout
 from pruning_profile_study import matched_window
 
+from sparsify.pruning.reconstruction import BLOCK_METHODS
+
 RATIOS = (1 / 32, 1 / 16, 1 / 8)
 CADENCE = 8
 DEFROST = .35
@@ -86,8 +88,8 @@ def window(rows, length, total, deadline):
 
 def pace(rows, total, deadline):
     first, second = window(rows[:-6], 6, total, deadline), window(rows, 6, total, deadline)
-    adaptive = all(r.get("deadline_policy", {}).get("active") in ("positive", "mixed", "direct", "compensated")
-                   for r in rows[-12:])
+    adaptive_methods = ("positive", "mixed", "direct", "compensated", *BLOCK_METHODS)
+    adaptive = all(r.get("deadline_policy", {}).get("active") in adaptive_methods for r in rows[-12:])
     return {"three": window(rows, 3, total, deadline), "six": [first, second],
             "sustained": bool(first and second and adaptive and first["on_pace"] and second["on_pace"])}
 
