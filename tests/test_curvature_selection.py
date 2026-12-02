@@ -107,6 +107,27 @@ def test_spend_margin_respects_earned_prefix_and_individual_cap(slot, spent, exp
     assert stats["pos_carry_min_spend"] == 3. / 1024
 
 
+def test_live_residual_ranking_keeps_count_and_limits_the_offer_to_two_percent_above_minimum():
+    score = torch.tensor([1., 1., 1.01, 1.03, 1.06]) / 1024
+    energy = torch.tensor([10., 8., 2., 1., 0.])
+    stats = {}
+    chosen = curvature_selection.ranked_signed_prefix(
+        score, energy, 2, 4.5 / 1024, stats=stats, budget_window=(2, 0.),
+        minimize_signed_spend=True, use_carried_slack=True,
+    )
+    assert set(chosen.tolist()) == {2, 3}
+    assert stats["pos_selection_cap"] == 2.04 / 1024
+    assert stats["budget_pos"] == .60 * 4.5 / 1024
+    assert score[chosen].sum(dtype=torch.float64).item() <= stats["pos_selection_cap"]
+    clipped = {}
+    chosen = curvature_selection.ranked_signed_prefix(
+        score, energy, 2, 1.51 / 1024, stats=clipped, budget_window=(2, 1.015 / 1024),
+        minimize_signed_spend=True, use_carried_slack=True,
+    )
+    assert set(chosen.tolist()) == {0, 1}
+    assert clipped["pos_selection_cap"] == pytest.approx(2.005 / 1024)
+
+
 @pytest.mark.parametrize("margin", [-1., float("nan"), float("inf"), True, .01])
 def test_invalid_spend_margin_is_rejected(margin):
     with pytest.raises(ValueError, match="signed spend margin"):
@@ -221,7 +242,7 @@ def test_activation_residual_ranking_changes_the_full_cut_within_the_same_signed
     state = SimpleNamespace(
         halt=HaltWeights([parameter]), optimizer=optimizer, pruner=SignedPruner(.025),
         collector=SimpleNamespace(grads=[.01 / parameter.detach()]),
-        prunables=[SimpleNamespace(name="head", param=parameter)],
+        prunables=[SimpleNamespace(name="head", group="head", param=parameter)],
     )
     gram = torch.zeros(1, reconstruction.BLOCK, reconstruction.BLOCK)
     gram[0, :4, :4] = torch.eye(4)
@@ -233,6 +254,24 @@ def test_activation_residual_ranking_changes_the_full_cut_within_the_same_signed
     assert residual["pos_n"] == baseline["pos_n"] == 2
     assert residual["budget_pos"] == baseline["budget_pos"]
     assert residual["pos_sum"] <= residual["budget_pos"]
+
+    state.step = 64
+    state.cfg = SimpleNamespace(prune=SimpleNamespace(
+        bounded_method="curvature", bounded_risk_cap=1., adaptive_cut_target=2, bounded_budget_carry=True,
+        every=64, minimize_signed_spend=True, signed_spend_margin=.001, first_cut_only_spend_margin=True,
+        live_activation_residual=True,
+    ))
+    state.collector.steps = 64
+    state.channel_pairs = {"head": gram}
+    state.removed_since_defrost = 0
+    state.pruner.history.append({"step": 0, "pos_sum": .02})
+    updates = []
+    prune_hook(SimpleNamespace(log=lambda step, kind, **stats: updates.append(stats)), start=0)(state)
+    stats = updates[0]
+    assert state.halt.n_pruned() == 2 and state.removed_since_defrost == 2
+    assert torch.equal(state.halt.masks[0], torch.tensor([[True, True, False, False]]))
+    assert stats["pos_selection_energy_penalty"] <= stats["pos_minimum_energy_penalty"]
+    assert stats["pos_sum"] <= stats["pos_selection_cap"] <= stats["budget_pos"]
 
 
 def test_current_activations_improve_the_survivor_fit_without_mutating_the_parent():

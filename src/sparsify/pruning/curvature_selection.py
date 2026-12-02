@@ -83,9 +83,14 @@ def budget_with_carry(nominal, slot, spent, minimum_spend, *, multiplier=1.5, si
     return min(carried_budget_cap(nominal, slot, spent, multiplier=multiplier), offer)
 
 
+def live_reconstruction_spend_cap(offer, minimum_spend):
+    return min(offer, 1.02 * minimum_spend)
+
+
 @torch.no_grad()
 def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget_window=None, carry_multiplier=1.5,
-                         minimize_signed_spend=False, signed_spend_margin=0., maximize_agreement: torch.Tensor | None = None):
+                         minimize_signed_spend=False, signed_spend_margin=0., maximize_agreement: torch.Tensor | None = None,
+                         use_carried_slack=False):
     """Return unique indices of at most target cost-positive pruning candidates.
 
     Spend is measured in the original signed-score units and accumulated in
@@ -104,6 +109,8 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
     minimum plus that margin, within the original signed budget ceilings.
     A boolean ``maximize_agreement`` vector in that mode prioritizes the most
     agreeing candidates, then the least signed spend at that count.
+    ``use_carried_slack`` caps the ranking at 2% over the exact local minimum,
+    inside the already available carried offer.
 
     When supplied, ``stats`` receives exact minimum signed costs for the full
     target and half target in this candidate pool. Missing capacity is ``None``.
@@ -113,6 +120,10 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
         raise ValueError("Expected matching compact FP32 scores and floating-point curvatures")
     if type(target) is not int or target < 0 or not math.isfinite(budget) or budget < 0:
         raise ValueError("Target and signed budget must be finite and nonnegative")
+    if type(use_carried_slack) is not bool or use_carried_slack and (
+        budget_window is None or not minimize_signed_spend or signed_spend_margin
+    ):
+        raise ValueError("Live ranking requires a minimum-spend carried window")
     if (type(signed_spend_margin) not in (int, float) or not 0 <= signed_spend_margin < math.inf
             or signed_spend_margin and not minimize_signed_spend):
         raise ValueError("A positive signed spend margin requires minimum signed spend mode")
@@ -156,6 +167,9 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
             raise ValueError("Invalid signed budget carry")
         stats["budget_pos"] = budget
         stats["pos_carry_min_spend"] = cheapest_spend
+        if use_carried_slack:
+            budget = live_reconstruction_spend_cap(budget, cheapest_spend)
+            stats["pos_selection_cap"] = budget
     elif signed_spend_margin:
         budget = min(budget, cheapest_spend + signed_spend_margin)
     if signed_spend_margin and stats is not None:
@@ -180,7 +194,7 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
 
     if minimize_signed_spend:
         cheapest = _smallest(cost, count, curvature)
-        if not signed_spend_margin:
+        if not signed_spend_margin and not use_carried_slack:
             return cheapest
 
     risk = curvature.double()
@@ -192,25 +206,29 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
     proposal = _smallest(risk, count, cost)
     rejected_spend, rejected_curvature = _totals(cost, risk, proposal)
     if rejected_spend <= budget:
-        return proposal
-
-    for _ in range(16):
-        # Both endpoints minimize a penalized ranking. Their intersection
-        # either reveals a new supported ranking or closes the bracket.
-        spend_gap = rejected_spend - best_spend
-        curvature_gap = best_curvature - rejected_curvature
-        if spend_gap <= 0 or curvature_gap <= 0:
-            break
-        penalty = curvature_gap / spend_gap
-        proposal = _smallest(risk.add(cost, alpha=penalty), count, cost)
-        spend, total_curvature = _totals(cost, risk, proposal)
-        if spend <= budget:
-            if (total_curvature, spend) >= (best_curvature, best_spend):
+        best = proposal
+    else:
+        for _ in range(16):
+            # Both endpoints minimize a penalized ranking. Their intersection
+            # either reveals a new supported ranking or closes the bracket.
+            spend_gap = rejected_spend - best_spend
+            curvature_gap = best_curvature - rejected_curvature
+            if spend_gap <= 0 or curvature_gap <= 0:
                 break
-            best, best_spend, best_curvature = proposal, spend, total_curvature
-        else:
-            if spend >= rejected_spend:
-                break
-            rejected_spend, rejected_curvature = spend, total_curvature
-
+            penalty = curvature_gap / spend_gap
+            proposal = _smallest(risk.add(cost, alpha=penalty), count, cost)
+            spend, total_curvature = _totals(cost, risk, proposal)
+            if spend <= budget:
+                if (total_curvature, spend) >= (best_curvature, best_spend):
+                    break
+                best, best_spend, best_curvature = proposal, spend, total_curvature
+            else:
+                if spend >= rejected_spend:
+                    break
+                rejected_spend, rejected_curvature = spend, total_curvature
+    if use_carried_slack:
+        minimum_penalty, selected_penalty = torch.stack(
+            (curvature[cheapest].sum(dtype=torch.float64), curvature[best].sum(dtype=torch.float64)),
+        ).tolist()
+        stats.update(pos_minimum_energy_penalty=minimum_penalty, pos_selection_energy_penalty=selected_penalty)
     return best

@@ -702,6 +702,14 @@ def ensure_training(
             raise ValueError("Local compensation requires projected reconstruction")
         if localize_compensation:
             options["prune.localize_compensation"] = True
+        live_activation = bounded_cut.get("live_activation_residual", False)
+        if type(live_activation) is not bool or live_activation and (
+            bounded_cut["method"] != "curvature" or not minimum_spend or not first_cut_only
+            or not bounded_cut.get("activation_residual") or not bounded_cut.get("budget_carry")
+        ):
+            raise ValueError("Live activation ranking requires the first-cut ranking and minimum-spend budget carry")
+        if live_activation:
+            options["prune.live_activation_residual"] = True
         repair_recent_defrost = bounded_cut.get("repair_recent_defrost", False)
         if type(repair_recent_defrost) is not bool or repair_recent_defrost and bounded_cut["method"] != "curvature":
             raise ValueError("Recent-victim defrost requires bounded curvature")
@@ -781,6 +789,7 @@ def ensure_training(
                 "prune.limit_compensation": None,
                 "prune.project_compensation": None,
                 "prune.localize_compensation": None,
+                "prune.live_activation_residual": None,
                 "defrost.repair_recent": None,
                 "optim.clip_grad_before_collect": False,
                 **options,

@@ -124,9 +124,14 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
                            emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.,
                            panel_agreement=None, prefer_agreeing_panels=False, maximize_agreeing_panels=False,
                            activation_residual=False):
-    from .curvature_selection import budget_with_carry, ranked_signed_prefix
+    from .curvature_selection import (
+        budget_with_carry,
+        live_reconstruction_spend_cap,
+        ranked_signed_prefix,
+    )
 
     pruner, halt = state.pruner, state.halt
+    use_carried_slack = activation_residual and budget_window is not None
     betas = {id(p): g["betas"][1] for g in state.optimizer.param_groups for p in g["params"]}
     candidates = []
     for i, item in enumerate(state.prunables):
@@ -197,6 +202,8 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
             stats.update(budget_pos=budget_with_carry(pruner.budget_pos, slot, spent, 0., multiplier=carry_multiplier,
                                                       signed_spend_margin=signed_spend_margin),
                          pos_carry_min_spend=0.)
+            if use_carried_slack:
+                stats["pos_selection_cap"] = live_reconstruction_spend_cap(stats["budget_pos"], 0.)
         if signed_spend_margin:
             stats["signed_spend_margin"] = signed_spend_margin
         return {}, stats
@@ -206,7 +213,7 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
     chosen = ranked_signed_prefix(score, penalty, count, pruner.budget_pos, stats=stats,
                                   budget_window=budget_window, carry_multiplier=carry_multiplier,
                                   minimize_signed_spend=minimize_signed_spend, signed_spend_margin=signed_spend_margin,
-                                  maximize_agreement=maximize).sort().values
+                                  maximize_agreement=maximize, use_carried_slack=use_carried_slack).sort().values
     if not chosen.numel():
         return {}, {**stats, "pos_limit": "budget"}
     offsets = torch.as_tensor(sizes, device=score.device).cumsum(0)
@@ -257,9 +264,10 @@ def select_edits(state, layout, target, risk_cap, *, block=False, curvature=Fals
     if type(maximize_agreeing_panels) is not bool or maximize_agreeing_panels and not prefer_agreeing_panels:
         raise ValueError("Maximum panel agreement requires training gradient panels")
     if type(activation_residual) is not bool or activation_residual and (
-        not curvature or not signed_spend_margin or panel_agreement is not None or budget_window is not None
+        not curvature or not minimize_signed_spend or panel_agreement is not None
+        or (budget_window is None) != bool(signed_spend_margin)
     ):
-        raise ValueError("Activation residual ranking requires a frozen curvature cut with signed budget room")
+        raise ValueError("Activation ranking requires minimum-spend curvature with a frozen margin or carried budget")
     if curvature:
         if not block:
             raise ValueError("Curvature ranking requires block activation statistics")

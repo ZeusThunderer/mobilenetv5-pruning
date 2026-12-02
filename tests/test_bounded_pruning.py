@@ -1284,6 +1284,17 @@ def test_activation_preflight_requires_a_full_dose_and_measured_energy_savings(p
         policy.compare_activation_energy(tmp_path, candidate, baseline, 100)
 
 
+def test_live_activation_spend_replay_preserves_the_original_offer_and_full_cut(policy):
+    nominal = .0084835303347286
+    first = .00742108156834842
+    later_minimum = .0044027359319
+    cuts = [{"pos_sum": first}, {"pos_min_target_spend": later_minimum}]
+    replayed = policy.live_activation_spend_replay(cuts, nominal, max_multiplier=2.)
+    assert replayed == pytest.approx(first + 1.02 * later_minimum)
+    cuts.append({"pos_min_target_spend": .02, "pos_carry_multiplier": 2.})
+    assert policy.live_activation_spend_replay(cuts, nominal, max_multiplier=2.) is None
+
+
 def test_maximum_panel_retry_uses_the_minimum_path_headroom_only_on_the_first_cut(policy, tmp_path, monkeypatch):
     reason = policy.ROW_PANEL_SCREEN_FAILURE
     state = {"checkpoint": "accepted"}

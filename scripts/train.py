@@ -144,6 +144,11 @@ def verified_bounded_pack(state, source, path, digest):
         raise ValueError("Reconstruction calibration has a different training gradient panel ranking")
     if pack.get("maximize_agreeing_panels", False) != getattr(prune, "maximize_agreeing_panels", False):
         raise ValueError("Reconstruction calibration has a different maximum panel agreement setting")
+    if getattr(prune, "live_activation_residual", False) and (
+        not pack.get("activation_residual") or not getattr(prune, "bounded_budget_carry", False)
+        or not getattr(prune, "first_cut_only_spend_margin", False)
+    ):
+        raise ValueError("Live activation ranking requires the frozen first-cut method and carried budget")
     if pack.get("prefer_agreeing_panels"):
         stats = pack["stats"]
         if (not margin or stats.get("prefer_agreeing_panels") is not True
@@ -246,7 +251,7 @@ def main() -> None:
                     "bounded_budget_carry", "bounded_budget_carry_multiplier", "row_cut_fraction", "row_cut_fraction_max",
                     "emphasize_signed_strength", "refresh_reconstruction", "limit_compensation", "project_compensation",
                     "localize_compensation", "minimize_signed_spend", "signed_spend_margin", "prefer_agreeing_panels",
-                    "first_cut_only_spend_margin", "maximize_agreeing_panels", "loaded_pruning_config"):
+                    "first_cut_only_spend_margin", "maximize_agreeing_panels", "live_activation_residual", "loaded_pruning_config"):
             if previous_config.get("prune", {}).get(key) != getattr(cfg.prune, key, None):
                 raise ValueError(f"Bounded pruning {key} changed on resume")
         if pack_path:

@@ -50,7 +50,10 @@ from pruning_deadline import (
 from pruning_pilot import complete_checkpoint, holdout, recovered
 from pruning_profile_study import matched_window
 
-from sparsify.pruning.curvature_selection import budget_with_carry
+from sparsify.pruning.curvature_selection import (
+    budget_with_carry,
+    live_reconstruction_spend_cap,
+)
 from sparsify.pruning.reconstruction import BLOCK_METHODS
 from sparsify.train.recovery import (
     RECOVERY_INTERVAL,
@@ -168,6 +171,8 @@ ROW_PANEL_BASELINE_PLAN = "bounded_row_panel_baseline_split.json"
 ROW_PANEL_BASELINE_RESULT = "bounded_row_panel_baseline_split_result.json"
 ROW_ACTIVATION_SPLIT_PLAN = "bounded_row_activation_split.json"
 ROW_ACTIVATION_SPLIT_RESULT = "bounded_row_activation_split_result.json"
+ROW_LIVE_ACTIVATION_PLAN = "bounded_row_live_activation_split.json"
+ROW_LIVE_ACTIVATION_RESULT = "bounded_row_live_activation_split_result.json"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -407,6 +412,7 @@ def routine_cycles(rows, state):
             and r["deadline_policy"].get("prefer_agreeing_panels", False) == policy.get("prefer_agreeing_panels", False)
             and r["deadline_policy"].get("maximize_agreeing_panels", False) == policy.get("maximize_agreeing_panels", False)
             and r["deadline_policy"].get("activation_residual", False) == policy.get("activation_residual", False)
+            and r["deadline_policy"].get("live_activation_residual", False) == policy.get("live_activation_residual", False)
             and r["deadline_policy"].get("first_cut_only_spend_margin", False) == policy.get("first_cut_only_spend_margin", False)
             and r["deadline_policy"].get("defrost_ratio", DEFROST) == policy.get("defrost_ratio", DEFROST)
             and r["deadline_policy"].get("recovery_profile", "baseline") == profile
@@ -1005,7 +1011,7 @@ def qualified_dose_retry(state, policy, chosen, plan):
               "refresh_reconstruction": False, "limit_compensation": False, "project_compensation": False,
               "repair_recent_defrost": False, "localize_compensation": False, "minimize_signed_spend": False,
               "signed_spend_margin": 0., "prefer_agreeing_panels": False, "first_cut_only_spend_margin": False,
-              "maximize_agreeing_panels": False, "activation_residual": False}
+              "maximize_agreeing_panels": False, "activation_residual": False, "live_activation_residual": False}
     if any(previous.get(key, default) != policy.get(key, default) for key, default in fields.items()):
         return None
     return {"dose": prior, "method": previous["active"], "fallback_seconds": chosen["seconds"]}
@@ -1951,6 +1957,8 @@ def run_full_split_trial(root, work, state, recipe, compute, request, directory,
         cut["localize_compensation"] = True
     if recipe.get("first_cut_only_spend_margin"):
         cut["first_cut_only_spend_margin"] = True
+    if recipe.get("live_activation_residual"):
+        cut["live_activation_residual"] = True
     arm = cut_arm(root, work, state, recipe, compute, directory.name, "curvature", dose["budget"], dose["target"],
                   bounded_cut=cut, timeout=time_left)
     elapsed = arm["finished_at"] - start["wall_start"] + calibration_seconds
@@ -3293,7 +3301,12 @@ def run_row_capped_split(root, work, state, settings, compute, cycle_clock, requ
     maximize_panels = request.get("maximize_agreeing_panels", False)
     panel_baseline = request.get("frozen_panel_baseline")
     activation_residual = request.get("activation_residual")
-    if activation_residual:
+    live_activation = request.get("live_activation_residual")
+    if live_activation:
+        result, name = work / ROW_LIVE_ACTIVATION_RESULT, "bounded_row_live_activation_split_curvature"
+        expected = row_live_activation_plan(root, work, state, compute.deadline, request["failed_activation"],
+                                            allow_completed=True)
+    elif activation_residual:
         result, name = work / ROW_ACTIVATION_SPLIT_RESULT, "bounded_row_activation_split_curvature"
         expected = row_activation_split_plan(root, work, state, compute.deadline, request["failed_panel_baseline"],
                                              allow_completed=True)
@@ -3390,9 +3403,21 @@ def run_row_capped_split(root, work, state, settings, compute, cycle_clock, requ
             recipe["maximize_agreeing_panels"] = True
         if activation_residual:
             recipe["activation_residual"] = True
+        if live_activation:
+            recipe["live_activation_residual"] = True
         if request.get("first_cut_only_spend_margin"):
             recipe["first_cut_only_spend_margin"] = True
-        if panel_baseline:
+        if live_activation:
+            path = Path(request["frozen_activation_pack"])
+            pack = prepare_pack(root, path.parent, anchor["checkpoint"], request["dose"], compute, lambda: 0.,
+                                block=True, curvature=True, pruning_config=pruning_config,
+                                label_smoothing=request["bounded_label_smoothing"], row_cut_fraction=request["row_cut_fraction"],
+                                emphasize_signed_strength=signed_strength, minimize_signed_spend=minimum_spend,
+                                signed_spend_margin=spend_margin, activation_residual=True)
+            if pack["sha256"] != request["frozen_activation_sha256"]:
+                raise QualityStop("Frozen activation calibration digest changed")
+            options = {"frozen_pack": pack, "calibration_seconds": request["activation_calibration_seconds"]}
+        elif panel_baseline:
             path = Path(panel_baseline)
             pack = prepare_pack(root, path.parent, anchor["checkpoint"], request["dose"], compute, lambda: 0.,
                                 block=True, curvature=True, pruning_config=pruning_config,
@@ -3413,7 +3438,8 @@ def run_row_capped_split(root, work, state, settings, compute, cycle_clock, requ
     except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
         if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
             raise
-        prefix = ("Activation residual ranking" if activation_residual else "Frozen signed comparator" if panel_baseline else
+        prefix = ("Live activation residual ranking" if live_activation else
+                  "Activation residual ranking" if activation_residual else "Frozen signed comparator" if panel_baseline else
                   "Maximum training panel agreement" if maximize_panels else "Training gradient panels" if prefer_panels else
                   "Signed spend margin" if spend_margin else
                   "Minimum signed spend" if minimum_spend else
@@ -3577,6 +3603,8 @@ def verified_row_split_net(root, work, state, base, phase, pack_dir):
             or frozen.get("prefer_agreeing_panels", False) != base.get("prefer_agreeing_panels", False)
             or cut.get("maximize_agreeing_panels", False) != base.get("maximize_agreeing_panels", False)
             or frozen.get("maximize_agreeing_panels", False) != base.get("maximize_agreeing_panels", False)
+            or cut.get("activation_residual", False) != base.get("activation_residual", False)
+            or frozen.get("activation_residual", False) != base.get("activation_residual", False)
             or cut.get("first_cut_only_spend_margin", False) != base.get("first_cut_only_spend_margin", False)
             or not row_cut_limits_match(arm["cuts"], cut) or not retains_cut_dose(arm["cuts"], dose["target"], cadence, 1.)
             or not carried_cuts_fit_budget(arm["cuts"], dose["budget"], dose["target"], dose["risk_cap"],
@@ -3988,6 +4016,54 @@ def row_activation_split_plan(root, work, state, deadline, reason, *, now=None, 
     return {**base, "activation_residual": True, "failed_panel_baseline": reason}
 
 
+def live_activation_spend_replay(cuts, nominal, max_multiplier):
+    """Check that the 2% ranking offers fit the original full-dose gradient trace."""
+    spent = [cuts[0]["pos_sum"]]
+    for slot, cut in enumerate(cuts[1:], 2):
+        minimum = cut["pos_min_target_spend"]
+        multiplier = cut.get("pos_carry_multiplier", 1.5)
+        if not 0 < minimum < math.inf or not 1.5 <= multiplier <= max_multiplier:
+            return None
+        offer = budget_with_carry(nominal, slot, math.fsum(spent), minimum, multiplier=multiplier)
+        budget = live_reconstruction_spend_cap(offer, minimum)
+        if budget < minimum:
+            return None
+        spent.append(budget)
+    return math.fsum(spent)
+
+
+def row_live_activation_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
+    now = time.time() if now is None else now
+    result = work / ROW_ACTIVATION_SPLIT_RESULT
+    if (reason not in {"Activation residual ranking failed: absolute holdout",
+                       "Activation residual ranking failed: matched holdout"}
+            or deadline is None or deadline - now < ROW_CAPPED_SPLIT_SECONDS + CHECKPOINT_GRACE_SECONDS
+            or not result.is_file() or ((work / ROW_LIVE_ACTIVATION_RESULT).is_file() and not allow_completed)
+            or (work / "accepted.json").is_file()):
+        return None
+    failure, base = read(result), read(work / ROW_ACTIVATION_SPLIT_PLAN)
+    if ((failure["source"], failure["reason"]) != (state["checkpoint"], reason)
+            or row_activation_split_plan(root, work, state, deadline, base["failed_panel_baseline"], now=now,
+                                         allow_completed=True) != base):
+        return None
+    phase = work / "bounded_row_activation_split_curvature"
+    if not verified_row_split_net(root, work, state, base, phase, phase):
+        return None
+    calibration = read(phase / "calibration.json")
+    energy = read(phase / "activation_energy.json")
+    if (energy["target"] != base["dose"]["target"] or not 0 <= energy["candidate"] <= .85 * energy["baseline"]
+            or energy["candidate"] != calibration["initial_cut"]["activation_energy"]):
+        return None
+    arm = read(phase / "arm.json")
+    spend = live_activation_spend_replay(arm["cuts"], base["dose"]["budget"], base.get("carry_multiplier", 1.5))
+    seconds = measured_pack_setup_seconds(phase, base["anchor_checkpoint"], calibration["sha256"])
+    if spend is None or seconds <= 0:
+        return None
+    return {**base, "failed_activation": reason, "live_activation_residual": True, "replayed_activation_spend": spend,
+            "frozen_activation_pack": str(phase / "calibration.pt"), "frozen_activation_sha256": calibration["sha256"],
+            "activation_calibration_seconds": seconds}
+
+
 def run_post_stop_split(root, work, state, settings, compute, cycle_clock, request):
     blocker = work / "bounded_blocker.json"
     if request.get("before_reduction"):
@@ -4013,6 +4089,9 @@ def run_post_stop_split(root, work, state, settings, compute, cycle_clock, reque
     row_spend_margin = work / ROW_SPEND_MARGIN_PLAN
     row_training_panel = work / ROW_TRAINING_PANEL_PLAN
     row_maximum_panel = work / ROW_MAXIMUM_PANEL_PLAN
+    row_live_activation = work / ROW_LIVE_ACTIVATION_PLAN
+    if row_live_activation.is_file():
+        return run_row_capped_split(root, work, state, settings, compute, cycle_clock, read(row_live_activation), adaptive=True)
     row_activation = work / ROW_ACTIVATION_SPLIT_PLAN
     if row_activation.is_file():
         return run_row_capped_split(root, work, state, settings, compute, cycle_clock, read(row_activation), adaptive=True)
@@ -4228,6 +4307,8 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
         policy["maximize_agreeing_panels"] = True
     if arm.get("bounded_cut", {}).get("activation_residual"):
         policy["activation_residual"] = True
+    if arm.get("bounded_cut", {}).get("live_activation_residual"):
+        policy["live_activation_residual"] = True
     if arm.get("bounded_cut", {}).get("first_cut_only_spend_margin"):
         policy["first_cut_only_spend_margin"] = True
     if "bounded_grad_clip" in settings:
@@ -4250,7 +4331,7 @@ def run_cycle(root, work, state, settings, compute):
     for key in ("row_cut_fraction", "row_cut_fraction_max", "carry_multiplier", "emphasize_signed_strength",
                 "refresh_reconstruction", "limit_compensation", "project_compensation", "repair_recent_defrost",
                 "localize_compensation", "minimize_signed_spend", "signed_spend_margin", "prefer_agreeing_panels",
-                "first_cut_only_spend_margin", "maximize_agreeing_panels", "activation_residual"):
+                "first_cut_only_spend_margin", "maximize_agreeing_panels", "activation_residual", "live_activation_residual"):
         if key in state.get("deadline_policy", {}):
             settings = {**settings, key: state["deadline_policy"][key]}
     settings = cutting_settings_from_fixed_recovery(state, settings)
@@ -4427,6 +4508,8 @@ def run_cycle(root, work, state, settings, compute):
                     cut["localize_compensation"] = True
                 if method == "curvature" and recipe.get("first_cut_only_spend_margin"):
                     cut["first_cut_only_spend_margin"] = True
+                if method == "curvature" and recipe.get("live_activation_residual"):
+                    cut["live_activation_residual"] = True
                 if method == "curvature" and "row_cut_fraction_max" in recipe:
                     cut["row_cut_fraction_max"] = recipe["row_cut_fraction_max"]
                     if carry_budget and "carry_multiplier" in recipe:
@@ -4986,6 +5069,8 @@ def run_cycle(root, work, state, settings, compute):
         policy["maximize_agreeing_panels"] = True
     if chosen.get("bounded_cut", {}).get("activation_residual"):
         policy["activation_residual"] = True
+    if chosen.get("bounded_cut", {}).get("live_activation_residual"):
+        policy["live_activation_residual"] = True
     if chosen.get("bounded_cut", {}).get("first_cut_only_spend_margin"):
         policy["first_cut_only_spend_margin"] = True
     if "budget_carry_changed_cycle" in previous:

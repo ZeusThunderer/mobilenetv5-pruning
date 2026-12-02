@@ -32,7 +32,10 @@ from pruning_compute import DeadlineReached, charged_since, meter_stamp
 from pruning_pilot import complete_checkpoint, holdout
 from pruning_profile_study import matched_window
 
-from sparsify.pruning.curvature_selection import budget_with_carry
+from sparsify.pruning.curvature_selection import (
+    budget_with_carry,
+    live_reconstruction_spend_cap,
+)
 from sparsify.pruning.reconstruction import BLOCK, BLOCK_METHODS
 
 RATIOS = (1 / 32, 1 / 16, 1 / 8)
@@ -340,6 +343,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                   "row_cut_base_shortfall", "emphasize_signed_strength", "minimize_signed_spend", "signed_spend_margin",
                   "prefer_agreeing_panels", "maximize_agreeing_panels", "panel_agreement_selected", "panel_agreement_available",
                   "activation_residual", "activation_energy",
+                  "pos_selection_cap", "pos_minimum_energy_penalty", "pos_selection_energy_penalty", "selection_sec",
                   "reconstruction_refresh_layers",
                   "compensation_limited_rows", "compensation_reverted_rows", "compensation_projected_cost",
                   "compensation_unlimited_cost", "compensation_projected_rows", "compensation_local_blocks",
@@ -363,12 +367,27 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                 raise ValueError("Bounded candidate did not preserve the training panel ranking on the first cut")
             if row.get("maximize_agreeing_panels", False) != (i == 0 and bounded_cut.get("maximize_agreeing_panels", False)):
                 raise ValueError("Bounded candidate did not maximize agreement on the first cut as configured")
-            if row.get("activation_residual", False) != (i == 0 and bounded_cut.get("activation_residual", False)):
-                raise ValueError("Bounded candidate did not preserve the first-cut activation ranking")
+            live_activation = i > 0 and bounded_cut.get("live_activation_residual", False)
+            expected_activation = live_activation or (i == 0 and bounded_cut.get("activation_residual", False))
+            if row.get("activation_residual", False) != expected_activation:
+                raise ValueError("Bounded candidate did not preserve its activation ranking")
+            if live_activation:
+                minimum, offer, cap = (row.get(key) for key in ("pos_carry_min_spend", "budget_pos", "pos_selection_cap"))
+                if (any(type(value) not in (int, float) or not 0 <= value < math.inf for value in (minimum, offer, cap))
+                        or not math.isclose(cap, live_reconstruction_spend_cap(offer, minimum), rel_tol=1e-12, abs_tol=1e-15)
+                        or row["pos_sum"] > cap + 1e-14):
+                    raise ValueError("Live activation ranking exceeded the proven signed selection cap")
+                if row["pos_n"] == target:
+                    old_cost, new_cost = (row.get(key) for key in ("pos_minimum_energy_penalty", "pos_selection_energy_penalty"))
+                    if (any(type(value) not in (int, float) or not 0 <= value < math.inf for value in (old_cost, new_cost))
+                            or new_cost > old_cost + 1e-12 * max(1., old_cost)):
+                        raise ValueError("Live activation ranking did not verify its fixed-pool energy penalty")
             if minimum_spend and row["pos_n"] == target:
                 minimum = row.get("pos_min_target_spend")
-                if (not isinstance(minimum, (int, float)) or not math.isfinite(minimum)
-                        or not minimum - 1e-14 <= row["pos_sum"] <= minimum + margin + 1e-14):
+                if not isinstance(minimum, (int, float)) or not math.isfinite(minimum):
+                    raise ValueError("Bounded candidate cuts lack a finite minimum signed spend")
+                ceiling = cap if live_activation else minimum + margin
+                if not minimum - 1e-14 <= row["pos_sum"] <= ceiling + 1e-14:
                     raise ValueError("Bounded candidate cuts did not follow the signed-spend cap")
         if bounded_cut.get("refresh_reconstruction") and cuts:
             layers = read(Path(identity["bounded_cut"]["pack"]).with_suffix(".json"))["layers"]

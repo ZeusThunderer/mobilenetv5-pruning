@@ -139,6 +139,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         ROW_CARRY_SPLIT_PLAN,
         ROW_COMPENSATION_SPLIT_PLAN,
         ROW_FULL_RECOVERY_PLAN,
+        ROW_LIVE_ACTIVATION_PLAN,
         ROW_LOCAL_COMPENSATION_PLAN,
         ROW_LOW_RECOVERY_PLAN,
         ROW_MAXIMUM_PANEL_PLAN,
@@ -174,6 +175,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         row_carry_split_plan,
         row_compensation_split_plan,
         row_full_recovery_plan,
+        row_live_activation_plan,
         row_local_compensation_plan,
         row_low_recovery_plan,
         row_maximum_panel_plan,
@@ -227,6 +229,13 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         if recovered_anchor_reference_evidence(root, work, cursor, deadline, reason) is not None:
             return True
         if plain_ce_reference_evidence(root, work, cursor, deadline, reason) is not None:
+            return True
+        live_activation = row_live_activation_plan(root, work, cursor, deadline, reason)
+        if live_activation is not None:
+            path = work / ROW_LIVE_ACTIVATION_PLAN
+            if path.is_file():
+                return json.loads(path.read_text()) == live_activation
+            record(path, live_activation)
             return True
         activation = row_activation_split_plan(root, work, cursor, deadline, reason)
         if activation is not None:

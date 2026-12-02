@@ -664,6 +664,21 @@ and signed ceiling with at least 15% lower measured activation energy. The
 remaining cuts still use the existing minimum-spend selector and all holdout
 requirements apply.
 
+The frozen comparator delivered all 15 cuts and returns, spending 0.117323114.
+Its first decisive paired loss gap was 0.005787 at 83.62% top-1. The activation
+screen then delivered 131,000 victims in both packs at the same signed ceiling
+of 0.007421215. Recomputing both stored selections on CPU gave summed activation
+energy of 127,091 versus 1.637 billion. The trainer applied the verified
+activation-ranked pack at step 1005250. Its first follow-up holdouts and the
+subsequent training trajectory determine whether the ranking helps quality.
+
+A separate extension can rank later cuts by the same proxy, using at most 2%
+above each exact local minimum within the existing carried offer. Replays of
+eight recorded full-count traces all fit. The tightest spent 0.123259570 against
+the 0.127252955 cycle cap. The extension requires a complete current trial and
+its own passing spend replay before launch. The trainer records the original
+offer, the narrower selection cap, and selected versus cheapest penalties.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

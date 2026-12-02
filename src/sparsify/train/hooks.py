@@ -62,6 +62,8 @@ def prune_hook(logger, *, start=0):
             margin = getattr(state.cfg.prune, "signed_spend_margin", 0.)
             if margin and not getattr(state.cfg.prune, "first_cut_only_spend_margin", False):
                 ranking["signed_spend_margin"] = margin
+            if getattr(state.cfg.prune, "live_activation_residual", False):
+                ranking["activation_residual"] = True
             edits, st = select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
                                      state.cfg.prune.bounded_risk_cap, block=method in BLOCK_METHODS,
                                      curvature=method == "curvature", budget_window=window,
@@ -87,11 +89,14 @@ def prune_hook(logger, *, start=0):
                         edits, st = wider, {**stats, "row_cut_base_shortfall": shortfall,
                                            "pos_carry_multiplier": carry_multiplier}
             layout = state.channel_pairs
+            if ranking.get("activation_residual"):
+                st["selection_sec"] = time.time() - t0
             if getattr(state.cfg.prune, "refresh_reconstruction", False):
                 layout = refresh_block_layout(state.model, layout, state.reconstruction_inputs,
                                               dtype=torch.float16 if state.scaler is not None else torch.bfloat16)
                 st["reconstruction_refresh_layers"] = len(layout)
-            apply_edits(state, layout, edits, st, method, budget_limit=st["budget_pos"] if window else None,
+            budget_limit = st.get("pos_selection_cap", st["budget_pos"]) if window else None
+            apply_edits(state, layout, edits, st, method, budget_limit=budget_limit,
                         limit_compensation=limit_compensation, project_compensation=project_compensation,
                         localize_compensation=localize_compensation)
             stage_bounded_defrost(state, edits)
