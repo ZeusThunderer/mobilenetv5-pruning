@@ -726,6 +726,22 @@ def qualified_dose_retry(state, policy, chosen, plan):
     return {"dose": prior, "method": previous["active"], "fallback_seconds": chosen["seconds"]}
 
 
+def cutting_settings_from_fixed_recovery(state, settings):
+    tail_from = state.get("deadline_policy", {}).get("post_stop_split", {}).get("extension_from")
+    if tail_from is None:
+        return settings
+    checkpoint = Path(state["checkpoint"])
+    fixed = read(checkpoint.parents[1] / "config.json")
+    cutting_parent = Path(fixed["init"]["ckpt"])
+    config_path = cutting_parent.parents[1] / "config.json"
+    cutting = read(config_path)
+    if (fixed["prune"]["enabled"] or fixed["defrost"]["enabled"] or not cutting["prune"]["enabled"]
+            or not cutting["defrost"]["enabled"] or cutting_parent.name != f"step_{tail_from:08d}"):
+        raise ValueError("Fixed-mask acceptance has no verified preceding moving recipe")
+    return {**settings, "pruning_calibration_config": str(config_path.resolve()),
+            "bounded_label_smoothing": cutting["aug"]["smoothing"]}
+
+
 def cycle_plan(root, work, state, settings, compute):
     path = work / "bounded_plan.json"
     if path.exists():
@@ -813,7 +829,8 @@ def cycle_plan(root, work, state, settings, compute):
             plan["gradient_cap"] = previous["gradient_cap"]
         requested = settings.get("pace_loaded_calibration_trial")
         armed = type(requested) is int and previous.get("loaded_trial_cycle", 0) < requested <= plan["cycle"]
-        if armed and not compare and not dose_retry and candidates[0] in BLOCK_METHODS:
+        if (armed and not compare and not dose_retry and not settings.get("pruning_calibration_config")
+                and candidates[0] in BLOCK_METHODS):
             loaded = loaded_calibration_trial(root, state, settings, pace)
             if loaded is not None:
                 plan["loaded_trial"] = loaded
@@ -2200,6 +2217,7 @@ def run_cycle(root, work, state, settings, compute):
         settings = {**settings, "bounded_label_smoothing": state["deadline_policy"]["bounded_label_smoothing"]}
     if "recovery_smoothing_switch" in state.get("deadline_policy", {}):
         settings = {**settings, "recovery_smoothing_switch": state["deadline_policy"]["recovery_smoothing_switch"]}
+    settings = cutting_settings_from_fixed_recovery(state, settings)
     if compute is None or compute.deadline is None or settings.get("mode") != "moving" or not settings.get("recovery_profile"):
         raise ValueError("Bounded pruning needs metered moving-mask recovery with a calendar deadline")
     pin_rollout(root, state, "bounded_pruning")
@@ -2289,6 +2307,8 @@ def run_cycle(root, work, state, settings, compute):
         legacy_block = old_receipt.is_file() and read(old_receipt).get("block", False)
         misses = []
         pack_options = ({"model_drop_rate": recipe["bounded_drop_rate"]} if "bounded_drop_rate" in recipe else {})
+        if "pruning_calibration_config" in recipe:
+            pack_options["pruning_config"] = Path(recipe["pruning_calibration_config"])
         if "bounded_label_smoothing" in recipe:
             pack_options["label_smoothing"] = recipe["bounded_label_smoothing"]
         for method in methods:

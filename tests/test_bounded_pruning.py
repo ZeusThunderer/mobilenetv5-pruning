@@ -2439,6 +2439,28 @@ def test_fully_matched_split_can_try_lower_defrost_on_the_next_parent(policy, tm
     assert policy.pace_challenger(tmp_path, switched, pace, [], "curvature") is None
 
 
+def test_fixed_mask_acceptance_uses_preceding_cut_rules_and_initial_label_objective(policy, tmp_path):
+    fixed, moving = tmp_path / "fixed", tmp_path / "moving"
+    fixed.mkdir()
+    moving.mkdir()
+    source = moving / "ckpt/step_01008000"
+    checkpoint = fixed / "ckpt/step_01008750"
+    receipt = {"init": {"ckpt": str(source)}, "prune": {"enabled": False, "noise_floor": 0., "exclude_groups": []},
+               "defrost": {"enabled": False}, "aug": {"smoothing": 0.}}
+    policy.record(fixed / "config.json", receipt)
+    policy.record(moving / "config.json", {"prune": {"enabled": True, "noise_floor": 1e-8, "exclude_groups": ["stem"]},
+                  "defrost": {"enabled": True}, "aug": {"smoothing": .1}})
+    state = {"checkpoint": str(checkpoint), "deadline_policy": {"post_stop_split": {"extension_from": 1008000}}}
+    settings = {"recovery_smoothing_switch": {"offset": 1000, "value": 0.}}
+    effective = policy.cutting_settings_from_fixed_recovery(state, settings)
+    assert effective == {**settings, "pruning_calibration_config": str(moving / "config.json"), "bounded_label_smoothing": .1}
+    assert policy.cutting_settings_from_fixed_recovery({"checkpoint": str(source)}, settings) == settings
+    receipt["init"]["ckpt"] = str(moving / "ckpt/step_01007750")
+    policy.record(fixed / "config.json", receipt)
+    with pytest.raises(ValueError, match="preceding moving recipe"):
+        policy.cutting_settings_from_fixed_recovery(state, settings)
+
+
 def test_sixteen_cut_low_dropout_can_qualify_fewer_returns_at_the_same_dose(policy, tmp_path, monkeypatch):
     dose = {"target": 131000, "budget": .0084835303347286, "risk_cap": .0000256}
     recipe = {"bounded": True, "active": "curvature", "dose": dose, "comparison_complete": False,
