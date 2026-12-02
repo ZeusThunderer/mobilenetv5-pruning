@@ -697,6 +697,13 @@ resume and its regular same-dose qualification. Its GPU speed still needs
 a matched comparison.
 [C380 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_380/accepted.json) · [Paired holdouts](/mnt/d/efficient-nn-runs/week_moving_production/cycle_380/fast_c380_deadline_bounded_row_activation_split_curvature_pair.json)
 
+A faster calibration can also qualify as the first step of a paced
+defrost transition. The controller needs two comparable full-count runs
+and measured restore savings that can pay for the matched comparison.
+The speedup must pass its own same-dose quality comparison and minimum
+rate. The subsequent 25% and 15% return policies each retain their separate
+count, rate and quality requirements.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

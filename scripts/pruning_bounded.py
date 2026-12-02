@@ -915,7 +915,8 @@ def routine_restore_seconds(row):
 
 def loaded_calibration_trial(root, state, settings, pace):
     """Use live routine timings to bound the cost of a one-restore qualification."""
-    dose = state["deadline_policy"]["dose"]
+    prior = state["deadline_policy"]
+    dose = prior["dose"]
     rows = recent(root, state["cycle"], 2)
     steady = steady_cycles(routine_cycles(rows, state), state, dose)
     if not steady or any(r["net_removed"] <= 0 or r["accepted_at"] <= r["wall_start"] for r in steady):
@@ -928,26 +929,40 @@ def loaded_calibration_trial(root, state, settings, pace):
         return None
     fastest = max(rates)
     minimum_rate = fastest * LOADED_CALIBRATION_RATE_GAIN
+    stage = {}
     if required > min(rates):
         # A standalone calibration uses a lighter optimizer restore than the
-        # subsequent trainer. Discount the measured trainer restore when
-        # estimating the saving, then require a real on-pace paired result.
+        # subsequent trainer. Discount the measured trainer restore in the forecast.
         saved = .75 * min(routine_restore_seconds(row) for row in steady)
         durations = [row["accepted_at"] - row["wall_start"] - saved for row in steady]
         if saved <= 0 or min(durations) <= 0:
             return None
         projected = min(3600 * row["net_removed"] / seconds for row, seconds in zip(steady, durations, strict=True))
-        minimum_rate = max(minimum_rate, required)
-        if (projected < minimum_rate
-                or 3600 * needed * (1 / required - 1 / projected) < LOADED_CALIBRATION_CONTROL_SECONDS):
-            return None
+        deadline_rate = max(minimum_rate, required)
+        if (projected >= deadline_rate
+                and 3600 * needed * (1 / required - 1 / projected) >= LOADED_CALIBRATION_CONTROL_SECONDS):
+            minimum_rate = deadline_rate
+        else:
+            intermediate = LOWER_DEFROST[TRIMMED_DEFROST]
+            following = LOWER_DEFROST[intermediate]
+            target, cadence = dose["target"], prior.get("cut_cadence", CADENCE)
+            incumbent_net = cadence * (target - round(TRIMMED_DEFROST * target))
+            final_net = cadence * (target - round(following * target))
+            minimum_rate = max(minimum_rate, required * incumbent_net / final_net)
+            if (not prior.get("activation_residual") or not prior.get("budget_carry")
+                    or (cadence, prior.get("defrost_ratio")) != (TRIMMED_SPLIT_CADENCE, TRIMMED_DEFROST)
+                    or any(recently_rejected_defrost(state, ratio) for ratio in (intermediate, following))
+                    or net < .98 * incumbent_net or projected < minimum_rate
+                    or needed * saved / net < LOADED_CALIBRATION_CONTROL_SECONDS):
+                return None
+            stage["following_defrost_ratio"] = following
     else:
         slack = 3600 * needed * (1 / required - 1 / min(rates))
         savings = 3600 * needed / fastest * (1 - 1 / LOADED_CALIBRATION_RATE_GAIN)
         if slack < PACE_TRIAL_SECONDS or savings < LOADED_CALIBRATION_CONTROL_SECONDS:
             return None
     request = {"minimum_net": net, "minimum_arm_rate": minimum_rate,
-               "reference_cycles": [r["cycle"] for r in steady]}
+               "reference_cycles": [r["cycle"] for r in steady], **stage}
     if "row_cut_fraction" in settings:
         request["row_cut_fraction"] = settings["row_cut_fraction"]
         if "row_cut_fraction_max" in settings:
