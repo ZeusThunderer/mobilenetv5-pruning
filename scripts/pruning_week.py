@@ -285,6 +285,24 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         return False
 
 
+def run_weekly_campaign(source, root, compute, *, mode, recovery_config=None):
+    attempted = set()
+    while True:
+        result = run_campaign(source, root, 1000, compute=compute, attempt_seconds=3600 if mode == "moving" else 7200)
+        if result != 20 or recovery_config is None:
+            return result
+        stop = json.loads((root / "status.json").read_text())
+        cursor = json.loads((root / "accepted.json").read_text())
+        if stop["state"] != "quality_stop":
+            return result
+        reason = stop["reason"]
+        attempt = cursor["cycle"], cursor["checkpoint"], reason
+        if attempt in attempted or not request_post_stop_split(root, recovery_config, cursor, reason, compute.deadline):
+            return result
+        attempted.add(attempt)
+        print(f"Continuing cycle {cursor['cycle'] + 1} with its verified recovery plan", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--comparison", type=Path, required=True)
@@ -446,13 +464,8 @@ def main():
             f"Resuming accepted step {existing['step']} after {charged_seconds / 3600:.2f} occupied hours",
             flush=True,
         )
-    return run_campaign(
-        source,
-        root,
-        1000,
-        compute=compute,
-        attempt_seconds=3600 if args.mode == "moving" else 7200,
-    )
+    bounded_resume = args.resume_only and config.get("bounded_pruning") and args.mode == "moving" and deadline is not None
+    return run_weekly_campaign(source, root, compute, mode=args.mode, recovery_config=config if bounded_resume else None)
 
 
 if __name__ == "__main__":

@@ -21,6 +21,33 @@ from sparsify.train import checkpoint
 from sparsify.train.config import load, to_dict
 
 
+def test_unattended_campaign_continues_with_verified_plans_without_repeating_a_stop(tmp_path, monkeypatch):
+    source = tmp_path / "initial"
+    cursor = {"cycle": 379, "checkpoint": "accepted"}
+    week.record(tmp_path / "accepted.json", cursor)
+    config = {"bounded_pruning": True, "mode": "moving"}
+    compute = week.ComputeBudget(tmp_path / "compute.json", 100, deadline=12345)
+    outcomes = iter(("fixed cap underfilled", "paired recovery needed", "paired recovery needed"))
+    admissions = []
+
+    def run(start, root, cycles, *, compute, attempt_seconds):
+        assert (start, root, cycles, compute.deadline, attempt_seconds) == (source, tmp_path, 1000, 12345, 3600)
+        week.record(root / "status.json", {"state": "quality_stop", "reason": next(outcomes)})
+        return 20
+
+    def admit(root, settings, accepted, reason, deadline):
+        assert (root, settings, accepted, deadline) == (tmp_path, config, cursor, 12345)
+        admissions.append(reason)
+        return True
+
+    monkeypatch.setattr(week, "run_campaign", run)
+    monkeypatch.setattr(week, "request_post_stop_split", admit)
+    result = week.run_weekly_campaign(source, tmp_path, compute, mode="moving", recovery_config=config)
+    assert result == 20 and admissions == ["fixed cap underfilled", "paired recovery needed"]
+    with pytest.raises(StopIteration):
+        next(outcomes)
+
+
 @pytest.mark.parametrize(
     ("losses", "expected"),
     [
