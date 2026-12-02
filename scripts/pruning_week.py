@@ -130,6 +130,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         RECOVERED_ANCHOR_PLAN,
         RECOVERED_ANCHOR_REPAIR,
         dropout_reference_evidence,
+        paired_tail_checkpoint_plan,
+        paired_tail_paths,
         plain_ce_reference_evidence,
         plain_ce_trial_plan,
         post_stop_split_plan,
@@ -156,6 +158,14 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         if recovered_anchor_reference_evidence(root, work, cursor, deadline, reason) is not None:
             return True
         if plain_ce_reference_evidence(root, work, cursor, deadline, reason) is not None:
+            return True
+        paired_tail = paired_tail_checkpoint_plan(root, work, cursor, deadline, reason)
+        if paired_tail is not None:
+            path, _ = paired_tail_paths(work, paired_tail["plain_ce"])
+            if path.is_file():
+                saved = json.loads(path.read_text())
+                return all(saved.get(key) == value for key, value in paired_tail.items() if key != "allowance")
+            record(path, paired_tail)
             return True
         for name, propose in ((PLAIN_CE_TRIAL_PLAN, plain_ce_trial_plan), (RECOVERED_ANCHOR_PLAN, recovered_anchor_plan),
                               (DROPOUT_TRIAL_PLAN, split_dropout_plan)):

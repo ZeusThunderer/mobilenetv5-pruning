@@ -1105,6 +1105,72 @@ def test_plain_ce_trial_keeps_the_same_dose_and_anchor_after_verified_quality_fa
     assert policy.plain_ce_reference_evidence(root, work, state, deadline, "Plain-CE split failed: absolute holdout", now=now) is None
 
 
+def test_paired_tail_ages_out_only_failed_pairs_from_an_already_saved_cut(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_380"
+    directory = work / "bounded_split_recovered_anchor_corrected_curvature"
+    directory.mkdir(parents=True)
+    now = time.time()
+    deadline = now + 38 * 3600
+    state = {"checkpoint": str(root / "parent/ckpt/step_01002750"), "step": 1002750, "cycle": 379,
+             "live_weights": 127425930, "deadline_policy": {}}
+    anchor = str(root / "fixed/ckpt/step_01005250")
+    recipe = {"recovery_profile": "early", "training_lr": 1.5e-5, "extension_lr": 7.5e-6,
+              "prunable_weights": 295889472}
+    request = {"anchor_checkpoint": anchor, "anchor_step": 1005250, "failed_dropout": "quality",
+               "minimum_arm_rate": 2.82e6, "minimum_net": 1335152}
+    reason = "Recovered-anchor split failed: matched holdout"
+    policy.record(work / policy.RECOVERED_ANCHOR_PLAN, request)
+    policy.record(work / policy.RECOVERED_ANCHOR_REPAIR, {"source": state["checkpoint"]})
+    policy.record(work / policy.RECOVERED_ANCHOR_REPAIR_RESULT, {"source": state["checkpoint"], "reason": reason})
+    policy.record(work / "bounded_settings.json", recipe)
+    policy.record(directory / "phase_clock.json", {"wall_start": now - 1670})
+    arm = {"checkpoint": "candidate", "step": 1008000, "net": 1362400, "finished_at": now, "run": "qualifying_cut"}
+    policy.record(directory / "arm.json", arm)
+    steps = (1007500, 1007750, 1008000)
+    history = {s: {"loss": loss, "top1": .836} for s, loss in zip(steps, (.693, .687, .690), strict=True)}
+    control = {s: {"loss": loss, "top1": .838} for s, loss in zip(steps, (.685, .685, .687), strict=True)}
+    schedule, _ = policy.control_schedule(recipe, request["anchor_step"])
+    controls = [{"source": anchor}]
+    pair_path = work / f"{arm['run']}_pair.json"
+
+    def save_pair():
+        passed, window = policy.matched_window(history, control, arm["step"])
+        policy.record(pair_path, {"source": anchor, "checkpoint": arm["checkpoint"], "controls": controls,
+                                  "first_control_per_step": True, **schedule, "window": window, "passed": passed})
+
+    save_pair()
+    monkeypatch.setattr(policy, "recovered_anchor_plan", lambda *args, **kwargs: request)
+    monkeypatch.setattr(policy, "verified_full_split_endpoint", lambda *args, **kwargs: (arm, history))
+    monkeypatch.setattr(policy, "verified_control_end", lambda *args: arm["step"])
+    monkeypatch.setattr(policy, "control_reference", lambda _: control)
+    monkeypatch.setattr(policy, "full_reference_duration", lambda *args, **kwargs: 380)
+    plan = policy.paired_tail_checkpoint_plan(root, work, state, deadline, reason, now=now)
+    assert plan["checkpoint"] == arm["checkpoint"] and plan["end"] == 1008250
+    control[steps[1]]["loss"] = .680
+    save_pair()
+    assert policy.paired_tail_checkpoint_plan(root, work, state, deadline, reason, now=now)["end"] == 1008500
+    control[steps[2]]["loss"] = .680
+    save_pair()
+    assert policy.paired_tail_checkpoint_plan(root, work, state, deadline, reason, now=now) is None
+    control[steps[1]]["loss"], control[steps[2]]["loss"] = .685, .687
+    save_pair()
+    compute = SimpleNamespace(deadline=deadline, checkpoint=lambda: deadline - now)
+    monkeypatch.setattr(policy, "meter_stamp", lambda *args: {"occupied_seconds": 0.})
+    monkeypatch.setattr(policy, "charged_since", lambda *args: 500.)
+
+    def continue_cut(root, state, recipe, compute, trial, end, minimum_net, time_left):
+        assert state["checkpoint"] == anchor and trial == arm and end == plan["end"]
+        assert minimum_net == request["minimum_net"] and time_left() == 750
+        return {**arm, "checkpoint": "continued cut", "step": end}
+
+    monkeypatch.setattr(policy, "continue_saved_split", continue_cut)
+    monkeypatch.setattr(policy, "qualify", lambda *args: args[2]["checkpoint"] == anchor)
+    monkeypatch.setattr(policy, "publish_post_stop_split", lambda *args, **kwargs: (args[2], kwargs))
+    parent, publication = policy.run_paired_tail_trial(root, work, state, recipe, compute, None, plan)
+    assert parent == state and publication == {"calibration_source": anchor, "saved_reference": True, "extension_from": 1008000}
+
+
 def test_reduced_dropout_uses_its_own_control_identity(policy):
     settings = {"recovery_profile": "early", "training_lr": 1.5e-5, "extension_lr": 7.5e-6}
     old, legacy_suffix = policy.control_schedule(settings, 1002750)
