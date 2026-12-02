@@ -302,9 +302,13 @@ def early_profile_proposal(steady, state, required):
     if (failed and (failed["method"], failed["cadence"]) == (previous["active"], previous.get("cut_cadence", CADENCE))
             and abs(failed["live_weights"] - state["live_weights"]) <= .05 * failed["live_weights"]):
         return None
+    seconds = [row["accepted_at"] - row["wall_start"] for row in steady]
+    if any(duration <= 0 for duration in seconds):
+        return None
+    fastest = max(row["net_removed"] * 3600 / duration for row, duration in zip(steady, seconds, strict=True))
     return previous["dose"], {"recovery_profile": "early", "reference_cycles": [r["cycle"] for r in steady],
                               "minimum_net": math.ceil(.995 * min(r["net_removed"] for r in steady)),
-                              "minimum_arm_rate": required}
+                              "minimum_arm_rate": max(required, 1.02 * fastest)}
 
 
 def pace_challenger(root, state, pace, failures, method="block", *, early_profile=False):
@@ -340,6 +344,10 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
         elapsed = steady[-1]["accepted_at"] - steady[0]["wall_start"]
         net = sum(r["net_removed"] for r in steady)
         if elapsed > 0 and net * 3600 >= pace["required"] * elapsed:
+            return None
+        latest_seconds = steady[-1]["accepted_at"] - steady[-1]["wall_start"]
+        if (accepted_extension_steps(steady[0]) >= 3 * RECOVERY_INTERVAL and extension == 0
+                and latest_seconds > 0 and steady[-1]["net_removed"] * 3600 >= pace["required"] * latest_seconds):
             return None
         if cadence == CADENCE and method == previous["active"] == "curvature":
             split = split_cadence_proposal(steady, state, pace["required"])

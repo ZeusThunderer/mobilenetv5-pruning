@@ -269,7 +269,9 @@ At least one must need three or more extra checks.
 
 The candidate uses the incumbent's signed dose, method, and calibration pack. It must
 exercise every cut, retain at least 99.5% of the smaller recent net removal count, and
-clear deadline pace including startup and calibration. The checkpoint timestamp preserves
+clear deadline pace and beat the faster reference cycle by 2%, including startup and
+calibration. A routine pass that returns to deadline pace after a late one keeps its dose.
+The checkpoint timestamp preserves
 that timing across restart. The fixed-mask control follows the earlier switch and the
 existing paired gates. A rejected candidate restores the baseline profile, reuses the
 same frozen pack, and suppresses repeat trials in the same density band. Qualification

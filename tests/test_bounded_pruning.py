@@ -1375,7 +1375,8 @@ def test_slow_late_recovery_does_not_trigger_a_larger_positive_cut(policy, tmp_p
     assert policy.pace_challenger(tmp_path, rows[-1], {"on_pace": False, "required": 2.7e6}, [], "curvature") is None
 
 
-def test_repeated_recovery_delay_requests_earlier_lr_at_the_qualified_dose(policy, tmp_path, monkeypatch):
+@pytest.mark.parametrize("latest_seconds", [1750, 1400])
+def test_repeated_recovery_delay_requests_earlier_lr_at_the_qualified_dose(policy, tmp_path, monkeypatch, latest_seconds):
     dose = {"target": 219884, "budget": .0169670606694572, "risk_cap": .0000256}
     previous = {"bounded": True, "active": "curvature", "dose": dose, "comparison_complete": False,
                 "last_comparison": 0., "failures": [], "recovery_profile": "baseline"}
@@ -1385,6 +1386,7 @@ def test_repeated_recovery_delay_requests_earlier_lr_at_the_qualified_dose(polic
              "checkpoint": f"checkpoint_{i}", "live_weights": 125_000_000,
              "recovery_horizon": {"outcome": {"offset": steps, "status": "passed"}}}
             for i, steps in ((378, 1250), (379, 250))]
+    rows[-1]["accepted_at"] = now + latest_seconds
     pace = {"on_pace": True, "required": 2_700_000, "stalled": False}
     monkeypatch.setattr(policy, "recent", lambda *args: rows)
     monkeypatch.setattr(policy, "hour_at", lambda *args: pace)
@@ -1394,8 +1396,20 @@ def test_repeated_recovery_delay_requests_earlier_lr_at_the_qualified_dose(polic
     trial = plan["pace_trial"]
     assert plan["compare"] and plan["dose"] == dose and plan["recovery_profile"] == "baseline"
     assert trial["recovery_profile"] == "early" and trial["reference_cycles"] == [378, 379]
-    assert trial["minimum_arm_rate"] == 2_700_000 and trial["minimum_net"] >= 1130000
+    assert trial["minimum_arm_rate"] == pytest.approx(max(2_700_000, 1.02 * 1141925 * 3600 / latest_seconds))
+    assert trial["minimum_net"] >= 1130000
     assert trial["incumbent"] == {"method": "curvature", "dose": dose}
+
+
+def test_after_a_late_cycle_an_on_pace_routine_pass_holds_its_dose(policy, tmp_path, monkeypatch):
+    dose = {"target": 219884, "budget": .0169670606694572, "risk_cap": .0000256}
+    previous = {"bounded": True, "active": "curvature", "dose": dose, "comparison_complete": False}
+    rows = [{"cycle": i, "wall_start": start, "accepted_at": start + seconds, "net_removed": 1120970,
+             "cycle_compute_seconds": seconds, "deadline_policy": previous,
+             "recovery_horizon": {"outcome": {"offset": extension, "status": "passed"}}}
+            for i, start, seconds, extension in ((378, 0, 1837, 1250), (379, 1837, 1299, 0))]
+    monkeypatch.setattr(policy, "recent", lambda *args: rows)
+    assert policy.pace_challenger(tmp_path, rows[-1], {"on_pace": False, "required": 2.7e6}, [], "curvature") is None
 
 
 @pytest.mark.parametrize("outcome", ["accepted", "small_underfill", "too_slow", "low_net", "paired_miss", "restart", "failed_baseline"])
