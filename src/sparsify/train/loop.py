@@ -136,6 +136,8 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                 if classifier_step is not None and state.step >= classifier_step:
                     freeze_encoder(state.model)
                     if getattr(cfg.model, "compile", False):
+                        # Rewrapping the module can reuse its full-model backward graph.
+                        torch.compiler.reset()
                         state.fwd = torch.compile(state.model)
                     if logger is not None:
                         logger.log(state.step, "classifier_recovery", configured_step=classifier_step)

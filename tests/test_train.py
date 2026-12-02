@@ -80,10 +80,18 @@ def test_classifier_only_recovery_updates_head_with_the_encoder_and_mask_fixed(p
     assert restored.step == 3 and torch.equal(restored.halt.masks[index], state.halt.masks[index])
 
 
-def test_classifier_phase_switch_changes_trainable_parameters_and_lr_at_the_same_step(packed, tmp_path):
+def test_classifier_phase_switch_changes_trainable_parameters_and_lr_at_the_same_step(packed, tmp_path, monkeypatch):
     cfg = load(ROOT / "configs/base.yaml", [*OVERRIDES, f"data.root={packed}", "prune.enabled=false",
                 "defrost.enabled=false", "train.head_only_after=2", "optim.schedule=classifier_recovery",
-                "optim.lr=7.5e-6", "optim.classifier_start_step=2", "optim.classifier_lr=3e-5"])
+                "optim.lr=7.5e-6", "optim.classifier_start_step=2", "optim.classifier_lr=3e-5", "model.compile=true"])
+    compile_events = []
+
+    def compile_model(model):
+        compile_events.append(("compile", model.c1.weight.requires_grad))
+        return model
+
+    monkeypatch.setattr(torch, "compile", compile_model)
+    monkeypatch.setattr(torch.compiler, "reset", lambda: compile_events.append("reset"))
     state = build_state(cfg, model=TinyNet(), num_classes=2)
     loader, sampler = train_loader(packed, aug_cfg(cfg), 4, cfg.seed, workers=0)
     states = []
@@ -93,6 +101,7 @@ def test_classifier_phase_switch_changes_trainable_parameters_and_lr_at_the_same
 
     train(state, loader, sampler, 4, [], before_step=observe)
     assert states == [(True, 7.5e-6), (True, 7.5e-6), (False, 3e-5), (False, 3e-5)]
+    assert compile_events == [("compile", True), "reset", ("compile", False)]
     saved = checkpoint.save(state, tmp_path)
     restored = build_state(cfg, model=TinyNet(), num_classes=2)
     checkpoint.load(restored, saved)
