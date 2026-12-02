@@ -1651,6 +1651,42 @@ def test_training_crop_compile_retry_reuses_one_untrained_frozen_opening(policy,
     assert policy.training_crop_retry_plan(tmp_path, work, state, {}, deadline) is None
 
 
+def test_training_crop_carry_retry_requires_a_proven_complete_prefix(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_381"
+    run = tmp_path / "fast_c381_deadline_bounded_training_crop_static"
+    run.mkdir()
+    alternate = work / "bounded_training_crop/expanded_risk"
+    alternate.mkdir(parents=True)
+    state = {"cycle": 380, "checkpoint": "parent", "step": 0}
+    dose = {"target": 100, "budget": .03, "risk_cap": .001}
+    prior = {"source": "parent", "dose": dose, "cut_cadence": 15, "defrost_ratio": .3, "minimum_net": 1029,
+             "train_img_size": 160, "risk_backfill_caps": [.0011, .00125], "pool_tier": {"pack": "opening"},
+             "calibration_seconds": 150.}
+    policy.record(work / policy.TRAINING_CROP_RETRY_PLAN, prior)
+    reason = "Static training crop trial failed: Bounded cut cannot reach its frozen net minimum"
+    policy.record(work / policy.TRAINING_CROP_RETRY_RESULT, {"source": "parent", "reason": reason, "dose": dose})
+    monkeypatch.setattr(policy, "training_crop_retry_plan", lambda *a: prior)
+    policy.record(run / "config.json", {"init": {"ckpt": "parent"}, "aug": {"train_img_size": 160},
+                  "prune": {"bounded_pack": "opening", "bounded_digest": "original"}})
+    initial = {"pos_n": 100, "pos_sum": .014, "pos_min_target_spend": .01, "row_cut_fraction": .005}
+    policy.record(alternate / "calibration.json", {**dose, "source": "parent", "risk_cap": .00125, "train_img_size": 160,
+                  "label_smoothing": 0., "initial_cut": initial})
+    cuts = [{"kind": "prune", "step": i * 64, "pos_n": n, "pos_sum": .029, "pos_min_target_spend": minimum,
+             "budget_pos": .03, "risk_cap": .00125} for i, (n, minimum) in enumerate(((100, .024), (81, .039), (86, .043)))]
+    cuts[0].update(risk_cap=dose["risk_cap"], first_mask_sha256="original")
+    log = run / "metrics.jsonl"
+    stop = {"kind": "bounded_net_shortfall", "step": 128, "maximum_net": 1027, "minimum_net": 1029}
+    log.write_text("".join(json.dumps(row) + "\n" for row in [*cuts, stop]))
+    deadline = time.time() + 36000
+    plan = policy.training_crop_carry_plan(tmp_path, work, state, {"signed_spend_margin": .004}, deadline)
+    assert plan["dose"] == {**dose, "budget": .04, "risk_cap": .00125}
+    assert plan["risk_backfill_caps"] == [] and plan["minimum_net"] == 1029
+    assert "pool_tier" not in plan and "calibration_seconds" not in plan
+    cuts[-1]["pos_min_target_spend"] = .055
+    log.write_text("".join(json.dumps(row) + "\n" for row in [*cuts, stop]))
+    assert policy.training_crop_carry_plan(tmp_path, work, state, {"signed_spend_margin": .004}, deadline) is None
+
+
 def test_row_affine_recovery_uses_the_complete_full_dose_and_the_matching_control(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"

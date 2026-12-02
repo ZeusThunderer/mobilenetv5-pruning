@@ -176,6 +176,9 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         SMOOTHED_ENERGY_RECOVERY_MISS,
         SMOOTHED_ENERGY_RESULT,
         SWITCHED_CE_TAIL,
+        TRAINING_CROP_CARRY_PLAN,
+        TRAINING_CROP_CARRY_RESULT,
+        TRAINING_CROP_COUNT_MISS,
         TRAINING_CROP_PLAN,
         TRAINING_CROP_RESULT,
         TRAINING_CROP_RETRY_PLAN,
@@ -227,6 +230,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         smoothed_energy_plan,
         split_dropout_plan,
         split_extension_plan,
+        training_crop_carry_plan,
         training_crop_plan,
         training_crop_retry_plan,
         trimmed_ce_split_plan,
@@ -239,6 +243,15 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
     try:
         cycle = cursor["cycle"] + 1
         work = root / f"cycle_{cycle:03d}"
+        if reason == TRAINING_CROP_COUNT_MISS and not (work / TRAINING_CROP_CARRY_RESULT).is_file():
+            settings = json.loads((work / "bounded_settings.json").read_text())
+            ready = training_crop_carry_plan(root, work, cursor, settings, deadline)
+            if ready is not None:
+                path = work / TRAINING_CROP_CARRY_PLAN
+                if path.is_file():
+                    return json.loads(path.read_text()) == ready
+                record(path, ready)
+                return True
         if (isinstance(reason, str) and reason.startswith("Training crop trial failed: Command ")
                 and not (work / TRAINING_CROP_RETRY_RESULT).is_file()):
             failed = json.loads((work / TRAINING_CROP_RESULT).read_text())

@@ -207,6 +207,9 @@ TRAINING_CROP_RESULT = "bounded_training_crop_result.json"
 TRAINING_CROP_COMPILE_EVIDENCE = "bounded_training_crop_compile_failure.json"
 TRAINING_CROP_RETRY_PLAN = "bounded_training_crop_static.json"
 TRAINING_CROP_RETRY_RESULT = "bounded_training_crop_static_result.json"
+TRAINING_CROP_CARRY_PLAN = "bounded_training_crop_carry.json"
+TRAINING_CROP_CARRY_RESULT = "bounded_training_crop_carry_result.json"
+TRAINING_CROP_COUNT_MISS = "Static training crop trial failed: Bounded cut cannot reach its frozen net minimum"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -4810,6 +4813,64 @@ def training_crop_retry_plan(root, work, state, settings, deadline):
     return {**original, "dose": dose, "pool_tier": {"pack": str(pack)}, "calibration_seconds": seconds}
 
 
+def training_crop_carry_plan(root, work, state, settings, deadline):
+    """Use measured signed headroom when the faster arm cannot deliver enough cuts."""
+    stopped = work / TRAINING_CROP_RETRY_RESULT
+    if not stopped.is_file() or (work / "accepted.json").is_file():
+        return None
+    failure, prior = read(stopped), read(work / TRAINING_CROP_RETRY_PLAN)
+    source, anchor = state["checkpoint"], state["step"]
+    dose, cadence, ratio = prior["dose"], prior["cut_cadence"], prior["defrost_ratio"]
+    if ((failure["source"], failure["reason"], failure["dose"]) != (source, TRAINING_CROP_COUNT_MISS, dose)
+            or prior != training_crop_retry_plan(root, work, state, settings, deadline)
+            or dose["budget"] != .03 or not risk_backfill_valid(dose["risk_cap"], prior["risk_backfill_caps"])):
+        return None
+    higher = prior["risk_backfill_caps"][-1]
+    tail = work / "bounded_training_crop/expanded_risk/calibration.json"
+    receipt = read(tail)
+    target, count_floor = dose["target"], prior["minimum_net"]
+    if ((receipt["source"], receipt["target"], receipt["budget"], receipt["risk_cap"], receipt["train_img_size"],
+         receipt["label_smoothing"]) != (source, target, dose["budget"], higher, prior["train_img_size"], 0.)):
+        return None
+    run = root / f"fast_c{state['cycle']+1:03d}_deadline_bounded_training_crop_static"
+    config = read(run / "config.json")
+    if ((config["init"]["ckpt"], config["aug"]["train_img_size"], config["prune"]["bounded_pack"])
+            != (source, prior["train_img_size"], prior["pool_tier"]["pack"])):
+        return None
+    rows = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes())]
+    cuts = [row for row in rows if row["kind"] == "prune"]
+    stops = [row for row in rows if row["kind"] == "bounded_net_shortfall"]
+    interval = BOUNDED_SCHEDULE[cadence][0]
+    if (not 3 <= len(cuts) <= cadence or len(stops) != 1
+            or [row["step"] for row in cuts] != [anchor + i * interval for i in range(len(cuts))]
+            or cuts[0].get("first_mask_sha256") != config["prune"]["bounded_digest"]
+            or cuts[0]["pos_n"] != target or any(not 0 < row["pos_n"] <= target for row in cuts)
+            or sum(row["pos_n"] < target and row["risk_cap"] == higher
+                   and (row["pos_min_target_spend"] or 0.) > row["budget_pos"] for row in cuts[1:]) < 2):
+        return None
+    maximum_net = sum(row["pos_n"] - round(ratio * row["pos_n"]) for row in cuts)
+    maximum_net += (cadence - len(cuts)) * (target - round(ratio * target))
+    if ((stops[0]["step"], stops[0]["maximum_net"], stops[0]["minimum_net"]) != (cuts[-1]["step"], maximum_net, count_floor)
+            or maximum_net >= count_floor):
+        return None
+    first = receipt["initial_cut"]
+    if (first["pos_n"] != target or not 0 < first["pos_min_target_spend"] <= first["pos_sum"] <= .60 * cuts[0]["pos_sum"]):
+        return None
+    budget, reserve = .04, [first["pos_sum"]]
+    margin = settings["signed_spend_margin"]
+    for slot, row in enumerate(cuts[1:], 2):
+        minimum = row["pos_min_target_spend"]
+        if not isinstance(minimum, (int, float)) or not 0 < minimum < math.inf:
+            return None
+        offer = budget_with_carry(budget, slot, math.fsum(reserve), minimum, signed_spend_margin=margin)
+        if minimum > offer:
+            return None
+        reserve.append(offer)
+    plan = {key: value for key, value in prior.items() if key not in ("calibration_seconds", "pool_tier")}
+    return {**plan, "dose": {**dose, "budget": budget, "risk_cap": higher}, "risk_backfill_caps": [],
+            "observed_cut_count": len(cuts), "replayed_prefix_spend": reserve}
+
+
 def row_live_activation_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
     now = time.time() if now is None else now
     result = work / ROW_ACTIVATION_SPLIT_RESULT
@@ -5127,9 +5188,10 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         "energy": (SMOOTHED_ENERGY_RESULT, "bounded_smoothed_energy", smoothed_energy_plan, None),
         "crop": (TRAINING_CROP_RESULT, "bounded_training_crop", training_crop_plan, None),
         "crop_static": (TRAINING_CROP_RETRY_RESULT, "bounded_training_crop_static", training_crop_retry_plan, None),
+        "crop_carry": (TRAINING_CROP_CARRY_RESULT, "bounded_training_crop_carry", training_crop_carry_plan, None),
     }[variant]
     smoothed = variant in {"smoothed", "energy"}
-    crop = variant in {"crop", "crop_static"}
+    crop = variant in {"crop", "crop_static", "crop_carry"}
     allocation_risk = smoothed or crop or variant in {"risk", "saved"}
     result = work / result_name
     if result.is_file():
@@ -5171,7 +5233,10 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
     if "bounded_train_img_size" in recipe:
         pack_options["train_img_size"] = recipe["bounded_train_img_size"]
     try:
-        if variant not in {"continuous", "crop"}:
+        if variant == "crop_carry":
+            pack = prepare_pack(root, directory, state["checkpoint"], dose, compute, time_left, **pack_options)
+            first = read(Path(pack["pack"]).with_suffix(".json"))["initial_cut"]
+        elif variant not in {"continuous", "crop"}:
             frozen = Path(request["pool_tier"]["pack"])
             pack = prepare_pack(root, frozen.parent, state["checkpoint"], dose, compute, time_left,
                                 filename=frozen.name, **pack_options)
@@ -5197,7 +5262,9 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
                 pack = prepare_pack(root, alternative, state["checkpoint"], dose, compute, time_left, **pack_options)
                 first = read(Path(pack["pack"]).with_suffix(".json"))["initial_cut"]
         if first["pos_n"] != dose["target"]:
-            if crop:
+            if variant == "crop_carry":
+                raise QualityStop("the measured carried budget cannot fill the smaller-crop opening")
+            if variant == "crop":
                 raise QualityStop("neither verified Adam cap can fill the first cut at the smaller crop")
             raise QualityStop("neither verified signed budget can fill the first cut at the existing Adam cap")
         record(directory / "selected_budget.json", {"source": state["checkpoint"], "dose": dose,
@@ -5236,7 +5303,8 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
             raise
         descriptions = {"smoothed": "Smoothed allocation trial", "energy": "Smoothed energy trial",
-                        "crop": "Training crop trial", "crop_static": "Static training crop trial"}
+                        "crop": "Training crop trial", "crop_static": "Static training crop trial",
+                        "crop_carry": "Training crop carry trial"}
         description = descriptions.get(variant, "Continuous CE trial")
         message = f"{description} failed: {exc}"
         record(result, {"source": state["checkpoint"], "reason": message, "dose": dose})
@@ -5271,7 +5339,8 @@ def run_cycle(root, work, state, settings, compute):
     clock = work / "bounded_clock.json"
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
-    for filename, variant in ((TRAINING_CROP_RETRY_PLAN, "crop_static"), (TRAINING_CROP_PLAN, "crop")):
+    for filename, variant in ((TRAINING_CROP_CARRY_PLAN, "crop_carry"), (TRAINING_CROP_RETRY_PLAN, "crop_static"),
+                              (TRAINING_CROP_PLAN, "crop")):
         crop = work / filename
         if crop.is_file():
             return run_continuous_ce_trial(root, work, state, settings, compute, clock, read(crop), variant=variant)

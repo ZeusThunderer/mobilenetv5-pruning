@@ -915,6 +915,16 @@ and holdout sizes differ. One retry uses the original verified 160-pixel
 pack from the same C380 checkpoint. Its failed first attempt and both
 calibration packs remain available for comparison.
 
+Fixed-shape compilation completed the training updates and seven cut
+events. The 0.030 carried allowance underfilled four windows, leaving at
+most 1,341,613 net removals against a 1,347,990 floor. The higher measured
+Adam cap filled the same opening count with 0.014467 signed spend and a
+0.5% row limit. Using that opening and the measured per-window minima,
+the 0.040 allowance can fund the seven full selections in the recorded
+prefix. The largest replayed offer is 0.046930 within the 0.050 per-cut
+ceiling. The controller admits one fresh 160-pixel calibration with
+this budget, using the existing finite cap and all holdout gates.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
