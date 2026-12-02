@@ -1375,6 +1375,44 @@ def test_saved_allocation_rechecks_a_speed_miss_only_with_the_complete_frozen_en
     assert policy.allocation_endpoint_plan(tmp_path, work, state, settings, time.time() + 36000) is None
 
 
+def test_saved_allocation_tail_requires_a_close_reproduced_pair_and_same_parent(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_381"
+    phase = work / "bounded_continuous_ce_allocation_risk"
+    phase.mkdir(parents=True)
+    dose = {"target": 100, "budget": .03, "risk_cap": .001}
+    plan = {"dose": dose, "cut_cadence": 15, "allocation_cuts": 4, "minimum_net": 1029}
+    policy.record(work / policy.ALLOCATION_RISK_PLAN, plan)
+    policy.record(work / policy.ALLOCATION_ENDPOINT_RESULT,
+                  {"source": "parent", "dose": dose, "reason": "Continuous CE trial failed: matched holdout"})
+    policy.record(phase / "phase_clock.json", {"wall_start": 10.})
+    checkpoint = str(tmp_path / "saved")
+    arm = {"checkpoint": checkpoint, "step": 3250, "net": 1040, "run": "cut", "finished_at": 1500.,
+           "cuts": [{"pos_n": 100} for _ in range(15)]}
+    policy.record(phase / "arm.json", arm)
+    schedule = {"label_smoothing": 0.}
+    window = [{"step": step, "ce_gap": gap, "top1_gap": -.001, "passed": gap <= .005}
+              for step, gap in zip((2750, 3000, 3250), (.006, .004, .003), strict=True)]
+    pair = {"source": "parent", "checkpoint": checkpoint, "passed": False, "control_schedule": schedule,
+            "controls": [{"checkpoint": "control"}], "first_control_per_step": True, "window": window}
+    policy.record(work / "cut_pair.json", pair)
+    monkeypatch.setattr(policy, "allocation_risk_plan", lambda *a, **k: plan)
+    monkeypatch.setattr(policy, "control_schedule", lambda *a: ({"control_schedule": schedule}, "suffix"))
+    monkeypatch.setattr(policy, "verified_control_end", lambda *a: 3250)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda *a: Path(checkpoint))
+    monkeypatch.setattr(policy, "acceptable", lambda *a: True)
+    monkeypatch.setattr(policy, "holdout", lambda *a: {})
+    monkeypatch.setattr(policy, "control_reference", lambda *a: {})
+    monkeypatch.setattr(policy, "matched_window", lambda *a: (False, window))
+    monkeypatch.setattr(policy, "full_reference_duration", lambda *a, **k: 480.)
+    state, settings = {"checkpoint": "parent", "step": 0}, {"max_loss": .69, "min_top1": .835}
+    deadline = time.time() + 36000
+    qual = policy.allocation_tail_plan(tmp_path, work, state, settings, deadline)
+    assert (qual["tail_start"], qual["tail_end"], qual["endpoint"]) == (3250, 3500, checkpoint)
+    window[0]["ce_gap"] = .008
+    policy.record(work / "cut_pair.json", pair)
+    assert policy.allocation_tail_plan(tmp_path, work, state, settings, deadline) is None
+
+
 def test_row_affine_recovery_uses_the_complete_full_dose_and_the_matching_control(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"

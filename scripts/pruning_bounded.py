@@ -189,6 +189,8 @@ ALLOCATION_RISK_PLAN = "bounded_continuous_ce_allocation_risk.json"
 ALLOCATION_RISK_RESULT = "bounded_continuous_ce_allocation_risk_result.json"
 ALLOCATION_ENDPOINT_PLAN = "bounded_continuous_ce_allocation_endpoint.json"
 ALLOCATION_ENDPOINT_RESULT = "bounded_continuous_ce_allocation_endpoint_result.json"
+ALLOCATION_TAIL_PLAN = "bounded_continuous_ce_allocation_tail.json"
+ALLOCATION_TAIL_RESULT = "bounded_continuous_ce_allocation_tail_result.json"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -4428,6 +4430,95 @@ def allocation_endpoint_plan(root, work, state, settings, deadline):
     return {**prior, "saved_endpoint": arm["checkpoint"], "saved_candidate_rate": rate}
 
 
+def allocation_tail_plan(root, work, state, settings, deadline):
+    """Use one fixed-mask continuation for a close paired miss on the completed risk-tier arm."""
+    if deadline is None or deadline - time.time() <= SPLIT_EXTENSION_SECONDS + CHECKPOINT_GRACE_SECONDS:
+        return None
+    result = work / ALLOCATION_ENDPOINT_RESULT
+    if not result.is_file():
+        result = work / ALLOCATION_RISK_RESULT
+    if not result.is_file() or (work / "accepted.json").is_file():
+        return None
+    failure, prior = read(result), read(work / ALLOCATION_RISK_PLAN)
+    if ((failure["reason"], failure["source"], failure["dose"])
+            != ("Continuous CE trial failed: matched holdout", state["checkpoint"], prior["dose"])
+            or prior != allocation_risk_plan(root, work, state, settings, deadline, observed_cuts=prior["allocation_cuts"])):
+        return None
+    directory = work / "bounded_continuous_ce_allocation_risk"
+    arm, phase = read(directory / "arm.json"), read(directory / "phase_clock.json")
+    pair = read(work / f"{arm['run']}_pair.json")
+    recipe = {**settings, "bounded_label_smoothing": 0.}
+    recipe.pop("recovery_smoothing_switch", None)
+    schedule, _ = control_schedule(recipe, state["step"])
+    if ((pair["source"], pair["checkpoint"], pair["passed"], pair.get("control_schedule"))
+            != (state["checkpoint"], arm["checkpoint"], False, schedule["control_schedule"])
+            or not pair.get("first_control_per_step") or arm["net"] < prior["minimum_net"]
+            or not retains_cut_dose(arm["cuts"], prior["dose"]["target"], prior["cut_cadence"], .98)
+            or verified_control_end(pair["controls"], state, schedule) != arm["step"]):
+        return None
+    start, run = arm["step"], root / arm["run"]
+    if (complete_checkpoint(run, start).resolve() != Path(arm["checkpoint"]).resolve()
+            or not acceptable(run, start, settings["max_loss"], settings["min_top1"])):
+        return None
+    passed, window = matched_window(holdout(run), control_reference(pair["controls"]), start)
+    if passed or not window or window != pair["window"]:
+        return None
+    gaps = [row["ce_gap"] for row in window]
+    if (any(row["ce_gap"] > .0075 or row["top1_gap"] < -.005 for row in window)
+            or not (window[-1]["passed"] or all(right < left for left, right in pairwise(gaps)))):
+        return None
+    updates = RECOVERY_INTERVAL * (1 + max(i for i, row in enumerate(window) if not row["passed"]))
+    estimate = full_reference_duration(work, state, recipe, updates, segments=pair["controls"])
+    elapsed = arm["finished_at"] - phase["wall_start"] + prior.get("calibration_seconds", 0.)
+    if estimate is None or 2 * estimate > SPLIT_EXTENSION_SECONDS or not 0 < elapsed < math.inf:
+        return None
+    return {**prior, "tail_start": start, "tail_end": start + updates, "endpoint": arm["checkpoint"],
+            "source_run": arm["run"], "control_endpoint": pair["controls"][-1]["checkpoint"], "candidate_seconds": elapsed}
+
+
+def run_allocation_tail(root, work, state, settings, compute, cycle_clock, request):
+    result = work / ALLOCATION_TAIL_RESULT
+    if result.is_file():
+        raise QualityStop(read(result)["reason"])
+    if request != allocation_tail_plan(root, work, state, settings, compute.deadline):
+        raise QualityStop("Saved allocation tail no longer matches its frozen paired comparison")
+    clock = work / "bounded_continuous_ce_allocation_tail_clock.json"
+    if not clock.is_file():
+        record(clock, {**meter_stamp(compute, compute.checkpoint()), "wall_start": time.time()})
+    started = read(clock)
+
+    def time_left():
+        remaining = compute.checkpoint()
+        available = min(SPLIT_EXTENSION_SECONDS - charged_since(compute, started, remaining), remaining - CHECKPOINT_GRACE_SECONDS)
+        if available <= 20:
+            raise TrialTimeLimit("Allocation tail reached its time allowance")
+        return available
+
+    trial = read(work / "bounded_continuous_ce_allocation_risk/arm.json")
+    recipe = {**settings, "bounded_label_smoothing": 0.}
+    recipe.pop("recovery_smoothing_switch", None)
+    try:
+        arm = continue_saved_split(root, state, recipe, compute, trial, request["tail_end"], request["minimum_net"], time_left)
+        elapsed = Path(arm["checkpoint"], "meta.json").stat().st_mtime - started["wall_start"] + request["candidate_seconds"]
+        if elapsed <= 0 or not qualify(root, work, state, recipe, compute, arm, time_left):
+            raise QualityStop("Allocation tail failed matched holdout")
+    except (TrialTimeLimit, TrainingInputsError, QualityStop, subprocess.CalledProcessError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+            raise
+        record(result, {"source": state["checkpoint"], "reason": str(exc)})
+        raise QualityStop(str(exc)) from exc
+    except RuntimeError as exc:
+        if "safety stop recorded" not in str(exc):
+            raise
+        message = "Allocation tail hit the hard holdout limit"
+        record(result, {"source": state["checkpoint"], "reason": message})
+        raise QualityStop(message) from exc
+    rate = arm["net"] * 3600 / elapsed
+    return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock,
+                                   {**request, "control_end": arm["step"]}, arm, rate,
+                                   extension_from=request["tail_start"], saved_reference=True)
+
+
 def row_live_activation_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
     now = time.time() if now is None else now
     result = work / ROW_ACTIVATION_SPLIT_RESULT
@@ -4870,6 +4961,9 @@ def run_cycle(root, work, state, settings, compute):
     clock = work / "bounded_clock.json"
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
+    allocation_tail = work / ALLOCATION_TAIL_PLAN
+    if allocation_tail.is_file():
+        return run_allocation_tail(root, work, state, settings, compute, clock, read(allocation_tail))
     allocation_endpoint = work / ALLOCATION_ENDPOINT_PLAN
     if allocation_endpoint.is_file():
         return run_continuous_ce_trial(root, work, state, settings, compute, clock, read(allocation_endpoint),

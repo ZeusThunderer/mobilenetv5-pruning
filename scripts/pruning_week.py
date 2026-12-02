@@ -128,6 +128,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         ALLOCATION_ENDPOINT_RESULT,
         ALLOCATION_RISK_PLAN,
         ALLOCATION_RISK_RESULT,
+        ALLOCATION_TAIL_PLAN,
+        ALLOCATION_TAIL_RESULT,
         CE_SPLIT_TAIL_PLAN,
         CONTINUOUS_CE_PLAN,
         CONTINUOUS_CE_RESULT,
@@ -171,6 +173,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         TRIMMED_STABILIZATION_PLAN,
         allocation_endpoint_plan,
         allocation_risk_plan,
+        allocation_tail_plan,
         continuous_ce_plan,
         dropout_reference_evidence,
         early_ce_split_plan,
@@ -218,6 +221,15 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
     try:
         cycle = cursor["cycle"] + 1
         work = root / f"cycle_{cycle:03d}"
+        tail = work / ALLOCATION_TAIL_PLAN
+        if reason == "Continuous CE trial failed: matched holdout" and not (work / ALLOCATION_TAIL_RESULT).is_file():
+            settings = json.loads((work / "bounded_settings.json").read_text())
+            ready = allocation_tail_plan(root, work, cursor, settings, deadline)
+            if ready is not None:
+                if tail.is_file():
+                    return json.loads(tail.read_text()) == ready
+                record(tail, ready)
+                return True
         endpoint = work / ALLOCATION_ENDPOINT_PLAN
         if not (work / ALLOCATION_ENDPOINT_RESULT).is_file() and (work / ALLOCATION_RISK_RESULT).is_file():
             settings = json.loads((work / "bounded_settings.json").read_text())

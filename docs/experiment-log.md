@@ -795,6 +795,13 @@ count. It is experimental and needs actual paired qualification. If the
 required complete returns already make the net floor unreachable, the
 trainer stops that comparison at the cut that proves the shortfall.
 
+A close three-check paired miss can receive one same-mask continuation
+when the observed CE gap is at most 0.0075 and the no-cut control is complete.
+The saved comparison determines how many evaluation intervals to extend. The
+same-parent control continues on the same schedule. Publication again
+requires all three original paired limits, absolute quality and the
+original net floor.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
