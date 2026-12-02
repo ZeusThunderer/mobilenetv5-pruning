@@ -385,6 +385,14 @@ reason and stays terminal. A dry run with the actual C380 receipts at 39.7 remai
 selected 131,000 per cut, 1,335,152 minimum net and 2.837M/hour, with coverage through
 step 1005250. The dry run left the active block trainer and accepted checkpoint untouched.
 
+After a complete same-dose block rejection, the service can also select this one-time
+trial before starting a smaller branch. It does so only when no baseline control has
+been saved and the original allowance is already shorter than fourteen of the fastest
+recorded 250-update control intervals. A smaller cut and its fresh matched control
+need at least seven intervals each, plus initialization and checkpointing. The controller
+records both the available time and this measured lower bound and keeps all earlier
+costs in the cycle ledger. A branch with new training metrics keeps running.
+
 The C380 block comparison completed all eight cuts and returns with 1,114,342 provisional
 net removals. Three windows filled fewer than 219,884. A rule requiring every window to
 hit its target would discard this endpoint even if it passed recovery. A same-dose selector

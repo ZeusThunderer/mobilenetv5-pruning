@@ -844,11 +844,25 @@ def test_terminal_split_requires_exact_completed_control_and_is_consumed_on_fail
     receipt = {"source": "parent", "checkpoint": "earlier", "passed": False, "window": matched,
                "controls": controls, **schedule}
     policy.record(work / "early_pair.json", receipt)
-    monkeypatch.setattr(policy, "holdout", lambda *args: {step: {"loss": .685, "top1": .84} for step in steps})
+    monkeypatch.setattr(policy, "holdout", lambda *args: {
+        step: {"loss": .685, "top1": .84, "t": now + 110 * i} for i, step in enumerate(steps)
+    })
     request = policy.post_stop_split_plan(tmp_path, work, state, settings, deadline, stop, now=now)
     assert request["dose"] == split and request["control_end"] == 1005250
     assert request["source"] == state["checkpoint"] and request["deadline"] == deadline
     assert policy.post_stop_split_plan(tmp_path, work, state, settings, deadline, "unrelated stop", now=now) is None
+    monkeypatch.setattr(policy, "completed_block_failure", lambda *args: "completed block failed")
+    policy.record(work / "bounded_clock.json", {"occupied_seconds": 1000})
+    policy.record(tmp_path / "compute.json", {"occupied_seconds": 7200})
+    earlier = policy.post_stop_split_plan(tmp_path, work, state, settings, deadline, None, now=now, before_reduction=True)
+    assert earlier["before_reduction"] and earlier["original_stop"] == "completed block failed"
+    assert earlier["original_allowance_left"] == 1000
+    assert earlier["minimum_fallback_seconds"] == 1540
+    policy.record(tmp_path / "compute.json", {"occupied_seconds": 5000})
+    assert policy.post_stop_split_plan(tmp_path, work, state, settings, deadline, None, now=now, before_reduction=True) is None
+    policy.record(tmp_path / "compute.json", {"occupied_seconds": 7200})
+    policy.record(work / "bounded_controls.json", [{}])
+    assert policy.post_stop_split_plan(tmp_path, work, state, settings, deadline, None, now=now, before_reduction=True) is None
     matched[1]["ce_gap"] = .008
     policy.record(work / "early_pair.json", receipt)
     assert policy.post_stop_split_plan(tmp_path, work, state, settings, deadline, stop, now=now) is None

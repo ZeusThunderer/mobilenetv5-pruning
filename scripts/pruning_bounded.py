@@ -855,18 +855,41 @@ def saved_early_endpoint(root, work, state, settings, method, dose, cadence):
     return arm
 
 
-def post_stop_split_plan(root, work, state, settings, deadline, reason, *, now=None):
-    """Admit one new comparison from a terminal cycle with a reusable early-LR control."""
+def completed_block_failure(root, work, state):
+    receipt = work / "bounded_rescue_block/arm.json"
+    if not receipt.is_file():
+        return None
+    arm = read(receipt)
+    dose = state["deadline_policy"]["dose"]
+    expected_run = f"fast_c{state['cycle']+1:03d}_deadline_bounded_rescue_block"
+    if (arm.get("checkpoint") or arm.get("run") != expected_run
+            or arm.get("reason") not in {"integrated_safety_stop", "integrated_plateau", "integrated_trend_stop", "integrated_ceiling"}
+            or (arm.get("source"), arm.get("mode"), arm.get("target"), arm.get("budget_per_cut"),
+                arm.get("bounded_cut", {}).get("risk_cap")) != (
+                    state["checkpoint"], "block", dose["target"], dose["budget"], dose["risk_cap"],
+                )):
+        return None
+    complete_checkpoint(root / expected_run, arm["step"])
+    return f"Completed {expected_run} failed at step {arm['step']}: {arm['reason']}"
+
+
+def post_stop_split_plan(root, work, state, settings, deadline, reason, *, now=None, before_reduction=False):
+    """Admit one new comparison with a reusable early-LR control after same-dose recovery fails."""
     now = time.time() if now is None else now
     blocker = work / "bounded_blocker.json"
     if (deadline is None or deadline - now < POST_STOP_SPLIT_SECONDS + EARLY_RESERVE_SECONDS
-            or not settings.get("pace_driven_pruning") or not blocker.is_file()
+            or not settings.get("pace_driven_pruning") or (not before_reduction and not blocker.is_file())
             or (work / POST_STOP_SPLIT_RESULT).exists() or (work / "accepted.json").exists()):
         return None
-    stopped = read(blocker)
-    if (stopped.get("source") != state["checkpoint"]
-            or reason != f"Bounded pruning has no qualified branch: {stopped['reason']}. See {blocker}"):
-        return None
+    if before_reduction:
+        reason = completed_block_failure(root, work, state)
+        if reason is None or (work / "bounded_controls.json").is_file():
+            return None
+    else:
+        stopped = read(blocker)
+        if (stopped.get("source") != state["checkpoint"]
+                or reason != f"Bounded pruning has no qualified branch: {stopped['reason']}. See {blocker}"):
+            return None
     original = read(work / "bounded_plan.json")
     previous = state.get("deadline_policy", {})
     if (original.get("source") != state["checkpoint"] or original.get("cycle") != state["cycle"] + 1
@@ -908,6 +931,20 @@ def post_stop_split_plan(root, work, state, settings, deadline, reason, *, now=N
     reference = control_reference(segments)
     if coverage - state["step"] < 2000 or not all(step in reference for step in steps):
         return None
+    evidence = {}
+    if before_reduction:
+        intervals = [reference[step]["t"] - reference[step - RECOVERY_INTERVAL]["t"] for step in sorted(reference)
+                     if step - RECOVERY_INTERVAL in reference]
+        if not intervals or not all(0 < interval < math.inf for interval in intervals):
+            return None
+        # A new cut arm and baseline control each need seven 250-update intervals at a minimum.
+        minimum_seconds = 14 * min(intervals)
+        occupied = read(root / "compute.json")["occupied_seconds"]
+        initial = read(work / "bounded_clock.json")["occupied_seconds"]
+        left = COMPARE_SECONDS - (occupied - initial)
+        if not 0 <= left < minimum_seconds:
+            return None
+        evidence = {"before_reduction": True, "original_allowance_left": left, "minimum_fallback_seconds": minimum_seconds}
     required = (state["live_weights"] - settings["prunable_weights"] // 20) * 3600 / (deadline - now)
     candidates = routine_cycles(recent(root, state["cycle"], 6), state)
     proposal = expanded_split_proposal(root, candidates, state, required,
@@ -916,16 +953,20 @@ def post_stop_split_plan(root, work, state, settings, deadline, reason, *, now=N
         return None
     challenger, screen = proposal
     return {"source": state["checkpoint"], "cycle": state["cycle"] + 1, "deadline": deadline, "original_stop": reason,
-            "dose": challenger, "control_end": coverage, "control_schedule": schedule["control_schedule"], **screen}
+            "dose": challenger, "control_end": coverage, "control_schedule": schedule["control_schedule"], **screen, **evidence}
 
 
 def run_post_stop_split(root, work, state, settings, compute, cycle_clock, request):
     blocker = work / "bounded_blocker.json"
-    stopped = read(blocker)
-    original_stop = f"Bounded pruning has no qualified branch: {stopped['reason']}. See {blocker}"
-    if (stopped.get("source") != state["checkpoint"]
-            or (request["source"], request["cycle"], request["deadline"], request["original_stop"]) != (
-                state["checkpoint"], state["cycle"] + 1, compute.deadline, original_stop)):
+    if request.get("before_reduction"):
+        original_stop = completed_block_failure(root, work, state)
+    else:
+        stopped = read(blocker)
+        if stopped.get("source") != state["checkpoint"]:
+            raise ValueError("Terminal split blocker belongs to a different source")
+        original_stop = f"Bounded pruning has no qualified branch: {stopped['reason']}. See {blocker}"
+    if (request["source"], request["cycle"], request["deadline"], request["original_stop"]) != (
+            state["checkpoint"], state["cycle"] + 1, compute.deadline, original_stop):
         raise ValueError("Terminal split request differs from the accepted cursor or stopped comparison")
     result_path = work / POST_STOP_SPLIT_RESULT
     if result_path.exists():
