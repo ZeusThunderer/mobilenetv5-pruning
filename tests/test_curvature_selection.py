@@ -171,10 +171,53 @@ def test_curvature_compensation_limit_preserves_victims_and_helpful_fit():
         "compensation_projected_cost": float(limit_cost.sum()),
         "compensation_unlimited_cost": float(baseline_cost.sum()),
     }
+    inward, inward_mask, projected_stats, inward_cost = apply(limit_compensation=True, project_compensation=True)
+    assert torch.equal(inward_mask, mask)
+    assert inward[1, 1] == baseline[1, 1]
+    assert torch.all(inward_cost <= victim_benefit / 2)
+    assert inward_cost[2].item() == pytest.approx(.1, abs=1e-6)
+    assert projected_stats["compensation_projected_rows"] == 2
+    assert projected_stats["compensation_reverted_rows"] == 0
 
 
-@pytest.mark.parametrize("limit", [False, True])
-def test_live_curvature_logs_compensation_when_enabled(limit):
+def test_curvature_compensation_projection_preserves_the_higher_energy_block():
+    weights = torch.ones(1, 4)
+    gradient = torch.tensor([[.5, 1., .5, 1.]])
+    inputs = torch.tensor([[2., 2., 0., 0.], [0., 0., 1., 1.]], dtype=weights.dtype)
+    gram = torch.stack([inputs[:, cols].T @ inputs[:, cols] for cols in (slice(2), slice(2, 4))])
+    edits = {"head": {"index": torch.tensor([0, 2]), "value": weights[0, ::2], "wdw": gradient[0, ::2]}}
+
+    def apply(**kwargs):
+        parameter = torch.nn.Parameter(weights.clone())
+        state = SimpleNamespace(
+            halt=HaltWeights([parameter]),
+            prunables=[SimpleNamespace(name="head", group="head", param=parameter)],
+            pruner=SignedPruner(2.),
+            collector=SimpleNamespace(grads=[gradient]),
+        )
+        stats = {"pos_n": 2, "cut_target": 2, "pos_sum": 1.}
+        reconstruction.apply_edits(state, {"head": gram}, edits, stats, "curvature",
+                                   limit_compensation=True, **kwargs)
+        fitted = parameter.detach()
+        activation_error = ((weights - fitted) @ inputs.T).square().sum()
+        cost = ((fitted - weights)[0, 1::2] * gradient[0, 1::2]).sum()
+        return state.halt.masks[0], stats, activation_error, cost
+
+    scalar_mask, scalar_stats, scalar_error, scalar_cost = apply()
+    mask, stats, error, cost = apply(project_compensation=True)
+
+    assert torch.equal(mask, scalar_mask) and mask.tolist() == [[True, False, True, False]]
+    assert "compensation_projected_rows" not in scalar_stats
+    assert stats["compensation_projected_rows"] == 1
+    assert stats["compensation_unlimited_cost"] == scalar_stats["compensation_unlimited_cost"]
+    assert stats["compensation_projected_cost"] == cost.item()
+    assert scalar_cost.item() == pytest.approx(.5)
+    assert cost <= .5 and cost.item() == pytest.approx(.5)
+    assert error < .8 * scalar_error
+
+
+@pytest.mark.parametrize(("limit", "project"), [(False, False), (True, False), (True, True)])
+def test_live_curvature_logs_compensation_when_enabled(limit, project):
     parameter = torch.nn.Parameter(torch.ones(1, 2))
     parameter.grad = torch.tensor([[2., .5]])
     collector = GradientsCollector([parameter], 0.)
@@ -183,7 +226,7 @@ def test_live_curvature_logs_compensation_when_enabled(limit):
     optimizer.state[parameter].update(step=torch.tensor(1.), exp_avg_sq=torch.full_like(parameter, .0001))
     cfg = SimpleNamespace(prune=SimpleNamespace(
         bounded_method="curvature", adaptive_cut_target=1, bounded_risk_cap=1., limit_compensation=limit,
-        fresh_window=True,
+        project_compensation=project, fresh_window=True,
     ))
     state = SimpleNamespace(
         cfg=cfg, optimizer=optimizer, collector=collector, halt=HaltWeights([parameter]), pruner=SignedPruner(1.),
@@ -205,6 +248,7 @@ def test_live_curvature_logs_compensation_when_enabled(limit):
         assert stats["compensation_projected_cost"] == .25
         assert stats["compensation_unlimited_cost"] > stats["pos_sum"] == .5
         assert state.pruner.history[-1]["compensation_limited_rows"] == 1
+        assert stats.get("compensation_projected_rows") == (1 if project else None)
     else:
         assert parameter[0, 0].item() > 1.25
         assert not any(key.startswith("compensation_") for key in stats)

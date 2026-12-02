@@ -26,6 +26,10 @@ def prune_hook(logger, *, start=0):
         if getattr(state.cfg.prune, "adaptive_cut_target", None) is not None:
             options.update(optimizer=state.optimizer, adaptive_cut_target=state.cfg.prune.adaptive_cut_target)
         method = getattr(state.cfg.prune, "bounded_method", None)
+        limit_compensation = method == "curvature" and getattr(state.cfg.prune, "limit_compensation", False)
+        project_compensation = getattr(state.cfg.prune, "project_compensation", False)
+        if project_compensation and not limit_compensation:
+            raise ValueError("Compensation projection requires the live curvature compensation limit")
         if method:
             from ..pruning.reconstruction import (
                 BLOCK_METHODS,
@@ -75,9 +79,8 @@ def prune_hook(logger, *, start=0):
                 layout = refresh_block_layout(state.model, layout, state.reconstruction_inputs,
                                               dtype=torch.float16 if state.scaler is not None else torch.bfloat16)
                 st["reconstruction_refresh_layers"] = len(layout)
-            limit_compensation = method == "curvature" and getattr(state.cfg.prune, "limit_compensation", False)
             apply_edits(state, layout, edits, st, method, budget_limit=st["budget_pos"] if window else None,
-                        limit_compensation=limit_compensation)
+                        limit_compensation=limit_compensation, project_compensation=project_compensation)
             st.update(step=state.step, method=method)
             state.pruner.history.append(dict(st))
         else:

@@ -11,9 +11,9 @@ def _as_blocks(slab, width):
     return padded.reshape(slab.shape[0], -1, width).transpose(0, 1)
 
 
-def _masked_cg(matrix, removed, free, inverse_diagonal, max_iterations):
+def _masked_cg(matrix, rhs, free, inverse_diagonal, max_iterations):
     # Multiplication on the right applies the symmetric Gram matrix to each row.
-    residual = removed.bmm(matrix).masked_fill(~free, 0)
+    residual = rhs.masked_fill(~free, 0)
     update = torch.zeros_like(residual)
     direction = residual * inverse_diagonal
     energy = (residual * direction).sum(dim=-1, keepdim=True)
@@ -33,6 +33,40 @@ def _masked_cg(matrix, removed, free, inverse_diagonal, max_iterations):
         energy = next_energy
 
     return update
+
+
+def _normalized_system(weights, gram, damping):
+    width = gram.shape[-1]
+    dtype = torch.float64 if torch.float64 in (weights.dtype, gram.dtype) else torch.float32
+    matrix = gram.to(dtype)
+    diagonal = matrix.diagonal(dim1=-2, dim2=-1)
+    if not (torch.isfinite(matrix).all() & (diagonal >= 0).all()):
+        raise ValueError("Gram blocks must be finite with non-negative diagonals")
+    channels = torch.arange(gram.shape[0] * width, device=gram.device).reshape(-1, width) < weights.shape[1]
+    mean_diagonal = diagonal.masked_fill(~channels, 0).sum(dim=-1) / channels.sum(dim=-1)
+    scale = torch.where(mean_diagonal > 0, mean_diagonal, 1)
+    # A dead block retains a positive damping term even when its mean diagonal is zero.
+    matrix = matrix / scale[:, None, None]
+    diagonal = matrix.diagonal(dim1=-2, dim2=-1)
+    diagonal.add_(damping)
+    return matrix, diagonal.reciprocal().unsqueeze(1), scale
+
+
+def block_compensation_solver(weights, gram):
+    """Prepare a survivor-restricted inverse of the damped Gram for row slabs."""
+    matrix, inverse_diagonal, scale = _normalized_system(weights, gram, damping=.01)
+    width = matrix.shape[-1]
+
+    def solve(gradient, survivors):
+        with torch.autocast(weights.device.type, enabled=False):
+            rhs = _as_blocks(gradient.to(matrix.dtype), width)
+            free = _as_blocks(survivors, width)
+            direction = _masked_cg(matrix, rhs, free, inverse_diagonal, max_iterations=16)
+            # The fit scales both sides of each system. Here the RHS is the original
+            # loss gradient, so undo normalization before combining the block directions.
+            direction = direction.double() / scale[:, None, None]
+            return direction.transpose(0, 1).flatten(start_dim=1)[:, :weights.shape[1]]
+    return solve
 
 
 @torch.no_grad()
@@ -63,28 +97,16 @@ def fit_block_survivors(weights, victims, survivors, gram, *, damping=0.01, max_
         raise ValueError("Damping, iteration limit and row chunk must be positive")
 
     width = gram.shape[-1]
-    dtype = torch.float64 if torch.float64 in (weights.dtype, gram.dtype) else torch.float32
-    matrix = gram.to(dtype)
-    diagonal = matrix.diagonal(dim1=-2, dim2=-1)
-    if not (torch.isfinite(matrix).all() & (diagonal >= 0).all()):
-        raise ValueError("Gram blocks must be finite with non-negative diagonals")
-    channels = torch.arange(gram.shape[0] * width, device=gram.device).reshape(-1, width) < weights.shape[1]
-    mean_diagonal = diagonal.masked_fill(~channels, 0).sum(dim=-1) / channels.sum(dim=-1)
-    scale = torch.where(mean_diagonal > 0, mean_diagonal, 1)
-    # Normalize each system before CG, leaving the solution unchanged. A dead
-    # block has a zero right-hand side, so its arbitrary ridge is harmless.
-    matrix = matrix / scale[:, None, None]
-    diagonal = matrix.diagonal(dim1=-2, dim2=-1)
-    diagonal.add_(damping)
-    inverse_diagonal = diagonal.reciprocal().unsqueeze(1)
+    matrix, inverse_diagonal, _ = _normalized_system(weights, gram, damping)
     fitted = torch.empty_like(weights)
 
     with torch.autocast(weights.device.type, enabled=False):
         for start in range(0, weights.shape[0], row_chunk):
             rows = slice(start, start + row_chunk)
-            removed_weights = weights[rows].to(dtype).masked_fill(~victims[rows], 0)
+            removed_weights = weights[rows].to(matrix.dtype).masked_fill(~victims[rows], 0)
             free = _as_blocks(survivors[rows], width)
-            update = _masked_cg(matrix, _as_blocks(removed_weights, width), free, inverse_diagonal, max_iterations)
+            rhs = _as_blocks(removed_weights, width).bmm(matrix)
+            update = _masked_cg(matrix, rhs, free, inverse_diagonal, max_iterations)
             update = update.transpose(0, 1).flatten(start_dim=1)[:, :weights.shape[1]]
             updated = (weights[rows] + update).to(weights.dtype)
             fitted[rows] = torch.where(victims[rows], 0, torch.where(survivors[rows], updated, weights[rows]))

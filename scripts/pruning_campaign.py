@@ -656,6 +656,11 @@ def ensure_training(
             raise ValueError("Limiting compensation requires bounded curvature")
         if limit_compensation:
             options["prune.limit_compensation"] = True
+        project_compensation = bounded_cut.get("project_compensation", False)
+        if type(project_compensation) is not bool or project_compensation and not limit_compensation:
+            raise ValueError("Projecting compensation requires the signed survivor limit")
+        if project_compensation:
+            options["prune.project_compensation"] = True
         digest = None if local_calibration else bounded_cut["sha256"]
         options.update({"prune.bounded_pack": bounded_cut["pack"], "prune.bounded_digest": digest,
                         "prune.bounded_method": bounded_cut["method"], "prune.bounded_risk_cap": bounded_cut["risk_cap"],
@@ -717,6 +722,7 @@ def ensure_training(
                 "prune.emphasize_signed_strength": None,
                 "prune.refresh_reconstruction": None,
                 "prune.limit_compensation": None,
+                "prune.project_compensation": None,
                 "optim.clip_grad_before_collect": False,
                 **options,
             },

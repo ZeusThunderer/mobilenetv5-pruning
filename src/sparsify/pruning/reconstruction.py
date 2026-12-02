@@ -5,7 +5,7 @@ import torch
 from torch.nn.functional import pad
 
 from .adaptive import adaptive_masks
-from .block_reconstruction import fit_block_survivors
+from .block_reconstruction import block_compensation_solver, fit_block_survivors
 
 BLOCK = 64
 BLOCK_METHODS = ("block", "curvature")
@@ -265,9 +265,30 @@ def _survivor_projection(delta, gradient):
     return (delta * gradient).masked_fill_(delta == 0, 0).sum(dim=1)
 
 
-def _limit_block_compensation(weights, fitted, survivors, gradient, rows, benefit):
+def _project_survivor_rows(original, delta, live, gradient, cost, allowance, solve, dtype):
+    direction = solve(gradient, live)
+    denominator = _survivor_projection(direction, gradient)
+    multiplier = (cost - allowance) / denominator
+    valid = (denominator > 0) & torch.isfinite(denominator) & torch.isfinite(multiplier)
+    exact = original + delta - multiplier[:, None] * direction
+    rounded = exact.to(dtype)
+    actual = _survivor_projection((rounded.double() - original).masked_fill(~live, 0), gradient)
+
+    # A boundary solution can round to the wrong side. Move it inward by the
+    # observed excess and one storage-precision unit of the projected magnitude.
+    overshot = valid & torch.isfinite(actual) & (actual > allowance)
+    magnitude = _survivor_projection(exact.abs().masked_fill(~live, 0), gradient.abs())
+    backoff = ((actual - allowance).clamp_min(0) + torch.finfo(dtype).eps * magnitude) / denominator
+    inward = (exact - backoff[:, None] * direction).to(dtype)
+    candidate = torch.where(overshot[:, None], inward, rounded)
+    final = _survivor_projection((candidate.double() - original).masked_fill(~live, 0), gradient)
+    feasible = valid & torch.isfinite(final) & (final <= allowance)
+    return candidate, feasible, valid.sum()
+
+
+def _limit_block_compensation(weights, fitted, survivors, gradient, rows, benefit, *, solve=None):
     # Work in row slabs, as in the least-squares fit, to bound FP64 scratch memory.
-    metrics = benefit.new_zeros(4)
+    metrics = benefit.new_zeros(5)
     for start in range(0, weights.shape[0], 256):
         slab = slice(start, start + 256)
         original, live = weights[slab].double(), survivors[slab]
@@ -279,22 +300,35 @@ def _limit_block_compensation(weights, fitted, survivors, gradient, rows, benefi
         limited = over | ~finite
         scale = torch.where(over & finite, allowance / cost, 1.)
         rounded = (original + delta * scale[:, None]).to(weights.dtype)
+        projected_rows = limited.new_zeros((), dtype=torch.long)
+        if solve is not None:
+            selected = (over & finite).nonzero().flatten()
+            if selected.numel():
+                projected, feasible, projected_rows = _project_survivor_rows(
+                    original[selected], delta[selected], live[selected], grad[selected], cost[selected],
+                    allowance[selected], solve, weights.dtype,
+                )
+                rounded[selected] = torch.where(feasible[:, None], projected, rounded[selected])
         candidate = torch.where(live & limited[:, None], rounded, fitted[slab])
         actual_delta = (candidate.double() - original).masked_fill_(~live, 0)
         actual_cost = _survivor_projection(actual_delta, grad)
         reverted = limited & (~torch.isfinite(actual_cost) | (actual_cost > allowance))
         fitted[slab] = torch.where(live & reverted[:, None], weights[slab], candidate)
-        metrics += torch.stack((limited.sum(), reverted.sum(), actual_cost.masked_fill(reverted, 0).sum(), cost.sum()))
-    limited, reverted, projected, unlimited = metrics.tolist()
-    return int(limited), int(reverted), projected, unlimited
+        metrics += torch.stack((limited.sum(), reverted.sum(), actual_cost.masked_fill(reverted, 0).sum(),
+                                cost.sum(), projected_rows))
+    limited, reverted, projected, unlimited, projected_rows = metrics.tolist()
+    return int(limited), int(reverted), projected, unlimited, int(projected_rows)
 
 
 @torch.no_grad()
-def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit_compensation=False):
+def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit_compensation=False,
+                project_compensation=False):
     if method not in ("direct", "compensated", *BLOCK_METHODS):
         raise ValueError("Unknown reconstruction method")
     if limit_compensation and method != "curvature":
         raise ValueError("The compensation limit requires live curvature pruning")
+    if project_compensation and not limit_compensation:
+        raise ValueError("Compensation projection requires the live curvature compensation limit")
     block_fit = method in BLOCK_METHODS
     pending, count, spent = [], 0, 0.
     by_name = {item.name: (i, item) for i, item in enumerate(state.prunables)}
@@ -343,30 +377,32 @@ def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit
     if (count != stats["pos_n"] or count > stats["cut_target"] or not 0 <= spent <= limit
             or not math.isclose(spent, stats["pos_sum"], rel_tol=1e-10, abs_tol=1e-15)):
         raise ValueError("Reconstruction selection differs from the verified signed dose")
-    limited_rows = reverted_rows = 0
+    limited_rows = reverted_rows = projected_rows = 0
     survivor_costs, unlimited_costs = [], []
-    for w, mask, row, col, other, fitted, gradient, score in pending:
+    for w, mask, row, col, other, fit_data, gradient, score in pending:
         if block_fit:
             rows, inverse = row.unique(return_inverse=True)
             weights = w[rows]
             victims = torch.zeros_like(weights, dtype=torch.bool)
             victims[inverse, col] = True
             survivors = ~(mask[rows] | victims) & (other[rows] == 0) & (weights != 0)
-            fitted = fit_block_survivors(weights, victims, survivors, fitted)
+            fitted = fit_block_survivors(weights, victims, survivors, fit_data)
             if not torch.isfinite(fitted).all():
                 raise ValueError("Block reconstruction produced nonfinite survivor weights")
             if gradient is not None:
                 benefit = score.new_zeros(rows.shape, dtype=torch.float64).index_add_(0, inverse, score.double())
-                limited, reverted, projected, unlimited = _limit_block_compensation(
-                    weights, fitted, survivors, gradient, rows, benefit,
+                solve = block_compensation_solver(weights, fit_data) if project_compensation else None
+                limited, reverted, projected, unlimited, projected_count = _limit_block_compensation(
+                    weights, fitted, survivors, gradient, rows, benefit, solve=solve,
                 )
                 limited_rows += limited
                 reverted_rows += reverted
+                projected_rows += projected_count
                 survivor_costs.append(projected)
                 unlimited_costs.append(unlimited)
             w[rows] = fitted
         elif method == "compensated":
-            w[row, other] = fitted
+            w[row, other] = fit_data
         w[row, col] = 0
         mask[row, col] = True
     if limit_compensation:
@@ -374,6 +410,8 @@ def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit
                      compensation_projected_cost=math.fsum(survivor_costs),
                      compensation_unlimited_cost=(math.fsum(unlimited_costs)
                                                   if all(map(math.isfinite, unlimited_costs)) else None))
+    if project_compensation:
+        stats["compensation_projected_rows"] = projected_rows
     # Adam moments are gradient estimates. Keep them on surviving weights and for future defrost.
 
 

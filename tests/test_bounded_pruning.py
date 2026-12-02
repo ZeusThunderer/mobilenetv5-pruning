@@ -1108,8 +1108,15 @@ def test_limited_compensation_retry_preserves_the_full_dose_and_reference(policy
     monkeypatch.setattr(policy, "verified_row_split_net", lambda *a, **k: False)
     assert policy.row_compensation_split_plan(tmp_path, tmp_path, state, 100., reason) is None
     monkeypatch.setattr(policy, "verified_row_split_net", lambda *a, **k: True)
-    assert policy.row_compensation_split_plan(tmp_path, tmp_path, state, 100., reason) == {
+    limited = policy.row_compensation_split_plan(tmp_path, tmp_path, state, 100., reason)
+    assert limited == {
         **base, "limit_compensation": True, "failed_refresh": reason,
+    }
+    limited_stop = "Signed-limited reconstruction failed: matched holdout"
+    policy.record(tmp_path / policy.ROW_COMPENSATION_SPLIT_PLAN, limited)
+    policy.record(tmp_path / policy.ROW_COMPENSATION_SPLIT_RESULT, {"source": "accepted", "reason": limited_stop})
+    assert policy.row_projected_split_plan(tmp_path, tmp_path, state, 100., limited_stop) == {
+        **limited, "project_compensation": True, "failed_compensation": limited_stop,
     }
 
 
