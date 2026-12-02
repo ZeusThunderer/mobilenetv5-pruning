@@ -362,6 +362,18 @@ floor estimated 290,800. Those are sampled affordability estimates from one grad
 window. The new cadence trial keeps the existing floor and cap.
 [CPU frontier](../runs/diag/goal48_c379_floor_frontier.json)
 
+The saved C380 earlier-LR endpoint failed two of three paired CE checks. The gaps were
++0.005132, +0.006883 and +0.002142 against the +0.005 limit. None of its removals were
+accepted. The service started a same-dose block comparison from the last accepted parent.
+C380's hard-stop baseline logged a peak gradient norm of 837.49. The recent comparable
+C376–379 accepted runs peaked at 203.54 and the C380 fixed-mask control at 34.02. The
+same-dose clipping retry now uses four times the larger of the accepted peak and its
+128 clipping cap as a trigger, bounded by the previous 2,048 trigger. It uses 2,048 when
+fewer than three comparable accepted norm histories are available. C380's reference
+would put the trigger at 814.18. Hard stops, comparison time limits and both holdout
+gates still apply. The changed trigger has no live qualification yet.
+[Matched receipt](/mnt/d/efficient-nn-runs/week_moving_production/cycle_380/fast_c380_deadline_bounded_pace_early_curvature_pair.json)
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

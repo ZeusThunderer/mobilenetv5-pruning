@@ -750,6 +750,24 @@ def test_late_quality_miss_can_retry_the_same_mask_with_earlier_recovery(policy,
         assert decision["arm_seconds"] == {"bounded_early_block": 1200.}
 
 
+def test_outlier_screen_uses_comparable_accepted_gradient_norms(policy, tmp_path, monkeypatch):
+    dose = {"target": 219884, "budget": .0169670606694572, "risk_cap": .0000256}
+    prior = {"dose": dose, "active": "curvature", "bounded": True, "comparison_complete": False}
+    rows = []
+    for cycle, peak in ((376, 16.57), (377, 39.23), (378, 203.544052), (379, 49.62)):
+        run = tmp_path / f"run_{cycle}"
+        checkpoint = run / "ckpt" / "step_latest"
+        checkpoint.mkdir(parents=True)
+        (run / "metrics.jsonl").write_text(json.dumps({"kind": "train", "grad_norm": peak}) + "\n")
+        rows.append({"cycle": cycle, "deadline_policy": dict(prior), "checkpoint": str(checkpoint),
+                     "cycle_compute_seconds": 1500})
+    monkeypatch.setattr(policy, "recent", lambda *args: rows)
+    assert policy.gradient_outlier_threshold(tmp_path, rows[-1], dose) == pytest.approx(814.176208)
+    rows[0]["deadline_policy"]["defrost_ratio"] = .25
+    rows[1]["deadline_policy"]["active"] = "block"
+    assert policy.gradient_outlier_threshold(tmp_path, rows[-1], dose) == policy.GRADIENT_OUTLIER
+
+
 def test_earlier_learning_rate_uses_a_distinct_no_cut_control(policy, tmp_path, monkeypatch):
     state = {"cycle": 1, "step": 1000, "checkpoint": str(tmp_path / "parent/ckpt/step_00001000")}
     settings = {"training_lr": 1.5e-5, "extension_lr": 7.5e-6, "recovery_profile": "baseline"}

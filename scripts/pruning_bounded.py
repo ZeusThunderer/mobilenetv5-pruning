@@ -282,6 +282,29 @@ def steady_cycles(regular, state, dose):
     return latest
 
 
+def logged_gradient_peak(events):
+    norms = (row.get("grad_norm") for row in events if row["kind"] == "train")
+    return max((norm for norm in norms if isinstance(norm, (int, float)) and 0 < norm < math.inf), default=0.)
+
+
+def gradient_outlier_threshold(root, state, dose):
+    """Use comparable accepted runs at this dose to interpret a hard-stop gradient spike."""
+    rows = routine_cycles(recent(root, state["cycle"], 6), state)
+    peaks = []
+    for row in rows:
+        checkpoint = row.get("checkpoint")
+        if not checkpoint or row["deadline_policy"]["dose"] != dose:
+            continue
+        metrics = Path(checkpoint).parent.parent / "metrics.jsonl"
+        if metrics.is_file():
+            peak = logged_gradient_peak(event for _, event in complete_metric_lines(metrics.read_bytes()))
+            if peak:
+                peaks.append(peak)
+    if len(peaks) < 3:
+        return GRADIENT_OUTLIER
+    return min(GRADIENT_OUTLIER, 4 * max(ROBUST_GRADIENT_CAP, *peaks))
+
+
 def pace_retreat(rows, state, dose, misses, required):
     """Size a smaller trial using two observed routine cycles and the failed cut's realized limits."""
     steady = steady_cycles(routine_cycles(rows, state), state, dose)
@@ -997,8 +1020,13 @@ def run_cycle(root, work, state, settings, compute):
             return
         metrics = root / arm["run"] / "metrics.jsonl"
         events = [r for _, r in complete_metric_lines(metrics.read_bytes())]
-        if (guard and arm["reason"] == "integrated_safety_stop"
-                and any(r.get("grad_norm", 0.) >= GRADIENT_OUTLIER for r in events if r["kind"] == "train")):
+        spike = {}
+        if guard and arm["reason"] == "integrated_safety_stop":
+            peak = logged_gradient_peak(events)
+            threshold = gradient_outlier_threshold(root, state, dose)
+            if peak >= threshold or (work / "bounded_guard_recovery.json").is_file():
+                spike = {"observed_gradient_peak": peak, "gradient_outlier_threshold": threshold}
+        if spike:
             variant, profile, cap = "guard", settings["recovery_profile"], ROBUST_GRADIENT_CAP
         elif (early and arm["step"] > switch
               and arm["reason"] in ("integrated_plateau", "integrated_trend_stop", "integrated_ceiling")
@@ -1034,7 +1062,8 @@ def run_cycle(root, work, state, settings, compute):
             if remaining < EARLY_RESERVE_SECONDS + EARLY_MIN_TRIAL_SECONDS:
                 return
             elapsed = charged_since(compute, stamp, compute.checkpoint())
-            trial = {**identity, "limit_seconds": elapsed + min(EARLY_TRIAL_SECONDS, remaining - EARLY_RESERVE_SECONDS)}
+            trial = {**identity, **spike,
+                     "limit_seconds": elapsed + min(EARLY_TRIAL_SECONDS, remaining - EARLY_RESERVE_SECONDS)}
             record(path, trial)
         methods = [incumbent]
         prior_limit, prior_failures, prior_costs = limit_seconds, len(failures), set(costs)
