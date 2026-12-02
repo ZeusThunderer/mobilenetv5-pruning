@@ -173,6 +173,9 @@ ROW_ACTIVATION_SPLIT_PLAN = "bounded_row_activation_split.json"
 ROW_ACTIVATION_SPLIT_RESULT = "bounded_row_activation_split_result.json"
 ROW_LIVE_ACTIVATION_PLAN = "bounded_row_live_activation_split.json"
 ROW_LIVE_ACTIVATION_RESULT = "bounded_row_live_activation_split_result.json"
+CONTINUOUS_CE_PLAN = "bounded_continuous_ce.json"
+CONTINUOUS_CE_RESULT = "bounded_continuous_ce_result.json"
+CONTINUOUS_CE_SECONDS = 3900
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -4069,6 +4072,58 @@ def live_activation_spend_replay(cuts, nominal, max_multiplier):
     return math.fsum(spent)
 
 
+def continuous_ce_plan(root, work, state, settings, deadline, *, observed_cuts=None):
+    """Keep the recovered CE objective after an established full-count recipe runs out of budget."""
+    plan_path = work / "bounded_plan.json"
+    previous = state["deadline_policy"]
+    if (deadline is None or deadline - time.time() < CONTINUOUS_CE_SECONDS + CHECKPOINT_GRACE_SECONDS
+            or not plan_path.is_file() or (work / "accepted.json").is_file()
+            or previous["active"] != "curvature" or not previous.get("activation_residual")
+            or not settings.get("minimize_signed_spend") or not settings.get("repair_recent_defrost")
+            or settings.get("bounded_label_smoothing", 0.) <= 0
+            or (settings.get("recovery_smoothing_switch") or {}).get("value", 1.) != 0.):
+        return None
+    plan = read(plan_path)
+    if ((plan["source"], plan["cycle"], plan["methods"], plan["compare"])
+            != (state["checkpoint"], state["cycle"] + 1, ["curvature"], False)
+            or plan.get("cut_cadence") != TRIMMED_SPLIT_CADENCE or not plan.get("budget_carry")
+            or plan.get("defrost_ratio") != TRIMMED_DEFROST):
+        return None
+    dose, cadence = plan["dose"], plan["cut_cadence"]
+    target, nominal = dose["target"], dose["budget"]
+    ratio = plan["defrost_ratio"]
+    log = root / f"fast_c{plan['cycle']:03d}_deadline_bounded_regular_curvature" / "metrics.jsonl"
+    pack = work / "bounded_base/curvature/calibration.json"
+    if not log.is_file() or not pack.is_file():
+        return None
+    cuts = [row for _, row in complete_metric_lines(log.read_bytes()) if row["kind"] == "prune"][:observed_cuts]
+    calibration = read(pack)
+    interval = BOUNDED_SCHEDULE[cadence][0]
+    if (not 4 <= len(cuts) <= cadence or observed_cuts is not None and len(cuts) != observed_cuts
+            or [row["step"] for row in cuts] != [state["step"] + i * interval for i in range(len(cuts))]
+            or (calibration["source"], calibration["target"], calibration["budget"], calibration["risk_cap"])
+            != (state["checkpoint"], target, nominal, dose["risk_cap"])
+            or not calibration.get("activation_residual") or cuts[0].get("first_mask_sha256") != calibration["sha256"]
+            or not all(type(row["pos_n"]) is int and 0 <= row["pos_n"] <= target and row["neg_n"] == 0 for row in cuts)):
+        return None
+    per_cut = target - round(ratio * target)
+    observed_net = sum(row["pos_n"] - round(ratio * row["pos_n"]) for row in cuts)
+    maximum_net = observed_net + (cadence - len(cuts)) * per_cut
+    minimum_net = math.ceil(.98 * cadence * per_cut)
+    if maximum_net >= minimum_net:
+        return None
+    larger_minima = [row["pos_min_target_spend"] for row in cuts[1:]
+                     if row.get("row_cut_fraction") == settings.get("row_cut_fraction_max")
+                     and type(row.get("pos_min_target_spend")) in (int, float)
+                     and nominal < row["pos_min_target_spend"] < math.inf]
+    if len(larger_minima) < 2:
+        return None
+    expanded = min(.05, 1.30 * nominal, 1.01 * max(larger_minima))
+    return {"source": state["checkpoint"], "cycle": plan["cycle"], "deadline": deadline, "dose": dose,
+            "cut_cadence": cadence, "defrost_ratio": ratio, "minimum_net": minimum_net, "maximum_old_net": maximum_net,
+            "expanded_budget": expanded, "observed_cuts": len(cuts), "first_mask_sha256": calibration["sha256"]}
+
+
 def row_live_activation_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
     now = time.time() if now is None else now
     result = work / ROW_ACTIVATION_SPLIT_RESULT
@@ -4355,6 +4410,84 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
                    recent(root, state["cycle"]), {"cycle": cycle, "wall_start": state["accepted_at"]}, arm, policy)
 
 
+def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, request):
+    result = work / CONTINUOUS_CE_RESULT
+    if result.is_file():
+        raise QualityStop(read(result)["reason"])
+    expected = continuous_ce_plan(root, work, state, settings, compute.deadline, observed_cuts=request["observed_cuts"])
+    if expected != request:
+        raise QualityStop("Continuous CE trial no longer matches the original signed shortfall")
+    directory = work / "bounded_continuous_ce"
+    directory.mkdir(exist_ok=True)
+    clock = directory / "phase_clock.json"
+    if not clock.is_file():
+        record(clock, {**meter_stamp(compute, compute.checkpoint()), "wall_start": time.time()})
+    start = read(clock)
+
+    def time_left():
+        remaining = compute.checkpoint()
+        available = min(CONTINUOUS_CE_SECONDS - charged_since(compute, start, remaining), remaining - CHECKPOINT_GRACE_SECONDS)
+        if available <= 20:
+            raise TrialTimeLimit("Continuous CE comparison reached its time allowance")
+        return available
+
+    recipe = {**settings, "cut_cadence": request["cut_cadence"], "defrost_ratio": request["defrost_ratio"],
+              "bounded_label_smoothing": 0., "bounded_minimum_net": request["minimum_net"]}
+    recipe.pop("recovery_smoothing_switch", None)
+    dose = request["dose"]
+    expanded = {**dose, "budget": request["expanded_budget"]}
+    primary, alternative = directory / "original_budget", directory / "expanded_budget"
+    primary.mkdir(exist_ok=True)
+    pack_options = {"block": True, "curvature": True, "label_smoothing": 0.,
+                    "pruning_config": Path(state["checkpoint"]).parents[1] / "config.json",
+                    "row_cut_fraction": settings["row_cut_fraction"],
+                    "first_row_cut_fraction_max": settings["row_cut_fraction_max"], "activation_residual": True,
+                    "emphasize_signed_strength": settings.get("emphasize_signed_strength", False),
+                    "minimize_signed_spend": True, "signed_spend_margin": settings["signed_spend_margin"]}
+    try:
+        try:
+            pack = prepare_pack(root, primary, state["checkpoint"], dose, compute, time_left,
+                                also=(alternative, expanded), **pack_options)
+        except QualityStop:
+            if not (alternative / "calibration.json").is_file():
+                raise
+            pack = None
+        first = read(Path(pack["pack"]).with_suffix(".json"))["initial_cut"] if pack is not None else {"pos_n": 0}
+        if first["pos_n"] != dose["target"]:
+            dose = expanded
+            pack = prepare_pack(root, alternative, state["checkpoint"], dose, compute, time_left, **pack_options)
+            first = read(Path(pack["pack"]).with_suffix(".json"))["initial_cut"]
+        if first["pos_n"] != dose["target"]:
+            raise QualityStop("neither verified signed budget can fill the first cut at the existing Adam cap")
+        record(directory / "selected_budget.json", {"source": state["checkpoint"], "dose": dose,
+                                                     "first_cut": first, "pack_sha256": pack["sha256"]})
+        cut = {**pack, "method": "curvature", "budget_carry": True,
+               "row_cut_fraction_max": settings["row_cut_fraction_max"]}
+        for key in ("carry_multiplier", "first_cut_only_spend_margin", "limit_compensation", "project_compensation",
+                    "repair_recent_defrost", "localize_compensation", "live_activation_residual"):
+            if settings.get(key):
+                cut[key] = settings[key]
+        arm = cut_arm(root, work, state, recipe, compute, directory.name, "curvature", dose["budget"], dose["target"],
+                      bounded_cut=cut, timeout=time_left)
+        elapsed = arm["finished_at"] - start["wall_start"]
+        rate = arm["net"] * 3600 / elapsed if elapsed > 0 else 0.
+        prior_rate = state["deadline_policy"].get("post_stop_split", {}).get("candidate_rate", 0.)
+        if (not arm["checkpoint"] or arm["net"] < request["minimum_net"]
+                or not retains_cut_dose(arm["cuts"], dose["target"], request["cut_cadence"], 1.)
+                or not 0 < rate < math.inf or rate < prior_rate):
+            raise QualityStop("full-count recovery or throughput")
+        if not qualify(root, work, state, recipe, compute, arm, time_left):
+            raise QualityStop("matched holdout")
+    except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+            raise
+        message = f"Continuous CE trial failed: {exc}"
+        record(result, {"source": state["checkpoint"], "reason": message, "dose": dose})
+        raise QualityStop(message) from exc
+    return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock,
+                                   {**request, "dose": dose, "control_end": arm["step"]}, arm, rate, saved_reference=True)
+
+
 def run_cycle(root, work, state, settings, compute):
     effective = work / "bounded_settings.json"
     if effective.exists():
@@ -4378,6 +4511,9 @@ def run_cycle(root, work, state, settings, compute):
     clock = work / "bounded_clock.json"
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
+    continuous_ce = work / CONTINUOUS_CE_PLAN
+    if continuous_ce.is_file():
+        return run_continuous_ce_trial(root, work, state, settings, compute, clock, read(continuous_ce))
     post_stop = work / POST_STOP_SPLIT_PLAN
     if post_stop.is_file():
         return run_post_stop_split(root, work, state, settings, compute, clock, read(post_stop))

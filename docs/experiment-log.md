@@ -712,6 +712,17 @@ the same alternatives using one fresh gradient pass and the same signed
 and Adam limits. The receipt binds the configured range and actual selected
 cap. The first accepted use of widening requires a matched control.
 
+C381's first regular arm repeated the 0.1-to-zero smoothing switch. After
+12 cuts, even with full remaining cuts it could retain at most 1,236,567
+planned removals, below the 1,347,990 floor. Several measured minima at
+the widest row cap exceeded the nominal signed offer. The replacement
+trial keeps plain CE throughout and prepares the original and expanded
+signed budgets on one fresh gradient pass from the accepted C380 checkpoint.
+It uses the original budget if that pack fills 131,000. The expanded
+ceiling derives from the measured later minima and is capped at 30%
+above the original. The trial retains the finite Adam cap, the row ranges,
+the full cut count, and both holdout gates.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

@@ -1091,6 +1091,90 @@ def test_frozen_calibration_reuses_the_same_gradient_to_fill_an_underfunded_firs
     assert not policy.row_cut_limits_match([stats], {**receipt, "row_cut_fraction_max": .50})
 
 
+def test_continuous_ce_trial_is_tied_to_a_proven_full_count_shortfall(policy, tmp_path):
+    root = tmp_path
+    work = root / "cycle_381"
+    pack = work / "bounded_base/curvature"
+    pack.mkdir(parents=True)
+    state = {"cycle": 380, "step": 1007500, "checkpoint": "accepted",
+             "deadline_policy": {"active": "curvature", "activation_residual": True,
+                                 "post_stop_split": {"candidate_rate": 3.20e6}}}
+    dose = {"target": 131000, "budget": .0084835303347286, "risk_cap": .0000256}
+    prior = {"source": "accepted", "cycle": 381, "dose": dose, "methods": ["curvature"], "compare": False,
+             "cut_cadence": 15, "defrost_ratio": .30, "budget_carry": True}
+    settings = {"bounded_label_smoothing": .1, "recovery_smoothing_switch": {"offset": 1000, "value": 0.},
+                "row_cut_fraction": .005, "row_cut_fraction_max": .02, "minimize_signed_spend": True,
+                "repair_recent_defrost": True}
+    policy.record(work / "bounded_plan.json", prior)
+    policy.record(pack / "calibration.json", {"source": "accepted", "sha256": "frozen", **dose,
+                                             "activation_residual": True})
+    run = root / "fast_c381_deadline_bounded_regular_curvature"
+    run.mkdir()
+    logs = run / "metrics.jsonl"
+
+    def write_cuts(counts):
+        rows = [{"kind": "prune", "step": 1007500 + slot * 64, "pos_n": count, "pos_sum": .00848, "neg_n": 0,
+                 "pos_min_target_spend": .011018, "row_cut_fraction": .02} for slot, count in enumerate(counts)]
+        rows[0].update(first_mask_sha256="frozen", row_cut_fraction=.005)
+        logs.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    deadline = time.time() + 10 * 3600
+    write_cuts([94907, 131000, 131000, 131000])
+    assert policy.continuous_ce_plan(root, work, state, settings, deadline) is None
+    write_cuts([94907, 120273, 119767, 130958, 127232, 116741])
+    plan = policy.continuous_ce_plan(root, work, state, settings, deadline)
+    assert plan["dose"] == dose and plan["minimum_net"] == math.ceil(.98 * 1375500)
+    assert plan["maximum_old_net"] < plan["minimum_net"]
+    assert dose["budget"] < plan["expanded_budget"] <= 1.3 * dose["budget"]
+    assert plan["observed_cuts"] == 6 and plan["first_mask_sha256"] == "frozen"
+
+
+def test_continuous_ce_trial_compares_the_expanded_full_cut_at_the_same_objective(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_381"
+    work.mkdir()
+    source = str(root / "accepted/ckpt/step_01007500")
+    state = {"cycle": 380, "checkpoint": source, "deadline_policy": {}}
+    dose = {"target": 131000, "budget": .00848, "risk_cap": .0000256}
+    plan = {"dose": dose, "expanded_budget": .011, "cut_cadence": 15, "defrost_ratio": .30,
+            "minimum_net": 1347990, "observed_cuts": 6}
+    compute = SimpleNamespace(deadline=time.time() + 14400, checkpoint=lambda: 14400, occupied_seconds=0)
+    settings = {"row_cut_fraction": .005, "row_cut_fraction_max": .02, "signed_spend_margin": .0043,
+                "recovery_smoothing_switch": {"offset": 1000, "value": 0.}}
+    monkeypatch.setattr(policy, "continuous_ce_plan", lambda *a, **k: plan)
+    seen = []
+
+    def pack(root, directory, source, tier, compute, time_left, **options):
+        assert options["label_smoothing"] == 0.
+        assert options["first_row_cut_fraction_max"] == .02 and options["activation_residual"]
+        if tier["budget"] == dose["budget"]:
+            assert options["also"][1] == {**dose, "budget": .011}
+        directory.mkdir(exist_ok=True)
+        path = directory / "calibration.pt"
+        count = dose["target"] if tier["budget"] == .011 else 110000
+        policy.record(path.with_suffix(".json"), {"initial_cut": {"pos_n": count}})
+        seen.append(tier["budget"])
+        return {"pack": str(path), "sha256": "digest"}
+
+    def cut(root, work, state, recipe, compute, label, mode, budget, target, **kwargs):
+        assert budget == .011 and target == dose["target"]
+        assert recipe["bounded_label_smoothing"] == 0. and "recovery_smoothing_switch" not in recipe
+        return {"checkpoint": "candidate", "net": 1375500, "finished_at": time.time() + 1000,
+                "step": 1009750, "cuts": [{"pos_n": target} for _ in range(15)]}
+
+    def qualify(root, work, state, recipe, compute, arm, time_left):
+        assert recipe["bounded_label_smoothing"] == 0. and "recovery_smoothing_switch" not in recipe
+        return False
+
+    monkeypatch.setattr(policy, "prepare_pack", pack)
+    monkeypatch.setattr(policy, "cut_arm", cut)
+    monkeypatch.setattr(policy, "qualify", qualify)
+    with pytest.raises(policy.QualityStop, match="matched holdout"):
+        policy.run_continuous_ce_trial(root, work, state, settings, compute, work / "clock.json", plan)
+    assert seen == [.00848, .011]
+    assert policy.read(work / policy.CONTINUOUS_CE_RESULT)["source"] == source
+
+
 def test_row_affine_recovery_uses_the_complete_full_dose_and_the_matching_control(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"

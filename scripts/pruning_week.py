@@ -125,6 +125,8 @@ def verified_legacy_control_stop(root, cursor):
 def request_post_stop_split(root, config, cursor, reason, deadline):
     from pruning_bounded import (
         CE_SPLIT_TAIL_PLAN,
+        CONTINUOUS_CE_PLAN,
+        CONTINUOUS_CE_RESULT,
         DROPOUT_TRIAL_PLAN,
         EARLY_CE_SPLIT_PLAN,
         INTERMEDIATE_CE_SPLIT_PLAN,
@@ -157,6 +159,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         TRIMMED_HEAD_PLAN,
         TRIMMED_REFRESH_PLAN,
         TRIMMED_STABILIZATION_PLAN,
+        continuous_ce_plan,
         dropout_reference_evidence,
         early_ce_split_plan,
         intermediate_ce_split_plan,
@@ -200,6 +203,12 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
     try:
         cycle = cursor["cycle"] + 1
         work = root / f"cycle_{cycle:03d}"
+        continuing_ce = work / CONTINUOUS_CE_PLAN
+        if continuing_ce.is_file() and not (work / CONTINUOUS_CE_RESULT).is_file():
+            saved = json.loads(continuing_ce.read_text())
+            settings = json.loads((work / "bounded_settings.json").read_text())
+            if continuous_ce_plan(root, work, cursor, settings, deadline, observed_cuts=saved["observed_cuts"]) == saved:
+                return True
         if reason == "Earlier CE switch failed: absolute holdout":
             intermediate = intermediate_ce_split_plan(root, work, cursor, deadline)
             if intermediate is not None:
