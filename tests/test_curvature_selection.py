@@ -437,3 +437,48 @@ def test_row_cut_limit_uses_live_fan_in_and_keeps_affordable_positive_candidates
     eligible = torch.tensor([[True, True, True, True, False], [True, False, True, False, False]])
     actual = reconstruction.cap_row_cuts(scores, live, eligible, .25)
     assert actual.tolist() == [[False, True, True, False, False], [True, False, False, False, False]]
+
+
+@pytest.mark.parametrize("resume_after", [32, 47])
+@pytest.mark.parametrize("target", [1, 2])
+def test_live_two_panel_backfill_resumes_and_rejects_a_rounded_false_sign(resume_after, target):
+    p = torch.nn.Parameter(torch.tensor([[1., 1., 1., 1., 100.]]))
+    collector = GradientsCollector([p], 0.)
+    collector.configure_panels([0], 64)
+    for _ in range(32):
+        p.grad = torch.tensor([[2.e-8, 2.e-9, 1.02e-8, -2.e-9, 0.]])
+        collector.collect()
+    first_mean = collector.grads[0].clone()
+    for step in range(32, 64):
+        if step == resume_after:
+            resumed = GradientsCollector([p], 0.)
+            resumed.load_state_dict(collector.state_dict())
+            resumed.configure_panels([0], 64)
+            collector = resumed
+        p.grad = torch.tensor([[2.e-8, 2.e-9, -5.e-17, 7.e-9, 0.]])
+        collector.collect()
+    assert (2 * resumed.grads[0].double() - first_mean.double())[0, 2] > 0
+    assert not resumed.panel_history["second"][0][0, 2] > 0
+
+    optimizer = torch.optim.AdamW([p])
+    optimizer.state[p].update(step=torch.tensor(1.), exp_avg_sq=torch.full_like(p, .0001))
+    state = SimpleNamespace(
+        cfg=SimpleNamespace(prune=SimpleNamespace(
+            bounded_method="curvature", bounded_risk_cap=1., adaptive_cut_target=target, fresh_window=True,
+            every=64, live_panel_floor=1.e-9,
+        )),
+        optimizer=optimizer, collector=resumed, halt=HaltWeights([p]), pruner=SignedPruner(3.e-8, noise_floor=1.e-8),
+        channel_pairs={"head": reconstruction.block_gram(torch.eye(5))},
+        prunables=[SimpleNamespace(name="head", group="head", param=p)],
+        step=64, removed_since_defrost=0,
+    )
+    events = []
+    logger = SimpleNamespace(log=lambda step, kind, **stats: events.append(stats))
+
+    prune_hook(logger)(state)
+
+    assert state.halt.masks[0].tolist() == [[True, target == 2, False, False, False]]
+    assert events[0].get("panel_backfill_n") == (1 if target == 2 else None)
+    assert events[0].get("panel_half_updates") == (32 if target == 2 else None)
+    assert events[0]["pos_sum"] <= 3.e-8
+    assert resumed.steps == 0 and not resumed.panel_history

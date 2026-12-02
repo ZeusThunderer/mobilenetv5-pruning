@@ -108,6 +108,7 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
     if clip_before_collect and (type(clip) not in (int, float) or not math.isfinite(clip) or clip <= 0):
         raise ValueError("optim.clip_grad must be positive and finite when clipping before collection")
     collect_until = getattr(cfg.train, "collect_until_step", None)
+    panel_until = getattr(state, "panel_collect_until", None)
     refresh = getattr(getattr(cfg, "prune", None), "refresh_reconstruction", False)
     refreshing_prune = next((h for h in hooks if h.name == "prune"), None) if refresh else None
     cuda = state.device.type == "cuda"
@@ -201,7 +202,10 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                 if clip_before_collect:
                     gnorm = torch.nn.utils.clip_grad_norm_(state.model.parameters(), clip, error_if_nonfinite=True)
                 if state.collector is not None and (collect_until is None or state.step < collect_until):
-                    state.collector.collect()
+                    if panel_until is None:
+                        state.collector.collect()
+                    else:
+                        state.collector.collect(track_panels=state.step < panel_until)
                 log_now = logger is not None and (state.step + 1) % log_every == 0
                 if not clip_before_collect:
                     if clip:

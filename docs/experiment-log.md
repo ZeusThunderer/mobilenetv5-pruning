@@ -733,6 +733,16 @@ signed budgets. A 25% cap increase filled all 131,000 at the original
 The next trial binds this exact pack, carries forward refreshed reconstruction,
 and uses the existing full schedule and absolute and paired holdouts.
 
+The cap-only C381 trial filled five consecutive cuts. The next three filled
+115,344, 127,165 and 96,862. At the configured 30% return rate, even perfect
+remaining cuts would leave 1,337,959 planned net removals, below 1,347,990.
+The next arm reuses the exact opening mask. A fresh cut first tries the original
+score floor and signed offers. If those underfill, the fallback tests scores
+between 1e-9 and 1e-8. Both 32-update training panels must agree in sign with
+the original weight. The separate FP32 mean for the second panel avoids a sign
+flip seen when subtracting two rounded means. The full 64-update signed cost,
+finite Adam cap, row limits and holdout checks still apply.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

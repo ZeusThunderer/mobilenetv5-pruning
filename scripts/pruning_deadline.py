@@ -346,6 +346,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                   "collector_steps", "neg_n", "pos_carry_min_spend", "pos_carry_multiplier", "row_cut_fraction",
                   "row_cut_base_shortfall", "emphasize_signed_strength", "minimize_signed_spend", "signed_spend_margin",
                   "prefer_agreeing_panels", "maximize_agreeing_panels", "panel_agreement_selected", "panel_agreement_available",
+                  "live_panel_floor", "panel_backfill_n", "panel_half_updates", "noise_floor", "risk_cap",
                   "activation_residual", "activation_energy",
                   "pos_selection_cap", "pos_minimum_energy_penalty", "pos_selection_energy_penalty", "selection_sec",
                   "reconstruction_refresh_layers",
@@ -365,6 +366,15 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         first_cut_only = bounded_cut.get("first_cut_only_spend_margin", False)
         for i, row in enumerate(cuts):
             margin = 0. if i and first_cut_only else first_margin
+            if (row.get("risk_cap", bounded_cut["risk_cap"]) != bounded_cut["risk_cap"]
+                    or row.get("noise_floor") != cuts[0].get("noise_floor")):
+                raise ValueError("Bounded candidate did not preserve the calibrated score and risk limits")
+            if "live_panel_floor" in row and (
+                i == 0 or row["live_panel_floor"] != bounded_cut.get("live_panel_floor")
+                or not 0 < row["live_panel_floor"] < row["noise_floor"] or row.get("panel_half_updates") != 32
+                or type(row.get("panel_backfill_n")) is not int or not 0 < row["panel_backfill_n"] <= row["pos_n"]
+            ):
+                raise ValueError("Bounded candidate lacks evidence for its sub-floor training-panel cut")
             if row.get("minimize_signed_spend", False) != minimum_spend or row.get("signed_spend_margin", 0.) != margin:
                 raise ValueError("Bounded candidate cuts have a different signed-spend ranking")
             if row.get("prefer_agreeing_panels", False) != (i == 0 and bounded_cut.get("prefer_agreeing_panels", False)):

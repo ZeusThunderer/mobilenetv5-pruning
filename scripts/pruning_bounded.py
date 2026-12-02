@@ -178,6 +178,8 @@ CONTINUOUS_CE_RESULT = "bounded_continuous_ce_result.json"
 CONTINUOUS_CE_SECONDS = 3900
 SCORE_POOL_PLAN = "bounded_continuous_ce_score_pool.json"
 SCORE_POOL_RESULT = "bounded_continuous_ce_score_pool_result.json"
+SCORE_PANEL_PLAN = "bounded_continuous_ce_score_panels.json"
+SCORE_PANEL_RESULT = "bounded_continuous_ce_score_panels_result.json"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -418,6 +420,7 @@ def routine_cycles(rows, state):
             and r["deadline_policy"].get("maximize_agreeing_panels", False) == policy.get("maximize_agreeing_panels", False)
             and r["deadline_policy"].get("activation_residual", False) == policy.get("activation_residual", False)
             and r["deadline_policy"].get("live_activation_residual", False) == policy.get("live_activation_residual", False)
+            and r["deadline_policy"].get("live_panel_floor") == policy.get("live_panel_floor")
             and r["deadline_policy"].get("first_cut_only_spend_margin", False) == policy.get("first_cut_only_spend_margin", False)
             and r["deadline_policy"].get("defrost_ratio", DEFROST) == policy.get("defrost_ratio", DEFROST)
             and r["deadline_policy"].get("recovery_profile", "baseline") == profile
@@ -4171,6 +4174,41 @@ def score_pool_plan(root, work, state, settings, deadline):
     return {**prior, "dose": selected, "pool_tier": tier, "calibration_seconds": seconds}
 
 
+def score_panel_plan(root, work, state, settings, deadline, *, observed_cuts=None):
+    """Keep the verified first mask and backfill later signed-cost shortfalls with two training panels."""
+    path = work / SCORE_POOL_PLAN
+    if not path.is_file() or (work / "accepted.json").is_file():
+        return None
+    previous = read(path)
+    if previous != score_pool_plan(root, work, state, settings, deadline):
+        return None
+    dose, cadence, ratio = (previous[k] for k in ("dose", "cut_cadence", "defrost_ratio"))
+    target, floor = dose["target"], previous["pool_tier"]["noise_floor"]
+    path = root / f"fast_c{previous['cycle']:03d}_deadline_bounded_continuous_ce_score_pool/metrics.jsonl"
+    if not path.is_file():
+        return None
+    cuts = [row for _, row in complete_metric_lines(path.read_bytes()) if row["kind"] == "prune"][:observed_cuts]
+    interval = BOUNDED_SCHEDULE[cadence][0]
+    if (not 2 <= len(cuts) <= cadence or observed_cuts is not None and observed_cuts != len(cuts)
+            or [row["step"] for row in cuts] != [state["step"] + i * interval for i in range(len(cuts))]
+            or cuts[0].get("first_mask_sha256") != previous["pool_tier"]["sha256"] or cuts[0]["pos_n"] != target
+            or any(row["risk_cap"] != dose["risk_cap"] or row["noise_floor"] != floor for row in cuts)
+            or not carried_cuts_fit_budget(cuts, dose["budget"], target, dose["risk_cap"],
+                                           carry_multiplier=settings.get("carry_multiplier"),
+                                           signed_spend_margin=settings.get("signed_spend_margin", 0.),
+                                           first_cut_only_spend_margin=settings.get("first_cut_only_spend_margin", False))):
+        return None
+    maximum_net = sum(row["pos_n"] - round(ratio * row["pos_n"]) for row in cuts)
+    maximum_net += (cadence - len(cuts)) * (target - round(ratio * target))
+    underfilled = [row for row in cuts[1:] if row["pos_n"] < target and row["pos_limit"] == "budget"
+                   and row["row_cut_fraction"] == settings.get("row_cut_fraction_max")
+                   and (row["pos_min_target_spend"] or 0.) > row["budget_pos"]]
+    if maximum_net >= previous["minimum_net"] or len(underfilled) < 2:
+        return None
+    return {**previous, "score_pool_cuts": len(cuts), "maximum_score_pool_net": maximum_net,
+            "live_panel_floor": floor / 10}
+
+
 def row_live_activation_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
     now = time.time() if now is None else now
     result = work / ROW_ACTIVATION_SPLIT_RESULT
@@ -4448,6 +4486,8 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
         policy["activation_residual"] = True
     if arm.get("bounded_cut", {}).get("live_activation_residual"):
         policy["live_activation_residual"] = True
+    if panel_floor := arm.get("bounded_cut", {}).get("live_panel_floor"):
+        policy["live_panel_floor"] = panel_floor
     if arm.get("bounded_cut", {}).get("first_cut_only_spend_margin"):
         policy["first_cut_only_spend_margin"] = True
     if "bounded_grad_clip" in settings:
@@ -4457,17 +4497,25 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
                    recent(root, state["cycle"]), {"cycle": cycle, "wall_start": state["accepted_at"]}, arm, policy)
 
 
-def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, request, *, pool_expansion=False):
-    result = work / (SCORE_POOL_RESULT if pool_expansion else CONTINUOUS_CE_RESULT)
+def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, request, *, pool_expansion=False,
+                            panel_backfill=False):
+    result_name, branch = CONTINUOUS_CE_RESULT, "bounded_continuous_ce"
+    if pool_expansion:
+        result_name, branch = SCORE_POOL_RESULT, "bounded_continuous_ce_score_pool"
+    if panel_backfill:
+        result_name, branch = SCORE_PANEL_RESULT, "bounded_continuous_ce_score_panels"
+    result = work / result_name
     if result.is_file():
         raise QualityStop(read(result)["reason"])
-    if pool_expansion:
+    if panel_backfill:
+        expected = score_panel_plan(root, work, state, settings, compute.deadline, observed_cuts=request["score_pool_cuts"])
+    elif pool_expansion:
         expected = score_pool_plan(root, work, state, settings, compute.deadline)
     else:
         expected = continuous_ce_plan(root, work, state, settings, compute.deadline, observed_cuts=request["observed_cuts"])
     if expected != request:
         raise QualityStop("Continuous CE trial no longer matches the original signed shortfall")
-    directory = work / ("bounded_continuous_ce_score_pool" if pool_expansion else "bounded_continuous_ce")
+    directory = work / branch
     directory.mkdir(exist_ok=True)
     clock = directory / "phase_clock.json"
     if not clock.is_file():
@@ -4493,7 +4541,7 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
                     "emphasize_signed_strength": settings.get("emphasize_signed_strength", False),
                     "minimize_signed_spend": True, "signed_spend_margin": settings["signed_spend_margin"]}
     try:
-        if pool_expansion:
+        if pool_expansion or panel_backfill:
             frozen = Path(request["pool_tier"]["pack"])
             pack = prepare_pack(root, frozen.parent, state["checkpoint"], dose, compute, time_left,
                                 filename=frozen.name, **pack_options)
@@ -4519,6 +4567,8 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
                                                      "first_cut": first, "pack_sha256": pack["sha256"]})
         cut = {**pack, "method": "curvature", "budget_carry": True,
                "row_cut_fraction_max": settings["row_cut_fraction_max"]}
+        if panel_backfill:
+            cut["live_panel_floor"] = request["live_panel_floor"]
         for key in ("carry_multiplier", "first_cut_only_spend_margin", "refresh_reconstruction",
                     "limit_compensation", "project_compensation",
                     "repair_recent_defrost", "localize_compensation", "live_activation_residual"):
@@ -4558,7 +4608,8 @@ def run_cycle(root, work, state, settings, compute):
     for key in ("row_cut_fraction", "row_cut_fraction_max", "carry_multiplier", "emphasize_signed_strength",
                 "refresh_reconstruction", "limit_compensation", "project_compensation", "repair_recent_defrost",
                 "localize_compensation", "minimize_signed_spend", "signed_spend_margin", "prefer_agreeing_panels",
-                "first_cut_only_spend_margin", "maximize_agreeing_panels", "activation_residual", "live_activation_residual"):
+                "first_cut_only_spend_margin", "maximize_agreeing_panels", "activation_residual", "live_activation_residual",
+                "live_panel_floor"):
         if key in state.get("deadline_policy", {}):
             settings = {**settings, key: state["deadline_policy"][key]}
     settings = cutting_settings_from_fixed_recovery(state, settings)
@@ -4568,6 +4619,9 @@ def run_cycle(root, work, state, settings, compute):
     clock = work / "bounded_clock.json"
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
+    panel_plan = work / SCORE_PANEL_PLAN
+    if panel_plan.is_file():
+        return run_continuous_ce_trial(root, work, state, settings, compute, clock, read(panel_plan), panel_backfill=True)
     pool_plan = work / SCORE_POOL_PLAN
     if pool_plan.is_file():
         return run_continuous_ce_trial(root, work, state, settings, compute, clock, read(pool_plan), pool_expansion=True)
@@ -4754,6 +4808,8 @@ def run_cycle(root, work, state, settings, compute):
                     cut["first_cut_only_spend_margin"] = True
                 if method == "curvature" and recipe.get("live_activation_residual"):
                     cut["live_activation_residual"] = True
+                if method == "curvature" and recipe.get("live_panel_floor"):
+                    cut["live_panel_floor"] = recipe["live_panel_floor"]
                 if method == "curvature" and "row_cut_fraction_max" in recipe:
                     cut["row_cut_fraction_max"] = recipe["row_cut_fraction_max"]
                     if carry_budget and "carry_multiplier" in recipe:
@@ -5319,6 +5375,8 @@ def run_cycle(root, work, state, settings, compute):
         policy["activation_residual"] = True
     if chosen.get("bounded_cut", {}).get("live_activation_residual"):
         policy["live_activation_residual"] = True
+    if panel_floor := chosen.get("bounded_cut", {}).get("live_panel_floor"):
+        policy["live_panel_floor"] = panel_floor
     if chosen.get("bounded_cut", {}).get("first_cut_only_spend_margin"):
         policy["first_cut_only_spend_margin"] = True
     if chosen.get("first_row_limit_compared") or (

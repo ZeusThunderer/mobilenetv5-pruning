@@ -70,16 +70,15 @@ def prune_hook(logger, *, start=0):
                                      curvature=method == "curvature", budget_window=window,
                                      **row_options, **ranking)
             row_maximum = getattr(state.cfg.prune, "row_cut_fraction_max", None)
+            carry_multiplier = getattr(state.cfg.prune, "bounded_budget_carry_multiplier", None)
+            shortfall = st["cut_target"] - st["pos_n"]
             if row_maximum is not None and st["pos_n"] < st["cut_target"]:
-                shortfall = st["cut_target"] - st["pos_n"]
-
                 def select(fraction):
                     return select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
                                         state.cfg.prune.bounded_risk_cap, block=True, curvature=True,
                                         budget_window=window, row_cut_fraction=fraction, **ranking)
 
                 edits, st = widen_row_cuts(edits, st, row_cut_fraction, row_maximum, select)
-                carry_multiplier = getattr(state.cfg.prune, "bounded_budget_carry_multiplier", None)
                 if carry_multiplier is not None and st["pos_n"] < st["cut_target"]:
                     wider, stats = select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
                                                 state.cfg.prune.bounded_risk_cap, block=True, curvature=True,
@@ -88,6 +87,23 @@ def prune_hook(logger, *, start=0):
                     if stats["pos_n"] > st["pos_n"]:
                         edits, st = wider, {**stats, "row_cut_base_shortfall": shortfall,
                                            "pos_carry_multiplier": carry_multiplier}
+            backfill = {}
+            panel_floor = getattr(state.cfg.prune, "live_panel_floor", None)
+            if panel_floor is not None and st["pos_n"] < st["cut_target"] and state.collector.panels_ready:
+                panel_row = {"row_cut_fraction": row_maximum} if row_maximum is not None else row_options
+                carry = {"carry_multiplier": carry_multiplier} if carry_multiplier is not None else {}
+                panel_edits, panel_stats = select_edits(
+                    state, state.channel_pairs, state.cfg.prune.adaptive_cut_target, state.cfg.prune.bounded_risk_cap,
+                    block=True, curvature=True, budget_window=window, live_panel_floor=panel_floor,
+                    **panel_row, **ranking, **carry,
+                )
+                if panel_stats["pos_n"] > st["pos_n"]:
+                    edits, st = panel_edits, panel_stats
+                    backfill["live_panel_floor"] = panel_floor
+                    if row_maximum is not None:
+                        st["row_cut_base_shortfall"] = shortfall
+                    if carry_multiplier is not None:
+                        st["pos_carry_multiplier"] = carry_multiplier
             layout = state.channel_pairs
             if ranking.get("activation_residual"):
                 st["selection_sec"] = time.time() - t0
@@ -98,7 +114,7 @@ def prune_hook(logger, *, start=0):
             budget_limit = st.get("pos_selection_cap", st["budget_pos"]) if window else None
             apply_edits(state, layout, edits, st, method, budget_limit=budget_limit,
                         limit_compensation=limit_compensation, project_compensation=project_compensation,
-                        localize_compensation=localize_compensation)
+                        localize_compensation=localize_compensation, **backfill)
             stage_bounded_defrost(state, edits)
             st.update(step=state.step, method=method)
             state.pruner.history.append(dict(st))

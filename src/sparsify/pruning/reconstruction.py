@@ -134,10 +134,15 @@ def curvature_penalty(scores, rms, discount, *, emphasize_signed_strength=False,
     return penalty
 
 
+def agreeing_positive_panels(value, first, second):
+    sign = value.sign()
+    return (first == sign) & (second.sign() == sign) & second.isfinite() & (sign != 0)
+
+
 def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=None, row_cut_fraction=None, carry_multiplier=1.5,
                            emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.,
                            panel_agreement=None, prefer_agreeing_panels=False, maximize_agreeing_panels=False,
-                           activation_residual=False):
+                           activation_residual=False, live_panel_floor=None):
     from .curvature_selection import (
         budget_with_carry,
         live_reconstruction_spend_cap,
@@ -146,6 +151,7 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
 
     pruner, halt = state.pruner, state.halt
     use_carried_slack = activation_residual and budget_window is not None
+    panels = state.collector.panel_history if live_panel_floor is not None else None
     betas = {id(p): g["betas"][1] for g in state.optimizer.param_groups for p in g["params"]}
     candidates = []
     for i, item in enumerate(state.prunables):
@@ -158,7 +164,11 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
         correction = 1 - betas[id(item.param)] ** float(adam["step"])
         risk = w.abs() * (matrix(adam["exp_avg_sq"]) / correction).sqrt()
         scores = w * matrix(state.collector.grads[i])
-        allowed &= torch.isfinite(scores) & (scores > pruner.noise_floor) & (risk <= risk_cap)
+        eligible_score = scores > pruner.noise_floor
+        if panels and i in panels["first"]:
+            agrees = agreeing_positive_panels(w, matrix(panels["first"][i]), matrix(panels["second"][i]))
+            eligible_score |= (scores > live_panel_floor) & agrees
+        allowed &= torch.isfinite(scores) & eligible_score & (risk <= risk_cap)
         if row_cut_fraction is not None:
             allowed = cap_row_cuts(scores, ~matrix(halt.masks[i]) & (w != 0), allowed, row_cut_fraction)
         index = allowed.flatten().nonzero().flatten()
@@ -256,8 +266,13 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
 def select_edits(state, layout, target, risk_cap, *, block=False, curvature=False, budget_window=None,
                  row_cut_fraction=None, carry_multiplier=1.5, emphasize_signed_strength=False, minimize_signed_spend=False,
                  signed_spend_margin=0., panel_agreement=None, prefer_agreeing_panels=False, maximize_agreeing_panels=False,
-                 activation_residual=False):
+                 activation_residual=False, live_panel_floor=None):
     pruner, halt = state.pruner, state.halt
+    if live_panel_floor is not None and (
+        not curvature or type(live_panel_floor) not in (int, float) or not 0 < live_panel_floor < pruner.noise_floor
+        or not state.collector.panels_ready
+    ):
+        raise ValueError("Sub-floor selection requires two complete FP32 training panels")
     if pruner.budget_neg:
         raise ValueError("Reconstruction requires a positive-only signed budget")
     if row_cut_fraction is not None and (not curvature or type(row_cut_fraction) not in (int, float) or not 0 < row_cut_fraction <= 1):
@@ -290,7 +305,8 @@ def select_edits(state, layout, target, risk_cap, *, block=False, curvature=Fals
                                       emphasize_signed_strength=emphasize_signed_strength,
                                       minimize_signed_spend=minimize_signed_spend, signed_spend_margin=signed_spend_margin,
                                       panel_agreement=panel_agreement, prefer_agreeing_panels=prefer_agreeing_panels,
-                                      maximize_agreeing_panels=maximize_agreeing_panels, activation_residual=activation_residual)
+                                      maximize_agreeing_panels=maximize_agreeing_panels, activation_residual=activation_residual,
+                                      live_panel_floor=live_panel_floor)
     if budget_window is not None:
         raise ValueError("Signed budget carry requires curvature ranking")
     allowed = {}
@@ -398,7 +414,7 @@ def _limit_block_compensation(weights, fitted, survivors, gradient, rows, benefi
 
 @torch.no_grad()
 def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit_compensation=False,
-                project_compensation=False, localize_compensation=False):
+                project_compensation=False, localize_compensation=False, live_panel_floor=None):
     if method not in ("direct", "compensated", *BLOCK_METHODS):
         raise ValueError("Unknown reconstruction method")
     if limit_compensation and method != "curvature":
@@ -407,8 +423,12 @@ def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit
         raise ValueError("Compensation projection requires the live curvature compensation limit")
     if localize_compensation and not project_compensation:
         raise ValueError("Localized compensation requires projection")
+    if live_panel_floor is not None and (
+        method != "curvature" or not 0 < live_panel_floor < state.pruner.noise_floor or not state.collector.panels_ready
+    ):
+        raise ValueError("Sub-floor edits require two complete FP32 training panels")
     block_fit = method in BLOCK_METHODS
-    pending, count, spent = [], 0, 0.
+    pending, count, spent, below = [], 0, 0., 0
     by_name = {item.name: (i, item) for i, item in enumerate(state.prunables)}
     for name, edit in edits.items():
         i, item = by_name[name]
@@ -422,8 +442,18 @@ def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit
         if index.dtype != torch.long or not torch.all((index >= 0) & (index < w.numel())):
             raise ValueError(f"Invalid reconstruction indexes in {name}")
         row, col = index // w.shape[1], index % w.shape[1]
+        valid_score = score > state.pruner.noise_floor
+        if live_panel_floor is not None and not valid_score.all():
+            panels = state.collector.panel_history
+            if i in panels["first"]:
+                first, second = (matrix(panels[group][i])[row, col] for group in ("first", "second"))
+                current = matrix(state.collector.grads[i])[row, col]
+                backfill = (~valid_score & (score > live_panel_floor) & (score == original * current)
+                            & agreeing_positive_panels(original, first, second))
+                below += int(backfill.sum())
+                valid_score |= backfill
         if (not torch.equal(w[row, col], original) or (mask[row, col] | (protect[row, col] != 0)).any()
-                or not torch.all(torch.isfinite(score) & (score > state.pruner.noise_floor))
+                or not torch.all(torch.isfinite(score) & valid_score)
                 or not torch.all(torch.isfinite(original) & (original != 0))):
             raise ValueError(f"Stale, protected or invalid reconstruction selection in {name}")
         count += index.numel()
@@ -455,6 +485,8 @@ def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit
     if (count != stats["pos_n"] or count > stats["cut_target"] or not 0 <= spent <= limit
             or not math.isclose(spent, stats["pos_sum"], rel_tol=1e-10, abs_tol=1e-15)):
         raise ValueError("Reconstruction selection differs from the verified signed dose")
+    if live_panel_floor is not None:
+        stats.update(live_panel_floor=live_panel_floor, panel_backfill_n=below, panel_half_updates=state.collector.panel_half)
     limited_rows = reverted_rows = projected_rows = 0
     survivor_costs, unlimited_costs, local_counts = [], [], []
     for w, mask, row, col, other, fit_data, gradient, score in pending:

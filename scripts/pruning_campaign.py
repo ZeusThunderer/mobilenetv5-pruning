@@ -720,6 +720,12 @@ def ensure_training(
             raise ValueError("Live activation ranking requires the first-cut ranking and minimum-spend budget carry")
         if live_activation:
             options["prune.live_activation_residual"] = True
+        panel_floor = bounded_cut.get("live_panel_floor")
+        if panel_floor is not None:
+            if (type(panel_floor) not in (int, float) or not 0 < panel_floor < math.inf or interval != 64
+                    or bounded_cut["method"] != "curvature" or not bounded_cut.get("budget_carry")):
+                raise ValueError("Live panel backfill requires signed-budget curvature with 64-update windows")
+            options["prune.live_panel_floor"] = panel_floor
         repair_recent_defrost = bounded_cut.get("repair_recent_defrost", False)
         if type(repair_recent_defrost) is not bool or repair_recent_defrost and bounded_cut["method"] != "curvature":
             raise ValueError("Recent-victim defrost requires bounded curvature")
@@ -804,6 +810,7 @@ def ensure_training(
                 "prune.localize_compensation": None,
                 "prune.activation_residual": None,
                 "prune.live_activation_residual": None,
+                "prune.live_panel_floor": None,
                 "defrost.repair_recent": None,
                 "optim.clip_grad_before_collect": False,
                 **options,

@@ -1214,6 +1214,30 @@ def test_score_pool_recovery_requires_full_count_and_the_original_positive_floor
     assert policy.score_pool_plan(root, work, state, {}, deadline) is None
 
 
+def test_score_panel_retry_preserves_first_mask_and_requires_a_realized_shortfall(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_381"
+    work.mkdir()
+    deadline = time.time() + 36000
+    dose = {"target": 100, "budget": .008, "risk_cap": .00125}
+    prior = {"source": "accepted", "cycle": 381, "dose": dose, "cut_cadence": 15, "defrost_ratio": .3,
+             "minimum_net": 1029, "pool_tier": {"noise_floor": 1e-8, "sha256": "original"}}
+    policy.record(work / policy.SCORE_POOL_PLAN, prior)
+    monkeypatch.setattr(policy, "score_pool_plan", lambda *a: prior)
+    monkeypatch.setattr(policy, "carried_cuts_fit_budget", lambda *a, **k: True)
+    log = tmp_path / "fast_c381_deadline_bounded_continuous_ce_score_pool" / "metrics.jsonl"
+    log.parent.mkdir()
+    rows = [{"step": i * 64, "kind": "prune", "budget_pos": .008, "risk_cap": dose["risk_cap"],
+             "noise_floor": 1e-8, "pos_n": n, "pos_limit": "target" if i == 0 else "budget",
+             "pos_min_target_spend": .009, "row_cut_fraction": .02} for i, n in enumerate((100, 90, 70, 99))]
+    rows[0]["first_mask_sha256"] = "original"
+    log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    state, settings = {"step": 0}, {"row_cut_fraction_max": .02}
+    plan = policy.score_panel_plan(tmp_path, work, state, settings, deadline, observed_cuts=3)
+    assert plan["maximum_score_pool_net"] == 1022 and plan["live_panel_floor"] == 1e-9
+    assert plan["pool_tier"] == prior["pool_tier"] and plan["dose"] == dose
+    assert policy.score_panel_plan(tmp_path, work, state, settings, deadline, observed_cuts=2) is None
+
+
 def test_row_affine_recovery_uses_the_complete_full_dose_and_the_matching_control(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"

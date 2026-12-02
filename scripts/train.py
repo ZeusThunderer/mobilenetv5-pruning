@@ -223,6 +223,13 @@ def main() -> None:
         raise ValueError("Signed budget carry requires a bounded eight- or sixteen-cut curvature branch")
     repairs_recent = getattr(cfg.defrost, "repair_recent", False)
     last_cut_offset = getattr(cfg.prune, "until_offset", None)
+    panel_floor = getattr(cfg.prune, "live_panel_floor", None)
+    if panel_floor is not None and (
+        type(panel_floor) not in (int, float) or not 0 < panel_floor < cfg.prune.noise_floor
+        or not pack_path or not carries_budget or cfg.prune.every != 64 or not cfg.collector.enabled
+        or cfg.collector.beta != 0. or type(last_cut_offset) is not int or last_cut_offset < cfg.prune.every
+    ):
+        raise ValueError("Live panel backfill requires fresh 64-update signed-budget curvature windows")
     if type(repairs_recent) is not bool or repairs_recent and (
             not pack_path or cfg.prune.bounded_method != "curvature" or not cfg.prune.enabled
             or not cfg.defrost.enabled or not cfg.collector.enabled or not cfg.prune.fresh_window
@@ -273,7 +280,7 @@ def main() -> None:
                     "emphasize_signed_strength", "refresh_reconstruction", "limit_compensation", "project_compensation",
                     "localize_compensation", "minimize_signed_spend", "signed_spend_margin", "prefer_agreeing_panels",
                     "first_cut_only_spend_margin", "maximize_agreeing_panels", "activation_residual", "first_row_cut_fraction_max",
-                    "live_activation_residual", "loaded_pruning_config"):
+                    "live_activation_residual", "live_panel_floor", "loaded_pruning_config"):
             if previous_config.get("prune", {}).get(key) != getattr(cfg.prune, key, None):
                 raise ValueError(f"Bounded pruning {key} changed on resume")
         if pack_path:
@@ -414,6 +421,11 @@ def main() -> None:
         state.channel_pairs = pack["layout"]
         apply_initial(state, state.channel_pairs, pack["edits"], pack["stats"], cfg.prune.bounded_method, digest,
                       resume=bool(a.resume))
+        if panel_floor is not None:
+            state.collector.configure_panels([i for i, item in enumerate(state.prunables)
+                                             if item.name in state.channel_pairs and i not in state.pruner.exclude],
+                                            cfg.prune.every)
+            state.panel_collect_until = start + last_cut_offset
         if not a.resume:
             stage_bounded_defrost(state, pack["edits"])
             logger.log(state.step, "prune", **pack["stats"], method=cfg.prune.bounded_method,

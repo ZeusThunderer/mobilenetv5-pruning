@@ -153,6 +153,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         ROW_SPEND_MARGIN_PLAN,
         ROW_STRENGTH_SPLIT_PLAN,
         ROW_TRAINING_PANEL_PLAN,
+        SCORE_PANEL_PLAN,
+        SCORE_PANEL_RESULT,
         SCORE_POOL_PLAN,
         SCORE_POOL_RESULT,
         SWITCHED_CE_TAIL,
@@ -193,6 +195,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         row_strength_split_plan,
         row_training_panel_plan,
         saved_split_count_miss,
+        score_panel_plan,
         score_pool_plan,
         split_dropout_plan,
         split_extension_plan,
@@ -206,6 +209,12 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
     try:
         cycle = cursor["cycle"] + 1
         work = root / f"cycle_{cycle:03d}"
+        panel = work / SCORE_PANEL_PLAN
+        if panel.is_file() and not (work / SCORE_PANEL_RESULT).is_file():
+            saved = json.loads(panel.read_text())
+            settings = json.loads((work / "bounded_settings.json").read_text())
+            if score_panel_plan(root, work, cursor, settings, deadline, observed_cuts=saved["score_pool_cuts"]) == saved:
+                return True
         pool = work / SCORE_POOL_PLAN
         if pool.is_file() and not (work / SCORE_POOL_RESULT).is_file():
             saved = json.loads(pool.read_text())
