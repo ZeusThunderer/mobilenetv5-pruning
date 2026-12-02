@@ -155,6 +155,26 @@ def test_curvature_ranked_block_cut_keeps_signed_and_mask_constraints():
     assert weights[0, 0] == before[0, 0] and weights[1, 0] == 0 and state.halt.n_pruned() == 3
 
 
+def test_training_panel_preference_ranks_only_inside_the_actual_signed_budget():
+    from sparsify.pruning import reconstruction as rec
+
+    state = tiny_state()
+    with torch.no_grad():
+        state.halt.params[0][1, 0] = .3
+    layout = {"0.weight": rec.block_gram(torch.eye(4))}
+    stable = torch.zeros_like(state.halt.params[0], dtype=torch.bool)
+    stable[1, 0] = True
+    options = {"block": True, "curvature": True, "minimize_signed_spend": True,
+               "signed_spend_margin": .002, "panel_agreement": {"0.weight": stable}}
+    ordinary, before = rec.select_edits(state, layout, 1, 1., **options)
+    preferred, after = rec.select_edits(state, layout, 1, 1., **options, prefer_agreeing_panels=True)
+    assert ordinary["0.weight"]["index"].tolist() == [0] and preferred["0.weight"]["index"].tolist() == [4]
+    assert before["panel_agreement_available"] == after["panel_agreement_available"] == 1
+    assert (before["panel_agreement_selected"], after["panel_agreement_selected"]) == (0, 1)
+    assert before["budget_pos"] == after["budget_pos"] and 0 < after["pos_sum"] <= after["budget_pos"]
+    assert after["pos_sum"] == float(preferred["0.weight"]["wdw"].sum(dtype=torch.float64))
+
+
 def test_unaffordable_target_keeps_finite_risk_and_protected_donors():
     from sparsify.pruning import reconstruction as rec
 
@@ -1111,6 +1131,24 @@ def test_strength_preflight_requires_a_distinct_selection_from_equivalent_fresh_
         policy.compare_strength_packs(tmp_path, candidate, original, 2)
 
 
+def test_training_panel_preflight_requires_a_real_improvement_at_the_same_dose(policy, tmp_path):
+    base = {"source": "anchor", "target": 100, "curvature": True, "signed_spend_margin": .001,
+            "training_images": 8000, "initial_cut": {"pos_n": 100, "panel_agreement_available": 500,
+                                                     "panel_agreement_selected": 60, "pos_sum": .004}}
+    baseline, candidate = tmp_path / "baseline.pt", tmp_path / "panel.pt"
+    baseline.touch()
+    policy.record(baseline.with_suffix(".json"), base)
+    panel = {**base, "prefer_agreeing_panels": True,
+             "initial_cut": {**base["initial_cut"], "panel_agreement_selected": 62}}
+    policy.record(candidate.with_suffix(".json"), panel)
+    policy.compare_training_panels(tmp_path, candidate, baseline, 100)
+    assert policy.read(tmp_path / "panel_agreement.json")["candidate_agreement"] == 62
+    panel["initial_cut"]["panel_agreement_selected"] = 60
+    policy.record(candidate.with_suffix(".json"), panel)
+    with pytest.raises(policy.QualityStop, match="one percentage point"):
+        policy.compare_training_panels(tmp_path, candidate, baseline, 100)
+
+
 def test_limited_compensation_retry_preserves_the_full_dose_and_reference(policy, tmp_path, monkeypatch):
     state = {"checkpoint": "accepted"}
     previous_stop = "Strength-ranked row-capped split failed: matched holdout"
@@ -1240,8 +1278,28 @@ def test_spend_margin_receipt_verifies_the_first_cap_and_full_signed_prefix(poli
     second = {**row, "budget_pos": .010, "pos_carry_min_spend": .009, "pos_sum": .0097}
     assert policy.carried_cuts_fit_budget([first, second], .01, 10, .0002, signed_spend_margin=margin)
     assert not policy.carried_cuts_fit_budget([first, second], .01, 10, .0002)
+    cheapest_later = {**second, "budget_pos": .00918, "pos_sum": .009, "signed_spend_margin": 0.}
+    assert policy.carried_cuts_fit_budget([first, cheapest_later], .01, 10, .0002,
+                                          signed_spend_margin=margin, first_cut_only_spend_margin=True)
+    assert not policy.carried_cuts_fit_budget([first, second], .01, 10, .0002,
+                                              signed_spend_margin=margin, first_cut_only_spend_margin=True)
     first["budget_pos"] = .006
     assert not policy.carried_cuts_fit_budget([first, second], .01, 10, .0002, signed_spend_margin=margin)
+
+
+def test_training_panel_retry_reserves_spend_after_the_first_cut_after_a_replayed_shortfall(policy, tmp_path, monkeypatch):
+    reason = policy.ROW_SPEND_MARGIN_NET_FAILURE
+    state = {"checkpoint": "accepted"}
+    base = {"cycle": 380, "failed_minimum_spend": "matched", "dose": {"budget": .01}, "carry_multiplier": 2.,
+            "signed_spend_margin": .001, "minimum_net": 100, "recorded_minimum_spend": .017}
+    policy.record(tmp_path / policy.ROW_SPEND_MARGIN_PLAN, base)
+    policy.record(tmp_path / policy.ROW_SPEND_MARGIN_RESULT, {"source": "accepted", "reason": reason})
+    monkeypatch.setattr(policy, "row_spend_margin_plan", lambda *a, **k: base)
+    minima = [{"pos_min_target_spend": .008}, {"pos_min_target_spend": .013}]
+    monkeypatch.setattr(policy, "completed_recent_budget_shortfall", lambda *a: (minima, 97))
+    plan = policy.row_training_panel_plan(tmp_path, tmp_path, state, 100., reason)
+    assert plan["prefer_agreeing_panels"] and plan["first_cut_only_spend_margin"]
+    assert plan["spend_margin_net_shortfall"] == 3 and plan["spend_margin_replay_cost"] == pytest.approx(.021)
 
 
 def test_full_dose_retry_distinguishes_trainable_zeros_from_missing_cuts(policy, tmp_path, monkeypatch):

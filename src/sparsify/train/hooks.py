@@ -59,7 +59,8 @@ def prune_hook(logger, *, start=0):
             row_options = {"row_cut_fraction": row_cut_fraction} if row_cut_fraction is not None else {}
             ranking = {key: True for key in ("emphasize_signed_strength", "minimize_signed_spend")
                        if getattr(state.cfg.prune, key, False)}
-            if margin := getattr(state.cfg.prune, "signed_spend_margin", 0.):
+            margin = getattr(state.cfg.prune, "signed_spend_margin", 0.)
+            if margin and not getattr(state.cfg.prune, "first_cut_only_spend_margin", False):
                 ranking["signed_spend_margin"] = margin
             edits, st = select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
                                      state.cfg.prune.bounded_risk_cap, block=method in BLOCK_METHODS,

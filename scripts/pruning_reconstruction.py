@@ -27,7 +27,7 @@ from sparsify.train.loop import soft_ce
 from sparsify.train.state import aug_cfg, build_state
 
 
-def _signed_spend_options(minimize_signed_spend, curvature, signed_spend_margin):
+def _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels):
     if type(minimize_signed_spend) is not bool or minimize_signed_spend and not curvature:
         raise ValueError("Minimum signed spend requires curvature ranking and a boolean setting")
     if (type(signed_spend_margin) not in (int, float) or not math.isfinite(signed_spend_margin)
@@ -35,18 +35,29 @@ def _signed_spend_options(minimize_signed_spend, curvature, signed_spend_margin)
         raise ValueError("Signed spend margin must be finite and nonnegative")
     if signed_spend_margin and not minimize_signed_spend:
         raise ValueError("Positive signed spend margin requires minimum signed spend")
+    if type(prefer_agreeing_panels) is not bool or prefer_agreeing_panels and (not curvature or not signed_spend_margin):
+        raise ValueError("Panel agreement preference requires curvature ranking and a positive signed spend margin")
     options = {"minimize_signed_spend": True} if minimize_signed_spend else {}
     if signed_spend_margin:
         options["signed_spend_margin"] = float(signed_spend_margin)
+    if prefer_agreeing_panels:
+        options["prefer_agreeing_panels"] = True
     return options
 
 
 def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, block, images, unobserved, curvature=False,
                 model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None,
-                emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.):
-    spend_options = _signed_spend_options(minimize_signed_spend, curvature, signed_spend_margin)
+                emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.,
+                prefer_agreeing_panels=False, panel_agreement=None):
+    ranking = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels)
+    if prefer_agreeing_panels and panel_agreement is None:
+        raise ValueError("Panel agreement preference requires observed training panels")
+    if panel_agreement is not None and not curvature:
+        raise ValueError("Training panel agreement requires curvature ranking")
     state.pruner.budget_pos, state.pruner.budget_neg, state.pruner.max_count = budget, 0., target
-    options = dict(spend_options)
+    options = dict(ranking)
+    if panel_agreement is not None:
+        options.update(panel_agreement=panel_agreement, prefer_agreeing_panels=prefer_agreeing_panels)
     if row_cut_fraction is not None:
         options["row_cut_fraction"] = row_cut_fraction
     if emphasize_signed_strength:
@@ -65,7 +76,7 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
         identity["row_cut_fraction"] = row_cut_fraction
     if emphasize_signed_strength:
         identity["emphasize_signed_strength"] = True
-    identity.update(spend_options)
+    identity.update(ranking)
     payload = {**identity, "layout": {k: v.cpu() if block else tuple(x.cpu() for x in v) for k, v in layout.items()},
                "edits": {k: {field: x.cpu() for field, x in v.items()} for k, v in edits.items()}, "stats": stats}
     tmp = output.with_suffix(".partial")
@@ -78,8 +89,9 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
 
 
 def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvature, row_cut_fraction=None,
-                        emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.):
-    spend_options = _signed_spend_options(minimize_signed_spend, curvature, signed_spend_margin)
+                        emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.,
+                        prefer_agreeing_panels=False):
+    ranking = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels)
     receipt = json.loads(path.with_suffix(".json").read_text())
     expected = {"source": str(Path(source).resolve()), "budget": budget, "target": target, "risk_cap": risk_cap}
     if (not isinstance(receipt, dict) or not path.is_file()
@@ -87,9 +99,10 @@ def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvat
             or receipt.get("block", False) != block or receipt.get("curvature", False) != curvature
             or receipt.get("row_cut_fraction") != row_cut_fraction
             or receipt.get("emphasize_signed_strength", False) != emphasize_signed_strength
-            or receipt.get("minimize_signed_spend", False) is not spend_options.get("minimize_signed_spend", False)
+            or receipt.get("minimize_signed_spend", False) is not ranking.get("minimize_signed_spend", False)
             or type(receipt.get("signed_spend_margin", 0.)) not in (int, float)
-            or receipt.get("signed_spend_margin", 0.) != spend_options.get("signed_spend_margin", 0.)):
+            or receipt.get("signed_spend_margin", 0.) != ranking.get("signed_spend_margin", 0.)
+            or receipt.get("prefer_agreeing_panels", False) is not prefer_agreeing_panels):
         raise ValueError("Frozen reconstruction inputs do not match this branch")
     digest = receipt.get("sha256")
     if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
@@ -97,11 +110,19 @@ def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvat
     return receipt
 
 
+def _agreeing_panels(weight, midpoint, total):
+    # Comparing the sums gives the sign of total - midpoint without allocating
+    # an FP32 tensor for the second panel. Only the original-shape bool mask survives.
+    positive = (weight > 0) & (weight < torch.inf) & (midpoint > 0) & (total > midpoint) & (total < torch.inf)
+    negative = (weight < 0) & (weight > -torch.inf) & (midpoint < 0) & (total < midpoint) & (total > -torch.inf)
+    return positive.logical_or_(negative)
+
+
 def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block, curvature=False, also=None,
                        model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None,
                        emphasize_signed_strength=False, baseline_output=None, minimize_signed_spend=False,
-                       signed_spend_margin=0.):
-    spend_options = _signed_spend_options(minimize_signed_spend, curvature, signed_spend_margin)
+                       signed_spend_margin=0., prefer_agreeing_panels=False):
+    ranking = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels)
     cfg = state.cfg
     restored = time.monotonic()
     autotune_headroom(3., cfg.device)
@@ -139,22 +160,46 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
             handles.pop().remove()
         return state.fwd(x)
 
+    midpoint = 0
+
+    def save_midpoint(images, sums):
+        nonlocal midpoint
+        midpoint = images
+        for item, dest, grad in zip(state.prunables, state.collector.grads, sums, strict=True):
+            if item.name in widths:
+                if dest.dtype != torch.float32 or grad is not None and grad.dtype != torch.float32:
+                    raise ValueError("Calibration panels require FP32 training gradient sums")
+                if grad is None:
+                    dest.zero_()
+                else:
+                    dest.copy_(grad)
+
+    snapshots = {"snapshots": (4000,), "on_snapshot": save_midpoint} if prefer_agreeing_panels else {}
     try:
         n = grads.grad_sums(state.model, forward, state.halt.params, (state.gpu_train(x, y) for x, y in loader),
-                            lambda logits, y: soft_ce(logits, y, cfg.aug.smoothing), dropout_seed=seed)
+                            lambda logits, y: soft_ce(logits, y, cfg.aug.smoothing), dropout_seed=seed, **snapshots)
     finally:
         for handle in handles:
             handle.remove()
     if n != len(indices) or not grams:
         raise ValueError("Incomplete train-only reconstruction calibration")
+    if prefer_agreeing_panels and not 0 < midpoint < n:
+        raise ValueError("Incomplete train-only calibration panels")
     measured = time.monotonic()
-    for p, dest in zip(state.halt.params, state.collector.grads, strict=True):
+    panel_agreement = {}
+    for i, (p, dest) in enumerate(zip(state.halt.params, state.collector.grads, strict=True)):
+        if prefer_agreeing_panels and (name := state.prunables[i].name) in grams:
+            if p.grad is None or p.grad.dtype != torch.float32:
+                raise ValueError("Calibration panels require FP32 training gradient sums")
+            panel_agreement[name] = _agreeing_panels(p, dest, p.grad)
         dest.copy_(p.grad).div_(n)
     for p in state.model.parameters():
         p.grad = None
     layout = grams if block else {name: channel_pairs(g, widths[name]) for name, g in grams.items()}
     options = {"block": block, "curvature": curvature, "images": n, "unobserved": sorted(widths.keys() - layout.keys()),
-               **spend_options}
+               **ranking}
+    if prefer_agreeing_panels:
+        options["panel_agreement"] = panel_agreement
     if model_drop_rate is not None:
         options["model_drop_rate"] = model_drop_rate
     if pruning_config is not None:
@@ -169,7 +214,8 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
     if also is not None:
         freeze_pack(state, layout, parent, *also, **options)
     if baseline_output is not None:
-        baseline_options = {key: value for key, value in options.items() if key != "emphasize_signed_strength"}
+        comparison_option = "prefer_agreeing_panels" if prefer_agreeing_panels else "emphasize_signed_strength"
+        baseline_options = {key: value for key, value in options.items() if key != comparison_option}
         freeze_pack(state, layout, parent, baseline_output, budget, target, risk_cap, **baseline_options)
     freeze_pack(state, layout, parent, output, budget, target, risk_cap, **options)
     return measured - restored, time.monotonic() - measured
@@ -177,9 +223,9 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
 
 def prepare_loaded(state, parent, output, budget, target, risk_cap, *, block, curvature=False,
                    row_cut_fraction=None, label_smoothing=None, emphasize_signed_strength=False,
-                   minimize_signed_spend=False, signed_spend_margin=0.):
+                   minimize_signed_spend=False, signed_spend_margin=0., prefer_agreeing_panels=False):
     """Calibrate on a restored training branch and leave its optimizer and fresh gradient window intact."""
-    spend_options = _signed_spend_options(minimize_signed_spend, curvature, signed_spend_margin)
+    ranking = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels)
     if state.collector is None or state.collector.steps or any(p.grad is not None for p in state.model.parameters()):
         raise ValueError("Loaded-state calibration requires a fresh training branch")
     buffers = [(value, value.detach().clone()) for value in state.model.buffers()]
@@ -190,7 +236,7 @@ def prepare_loaded(state, parent, output, budget, target, risk_cap, *, block, cu
         with torch.random.fork_rng(devices=devices):
             return collect_and_freeze(state, parent, output, budget, target, risk_cap, block=block, curvature=curvature,
                                       row_cut_fraction=row_cut_fraction, label_smoothing=label_smoothing,
-                                      emphasize_signed_strength=emphasize_signed_strength, **spend_options)
+                                      emphasize_signed_strength=emphasize_signed_strength, **ranking)
     finally:
         random.setstate(py_rng)
         np.random.set_state(np_rng)
@@ -205,13 +251,15 @@ def prepare_loaded(state, parent, output, budget, target, risk_cap, *, block, cu
 
 def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=False, also=None, model_drop_rate=None,
             pruning_config=None, label_smoothing=None, row_cut_fraction=None, emphasize_signed_strength=False,
-            baseline_output=None, minimize_signed_spend=False, signed_spend_margin=0.):
-    options = _signed_spend_options(minimize_signed_spend, curvature, signed_spend_margin)
+            baseline_output=None, minimize_signed_spend=False, signed_spend_margin=0., prefer_agreeing_panels=False):
+    options = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels)
     from train import load_training_checkpoint
 
     if curvature and not block:
         raise ValueError("Curvature ranking requires block reconstruction")
-    if baseline_output is not None and (not emphasize_signed_strength or not curvature or output.resolve() == baseline_output.resolve()):
+    if baseline_output is not None and (
+        not (emphasize_signed_strength or prefer_agreeing_panels) or not curvature or output.resolve() == baseline_output.resolve()
+    ):
         raise ValueError("A ranking comparison requires distinct output paths for both curvature recipes")
     if row_cut_fraction is not None:
         options["row_cut_fraction"] = row_cut_fraction
@@ -269,6 +317,7 @@ if __name__ == "__main__":
     parser.add_argument("--minimize-signed-spend", action="store_true", help="Prioritize minimum signed spend for curvature cuts")
     parser.add_argument("--signed-spend-margin", type=float, default=0.,
                         help="Allow this much signed spend above the minimum")
+    parser.add_argument("--prefer-agreeing-panels", action="store_true", help="Prefer victims with positive signed scores in both training panels")
     parser.add_argument("--baseline-output", type=Path, help="Save the original curvature ranking from the same gradients")
     parser.add_argument("--also", nargs=4, metavar=("OUTPUT", "BUDGET", "TARGET", "RISK_CAP"),
                         help="Freeze another selection using exactly the same parent and training gradients")
@@ -276,7 +325,8 @@ if __name__ == "__main__":
     if args.minimize_signed_spend and not args.curvature:
         parser.error("--minimize-signed-spend requires --curvature")
     try:
-        spend_options = _signed_spend_options(args.minimize_signed_spend, args.curvature, args.signed_spend_margin)
+        ranking = _ranking_options(args.minimize_signed_spend, args.curvature, args.signed_spend_margin,
+                                   args.prefer_agreeing_panels)
     except ValueError as exc:
         parser.error(str(exc))
     also = None
@@ -289,4 +339,4 @@ if __name__ == "__main__":
             block=args.block, curvature=args.curvature, also=also, model_drop_rate=args.model_drop_rate,
             pruning_config=args.pruning_config, label_smoothing=args.label_smoothing, row_cut_fraction=args.row_cut_fraction,
             emphasize_signed_strength=args.emphasize_signed_strength, baseline_output=args.baseline_output,
-            **spend_options)
+            **ranking)

@@ -121,7 +121,8 @@ def curvature_penalty(scores, rms, discount, *, emphasize_signed_strength=False)
 
 
 def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=None, row_cut_fraction=None, carry_multiplier=1.5,
-                           emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.):
+                           emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.,
+                           panel_agreement=None, prefer_agreeing_panels=False):
     from .curvature_selection import budget_with_carry, ranked_signed_prefix
 
     pruner, halt = state.pruner, state.halt
@@ -154,7 +155,15 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
         rms = risk[row, col]
         signed = scores[row, col]
         penalty = curvature_penalty(signed, rms, discount, emphasize_signed_strength=emphasize_signed_strength)
-        candidates.append((item.name, w, index, signed, rms, penalty))
+        agreement = None
+        if panel_agreement is not None:
+            panel = panel_agreement.get(item.name)
+            if panel is None or panel.dtype != torch.bool or panel.shape != item.param.shape or panel.device != w.device:
+                raise ValueError(f"Missing or incompatible training gradient panel for {item.name}")
+            agreement = matrix(panel)[row, col]
+            if prefer_agreeing_panels:
+                penalty = torch.where(agreement, penalty, 4 * penalty)
+        candidates.append((item.name, w, index, signed, rms, penalty, agreement))
 
     count = min(target, pruner.max_count) if pruner.max_count is not None else target
     stats = {"cut_target": count, "requested_cut_target": target, "budget_pos": pruner.budget_pos, "budget_neg": 0.,
@@ -170,6 +179,11 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
         stats["emphasize_signed_strength"] = True
     if minimize_signed_spend:
         stats["minimize_signed_spend"] = True
+    if prefer_agreeing_panels:
+        stats["prefer_agreeing_panels"] = True
+    if panel_agreement is not None:
+        stats["panel_agreement_selected"] = 0
+        stats["panel_agreement_available"] = int(torch.stack([part[6].sum() for part in candidates]).sum()) if candidates else 0
     if not candidates:
         if budget_window is not None:
             slot, spent = budget_window
@@ -189,24 +203,29 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
     offsets = torch.as_tensor(sizes, device=score.device).cumsum(0)
     split = torch.searchsorted(chosen, offsets).diff(prepend=offsets.new_zeros(1)).tolist()
     edits, offset, maximum_risk = {}, 0, 0.
-    for (name, w, index, scores, risk, _), group in zip(candidates, chosen.split(split), strict=True):
+    agreed = []
+    for (name, w, index, scores, risk, _, agreement), group in zip(candidates, chosen.split(split), strict=True):
         local = group - offset
         offset += index.numel()
         if local.numel():
             ids = index[local]
             edits[name] = {"index": ids, "value": w[ids // w.shape[1], ids % w.shape[1]], "wdw": scores[local]}
             maximum_risk = max(maximum_risk, float(risk[local].max()))
+            if agreement is not None:
+                agreed.append(agreement[local].sum())
     n = chosen.numel()
     limit = "target" if n == target else "count_cap" if n == count else "pool" if n == score.numel() else "budget"
     stats.update(pos_n=n, pos_sum=float(score[chosen].sum(dtype=torch.float64)), pos_thr=float(score[chosen].max()),
                  pos_rms_ceiling=maximum_risk, pos_limit=limit)
+    if agreed:
+        stats["panel_agreement_selected"] = int(torch.stack(agreed).sum())
     return edits, stats
 
 
 @torch.no_grad()
 def select_edits(state, layout, target, risk_cap, *, block=False, curvature=False, budget_window=None,
                  row_cut_fraction=None, carry_multiplier=1.5, emphasize_signed_strength=False, minimize_signed_spend=False,
-                 signed_spend_margin=0.):
+                 signed_spend_margin=0., panel_agreement=None, prefer_agreeing_panels=False):
     pruner, halt = state.pruner, state.halt
     if pruner.budget_neg:
         raise ValueError("Reconstruction requires a positive-only signed budget")
@@ -222,13 +241,17 @@ def select_edits(state, layout, target, risk_cap, *, block=False, curvature=Fals
     if (type(signed_spend_margin) not in (int, float) or not math.isfinite(signed_spend_margin)
             or signed_spend_margin < 0 or signed_spend_margin and not minimize_signed_spend):
         raise ValueError("A signed spend margin requires bounded minimum-spend curvature")
+    if (type(prefer_agreeing_panels) is not bool or prefer_agreeing_panels and (panel_agreement is None or not signed_spend_margin)
+            or panel_agreement is not None and (not isinstance(panel_agreement, dict) or not curvature or budget_window is not None)):
+        raise ValueError("Training gradient panels require a frozen curvature cut with signed budget room")
     if curvature:
         if not block:
             raise ValueError("Curvature ranking requires block activation statistics")
         return select_curvature_edits(state, layout, target, risk_cap, budget_window=budget_window,
                                       row_cut_fraction=row_cut_fraction, carry_multiplier=carry_multiplier,
                                       emphasize_signed_strength=emphasize_signed_strength,
-                                      minimize_signed_spend=minimize_signed_spend, signed_spend_margin=signed_spend_margin)
+                                      minimize_signed_spend=minimize_signed_spend, signed_spend_margin=signed_spend_margin,
+                                      panel_agreement=panel_agreement, prefer_agreeing_panels=prefer_agreeing_panels)
     if budget_window is not None:
         raise ValueError("Signed budget carry requires curvature ranking")
     allowed = {}

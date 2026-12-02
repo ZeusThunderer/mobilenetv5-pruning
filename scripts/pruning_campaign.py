@@ -656,6 +656,16 @@ def ensure_training(
             raise ValueError("A signed spend margin requires bounded minimum-spend curvature")
         if margin:
             options["prune.signed_spend_margin"] = margin
+        first_cut_only = bounded_cut.get("first_cut_only_spend_margin", False)
+        if type(first_cut_only) is not bool or first_cut_only and not margin:
+            raise ValueError("A first-cut-only margin requires a signed-spend margin")
+        if first_cut_only:
+            options["prune.first_cut_only_spend_margin"] = True
+        prefer_panels = bounded_cut.get("prefer_agreeing_panels", False)
+        if type(prefer_panels) is not bool or prefer_panels and not margin:
+            raise ValueError("Training gradient panels require signed budget room")
+        if prefer_panels:
+            options["prune.prefer_agreeing_panels"] = True
         refresh = bounded_cut.get("refresh_reconstruction", False)
         if type(refresh) is not bool or refresh and bounded_cut["method"] != "curvature":
             raise ValueError("Refreshing the reconstruction requires bounded curvature")
@@ -742,6 +752,8 @@ def ensure_training(
                 "prune.emphasize_signed_strength": None,
                 "prune.minimize_signed_spend": None,
                 "prune.signed_spend_margin": None,
+                "prune.first_cut_only_spend_margin": None,
+                "prune.prefer_agreeing_panels": None,
                 "prune.refresh_reconstruction": None,
                 "prune.limit_compensation": None,
                 "prune.project_compensation": None,

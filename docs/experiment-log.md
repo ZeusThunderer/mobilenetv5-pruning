@@ -572,6 +572,21 @@ the scheduled net removals as well as passing the existing quality checks. A con
 regression exercises a quality-passing four-weight result and verifies that the next
 arm uses the prior dose with the existing paired recovery gates.
 
+The trial with a margin on every cut stopped at 1,345,252 net mask removals, which
+was 30,248 below target. Its last three cuts spent the available signed budget. On
+those recorded gradients, even the cheapest full sets would have needed 0.130098315
+against the 0.127252955 allowance. The earlier full-dose minimum-spend trial had
+enough room for a first-cut margin. The next trial keeps extra spend on the first
+cut and uses minimum signed spend for the live cuts.
+
+First-cut calibration compares two rankings from one pass over the same 8,000 labelled
+training images. It measures whether each weight has a positive signed score in both
+halves and gives those weights priority within the same first-cut margin. The full
+trial needs 131,000 victims in both calibration packs and at least a one-point increase
+in the share of selected victims that agree across the two training halves. This
+screen retains the full gradient and all signed ceilings. The heldout quality outcome
+still depends on the matched recovery window.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
