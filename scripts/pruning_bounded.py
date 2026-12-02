@@ -2083,8 +2083,8 @@ def paired_tail_checkpoint_plan(root, work, state, deadline, reason, *, now=None
         updates, phase_seconds = 3 * RECOVERY_INTERVAL, SWITCHED_CE_TAIL_SECONDS
     elif ce_split:
         failures = [i for i, row in enumerate(window) if not row["passed"]]
-        latest_gap = window[-1]["ce_gap"]
-        closing = latest_gap <= .0065 and latest_gap <= window[0]["ce_gap"] - .001
+        gaps = [row["ce_gap"] for row in window]
+        closing = all(later < earlier for earlier, later in pairwise(gaps)) and gaps[-1] <= .95 * gaps[0]
         if (not failures or len(failures) > 1 and not (window[-1]["passed"] or closing)
                 or any(row["ce_gap"] > .0075 or row["top1_gap"] < -.005 for row in window)
                 or not retains_cut_dose(arm["cuts"], request["dose"]["target"], request["cut_cadence"], 1.)):

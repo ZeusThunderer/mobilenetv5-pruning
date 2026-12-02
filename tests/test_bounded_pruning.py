@@ -1219,7 +1219,7 @@ def test_switched_recovery_applies_plain_ce_to_both_saved_masks(policy, tmp_path
 @pytest.mark.parametrize("control_losses, last_failed", [
     ((.623, .626, .626), 0), ((.626, .623, .626), 1), ((.626, .626, .623), 2),
     ((.622, .6221, .626), 1), ((.622, .6221, .6235), 2),
-    ((.622, .6221, .6222), None),
+    ((.62163, .62194, .62218), 2), ((.622, .6221, .6222), None), ((.622, .6219, .6235), None),
 ])
 def test_ce_split_continuation_reuses_the_same_schedule_and_two_saved_masks(
     policy, tmp_path, monkeypatch, control_losses, last_failed,
