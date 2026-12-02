@@ -92,6 +92,8 @@ def verified_bounded_pack(state, source, path, digest):
         prune.bounded_method in BLOCK_METHODS, prune.bounded_method == "curvature"
     ) or ("model_drop_rate" in pack and pack["model_drop_rate"] != state.cfg.model.drop_rate):
         raise ValueError("Reconstruction calibration belongs to a different parent or dose")
+    if "noise_floor" in pack["stats"] and pack["stats"]["noise_floor"] != prune.noise_floor:
+        raise ValueError("Reconstruction calibration has a different signed score floor")
     return pack
 
 

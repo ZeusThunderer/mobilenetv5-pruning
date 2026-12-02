@@ -923,10 +923,11 @@ def test_full_dose_reanchor_requires_a_better_verified_fixed_mask_window(policy,
     assert plan["stop_infeasible_recovery"]
     assert plan["control_schedule"]["switch"] == [6500, 7.5e-6]
 
-    def run(root, work, anchor, recipe, compute, frozen, directory, seconds):
+    def run(root, work, anchor, recipe, compute, frozen, directory, seconds, *, pruning_config):
         assert anchor["checkpoint"] == str(checkpoint) and anchor["step"] == 5250 and anchor["cycle"] == 379
         assert recipe["recovery_ceiling_updates"] == 3000 and recipe["cut_cadence"] == 16 and recipe["stop_infeasible_recovery"]
         assert frozen == plan and seconds == policy.RECOVERED_ANCHOR_SECONDS
+        assert pruning_config.name == "config.json"
         return {"checkpoint": "passing cut", "net": 1362400}, 3e6
 
     def publish(root, work, parent, settings, compute, clock, frozen, arm, rate, *, calibration_source):
@@ -941,6 +942,36 @@ def test_full_dose_reanchor_requires_a_better_verified_fixed_mask_window(policy,
     assert approved["net"] == 1362400
     reference[5000]["loss"] = .685
     assert policy.recovered_anchor_plan(root, work, state, deadline, reason, now=now) is None
+
+
+def test_wrong_anchor_calibration_can_retry_only_before_any_training_or_cut(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_380"
+    directory = work / "bounded_split_recovered_anchor_curvature"
+    directory.mkdir(parents=True)
+    parent = root / "original" / "ckpt" / "step_01002750"
+    parent.parent.mkdir(parents=True)
+    anchor = str(root / "fixed_mask" / "ckpt" / "step_01005250")
+    recipe = {"noise_floor": 1e-8, "exclude_groups": ["stem"]}
+    policy.record(parent.parents[1] / "config.json", {"prune": recipe})
+    state = {"cycle": 379, "checkpoint": str(parent)}
+    deadline = time.time() + 38 * 3600
+    request = {"anchor_checkpoint": anchor, "failed_dropout": "quality", "cycle": 380}
+    policy.record(work / policy.RECOVERED_ANCHOR_PLAN, request)
+    reason = "Recovered-anchor split failed: invalid frozen selection"
+    policy.record(work / policy.RECOVERED_ANCHOR_RESULT, {"source": str(parent), "anchor": anchor, "reason": reason})
+    policy.record(directory / "calibration.json", {"source": anchor, "sha256": "bad digest", "initial_cut": {"noise_floor": 0.}})
+    run = root / f"fast_c380_deadline_{directory.name}"
+    run.mkdir()
+    policy.record(run / "config.json", {"init": {"ckpt": anchor}, "prune": {**recipe, "bounded_digest": "bad digest"}})
+    metrics = run / "metrics.jsonl"
+    metrics.write_text('{"step":1005250,"kind":"init"}\n')
+    monkeypatch.setattr(policy, "recovered_anchor_plan", lambda *args, **kwargs: request)
+    repair = policy.recovered_anchor_repair(root, work, state, deadline, reason)
+    assert repair["rejected_digest"] == "bad digest" and repair["noise_floor"] == 1e-8
+    assert repair["pruning_config"] == str(parent.parents[1] / "config.json")
+    metrics.write_text('{"step":1005250,"kind":"prune"}\n')
+    assert policy.recovered_anchor_repair(root, work, state, deadline, reason) is None
 
 
 def test_reduced_dropout_uses_its_own_control_identity(policy):

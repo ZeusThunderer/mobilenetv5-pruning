@@ -127,9 +127,11 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         DROPOUT_TRIAL_PLAN,
         POST_STOP_SPLIT_PLAN,
         RECOVERED_ANCHOR_PLAN,
+        RECOVERED_ANCHOR_REPAIR,
         dropout_reference_evidence,
         post_stop_split_plan,
         recovered_anchor_plan,
+        recovered_anchor_repair,
         saved_split_count_miss,
         split_dropout_plan,
         split_extension_plan,
@@ -138,6 +140,13 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
     try:
         cycle = cursor["cycle"] + 1
         work = root / f"cycle_{cycle:03d}"
+        repair = recovered_anchor_repair(root, work, cursor, deadline, reason)
+        if repair is not None:
+            path = work / RECOVERED_ANCHOR_REPAIR
+            if path.is_file():
+                return json.loads(path.read_text()) == repair
+            record(path, repair)
+            return True
         if dropout_reference_evidence(root, work, cursor, deadline, reason) is not None:
             return True
         for name, propose in ((RECOVERED_ANCHOR_PLAN, recovered_anchor_plan), (DROPOUT_TRIAL_PLAN, split_dropout_plan)):
