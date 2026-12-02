@@ -1129,7 +1129,8 @@ def test_continuous_ce_trial_is_tied_to_a_proven_full_count_shortfall(policy, tm
     assert plan["observed_cuts"] == 6 and plan["first_mask_sha256"] == "frozen"
 
 
-def test_continuous_ce_trial_compares_the_expanded_full_cut_at_the_same_objective(policy, tmp_path, monkeypatch):
+@pytest.mark.parametrize("crop", [False, True])
+def test_continuous_ce_trial_compares_the_expanded_full_cut_at_the_same_objective(policy, tmp_path, monkeypatch, crop):
     root = tmp_path
     work = root / "cycle_381"
     work.mkdir()
@@ -1141,38 +1142,48 @@ def test_continuous_ce_trial_compares_the_expanded_full_cut_at_the_same_objectiv
     compute = SimpleNamespace(deadline=time.time() + 14400, checkpoint=lambda: 14400, occupied_seconds=0)
     settings = {"row_cut_fraction": .005, "row_cut_fraction_max": .02, "signed_spend_margin": .0043,
                 "recovery_smoothing_switch": {"offset": 1000, "value": 0.}}
-    monkeypatch.setattr(policy, "continuous_ce_plan", lambda *a, **k: plan)
+    expanded = {**dose, "budget": .011}
+    if crop:
+        plan.update(train_img_size=160, risk_backfill_caps=[1.25 * dose["risk_cap"]])
+        expanded = {**dose, "risk_cap": plan["risk_backfill_caps"][-1]}
+    monkeypatch.setattr(policy, "training_crop_plan" if crop else "continuous_ce_plan", lambda *a, **k: plan)
     seen = []
 
     def pack(root, directory, source, tier, compute, time_left, **options):
         assert options["label_smoothing"] == 0.
         assert options["first_row_cut_fraction_max"] == .02 and options["activation_residual"]
-        if tier["budget"] == dose["budget"]:
-            assert options["also"][1] == {**dose, "budget": .011}
+        assert options.get("train_img_size") == (160 if crop else None)
+        if tier == dose:
+            assert options["also"][1] == expanded
         directory.mkdir(exist_ok=True)
         path = directory / "calibration.pt"
-        count = dose["target"] if tier["budget"] == .011 else 110000
+        count = dose["target"] if tier == expanded else 110000
         policy.record(path.with_suffix(".json"), {"initial_cut": {"pos_n": count}})
-        seen.append(tier["budget"])
-        return {"pack": str(path), "sha256": "digest"}
+        seen.append(tier)
+        return {"pack": str(path), "sha256": "digest", "risk_cap": tier["risk_cap"]}
 
     def cut(root, work, state, recipe, compute, label, mode, budget, target, **kwargs):
-        assert budget == .011 and target == dose["target"]
+        assert budget == expanded["budget"] and target == dose["target"]
+        assert kwargs["bounded_cut"]["risk_cap"] == expanded["risk_cap"]
+        assert "risk_backfill_caps" not in kwargs["bounded_cut"]
         assert recipe["bounded_label_smoothing"] == 0. and "recovery_smoothing_switch" not in recipe
+        assert recipe.get("bounded_train_img_size") == (160 if crop else None)
         return {"checkpoint": "candidate", "net": 1375500, "finished_at": time.time() + 1000,
                 "step": 1009750, "cuts": [{"pos_n": target} for _ in range(15)]}
 
     def qualify(root, work, state, recipe, compute, arm, time_left):
         assert recipe["bounded_label_smoothing"] == 0. and "recovery_smoothing_switch" not in recipe
+        assert recipe.get("bounded_train_img_size") == (160 if crop else None)
         return False
 
     monkeypatch.setattr(policy, "prepare_pack", pack)
     monkeypatch.setattr(policy, "cut_arm", cut)
     monkeypatch.setattr(policy, "qualify", qualify)
     with pytest.raises(policy.QualityStop, match="matched holdout"):
-        policy.run_continuous_ce_trial(root, work, state, settings, compute, work / "clock.json", plan)
-    assert seen == [.00848, .011]
-    assert policy.read(work / policy.CONTINUOUS_CE_RESULT)["source"] == source
+        policy.run_continuous_ce_trial(root, work, state, settings, compute, work / "clock.json", plan,
+                                       variant="crop" if crop else "continuous")
+    assert seen == [dose, expanded]
+    assert policy.read(work / (policy.TRAINING_CROP_RESULT if crop else policy.CONTINUOUS_CE_RESULT))["source"] == source
 
 
 def test_score_pool_recovery_requires_full_count_and_the_original_positive_floor(policy, tmp_path, monkeypatch):
@@ -1568,6 +1579,36 @@ def test_smoothed_allocation_is_qualified_against_the_frozen_parent_recipe(polic
     assert policy.read(work / policy.SMOOTHED_ENERGY_PLAN) == retry
     policy.record(phase / "arm.json", {**arm, "net": 1028})
     assert policy.smoothed_energy_plan(tmp_path, work, state, settings, deadline) is None
+
+
+def test_training_crop_trial_requires_same_checkpoint_speed_and_failed_full_dose_pair(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_381"
+    profile = work / "bounded_training_crop_profile"
+    profile.mkdir(parents=True)
+    state, settings = {"checkpoint": "parent"}, {}
+    deadline = time.time() + 36000
+    dose = {"target": 100, "budget": .03, "risk_cap": .001}
+    tail = {"source": "parent", "dose": dose, "cut_cadence": 15, "defrost_ratio": .3, "minimum_net": 1029,
+            "risk_backfill_caps": [.0011, .00125], "source_run": "cut", "tail_end": 4000, "after_energy": True}
+    policy.record(work / policy.LATE_PLAIN_TAIL_PLAN, tail)
+    policy.record(work / policy.LATE_PLAIN_TAIL_RESULT, {"source": "parent", "reason": "Allocation tail failed matched holdout"})
+    policy.record(work / "cut_tail_4000_pair.json", {"source": "parent", "passed": False, "first_control_per_step": True,
+                  "window": [{"step": i, "passed": False} for i in (3500, 3750, 4000)]})
+    monkeypatch.setattr(policy, "allocation_tail_plan", lambda *a, **k: tail)
+    measurements = [{"train_size": 224, "images_per_second": 156, "seconds": 150.},
+                    {"train_size": 160, "images_per_second": 220, "seconds": 180.}]
+    receipt = {"source": "parent", "deadline": deadline, "profiles": measurements, "seconds": 330.}
+    policy.record(profile / "complete.json", receipt)
+    plan = policy.training_crop_plan(tmp_path, work, state, settings, deadline)
+    assert plan["dose"] == dose and plan["train_img_size"] == 160
+    assert plan["comparison_img_s"] == [156, 220]
+    assert plan["risk_backfill_caps"] == [.0011, .00125] and plan["minimum_net"] == 1029
+    measurements[1]["images_per_second"] = 170
+    policy.record(profile / "complete.json", receipt)
+    assert policy.training_crop_plan(tmp_path, work, state, settings, deadline) is None
+    measurements[1]["images_per_second"] = 220
+    policy.record(profile / "complete.json", {**receipt, "source": "other"})
+    assert policy.training_crop_plan(tmp_path, work, state, settings, deadline) is None
 
 
 def test_row_affine_recovery_uses_the_complete_full_dose_and_the_matching_control(policy, tmp_path, monkeypatch):

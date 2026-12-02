@@ -202,6 +202,8 @@ SMOOTHED_ENERGY_PAIRED_MISS = "Smoothed energy trial failed: matched holdout"
 SMOOTHED_ENERGY_RECOVERY_MISS = "Smoothed energy trial failed: full-count recovery or throughput"
 LATE_PLAIN_TAIL_PLAN = "bounded_late_plain_tail.json"
 LATE_PLAIN_TAIL_RESULT = "bounded_late_plain_tail_result.json"
+TRAINING_CROP_PLAN = "bounded_training_crop.json"
+TRAINING_CROP_RESULT = "bounded_training_crop_result.json"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -4726,6 +4728,39 @@ def smoothed_energy_plan(root, work, state, settings, deadline):
     return smoothed_allocation_plan(root, work, state, settings, deadline, lower_energy=True)
 
 
+def training_crop_plan(root, work, state, settings, deadline):
+    """Use measured lower-cost training after the saved full-dose pair fails."""
+    profile = work / "bounded_training_crop_profile/complete.json"
+    failed = work / LATE_PLAIN_TAIL_RESULT
+    if (deadline is None or deadline - time.time() <= CONTINUOUS_CE_SECONDS + CHECKPOINT_GRACE_SECONDS
+            or not profile.is_file() or not failed.is_file() or (work / "accepted.json").is_file()):
+        return None
+    source = state["checkpoint"]
+    outcome, benchmark = read(failed), read(profile)
+    if ((outcome["source"], outcome["reason"]) != (source, "Allocation tail failed matched holdout")
+            or (benchmark["source"], benchmark["deadline"]) != (source, deadline)):
+        return None
+    rows = benchmark["profiles"]
+    if ([row["train_size"] for row in rows] != [224, 160]
+            or any(type(row["images_per_second"]) is not int or row["images_per_second"] <= 0
+                   or not 0 < row["seconds"] < math.inf for row in rows)):
+        return None
+    rates = [row["images_per_second"] for row in rows]
+    if rates[1] * 4 < rates[0] * 5:
+        return None
+    tail = read(work / LATE_PLAIN_TAIL_PLAN)
+    if tail != allocation_tail_plan(root, work, state, settings, deadline, after_energy=True):
+        return None
+    end = tail["tail_end"]
+    pair = read(work / f"{tail['source_run']}_tail_{end}_pair.json")
+    if ((pair["source"], pair["passed"], pair.get("first_control_per_step")) != (source, False, True)
+            or [row["step"] for row in pair.get("window", [])] != list(range(end - 2 * RECOVERY_INTERVAL, end + 1, RECOVERY_INTERVAL))
+            or not risk_backfill_valid(tail["dose"]["risk_cap"], tail["risk_backfill_caps"])):
+        return None
+    fields = ("source", "dose", "cut_cadence", "defrost_ratio", "minimum_net", "risk_backfill_caps")
+    return {**{key: tail[key] for key in fields}, "train_img_size": 160, "comparison_img_s": rates}
+
+
 def row_live_activation_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
     now = time.time() if now is None else now
     result = work / ROW_ACTIVATION_SPLIT_RESULT
@@ -5041,9 +5076,11 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         "saved": (ALLOCATION_ENDPOINT_RESULT, "bounded_continuous_ce_allocation_risk", allocation_endpoint_plan, None),
         "smoothed": (SMOOTHED_ALLOCATION_RESULT, "bounded_smoothed_allocation", smoothed_allocation_plan, None),
         "energy": (SMOOTHED_ENERGY_RESULT, "bounded_smoothed_energy", smoothed_energy_plan, None),
+        "crop": (TRAINING_CROP_RESULT, "bounded_training_crop", training_crop_plan, None),
     }[variant]
     smoothed = variant in {"smoothed", "energy"}
-    allocation_risk = smoothed or variant in {"risk", "saved"}
+    crop = variant == "crop"
+    allocation_risk = smoothed or variant in {"risk", "saved", "crop"}
     result = work / result_name
     if result.is_file():
         raise QualityStop(read(result)["reason"])
@@ -5072,6 +5109,8 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         recipe.update(first_cut_only_spend_margin=False, live_activation_residual=True)
     if smoothed:
         recipe.update(bounded_label_smoothing=request["smoothing"], recovery_smoothing_switch=request["smoothing_switch"])
+    if crop:
+        recipe["bounded_train_img_size"] = request["train_img_size"]
     dose = request["dose"]
     pack_options = {"block": True, "curvature": True, "label_smoothing": recipe["bounded_label_smoothing"],
                     "pruning_config": Path(state["checkpoint"]).parents[1] / "config.json",
@@ -5082,14 +5121,18 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
     if "bounded_train_img_size" in recipe:
         pack_options["train_img_size"] = recipe["bounded_train_img_size"]
     try:
-        if variant != "continuous":
+        if variant not in {"continuous", "crop"}:
             frozen = Path(request["pool_tier"]["pack"])
             pack = prepare_pack(root, frozen.parent, state["checkpoint"], dose, compute, time_left,
                                 filename=frozen.name, **pack_options)
             first = read(Path(pack["pack"]).with_suffix(".json"))["initial_cut"]
         else:
-            expanded = {**dose, "budget": request["expanded_budget"]}
-            primary, alternative = directory / "original_budget", directory / "expanded_budget"
+            if crop:
+                expanded = {**dose, "risk_cap": max(request["risk_backfill_caps"])}
+                primary, alternative = directory / "original_risk", directory / "expanded_risk"
+            else:
+                expanded = {**dose, "budget": request["expanded_budget"]}
+                primary, alternative = directory / "original_budget", directory / "expanded_budget"
             primary.mkdir(exist_ok=True)
             try:
                 pack = prepare_pack(root, primary, state["checkpoint"], dose, compute, time_left,
@@ -5104,6 +5147,8 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
                 pack = prepare_pack(root, alternative, state["checkpoint"], dose, compute, time_left, **pack_options)
                 first = read(Path(pack["pack"]).with_suffix(".json"))["initial_cut"]
         if first["pos_n"] != dose["target"]:
+            if crop:
+                raise QualityStop("neither verified Adam cap can fill the first cut at the smaller crop")
             raise QualityStop("neither verified signed budget can fill the first cut at the existing Adam cap")
         record(directory / "selected_budget.json", {"source": state["checkpoint"], "dose": dose,
                                                      "first_cut": first, "pack_sha256": pack["sha256"]})
@@ -5112,7 +5157,9 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         if variant == "panels":
             cut["live_panel_floor"] = request["live_panel_floor"]
         if allocation_risk and request["risk_backfill_caps"]:
-            cut["risk_backfill_caps"] = request["risk_backfill_caps"]
+            caps = [cap for cap in request["risk_backfill_caps"] if cap > dose["risk_cap"]]
+            if caps:
+                cut["risk_backfill_caps"] = caps
         for key in ("carry_multiplier", "first_cut_only_spend_margin", "refresh_reconstruction",
                     "limit_compensation", "project_compensation",
                     "repair_recent_defrost", "localize_compensation", "live_activation_residual"):
@@ -5138,10 +5185,13 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
     except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
         if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
             raise
-        description = {"smoothed": "Smoothed allocation trial", "energy": "Smoothed energy trial"}.get(variant, "Continuous CE trial")
+        descriptions = {"smoothed": "Smoothed allocation trial", "energy": "Smoothed energy trial", "crop": "Training crop trial"}
+        description = descriptions.get(variant, "Continuous CE trial")
         message = f"{description} failed: {exc}"
         record(result, {"source": state["checkpoint"], "reason": message, "dose": dose})
         raise QualityStop(message) from exc
+    if crop:
+        request = {**request, "pool_tier": {"sha256": pack["sha256"], "risk_cap": dose["risk_cap"]}}
     return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock,
                                    {**request, "dose": dose, "control_end": arm["step"]}, arm, rate, saved_reference=True)
 
@@ -5170,6 +5220,9 @@ def run_cycle(root, work, state, settings, compute):
     clock = work / "bounded_clock.json"
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
+    crop = work / TRAINING_CROP_PLAN
+    if crop.is_file():
+        return run_continuous_ce_trial(root, work, state, settings, compute, clock, read(crop), variant="crop")
     for filename in (LATE_PLAIN_TAIL_PLAN, SMOOTHED_ALLOCATION_TAIL_PLAN, ALLOCATION_TAIL_PLAN):
         allocation_tail = work / filename
         if allocation_tail.is_file():

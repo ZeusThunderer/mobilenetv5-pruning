@@ -887,6 +887,16 @@ arms and matched control identities. The live comparison retains its
 established inputs. GPU throughput and quality for smaller training
 crops remain to be measured.
 
+The saved plain-CE continuation passed absolute quality at step 1011500.
+Its paired CE gaps were +0.006678, +0.007765 and +0.009378. Every top-1
+comparison passed. C380 remained the accepted model. The same-checkpoint
+profile measures 40 synchronized updates after 15 warmup updates at each
+crop size on the RTX 5070 Ti. The 160-pixel trial requires at least a 25%
+measured speed gain. It keeps the 131,000 cut target and existing exact
+returns and finite Adam tiers. Both arms use the selected training crop
+and the established 224-pixel holdout and quality limits.
+[Fixed-mask continuation pair](/mnt/d/efficient-nn-runs/week_moving_production/cycle_381/fast_c381_deadline_bounded_continuous_ce_allocation_risk_tail_1011500_pair.json)
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

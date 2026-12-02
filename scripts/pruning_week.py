@@ -176,6 +176,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         SMOOTHED_ENERGY_RECOVERY_MISS,
         SMOOTHED_ENERGY_RESULT,
         SWITCHED_CE_TAIL,
+        TRAINING_CROP_PLAN,
+        TRAINING_CROP_RESULT,
         TRIMMED_CE_SPLIT_PLAN,
         TRIMMED_EARLY_HEAD_PLAN,
         TRIMMED_HEAD_PLAN,
@@ -223,6 +225,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         smoothed_energy_plan,
         split_dropout_plan,
         split_extension_plan,
+        training_crop_plan,
         trimmed_ce_split_plan,
         trimmed_early_head_plan,
         trimmed_head_recovery_plan,
@@ -233,6 +236,15 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
     try:
         cycle = cursor["cycle"] + 1
         work = root / f"cycle_{cycle:03d}"
+        if reason == "Allocation tail failed matched holdout" and not (work / TRAINING_CROP_RESULT).is_file():
+            settings = json.loads((work / "bounded_settings.json").read_text())
+            ready = training_crop_plan(root, work, cursor, settings, deadline)
+            if ready is not None:
+                path = work / TRAINING_CROP_PLAN
+                if path.is_file():
+                    return json.loads(path.read_text()) == ready
+                record(path, ready)
+                return True
         smoothed = work / SMOOTHED_ALLOCATION_PLAN
         if smoothed.is_file() and not (work / SMOOTHED_ALLOCATION_RESULT).is_file():
             settings = json.loads((work / "bounded_settings.json").read_text())
