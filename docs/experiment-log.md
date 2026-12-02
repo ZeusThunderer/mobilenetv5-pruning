@@ -858,6 +858,15 @@ It uses the same signed allowance, smoothing schedule, exact returns and
 quality limits, and can reuse the verified no-cut control. The wider tier
 is a qualified live recipe only if its own full comparison passes.
 
+At 00:21 Moscow the smoothed arm failed the three paired CE limits.
+Its CE gaps were +0.01330321, +0.01297997 and +0.01205758. The top-1
+gaps of -0.03, -0.22 and -0.40 percentage points all passed. The control
+checkpoint preserved every original mask position. The supervisor admitted
+the measured 25% tier and the new worker applied the exact frozen opening
+of 131,000 at 0.01278427 signed spend from C380. It will reuse the control
+through update 2,250. C380 remains the accepted checkpoint.
+[Smoothed paired result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_381/fast_c381_deadline_bounded_smoothed_allocation_pair.json) · [Lower-activation plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_381/bounded_smoothed_energy.json)
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
