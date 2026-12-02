@@ -841,8 +841,22 @@ The smoothed arm filled all 15 cuts at the 10% cap and returned exactly
 39,300 after each. It provisionally removed 1,375,500, spending 0.19015112
 of its 0.45000000 signed allowance. No window needed the higher cap. The
 all-plain-CE arm spent 0.43134532 at the identical count and needed 11
-expansions. This measures the difference in selection feasibility. The
-smoothed arm still needs absolute recovery and matched holdout results.
+expansions. The smoothed arm passed absolute recovery at update 2,250.
+The three checks were 83.61% / 0.634109, 83.53% / 0.630395 and 83.55% /
+0.627864. A direct scan of all 283 conv and linear tensors verified
+124,674,930 nonzeros at 2.37329× and zero at every masked position. At
+00:00 Moscow its same-parent no-cut control started with the same
+smoothing and LR transitions. C380 remains the accepted checkpoint
+while the paired comparison runs.
+
+A same-parent comparison can reuse the measured 25% tier if the full-dose
+smoothed arm fails the paired checks and a same-mask continuation is
+ineligible. This opening changed 42,043 of the 131,000 selected coordinates
+relative to the 10% tier. It spent 0.01278427 and reduced the measured
+activation energy from 4.40 million to 0.96 million at the same row limit.
+It uses the same signed allowance, smoothing schedule, exact returns and
+quality limits, and can reuse the verified no-cut control. The wider tier
+is a qualified live recipe only if its own full comparison passes.
 
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 

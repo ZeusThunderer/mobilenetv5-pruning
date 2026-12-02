@@ -1259,8 +1259,11 @@ def test_longer_cadence_uses_a_matched_recovery_at_the_existing_dose(
                                  "bounded_label_smoothing": smoothing, "activation_residual": True,
                                  "repair_recent_defrost": True,
                                  "measured": {"cuts": 15, "min_count": 131000},
-                                 "risk_backfill_caps": [3.52e-5, 4.0e-5],
+                                 "risk_backfill_caps": [dose["risk_cap"] * multiplier for multiplier in (1.1, 1.25)],
                                  "post_stop_split": {"run": run, "candidate_rate": 3600. * 1375500 / seconds}}}
+    if expected_cadence == 37:
+        saved["deadline_policy"].pop("risk_backfill_caps")
+        saved["deadline_policy"]["post_stop_split"]["calibrated_risk_cap"] = dose["risk_cap"]
     pair = {"source": "parent", "checkpoint": "candidate", "passed": True,
             "control_schedule": {"profile": "early", "label_smoothing": smoothing, "switch": [anchor + 1250, 7.5e-6]},
             "window": [{"step": step, "ce_gap": .002, "top1_gap": -.001, "passed": True}
@@ -1450,12 +1453,13 @@ def test_smoothed_allocation_is_qualified_against_the_frozen_parent_recipe(polic
     dose = {"target": 100, "budget": .03, "risk_cap": .001}
     switch = {"offset": 1000, "value": 0.}
     state = {"checkpoint": "parent", "deadline_policy": {"bounded_label_smoothing": .1, "recovery_smoothing_switch": switch}}
-    prior = {"dose": dose, "allocation_cuts": 4, "pool_tier": {"noise_floor": 1e-8}, "risk_backfill_caps": [.0011, .00125]}
+    prior = {"dose": dose, "allocation_cuts": 4, "pool_tier": {"noise_floor": 1e-8}, "risk_backfill_caps": [.0011, .00125],
+             "cut_cadence": 15, "defrost_ratio": .3, "minimum_net": 1029}
     policy.record(work / policy.ALLOCATION_RISK_PLAN, prior)
     policy.record(work / policy.ALLOCATION_ENDPOINT_RESULT,
                   {"source": "parent", "dose": dose, "reason": "Continuous CE trial failed: matched holdout"})
     monkeypatch.setattr(policy, "allocation_risk_plan", lambda *a, **k: prior)
-    monkeypatch.setattr(policy, "allocation_tail_plan", lambda *a: None)
+    monkeypatch.setattr(policy, "allocation_tail_plan", lambda *a, **k: None)
     pack = probe / "tier_01.pt"
     pack.write_bytes(b"matched")
     digest = hashlib.sha256(b"matched").hexdigest()
@@ -1482,6 +1486,48 @@ def test_smoothed_allocation_is_qualified_against_the_frozen_parent_recipe(polic
     policy.record(alternative.with_suffix(".json"), {**receipt, "risk_cap": .0011, "sha256": alternative_digest,
                                                     "label_smoothing": 0.})
     assert policy.smoothed_allocation_plan(tmp_path, work, state, settings, deadline) is None
+
+    energy = probe / "tier_03.pt"
+    energy.write_bytes(b"lower again")
+    energy_digest = hashlib.sha256(b"lower again").hexdigest()
+    lowest = {**wider, "pack": str(energy), "risk_cap": .00125, "activation_energy": .06, "sha256": energy_digest}
+    settings.update(recovery_profile="early", training_lr=1.5e-5, extension_lr=7.5e-6)
+    state.update(cycle=380, step=0)
+    policy.record(probe / "complete.json", {"source": "parent", "deadline": deadline, "count": 3})
+    policy.record(probe / "tiers.json", [tier, wider, lowest])
+    for row in (wider, lowest):
+        policy.record(Path(row["pack"]).with_suffix(".json"), {**receipt, "risk_cap": row["risk_cap"], "sha256": row["sha256"],
+                      "initial_cut": {**receipt["initial_cut"], "activation_energy": row["activation_energy"],
+                                      "pos_sum": row["signed_spend"], "row_cut_fraction": row["row_cut_fraction"]}})
+    base = policy.smoothed_allocation_plan(tmp_path, work, state, settings, deadline)
+    policy.record(work / policy.SMOOTHED_ALLOCATION_PLAN, base)
+    assert policy.smoothed_energy_plan(tmp_path, work, state, settings, deadline) is None
+    reason = "Smoothed allocation trial failed: matched holdout"
+    policy.record(work / policy.SMOOTHED_ALLOCATION_RESULT, {"source": "parent", "dose": base["dose"], "reason": reason})
+    phase = work / "bounded_smoothed_allocation"
+    phase.mkdir()
+    run = "fast_c381_deadline_bounded_smoothed_allocation"
+    cuts = [{"step": i * 64, "pos_n": 100} for i in range(15)]
+    returns = [{"step": c["step"] + 33, "restored": 30, "target": 30, "recent_cut_step": c["step"],
+                "recent_gradient_steps": 33, "recent_restarted": 30, "recent_signed_benefit": .01} for c in cuts]
+    arm = {"source": "parent", "run": run, "step": 2250, "checkpoint": "candidate", "net": 1050, "cuts": cuts,
+           "defrosts": returns, "bounded_cut": {"sha256": base["pool_tier"]["sha256"]}}
+    policy.record(phase / "arm.json", arm)
+    recipe = {**settings, "recovery_smoothing_switch": switch}
+    schedule, _ = policy.control_schedule(recipe, 0)
+    pair = {"source": "parent", "checkpoint": "candidate", "passed": False, **schedule,
+            "window": [{"step": s, "passed": False} for s in (1750, 2000, 2250)], "controls": [{"checkpoint": "control"}]}
+    policy.record(work / f"{run}_pair.json", pair)
+    monkeypatch.setattr(policy, "verified_control_end", lambda *a: 2250)
+    retry = policy.smoothed_energy_plan(tmp_path, work, state, settings, deadline)
+    assert retry["dose"] == {**dose, "risk_cap": .00125} and retry["risk_backfill_caps"] == []
+    assert retry["pool_tier"] == lowest and retry["smoothing_switch"] == switch
+    policy.record(work / "bounded_settings.json", settings)
+    weekly = importlib.import_module("pruning_week")
+    assert weekly.request_post_stop_split(tmp_path, settings, state, reason, deadline)
+    assert policy.read(work / policy.SMOOTHED_ENERGY_PLAN) == retry
+    policy.record(phase / "arm.json", {**arm, "net": 1028})
+    assert policy.smoothed_energy_plan(tmp_path, work, state, settings, deadline) is None
 
 
 def test_row_affine_recovery_uses_the_complete_full_dose_and_the_matching_control(policy, tmp_path, monkeypatch):

@@ -169,6 +169,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         SMOOTHED_ALLOCATION_RESULT,
         SMOOTHED_ALLOCATION_TAIL_PLAN,
         SMOOTHED_ALLOCATION_TAIL_RESULT,
+        SMOOTHED_ENERGY_PLAN,
+        SMOOTHED_ENERGY_RESULT,
         SWITCHED_CE_TAIL,
         TRIMMED_CE_SPLIT_PLAN,
         TRIMMED_EARLY_HEAD_PLAN,
@@ -214,6 +216,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         score_pool_plan,
         signed_allocation_plan,
         smoothed_allocation_plan,
+        smoothed_energy_plan,
         split_dropout_plan,
         split_extension_plan,
         trimmed_ce_split_plan,
@@ -246,6 +249,15 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
                         return json.loads(tail.read_text()) == ready
                     record(tail, ready)
                     return True
+        if reason == "Smoothed allocation trial failed: matched holdout" and not (work / SMOOTHED_ENERGY_RESULT).is_file():
+            settings = json.loads((work / "bounded_settings.json").read_text())
+            ready = smoothed_energy_plan(root, work, cursor, settings, deadline)
+            if ready is not None:
+                path = work / SMOOTHED_ENERGY_PLAN
+                if path.is_file():
+                    return json.loads(path.read_text()) == ready
+                record(path, ready)
+                return True
         endpoint = work / ALLOCATION_ENDPOINT_PLAN
         if not (work / ALLOCATION_ENDPOINT_RESULT).is_file() and (work / ALLOCATION_RISK_RESULT).is_file():
             settings = json.loads((work / "bounded_settings.json").read_text())

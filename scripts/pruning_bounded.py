@@ -195,6 +195,8 @@ SMOOTHED_ALLOCATION_PLAN = "bounded_smoothed_allocation.json"
 SMOOTHED_ALLOCATION_RESULT = "bounded_smoothed_allocation_result.json"
 SMOOTHED_ALLOCATION_TAIL_PLAN = "bounded_smoothed_allocation_tail.json"
 SMOOTHED_ALLOCATION_TAIL_RESULT = "bounded_smoothed_allocation_tail_result.json"
+SMOOTHED_ENERGY_PLAN = "bounded_smoothed_energy.json"
+SMOOTHED_ENERGY_RESULT = "bounded_smoothed_energy_result.json"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -743,7 +745,9 @@ def longer_matched_cadence(root, state, required):
     anchor = previous["step"]
     baseline_updates = end - anchor
     compact = baseline_updates != 1750
-    if compact and (not policy.get("risk_backfill_caps") or not 2000 <= baseline_updates <= 3250):
+    verified_risk = (split.get("calibrated_risk_cap") == dose["risk_cap"]
+                     or risk_backfill_valid(dose["risk_cap"], policy.get("risk_backfill_caps")))
+    if compact and (not verified_risk or not 2000 <= baseline_updates <= 3250):
         return None
     if ((pair.get("source"), pair.get("checkpoint"), pair.get("passed"))
             != (previous["checkpoint"], state["checkpoint"], True)
@@ -4569,7 +4573,7 @@ def run_allocation_tail(root, work, state, settings, compute, cycle_clock, reque
                                    extension_from=request["tail_start"], saved_reference=True)
 
 
-def smoothed_allocation_plan(root, work, state, settings, deadline):
+def smoothed_allocation_plan(root, work, state, settings, deadline, *, lower_energy=False):
     """Keep the verified count policy while retesting the parent's qualified smoothing schedule."""
     probe = work / "bounded_smoothed_allocation_probe"
     result = work / ALLOCATION_ENDPOINT_RESULT
@@ -4599,11 +4603,19 @@ def smoothed_allocation_plan(root, work, state, settings, deadline):
     if not candidates:
         return None
     original = min(candidates, key=lambda row: (row["risk_cap"], row["activation_energy"]))
-    lower_energy = [row for row in candidates if row["risk_cap"] > original["risk_cap"]
-                    and row["activation_energy"] < .10 * original["activation_energy"]
-                    and row["signed_spend"] <= original["signed_spend"]
-                    and row["row_cut_fraction"] <= original["row_cut_fraction"]]
-    tier = min(lower_energy, key=lambda row: (row["risk_cap"], row["activation_energy"]), default=original)
+    improved = [row for row in candidates if row["risk_cap"] > original["risk_cap"]
+                and row["activation_energy"] < .10 * original["activation_energy"]
+                and row["signed_spend"] <= original["signed_spend"]
+                and row["row_cut_fraction"] <= original["row_cut_fraction"]]
+    tier = min(improved, key=lambda row: (row["risk_cap"], row["activation_energy"]), default=original)
+    if lower_energy:
+        better = [row for row in candidates if row["risk_cap"] > tier["risk_cap"]
+                  and row["activation_energy"] < .25 * tier["activation_energy"]
+                  and row["signed_spend"] <= tier["signed_spend"]
+                  and row["row_cut_fraction"] <= tier["row_cut_fraction"]]
+        if not better:
+            return None
+        tier = min(better, key=lambda row: row["activation_energy"])
     pack = Path(tier["pack"])
     if pack.parent != probe or not pack.is_file() or not pack.with_suffix(".json").is_file():
         return None
@@ -4613,6 +4625,9 @@ def smoothed_allocation_plan(root, work, state, settings, deadline):
             or receipt["label_smoothing"] != smoothing or not receipt.get("activation_residual")
             or receipt["initial_cut"]["noise_floor"] != floor or receipt["initial_cut"]["pos_n"] != dose["target"]):
         return None
+    if lower_energy and any(receipt["initial_cut"].get(saved) != tier[reported] for saved, reported in (
+            ("activation_energy", "activation_energy"), ("pos_sum", "signed_spend"), ("row_cut_fraction", "row_cut_fraction"))):
+        return None
     with pack.open("rb") as payload:
         if hashlib.file_digest(payload, "sha256").hexdigest() != tier["sha256"]:
             return None
@@ -4621,6 +4636,39 @@ def smoothed_allocation_plan(root, work, state, settings, deadline):
     comparison_rate = read(saved).get("saved_candidate_rate", 0.) if saved.is_file() else 0.
     return {**prior, "dose": {**dose, "risk_cap": tier["risk_cap"]}, "pool_tier": tier, "risk_backfill_caps": caps,
             "smoothing": smoothing, "smoothing_switch": anneal, "plain_ce_candidate_rate": comparison_rate}
+
+
+def smoothed_energy_plan(root, work, state, settings, deadline):
+    """Use a measured lower-energy mask after a full-dose paired miss."""
+    failed = work / SMOOTHED_ALLOCATION_RESULT
+    original = work / SMOOTHED_ALLOCATION_PLAN
+    if (deadline is None or deadline - time.time() <= CONTINUOUS_CE_SECONDS + CHECKPOINT_GRACE_SECONDS
+            or not failed.is_file() or not original.is_file() or (work / "accepted.json").is_file()):
+        return None
+    base, outcome = read(original), read(failed)
+    reason = "Smoothed allocation trial failed: matched holdout"
+    if ((outcome["source"], outcome["reason"], outcome["dose"]) != (state["checkpoint"], reason, base["dose"])
+            or base != smoothed_allocation_plan(root, work, state, settings, deadline)
+            or allocation_tail_plan(root, work, state, settings, deadline, smoothed=True) is not None):
+        return None
+    arm = read(work / "bounded_smoothed_allocation/arm.json")
+    cadence, ratio, target = base["cut_cadence"], base["defrost_ratio"], base["dose"]["target"]
+    interval, offset, _ = BOUNDED_SCHEDULE[cadence]
+    anchor, run = state["step"], f"fast_c{state['cycle']+1:03d}_deadline_bounded_smoothed_allocation"
+    if (arm["source"] != state["checkpoint"] or arm["run"] != run or not arm["checkpoint"] or arm["net"] < base["minimum_net"]
+            or arm["bounded_cut"].get("sha256") != base["pool_tier"]["sha256"]
+            or [row["step"] for row in arm["cuts"]] != [anchor + i * interval for i in range(cadence)]
+            or not retains_cut_dose(arm["cuts"], target, cadence, .98) or len(arm["defrosts"]) != cadence
+            or not recent_defrost_matches(arm["defrosts"], arm["cuts"], ratio, offset)):
+        return None
+    pair = read(work / f"{run}_pair.json")
+    schedule, _ = control_schedule(allocation_tail_recipe(settings, base, True), anchor)
+    if ((pair["source"], pair["checkpoint"], pair["passed"], pair.get("control_schedule"))
+            != (state["checkpoint"], arm["checkpoint"], False, schedule["control_schedule"])
+            or [row["step"] for row in pair.get("window", [])] != list(range(arm["step"] - 500, arm["step"] + 1, RECOVERY_INTERVAL))
+            or verified_control_end(pair["controls"], state, schedule) != arm["step"]):
+        return None
+    return smoothed_allocation_plan(root, work, state, settings, deadline, lower_energy=True)
 
 
 def row_live_activation_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
@@ -4907,6 +4955,9 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
     if arm.get("bounded_cut", {}).get("first_cut_only_spend_margin"):
         policy["first_cut_only_spend_margin"] = True
     cuts, cut = arm.get("cuts", []), arm.get("bounded_cut", {})
+    tier = request.get("pool_tier", {})
+    if tier.get("sha256") and (tier["sha256"], tier.get("risk_cap")) == (cut.get("sha256"), dose["risk_cap"]):
+        policy["post_stop_split"]["calibrated_risk_cap"] = dose["risk_cap"]
     pair_path = work / f"{arm['run']}_pair.json"
     if cuts and cut.get("first_row_cut_fraction_max") and cuts[0].get("row_cut_base_shortfall") and pair_path.is_file():
         pair = read(pair_path)
@@ -4932,8 +4983,10 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         "risk": (ALLOCATION_RISK_RESULT, "bounded_continuous_ce_allocation_risk", allocation_risk_plan, "allocation_cuts"),
         "saved": (ALLOCATION_ENDPOINT_RESULT, "bounded_continuous_ce_allocation_risk", allocation_endpoint_plan, None),
         "smoothed": (SMOOTHED_ALLOCATION_RESULT, "bounded_smoothed_allocation", smoothed_allocation_plan, None),
+        "energy": (SMOOTHED_ENERGY_RESULT, "bounded_smoothed_energy", smoothed_energy_plan, None),
     }[variant]
-    allocation_risk = variant in {"risk", "saved", "smoothed"}
+    smoothed = variant in {"smoothed", "energy"}
+    allocation_risk = smoothed or variant in {"risk", "saved"}
     result = work / result_name
     if result.is_file():
         raise QualityStop(read(result)["reason"])
@@ -4960,7 +5013,7 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
     recipe.pop("recovery_smoothing_switch", None)
     if variant == "allocation" or allocation_risk:
         recipe.update(first_cut_only_spend_margin=False, live_activation_residual=True)
-    if variant == "smoothed":
+    if smoothed:
         recipe.update(bounded_label_smoothing=request["smoothing"], recovery_smoothing_switch=request["smoothing_switch"])
     dose = request["dose"]
     pack_options = {"block": True, "curvature": True, "label_smoothing": recipe["bounded_label_smoothing"],
@@ -5015,7 +5068,7 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
             prior_rate = 0.
             if (arm["checkpoint"], rate) != (request["saved_endpoint"], request["saved_candidate_rate"]):
                 raise QualityStop("saved endpoint differs from the verified full-dose branch")
-        if variant == "smoothed" and request["plain_ce_candidate_rate"]:
+        if smoothed and request["plain_ce_candidate_rate"]:
             prior_rate = min(prior_rate, request["plain_ce_candidate_rate"])
         if (not arm["checkpoint"] or arm["net"] < request["minimum_net"]
                 or not retains_cut_dose(arm["cuts"], dose["target"], request["cut_cadence"], .98 if allocation_risk else 1.)
@@ -5026,7 +5079,7 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
     except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
         if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
             raise
-        description = "Smoothed allocation trial" if variant == "smoothed" else "Continuous CE trial"
+        description = {"smoothed": "Smoothed allocation trial", "energy": "Smoothed energy trial"}.get(variant, "Continuous CE trial")
         message = f"{description} failed: {exc}"
         record(result, {"source": state["checkpoint"], "reason": message, "dose": dose})
         raise QualityStop(message) from exc
@@ -5062,7 +5115,7 @@ def run_cycle(root, work, state, settings, compute):
         allocation_tail = work / filename
         if allocation_tail.is_file():
             return run_allocation_tail(root, work, state, settings, compute, clock, read(allocation_tail))
-    allocation_trials = ((SMOOTHED_ALLOCATION_PLAN, "smoothed"), (ALLOCATION_ENDPOINT_PLAN, "saved"),
+    allocation_trials = ((SMOOTHED_ENERGY_PLAN, "energy"), (SMOOTHED_ALLOCATION_PLAN, "smoothed"), (ALLOCATION_ENDPOINT_PLAN, "saved"),
                          (ALLOCATION_RISK_PLAN, "risk"), (SIGNED_ALLOCATION_PLAN, "allocation"),
                          (SCORE_PANEL_PLAN, "panels"), (SCORE_POOL_PLAN, "pool"), (CONTINUOUS_CE_PLAN, "continuous"))
     for filename, variant in allocation_trials:
