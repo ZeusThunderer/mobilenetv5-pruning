@@ -167,6 +167,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         SIGNED_ALLOCATION_RESULT,
         SMOOTHED_ALLOCATION_PLAN,
         SMOOTHED_ALLOCATION_RESULT,
+        SMOOTHED_ALLOCATION_TAIL_PLAN,
+        SMOOTHED_ALLOCATION_TAIL_RESULT,
         SWITCHED_CE_TAIL,
         TRIMMED_CE_SPLIT_PLAN,
         TRIMMED_EARLY_HEAD_PLAN,
@@ -229,15 +231,21 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
             settings = json.loads((work / "bounded_settings.json").read_text())
             if smoothed_allocation_plan(root, work, cursor, settings, deadline) == json.loads(smoothed.read_text()):
                 return True
-        tail = work / ALLOCATION_TAIL_PLAN
-        if reason == "Continuous CE trial failed: matched holdout" and not (work / ALLOCATION_TAIL_RESULT).is_file():
-            settings = json.loads((work / "bounded_settings.json").read_text())
-            ready = allocation_tail_plan(root, work, cursor, settings, deadline)
-            if ready is not None:
-                if tail.is_file():
-                    return json.loads(tail.read_text()) == ready
-                record(tail, ready)
-                return True
+        allocation_tails = {
+            "Continuous CE trial failed: matched holdout": (ALLOCATION_TAIL_PLAN, ALLOCATION_TAIL_RESULT, False),
+            "Smoothed allocation trial failed: matched holdout": (SMOOTHED_ALLOCATION_TAIL_PLAN, SMOOTHED_ALLOCATION_TAIL_RESULT, True),
+        }
+        if reason in allocation_tails:
+            tail_name, result_name, smooth = allocation_tails[reason]
+            if not (work / result_name).is_file():
+                settings = json.loads((work / "bounded_settings.json").read_text())
+                ready = allocation_tail_plan(root, work, cursor, settings, deadline, smoothed=smooth)
+                if ready is not None:
+                    tail = work / tail_name
+                    if tail.is_file():
+                        return json.loads(tail.read_text()) == ready
+                    record(tail, ready)
+                    return True
         endpoint = work / ALLOCATION_ENDPOINT_PLAN
         if not (work / ALLOCATION_ENDPOINT_RESULT).is_file() and (work / ALLOCATION_RISK_RESULT).is_file():
             settings = json.loads((work / "bounded_settings.json").read_text())

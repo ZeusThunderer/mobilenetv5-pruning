@@ -800,8 +800,9 @@ control switch to plain CE at the same scheduled evaluation afterward.
 
 A close three-check paired miss can receive one same-mask continuation
 when the observed CE gap is at most 0.0075 and the no-cut control is complete.
-The saved comparison determines how many evaluation intervals to extend. The
-same-parent control continues on the same schedule. Publication again
+The saved comparison determines how many evaluation intervals to extend.
+The candidate and same-parent control both keep the original schedule,
+including any switch from smoothed to plain CE. Publication again
 requires all three original paired limits, absolute quality and the
 original net floor.
 
@@ -833,6 +834,13 @@ to 4.40 million with the same 0.5% row limit. The comparison uses that
 opening mask and holds the 25% tier in reserve for later underfills.
 It switches from 0.1 smoothing to plain CE at update 1,000 like the
 accepted C380 recipe, with a matching no-cut control and the same gates.
+
+The smoothed arm filled all 15 cuts at the 10% cap and returned exactly
+39,300 after each. It provisionally removed 1,375,500, spending 0.19015112
+of its 0.45000000 signed allowance. No window needed the higher cap. The
+all-plain-CE arm spent 0.43134532 at the identical count and needed 11
+expansions. This measures the difference in selection feasibility. The
+smoothed arm still needs absolute recovery and matched holdout results.
 
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 

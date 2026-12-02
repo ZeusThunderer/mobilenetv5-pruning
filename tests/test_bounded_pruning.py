@@ -1381,28 +1381,36 @@ def test_saved_allocation_rechecks_a_speed_miss_only_with_the_complete_frozen_en
     assert policy.allocation_endpoint_plan(tmp_path, work, state, settings, time.time() + 36000) is None
 
 
-def test_saved_allocation_tail_requires_a_close_reproduced_pair_and_same_parent(policy, tmp_path, monkeypatch):
+@pytest.mark.parametrize("smoothed", [False, True])
+def test_saved_allocation_tail_requires_a_close_reproduced_pair_and_same_parent(policy, tmp_path, monkeypatch, smoothed):
     work = tmp_path / "cycle_381"
-    phase = work / "bounded_continuous_ce_allocation_risk"
+    phase = work / ("bounded_smoothed_allocation" if smoothed else "bounded_continuous_ce_allocation_risk")
     phase.mkdir(parents=True)
     dose = {"target": 100, "budget": .03, "risk_cap": .001}
     plan = {"dose": dose, "cut_cadence": 15, "allocation_cuts": 4, "minimum_net": 1029}
-    policy.record(work / policy.ALLOCATION_RISK_PLAN, plan)
-    policy.record(work / policy.ALLOCATION_ENDPOINT_RESULT,
-                  {"source": "parent", "dose": dose, "reason": "Continuous CE trial failed: matched holdout"})
+    schedule = {"profile": "early", "initial_lr": 1.5e-5, "switch": [1250, 7.5e-6], "label_smoothing": float(smoothed) * .1}
+    if smoothed:
+        plan.update(smoothing=.1, smoothing_switch={"offset": 1000, "value": 0.})
+        schedule["label_smoothing_switch"] = {"step": 1000, "value": 0.}
+        policy.record(work / policy.SMOOTHED_ALLOCATION_PLAN, plan)
+        policy.record(work / policy.SMOOTHED_ALLOCATION_RESULT,
+                      {"source": "parent", "dose": dose, "reason": "Smoothed allocation trial failed: matched holdout"})
+        monkeypatch.setattr(policy, "smoothed_allocation_plan", lambda *a: plan)
+    else:
+        policy.record(work / policy.ALLOCATION_RISK_PLAN, plan)
+        policy.record(work / policy.ALLOCATION_ENDPOINT_RESULT,
+                      {"source": "parent", "dose": dose, "reason": "Continuous CE trial failed: matched holdout"})
+        monkeypatch.setattr(policy, "allocation_risk_plan", lambda *a, **k: plan)
     policy.record(phase / "phase_clock.json", {"wall_start": 10.})
     checkpoint = str(tmp_path / "saved")
     arm = {"checkpoint": checkpoint, "step": 3250, "net": 1040, "run": "cut", "finished_at": 1500.,
            "cuts": [{"pos_n": 100} for _ in range(15)]}
     policy.record(phase / "arm.json", arm)
-    schedule = {"label_smoothing": 0.}
     window = [{"step": step, "ce_gap": gap, "top1_gap": -.001, "passed": gap <= .005}
               for step, gap in zip((2750, 3000, 3250), (.006, .004, .003), strict=True)]
     pair = {"source": "parent", "checkpoint": checkpoint, "passed": False, "control_schedule": schedule,
             "controls": [{"checkpoint": "control"}], "first_control_per_step": True, "window": window}
     policy.record(work / "cut_pair.json", pair)
-    monkeypatch.setattr(policy, "allocation_risk_plan", lambda *a, **k: plan)
-    monkeypatch.setattr(policy, "control_schedule", lambda *a: ({"control_schedule": schedule}, "suffix"))
     monkeypatch.setattr(policy, "verified_control_end", lambda *a: 3250)
     monkeypatch.setattr(policy, "complete_checkpoint", lambda *a: Path(checkpoint))
     monkeypatch.setattr(policy, "acceptable", lambda *a: True)
@@ -1410,13 +1418,23 @@ def test_saved_allocation_tail_requires_a_close_reproduced_pair_and_same_parent(
     monkeypatch.setattr(policy, "control_reference", lambda *a: {})
     monkeypatch.setattr(policy, "matched_window", lambda *a: (False, window))
     monkeypatch.setattr(policy, "full_reference_duration", lambda *a, **k: 480.)
-    state, settings = {"checkpoint": "parent", "step": 0}, {"max_loss": .69, "min_top1": .835}
+    state = {"checkpoint": "parent", "step": 0, "cycle": 380}
+    settings = {"max_loss": .69, "min_top1": .835, "recovery_profile": "early", "training_lr": 1.5e-5, "extension_lr": 7.5e-6}
     deadline = time.time() + 36000
-    qual = policy.allocation_tail_plan(tmp_path, work, state, settings, deadline)
+    options = {"smoothed": True} if smoothed else {}
+    qual = policy.allocation_tail_plan(tmp_path, work, state, settings, deadline, **options)
     assert (qual["tail_start"], qual["tail_end"], qual["endpoint"]) == (3250, 3500, checkpoint)
+    weekly = importlib.import_module("pruning_week")
+    policy.record(work / "bounded_settings.json", settings)
+    reason = "Smoothed allocation trial failed: matched holdout" if smoothed else "Continuous CE trial failed: matched holdout"
+    output = policy.SMOOTHED_ALLOCATION_TAIL_PLAN if smoothed else policy.ALLOCATION_TAIL_PLAN
+    assert weekly.request_post_stop_split(tmp_path, settings, state, reason, deadline)
+    assert policy.read(work / output) == qual
+    policy.record(work / "cut_pair.json", {**pair, "control_schedule": {**schedule, "label_smoothing": .2}})
+    assert policy.allocation_tail_plan(tmp_path, work, state, settings, deadline, **options) is None
     window[0]["ce_gap"] = .008
     policy.record(work / "cut_pair.json", pair)
-    assert policy.allocation_tail_plan(tmp_path, work, state, settings, deadline) is None
+    assert policy.allocation_tail_plan(tmp_path, work, state, settings, deadline, **options) is None
 
 
 def test_smoothed_allocation_is_qualified_against_the_frozen_parent_recipe(policy, tmp_path, monkeypatch):

@@ -193,6 +193,8 @@ ALLOCATION_TAIL_PLAN = "bounded_continuous_ce_allocation_tail.json"
 ALLOCATION_TAIL_RESULT = "bounded_continuous_ce_allocation_tail_result.json"
 SMOOTHED_ALLOCATION_PLAN = "bounded_smoothed_allocation.json"
 SMOOTHED_ALLOCATION_RESULT = "bounded_smoothed_allocation_result.json"
+SMOOTHED_ALLOCATION_TAIL_PLAN = "bounded_smoothed_allocation_tail.json"
+SMOOTHED_ALLOCATION_TAIL_RESULT = "bounded_smoothed_allocation_tail_result.json"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -4462,25 +4464,39 @@ def allocation_endpoint_plan(root, work, state, settings, deadline):
     return {**prior, "saved_endpoint": arm["checkpoint"], "saved_candidate_rate": rate}
 
 
-def allocation_tail_plan(root, work, state, settings, deadline):
-    """Use one fixed-mask continuation for a close paired miss on the completed risk-tier arm."""
+def allocation_tail_recipe(settings, prior, smoothed):
+    recipe = {**settings, "bounded_label_smoothing": prior["smoothing"] if smoothed else 0.}
+    if smoothed:
+        recipe["recovery_smoothing_switch"] = prior["smoothing_switch"]
+    else:
+        recipe.pop("recovery_smoothing_switch", None)
+    return recipe
+
+
+def allocation_tail_plan(root, work, state, settings, deadline, *, smoothed=False):
+    """Use one fixed-mask continuation for a close paired miss on a completed allocation arm."""
     if deadline is None or deadline - time.time() <= SPLIT_EXTENSION_SECONDS + CHECKPOINT_GRACE_SECONDS:
         return None
-    result = work / ALLOCATION_ENDPOINT_RESULT
-    if not result.is_file():
-        result = work / ALLOCATION_RISK_RESULT
+    if smoothed:
+        result, frozen = work / SMOOTHED_ALLOCATION_RESULT, work / SMOOTHED_ALLOCATION_PLAN
+        directory, reason = work / "bounded_smoothed_allocation", "Smoothed allocation trial failed: matched holdout"
+    else:
+        result, frozen = work / ALLOCATION_ENDPOINT_RESULT, work / ALLOCATION_RISK_PLAN
+        if not result.is_file():
+            result = work / ALLOCATION_RISK_RESULT
+        directory, reason = work / "bounded_continuous_ce_allocation_risk", "Continuous CE trial failed: matched holdout"
     if not result.is_file() or (work / "accepted.json").is_file():
         return None
-    failure, prior = read(result), read(work / ALLOCATION_RISK_PLAN)
-    if ((failure["reason"], failure["source"], failure["dose"])
-            != ("Continuous CE trial failed: matched holdout", state["checkpoint"], prior["dose"])
-            or prior != allocation_risk_plan(root, work, state, settings, deadline, observed_cuts=prior["allocation_cuts"])):
+    failure, prior = read(result), read(frozen)
+    if (failure["reason"], failure["source"], failure["dose"]) != (reason, state["checkpoint"], prior["dose"]):
         return None
-    directory = work / "bounded_continuous_ce_allocation_risk"
+    expected = (smoothed_allocation_plan(root, work, state, settings, deadline) if smoothed else
+                allocation_risk_plan(root, work, state, settings, deadline, observed_cuts=prior["allocation_cuts"]))
+    if prior != expected:
+        return None
     arm, phase = read(directory / "arm.json"), read(directory / "phase_clock.json")
     pair = read(work / f"{arm['run']}_pair.json")
-    recipe = {**settings, "bounded_label_smoothing": 0.}
-    recipe.pop("recovery_smoothing_switch", None)
+    recipe = allocation_tail_recipe(settings, prior, smoothed)
     schedule, _ = control_schedule(recipe, state["step"])
     if ((pair["source"], pair["checkpoint"], pair["passed"], pair.get("control_schedule"))
             != (state["checkpoint"], arm["checkpoint"], False, schedule["control_schedule"])
@@ -4504,17 +4520,20 @@ def allocation_tail_plan(root, work, state, settings, deadline):
     elapsed = arm["finished_at"] - phase["wall_start"] + prior.get("calibration_seconds", 0.)
     if estimate is None or 2 * estimate > SPLIT_EXTENSION_SECONDS or not 0 < elapsed < math.inf:
         return None
-    return {**prior, "tail_start": start, "tail_end": start + updates, "endpoint": arm["checkpoint"],
+    return {**prior, **({"smoothed": True} if smoothed else {}),
+            "tail_start": start, "tail_end": start + updates, "endpoint": arm["checkpoint"],
             "source_run": arm["run"], "control_endpoint": pair["controls"][-1]["checkpoint"], "candidate_seconds": elapsed}
 
 
 def run_allocation_tail(root, work, state, settings, compute, cycle_clock, request):
-    result = work / ALLOCATION_TAIL_RESULT
+    smoothed = request.get("smoothed", False)
+    result = work / (SMOOTHED_ALLOCATION_TAIL_RESULT if smoothed else ALLOCATION_TAIL_RESULT)
     if result.is_file():
         raise QualityStop(read(result)["reason"])
-    if request != allocation_tail_plan(root, work, state, settings, compute.deadline):
+    if request != allocation_tail_plan(root, work, state, settings, compute.deadline, smoothed=smoothed):
         raise QualityStop("Saved allocation tail no longer matches its frozen paired comparison")
-    clock = work / "bounded_continuous_ce_allocation_tail_clock.json"
+    name = "bounded_smoothed_allocation" if smoothed else "bounded_continuous_ce_allocation_risk"
+    clock = work / f"{result.name.removesuffix('_result.json')}_clock.json"
     if not clock.is_file():
         record(clock, {**meter_stamp(compute, compute.checkpoint()), "wall_start": time.time()})
     started = read(clock)
@@ -4526,9 +4545,8 @@ def run_allocation_tail(root, work, state, settings, compute, cycle_clock, reque
             raise TrialTimeLimit("Allocation tail reached its time allowance")
         return available
 
-    trial = read(work / "bounded_continuous_ce_allocation_risk/arm.json")
-    recipe = {**settings, "bounded_label_smoothing": 0.}
-    recipe.pop("recovery_smoothing_switch", None)
+    trial = read(work / name / "arm.json")
+    recipe = allocation_tail_recipe(settings, request, smoothed)
     try:
         arm = continue_saved_split(root, state, recipe, compute, trial, request["tail_end"], request["minimum_net"], time_left)
         elapsed = Path(arm["checkpoint"], "meta.json").stat().st_mtime - started["wall_start"] + request["candidate_seconds"]
@@ -5040,9 +5058,10 @@ def run_cycle(root, work, state, settings, compute):
     clock = work / "bounded_clock.json"
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
-    allocation_tail = work / ALLOCATION_TAIL_PLAN
-    if allocation_tail.is_file():
-        return run_allocation_tail(root, work, state, settings, compute, clock, read(allocation_tail))
+    for filename in (SMOOTHED_ALLOCATION_TAIL_PLAN, ALLOCATION_TAIL_PLAN):
+        allocation_tail = work / filename
+        if allocation_tail.is_file():
+            return run_allocation_tail(root, work, state, settings, compute, clock, read(allocation_tail))
     allocation_trials = ((SMOOTHED_ALLOCATION_PLAN, "smoothed"), (ALLOCATION_ENDPOINT_PLAN, "saved"),
                          (ALLOCATION_RISK_PLAN, "risk"), (SIGNED_ALLOCATION_PLAN, "allocation"),
                          (SCORE_PANEL_PLAN, "panels"), (SCORE_POOL_PLAN, "pool"), (CONTINUOUS_CE_PLAN, "continuous"))
