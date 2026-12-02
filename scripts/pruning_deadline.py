@@ -173,6 +173,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
     receipt = directory / "arm.json"
     identity = {"mode": mode, "source": state["checkpoint"], "budget_per_cut": budget, "target": target,
                 "negative_ratio": ratio}
+    if "bounded_grad_clip" in settings:
+        identity["gradient_cap"] = settings["bounded_grad_clip"]
     if bounded_cut:
         identity["bounded_cut"] = bounded_cut
     if receipt.is_file():

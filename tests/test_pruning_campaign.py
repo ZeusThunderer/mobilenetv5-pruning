@@ -304,6 +304,52 @@ def test_training_handles_a_sole_staged_config(tmp_path, monkeypatch, runner, st
         assert (archived / "config.tmp").read_text() == original
 
 
+def test_guarded_gradient_clip_is_frozen_in_training_inputs(tmp_path, monkeypatch, runner):
+    root = tmp_path / "campaign"
+    run = runner.run_link("cut", root)
+    source, selection = tmp_path / "parent", tmp_path / "selection.json"
+
+    def launch(script, *args):
+        assert "optim.clip_grad=128" in args
+        assert "optim.clip_grad_before_collect=True" in args
+        config = holdout_training_config(run, source, selection)
+        config["optim"] = {"clip_grad": 128, "clip_grad_before_collect": True}
+        (run / "config.json").write_text(json.dumps(config))
+        (run / "metrics.jsonl").write_text('{"kind": "holdout", "step": 172000}\n')
+        save_checkpoint(run, 172000)
+
+    monkeypatch.setattr(runner, "run_script", launch)
+    args = ("cut", source, selection, 172000, 2000)
+    assert runner.ensure_training(*args, grad_clip=128).is_dir()
+    assert runner.ensure_training(*args, grad_clip=128).is_dir()
+    with pytest.raises(RuntimeError, match="optim.clip_grad"):
+        runner.ensure_training(*args, grad_clip=64)
+    with pytest.raises(RuntimeError, match="optim.clip_grad_before_collect"):
+        runner.ensure_training(*args)
+
+
+@pytest.mark.parametrize("opt", ["optim.clip_grad=64", "optim.clip_grad_before_collect=false"])
+def test_training_entrypoint_rejects_changed_precollection_clip_on_resume(tmp_path, monkeypatch, opt):
+    from sparsify.train.config import load, to_dict
+
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "scripts"))
+    entrypoint = importlib.import_module("train")
+    monkeypatch.chdir(tmp_path)
+    config = root / "configs/prune_moving.yaml"
+    original = ["optim.clip_grad=128", "optim.clip_grad_before_collect=true"]
+    run = tmp_path / "runs/prune_moving"
+    run.mkdir(parents=True)
+    saved_config = run / "config.json"
+    saved_config.write_text(json.dumps(to_dict(load(config, original))))
+    monkeypatch.setattr(sys, "argv", ["train", "--config", str(config), "--resume", "latest",
+                                      "--set", *original, opt])
+    monkeypatch.setattr(entrypoint, "build_state", lambda _: pytest.fail("Changed inputs reached model setup"))
+    with pytest.raises(ValueError, match="Gradient collection clipping changed on resume"):
+        entrypoint.main()
+    assert json.loads(saved_config.read_text())["optim"]["clip_grad"] == 128
+
+
 @pytest.mark.parametrize("safety,staged", [(False, False), (True, False), (True, True)])
 def test_pre_checkpoint_retry_ignores_only_a_truncated_final_metric(tmp_path, runner, safety, staged):
     run = tmp_path / "cut"

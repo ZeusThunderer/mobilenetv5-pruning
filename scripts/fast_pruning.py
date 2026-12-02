@@ -279,6 +279,8 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
         recipe["max_rms_wdw"] = values["max_rms_wdw"]
     if "rms_backfill_cap" in values:
         recipe["rms_backfill_cap"] = values["rms_backfill_cap"]
+    if "bounded_grad_clip" in values:
+        recipe["bounded_grad_clip"] = values["bounded_grad_clip"]
     if "adaptive_cut_target" in values:
         recipe.update(adaptive_cut_target=values["adaptive_cut_target"], negative_budget=values["negative_budget"])
     identity = {
@@ -579,6 +581,8 @@ def recover_in_process(
         "moving_cadence": cadence,
         "timeout": timeout,
     }
+    if "bounded_grad_clip" in values:
+        options["grad_clip"] = values["bounded_grad_clip"]
     if prefix is None and "defrost_ratio" in values:
         options["moving_defrost_ratio"] = values["defrost_ratio"]
     if prefix is None and "adaptive_cut_target" in values:

@@ -275,7 +275,8 @@ def validate_training_inputs(run: Path, inputs: dict) -> None:
         raise RuntimeError(f"Training inputs are unavailable at {path}") from exc
     for key, expected in inputs.items():
         scope, _, field = key.partition(".")
-        actual = config.get(scope, {}).get(field) if field else config.get(scope)
+        default = False if key == "optim.clip_grad_before_collect" else None
+        actual = config.get(scope, {}).get(field, default) if field else config.get(scope)
         if key in {"init.ckpt", "init.selection"} and actual and expected:
             actual, expected = Path(actual).resolve(), Path(expected).resolve()
         if actual != expected:
@@ -418,6 +419,7 @@ def ensure_training(
     bounded_cut: dict | None = None,
     eval_relative: bool = False,
     moving_negative_budget: float = 0.0,
+    grad_clip: float | None = None,
     timeout: Callable[[], float] | None = None,
     before_launch: Callable[[], None] | None = None,
 ) -> Path:
@@ -436,6 +438,10 @@ def ensure_training(
     }
     if eval_relative:
         options["train.eval_relative"] = True
+    if grad_clip is not None:
+        if type(grad_clip) not in (int, float) or not math.isfinite(grad_clip) or grad_clip <= 0:
+            raise ValueError("Training grad_clip must be positive and finite")
+        options.update({"optim.clip_grad": grad_clip, "optim.clip_grad_before_collect": True})
     if (recovery_window_trial or recovery_max_steps is not None) and (
         recovery_max_steps != steps or moving_budget is not None or attenuation or selection is not None
     ):
@@ -577,6 +583,7 @@ def ensure_training(
                 "prune.bounded_digest": None,
                 "prune.bounded_method": None,
                 "prune.bounded_risk_cap": None,
+                "optim.clip_grad_before_collect": False,
                 **options,
             },
         )

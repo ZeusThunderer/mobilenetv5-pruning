@@ -3,6 +3,7 @@
 Optimizer steps consume one effective batch. Periodic hooks and the scheduler advance only after a
 successful update. FP16 retries use the same microbatches and augmentation seeds at a reduced scale.
 """
+import math
 import signal
 import time
 from collections.abc import Callable
@@ -64,6 +65,11 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
         raise ValueError("Effective training batch exceeds the size of the dataset")
     smoothing = cfg.aug.smoothing
     clip = cfg.optim.clip_grad
+    clip_before_collect = getattr(cfg.optim, "clip_grad_before_collect", False)
+    if type(clip_before_collect) is not bool:
+        raise ValueError("optim.clip_grad_before_collect must be boolean")
+    if clip_before_collect and (type(clip) not in (int, float) or not math.isfinite(clip) or clip <= 0):
+        raise ValueError("optim.clip_grad must be positive and finite when clipping before collection")
     collect_until = getattr(cfg.train, "collect_until_step", None)
     cuda = state.device.type == "cuda"
     scaler = state.scaler
@@ -133,14 +139,17 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                         raise FloatingPointError(f"FP16 overflow at step {state.step + 1} after {attempt + 1} attempts")
                 if after_backward is not None:
                     after_backward(state)
+                if clip_before_collect:
+                    gnorm = torch.nn.utils.clip_grad_norm_(state.model.parameters(), clip, error_if_nonfinite=True)
                 if state.collector is not None and (collect_until is None or state.step < collect_until):
                     state.collector.collect()
                 log_now = logger is not None and (state.step + 1) % log_every == 0
-                if clip:
-                    gnorm = torch.nn.utils.clip_grad_norm_(state.model.parameters(), clip)
-                elif log_now:  # pre-clip global grad norm, only on log steps (one extra pass over grads)
-                    gnorm = torch.linalg.vector_norm(torch.stack(torch._foreach_norm(
-                        [p.grad for p in state.model.parameters() if p.grad is not None])))
+                if not clip_before_collect:
+                    if clip:
+                        gnorm = torch.nn.utils.clip_grad_norm_(state.model.parameters(), clip)
+                    elif log_now:  # pre-clip global grad norm, only on log steps (one extra pass over grads)
+                        gnorm = torch.linalg.vector_norm(torch.stack(torch._foreach_norm(
+                            [p.grad for p in state.model.parameters() if p.grad is not None])))
                 if scaler is None:
                     state.optimizer.step()
                 else:

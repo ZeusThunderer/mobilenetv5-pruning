@@ -116,6 +116,10 @@ def main() -> None:
         for field in ("recovery_switch_step", "recovery_lr"):
             if previous_config["optim"].get(field) != getattr(cfg.optim, field, None):
                 raise ValueError("Recovery LR phase changed on resume")
+        clipped_collection = getattr(cfg.optim, "clip_grad_before_collect", False)
+        if (previous_config["optim"].get("clip_grad_before_collect", False) != clipped_collection
+                or clipped_collection and previous_config["optim"].get("clip_grad") != cfg.optim.clip_grad):
+            raise ValueError("Gradient collection clipping changed on resume")
         previous = previous_config["init"]
         if (previous.get("selection_sha256"), previous.get("selection_offsets")) != (schedule_id, offsets):
             raise ValueError("Selection schedule changed on resume")

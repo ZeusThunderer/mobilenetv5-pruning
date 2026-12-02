@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -70,9 +71,65 @@ def test_accumulation_matches_full_batch_and_resumes_across_epoch_tail(tmp_path)
         assert torch.allclose(actual, wanted, atol=1e-7)
 
 
-def test_fp16_overflow_replays_same_microbatches_and_only_advances_on_success(tmp_path):
+@pytest.mark.parametrize("precision", ["bf16", "fp16"])
+@pytest.mark.parametrize(("overrides", "collector_scale", "optimizer_scale"), [
+    ((), 1., 1.),
+    (("optim.clip_grad=2",), 1., .4),
+    (("optim.clip_grad=2", "optim.clip_grad_before_collect=false"), 1., .4),
+    (("optim.clip_grad=2", "optim.clip_grad_before_collect=true"), .4, .4),
+])
+def test_gradient_clipping_stage_preserves_raw_preclip_logging(
+    tmp_path, precision, overrides, collector_scale, optimizer_scale,
+):
+    state, loader, sampler = make_training(4, f"train.precision={precision}", *overrides)
+    weight, bias = tuple(state.model.classifier.parameters())
+    updated = []
+    grad = torch.tensor([[3., 4.], [0., 0.]])
+
+    def replace_gradient(_):
+        weight.grad.copy_(grad)
+        bias.grad.zero_()
+
+    def record_optimizer_gradient(*_):
+        updated.append(weight.grad.clone())
+
+    state.optimizer.register_step_pre_hook(record_optimizer_gradient)
+    logger = Logger(tmp_path, tensorboard=False)
+    try:
+        train(state, loader, sampler, 1, [], logger, log_every=1, after_backward=replace_gradient)
+    finally:
+        logger.close()
+
+    assert state.step == state.collector.steps == 1
+    torch.testing.assert_close(state.collector.grads[0], grad * collector_scale)
+    torch.testing.assert_close(updated[0], grad * optimizer_scale)
+    assert json.loads((tmp_path / "metrics.jsonl").read_text())["grad_norm"] == 5.
+
+
+def test_nonfinite_clipped_gradient_leaves_collector_and_optimizer_unchanged():
+    state, loader, sampler = make_training(4, "optim.clip_grad=2", "optim.clip_grad_before_collect=true")
+    weight = state.model.classifier.weight
+    initial = weight.detach().clone()
+    weight.register_hook(lambda grad: torch.full_like(grad, torch.inf))
+    with pytest.raises(RuntimeError, match="non-finite"):
+        train(state, loader, sampler, 1, [Hook(1, pytest.fail)])
+    assert state.step == state.scheduler.last_epoch == state.collector.steps == 0
+    assert not state.optimizer.state
+    assert torch.equal(weight, initial)
+
+
+@pytest.mark.parametrize("cap", ["null", "0", "-1", ".nan", ".inf", "true"])
+def test_precollection_clipping_requires_a_positive_finite_cap(cap):
+    training = make_training(4, f"optim.clip_grad={cap}", "optim.clip_grad_before_collect=true")
+    with pytest.raises(ValueError, match="clip_grad"):
+        train(*training, 1, [Hook(1, pytest.fail)])
+    assert training[0].step == 0
+
+
+@pytest.mark.parametrize("clip", [(), ("optim.clip_grad=0.1", "optim.clip_grad_before_collect=true")])
+def test_fp16_overflow_replays_same_microbatches_and_only_advances_on_success(tmp_path, clip):
     state, loader, sampler = make_training(2, "train.precision=fp16", "train.grad_accum_steps=2",
-                                           "collector.enabled=false")
+                                           "collector.enabled=false", *clip)
     param = state.model.classifier.weight
     state.halt.masks[0][0, 0] = True
     state.halt.apply()
@@ -101,7 +158,7 @@ def test_fp16_overflow_replays_same_microbatches_and_only_advances_on_success(tm
 
     path = checkpoint.save(state, tmp_path)
     restored, restored_loader, restored_sampler = make_training(2, "train.precision=fp16",
-                                                                "train.grad_accum_steps=2", "collector.enabled=false")
+                                                                "train.grad_accum_steps=2", "collector.enabled=false", *clip)
     checkpoint.load(restored, path)
     assert restored.scaler.state_dict() == state.scaler.state_dict()
     assert restored.halt.masks[0][0, 0].item()

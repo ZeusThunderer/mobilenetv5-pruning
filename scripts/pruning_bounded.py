@@ -47,6 +47,8 @@ EARLY_TRIAL_SECONDS = 2800
 EARLY_RESERVE_SECONDS = 2600
 EARLY_MIN_TRIAL_SECONDS = 2300
 EARLY_FOLLOWUP_SECONDS = 3800
+GRADIENT_OUTLIER = 2048.
+ROBUST_GRADIENT_CAP = 128.
 
 
 def cut_measurements(events, dose):
@@ -226,11 +228,13 @@ def measured_history(root, state, failures):
 
 
 def routine_cycles(rows, state):
-    profile = state["deadline_policy"].get("recovery_profile", "baseline")
+    policy = state["deadline_policy"]
+    profile, cap = policy.get("recovery_profile", "baseline"), policy.get("gradient_cap")
     return [r for r in rows if r.get("deadline_policy", {}).get("bounded")
             and not r["deadline_policy"]["comparison_complete"] and r.get("cycle_compute_seconds")
             and r["deadline_policy"].get("pace_trial_failed_cycle") != r["cycle"]
-            and r["deadline_policy"].get("recovery_profile", "baseline") == profile]
+            and r["deadline_policy"].get("recovery_profile", "baseline") == profile
+            and r["deadline_policy"].get("gradient_cap") == cap]
 
 
 def steady_cycles(regular, state, dose):
@@ -350,6 +354,10 @@ def cycle_plan(root, work, state, settings, compute):
         if settings.get("pace_early_profile_recovery") or "recovery_profile" in previous:
             plan["recovery_profile"] = previous.get("recovery_profile", settings["recovery_profile"])
             plan["early_profile_recovery"] = bool(settings.get("pace_early_profile_recovery"))
+        if settings.get("pace_gradient_outlier_recovery"):
+            plan["gradient_outlier_recovery"] = True
+        if "gradient_cap" in previous:
+            plan["gradient_cap"] = previous["gradient_cap"]
     record(path, plan)
     return plan
 
@@ -405,11 +413,14 @@ def same_checkpoint_masks(parent, control):
 def qualify(root, work, state, settings, compute, arm, time_left):
     path = work / f"{arm['run']}_pair.json"
     profile = settings.get("recovery_profile", "baseline")
+    cap = settings.get("bounded_grad_clip")
     schedule, suffix = {}, ""
-    if profile != "baseline":
+    if profile != "baseline" or cap is not None:
         lr, switch = profile_lr(settings, state["step"])
         schedule = {"control_schedule": {"profile": profile, "initial_lr": lr,
                                          "switch": list(switch) if switch else None}}
+        if cap is not None:
+            schedule["control_schedule"]["gradient_cap"] = cap
         digest = hashlib.sha256(json.dumps(schedule, sort_keys=True).encode()).hexdigest()[:12]
         suffix = f"_{profile}_{digest}"
     cached = read(path) if path.is_file() else {}
@@ -433,9 +444,12 @@ def qualify(root, work, state, settings, compute, arm, time_left):
     if end > start:
         lr, switch = profile_lr(settings, state["step"])
         try:
+            options = {"step_lr": switch, "timeout": time_left, "eval_relative": True}
+            if cap is not None:
+                options["grad_clip"] = cap
             checkpoint = train(f"fast_c{state['cycle']+1:03d}_bounded_control{suffix}_{start}_{end}", root, source, None,
                                start, end-start, lr=lr, before_launch=lambda: check_launch(root, compute, 0),
-                               training_options={"step_lr": switch, "timeout": time_left, "eval_relative": True})
+                               training_options=options)
         except RuntimeError as exc:
             if "safety stop recorded" not in str(exc):
                 raise
@@ -482,6 +496,8 @@ def run_cycle(root, work, state, settings, compute):
     plan = cycle_plan(root, work, state, settings, compute)
     if "recovery_profile" in plan:
         settings = {**settings, "recovery_profile": plan["recovery_profile"]}
+    if "gradient_cap" in plan:
+        settings = {**settings, "bounded_grad_clip": plan["gradient_cap"]}
     if not effective.exists():
         record(effective, {**settings, "cut_cadence": 8, "defrost_ratio": .35, "bounded_plan": plan})
     elif settings["bounded_plan"] != plan:
@@ -517,10 +533,12 @@ def run_cycle(root, work, state, settings, compute):
         return False
 
     def run_round(label, pack_label, paired, *, monitor=False, promoting=False, retaining=False, minimum_net=0,
-                  recovery_profile=None, frozen_cut=None):
+                  recovery_profile=None, gradient_cap=None, frozen_cut=None):
         if not methods:
             return []
         recipe = settings if recovery_profile is None else {**settings, "recovery_profile": recovery_profile}
+        if gradient_cap is not None:
+            recipe = {**recipe, "bounded_grad_clip": gradient_cap}
         directory = work / f"bounded_{pack_label}"
         directory.mkdir(exist_ok=True)
         old_receipt = directory / "calibration.json"
@@ -560,7 +578,8 @@ def run_cycle(root, work, state, settings, compute):
             full = not retaining or all(cut["pos_n"] == dose["target"] for cut in arm["cuts"])
             if (arm["checkpoint"] and faster and full
                     and (not paired or qualify(root, work, state, recipe, compute, arm, time_left))):
-                winners.append({**arm, "recovery_profile": recipe["recovery_profile"]})
+                winners.append({**arm, "recovery_profile": recipe["recovery_profile"],
+                                "gradient_cap": recipe.get("bounded_grad_clip")})
             else:
                 reason = "holdout"
                 if arm["checkpoint"]:
@@ -588,42 +607,56 @@ def run_cycle(root, work, state, settings, compute):
         return (pair.get("source") == state["checkpoint"] and pair.get("passed") is False
                 and len(pair.get("window", [])) == 3)
 
-    def try_early_recovery(incumbent, label, pack_label):
+    def try_recovery_change(incumbent, label, pack_label):
         nonlocal methods, limit_seconds, calendar_reserve_seconds
-        if not plan.get("early_profile_recovery") or settings["recovery_profile"] != "baseline":
+        early = plan.get("early_profile_recovery") and settings["recovery_profile"] == "baseline"
+        guard = plan.get("gradient_outlier_recovery") and "bounded_grad_clip" not in settings
+        if not (early or guard):
             return
         failed_arm = work / f"bounded_{label}_{incumbent}/arm.json"
         if not failed_arm.is_file():
             return
         arm = read(failed_arm)
         if (arm["source"], arm["mode"]) != (state["checkpoint"], incumbent):
-            raise ValueError("Early recovery incumbent belongs to a different source or method")
+            raise ValueError("Same-dose recovery incumbent belongs to a different source or method")
         switch = state["step"] + PROFILE_OFFSETS["early"]
-        if (arm["checkpoint"] is not None or arm["step"] <= switch
-                or arm["reason"] not in ("integrated_plateau", "integrated_trend_stop", "integrated_ceiling")
-                or len(arm["cuts"]) != 8 or any(c["pos_n"] != dose["target"] for c in arm["cuts"])):
+        if arm["checkpoint"] is not None or not arm["cuts"] or arm["cuts"][0]["pos_n"] != dose["target"]:
+            return
+        metrics = root / arm["run"] / "metrics.jsonl"
+        events = [r for _, r in complete_metric_lines(metrics.read_bytes())]
+        if (guard and arm["reason"] == "integrated_safety_stop"
+                and any(r.get("grad_norm", 0.) >= GRADIENT_OUTLIER for r in events if r["kind"] == "train")):
+            variant, profile, cap = "guard", settings["recovery_profile"], ROBUST_GRADIENT_CAP
+        elif (early and arm["step"] > switch
+              and arm["reason"] in ("integrated_plateau", "integrated_trend_stop", "integrated_ceiling")
+              and len(arm["cuts"]) == 8 and all(c["pos_n"] == dose["target"] for c in arm["cuts"])):
+            variant, profile, cap = "early", "early", None
+        else:
             return
         frozen = {key: arm["bounded_cut"][key] for key in ("pack", "sha256", "risk_cap", "method")}
-        metrics = root / arm["run"] / "metrics.jsonl"
-        first_cut = next((r for _, r in complete_metric_lines(metrics.read_bytes()) if r["kind"] == "prune"), {})
+        first_cut = next((r for r in events if r["kind"] == "prune"), {})
         if (first_cut.get("first_mask_sha256"), first_cut.get("method"), frozen["method"]) != (
             frozen["sha256"], incumbent, incumbent
         ):
-            raise ValueError("Early recovery first cut differs from the incumbent's frozen selection")
-        path = work / "bounded_early_recovery.json"
+            raise ValueError("Same-dose recovery first cut differs from the incumbent's frozen selection")
+        path = work / f"bounded_{variant}_recovery.json"
         identity = {"source": state["checkpoint"], "failed_run": arm["run"], "dose": dose,
-                    "method": incumbent, "first_mask_sha256": frozen["sha256"]}
+                    "method": incumbent, "first_mask_sha256": frozen["sha256"], "variant": variant,
+                    "recovery_profile": profile, "gradient_cap": cap}
         if path.is_file():
             trial = read(path)
+            if variant == "early" and "variant" not in trial:
+                trial.update(variant="early", recovery_profile="early", gradient_cap=None)
             if any(trial.get(k) != v for k, v in identity.items()):
-                raise ValueError("Saved early recovery differs from its failed incumbent")
+                raise ValueError("Saved same-dose recovery differs from its failed incumbent")
             if "rejection" in trial:
                 costs.update(trial["arm_seconds"])
                 return trial
         else:
-            holdouts = holdout(root / arm["run"], allow_past_stop=True)
-            if not recovery_window_passes(holdouts, switch, settings["max_loss"], settings["min_top1"]):
-                return
+            if variant == "early":
+                holdouts = holdout(root / arm["run"], allow_past_stop=True)
+                if not recovery_window_passes(holdouts, switch, settings["max_loss"], settings["min_top1"]):
+                    return
             remaining = time_left()
             if remaining < EARLY_RESERVE_SECONDS + EARLY_MIN_TRIAL_SECONDS:
                 return
@@ -636,11 +669,11 @@ def run_cycle(root, work, state, settings, compute):
         calendar_reserve_seconds = EARLY_RESERVE_SECONDS
         matched_miss = False
         try:
-            run_round("early", pack_label, True, retaining=True, recovery_profile="early", frozen_cut=frozen)
+            run_round(variant, pack_label, True, retaining=True, recovery_profile=profile, gradient_cap=cap, frozen_cut=frozen)
         except (TrialTimeLimit, QualityStop, subprocess.CalledProcessError) as exc:
             if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
                 raise
-            reason = (f"Earlier recovery process exited with status {exc.returncode}"
+            reason = (f"Same-dose recovery process exited with status {exc.returncode}"
                       if isinstance(exc, subprocess.CalledProcessError) else str(exc))
         else:
             reason = None if winners else failures[-1]["reason"]
@@ -656,12 +689,14 @@ def run_cycle(root, work, state, settings, compute):
             record(path, trial)
         return trial
 
-    def try_pace_retreat(incumbent, misses, matched_miss, *, recovery_profile=None):
+    def try_pace_retreat(incumbent, misses, matched_miss, *, recovery_profile=None, gradient_cap=None):
         nonlocal dose, methods, reserve_seconds
         path = work / "bounded_retreat.json"
         identity = {"source": state["checkpoint"], "failed_dose": dose, "method": incumbent}
         if recovery_profile is not None:
             identity["recovery_profile"] = recovery_profile
+        if gradient_cap is not None:
+            identity["gradient_cap"] = gradient_cap
         if path.is_file():
             retreat = read(path)
             if any(retreat.get(k) != v for k, v in identity.items()):
@@ -673,7 +708,7 @@ def run_cycle(root, work, state, settings, compute):
             needed = max(0, state["live_weights"] - settings["prunable_weights"] // 20)
             required = max(plan["pace_before"]["required"], needed * 3600 / max(1, compute.deadline - time.time()))
             retreat = pace_retreat(recent(root, state["cycle"], 2), state, dose, misses, required)
-            same_profile_failures = failures if recovery_profile is None else []
+            same_profile_failures = failures if recovery_profile is None and gradient_cap is None else []
             if not retreat or not eligible_methods(retreat["dose"], same_profile_failures, (incumbent,)):
                 return
             if time_left() < 2 * retreat["routine_seconds"] + 60:
@@ -686,7 +721,7 @@ def run_cycle(root, work, state, settings, compute):
             reserve_seconds = retreat["routine_seconds"]
             try:
                 run_round("retreat", "retreat", True, retaining=True, minimum_net=retreat["minimum_net"],
-                          recovery_profile=recovery_profile)
+                          recovery_profile=recovery_profile, gradient_cap=gradient_cap)
             except (TrialTimeLimit, QualityStop, subprocess.CalledProcessError) as exc:
                 if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
                     raise
@@ -701,20 +736,21 @@ def run_cycle(root, work, state, settings, compute):
     def recover_qualified_dose(incumbent, misses, label, pack_label):
         nonlocal dose, methods, compare
         compare = True
-        early_trial = try_early_recovery(incumbent, label, pack_label)
+        retry = try_recovery_change(incumbent, label, pack_label)
         if winners:
             return
-        if early_trial is not None and "followup" not in early_trial:
-            early_trial["followup"] = "selector" if time_left() >= EARLY_FOLLOWUP_SECONDS else "smaller"
-            record(work / "bounded_early_recovery.json", early_trial)
-        if early_trial is not None and early_trial["followup"] == "smaller":
+        if retry is not None and "followup" not in retry:
+            retry["followup"] = "selector" if time_left() >= EARLY_FOLLOWUP_SECONDS else "smaller"
+            record(work / f"bounded_{retry['variant']}_recovery.json", retry)
+        if retry is not None and retry["followup"] == "smaller":
             smaller = reduced(misses)
-            matched_miss = early_trial.get("matched_miss", False)
-            profile = "early" if matched_miss else None
-            try_pace_retreat(incumbent, misses, matched_miss, recovery_profile=profile)
+            matched_miss = retry.get("matched_miss", False)
+            profile = retry["recovery_profile"] if matched_miss else None
+            cap = retry["gradient_cap"] if matched_miss else None
+            try_pace_retreat(incumbent, misses, matched_miss, recovery_profile=profile, gradient_cap=cap)
             if not winners:
                 dose, methods = smaller, [incumbent]
-                run_round("smaller", "smaller", True, recovery_profile=profile)
+                run_round("smaller", "smaller", True, recovery_profile=profile, gradient_cap=cap)
             return
         alternatives = tuple(method for method in BLOCK_METHODS if method != incumbent)
         methods = eligible_methods(dose, failures, alternatives)
@@ -860,10 +896,14 @@ def run_cycle(root, work, state, settings, compute):
               "comparison_rates_including_shared_cost": rates}
     if "recovery_profile" in plan:
         policy["recovery_profile"] = chosen["recovery_profile"]
-        if "recovery_profile_changed_cycle" in previous:
-            policy["recovery_profile_changed_cycle"] = previous["recovery_profile_changed_cycle"]
-        if chosen["recovery_profile"] != settings["recovery_profile"]:
-            policy.update(failures=[], wins=1, recovery_profile_changed_cycle=state["cycle"]+1)
+    if chosen["gradient_cap"] is not None:
+        policy["gradient_cap"] = chosen["gradient_cap"]
+    if "recovery_profile_changed_cycle" in previous:
+        policy["recovery_profile_changed_cycle"] = previous["recovery_profile_changed_cycle"]
+    if (chosen["recovery_profile"], chosen["gradient_cap"]) != (
+        settings["recovery_profile"], settings.get("bounded_grad_clip")
+    ):
+        policy.update(failures=[], wins=1, recovery_profile_changed_cycle=state["cycle"]+1)
     if plan.get("pace_driven"):
         failed_cycle = (state["cycle"] + 1 if trial and trial_rejection.is_file()
                         else previous.get("pace_trial_failed_cycle"))

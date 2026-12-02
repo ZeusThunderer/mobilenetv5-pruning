@@ -150,6 +150,15 @@ switch point. The controller started the curvature selector at the original 219,
 from the accepted cycle-374 parent.
 [Cycle 375 safety stop](/mnt/d/efficient-nn-runs/week_moving_production/fast_c375_deadline_bounded_regular_block/metrics.jsonl)
 
+After a hard stop, the controller can also replay the qualified dose with finite gradients
+capped before collection and the optimizer. The retry requires a logged global gradient norm
+of at least 2,048. The five successful routine cycles peaked at 1,407 in the sampled records.
+The cap of 128 is above the earlier sampled no-cut maximum of 112.72. The guard keeps the signed
+fresh gradient buffers in FP32 and scales each affected update by a single positive factor.
+The original first-cut pack, the eight-cut count check and signed budgets still apply. The
+replay and a separately identified clipped no-cut control must pass the existing quality gates.
+This retry awaits GPU qualification.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

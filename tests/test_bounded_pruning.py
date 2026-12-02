@@ -617,7 +617,7 @@ def test_frozen_plan_survives_authorized_deadline_extension(policy, tmp_path):
 
 
 @pytest.mark.parametrize("outcome", ["early_pass", "early_rejected", "early_timeout", "early_retreat", "bad_prefix",
-                                     "insufficient_time"])
+                                     "insufficient_time", "guard_pass", "guard_small_spike"])
 def test_late_quality_miss_can_retry_the_same_mask_with_earlier_recovery(policy, tmp_path, monkeypatch, outcome):
     meter = importlib.import_module("pruning_compute")
     now = time.time()
@@ -631,6 +631,9 @@ def test_late_quality_miss_can_retry_the_same_mask_with_earlier_recovery(policy,
                 "max_loss": .690, "min_top1": .835}
     plan = {"dose": dose, "methods": ["block"], "compare": False, "failures": [], "pace_driven": True,
             "early_profile_recovery": True, "recovery_profile": "baseline", "pace_before": {"required": 2340}}
+    guard = outcome in {"guard_pass", "guard_small_spike"}
+    if guard:
+        plan["gradient_outlier_recovery"] = True
     history = [{"cycle": i, "accepted_at": now + (i - 7) * 1300, "wall_start": now + (i - 8) * 1300,
                 "net_removed": 1040, "cycle_compute_seconds": 1300, "deadline_policy": state["deadline_policy"]}
                for i in (6, 7)]
@@ -657,8 +660,13 @@ def test_late_quality_miss_can_retry_the_same_mask_with_earlier_recovery(policy,
         result = {"run": label, "source": state["checkpoint"], "checkpoint": None if regular else label,
                   "mode": method, "seconds": 1200., "net": 0 if regular else 26 * target // 5, "bounded_cut": bounded_cut,
                   "step": 3750, "reason": "integrated_plateau" if regular else "base_accepted",
-                  "cuts": [{"pos_n": target, "pos_sum": budget, "pos_rms_ceiling": .001}] * 8}
+                  "cuts": [{"pos_n": target, "pos_sum": budget, "pos_rms_ceiling": .001} for _ in range(8)]}
+        if label == "bounded_guard_block":
+            assert settings["bounded_grad_clip"] == 128.
         if regular:
+            if guard:
+                result.update(step=2000, reason="integrated_safety_stop")
+                result["cuts"][-1]["pos_n"] = target - 3
             path = work / label / "arm.json"
             path.parent.mkdir(exist_ok=True)
             policy.record(path, result)
@@ -666,10 +674,16 @@ def test_late_quality_miss_can_retry_the_same_mask_with_earlier_recovery(policy,
             metrics.parent.mkdir(exist_ok=True)
             metrics.write_text(json.dumps({"kind": "prune", "method": method,
                                            "first_mask_sha256": bounded_cut["sha256"]}) + "\n")
+            if guard:
+                with metrics.open("a") as f:
+                    f.write(json.dumps({"kind": "train", "grad_norm": 438557. if outcome == "guard_pass" else 1000.}) + "\n")
         return result
 
     def qualify(root, work, state, settings, compute, candidate, left):
         nonlocal elapsed
+        if candidate["run"] == "bounded_guard_block":
+            assert settings["bounded_grad_clip"] == 128. and settings["recovery_profile"] == "baseline"
+            return True
         if candidate["run"] == "bounded_retreat_block":
             assert outcome == "early_retreat" and settings["recovery_profile"] == "early"
             return True
@@ -698,10 +712,13 @@ def test_late_quality_miss_can_retry_the_same_mask_with_earlier_recovery(policy,
         "early_timeout": [early, alternate, alternate],
         "early_retreat": [early, ("bounded_retreat_block", "early", 165, str(work / "bounded_retreat/block"))],
         "bad_prefix": [alternate], "insufficient_time": [alternate],
+        "guard_pass": [("bounded_guard_block", "baseline", 200, initial[3])],
+        "guard_small_spike": [alternate],
     }[outcome]
     assert result["recovery_profile"] == ("early" if outcome in {"early_pass", "early_retreat"} else "baseline")
     assert result["dose"]["target"] == (165 if outcome == "early_retreat" else 200) and result["comparison_complete"]
     assert all(f["run"] != "bounded_early_block" for f in result["failures"])
+    assert result.get("gradient_cap") == (128. if outcome == "guard_pass" else None)
     if outcome == "early_timeout":
         decision = policy.read(work / "bounded_early_recovery.json")
         assert decision["arm_seconds"] == {"bounded_early_block": 1200.}
@@ -714,7 +731,8 @@ def test_earlier_learning_rate_uses_a_distinct_no_cut_control(policy, tmp_path, 
     calls = []
 
     def train(name, root, source, selection, start, updates, **options):
-        calls.append((name, options["training_options"]["step_lr"]))
+        recipe = options["training_options"]
+        calls.append((name, recipe["step_lr"], recipe.get("grad_clip")))
         return root / name / "ckpt" / f"step_{start+updates:08d}"
 
     monkeypatch.setattr(policy, "train", train)
@@ -726,8 +744,12 @@ def test_earlier_learning_rate_uses_a_distinct_no_cut_control(policy, tmp_path, 
     assert policy.qualify(tmp_path, tmp_path, state, settings, None, baseline, None)
     assert policy.qualify(tmp_path, tmp_path, state, early_settings, None, early, None)
     assert policy.qualify(tmp_path, tmp_path, state, early_settings, None, early, None)
-    assert len(calls) == 2 and calls[0][0] != calls[1][0]
-    assert [switch for _, switch in calls] == [(3000, 7.5e-6), (2250, 7.5e-6)]
+    guard = {"run": "guard", "checkpoint": str(tmp_path / "guard/ckpt/model"), "step": 2750}
+    assert policy.qualify(tmp_path, tmp_path, state, {**settings, "bounded_grad_clip": 128.}, None, guard, None)
+    assert len(calls) == 3 and len({name for name, _, _ in calls}) == 3
+    assert [(switch, cap) for _, switch, cap in calls] == [
+        ((3000, 7.5e-6), None), ((2250, 7.5e-6), None), ((3000, 7.5e-6), 128.),
+    ]
     with pytest.raises(ValueError, match="learning-rate schedule"):
         policy.qualify(tmp_path, tmp_path, state, {**early_settings, "extension_lr": 8e-6}, None, early, None)
 
