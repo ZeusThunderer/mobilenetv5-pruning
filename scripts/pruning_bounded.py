@@ -1735,7 +1735,8 @@ def run_full_split_trial(root, work, state, recipe, compute, request, directory,
     rate = arm["net"] * 3600 / elapsed if elapsed > 0 else 0.
     required = (state["live_weights"] - recipe["prunable_weights"] // 20) * 3600 / max(1, compute.deadline - time.time())
     if not arm["checkpoint"]:
-        raise QualityStop("absolute holdout")
+        decision = arm.get("recovery", {}).get("outcome", {})
+        raise QualityStop("matched holdout" if decision.get("paired_holdout_passed") is False else "absolute holdout")
     rate_floor = request["minimum_arm_rate"]
     if retain_faster_full_dose:
         if (not existing_only or arm["net"] != request["minimum_net"]

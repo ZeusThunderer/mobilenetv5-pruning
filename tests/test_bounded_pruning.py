@@ -984,6 +984,9 @@ def test_full_split_can_keep_a_faster_full_dose_below_deadline_pace(policy, tmp_
     arm["finished_at"] = now + 1800
     with pytest.raises(policy.QualityStop, match="throughput"):
         policy.run_full_split_trial(*args, **options, retain_faster_full_dose=True)
+    arm.update(checkpoint=None, recovery={"outcome": {"paired_holdout_passed": False}})
+    with pytest.raises(policy.QualityStop, match="matched holdout"):
+        policy.run_full_split_trial(*args, **options, retain_faster_full_dose=True)
 
 
 def test_row_cap_pace_recheck_requires_complete_same_source_legacy_receipt(policy, tmp_path):
