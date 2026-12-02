@@ -487,7 +487,7 @@ def matched_split_lower_defrost(state, required):
     rejected = policy.get("lower_defrost_failed_live", 0)
     dose, cadence = policy["dose"], policy.get("cut_cadence", CADENCE)
     if (cadence != SPLIT_CADENCE or not policy.get("budget_carry") or not policy.get("comparison_complete")
-            or policy.get("defrost_ratio", DEFROST) != DEFROST or not 0 < rate < required
+            or policy.get("defrost_ratio", DEFROST) != DEFROST or not 0 < rate < 1.05 * required
             or measured.get("cuts") != cadence or measured.get("min_count") != dose["target"]
             or rejected and abs(rejected - state["live_weights"]) <= .05 * rejected):
         return None

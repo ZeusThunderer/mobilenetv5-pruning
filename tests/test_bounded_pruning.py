@@ -2337,6 +2337,10 @@ def test_fully_matched_split_can_try_lower_defrost_on_the_next_parent(policy, tm
     assert trial["minimum_net"] == math.ceil(.98 * 1572000) and trial["minimum_arm_rate"] >= pace["required"]
     assert trial["incumbent"] == {"dose": dose, "method": "curvature", "cut_cadence": 16,
                                   "budget_carry": True, "defrost_ratio": .35}
+    # Publishing the previous candidate reduces the required rate slightly. Its
+    # standalone rate still needs headroom to absorb ordinary cycle overhead.
+    _, after_publication = policy.pace_challenger(tmp_path, state, {**pace, "required": 2.946e6}, [], "curvature")
+    assert after_publication["defrost_ratio"] == .25 and after_publication["minimum_arm_rate"] == trial["minimum_arm_rate"]
     for changed in ({"comparison_complete": False}, {"measured": {"cuts": 16, "min_count": 130999}},
                     {"post_stop_split": {"candidate_rate": 2.1e6}}, {"lower_defrost_failed_live": 126050000}):
         altered = {**state, "deadline_policy": {**prior, **changed}}
