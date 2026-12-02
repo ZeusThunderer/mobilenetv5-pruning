@@ -107,6 +107,10 @@ TRIMMED_CE_SPLIT_RESULT = "bounded_split_trimmed_ce_result.json"
 TRIMMED_CE_SPLIT_SECONDS = 1500
 TRIMMED_STABILIZATION_PLAN = "bounded_trimmed_stabilization.json"
 TRIMMED_STABILIZATION_RESULT = "bounded_trimmed_stabilization_result.json"
+TRIMMED_STABILIZATION_MATCH_FAILURES = {"Trimmed stabilization failed: matched holdout",
+                                        "Trimmed stabilization failed: Trimmed stabilization failed matched holdout"}
+TRIMMED_REFRESH_PLAN = "bounded_trimmed_refresh.json"
+TRIMMED_REFRESH_RESULT = "bounded_trimmed_refresh_result.json"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -818,6 +822,13 @@ def cutting_settings_from_fixed_recovery(state, settings):
     cutting_parent = Path(fixed["init"]["ckpt"])
     config_path = cutting_parent.parents[1] / "config.json"
     cutting = read(config_path)
+    while cutting_parent.name != f"step_{tail_from:08d}" and not (cutting["prune"]["enabled"] or cutting["defrost"]["enabled"]):
+        prior = Path(cutting["init"]["ckpt"])
+        if not tail_from <= int(prior.name.removeprefix("step_")) < int(cutting_parent.name.removeprefix("step_")):
+            raise ValueError("Fixed-mask recovery checkpoints are out of order")
+        cutting_parent = prior
+        config_path = prior.parents[1] / "config.json"
+        cutting = read(config_path)
     if (fixed["prune"]["enabled"] or fixed["defrost"]["enabled"] or not cutting["prune"]["enabled"]
             or not cutting["defrost"]["enabled"] or cutting_parent.name != f"step_{tail_from:08d}"):
         raise ValueError("Fixed-mask acceptance has no verified preceding moving recipe")
@@ -2439,12 +2450,13 @@ def run_trimmed_ce_split(root, work, state, settings, compute, cycle_clock, requ
                                    calibration_source=anchor["checkpoint"], saved_reference=True)
 
 
-def trimmed_stabilization_plan(root, work, state, deadline, reason, *, now=None):
+def trimmed_stabilization_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
     """Keep a matched fifteen-cut mask after a single near-threshold absolute accuracy miss."""
     now = time.time() if now is None else now
     result = work / TRIMMED_CE_SPLIT_RESULT
     if (reason != "Trimmed split failed: absolute holdout" or deadline is None or now >= deadline
-            or not result.is_file() or (work / TRIMMED_STABILIZATION_RESULT).is_file() or (work / "accepted.json").is_file()):
+            or not result.is_file() or ((work / TRIMMED_STABILIZATION_RESULT).is_file() and not allow_completed)
+            or (work / "accepted.json").is_file()):
         return None
     terminal, base = read(result), read(work / TRIMMED_CE_SPLIT_PLAN)
     if (terminal["source"], terminal["reason"]) != (state["checkpoint"], reason):
@@ -2546,7 +2558,7 @@ def run_trimmed_stabilization(root, work, state, settings, compute, cycle_clock,
                                                 "source": plan["checkpoint"], "reference_source": str(source),
                                                 "smoothing": plan["smoothing"], "window": window, "passed": passed})
         if not passed:
-            raise QualityStop("Trimmed stabilization failed matched holdout")
+            raise QualityStop("matched holdout")
         used = charged_since(compute, plan["clock"], compute.checkpoint())
         if used > plan["allowance"]:
             raise TrialTimeLimit("Trimmed stabilization exceeded its time allowance")
@@ -2562,6 +2574,112 @@ def run_trimmed_stabilization(root, work, state, settings, compute, cycle_clock,
                                    calibration_source=anchor["checkpoint"], saved_reference=True, extension_from=plan["start"])
 
 
+def refreshable_trimmed_window(window):
+    return (len(window) == 3 and not all(row["passed"] for row in window) and any(row["passed"] for row in window)
+            and all(row["ce_gap"] <= .00575 and row["top1_gap"] >= -.005 for row in window)
+            and (window[-1]["passed"] or window[-1]["ce_gap"] <= .00525))
+
+
+def trimmed_refresh_plan(root, work, state, deadline, reason, *, now=None):
+    now = time.time() if now is None else now
+    if (reason not in TRIMMED_STABILIZATION_MATCH_FAILURES or deadline is None
+            or deadline - now < SWITCHED_CE_TAIL_SECONDS + CHECKPOINT_GRACE_SECONDS
+            or (work / TRIMMED_REFRESH_RESULT).is_file() or (work / "accepted.json").is_file()):
+        return None
+    failure = read(work / TRIMMED_STABILIZATION_RESULT)
+    prior = read(work / TRIMMED_STABILIZATION_PLAN)
+    if (failure["source"], failure["reason"]) != (state["checkpoint"], reason):
+        return None
+    verified = trimmed_stabilization_plan(root, work, state, deadline, prior["failed_match"],
+                                         now=prior["admitted_at"], allow_completed=True)
+    if verified is None or any(prior[key] != value for key, value in verified.items() if key != "allowance"):
+        return None
+    start = prior["end"]
+    cut_run = root / f"{Path(prior['checkpoint']).parents[1].name}_tail_{start}"
+    no_cut_run = root / f"fast_c{state['cycle']+1:03d}_bounded_trimmed_stabilization_control_{start}"
+    cut = complete_checkpoint(cut_run, start)
+    no_cut = complete_checkpoint(no_cut_run, start)
+    saved = read(work / f"{cut_run.name}_pair.json")
+    _, window = matched_window(holdout(cut_run), holdout(no_cut_run), start)
+    settings = read(work / "bounded_settings.json")
+    if ((saved["candidate"], saved["control"], saved["smoothing"], saved["passed"], saved["window"])
+            != (str(cut), str(no_cut), prior["smoothing"], False, window)
+            or not refreshable_trimmed_window(window)
+            or not recovery_window_passes(holdout(cut_run), start, settings["max_loss"], settings["min_top1"])):
+        return None
+    return {"source": state["checkpoint"], "failed_match": reason, "candidate": str(cut), "control": str(no_cut),
+            "start": start, "end": start + 3 * RECOVERY_INTERVAL, "minimum_net": prior["minimum_net"],
+            "allowance": SWITCHED_CE_TAIL_SECONDS,
+            "smoothing": prior["smoothing"], "parent_cut_step": prior["start"]}
+
+
+def run_trimmed_refresh(root, work, state, settings, compute, cycle_clock, plan):
+    path, result = work / TRIMMED_REFRESH_PLAN, work / TRIMMED_REFRESH_RESULT
+    if result.is_file():
+        raise QualityStop(read(result)["reason"])
+    now = plan.get("admitted_at", time.time())
+    verified = trimmed_refresh_plan(root, work, state, compute.deadline, plan["failed_match"], now=now)
+    if verified is None or any(plan[key] != value for key, value in verified.items()):
+        raise QualityStop("Trimmed refresh no longer matches the complete masks and paired holdouts")
+    if "clock" not in plan:
+        plan = {**plan, "clock": meter_stamp(compute, compute.checkpoint()), "admitted_at": now}
+        record(path, plan)
+
+    def time_left():
+        remaining = compute.checkpoint()
+        available = min(plan["allowance"] - charged_since(compute, plan["clock"], remaining), remaining - CHECKPOINT_GRACE_SECONDS)
+        if available <= 20:
+            raise TrialTimeLimit("Trimmed refresh reached its time allowance")
+        return available
+
+    start, end = plan["start"], plan["end"]
+
+    def advance(source):
+        parent = Path(source)
+        run = parent.parents[1]
+        options = {"timeout": time_left, "eval_relative": True, "label_smoothing": plan["smoothing"]}
+        checkpoint = train(f"{run.name}_refresh_{end}", root, parent, None, start, end - start,
+                           lr=settings["extension_lr"], before_launch=lambda: check_launch(root, compute, 0), training_options=options)
+        if not same_checkpoint_masks(parent, checkpoint):
+            raise QualityStop("Trimmed refresh changed a fixed mask")
+        return checkpoint, holdout(checkpoint.parents[1])
+
+    try:
+        candidate, scores = advance(plan["candidate"])
+        if (state["live_weights"] - round(settings["prunable_weights"] / compression(candidate.parents[1], end)) != plan["minimum_net"]
+                or not recovery_window_passes(scores, end, settings["max_loss"], settings["min_top1"])):
+            raise QualityStop("Trimmed refresh failed its absolute recovery or net count")
+        control, reference = advance(plan["control"])
+        passed, window = matched_window(scores, reference, end)
+        record(work / f"{candidate.parents[1].name}_pair.json", {"candidate": str(candidate), "control": str(control),
+                                                               "window": window, "passed": passed})
+        if not passed:
+            raise QualityStop("Trimmed refresh failed matched holdout")
+        used = charged_since(compute, plan["clock"], compute.checkpoint())
+        if used > plan["allowance"]:
+            raise TrialTimeLimit("Trimmed refresh exceeded its time allowance")
+    except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+            raise
+        message = f"Trimmed refresh failed: {exc}"
+        record(result, {"source": state["checkpoint"], "reason": message})
+        raise QualityStop(message) from exc
+    base = read(work / TRIMMED_CE_SPLIT_PLAN)
+    original = read(work / "bounded_split_trimmed_ce_curvature/arm.json")
+    prior = read(work / TRIMMED_STABILIZATION_PLAN)
+    elapsed = (Path(plan["control"]) / "meta.json").stat().st_mtime - prior["admitted_at"]
+    rate = plan["minimum_net"] * 3600 / (prior["initial_seconds"] + base["calibration_seconds"] + elapsed + used)
+    recovery = {"attempt": original["recovery"]["attempt"], "status": "passed", "step": end,
+                "steps": end - start, "checkpoint": str(candidate), "smoothing": plan["smoothing"],
+                "run": candidate.parents[1].name, "outcome": {"status": "passed", "offset": end - start, "censored": False}}
+    arm = {**original, "checkpoint": str(candidate), "step": end, "run": candidate.parents[1].name,
+           "reason": "extension_accepted", "net": plan["minimum_net"], "recovery": recovery}
+    recipe = {**settings, "bounded_label_smoothing": base["bounded_label_smoothing"],
+              "recovery_smoothing_switch": base["recovery_smoothing_switch"], "post_stop_recovery_smoothing": plan["smoothing"]}
+    return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock, base, arm, rate,
+                                   calibration_source=base["anchor_checkpoint"], saved_reference=True, extension_from=plan["parent_cut_step"])
+
+
 def run_post_stop_split(root, work, state, settings, compute, cycle_clock, request):
     blocker = work / "bounded_blocker.json"
     if request.get("before_reduction"):
@@ -2575,6 +2693,9 @@ def run_post_stop_split(root, work, state, settings, compute, cycle_clock, reque
     if (request["source"], request["cycle"], request["deadline"], request["original_stop"]) != (
             state["checkpoint"], state["cycle"] + 1, compute.deadline, original_stop):
         raise ValueError("Terminal split request differs from the accepted cursor or stopped comparison")
+    refresh = work / TRIMMED_REFRESH_PLAN
+    if refresh.is_file():
+        return run_trimmed_refresh(root, work, state, settings, compute, cycle_clock, read(refresh))
     stabilization = work / TRIMMED_STABILIZATION_PLAN
     if stabilization.is_file():
         return run_trimmed_stabilization(root, work, state, settings, compute, cycle_clock, read(stabilization))

@@ -1397,6 +1397,18 @@ def test_trimmed_stabilization_keeps_the_mask_after_a_single_absolute_top1_miss(
     assert policy.trimmed_stabilization_plan(tmp_path, tmp_path, state, deadline, reason, now=now) is None
 
 
+@pytest.mark.parametrize("first_gap, first_top1, last_gap, expected", [
+    (.005365915, -.0025, .003, True), (.0058, -.0025, .003, False),
+    (.00537, -.0051, .003, False), (.00537, -.0025, .0054, False),
+    (.005365915, -.0025, .005096535, True),
+])
+def test_refresh_requires_narrow_loss_misses(policy, first_gap, first_top1, last_gap, expected):
+    window = [{"ce_gap": first_gap, "top1_gap": first_top1, "passed": False},
+              {"ce_gap": .00346607, "top1_gap": -.0011, "passed": True},
+              {"ce_gap": last_gap, "top1_gap": -.0018, "passed": last_gap <= .005}]
+    assert policy.refreshable_trimmed_window(window) is expected
+
+
 def test_earlier_ce_split_keeps_first_mask_and_moves_only_the_recovery_switch(policy, tmp_path, monkeypatch):
     deadline = time.time() + 38 * 3600
     anchor = str(tmp_path / "anchor/ckpt/start")
