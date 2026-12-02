@@ -187,7 +187,10 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         TRAINING_CROP_RESULT,
         TRAINING_CROP_RETRY_PLAN,
         TRAINING_CROP_RETRY_RESULT,
+        TRAINING_CROP_STAGED_ENDPOINT_PLAN,
+        TRAINING_CROP_STAGED_ENDPOINT_RESULT,
         TRAINING_CROP_STAGED_PLAN,
+        TRAINING_CROP_STAGED_RECOVERY_MISS,
         TRAINING_CROP_STAGED_RESULT,
         TRIMMED_CE_SPLIT_PLAN,
         TRIMMED_EARLY_HEAD_PLAN,
@@ -240,6 +243,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         training_crop_ceiling_plan,
         training_crop_plan,
         training_crop_retry_plan,
+        training_crop_staged_endpoint_plan,
         training_crop_staged_plan,
         trimmed_ce_split_plan,
         trimmed_early_head_plan,
@@ -252,6 +256,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         cycle = cursor["cycle"] + 1
         work = root / f"cycle_{cycle:03d}"
         for blockers, filename, result, planner in (
+            ({TRAINING_CROP_STAGED_RECOVERY_MISS}, TRAINING_CROP_STAGED_ENDPOINT_PLAN, TRAINING_CROP_STAGED_ENDPOINT_RESULT,
+             training_crop_staged_endpoint_plan),
             (TRAINING_CROP_CEILING_MISSES, TRAINING_CROP_STAGED_PLAN, TRAINING_CROP_STAGED_RESULT, training_crop_staged_plan),
             ({TRAINING_CROP_CARRY_COUNT_MISS}, TRAINING_CROP_CEILING_PLAN, TRAINING_CROP_CEILING_RESULT, training_crop_ceiling_plan),
             ({TRAINING_CROP_COUNT_MISS}, TRAINING_CROP_CARRY_PLAN, TRAINING_CROP_CARRY_RESULT, training_crop_carry_plan),

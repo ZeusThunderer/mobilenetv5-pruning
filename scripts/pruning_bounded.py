@@ -214,8 +214,11 @@ TRAINING_CROP_CEILING_PLAN = "bounded_training_crop_ceiling.json"
 TRAINING_CROP_CEILING_RESULT = "bounded_training_crop_ceiling_result.json"
 TRAINING_CROP_STAGED_PLAN = "bounded_training_crop_staged.json"
 TRAINING_CROP_STAGED_RESULT = "bounded_training_crop_staged_result.json"
+TRAINING_CROP_STAGED_ENDPOINT_PLAN = "bounded_training_crop_staged_endpoint.json"
+TRAINING_CROP_STAGED_ENDPOINT_RESULT = "bounded_training_crop_staged_endpoint_result.json"
 TRAINING_CROP_CARRY_COUNT_MISS = "Training crop carry trial failed: Bounded cut cannot reach its frozen net minimum"
 TRAINING_CROP_COUNT_MISS = "Static training crop trial failed: Bounded cut cannot reach its frozen net minimum"
+TRAINING_CROP_STAGED_RECOVERY_MISS = "Staged training crop trial failed: full-count recovery or throughput"
 TRAINING_CROP_CEILING_MISSES = frozenset(f"Training crop ceiling trial failed: {reason}" for reason in (
     "Bounded cut cannot reach its frozen net minimum", "full-count recovery or throughput", "matched holdout",
 ))
@@ -4994,6 +4997,36 @@ def training_crop_staged_plan(root, work, state, settings, deadline):
             "calibration_seconds": seconds, "resolution_switch_reason": failure["reason"]}
 
 
+def training_crop_staged_endpoint_plan(root, work, state, settings, deadline):
+    """Pair a completed, quality-eligible endpoint whose candidate rate alone missed."""
+    stopped = work / TRAINING_CROP_STAGED_RESULT
+    phase = work / "bounded_training_crop_staged"
+    arm_path = phase / "arm.json"
+    if not stopped.is_file() or not arm_path.is_file() or (work / "accepted.json").is_file():
+        return None
+    failure, prior, arm = read(stopped), read(work / TRAINING_CROP_STAGED_PLAN), read(arm_path)
+    source, dose = state["checkpoint"], prior["dose"]
+    if ((failure["source"], failure["reason"], failure["dose"]) != (source, TRAINING_CROP_STAGED_RECOVERY_MISS, dose)
+            or prior != training_crop_staged_plan(root, work, state, settings, deadline)):
+        return None
+    run = f"fast_c{state['cycle']+1:03d}_deadline_bounded_training_crop_staged"
+    if ((arm["source"], arm["run"], arm["recovery_full_resolution_offset"])
+            != (source, run, prior["recovery_full_resolution_offset"])
+            or not arm["checkpoint"] or arm["net"] < prior["minimum_net"]
+            or not retains_cut_dose(arm["cuts"], dose["target"], prior["cut_cadence"], .98)):
+        return None
+    checkpoint = complete_checkpoint(root / run, arm["step"])
+    if (not checkpoint or str(checkpoint.resolve()) != arm["checkpoint"]
+            or not acceptable(root / run, arm["step"], settings["max_loss"], settings["min_top1"])):
+        return None
+    elapsed = arm["finished_at"] - read(phase / "phase_clock.json")["wall_start"] + prior["calibration_seconds"]
+    rate = arm["net"] * 3600 / elapsed if elapsed > 0 else 0.
+    incumbent = state["deadline_policy"].get("post_stop_split", {}).get("candidate_rate", 0.)
+    if not 0 < rate < incumbent < math.inf or elapsed >= CONTINUOUS_CE_SECONDS:
+        return None
+    return {**prior, "saved_endpoint": arm["checkpoint"], "saved_candidate_rate": rate}
+
+
 def row_live_activation_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
     now = time.time() if now is None else now
     result = work / ROW_ACTIVATION_SPLIT_RESULT
@@ -5316,9 +5349,11 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         "crop_carry": (TRAINING_CROP_CARRY_RESULT, "bounded_training_crop_carry", training_crop_carry_plan, None),
         "crop_ceiling": (TRAINING_CROP_CEILING_RESULT, "bounded_training_crop_ceiling", training_crop_ceiling_plan, None),
         "crop_staged": (TRAINING_CROP_STAGED_RESULT, "bounded_training_crop_staged", training_crop_staged_plan, None),
+        "crop_staged_saved": (TRAINING_CROP_STAGED_ENDPOINT_RESULT, "bounded_training_crop_staged", training_crop_staged_endpoint_plan, None),
     }[variant]
     smoothed = variant in {"smoothed", "energy"}
-    crop = variant in {"crop", "crop_static", "crop_carry", "crop_ceiling", "crop_staged"}
+    staged = variant in {"crop_staged", "crop_staged_saved"}
+    crop = staged or variant in {"crop", "crop_static", "crop_carry", "crop_ceiling"}
     fresh_crop = variant in {"crop_carry", "crop_ceiling"}
     allocation_risk = smoothed or crop or variant in {"risk", "saved"}
     result = work / result_name
@@ -5351,7 +5386,7 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         recipe.update(bounded_label_smoothing=request["smoothing"], recovery_smoothing_switch=request["smoothing_switch"])
     if crop:
         recipe["bounded_train_img_size"] = request["train_img_size"]
-    if variant == "crop_staged":
+    if staged:
         recipe["recovery_full_resolution_offset"] = request["recovery_full_resolution_offset"]
     dose = request["dose"]
     pack_options = {"block": True, "curvature": True, "label_smoothing": recipe["bounded_label_smoothing"],
@@ -5417,7 +5452,7 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         elapsed = arm["finished_at"] - start["wall_start"] + request.get("calibration_seconds", 0.)
         rate = arm["net"] * 3600 / elapsed if elapsed > 0 else 0.
         prior_rate = state["deadline_policy"].get("post_stop_split", {}).get("candidate_rate", 0.)
-        if variant == "saved":
+        if variant in {"saved", "crop_staged_saved"}:
             prior_rate = 0.
             if (arm["checkpoint"], rate) != (request["saved_endpoint"], request["saved_candidate_rate"]):
                 raise QualityStop("saved endpoint differs from the verified full-dose branch")
@@ -5435,7 +5470,7 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         descriptions = {"smoothed": "Smoothed allocation trial", "energy": "Smoothed energy trial",
                         "crop": "Training crop trial", "crop_static": "Static training crop trial",
                         "crop_carry": "Training crop carry trial", "crop_ceiling": "Training crop ceiling trial",
-                        "crop_staged": "Staged training crop trial"}
+                        "crop_staged": "Staged training crop trial", "crop_staged_saved": "Staged training crop endpoint"}
         description = descriptions.get(variant, "Continuous CE trial")
         message = f"{description} failed: {exc}"
         record(result, {"source": state["checkpoint"], "reason": message, "dose": dose})
@@ -5471,7 +5506,8 @@ def run_cycle(root, work, state, settings, compute):
     clock = work / "bounded_clock.json"
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
-    for filename, variant in ((TRAINING_CROP_STAGED_PLAN, "crop_staged"), (TRAINING_CROP_CEILING_PLAN, "crop_ceiling"),
+    for filename, variant in ((TRAINING_CROP_STAGED_ENDPOINT_PLAN, "crop_staged_saved"),
+                              (TRAINING_CROP_STAGED_PLAN, "crop_staged"), (TRAINING_CROP_CEILING_PLAN, "crop_ceiling"),
                               (TRAINING_CROP_CARRY_PLAN, "crop_carry"),
                               (TRAINING_CROP_RETRY_PLAN, "crop_static"),
                               (TRAINING_CROP_PLAN, "crop")):

@@ -955,6 +955,12 @@ If incidental trainable zeros grow back, the planner verifies the scheduled
 change directly in the saved masks and uses the physical net removals for the
 rate and floor.
 
+If the staged run saves a complete checkpoint with enough removals and
+passing absolute holdouts, a missed candidate-rate minimum can trigger one
+paired comparison of that same checkpoint. Its calibration and training time
+still count toward the comparison allowance. The controller must pass the
+same matched holdout checks before accepting it.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

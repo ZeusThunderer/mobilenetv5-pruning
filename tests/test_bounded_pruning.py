@@ -1794,6 +1794,39 @@ def test_staged_crop_reuses_a_verified_opening_after_the_ceiling_arm_stops(polic
     assert policy.training_crop_staged_plan(root, work, state, {}, deadline) is None
 
 
+def test_staged_crop_can_pair_a_complete_slow_endpoint_without_recutting(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_381"
+    phase = work / "bounded_training_crop_staged"
+    phase.mkdir(parents=True)
+    run = "fast_c381_deadline_bounded_training_crop_staged"
+    end = 1010000
+    checkpoint = root / run / "ckpt" / f"step_{end:08d}"
+    state = {"cycle": 380, "checkpoint": "parent", "step": 1007500,
+             "deadline_policy": {"post_stop_split": {"candidate_rate": 3.2e6}}}
+    dose = {"budget": .05, "risk_cap": .00125, "target": 131000}
+    staged = {"source": "parent", "dose": dose, "minimum_net": 1347990, "cut_cadence": 15,
+              "calibration_seconds": 130, "recovery_full_resolution_offset": 250}
+    reason = "Staged training crop trial failed: full-count recovery or throughput"
+    policy.record(work / policy.TRAINING_CROP_STAGED_PLAN, staged)
+    policy.record(work / policy.TRAINING_CROP_STAGED_RESULT, {"source": "parent", "reason": reason, "dose": dose})
+    policy.record(phase / "phase_clock.json", {"wall_start": 1000})
+    arm = {"source": "parent", "run": run, "checkpoint": str(checkpoint), "step": end, "net": 1375500,
+           "finished_at": 2500, "recovery_full_resolution_offset": 250,
+           "cuts": [{"pos_n": dose["target"]}] * staged["cut_cadence"]}
+    policy.record(phase / "arm.json", arm)
+    monkeypatch.setattr(policy, "training_crop_staged_plan", lambda *a: staged)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda *a: checkpoint)
+    monkeypatch.setattr(policy, "acceptable", lambda *a: True)
+    settings = {"max_loss": .69, "min_top1": .835}
+    deadline = time.time() + 36000
+    saved = policy.training_crop_staged_endpoint_plan(root, work, state, settings, deadline)
+    assert saved["saved_endpoint"] == str(checkpoint)
+    assert saved["saved_candidate_rate"] == pytest.approx(1375500 * 3600 / 1630)
+    policy.record(phase / "arm.json", {**arm, "net": staged["minimum_net"] - 1})
+    assert policy.training_crop_staged_endpoint_plan(root, work, state, settings, deadline) is None
+
+
 def test_row_affine_recovery_uses_the_complete_full_dose_and_the_matching_control(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"
