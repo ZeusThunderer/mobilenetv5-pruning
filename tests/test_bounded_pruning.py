@@ -1150,6 +1150,17 @@ def test_full_model_recovery_keeps_the_verified_mask_and_joins_the_control_clock
     assert policy.row_full_recovery_plan(root, work, state, deadline, reason) is None
 
 
+def test_full_cut_evidence_prevents_a_single_underfill_from_halving_the_split_dose(policy):
+    dose = {"target": 131000, "budget": .00848, "risk_cap": .0000256}
+    full = {"pos_n": 131000, "pos_sum": .006, "pos_rms_ceiling": .000025}
+    short = {"pos_n": 4, "pos_sum": .0000004, "pos_rms_ceiling": .000025}
+    strong = policy.smaller_dose([full] * 14 + [short], dose, cadence=15, keep_well_supported=True)
+    assert strong == {**dose, "target": 111350}
+    weak = policy.smaller_dose([full] * 5 + [short] * 10, dose, cadence=15, keep_well_supported=True)
+    assert weak == {"target": 2, "budget": .0000002, "risk_cap": dose["risk_cap"]}
+    assert policy.smaller_dose([full] * 14 + [short], dose)["target"] == 2
+
+
 def test_full_model_lr_failure_retries_the_proven_lower_rate_on_the_same_mask(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"
@@ -1179,6 +1190,36 @@ def test_full_model_lr_failure_retries_the_proven_lower_rate_on_the_same_mask(po
     )
     scores[start]["loss"] = .622
     assert policy.row_low_recovery_plan(root, work, state, time.time() + 3600, reason) is None
+
+
+def test_frozen_panel_comparator_keeps_dose_and_signed_ceiling_after_recovery_fails(policy, tmp_path, monkeypatch):
+    work = tmp_path
+    phase = work / "bounded_row_maximum_panel_split_curvature"
+    phase.mkdir()
+    state = {"cycle": 379, "checkpoint": "accepted"}
+    reason = "Row-capped lower-LR recovery failed: absolute recovery or net count"
+    base = {"dose": {"target": 100, "budget": .01, "risk_cap": .001}, "anchor_checkpoint": "anchor",
+            "signed_spend_margin": .001, "prefer_agreeing_panels": True, "maximize_agreeing_panels": True}
+    low = {"source": "accepted", "failed_match": "higher LR", "minimum_net": 1050}
+    policy.record(work / policy.ROW_MAXIMUM_PANEL_PLAN, base)
+    policy.record(work / policy.ROW_LOW_RECOVERY_PLAN, {**low, "admitted_at": 1})
+    policy.record(work / policy.ROW_LOW_RECOVERY_RESULT, {"source": "accepted", "reason": reason})
+    monkeypatch.setattr(policy, "row_low_recovery_plan", lambda *a, **k: low)
+    monkeypatch.setattr(policy, "measured_pack_setup_seconds", lambda *a: 120.)
+    identity = {"source": "anchor", "target": 100, "budget": .01, "risk_cap": .001, "signed_spend_margin": .001}
+    first = {"pos_n": 100, "pos_sum": .006, "budget_pos": .0065}
+    policy.record(phase / "calibration.json", {**identity, "sha256": "candidate",
+                  "prefer_agreeing_panels": True, "maximize_agreeing_panels": True, "initial_cut": first})
+    comparator = phase / "calibration_panel_baseline.pt"
+    comparator.touch()
+    policy.record(comparator.with_suffix(".json"), {**identity, "sha256": "matched", "initial_cut": first})
+    plan = policy.row_panel_baseline_plan(tmp_path, work, state, time.time() + 3600, reason)
+    assert plan["frozen_panel_baseline"] == str(comparator) and plan["panel_baseline_sha256"] == "matched"
+    assert plan["dose"] == base["dose"] and plan["signed_spend_margin"] == base["signed_spend_margin"]
+    assert not plan["prefer_agreeing_panels"] and not plan["maximize_agreeing_panels"]
+    policy.record(comparator.with_suffix(".json"), {**identity, "sha256": "matched",
+                  "initial_cut": {**first, "budget_pos": .0075}})
+    assert policy.row_panel_baseline_plan(tmp_path, work, state, time.time() + 3600, reason) is None
 
 
 def test_strength_preflight_requires_a_distinct_selection_from_equivalent_fresh_packs(policy, tmp_path):

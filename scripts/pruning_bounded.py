@@ -163,6 +163,9 @@ ROW_FULL_RECOVERY_SECONDS = 1800
 ROW_LOW_RECOVERY_PLAN = "bounded_row_low_recovery.json"
 ROW_LOW_RECOVERY_RESULT = "bounded_row_low_recovery_result.json"
 ROW_FULL_ABSOLUTE_FAILURE = "Row-capped full-model recovery failed: absolute recovery or net count"
+ROW_LOW_ABSOLUTE_FAILURE = "Row-capped lower-LR recovery failed: absolute recovery or net count"
+ROW_PANEL_BASELINE_PLAN = "bounded_row_panel_baseline_split.json"
+ROW_PANEL_BASELINE_RESULT = "bounded_row_panel_baseline_split_result.json"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -196,10 +199,18 @@ def cut_measurements(events, dose, *, cadence=CADENCE):
     return result
 
 
-def smaller_dose(events, previous):
+def smaller_dose(events, previous, *, cadence=CADENCE, keep_well_supported=False):
     measured = cut_measurements(events, previous)
     if not measured:
         raise QualityStop("Bounded pruning has no realized positive cut to reduce")
+    if keep_well_supported:
+        # A late budget shortfall cannot erase the full selections already
+        # verified in most slots. Keep the signed ceiling and test a modest
+        # count reduction through the ordinary matched qualification.
+        target = previous["target"]
+        supported = sum(row["pos_n"] == target and 0 < row["pos_sum"] < math.inf for row in events)
+        if supported >= math.ceil(.8 * cadence):
+            return {**previous, "target": max(1, target * 17 // 20)}
     return {"target": max(1, min(previous["target"], measured["min_count"]) // 2),
             "budget": min(previous["budget"], measured["min_spend"]) / 2,
             "risk_cap": previous["risk_cap"]}
@@ -1136,8 +1147,8 @@ def cycle_plan(root, work, state, settings, compute):
 def prepare_pack(root, directory, source, dose, compute, time_left, *, block=False, curvature=False, also=None,
                  model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None,
                  emphasize_signed_strength=False, baseline_output=None, minimize_signed_spend=False, signed_spend_margin=0.,
-                 prefer_agreeing_panels=False, maximize_agreeing_panels=False):
-    path = directory / "calibration.pt"
+                 prefer_agreeing_panels=False, maximize_agreeing_panels=False, filename="calibration.pt"):
+    path = directory / filename
     receipt = path.with_suffix(".json")
     if not receipt.exists():
         check_launch(root, compute, 0)
@@ -3238,7 +3249,11 @@ def run_row_capped_split(root, work, state, settings, compute, cycle_clock, requ
     spend_margin = request.get("signed_spend_margin", 0.)
     prefer_panels = request.get("prefer_agreeing_panels", False)
     maximize_panels = request.get("maximize_agreeing_panels", False)
-    if maximize_panels:
+    panel_baseline = request.get("frozen_panel_baseline")
+    if panel_baseline:
+        result, name = work / ROW_PANEL_BASELINE_RESULT, "bounded_row_panel_baseline_split_curvature"
+        expected = row_panel_baseline_plan(root, work, state, compute.deadline, request["failed_lower_lr"], allow_completed=True)
+    elif maximize_panels:
         result, name = work / ROW_MAXIMUM_PANEL_RESULT, "bounded_row_maximum_panel_split_curvature"
         expected = row_maximum_panel_plan(root, work, state, compute.deadline, request["failed_training_panel"], allow_completed=True)
     elif prefer_panels:
@@ -3328,7 +3343,17 @@ def run_row_capped_split(root, work, state, settings, compute, cycle_clock, requ
             recipe["maximize_agreeing_panels"] = True
         if request.get("first_cut_only_spend_margin"):
             recipe["first_cut_only_spend_margin"] = True
-        if adaptive and (refresh or not signed_strength) and not minimum_spend:
+        if panel_baseline:
+            path = Path(panel_baseline)
+            pack = prepare_pack(root, path.parent, anchor["checkpoint"], request["dose"], compute, lambda: 0.,
+                                block=True, curvature=True, pruning_config=pruning_config,
+                                label_smoothing=request["bounded_label_smoothing"], row_cut_fraction=request["row_cut_fraction"],
+                                emphasize_signed_strength=signed_strength, minimize_signed_spend=minimum_spend,
+                                signed_spend_margin=spend_margin, filename=path.name)
+            if pack["sha256"] != request["panel_baseline_sha256"]:
+                raise QualityStop("Frozen panel comparator digest changed")
+            options = {"frozen_pack": pack, "calibration_seconds": request["panel_baseline_calibration_seconds"]}
+        elif adaptive and (refresh or not signed_strength) and not minimum_spend:
             pack = prepare_pack(root, Path(request["frozen_row_pack"]), anchor["checkpoint"], request["dose"], compute,
                                 lambda: 0., block=True, curvature=True, pruning_config=pruning_config,
                                 label_smoothing=request["bounded_label_smoothing"], row_cut_fraction=request["row_cut_fraction"],
@@ -3339,7 +3364,8 @@ def run_row_capped_split(root, work, state, settings, compute, cycle_clock, requ
     except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
         if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
             raise
-        prefix = ("Maximum training panel agreement" if maximize_panels else "Training gradient panels" if prefer_panels else
+        prefix = ("Frozen signed comparator" if panel_baseline else
+                  "Maximum training panel agreement" if maximize_panels else "Training gradient panels" if prefer_panels else
                   "Signed spend margin" if spend_margin else
                   "Minimum signed spend" if minimum_spend else
                   "Local projected reconstruction" if localize_compensation else
@@ -3814,12 +3840,13 @@ def row_full_recovery_plan(root, work, state, deadline, reason, *, now=None, all
             "learning_rate": 3e-5, "bridge_lr": settings["extension_lr"], "parent_cut_step": start}
 
 
-def row_low_recovery_plan(root, work, state, deadline, reason, *, now=None):
+def row_low_recovery_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
     """Keep the full dose when its matched bridge passes and the LR rise immediately hurts accuracy."""
     now = time.time() if now is None else now
     result = work / ROW_FULL_RECOVERY_RESULT
     if (reason != ROW_FULL_ABSOLUTE_FAILURE or deadline is None or deadline - now < ROW_FULL_RECOVERY_SECONDS
-            + CHECKPOINT_GRACE_SECONDS or not result.is_file() or (work / ROW_LOW_RECOVERY_RESULT).is_file()
+            + CHECKPOINT_GRACE_SECONDS or not result.is_file()
+            or ((work / ROW_LOW_RECOVERY_RESULT).is_file() and not allow_completed)
             or (work / "accepted.json").is_file()):
         return None
     failure, prior = read(result), read(work / ROW_FULL_RECOVERY_PLAN)
@@ -3848,6 +3875,48 @@ def row_low_recovery_plan(root, work, state, deadline, reason, *, now=None):
     return {**verified, "failed_match": reason, "learning_rate": verified["bridge_lr"]}
 
 
+def row_panel_baseline_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
+    """Test the already-frozen matched-cost ranking after both recovery arms fail."""
+    now = time.time() if now is None else now
+    result = work / ROW_LOW_RECOVERY_RESULT
+    if (reason != ROW_LOW_ABSOLUTE_FAILURE or deadline is None
+            or deadline - now < ROW_CAPPED_SPLIT_SECONDS + CHECKPOINT_GRACE_SECONDS
+            or not result.is_file() or ((work / ROW_PANEL_BASELINE_RESULT).is_file() and not allow_completed)
+            or (work / "accepted.json").is_file()):
+        return None
+    failure, prior = read(result), read(work / ROW_LOW_RECOVERY_PLAN)
+    if (failure["source"], failure["reason"]) != (state["checkpoint"], reason):
+        return None
+    verified = row_low_recovery_plan(root, work, state, deadline, prior["failed_match"],
+                                     now=prior["admitted_at"], allow_completed=True)
+    if verified is None or any(prior[key] != value for key, value in verified.items()):
+        return None
+    base = read(work / ROW_MAXIMUM_PANEL_PLAN)
+    phase = work / "bounded_row_maximum_panel_split_curvature"
+    path = phase / "calibration_panel_baseline.pt"
+    if not path.is_file():
+        return None
+    selected, control = read(phase / "calibration.json"), read(path.with_suffix(".json"))
+    fields = ("source", "target", "budget", "risk_cap", "row_cut_fraction", "signed_spend_margin", "block", "curvature",
+              "emphasize_signed_strength", "minimize_signed_spend", "label_smoothing", "pruning_config", "training_images")
+    first, comparator, dose = selected["initial_cut"], control["initial_cut"], base["dose"]
+    cap = first["budget_pos"]
+    if (any(selected.get(key) != control.get(key) for key in fields)
+            or (control["source"], control["target"], control["budget"], control["risk_cap"], control["signed_spend_margin"])
+            != (base["anchor_checkpoint"], dose["target"], dose["budget"], dose["risk_cap"], base["signed_spend_margin"])
+            or not selected.get("maximize_agreeing_panels") or control.get("prefer_agreeing_panels")
+            or control.get("maximize_agreeing_panels") or selected["sha256"] == control["sha256"]
+            or comparator["budget_pos"] != cap or not 0 < cap <= dose["budget"]
+            or any(row["pos_n"] != dose["target"] or not 0 < row["pos_sum"] <= cap for row in (first, comparator))):
+        return None
+    seconds = measured_pack_setup_seconds(phase, base["anchor_checkpoint"], selected["sha256"])
+    if seconds <= 0:
+        return None
+    return {**base, "failed_lower_lr": reason, "frozen_panel_baseline": str(path),
+            "panel_baseline_sha256": control["sha256"], "panel_baseline_calibration_seconds": seconds,
+            "prefer_agreeing_panels": False, "maximize_agreeing_panels": False}
+
+
 def run_post_stop_split(root, work, state, settings, compute, cycle_clock, request):
     blocker = work / "bounded_blocker.json"
     if request.get("before_reduction"):
@@ -3873,6 +3942,9 @@ def run_post_stop_split(root, work, state, settings, compute, cycle_clock, reque
     row_spend_margin = work / ROW_SPEND_MARGIN_PLAN
     row_training_panel = work / ROW_TRAINING_PANEL_PLAN
     row_maximum_panel = work / ROW_MAXIMUM_PANEL_PLAN
+    row_panel_baseline = work / ROW_PANEL_BASELINE_PLAN
+    if row_panel_baseline.is_file():
+        return run_row_capped_split(root, work, state, settings, compute, cycle_clock, read(row_panel_baseline), adaptive=True)
     row_low_recovery = work / ROW_LOW_RECOVERY_PLAN
     if row_low_recovery.is_file():
         return run_trimmed_recovery_pair(root, work, state, settings, compute, cycle_clock, read(row_low_recovery),
@@ -4323,7 +4395,9 @@ def run_cycle(root, work, state, settings, compute):
         return misses
 
     def reduced(events):
-        smaller = smaller_dose(events, dose)
+        keep_supported = (plan.get("pace_driven") and settings.get("minimize_signed_spend")
+                          and cadence == TRIMMED_SPLIT_CADENCE)
+        smaller = smaller_dose(events, dose, cadence=cadence, keep_well_supported=keep_supported)
         # A failed attempt can include an experimental, higher RMS cap. Only a passing tier can become the fallback.
         smaller["risk_cap"] = min(smaller["risk_cap"], previous.get("dose", dose)["risk_cap"])
         return smaller

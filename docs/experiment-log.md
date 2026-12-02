@@ -641,6 +641,20 @@ tensor 2,147 of 2.84M entries differed outside tolerance, with maximum
 absolute difference 0.000577. The 18-second screen ended at the saved
 checkpoint boundary and the production service resumed the lower-LR arm.
 
+The lower-LR candidate passed at step 1008000 with 83.71% top-1 and 0.619940
+CE. Its next check reached 83.41% and 0.619785 CE. The fixed acceptance window
+became impossible, so the trainer saved step 1008250 and stopped before running
+the second arm. The next comparison reuses the already-frozen matched-cost
+ranking from the maximum-agreement trial. It has the same 131,000 first cuts
+at the same signed ceiling and 10.6% lower summed (w^2 G_{jj}) before
+compensation on the recorded training Gram matrices. This proxy measures
+input-weighted perturbation. Holdout still determines acceptance.
+
+For the deadline-driven minimum-spend 15-cut recipe, at least 12 full cuts in
+a failed arm now keep the signed budget intact and offer 85% of its count for a
+matched fallback. Previously one four-weight underfill could set the next
+target to two even after 14 successful full-size selections.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
