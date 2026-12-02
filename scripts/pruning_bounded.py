@@ -287,6 +287,7 @@ def routine_cycles(rows, state):
             and r["deadline_policy"]["active"] == policy["active"]
             and r["deadline_policy"].get("cut_cadence", CADENCE) == cadence
             and r["deadline_policy"].get("budget_carry", False) == policy.get("budget_carry", False)
+            and r["deadline_policy"].get("bounded_drop_rate") == policy.get("bounded_drop_rate")
             and r["deadline_policy"].get("defrost_ratio", DEFROST) == policy.get("defrost_ratio", DEFROST)
             and r["deadline_policy"].get("recovery_profile", "baseline") == profile
             and r["deadline_policy"].get("gradient_cap") == cap]
@@ -433,7 +434,7 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
             profile_trial = early_profile_proposal(steady, state, pace["required"])
             if profile_trial:
                 return profile_trial
-    if not pace["on_pace"] and cadence == CADENCE and method == previous["active"] == "curvature":
+    if not pace["on_pace"] and cadence in BOUNDED_SCHEDULE and method == previous["active"] == "curvature":
         lower_defrost = lower_defrost_proposal(regular, state, pace["required"])
         if lower_defrost:
             return lower_defrost

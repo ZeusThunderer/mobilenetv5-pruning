@@ -1819,8 +1819,8 @@ def test_failed_loaded_arm_can_only_record_cuts_from_its_resolved_digest(policy,
 
 
 @pytest.mark.parametrize("fault", [None, "cut_step", "collection", "return_step", "signed_budget", "risk", "failed_prefix"])
-@pytest.mark.parametrize("lower_defrost", [False, True])
-def test_cut_arm_requires_the_complete_frozen_cadence(policy, tmp_path, monkeypatch, fault, lower_defrost):
+@pytest.mark.parametrize(("cadence", "ratio"), [(16, .35), (8, .25), (16, .25)])
+def test_cut_arm_requires_the_complete_frozen_cadence(policy, tmp_path, monkeypatch, fault, cadence, ratio):
     deadline = importlib.import_module("pruning_deadline")
     state = {"cycle": 1, "step": 1500, "checkpoint": str(tmp_path / "parent"), "live_weights": 100000}
     compute = SimpleNamespace(checkpoint=lambda: 100.)
@@ -1832,7 +1832,8 @@ def test_cut_arm_requires_the_complete_frozen_cadence(policy, tmp_path, monkeypa
     meta.write_text('{}')
     os.utime(meta, (1234567890, 1234567890))
     cut = {"pack": str(tmp_path / "pack.pt"), "sha256": "test", "risk_cap": .001, "method": "curvature"}
-    cadence, interval, offset, ratio = (8, 132, 69, .25) if lower_defrost else (16, 64, 33, .35)
+    interval, offset, _ = policy.BOUNDED_SCHEDULE[cadence]
+    lower_defrost = ratio < .35
     returned = round(40 * ratio)
     events = []
     for i in range(cadence):
@@ -2024,6 +2025,32 @@ def test_lower_defrost_uses_realized_rates_and_keeps_the_qualified_gross_dose(po
     assert policy.lower_defrost_proposal(rows, {**state, "cycle": 381}, 2.73e6) is None
     state["deadline_policy"]["lower_defrost_failed_live"] = state["live_weights"]
     assert policy.lower_defrost_proposal(rows, state, 2.73e6) is None
+
+
+def test_sixteen_cut_low_dropout_can_qualify_fewer_returns_at_the_same_dose(policy, tmp_path, monkeypatch):
+    dose = {"target": 131000, "budget": .0084835303347286, "risk_cap": .0000256}
+    recipe = {"bounded": True, "active": "curvature", "dose": dose, "comparison_complete": False,
+              "cut_cadence": 16, "budget_carry": True, "bounded_drop_rate": .1, "recovery_profile": "early",
+              "last_comparison": 0., "failures": []}
+    now = time.time()
+    rows = [{"cycle": i, "wall_start": now + (i - 384) * 1750, "accepted_at": now + (i - 383) * 1750,
+             "net_removed": 1362400, "live_weights": 121000000, "cycle_compute_seconds": 1750,
+             "checkpoint": "parent", "deadline_policy": dict(recipe)} for i in (381, 382, 383)]
+    monkeypatch.setattr(policy, "recent", lambda *args: rows)
+    pace = {"on_pace": False, "stalled": False, "required": 2.95e6}
+    monkeypatch.setattr(policy, "hour_at", lambda *args: pace)
+    settings = {"prunable_weights": 295889472, "pace_driven_pruning": True, "recovery_profile": "early"}
+    compute = SimpleNamespace(deadline=now + 39 * 3600)
+    plan = policy.cycle_plan(tmp_path, tmp_path, rows[-1], settings, compute)
+    assert plan["dose"] == dose and plan["cut_cadence"] == 16 and plan["budget_carry"] is True
+    proposal = plan["pace_trial"]
+    assert proposal["defrost_ratio"] == .25 and proposal["minimum_net"] == 1540560
+    assert proposal["incumbent"] == {"method": "curvature", "dose": dose, "cut_cadence": 16,
+                                      "budget_carry": True, "defrost_ratio": .35}
+    rows[0]["deadline_policy"]["bounded_drop_rate"] = .2
+    assert len(policy.routine_cycles(rows, rows[-1])) == 2
+    challenger = policy.pace_challenger(tmp_path, rows[-1], pace, [], "curvature")
+    assert challenger is None or "defrost_ratio" not in challenger[1]
 
 
 def test_carried_cut_receipt_rejects_spending_unearned_budget(policy):
