@@ -2310,6 +2310,52 @@ def test_loaded_calibration_request_survives_tight_pace_and_is_used_once(policy,
         assert plan == policy.cycle_plan(tmp_path, directory, state, {}, compute)
 
 
+@pytest.mark.parametrize("fallback", [False, True])
+def test_qualified_one_restore_keeps_accelerating_routine_cycles(policy, tmp_path, monkeypatch, fallback):
+    meter = importlib.import_module("pruning_compute")
+    now = time.time()
+    dose = {"target": 219884, "budget": .016967, "risk_cap": .0000256}
+    qualification = {"minimum_net": 1143400, "minimum_arm_rate": 3.2e6, "reference_cycles": [6, 7],
+                     "run": "fast_c008_deadline_bounded_loaded_trial_curvature", "seconds": 1250., "net": 1143400}
+    previous = {"bounded": True, "active": "curvature", "wins": 4, "dose": dose, "last_comparison": now,
+                "failures": [], "comparison_complete": True, "loaded_trial_cycle": 8,
+                "loaded_calibration_qualified": qualification}
+    state = {"cycle": 8, "accepted_at": now, "checkpoint": "parent", "live_weights": 125000000,
+             "deadline_policy": previous}
+    settings = {"mode": "moving", "recovery_profile": "baseline", "prunable_weights": 295889472,
+                "pace_driven_pruning": True, "pace_loaded_calibration_trial": 8}
+    monkeypatch.setattr(policy, "pin_rollout", lambda *args: None)
+    monkeypatch.setattr(policy, "pace_challenger", lambda *args, **kwargs: None)
+    monkeypatch.setattr(policy, "publish", lambda *args: args[-1])
+    monkeypatch.setattr(policy, "recent", lambda *args: [])
+    monkeypatch.setattr(policy, "prepare_pack", lambda *args, **kwargs: {"pack": "standalone", "risk_cap": dose["risk_cap"]})
+    launches = []
+
+    def arm(root, work, state, settings, compute, label, method, budget, target, *, bounded_cut, timeout):
+        loaded = bounded_cut.get("loaded_calibration", False)
+        launches.append(loaded)
+        assert state["checkpoint"] == "parent" and target == dose["target"] and budget == dose["budget"]
+        if loaded and fallback:
+            raise policy.TrainingInputsError("Checkpoint is incompatible with one-restore calibration")
+        cuts = [{"pos_n": target, "pos_sum": budget, "pos_rms_ceiling": dose["risk_cap"]} for _ in range(8)]
+        return {"run": label, "checkpoint": label, "mode": method, "net": 1143400, "cuts": cuts, "seconds": 1150.}
+
+    def unexpected_pair(*args, **kwargs):
+        pytest.fail("Routine cycle should reuse qualified calibration")
+
+    monkeypatch.setattr(policy, "cut_arm", arm)
+    monkeypatch.setattr(policy, "qualify", unexpected_pair)
+    with meter.ComputeBudget(tmp_path / "meter.json", 10000, deadline=now+43*3600) as compute:
+        result = policy.run_cycle(tmp_path, tmp_path, state, settings, compute)
+        following = {**state, "cycle": 9, "deadline_policy": result, "checkpoint": "next"}
+        next_work = tmp_path / "cycle_010"
+        next_work.mkdir()
+        next_plan = policy.cycle_plan(tmp_path, next_work, following, settings, compute)
+    assert launches == ([True, False] if fallback else [True])
+    assert result.get("loaded_calibration_qualified") == next_plan.get("loaded_calibration") == (None if fallback else qualification)
+    assert result["dose"] == dose and result["loaded_trial_cycle"] == 8 and not result["comparison_complete"]
+
+
 def test_loaded_calibration_keeps_the_receipt_digest_across_resume(policy, tmp_path, monkeypatch):
     calibration = importlib.import_module("pruning_reconstruction")
     trainer = importlib.import_module("train")

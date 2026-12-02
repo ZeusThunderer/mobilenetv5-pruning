@@ -905,11 +905,14 @@ def cycle_plan(root, work, state, settings, compute):
             plan["gradient_cap"] = previous["gradient_cap"]
         requested = settings.get("pace_loaded_calibration_trial")
         armed = type(requested) is int and previous.get("loaded_trial_cycle", 0) < requested <= plan["cycle"]
-        if (armed and not compare and not dose_retry and not settings.get("pruning_calibration_config")
+        if (not compare and not dose_retry and not settings.get("pruning_calibration_config")
                 and candidates[0] in BLOCK_METHODS):
-            loaded = loaded_calibration_trial(root, state, settings, pace)
+            loaded = loaded_calibration_trial(root, state, settings, pace) if armed else None
+            qualified = previous.get("loaded_calibration_qualified")
             if loaded is not None:
                 plan["loaded_trial"] = loaded
+            elif qualified and compute.deadline - now >= qualified["seconds"] + EARLY_RESERVE_SECONDS + CHECKPOINT_GRACE_SECONDS:
+                plan["loaded_calibration"] = qualified
     record(path, plan)
     return plan
 
@@ -2901,10 +2904,12 @@ def run_cycle(root, work, state, settings, compute):
         finally:
             reserve_seconds = 0
 
-    if not compare and not transition.exists() and plan.get("loaded_trial"):
-        request = plan["loaded_trial"]
-        rejected = work / "bounded_loaded_trial_rejection.json"
-        identity = {"source": state["checkpoint"], "dose": dose, "method": methods[0], "trial": request}
+    loaded_trial = plan.get("loaded_trial")
+    loaded_request = loaded_trial or plan.get("loaded_calibration")
+    if not compare and not transition.exists() and loaded_request:
+        phase = "loaded_trial" if loaded_trial else "loaded_regular"
+        rejected = work / f"bounded_{phase}_rejection.json"
+        identity = {"source": state["checkpoint"], "dose": dose, "method": methods[0], "trial": loaded_request}
         if rejected.is_file():
             previous_trial = read(rejected)
             if any(previous_trial.get(k) != v for k, v in identity.items()):
@@ -2915,8 +2920,10 @@ def run_cycle(root, work, state, settings, compute):
             limit_seconds = PACE_TRIAL_SECONDS
             calendar_reserve_seconds = EARLY_RESERVE_SECONDS
             try:
-                run_round("loaded_trial", "loaded_trial", True, retaining=True, loaded_calibration=True,
-                          minimum_net=request["minimum_net"], minimum_rate=request["minimum_arm_rate"])
+                run_round(phase, phase, bool(loaded_trial), retaining=True, loaded_calibration=True,
+                          minimum_net=loaded_request["minimum_net"],
+                          minimum_rate=loaded_trial["minimum_arm_rate"] if loaded_trial else 0.,
+                          retained_fraction=1. if loaded_trial else SAME_DOSE_MIN_FRACTION)
             except (TrialTimeLimit, QualityStop, TrainingInputsError, ValueError,
                     FileNotFoundError, subprocess.CalledProcessError) as exc:
                 if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
@@ -2928,7 +2935,7 @@ def run_cycle(root, work, state, settings, compute):
                 limit_seconds = prior_limit
                 calendar_reserve_seconds = 0
             if winners:
-                compare = True
+                compare = bool(loaded_trial)
             else:
                 del failures[before_failures:]
                 record(rejected, {**identity, "reason": reason, "arm_seconds": costs})
@@ -3128,10 +3135,12 @@ def run_cycle(root, work, state, settings, compute):
         policy["recovery_smoothing_switch"] = smoothing_switch
     if chosen.get("used_saved_early"):
         policy["used_saved_early"] = chosen["run"]
-    if chosen["loaded_calibration"]:
-        policy["loaded_calibration_qualified"] = {**plan["loaded_trial"], "run": chosen["run"],
+    if chosen["loaded_calibration"] and loaded_trial:
+        policy["loaded_calibration_qualified"] = {**loaded_trial, "run": chosen["run"],
                                                   "seconds": chosen["seconds"], "net": chosen["net"]}
-    if plan.get("loaded_trial"):
+    elif chosen["loaded_calibration"]:
+        policy["loaded_calibration_qualified"] = loaded_request
+    if loaded_trial:
         policy["loaded_trial_cycle"] = state["cycle"] + 1
     elif "loaded_trial_cycle" in previous:
         policy["loaded_trial_cycle"] = previous["loaded_trial_cycle"]

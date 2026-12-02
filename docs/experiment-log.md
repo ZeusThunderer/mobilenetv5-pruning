@@ -227,6 +227,11 @@ requested cycle until the first eligible plan uses it. Its accepted or rejected 
 that request. The timing and quality gates for the trial are unchanged.
 [Cycle 377 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_377/accepted.json) · [Cycle 378 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_378/bounded_plan.json)
 
+A passing one-restore trial now supplies calibration to each subsequent routine cycle at
+the qualified dose. Each cycle collects fresh gradients from its own accepted parent.
+An incompatible parent, missed cut floor or quality failure falls back to standalone
+calibration at the same dose. The trial still needs a live paired qualification.
+
 Cycle 378's first six warm holdouts took 12.82–12.87 seconds with the holdout pages
 still resident between checks. At the seventh cut, the selector spent 0.01696692945 of
 0.01696706067 and removed 217,615 of the requested 219,884. There were 2,187,110 eligible
