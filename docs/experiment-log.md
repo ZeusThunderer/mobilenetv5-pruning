@@ -540,6 +540,16 @@ return count and holdout checks. Curvature resolves equal-cost ties, and survivo
 projection stays in the cut input blocks. The measured frontier cannot establish
 affordability on the new training trajectory.
 
+A controller replay with 1,375,500 net removals every 1,650 seconds showed why the
+hourly alarm alone can misread this route. Three checkpoint publications can land
+inside the trailing hour and show 4.1265M removals even when consecutive full cycles
+deliver only 3.001M/hour. Minimum-spend promotion now requires two complete comparable
+cycles and sizes changes from their wall time. Its larger-dose comparison must meet
+deadline pace and gives a recent failed comparison four accepted cycles before retrying.
+Same-dose recovery also preserves the verified first pack's row cap, ranking and return
+settings. Copying only the digest and budget had left recovery without the base row cap
+needed to validate the same selection.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

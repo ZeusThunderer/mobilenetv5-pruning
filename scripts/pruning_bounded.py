@@ -480,8 +480,6 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
     extension = accepted_extension_steps(state)
     consider_early = (early_profile and extension >= RECOVERY_INTERVAL and method == previous["active"]
                       and method in BLOCK_METHODS and previous.get("recovery_profile", "baseline") == "baseline")
-    if pace["on_pace"] and not (consider_early or (previous.get("measured") or {}).get("budget_underfills")):
-        return None
     rows = recent(root, state["cycle"], 8)
     # Charge the comparison, then measure the selector at its qualified dose before promoting again.
     for before, after in pairwise(rows[-3:]):
@@ -494,18 +492,26 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
     regular = routine_cycles(rows, state)
     steady = steady_cycles(regular, state, incumbent)
     recovery_limited = consider_early and bool(steady) and repeated_recovery_delay(steady)
+    on_pace = pace["on_pace"]
+    minimum_spend = previous.get("minimize_signed_spend", False)
+    elapsed = 0.
     if steady:
-        # A rolling hour can exclude a whole acceptance just across its boundary.
-        # Time both complete cycles using wall time, including their startup delays.
+        # A trailing hour can include or exclude a whole checkpoint at its boundary.
+        # Size changes from consecutive complete cycles, including their startup.
         elapsed = steady[-1]["accepted_at"] - steady[0]["wall_start"]
         net = sum(r["net_removed"] for r in steady)
-        if elapsed > 0 and net * 3600 >= pace["required"] * elapsed:
-            return None
+        if elapsed > 0:
+            if net * 3600 >= pace["required"] * elapsed:
+                return None
+            if minimum_spend:
+                on_pace = False
         latest_seconds = steady[-1]["accepted_at"] - steady[-1]["wall_start"]
         if (accepted_extension_steps(steady[0]) >= 3 * RECOVERY_INTERVAL and extension == 0
                 and latest_seconds > 0 and steady[-1]["net_removed"] * 3600 >= pace["required"] * latest_seconds):
             return None
-    if (not pace["on_pace"] and cadence == CADENCE and method == previous["active"] == "curvature"
+    if on_pace and not (consider_early or (previous.get("measured") or {}).get("budget_underfills")):
+        return None
+    if (not on_pace and cadence == CADENCE and method == previous["active"] == "curvature"
             and not previous.get("budget_carry")):
         expanded_split = expanded_split_proposal(root, regular, state, pace["required"])
         if expanded_split:
@@ -525,15 +531,20 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
             profile_trial = early_profile_proposal(steady, state, pace["required"])
             if profile_trial:
                 return profile_trial
-    if not pace["on_pace"] and cadence in BOUNDED_SCHEDULE and method == previous["active"] == "curvature":
+    if not on_pace and cadence in BOUNDED_SCHEDULE and method == previous["active"] == "curvature":
         lower_defrost = lower_defrost_proposal(regular, state, pace["required"])
         if lower_defrost:
             return lower_defrost
     # Keep the qualified dose after a long holdout recovery.
-    if pace["on_pace"] or recovery_limited or extension >= 3 * RECOVERY_INTERVAL:
+    if on_pace or recovery_limited or extension >= 3 * RECOVERY_INTERVAL:
         return None
-    durations = sorted(r["cycle_compute_seconds"] for r in regular)
-    seconds = durations[len(durations) // 2] if durations else 1300
+    if minimum_spend:
+        if elapsed <= 0 or previous.get("pace_trial_failed_cycle", -4) > state["cycle"] - 4:
+            return None
+        seconds = elapsed / len(steady)
+    else:
+        durations = sorted(r["cycle_compute_seconds"] for r in regular)
+        seconds = durations[len(durations) // 2] if durations else 1300
     # Allow for one qualification per four cycles at the current defrost ratio.
     requested = math.ceil(pace["required"] * (seconds + 300) / (3600 * cadence * (1 - defrost_ratio)))
     count = min(830640, max(requested, math.ceil(incumbent["target"] * 1.25)))
@@ -547,8 +558,11 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
     dose = {"target": count, "budget": min(.05, incumbent["budget"] * multiple ** 1.5),
             "risk_cap": incumbent["risk_cap"]}
     incumbent_net = state.get("net_removed", 0)
+    minimum_rate = incumbent_net * 3600 / seconds
+    if minimum_spend:
+        minimum_rate = max(pace["required"], minimum_rate)
     return dose, {"minimum_net": math.ceil(incumbent_net * 1.15),
-                  "minimum_arm_rate": incumbent_net * 3600 / seconds}
+                  "minimum_arm_rate": minimum_rate}
 
 
 def switched_ce_cut_seconds(root, state):
@@ -3897,7 +3911,7 @@ def run_cycle(root, work, state, settings, compute):
             variant, profile, cap = "early", "early", None
         else:
             return
-        frozen = {key: arm["bounded_cut"][key] for key in ("pack", "sha256", "risk_cap", "method")}
+        frozen = {key: value for key, value in arm["bounded_cut"].items() if key != "loaded_calibration"}
         first_cut = next((r for r in events if r["kind"] == "prune"), {})
         if (first_cut.get("first_mask_sha256"), first_cut.get("method"), frozen["method"]) != (
             frozen["sha256"], incumbent, incumbent

@@ -649,15 +649,21 @@ def test_late_quality_miss_can_retry_the_same_mask_with_earlier_recovery(policy,
     meter = importlib.import_module("pruning_compute")
     now = time.time()
     dose = {"target": 200, "budget": .004, "risk_cap": .001}
+    incumbent = "curvature" if outcome == "guard_pass" else "block"
     state = {"step": 1000, "cycle": 7, "checkpoint": "parent", "live_weights": 130000, "deadline_policy": {
-        "bounded": True, "active": "block", "wins": 2, "dose": dose, "last_comparison": now,
+        "bounded": True, "active": incumbent, "wins": 2, "dose": dose, "last_comparison": now,
         "comparison_complete": False}}
     work = tmp_path / "cycle_008"
     work.mkdir()
     settings = {"mode": "moving", "recovery_profile": "baseline", "prunable_weights": 295889472,
                 "max_loss": .690, "min_top1": .835}
-    plan = {"dose": dose, "methods": ["block"], "compare": False, "failures": [], "pace_driven": True,
+    plan = {"dose": dose, "methods": [incumbent], "compare": False, "failures": [], "pace_driven": True,
             "early_profile_recovery": True, "recovery_profile": "baseline", "pace_before": {"required": 2340}}
+    if outcome == "guard_pass":
+        state["deadline_policy"].update(row_cut_fraction=.005, row_cut_fraction_max=.02, emphasize_signed_strength=True,
+                                        minimize_signed_spend=True, limit_compensation=True, project_compensation=True,
+                                        localize_compensation=True, repair_recent_defrost=True)
+        plan["budget_carry"] = True
     guard = outcome in {"guard_pass", "guard_small_spike"}
     if guard:
         plan["gradient_outlier_recovery"] = True
@@ -675,15 +681,18 @@ def test_late_quality_miss_can_retry_the_same_mask_with_earlier_recovery(policy,
         prefix[state["step"] + 1000]["top1"] = .830
     monkeypatch.setattr(policy, "holdout", lambda *args, **kwargs: prefix)
     calls = []
+    first_cut = {}
 
     def pack(root, directory, source, tier, compute, left, **options):
-        return {"pack": str(directory), "sha256": str(directory), "risk_cap": tier["risk_cap"]}
+        fields = ("row_cut_fraction", "emphasize_signed_strength", "minimize_signed_spend")
+        return {"pack": str(directory), "sha256": str(directory), "risk_cap": tier["risk_cap"],
+                **{key: options[key] for key in fields if key in options}}
 
     def arm(root, work, state, settings, compute, label, method, budget, target, *, bounded_cut, timeout):
         calls.append((label, settings["recovery_profile"], target, bounded_cut["sha256"]))
         if outcome == "early_timeout" and label == "bounded_rescue_curvature" and len(calls) == 3:
             raise InterruptedError("restart during the next selector")
-        regular = label == "bounded_regular_block"
+        regular = label == f"bounded_regular_{incumbent}"
         result = {"run": label, "source": state["checkpoint"], "checkpoint": None if regular else label,
                   "mode": method, "seconds": 1200., "net": 0 if regular else 26 * target // 5, "bounded_cut": bounded_cut,
                   "step": 3750, "reason": "integrated_plateau" if regular else "base_accepted",
@@ -691,9 +700,11 @@ def test_late_quality_miss_can_retry_the_same_mask_with_earlier_recovery(policy,
         if label == "bounded_rescue_curvature" and outcome in {"rescue_partial", "rescue_net_miss"}:
             result["cuts"][-1]["pos_n"] -= 10
             result["net"] = 983 if outcome == "rescue_net_miss" else 1000
-        if label == "bounded_guard_block":
+        if label == f"bounded_guard_{incumbent}":
             assert settings["bounded_grad_clip"] == 128.
+            assert bounded_cut == first_cut and bounded_cut.get("minimize_signed_spend") is True
         if regular:
+            first_cut.update(bounded_cut)
             if guard:
                 result.update(step=2000, reason="integrated_safety_stop")
                 result["cuts"][-1]["pos_n"] = target - 3
@@ -711,7 +722,7 @@ def test_late_quality_miss_can_retry_the_same_mask_with_earlier_recovery(policy,
 
     def qualify(root, work, state, settings, compute, candidate, left):
         nonlocal elapsed
-        if candidate["run"] == "bounded_guard_block":
+        if candidate["run"] == f"bounded_guard_{incumbent}":
             assert settings["bounded_grad_clip"] == 128. and settings["recovery_profile"] == "baseline"
             return True
         if candidate["run"] == "bounded_retreat_block":
@@ -734,7 +745,7 @@ def test_late_quality_miss_can_retry_the_same_mask_with_earlier_recovery(policy,
             with pytest.raises(InterruptedError, match="restart during the next"):
                 policy.run_cycle(tmp_path, work, state, settings, compute)
         result = policy.run_cycle(tmp_path, work, state, settings, compute)
-    initial = ("bounded_regular_block", "baseline", 200, str(work / "bounded_base/block"))
+    initial = (f"bounded_regular_{incumbent}", "baseline", 200, str(work / "bounded_base" / incumbent))
     early = ("bounded_early_block", "early", 200, initial[3])
     alternate = ("bounded_rescue_curvature", "baseline", 200, str(work / "bounded_rescue/curvature"))
     assert calls == [initial] + {
@@ -742,7 +753,7 @@ def test_late_quality_miss_can_retry_the_same_mask_with_earlier_recovery(policy,
         "early_timeout": [early, alternate, alternate],
         "early_retreat": [early, ("bounded_retreat_block", "early", 165, str(work / "bounded_retreat/block"))],
         "bad_prefix": [alternate], "insufficient_time": [alternate],
-        "guard_pass": [("bounded_guard_block", "baseline", 200, initial[3])],
+        "guard_pass": [("bounded_guard_curvature", "baseline", 200, initial[3])],
         "guard_small_spike": [alternate],
         "rescue_partial": [alternate],
         "rescue_net_miss": [alternate, ("bounded_smaller_block", "baseline", 100, str(work / "bounded_smaller/block"))],
@@ -3430,6 +3441,25 @@ def test_slow_late_recovery_does_not_trigger_a_larger_positive_cut(policy, tmp_p
     rows[-1]["recovery_horizon"] = {"outcome": {"offset": 1250, "status": "passed"}}
     monkeypatch.setattr(policy, "recent", lambda *args: rows)
     assert policy.pace_challenger(tmp_path, rows[-1], {"on_pace": False, "required": 2.7e6}, [], "curvature") is None
+
+
+def test_minimum_spend_promotion_uses_complete_wall_intervals_and_respects_recent_rejection(policy, tmp_path, monkeypatch):
+    dose = {"target": 131000, "budget": .0084835303347286, "risk_cap": .0000256}
+    prior = {"bounded": True, "active": "curvature", "dose": dose, "comparison_complete": False, "cut_cadence": 15,
+             "budget_carry": True, "defrost_ratio": .3, "recovery_profile": "early", "minimize_signed_spend": True}
+    rows = [{"cycle": i, "accepted_at": (i - 380) * 1650, "wall_start": (i - 381) * 1650, "net_removed": 1375500,
+             "cycle_compute_seconds": 1300, "deadline_policy": dict(prior)} for i in (381, 382)]
+    monkeypatch.setattr(policy, "recent", lambda *args: rows)
+    reported = {"on_pace": True, "required": 3.66e6}
+    proposed, trial = policy.pace_challenger(tmp_path, rows[-1], reported, [], "curvature")
+    assert proposed["target"] == math.ceil(3.66e6 * 1950 / (3600 * 15 * .7))
+    assert trial["minimum_arm_rate"] == 3.66e6
+
+    rows[-1]["deadline_policy"]["pace_trial_failed_cycle"] = 380
+    assert policy.pace_challenger(tmp_path, rows[-1], {**reported, "on_pace": False}, [], "curvature") is None
+    del rows[-1]["deadline_policy"]["pace_trial_failed_cycle"]
+    rows.pop(0)
+    assert policy.pace_challenger(tmp_path, rows[-1], {**reported, "on_pace": False}, [], "curvature") is None
 
 
 @pytest.mark.parametrize("latest_seconds", [1750, 1400])
