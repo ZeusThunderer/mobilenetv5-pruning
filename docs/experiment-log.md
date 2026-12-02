@@ -189,8 +189,16 @@ must realize all eight full cuts, retain at least the observed routine net count
 than the faster observed routine cycle before spending time on the paired comparison. A rejected
 trial falls back to the qualified separate-calibration recipe at the original dose. Its elapsed
 time remains in calendar accounting and is excluded from routine timing estimates. An accepted
-trial records its measurements for the rollout decision. The tool has not yet run this trial on
-the 5070 Ti.
+trial records its measurements for the rollout decision. The trial awaits GPU qualification.
+
+Cycle 376 applied another eight full curvature cuts at 219,884. Its first eligible three-check
+mean CE was 0.690032 against the 0.690000 limit. At +2,000 the mean fell to 0.689470, every
+top-1 was at least 83.69%, and the cycle accepted **1,143,400 net removals** at **2.26159× and
+83.87% top-1**. The saved model had 130,832,225 nonzero weights across 283 tensors. The complete
+routine cycle delivered **3.064M/hour**. The boundary reload kept
+cycle 377 at the qualified curvature dose. The one-restore trial is requested for cycle 378
+and requires a second on-pace routine acceptance at cycle 377.
+[Cycle 376 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_376/accepted.json) · [Cycle 377 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_377/bounded_plan.json)
 
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
