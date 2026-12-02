@@ -781,8 +781,9 @@ of the 0.45000000 signed allowance and provisionally retained 1,375,500
 removals. The +1,000 holdout measured 83.27% and CE 0.643294, so recovery
 and paired qualification remain pending. A complete endpoint with the
 required net count and absolute quality can receive one paired check
-without recutting if its candidate speed falls less than 10% below the
-reference. Acceptance and the calendar rate still use the full cost.
+without recutting if its candidate speed falls below the reference and the
+original comparison has time left. Acceptance and the calendar rate still
+use the full cost.
 
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 

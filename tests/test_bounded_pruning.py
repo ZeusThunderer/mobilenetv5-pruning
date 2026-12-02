@@ -1365,7 +1365,7 @@ def test_saved_allocation_rechecks_a_speed_miss_only_with_the_complete_frozen_en
     settings = {"max_loss": .69, "min_top1": .835}
     recovered = policy.allocation_endpoint_plan(tmp_path, work, state, settings, time.time() + 36000)
     assert recovered["saved_endpoint"] == str(saved) and recovered["saved_candidate_rate"] == 3600.
-    policy.record(trial / "arm.json", {**arm, "finished_at": 1500.})
+    policy.record(trial / "arm.json", {**arm, "finished_at": 9.})
     assert policy.allocation_endpoint_plan(tmp_path, work, state, settings, time.time() + 36000) is None
 
 

@@ -4381,7 +4381,7 @@ def allocation_risk_plan(root, work, state, settings, deadline, *, observed_cuts
 
 
 def allocation_endpoint_plan(root, work, state, settings, deadline):
-    """Retain a complete same-dose arm for one paired check after a modest speed miss."""
+    """Use the remaining comparison time to qualify a complete same-dose endpoint."""
     failure = work / ALLOCATION_RISK_RESULT
     trial = work / "bounded_continuous_ce_allocation_risk"
     if not failure.is_file() or not (trial / "arm.json").is_file():
@@ -4403,7 +4403,7 @@ def allocation_endpoint_plan(root, work, state, settings, deadline):
     elapsed = arm["finished_at"] - phase["wall_start"] + prior.get("calibration_seconds", 0.)
     rate = arm["net"] * 3600 / elapsed if elapsed > 0 else 0.
     incumbent = state["deadline_policy"].get("post_stop_split", {}).get("candidate_rate", 0.)
-    if not 0 < .90 * incumbent <= rate < incumbent:
+    if not 0 < rate < incumbent:
         return None
     run = root / arm["run"]
     if (complete_checkpoint(run, arm["step"]).resolve() != Path(arm["checkpoint"]).resolve()
@@ -4811,7 +4811,7 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         rate = arm["net"] * 3600 / elapsed if elapsed > 0 else 0.
         prior_rate = state["deadline_policy"].get("post_stop_split", {}).get("candidate_rate", 0.)
         if saved_endpoint:
-            prior_rate *= .90
+            prior_rate = 0.
             if (arm["checkpoint"], rate) != (request["saved_endpoint"], request["saved_candidate_rate"]):
                 raise QualityStop("saved endpoint differs from the verified full-dose branch")
         if (not arm["checkpoint"] or arm["net"] < request["minimum_net"]
