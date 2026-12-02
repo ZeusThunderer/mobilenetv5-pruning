@@ -109,8 +109,8 @@ def main() -> None:
     if loaded_calibration and not pack_path:
         raise ValueError("Loaded-state calibration requires a frozen output path")
     if type(carries_budget) is not bool or carries_budget and (
-            not pack_path or cfg.prune.bounded_method != "curvature" or cfg.prune.every != 132):
-        raise ValueError("Signed budget carry requires a bounded eight-cut curvature branch")
+            not pack_path or cfg.prune.bounded_method != "curvature" or cfg.prune.every not in (132, 64)):
+        raise ValueError("Signed budget carry requires a bounded eight- or sixteen-cut curvature branch")
     run_dir = Path("runs") / cfg.run
     if not a.resume and (run_dir / "metrics.jsonl").exists():
         raise ValueError(f"Run {run_dir} already exists; use --resume latest or a new run name")

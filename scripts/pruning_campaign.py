@@ -578,8 +578,8 @@ def ensure_training(
         if local_calibration:
             options["prune.loaded_calibration"] = True
         if bounded_cut.get("budget_carry"):
-            if moving_cadence != 8 or bounded_cut["method"] != "curvature":
-                raise ValueError("Signed budget carry requires a bounded eight-cut curvature branch")
+            if bounded_cut["method"] != "curvature":
+                raise ValueError("Signed budget carry requires a bounded curvature branch")
             options["prune.bounded_budget_carry"] = True
     if attenuation:
         if selection is None or steps != 2000:

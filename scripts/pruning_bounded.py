@@ -411,13 +411,14 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
     if any(f["method"] == method and f.get("cycle", 0) > state["cycle"] - 2 for f in failures):
         return None
     if steady:
-        if cadence == CADENCE and method == previous["active"] == "curvature" and not previous.get("budget_carry"):
+        if method == previous["active"] == "curvature" and not previous.get("budget_carry"):
             carry = budget_carry_proposal(steady, state, pace["required"])
             if carry:
                 return carry
-            split = split_cadence_proposal(steady, state, pace["required"])
-            if split:
-                return split
+            if cadence == CADENCE:
+                split = split_cadence_proposal(steady, state, pace["required"])
+                if split:
+                    return split
         if recovery_limited:
             profile_trial = early_profile_proposal(steady, state, pace["required"])
             if profile_trial:
@@ -485,11 +486,12 @@ def budget_carry_proposal(steady, state, required):
         return None
     dose = policy["dose"]
     nominal = dose["budget"]
+    cadence = policy.get("cut_cadence", CADENCE)
     for row in steady:
         measured = row["deadline_policy"].get("measured") or {}
         spends = measured.get("minimum_cut_spends", [])
         first = measured.get("frozen_first_spend")
-        if not measured.get("budget_underfills") or len(spends) != CADENCE or first is None:
+        if not measured.get("budget_underfills") or len(spends) != cadence or first is None:
             return None
         charge = [first]
         for slot, minimum in enumerate(spends[1:], 2):
@@ -499,7 +501,7 @@ def budget_carry_proposal(steady, state, required):
             # A hypothetical donor spends its whole allowance in this replay.
             charge.append(cap)
     ratio = policy.get("defrost_ratio", DEFROST)
-    nominal_net = CADENCE * (dose["target"] - round(ratio * dose["target"]))
+    nominal_net = cadence * (dose["target"] - round(ratio * dose["target"]))
     minimum_net = math.ceil(.995 * nominal_net)
     seconds = max(r["accepted_at"] - r["wall_start"] for r in steady)
     if minimum_net <= max(r["net_removed"] for r in steady) or minimum_net * 3600 < required * seconds:

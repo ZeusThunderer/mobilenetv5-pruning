@@ -1698,6 +1698,26 @@ def test_signed_budget_carry_needs_complete_affordable_snapshots(policy):
     assert policy.budget_carry_proposal(rows, rows[-1], 2.7e6) is None
 
 
+def test_signed_budget_carry_replays_all_sixteen_short_windows(policy, tmp_path, monkeypatch):
+    nominal = .0084835303347286
+    dose = {"target": 131000, "budget": nominal, "risk_cap": .0000256}
+    costs = [.00307, .00570, .00690, .00642, .00678, .00905, .00885, .01002]
+    recipe = {"dose": dose, "active": "curvature", "cut_cadence": 16, "bounded": True, "comparison_complete": False, "measured": {
+        "budget_underfills": 6, "frozen_first_spend": .008483286, "minimum_cut_spends": costs + costs,
+    }}
+    rows = [{"cycle": i, "accepted_at": (i + 1) * 1600, "wall_start": i * 1600,
+             "net_removed": 1310000, "deadline_policy": recipe, "live_weights": 125000000, "cycle_compute_seconds": 1600}
+            for i in (381, 382)]
+    proposed_dose, proposal = policy.budget_carry_proposal(rows, rows[-1], 2.8e6)
+    assert proposed_dose == dose and proposal["minimum_net"] == 1355588 and proposal["budget_carry"]
+    monkeypatch.setattr(policy, "recent", lambda *args: rows)
+    pace = {"on_pace": False, "required": 3e6}
+    _, timed_proposal = policy.pace_challenger(tmp_path, rows[-1], pace, [], "curvature")
+    assert timed_proposal["budget_carry"] and timed_proposal["minimum_arm_rate"] == 3e6
+    recipe["measured"]["minimum_cut_spends"].pop()
+    assert policy.budget_carry_proposal(rows, rows[-1], 2.8e6) is None
+
+
 def test_lower_defrost_uses_realized_rates_and_keeps_the_qualified_gross_dose(policy):
     dose = {"target": 219884, "budget": .0169670606694572, "risk_cap": .0000256}
     prior = {"dose": dose, "active": "curvature"}

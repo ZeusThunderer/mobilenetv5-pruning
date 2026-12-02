@@ -406,6 +406,16 @@ frozen minimum is 1,335,152 net and 2.817M/hour, and the saved control covers up
 1005250. Acceptance and realized throughput remain pending.
 [Live request](/mnt/d/efficient-nn-runs/week_moving_production/cycle_380/bounded_post_stop_split.json)
 
+The 16-cut arm finished its cuts and returns with 1,332,983 provisional net removals,
+2,169 short of the trial count floor. Keeping the actual first pack, the cheapest exact
+full counts on the measured score snapshots sum to 0.1326567525 against 0.1357364854
+available. Carrying unspent signed budget would fill all sixteen on those snapshots,
+even charging each offered cap, with 0.0005962635 remaining. The software now supports
+carry at both eight and sixteen cuts. It still needs complete comparable routine windows
+and the existing matched trial before adopting carry. The active trial keeps its original
+budgets. Its +1,000 check was 83.34% and CE 0.705639. Its endpoint has yet to qualify.
+[Live sixteen-cut metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c380_deadline_bounded_post_stop_split_curvature/metrics.jsonl)
+
 The C380 block comparison completed all eight cuts and returns with 1,114,342 provisional
 net removals. Three windows filled fewer than 219,884. A rule requiring every window to
 hit its target would discard this endpoint even if it passed recovery. A same-dose selector
