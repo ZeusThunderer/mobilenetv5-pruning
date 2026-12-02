@@ -81,6 +81,16 @@ At 04:09 Moscow time, the 48-hour run had accepted 4,756,100 removals in total, 
 remaining and **2.679M/hour** required. Cycle 372 froze the same dose and began calibrating from
 the new accepted checkpoint. [Cycle 371 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_371/accepted.json) · [Cycle 372 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_372/bounded_plan.json)
 
+For the deadline controller, a failed block-reconstruction arm at the qualified dose now tries
+the other block selector at that dose before a smaller run. The new selector ranks fresh positive
+scores by the bias-corrected Adam second moment discounted by the estimated activation redundancy.
+It still verifies the actual signed spend in FP64. To retain the dose, all eight cuts must reach
+the qualified count and pass the existing absolute and same-parent paired holdouts. If that
+comparison fails, the lower fallback uses the original incumbent's realized cuts. An underfilled
+alternate cannot silently reduce the fallback further. A child failure is recorded so a restart
+can resume the bounded recovery without relaunching the failed branch. The CPU verification covers
+regular quality failures and failed-promotion fallbacks. GPU qualification is still pending.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

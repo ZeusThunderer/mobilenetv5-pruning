@@ -129,6 +129,29 @@ def test_stale_survivor_fails_before_any_weight_is_modified():
     assert torch.equal(before, state.halt.params[0]) and state.halt.n_pruned() == 0
 
 
+def test_curvature_ranked_block_cut_keeps_signed_and_mask_constraints():
+    from sparsify.pruning import reconstruction as rec
+
+    state = tiny_state()
+    weights = state.halt.params[0]
+    with torch.no_grad():
+        weights[1, 0] = 0
+    state.halt.masks[0][1, 0] = True
+    state.halt.protect[0][0, 0] = 2
+    state.collector.grads[0][0, 3] = -.01
+    positions = torch.tensor([[1., 2., 1., 0.], [-1., -2., -1., 0.]])
+    layout = {"0.weight": rec.block_gram(positions)}
+    before = weights.detach().clone()
+    edits, stats = rec.select_edits(state, layout, 2, 1., block=True, curvature=True)
+    assert 0 < stats["pos_sum"] <= state.pruner.budget_pos and stats["pos_n"] == 2
+    assert (edits["0.weight"]["wdw"] > 0).all()
+    rec.apply_initial(state, layout, edits, stats, "curvature", "tested", resume=False)
+    saved = weights.detach().clone()
+    rec.apply_initial(state, layout, edits, stats, "curvature", "tested", resume=True)
+    assert torch.equal(weights, saved)
+    assert weights[0, 0] == before[0, 0] and weights[1, 0] == 0 and state.halt.n_pruned() == 3
+
+
 def test_unaffordable_target_keeps_finite_risk_and_protected_donors():
     from sparsify.pruning import reconstruction as rec
 
@@ -512,20 +535,24 @@ def test_control_checks_saved_mask_positions_and_resumes_only_a_verified_count_s
         assert policy.read(work / "bounded_controls.json")[0]["mask_positions_verified"]
 
 @pytest.mark.parametrize("failure", ["quality", "child_exit", "throughput"])
-def test_pace_plan_targets_deadline_and_retains_incumbent_on_failed_promotion(policy, tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize(("incumbent_method", "challenger_method"),
+                         [("direct", "block"), ("block", "curvature"), ("curvature", "curvature")])
+def test_pace_plan_targets_deadline_and_retains_incumbent_on_failed_promotion(
+    policy, tmp_path, monkeypatch, failure, incumbent_method, challenger_method,
+):
     meter = importlib.import_module("pruning_compute")
     from subprocess import CalledProcessError
     now = time.time()
     dose = {"target": 35098, "budget": .001082, "risk_cap": .0000256}
     state = {"cycle": 7, "step": 1000, "checkpoint": "parent", "accepted_at": now - 60,
              "live_weights": 141304641, "net_removed": 182512, "deadline_policy": {
-                 "bounded": True, "active": "direct", "wins": 2, "dose": dose, "failures": [],
+                 "bounded": True, "active": incumbent_method, "wins": 2, "dose": dose, "failures": [],
                  "last_comparison": now, "measured": {"peak_count": 35098, "peak_spend": .00108199,
                  "risk_cap": .0000256}}}
     work = tmp_path / "cycle_008"
     work.mkdir()
     settings = {"mode": "moving", "recovery_profile": "baseline", "prunable_weights": 295889472,
-                "pace_driven_pruning": True}
+                "pace_driven_pruning": True, "pace_challenger_method": challenger_method}
     for path in (work / "settings.json", tmp_path / "settings.json"):
         policy.record(path, settings)
     monkeypatch.setattr(policy, "pin_rollout", lambda *args: None)
@@ -533,19 +560,28 @@ def test_pace_plan_targets_deadline_and_retains_incumbent_on_failed_promotion(po
     monkeypatch.setattr(policy, "charged_since", lambda *args: 100.)
     attempts = []
 
-    def pack(root, directory, source, tier, compute, left, *, block=False):
-        cap = 3000 if block else 7200
+    def pack(root, directory, source, tier, compute, left, *, block=False, curvature=False, also=None):
+        relative = directory.relative_to(work).as_posix()
+        promoting = relative.startswith("bounded_base/")
+        method = challenger_method if promoting else incumbent_method
+        incumbent_path = work / "bounded_incumbent"
+        if incumbent_method != "direct":
+            incumbent_path /= incumbent_method
+        cap = 3000 if promoting else 7200
         assert 0 < left() <= cap
-        assert directory.relative_to(work).as_posix() == ("bounded_base/block" if block else "bounded_incumbent")
+        assert directory == (work / "bounded_base" / challenger_method if promoting else incumbent_path)
+        assert block == (method != "direct") and curvature == (method == "curvature")
+        assert also == ((incumbent_path, dose) if promoting and incumbent_method == challenger_method else None)
         return {"pack": directory.name, "sha256": directory.name, "risk_cap": tier["risk_cap"]}
 
     def arm(root, work, state, settings, compute, label, method, budget, target, *, bounded_cut, timeout):
         attempts.append((label, method, budget, target))
-        if failure == "child_exit" and method == "block":
+        promoting = label.startswith("bounded_base_")
+        if failure == "child_exit" and promoting:
             raise CalledProcessError(1, ["train"])
-        if method == "direct" and sum(a[1] == "direct" for a in attempts) == 1:
+        if not promoting and sum(a[0].startswith("bounded_incumbent_") for a in attempts) == 1:
             raise InterruptedError("restart during the incumbent branch")
-        net = 1 if failure == "throughput" and method == "block" else 5 * target
+        net = 1 if failure == "throughput" and promoting else 5 * target
         return {"run": label, "checkpoint": label, "mode": method, "seconds": 50., "net": net,
                 "cuts": [{"pos_n": target, "pos_sum": budget, "pos_rms_ceiling": dose["risk_cap"]}]}
 
@@ -558,12 +594,13 @@ def test_pace_plan_targets_deadline_and_retains_incumbent_on_failed_promotion(po
         result = policy.run_cycle(tmp_path, work, state, settings, compute)
         plan = policy.read(work / "bounded_plan.json")
     assert plan["dose"]["target"] >= 175_000
-    assert attempts[0] == ("bounded_base_block", "block", plan["dose"]["budget"], plan["dose"]["target"])
-    assert attempts[1] == ("bounded_incumbent_direct", "direct", dose["budget"], dose["target"])
+    assert attempts[0] == (f"bounded_base_{challenger_method}", challenger_method, plan["dose"]["budget"], plan["dose"]["target"])
+    assert attempts[1] == (f"bounded_incumbent_{incumbent_method}", incumbent_method, dose["budget"], dose["target"])
     assert attempts[2:] == [attempts[1]]
-    assert (result["active"], result["dose"]) == ("direct", dose)
+    assert (result["active"], result["dose"]) == (incumbent_method, dose)
     assert result["pace_trial_failed_cycle"] == 8
     assert result["failures"][-1]["cycle"] == 8
+    assert result["failures"][-1]["method"] == challenger_method
     expected_reason = {"quality": "holdout", "child_exit": "Challenger process exited with status 1", "throughput": "throughput"}
     assert policy.read(work / "bounded_pace_trial.json")["reason"] == expected_reason[failure]
 
@@ -579,7 +616,76 @@ def test_frozen_plan_survives_authorized_deadline_extension(policy, tmp_path):
         policy.cycle_plan(tmp_path, tmp_path, state, {}, SimpleNamespace(deadline=now))
 
 
-def test_block_calibration_prepares_two_frozen_doses_in_one_launch(policy, tmp_path, monkeypatch):
+@pytest.mark.parametrize("promoted", [False, True])
+@pytest.mark.parametrize("rescue_result", ["passed", "quality", "underfill", "child_exit"])
+def test_pace_recovery_tries_another_selector_at_the_qualified_dose_first(
+    policy, tmp_path, monkeypatch, promoted, rescue_result,
+):
+    meter = importlib.import_module("pruning_compute")
+    now = time.time()
+    dose = {"target": 200, "budget": .004, "risk_cap": .001}
+    bigger = {"target": 250, "budget": .006, "risk_cap": .001}
+    state = {"cycle": 7, "checkpoint": "parent", "live_weights": 130000, "deadline_policy": {
+        "bounded": True, "active": "block", "wins": 2, "dose": dose, "last_comparison": now}}
+    work = tmp_path / "cycle_008"
+    work.mkdir()
+    settings = {"mode": "moving", "recovery_profile": "baseline", "prunable_weights": 295889472}
+    plan = {"dose": bigger if promoted else dose, "methods": ["block"], "compare": promoted,
+            "failures": [], "pace_driven": True, "pace_trial": (
+                {"incumbent": {"dose": dose, "method": "block"}} if promoted else None)}
+    monkeypatch.setattr(policy, "pin_rollout", lambda *args: None)
+    monkeypatch.setattr(policy, "cycle_plan", lambda *args: plan)
+    monkeypatch.setattr(policy, "publish", lambda *args: args[-1])
+    monkeypatch.setattr(policy, "charged_since", lambda *args: 100.)
+    calls = []
+    arms = {}
+
+    def pack(root, directory, source, tier, compute, left, **options):
+        assert source == state["checkpoint"]
+        return {"pack": str(directory), "sha256": directory.name, "risk_cap": tier["risk_cap"]}
+
+    def arm(root, work, state, settings, compute, label, method, budget, target, *, bounded_cut, timeout):
+        if label in arms:
+            return arms[label]
+        calls.append((label, target, budget))
+        if "rescue" in label and rescue_result == "child_exit":
+            raise subprocess.CalledProcessError(1, ["train"])
+        if "smaller" in label and rescue_result == "child_exit" and sum(call[0] == label for call in calls) == 1:
+            raise InterruptedError("restart after saved rescue rejection")
+        count = 60 if "rescue" in label and rescue_result == "underfill" else target
+        checkpoint = label if "rescue" in label or "smaller" in label else None
+        arms[label] = {"run": label, "checkpoint": checkpoint, "mode": method, "seconds": 50., "net": 5 * target,
+                       "cuts": [{"pos_n": count, "pos_sum": budget * count / target, "pos_rms_ceiling": .001}]}
+        return arms[label]
+
+    def qualify(root, work, state, settings, compute, candidate, left):
+        return rescue_result == "passed" if candidate["mode"] == "curvature" else "smaller" in candidate["run"]
+
+    monkeypatch.setattr(policy, "prepare_pack", pack)
+    monkeypatch.setattr(policy, "cut_arm", arm)
+    monkeypatch.setattr(policy, "qualify", qualify)
+    with meter.ComputeBudget(tmp_path / "meter.json", 10_000, deadline=now+48*3600) as compute:
+        if rescue_result == "child_exit":
+            with pytest.raises(InterruptedError, match="restart after saved"):
+                policy.run_cycle(tmp_path, work, state, settings, compute)
+        result = policy.run_cycle(tmp_path, work, state, settings, compute)
+    prefix = ([("bounded_base_block", 250, .006), ("bounded_incumbent_block", 200, .004)] if promoted
+              else [("bounded_regular_block", 200, .004)])
+    assert calls[:len(prefix)+1] == [*prefix, ("bounded_rescue_curvature", 200, .004)]
+    if rescue_result == "passed":
+        assert (result["active"], result["dose"]) == ("curvature", dose)
+        assert len(calls) == len(prefix)+1
+    else:
+        assert calls[len(prefix)+1:] == [("bounded_smaller_block", 100, .002)] * (1 + (rescue_result == "child_exit"))
+    if rescue_result == "child_exit":
+        saved = policy.read(work / "bounded_rescue_rejection.json")
+        assert saved == {"source": "parent", "dose": dose, "method": "curvature",
+                         "reason": "Same-dose rescue process exited with status 1"}
+    assert result["comparison_complete"]
+
+
+@pytest.mark.parametrize("curvature", [False, True])
+def test_block_calibration_prepares_two_frozen_doses_in_one_launch(policy, tmp_path, monkeypatch, curvature):
     proposed = {"target": 274855, "budget": .023712, "risk_cap": .0000256}
     incumbent = {"target": 219884, "budget": .016967, "risk_cap": .0000256}
     primary = tmp_path / "candidate"
@@ -590,25 +696,32 @@ def test_block_calibration_prepares_two_frozen_doses_in_one_launch(policy, tmp_p
     def calibrate(*args, timeout):
         labels.append(args[0])
         assert timeout == 1200
+        assert ("--curvature" in args) == curvature
         flag = args.index("--also")
         for directory, dose in ((primary, proposed), (fallback, incumbent)):
             path = directory / "calibration.pt"
             if directory == fallback:
                 assert args[flag+1:] == (path, dose["budget"], dose["target"], dose["risk_cap"])
             path.write_bytes(b"frozen selection")
-            policy.record(path.with_suffix(".json"), {**dose, "source": "parent", "block": True, "sha256": directory.name,
+            policy.record(path.with_suffix(".json"), {**dose, "source": "parent", "block": True, "curvature": curvature,
+                                                     "sha256": directory.name,
                                                      "initial_cut": {"pos_n": dose["target"], "pos_sum": dose["budget"]}})
 
     monkeypatch.setattr(policy, "check_launch", lambda *args: None)
     monkeypatch.setattr(policy, "run_script", calibrate)
     challenger = policy.prepare_pack(tmp_path, primary, "parent", proposed, None, lambda: 1200, block=True,
-                                     also=(fallback, incumbent))
-    reserve = policy.prepare_pack(tmp_path, fallback, "parent", incumbent, None, lambda: 1200, block=True)
+                                     curvature=curvature, also=(fallback, incumbent))
+    reserve = policy.prepare_pack(tmp_path, fallback, "parent", incumbent, None, lambda: 1200, block=True,
+                                  curvature=curvature)
+    with pytest.raises(ValueError, match="different|do not match"):
+        policy.prepare_pack(tmp_path, fallback, "parent", incumbent, None, lambda: 1200,
+                            block=True, curvature=not curvature)
     assert labels == ["scripts/pruning_reconstruction.py"]
     assert challenger["sha256"] == "candidate" and reserve["sha256"] == "incumbent"
 
 
-def test_same_calibration_state_freezes_independent_signed_doses(policy, tmp_path):
+@pytest.mark.parametrize("curvature", [False, True])
+def test_same_calibration_state_freezes_independent_signed_doses(policy, tmp_path, curvature):
     calibration = importlib.import_module("pruning_reconstruction")
     state = tiny_state()
     before = state.halt.params[0].detach().clone()
@@ -616,10 +729,11 @@ def test_same_calibration_state_freezes_independent_signed_doses(policy, tmp_pat
     for label, budget, target in (("incumbent", .003, 1), ("candidate", .02, 2)):
         output = tmp_path / f"{label}.pt"
         calibration.freeze_pack(state, layout, tmp_path / "parent", output, budget, target, 1.,
-                                block=True, images=8000, unobserved=[])
+                                block=True, curvature=curvature, images=8000, unobserved=[])
         pack = torch.load(output, weights_only=True)
         receipt = policy.read(output.with_suffix(".json"))
         assert pack["stats"] == receipt["initial_cut"]
+        assert pack.get("curvature", False) == receipt.get("curvature", False) == curvature
         assert pack["stats"]["pos_n"] == target and 0 < pack["stats"]["pos_sum"] <= budget
         assert pack["budget"] == budget and pack["target"] == target
     assert torch.equal(state.halt.params[0], before) and state.halt.n_pruned() == 0
@@ -656,8 +770,9 @@ def test_calibration_only_loads_adam_fields_needed_for_exact_signed_selection(po
 
 
 @pytest.mark.parametrize(("seconds_per_cycle", "needs_challenger"), [(1350, False), (1750, True)])
+@pytest.mark.parametrize("method", ["block", "curvature"])
 def test_pace_does_not_interrupt_qualified_recipe_when_complete_cycles_meet_rate(
-    policy, tmp_path, monkeypatch, seconds_per_cycle, needs_challenger,
+    policy, tmp_path, monkeypatch, seconds_per_cycle, needs_challenger, method,
 ):
     dose = {"target": 219884, "budget": .016967, "risk_cap": .0000256}
     previous = {"bounded": True, "active": "block", "dose": dose, "comparison_complete": False}
@@ -668,5 +783,5 @@ def test_pace_does_not_interrupt_qualified_recipe_when_complete_cycles_meet_rate
     monkeypatch.setattr(policy, "recent", lambda *args: rows)
     # Only two indivisible acceptances fell inside the wall-clock hour.
     pace = {"on_pace": False, "required": 2_690_000, "net": 2_286_800}
-    proposal = policy.pace_challenger(tmp_path, rows[-1], pace, [])
+    proposal = policy.pace_challenger(tmp_path, rows[-1], pace, [], method)
     assert (proposal is not None) == needs_challenger

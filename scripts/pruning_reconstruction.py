@@ -29,10 +29,12 @@ def sample_inputs(module, data):
     return x[::max(1, len(x) // 256)][:256]
 
 
-def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, block, images, unobserved):
+def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, block, images, unobserved, curvature=False):
     state.pruner.budget_pos, state.pruner.budget_neg, state.pruner.max_count = budget, 0., target
-    edits, stats = select_edits(state, layout, target, risk_cap, block=block)
+    edits, stats = select_edits(state, layout, target, risk_cap, block=block, curvature=curvature)
     identity = {"source": str(parent), "target": target, "budget": budget, "risk_cap": risk_cap, "block": block}
+    if curvature:
+        identity["curvature"] = True
     payload = {**identity, "layout": {k: v.cpu() if block else tuple(x.cpu() for x in v) for k, v in layout.items()},
                "edits": {k: {field: x.cpu() for field, x in v.items()} for k, v in edits.items()}, "stats": stats}
     tmp = output.with_suffix(".partial")
@@ -44,7 +46,9 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
                                          "unobserved": unobserved, "initial_cut": stats})
 
 
-def prepare(parent, output, budget, target, risk_cap, *, block=False, also=None):
+def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=False, also=None):
+    if curvature and not block:
+        raise ValueError("Curvature ranking requires block reconstruction")
     started = time.monotonic()
     cfg = load(parent.parents[1] / "config.json")
     cfg.model.pretrained, cfg.model.head, cfg.device = False, None, "cuda:0"
@@ -101,7 +105,7 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, also=None)
     for p in state.model.parameters():
         p.grad = None
     layout = grams if block else {name: channel_pairs(g, widths[name]) for name, g in grams.items()}
-    options = {"block": block, "images": n, "unobserved": sorted(widths.keys() - layout.keys())}
+    options = {"block": block, "curvature": curvature, "images": n, "unobserved": sorted(widths.keys() - layout.keys())}
     # Publish the fallback first. A completed primary receipt means both packs were written.
     if also is not None:
         freeze_pack(state, layout, parent, *also, **options)
@@ -118,6 +122,7 @@ if __name__ == "__main__":
     parser.add_argument("--target", type=int, required=True)
     parser.add_argument("--risk-cap", type=float, required=True)
     parser.add_argument("--block", action="store_true", help="Fit all available survivors inside 64-input blocks")
+    parser.add_argument("--curvature", action="store_true", help="Rank block candidates by discounted Adam curvature")
     parser.add_argument("--also", nargs=4, metavar=("OUTPUT", "BUDGET", "TARGET", "RISK_CAP"),
                         help="Freeze another selection using exactly the same parent and training gradients")
     args = parser.parse_args()
@@ -127,4 +132,5 @@ if __name__ == "__main__":
         if Path(output).resolve() == args.output.resolve():
             parser.error("Choose different outputs for the two doses")
         also = Path(output), float(budget), int(target), float(risk_cap)
-    prepare(args.checkpoint.resolve(), args.output, args.budget, args.target, args.risk_cap, block=args.block, also=also)
+    prepare(args.checkpoint.resolve(), args.output, args.budget, args.target, args.risk_cap,
+            block=args.block, curvature=args.curvature, also=also)

@@ -23,12 +23,17 @@ def prune_hook(logger):
             options.update(optimizer=state.optimizer, adaptive_cut_target=state.cfg.prune.adaptive_cut_target)
         method = getattr(state.cfg.prune, "bounded_method", None)
         if method:
-            from ..pruning.reconstruction import apply_edits, select_edits
+            from ..pruning.reconstruction import (
+                BLOCK_METHODS,
+                apply_edits,
+                select_edits,
+            )
 
             if state.collector.steps <= 0:
                 raise ValueError("Bounded pruning requires fresh training gradients")
             edits, st = select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
-                                     state.cfg.prune.bounded_risk_cap, block=method == "block")
+                                     state.cfg.prune.bounded_risk_cap, block=method in BLOCK_METHODS,
+                                     curvature=method == "curvature")
             apply_edits(state, state.channel_pairs, edits, st, method)
             st.update(step=state.step, method=method)
             state.pruner.history.append(dict(st))

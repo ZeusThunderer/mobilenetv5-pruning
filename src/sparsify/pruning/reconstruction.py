@@ -8,6 +8,7 @@ from .adaptive import adaptive_masks
 from .block_reconstruction import fit_block_survivors
 
 BLOCK = 64
+BLOCK_METHODS = ("block", "curvature")
 
 
 def block_gram(samples):
@@ -47,11 +48,89 @@ def matrix(tensor):
     return tensor[:, :, 0, 0] if tensor.ndim == 4 else tensor
 
 
+def block_candidates(weights, live, gram):
+    """Reserve an adjustable survivor in each occupied input block."""
+    width = weights.shape[1]
+    diagonal = gram.diagonal(dim1=1, dim2=2).clamp_min(0)
+    importance = (weights.abs() * diagonal.sqrt().flatten()[:width]).masked_fill(~live, -torch.inf)
+    ranking = pad(importance, (0, -width % BLOCK), value=-torch.inf).reshape(len(weights), -1, BLOCK)
+    anchors = ranking.argmax(dim=-1)
+    blocks = torch.arange(ranking.shape[1], device=weights.device)
+    columns = (anchors + blocks * BLOCK).clamp_max(width - 1)
+    return live.scatter(1, columns, False), anchors, diagonal
+
+
+def select_curvature_edits(state, layout, target, risk_cap):
+    from .curvature_selection import ranked_signed_prefix
+
+    pruner, halt = state.pruner, state.halt
+    betas = {id(p): g["betas"][1] for g in state.optimizer.param_groups for p in g["params"]}
+    candidates = []
+    for i, item in enumerate(state.prunables):
+        if item.name not in layout or i in pruner.exclude:
+            continue
+        w, gram = matrix(item.param), layout[item.name]
+        live = matrix(halt.prunable(i)) & torch.isfinite(w) & (w != 0)
+        allowed, anchors, diagonal = block_candidates(w, live, gram)
+        adam = state.optimizer.state[item.param]
+        correction = 1 - betas[id(item.param)] ** float(adam["step"])
+        risk = w.abs() * (matrix(adam["exp_avg_sq"]) / correction).sqrt()
+        scores = w * matrix(state.collector.grads[i])
+        allowed &= torch.isfinite(scores) & (scores > pruner.noise_floor) & (risk <= risk_cap)
+        index = allowed.flatten().nonzero().flatten()
+        if not index.numel():
+            continue
+        row, col = index // w.shape[1], index % w.shape[1]
+        block, local = col // BLOCK, col % BLOCK
+        anchor = anchors[row, block]
+        widths = (w.shape[1] - torch.arange(len(gram), device=w.device) * BLOCK).clamp_max(BLOCK)
+        stabilized = diagonal + (.01 * diagonal.sum(dim=1) / widths).unsqueeze(1)
+        covariance = gram[block, local, anchor].square()
+        product = stabilized[block, local] * stabilized[block, anchor]
+        discount = (1 - covariance / product.clamp_min(1e-30)).clamp(.05, 1)
+        rms = risk[row, col]
+        candidates.append((item.name, w, index, scores[row, col], rms, rms.square() * discount))
+
+    count = min(target, pruner.max_count) if pruner.max_count is not None else target
+    stats = {"cut_target": count, "requested_cut_target": target, "budget_pos": pruner.budget_pos, "budget_neg": 0.,
+             "neg_n": 0, "neg_sum": 0., "neg_thr": None, "neg_rms_ceiling": None, "neg_available": 0,
+             "neg_target": count // 4, "neg_limit": "disabled", "pos_target": count,
+             "risk_cap": risk_cap, "noise_floor": pruner.noise_floor}
+    sizes = [c[2].numel() for c in candidates]
+    stats.update(pos_n=0, pos_sum=0., pos_thr=None, pos_rms_ceiling=None, pos_available=sum(sizes), pos_limit="pool")
+    if not candidates:
+        return {}, stats
+    score = torch.cat([c[3] for c in candidates])
+    penalty = torch.cat([c[5] for c in candidates])
+    chosen = ranked_signed_prefix(score, penalty, count, pruner.budget_pos).sort().values
+    if not chosen.numel():
+        return {}, {**stats, "pos_limit": "budget"}
+    offsets = torch.as_tensor(sizes, device=score.device).cumsum(0)
+    split = torch.searchsorted(chosen, offsets).diff(prepend=offsets.new_zeros(1)).tolist()
+    edits, offset, maximum_risk = {}, 0, 0.
+    for (name, w, index, scores, risk, _), group in zip(candidates, chosen.split(split), strict=True):
+        local = group - offset
+        offset += index.numel()
+        if local.numel():
+            ids = index[local]
+            edits[name] = {"index": ids, "value": w[ids // w.shape[1], ids % w.shape[1]], "wdw": scores[local]}
+            maximum_risk = max(maximum_risk, float(risk[local].max()))
+    n = chosen.numel()
+    limit = "target" if n == target else "count_cap" if n == count else "pool" if n == score.numel() else "budget"
+    stats.update(pos_n=n, pos_sum=float(score[chosen].sum(dtype=torch.float64)), pos_thr=float(score[chosen].max()),
+                 pos_rms_ceiling=maximum_risk, pos_limit=limit)
+    return edits, stats
+
+
 @torch.no_grad()
-def select_edits(state, layout, target, risk_cap, *, block=False):
+def select_edits(state, layout, target, risk_cap, *, block=False, curvature=False):
     pruner, halt = state.pruner, state.halt
     if pruner.budget_neg:
         raise ValueError("Reconstruction requires a positive-only signed budget")
+    if curvature:
+        if not block:
+            raise ValueError("Curvature ranking requires block activation statistics")
+        return select_curvature_edits(state, layout, target, risk_cap)
     allowed = {}
     betas = {id(p): g["betas"][1] for g in state.optimizer.param_groups for p in g["params"]}
     for i, item in enumerate(state.prunables):
@@ -59,16 +138,8 @@ def select_edits(state, layout, target, risk_cap, *, block=False):
             continue
         weights = matrix(item.param)
         if block:
-            gram = layout[item.name]
             live = matrix(halt.prunable(i)) & torch.isfinite(weights) & (weights != 0)
-            # Keep one adjustable survivor per occupied input block.
-            width = weights.shape[1]
-            pad_width = -width % BLOCK
-            diagonal = gram.diagonal(dim1=1, dim2=2).clamp_min(0).sqrt().flatten()[:width]
-            importance = (weights.abs() * diagonal).masked_fill(~live, -torch.inf)
-            reserve = pad(importance, (0, pad_width), value=-torch.inf).reshape(len(weights), -1, BLOCK)
-            anchors = reserve.argmax(dim=-1) + torch.arange(reserve.shape[1], device=weights.device) * BLOCK
-            keep = live.scatter(1, anchors.clamp_max(width - 1), False)
+            keep, _, _ = block_candidates(weights, live, layout[item.name])
             allowed[i] = keep.reshape(item.param.shape)
             continue
         partner, gain = layout[item.name]
@@ -105,8 +176,9 @@ def select_edits(state, layout, target, risk_cap, *, block=False):
 
 @torch.no_grad()
 def apply_edits(state, layout, edits, stats, method):
-    if method not in ("direct", "compensated", "block"):
+    if method not in ("direct", "compensated", *BLOCK_METHODS):
         raise ValueError("Unknown reconstruction method")
+    block_fit = method in BLOCK_METHODS
     pending, count, spent = [], 0, 0.
     by_name = {item.name: (i, item) for i, item in enumerate(state.prunables)}
     for name, edit in edits.items():
@@ -127,7 +199,7 @@ def apply_edits(state, layout, edits, stats, method):
             raise ValueError(f"Stale, protected or invalid reconstruction selection in {name}")
         count += index.numel()
         spent += float(score.sum(dtype=torch.float64))
-        if method == "block":
+        if block_fit:
             if index.unique().numel() != index.numel() or name not in layout:
                 raise ValueError(f"Duplicate or uncalibrated reconstruction selection in {name}")
             pending.append((w, mask, row, col, protect, layout[name]))
@@ -149,7 +221,7 @@ def apply_edits(state, layout, edits, stats, method):
             or not math.isclose(spent, stats["pos_sum"], rel_tol=1e-10, abs_tol=1e-15)):
         raise ValueError("Reconstruction selection differs from the verified signed dose")
     for w, mask, row, col, other, fitted in pending:
-        if method == "block":
+        if block_fit:
             rows, inverse = row.unique(return_inverse=True)
             weights = w[rows]
             victims = torch.zeros_like(weights, dtype=torch.bool)

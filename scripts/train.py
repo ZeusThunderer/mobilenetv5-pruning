@@ -169,7 +169,7 @@ def main() -> None:
         elif "protection_every" in parent_tracker:
             state.tracker["protection_every"] = inherited_interval
     if getattr(cfg.prune, "bounded_pack", None):
-        from sparsify.pruning.reconstruction import apply_initial
+        from sparsify.pruning.reconstruction import BLOCK_METHODS, apply_initial
 
         if (not init or not cfg.prune.enabled or not cfg.prune.fresh_window or cfg.init.damage
                 or getattr(cfg.init, "selection", None) or cfg.prune.budget_neg):
@@ -181,7 +181,9 @@ def main() -> None:
         pack = torch.load(cfg.prune.bounded_pack, map_location=state.device, weights_only=True)
         if (pack["source"], pack["target"], pack["budget"], pack["risk_cap"]) != (
             str(init.resolve()), cfg.prune.adaptive_cut_target, cfg.prune.budget_pos, cfg.prune.bounded_risk_cap
-        ) or pack.get("block", False) != (cfg.prune.bounded_method == "block"):
+        ) or (pack.get("block", False), pack.get("curvature", False)) != (
+            cfg.prune.bounded_method in BLOCK_METHODS, cfg.prune.bounded_method == "curvature"
+        ):
             raise ValueError("Reconstruction calibration belongs to a different parent or dose")
         state.channel_pairs = pack["layout"]
         apply_initial(state, state.channel_pairs, pack["edits"], pack["stats"], cfg.prune.bounded_method, digest,

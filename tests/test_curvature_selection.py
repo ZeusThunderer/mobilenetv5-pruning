@@ -1,0 +1,57 @@
+import pytest
+import torch
+
+from sparsify.pruning import curvature_selection
+
+
+def test_selects_lowest_curvature_when_budget_does_not_bind():
+    score = torch.tensor([1., 2., 1., 3.])
+    curvature = torch.tensor([3., 1., 2., 0.])
+    selected = curvature_selection.ranked_signed_prefix(score, curvature, target=2, budget=5.)
+    assert set(selected.tolist()) == {1, 3}
+
+
+def test_rank_tradeoff_improves_on_cheapest_prefix_without_undershooting_count():
+    score = torch.tensor([1., 2., 4., 6.])
+    curvature = torch.tensor([12., 5., 1., 0.])
+    selected = curvature_selection.ranked_signed_prefix(score, curvature, target=2, budget=6.)
+    assert set(selected.tolist()) == {1, 2}
+    assert score[selected].sum(dtype=torch.float64).item() == 6.
+
+
+def test_joint_budget_can_cover_more_than_equal_per_item_allowance():
+    score = torch.tensor([0.5, 1.5, 2.5, 2.625, 10.])
+    curvature = torch.tensor([2., 3., 1., 0., 0.])
+    selected = curvature_selection.ranked_signed_prefix(score, curvature, target=3, budget=6.)
+    assert set(selected.tolist()) == {0, 2, 3}
+    assert score[selected].sum(dtype=torch.float64).item() <= 6.
+
+
+def test_unaffordable_target_returns_exact_cheapest_prefix_in_fp64():
+    # The stored FP32 values sum exactly to the rounded budget in FP32, but
+    # their FP64 accumulation exceeds it by one unit of the smaller cost.
+    score = torch.tensor([1.0, 2**-24], dtype=torch.float32)
+    curvature = torch.tensor([0., 50.])
+    assert score.sum().item() == 1.
+    selected = curvature_selection.ranked_signed_prefix(score, curvature, target=2, budget=1.)
+    assert selected.tolist() == [1]
+
+
+def test_equal_curvature_prefers_cheaper_items_and_then_original_index():
+    score = torch.tensor([3., 1., 2., 1.])
+    selected = curvature_selection.ranked_signed_prefix(score, torch.zeros_like(score), target=2, budget=6.)
+    assert selected.tolist() == [1, 3]
+
+
+@pytest.mark.parametrize(("scores", "target", "budget"), [([], 5, 3.), ([1.], 0, 3.), ([1.], 1, 0.)])
+def test_empty_selection(scores, target, budget):
+    score = torch.tensor(scores)
+    selected = curvature_selection.ranked_signed_prefix(score, torch.zeros_like(score), target, budget)
+    assert selected.shape == (0,)
+    assert selected.dtype == torch.long
+
+
+@pytest.mark.parametrize(("scores", "curvatures"), [([0.], [1.]), ([1.], [-1.]), ([1.], [float("inf")])])
+def test_rejects_invalid_candidate_values(scores, curvatures):
+    with pytest.raises(ValueError):
+        curvature_selection.ranked_signed_prefix(torch.tensor(scores), torch.tensor(curvatures), 1, 2.)

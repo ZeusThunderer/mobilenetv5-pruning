@@ -35,6 +35,8 @@ from pruning_deadline import (
 from pruning_pilot import holdout
 from pruning_profile_study import matched_window
 
+from sparsify.pruning.reconstruction import BLOCK_METHODS
+
 METHODS = ("direct", "compensated")
 COMPARE_SECONDS = 7200
 PACE_TRIAL_SECONDS = 3000
@@ -216,11 +218,11 @@ def measured_history(root, state, failures):
     return winner
 
 
-def pace_challenger(root, state, pace, failures):
+def pace_challenger(root, state, pace, failures, method="block"):
     """Propose a pace-sized trial, bracketed by this recipe's recent measured failures."""
     previous = state["deadline_policy"]
     incumbent = previous["dose"]
-    if pace["on_pace"] or state["cycle"] - previous.get("pace_trial_failed_cycle", -100) < 2:
+    if pace["on_pace"] or any(f["method"] == method and f.get("cycle", 0) > state["cycle"] - 2 for f in failures):
         return None
     rows = recent(root, state["cycle"], 8)
     regular = [r for r in rows if r.get("deadline_policy", {}).get("bounded")
@@ -242,7 +244,7 @@ def pace_challenger(root, state, pace, failures):
     # Eight cuts with 35% defrost. Allow for one qualification per four cycles.
     requested = math.ceil(pace["required"] * (seconds + 300) / (3600 * 8 * .65))
     count = min(830640, max(requested, math.ceil(incumbent["target"] * 1.25)))
-    limit = min((realized_limits(f)["target"] for f in failures if f["method"] == "block"
+    limit = min((realized_limits(f)["target"] for f in failures if f["method"] == method
                  and f.get("cycle", 0) >= state["cycle"] - 6), default=None)
     if limit is not None and count >= limit:
         count = math.isqrt(incumbent["target"] * limit)
@@ -276,11 +278,15 @@ def cycle_plan(root, work, state, settings, compute):
         compare = previous.get("needs_comparison", False) or (pace["stalled"] or alarm > checked) and now - checked >= 3600
         if settings.get("pace_driven_pruning"):
             compare, candidates = False, [previous["active"]]
-            proposal = pace_challenger(root, state, pace, failures)
+            qualified_method = previous["active"] if previous["active"] in BLOCK_METHODS else "block"
+            method = settings.get("pace_challenger_method", qualified_method)
+            if method not in BLOCK_METHODS:
+                raise ValueError(f"Unknown pace challenger method {method}")
+            proposal = pace_challenger(root, state, pace, failures, method)
             if proposal:
                 challenger, minimum = proposal
                 pace_trial = {**minimum, "incumbent": {"dose": dose, "method": previous["active"]}}
-                dose, compare, candidates = challenger, True, ["block"]
+                dose, compare, candidates = challenger, True, [method]
         elif previous["wins"] >= 2 and not pace["on_pace"]:
             realized = realized_limits({"dose": dose, "measured": measured})
             larger = {"target": min(830640, math.ceil(realized["target"] * 1.25)),
@@ -302,12 +308,14 @@ def cycle_plan(root, work, state, settings, compute):
     return plan
 
 
-def prepare_pack(root, directory, source, dose, compute, time_left, *, block=False, also=None):
+def prepare_pack(root, directory, source, dose, compute, time_left, *, block=False, curvature=False, also=None):
     path = directory / "calibration.pt"
     receipt = path.with_suffix(".json")
     if not receipt.exists():
         check_launch(root, compute, 0)
         options = ("--block",) if block else ()
+        if curvature:
+            options += ("--curvature",)
         if also:
             reserve_dir, reserve = also
             reserve_path = reserve_dir / "calibration.pt"
@@ -318,6 +326,7 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
                    dose["budget"], "--target", dose["target"], "--risk-cap", dose["risk_cap"], *options, timeout=time_left())
     data = read(receipt)
     if (not path.is_file() or data["source"] != source or data.get("block", False) != block
+            or data.get("curvature", False) != curvature
             or any(data[k] != v for k, v in dose.items())):
         raise ValueError("Frozen reconstruction inputs do not match this branch")
     if data["initial_cut"]["pos_n"] <= 0 or data["initial_cut"]["pos_sum"] <= 0:
@@ -444,7 +453,7 @@ def run_cycle(root, work, state, settings, compute):
             return True
         return False
 
-    def run_round(label, pack_label, paired, *, monitor=False, promoting=False):
+    def run_round(label, pack_label, paired, *, monitor=False, promoting=False, retaining=False):
         if not methods:
             return []
         directory = work / f"bounded_{pack_label}"
@@ -457,14 +466,14 @@ def run_cycle(root, work, state, settings, compute):
                 raise PaceInterrupt("Hourly pace alarm at training boundary")
             token = PACE_INTERRUPT.set(check_alarm if monitor else None)
             try:
-                if method == "block":
+                if method in BLOCK_METHODS:
                     # The ordinary method and block fitting use different packs, even if a
                     # restart changes which methods remain eligible at this same dose.
-                    block_dir = directory if legacy_block else directory / "block"
+                    block_dir = directory if method == "block" and legacy_block else directory / method
                     block_dir.mkdir(exist_ok=True)
-                    options = {}
+                    options = {"curvature": True} if method == "curvature" else {}
                     if promoting and trial["incumbent"]["method"] == method:
-                        options["also"] = (work / "bounded_incumbent" / "block", trial["incumbent"]["dose"])
+                        options["also"] = (work / "bounded_incumbent" / method, trial["incumbent"]["dose"])
                     shared = prepare_pack(root, block_dir, state["checkpoint"], dose, compute, time_left,
                                           block=True, **options)
                 else:
@@ -480,12 +489,17 @@ def run_cycle(root, work, state, settings, compute):
             costs[arm["run"]] = arm["seconds"]
             faster = not promoting or (arm["net"] >= trial.get("minimum_net", 0)
                                        and arm["net"] * 3600 / max(.001, arm["seconds"]) >= trial.get("minimum_arm_rate", 0))
-            if arm["checkpoint"] and faster and (not paired or qualify(root, work, state, settings, compute, arm, time_left)):
+            full = not retaining or all(cut["pos_n"] == dose["target"] for cut in arm["cuts"])
+            if (arm["checkpoint"] and faster and full
+                    and (not paired or qualify(root, work, state, settings, compute, arm, time_left))):
                 winners.append(arm)
             else:
+                reason = "holdout"
+                if arm["checkpoint"]:
+                    reason = "throughput" if not faster else "underfill" if not full else reason
                 failures.append({"method": method, "dose": dose, "live": state["live_weights"], "run": arm["run"],
                                  "cycle": state["cycle"] + 1,
-                                 "reason": "throughput" if arm["checkpoint"] and not faster else "holdout",
+                                 "reason": reason,
                                  "measured": cut_measurements(arm["cuts"], dose)})
                 misses.extend(arm["cuts"])
             completed.append((method, dose))
@@ -496,6 +510,37 @@ def run_cycle(root, work, state, settings, compute):
         # A failed attempt can include an experimental, higher RMS cap. Only a passing tier can become the fallback.
         smaller["risk_cap"] = min(smaller["risk_cap"], previous.get("dose", dose)["risk_cap"])
         return smaller
+
+    def recover_qualified_dose(incumbent, misses):
+        nonlocal dose, methods, compare
+        compare = True
+        alternatives = tuple(method for method in BLOCK_METHODS if method != incumbent)
+        methods = eligible_methods(dose, failures, alternatives)
+        if methods:
+            identity = {"source": state["checkpoint"], "dose": dose, "method": methods[0]}
+            rejection = work / "bounded_rescue_rejection.json"
+            if rejection.is_file():
+                saved = read(rejection)
+                if any(saved.get(key) != value for key, value in identity.items()):
+                    raise ValueError("Saved same-dose rescue belongs to a different candidate")
+            else:
+                try:
+                    run_round("rescue", "rescue", True, retaining=True)
+                except (QualityStop, subprocess.CalledProcessError) as exc:
+                    if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+                        raise
+                    reason = (f"Same-dose rescue process exited with status {exc.returncode}"
+                              if isinstance(exc, subprocess.CalledProcessError) else str(exc))
+                    saved = {**identity, "reason": reason}
+                    record(rejection, saved)
+                else:
+                    saved = None
+            if saved:
+                failures.append({**saved, "live": state["live_weights"], "cycle": state["cycle"] + 1})
+        if not winners and misses:
+            dose = reduced(misses)
+            methods = [incumbent]
+            run_round("smaller", "smaller", True)
 
     if not compare and not transition.exists():
         try:
@@ -509,6 +554,7 @@ def run_cycle(root, work, state, settings, compute):
 
     first_label, first_pack = "base", "base"
     prior_misses = []
+    same_dose_recovery = False
     if transition.exists():
         recovery = read(transition)
         if recovery["source"] != state["checkpoint"]:
@@ -520,6 +566,8 @@ def run_cycle(root, work, state, settings, compute):
             first_label, first_pack = "smaller", "smaller"
         elif recovery["cause"] != "regular_quality":
             first_label = "alarm"
+        else:
+            same_dose_recovery = plan.get("pace_driven") and previous.get("active") in BLOCK_METHODS and bool(prior_misses)
         if "arm_seconds" in recovery:
             costs.update(recovery["arm_seconds"])
         else:
@@ -529,7 +577,7 @@ def run_cycle(root, work, state, settings, compute):
                 if (arm["source"], arm["mode"]) != (state["checkpoint"], previous["active"]):
                     raise ValueError("Saved regular arm belongs to a different parent or method")
                 costs[arm["run"]] = arm["seconds"]
-        choices = (*METHODS, "block") if previous.get("active") == "block" else METHODS
+        choices = (*METHODS, previous["active"]) if previous.get("active") in BLOCK_METHODS else METHODS
         compare, methods = True, eligible_methods(dose, failures, choices)
         winners.clear()
         completed.clear()
@@ -556,7 +604,7 @@ def run_cycle(root, work, state, settings, compute):
                 limit_seconds = COMPARE_SECONDS
                 if not winners:
                     if trial_error:
-                        failures.append({"method": "block", "dose": dose, "live": state["live_weights"],
+                        failures.append({"method": methods[0], "dose": dose, "live": state["live_weights"],
                                          "cycle": state["cycle"] + 1, "reason": trial_error})
                     record(trial_rejection, {**identity, "failures": failures, "arm_seconds": costs,
                                              "reason": trial_error or failures[-1]["reason"]})
@@ -566,14 +614,19 @@ def run_cycle(root, work, state, settings, compute):
                 compare = False
                 misses = run_round("incumbent", "incumbent", False)
                 if not winners and misses:
-                    dose = reduced(misses)
-                    compare, methods = True, [incumbent["method"]]
-                    run_round("smaller", "smaller", True)
+                    if incumbent["method"] in BLOCK_METHODS:
+                        recover_qualified_dose(incumbent["method"], misses)
+                    else:
+                        dose = reduced(misses)
+                        compare, methods = True, [incumbent["method"]]
+                        run_round("smaller", "smaller", True)
+        elif same_dose_recovery:
+            recover_qualified_dose(previous["active"], prior_misses)
         elif compare:
             misses = prior_misses + run_round(first_label, first_pack, True)
             if not winners and first_label != "smaller" and misses:
                 dose = reduced(misses)
-                choices = (*METHODS, "block") if previous.get("active") == "block" else METHODS
+                choices = (*METHODS, previous["active"]) if previous.get("active") in BLOCK_METHODS else METHODS
                 methods = eligible_methods(dose, failures, choices)
                 run_round("smaller", "smaller", True)
     except TrialTimeLimit as exc:
