@@ -15,13 +15,25 @@ import torch
 from ..oscache import drop_page_cache
 
 COMPONENTS = ("model", "optimizer", "scheduler", "collector", "halt", "pruner", "defroster", "exchange", "scaler")
+NEXT_BRANCH_COMPONENTS = frozenset(("model", "optimizer", "halt"))
+CHECKPOINT_CACHE_MIN_AVAILABLE_KIB = 6 * 2**20
 
 
 def _obj(state, name):
     return getattr(state, name, None)
 
 
-def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3) -> Path:
+def enough_memory_for_parent_pages() -> bool:
+    # One MobileNetV5 parent uses about 3.9 GiB for these three file-backed components.
+    try:
+        with Path("/proc/meminfo").open() as meminfo:
+            available = next((line.split()[1] for line in meminfo if line.startswith("MemAvailable:")), "0")
+        return int(available) >= CHECKPOINT_CACHE_MIN_AVAILABLE_KIB
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, cache_for_next_branch=False) -> Path:
     ck = Path(run_dir) / "ckpt"
     ck.mkdir(parents=True, exist_ok=True)
     name = f"step_{state.step:08d}" + (f"_{tag}" if tag else "")
@@ -29,11 +41,17 @@ def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3) -> Pa
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir()
     t0 = time.time()
+    reusable = NEXT_BRANCH_COMPONENTS if cache_for_next_branch and enough_memory_for_parent_pages() else ()
     for c in COMPONENTS:
         obj = _obj(state, c)
         if obj is not None:
-            torch.save(obj.state_dict(), tmp / f"{c}.pt")
-            drop_page_cache(tmp / f"{c}.pt", sync=True)  # durable before the rename; 5 GB out of WSL RAM
+            file = tmp / f"{c}.pt"
+            torch.save(obj.state_dict(), file)
+            if c in reusable:
+                with file.open("rb") as handle:
+                    os.fsync(handle.fileno())
+            else:
+                drop_page_cache(file, sync=True)
     meta = {"step": state.step, "removed_since_defrost": state.removed_since_defrost, "tag": tag,
             "tracker": getattr(state, "tracker", None), "time": time.strftime("%Y-%m-%d %H:%M:%S")}
     (tmp / "meta.json").write_text(json.dumps(meta, indent=2))
@@ -103,6 +121,9 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
         raise ValueError(f"FP16 resume requires saved scaler state: {path}")
     # Transfer from mapped CPU storages so the smaller FP16 device doesn't hold duplicate component copies.
     device = "cpu" if fp16 else state.device
+    # Standalone calibration and its trainer both read this parent. The full training restore
+    # releases these pages, and the OS can reclaim them under memory pressure in the meantime.
+    reusable = NEXT_BRANCH_COMPONENTS if adam_second_moments_only and enough_memory_for_parent_pages() else ()
     for c in COMPONENTS:
         obj, f = _obj(state, c), path / f"{c}.pt"
         if c == "collector" and obj is not None and fresh_gradients:
@@ -119,7 +140,8 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
             obj.load_state_dict(data)
         else:
             obj.load_state_dict(torch.load(f, map_location=device, weights_only=False, mmap=fp16))
-        drop_page_cache(f)
+        if c not in reusable:
+            drop_page_cache(f)
     meta = json.loads((path / "meta.json").read_text())
     state.step = meta["step"]
     state.removed_since_defrost = meta["removed_since_defrost"]

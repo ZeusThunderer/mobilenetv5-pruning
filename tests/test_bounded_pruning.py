@@ -1036,6 +1036,43 @@ def test_calibration_only_loads_adam_fields_needed_for_exact_signed_selection(po
         assert torch.equal(value, trimmed_edits["0.weight"][key])
 
 
+@pytest.mark.parametrize("has_headroom", [True, False])
+def test_parent_page_reuse_keeps_durability_and_expires_on_full_load(tmp_path, monkeypatch, has_headroom):
+    from sparsify.train import checkpoint
+
+    state = tiny_state()
+    state.device = torch.device("cpu")
+    evicted, synced = set(), set()
+    fsync = checkpoint.os.fsync
+
+    def track_sync(fd):
+        synced.add(Path(checkpoint.os.readlink(f"/proc/self/fd/{fd}")).stem)
+        fsync(fd)
+
+    def track_evict(path, sync=False):
+        evicted.add(path.stem)
+        if sync:
+            with path.open("rb") as file:
+                track_sync(file.fileno())
+
+    monkeypatch.setattr(checkpoint, "enough_memory_for_parent_pages", lambda: has_headroom)
+    monkeypatch.setattr(checkpoint.os, "fsync", track_sync)
+    monkeypatch.setattr(checkpoint, "drop_page_cache", track_evict)
+    saved = checkpoint.save(state, tmp_path, cache_for_next_branch=True)
+    names = {path.stem for path in saved.glob("*.pt")}
+    reused = {"model", "optimizer", "halt"} if has_headroom else set()
+    assert synced == names
+    assert evicted == names - reused
+
+    for partial in (True, False):
+        evicted.clear()
+        branch = tiny_state()
+        branch.device = state.device
+        checkpoint.load(branch, saved, branch=True, fresh_gradients=True, adam_second_moments_only=partial)
+        assert evicted == names - {"collector"} - (reused if partial else set())
+        assert torch.equal(branch.halt.params[0], state.halt.params[0])
+
+
 @pytest.mark.parametrize("fails", [False, True])
 def test_loaded_calibration_restores_the_fresh_training_state(policy, tmp_path, monkeypatch, fails):
     import random

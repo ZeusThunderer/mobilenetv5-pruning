@@ -312,6 +312,15 @@ deadline pace. A trial must verify every cut and pass calendar throughput, absol
 holdout, and paired fixed-mask checks before the controller adopts it. The current GPU
 has yet to qualify this change.
 
+Cycle 380's standalone calibration used 44.7 seconds to build and restore its parent.
+The following full training restore alone took 38.0 seconds. A read of the same 64 MiB from
+the cycle-379 model took 1.00 seconds cold and 0.26 seconds on immediate reuse. The bounded
+trainer now fsyncs each component and retains reclaimable model, optimizer and mask pages
+after a recovery pass when Linux reports at least 6 GiB available. Standalone calibration
+also retains these pages until the full trainer restores the parent. Low available memory
+preserves immediate eviction. Checkpoint contents and the quality gates are unchanged.
+Full-cycle savings remain to be measured.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
