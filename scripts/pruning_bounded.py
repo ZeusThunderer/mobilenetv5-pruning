@@ -3035,6 +3035,7 @@ def run_row_capped_split(root, work, state, settings, compute, cycle_clock, requ
             ]
         if refresh:
             recipe["refresh_reconstruction"] = True
+            recipe["stop_infeasible_recovery"] = True
         if adaptive and (refresh or not signed_strength):
             pack = prepare_pack(root, Path(request["frozen_row_pack"]), anchor["checkpoint"], request["dose"], compute,
                                 lambda: 0., block=True, curvature=True, pruning_config=pruning_config,

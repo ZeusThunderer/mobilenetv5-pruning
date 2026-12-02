@@ -135,18 +135,22 @@ class RecoveryGate:
             raise ValueError("Dynamic recovery evaluation exceeds the grace step limit")
         if self.passes(results, start, step, every):
             return {"offset": offset, "status": "passed", "censored": False}
-        if self.paired_holdout is not None and self._absolute_passes(results, start, step, every):
-            stopped = offset >= self.max_steps
-            return {"offset": offset, "status": "ceiling" if stopped else "continue", "censored": stopped,
-                    "paired_holdout_passed": False}
         end = start + self.trend_offset + self.max_steps
         if self.stop_infeasible and end - 2 * every <= step < end:
             # Every remaining three-sample window contains these observed steps.
+            reference = {row["step"]: row for row in self.paired_holdout or ()}
             for sample in range(end - 2 * every, step + 1, every):
                 row = results.get(sample)
                 if row is not None and (not math.isfinite(row["loss"]) or row["loss"] > RAW_LOSS_LIMIT
                                         or not math.isfinite(row["top1"]) or row["top1"] < self.min_top1):
                     return {"offset": offset, "status": "trend_stop", "censored": False, "infeasible_step": sample}
+                if row is not None and sample in reference and not paired_holdout_passes(row, reference[sample]):
+                    return {"offset": offset, "status": "trend_stop", "censored": False, "infeasible_step": sample,
+                            "paired_holdout_passed": False}
+        if self.paired_holdout is not None and self._absolute_passes(results, start, step, every):
+            stopped = offset >= self.max_steps
+            return {"offset": offset, "status": "ceiling" if stopped else "continue", "censored": stopped,
+                    "paired_holdout_passed": False}
         if offset < max(RECOVERY_LOOKAHEAD, self.min_steps - self.trend_offset):
             return None
         steps = range(step - 4 * every, step + every, every)

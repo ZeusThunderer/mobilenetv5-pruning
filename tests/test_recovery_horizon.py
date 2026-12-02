@@ -62,6 +62,19 @@ def test_absolute_pass_keeps_training_until_the_frozen_paired_window_also_passes
     }
 
 
+def test_paired_failure_stops_when_it_appears_in_every_remaining_window():
+    start = 170000
+    current = curve([.68] * 6, start=start)
+    reference = [{"step": step, "loss": .67 if step in {start + 500, start + 750} else .678, "top1": .839}
+                 for step in range(start + 500, start + 1251, 250)]
+    gate = RecoveryGate(1000, .69, .835, max_steps=1250, paired_holdout=reference, stop_infeasible=True)
+    assert gate.decision(current, start, start + 500, 250) is None
+    assert gate.decision(current, start, start + 750, 250) == {
+        "offset": 750, "status": "trend_stop", "censored": False,
+        "infeasible_step": start + 750, "paired_holdout_passed": False,
+    }
+
+
 @pytest.mark.parametrize(("loss", "top1"), [(.701, .84), (.689, .834)])
 def test_fixed_ceiling_stops_only_when_a_bad_sample_cannot_age_out(loss, top1):
     start = 170000
