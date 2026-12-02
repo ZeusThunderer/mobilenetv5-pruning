@@ -13,6 +13,7 @@ from fast_pruning import (
     PROFILE_OFFSETS,
     ComputeStop,
     QualityStop,
+    acceptable,
     check_launch,
     compression,
     profile_lr,
@@ -20,6 +21,7 @@ from fast_pruning import (
     train,
 )
 from pruning_campaign import (
+    BOUNDED_SCHEDULE,
     PACE_INTERRUPT,
     PaceInterrupt,
     TrainingInputsError,
@@ -38,7 +40,7 @@ from pruning_deadline import (
     recent,
     rollout_progress,
 )
-from pruning_pilot import holdout
+from pruning_pilot import complete_checkpoint, holdout
 from pruning_profile_study import matched_window
 
 from sparsify.pruning.curvature_selection import budget_with_carry
@@ -704,6 +706,37 @@ def qualify(root, work, state, settings, compute, arm, time_left):
     return passed
 
 
+def saved_early_endpoint(root, work, state, settings, method, dose, cadence):
+    """Use a complete same-dose endpoint after the incumbent misses its quality gate."""
+    prior = work / f"bounded_pace_early_{method}/arm.json"
+    current = work / f"bounded_incumbent_{method}/arm.json"
+    if not prior.is_file() or not current.is_file():
+        return None
+    arm, failure = read(prior), read(current)
+    identity = {"source": state["checkpoint"], "mode": method, "budget_per_cut": dose["budget"], "target": dose["target"]}
+    cut = arm.get("bounded_cut") or {}
+    interval = BOUNDED_SCHEDULE[cadence][0]
+    expected_steps = [state["step"] + i * interval for i in range(cadence)]
+    if (failure.get("checkpoint") or not arm.get("checkpoint") or arm.get("recovery_profile") != "early"
+            or any(row.get(k) != v for row in (arm, failure) for k, v in identity.items())
+            or [c.get("step") for c in arm.get("cuts", [])] != expected_steps
+            or not all(c["pos_n"] > 0 for c in arm["cuts"])
+            or not cut.get("sha256") or cut != failure.get("bounded_cut")
+            or arm.get("net", 0) <= 0 or arm.get("seconds", 0) <= 0):
+        return None
+    run = root / arm["run"]
+    try:
+        endpoint = complete_checkpoint(run, arm["step"]).resolve()
+        if (endpoint != Path(arm["checkpoint"]).resolve()
+                or not all((endpoint / f"{name}.pt").stat().st_size
+                           for name in ("model", "optimizer", "scheduler", "collector", "halt", "pruner", "defroster"))
+                or not acceptable(run, arm["step"], settings["max_loss"], settings["min_top1"])):
+            return None
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return arm
+
+
 def run_cycle(root, work, state, settings, compute):
     effective = work / "bounded_settings.json"
     if effective.exists():
@@ -1057,6 +1090,25 @@ def run_cycle(root, work, state, settings, compute):
                 dose, methods = smaller, [incumbent]
                 run_round("smaller", "smaller", True)
 
+    def try_saved_early(incumbent):
+        nonlocal reserve_seconds
+        if profile_trial != "early" or read(trial_rejection)["reason"] != "throughput":
+            return
+        arm = saved_early_endpoint(root, work, state, settings, incumbent, dose, cadence)
+        if arm is None or time_left() < 2 * arm["seconds"]:
+            return
+        recipe = {**settings, "cut_cadence": cadence, "defrost_ratio": defrost_ratio, "recovery_profile": "early"}
+        reserve_seconds = min(EARLY_RESERVE_SECONDS, arm["seconds"])
+        try:
+            if qualify(root, work, state, recipe, compute, arm, time_left):
+                winners.append({**arm, "recovery_profile": settings["recovery_profile"],
+                                "gradient_cap": settings.get("bounded_grad_clip"), "defrost_ratio": defrost_ratio,
+                                "loaded_calibration": False, "budget_carry": carry_budget, "used_saved_early": True})
+        except TrialTimeLimit:
+            pass
+        finally:
+            reserve_seconds = 0
+
     if not compare and not transition.exists() and plan.get("loaded_trial"):
         request = plan["loaded_trial"]
         rejected = work / "bounded_loaded_trial_rejection.json"
@@ -1191,6 +1243,8 @@ def run_cycle(root, work, state, settings, compute):
                 pack_label = "base" if shared_trial_pack else "incumbent"
                 misses = run_round("incumbent", pack_label, False)
                 if not winners and misses:
+                    try_saved_early(incumbent["method"])
+                if not winners and misses:
                     if incumbent["method"] in BLOCK_METHODS:
                         recover_qualified_dose(incumbent["method"], misses, "incumbent", pack_label)
                     else:
@@ -1230,6 +1284,8 @@ def run_cycle(root, work, state, settings, compute):
               "comparison_rates_including_shared_cost": rates}
     if "recovery_profile" in plan:
         policy["recovery_profile"] = chosen["recovery_profile"]
+    if chosen.get("used_saved_early"):
+        policy["used_saved_early"] = chosen["run"]
     if chosen["loaded_calibration"]:
         policy["loaded_calibration_qualified"] = {**plan["loaded_trial"], "run": chosen["run"],
                                                   "seconds": chosen["seconds"], "net": chosen["net"]}

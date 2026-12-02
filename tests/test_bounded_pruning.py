@@ -1631,7 +1631,8 @@ def test_after_a_late_cycle_an_on_pace_routine_pass_holds_its_dose(policy, tmp_p
     assert policy.pace_challenger(tmp_path, rows[-1], {"on_pace": False, "required": 2.7e6}, [], "curvature") is None
 
 
-@pytest.mark.parametrize("outcome", ["accepted", "small_underfill", "too_slow", "low_net", "paired_miss", "restart", "failed_baseline"])
+@pytest.mark.parametrize("outcome", ["accepted", "small_underfill", "too_slow", "low_net", "paired_miss", "restart",
+                                     "failed_baseline", "saved_endpoint", "saved_endpoint_misses_pair"])
 def test_earlier_lr_pace_trial_reuses_the_incumbents_dose_and_frozen_pack(policy, tmp_path, monkeypatch, outcome):
     meter = importlib.import_module("pruning_compute")
     now = time.time()
@@ -1642,6 +1643,8 @@ def test_earlier_lr_pace_trial_reuses_the_incumbents_dose_and_frozen_pack(policy
                                  "last_comparison": now, "comparison_complete": False, "failures": []}}
     settings = {"mode": "moving", "recovery_profile": "baseline", "pace_driven_pruning": True,
                 "max_loss": .69, "min_top1": .835}
+    has_saved_endpoint = outcome.startswith("saved_endpoint")
+    rescue_method = outcome in {"failed_baseline", "saved_endpoint_misses_pair"}
     trial = {"recovery_profile": "early", "minimum_net": 1130000, "minimum_arm_rate": 2.7e6,
              "reference_cycles": [378, 379], "incumbent": {"method": "curvature", "dose": dose}}
     plan = {"cycle": 380, "source": parent, "wall_start": now - (1700 if outcome == "too_slow" else 1200),
@@ -1663,7 +1666,7 @@ def test_earlier_lr_pace_trial_reuses_the_incumbents_dose_and_frozen_pack(policy
     def arm(root, work, state, recipe, compute, label, method, budget, target, *, bounded_cut, timeout):
         profile = recipe["recovery_profile"]
         calls.append(profile)
-        assert recipe["cut_cadence"] == 8 and (method == "curvature" or outcome == "failed_baseline" and method == "block")
+        assert recipe["cut_cadence"] == 8 and (method == "curvature" or rescue_method and method == "block")
         assert [budget, target, bounded_cut["risk_cap"]] == [dose["budget"], dose["target"], dose["risk_cap"]]
         assert (method != "curvature" or Path(bounded_cut["pack"]) == preparations[0]) and bounded_cut["sha256"] == "test"
         if outcome == "restart" and profile == "baseline" and calls.count("baseline") == 1:
@@ -1675,8 +1678,22 @@ def test_earlier_lr_pace_trial_reuses_the_incumbents_dose_and_frozen_pack(policy
             net = 1141925 if outcome == "small_underfill" else 1078400
         result = {"run": label, "mode": method, "net": net, "seconds": 1000., "cuts": cuts,
                   "checkpoint": "winner", "finished_at": now}
-        if outcome == "failed_baseline" and profile == "baseline" and method == "curvature":
-            result.update(source=parent, reason="integrated_plateau", checkpoint=None, step=3250, bounded_cut=bounded_cut)
+        if has_saved_endpoint and profile == "early":
+            for i, cut in enumerate(cuts):
+                cut["step"] = 132 * i
+            endpoint = root / label / "ckpt" / "step_00002500"
+            endpoint.mkdir(parents=True)
+            for name in ("model", "optimizer", "scheduler", "collector", "halt", "pruner", "defroster"):
+                (endpoint / f"{name}.pt").write_bytes(b"complete fixture")
+            (endpoint / "meta.json").write_text('{"step": 2500}')
+            result.update(source=parent, budget_per_cut=budget, target=target, recovery_profile="early",
+                          checkpoint=str(endpoint), net=1102679, step=2500, bounded_cut=bounded_cut)
+            receipt = work / f"{label}/arm.json"
+            receipt.parent.mkdir(exist_ok=True)
+            policy.record(receipt, result)
+        if (has_saved_endpoint or rescue_method) and profile == "baseline" and method == "curvature":
+            result.update(source=parent, reason="integrated_plateau", checkpoint=None, step=3250,
+                          budget_per_cut=budget, target=target, bounded_cut=bounded_cut)
             directory = root / label
             directory.mkdir()
             events = [{"kind": "prune", "step": 0, "first_mask_sha256": "test", "method": method}]
@@ -1689,27 +1706,30 @@ def test_earlier_lr_pace_trial_reuses_the_incumbents_dose_and_frozen_pack(policy
 
     def qualify(root, work, state, recipe, compute, candidate, left):
         matched.append(recipe["recovery_profile"])
-        return outcome in {"accepted", "small_underfill"} or candidate["mode"] == "block"
+        return outcome in {"accepted", "small_underfill", "saved_endpoint"} or candidate["mode"] == "block"
 
     monkeypatch.setattr(policy, "prepare_pack", pack)
     monkeypatch.setattr(policy, "cut_arm", arm)
     monkeypatch.setattr(policy, "qualify", qualify)
+    if has_saved_endpoint:
+        monkeypatch.setattr(policy, "acceptable", lambda *args: True)
     with meter.ComputeBudget(tmp_path / "ledger.json", 10000, deadline=now+48*3600) as compute:
         if outcome == "restart":
             with pytest.raises(InterruptedError, match="restart during the baseline"):
                 policy.run_cycle(tmp_path, tmp_path, state, settings, compute)
         result = policy.run_cycle(tmp_path, tmp_path, state, settings, compute)
-    assert result["dose"] == dose and len(set(preparations)) == (2 if outcome == "failed_baseline" else 1)
+    assert result["dose"] == dose and len(set(preparations)) == (2 if rescue_method else 1)
     matching = {"accepted", "small_underfill", "paired_miss", "restart", "failed_baseline"}
-    assert matched == (["early"] if outcome in matching else []) + (["baseline"] if outcome == "failed_baseline" else [])
+    assert matched == (["early"] if outcome in matching or has_saved_endpoint else []) + (["baseline"] if rescue_method else [])
     if outcome in {"accepted", "small_underfill"}:
         assert calls == ["early"] and result["recovery_profile"] == "early"
         assert result["recovery_profile_changed_cycle"] == 380 and "early_profile_failed" not in result
     else:
-        assert calls == ["early", "baseline"] + (["baseline"] if outcome in {"restart", "failed_baseline"} else [])
+        assert calls == ["early", "baseline"] + (["baseline"] if outcome == "restart" or rescue_method else [])
         assert result["recovery_profile"] == "baseline"
-        assert bool(result["failures"]) == (outcome == "failed_baseline")
+        assert bool(result["failures"]) == (rescue_method or outcome == "saved_endpoint")
         assert result["early_profile_failed"] == {"method": "curvature", "cadence": 8, "live_weights": state["live_weights"]}
+        assert ("used_saved_early" in result) == (outcome == "saved_endpoint")
 
 
 @pytest.mark.parametrize("outcome", ["accepted", "resumed_arm", "underfill", "first_cut", "paired_miss", "slow", "restart"])

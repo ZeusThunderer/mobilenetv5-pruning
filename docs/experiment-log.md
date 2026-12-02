@@ -336,6 +336,13 @@ the original 35% defrost recipe runs from the same pack and dose. If a qualified
 later fails recovery, the controller retries 35% at the same gross dose before lowering the
 count. GPU qualification is pending.
 
+If the baseline in an earlier-LR comparison fails absolute quality, the controller can
+reconsider an existing earlier-LR endpoint that passed absolute quality and was rejected
+for throughput. It verifies the complete checkpoint, identical dose and initial mask,
+and the full cut schedule. It runs the matched fixed-mask control once within the existing
+time limit. Acceptance adds those removals at that endpoint and preserves the baseline
+schedule for future cycles.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
