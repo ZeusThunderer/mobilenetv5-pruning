@@ -529,7 +529,7 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
     cadence = previous.get("cut_cadence", CADENCE)
     defrost_ratio = previous.get("defrost_ratio", DEFROST)
     if not pace["on_pace"] and method == previous["active"] == "curvature":
-        longer = longer_plain_ce_cadence(root, state, pace["required"])
+        longer = longer_matched_cadence(root, state, pace["required"])
         if longer is not None:
             return longer
         split_defrost = matched_split_lower_defrost(
@@ -705,15 +705,21 @@ def staged_defrost_rate(state, ratio, required, observed_rate, projected_rate):
     return {"minimum_arm_rate": minimum_rate, "following_defrost_ratio": following}
 
 
-def longer_plain_ce_cadence(root, state, required):
+def longer_matched_cadence(root, state, required):
     """Size a same-dose cadence trial from the measured paired recovery and wall time."""
     policy = state["deadline_policy"]
     cadence, ratio = policy.get("cut_cadence"), policy.get("defrost_ratio")
+    smoothing = policy.get("bounded_label_smoothing")
+    anneal = policy.get("recovery_smoothing_switch")
     if ((cadence, ratio) != (TRIMMED_SPLIT_CADENCE, TRIMMED_DEFROST) or not policy.get("comparison_complete")
             or not policy.get("activation_residual") or not policy.get("budget_carry")
             or not policy.get("repair_recent_defrost")
-            or policy.get("recovery_profile") != "early" or policy.get("bounded_label_smoothing") != 0.
-            or policy.get("recovery_smoothing_switch") or required <= 0):
+            or policy.get("recovery_profile") != "early" or type(smoothing) not in (int, float)
+            or not 0 <= smoothing < 1 or bool(anneal) != (smoothing > 0) or required <= 0):
+        return None
+    interval, return_offset, _ = BOUNDED_SCHEDULE[cadence]
+    last_return = (cadence - 1) * interval + return_offset
+    if anneal and (anneal.get("value") != 0. or type(anneal.get("offset")) is not int or anneal["offset"] < last_return):
         return None
     split = policy.get("post_stop_split", {})
     rate = split.get("candidate_rate", 0.)
@@ -745,15 +751,15 @@ def longer_plain_ce_cadence(root, state, required):
     steps = list(range(end - 2 * RECOVERY_INTERVAL, end + 1, RECOVERY_INTERVAL))
     switch = schedule.get("switch") or []
     pair_margin = .005 if compact else .00375
-    if (schedule.get("label_smoothing") != 0. or schedule.get("profile") != "early"
+    smoothing_switch = {"step": anchor + anneal["offset"], "value": 0.} if anneal else None
+    if (schedule.get("label_smoothing") != smoothing or schedule.get("profile") != "early"
             or not switch or switch[0] != anchor + PROFILE_OFFSETS["early"]
-            or "label_smoothing_switch" in schedule or [row["step"] for row in window] != steps
+            or schedule.get("label_smoothing_switch") != smoothing_switch or [row["step"] for row in window] != steps
             or any(row["passed"] is not True or not row["ce_gap"] <= pair_margin or not row["top1_gap"] >= -pair_margin
                    for row in window)):
         return None
     events = [row for _, row in complete_metric_lines(metrics.read_bytes())]
     cuts = [row for row in events if row["kind"] == "prune"]
-    interval = BOUNDED_SCHEDULE[cadence][0]
     if ([row["step"] for row in cuts] != list(range(anchor, anchor + cadence * interval, interval))
             or not retains_cut_dose(cuts, target, cadence, 1.)
             or any(not 0 < row.get("sec", 0.) < math.inf for row in cuts[1:])):
@@ -765,11 +771,17 @@ def longer_plain_ce_cadence(root, state, required):
     if not all(0 < seconds < math.inf for seconds in intervals):
         return None
     choices = COMPACT_PLAIN_CE_CADENCES if compact else (LONG_PLAIN_CE_CADENCE,)
-    last_return = (cadence - 1) * interval + BOUNDED_SCHEDULE[cadence][1]
     minimum_rate = max(required, 1.10 * rate)
     for longer in choices:
         new_interval, new_return, _ = BOUNDED_SCHEDULE[longer]
-        extra_updates = (longer - 1) * new_interval + new_return - last_return
+        final_return = (longer - 1) * new_interval + new_return
+        retimed = {}
+        if anneal:
+            next_switch = max(anneal["offset"], RECOVERY_INTERVAL * math.ceil(final_return / RECOVERY_INTERVAL))
+            retimed["recovery_smoothing_switch"] = {"offset": next_switch, "value": 0.}
+            extra_updates = next_switch - anneal["offset"]
+        else:
+            extra_updates = final_return - last_return
         extra_windows = math.ceil(extra_updates / RECOVERY_INTERVAL) if compact else 1
         if baseline_updates + extra_windows * RECOVERY_INTERVAL > 3750:
             continue
@@ -781,7 +793,7 @@ def longer_plain_ce_cadence(root, state, required):
         return dose, {"cut_cadence": longer, "same_dose_cadence": True, "minimum_net": (98 * projected_net + 99) // 100,
                       "minimum_arm_rate": minimum_rate, "reference_cycles": [cycle],
                       "projected_seconds": projected_seconds, "gross_fraction": .98 if compact else 1.,
-                      "comparison_seconds": 4700 if compact else MATCHED_SPLIT_DEFROST_SECONDS}
+                      "comparison_seconds": 4700 if compact else MATCHED_SPLIT_DEFROST_SECONDS, **retimed}
     return None
 
 

@@ -1238,10 +1238,11 @@ def test_score_panel_retry_preserves_first_mask_and_requires_a_realized_shortfal
     assert policy.score_panel_plan(tmp_path, work, state, settings, deadline, observed_cuts=2) is None
 
 
-@pytest.mark.parametrize(("steps", "seconds", "expected_cadence", "required"),
-                         [(1750, 1300., 20, 4_050_000), (3250, 2016., 34, 4_200_000)])
+@pytest.mark.parametrize(("steps", "seconds", "expected_cadence", "required", "smoothing"),
+                         [(1750, 1300., 20, 4_050_000, 0.), (3250, 2016., 34, 4_200_000, 0.),
+                          (3250, 2016., 34, 4_200_000, .1)])
 def test_longer_cadence_uses_a_matched_plain_ce_recovery_at_the_existing_dose(
-    policy, tmp_path, steps, seconds, expected_cadence, required,
+    policy, tmp_path, steps, seconds, expected_cadence, required, smoothing,
 ):
     work = tmp_path / "cycle_381"
     work.mkdir()
@@ -1254,15 +1255,18 @@ def test_longer_cadence_uses_a_matched_plain_ce_recovery_at_the_existing_dose(
              "live_weights": 124674930, "cycle": 381,
              "deadline_policy": {"active": "curvature", "cut_cadence": 15, "defrost_ratio": .3, "dose": dose,
                                  "budget_carry": True, "comparison_complete": True, "recovery_profile": "early",
-                                 "bounded_label_smoothing": 0., "activation_residual": True,
+                                 "bounded_label_smoothing": smoothing, "activation_residual": True,
                                  "repair_recent_defrost": True,
                                  "measured": {"cuts": 15, "min_count": 131000},
                                  "risk_backfill_caps": [3.52e-5, 4.0e-5],
                                  "post_stop_split": {"run": run, "candidate_rate": 3600. * 1375500 / seconds}}}
     pair = {"source": "parent", "checkpoint": "candidate", "passed": True,
-            "control_schedule": {"profile": "early", "label_smoothing": 0., "switch": [anchor + 1250, 7.5e-6]},
+            "control_schedule": {"profile": "early", "label_smoothing": smoothing, "switch": [anchor + 1250, 7.5e-6]},
             "window": [{"step": step, "ce_gap": .002, "top1_gap": -.001, "passed": True}
                        for step in (end - 500, end - 250, end)]}
+    if smoothing:
+        saved["deadline_policy"]["recovery_smoothing_switch"] = {"offset": 1000, "value": 0.}
+        pair["control_schedule"]["label_smoothing_switch"] = {"step": anchor + 1000, "value": 0.}
     (tmp_path / "cycle_380").mkdir()
     policy.record(tmp_path / "cycle_380/accepted.json", {"checkpoint": "parent", "step": anchor})
     policy.record(work / f"{run}_pair.json", pair)
@@ -1270,13 +1274,14 @@ def test_longer_cadence_uses_a_matched_plain_ce_recovery_at_the_existing_dose(
     rows += [{"kind": "holdout", "step": r["step"], "t": 1000 + i * 110, "loss": .628, "top1": .839}
              for i, r in enumerate(pair["window"])]
     (run_dir / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
-    chosen, trial = policy.longer_plain_ce_cadence(tmp_path, saved, required)
+    chosen, trial = policy.longer_matched_cadence(tmp_path, saved, required)
     assert chosen == dose and trial["cut_cadence"] == expected_cadence
     assert trial["minimum_net"] == (98 * expected_cadence * 91700 + 99) // 100
     assert trial["minimum_arm_rate"] >= required
+    assert trial.get("recovery_smoothing_switch") == ({"offset": 1500, "value": 0.} if smoothing else None)
     pair["window"][-1]["ce_gap"] = .0051
     policy.record(work / f"{run}_pair.json", pair)
-    assert policy.longer_plain_ce_cadence(tmp_path, saved, required) is None
+    assert policy.longer_matched_cadence(tmp_path, saved, required) is None
 
 
 def test_signed_allocation_uses_original_risk_when_verified_above_the_late_signed_minima(policy, tmp_path, monkeypatch):

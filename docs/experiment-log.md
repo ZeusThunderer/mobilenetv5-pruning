@@ -794,6 +794,9 @@ and both holdout gates. The 34-cut schedule would retain 3,117,800 at full
 count. It is experimental and needs actual paired qualification. If the
 required complete returns already make the net floor unreachable, the
 trainer stops that comparison at the cut that proves the shortfall.
+If the qualifying run uses smoothing through the cuts, a longer comparison
+keeps that objective until the last return. The candidate and its no-cut
+control switch to plain CE at the same scheduled evaluation afterward.
 
 A close three-check paired miss can receive one same-mask continuation
 when the observed CE gap is at most 0.0075 and the no-cut control is complete.
