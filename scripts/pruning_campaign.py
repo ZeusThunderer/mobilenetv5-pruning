@@ -652,6 +652,11 @@ def ensure_training(
                     or not row_cut_fraction < row_cut_fraction_max <= 1):
                 raise ValueError("Invalid adaptive curvature row limit")
             options["prune.row_cut_fraction_max"] = row_cut_fraction_max
+        first_row_max = bounded_cut.get("first_row_cut_fraction_max")
+        if first_row_max is not None:
+            if first_row_max != row_cut_fraction_max:
+                raise ValueError("Adaptive first cut requires the same verified row limit as the live cuts")
+            options["prune.first_row_cut_fraction_max"] = first_row_max
         strength = bounded_cut.get("emphasize_signed_strength", False)
         if type(strength) is not bool or strength and bounded_cut["method"] != "curvature":
             raise ValueError("Signed-strength ranking requires bounded curvature")
@@ -786,6 +791,7 @@ def ensure_training(
                 "prune.bounded_budget_carry_multiplier": None,
                 "prune.row_cut_fraction": None,
                 "prune.row_cut_fraction_max": None,
+                "prune.first_row_cut_fraction_max": None,
                 "prune.emphasize_signed_strength": None,
                 "prune.minimize_signed_spend": None,
                 "prune.signed_spend_margin": None,

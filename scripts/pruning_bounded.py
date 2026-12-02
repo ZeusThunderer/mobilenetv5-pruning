@@ -1178,7 +1178,7 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
                  model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None,
                  emphasize_signed_strength=False, baseline_output=None, minimize_signed_spend=False, signed_spend_margin=0.,
                  prefer_agreeing_panels=False, maximize_agreeing_panels=False, filename="calibration.pt",
-                 activation_residual=False):
+                 activation_residual=False, first_row_cut_fraction_max=None):
     path = directory / filename
     receipt = path.with_suffix(".json")
     if not receipt.exists():
@@ -1194,6 +1194,8 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
             options += ("--label-smoothing", label_smoothing)
         if row_cut_fraction is not None:
             options += ("--row-cut-fraction", row_cut_fraction)
+        if first_row_cut_fraction_max is not None:
+            options += ("--first-row-cut-fraction-max", first_row_cut_fraction_max)
         if emphasize_signed_strength:
             options += ("--emphasize-signed-strength",)
         if minimize_signed_spend:
@@ -1222,6 +1224,7 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
             or data.get("model_drop_rate") != model_drop_rate
             or data.get("label_smoothing") != label_smoothing
             or data.get("row_cut_fraction") != row_cut_fraction
+            or data.get("first_row_cut_fraction_max") != first_row_cut_fraction_max
             or data.get("emphasize_signed_strength", False) != emphasize_signed_strength
             or data.get("minimize_signed_spend", False) != minimize_signed_spend
             or data.get("signed_spend_margin", 0.) != signed_spend_margin
@@ -1236,6 +1239,8 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
     cut = {"pack": str(path), "sha256": data["sha256"], "risk_cap": dose["risk_cap"]}
     if row_cut_fraction is not None:
         cut["row_cut_fraction"] = row_cut_fraction
+    if first_row_cut_fraction_max is not None:
+        cut["first_row_cut_fraction_max"] = first_row_cut_fraction_max
     if emphasize_signed_strength:
         cut["emphasize_signed_strength"] = True
     if minimize_signed_spend:
@@ -4481,6 +4486,11 @@ def run_cycle(root, work, state, settings, compute):
                     spend_margin = recipe.get("signed_spend_margin", 0.) if minimum_spend else 0.
                     prefer_panels = bool(spend_margin and recipe.get("prefer_agreeing_panels"))
                     maximize_panels = bool(prefer_panels and recipe.get("maximize_agreeing_panels"))
+                    activation_residual = method == "curvature" and recipe.get("activation_residual")
+                    first_row_max = recipe.get("row_cut_fraction_max") if activation_residual else None
+                    receipt = block_dir / "calibration.json"
+                    if first_row_max is not None and receipt.is_file():
+                        first_row_max = read(receipt).get("first_row_cut_fraction_max")
                     if promoting and not shared_trial_pack and trial["incumbent"]["method"] == method:
                         options["also"] = (work / "bounded_incumbent" / method, trial["incumbent"]["dose"])
                     if loaded_calibration:
@@ -4500,8 +4510,10 @@ def run_cycle(root, work, state, settings, compute):
                             shared["prefer_agreeing_panels"] = True
                         if maximize_panels:
                             shared["maximize_agreeing_panels"] = True
-                        if method == "curvature" and recipe.get("activation_residual"):
+                        if activation_residual:
                             shared["activation_residual"] = True
+                        if first_row_max is not None:
+                            shared["first_row_cut_fraction_max"] = first_row_max
                     else:
                         if method == "curvature" and "row_cut_fraction" in recipe:
                             options["row_cut_fraction"] = recipe["row_cut_fraction"]
@@ -4515,8 +4527,10 @@ def run_cycle(root, work, state, settings, compute):
                             options["prefer_agreeing_panels"] = True
                         if maximize_panels:
                             options["maximize_agreeing_panels"] = True
-                        if method == "curvature" and recipe.get("activation_residual"):
+                        if activation_residual:
                             options["activation_residual"] = True
+                        if first_row_max is not None:
+                            options["first_row_cut_fraction_max"] = first_row_max
                         shared = prepare_pack(root, block_dir, state["checkpoint"], dose, compute, time_left,
                                               block=True, **options, **pack_options)
                 else:
@@ -4569,13 +4583,16 @@ def run_cycle(root, work, state, settings, compute):
                 full &= len(arm["cuts"]) == cadence and all(minimum_cut <= cut["pos_n"] <= dose["target"] for cut in arm["cuts"])
             if promoting and shared_trial_pack:
                 full &= len(arm["cuts"]) == cadence and all(cut["pos_n"] > 0 for cut in arm["cuts"])
+            first_row_admitted = bool(cut.get("first_row_cut_fraction_max") is not None and arm["cuts"]
+                                      and arm["cuts"][0].get("row_cut_base_shortfall"))
+            needs_first_row_pair = first_row_admitted and not previous.get("first_row_limit_qualified")
             if (arm["checkpoint"] and faster and full
-                    and (not paired or qualify(root, work, state, recipe, compute, arm, time_left))):
+                    and (not (paired or needs_first_row_pair) or qualify(root, work, state, recipe, compute, arm, time_left))):
                 winners.append({**arm, "recovery_profile": recipe["recovery_profile"],
                                 "gradient_cap": recipe.get("bounded_grad_clip"),
                                 "recovery_smoothing_switch": recipe.get("recovery_smoothing_switch"),
                                 "loaded_calibration": loaded_calibration, "budget_carry": cut.get("budget_carry", False),
-                                "defrost_ratio": defrost_ratio})
+                                "defrost_ratio": defrost_ratio, "first_row_limit_compared": needs_first_row_pair})
             else:
                 reason = "holdout"
                 if arm["checkpoint"]:
@@ -5035,6 +5052,7 @@ def run_cycle(root, work, state, settings, compute):
     shared_seconds = max(0., cycle_seconds - sum(costs.values()))
     rates = {a["mode"]: a["net"] * 3600 / max(.001, a["seconds"] + shared_seconds) for a in winners}
     chosen = max(winners, key=lambda a: rates[a["mode"]])
+    compare |= chosen.get("first_row_limit_compared", False)
     incomplete = compare and not all((method, dose) in completed for method in methods)
     wins = 1
     if previous.get("active") == chosen["mode"] and previous.get("dose") == dose:
@@ -5107,6 +5125,10 @@ def run_cycle(root, work, state, settings, compute):
         policy["live_activation_residual"] = True
     if chosen.get("bounded_cut", {}).get("first_cut_only_spend_margin"):
         policy["first_cut_only_spend_margin"] = True
+    if chosen.get("first_row_limit_compared") or (
+        previous.get("first_row_limit_qualified") and chosen.get("bounded_cut", {}).get("first_row_cut_fraction_max")
+    ):
+        policy["first_row_limit_qualified"] = True
     if "budget_carry_changed_cycle" in previous:
         policy["budget_carry_changed_cycle"] = previous["budget_carry_changed_cycle"]
     if chosen["budget_carry"] != previous.get("budget_carry", False):

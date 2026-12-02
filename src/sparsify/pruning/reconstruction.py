@@ -113,6 +113,20 @@ def cap_row_cuts(scores, live, eligible, fraction):
     return torch.zeros_like(eligible).scatter_(1, columns, kept)
 
 
+def widen_row_cuts(edits, stats, base, maximum, select):
+    """Try wider limits on the same gradient when the base cap cannot fill the cut."""
+    shortfall = stats["cut_target"] - stats["pos_n"]
+    if maximum is None or shortfall <= 0:
+        return edits, stats
+    for fraction in dict.fromkeys((min(base * 2, maximum), maximum)):
+        wider, candidate = select(fraction)
+        if candidate["pos_n"] > stats["pos_n"]:
+            edits, stats = wider, {**candidate, "row_cut_base_shortfall": shortfall}
+        if stats["pos_n"] == stats["cut_target"]:
+            break
+    return edits, stats
+
+
 def curvature_penalty(scores, rms, discount, *, emphasize_signed_strength=False, activation_energy=None):
     penalty = (rms.square() if activation_energy is None else activation_energy) * discount
     if emphasize_signed_strength:

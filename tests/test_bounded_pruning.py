@@ -1074,6 +1074,23 @@ def test_row_cap_widens_only_to_fill_an_underfunded_cut(policy, target, expected
         assert not policy.row_cut_limits_match([first, {**row, "row_cut_base_shortfall": 0}], policy_cut)
 
 
+def test_frozen_calibration_reuses_the_same_gradient_to_fill_an_underfunded_first_row_limit(policy, tmp_path):
+    calibration = importlib.import_module("pruning_reconstruction")
+    state = tiny_state()
+    gram = {"0.weight": calibration.block_gram(torch.ones(8, 4))}
+    source = tmp_path / "source/ckpt/step_00001000"
+    pack = tmp_path / "calibration.pt"
+    calibration.freeze_pack(state, gram, source, pack, .02, 3, 1., block=True, curvature=True,
+                            images=8, unobserved=[], row_cut_fraction=.25, first_row_cut_fraction_max=.75)
+    receipt = policy.read(pack.with_suffix(".json"))
+    assert receipt["row_cut_fraction"] == .25 and receipt["first_row_cut_fraction_max"] == .75
+    stats = receipt["initial_cut"]
+    assert stats["pos_n"] == 3 and stats["pos_sum"] <= .02
+    assert stats["row_cut_fraction"] == .5 and stats["row_cut_base_shortfall"] == 1
+    assert policy.row_cut_limits_match([stats], {**receipt, "row_cut_fraction_max": .75})
+    assert not policy.row_cut_limits_match([stats], {**receipt, "row_cut_fraction_max": .50})
+
+
 def test_row_affine_recovery_uses_the_complete_full_dose_and_the_matching_control(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"

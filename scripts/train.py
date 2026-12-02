@@ -64,6 +64,7 @@ def loaded_calibration_digest(state, source, path, *, resume):
         raise ValueError("Loaded-state calibration requires a block selector and a receipt-owned digest")
     curvature = prune.bounded_method == "curvature"
     row_cap = getattr(prune, "row_cut_fraction", None)
+    first_row_max = getattr(prune, "first_row_cut_fraction_max", None)
     strength = getattr(prune, "emphasize_signed_strength", False)
     minimum_spend = getattr(prune, "minimize_signed_spend", False)
     spend_margin = getattr(prune, "signed_spend_margin", 0.)
@@ -86,6 +87,8 @@ def loaded_calibration_digest(state, source, path, *, resume):
                 or any(getattr(cfg.model, k) != getattr(previous.model, k) for k in model_options)):
             raise ValueError("Loaded-state calibration would change the standalone calibration recipe")
         options = {"row_cut_fraction": row_cap, "label_smoothing": cfg.aug.smoothing} if row_cap is not None else {}
+        if first_row_max is not None:
+            options["first_row_cut_fraction_max"] = first_row_max
         if strength:
             options["emphasize_signed_strength"] = True
         if minimum_spend:
@@ -106,7 +109,7 @@ def loaded_calibration_digest(state, source, path, *, resume):
                                   emphasize_signed_strength=strength, minimize_signed_spend=minimum_spend,
                                   signed_spend_margin=spend_margin, prefer_agreeing_panels=prefer_panels,
                                   maximize_agreeing_panels=maximize_panels, pruning_config=pruning_config,
-                                  activation_residual=activation_residual)
+                                  activation_residual=activation_residual, first_row_cut_fraction_max=first_row_max)
     if receipt["initial_cut"]["pos_n"] <= 0 or receipt["initial_cut"]["pos_sum"] <= 0:
         raise QualityStop("Loaded-state calibration has no eligible positive signed victim")
     return receipt["sha256"]
@@ -135,6 +138,16 @@ def verified_bounded_pack(state, source, path, digest):
         raise ValueError("Reconstruction calibration has a different label smoothing")
     if pack.get("row_cut_fraction") != getattr(prune, "row_cut_fraction", None):
         raise ValueError("Reconstruction calibration has a different row cut limit")
+    first_row_max = getattr(prune, "first_row_cut_fraction_max", None)
+    if pack.get("first_row_cut_fraction_max") != first_row_max:
+        raise ValueError("Reconstruction calibration has a different adaptive first row limit")
+    if first_row_max is not None:
+        from pruning_deadline import row_cut_limits_match
+
+        row_limits = {"row_cut_fraction": pack["row_cut_fraction"], "first_row_cut_fraction_max": first_row_max,
+                      "row_cut_fraction_max": getattr(prune, "row_cut_fraction_max", None)}
+        if not row_cut_limits_match([pack["stats"]], row_limits):
+            raise ValueError("The frozen first cut did not use its verified adaptive row range")
     if pack.get("emphasize_signed_strength", False) != getattr(prune, "emphasize_signed_strength", False):
         raise ValueError("Reconstruction calibration has a different signed-strength ranking")
     if pack.get("minimize_signed_spend", False) != getattr(prune, "minimize_signed_spend", False):
@@ -259,7 +272,7 @@ def main() -> None:
                     "bounded_budget_carry", "bounded_budget_carry_multiplier", "row_cut_fraction", "row_cut_fraction_max",
                     "emphasize_signed_strength", "refresh_reconstruction", "limit_compensation", "project_compensation",
                     "localize_compensation", "minimize_signed_spend", "signed_spend_margin", "prefer_agreeing_panels",
-                    "first_cut_only_spend_margin", "maximize_agreeing_panels", "activation_residual",
+                    "first_cut_only_spend_margin", "maximize_agreeing_panels", "activation_residual", "first_row_cut_fraction_max",
                     "live_activation_residual", "loaded_pruning_config"):
             if previous_config.get("prune", {}).get(key) != getattr(cfg.prune, key, None):
                 raise ValueError(f"Bounded pruning {key} changed on resume")

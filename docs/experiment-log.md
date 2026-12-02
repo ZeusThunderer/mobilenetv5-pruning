@@ -704,6 +704,14 @@ The speedup must pass its own same-dose quality comparison and minimum
 rate. The subsequent 25% and 15% return policies each retain their separate
 count, rate and quality requirements.
 
+C381 requested the same 131,000 weights at its first cut. Its fixed 0.5%
+row limit delivered 94,907 at the 0.00848353 ceiling. Filling the original
+target in that pool would have cost 0.02534373. Fresh cuts could already
+try 1% and 2% row limits on a shortfall. First-cut calibration can now try
+the same alternatives using one fresh gradient pass and the same signed
+and Adam limits. The receipt binds the configured range and actual selected
+cap. The first accepted use of widening requires a matched control.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

@@ -44,6 +44,7 @@ def prune_hook(logger, *, start=0):
                 apply_edits,
                 refresh_block_layout,
                 select_edits,
+                widen_row_cuts,
             )
 
             if state.collector.steps <= 0:
@@ -71,14 +72,13 @@ def prune_hook(logger, *, start=0):
             row_maximum = getattr(state.cfg.prune, "row_cut_fraction_max", None)
             if row_maximum is not None and st["pos_n"] < st["cut_target"]:
                 shortfall = st["cut_target"] - st["pos_n"]
-                for fraction in dict.fromkeys((min(row_cut_fraction * 2, row_maximum), row_maximum)):
-                    wider, stats = select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
-                                                state.cfg.prune.bounded_risk_cap, block=True, curvature=True,
-                                                budget_window=window, row_cut_fraction=fraction, **ranking)
-                    if stats["pos_n"] > st["pos_n"]:
-                        edits, st = wider, {**stats, "row_cut_base_shortfall": shortfall}
-                    if st["pos_n"] == st["cut_target"]:
-                        break
+
+                def select(fraction):
+                    return select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
+                                        state.cfg.prune.bounded_risk_cap, block=True, curvature=True,
+                                        budget_window=window, row_cut_fraction=fraction, **ranking)
+
+                edits, st = widen_row_cuts(edits, st, row_cut_fraction, row_maximum, select)
                 carry_multiplier = getattr(state.cfg.prune, "bounded_budget_carry_multiplier", None)
                 if carry_multiplier is not None and st["pos_n"] < st["cut_target"]:
                     wider, stats = select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,

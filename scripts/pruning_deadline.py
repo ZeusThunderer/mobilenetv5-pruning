@@ -186,7 +186,8 @@ def resolved_bounded_cut(cut, source, budget, target):
                                   signed_spend_margin=cut.get("signed_spend_margin", 0.),
                                   prefer_agreeing_panels=cut.get("prefer_agreeing_panels", False),
                                   maximize_agreeing_panels=cut.get("maximize_agreeing_panels", False),
-                                  pruning_config=cut.get("pruning_config"), activation_residual=cut.get("activation_residual", False))
+                                  pruning_config=cut.get("pruning_config"), activation_residual=cut.get("activation_residual", False),
+                                  first_row_cut_fraction_max=cut.get("first_row_cut_fraction_max"))
     return {**cut, "sha256": receipt["sha256"]}
 
 
@@ -201,12 +202,15 @@ def bounded_cut_fits_limits(cut, budget, target, risk_cap):
 
 def row_cut_limits_match(cuts, cut):
     base, maximum = cut.get("row_cut_fraction"), cut.get("row_cut_fraction_max")
+    first_maximum = cut.get("first_row_cut_fraction_max")
+    if first_maximum is not None and first_maximum != maximum:
+        return False
     allowed = () if maximum is None else (min(2 * base, maximum), maximum)
     for i, row in enumerate(cuts):
         fraction, shortfall = row.get("row_cut_fraction"), row.get("row_cut_base_shortfall")
         if fraction == base and shortfall is None:
             continue
-        if not (i > 0 and fraction in allowed and type(shortfall) is int and shortfall > 0):
+        if not ((i > 0 or first_maximum is not None) and fraction in allowed and type(shortfall) is int and shortfall > 0):
             return False
     return True
 

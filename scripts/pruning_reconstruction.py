@@ -20,6 +20,7 @@ from sparsify.pruning.reconstruction import (
     channel_pairs,
     sample_inputs,
     select_edits,
+    widen_row_cuts,
 )
 from sparsify.train.config import load
 from sparsify.train.evaluate import autotune_headroom
@@ -60,22 +61,32 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
                 model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None,
                 emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.,
                 prefer_agreeing_panels=False, panel_agreement=None, maximize_agreeing_panels=False,
-                activation_residual=False, measure_activation_energy=False):
+                activation_residual=False, measure_activation_energy=False, first_row_cut_fraction_max=None):
     ranking = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
                                maximize_agreeing_panels, activation_residual)
     if prefer_agreeing_panels and panel_agreement is None:
         raise ValueError("Panel agreement preference requires observed training panels")
     if panel_agreement is not None and not curvature:
         raise ValueError("Training panel agreement requires curvature ranking")
+    if first_row_cut_fraction_max is not None and (
+        not curvature or type(row_cut_fraction) not in (int, float)
+        or type(first_row_cut_fraction_max) not in (int, float) or not 0 < row_cut_fraction < first_row_cut_fraction_max <= 1
+    ):
+        raise ValueError("Adaptive first row limit requires a bounded curvature row range")
     state.pruner.budget_pos, state.pruner.budget_neg, state.pruner.max_count = budget, 0., target
     options = dict(ranking)
     if panel_agreement is not None:
         options.update(panel_agreement=panel_agreement, prefer_agreeing_panels=prefer_agreeing_panels)
-    if row_cut_fraction is not None:
-        options["row_cut_fraction"] = row_cut_fraction
     if emphasize_signed_strength:
         options["emphasize_signed_strength"] = True
-    edits, stats = select_edits(state, layout, target, risk_cap, block=block, curvature=curvature, **options)
+
+    def select(fraction):
+        return select_edits(state, layout, target, risk_cap, block=block, curvature=curvature,
+                            row_cut_fraction=fraction, **options)
+
+    edits, stats = select(row_cut_fraction)
+    if first_row_cut_fraction_max is not None:
+        edits, stats = widen_row_cuts(edits, stats, row_cut_fraction, first_row_cut_fraction_max, select)
     if measure_activation_energy:
         widths = {item.name: item.param.shape[1] for item in state.prunables}
         energy = []
@@ -95,6 +106,8 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
         identity["label_smoothing"] = label_smoothing
     if row_cut_fraction is not None:
         identity["row_cut_fraction"] = row_cut_fraction
+    if first_row_cut_fraction_max is not None:
+        identity["first_row_cut_fraction_max"] = first_row_cut_fraction_max
     if emphasize_signed_strength:
         identity["emphasize_signed_strength"] = True
     identity.update(ranking)
@@ -112,7 +125,7 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
 def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvature, row_cut_fraction=None,
                         emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.,
                         prefer_agreeing_panels=False, pruning_config=None, maximize_agreeing_panels=False,
-                        activation_residual=False):
+                        activation_residual=False, first_row_cut_fraction_max=None):
     ranking = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
                                maximize_agreeing_panels, activation_residual)
     receipt = json.loads(path.with_suffix(".json").read_text())
@@ -123,6 +136,7 @@ def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvat
             or any(receipt.get(k) != v for k, v in expected.items())
             or receipt.get("block", False) != block or receipt.get("curvature", False) != curvature
             or receipt.get("row_cut_fraction") != row_cut_fraction
+            or receipt.get("first_row_cut_fraction_max") != first_row_cut_fraction_max
             or receipt.get("emphasize_signed_strength", False) != emphasize_signed_strength
             or receipt.get("minimize_signed_spend", False) is not ranking.get("minimize_signed_spend", False)
             or type(receipt.get("signed_spend_margin", 0.)) not in (int, float)
@@ -149,7 +163,7 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
                        model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None,
                        emphasize_signed_strength=False, baseline_output=None, minimize_signed_spend=False,
                        signed_spend_margin=0., prefer_agreeing_panels=False, maximize_agreeing_panels=False,
-                       activation_residual=False):
+                       activation_residual=False, first_row_cut_fraction_max=None):
     ranking = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
                                maximize_agreeing_panels, activation_residual)
     cfg = state.cfg
@@ -237,6 +251,8 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
         options["label_smoothing"] = label_smoothing
     if row_cut_fraction is not None:
         options["row_cut_fraction"] = row_cut_fraction
+    if first_row_cut_fraction_max is not None:
+        options["first_row_cut_fraction_max"] = first_row_cut_fraction_max
     if emphasize_signed_strength:
         options["emphasize_signed_strength"] = True
     if activation_residual:
@@ -259,12 +275,15 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
 def prepare_loaded(state, parent, output, budget, target, risk_cap, *, block, curvature=False,
                    row_cut_fraction=None, label_smoothing=None, emphasize_signed_strength=False,
                    minimize_signed_spend=False, signed_spend_margin=0., prefer_agreeing_panels=False,
-                   pruning_config=None, maximize_agreeing_panels=False, activation_residual=False):
+                   pruning_config=None, maximize_agreeing_panels=False, activation_residual=False,
+                   first_row_cut_fraction_max=None):
     """Calibrate on a restored training branch and leave its optimizer and fresh gradient window intact."""
     options = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
                                maximize_agreeing_panels, activation_residual)
     if pruning_config is not None:
         options["pruning_config"] = Path(pruning_config).resolve()
+    if first_row_cut_fraction_max is not None:
+        options["first_row_cut_fraction_max"] = first_row_cut_fraction_max
     if state.collector is None or state.collector.steps or any(p.grad is not None for p in state.model.parameters()):
         raise ValueError("Loaded-state calibration requires a fresh training branch")
     buffers = [(value, value.detach().clone()) for value in state.model.buffers()]
@@ -291,7 +310,7 @@ def prepare_loaded(state, parent, output, budget, target, risk_cap, *, block, cu
 def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=False, also=None, model_drop_rate=None,
             pruning_config=None, label_smoothing=None, row_cut_fraction=None, emphasize_signed_strength=False,
             baseline_output=None, minimize_signed_spend=False, signed_spend_margin=0., prefer_agreeing_panels=False,
-            maximize_agreeing_panels=False, activation_residual=False):
+            maximize_agreeing_panels=False, activation_residual=False, first_row_cut_fraction_max=None):
     options = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
                                maximize_agreeing_panels, activation_residual)
     from train import load_training_checkpoint
@@ -305,6 +324,8 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
         raise ValueError("A ranking comparison requires distinct output paths for both curvature recipes")
     if row_cut_fraction is not None:
         options["row_cut_fraction"] = row_cut_fraction
+    if first_row_cut_fraction_max is not None:
+        options["first_row_cut_fraction_max"] = first_row_cut_fraction_max
     if emphasize_signed_strength:
         options["emphasize_signed_strength"] = True
     if baseline_output is not None:
@@ -355,6 +376,8 @@ if __name__ == "__main__":
     parser.add_argument("--pruning-config", type=Path, help="Use this moving recipe's score floor and excluded groups")
     parser.add_argument("--label-smoothing", type=float, help="Match the branch's training loss for calibration")
     parser.add_argument("--row-cut-fraction", type=float, help="Limit victims per output by its live input count")
+    parser.add_argument("--first-row-cut-fraction-max", type=float,
+                        help="Widen the first row limit on the same gradient only when the base cap underfills")
     parser.add_argument("--emphasize-signed-strength", action="store_true", help="Penalize weak signed effects in curvature ranking")
     parser.add_argument("--minimize-signed-spend", action="store_true", help="Prioritize minimum signed spend for curvature cuts")
     parser.add_argument("--signed-spend-margin", type=float, default=0.,
@@ -385,4 +408,5 @@ if __name__ == "__main__":
             block=args.block, curvature=args.curvature, also=also, model_drop_rate=args.model_drop_rate,
             pruning_config=args.pruning_config, label_smoothing=args.label_smoothing, row_cut_fraction=args.row_cut_fraction,
             emphasize_signed_strength=args.emphasize_signed_strength, baseline_output=args.baseline_output,
+            first_row_cut_fraction_max=args.first_row_cut_fraction_max,
             **ranking)
