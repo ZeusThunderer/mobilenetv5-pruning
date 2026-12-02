@@ -897,6 +897,17 @@ returns and finite Adam tiers. Both arms use the selected training crop
 and the established 224-pixel holdout and quality limits.
 [Fixed-mask continuation pair](/mnt/d/efficient-nn-runs/week_moving_production/cycle_381/fast_c381_deadline_bounded_continuous_ce_allocation_risk_tail_1011500_pair.json)
 
+The profile measured 287 images/s at 160 pixels versus 157 at 224, an
+82.8% gain in synchronized training. Backward decreased from 294.8 to
+150.0 ms per update and GPU allocation decreased from 9.45 to 7.64 GiB.
+First warmup took 179.6 seconds at 160 and 62.5 seconds at 224. The live
+160-pixel comparison calibrated both opening caps in one training-gradient
+pass. Restore took 60.9 seconds, gradients 160.2, and both writes 3.5.
+The trainer applied the full 131,000 opening cut at the original Adam
+cap, spending 0.02984227 of the 0.030 allowance. The opening used a 1%
+row limit. Its subsequent count, rate and paired quality are pending.
+[GPU profile](/mnt/d/efficient-nn-runs/week_moving_production/cycle_381/bounded_training_crop_profile/complete.json) · [Frozen crop trial](/mnt/d/efficient-nn-runs/week_moving_production/cycle_381/bounded_training_crop.json)
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
