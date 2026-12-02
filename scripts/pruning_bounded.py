@@ -79,6 +79,8 @@ RECOVERED_ANCHOR_PLAN = "bounded_split_recovered_anchor.json"
 RECOVERED_ANCHOR_RESULT = "bounded_split_recovered_anchor_result.json"
 RECOVERED_ANCHOR_REPAIR = "bounded_split_recovered_anchor_repair.json"
 RECOVERED_ANCHOR_REPAIR_RESULT = "bounded_split_recovered_anchor_repair_result.json"
+RECOVERED_ANCHOR_REFERENCE_PLAN = "bounded_split_recovered_anchor_reference.json"
+RECOVERED_ANCHOR_REFERENCE_RESULT = "bounded_split_recovered_anchor_reference_result.json"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -1218,28 +1220,16 @@ def first_interval_spike(history, start, end):
     return max(0., intervals[0] - max(intervals[1:]))
 
 
-def dropout_reference_evidence(root, work, state, deadline, reason, *, now=None):
-    if reason != "Bounded dropout comparison failed: throughput" or deadline is None:
-        return None
-    now = time.time() if now is None else now
-    if now >= deadline:
-        return None
-    stopped = work / DROPOUT_TRIAL_RESULT
-    if not stopped.is_file() or (work / DROPOUT_REFERENCE_RESULT).is_file() or (work / "accepted.json").is_file():
-        return None
-    result, request = read(stopped), read(work / DROPOUT_TRIAL_PLAN)
-    if ((result.get("source"), result.get("reason"), request["source"], request["cycle"], request["deadline"])
-            != (state["checkpoint"], reason, state["checkpoint"], state["cycle"] + 1, deadline)):
-        return None
-    trial = work / "bounded_split_dropout_curvature"
-    arm, phase = read(trial / "arm.json"), read(trial / "phase_clock.json")
-    recipe = {**read(work / "bounded_settings.json"), "recovery_profile": "early"}
+def verified_full_split_endpoint(root, state, trial, request, recipe, *, pruning_config=None):
+    """Verify the saved model, cut budget and absolute holdout at a carried split endpoint."""
+    arm = read(trial / "arm.json")
     dose, cadence = request["dose"], request["cut_cadence"]
     anchor, end, cp = state["step"], arm["step"], arm["checkpoint"]
     expected_run = f"fast_c{request['cycle']:03d}_deadline_{trial.name}"
+    dropout = recipe.get("bounded_drop_rate")
     if (not cp or not anchor + 1750 <= end <= request["control_end"]
-            or (arm["source"], arm["run"], arm["mode"], arm["cut_cadence"], arm["model_drop_rate"], arm["recovery_profile"])
-            != (state["checkpoint"], expected_run, "curvature", cadence, request["bounded_drop_rate"], "early")):
+            or (arm["source"], arm["run"], arm["mode"], arm["cut_cadence"], arm.get("model_drop_rate"), arm["recovery_profile"])
+            != (state["checkpoint"], expected_run, "curvature", cadence, dropout, "early")):
         return None
     run = root / expected_run
     if complete_checkpoint(run, end).resolve() != Path(cp).resolve():
@@ -1247,10 +1237,10 @@ def dropout_reference_evidence(root, work, state, deadline, reason, *, now=None)
     current = holdout(run)
     if not recovery_window_passes(current, end, recipe["max_loss"], recipe["min_top1"]):
         return None
-    cal = trial / "calibration.json"
-    calibration, cut = read(cal), arm["bounded_cut"]
-    if ((calibration["source"], calibration["model_drop_rate"], calibration["sha256"], cut["risk_cap"], cut.get("budget_carry"))
-            != (state["checkpoint"], request["bounded_drop_rate"], cut["sha256"], dose["risk_cap"], True)
+    calibration, cut = read(trial / "calibration.json"), arm["bounded_cut"]
+    if ((calibration["source"], calibration.get("model_drop_rate"), calibration["sha256"], cut["risk_cap"], cut.get("budget_carry"))
+            != (state["checkpoint"], dropout, cut["sha256"], dose["risk_cap"], True)
+            or pruning_config is not None and calibration.get("pruning_config") != pruning_config
             or (arm["budget_per_cut"], arm["target"]) != (dose["budget"], dose["target"])):
         return None
     every = BOUNDED_SCHEDULE[cadence][0]
@@ -1262,29 +1252,13 @@ def dropout_reference_evidence(root, work, state, deadline, reason, *, now=None)
     net = state["live_weights"] - round(total / compression(run, end))
     if net != arm["net"] or net < request["minimum_net"]:
         return None
-    frozen = work / DROPOUT_REFERENCE_PLAN
-    if frozen.is_file():
-        plan = read(frozen)
-        if (plan["source"], plan["checkpoint"], plan["deadline"], plan["end"], plan["net"]) != (
-            state["checkpoint"], cp, deadline, end, net
-        ):
-            return None
-        return arm, plan
+    return arm, current
 
-    original = work / "bounded_post_stop_split_curvature"
-    original_cal = original / "calibration.json"
-    original_calibration = read(original_cal)
-    if (tuple(original_calibration[k] for k in ("source", "training_images", "target", "budget", "risk_cap"))
-            != (state["checkpoint"], calibration["training_images"], dose["target"], dose["budget"], dose["risk_cap"])):
-        return None
-    calibration_excess = ((cal.stat().st_mtime - phase["wall_start"])
-                          - (original_cal.stat().st_mtime - read(original / "phase_clock.json")["wall_start"]))
-    original_run = root / f"fast_c{request['cycle']:03d}_deadline_{original.name}"
-    prior = holdout(original_run)
-    common_end = min(end, max(prior))
-    startup_excess = (max(0., calibration_excess) + max(0., current[anchor]["sec"] - prior[anchor]["sec"])
-                      + max(0., first_interval_spike(current, anchor, common_end)
-                            - first_interval_spike(prior, anchor, common_end)))
+
+def full_reference_duration(work, state, recipe, updates):
+    """Estimate a full reference using an already timed control with the same training recipe."""
+    anchor = state["step"]
+    end = anchor + updates
     schedule, suffix = control_schedule(recipe, anchor)
     segments = read(work / f"bounded_controls{suffix}.json")
     covered = verified_control_end(segments, state, schedule)
@@ -1302,11 +1276,63 @@ def dropout_reference_evidence(root, work, state, deadline, reason, *, now=None)
     write_seconds = (control_cp / "meta.json").stat().st_mtime - reference[covered]["t"]
     if min(trained_through, warm_interval, write_seconds) <= 0:
         return None
-    estimate = trained_through + max(0, end - covered) // RECOVERY_INTERVAL * warm_interval + write_seconds + 60
+    return trained_through + max(0, end - covered) // RECOVERY_INTERVAL * warm_interval + write_seconds + 60
+
+
+def dropout_reference_evidence(root, work, state, deadline, reason, *, now=None):
+    if reason != "Bounded dropout comparison failed: throughput" or deadline is None:
+        return None
+    now = time.time() if now is None else now
+    if now >= deadline:
+        return None
+    stopped = work / DROPOUT_TRIAL_RESULT
+    if not stopped.is_file() or (work / DROPOUT_REFERENCE_RESULT).is_file() or (work / "accepted.json").is_file():
+        return None
+    result, request = read(stopped), read(work / DROPOUT_TRIAL_PLAN)
+    if ((result.get("source"), result.get("reason"), request["source"], request["cycle"], request["deadline"])
+            != (state["checkpoint"], reason, state["checkpoint"], state["cycle"] + 1, deadline)):
+        return None
+    trial = work / "bounded_split_dropout_curvature"
+    phase = read(trial / "phase_clock.json")
+    recipe = {**read(work / "bounded_settings.json"), "recovery_profile": "early"}
+    endpoint = verified_full_split_endpoint(root, state, trial, request, {**recipe, "bounded_drop_rate": request["bounded_drop_rate"]})
+    if endpoint is None:
+        return None
+    arm, current = endpoint
+    anchor, end, cp, net = state["step"], arm["step"], arm["checkpoint"], arm["net"]
+    frozen = work / DROPOUT_REFERENCE_PLAN
+    if frozen.is_file():
+        plan = read(frozen)
+        if (plan["source"], plan["checkpoint"], plan["deadline"], plan["end"], plan["net"]) != (
+            state["checkpoint"], cp, deadline, end, net
+        ):
+            return None
+        return arm, plan
+
+    original = work / "bounded_post_stop_split_curvature"
+    original_cal = original / "calibration.json"
+    original_calibration = read(original_cal)
+    cal = trial / "calibration.json"
+    calibration, dose = read(cal), request["dose"]
+    if (tuple(original_calibration[k] for k in ("source", "training_images", "target", "budget", "risk_cap"))
+            != (state["checkpoint"], calibration["training_images"], dose["target"], dose["budget"], dose["risk_cap"])):
+        return None
+    calibration_excess = ((cal.stat().st_mtime - phase["wall_start"])
+                          - (original_cal.stat().st_mtime - read(original / "phase_clock.json")["wall_start"]))
+    original_run = root / f"fast_c{request['cycle']:03d}_deadline_{original.name}"
+    prior = holdout(original_run)
+    common_end = min(end, max(prior))
+    startup_excess = (max(0., calibration_excess) + max(0., current[anchor]["sec"] - prior[anchor]["sec"])
+                      + max(0., first_interval_spike(current, anchor, common_end)
+                            - first_interval_spike(prior, anchor, common_end)))
+    estimate = full_reference_duration(work, state, recipe, end - anchor)
+    if estimate is None:
+        return None
     arm_seconds = arm["finished_at"] - phase["wall_start"]
     if not 0 < arm_seconds <= DROPOUT_TRIAL_SECONDS:
         return None
-    required = max(request["minimum_arm_rate"], (state["live_weights"] - total // 20) * 3600 / max(1, deadline - now))
+    required = max(request["minimum_arm_rate"], (state["live_weights"] - recipe["prunable_weights"] // 20)
+                   * 3600 / max(1, deadline - now))
     occupied_left = DROPOUT_TRIAL_SECONDS - (read(root / "compute.json")["occupied_seconds"] - phase["occupied_seconds"])
     allowance = saved_reference_allowance(net=net, required=required, reference_seconds=estimate, occupied_left=occupied_left,
                                           remaining=deadline - now)
@@ -1316,38 +1342,42 @@ def dropout_reference_evidence(root, work, state, deadline, reason, *, now=None)
                  "allowance": allowance, "estimate": estimate, "arm_seconds": arm_seconds, "startup_excess": startup_excess}
 
 
-def qualify_saved_dropout(root, work, state, settings, compute, cycle_clock, request, arm, plan):
-    path = work / DROPOUT_REFERENCE_PLAN
+def match_saved_full_split(root, work, state, recipe, compute, arm, plan, *, path, phase, seconds):
     if not path.is_file():
         record(path, {**plan, "clock": meter_stamp(compute, compute.checkpoint())})
     frozen = read(path)
-    phase = read(work / "bounded_split_dropout_curvature" / "phase_clock.json")
 
     def time_left():
         remaining = compute.checkpoint()
         available = min(frozen["allowance"] - charged_since(compute, frozen["clock"], remaining),
-                        DROPOUT_TRIAL_SECONDS - charged_since(compute, phase, remaining),
+                        seconds - charged_since(compute, phase, remaining),
                         remaining - CHECKPOINT_GRACE_SECONDS)
         if available <= 20:
             raise TrialTimeLimit("Saved candidate's reference reached its time allowance")
         return available
 
+    if not qualify(root, work, state, recipe, compute, arm, time_left):
+        raise QualityStop("matched holdout")
+    remaining = compute.checkpoint()
+    if (charged_since(compute, frozen["clock"], remaining) > frozen["allowance"]
+            or charged_since(compute, phase, remaining) > seconds):
+        raise TrialTimeLimit("Saved candidate's reference exceeded its time allowance")
+    return arm["net"] * 3600 / frozen["arm_seconds"]
+
+
+def qualify_saved_dropout(root, work, state, settings, compute, cycle_clock, request, arm, plan):
     recipe = {**settings, "recovery_profile": "early", "bounded_drop_rate": request["bounded_drop_rate"]}
+    phase = read(work / "bounded_split_dropout_curvature" / "phase_clock.json")
     try:
-        if not qualify(root, work, state, recipe, compute, arm, time_left):
-            raise QualityStop("matched holdout")
-        remaining = compute.checkpoint()
-        if (charged_since(compute, frozen["clock"], remaining) > frozen["allowance"]
-                or charged_since(compute, phase, remaining) > DROPOUT_TRIAL_SECONDS):
-            raise TrialTimeLimit("Saved candidate's reference exceeded its time allowance")
+        rate = match_saved_full_split(root, work, state, recipe, compute, arm, plan, path=work / DROPOUT_REFERENCE_PLAN,
+                                     phase=phase, seconds=DROPOUT_TRIAL_SECONDS)
     except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
         if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
             raise
         message = f"Saved dropout reference failed: {exc}"
         record(work / DROPOUT_REFERENCE_RESULT, {"source": state["checkpoint"], "checkpoint": arm["checkpoint"], "reason": message})
         raise QualityStop(message) from exc
-    return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock, request, arm,
-                                   arm["net"] * 3600 / frozen["arm_seconds"], saved_reference=True)
+    return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock, request, arm, rate, saved_reference=True)
 
 
 def run_full_split_trial(root, work, state, recipe, compute, request, directory, seconds, *, pruning_config=None, total_clock=None):
@@ -1492,28 +1522,93 @@ def recovered_anchor_repair(root, work, state, deadline, reason):
             "rejected_digest": calibration["sha256"], "pruning_config": str(recipe_path), "noise_floor": pruning["noise_floor"]}
 
 
+def recovered_anchor_reference_evidence(root, work, state, deadline, reason, *, now=None):
+    now = time.time() if now is None else now
+    if (reason != "Recovered-anchor split failed: throughput" or deadline is None or now >= deadline
+            or (work / "accepted.json").is_file() or (work / RECOVERED_ANCHOR_REFERENCE_RESULT).is_file()):
+        return None
+    request = read(work / RECOVERED_ANCHOR_PLAN)
+    if recovered_anchor_plan(root, work, state, deadline, request["failed_dropout"], now=now,
+                             after_calibration_failure=True) != request:
+        return None
+    directory = work / "bounded_split_recovered_anchor_curvature"
+    phase = read(directory / "phase_clock.json")
+    result_name = RECOVERED_ANCHOR_RESULT
+    if (work / RECOVERED_ANCHOR_REPAIR).is_file():
+        directory = work / "bounded_split_recovered_anchor_corrected_curvature"
+        result_name = RECOVERED_ANCHOR_REPAIR_RESULT
+    result = read(work / result_name)
+    if (result["source"], result["anchor"], result["reason"]) != (
+        state["checkpoint"], request["anchor_checkpoint"], reason
+    ):
+        return None
+    trial = {**state, "checkpoint": request["anchor_checkpoint"], "step": request["anchor_step"]}
+    recipe = {**read(work / "bounded_settings.json"), "recovery_profile": "early"}
+    pruning_config = str((Path(state["checkpoint"]).parent.parent / "config.json").resolve())
+    endpoint = verified_full_split_endpoint(root, trial, directory, request, recipe, pruning_config=pruning_config)
+    if endpoint is None:
+        return None
+    arm, _ = endpoint
+    identity = {"source": state["checkpoint"], "anchor": trial["checkpoint"], "checkpoint": arm["checkpoint"],
+                "deadline": deadline, "end": arm["step"], "net": arm["net"]}
+    path = work / RECOVERED_ANCHOR_REFERENCE_PLAN
+    if path.is_file():
+        saved = read(path)
+        return (arm, saved) if all(saved.get(key) == value for key, value in identity.items()) else None
+    estimate = full_reference_duration(work, state, recipe, arm["step"] - trial["step"])
+    arm_seconds = arm["finished_at"] - read(directory / "phase_clock.json")["wall_start"]
+    if estimate is None or not 0 < arm_seconds <= RECOVERED_ANCHOR_SECONDS:
+        return None
+    occupied_left = RECOVERED_ANCHOR_SECONDS - (read(root / "compute.json")["occupied_seconds"] - phase["occupied_seconds"])
+    required = max(request["minimum_arm_rate"], (state["live_weights"] - recipe["prunable_weights"] // 20)
+                   * 3600 / (deadline - now))
+    allowance = saved_reference_allowance(net=arm["net"], required=required, reference_seconds=estimate,
+                                          occupied_left=occupied_left, remaining=deadline - now)
+    if allowance is None:
+        return None
+    return arm, {**identity, "allowance": allowance, "estimate": estimate, "arm_seconds": arm_seconds}
+
+
 def run_recovered_anchor_split(root, work, state, settings, compute, cycle_clock, request):
     result_path = work / RECOVERED_ANCHOR_RESULT
     directory = work / "bounded_split_recovered_anchor_curvature"
-    pruning_config = Path(state["checkpoint"]).parent.parent / "config.json"
-    options = {"pruning_config": pruning_config}
-    repair = work / RECOVERED_ANCHOR_REPAIR
-    if repair.is_file():
-        reason = read(result_path)["reason"]
-        if recovered_anchor_repair(root, work, state, compute.deadline, reason) != read(repair):
-            raise QualityStop("Saved recalibration request differs from the rejected configuration")
-        options["total_clock"] = read(directory / "phase_clock.json")
-        directory = work / "bounded_split_recovered_anchor_corrected_curvature"
-        result_path = work / RECOVERED_ANCHOR_REPAIR_RESULT
-    if result_path.exists():
-        raise QualityStop(read(result_path)["reason"])
-    if recovered_anchor_plan(root, work, state, compute.deadline, request["failed_dropout"],
-                             after_calibration_failure=repair.is_file()) != request:
-        raise QualityStop("Saved fixed-mask anchor no longer matches the verified checkpoint and quality window")
     anchor = {**state, "checkpoint": request["anchor_checkpoint"], "step": request["anchor_step"]}
     recipe = {**settings, "cut_cadence": request["cut_cadence"], "defrost_ratio": state["deadline_policy"].get("defrost_ratio", DEFROST),
               "recovery_profile": "early", "recovery_ceiling_updates": request["control_end"] - anchor["step"],
               "stop_infeasible_recovery": request.get("stop_infeasible_recovery", False)}
+    pruning_config = Path(state["checkpoint"]).parent.parent / "config.json"
+    options = {"pruning_config": pruning_config}
+    repair = work / RECOVERED_ANCHOR_REPAIR
+    if repair.is_file():
+        options["total_clock"] = read(directory / "phase_clock.json")
+        directory = work / "bounded_split_recovered_anchor_corrected_curvature"
+        result_path = work / RECOVERED_ANCHOR_REPAIR_RESULT
+    if result_path.exists():
+        reason = read(result_path)["reason"]
+        saved = recovered_anchor_reference_evidence(root, work, state, compute.deadline, reason)
+        if saved is None:
+            raise QualityStop(reason)
+        arm, plan = saved
+        phase = options.get("total_clock") or read(directory / "phase_clock.json")
+        try:
+            rate = match_saved_full_split(root, work, anchor, recipe, compute, arm, plan, path=work / RECOVERED_ANCHOR_REFERENCE_PLAN,
+                                         phase=phase, seconds=RECOVERED_ANCHOR_SECONDS)
+        except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
+            if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+                raise
+            message = f"Saved recovered-anchor reference failed: {exc}"
+            record(work / RECOVERED_ANCHOR_REFERENCE_RESULT, {"source": state["checkpoint"], "checkpoint": arm["checkpoint"],
+                                                               "reason": message})
+            raise QualityStop(message) from exc
+        return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock, request, arm, rate,
+                                       calibration_source=anchor["checkpoint"], saved_reference=True)
+    if repair.is_file():
+        reason = read(work / RECOVERED_ANCHOR_RESULT)["reason"]
+        if recovered_anchor_repair(root, work, state, compute.deadline, reason) != read(repair):
+            raise QualityStop("Saved recalibration request differs from the rejected configuration")
+    if recovered_anchor_plan(root, work, state, compute.deadline, request["failed_dropout"],
+                             after_calibration_failure=repair.is_file()) != request:
+        raise QualityStop("Saved fixed-mask anchor no longer matches the verified checkpoint and quality window")
     try:
         arm, rate = run_full_split_trial(root, work, anchor, recipe, compute, request, directory, RECOVERED_ANCHOR_SECONDS,
                                         **options)

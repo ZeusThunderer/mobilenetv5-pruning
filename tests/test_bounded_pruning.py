@@ -974,6 +974,58 @@ def test_wrong_anchor_calibration_can_retry_only_before_any_training_or_cut(poli
     assert policy.recovered_anchor_repair(root, work, state, deadline, reason) is None
 
 
+def test_saved_recovered_anchor_uses_forward_budget_and_the_exact_anchor_for_quality(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_380"
+    original = work / "bounded_split_recovered_anchor_curvature"
+    corrected = work / "bounded_split_recovered_anchor_corrected_curvature"
+    original.mkdir(parents=True)
+    corrected.mkdir()
+    now = time.time()
+    deadline = now + 38 * 3600
+    parent, anchor = str(root / "original/ckpt/step_01002750"), str(root / "reference/ckpt/step_01005250")
+    state = {"checkpoint": parent, "step": 1002750, "cycle": 379, "live_weights": 127425930, "deadline_policy": {}}
+    settings = {"prunable_weights": 295889472}
+    request = {"anchor_checkpoint": anchor, "anchor_step": 1005250, "control_end": 1008250,
+               "cut_cadence": 16, "minimum_arm_rate": 2.82e6, "failed_dropout": "quality"}
+    reason = "Recovered-anchor split failed: throughput"
+    policy.record(work / policy.RECOVERED_ANCHOR_PLAN, request)
+    policy.record(work / policy.RECOVERED_ANCHOR_REPAIR, {"source": parent})
+    policy.record(work / policy.RECOVERED_ANCHOR_REPAIR_RESULT, {"source": parent, "anchor": anchor, "reason": reason})
+    policy.record(work / "bounded_settings.json", settings)
+    policy.record(original / "phase_clock.json", {"wall_start": now - 1850, "occupied_seconds": 100})
+    policy.record(corrected / "phase_clock.json", {"wall_start": now - 1720, "occupied_seconds": 230})
+    policy.record(root / "compute.json", {"occupied_seconds": 1950})
+    arm = {"checkpoint": "passing cut", "step": 1008250, "net": 1362400, "finished_at": now}
+    monkeypatch.setattr(policy, "recovered_anchor_plan", lambda *args, **kwargs: request)
+
+    def endpoint(root, trial, directory, request, recipe, *, pruning_config):
+        assert trial["checkpoint"] == anchor and trial["step"] == 1005250 and directory == corrected
+        assert pruning_config == str(Path(parent).parents[1] / "config.json")
+        return arm, {}
+
+    monkeypatch.setattr(policy, "verified_full_split_endpoint", endpoint)
+    monkeypatch.setattr(policy, "full_reference_duration", lambda work, state, recipe, updates: 1550 if updates == 3000 else None)
+    endpoint_arm, plan = policy.recovered_anchor_reference_evidence(root, work, state, deadline, reason, now=now)
+    assert endpoint_arm == arm and plan["source"] == parent and plan["anchor"] == anchor
+    assert 1550 < plan["allowance"] < 1750
+
+    def match(root, work, reference, recipe, compute, arm, saved, *, path, phase, seconds):
+        assert reference["checkpoint"] == anchor and reference["step"] == 1005250
+        assert phase["occupied_seconds"] == 100 and path.name == policy.RECOVERED_ANCHOR_REFERENCE_PLAN
+        assert seconds == policy.RECOVERED_ANCHOR_SECONDS and saved["allowance"] > 1550
+        return 2.8e6
+
+    monkeypatch.setattr(policy, "match_saved_full_split", match)
+    monkeypatch.setattr(policy, "publish_post_stop_split", lambda *args, **kwargs: (args[2], kwargs))
+    accepted_from, publication = policy.run_recovered_anchor_split(
+        root, work, state, settings, SimpleNamespace(deadline=deadline), None, request,
+    )
+    assert accepted_from == state and publication == {"calibration_source": anchor, "saved_reference": True}
+    policy.record(root / "compute.json", {"occupied_seconds": 2400})
+    assert policy.recovered_anchor_reference_evidence(root, work, state, deadline, reason, now=now) is None
+
+
 def test_reduced_dropout_uses_its_own_control_identity(policy):
     settings = {"recovery_profile": "early", "training_lr": 1.5e-5, "extension_lr": 7.5e-6}
     old, legacy_suffix = policy.control_schedule(settings, 1002750)

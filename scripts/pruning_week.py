@@ -131,6 +131,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         dropout_reference_evidence,
         post_stop_split_plan,
         recovered_anchor_plan,
+        recovered_anchor_reference_evidence,
         recovered_anchor_repair,
         saved_split_count_miss,
         split_dropout_plan,
@@ -148,6 +149,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
             record(path, repair)
             return True
         if dropout_reference_evidence(root, work, cursor, deadline, reason) is not None:
+            return True
+        if recovered_anchor_reference_evidence(root, work, cursor, deadline, reason) is not None:
             return True
         for name, propose in ((RECOVERED_ANCHOR_PLAN, recovered_anchor_plan), (DROPOUT_TRIAL_PLAN, split_dropout_plan)):
             trial = propose(root, work, cursor, deadline, reason)
