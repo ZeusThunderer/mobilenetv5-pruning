@@ -13,7 +13,10 @@
   The cycle-369 fallback accepted at 219,884, and cycle 370 repeated it at 3.221M calendar removals/hour.
 - [x] Reconcile the next two complete routine cycles and verify the pace decision preserves the
   qualified cut size while the full-cycle rate meets the deadline. Cycles 370–371 averaged
-  3.187M removals/hour, all six absolute checks passed, and cycle 372 continued at 219,884 per cut.
+  3.187M removals/hour, all six absolute checks passed, and cycle 372 accepted at the same dose.
+- [x] Deploy the same-dose rescue at a complete checkpoint. The controller reloaded after cycle 372
+  and kept the qualified 219,884-weight dose for cycle 373. The three routine cycles together averaged
+  3.134M/hour. The alternate selector still needs a live paired qualification if it is invoked.
 - [ ] Verify a complete accepted checkpoint at or below 14,794,473 nonzero conv and linear weights
   by December 4 at 01:35:45 Moscow time.
 

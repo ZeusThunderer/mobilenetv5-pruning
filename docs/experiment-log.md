@@ -91,6 +91,15 @@ alternate cannot silently reduce the fallback further. A child failure is record
 can resume the bounded recovery without relaunching the failed branch. The CPU verification covers
 regular quality failures and failed-promotion fallbacks. GPU qualification is still pending.
 
+Cycle 372 made eight full cuts at 219,884. One holdout evaluation took 119.06 seconds, compared
+with 15–16 seconds for its neighbors. The three acceptance checks all passed, with mean CE
+0.68537 and minimum top-1 83.60%. Cycle 372 accepted another **1,143,400 removals** at **2.18522×,
+83.60% top-1 and 0.68258 CE**. The three complete routine cycles 370–372 together delivered
+**3.134M net removals per calendar hour**. The live controller reloaded at cycle 372's complete
+checkpoint and froze cycle 373 at the same dose and method. At 04:32 Moscow time the total for
+the 48-hour run was 5,899,500 accepted removals, with 120,610,668 left and **2.677M/hour** required.
+[Cycle 372 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_372/accepted.json) · [Cycle 373 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_373/bounded_plan.json)
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
