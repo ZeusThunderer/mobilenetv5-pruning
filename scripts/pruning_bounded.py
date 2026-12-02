@@ -647,6 +647,25 @@ def loaded_calibration_trial(root, state, settings, pace):
             "reference_cycles": [r["cycle"] for r in steady]}
 
 
+def qualified_dose_retry(state, policy, chosen, plan):
+    """Keep the former qualified dose eligible on the next parent after a smaller recovery."""
+    previous = state.get("deadline_policy", {})
+    prior = previous.get("dose", {})
+    if (not plan.get("pace_driven") or plan.get("dose_retry") or not previous.get("bounded")
+            or not (previous.get("comparison_complete") or previous.get("wins", 0) >= 2)
+            or prior.get("target", 0) <= policy["dose"]["target"]
+            or prior["budget"] < policy["dose"]["budget"]
+            or policy["active"] not in BLOCK_METHODS
+            or not 0 < chosen["seconds"] < math.inf):
+        return None
+    fields = {"active": None, "cut_cadence": CADENCE, "budget_carry": False, "defrost_ratio": DEFROST,
+              "recovery_profile": "baseline", "gradient_cap": None, "bounded_drop_rate": None,
+              "bounded_label_smoothing": None}
+    if any(previous.get(key, default) != policy.get(key, default) for key, default in fields.items()):
+        return None
+    return {"dose": prior, "method": previous["active"], "fallback_seconds": chosen["seconds"]}
+
+
 def cycle_plan(root, work, state, settings, compute):
     path = work / "bounded_plan.json"
     if path.exists():
@@ -661,7 +680,7 @@ def cycle_plan(root, work, state, settings, compute):
     now = time.time()
     pace = hour_at(root, state, settings["prunable_weights"], compute.deadline, now)
     alarm = read(root / "bounded_pace.json").get("last_alarm", 0) if (root / "bounded_pace.json").exists() else 0
-    evidence, pace_trial = {}, None
+    evidence, pace_trial, dose_retry = {}, None, None
     if previous.get("bounded"):
         dose = previous["dose"]
         failures = [dict(r) for r in previous["failures"] if abs(r["live"] - state["live_weights"]) <= .02 * r["live"]]
@@ -674,8 +693,14 @@ def cycle_plan(root, work, state, settings, compute):
             method = settings.get("pace_challenger_method", qualified_method)
             if method not in BLOCK_METHODS:
                 raise ValueError(f"Unknown pace challenger method {method}")
-            proposal = pace_challenger(root, state, pace, failures, method,
-                                       early_profile=bool(settings.get("pace_early_profile_recovery")))
+            retry = previous.get("dose_retry")
+            if (retry and not pace["on_pace"] and retry["method"] == previous["active"]
+                    and retry["dose"]["target"] > dose["target"]
+                    and compute.deadline - now >= EARLY_MIN_TRIAL_SECONDS + EARLY_RESERVE_SECONDS + CHECKPOINT_GRACE_SECONDS):
+                dose_retry = retry
+            proposal = None if dose_retry else pace_challenger(
+                root, state, pace, failures, method, early_profile=bool(settings.get("pace_early_profile_recovery")),
+            )
             if proposal:
                 challenger, minimum = proposal
                 split = "cut_cadence" in minimum
@@ -716,6 +741,8 @@ def cycle_plan(root, work, state, settings, compute):
         plan["defrost_ratio"] = defrost_ratio
     if settings.get("pace_driven_pruning"):
         plan.update(pace_driven=True, pace_trial=pace_trial)
+        if dose_retry:
+            plan["dose_retry"] = dose_retry
         if settings.get("pace_early_profile_recovery") or "recovery_profile" in previous:
             plan["recovery_profile"] = previous.get("recovery_profile", settings["recovery_profile"])
             plan["early_profile_recovery"] = bool(settings.get("pace_early_profile_recovery"))
@@ -725,7 +752,7 @@ def cycle_plan(root, work, state, settings, compute):
             plan["gradient_cap"] = previous["gradient_cap"]
         requested = settings.get("pace_loaded_calibration_trial")
         armed = type(requested) is int and previous.get("loaded_trial_cycle", 0) < requested <= plan["cycle"]
-        if armed and not compare and candidates[0] in BLOCK_METHODS:
+        if armed and not compare and not dose_retry and candidates[0] in BLOCK_METHODS:
             loaded = loaded_calibration_trial(root, state, settings, pace)
             if loaded is not None:
                 plan["loaded_trial"] = loaded
@@ -2440,6 +2467,45 @@ def run_cycle(root, work, state, settings, compute):
                 del failures[before_failures:]
                 record(rejected, {**identity, "reason": reason, "arm_seconds": costs})
 
+    if not winners and not compare and not transition.exists() and plan.get("dose_retry"):
+        retry = plan["dose_retry"]
+        identity = {"source": state["checkpoint"], "dose": retry["dose"], "method": retry["method"]}
+        clock_path, outcome = work / "bounded_dose_retry_clock.json", work / "bounded_dose_retry_result.json"
+        reserve = max(EARLY_RESERVE_SECONDS, retry["fallback_seconds"] + CHECKPOINT_GRACE_SECONDS)
+        if outcome.is_file():
+            saved = read(outcome)
+            if any(saved.get(key) != value for key, value in identity.items()):
+                raise ValueError("Saved dose retry belongs to a different checkpoint or dose")
+            costs.update(saved["arm_seconds"])
+        else:
+            if not clock_path.is_file():
+                available = time_left() - reserve
+                if available >= EARLY_MIN_TRIAL_SECONDS:
+                    prior = charged_since(compute, stamp, compute.checkpoint())
+                    record(clock_path, {**identity, "limit_seconds": prior + min(available, EARLY_TRIAL_SECONDS)})
+            if clock_path.is_file():
+                frozen = read(clock_path)
+                if any(frozen[key] != value for key, value in identity.items()):
+                    raise ValueError("Dose retry clock belongs to a different checkpoint or dose")
+                fallback, failure_count, previous_costs = dose, len(failures), set(costs)
+                dose, limit_seconds, calendar_reserve_seconds = retry["dose"], frozen["limit_seconds"], reserve
+                try:
+                    run_round("dose_retry", "dose_retry", False, retaining=True, retained_fraction=SAME_DOSE_MIN_FRACTION,
+                              minimum_net=state["net_removed"] + 1)
+                except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
+                    if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+                        raise
+                    retry_failure = str(exc)
+                else:
+                    retry_failure = failures[-1]["reason"] if len(failures) > failure_count else "throughput"
+                finally:
+                    limit_seconds, calendar_reserve_seconds = COMPARE_SECONDS, 0
+                if not winners:
+                    dose = fallback
+                    del failures[failure_count:]
+                    record(outcome, {**identity, "reason": retry_failure,
+                                     "arm_seconds": {name: sec for name, sec in costs.items() if name not in previous_costs}})
+
     if not winners and not compare and not transition.exists():
         try:
             misses = run_round("regular", "base", False, monitor=not plan.get("pace_driven"))
@@ -2648,6 +2714,9 @@ def run_cycle(root, work, state, settings, compute):
                         else previous.get("pace_trial_failed_cycle"))
         if failed_cycle is not None:
             policy["pace_trial_failed_cycle"] = failed_cycle
+    dose_retry = qualified_dose_retry(state, policy, chosen, plan)
+    if dose_retry is not None:
+        policy["dose_retry"] = dose_retry
     entire_cycle = work / "compute_start.json"
     return publish(root, work, state, settings, compute, entire_cycle if entire_cycle.exists() else clock,
                    recent(root, state["cycle"]), plan, chosen, policy)

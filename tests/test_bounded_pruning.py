@@ -2340,6 +2340,56 @@ def test_sixteen_cut_low_dropout_can_qualify_fewer_returns_at_the_same_dose(poli
     assert challenger is None or "defrost_ratio" not in challenger[1]
 
 
+@pytest.mark.parametrize("restored", [True, False])
+def test_smaller_recovery_keeps_one_bounded_retry_of_the_previous_qualified_dose(policy, tmp_path, monkeypatch, restored):
+    meter = importlib.import_module("pruning_compute")
+    now = time.time()
+    high = {"target": 131000, "budget": .0084835303, "risk_cap": .0000256}
+    small = {**high, "target": 65500, "budget": high["budget"] / 2}
+    recipe = {"active": "curvature", "bounded": True, "cut_cadence": 16, "budget_carry": True,
+              "wins": 2, "comparison_complete": False, "failures": [], "last_comparison": now,
+              "recovery_profile": "early"}
+    original = {"deadline_policy": {**recipe, "dose": high}}
+    reduced = {**recipe, "dose": small}
+    arm = {"seconds": 1450}
+    retry = policy.qualified_dose_retry(original, reduced, arm, {"pace_driven": True})
+    assert retry == {"dose": high, "method": "curvature", "fallback_seconds": 1450}
+    assert policy.qualified_dose_retry(original, {**reduced, "recovery_profile": "baseline"}, arm, {"pace_driven": True}) is None
+    state = {"cycle": 381, "accepted_at": now, "checkpoint": "parent", "live_weights": 125000000,
+             "net_removed": 680000, "deadline_policy": {**reduced, "dose_retry": retry}}
+    settings = {"mode": "moving", "prunable_weights": 295889472, "pace_driven_pruning": True, "recovery_profile": "early"}
+    monkeypatch.setattr(policy, "hour_at", lambda *args: {"on_pace": False, "stalled": False, "required": 2.95e6})
+    monkeypatch.setattr(policy, "pace_challenger", lambda *args, **kwargs: pytest.fail("the prior dose gets first use of the reserve"))
+    monkeypatch.setattr(policy, "recent", lambda *args: [])
+    monkeypatch.setattr(policy, "pin_rollout", lambda *args: None)
+    monkeypatch.setattr(policy, "publish", lambda *args: args[-1])
+    monkeypatch.setattr(policy, "prepare_pack", lambda root, directory, source, dose, *args, **kwargs: {
+        "pack": str(directory / "calibration.pt"), "sha256": "test", "risk_cap": dose["risk_cap"],
+    })
+    calls = []
+
+    def run(root, work, state, recipe, compute, label, mode, budget, target, *, bounded_cut, timeout):
+        assert recipe["cut_cadence"] == 16 and bounded_cut["budget_carry"]
+        calls.append((label, target))
+        high_trial = "dose_retry" in label
+        if high_trial:
+            assert 0 < timeout() <= policy.EARLY_TRIAL_SECONDS
+        else:
+            assert timeout() > policy.EARLY_TRIAL_SECONDS
+        return {"run": label, "checkpoint": "passing" if restored or not high_trial else None, "mode": mode,
+                "net": 1362400 if high_trial else 680000, "seconds": 1500, "finished_at": now,
+                "cuts": [{"pos_n": target, "pos_sum": budget, "pos_rms_ceiling": high["risk_cap"]}] * 16}
+
+    monkeypatch.setattr(policy, "cut_arm", run)
+    with meter.ComputeBudget(tmp_path / "ledger.json", 10000, deadline=now+38*3600) as compute:
+        final = policy.run_cycle(tmp_path, tmp_path, state, settings, compute)
+    assert calls == ([("bounded_dose_retry_curvature", high["target"])] if restored else [
+        ("bounded_dose_retry_curvature", high["target"]), ("bounded_regular_curvature", small["target"]),
+    ])
+    assert final["dose"] == (high if restored else small) and "dose_retry" not in final
+    assert (tmp_path / "bounded_dose_retry_result.json").exists() is not restored
+
+
 def test_carried_cut_receipt_rejects_spending_unearned_budget(policy):
     deadline = importlib.import_module("pruning_deadline")
     limits = (.02, 3, .0000256)
