@@ -9,7 +9,10 @@
 - [x] Observe a complete production qualification and record its realized signed dose, paired quality
   and net removals per calendar hour. Cycle 368 accepted 1,143,400 net removals at 1.729M/hour and
   passed all three paired checks. [Experiment log](../experiment-log.md#2026-12-02--test-cuts-sized-for-the-48-hour-target)
-- [ ] Observe a repeat of the qualified dose or a larger passing trial, with the new accepted rate.
+- [x] Observe a repeat of the qualified dose or a larger passing trial, with the new accepted rate.
+  The cycle-369 fallback accepted at 219,884, and cycle 370 repeated it at 3.221M calendar removals/hour.
+- [ ] Reconcile the next two complete routine cycles and verify the pace decision preserves the
+  qualified cut size while the full-cycle rate meets the deadline.
 - [ ] Verify a complete accepted checkpoint at or below 14,794,473 nonzero conv and linear weights
   by December 4 at 01:35:45 Moscow time.
 

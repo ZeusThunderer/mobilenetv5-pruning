@@ -57,6 +57,22 @@ verified that omitting them during calibration reproduces the same selected coor
 signed scores and risk measurements. The trainer still restores the full optimizer. Calibration
 logs now time restore, gradient collection, and selection and writing separately.
 
+The cycle-369 fallback applied the full 219,884-weight dose in all eight cuts and accepted
+1,143,400 further removals at 2.13123×, 83.77% top-1 and 0.68135 CE. After charging the rejected
+challenger, the complete cycle delivered 1.305M/hour. The first startup using the lighter Adam
+restore, from that accepted endpoint, took 48.2 seconds to build and restore, 80.0 seconds
+to collect the gradients, and 6.8 seconds to select and write the pack. These measurements
+include only time inside the calibration process. This run used the same 8,000 labelled images
+and selected its full 219,884-weight dose under the existing finite risk ceiling.
+
+Cycle 370 passed its three absolute holdouts with mean CE 0.68237, minimum top-1 83.71% and
+peak CE 0.68458. It accepted **1,143,388 net removals in 21.30 calendar minutes**, or
+**3.221M/hour**, against **2.682M/hour** required. Compression rose to **2.14892×**.
+The checkpoint-boundary reload completed and the new worker scheduled cycle 371 at the
+same qualified dose. This is the first routine cycle with the new calibration and one
+complete interval above the required rate.
+[Cycle 369 fallback](/mnt/d/efficient-nn-runs/week_moving_production/cycle_369/accepted.json) · [Cycle 370 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_370/accepted.json) · [Cycle 371 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_371/bounded_plan.json)
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
