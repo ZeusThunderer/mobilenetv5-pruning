@@ -439,6 +439,32 @@ quality and the same-parent matched control. At C380's net count, the fallback m
 removal floors. Its quality outcome remained pending at that point.
 [Block metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c380_deadline_bounded_rescue_block/metrics.jsonl)
 
+### Cycle 380 row concentration and late signed budget
+
+The 15-cut comparison targets 131,000 positive signed victims per cut and returns 30% of
+them, for 1,375,500 net. A 0.5% cap per output row filled the first 13 cuts. The last two
+filled 117,445 and 119,526, leaving 1,357,979 provisional net. The cycle-wide signed budget
+was 0.127252955. Under the recorded gradients, the 15 cheapest target sets would have used
+0.124389646. The initial pack spent 0.005421114 above its cheapest full set, and the 14th
+cut also hit the 1.5× individual cap. These calculations fix the measured gradients.
+They do not model how different selections change later gradients.
+[Fixed-cap metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c380_deadline_bounded_row_capped_split_curvature/metrics.jsonl)
+
+The adaptive row cap keeps 0.5% when it fills the target and tries 1% then 2% with the same
+fresh gradient when it underfills. The next comparison filled the 13th cut at 1%, and the
+14th took 122,339 at 2%. The 15th filled at 0.5%. At the 14th cut the cheapest full target cost
+0.015037348. The individual ceiling was 0.012725296 and another 0.006621731 of prefix credit
+was available. The branch stopped with 1,369,437 provisional net, 6,063 below the floor.
+Neither row-cap branch published a checkpoint.
+[Adaptive metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c380_deadline_bounded_row_adaptive_split_curvature/metrics.jsonl)
+
+Commit `365bf3b` enables a 2× individual limit only after the widest configured row cap
+underfills at the ordinary 1.5× limit. It charges every deletion to the original cumulative
+signed budget. The retry started at 16:10 Moscow time with the frozen first selection, no-cut
+reference, positive score and RMS limits, and unchanged holdout gates. The 625 CPU tests and
+Ruff passed. The live retry still needs its full counts and three absolute and paired checks.
+[Late budget plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_380/bounded_row_carry_split.json)
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
