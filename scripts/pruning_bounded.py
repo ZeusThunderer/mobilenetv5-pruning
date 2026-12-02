@@ -426,6 +426,7 @@ def routine_cycles(rows, state):
             and r["deadline_policy"].get("budget_carry", False) == policy.get("budget_carry", False)
             and r["deadline_policy"].get("bounded_drop_rate") == policy.get("bounded_drop_rate")
             and r["deadline_policy"].get("bounded_label_smoothing") == policy.get("bounded_label_smoothing")
+            and r["deadline_policy"].get("bounded_train_img_size") == policy.get("bounded_train_img_size")
             and r["deadline_policy"].get("recovery_smoothing_switch") == policy.get("recovery_smoothing_switch")
             and r["deadline_policy"].get("row_cut_fraction") == policy.get("row_cut_fraction")
             and r["deadline_policy"].get("row_cut_fraction_max") == policy.get("row_cut_fraction_max")
@@ -764,6 +765,7 @@ def longer_matched_cadence(root, state, required):
     pair_margin = .005 if compact else .00375
     smoothing_switch = {"step": anchor + anneal["offset"], "value": 0.} if anneal else None
     if (schedule.get("label_smoothing") != smoothing or schedule.get("profile") != "early"
+            or schedule.get("train_img_size") != policy.get("bounded_train_img_size")
             or not switch or switch[0] != anchor + PROFILE_OFFSETS["early"]
             or schedule.get("label_smoothing_switch") != smoothing_switch or [row["step"] for row in window] != steps
             or any(row["passed"] is not True or not row["ce_gap"] <= pair_margin or not row["top1_gap"] >= -pair_margin
@@ -1129,10 +1131,14 @@ def loaded_calibration_trial(root, state, settings, pace):
 
 def loaded_calibration_uses_same_training_inputs(state, settings):
     pruning_config = settings.get("pruning_calibration_config")
-    if not pruning_config:
+    if not pruning_config and "bounded_train_img_size" not in settings:
         return True
     try:
         parent = read(Path(state["checkpoint"]).parents[1] / "config.json")
+        if settings.get("bounded_train_img_size") != parent["aug"].get("train_img_size"):
+            return False
+        if not pruning_config:
+            return True
         pruning = read(Path(pruning_config))["prune"]
         return ("noise_floor" in pruning and "exclude_groups" in pruning
                 and settings.get("bounded_label_smoothing", parent["aug"]["smoothing"]) == parent["aug"]["smoothing"]
@@ -1154,7 +1160,8 @@ def qualified_dose_retry(state, policy, chosen, plan):
         return None
     fields = {"active": None, "cut_cadence": CADENCE, "budget_carry": False, "defrost_ratio": DEFROST,
               "recovery_profile": "baseline", "gradient_cap": None, "bounded_drop_rate": None,
-              "bounded_label_smoothing": None, "recovery_smoothing_switch": None, "row_cut_fraction": None,
+              "bounded_label_smoothing": None, "bounded_train_img_size": None,
+              "recovery_smoothing_switch": None, "row_cut_fraction": None,
               "row_cut_fraction_max": None, "carry_multiplier": None, "emphasize_signed_strength": False,
               "refresh_reconstruction": False, "limit_compensation": False, "project_compensation": False,
               "repair_recent_defrost": False, "localize_compensation": False, "minimize_signed_spend": False,
@@ -1308,7 +1315,7 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
                  model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None,
                  emphasize_signed_strength=False, baseline_output=None, minimize_signed_spend=False, signed_spend_margin=0.,
                  prefer_agreeing_panels=False, maximize_agreeing_panels=False, filename="calibration.pt",
-                 activation_residual=False, first_row_cut_fraction_max=None):
+                 activation_residual=False, first_row_cut_fraction_max=None, train_img_size=None):
     path = directory / filename
     receipt = path.with_suffix(".json")
     if not receipt.exists():
@@ -1322,6 +1329,8 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
             options += ("--pruning-config", pruning_config.resolve())
         if label_smoothing is not None:
             options += ("--label-smoothing", label_smoothing)
+        if train_img_size is not None:
+            options += ("--train-img-size", train_img_size)
         if row_cut_fraction is not None:
             options += ("--row-cut-fraction", row_cut_fraction)
         if first_row_cut_fraction_max is not None:
@@ -1353,6 +1362,7 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
             or data.get("curvature", False) != curvature
             or data.get("model_drop_rate") != model_drop_rate
             or data.get("label_smoothing") != label_smoothing
+            or data.get("train_img_size") != train_img_size
             or data.get("row_cut_fraction") != row_cut_fraction
             or data.get("first_row_cut_fraction_max") != first_row_cut_fraction_max
             or data.get("emphasize_signed_strength", False) != emphasize_signed_strength
@@ -1432,9 +1442,10 @@ def control_schedule(settings, start):
     cap = settings.get("bounded_grad_clip")
     drop_rate = settings.get("bounded_drop_rate")
     smoothing = settings.get("bounded_label_smoothing")
+    train_img_size = settings.get("bounded_train_img_size")
     switch_smoothing = recovery_smoothing_switch(settings, start)
     schedule, suffix = {}, ""
-    if profile != "baseline" or cap is not None or drop_rate is not None or smoothing is not None or switch_smoothing:
+    if profile != "baseline" or cap is not None or drop_rate is not None or smoothing is not None or train_img_size is not None or switch_smoothing:
         lr, switch = profile_lr(settings, start)
         schedule = {"control_schedule": {"profile": profile, "initial_lr": lr,
                                          "switch": list(switch) if switch else None}}
@@ -1444,6 +1455,8 @@ def control_schedule(settings, start):
             schedule["control_schedule"]["model_drop_rate"] = drop_rate
         if smoothing is not None:
             schedule["control_schedule"]["label_smoothing"] = smoothing
+        if train_img_size is not None:
+            schedule["control_schedule"]["train_img_size"] = train_img_size
         schedule["control_schedule"].update(switch_smoothing)
         digest = hashlib.sha256(json.dumps(schedule, sort_keys=True).encode()).hexdigest()[:12]
         suffix = f"_{profile}_{digest}"
@@ -1487,6 +1500,8 @@ def qualify(root, work, state, settings, compute, arm, time_left, *, existing_on
                 options["model_drop_rate"] = settings["bounded_drop_rate"]
             if "bounded_label_smoothing" in settings:
                 options["label_smoothing"] = settings["bounded_label_smoothing"]
+            if "bounded_train_img_size" in settings:
+                options["train_img_size"] = settings["bounded_train_img_size"]
             checkpoint = train(f"fast_c{state['cycle']+1:03d}_bounded_control{suffix}_{start}_{end}", root, source, None,
                                start, end-start, lr=lr, before_launch=lambda: check_launch(root, compute, 0),
                                training_options=options)
@@ -1782,7 +1797,7 @@ def continue_saved_split(root, state, recipe, compute, trial, end, minimum_net, 
     options = {"gate": gate, "step_lr": step_lr, "recovery_prefix": prefix, "timeout": time_left,
                **recovery_smoothing_switch(recipe, state["step"])}
     for key, option in (("bounded_grad_clip", "grad_clip"), ("bounded_drop_rate", "model_drop_rate"),
-                        ("bounded_label_smoothing", "label_smoothing")):
+                        ("bounded_label_smoothing", "label_smoothing"), ("bounded_train_img_size", "train_img_size")):
         if key in recipe:
             options[option] = recipe[key]
     cp = train(f"{trial['run']}_tail_{end}", root, source, None, start, end - start, lr=lr,
@@ -2075,6 +2090,8 @@ def run_full_split_trial(root, work, state, recipe, compute, request, directory,
     options = {"model_drop_rate": recipe["bounded_drop_rate"]} if "bounded_drop_rate" in recipe else {}
     if "bounded_label_smoothing" in recipe:
         options["label_smoothing"] = recipe["bounded_label_smoothing"]
+    if "bounded_train_img_size" in recipe:
+        options["train_img_size"] = recipe["bounded_train_img_size"]
     if "row_cut_fraction" in recipe:
         options["row_cut_fraction"] = recipe["row_cut_fraction"]
     baseline = None
@@ -4952,6 +4969,8 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
     if "bounded_label_smoothing" in settings:
         policy["bounded_label_smoothing"] = settings["bounded_label_smoothing"]
         policy["post_stop_split"].update(control_end=arm["step"], label_smoothing=settings["bounded_label_smoothing"])
+    if "bounded_train_img_size" in settings:
+        policy["bounded_train_img_size"] = settings["bounded_train_img_size"]
     if "recovery_smoothing_switch" in settings:
         policy["recovery_smoothing_switch"] = settings["recovery_smoothing_switch"]
     if arm.get("bounded_cut", {}).get("budget_carry"):
@@ -5060,6 +5079,8 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
                     "first_row_cut_fraction_max": settings["row_cut_fraction_max"], "activation_residual": True,
                     "emphasize_signed_strength": settings.get("emphasize_signed_strength", False),
                     "minimize_signed_spend": True, "signed_spend_margin": settings["signed_spend_margin"]}
+    if "bounded_train_img_size" in recipe:
+        pack_options["train_img_size"] = recipe["bounded_train_img_size"]
     try:
         if variant != "continuous":
             frozen = Path(request["pool_tier"]["pack"])
@@ -5135,7 +5156,7 @@ def run_cycle(root, work, state, settings, compute):
         settings = {**settings, "bounded_label_smoothing": state["deadline_policy"]["bounded_label_smoothing"]}
     if "recovery_smoothing_switch" in state.get("deadline_policy", {}):
         settings = {**settings, "recovery_smoothing_switch": state["deadline_policy"]["recovery_smoothing_switch"]}
-    for key in ("row_cut_fraction", "row_cut_fraction_max", "carry_multiplier", "emphasize_signed_strength",
+    for key in ("bounded_train_img_size", "row_cut_fraction", "row_cut_fraction_max", "carry_multiplier", "emphasize_signed_strength",
                 "refresh_reconstruction", "limit_compensation", "project_compensation", "repair_recent_defrost",
                 "localize_compensation", "minimize_signed_spend", "signed_spend_margin", "prefer_agreeing_panels",
                 "first_cut_only_spend_margin", "maximize_agreeing_panels", "activation_residual", "live_activation_residual",
@@ -5253,6 +5274,8 @@ def run_cycle(root, work, state, settings, compute):
             pack_options["pruning_config"] = Path(recipe["pruning_calibration_config"])
         if "bounded_label_smoothing" in recipe:
             pack_options["label_smoothing"] = recipe["bounded_label_smoothing"]
+        if "bounded_train_img_size" in recipe:
+            pack_options["train_img_size"] = recipe["bounded_train_img_size"]
         for method in methods:
             if monitor and check_alarm():
                 raise PaceInterrupt("Hourly pace alarm at training boundary")
@@ -5926,6 +5949,8 @@ def run_cycle(root, work, state, settings, compute):
         policy["bounded_drop_rate"] = settings["bounded_drop_rate"]
     if "bounded_label_smoothing" in settings:
         policy["bounded_label_smoothing"] = settings["bounded_label_smoothing"]
+    if "bounded_train_img_size" in settings:
+        policy["bounded_train_img_size"] = settings["bounded_train_img_size"]
     smoothing_switch = chosen.get("recovery_smoothing_switch", settings.get("recovery_smoothing_switch"))
     if smoothing_switch is not None:
         policy["recovery_smoothing_switch"] = smoothing_switch

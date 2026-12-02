@@ -460,6 +460,7 @@ def ensure_training(
     model_drop_rate: float | None = None,
     label_smoothing: float | None = None,
     label_smoothing_switch: dict | None = None,
+    train_img_size: int | None = None,
     head_only: bool = False,
     head_only_after: tuple[int, float] | None = None,
     recovery_affine: bool = False,
@@ -490,6 +491,10 @@ def ensure_training(
         if type(label_smoothing) not in (int, float) or not 0 <= label_smoothing < 1:
             raise ValueError("Invalid label smoothing")
         options["aug.smoothing"] = label_smoothing
+    if train_img_size is not None:
+        if type(train_img_size) is not int or train_img_size <= 0:
+            raise ValueError("Training image size must be a positive integer")
+        options["aug.train_img_size"] = train_img_size
     if label_smoothing_switch is not None:
         if not isinstance(label_smoothing_switch, dict) or label_smoothing_switch.keys() != {"step", "value"}:
             raise ValueError("Invalid training label smoothing switch")
@@ -802,6 +807,7 @@ def ensure_training(
                 "train.head_only_after": None,
                 "train.recovery_affine": None,
                 "train.bounded_minimum_net": None,
+                "aug.train_img_size": None,
                 "prune.max_rms_wdw": None,
                 "prune.rms_backfill_cap": None,
                 "prune.adaptive_cut_target": None,

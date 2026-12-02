@@ -61,7 +61,8 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
                 model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None,
                 emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.,
                 prefer_agreeing_panels=False, panel_agreement=None, maximize_agreeing_panels=False,
-                activation_residual=False, measure_activation_energy=False, first_row_cut_fraction_max=None):
+                activation_residual=False, measure_activation_energy=False, first_row_cut_fraction_max=None,
+                train_img_size=None):
     ranking = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
                                maximize_agreeing_panels, activation_residual)
     if prefer_agreeing_panels and panel_agreement is None:
@@ -104,6 +105,8 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
         identity["pruning_config"] = str(pruning_config)
     if label_smoothing is not None:
         identity["label_smoothing"] = label_smoothing
+    if train_img_size is not None:
+        identity["train_img_size"] = train_img_size
     if row_cut_fraction is not None:
         identity["row_cut_fraction"] = row_cut_fraction
     if first_row_cut_fraction_max is not None:
@@ -125,7 +128,7 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
 def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvature, row_cut_fraction=None,
                         emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.,
                         prefer_agreeing_panels=False, pruning_config=None, maximize_agreeing_panels=False,
-                        activation_residual=False, first_row_cut_fraction_max=None):
+                        activation_residual=False, first_row_cut_fraction_max=None, train_img_size=None):
     ranking = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
                                maximize_agreeing_panels, activation_residual)
     receipt = json.loads(path.with_suffix(".json").read_text())
@@ -137,6 +140,7 @@ def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvat
             or receipt.get("block", False) != block or receipt.get("curvature", False) != curvature
             or receipt.get("row_cut_fraction") != row_cut_fraction
             or receipt.get("first_row_cut_fraction_max") != first_row_cut_fraction_max
+            or receipt.get("train_img_size") != train_img_size
             or receipt.get("emphasize_signed_strength", False) != emphasize_signed_strength
             or receipt.get("minimize_signed_spend", False) is not ranking.get("minimize_signed_spend", False)
             or type(receipt.get("signed_spend_margin", 0.)) not in (int, float)
@@ -249,6 +253,8 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
         options["pruning_config"] = pruning_config
     if label_smoothing is not None:
         options["label_smoothing"] = label_smoothing
+    if getattr(cfg.aug, "train_img_size", None) is not None:
+        options["train_img_size"] = cfg.aug.train_img_size
     if row_cut_fraction is not None:
         options["row_cut_fraction"] = row_cut_fraction
     if first_row_cut_fraction_max is not None:
@@ -310,7 +316,7 @@ def prepare_loaded(state, parent, output, budget, target, risk_cap, *, block, cu
 def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=False, also=None, model_drop_rate=None,
             pruning_config=None, label_smoothing=None, row_cut_fraction=None, emphasize_signed_strength=False,
             baseline_output=None, minimize_signed_spend=False, signed_spend_margin=0., prefer_agreeing_panels=False,
-            maximize_agreeing_panels=False, activation_residual=False, first_row_cut_fraction_max=None):
+            maximize_agreeing_panels=False, activation_residual=False, first_row_cut_fraction_max=None, train_img_size=None):
     options = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
                                maximize_agreeing_panels, activation_residual)
     from train import load_training_checkpoint
@@ -344,6 +350,8 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
         if not 0 <= label_smoothing < 1:
             raise ValueError("Invalid calibration label smoothing")
         cfg.aug.smoothing = label_smoothing
+    if train_img_size is not None:
+        cfg.aug.train_img_size = train_img_size
     cfg.model.pretrained, cfg.model.head, cfg.device = False, None, "cuda:0"
     cfg.prune.enabled = cfg.collector.enabled = True
     train_cfg = getattr(cfg, "train", None)
@@ -390,6 +398,7 @@ if __name__ == "__main__":
     parser.add_argument("--baseline-output", type=Path, help="Save the original curvature ranking from the same gradients")
     parser.add_argument("--also", nargs=4, metavar=("OUTPUT", "BUDGET", "TARGET", "RISK_CAP"),
                         help="Freeze another selection using exactly the same parent and training gradients")
+    parser.add_argument("--train-img-size", type=int, help="Use this crop size when collecting training gradients")
     args = parser.parse_args()
     if args.minimize_signed_spend and not args.curvature:
         parser.error("--minimize-signed-spend requires --curvature")
@@ -408,5 +417,5 @@ if __name__ == "__main__":
             block=args.block, curvature=args.curvature, also=also, model_drop_rate=args.model_drop_rate,
             pruning_config=args.pruning_config, label_smoothing=args.label_smoothing, row_cut_fraction=args.row_cut_fraction,
             emphasize_signed_strength=args.emphasize_signed_strength, baseline_output=args.baseline_output,
-            first_row_cut_fraction_max=args.first_row_cut_fraction_max,
+            first_row_cut_fraction_max=args.first_row_cut_fraction_max, train_img_size=args.train_img_size,
             **ranking)

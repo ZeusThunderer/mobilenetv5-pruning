@@ -624,6 +624,8 @@ def recover_in_process(
         options["model_drop_rate"] = values["bounded_drop_rate"]
     if "bounded_label_smoothing" in values:
         options["label_smoothing"] = values["bounded_label_smoothing"]
+    if "bounded_train_img_size" in values:
+        options["train_img_size"] = values["bounded_train_img_size"]
     if prefix is None and "defrost_ratio" in values:
         options["moving_defrost_ratio"] = values["defrost_ratio"]
     if prefix is None and "adaptive_cut_target" in values:

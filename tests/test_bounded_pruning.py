@@ -2116,6 +2116,31 @@ def test_plain_training_ce_uses_an_independent_no_cut_control(policy):
     assert trial_suffix != legacy_suffix
 
 
+def test_training_crop_uses_an_independent_no_cut_control(policy, tmp_path, monkeypatch):
+    settings = {"recovery_profile": "early", "training_lr": 1.5e-5, "extension_lr": 7.5e-6}
+    state = {"cycle": 1, "step": 0, "checkpoint": "parent"}
+    candidate = {"run": "crop", "checkpoint": str(tmp_path / "crop/ckpt/step_00001750"), "step": 1750}
+    calls = []
+
+    def train(name, root, source, selection, start, updates, **options):
+        calls.append(options["training_options"]["train_img_size"])
+        return root / name / "ckpt" / f"step_{start+updates:08d}"
+
+    monkeypatch.setattr(policy, "train", train)
+    monkeypatch.setattr(policy, "same_checkpoint_masks", lambda *a: True)
+    monkeypatch.setattr(policy, "compression", lambda *a: 2.)
+    monkeypatch.setattr(policy, "holdout", lambda *a: {i: {"loss": .680, "top1": .839} for i in (1250, 1500, 1750)})
+    recipe = {**settings, "bounded_train_img_size": 160}
+    old, legacy_suffix = policy.control_schedule(settings, 0)
+    alternate, trial_suffix = policy.control_schedule(recipe, 0)
+    assert "train_img_size" not in old["control_schedule"]
+    assert alternate["control_schedule"]["train_img_size"] == 160 and trial_suffix != legacy_suffix
+    assert policy.qualify(tmp_path, tmp_path, state, recipe, None, candidate, None)
+    assert calls == [160]
+    with pytest.raises(ValueError, match="learning-rate schedule"):
+        policy.qualify(tmp_path, tmp_path, state, settings, None, candidate, None)
+
+
 def test_plain_ce_trial_keeps_the_same_dose_and_anchor_after_verified_quality_failure(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"
@@ -3667,6 +3692,9 @@ def test_loaded_calibration_keeps_the_receipt_digest_across_resume(
     assert digest == hashlib.sha256(path.read_bytes()).hexdigest()
     state.device = "cpu"
     assert trainer.verified_bounded_pack(state, source, path, digest)["target"] == 1
+    state.cfg.aug.train_img_size = 160
+    with pytest.raises(ValueError, match="different training image size"):
+        trainer.verified_bounded_pack(state, source, path, digest)
     path.write_bytes(b"corrupt")
     with pytest.raises(ValueError, match="checksum changed"):
         trainer.verified_bounded_pack(state, source, path, digest)

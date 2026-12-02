@@ -109,7 +109,8 @@ def loaded_calibration_digest(state, source, path, *, resume):
                                   emphasize_signed_strength=strength, minimize_signed_spend=minimum_spend,
                                   signed_spend_margin=spend_margin, prefer_agreeing_panels=prefer_panels,
                                   maximize_agreeing_panels=maximize_panels, pruning_config=pruning_config,
-                                  activation_residual=activation_residual, first_row_cut_fraction_max=first_row_max)
+                                  activation_residual=activation_residual, first_row_cut_fraction_max=first_row_max,
+                                  train_img_size=getattr(cfg.aug, "train_img_size", None))
     if receipt["initial_cut"]["pos_n"] <= 0 or receipt["initial_cut"]["pos_sum"] <= 0:
         raise QualityStop("Loaded-state calibration has no eligible positive signed victim")
     return receipt["sha256"]
@@ -136,6 +137,8 @@ def verified_bounded_pack(state, source, path, digest):
         raise ValueError("Reconstruction calibration has a different signed score floor")
     if "label_smoothing" in pack and pack["label_smoothing"] != state.cfg.aug.smoothing:
         raise ValueError("Reconstruction calibration has a different label smoothing")
+    if pack.get("train_img_size") != getattr(getattr(state.cfg, "aug", None), "train_img_size", None):
+        raise ValueError("Reconstruction calibration has a different training image size")
     if pack.get("row_cut_fraction") != getattr(prune, "row_cut_fraction", None):
         raise ValueError("Reconstruction calibration has a different row cut limit")
     first_row_max = getattr(prune, "first_row_cut_fraction_max", None)

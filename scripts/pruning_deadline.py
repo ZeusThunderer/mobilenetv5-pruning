@@ -296,6 +296,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         identity["model_drop_rate"] = settings["bounded_drop_rate"]
     if "bounded_label_smoothing" in settings:
         identity["label_smoothing"] = settings["bounded_label_smoothing"]
+    if "bounded_train_img_size" in settings:
+        identity["train_img_size"] = settings["bounded_train_img_size"]
     if "recovery_smoothing_switch" in settings:
         identity["recovery_smoothing_switch"] = settings["recovery_smoothing_switch"]
     if "bounded_minimum_net" in settings:
