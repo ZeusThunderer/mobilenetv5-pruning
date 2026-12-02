@@ -181,6 +181,17 @@ forward, and started cycle 376 calibration at the qualified **219,884** from the
 curvature checkpoint. Cycle 376 also froze the new evidence-triggered recovery options.
 [Cycle 375 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_375/accepted.json) · [Matched holdouts](/mnt/d/efficient-nn-runs/week_moving_production/cycle_375/fast_c375_deadline_bounded_rescue_curvature_pair.json) · [Cycle 376 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_376/bounded_plan.json)
 
+A one-cycle calibration trial can prepare the first cut after restoring the full trainer. It
+keeps the existing 8,000 labelled images, signed dose, model state and two quality gates. The
+planner admits it only after two on-pace routine cycles at the same recipe, with enough time
+to cover a failed trial and enough projected savings to repay the no-cut control. The candidate
+must realize all eight full cuts, retain at least the observed routine net count and be 2% faster
+than the faster observed routine cycle before spending time on the paired comparison. A rejected
+trial falls back to the qualified separate-calibration recipe at the original dose. Its elapsed
+time remains in calendar accounting and is excluded from routine timing estimates. An accepted
+trial records its measurements for the rollout decision. The tool has not yet run this trial on
+the 5070 Ti.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

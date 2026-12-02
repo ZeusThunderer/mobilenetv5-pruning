@@ -39,6 +39,10 @@ class ResourceUnavailable(RuntimeError):
     """The next training process must wait for GPU memory or checkpoint space."""
 
 
+class TrainingInputsError(RuntimeError):
+    """The saved run config or checkpoint cannot resume the requested training."""
+
+
 class TrialTimeLimit(RuntimeError):
     """The elapsed allowance for an optional startup comparison was exhausted."""
 
@@ -125,6 +129,12 @@ def run_script(path: str, *args: object, timeout: float | None = None) -> None:
     except subprocess.CalledProcessError as exc:
         if path in ("scripts/train.py", "scripts/pruning_sign_probe.py", "scripts/pruning_reconstruction.py") and exc.returncode == os.EX_TEMPFAIL:
             raise ResourceUnavailable("Insufficient host memory for checkpoint loading") from exc
+        if path == "scripts/train.py" and exc.returncode == os.EX_DATAERR:
+            raise ValueError("The trainer rejected its frozen calibration inputs") from exc
+        if path == "scripts/train.py" and exc.returncode == os.EX_UNAVAILABLE:
+            from fast_pruning import QualityStop
+
+            raise QualityStop("No eligible signed victim in the trainer-owned calibration") from exc
         raise
 
 
@@ -270,9 +280,9 @@ def validate_training_inputs(run: Path, inputs: dict) -> None:
     except json.JSONDecodeError as exc:
         if path == staged:
             return  # Training cannot start before the staged config is renamed.
-        raise RuntimeError(f"Training inputs are unavailable at {path}") from exc
+        raise TrainingInputsError(f"Training inputs are unavailable at {path}") from exc
     except FileNotFoundError as exc:
-        raise RuntimeError(f"Training inputs are unavailable at {path}") from exc
+        raise TrainingInputsError(f"Training inputs are unavailable at {path}") from exc
     for key, expected in inputs.items():
         scope, _, field = key.partition(".")
         default = False if key == "optim.clip_grad_before_collect" else None
@@ -280,7 +290,7 @@ def validate_training_inputs(run: Path, inputs: dict) -> None:
         if key in {"init.ckpt", "init.selection"} and actual and expected:
             actual, expected = Path(actual).resolve(), Path(expected).resolve()
         if actual != expected:
-            raise RuntimeError(f"Training inputs differ for {key} at {path}")
+            raise TrainingInputsError(f"Training inputs differ for {key} at {path}")
 
 
 def interruption_archive(run: Path) -> Path:
@@ -343,9 +353,12 @@ def prepare_training(
     if saved:
         step_name = saved[-1].name.removeprefix("step_")
         if not step_name.isdecimal() or not start <= int(step_name) <= end:
-            raise RuntimeError(f"Unexpected resume checkpoint at {saved[-1]}")
+            raise TrainingInputsError(f"Unexpected resume checkpoint at {saved[-1]}")
         step = int(step_name)
-        checkpoint = complete_checkpoint(run, step)
+        try:
+            checkpoint = complete_checkpoint(run, step)
+        except RuntimeError as exc:
+            raise TrainingInputsError(str(exc)) from exc
         trim_metrics(run, step)
         results = holdout(run)  # Safety evidence through the committed checkpoint still applies.
         anchor = start if recovery_start is None else recovery_start
@@ -359,17 +372,17 @@ def prepare_training(
                     terminal != expected or terminal["status"] == "continue"
                     or (terminal["status"] == "passed") != (tracker.get(COMPLETE_STEP) == step)
                 ):
-                    raise RuntimeError(f"Dynamic recovery decision differs at {checkpoint}")
+                    raise TrainingInputsError(f"Dynamic recovery decision differs at {checkpoint}")
                 return checkpoint, ()
             if step == end:
-                raise RuntimeError(f"Dynamic recovery endpoint lacks a decision at {checkpoint}")
+                raise TrainingInputsError(f"Dynamic recovery endpoint lacks a decision at {checkpoint}")
         elif step == end:
             return checkpoint, ()
         elif recovery is not None:
             meta = json.loads((checkpoint / "meta.json").read_text())
             if (meta.get("tracker") or {}).get(COMPLETE_STEP) == step:
                 if not recovery.passes(results, anchor, step, every=250):
-                    raise RuntimeError(f"Recovery checkpoint lacks a passing holdout window at {checkpoint}")
+                    raise TrainingInputsError(f"Recovery checkpoint lacks a passing holdout window at {checkpoint}")
                 return checkpoint, ()
         # The checkpoint writer renames the complete directory before updating latest.
         resume_from = (
@@ -379,7 +392,7 @@ def prepare_training(
         )
         return None, ("--resume", resume_from)
     if latest.exists():
-        raise RuntimeError(f"Missing checkpoint referenced by {latest}")
+        raise TrainingInputsError(f"Missing checkpoint referenced by {latest}")
     if run.is_dir() and any(run.iterdir()):
         metrics = run / "metrics.jsonl"
         if metrics.is_file() and any(
@@ -550,9 +563,13 @@ def ensure_training(
         if (moving_cadence != 8 or adaptive_cut_target is None or moving_negative_budget
                 or bounded_cut["method"] not in ("direct", "compensated", *BLOCK_METHODS)):
             raise ValueError("Bounded pruning needs eight fresh positive cuts")
-        options.update({"prune.bounded_pack": bounded_cut["pack"], "prune.bounded_digest": bounded_cut["sha256"],
+        local_calibration = bounded_cut.get("loaded_calibration")
+        digest = None if local_calibration else bounded_cut["sha256"]
+        options.update({"prune.bounded_pack": bounded_cut["pack"], "prune.bounded_digest": digest,
                         "prune.bounded_method": bounded_cut["method"], "prune.bounded_risk_cap": bounded_cut["risk_cap"],
                         "prune.until_offset": 924, "defrost.until_offset": 993, "train.collect_until_step": end - steps + 993})
+        if local_calibration:
+            options["prune.loaded_calibration"] = True
     if attenuation:
         if selection is None or steps != 2000:
             raise ValueError(
@@ -583,6 +600,7 @@ def ensure_training(
                 "prune.bounded_digest": None,
                 "prune.bounded_method": None,
                 "prune.bounded_risk_cap": None,
+                "prune.loaded_calibration": None,
                 "optim.clip_grad_before_collect": False,
                 **options,
             },
@@ -612,7 +630,7 @@ def ensure_training(
     if recovery is not None:
         finished, _ = prepare_training(run, end - steps, end, recovery, **kwargs)
         if finished is None:
-            raise RuntimeError(f"Training exited before a recovery checkpoint or step {end} at {run}")
+            raise TrainingInputsError(f"Training exited before a recovery checkpoint or step {end} at {run}")
         return finished
     return complete_checkpoint(run, end)
 

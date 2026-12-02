@@ -42,6 +42,58 @@ def load_training_checkpoint(state, path, *, branch=False, fresh_gradients=False
         raise SystemExit(os.EX_TEMPFAIL) from exc
 
 
+def configure_cuda_training():
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True
+
+
+def loaded_calibration_digest(state, source, path, *, resume):
+    from fast_pruning import QualityStop
+    from pruning_reconstruction import calibration_receipt, prepare_loaded
+
+    from sparsify.pruning.reconstruction import BLOCK_METHODS
+
+    cfg, prune = state.cfg, state.cfg.prune
+    if prune.bounded_method not in BLOCK_METHODS or getattr(prune, "bounded_digest", None) is not None:
+        raise ValueError("Loaded-state calibration requires a block selector and a receipt-owned digest")
+    curvature = prune.bounded_method == "curvature"
+    dose = prune.budget_pos, prune.adaptive_cut_target, prune.bounded_risk_cap
+    if not path.with_suffix(".json").is_file() and not resume:
+        previous = load(source.parents[1] / "config.json")
+        model_options = ("drop_rate", "drop_path_rate", "grad_checkpointing", "compile")
+        if (vars(cfg.aug) != vars(previous.aug) or any(getattr(cfg.aug, key) for key in ("mixup", "cutmix", "re_prob"))
+                or cfg.data.batch_size != previous.data.batch_size
+                or Path(cfg.data.root).resolve() != Path(previous.data.root).resolve()
+                or cfg.optim.betas != previous.optim.betas or prune.noise_floor != previous.prune.noise_floor
+                or prune.exclude_groups != previous.prune.exclude_groups
+                or any(getattr(cfg.model, k) != getattr(previous.model, k) for k in model_options)):
+            raise ValueError("Loaded-state calibration would change the standalone calibration recipe")
+        gradients, selection = prepare_loaded(state, source.resolve(), path, *dose, block=True, curvature=curvature)
+        print(f"Loaded-state calibration seconds gradients {gradients:.1f}, selection and write {selection:.1f}", flush=True)
+    receipt = calibration_receipt(path, source, *dose, block=True, curvature=curvature)
+    if receipt["initial_cut"]["pos_n"] <= 0 or receipt["initial_cut"]["pos_sum"] <= 0:
+        raise QualityStop("Loaded-state calibration has no eligible positive signed victim")
+    return receipt["sha256"]
+
+
+def verified_bounded_pack(state, source, path, digest):
+    from sparsify.pruning.reconstruction import BLOCK_METHODS
+
+    prune = state.cfg.prune
+    with open(path, "rb") as f:
+        if hashlib.file_digest(f, "sha256").hexdigest() != digest:
+            raise ValueError("Reconstruction calibration checksum changed")
+    pack = torch.load(path, map_location=state.device, weights_only=True)
+    if (pack["source"], pack["target"], pack["budget"], pack["risk_cap"]) != (
+        str(source.resolve()), prune.adaptive_cut_target, prune.budget_pos, prune.bounded_risk_cap
+    ) or (pack.get("block", False), pack.get("curvature", False)) != (
+        prune.bounded_method in BLOCK_METHODS, prune.bounded_method == "curvature"
+    ):
+        raise ValueError("Reconstruction calibration belongs to a different parent or dose")
+    return pack
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
@@ -50,6 +102,10 @@ def main() -> None:
     ap.add_argument("--set", nargs="*", default=[])
     a = ap.parse_args()
     cfg = load(a.config, a.set + ([f"init.ckpt={a.init}"] if a.init else []))
+    loaded_calibration = getattr(cfg.prune, "loaded_calibration", False)
+    pack_path = getattr(cfg.prune, "bounded_pack", None)
+    if loaded_calibration and not pack_path:
+        raise ValueError("Loaded-state calibration requires a frozen output path")
     run_dir = Path("runs") / cfg.run
     if not a.resume and (run_dir / "metrics.jsonl").exists():
         raise ValueError(f"Run {run_dir} already exists; use --resume latest or a new run name")
@@ -88,7 +144,7 @@ def main() -> None:
     if a.resume and config_path.exists():
         previous_config = json.loads(config_path.read_text())
         previous_train = previous_config["train"]
-        for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap"):
+        for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap", "loaded_calibration"):
             if previous_config.get("prune", {}).get(key) != getattr(cfg.prune, key, None):
                 raise ValueError(f"Bounded pruning {key} changed on resume")
         if previous_config.get("prune", {}).get("max_rms_wdw") != getattr(cfg.prune, "max_rms_wdw", None):
@@ -142,9 +198,8 @@ def main() -> None:
         # and 1.1 GB of page cache) and the probe head
         cfg.model.pretrained, cfg.model.head = False, None
 
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
-    torch.backends.cudnn.benchmark = True
+    if not loaded_calibration:
+        configure_cuda_training()
 
     state = build_state(cfg)
     init = Path(cfg.init.ckpt) if cfg.init.ckpt else None
@@ -164,6 +219,29 @@ def main() -> None:
                    fresh_gradient_window=fresh_window)
     elif fresh_window:
         state.collector.reset()
+    if pack_path and (not init or not cfg.prune.enabled or not cfg.prune.fresh_window or cfg.init.damage
+                      or getattr(cfg.init, "selection", None) or cfg.prune.budget_neg):
+        raise ValueError("Bounded cuts require an unmodified parent with fresh positive gradients")
+    if pack_path:
+        from fast_pruning import QualityStop
+
+        digest = getattr(cfg.prune, "bounded_digest", None)
+        try:
+            if loaded_calibration:
+                digest = loaded_calibration_digest(state, init, Path(pack_path), resume=bool(a.resume))
+                if state.device.type == "cuda":
+                    torch.cuda.empty_cache()
+            pack = verified_bounded_pack(state, init, pack_path, digest)
+        except QualityStop as exc:
+            print(exc, file=sys.stderr, flush=True)
+            raise SystemExit(os.EX_UNAVAILABLE) from exc
+        except (ValueError, KeyError, FileNotFoundError) as exc:
+            if not loaded_calibration:
+                raise
+            print(exc, file=sys.stderr, flush=True)
+            raise SystemExit(os.EX_DATAERR) from exc
+        if loaded_calibration:
+            configure_cuda_training()
     if init and not a.resume:
         parent_tracker = json.loads((init / "meta.json").read_text()).get("tracker") or {}
         inherited_interval = parent_tracker.get("protection_every", 250)
@@ -172,23 +250,9 @@ def main() -> None:
             state.tracker["protection_every"] = cfg.prune.every
         elif "protection_every" in parent_tracker:
             state.tracker["protection_every"] = inherited_interval
-    if getattr(cfg.prune, "bounded_pack", None):
-        from sparsify.pruning.reconstruction import BLOCK_METHODS, apply_initial
+    if pack_path:
+        from sparsify.pruning.reconstruction import apply_initial
 
-        if (not init or not cfg.prune.enabled or not cfg.prune.fresh_window or cfg.init.damage
-                or getattr(cfg.init, "selection", None) or cfg.prune.budget_neg):
-            raise ValueError("Bounded cuts require an unmodified parent with fresh positive gradients")
-        with open(cfg.prune.bounded_pack, "rb") as f:
-            digest = hashlib.file_digest(f, "sha256").hexdigest()
-        if digest != cfg.prune.bounded_digest:
-            raise ValueError("Reconstruction calibration checksum changed")
-        pack = torch.load(cfg.prune.bounded_pack, map_location=state.device, weights_only=True)
-        if (pack["source"], pack["target"], pack["budget"], pack["risk_cap"]) != (
-            str(init.resolve()), cfg.prune.adaptive_cut_target, cfg.prune.budget_pos, cfg.prune.bounded_risk_cap
-        ) or (pack.get("block", False), pack.get("curvature", False)) != (
-            cfg.prune.bounded_method in BLOCK_METHODS, cfg.prune.bounded_method == "curvature"
-        ):
-            raise ValueError("Reconstruction calibration belongs to a different parent or dose")
         state.channel_pairs = pack["layout"]
         apply_initial(state, state.channel_pairs, pack["edits"], pack["stats"], cfg.prune.bounded_method, digest,
                       resume=bool(a.resume))

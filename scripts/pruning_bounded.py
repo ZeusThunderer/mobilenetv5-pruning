@@ -22,6 +22,7 @@ from fast_pruning import (
 from pruning_campaign import (
     PACE_INTERRUPT,
     PaceInterrupt,
+    TrainingInputsError,
     TrialTimeLimit,
     complete_metric_lines,
     run_script,
@@ -50,6 +51,8 @@ EARLY_MIN_TRIAL_SECONDS = 2300
 EARLY_FOLLOWUP_SECONDS = 3800
 GRADIENT_OUTLIER = 2048.
 ROBUST_GRADIENT_CAP = 128.
+LOADED_CALIBRATION_RATE_GAIN = 1.02
+LOADED_CALIBRATION_CONTROL_SECONDS = 1250
 
 
 def cut_measurements(events, dose):
@@ -234,6 +237,7 @@ def routine_cycles(rows, state):
     return [r for r in rows if r.get("deadline_policy", {}).get("bounded")
             and not r["deadline_policy"]["comparison_complete"] and r.get("cycle_compute_seconds")
             and r["deadline_policy"].get("pace_trial_failed_cycle") != r["cycle"]
+            and r["deadline_policy"].get("loaded_trial_cycle") != r["cycle"]
             and r["deadline_policy"]["active"] == policy["active"]
             and r["deadline_policy"].get("recovery_profile", "baseline") == profile
             and r["deadline_policy"].get("gradient_cap") == cap]
@@ -276,6 +280,7 @@ def pace_challenger(root, state, pace, failures, method="block"):
     previous = state["deadline_policy"]
     incumbent = previous["dose"]
     if (pace["on_pace"] or state["cycle"] - previous.get("recovery_profile_changed_cycle", -2) < 2
+            or state["cycle"] - previous.get("loaded_trial_cycle", -2) < 2
             or any(f["method"] == method and f.get("cycle", 0) > state["cycle"] - 2 for f in failures)):
         return None
     rows = recent(root, state["cycle"], 8)
@@ -313,6 +318,30 @@ def pace_challenger(root, state, pace, failures, method="block"):
     incumbent_net = state.get("net_removed", 0)
     return dose, {"minimum_net": math.ceil(incumbent_net * 1.15),
                   "minimum_arm_rate": incumbent_net * 3600 / seconds}
+
+
+def loaded_calibration_trial(root, state, settings, pace):
+    """Use live routine timings to bound the cost of a one-restore qualification."""
+    dose = state["deadline_policy"]["dose"]
+    rows = recent(root, state["cycle"], 2)
+    steady = steady_cycles(routine_cycles(rows, state), state, dose)
+    if not steady or any(r["net_removed"] <= 0 or r["accepted_at"] <= r["wall_start"] for r in steady):
+        return None
+    rates = [3600 * r["net_removed"] / (r["accepted_at"] - r["wall_start"]) for r in steady]
+    net = min(r["net_removed"] for r in steady)
+    needed = state["live_weights"] - settings["prunable_weights"] // 20
+    required = pace["required"]
+    if needed <= 0 or not 0 < required <= min(rates):
+        return None
+    slack = 3600 * needed * (1 / required - 1 / min(rates))
+    if slack < PACE_TRIAL_SECONDS:
+        return None
+    fastest = max(rates)
+    savings = 3600 * needed / fastest * (1 - 1 / LOADED_CALIBRATION_RATE_GAIN)
+    if savings < LOADED_CALIBRATION_CONTROL_SECONDS:
+        return None
+    return {"minimum_net": net, "minimum_arm_rate": fastest * LOADED_CALIBRATION_RATE_GAIN,
+            "reference_cycles": [r["cycle"] for r in steady]}
 
 
 def cycle_plan(root, work, state, settings, compute):
@@ -368,6 +397,11 @@ def cycle_plan(root, work, state, settings, compute):
             plan["gradient_outlier_recovery"] = True
         if "gradient_cap" in previous:
             plan["gradient_cap"] = previous["gradient_cap"]
+        requested = settings.get("pace_loaded_calibration_trial")
+        if type(requested) is int and requested == plan["cycle"] and not compare and candidates[0] in BLOCK_METHODS:
+            loaded = loaded_calibration_trial(root, state, settings, pace)
+            if loaded is not None:
+                plan["loaded_trial"] = loaded
     record(path, plan)
     return plan
 
@@ -543,7 +577,8 @@ def run_cycle(root, work, state, settings, compute):
         return False
 
     def run_round(label, pack_label, paired, *, monitor=False, promoting=False, retaining=False, minimum_net=0,
-                  recovery_profile=None, gradient_cap=None, frozen_cut=None):
+                  minimum_rate=0., recovery_profile=None, gradient_cap=None, frozen_cut=None,
+                  loaded_calibration=False):
         if not methods:
             return []
         recipe = settings if recovery_profile is None else {**settings, "recovery_profile": recovery_profile}
@@ -569,8 +604,12 @@ def run_cycle(root, work, state, settings, compute):
                     options = {"curvature": True} if method == "curvature" else {}
                     if promoting and trial["incumbent"]["method"] == method:
                         options["also"] = (work / "bounded_incumbent" / method, trial["incumbent"]["dose"])
-                    shared = prepare_pack(root, block_dir, state["checkpoint"], dose, compute, time_left,
-                                          block=True, **options)
+                    if loaded_calibration:
+                        shared = {"pack": str(block_dir / "calibration.pt"), "risk_cap": dose["risk_cap"],
+                                  "loaded_calibration": True}
+                    else:
+                        shared = prepare_pack(root, block_dir, state["checkpoint"], dose, compute, time_left,
+                                              block=True, **options)
                 else:
                     pair_dir = directory / "pair" if legacy_block else directory
                     pair_dir.mkdir(exist_ok=True)
@@ -582,14 +621,16 @@ def run_cycle(root, work, state, settings, compute):
             finally:
                 PACE_INTERRUPT.reset(token)
             costs[arm["run"]] = arm["seconds"]
-            faster = arm["net"] >= minimum_net and (not promoting or (
+            rate = arm["net"] * 3600 / max(.001, arm["seconds"])
+            faster = arm["net"] >= minimum_net and rate >= minimum_rate and (not promoting or (
                 arm["net"] >= trial.get("minimum_net", 0)
-                and arm["net"] * 3600 / max(.001, arm["seconds"]) >= trial.get("minimum_arm_rate", 0)))
+                and rate >= trial.get("minimum_arm_rate", 0)))
             full = not retaining or all(cut["pos_n"] == dose["target"] for cut in arm["cuts"])
             if (arm["checkpoint"] and faster and full
                     and (not paired or qualify(root, work, state, recipe, compute, arm, time_left))):
                 winners.append({**arm, "recovery_profile": recipe["recovery_profile"],
-                                "gradient_cap": recipe.get("bounded_grad_clip")})
+                                "gradient_cap": recipe.get("bounded_grad_clip"),
+                                "loaded_calibration": loaded_calibration})
             else:
                 reason = "holdout"
                 if arm["checkpoint"]:
@@ -795,7 +836,39 @@ def run_cycle(root, work, state, settings, compute):
                 dose, methods = smaller, [incumbent]
                 run_round("smaller", "smaller", True)
 
-    if not compare and not transition.exists():
+    if not compare and not transition.exists() and plan.get("loaded_trial"):
+        request = plan["loaded_trial"]
+        rejected = work / "bounded_loaded_trial_rejection.json"
+        identity = {"source": state["checkpoint"], "dose": dose, "method": methods[0], "trial": request}
+        if rejected.is_file():
+            previous_trial = read(rejected)
+            if any(previous_trial.get(k) != v for k, v in identity.items()):
+                raise ValueError("Saved one-restore trial belongs to a different candidate")
+            costs.update(previous_trial["arm_seconds"])
+        else:
+            prior_limit, before_failures = limit_seconds, len(failures)
+            limit_seconds = PACE_TRIAL_SECONDS
+            calendar_reserve_seconds = EARLY_RESERVE_SECONDS
+            try:
+                run_round("loaded_trial", "loaded_trial", True, retaining=True, loaded_calibration=True,
+                          minimum_net=request["minimum_net"], minimum_rate=request["minimum_arm_rate"])
+            except (TrialTimeLimit, QualityStop, TrainingInputsError, ValueError,
+                    FileNotFoundError, subprocess.CalledProcessError) as exc:
+                if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+                    raise
+                reason = str(exc)
+            else:
+                reason = failures[-1]["reason"] if len(failures) > before_failures else "throughput"
+            finally:
+                limit_seconds = prior_limit
+                calendar_reserve_seconds = 0
+            if winners:
+                compare = True
+            else:
+                del failures[before_failures:]
+                record(rejected, {**identity, "reason": reason, "arm_seconds": costs})
+
+    if not winners and not compare and not transition.exists():
         try:
             misses = run_round("regular", "base", False, monitor=not plan.get("pace_driven"))
             if not winners:
@@ -875,7 +948,7 @@ def run_cycle(root, work, state, settings, compute):
                         run_round("smaller", "smaller", True)
         elif same_dose_recovery:
             recover_qualified_dose(previous["active"], prior_misses, "regular", "base")
-        elif compare:
+        elif compare and not winners:
             misses = prior_misses + run_round(first_label, first_pack, True)
             if not winners and first_label != "smaller" and misses:
                 dose = reduced(misses)
@@ -906,6 +979,13 @@ def run_cycle(root, work, state, settings, compute):
               "comparison_rates_including_shared_cost": rates}
     if "recovery_profile" in plan:
         policy["recovery_profile"] = chosen["recovery_profile"]
+    if chosen["loaded_calibration"]:
+        policy["loaded_calibration_qualified"] = {**plan["loaded_trial"], "run": chosen["run"],
+                                                  "seconds": chosen["seconds"], "net": chosen["net"]}
+    if plan.get("loaded_trial"):
+        policy["loaded_trial_cycle"] = state["cycle"] + 1
+    elif "loaded_trial_cycle" in previous:
+        policy["loaded_trial_cycle"] = previous["loaded_trial_cycle"]
     if chosen["gradient_cap"] is not None:
         policy["gradient_cap"] = chosen["gradient_cap"]
     if "recovery_profile_changed_cycle" in previous:

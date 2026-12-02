@@ -167,6 +167,16 @@ def cycle_plan(root, work, state, settings, compute, rows):
     return plan
 
 
+def resolved_bounded_cut(cut, source, budget, target):
+    if not cut.get("loaded_calibration"):
+        return cut
+    from pruning_reconstruction import calibration_receipt
+
+    receipt = calibration_receipt(Path(cut["pack"]), source, budget, target, cut["risk_cap"],
+                                  block=True, curvature=cut["method"] == "curvature")
+    return {**cut, "sha256": receipt["sha256"]}
+
+
 def cut_arm(root, work, state, settings, compute, label, mode, budget, target, ratio=0., *, bounded_cut=None, timeout=None):
     directory = work / label
     directory.mkdir(exist_ok=True)
@@ -175,9 +185,9 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                 "negative_ratio": ratio}
     if "bounded_grad_clip" in settings:
         identity["gradient_cap"] = settings["bounded_grad_clip"]
-    if bounded_cut:
-        identity["bounded_cut"] = bounded_cut
     if receipt.is_file():
+        if bounded_cut:
+            identity["bounded_cut"] = resolved_bounded_cut(bounded_cut, state["checkpoint"], budget, target)
         result = read(receipt)
         if any(result.get(k) != v for k, v in identity.items()):
             raise ValueError("Saved deadline arm differs from frozen inputs")
@@ -204,15 +214,21 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
     net = state["live_weights"] - round(settings["prunable_weights"] / compression(run, step)) if chosen else 0
     passed = chosen is not None and net > 0 and acceptable(run, step, recipe["max_loss"], recipe["min_top1"])
     cuts = [r for _, r in complete_metric_lines((run / "metrics.jsonl").read_bytes()) if r["kind"] == "prune"]
+    if bounded_cut:
+        identity["bounded_cut"] = resolved_bounded_cut(bounded_cut, state["checkpoint"], budget, target)
     result = {**identity, "checkpoint": str(chosen) if passed else None, "run": run.name, "step": step, "reason": reason,
               "net": net, "seconds": elapsed, "rate": net * 3600 / elapsed if passed and elapsed > 0 else 0,
               "recovery": recovery_summary(horizon, run, step, reason),
               "next_budget": next_budget(budget, cuts) if passed and mode != "legacy" else budget}
     if bounded_cut:
         result["cuts"] = [{k: row[k] for k in ("step", "pos_n", "pos_sum", "pos_rms_ceiling")} for row in cuts]
-        if passed and (len(cuts) != CADENCE or cuts[0].get("first_mask_sha256") != bounded_cut["sha256"]
-                       or any(row.get("method") != mode for row in cuts)):
+        if passed and len(cuts) != CADENCE:
             raise ValueError("Bounded candidate did not exercise the frozen eight-cut recipe")
+        if cuts and (passed or bounded_cut.get("loaded_calibration")) and (
+            cuts[0].get("first_mask_sha256") != identity["bounded_cut"]["sha256"]
+            or any(row.get("method") != mode for row in cuts)
+        ):
+            raise ValueError("Bounded candidate cuts differ from the frozen calibration")
     record(receipt, result)
     return result
 

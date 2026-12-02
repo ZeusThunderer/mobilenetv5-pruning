@@ -1,13 +1,15 @@
 """Freeze one common first cut and activation-based input pairs at an accepted parent."""
 import argparse
 import hashlib
+import json
 import os
+import random
 import time
 from pathlib import Path
 
+import numpy as np
 import torch
 from fast_pruning import record
-from train import load_training_checkpoint
 
 from sparsify.data.packed import PackedImageNet
 from sparsify.diagnostics import grads
@@ -46,15 +48,21 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
                                          "unobserved": unobserved, "initial_cut": stats})
 
 
-def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=False, also=None):
-    if curvature and not block:
-        raise ValueError("Curvature ranking requires block reconstruction")
-    started = time.monotonic()
-    cfg = load(parent.parents[1] / "config.json")
-    cfg.model.pretrained, cfg.model.head, cfg.device = False, None, "cuda:0"
-    cfg.prune.enabled = cfg.collector.enabled = True
-    state = build_state(cfg)
-    load_training_checkpoint(state, parent, branch=True, fresh_gradients=True, adam_second_moments_only=True)
+def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvature):
+    receipt = json.loads(path.with_suffix(".json").read_text())
+    expected = {"source": str(Path(source).resolve()), "budget": budget, "target": target, "risk_cap": risk_cap}
+    if (not isinstance(receipt, dict) or not path.is_file()
+            or any(receipt.get(k) != v for k, v in expected.items())
+            or receipt.get("block", False) != block or receipt.get("curvature", False) != curvature):
+        raise ValueError("Frozen reconstruction inputs do not match this branch")
+    digest = receipt.get("sha256")
+    if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise ValueError("Frozen reconstruction receipt has an invalid checksum")
+    return receipt
+
+
+def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block, curvature=False, also=None):
+    cfg = state.cfg
     restored = time.monotonic()
     autotune_headroom(3., cfg.device)
     labels = PackedImageNet(cfg.data.root, "train").labels
@@ -110,8 +118,48 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
     if also is not None:
         freeze_pack(state, layout, parent, *also, **options)
     freeze_pack(state, layout, parent, output, budget, target, risk_cap, **options)
-    print(f"Calibration seconds build and restore {restored-started:.1f}, gradients {measured-restored:.1f}, "
-          f"selection and write {time.monotonic()-measured:.1f}, packs {1 + (also is not None)}", flush=True)
+    return measured - restored, time.monotonic() - measured
+
+
+def prepare_loaded(state, parent, output, budget, target, risk_cap, *, block, curvature=False):
+    """Calibrate on a restored training branch and leave its optimizer and fresh gradient window intact."""
+    if state.collector is None or state.collector.steps or any(p.grad is not None for p in state.model.parameters()):
+        raise ValueError("Loaded-state calibration requires a fresh training branch")
+    buffers = [(value, value.detach().clone()) for value in state.model.buffers()]
+    settings = state.pruner.budget_pos, state.pruner.budget_neg, state.pruner.max_count
+    py_rng, np_rng = random.getstate(), np.random.get_state()
+    devices = [state.device] if state.device.type == "cuda" else []
+    try:
+        with torch.random.fork_rng(devices=devices):
+            return collect_and_freeze(state, parent, output, budget, target, risk_cap, block=block, curvature=curvature)
+    finally:
+        random.setstate(py_rng)
+        np.random.set_state(np_rng)
+        for p in state.model.parameters():
+            p.grad = None
+        with torch.no_grad():
+            for value, saved in buffers:
+                value.copy_(saved)
+        state.collector.reset()
+        state.pruner.budget_pos, state.pruner.budget_neg, state.pruner.max_count = settings
+
+
+def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=False, also=None):
+    from train import load_training_checkpoint
+
+    if curvature and not block:
+        raise ValueError("Curvature ranking requires block reconstruction")
+    started = time.monotonic()
+    cfg = load(parent.parents[1] / "config.json")
+    cfg.model.pretrained, cfg.model.head, cfg.device = False, None, "cuda:0"
+    cfg.prune.enabled = cfg.collector.enabled = True
+    state = build_state(cfg)
+    load_training_checkpoint(state, parent, branch=True, fresh_gradients=True, adam_second_moments_only=True)
+    restored = time.monotonic()
+    gradients, selection = collect_and_freeze(state, parent, output, budget, target, risk_cap,
+                                              block=block, curvature=curvature, also=also)
+    print(f"Calibration seconds build and restore {restored-started:.1f}, gradients {gradients:.1f}, "
+          f"selection and write {selection:.1f}, packs {1 + (also is not None)}", flush=True)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,7 @@
+import hashlib
 import importlib
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -1008,6 +1010,221 @@ def test_calibration_only_loads_adam_fields_needed_for_exact_signed_selection(po
     assert trimmed_stats == full_stats
     for key, value in full_edits["0.weight"].items():
         assert torch.equal(value, trimmed_edits["0.weight"][key])
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_loaded_calibration_restores_the_fresh_training_state(policy, tmp_path, monkeypatch, fails):
+    import random
+
+    import numpy as np
+
+    calibration = importlib.import_module("pruning_reconstruction")
+    state = tiny_state()
+    state.device = torch.device("cpu")
+    state.collector.reset()
+    state.model.register_buffer("running", torch.tensor([2.]))
+    before = state.halt.params[0].detach().clone()
+    inputs = torch.ones(8, 4)
+    layout = {"0.weight": calibration.block_gram(inputs)}
+    collector = state.collector.grads[0]
+    risk = state.pruner.budget_pos, state.pruner.budget_neg, state.pruner.max_count
+    py, numpy, torch_rng = random.getstate(), np.random.get_state(), torch.random.get_rng_state()
+
+    def collect(loaded, parent, output, budget, target, risk_cap, **options):
+        assert loaded is state and parent == tmp_path / "parent"
+        assert state.collector.steps == 0 and not torch.any(collector)
+        state.model.running.add_(1)
+        state.model(inputs).sum().backward()
+        collector.copy_(state.halt.params[0].grad).mul_(.001)
+        random.random()
+        np.random.rand()
+        torch.rand(3)
+        calibration.freeze_pack(state, layout, parent, output, budget, target, risk_cap,
+                                block=True, images=8, unobserved=[])
+        if fails:
+            raise RuntimeError("calibration interrupted")
+
+    monkeypatch.setattr(calibration, "collect_and_freeze", collect)
+    output = tmp_path / "pack.pt"
+    args = (state, tmp_path / "parent", output, .02, 1, 1.)
+    if fails:
+        with pytest.raises(RuntimeError, match="interrupted"):
+            calibration.prepare_loaded(*args, block=True)
+    else:
+        calibration.prepare_loaded(*args, block=True)
+    assert torch.equal(state.halt.params[0], before) and state.halt.n_pruned() == 0
+    assert state.model.running.item() == 2.
+    assert state.halt.params[0].grad is None and not torch.any(collector)
+    assert state.collector.steps == 0 and risk == (state.pruner.budget_pos, state.pruner.budget_neg, state.pruner.max_count)
+    assert random.getstate() == py and torch.equal(torch.random.get_rng_state(), torch_rng)
+    after_numpy = np.random.get_state()
+    assert after_numpy[0] == numpy[0] and np.array_equal(after_numpy[1], numpy[1]) and after_numpy[2:] == numpy[2:]
+    receipt = policy.read(output.with_suffix(".json"))
+    assert receipt["initial_cut"]["pos_n"] == 1
+    assert 0 < receipt["initial_cut"]["pos_sum"] <= .02
+
+
+@pytest.mark.parametrize("outcome", ["accepted", "too_slow", "underfill", "paired_miss", "restart", "invalid_start",
+                                     "too_late", "no_slack"])
+def test_loaded_calibration_is_timed_and_paired_before_keeping_its_checkpoint(policy, tmp_path, monkeypatch, outcome):
+    meter = importlib.import_module("pruning_compute")
+    now = time.time()
+    dose = {"target": 219884, "budget": .016967, "risk_cap": .0000256}
+    prior = {"bounded": True, "active": "curvature", "wins": 3, "dose": dose, "last_comparison": now,
+             "failures": [], "comparison_complete": False}
+    history = [{"cycle": i, "accepted_at": now + (i - 7) * 1250, "wall_start": now + (i - 8) * 1250,
+                "net_removed": 1143400, "cycle_compute_seconds": 1250, "deadline_policy": prior} for i in (6, 7)]
+    live = 32_000_000 if outcome == "too_late" else 135_000_000
+    state = {**history[-1], "checkpoint": "parent", "live_weights": live}
+    work = tmp_path / "cycle_008"
+    work.mkdir()
+    settings = {"mode": "moving", "recovery_profile": "baseline", "prunable_weights": 295889472,
+                "pace_driven_pruning": True, "pace_loaded_calibration_trial": 8}
+    monkeypatch.setattr(policy, "pin_rollout", lambda *args: None)
+    monkeypatch.setattr(policy, "pace_challenger", lambda *args: None)
+    monkeypatch.setattr(policy, "publish", lambda *args: args[-1])
+    monkeypatch.setattr(policy, "recent", lambda *args: history)
+    launches, preparations, comparisons = [], [], []
+
+    def pack(root, directory, source, tier, compute, left, **options):
+        preparations.append(str(directory))
+        return {"pack": str(directory), "sha256": directory.name, "risk_cap": tier["risk_cap"]}
+
+    def arm(root, work, state, settings, compute, label, method, budget, target, *, bounded_cut, timeout):
+        launches.append(label)
+        is_trial = label == "bounded_loaded_trial_curvature"
+        if is_trial:
+            assert bounded_cut == {"pack": str(work / "bounded_loaded_trial/curvature/calibration.pt"),
+                                   "risk_cap": dose["risk_cap"], "loaded_calibration": True, "method": "curvature"}
+            assert 0 < timeout() <= 3000
+            if outcome == "restart":
+                raise subprocess.CalledProcessError(1, ["train.py"])
+            if outcome == "invalid_start":
+                raise policy.TrainingInputsError("Interrupted pilot has the wrong saved calibration inputs")
+        elif outcome == "restart" and launches.count(label) == 1:
+            raise InterruptedError("restart in the incumbent")
+        cuts = [{"pos_n": target, "pos_sum": budget, "pos_rms_ceiling": dose["risk_cap"]} for _ in range(8)]
+        if is_trial and outcome == "underfill":
+            cuts[-1]["pos_n"] -= 1
+        return {"run": label, "checkpoint": label, "mode": method, "net": 1143400, "cuts": cuts,
+                "seconds": 1370. if is_trial and outcome == "too_slow" else 1170.}
+
+    def qualify(root, work, state, settings, compute, candidate, left):
+        comparisons.append(candidate["run"])
+        return outcome != "paired_miss"
+
+    monkeypatch.setattr(policy, "prepare_pack", pack)
+    monkeypatch.setattr(policy, "cut_arm", arm)
+    monkeypatch.setattr(policy, "qualify", qualify)
+    hours = 36.8 if outcome == "no_slack" else 43
+    with meter.ComputeBudget(tmp_path / "meter.json", 10000, deadline=now+hours*3600) as compute:
+        if outcome == "restart":
+            with pytest.raises(InterruptedError, match="restart in the incumbent"):
+                policy.run_cycle(tmp_path, work, state, settings, compute)
+        result = policy.run_cycle(tmp_path, work, state, settings, compute)
+        frozen = policy.cycle_plan(tmp_path, work, state, {**settings, "pace_loaded_calibration_trial": None}, compute)
+    pilot, ordinary = "bounded_loaded_trial_curvature", "bounded_regular_curvature"
+    assert launches == {
+        "accepted": [pilot], "too_slow": [pilot, ordinary], "underfill": [pilot, ordinary],
+        "paired_miss": [pilot, ordinary], "restart": [pilot, ordinary, ordinary], "too_late": [ordinary],
+        "no_slack": [ordinary], "invalid_start": [pilot, ordinary],
+    }[outcome]
+    assert comparisons == ([pilot] if outcome in {"accepted", "paired_miss"} else [])
+    trial_eligible = outcome not in {"too_late", "no_slack"}
+    assert bool(frozen.get("loaded_trial")) == trial_eligible
+    assert result.get("loaded_trial_cycle") == (8 if trial_eligible else None)
+    assert bool(result.get("loaded_calibration_qualified")) == (outcome == "accepted")
+    assert result["dose"] == dose and result["active"] == "curvature"
+    assert not result["failures"] and bool(preparations) == (outcome != "accepted")
+
+
+def test_loaded_calibration_keeps_the_receipt_digest_across_resume(policy, tmp_path, monkeypatch):
+    calibration = importlib.import_module("pruning_reconstruction")
+    trainer = importlib.import_module("train")
+    deadline = importlib.import_module("pruning_deadline")
+    from sparsify.train.config import load
+
+    source = tmp_path / "source/ckpt/step_00001000"
+    source.mkdir(parents=True)
+    config = source.parents[1] / "config.json"
+    policy.record(config, {"data": {"root": str(tmp_path), "batch_size": 4}, "optim": {"betas": [.9, .999]},
+                           "aug": {"mixup": 0, "cutmix": 0, "re_prob": 0},
+                           "model": {"drop_rate": 0., "drop_path_rate": 0., "grad_checkpointing": False, "compile": False},
+                           "prune": {"bounded_method": "block", "bounded_risk_cap": 1., "budget_pos": .02,
+                                     "noise_floor": 1e-8, "adaptive_cut_target": 1, "exclude_groups": ["stem"]}})
+    state = tiny_state()
+    state.cfg = load(config)
+    path = tmp_path / "calibration.pt"
+    prepared = []
+
+    def prepare(loaded, parent, output, budget, target, risk_cap, **options):
+        prepared.append(parent)
+        layout = {"0.weight": calibration.block_gram(torch.ones(8, 4))}
+        calibration.freeze_pack(loaded, layout, parent, output, budget, target, risk_cap,
+                                images=8, unobserved=[], **options)
+        return 10., 1.
+
+    monkeypatch.setattr(calibration, "prepare_loaded", prepare)
+    with pytest.raises(FileNotFoundError):
+        trainer.loaded_calibration_digest(state, source, path, resume=True)
+    digest = trainer.loaded_calibration_digest(state, source, path, resume=False)
+    assert trainer.loaded_calibration_digest(state, source, path, resume=True) == digest
+    assert prepared == [source]
+    cut = {"pack": str(path), "risk_cap": 1., "method": "block", "loaded_calibration": True}
+    assert deadline.resolved_bounded_cut(cut, str(source), .02, 1) == {**cut, "sha256": digest}
+    with pytest.raises(ValueError, match="different|do not match"):
+        deadline.resolved_bounded_cut(cut, str(source), .01, 1)
+    assert digest == hashlib.sha256(path.read_bytes()).hexdigest()
+    state.device = "cpu"
+    assert trainer.verified_bounded_pack(state, source, path, digest)["target"] == 1
+    path.write_bytes(b"corrupt")
+    with pytest.raises(ValueError, match="checksum changed"):
+        trainer.verified_bounded_pack(state, source, path, digest)
+
+
+@pytest.mark.parametrize("code", ["EX_DATAERR", "EX_UNAVAILABLE"])
+def test_fused_calibration_child_exit_keeps_the_campaign_failure_class(policy, monkeypatch, code):
+    campaign = importlib.import_module("pruning_campaign")
+
+    def failed(*args, **kwargs):
+        raise subprocess.CalledProcessError(getattr(os, code), ["train.py"])
+
+    monkeypatch.setattr(campaign.subprocess, "run", failed)
+    kind = ValueError if code == "EX_DATAERR" else policy.QualityStop
+    with pytest.raises(kind):
+        campaign.run_script("scripts/train.py")
+
+
+def test_failed_loaded_arm_can_only_record_cuts_from_its_resolved_digest(policy, tmp_path, monkeypatch):
+    deadline = importlib.import_module("pruning_deadline")
+    source = tmp_path / "parent"
+    work = tmp_path / "cycle_002"
+    run = tmp_path / "training"
+    work.mkdir()
+    run.mkdir()
+    path = tmp_path / "calibration.pt"
+    path.write_bytes(b"first cut")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    dose = {"target": 1, "budget": .02, "risk_cap": 1.}
+    policy.record(path.with_suffix(".json"), {**dose, "source": str(source), "block": True, "sha256": digest})
+    cut = {"pack": str(path), "risk_cap": 1., "method": "block", "loaded_calibration": True}
+    state = {"cycle": 1, "step": 0, "checkpoint": str(source)}
+    compute = SimpleNamespace(checkpoint=lambda: 100.)
+    monkeypatch.setattr(deadline, "meter_stamp", lambda *args: {})
+    monkeypatch.setattr(deadline, "charged_since", lambda *args: 1.)
+    monkeypatch.setattr(deadline, "recovery_horizon", lambda *args: {})
+    monkeypatch.setattr(deadline, "recovery_summary", lambda *args: {})
+    monkeypatch.setattr(deadline, "recover_in_process", lambda *args, **kwargs: (None, 250, run, "failed"))
+    row = {"kind": "prune", "step": 0, "pos_n": 1, "pos_sum": .01, "pos_rms_ceiling": .1, "method": "block"}
+    args = (tmp_path, work, state, {}, compute, "bounded_regular_block", "block", .02, 1)
+    path_metrics = run / "metrics.jsonl"
+    path_metrics.write_text(json.dumps({**row, "first_mask_sha256": "0" * 64}) + "\n")
+    with pytest.raises(ValueError, match="cuts differ from the frozen calibration"):
+        deadline.cut_arm(*args, bounded_cut=cut)
+    path_metrics.write_text(json.dumps({**row, "first_mask_sha256": digest}) + "\n")
+    failed = deadline.cut_arm(*args, bounded_cut=cut)
+    assert failed["checkpoint"] is None and failed["bounded_cut"]["sha256"] == digest
+    assert deadline.cut_arm(*args, bounded_cut=cut) == failed
 
 
 @pytest.mark.parametrize(("seconds_per_cycle", "needs_challenger"), [(1350, False), (1750, True)])
