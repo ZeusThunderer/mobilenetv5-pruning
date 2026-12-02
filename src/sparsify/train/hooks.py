@@ -7,7 +7,7 @@ import torch
 
 from ..models.params import density
 from . import checkpoint
-from .evaluate import evaluate
+from .evaluate import autotune_headroom, evaluate
 from .loop import Hook
 from .recovery import COMPLETE_STEP, RECOVERY_DECISION, RECOVERY_INTERVAL, RecoveryGate
 
@@ -138,7 +138,8 @@ def _bounded_net_guard(logger, cuts, prune, defrost, target, minimum):
 
 def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bool = False, patience: int = 0,
               min_delta: float = 0.0, metric: str = "top1", max_holdout_loss=None, min_holdout_top1=None,
-              guard_at_start: bool = True, recovery: RecoveryGate | None = None, start: int = 0, every: int = 0):
+              guard_at_start: bool = True, recovery: RecoveryGate | None = None, start: int = 0, every: int = 0,
+              prepare_compiled_eval: bool = False):
     """Evaluate every split in `evals` (name → batches factory; the first one is the primary, normally holdout).
 
     Logs top-1/top-5/loss per split, `gap` = train10pc − holdout top-1, density. With `track=True` (periodic
@@ -160,6 +161,10 @@ def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bo
     better = (lambda v, best: v >= best + min_delta) if metric == "top1" else (lambda v, best: v <= best - min_delta)
 
     def fn(state, track: bool = True):
+        nonlocal prepare_compiled_eval
+        if prepare_compiled_eval:
+            autotune_headroom(3.0, str(state.device))
+            prepare_compiled_eval = False
         res = {}
         evaluate_options = {"amp_dtype": torch.float16} if getattr(state, "precision", "bf16") == "fp16" else {}
         for name, batches_fn in evals.items():
@@ -298,7 +303,8 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
                                                   min_holdout_top1=getattr(t, "min_holdout_top1", None),
                                                   guard_at_start=getattr(t, "guard_at_start", True),
                                                   metric=getattr(t, "track", "top1"), recovery=recovery,
-                                                  start=recovery_start, every=t.eval_every), phase, "eval"))
+                                                  start=recovery_start, every=t.eval_every,
+                                                  prepare_compiled_eval=getattr(getattr(c, "model", None), "compile", False)), phase, "eval"))
     hooks.append(Hook(c.train.ckpt_every, ckpt_hook(run_dir, c.train.keep_last), phase, "ckpt"))
     prefix_offset = getattr(c.train, "checkpoint_offset", None)
     if prefix_offset is not None:

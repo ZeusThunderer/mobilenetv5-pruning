@@ -24,7 +24,6 @@ from sparsify.pruning import damage
 from sparsify.pruning.exchange import FixedDensityExchange
 from sparsify.train import checkpoint
 from sparsify.train.config import load, to_dict
-from sparsify.train.evaluate import autotune_headroom
 from sparsify.train.hooks import BoundedNetShortfall, standard_hooks
 from sparsify.train.log import Logger
 from sparsify.train.loop import Hook, train
@@ -362,8 +361,6 @@ def main() -> None:
     )
     try:
         if cfg.train.eval_at_start and evals and not a.resume:
-            if getattr(cfg.model, "compile", False):
-                autotune_headroom(3.0, str(state.device))
             next(h for h in hooks if h.name == "eval").fn(state, track=False)
         train(state, loader, sampler, max_steps, hooks, logger, cfg.train.log_every,
               before_step=before_step, after_backward=after_backward)

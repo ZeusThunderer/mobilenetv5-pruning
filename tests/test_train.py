@@ -289,6 +289,31 @@ def test_eval_tracker_by_loss_lower_is_better(packed, tmp_path, monkeypatch):
     assert s.tracker["best"] == 0.8 and s.tracker["best_step"] == 2 and s.tracker["bad"] == 3 and s.stop
 
 
+def test_periodic_compiled_eval_prepares_headroom_once_without_initial_holdout(packed, tmp_path, monkeypatch):
+    from sparsify.train import hooks
+
+    state, *_, logger = _make(packed, tmp_path)
+    state.cfg.model.compile = True
+    state.cfg.train.eval_at_start = False
+    calls = []
+
+    def evaluate(*args, **kwargs):
+        calls.append("holdout")
+        return {"top1": .9, "top5": 1., "loss": .1}
+
+    monkeypatch.setattr(hooks, "autotune_headroom", lambda gb, device: calls.append((gb, device)), raising=False)
+    monkeypatch.setattr(hooks, "evaluate", evaluate)
+    evals = hooks.standard_hooks(state, logger, tmp_path, {"holdout": list})
+    callback = next(hook.fn for hook in evals if hook.name == "eval")
+    try:
+        for step in (250, 500):
+            state.step = step
+            callback(state)
+    finally:
+        logger.close()
+    assert calls == [(3., str(state.device)), "holdout", "holdout"]
+
+
 def test_load_head(tmp_path):
     from sparsify.train.state import load_head
 
