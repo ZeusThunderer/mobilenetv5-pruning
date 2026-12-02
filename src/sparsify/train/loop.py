@@ -57,15 +57,16 @@ def _label_smoothing_switch(train_cfg) -> tuple[int, float] | None:
     return step, float(value)
 
 
-def freeze_encoder(model):
+def freeze_encoder(model, *, include_affine=False):
     head = getattr(model, "classifier", None)
     if not isinstance(head, torch.nn.Module):
         raise TypeError("Classifier-only recovery requires a classifier module")
     head_parameters = {id(parameter) for parameter in head.parameters()}
     if not head_parameters:
         raise ValueError("Classifier-only recovery requires trainable classifier parameters")
-    for parameter in model.parameters():
-        parameter.requires_grad_(id(parameter) in head_parameters)
+    for name, parameter in model.named_parameters():
+        affine = include_affine and (name.endswith(".gamma") or parameter.ndim == 1 and name.endswith(".weight"))
+        parameter.requires_grad_(id(parameter) in head_parameters or affine)
 
 
 def configure_training(state):
@@ -134,7 +135,7 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                     raise RuntimeError("Training loader ended before the effective batch was complete")
                 wait_acc += time.time() - t_wait
                 if classifier_step is not None and state.step >= classifier_step:
-                    freeze_encoder(state.model)
+                    freeze_encoder(state.model, include_affine=getattr(cfg.train, "recovery_affine", False))
                     if getattr(cfg.model, "compile", False):
                         # Rewrapping the module can reuse its full-model backward graph.
                         torch.compiler.reset()

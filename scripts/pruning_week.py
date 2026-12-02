@@ -132,6 +132,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         POST_STOP_SPLIT_PLAN,
         RECOVERED_ANCHOR_PLAN,
         RECOVERED_ANCHOR_REPAIR,
+        ROW_ADAPTIVE_SPLIT_PLAN,
+        ROW_AFFINE_RECOVERY_PLAN,
         ROW_CAPPED_SPLIT_PLAN,
         SWITCHED_CE_TAIL,
         TRIMMED_CE_SPLIT_PLAN,
@@ -150,6 +152,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         recovered_anchor_plan,
         recovered_anchor_reference_evidence,
         recovered_anchor_repair,
+        row_adaptive_split_plan,
+        row_affine_recovery_plan,
         row_capped_split_plan,
         saved_split_count_miss,
         split_dropout_plan,
@@ -193,6 +197,20 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         if recovered_anchor_reference_evidence(root, work, cursor, deadline, reason) is not None:
             return True
         if plain_ce_reference_evidence(root, work, cursor, deadline, reason) is not None:
+            return True
+        affine = row_affine_recovery_plan(root, work, cursor, deadline, reason)
+        if affine is not None:
+            path = work / ROW_AFFINE_RECOVERY_PLAN
+            if path.is_file():
+                return all(json.loads(path.read_text()).get(key) == value for key, value in affine.items())
+            record(path, affine)
+            return True
+        adaptive = row_adaptive_split_plan(root, work, cursor, deadline, reason)
+        if adaptive is not None:
+            path = work / ROW_ADAPTIVE_SPLIT_PLAN
+            if path.is_file():
+                return json.loads(path.read_text()) == adaptive
+            record(path, adaptive)
             return True
         row_split = row_capped_split_plan(root, work, cursor, deadline, reason)
         if row_split is not None:

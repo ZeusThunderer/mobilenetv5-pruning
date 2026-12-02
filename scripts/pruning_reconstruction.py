@@ -194,6 +194,8 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
         train_cfg.head_only = False
     if getattr(train_cfg, "head_only_after", None) is not None:
         train_cfg.head_only_after = None
+    if getattr(train_cfg, "recovery_affine", False):
+        train_cfg.recovery_affine = False
     state = build_state(cfg)
     load_training_checkpoint(state, parent, branch=True, fresh_gradients=True, adam_second_moments_only=True)
     restored = time.monotonic()

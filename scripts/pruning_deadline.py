@@ -190,6 +190,18 @@ def bounded_cut_fits_limits(cut, budget, target, risk_cap):
     return isinstance(spend, (int, float)) and 0 < spend <= budget and isinstance(rms, (int, float)) and 0 < rms <= risk_cap
 
 
+def row_cut_limits_match(cuts, cut):
+    base, maximum = cut.get("row_cut_fraction"), cut.get("row_cut_fraction_max")
+    allowed = () if maximum is None else (min(2 * base, maximum), maximum)
+    for i, row in enumerate(cuts):
+        fraction, shortfall = row.get("row_cut_fraction"), row.get("row_cut_base_shortfall")
+        if fraction == base and shortfall is None:
+            continue
+        if not (i > 0 and fraction in allowed and type(shortfall) is int and shortfall > 0):
+            return False
+    return True
+
+
 def carried_cuts_fit_budget(cuts, budget, target, risk_cap):
     spends = []
     for slot, row in enumerate(cuts, 1):
@@ -286,12 +298,12 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
     if bounded_cut:
         carry = bounded_cut.get("budget_carry", False)
         fields = ("pos_limit", "pos_available", "pos_target", "pos_min_target_spend", "pos_min_half_spend", "budget_pos",
-                  "collector_steps", "neg_n", "pos_carry_min_spend", "row_cut_fraction")
+                  "collector_steps", "neg_n", "pos_carry_min_spend", "row_cut_fraction", "row_cut_base_shortfall")
         result["cuts"] = [{key: row[key] for key in ("step", "pos_n", "pos_sum", "pos_rms_ceiling")}
                           | {key: row[key] for key in fields if key in row} for row in cuts]
         if passed and len(cuts) != cadence:
             raise ValueError("Bounded candidate did not exercise the frozen cut count")
-        if any(row.get("row_cut_fraction") != bounded_cut.get("row_cut_fraction") for row in cuts):
+        if not row_cut_limits_match(cuts, bounded_cut):
             raise ValueError("Bounded candidate cuts have a different row limit")
         if cuts and (passed or cadence != CADENCE or bounded_cut.get("loaded_calibration") or carry or lower_defrost) and (
             cuts[0].get("first_mask_sha256") != identity["bounded_cut"]["sha256"]

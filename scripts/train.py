@@ -99,6 +99,11 @@ def verified_bounded_pack(state, source, path, digest):
         raise ValueError("Reconstruction calibration has a different label smoothing")
     if pack.get("row_cut_fraction") != getattr(prune, "row_cut_fraction", None):
         raise ValueError("Reconstruction calibration has a different row cut limit")
+    row_limit = getattr(prune, "row_cut_fraction_max", None)
+    if row_limit is not None and (pack.get("row_cut_fraction") is None or prune.bounded_method != "curvature"
+                                  or type(row_limit) not in (float, int)
+                                  or not pack["row_cut_fraction"] < row_limit <= 1):
+        raise ValueError("Invalid adaptive curvature row limit")
     return pack
 
 
@@ -157,7 +162,7 @@ def main() -> None:
         previous_config = json.loads(config_path.read_text())
         previous_train = previous_config["train"]
         for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap", "loaded_calibration",
-                    "bounded_budget_carry", "row_cut_fraction"):
+                    "bounded_budget_carry", "row_cut_fraction", "row_cut_fraction_max"):
             if previous_config.get("prune", {}).get(key) != getattr(cfg.prune, key, None):
                 raise ValueError(f"Bounded pruning {key} changed on resume")
         if pack_path:
@@ -199,6 +204,8 @@ def main() -> None:
             raise ValueError("Classifier-only recovery changed on resume")
         if previous_train.get("head_only_after") != getattr(cfg.train, "head_only_after", None):
             raise ValueError("Delayed classifier-only recovery changed on resume")
+        if previous_train.get("recovery_affine", False) != getattr(cfg.train, "recovery_affine", False):
+            raise ValueError("Affine recovery changed on resume")
         if previous_train.get("bounded_minimum_net") != getattr(cfg.train, "bounded_minimum_net", None):
             raise ValueError("Bounded minimum net removals changed on resume")
         for field in ("recovery_switch_step", "recovery_lr", "classifier_start_step", "classifier_lr"):

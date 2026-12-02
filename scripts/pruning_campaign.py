@@ -450,6 +450,7 @@ def ensure_training(
     label_smoothing_switch: dict | None = None,
     head_only: bool = False,
     head_only_after: tuple[int, float] | None = None,
+    recovery_affine: bool = False,
     bounded_minimum_net: int | None = None,
     timeout: Callable[[], float] | None = None,
     before_launch: Callable[[], None] | None = None,
@@ -488,6 +489,10 @@ def ensure_training(
         raise ValueError("Classifier-only recovery requires an unchanged mask")
     if head_only:
         options["train.head_only"] = True
+    if type(recovery_affine) is not bool or recovery_affine and not (head_only or head_only_after is not None):
+        raise ValueError("Affine recovery requires a fixed-mask classifier phase")
+    if recovery_affine:
+        options["train.recovery_affine"] = True
     if head_only_after is not None:
         if (head_only or moving_budget is not None or selection is not None or attenuation or lr is None
                 or step_lr is not None or recovery_schedule is not None):
@@ -620,11 +625,17 @@ def ensure_training(
         last_return = last_cut + return_offset
         local_calibration = bounded_cut.get("loaded_calibration")
         row_cut_fraction = bounded_cut.get("row_cut_fraction")
+        row_cut_fraction_max = bounded_cut.get("row_cut_fraction_max")
         if row_cut_fraction is not None:
             if (bounded_cut["method"] != "curvature" or type(row_cut_fraction) not in (int, float)
                     or not 0 < row_cut_fraction <= 1):
                 raise ValueError("A row cut limit requires curvature calibration")
             options["prune.row_cut_fraction"] = row_cut_fraction
+        if row_cut_fraction_max is not None:
+            if (row_cut_fraction is None or type(row_cut_fraction_max) not in (int, float)
+                    or not row_cut_fraction < row_cut_fraction_max <= 1):
+                raise ValueError("Invalid adaptive curvature row limit")
+            options["prune.row_cut_fraction_max"] = row_cut_fraction_max
         digest = None if local_calibration else bounded_cut["sha256"]
         options.update({"prune.bounded_pack": bounded_cut["pack"], "prune.bounded_digest": digest,
                         "prune.bounded_method": bounded_cut["method"], "prune.bounded_risk_cap": bounded_cut["risk_cap"],
@@ -663,6 +674,7 @@ def ensure_training(
                 "train.label_smoothing_switch": None,
                 "train.head_only": None,
                 "train.head_only_after": None,
+                "train.recovery_affine": None,
                 "train.bounded_minimum_net": None,
                 "prune.max_rms_wdw": None,
                 "prune.rms_backfill_cap": None,
@@ -674,6 +686,7 @@ def ensure_training(
                 "prune.loaded_calibration": None,
                 "prune.bounded_budget_carry": None,
                 "prune.row_cut_fraction": None,
+                "prune.row_cut_fraction_max": None,
                 "optim.clip_grad_before_collect": False,
                 **options,
             },

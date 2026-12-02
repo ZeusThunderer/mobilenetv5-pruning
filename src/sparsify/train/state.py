@@ -129,12 +129,17 @@ def build_state(cfg, model: torch.nn.Module | None = None, num_classes: int = 10
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda(o))
     p, d = cfg.prune, cfg.defrost
     head_only = getattr(cfg.train, "head_only", False)
+    recovery_affine = getattr(cfg.train, "recovery_affine", False)
     if type(head_only) is not bool:
         raise ValueError("train.head_only must be boolean")
+    if type(recovery_affine) is not bool or recovery_affine and (
+        not head_only and getattr(cfg.train, "head_only_after", None) is None
+    ):
+        raise ValueError("Affine recovery requires a fixed-mask classifier phase")
     if head_only:
         if p.enabled or d.enabled:
             raise ValueError("Classifier-only recovery requires a fixed mask")
-        freeze_encoder(model)
+        freeze_encoder(model, include_affine=recovery_affine)
     return configure_training(SimpleNamespace(
         cfg=cfg, device=dev, model=model,
         fwd=torch.compile(model) if getattr(cfg.model, "compile", False) else model,

@@ -1003,6 +1003,79 @@ def test_row_cap_pace_recheck_requires_complete_same_source_legacy_receipt(polic
     assert not policy.saved_row_capped_deadline_rejection(tmp_path, state)
 
 
+@pytest.mark.parametrize("target, expected_cap", [(2, .25), (3, .50)])
+def test_row_cap_widens_only_to_fill_an_underfunded_cut(policy, target, expected_cap):
+    from sparsify.pruning.reconstruction import block_gram
+    from sparsify.train.hooks import prune_hook
+
+    state = tiny_state()
+    state.cfg = SimpleNamespace(prune=SimpleNamespace(bounded_method="curvature", bounded_risk_cap=1.,
+                                adaptive_cut_target=target, row_cut_fraction=.25, row_cut_fraction_max=.75,
+                                fresh_window=True))
+    state.channel_pairs = {"0.weight": block_gram(torch.ones(8, 4))}
+    state.collector.steps = 64
+    rows = []
+    logger = SimpleNamespace(log=lambda step, kind, **stats: rows.append(stats))
+    prune_hook(logger)(state)
+    row = rows[0]
+    assert row["pos_n"] == state.halt.n_pruned() == target
+    assert row["row_cut_fraction"] == expected_cap and row.get("row_cut_base_shortfall") == (1 if target == 3 else None)
+    assert row["pos_sum"] <= .02 and row["neg_n"] == 0 and row["collector_steps"] == 64
+    first = {"row_cut_fraction": .25}
+    policy_cut = {**first, "row_cut_fraction_max": .75}
+    assert policy.row_cut_limits_match([first, row], policy_cut)
+    if target == 3:
+        assert not policy.row_cut_limits_match([row], policy_cut)
+        assert not policy.row_cut_limits_match([first, {**row, "row_cut_base_shortfall": 0}], policy_cut)
+
+
+def test_row_affine_recovery_uses_the_complete_full_dose_and_the_matching_control(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_380"
+    phase = work / "bounded_row_capped_split_curvature"
+    phase.mkdir(parents=True)
+    parent, anchor = str(root / "parent/ckpt/step_01002750"), str(root / "anchor/ckpt/step_01005250")
+    run = "fast_c380_deadline_bounded_row_capped_split_curvature"
+    cut = str(root / run / "ckpt/step_01007500")
+    reference = str(root / "control/ckpt/step_01007750")
+    now = time.time()
+    deadline = now + 33 * 3600
+    state = {"checkpoint": parent, "cycle": 379, "live_weights": 127425930}
+    dose = {"target": 131000, "budget": .0084835303347286, "risk_cap": 2.5607192583265714e-5}
+    request = {"source": parent, "cycle": 380, "deadline": deadline, "dose": dose, "cut_cadence": 15,
+               "anchor_checkpoint": anchor, "anchor_step": 1005250, "control_end": 1007500,
+               "minimum_net": 1375500, "row_cut_fraction": .005, "reference_checkpoint": reference,
+               "recovery_smoothing_switch": {"offset": 1000, "value": 0.}, "bounded_label_smoothing": .1,
+               "failed_head": "Early classifier-only recovery failed: matched holdout", "defrost_ratio": .3}
+    policy.record(work / policy.ROW_CAPPED_SPLIT_PLAN, request)
+    reason = "Row-capped split failed: absolute holdout"
+    policy.record(work / policy.ROW_CAPPED_SPLIT_RESULT, {"source": parent, "reason": reason})
+    policy.record(work / "bounded_settings.json", {"extension_lr": 7.5e-6, "prunable_weights": 295889472,
+                                                  "max_loss": .69, "min_top1": .835})
+    arm = {"source": anchor, "run": run, "step": 1007500, "checkpoint": None, "reason": "integrated_trend_stop",
+           "budget_per_cut": dose["budget"], "target": dose["target"], "defrost_ratio": .3,
+           "bounded_cut": {"sha256": "fresh", "row_cut_fraction": .005, "risk_cap": dose["risk_cap"], "budget_carry": True},
+           "cuts": [{"step": 1005250 + i * 64, "pos_n": 131000, "row_cut_fraction": .005} for i in range(15)]}
+    policy.record(phase / "arm.json", arm)
+    policy.record(phase / "calibration.json", {"source": anchor, "sha256": "fresh", "row_cut_fraction": .005})
+    monkeypatch.setattr(policy, "row_capped_split_plan", lambda *a, **k: request)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda run, step: run / "ckpt" / f"step_{step:08d}")
+    monkeypatch.setattr(policy, "compression", lambda *a: 295889472 / (127425930 - 1375500))
+    monkeypatch.setattr(policy, "carried_cuts_fit_budget", lambda *a: True)
+    monkeypatch.setattr(policy, "verified_control_end", lambda *a: 1007750)
+    monkeypatch.setattr(policy, "control_schedule", lambda *a: ({}, ""))
+    policy.record(work / "bounded_controls.json", [{"end": 1007750, "checkpoint": reference}])
+    scores = {step: {"loss": .625, "top1": .834} for step in (1007000, 1007250, 1007500)}
+    monkeypatch.setattr(policy, "holdout", lambda *a: scores)
+    plan = policy.row_affine_recovery_plan(root, work, state, deadline, reason, now=now)
+    assert plan["candidate"] == cut and plan["control"] == reference
+    assert (plan["start"], plan["control_start"], plan["end"], plan["minimum_net"]) == (1007500, 1007750, 1008500, 1375500)
+    assert (plan["smoothing"], plan["bridge_lr"], plan["learning_rate"]) == (0., 7.5e-6, 3e-5)
+    arm["cuts"][-1]["pos_n"] -= 1
+    policy.record(phase / "arm.json", arm)
+    assert policy.row_affine_recovery_plan(root, work, state, deadline, reason, now=now) is None
+
+
 def test_wrong_anchor_calibration_can_retry_only_before_any_training_or_cut(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"

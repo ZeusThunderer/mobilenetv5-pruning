@@ -48,6 +48,17 @@ def prune_hook(logger, *, start=0):
                                      state.cfg.prune.bounded_risk_cap, block=method in BLOCK_METHODS,
                                      curvature=method == "curvature", budget_window=window,
                                      **row_options)
+            row_maximum = getattr(state.cfg.prune, "row_cut_fraction_max", None)
+            if row_maximum is not None and st["pos_n"] < st["cut_target"]:
+                shortfall = st["cut_target"] - st["pos_n"]
+                for fraction in dict.fromkeys((min(row_cut_fraction * 2, row_maximum), row_maximum)):
+                    wider, stats = select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
+                                                state.cfg.prune.bounded_risk_cap, block=True, curvature=True,
+                                                budget_window=window, row_cut_fraction=fraction)
+                    if stats["pos_n"] > st["pos_n"]:
+                        edits, st = wider, {**stats, "row_cut_base_shortfall": shortfall}
+                    if st["pos_n"] == st["cut_target"]:
+                        break
             apply_edits(state, state.channel_pairs, edits, st, method, budget_limit=st["budget_pos"] if window else None)
             st.update(step=state.step, method=method)
             state.pruner.history.append(dict(st))
