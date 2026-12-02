@@ -18,12 +18,14 @@ from fast_pruning import (
     compression,
     profile_lr,
     record,
+    terminal_recovery,
     train,
 )
 from pruning_campaign import (
     BOUNDED_SCHEDULE,
     PACE_INTERRUPT,
     PaceInterrupt,
+    RecoveryGate,
     TrainingInputsError,
     TrialTimeLimit,
     complete_metric_lines,
@@ -63,6 +65,8 @@ LOADED_CALIBRATION_CONTROL_SECONDS = 1250
 POST_STOP_SPLIT_SECONDS = 2300
 POST_STOP_SPLIT_PLAN = "bounded_post_stop_split.json"
 POST_STOP_SPLIT_RESULT = "bounded_post_stop_split_result.json"
+SPLIT_EXTENSION_SECONDS = 1250
+SPLIT_EXTENSION_PLAN = "bounded_split_extension.json"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -1031,6 +1035,119 @@ def saved_split_count_miss(root, work, state, deadline, reason, *, now=None):
     return (arm, actual_net * 3600 / duration, window) if passed else None
 
 
+def split_extension_plan(root, work, state, deadline, reason, *, now=None):
+    """Keep the saved cut when its newest holdout alone meets both gates."""
+    now = time.time() if now is None else now
+    result_path = work / POST_STOP_SPLIT_RESULT
+    if (reason != "Bounded terminal split failed: quality" or deadline is None
+            or deadline - now < SPLIT_EXTENSION_SECONDS + CHECKPOINT_GRACE_SECONDS
+            or not result_path.is_file() or (work / "accepted.json").exists()):
+        return None
+    result, request = read(result_path), read(work / POST_STOP_SPLIT_PLAN)
+    cycle, anchor, source = state["cycle"] + 1, state["step"], state["checkpoint"]
+    directory = work / "bounded_post_stop_split_curvature"
+    expected_run = f"fast_c{cycle:03d}_deadline_{directory.name}"
+    if ((result.get("source"), result.get("reason"), result.get("run"), result.get("passed")) != (source, reason, expected_run, False)
+            or (request["source"], request["cycle"], request["deadline"], request["cut_cadence"], request["control_end"])
+            != (source, cycle, deadline, SPLIT_CADENCE, anchor + 2500)):
+        return None
+    arm, dose = read(directory / "arm.json"), request["dose"]
+    start = request["control_end"]
+    if ((arm["source"], arm["run"], arm["mode"], arm["cut_cadence"], arm["recovery_profile"]) !=
+            (source, expected_run, "curvature", SPLIT_CADENCE, "early")
+            or arm["step"] != start or arm["checkpoint"] is not None
+            or arm["reason"] not in {"integrated_trend_stop", "integrated_ceiling"}
+            or (arm["target"], arm["budget_per_cut"], arm["bounded_cut"]["risk_cap"], arm["bounded_cut"]["sha256"]) !=
+            (dose["target"], dose["budget"], dose["risk_cap"], read(directory / "calibration.json")["sha256"])):
+        return None
+    interval = BOUNDED_SCHEDULE[SPLIT_CADENCE][0]
+    if ([cut["step"] for cut in arm["cuts"]] != list(range(anchor, anchor + SPLIT_CADENCE * interval, interval))
+            or not all(0 < cut["pos_n"] <= dose["target"] and 0 < cut["pos_sum"] <= dose["budget"] for cut in arm["cuts"])):
+        return None
+    run = root / expected_run
+    checkpoint = complete_checkpoint(run, start)
+    settings = read(work / "bounded_settings.json")
+    total = settings["prunable_weights"]
+    net = state["live_weights"] - round(total / compression(run, start))
+    duration = arm["finished_at"] - read(directory / "phase_clock.json")["wall_start"]
+    required = (state["live_weights"] - total // 20) * 3600 / (deadline - now)
+    if (net <= state.get("net_removed", 0) or 100 * net < 99 * request["minimum_net"]
+            or not 0 < duration <= POST_STOP_SPLIT_SECONDS
+            or net * 3600 < max(required, request["minimum_arm_rate"]) * duration):
+        return None
+    schedule, suffix = control_schedule({**settings, "recovery_profile": "early"}, anchor)
+    if schedule.get("control_schedule") != request["control_schedule"]:
+        return None
+    segments = read(work / f"bounded_controls{suffix}.json")
+    original = [row for row in segments if row["end"] <= start]
+    if verified_control_end(original, state, schedule) != start:
+        return None
+    candidate, reference = holdout(run), control_reference(original)
+    _, window = matched_window(candidate, reference, start)
+    if (not window or not window[-1]["passed"] or candidate[start]["loss"] > settings["max_loss"]
+            or candidate[start]["top1"] < settings["min_top1"]
+            or sorted(candidate) != list(range(anchor, start + 1, RECOVERY_INTERVAL))):
+        return None
+    return {"source": source, "checkpoint": str(checkpoint), "start": start, "end": start + 2 * RECOVERY_INTERVAL,
+            "net": net, "initial_seconds": duration, "deadline": deadline, **schedule}
+
+
+def extend_post_stop_split(root, work, state, settings, compute, cycle_clock, request, plan):
+    path = work / SPLIT_EXTENSION_PLAN
+    if not path.is_file():
+        record(path, {**plan, "clock": meter_stamp(compute, compute.checkpoint())})
+    frozen = read(path)
+    if any(frozen[key] != value for key, value in plan.items()):
+        raise ValueError("Saved split continuation differs from its verified plan")
+
+    def time_left():
+        remaining = compute.checkpoint()
+        available = min(SPLIT_EXTENSION_SECONDS - charged_since(compute, frozen["clock"], remaining),
+                        remaining - CHECKPOINT_GRACE_SECONDS)
+        if available <= 20:
+            raise TrialTimeLimit("Saved split continuation reached its time allowance")
+        return available
+
+    source, start, end = Path(plan["checkpoint"]), plan["start"], plan["end"]
+    trial = read(work / "bounded_post_stop_split_curvature" / "arm.json")
+    recipe = {**settings, "recovery_profile": "early"}
+    lr, step_lr = profile_lr(recipe, state["step"])
+    history = holdout(source.parents[1])
+    prefix = {"start": state["step"], "holdout": [history[step] for step in sorted(history)]}
+    gate = RecoveryGate(end - state["step"], settings["max_loss"], settings["min_top1"], 1000, trend_offset=2000)
+    name = f"{trial['run']}_tail_{end}"
+    try:
+        cp = train(name, root, source, None, start, end - start, lr=lr, before_launch=lambda: check_launch(root, compute, 0),
+                   training_options={"gate": gate, "step_lr": step_lr, "recovery_prefix": prefix, "timeout": time_left})
+        run = cp.parents[1]
+        if cp != complete_checkpoint(run, end).resolve() or not same_checkpoint_masks(source, cp):
+            raise ValueError("Saved split continuation changed the checkpoint step or mask")
+        net = state["live_weights"] - round(settings["prunable_weights"] / compression(run, end))
+        if net <= state.get("net_removed", 0) or 100 * net < 99 * request["minimum_net"]:
+            raise QualityStop("Saved split continuation lost its removal advantage")
+        outcome = terminal_recovery(run, end)
+        if outcome["status"] != "passed" or not acceptable(run, end, settings["max_loss"], settings["min_top1"]):
+            raise QualityStop("Saved split continuation failed the absolute holdout gate")
+        recovery = {**trial["recovery"], "step": end, "steps": outcome["offset"], "status": outcome["status"],
+                    "run": run.name, "checkpoint": str(cp), "outcome": outcome}
+        arm = {**trial, "checkpoint": str(cp), "step": end, "run": run.name, "net": net,
+               "reason": "extension_accepted", "recovery": recovery}
+        if not qualify(root, work, state, recipe, compute, arm, time_left):
+            raise QualityStop("Saved split continuation failed the matched holdout gate")
+    except (TrialTimeLimit, TrainingInputsError, subprocess.CalledProcessError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+            raise
+        raise QualityStop(f"Saved split continuation stopped: {exc}") from exc
+    except RuntimeError as exc:
+        if "safety stop recorded" not in str(exc):
+            raise
+        raise QualityStop("Saved split continuation hit the hard holdout limit") from exc
+    elapsed = charged_since(compute, frozen["clock"], compute.checkpoint())
+    rate = arm["net"] * 3600 / (plan["initial_seconds"] + elapsed)
+    return publish_post_stop_split(root, work, state, settings, compute, cycle_clock, request, arm, rate,
+                                   extension_from=start)
+
+
 def run_post_stop_split(root, work, state, settings, compute, cycle_clock, request):
     blocker = work / "bounded_blocker.json"
     if request.get("before_reduction"):
@@ -1049,7 +1166,10 @@ def run_post_stop_split(root, work, state, settings, compute, cycle_clock, reque
         reason = read(result_path)["reason"]
         saved = saved_split_count_miss(root, work, state, compute.deadline, reason)
         if saved is None:
-            raise QualityStop(reason)
+            extension = split_extension_plan(root, work, state, compute.deadline, reason)
+            if extension is None:
+                raise QualityStop(reason)
+            return extend_post_stop_split(root, work, state, settings, compute, cycle_clock, request, extension)
         arm, rate, _ = saved
         recipe = {**settings, "recovery_profile": "early"}
         if not qualify(root, work, state, recipe, compute, arm, None, existing_only=True):
@@ -1109,7 +1229,8 @@ def run_post_stop_split(root, work, state, settings, compute, cycle_clock, reque
     return publish_post_stop_split(root, work, state, settings, compute, cycle_clock, request, arm, rate)
 
 
-def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, request, arm, rate, *, accepted_after_count_miss=False):
+def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, request, arm, rate, *,
+                            accepted_after_count_miss=False, extension_from=None):
     cycle = state["cycle"] + 1
     dose, cadence = request["dose"], request["cut_cadence"]
     ratio = state["deadline_policy"].get("defrost_ratio", DEFROST)
@@ -1121,6 +1242,8 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
               "post_stop_split": {"run": arm["run"], "candidate_rate": rate, "control_end": request["control_end"]}}
     if accepted_after_count_miss:
         policy["post_stop_split"]["accepted_after_count_miss"] = True
+    if extension_from is not None:
+        policy["post_stop_split"].update(extension_from=extension_from, control_end=arm["step"])
     if "bounded_grad_clip" in settings:
         policy["gradient_cap"] = settings["bounded_grad_clip"]
     entire_cycle = work / "compute_start.json"

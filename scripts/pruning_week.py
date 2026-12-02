@@ -127,6 +127,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         POST_STOP_SPLIT_PLAN,
         post_stop_split_plan,
         saved_split_count_miss,
+        split_extension_plan,
     )
 
     try:
@@ -134,7 +135,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         work = root / f"cycle_{cycle:03d}"
         plan = post_stop_split_plan(root, work, cursor, config, deadline, reason)
         if plan is None:
-            return saved_split_count_miss(root, work, cursor, deadline, reason) is not None
+            return (saved_split_count_miss(root, work, cursor, deadline, reason) is not None
+                    or split_extension_plan(root, work, cursor, deadline, reason) is not None)
         path = work / POST_STOP_SPLIT_PLAN
         if path.is_file():
             prior = json.loads(path.read_text())
