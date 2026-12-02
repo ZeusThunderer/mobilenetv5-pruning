@@ -908,6 +908,13 @@ cap, spending 0.02984227 of the 0.030 allowance. The opening used a 1%
 row limit. Its subsequent count, rate and paired quality are pending.
 [GPU profile](/mnt/d/efficient-nn-runs/week_moving_production/cycle_381/bounded_training_crop_profile/complete.json) · [Frozen crop trial](/mnt/d/efficient-nn-runs/week_moving_production/cycle_381/bounded_training_crop.json)
 
+After the 224-pixel opening holdout, Inductor attempted a symbolic-size
+compile of the first 160-pixel training update and failed in its tiling
+analysis. The trainer now uses fixed-shape compilation when the training
+and holdout sizes differ. One retry uses the original verified 160-pixel
+pack from the same C380 checkpoint. Its failed first attempt and both
+calibration packs remain available for comparison.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

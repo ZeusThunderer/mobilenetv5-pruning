@@ -1611,6 +1611,46 @@ def test_training_crop_trial_requires_same_checkpoint_speed_and_failed_full_dose
     assert policy.training_crop_plan(tmp_path, work, state, settings, deadline) is None
 
 
+def test_training_crop_compile_retry_reuses_one_untrained_frozen_opening(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_381"
+    phase = work / "bounded_training_crop"
+    frozen = phase / "original_risk"
+    frozen.mkdir(parents=True)
+    run = tmp_path / "fast_c381_deadline_bounded_training_crop"
+    run.mkdir()
+    state = {"cycle": 380, "checkpoint": "parent", "step": 0}
+    dose = {"target": 100, "budget": .03, "risk_cap": .001}
+    request = {"source": "parent", "dose": dose, "train_img_size": 160, "risk_backfill_caps": [.0011]}
+    reason = "Training crop trial failed: Command returned non-zero exit status 1."
+    failure = {"source": "parent", "reason": reason, "dose": dose}
+    policy.record(work / policy.TRAINING_CROP_PLAN, request)
+    policy.record(work / policy.TRAINING_CROP_RESULT, failure)
+    policy.record(work / policy.TRAINING_CROP_COMPILE_EVIDENCE, {**failure, "compiler_error": "torch._inductor.exc.InductorError",
+                  "frame": "tiling_utils.py", "run": run.name})
+    monkeypatch.setattr(policy, "training_crop_plan", lambda *a: request)
+    policy.record(run / "config.json", {"init": {"ckpt": "parent"}, "aug": {"train_img_size": 160, "img_size": 224}})
+    policy.record(phase / "phase_clock.json", {"wall_start": time.time() - 150})
+    pack = frozen / "calibration.pt"
+    pack.write_bytes(b"first mask")
+    digest = hashlib.sha256(b"first mask").hexdigest()
+    initial = {"pos_n": 100}
+    policy.record(pack.with_suffix(".json"), {**dose, "source": "parent", "train_img_size": 160, "sha256": digest, "initial_cut": initial})
+    policy.record(phase / "selected_budget.json", {"source": "parent", "dose": dose, "pack_sha256": digest, "first_cut": initial})
+    cuts = [{"step": 0, "kind": "prune", "pos_n": 100, "first_mask_sha256": digest}]
+    log = run / "metrics.jsonl"
+    log.write_text("".join(json.dumps(row) + "\n" for row in cuts))
+    deadline = time.time() + 36000
+    retry = policy.training_crop_retry_plan(tmp_path, work, state, {}, deadline)
+    assert retry["pool_tier"]["pack"] == str(pack) and retry["dose"] == dose
+    assert retry["calibration_seconds"] == pytest.approx(150, abs=1)
+    policy.record(work / "bounded_settings.json", {})
+    weekly = importlib.import_module("pruning_week")
+    assert weekly.request_post_stop_split(tmp_path, {}, state, reason, deadline)
+    assert policy.read(work / policy.TRAINING_CROP_RETRY_PLAN) == retry
+    log.write_text("".join(json.dumps(row) + "\n" for row in [*cuts, {"step": 50, "kind": "train"}]))
+    assert policy.training_crop_retry_plan(tmp_path, work, state, {}, deadline) is None
+
+
 def test_row_affine_recovery_uses_the_complete_full_dose_and_the_matching_control(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"

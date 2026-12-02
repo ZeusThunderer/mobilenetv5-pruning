@@ -41,6 +41,14 @@ def soft_ce(logits: torch.Tensor, y: torch.Tensor, smoothing: float) -> torch.Te
     return torch.nn.functional.cross_entropy(logits, y, label_smoothing=smoothing)
 
 
+def compile_forward(forward, cfg):
+    crop = getattr(cfg.aug, "train_img_size", None)
+    if crop is not None and crop != cfg.aug.img_size:
+        # Training and holdout use fixed spatial shapes. Keep separate compiled specializations.
+        return torch.compile(forward, dynamic=False)
+    return torch.compile(forward)
+
+
 def _label_smoothing_switch(train_cfg) -> tuple[int, float] | None:
     switch = getattr(train_cfg, "label_smoothing_switch", None)
     if switch is None:
@@ -143,7 +151,7 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                     if getattr(cfg.model, "compile", False):
                         # Rewrapping the module can reuse its full-model backward graph.
                         torch.compiler.reset()
-                        state.fwd = torch.compile(state.model)
+                        state.fwd = compile_forward(state.model, cfg)
                     if logger is not None:
                         logger.log(state.step, "classifier_recovery", configured_step=classifier_step)
                     classifier_step = None

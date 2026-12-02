@@ -10,7 +10,7 @@ from ..pruning.collector import GradientsCollector
 from ..pruning.defroster import Defroster
 from ..pruning.halt import HaltWeights
 from ..pruning.pruner import SignedPruner
-from .loop import configure_training, freeze_encoder
+from .loop import compile_forward, configure_training, freeze_encoder
 
 
 def aug_cfg(cfg) -> AugCfg:
@@ -148,7 +148,7 @@ def build_state(cfg, model: torch.nn.Module | None = None, num_classes: int = 10
             raise ValueError("Classifier-only recovery requires a fixed mask")
         freeze_encoder(model, include_affine=recovery_affine)
     compile_model = getattr(cfg.model, "compile", False)
-    forward = torch.compile(model) if compile_model else model
+    forward = compile_forward(model, cfg) if compile_model else model
     stages = getattr(cfg.model, "selective_checkpoint_stages", None)
     training = {}
     if stages is not None:
@@ -157,7 +157,7 @@ def build_state(cfg, model: torch.nn.Module | None = None, num_classes: int = 10
         if head_only or getattr(cfg.train, "head_only_after", None) is not None:
             raise ValueError("Selective activation checkpointing requires full-model training")
         selective_forward = SelectiveCheckpointForward(model, stages=stages)
-        training["training_forward"] = torch.compile(selective_forward) if compile_model else selective_forward
+        training["training_forward"] = compile_forward(selective_forward, cfg) if compile_model else selective_forward
     return configure_training(SimpleNamespace(
         cfg=cfg, device=dev, model=model, fwd=forward,
         prunables=items, optimizer=optimizer, scheduler=scheduler,

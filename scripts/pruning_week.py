@@ -178,6 +178,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         SWITCHED_CE_TAIL,
         TRAINING_CROP_PLAN,
         TRAINING_CROP_RESULT,
+        TRAINING_CROP_RETRY_PLAN,
+        TRAINING_CROP_RETRY_RESULT,
         TRIMMED_CE_SPLIT_PLAN,
         TRIMMED_EARLY_HEAD_PLAN,
         TRIMMED_HEAD_PLAN,
@@ -226,6 +228,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         split_dropout_plan,
         split_extension_plan,
         training_crop_plan,
+        training_crop_retry_plan,
         trimmed_ce_split_plan,
         trimmed_early_head_plan,
         trimmed_head_recovery_plan,
@@ -236,6 +239,17 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
     try:
         cycle = cursor["cycle"] + 1
         work = root / f"cycle_{cycle:03d}"
+        if (isinstance(reason, str) and reason.startswith("Training crop trial failed: Command ")
+                and not (work / TRAINING_CROP_RETRY_RESULT).is_file()):
+            failed = json.loads((work / TRAINING_CROP_RESULT).read_text())
+            settings = json.loads((work / "bounded_settings.json").read_text())
+            ready = training_crop_retry_plan(root, work, cursor, settings, deadline)
+            if failed["reason"] == reason and ready is not None:
+                path = work / TRAINING_CROP_RETRY_PLAN
+                if path.is_file():
+                    return json.loads(path.read_text()) == ready
+                record(path, ready)
+                return True
         if reason == "Allocation tail failed matched holdout" and not (work / TRAINING_CROP_RESULT).is_file():
             settings = json.loads((work / "bounded_settings.json").read_text())
             ready = training_crop_plan(root, work, cursor, settings, deadline)
