@@ -302,12 +302,18 @@ def cycle_plan(root, work, state, settings, compute):
     return plan
 
 
-def prepare_pack(root, directory, source, dose, compute, time_left, *, block=False):
+def prepare_pack(root, directory, source, dose, compute, time_left, *, block=False, also=None):
     path = directory / "calibration.pt"
     receipt = path.with_suffix(".json")
     if not receipt.exists():
         check_launch(root, compute, 0)
         options = ("--block",) if block else ()
+        if also:
+            reserve_dir, reserve = also
+            reserve_path = reserve_dir / "calibration.pt"
+            if not reserve_path.with_suffix(".json").exists():
+                reserve_dir.mkdir(parents=True, exist_ok=True)
+                options += ("--also", reserve_path, reserve["budget"], reserve["target"], reserve["risk_cap"])
         run_script("scripts/pruning_reconstruction.py", "--checkpoint", source, "--output", path, "--budget",
                    dose["budget"], "--target", dose["target"], "--risk-cap", dose["risk_cap"], *options, timeout=time_left())
     data = read(receipt)
@@ -456,7 +462,11 @@ def run_cycle(root, work, state, settings, compute):
                     # restart changes which methods remain eligible at this same dose.
                     block_dir = directory if legacy_block else directory / "block"
                     block_dir.mkdir(exist_ok=True)
-                    shared = prepare_pack(root, block_dir, state["checkpoint"], dose, compute, time_left, block=True)
+                    options = {}
+                    if promoting and trial["incumbent"]["method"] == method:
+                        options["also"] = (work / "bounded_incumbent" / "block", trial["incumbent"]["dose"])
+                    shared = prepare_pack(root, block_dir, state["checkpoint"], dose, compute, time_left,
+                                          block=True, **options)
                 else:
                     pair_dir = directory / "pair" if legacy_block else directory
                     pair_dir.mkdir(exist_ok=True)

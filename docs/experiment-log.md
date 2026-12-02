@@ -48,6 +48,15 @@ hour can contain only two checkpoint acceptances and report 2.287M. The new chec
 qualified recipe in that case and permits a comparison when the two complete cycles together
 miss the required rate. The live calendar figures continue to charge every failed comparison.
 
+The cycle-369 fallback repeated 8,000 labelled training images and another parent restore. That
+second calibration took about 177 seconds. When both arms use block reconstruction, one unchanged
+gradient pass now saves two independently budgeted and checksummed selections from the same
+parent. Standalone calibration also restores only Adam's saved step and second moments.
+The cycle-368 optimizer file contains 1.185 GB of first moments used by training. CPU tests
+verified that omitting them during calibration reproduces the same selected coordinates, weights,
+signed scores and risk measurements. The trainer still restores the full optimizer. Calibration
+logs now time restore, gradient collection, and selection and writing separately.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

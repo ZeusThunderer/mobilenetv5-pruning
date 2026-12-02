@@ -31,9 +31,10 @@ from sparsify.train.loop import Hook, train
 from sparsify.train.state import aug_cfg, build_state
 
 
-def load_training_checkpoint(state, path, *, branch=False, fresh_gradients=False):
+def load_training_checkpoint(state, path, *, branch=False, fresh_gradients=False, adam_second_moments_only=False):
     try:
-        checkpoint.load(state, path, branch=branch, fresh_gradients=fresh_gradients)
+        checkpoint.load(state, path, branch=branch, fresh_gradients=fresh_gradients,
+                        adam_second_moments_only=adam_second_moments_only)
     except OSError as exc:
         if exc.errno != errno.ENOMEM:
             raise

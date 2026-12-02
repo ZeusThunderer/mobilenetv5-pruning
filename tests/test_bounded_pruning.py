@@ -579,6 +579,82 @@ def test_frozen_plan_survives_authorized_deadline_extension(policy, tmp_path):
         policy.cycle_plan(tmp_path, tmp_path, state, {}, SimpleNamespace(deadline=now))
 
 
+def test_block_calibration_prepares_two_frozen_doses_in_one_launch(policy, tmp_path, monkeypatch):
+    proposed = {"target": 274855, "budget": .023712, "risk_cap": .0000256}
+    incumbent = {"target": 219884, "budget": .016967, "risk_cap": .0000256}
+    primary = tmp_path / "candidate"
+    fallback = tmp_path / "incumbent"
+    primary.mkdir()
+    labels = []
+
+    def calibrate(*args, timeout):
+        labels.append(args[0])
+        assert timeout == 1200
+        flag = args.index("--also")
+        for directory, dose in ((primary, proposed), (fallback, incumbent)):
+            path = directory / "calibration.pt"
+            if directory == fallback:
+                assert args[flag+1:] == (path, dose["budget"], dose["target"], dose["risk_cap"])
+            path.write_bytes(b"frozen selection")
+            policy.record(path.with_suffix(".json"), {**dose, "source": "parent", "block": True, "sha256": directory.name,
+                                                     "initial_cut": {"pos_n": dose["target"], "pos_sum": dose["budget"]}})
+
+    monkeypatch.setattr(policy, "check_launch", lambda *args: None)
+    monkeypatch.setattr(policy, "run_script", calibrate)
+    challenger = policy.prepare_pack(tmp_path, primary, "parent", proposed, None, lambda: 1200, block=True,
+                                     also=(fallback, incumbent))
+    reserve = policy.prepare_pack(tmp_path, fallback, "parent", incumbent, None, lambda: 1200, block=True)
+    assert labels == ["scripts/pruning_reconstruction.py"]
+    assert challenger["sha256"] == "candidate" and reserve["sha256"] == "incumbent"
+
+
+def test_same_calibration_state_freezes_independent_signed_doses(policy, tmp_path):
+    calibration = importlib.import_module("pruning_reconstruction")
+    state = tiny_state()
+    before = state.halt.params[0].detach().clone()
+    layout = {"0.weight": calibration.block_gram(torch.ones(8, 4))}
+    for label, budget, target in (("incumbent", .003, 1), ("candidate", .02, 2)):
+        output = tmp_path / f"{label}.pt"
+        calibration.freeze_pack(state, layout, tmp_path / "parent", output, budget, target, 1.,
+                                block=True, images=8000, unobserved=[])
+        pack = torch.load(output, weights_only=True)
+        receipt = policy.read(output.with_suffix(".json"))
+        assert pack["stats"] == receipt["initial_cut"]
+        assert pack["stats"]["pos_n"] == target and 0 < pack["stats"]["pos_sum"] <= budget
+        assert pack["budget"] == budget and pack["target"] == target
+    assert torch.equal(state.halt.params[0], before) and state.halt.n_pruned() == 0
+
+
+def test_calibration_only_loads_adam_fields_needed_for_exact_signed_selection(policy, tmp_path):
+    from sparsify.train import checkpoint
+
+    parent = tiny_state()
+    parent.device = torch.device("cpu")
+    moment = parent.optimizer.state[parent.halt.params[0]]
+    moment["exp_avg"] = torch.full_like(parent.halt.params[0], .005)
+    saved = checkpoint.save(parent, tmp_path)
+    full, calibration = tiny_state(), tiny_state()
+    full.device = calibration.device = parent.device
+    with pytest.raises(ValueError, match="calibration"):
+        checkpoint.load(calibration, saved, adam_second_moments_only=True)
+    checkpoint.load(full, saved, branch=True, fresh_gradients=True)
+    checkpoint.load(calibration, saved, branch=True, fresh_gradients=True, adam_second_moments_only=True)
+    restored = calibration.optimizer.state[calibration.halt.params[0]]
+    assert set(restored) == {"step", "exp_avg_sq"}
+    for key, value in restored.items():
+        assert torch.equal(value, moment[key])
+    assert calibration.step == full.step == parent.step
+    rec = importlib.import_module("sparsify.pruning.reconstruction")
+    layout = {"0.weight": rec.block_gram(torch.ones(8, 4))}
+    for state in (full, calibration):
+        state.collector.grads[0].copy_(parent.collector.grads[0])
+    full_edits, full_stats = rec.select_edits(full, layout, 2, 1., block=True)
+    trimmed_edits, trimmed_stats = rec.select_edits(calibration, layout, 2, 1., block=True)
+    assert trimmed_stats == full_stats
+    for key, value in full_edits["0.weight"].items():
+        assert torch.equal(value, trimmed_edits["0.weight"][key])
+
+
 @pytest.mark.parametrize(("seconds_per_cycle", "needs_challenger"), [(1350, False), (1750, True)])
 def test_pace_does_not_interrupt_qualified_recipe_when_complete_cycles_meet_rate(
     policy, tmp_path, monkeypatch, seconds_per_cycle, needs_challenger,

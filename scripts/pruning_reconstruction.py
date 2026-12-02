@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import os
+import time
 from pathlib import Path
 
 import torch
@@ -28,12 +29,29 @@ def sample_inputs(module, data):
     return x[::max(1, len(x) // 256)][:256]
 
 
-def prepare(parent, output, budget, target, risk_cap, *, block=False):
+def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, block, images, unobserved):
+    state.pruner.budget_pos, state.pruner.budget_neg, state.pruner.max_count = budget, 0., target
+    edits, stats = select_edits(state, layout, target, risk_cap, block=block)
+    identity = {"source": str(parent), "target": target, "budget": budget, "risk_cap": risk_cap, "block": block}
+    payload = {**identity, "layout": {k: v.cpu() if block else tuple(x.cpu() for x in v) for k, v in layout.items()},
+               "edits": {k: {field: x.cpu() for field, x in v.items()} for k, v in edits.items()}, "stats": stats}
+    tmp = output.with_suffix(".partial")
+    torch.save(payload, tmp)
+    with tmp.open("rb") as f:
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+    os.replace(tmp, output)
+    record(output.with_suffix(".json"), {**identity, "sha256": digest, "training_images": images, "layers": len(layout),
+                                         "unobserved": unobserved, "initial_cut": stats})
+
+
+def prepare(parent, output, budget, target, risk_cap, *, block=False, also=None):
+    started = time.monotonic()
     cfg = load(parent.parents[1] / "config.json")
     cfg.model.pretrained, cfg.model.head, cfg.device = False, None, "cuda:0"
     cfg.prune.enabled = cfg.collector.enabled = True
     state = build_state(cfg)
-    load_training_checkpoint(state, parent, branch=True, fresh_gradients=True)
+    load_training_checkpoint(state, parent, branch=True, fresh_gradients=True, adam_second_moments_only=True)
+    restored = time.monotonic()
     autotune_headroom(3., cfg.device)
     labels = PackedImageNet(cfg.data.root, "train").labels
     seed = state.step
@@ -77,23 +95,19 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False):
             handle.remove()
     if n != len(indices) or not grams:
         raise ValueError("Incomplete train-only reconstruction calibration")
+    measured = time.monotonic()
     for p, dest in zip(state.halt.params, state.collector.grads, strict=True):
         dest.copy_(p.grad).div_(n)
     for p in state.model.parameters():
         p.grad = None
     layout = grams if block else {name: channel_pairs(g, widths[name]) for name, g in grams.items()}
-    state.pruner.budget_pos, state.pruner.budget_neg, state.pruner.max_count = budget, 0., target
-    edits, stats = select_edits(state, layout, target, risk_cap, block=block)
-    identity = {"source": str(parent), "target": target, "budget": budget, "risk_cap": risk_cap, "block": block}
-    payload = {**identity, "layout": {k: v.cpu() if block else tuple(x.cpu() for x in v) for k, v in layout.items()},
-               "edits": {k: {field: x.cpu() for field, x in v.items()} for k, v in edits.items()}, "stats": stats}
-    tmp = output.with_suffix(".partial")
-    torch.save(payload, tmp)
-    with tmp.open("rb") as f:
-        digest = hashlib.file_digest(f, "sha256").hexdigest()
-    os.replace(tmp, output)
-    record(output.with_suffix(".json"), {**identity, "sha256": digest, "training_images": n, "layers": len(layout),
-                                         "unobserved": sorted(widths.keys() - layout.keys()), "initial_cut": stats})
+    options = {"block": block, "images": n, "unobserved": sorted(widths.keys() - layout.keys())}
+    # Publish the fallback first. A completed primary receipt means both packs were written.
+    if also is not None:
+        freeze_pack(state, layout, parent, *also, **options)
+    freeze_pack(state, layout, parent, output, budget, target, risk_cap, **options)
+    print(f"Calibration seconds build and restore {restored-started:.1f}, gradients {measured-restored:.1f}, "
+          f"selection and write {time.monotonic()-measured:.1f}, packs {1 + (also is not None)}", flush=True)
 
 
 if __name__ == "__main__":
@@ -104,5 +118,13 @@ if __name__ == "__main__":
     parser.add_argument("--target", type=int, required=True)
     parser.add_argument("--risk-cap", type=float, required=True)
     parser.add_argument("--block", action="store_true", help="Fit all available survivors inside 64-input blocks")
+    parser.add_argument("--also", nargs=4, metavar=("OUTPUT", "BUDGET", "TARGET", "RISK_CAP"),
+                        help="Freeze another selection using exactly the same parent and training gradients")
     args = parser.parse_args()
-    prepare(args.checkpoint.resolve(), args.output, args.budget, args.target, args.risk_cap, block=args.block)
+    also = None
+    if args.also:
+        output, budget, target, risk_cap = args.also
+        if Path(output).resolve() == args.output.resolve():
+            parser.error("Choose different outputs for the two doses")
+        also = Path(output), float(budget), int(target), float(risk_cap)
+    prepare(args.checkpoint.resolve(), args.output, args.budget, args.target, args.risk_cap, block=args.block, also=also)

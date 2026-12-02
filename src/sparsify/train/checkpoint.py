@@ -86,14 +86,18 @@ def resolve(run_dir: Path, which: str = "latest") -> Path:
     return p if p.is_absolute() or p.exists() else ck / which
 
 
-def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = False) -> None:
+def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = False,
+         adam_second_moments_only: bool = False) -> None:
     """Restore every component + step. `branch=True` (start of a new run from another run's checkpoint) leaves
     the run-local bookkeeping alone: early-stop/best tracker. A branch can begin with an empty gradient window.
+    Adam second moments alone are for calibration that never steps the optimizer.
     Always followed by `apply_hparams` (see state.py)."""
     from .state import apply_hparams
     path = Path(path)
     if fresh_gradients and not branch:
         raise ValueError("Only a new branch can start with a fresh gradient window")
+    if adam_second_moments_only and not (branch and fresh_gradients):
+        raise ValueError("Partial Adam state requires fresh-branch calibration")
     fp16 = _obj(state, "scaler") is not None
     if fp16 and not branch and not (path / "scaler.pt").is_file():
         raise ValueError(f"FP16 resume requires saved scaler state: {path}")
@@ -106,7 +110,15 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
             continue
         if obj is None or not f.exists():
             continue
-        obj.load_state_dict(torch.load(f, map_location=device, weights_only=False, mmap=fp16))
+        if c == "optimizer" and adam_second_moments_only:
+            data = torch.load(f, map_location="cpu", weights_only=True, mmap=True)
+            # Keep the original groups and bias-correction step. Adam's first
+            # moment is never read by the calibration selector.
+            data["state"] = {index: {key: value for key, value in moment.items() if key in ("step", "exp_avg_sq")}
+                             for index, moment in data["state"].items()}
+            obj.load_state_dict(data)
+        else:
+            obj.load_state_dict(torch.load(f, map_location=device, weights_only=False, mmap=fp16))
         drop_page_cache(f)
     meta = json.loads((path / "meta.json").read_text())
     state.step = meta["step"]
