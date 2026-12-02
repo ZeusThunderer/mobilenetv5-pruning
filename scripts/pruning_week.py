@@ -134,6 +134,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         RECOVERED_ANCHOR_REPAIR,
         SWITCHED_CE_TAIL,
         TRIMMED_CE_SPLIT_PLAN,
+        TRIMMED_STABILIZATION_PLAN,
         dropout_reference_evidence,
         early_ce_split_plan,
         intermediate_ce_split_plan,
@@ -149,6 +150,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         split_dropout_plan,
         split_extension_plan,
         trimmed_ce_split_plan,
+        trimmed_stabilization_plan,
     )
 
     try:
@@ -183,6 +185,13 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         if recovered_anchor_reference_evidence(root, work, cursor, deadline, reason) is not None:
             return True
         if plain_ce_reference_evidence(root, work, cursor, deadline, reason) is not None:
+            return True
+        stabilization = trimmed_stabilization_plan(root, work, cursor, deadline, reason)
+        if stabilization is not None:
+            path = work / TRIMMED_STABILIZATION_PLAN
+            if path.is_file():
+                return all(json.loads(path.read_text()).get(key) == value for key, value in stabilization.items() if key != "allowance")
+            record(path, stabilization)
             return True
         trimmed = trimmed_ce_split_plan(root, work, cursor, deadline, reason)
         if trimmed is not None:

@@ -1351,6 +1351,52 @@ def test_trimmed_ce_split_keeps_more_net_weights_removed_and_reuses_the_saved_co
     assert policy.trimmed_ce_split_plan(tmp_path, tmp_path, state, deadline, "different stop", now=now) is None
 
 
+def test_trimmed_stabilization_keeps_the_mask_after_a_single_absolute_top1_miss(policy, tmp_path, monkeypatch):
+    now = time.time()
+    deadline = now + 35 * 3600
+    anchor, cutoff, control_end = 1005250, 1007500, 1007750
+    state = {"cycle": 379, "checkpoint": "accepted", "live_weights": 127425930}
+    directory = tmp_path / "bounded_split_trimmed_ce_curvature"
+    directory.mkdir()
+    dose = {"target": 131000, "budget": .0084835303347286, "risk_cap": .0000256}
+    base = {"source": "accepted", "cycle": 380, "anchor_checkpoint": "anchor", "anchor_step": anchor,
+            "cut_cadence": 15, "dose": dose, "minimum_net": 1375500, "minimum_arm_rate": 2.8e6,
+            "control_end": cutoff, "defrost_ratio": .3, "reference_checkpoint": "no-cut",
+            "bounded_label_smoothing": .1, "recovery_smoothing_switch": {"offset": 1000, "value": 0.}}
+    settings = {"prunable_weights": 295889472, "max_loss": .70, "min_top1": .835,
+                "training_lr": 1.5e-5, "extension_lr": 7.5e-6}
+    recipe = {**settings, "recovery_profile": "early", "bounded_label_smoothing": .1,
+              "recovery_smoothing_switch": base["recovery_smoothing_switch"]}
+    schedule, suffix = policy.control_schedule(recipe, anchor)
+    base.update(schedule)
+    reason = "Trimmed split failed: absolute holdout"
+    arm = {"run": "fast_c380_deadline_bounded_split_trimmed_ce_curvature", "source": "anchor", "step": cutoff,
+           "checkpoint": None, "cuts": [{"pos_n": 131000}] * 15, "cut_cadence": 15, "defrost_ratio": .3}
+    policy.record(directory / "arm.json", arm)
+    policy.record(directory / "phase_clock.json", {"wall_start": now - 1350})
+    policy.record(tmp_path / policy.TRIMMED_CE_SPLIT_PLAN, base)
+    policy.record(tmp_path / policy.TRIMMED_CE_SPLIT_RESULT, {"source": "accepted", "reason": reason})
+    policy.record(tmp_path / "bounded_settings.json", settings)
+    policy.record(tmp_path / f"bounded_controls{suffix}.json", [{"checkpoint": "no-cut", "end": control_end}])
+    monkeypatch.setattr(policy, "trimmed_ce_split_plan", lambda *a, **k: base if k.get("allow_completed") else None)
+    checkpoint = tmp_path / arm["run"] / f"step_{cutoff}"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "meta.json").touch()
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda run, step: checkpoint)
+    monkeypatch.setattr(policy, "terminal_recovery", lambda *a: {"status": "trend_stop", "top1_fails": True, "loss_fails": False})
+    monkeypatch.setattr(policy, "verified_control_end", lambda segments, source, options: control_end)
+    monkeypatch.setattr(policy, "full_reference_duration", lambda *a, **k: 530.)
+    monkeypatch.setattr(policy, "compression", lambda *a: 295889472 / 126050430)
+    history = {s: {"loss": .624, "top1": top1} for s, top1 in zip((1007000, 1007250, cutoff), (.8351, .8353, .8339), strict=True)}
+    monkeypatch.setattr(policy, "holdout", lambda *a: history)
+    monkeypatch.setattr(policy, "control_reference", lambda *a: {s: {"loss": .620, "top1": .837} for s in history})
+    plan = policy.trimmed_stabilization_plan(tmp_path, tmp_path, state, deadline, reason, now=now)
+    assert plan["control_start"] == control_end and plan["end"] == control_end + 750
+    assert plan["start"] == cutoff and plan["smoothing"] == .02 and plan["minimum_net"] == 1375500
+    history[1007250]["top1"] = .8349
+    assert policy.trimmed_stabilization_plan(tmp_path, tmp_path, state, deadline, reason, now=now) is None
+
+
 def test_earlier_ce_split_keeps_first_mask_and_moves_only_the_recovery_switch(policy, tmp_path, monkeypatch):
     deadline = time.time() + 38 * 3600
     anchor = str(tmp_path / "anchor/ckpt/start")
