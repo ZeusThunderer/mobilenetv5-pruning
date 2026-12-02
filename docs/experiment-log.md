@@ -867,6 +867,14 @@ of 131,000 at 0.01278427 signed spend from C380. It will reuse the control
 through update 2,250. C380 remains the accepted checkpoint.
 [Smoothed paired result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_381/fast_c381_deadline_bounded_smoothed_allocation_pair.json) · [Lower-activation plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_381/bounded_smoothed_energy.json)
 
+If the lower-activation arm also misses its paired checks, the earlier
+plain-CE pair can justify one fixed-mask continuation. Its last CE gap
+was +0.006533, at least 20% below both earlier gaps. Both saved masks
+would receive 750 more updates at the same fixed-mask training settings.
+The recorded duration predicts 1,544 seconds for both continuations
+against a 1,750-second allowance. The ordinary absolute, paired and net
+count gates apply to the new endpoint.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

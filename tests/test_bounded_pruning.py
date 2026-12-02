@@ -1445,6 +1445,27 @@ def test_saved_allocation_tail_requires_a_close_reproduced_pair_and_same_parent(
     window[0]["ce_gap"] = .008
     policy.record(work / "cut_pair.json", pair)
     assert policy.allocation_tail_plan(tmp_path, work, state, settings, deadline, **options) is None
+    if not smoothed:
+        energy = {"dose": {**dose, "risk_cap": .00125}}
+        energy_reason = "Smoothed energy trial failed: matched holdout"
+        policy.record(work / policy.SMOOTHED_ENERGY_PLAN, energy)
+        policy.record(work / policy.SMOOTHED_ENERGY_RESULT, {"source": "parent", "dose": energy["dose"], "reason": energy_reason})
+        monkeypatch.setattr(policy, "smoothed_energy_plan", lambda *a: energy)
+        monkeypatch.setattr(policy, "full_reference_duration", lambda *a, **k: 772.)
+        for row, gap in zip(window, (.008737, .009591, .006533), strict=True):
+            row.update(ce_gap=gap, passed=False)
+        policy.record(work / "cut_pair.json", pair)
+        assert policy.allocation_tail_plan(tmp_path, work, state, settings, deadline) is None
+        assert policy.allocation_tail_plan(tmp_path, work, state, settings, deadline, after_energy=True) is None
+        (work / output).unlink()
+        reuse = policy.allocation_tail_plan(tmp_path, work, state, settings, deadline, after_energy=True)
+        assert (reuse["tail_start"], reuse["tail_end"], reuse["endpoint"]) == (3250, 4000, checkpoint)
+        assert reuse["after_energy"] is True
+        assert weekly.request_post_stop_split(tmp_path, settings, state, energy_reason, deadline)
+        assert policy.read(work / policy.LATE_PLAIN_TAIL_PLAN) == reuse
+        window[-1]["ce_gap"] = .0071
+        policy.record(work / "cut_pair.json", pair)
+        assert policy.allocation_tail_plan(tmp_path, work, state, settings, deadline, after_energy=True) is None
 
 
 def test_smoothed_allocation_is_qualified_against_the_frozen_parent_recipe(policy, tmp_path, monkeypatch):

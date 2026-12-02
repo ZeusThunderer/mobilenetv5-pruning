@@ -136,6 +136,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         DROPOUT_TRIAL_PLAN,
         EARLY_CE_SPLIT_PLAN,
         INTERMEDIATE_CE_SPLIT_PLAN,
+        LATE_PLAIN_TAIL_PLAN,
+        LATE_PLAIN_TAIL_RESULT,
         PLAIN_CE_TRIAL_PLAN,
         POST_STOP_SPLIT_PLAN,
         RECOVERED_ANCHOR_PLAN,
@@ -235,14 +237,17 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
             if smoothed_allocation_plan(root, work, cursor, settings, deadline) == json.loads(smoothed.read_text()):
                 return True
         allocation_tails = {
-            "Continuous CE trial failed: matched holdout": (ALLOCATION_TAIL_PLAN, ALLOCATION_TAIL_RESULT, False),
-            "Smoothed allocation trial failed: matched holdout": (SMOOTHED_ALLOCATION_TAIL_PLAN, SMOOTHED_ALLOCATION_TAIL_RESULT, True),
+            "Continuous CE trial failed: matched holdout": (ALLOCATION_TAIL_PLAN, ALLOCATION_TAIL_RESULT, {}),
+            "Smoothed allocation trial failed: matched holdout": (
+                SMOOTHED_ALLOCATION_TAIL_PLAN, SMOOTHED_ALLOCATION_TAIL_RESULT, {"smoothed": True},
+            ),
+            "Smoothed energy trial failed: matched holdout": (LATE_PLAIN_TAIL_PLAN, LATE_PLAIN_TAIL_RESULT, {"after_energy": True}),
         }
         if reason in allocation_tails:
-            tail_name, result_name, smooth = allocation_tails[reason]
+            tail_name, result_name, options = allocation_tails[reason]
             if not (work / result_name).is_file():
                 settings = json.loads((work / "bounded_settings.json").read_text())
-                ready = allocation_tail_plan(root, work, cursor, settings, deadline, smoothed=smooth)
+                ready = allocation_tail_plan(root, work, cursor, settings, deadline, **options)
                 if ready is not None:
                     tail = work / tail_name
                     if tail.is_file():

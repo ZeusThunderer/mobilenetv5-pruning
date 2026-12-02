@@ -85,6 +85,7 @@ POST_STOP_SPLIT_SECONDS = 2300
 POST_STOP_SPLIT_PLAN = "bounded_post_stop_split.json"
 POST_STOP_SPLIT_RESULT = "bounded_post_stop_split_result.json"
 SPLIT_EXTENSION_SECONDS = 1250
+SAVED_PLAIN_TAIL_SECONDS = 1750
 SPLIT_EXTENSION_PLAN = "bounded_split_extension.json"
 DROPOUT_TRIAL_SECONDS = 3900
 DROPOUT_TRIAL_PLAN = "bounded_split_dropout.json"
@@ -197,6 +198,8 @@ SMOOTHED_ALLOCATION_TAIL_PLAN = "bounded_smoothed_allocation_tail.json"
 SMOOTHED_ALLOCATION_TAIL_RESULT = "bounded_smoothed_allocation_tail_result.json"
 SMOOTHED_ENERGY_PLAN = "bounded_smoothed_energy.json"
 SMOOTHED_ENERGY_RESULT = "bounded_smoothed_energy_result.json"
+LATE_PLAIN_TAIL_PLAN = "bounded_late_plain_tail.json"
+LATE_PLAIN_TAIL_RESULT = "bounded_late_plain_tail_result.json"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -4478,10 +4481,20 @@ def allocation_tail_recipe(settings, prior, smoothed):
     return recipe
 
 
-def allocation_tail_plan(root, work, state, settings, deadline, *, smoothed=False):
+def allocation_tail_plan(root, work, state, settings, deadline, *, smoothed=False, after_energy=False):
     """Use one fixed-mask continuation for a close paired miss on a completed allocation arm."""
-    if deadline is None or deadline - time.time() <= SPLIT_EXTENSION_SECONDS + CHECKPOINT_GRACE_SECONDS:
+    allowance = SAVED_PLAIN_TAIL_SECONDS if after_energy else SPLIT_EXTENSION_SECONDS
+    if deadline is None or deadline - time.time() <= allowance + CHECKPOINT_GRACE_SECONDS:
         return None
+    if after_energy:
+        energy_plan, energy_result = work / SMOOTHED_ENERGY_PLAN, work / SMOOTHED_ENERGY_RESULT
+        if smoothed or not energy_plan.is_file() or not energy_result.is_file() or (work / ALLOCATION_TAIL_PLAN).is_file():
+            return None
+        energy, outcome = read(energy_plan), read(energy_result)
+        if ((outcome["source"], outcome["reason"], outcome["dose"])
+                != (state["checkpoint"], "Smoothed energy trial failed: matched holdout", energy["dose"])
+                or energy != smoothed_energy_plan(root, work, state, settings, deadline)):
+            return None
     if smoothed:
         result, frozen = work / SMOOTHED_ALLOCATION_RESULT, work / SMOOTHED_ALLOCATION_PLAN
         directory, reason = work / "bounded_smoothed_allocation", "Smoothed allocation trial failed: matched holdout"
@@ -4517,35 +4530,44 @@ def allocation_tail_plan(root, work, state, settings, deadline, *, smoothed=Fals
     if passed or not window or window != pair["window"]:
         return None
     gaps = [row["ce_gap"] for row in window]
-    if (any(row["ce_gap"] > .0075 or row["top1_gap"] < -.005 for row in window)
-            or not (window[-1]["passed"] or all(right < left for left, right in pairwise(gaps)))):
+    if any(not math.isfinite(row["ce_gap"]) or not math.isfinite(row["top1_gap"]) or row["top1_gap"] < -.005 for row in window):
+        return None
+    if after_energy:
+        close = max(gaps) <= .010 and gaps[-1] <= min(.00675, .80 * min(gaps[:-1]))
+    else:
+        close = max(gaps) <= .0075 and (window[-1]["passed"] or all(right < left for left, right in pairwise(gaps)))
+    if not close:
         return None
     updates = RECOVERY_INTERVAL * (1 + max(i for i, row in enumerate(window) if not row["passed"]))
     estimate = full_reference_duration(work, state, recipe, updates, segments=pair["controls"])
     elapsed = arm["finished_at"] - phase["wall_start"] + prior.get("calibration_seconds", 0.)
-    if estimate is None or 2 * estimate > SPLIT_EXTENSION_SECONDS or not 0 < elapsed < math.inf:
+    if estimate is None or 2 * estimate > allowance or not 0 < elapsed < math.inf:
         return None
-    return {**prior, **({"smoothed": True} if smoothed else {}),
+    variant = {"smoothed": True} if smoothed else {"after_energy": True} if after_energy else {}
+    return {**prior, **variant,
             "tail_start": start, "tail_end": start + updates, "endpoint": arm["checkpoint"],
             "source_run": arm["run"], "control_endpoint": pair["controls"][-1]["checkpoint"], "candidate_seconds": elapsed}
 
 
 def run_allocation_tail(root, work, state, settings, compute, cycle_clock, request):
     smoothed = request.get("smoothed", False)
-    result = work / (SMOOTHED_ALLOCATION_TAIL_RESULT if smoothed else ALLOCATION_TAIL_RESULT)
+    after_energy = request.get("after_energy", False)
+    result_name = SMOOTHED_ALLOCATION_TAIL_RESULT if smoothed else LATE_PLAIN_TAIL_RESULT if after_energy else ALLOCATION_TAIL_RESULT
+    result = work / result_name
     if result.is_file():
         raise QualityStop(read(result)["reason"])
-    if request != allocation_tail_plan(root, work, state, settings, compute.deadline, smoothed=smoothed):
+    if request != allocation_tail_plan(root, work, state, settings, compute.deadline, smoothed=smoothed, after_energy=after_energy):
         raise QualityStop("Saved allocation tail no longer matches its frozen paired comparison")
     name = "bounded_smoothed_allocation" if smoothed else "bounded_continuous_ce_allocation_risk"
     clock = work / f"{result.name.removesuffix('_result.json')}_clock.json"
     if not clock.is_file():
         record(clock, {**meter_stamp(compute, compute.checkpoint()), "wall_start": time.time()})
     started = read(clock)
+    allowance = SAVED_PLAIN_TAIL_SECONDS if after_energy else SPLIT_EXTENSION_SECONDS
 
     def time_left():
         remaining = compute.checkpoint()
-        available = min(SPLIT_EXTENSION_SECONDS - charged_since(compute, started, remaining), remaining - CHECKPOINT_GRACE_SECONDS)
+        available = min(allowance - charged_since(compute, started, remaining), remaining - CHECKPOINT_GRACE_SECONDS)
         if available <= 20:
             raise TrialTimeLimit("Allocation tail reached its time allowance")
         return available
@@ -5112,7 +5134,7 @@ def run_cycle(root, work, state, settings, compute):
     clock = work / "bounded_clock.json"
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
-    for filename in (SMOOTHED_ALLOCATION_TAIL_PLAN, ALLOCATION_TAIL_PLAN):
+    for filename in (LATE_PLAIN_TAIL_PLAN, SMOOTHED_ALLOCATION_TAIL_PLAN, ALLOCATION_TAIL_PLAN):
         allocation_tail = work / filename
         if allocation_tail.is_file():
             return run_allocation_tail(root, work, state, settings, compute, clock, read(allocation_tail))
