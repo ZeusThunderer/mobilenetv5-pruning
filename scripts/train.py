@@ -191,6 +191,8 @@ def main() -> None:
             raise ValueError("Label smoothing changed on resume")
         if previous_train.get("label_smoothing_switch") != to_dict(getattr(cfg.train, "label_smoothing_switch", None)):
             raise ValueError("Label smoothing switch changed on resume")
+        if previous_train.get("head_only", False) != getattr(cfg.train, "head_only", False):
+            raise ValueError("Classifier-only recovery changed on resume")
         if previous_train.get("bounded_minimum_net") != getattr(cfg.train, "bounded_minimum_net", None):
             raise ValueError("Bounded minimum net removals changed on resume")
         for field in ("recovery_switch_step", "recovery_lr"):

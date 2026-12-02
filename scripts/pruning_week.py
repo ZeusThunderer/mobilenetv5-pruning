@@ -134,6 +134,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         RECOVERED_ANCHOR_REPAIR,
         SWITCHED_CE_TAIL,
         TRIMMED_CE_SPLIT_PLAN,
+        TRIMMED_HEAD_PLAN,
         TRIMMED_REFRESH_PLAN,
         TRIMMED_STABILIZATION_PLAN,
         dropout_reference_evidence,
@@ -151,6 +152,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         split_dropout_plan,
         split_extension_plan,
         trimmed_ce_split_plan,
+        trimmed_head_recovery_plan,
         trimmed_refresh_plan,
         trimmed_stabilization_plan,
     )
@@ -187,6 +189,13 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         if recovered_anchor_reference_evidence(root, work, cursor, deadline, reason) is not None:
             return True
         if plain_ce_reference_evidence(root, work, cursor, deadline, reason) is not None:
+            return True
+        head = trimmed_head_recovery_plan(root, work, cursor, deadline, reason)
+        if head is not None:
+            path = work / TRIMMED_HEAD_PLAN
+            if path.is_file():
+                return all(json.loads(path.read_text()).get(key) == value for key, value in head.items())
+            record(path, head)
             return True
         refresh = trimmed_refresh_plan(root, work, cursor, deadline, reason)
         if refresh is not None:

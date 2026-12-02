@@ -120,6 +120,18 @@ def build_state(cfg, model: torch.nn.Module | None = None, num_classes: int = 10
                                   eps=o.eps, fused=dev.type == "cuda")
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda(o))
     p, d = cfg.prune, cfg.defrost
+    head_only = getattr(cfg.train, "head_only", False)
+    if type(head_only) is not bool:
+        raise ValueError("train.head_only must be boolean")
+    if head_only:
+        head = getattr(model, "classifier", None)
+        if p.enabled or d.enabled or not isinstance(head, torch.nn.Module):
+            raise ValueError("Classifier-only recovery requires a fixed mask and a classifier module")
+        head_parameters = {id(parameter) for parameter in head.parameters()}
+        if not head_parameters:
+            raise ValueError("Classifier-only recovery requires trainable classifier parameters")
+        for parameter in model.parameters():
+            parameter.requires_grad_(id(parameter) in head_parameters)
     return configure_training(SimpleNamespace(
         cfg=cfg, device=dev, model=model,
         fwd=torch.compile(model) if getattr(cfg.model, "compile", False) else model,

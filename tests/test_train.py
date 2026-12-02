@@ -59,6 +59,27 @@ def test_generated_json_recipe_preserves_optimizer_numbers(tmp_path):
     assert state.optimizer.param_groups[0]["eps"] == 1e-8
 
 
+def test_classifier_only_recovery_updates_head_with_the_encoder_and_mask_fixed(packed, tmp_path):
+    cfg = load(ROOT / "configs/base.yaml", [*OVERRIDES, f"data.root={packed}", "prune.enabled=false",
+                "defrost.enabled=false", "train.head_only=true"])
+    state = build_state(cfg, model=TinyNet(), num_classes=2)
+    index = next(i for i, item in enumerate(state.prunables) if item.name.startswith("classifier"))
+    with torch.no_grad():
+        state.halt.masks[index][0, 0] = True
+        state.halt.params[index][0, 0] = 0
+    before = {name: p.detach().clone() for name, p in state.model.named_parameters()}
+    loader, sampler = train_loader(packed, aug_cfg(cfg), 4, cfg.seed, workers=0)
+    train(state, loader, sampler, 3, [])
+    changed = {name for name, p in state.model.named_parameters() if not torch.equal(before[name], p)}
+    assert changed and all(name.startswith("classifier.") for name in changed)
+    assert state.halt.masks[index][0, 0] and state.halt.params[index][0, 0] == 0
+    saved = checkpoint.save(state, tmp_path)
+    restored = build_state(cfg, model=TinyNet(), num_classes=2)
+    checkpoint.load(restored, saved)
+    assert all(p.requires_grad == name.startswith("classifier.") for name, p in restored.model.named_parameters())
+    assert restored.step == 3 and torch.equal(restored.halt.masks[index], state.halt.masks[index])
+
+
 def _snapshot(state):
     opt = [t.clone() for st in state.optimizer.state.values() for t in st.values() if torch.is_tensor(t)]
     return ([p.detach().clone() for p in state.model.parameters()], opt,

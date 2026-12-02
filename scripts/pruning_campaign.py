@@ -448,6 +448,7 @@ def ensure_training(
     model_drop_rate: float | None = None,
     label_smoothing: float | None = None,
     label_smoothing_switch: dict | None = None,
+    head_only: bool = False,
     bounded_minimum_net: int | None = None,
     timeout: Callable[[], float] | None = None,
     before_launch: Callable[[], None] | None = None,
@@ -482,6 +483,10 @@ def ensure_training(
         if type(step) is not int or step <= 0 or type(value) not in (int, float) or not 0 <= value < 1:
             raise ValueError("Invalid training label smoothing switch")
         options["train.label_smoothing_switch"] = {"step": step, "value": value}
+    if type(head_only) is not bool or head_only and (moving_budget is not None or selection is not None or attenuation):
+        raise ValueError("Classifier-only recovery requires an unchanged mask")
+    if head_only:
+        options["train.head_only"] = True
     if bounded_minimum_net is not None:
         if (type(bounded_minimum_net) is not int or bounded_minimum_net <= 0 or bounded_cut is None
                 or moving_budget is None or moving_negative_budget):
@@ -639,6 +644,7 @@ def ensure_training(
                 "init.selection_offsets": None,
                 "train.recovery": None,
                 "train.label_smoothing_switch": None,
+                "train.head_only": None,
                 "train.bounded_minimum_net": None,
                 "prune.max_rms_wdw": None,
                 "prune.rms_backfill_cap": None,
