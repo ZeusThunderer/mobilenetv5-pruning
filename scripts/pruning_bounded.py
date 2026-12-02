@@ -1256,6 +1256,22 @@ def same_checkpoint_masks(parent, control):
         a.dtype == b.dtype == torch.bool and torch.equal(a, b) for a, b in zip(before, after, strict=True))
 
 
+def saved_mask_removals_match(parent, candidate, total, before_live, after_live, expected):
+    """Verify the complete saved mask dose independently of trainable zeros."""
+    import torch
+
+    if not all((path / "halt.pt").is_file() for path in (parent, candidate)):
+        return False
+    before, after = checkpoint_masks(parent), checkpoint_masks(candidate)
+    if (not before or len(before) != len(after) or sum(a.numel() for a in before) != total
+            or any(a.dtype != torch.bool or b.dtype != torch.bool or a.shape != b.shape
+                   for a, b in zip(before, after, strict=True))):
+        return False
+    halted_before, halted_after = (sum(int(torch.count_nonzero(mask)) for mask in masks) for masks in (before, after))
+    return (halted_after - halted_before == expected
+            and before_live <= total - halted_before and after_live <= total - halted_after)
+
+
 def control_schedule(settings, start):
     profile = settings.get("recovery_profile", "baseline")
     cap = settings.get("bounded_grad_clip")
@@ -1968,13 +1984,20 @@ def run_full_split_trial(root, work, state, recipe, compute, request, directory,
         decision = arm.get("recovery", {}).get("outcome", {})
         raise QualityStop("matched holdout" if decision.get("paired_holdout_passed") is False else "absolute holdout")
     rate_floor = request["minimum_arm_rate"]
+    minimum_net = request["minimum_net"]
+    net_ok = arm["net"] >= minimum_net
     if retain_faster_full_dose:
         if not existing_only or not retains_cut_dose(arm["cuts"], dose["target"], cadence, 1.):
             raise QualityStop("throughput")
+        parent = request.get("source") or state.get("checkpoint")
+        if not net_ok and parent and arm["net"] >= math.ceil(.98 * minimum_net):
+            before = state["live_weights"]
+            net_ok = saved_mask_removals_match(Path(parent), Path(arm["checkpoint"]), recipe["prunable_weights"],
+                                              before, before - arm["net"], minimum_net)
     else:
         rate_floor = max(rate_floor, required)
     if (len(arm["cuts"]) != cadence or not all(cut["pos_n"] > 0 for cut in arm["cuts"])
-            or arm["net"] < request["minimum_net"] or rate < rate_floor):
+            or not net_ok or rate < rate_floor):
         raise QualityStop("throughput")
     options = {"existing_only": True} if existing_only else {}
     if not qualify(root, work, state, recipe, compute, arm, time_left, **options):
@@ -3623,19 +3646,8 @@ def verified_row_split_net(root, work, state, base, phase, pack_dir):
     if state["live_weights"] - live == base["minimum_net"]:
         return True
 
-    # A fully applied mask dose may differ from measured nonzeros when trainable
-    # zeros change. Require the exact saved mask delta before retrying. Publication
-    # still requires the ordinary measured nonzero floor and both holdout gates.
-    import torch
-
-    before, after = checkpoint_masks(Path(state["checkpoint"])), checkpoint_masks(checkpoint)
-    if (not before or len(before) != len(after) or sum(a.numel() for a in before) != total
-            or any(a.dtype != torch.bool or b.dtype != torch.bool or a.shape != b.shape
-                   for a, b in zip(before, after, strict=True))):
-        return False
-    halted_before, halted_after = (sum(int(torch.count_nonzero(mask)) for mask in masks) for masks in (before, after))
-    return (halted_after - halted_before == base["minimum_net"]
-            and state["live_weights"] <= total - halted_before and live <= total - halted_after)
+    return saved_mask_removals_match(Path(state["checkpoint"]), checkpoint, total, state["live_weights"], live,
+                                     base["minimum_net"])
 
 
 def row_compensation_split_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):

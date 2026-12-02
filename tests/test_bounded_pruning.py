@@ -1015,6 +1015,13 @@ def test_full_split_can_keep_a_faster_full_dose_below_deadline_pace(policy, tmp_
     arm["net"] -= 1
     with pytest.raises(policy.QualityStop, match="throughput"):
         policy.run_full_split_trial(*args, **options, retain_faster_full_dose=True)
+    request["source"] = "accepted"
+    monkeypatch.setattr(policy, "saved_mask_removals_match", lambda *a: True)
+    with pytest.raises(policy.QualityStop, match="matched holdout"):
+        policy.run_full_split_trial(*args, **options, retain_faster_full_dose=True)
+    monkeypatch.setattr(policy, "qualify", qualify)
+    result, rate = policy.run_full_split_trial(*args, **options, retain_faster_full_dose=True)
+    assert result is arm and rate == pytest.approx((1375500 - 1) * 3600 / 1550)
     arm["net"] += 1
     arm["finished_at"] = now + 1800
     with pytest.raises(policy.QualityStop, match="throughput"):

@@ -679,6 +679,11 @@ the 0.127252955 cycle cap. The extension requires a complete current trial and
 its own passing spend replay before launch. The trainer records the original
 offer, the narrower selection cap, and selected versus cheapest penalties.
 
+If trainable zeros regrow during recovery, a full-dose row comparison
+checks the exact saved mask delta and the existing 98% measured net floor.
+Acceptance still requires the absolute and paired holdouts. The reported
+rate and compression use the measured nonzeros.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
