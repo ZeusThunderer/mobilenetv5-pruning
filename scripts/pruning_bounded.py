@@ -783,7 +783,8 @@ def longer_matched_cadence(root, state, required):
         final_return = (longer - 1) * new_interval + new_return
         retimed = {}
         if anneal:
-            next_switch = max(anneal["offset"], RECOVERY_INTERVAL * math.ceil(final_return / RECOVERY_INTERVAL))
+            # Evaluation at a switch step runs before that update changes the objective.
+            next_switch = max(anneal["offset"], final_return + 1)
             retimed["recovery_smoothing_switch"] = {"offset": next_switch, "value": 0.}
             extra_updates = next_switch - anneal["offset"]
         else:

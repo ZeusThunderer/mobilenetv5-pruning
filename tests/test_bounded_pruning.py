@@ -1239,7 +1239,7 @@ def test_score_panel_retry_preserves_first_mask_and_requires_a_realized_shortfal
 
 
 @pytest.mark.parametrize(("steps", "seconds", "expected_cadence", "required", "smoothing"),
-                         [(1750, 1300., 20, 4_050_000, 0.), (3250, 2016., 34, 4_200_000, 0.),
+                         [(1750, 1300., 20, 4_050_000, 0.), (1750, 1300., 20, 4_050_000, .1), (3250, 2016., 34, 4_200_000, 0.),
                           (3250, 2016., 34, 4_200_000, .1), (3250, 2016., 36, 4_500_000, .1),
                           (3250, 2016., 37, 4_570_000, .1)])
 def test_longer_cadence_uses_a_matched_recovery_at_the_existing_dose(
@@ -1283,7 +1283,9 @@ def test_longer_cadence_uses_a_matched_recovery_at_the_existing_dose(
     assert chosen == dose and trial["cut_cadence"] == expected_cadence
     assert trial["minimum_net"] == (98 * expected_cadence * 91700 + 99) // 100
     assert trial["minimum_arm_rate"] >= required
-    assert trial.get("recovery_smoothing_switch") == ({"offset": 1500, "value": 0.} if smoothing else None)
+    interval, return_offset, _ = policy.BOUNDED_SCHEDULE[expected_cadence]
+    final_return = (expected_cadence - 1) * interval + return_offset
+    assert trial.get("recovery_smoothing_switch") == ({"offset": final_return + 1, "value": 0.} if smoothing else None)
     below_floor = [{**row, "top1": .8349} if row["kind"] == "holdout" else row for row in rows]
     (run_dir / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in below_floor))
     assert policy.longer_matched_cadence(tmp_path, saved, required) is None
