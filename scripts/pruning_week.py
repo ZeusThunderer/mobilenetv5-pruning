@@ -171,7 +171,9 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         SMOOTHED_ALLOCATION_RESULT,
         SMOOTHED_ALLOCATION_TAIL_PLAN,
         SMOOTHED_ALLOCATION_TAIL_RESULT,
+        SMOOTHED_ENERGY_PAIRED_MISS,
         SMOOTHED_ENERGY_PLAN,
+        SMOOTHED_ENERGY_RECOVERY_MISS,
         SMOOTHED_ENERGY_RESULT,
         SWITCHED_CE_TAIL,
         TRIMMED_CE_SPLIT_PLAN,
@@ -241,7 +243,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
             "Smoothed allocation trial failed: matched holdout": (
                 SMOOTHED_ALLOCATION_TAIL_PLAN, SMOOTHED_ALLOCATION_TAIL_RESULT, {"smoothed": True},
             ),
-            "Smoothed energy trial failed: matched holdout": (LATE_PLAIN_TAIL_PLAN, LATE_PLAIN_TAIL_RESULT, {"after_energy": True}),
+            SMOOTHED_ENERGY_PAIRED_MISS: (LATE_PLAIN_TAIL_PLAN, LATE_PLAIN_TAIL_RESULT, {"after_energy": True}),
+            SMOOTHED_ENERGY_RECOVERY_MISS: (LATE_PLAIN_TAIL_PLAN, LATE_PLAIN_TAIL_RESULT, {"after_energy": True}),
         }
         if reason in allocation_tails:
             tail_name, result_name, options = allocation_tails[reason]

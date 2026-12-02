@@ -198,6 +198,8 @@ SMOOTHED_ALLOCATION_TAIL_PLAN = "bounded_smoothed_allocation_tail.json"
 SMOOTHED_ALLOCATION_TAIL_RESULT = "bounded_smoothed_allocation_tail_result.json"
 SMOOTHED_ENERGY_PLAN = "bounded_smoothed_energy.json"
 SMOOTHED_ENERGY_RESULT = "bounded_smoothed_energy_result.json"
+SMOOTHED_ENERGY_PAIRED_MISS = "Smoothed energy trial failed: matched holdout"
+SMOOTHED_ENERGY_RECOVERY_MISS = "Smoothed energy trial failed: full-count recovery or throughput"
 LATE_PLAIN_TAIL_PLAN = "bounded_late_plain_tail.json"
 LATE_PLAIN_TAIL_RESULT = "bounded_late_plain_tail_result.json"
 SAME_DOSE_MIN_FRACTION = .95
@@ -4491,10 +4493,16 @@ def allocation_tail_plan(root, work, state, settings, deadline, *, smoothed=Fals
         if smoothed or not energy_plan.is_file() or not energy_result.is_file() or (work / ALLOCATION_TAIL_PLAN).is_file():
             return None
         energy, outcome = read(energy_plan), read(energy_result)
-        if ((outcome["source"], outcome["reason"], outcome["dose"])
-                != (state["checkpoint"], "Smoothed energy trial failed: matched holdout", energy["dose"])
+        if ((outcome["source"], outcome["dose"]) != (state["checkpoint"], energy["dose"])
+                or outcome["reason"] not in (SMOOTHED_ENERGY_PAIRED_MISS, SMOOTHED_ENERGY_RECOVERY_MISS)
                 or energy != smoothed_energy_plan(root, work, state, settings, deadline)):
             return None
+        if outcome["reason"] == SMOOTHED_ENERGY_RECOVERY_MISS:
+            stopped = read(work / "bounded_smoothed_energy/arm.json")
+            if (stopped["checkpoint"] or stopped["reason"] not in {
+                "integrated_safety_stop", "integrated_plateau", "integrated_trend_stop", "integrated_ceiling",
+            } or not verified_smoothed_dose(state, energy, stopped, "bounded_smoothed_energy")):
+                return None
     if smoothed:
         result, frozen = work / SMOOTHED_ALLOCATION_RESULT, work / SMOOTHED_ALLOCATION_PLAN
         directory, reason = work / "bounded_smoothed_allocation", "Smoothed allocation trial failed: matched holdout"
@@ -4661,6 +4669,18 @@ def smoothed_allocation_plan(root, work, state, settings, deadline, *, lower_ene
             "smoothing": smoothing, "smoothing_switch": anneal, "plain_ce_candidate_rate": comparison_rate}
 
 
+def verified_smoothed_dose(state, plan, arm, label):
+    cadence, ratio, target = plan["cut_cadence"], plan["defrost_ratio"], plan["dose"]["target"]
+    interval, offset, _ = BOUNDED_SCHEDULE[cadence]
+    steps = [state["step"] + i * interval for i in range(cadence)]
+    cuts, returns = arm.get("cuts", []), arm.get("defrosts", [])
+    return (arm["source"] == state["checkpoint"] and arm["run"] == f"fast_c{state['cycle']+1:03d}_deadline_{label}"
+            and arm["bounded_cut"].get("sha256") == plan["pool_tier"]["sha256"]
+            and [row["step"] for row in cuts] == steps and retains_cut_dose(cuts, target, cadence, .98)
+            and [row["step"] for row in returns] == [step + offset for step in steps]
+            and recent_defrost_matches(returns, cuts, ratio, offset))
+
+
 def smoothed_energy_plan(root, work, state, settings, deadline):
     """Use a measured lower-energy mask after a full-dose paired miss."""
     failed = work / SMOOTHED_ALLOCATION_RESULT
@@ -4675,15 +4695,10 @@ def smoothed_energy_plan(root, work, state, settings, deadline):
             or allocation_tail_plan(root, work, state, settings, deadline, smoothed=True) is not None):
         return None
     arm = read(work / "bounded_smoothed_allocation/arm.json")
-    cadence, ratio, target = base["cut_cadence"], base["defrost_ratio"], base["dose"]["target"]
-    interval, offset, _ = BOUNDED_SCHEDULE[cadence]
-    anchor, run = state["step"], f"fast_c{state['cycle']+1:03d}_deadline_bounded_smoothed_allocation"
-    if (arm["source"] != state["checkpoint"] or arm["run"] != run or not arm["checkpoint"] or arm["net"] < base["minimum_net"]
-            or arm["bounded_cut"].get("sha256") != base["pool_tier"]["sha256"]
-            or [row["step"] for row in arm["cuts"]] != [anchor + i * interval for i in range(cadence)]
-            or not retains_cut_dose(arm["cuts"], target, cadence, .98) or len(arm["defrosts"]) != cadence
-            or not recent_defrost_matches(arm["defrosts"], arm["cuts"], ratio, offset)):
+    if (not arm["checkpoint"] or arm["net"] < base["minimum_net"]
+            or not verified_smoothed_dose(state, base, arm, "bounded_smoothed_allocation")):
         return None
+    anchor, run = state["step"], arm["run"]
     pair = read(work / f"{run}_pair.json")
     schedule, _ = control_schedule(allocation_tail_recipe(settings, base, True), anchor)
     if ((pair["source"], pair["checkpoint"], pair["passed"], pair.get("control_schedule"))

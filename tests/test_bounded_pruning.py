@@ -1446,7 +1446,8 @@ def test_saved_allocation_tail_requires_a_close_reproduced_pair_and_same_parent(
     policy.record(work / "cut_pair.json", pair)
     assert policy.allocation_tail_plan(tmp_path, work, state, settings, deadline, **options) is None
     if not smoothed:
-        energy = {"dose": {**dose, "risk_cap": .00125}}
+        energy = {"dose": {**dose, "risk_cap": .00125}, "cut_cadence": 15, "defrost_ratio": .3,
+                  "pool_tier": {"sha256": "full energy arm"}}
         energy_reason = "Smoothed energy trial failed: matched holdout"
         policy.record(work / policy.SMOOTHED_ENERGY_PLAN, energy)
         policy.record(work / policy.SMOOTHED_ENERGY_RESULT, {"source": "parent", "dose": energy["dose"], "reason": energy_reason})
@@ -1463,6 +1464,22 @@ def test_saved_allocation_tail_requires_a_close_reproduced_pair_and_same_parent(
         assert reuse["after_energy"] is True
         assert weekly.request_post_stop_split(tmp_path, settings, state, energy_reason, deadline)
         assert policy.read(work / policy.LATE_PLAIN_TAIL_PLAN) == reuse
+        absolute_reason = "Smoothed energy trial failed: full-count recovery or throughput"
+        policy.record(work / policy.SMOOTHED_ENERGY_RESULT, {"source": "parent", "dose": energy["dose"], "reason": absolute_reason})
+        energy_arm = work / "bounded_smoothed_energy/arm.json"
+        energy_arm.parent.mkdir()
+        cuts = [{"step": i * 64, "pos_n": 100} for i in range(15)]
+        returns = [{"step": cut["step"] + 33, "restored": 30, "target": 30, "recent_cut_step": cut["step"],
+                    "recent_gradient_steps": 33, "recent_restarted": 30, "recent_signed_benefit": .01} for cut in cuts]
+        stopped = {"source": "parent", "run": "fast_c381_deadline_bounded_smoothed_energy", "checkpoint": None,
+                   "reason": "integrated_safety_stop", "bounded_cut": {"sha256": "full energy arm"},
+                   "cuts": cuts, "defrosts": returns}
+        policy.record(energy_arm, stopped)
+        assert policy.allocation_tail_plan(tmp_path, work, state, settings, deadline, after_energy=True) == reuse
+        assert weekly.request_post_stop_split(tmp_path, settings, state, absolute_reason, deadline)
+        policy.record(energy_arm, {**stopped, "checkpoint": "candidate"})
+        assert policy.allocation_tail_plan(tmp_path, work, state, settings, deadline, after_energy=True) is None
+        policy.record(energy_arm, stopped)
         window[-1]["ce_gap"] = .0071
         policy.record(work / "cut_pair.json", pair)
         assert policy.allocation_tail_plan(tmp_path, work, state, settings, deadline, after_energy=True) is None
