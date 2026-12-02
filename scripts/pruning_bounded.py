@@ -285,7 +285,29 @@ def pace_retreat(rows, state, dose, misses, required):
             "routine_seconds": seconds, "minimum_net": min_net, "required_per_hour": required}
 
 
-def pace_challenger(root, state, pace, failures, method="block"):
+def accepted_extension_steps(row):
+    outcome = row.get("recovery_horizon", {}).get("outcome") or {}
+    return outcome.get("offset", 0) if outcome.get("status") == "passed" else 0
+
+
+def repeated_recovery_delay(steady):
+    extensions = [accepted_extension_steps(row) for row in steady]
+    return min(extensions) >= RECOVERY_INTERVAL and max(extensions) >= 3 * RECOVERY_INTERVAL
+
+
+def early_profile_proposal(steady, state, required):
+    """Shift the LR switch when the same qualifying recipe repeatedly needs extra recovery."""
+    previous = state["deadline_policy"]
+    failed = previous.get("early_profile_failed")
+    if (failed and (failed["method"], failed["cadence"]) == (previous["active"], previous.get("cut_cadence", CADENCE))
+            and abs(failed["live_weights"] - state["live_weights"]) <= .05 * failed["live_weights"]):
+        return None
+    return previous["dose"], {"recovery_profile": "early", "reference_cycles": [r["cycle"] for r in steady],
+                              "minimum_net": math.ceil(.995 * min(r["net_removed"] for r in steady)),
+                              "minimum_arm_rate": required}
+
+
+def pace_challenger(root, state, pace, failures, method="block", *, early_profile=False):
     """Propose a pace-sized trial, bracketed by this recipe's recent measured failures."""
     previous = state["deadline_policy"]
     incumbent = previous["dose"]
@@ -295,7 +317,10 @@ def pace_challenger(root, state, pace, failures, method="block"):
             or state["cycle"] - previous.get("loaded_trial_cycle", -2) < 2
             or any(f["method"] == method and f.get("cycle", 0) > state["cycle"] - 2 for f in failures)):
         return None
-    if pace["on_pace"] and not (previous.get("measured") or {}).get("budget_underfills"):
+    extension = accepted_extension_steps(state)
+    consider_early = (early_profile and extension >= RECOVERY_INTERVAL and method == previous["active"]
+                      and method in BLOCK_METHODS and previous.get("recovery_profile", "baseline") == "baseline")
+    if pace["on_pace"] and not (consider_early or (previous.get("measured") or {}).get("budget_underfills")):
         return None
     rows = recent(root, state["cycle"], 8)
     # Charge the comparison, then measure the selector at its qualified dose before promoting again.
@@ -308,6 +333,7 @@ def pace_challenger(root, state, pace, failures, method="block"):
             return None
     regular = routine_cycles(rows, state)
     steady = steady_cycles(regular, state, incumbent)
+    recovery_limited = consider_early and bool(steady) and repeated_recovery_delay(steady)
     if steady:
         # A rolling hour can exclude a whole acceptance just across its boundary.
         # Time both complete cycles using wall time, including their startup delays.
@@ -319,9 +345,12 @@ def pace_challenger(root, state, pace, failures, method="block"):
             split = split_cadence_proposal(steady, state, pace["required"])
             if split:
                 return split
-    recovery = state.get("recovery_horizon", {}).get("outcome") or {}
+        if recovery_limited:
+            profile_trial = early_profile_proposal(steady, state, pace["required"])
+            if profile_trial:
+                return profile_trial
     # Keep the qualified dose after a long holdout recovery.
-    if pace["on_pace"] or recovery.get("status") == "passed" and recovery.get("offset", 0) >= 3 * RECOVERY_INTERVAL:
+    if pace["on_pace"] or recovery_limited or extension >= 3 * RECOVERY_INTERVAL:
         return None
     durations = sorted(r["cycle_compute_seconds"] for r in regular)
     seconds = durations[len(durations) // 2] if durations else 1300
@@ -411,11 +440,13 @@ def cycle_plan(root, work, state, settings, compute):
             method = settings.get("pace_challenger_method", qualified_method)
             if method not in BLOCK_METHODS:
                 raise ValueError(f"Unknown pace challenger method {method}")
-            proposal = pace_challenger(root, state, pace, failures, method)
+            proposal = pace_challenger(root, state, pace, failures, method,
+                                       early_profile=bool(settings.get("pace_early_profile_recovery")))
             if proposal:
                 challenger, minimum = proposal
                 split = "cut_cadence" in minimum
-                if not split or compute.deadline - now >= PACE_TRIAL_SECONDS + EARLY_RESERVE_SECONDS:
+                guarded = split or "recovery_profile" in minimum
+                if not guarded or compute.deadline - now >= PACE_TRIAL_SECONDS + EARLY_RESERVE_SECONDS:
                     incumbent = {"dose": dose, "method": previous["active"]}
                     if split or cadence != CADENCE:
                         incumbent["cut_cadence"] = cadence
@@ -602,6 +633,8 @@ def run_cycle(root, work, state, settings, compute):
     dose, methods, compare = plan["dose"], plan["methods"], plan["compare"]
     trial = plan.get("pace_trial")
     split_trial = bool(trial and "cut_cadence" in trial)
+    profile_trial = trial.get("recovery_profile") if trial else None
+    guarded_trial = split_trial or profile_trial is not None
     previous = state.get("deadline_policy", {})
     failures, winners = list(plan["failures"]), []
     reason = "no candidate passed absolute and matched holdout quality"
@@ -658,7 +691,7 @@ def run_cycle(root, work, state, settings, compute):
                     block_dir = directory if method == "block" and legacy_block else directory / method
                     block_dir.mkdir(exist_ok=True)
                     options = {"curvature": True} if method == "curvature" else {}
-                    if promoting and trial["incumbent"]["method"] == method:
+                    if promoting and not profile_trial and trial["incumbent"]["method"] == method:
                         options["also"] = (work / "bounded_incumbent" / method, trial["incumbent"]["dose"])
                     if loaded_calibration:
                         shared = {"pack": str(block_dir / "calibration.pt"), "risk_cap": dose["risk_cap"],
@@ -673,7 +706,7 @@ def run_cycle(root, work, state, settings, compute):
                 if promoting and split_trial:
                     initial = read(Path(shared["pack"]).with_suffix(".json"))["initial_cut"]
                     if initial["pos_n"] != dose["target"]:
-                        raise QualityStop("The split trial could not fill its first signed-budget cut")
+                        raise QualityStop("The pace trial could not fill its first signed-budget cut")
                 cached = work / f"bounded_regular_{method}/arm.json"
                 arm_label = "regular" if label == "alarm" and cached.is_file() else label
                 arm = cut_arm(root, work, state, recipe, compute, f"bounded_{arm_label}_{method}", method,
@@ -681,14 +714,16 @@ def run_cycle(root, work, state, settings, compute):
             finally:
                 PACE_INTERRUPT.reset(token)
             costs[arm["run"]] = arm["seconds"]
-            seconds = arm["finished_at"] - plan["wall_start"] if promoting and split_trial else arm["seconds"]
-            rate = arm["net"] * 3600 / max(.001, seconds)
+            seconds = arm["finished_at"] - plan["wall_start"] if promoting and guarded_trial else arm["seconds"]
+            rate = arm["net"] * 3600 / seconds if seconds > 0 and math.isfinite(seconds) else 0.
             faster = arm["net"] >= minimum_net and rate >= minimum_rate and (not promoting or (
                 arm["net"] >= trial.get("minimum_net", 0)
                 and rate >= trial.get("minimum_arm_rate", 0)))
             full = not (retaining or promoting and split_trial) or all(cut["pos_n"] == dose["target"] for cut in arm["cuts"])
             if promoting and split_trial:
                 full &= len(arm["cuts"]) == cadence
+            if promoting and profile_trial:
+                full &= len(arm["cuts"]) == cadence and all(cut["pos_n"] > 0 for cut in arm["cuts"])
             if (arm["checkpoint"] and faster and full
                     and (not paired or qualify(root, work, state, recipe, compute, arm, time_left))):
                 winners.append({**arm, "recovery_profile": recipe["recovery_profile"],
@@ -723,7 +758,8 @@ def run_cycle(root, work, state, settings, compute):
 
     def try_recovery_change(incumbent, label, pack_label):
         nonlocal methods, limit_seconds, calendar_reserve_seconds
-        early = plan.get("early_profile_recovery") and settings["recovery_profile"] == "baseline"
+        early = (plan.get("early_profile_recovery") and settings["recovery_profile"] == "baseline"
+                 and not (profile_trial == "early" and trial_rejection.is_file()))
         guard = plan.get("gradient_outlier_recovery") and "bounded_grad_clip" not in settings
         if not (early or guard):
             return
@@ -975,6 +1011,8 @@ def run_cycle(root, work, state, settings, compute):
             identity = {"source": state["checkpoint"], "dose": dose, "passed": False}
             if split_trial:
                 identity["cut_cadence"] = cadence
+            if profile_trial:
+                identity["recovery_profile"] = profile_trial
             if trial_rejection.is_file():
                 saved = read(trial_rejection)
                 if any(saved.get(key) != value for key, value in identity.items()):
@@ -984,15 +1022,16 @@ def run_cycle(root, work, state, settings, compute):
             else:
                 trial_error = None
                 limit_seconds = PACE_TRIAL_SECONDS
-                if split_trial:
+                if guarded_trial:
                     calendar_reserve_seconds = EARLY_RESERVE_SECONDS
                 earlier_failures = len(failures)
                 try:
-                    run_round("base", "base", True, promoting=True)
+                    label = f"pace_{profile_trial}" if profile_trial else "base"
+                    run_round(label, "base", True, promoting=True, recovery_profile=profile_trial)
                 except (TrialTimeLimit, QualityStop) as exc:
                     trial_error = str(exc)
                 except (TrainingInputsError, ValueError) as exc:
-                    if not split_trial:
+                    if not guarded_trial:
                         raise
                     trial_error = str(exc)
                 except subprocess.CalledProcessError as exc:
@@ -1003,11 +1042,11 @@ def run_cycle(root, work, state, settings, compute):
                     limit_seconds = COMPARE_SECONDS
                     calendar_reserve_seconds = 0
                 if not winners:
-                    if trial_error and not split_trial:
+                    if trial_error and not guarded_trial:
                         failures.append({"method": methods[0], "dose": dose, "live": state["live_weights"],
                                          "cycle": state["cycle"] + 1, "reason": trial_error})
                     why = trial_error or failures[-1]["reason"]
-                    if split_trial:
+                    if guarded_trial:
                         del failures[earlier_failures:]
                     record(trial_rejection, {**identity, "failures": failures, "arm_seconds": costs,
                                              "reason": why})
@@ -1016,10 +1055,11 @@ def run_cycle(root, work, state, settings, compute):
                 dose, methods = incumbent["dose"], [incumbent["method"]]
                 cadence = incumbent.get("cut_cadence", CADENCE)
                 compare = False
-                misses = run_round("incumbent", "incumbent", False)
+                pack_label = "base" if profile_trial else "incumbent"
+                misses = run_round("incumbent", pack_label, False)
                 if not winners and misses:
                     if incumbent["method"] in BLOCK_METHODS:
-                        recover_qualified_dose(incumbent["method"], misses, "incumbent", "incumbent")
+                        recover_qualified_dose(incumbent["method"], misses, "incumbent", pack_label)
                     else:
                         dose = reduced(misses)
                         compare, methods = True, [incumbent["method"]]
@@ -1076,6 +1116,12 @@ def run_cycle(root, work, state, settings, compute):
         policy["split_cadence_failed_live"] = state["live_weights"]
     elif "split_cadence_failed_live" in previous:
         policy["split_cadence_failed_live"] = previous["split_cadence_failed_live"]
+    if profile_trial and trial_rejection.is_file():
+        incumbent = trial["incumbent"]
+        policy["early_profile_failed"] = {"method": incumbent["method"], "cadence": incumbent.get("cut_cadence", CADENCE),
+                                          "live_weights": state["live_weights"]}
+    elif "early_profile_failed" in previous:
+        policy["early_profile_failed"] = previous["early_profile_failed"]
     if "recovery_profile_changed_cycle" in previous:
         policy["recovery_profile_changed_cycle"] = previous["recovery_profile_changed_cycle"]
     if (chosen["recovery_profile"], chosen["gradient_cap"]) != (

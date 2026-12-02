@@ -1081,7 +1081,7 @@ def test_loaded_calibration_is_timed_and_paired_before_keeping_its_checkpoint(po
     settings = {"mode": "moving", "recovery_profile": "baseline", "prunable_weights": 295889472,
                 "pace_driven_pruning": True, "pace_loaded_calibration_trial": 8}
     monkeypatch.setattr(policy, "pin_rollout", lambda *args: None)
-    monkeypatch.setattr(policy, "pace_challenger", lambda *args: None)
+    monkeypatch.setattr(policy, "pace_challenger", lambda *args, **kwargs: None)
     monkeypatch.setattr(policy, "publish", lambda *args: args[-1])
     monkeypatch.setattr(policy, "recent", lambda *args: history)
     launches, preparations, comparisons = [], [], []
@@ -1267,6 +1267,11 @@ def test_split_cut_arm_requires_the_complete_frozen_cadence(policy, tmp_path, mo
     compute = SimpleNamespace(checkpoint=lambda: 100.)
     run = tmp_path / "training"
     run.mkdir()
+    endpoint = run / "checkpoint"
+    endpoint.mkdir()
+    meta = endpoint / "meta.json"
+    meta.write_text('{}')
+    os.utime(meta, (1234567890, 1234567890))
     cut = {"pack": str(tmp_path / "pack.pt"), "sha256": "test", "risk_cap": .001, "method": "curvature"}
     events = []
     for i in range(16):
@@ -1295,7 +1300,7 @@ def test_split_cut_arm_requires_the_complete_frozen_cadence(policy, tmp_path, mo
         assert budget == .008
         if fault == "failed_prefix":
             return None, step + 250, run, "integrated_safety_stop"
-        return run / "checkpoint", step + 1750, run, "base_accepted"
+        return endpoint, step + 1750, run, "base_accepted"
 
     settings = {"cut_cadence": 16, "prunable_weights": 200000, "max_loss": .69, "min_top1": .835}
     monkeypatch.setattr(deadline, "meter_stamp", lambda *args: {})
@@ -1312,6 +1317,9 @@ def test_split_cut_arm_requires_the_complete_frozen_cadence(policy, tmp_path, mo
         return
     receipt = deadline.cut_arm(*args, bounded_cut=cut)
     assert receipt["checkpoint"] and len(receipt["cuts"]) == receipt["cut_cadence"] == 16
+    assert receipt["finished_at"] == 1234567890
+    assert deadline.cut_arm(*args, bounded_cut=cut) == receipt
+    (tmp_path / "cadence_trial/arm.json").unlink()
     assert deadline.cut_arm(*args, bounded_cut=cut) == receipt
     with pytest.raises(ValueError, match="arm differs"):
         deadline.cut_arm(*args[:3], {**settings, "cut_cadence": 8}, *args[4:], bounded_cut=cut)
@@ -1365,6 +1373,110 @@ def test_slow_late_recovery_does_not_trigger_a_larger_positive_cut(policy, tmp_p
     rows[-1]["recovery_horizon"] = {"outcome": {"offset": 1250, "status": "passed"}}
     monkeypatch.setattr(policy, "recent", lambda *args: rows)
     assert policy.pace_challenger(tmp_path, rows[-1], {"on_pace": False, "required": 2.7e6}, [], "curvature") is None
+
+
+def test_repeated_recovery_delay_requests_earlier_lr_at_the_qualified_dose(policy, tmp_path, monkeypatch):
+    dose = {"target": 219884, "budget": .0169670606694572, "risk_cap": .0000256}
+    previous = {"bounded": True, "active": "curvature", "dose": dose, "comparison_complete": False,
+                "last_comparison": 0., "failures": [], "recovery_profile": "baseline"}
+    now = time.time()
+    rows = [{"cycle": i, "wall_start": now + (i - 379) * 1750, "accepted_at": now + (i - 378) * 1750,
+             "net_removed": 1141925, "cycle_compute_seconds": 1750, "deadline_policy": dict(previous),
+             "checkpoint": f"checkpoint_{i}", "live_weights": 125_000_000,
+             "recovery_horizon": {"outcome": {"offset": steps, "status": "passed"}}}
+            for i, steps in ((378, 1250), (379, 250))]
+    pace = {"on_pace": True, "required": 2_700_000, "stalled": False}
+    monkeypatch.setattr(policy, "recent", lambda *args: rows)
+    monkeypatch.setattr(policy, "hour_at", lambda *args: pace)
+    settings = {"prunable_weights": 295889472, "pace_driven_pruning": True,
+                "recovery_profile": "baseline", "pace_early_profile_recovery": True}
+    plan = policy.cycle_plan(tmp_path, tmp_path, rows[-1], settings, SimpleNamespace(deadline=now + 42 * 3600))
+    trial = plan["pace_trial"]
+    assert plan["compare"] and plan["dose"] == dose and plan["recovery_profile"] == "baseline"
+    assert trial["recovery_profile"] == "early" and trial["reference_cycles"] == [378, 379]
+    assert trial["minimum_arm_rate"] == 2_700_000 and trial["minimum_net"] >= 1130000
+    assert trial["incumbent"] == {"method": "curvature", "dose": dose}
+
+
+@pytest.mark.parametrize("outcome", ["accepted", "small_underfill", "too_slow", "low_net", "paired_miss", "restart", "failed_baseline"])
+def test_earlier_lr_pace_trial_reuses_the_incumbents_dose_and_frozen_pack(policy, tmp_path, monkeypatch, outcome):
+    meter = importlib.import_module("pruning_compute")
+    now = time.time()
+    parent = str(tmp_path / "parent")
+    dose = {"target": 219884, "budget": .0169670606694572, "risk_cap": .0000256}
+    state = {"cycle": 379, "step": 0, "checkpoint": parent, "live_weights": 125_000_000,
+             "deadline_policy": {"active": "curvature", "dose": dose, "bounded": True, "wins": 4,
+                                 "last_comparison": now, "comparison_complete": False, "failures": []}}
+    settings = {"mode": "moving", "recovery_profile": "baseline", "pace_driven_pruning": True,
+                "max_loss": .69, "min_top1": .835}
+    trial = {"recovery_profile": "early", "minimum_net": 1130000, "minimum_arm_rate": 2.7e6,
+             "reference_cycles": [378, 379], "incumbent": {"method": "curvature", "dose": dose}}
+    plan = {"cycle": 380, "source": parent, "wall_start": now - (1700 if outcome == "too_slow" else 1200),
+            "methods": ["curvature"], "dose": dose, "compare": True, "failures": [], "recovery_profile": "baseline",
+            "pace_trial": trial, "pace_driven": True, "early_profile_recovery": True}
+    monkeypatch.setattr(policy, "cycle_plan", lambda *args: plan)
+    monkeypatch.setattr(policy, "pin_rollout", lambda *args: None)
+    monkeypatch.setattr(policy, "recent", lambda *args: [])
+    monkeypatch.setattr(policy, "publish", lambda *args: args[-1])
+    calls, matched, preparations = [], [], []
+
+    def pack(root, directory, source, tier, compute, left, **options):
+        assert source == parent and tier == dose and options.get("also") is None
+        path = directory / "calibration.pt"
+        preparations.append(path)
+        policy.record(path.with_suffix(".json"), {"initial_cut": {"pos_n": dose["target"]}})
+        return {"pack": str(path), "sha256": "test", "risk_cap": dose["risk_cap"]}
+
+    def arm(root, work, state, recipe, compute, label, method, budget, target, *, bounded_cut, timeout):
+        profile = recipe["recovery_profile"]
+        calls.append(profile)
+        assert recipe["cut_cadence"] == 8 and (method == "curvature" or outcome == "failed_baseline" and method == "block")
+        assert [budget, target, bounded_cut["risk_cap"]] == [dose["budget"], dose["target"], dose["risk_cap"]]
+        assert (method != "curvature" or Path(bounded_cut["pack"]) == preparations[0]) and bounded_cut["sha256"] == "test"
+        if outcome == "restart" and profile == "baseline" and calls.count("baseline") == 1:
+            raise InterruptedError("restart during the baseline")
+        cuts = [{"pos_n": target, "pos_sum": budget, "pos_rms_ceiling": bounded_cut["risk_cap"]} for _ in range(8)]
+        net = 1143400
+        if profile == "early" and outcome in {"small_underfill", "low_net"}:
+            cuts[-1]["pos_n"] -= 2269 if outcome == "small_underfill" else 100000
+            net = 1141925 if outcome == "small_underfill" else 1078400
+        result = {"run": label, "mode": method, "net": net, "seconds": 1000., "cuts": cuts,
+                  "checkpoint": "winner", "finished_at": now}
+        if outcome == "failed_baseline" and profile == "baseline" and method == "curvature":
+            result.update(source=parent, reason="integrated_plateau", checkpoint=None, step=3250, bounded_cut=bounded_cut)
+            directory = root / label
+            directory.mkdir()
+            events = [{"kind": "prune", "step": 0, "first_mask_sha256": "test", "method": method}]
+            events += [{"kind": "holdout", "step": step, "loss": .68, "top1": .84} for step in (750, 1000, 1250)]
+            (directory / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in events))
+            receipt = work / f"{label}/arm.json"
+            receipt.parent.mkdir(exist_ok=True)
+            policy.record(receipt, result)
+        return result
+
+    def qualify(root, work, state, recipe, compute, candidate, left):
+        matched.append(recipe["recovery_profile"])
+        return outcome in {"accepted", "small_underfill"} or candidate["mode"] == "block"
+
+    monkeypatch.setattr(policy, "prepare_pack", pack)
+    monkeypatch.setattr(policy, "cut_arm", arm)
+    monkeypatch.setattr(policy, "qualify", qualify)
+    with meter.ComputeBudget(tmp_path / "ledger.json", 10000, deadline=now+48*3600) as compute:
+        if outcome == "restart":
+            with pytest.raises(InterruptedError, match="restart during the baseline"):
+                policy.run_cycle(tmp_path, tmp_path, state, settings, compute)
+        result = policy.run_cycle(tmp_path, tmp_path, state, settings, compute)
+    assert result["dose"] == dose and len(set(preparations)) == (2 if outcome == "failed_baseline" else 1)
+    matching = {"accepted", "small_underfill", "paired_miss", "restart", "failed_baseline"}
+    assert matched == (["early"] if outcome in matching else []) + (["baseline"] if outcome == "failed_baseline" else [])
+    if outcome in {"accepted", "small_underfill"}:
+        assert calls == ["early"] and result["recovery_profile"] == "early"
+        assert result["recovery_profile_changed_cycle"] == 380 and "early_profile_failed" not in result
+    else:
+        assert calls == ["early", "baseline"] + (["baseline"] if outcome in {"restart", "failed_baseline"} else [])
+        assert result["recovery_profile"] == "baseline"
+        assert bool(result["failures"]) == (outcome == "failed_baseline")
+        assert result["early_profile_failed"] == {"method": "curvature", "cadence": 8, "live_weights": state["live_weights"]}
 
 
 @pytest.mark.parametrize("outcome", ["accepted", "resumed_arm", "underfill", "first_cut", "paired_miss", "slow", "restart"])

@@ -259,6 +259,23 @@ and still met pace. The controller reloaded at the complete accepted checkpoint.
 applied the full 219,884-weight curvature cut at step 1000250 with signed spend 0.01696663163.
 [Cycle 378 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_378/accepted.json) · [Cycle 379 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_379/bounded_plan.json)
 
+After the +2,000 LR switch in cycle 378, top-1 rose from 83.08% to 83.98% and CE fell
+from 0.69742 to 0.68087. The cycle would have needed about 315 seconds less recovery to
+meet deadline pace. In the older cycle-68 test, a +1,250 switch reached absolute quality
+750 updates sooner than baseline and missed all three matched CE limits. The present
+controller therefore tries the earlier switch only after two matching routine acceptances
+both need extended recovery and their combined calendar rate falls below deadline pace.
+At least one must need three or more extra checks.
+
+The candidate uses the incumbent's signed dose, method, and calibration pack. It must
+exercise every cut, retain at least 99.5% of the smaller recent net removal count, and
+clear deadline pace including startup and calibration. The checkpoint timestamp preserves
+that timing across restart. The fixed-mask control follows the earlier switch and the
+existing paired gates. A rejected candidate restores the baseline profile, reuses the
+same frozen pack, and suppresses repeat trials in the same density band. Qualification
+on the current GPU remains pending.
+[Cycle 378 training](/mnt/d/efficient-nn-runs/week_moving_production/fast_c378_deadline_bounded_regular_curvature/metrics.jsonl) · [Earlier matched test](/mnt/d/efficient-nn-runs/week_moving_production/recovery_profile_study/lr_c068_early_paired.json)
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

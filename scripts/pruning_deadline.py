@@ -206,7 +206,9 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         if bounded_cut:
             identity["bounded_cut"] = resolved_bounded_cut(bounded_cut, state["checkpoint"], budget, target)
         result = read(receipt)
-        if result.get("cut_cadence", CADENCE) != cadence or any(result.get(k) != v for k, v in identity.items()):
+        if (result.get("cut_cadence", CADENCE) != cadence
+                or result.get("recovery_profile", settings.get("recovery_profile")) != settings.get("recovery_profile")
+                or any(result.get(k) != v for k, v in identity.items())):
             raise ValueError("Saved deadline arm differs from frozen inputs")
         return result
     recipe = {**settings, "cut_cadence": cadence, "defrost_ratio": DEFROST}
@@ -261,7 +263,9 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                     or any(not 0 <= row["restored"] <= round(cut["pos_n"] * DEFROST)
                            for row, cut in zip(returns, cuts[:len(returns)], strict=True))):
                 raise ValueError("Bounded candidate did not exercise the frozen split cadence")
-            result["finished_at"] = time.time()
+        result["finished_at"] = (chosen / "meta.json").stat().st_mtime if passed else time.time()
+        if "recovery_profile" in settings:
+            result["recovery_profile"] = settings["recovery_profile"]
     record(receipt, result)
     return result
 
