@@ -110,6 +110,14 @@ spent without an acceptance sizes this attempt at 201,235 weights per cut with s
 0.01552788, compared with 109,942 in the half-dose fallback. This is a forecast from recorded
 cycles. The retreat has yet to run on the GPU.
 
+Cycle 373 was the fourth consecutive routine acceptance at 219,884. It accepted **1,142,716**
+more net removals at **2.20381×, 83.64% top-1 and 0.68911 CE**. A CPU count of the saved model
+confirmed 134,262,425 actual nonzero conv and linear weights and verified every halted position
+was zero. Cycles 370–373 accepted **4,572,904 net removals at 3.134M per calendar hour**. All
+12 acceptance holdouts passed. The service loaded commit `5b32161` at cycle 373's complete
+checkpoint, and cycle 374 froze the same dose and method. The remaining deadline rate was
+**2.673M/hour** at 04:54 Moscow time. [Cycle 373 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_373/accepted.json) · [Cycle 374 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_374/bounded_plan.json)
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
