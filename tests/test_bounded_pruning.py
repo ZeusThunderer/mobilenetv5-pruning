@@ -1287,6 +1287,53 @@ def test_weekly_launcher_authorizes_only_the_verified_early_ce_plan(policy, tmp_
     assert not week.request_post_stop_split(tmp_path, {}, state, reason, time.time() + 38 * 3600)
 
 
+def test_intermediate_ce_trial_preserves_all_cuts_after_plain_ce_top1_miss(policy, tmp_path, monkeypatch):
+    week = importlib.import_module("pruning_week")
+    work = tmp_path / "cycle_380"
+    arm_dir = work / "bounded_split_early_ce_curvature"
+    pack_dir = work / "frozen_pack"
+    arm_dir.mkdir(parents=True)
+    pack_dir.mkdir()
+    deadline = time.time() + 37 * 3600
+    anchor, cycle, step = "cut parent", 380, 1005250
+    state = {"checkpoint": "accepted", "cycle": 379, "live_weights": 127425930}
+    dose = {"target": 131000, "budget": .0084835303347286, "risk_cap": .0000256}
+    settings = {"max_loss": .69, "min_top1": .835, "prunable_weights": 295889472,
+                "training_lr": 1.5e-5, "extension_lr": 7.5e-6}
+    early = {"cycle": cycle, "anchor_checkpoint": anchor, "anchor_step": step, "control_end": step+3000,
+             "cut_cadence": 16, "dose": dose, "minimum_net": 1335152, "bounded_label_smoothing": .1,
+             "recovery_smoothing_switch": {"offset": 1000, "value": 0.}, "frozen_pack_directory": str(pack_dir)}
+    reason = "Earlier CE switch failed: absolute holdout"
+    policy.record(work / policy.EARLY_CE_SPLIT_RESULT, {"source": state["checkpoint"], "reason": reason})
+    policy.record(work / policy.EARLY_CE_SPLIT_PLAN, early)
+    policy.record(work / "bounded_settings.json", settings)
+    policy.record(pack_dir / "calibration.json", {"sha256": "original-mask"})
+    run = "fast_c380_deadline_bounded_split_early_ce_curvature"
+    end = step + 2500
+    arm = {"source": anchor, "run": run, "mode": "curvature", "step": end, "target": dose["target"],
+           "budget_per_cut": dose["budget"], "cut_cadence": 16, "checkpoint": None,
+           "bounded_cut": {"sha256": "original-mask"}, "recovery_smoothing_switch": early["recovery_smoothing_switch"],
+           "cuts": [{"step": step + 64 * offset, "pos_n": dose["target"]} for offset in range(16)]}
+    policy.record(arm_dir / "arm.json", arm)
+    history = {s: {"loss": .634, "top1": .834} for s in (end-500, end-250, end)}
+    saved = tmp_path / run / "ckpt" / "step_01007750"
+    monkeypatch.setattr(policy, "early_ce_split_plan", lambda *a, **k: early if k["allow_completed"] else None)
+    monkeypatch.setattr(policy, "carried_cuts_fit_budget", lambda *args: True)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda *args: saved)
+    monkeypatch.setattr(policy, "compression", lambda *args: 295889472 / 126063530)
+    monkeypatch.setattr(policy, "holdout", lambda *args: history)
+    plan = policy.intermediate_ce_split_plan(tmp_path, work, state, deadline)
+    assert plan["dose"] == dose and plan["failed_plain_checkpoint"] == str(saved)
+    assert plan["recovery_smoothing_switch"] == {"offset": 1000, "value": .05}
+    assert plan["control_schedule"]["label_smoothing_switch"] == {"step": step+1000, "value": .05}
+    assert week.request_post_stop_split(tmp_path, {}, state, reason, deadline)
+    assert policy.read(work / policy.INTERMEDIATE_CE_SPLIT_PLAN) == plan
+    history[end]["top1"] = .831
+    assert policy.intermediate_ce_split_plan(tmp_path, work, state, deadline) is None
+    history[end].update(top1=.834, loss=.68)
+    assert policy.intermediate_ce_split_plan(tmp_path, work, state, deadline) is None
+
+
 def test_plain_ce_switch_is_eligible_only_after_the_full_plain_cut_cannot_deliver(policy, tmp_path):
     start = 1005250
     target, cadence = 131000, 16

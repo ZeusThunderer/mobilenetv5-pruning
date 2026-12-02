@@ -94,6 +94,8 @@ SWITCHED_CE_TAIL_SECONDS = 1550
 EARLY_CE_SPLIT_PLAN = "bounded_split_early_ce.json"
 EARLY_CE_SPLIT_RESULT = "bounded_split_early_ce_result.json"
 EARLY_CE_SPLIT_SECONDS = 3900
+INTERMEDIATE_CE_SPLIT_PLAN = "bounded_split_intermediate_ce.json"
+INTERMEDIATE_CE_SPLIT_RESULT = "bounded_split_intermediate_ce_result.json"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -1524,8 +1526,8 @@ def qualify_saved_dropout(root, work, state, settings, compute, cycle_clock, req
 
 def run_full_split_trial(root, work, state, recipe, compute, request, directory, seconds, *, pruning_config=None,
                          total_clock=None, frozen_pack=None):
-    recipe = {**recipe, "bounded_minimum_net": request["minimum_net"]}
     """Run a carried 16-cut arm and commission its control only after quality and pace screening."""
+    recipe = {**recipe, "bounded_minimum_net": request["minimum_net"]}
     directory.mkdir(exist_ok=True)
     phase_clock = directory / "phase_clock.json"
     if not phase_clock.is_file():
@@ -2081,12 +2083,13 @@ def run_paired_tail_trial(root, work, state, settings, compute, cycle_clock, pla
                                    calibration_source=anchor["checkpoint"], saved_reference=True, extension_from=plan["start"])
 
 
-def early_ce_split_plan(root, work, state, deadline, *, now=None):
+def early_ce_split_plan(root, work, state, deadline, *, now=None, allow_completed=False):
     """Move the recovery switch to the end of cutting after a verified narrow late-switch miss."""
     now = time.time() if now is None else now
     outcome = work / SWITCHED_CE_TAIL_RESULT
     if (deadline is None or deadline - now < EARLY_CE_SPLIT_SECONDS + CHECKPOINT_GRACE_SECONDS
-            or not outcome.is_file() or (work / EARLY_CE_SPLIT_RESULT).is_file() or (work / "accepted.json").is_file()):
+            or not outcome.is_file() or ((work / EARLY_CE_SPLIT_RESULT).is_file() and not allow_completed)
+            or (work / "accepted.json").is_file()):
         return None
     late, terminal = read(work / SWITCHED_CE_TAIL), read(outcome)
     if (not late.get("switch_to_plain") or (terminal.get("source"), terminal.get("checkpoint"))
@@ -2128,12 +2131,60 @@ def early_ce_split_plan(root, work, state, deadline, *, now=None):
             "frozen_pack_directory": late["arm_directory"]}
 
 
-def run_early_ce_split(root, work, state, settings, compute, cycle_clock, request):
-    result = work / EARLY_CE_SPLIT_RESULT
+def intermediate_ce_split_plan(root, work, state, deadline, *, now=None):
+    """Use a middle objective after full-dose plain CE narrowly misses absolute top-1."""
+    outcome = work / EARLY_CE_SPLIT_RESULT
+    if not outcome.is_file() or (work / INTERMEDIATE_CE_SPLIT_RESULT).is_file():
+        return None
+    terminal = read(outcome)
+    if (terminal["source"], terminal["reason"]) != (state["checkpoint"], "Earlier CE switch failed: absolute holdout"):
+        return None
+    early = read(work / EARLY_CE_SPLIT_PLAN)
+    if early_ce_split_plan(root, work, state, deadline, now=now, allow_completed=True) != early:
+        return None
+    arm = read(work / "bounded_split_early_ce_curvature/arm.json")
+    dose, cadence = early["dose"], early["cut_cadence"]
+    interval = BOUNDED_SCHEDULE[cadence][0]
+    initial = read(Path(early["frozen_pack_directory"]) / "calibration.json")
+    run_name = f"fast_c{early['cycle']:03d}_deadline_bounded_split_early_ce_curvature"
+    end = arm["step"]
+    if ((arm["source"], arm["run"], arm["mode"], arm["target"], arm["budget_per_cut"], arm["cut_cadence"],
+         arm.get("recovery_smoothing_switch"), arm["bounded_cut"].get("sha256"), arm["checkpoint"]) != (
+            early["anchor_checkpoint"], run_name, "curvature", dose["target"], dose["budget"], cadence,
+            early["recovery_smoothing_switch"], initial["sha256"], None)
+            or not early["anchor_step"] + 1750 <= end <= early["control_end"]
+            or [cut["step"] for cut in arm["cuts"]] != list(range(early["anchor_step"], early["anchor_step"] + cadence * interval, interval))
+            or not retains_cut_dose(arm["cuts"], dose["target"], cadence, 1.)
+            or not carried_cuts_fit_budget(arm["cuts"], dose["budget"], dose["target"], dose["risk_cap"])):
+        return None
+    run = root / run_name
+    checkpoint = complete_checkpoint(run, end)
+    settings = read(work / "bounded_settings.json")
+    net = state["live_weights"] - round(settings["prunable_weights"] / compression(run, end))
+    history = holdout(run)
+    steps = range(end - 2 * RECOVERY_INTERVAL, end + 1, RECOVERY_INTERVAL)
+    floor = settings["min_top1"]
+    if (net < early["minimum_net"] or not all(s in history and 0 < history[s]["loss"] <= settings["max_loss"] - .02
+                                              and floor - .003 <= history[s]["top1"] <= 1. for s in steps)
+            or not any(history[s]["top1"] < floor for s in steps)):
+        return None
+    switch = {**early["recovery_smoothing_switch"], "value": early["bounded_label_smoothing"] / 2}
+    recipe = {**settings, "recovery_profile": "early", "bounded_label_smoothing": early["bounded_label_smoothing"],
+              "recovery_smoothing_switch": switch}
+    schedule, _ = control_schedule(recipe, early["anchor_step"])
+    return {**early, **schedule, "recovery_smoothing_switch": switch, "failed_plain_checkpoint": str(checkpoint.resolve()),
+            "failed_plain_top1": [history[s]["top1"] for s in steps]}
+
+
+def run_early_ce_split(root, work, state, settings, compute, cycle_clock, request, *, intermediate=False):
+    name = "intermediate_ce" if intermediate else "early_ce"
+    label = "Intermediate CE switch" if intermediate else "Earlier CE switch"
+    result = work / (INTERMEDIATE_CE_SPLIT_RESULT if intermediate else EARLY_CE_SPLIT_RESULT)
     if result.is_file():
         raise QualityStop(read(result)["reason"])
-    if early_ce_split_plan(root, work, state, compute.deadline) != request:
-        raise QualityStop("Earlier CE switch differs from the verified late-switch evidence")
+    propose = intermediate_ce_split_plan if intermediate else early_ce_split_plan
+    if propose(root, work, state, compute.deadline) != request:
+        raise QualityStop(f"{label} differs from the verified trial evidence")
     anchor = {**state, "checkpoint": request["anchor_checkpoint"], "step": request["anchor_step"]}
     recipe = {**settings, "cut_cadence": request["cut_cadence"],
               "defrost_ratio": state["deadline_policy"].get("defrost_ratio", DEFROST), "recovery_profile": "early",
@@ -2142,9 +2193,9 @@ def run_early_ce_split(root, work, state, settings, compute, cycle_clock, reques
               "recovery_ceiling_updates": request["control_end"] - anchor["step"],
               "stop_infeasible_recovery": request.get("stop_infeasible_recovery", False)}
     if control_schedule(recipe, anchor["step"])[0]["control_schedule"] != request["control_schedule"]:
-        raise QualityStop("Earlier CE switch changed the matched-control schedule")
+        raise QualityStop(f"{label} changed the matched-control schedule")
     pruning_config = Path(state["checkpoint"]).parents[1] / "config.json"
-    directory = work / "bounded_split_early_ce_curvature"
+    directory = work / f"bounded_split_{name}_curvature"
     try:
         frozen = Path(request["frozen_pack_directory"])
         pack = prepare_pack(root, frozen, anchor["checkpoint"], request["dose"], compute, lambda: 0., block=True,
@@ -2154,7 +2205,7 @@ def run_early_ce_split(root, work, state, settings, compute, cycle_clock, reques
     except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
         if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
             raise
-        message = f"Earlier CE switch failed: {exc}"
+        message = f"{label} failed: {exc}"
         record(result, {"source": state["checkpoint"], "reason": message})
         raise QualityStop(message) from exc
     return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock, request, arm, rate,
@@ -2174,6 +2225,9 @@ def run_post_stop_split(root, work, state, settings, compute, cycle_clock, reque
     if (request["source"], request["cycle"], request["deadline"], request["original_stop"]) != (
             state["checkpoint"], state["cycle"] + 1, compute.deadline, original_stop):
         raise ValueError("Terminal split request differs from the accepted cursor or stopped comparison")
+    intermediate = work / INTERMEDIATE_CE_SPLIT_PLAN
+    if intermediate.is_file():
+        return run_early_ce_split(root, work, state, settings, compute, cycle_clock, read(intermediate), intermediate=True)
     early_ce = work / EARLY_CE_SPLIT_PLAN
     if early_ce.is_file():
         return run_early_ce_split(root, work, state, settings, compute, cycle_clock, read(early_ce))
