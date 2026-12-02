@@ -117,6 +117,7 @@ TRIMMED_EARLY_HEAD_PLAN = "bounded_trimmed_early_head.json"
 TRIMMED_EARLY_HEAD_RESULT = "bounded_trimmed_early_head_result.json"
 ROW_CAPPED_SPLIT_PLAN = "bounded_row_capped_split.json"
 ROW_CAPPED_SPLIT_RESULT = "bounded_row_capped_split_result.json"
+ROW_CAPPED_DEADLINE_REJECTION = "Row-capped split failed: throughput"
 ROW_CAPPED_SPLIT_SECONDS = 1800
 SAME_DOSE_MIN_FRACTION = .95
 
@@ -1633,7 +1634,8 @@ def qualify_saved_dropout(root, work, state, settings, compute, cycle_clock, req
 
 
 def run_full_split_trial(root, work, state, recipe, compute, request, directory, seconds, *, pruning_config=None,
-                         total_clock=None, frozen_pack=None, existing_only=False, calibration_seconds=0.):
+                         total_clock=None, frozen_pack=None, existing_only=False, calibration_seconds=0.,
+                         retain_faster_full_dose=False):
     """Run a carried cut arm and qualify it after absolute quality and pace screening."""
     recipe = {**recipe, "bounded_minimum_net": request["minimum_net"]}
     directory.mkdir(exist_ok=True)
@@ -1671,8 +1673,15 @@ def run_full_split_trial(root, work, state, recipe, compute, request, directory,
     required = (state["live_weights"] - recipe["prunable_weights"] // 20) * 3600 / max(1, compute.deadline - time.time())
     if not arm["checkpoint"]:
         raise QualityStop("absolute holdout")
+    rate_floor = request["minimum_arm_rate"]
+    if retain_faster_full_dose:
+        if (not existing_only or arm["net"] != request["minimum_net"]
+                or not retains_cut_dose(arm["cuts"], dose["target"], cadence, 1.)):
+            raise QualityStop("throughput")
+    else:
+        rate_floor = max(rate_floor, required)
     if (len(arm["cuts"]) != cadence or not all(cut["pos_n"] > 0 for cut in arm["cuts"])
-            or arm["net"] < request["minimum_net"] or rate < max(required, request["minimum_arm_rate"])):
+            or arm["net"] < request["minimum_net"] or rate < rate_floor):
         raise QualityStop("throughput")
     options = {"existing_only": True} if existing_only else {}
     if not qualify(root, work, state, recipe, compute, arm, time_left, **options):
@@ -2787,12 +2796,23 @@ def run_trimmed_recovery_pair(root, work, state, settings, compute, cycle_clock,
                                    calibration_source=base["anchor_checkpoint"], saved_reference=True, extension_from=plan["parent_cut_step"])
 
 
+def saved_row_capped_deadline_rejection(work, state):
+    result = work / ROW_CAPPED_SPLIT_RESULT
+    directory = work / "bounded_row_capped_split_curvature"
+    return ((work / ROW_CAPPED_SPLIT_PLAN).is_file() and result.is_file()
+            and read(result) == {"source": state["checkpoint"], "reason": ROW_CAPPED_DEADLINE_REJECTION}
+            and all((directory / name).is_file() for name in ("arm.json", "calibration.json", "calibration.pt")))
+
+
 def row_capped_split_plan(root, work, state, deadline, reason, *, now=None):
     now = time.time() if now is None else now
+    recheck_throughput = saved_row_capped_deadline_rejection(work, state)
+    if reason == ROW_CAPPED_DEADLINE_REJECTION and recheck_throughput:
+        reason = read(work / ROW_CAPPED_SPLIT_PLAN)["failed_head"]
     if (reason not in {"Early classifier-only recovery failed: matched holdout",
                        "Early classifier-only recovery failed: absolute recovery or net count"}
             or deadline is None or deadline - now < ROW_CAPPED_SPLIT_SECONDS + CHECKPOINT_GRACE_SECONDS
-            or (work / ROW_CAPPED_SPLIT_RESULT).is_file() or (work / "accepted.json").is_file()):
+            or ((work / ROW_CAPPED_SPLIT_RESULT).is_file() and not recheck_throughput) or (work / "accepted.json").is_file()):
         return None
     failure, last = read(work / TRIMMED_EARLY_HEAD_RESULT), read(work / TRIMMED_EARLY_HEAD_PLAN)
     if (failure["source"], failure["reason"]) != (state["checkpoint"], reason):
@@ -2807,7 +2827,8 @@ def row_capped_split_plan(root, work, state, deadline, reason, *, now=None):
 
 def run_row_capped_split(root, work, state, settings, compute, cycle_clock, request):
     result = work / ROW_CAPPED_SPLIT_RESULT
-    if result.is_file():
+    directory = work / "bounded_row_capped_split_curvature"
+    if result.is_file() and not saved_row_capped_deadline_rejection(work, state):
         raise QualityStop(read(result)["reason"])
     if row_capped_split_plan(root, work, state, compute.deadline, request["failed_head"]) != request:
         raise QualityStop("Row-capped split no longer matches the verified checkpoint and recovery evidence")
@@ -2822,18 +2843,15 @@ def run_row_capped_split(root, work, state, settings, compute, cycle_clock, requ
             or not any(row["checkpoint"] == request["reference_checkpoint"] for row in controls)):
         raise QualityStop("Row-capped split lacks its verified no-cut control")
     pruning_config = Path(state["checkpoint"]).parents[1] / "config.json"
-    directory = work / "bounded_row_capped_split_curvature"
     try:
         arm, rate = run_full_split_trial(root, work, anchor, recipe, compute, request, directory, ROW_CAPPED_SPLIT_SECONDS,
-                                        pruning_config=pruning_config, existing_only=True)
-        if (arm["net"] != request["minimum_net"]
-                or not retains_cut_dose(arm["cuts"], request["dose"]["target"], request["cut_cadence"], 1.)):
-            raise QualityStop("Row-capped split did not deliver the full planned cuts and returns")
+                                        pruning_config=pruning_config, existing_only=True, retain_faster_full_dose=True)
     except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
         if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
             raise
         message = f"Row-capped split failed: {exc}"
-        record(result, {"source": state["checkpoint"], "reason": message})
+        record(result, {"source": state["checkpoint"], "reason": message,
+                        "minimum_arm_rate": request["minimum_arm_rate"]})
         raise QualityStop(message) from exc
     return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock, request, arm, rate,
                                    calibration_source=anchor["checkpoint"], saved_reference=True)

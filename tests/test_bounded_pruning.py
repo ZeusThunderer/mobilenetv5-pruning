@@ -945,6 +945,64 @@ def test_full_dose_reanchor_requires_a_better_verified_fixed_mask_window(policy,
     assert policy.recovered_anchor_plan(root, work, state, deadline, reason, now=now) is None
 
 
+def test_full_split_can_keep_a_faster_full_dose_below_deadline_pace(policy, tmp_path, monkeypatch):
+    now = time.time()
+    state = {"live_weights": 127425930}
+    recipe = {"prunable_weights": 295889472}
+    request = {"minimum_net": 1375500, "minimum_arm_rate": 2.82e6, "cut_cadence": 15,
+               "dose": {"target": 131000, "budget": .0084835303347286}}
+    compute = SimpleNamespace(deadline=now + 34 * 3600, checkpoint=lambda: 34 * 3600)
+    directory = tmp_path / "branch"
+    directory.mkdir()
+    policy.record(directory / "phase_clock.json", {"wall_start": now})
+    arm = {"checkpoint": "candidate", "net": 1375500, "finished_at": now + 1550,
+           "cuts": [{"pos_n": 131000} for _ in range(15)]}
+    monkeypatch.setattr(policy, "cut_arm", lambda *a, **k: arm)
+    matches = []
+
+    def qualify(*args, existing_only):
+        assert existing_only
+        matches.append(args[-2])
+        return True
+
+    monkeypatch.setattr(policy, "qualify", qualify)
+    args = (tmp_path, tmp_path, state, recipe, compute, request, directory, 1800)
+    options = {"frozen_pack": {"pack": "signed pack"}, "existing_only": True}
+    with pytest.raises(policy.QualityStop, match="throughput"):
+        policy.run_full_split_trial(*args, **options)
+    assert matches == []
+    result, rate = policy.run_full_split_trial(*args, **options, retain_faster_full_dose=True)
+    assert result is arm and rate == pytest.approx(1375500 * 3600 / 1550)
+    assert matches == [arm]
+    monkeypatch.setattr(policy, "qualify", lambda *a, **k: False)
+    with pytest.raises(policy.QualityStop, match="matched holdout"):
+        policy.run_full_split_trial(*args, **options, retain_faster_full_dose=True)
+    arm["net"] -= 1
+    with pytest.raises(policy.QualityStop, match="throughput"):
+        policy.run_full_split_trial(*args, **options, retain_faster_full_dose=True)
+    arm["net"] += 1
+    arm["finished_at"] = now + 1800
+    with pytest.raises(policy.QualityStop, match="throughput"):
+        policy.run_full_split_trial(*args, **options, retain_faster_full_dose=True)
+
+
+def test_row_cap_pace_recheck_requires_complete_same_source_legacy_receipt(policy, tmp_path):
+    directory = tmp_path / "bounded_row_capped_split_curvature"
+    directory.mkdir()
+    state = {"checkpoint": "our parent"}
+    receipt = {"source": state["checkpoint"], "reason": policy.ROW_CAPPED_DEADLINE_REJECTION}
+    path = tmp_path / policy.ROW_CAPPED_SPLIT_RESULT
+    policy.record(path, receipt)
+    policy.record(tmp_path / policy.ROW_CAPPED_SPLIT_PLAN, {"source": state["checkpoint"]})
+    assert not policy.saved_row_capped_deadline_rejection(tmp_path, state)
+    for name in ("arm.json", "calibration.json", "calibration.pt"):
+        (directory / name).touch()
+    assert policy.saved_row_capped_deadline_rejection(tmp_path, state)
+    assert not policy.saved_row_capped_deadline_rejection(tmp_path, {"checkpoint": "another parent"})
+    policy.record(path, {**receipt, "minimum_arm_rate": 2.82e6})
+    assert not policy.saved_row_capped_deadline_rejection(tmp_path, state)
+
+
 def test_wrong_anchor_calibration_can_retry_only_before_any_training_or_cut(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"
