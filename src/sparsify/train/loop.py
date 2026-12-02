@@ -57,6 +57,17 @@ def _label_smoothing_switch(train_cfg) -> tuple[int, float] | None:
     return step, float(value)
 
 
+def freeze_encoder(model):
+    head = getattr(model, "classifier", None)
+    if not isinstance(head, torch.nn.Module):
+        raise TypeError("Classifier-only recovery requires a classifier module")
+    head_parameters = {id(parameter) for parameter in head.parameters()}
+    if not head_parameters:
+        raise ValueError("Classifier-only recovery requires trainable classifier parameters")
+    for parameter in model.parameters():
+        parameter.requires_grad_(id(parameter) in head_parameters)
+
+
 def configure_training(state):
     train_cfg = state.cfg.train
     state.precision = getattr(train_cfg, "precision", "bf16")
@@ -82,6 +93,13 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
         raise ValueError("Effective training batch exceeds the size of the dataset")
     smoothing = cfg.aug.smoothing
     smoothing_switch = _label_smoothing_switch(cfg.train)
+    classifier_step = getattr(cfg.train, "head_only_after", None)
+    if classifier_step is not None and (
+        type(classifier_step) is not int or classifier_step < 0 or cfg.optim.schedule != "classifier_recovery"
+        or classifier_step != getattr(cfg.optim, "classifier_start_step", None)
+        or getattr(cfg.train, "head_only", False) or state.pruner is not None or state.defroster is not None
+    ):
+        raise ValueError("Delayed classifier-only recovery requires a fixed mask and a matched LR switch")
     clip = cfg.optim.clip_grad
     clip_before_collect = getattr(cfg.optim, "clip_grad_before_collect", False)
     if type(clip_before_collect) is not bool:
@@ -115,6 +133,13 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                 if len(microbatches) != accumulation:
                     raise RuntimeError("Training loader ended before the effective batch was complete")
                 wait_acc += time.time() - t_wait
+                if classifier_step is not None and state.step >= classifier_step:
+                    freeze_encoder(state.model)
+                    if getattr(cfg.model, "compile", False):
+                        state.fwd = torch.compile(state.model)
+                    if logger is not None:
+                        logger.log(state.step, "classifier_recovery", configured_step=classifier_step)
+                    classifier_step = None
                 if smoothing_switch is not None and state.step >= smoothing_switch[0]:
                     switch_step, smoothing = smoothing_switch
                     mixup = getattr(state.gpu_train, "mix", None)

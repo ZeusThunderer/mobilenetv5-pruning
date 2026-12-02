@@ -10,7 +10,7 @@ from ..pruning.collector import GradientsCollector
 from ..pruning.defroster import Defroster
 from ..pruning.halt import HaltWeights
 from ..pruning.pruner import SignedPruner
-from .loop import configure_training
+from .loop import configure_training, freeze_encoder
 
 
 def aug_cfg(cfg) -> AugCfg:
@@ -20,6 +20,14 @@ def aug_cfg(cfg) -> AugCfg:
 
 
 def lr_lambda(o):
+    if o.schedule == "classifier_recovery":
+        switch = getattr(o, "classifier_start_step", None)
+        head_lr = getattr(o, "classifier_lr", None)
+        if (type(switch) is not int or switch < 0 or type(head_lr) not in (int, float)
+                or not math.isfinite(head_lr) or head_lr <= 0 or not math.isfinite(o.lr) or o.lr <= 0):
+            raise ValueError("Classifier recovery requires a step and two positive learning rates")
+        return lambda step: head_lr / o.lr if step >= switch else 1.0
+
     if o.schedule == "step_recovery":
         switch = o.recovery_switch_step
         low = o.recovery_lr
@@ -65,7 +73,7 @@ def apply_hparams(state) -> None:
     ld = getattr(o, "layer_decay", 1.0)
     depths = list(dict.fromkeys(g["name"].split("/", 1)[1] for g in opt.param_groups))
     f = lr_lambda(o)
-    if o.schedule in ("linear_recovery", "step_recovery") and (
+    if o.schedule in ("linear_recovery", "step_recovery", "classifier_recovery") and (
         sch.last_epoch != state.step
         or (o.schedule == "linear_recovery" and state.step < o.recovery_start_step)
     ):
@@ -124,14 +132,9 @@ def build_state(cfg, model: torch.nn.Module | None = None, num_classes: int = 10
     if type(head_only) is not bool:
         raise ValueError("train.head_only must be boolean")
     if head_only:
-        head = getattr(model, "classifier", None)
-        if p.enabled or d.enabled or not isinstance(head, torch.nn.Module):
-            raise ValueError("Classifier-only recovery requires a fixed mask and a classifier module")
-        head_parameters = {id(parameter) for parameter in head.parameters()}
-        if not head_parameters:
-            raise ValueError("Classifier-only recovery requires trainable classifier parameters")
-        for parameter in model.parameters():
-            parameter.requires_grad_(id(parameter) in head_parameters)
+        if p.enabled or d.enabled:
+            raise ValueError("Classifier-only recovery requires a fixed mask")
+        freeze_encoder(model)
     return configure_training(SimpleNamespace(
         cfg=cfg, device=dev, model=model,
         fwd=torch.compile(model) if getattr(cfg.model, "compile", False) else model,

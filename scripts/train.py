@@ -193,9 +193,11 @@ def main() -> None:
             raise ValueError("Label smoothing switch changed on resume")
         if previous_train.get("head_only", False) != getattr(cfg.train, "head_only", False):
             raise ValueError("Classifier-only recovery changed on resume")
+        if previous_train.get("head_only_after") != getattr(cfg.train, "head_only_after", None):
+            raise ValueError("Delayed classifier-only recovery changed on resume")
         if previous_train.get("bounded_minimum_net") != getattr(cfg.train, "bounded_minimum_net", None):
             raise ValueError("Bounded minimum net removals changed on resume")
-        for field in ("recovery_switch_step", "recovery_lr"):
+        for field in ("recovery_switch_step", "recovery_lr", "classifier_start_step", "classifier_lr"):
             if previous_config["optim"].get(field) != getattr(cfg.optim, field, None):
                 raise ValueError("Recovery LR phase changed on resume")
         clipped_collection = getattr(cfg.optim, "clip_grad_before_collect", False)

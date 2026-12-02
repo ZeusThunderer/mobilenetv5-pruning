@@ -45,7 +45,7 @@ from pruning_deadline import (
     recent,
     rollout_progress,
 )
-from pruning_pilot import complete_checkpoint, holdout
+from pruning_pilot import complete_checkpoint, holdout, recovered
 from pruning_profile_study import matched_window
 
 from sparsify.pruning.curvature_selection import budget_with_carry
@@ -113,6 +113,8 @@ TRIMMED_REFRESH_PLAN = "bounded_trimmed_refresh.json"
 TRIMMED_REFRESH_RESULT = "bounded_trimmed_refresh_result.json"
 TRIMMED_HEAD_PLAN = "bounded_trimmed_head_recovery.json"
 TRIMMED_HEAD_RESULT = "bounded_trimmed_head_recovery_result.json"
+TRIMMED_EARLY_HEAD_PLAN = "bounded_trimmed_early_head.json"
+TRIMMED_EARLY_HEAD_RESULT = "bounded_trimmed_early_head_result.json"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -2615,12 +2617,12 @@ def trimmed_refresh_plan(root, work, state, deadline, reason, *, now=None, allow
             "smoothing": prior["smoothing"], "parent_cut_step": prior["start"]}
 
 
-def trimmed_head_recovery_plan(root, work, state, deadline, reason, *, now=None):
+def trimmed_head_recovery_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
     """Try a faster supervised classifier update when full-model recovery misses only paired loss."""
     now = time.time() if now is None else now
     if (reason not in {"Trimmed refresh failed: matched holdout", "Trimmed refresh failed: Trimmed refresh failed matched holdout"}
             or deadline is None or deadline - now < SWITCHED_CE_TAIL_SECONDS + CHECKPOINT_GRACE_SECONDS
-            or (work / TRIMMED_HEAD_RESULT).is_file() or (work / "accepted.json").is_file()):
+            or ((work / TRIMMED_HEAD_RESULT).is_file() and not allow_completed) or (work / "accepted.json").is_file()):
         return None
     terminal, previous = read(work / TRIMMED_REFRESH_RESULT), read(work / TRIMMED_REFRESH_PLAN)
     if (terminal["source"], terminal["reason"]) != (state["checkpoint"], reason):
@@ -2648,13 +2650,49 @@ def trimmed_head_recovery_plan(root, work, state, deadline, reason, *, now=None)
             "parent_cut_step": previous["parent_cut_step"]}
 
 
-def run_trimmed_recovery_pair(root, work, state, settings, compute, cycle_clock, plan, *, head_only=False):
-    if head_only:
-        path, result = work / TRIMMED_HEAD_PLAN, work / TRIMMED_HEAD_RESULT
-        propose, name, label = trimmed_head_recovery_plan, "head_recovery", "Classifier-only recovery"
-    else:
-        path, result = work / TRIMMED_REFRESH_PLAN, work / TRIMMED_REFRESH_RESULT
-        propose, name, label = trimmed_refresh_plan, "refresh", "Trimmed refresh"
+def trimmed_early_head_plan(root, work, state, deadline, reason, *, now=None):
+    """Use fast head recovery from the earlier checkpoint pair that still matched loss."""
+    now = time.time() if now is None else now
+    if (reason != "Classifier-only recovery failed: matched holdout" or deadline is None
+            or deadline - now < SWITCHED_CE_TAIL_SECONDS + CHECKPOINT_GRACE_SECONDS
+            or (work / TRIMMED_EARLY_HEAD_RESULT).is_file() or (work / "accepted.json").is_file()):
+        return None
+    failure, last = read(work / TRIMMED_HEAD_RESULT), read(work / TRIMMED_HEAD_PLAN)
+    if (failure["source"], failure["reason"]) != (state["checkpoint"], reason):
+        return None
+    head = trimmed_head_recovery_plan(root, work, state, deadline, last["failed_match"],
+                                      now=last["admitted_at"], allow_completed=True)
+    if head is None or any(last[key] != value for key, value in head.items()):
+        return None
+    base = read(work / TRIMMED_CE_SPLIT_PLAN)
+    original = read(work / TRIMMED_STABILIZATION_PLAN)
+    cut_path, control_path = Path(original["checkpoint"]), Path(base["reference_checkpoint"])
+    cut_run, control_run = cut_path.parents[1], control_path.parents[1]
+    start, switch = original["start"], original["control_start"]
+    if (switch != start + RECOVERY_INTERVAL or complete_checkpoint(cut_run, start) != cut_path
+            or complete_checkpoint(control_run, switch) != control_path or original["minimum_net"] != head["minimum_net"]):
+        return None
+    bridge_run = root / f"{cut_run.name}_tail_{original['end']}"
+    bridge, control = holdout(bridge_run).get(switch), holdout(control_run).get(switch)
+    settings = read(work / "bounded_settings.json")
+    if not bridge or not control or not recovered(bridge, control) or bridge["top1"] < settings["min_top1"]:
+        return None
+    return {"source": state["checkpoint"], "failed_match": reason, "candidate": str(cut_path), "control": str(control_path),
+            "start": start, "control_start": switch, "end": switch + 3 * RECOVERY_INTERVAL,
+            "minimum_net": original["minimum_net"], "allowance": SWITCHED_CE_TAIL_SECONDS, "smoothing": 0.,
+            "learning_rate": head["learning_rate"], "bridge_lr": settings["extension_lr"], "parent_cut_step": start}
+
+
+def run_trimmed_recovery_pair(root, work, state, settings, compute, cycle_clock, plan, *, variant="refresh"):
+    routes = {
+        "refresh": (TRIMMED_REFRESH_PLAN, TRIMMED_REFRESH_RESULT, trimmed_refresh_plan, "refresh", "Trimmed refresh"),
+        "head": (TRIMMED_HEAD_PLAN, TRIMMED_HEAD_RESULT, trimmed_head_recovery_plan, "head_recovery", "Classifier-only recovery"),
+        "early_head": (TRIMMED_EARLY_HEAD_PLAN, TRIMMED_EARLY_HEAD_RESULT, trimmed_early_head_plan,
+                       "early_head", "Early classifier-only recovery"),
+    }
+    plan_name, result_name, propose, name, label = routes[variant]
+    path, result = work / plan_name, work / result_name
+    head_only = variant != "refresh"
     if result.is_file():
         raise QualityStop(read(result)["reason"])
     now = plan.get("admitted_at", time.time())
@@ -2674,23 +2712,32 @@ def run_trimmed_recovery_pair(root, work, state, settings, compute, cycle_clock,
 
     start, end = plan["start"], plan["end"]
 
-    def advance(source):
+    def advance(source, start, *, classifier_switch=None):
         parent = Path(source)
         run = parent.parents[1]
-        options = {"timeout": time_left, "eval_relative": True, "label_smoothing": plan["smoothing"], "head_only": head_only}
+        options = {"timeout": time_left, "eval_relative": True, "label_smoothing": plan["smoothing"],
+                   "head_only": head_only and classifier_switch is None}
+        lr = plan.get("learning_rate", settings["extension_lr"])
+        if classifier_switch is not None:
+            options["head_only_after"] = classifier_switch, lr
+            lr = plan["bridge_lr"]
         checkpoint = train(f"{run.name}_{name}_{end}", root, parent, None, start, end - start,
-                           lr=plan.get("learning_rate", settings["extension_lr"]),
-                           before_launch=lambda: check_launch(root, compute, 0), training_options=options)
+                           lr=lr, before_launch=lambda: check_launch(root, compute, 0), training_options=options)
         if not same_checkpoint_masks(parent, checkpoint):
             raise QualityStop("Fixed mask changed")
+        if classifier_switch is not None:
+            events = complete_metric_lines((checkpoint.parents[1] / "metrics.jsonl").read_bytes())
+            switched = next((row for _, row in events if row["kind"] == "classifier_recovery"), {})
+            if (switched.get("step"), switched.get("configured_step")) != (classifier_switch, classifier_switch):
+                raise QualityStop("Classifier recovery did not switch at its planned step")
         return checkpoint, holdout(checkpoint.parents[1])
 
     try:
-        candidate, scores = advance(plan["candidate"])
+        candidate, scores = advance(plan["candidate"], start, classifier_switch=plan.get("control_start"))
         if (state["live_weights"] - round(settings["prunable_weights"] / compression(candidate.parents[1], end)) != plan["minimum_net"]
                 or not recovery_window_passes(scores, end, settings["max_loss"], settings["min_top1"])):
             raise QualityStop("absolute recovery or net count")
-        control, reference = advance(plan["control"])
+        control, reference = advance(plan["control"], plan.get("control_start", start))
         passed, window = matched_window(scores, reference, end)
         record(work / f"{candidate.parents[1].name}_pair.json", {"candidate": str(candidate), "control": str(control),
                                                                "window": window, "passed": passed})
@@ -2708,7 +2755,10 @@ def run_trimmed_recovery_pair(root, work, state, settings, compute, cycle_clock,
     base = read(work / TRIMMED_CE_SPLIT_PLAN)
     original = read(work / "bounded_split_trimmed_ce_curvature/arm.json")
     prior = read(work / TRIMMED_STABILIZATION_PLAN)
-    elapsed = (Path(plan["control"]) / "meta.json").stat().st_mtime - prior["admitted_at"]
+    if variant == "early_head":
+        elapsed = plan["admitted_at"] - prior["admitted_at"]
+    else:
+        elapsed = (Path(plan["control"]) / "meta.json").stat().st_mtime - prior["admitted_at"]
     rate = plan["minimum_net"] * 3600 / (prior["initial_seconds"] + base["calibration_seconds"] + elapsed + used)
     recovery = {"attempt": original["recovery"]["attempt"], "status": "passed", "step": end,
                 "steps": end - start, "checkpoint": str(candidate), "smoothing": plan["smoothing"], "head_only": head_only,
@@ -2734,9 +2784,12 @@ def run_post_stop_split(root, work, state, settings, compute, cycle_clock, reque
     if (request["source"], request["cycle"], request["deadline"], request["original_stop"]) != (
             state["checkpoint"], state["cycle"] + 1, compute.deadline, original_stop):
         raise ValueError("Terminal split request differs from the accepted cursor or stopped comparison")
+    early_head = work / TRIMMED_EARLY_HEAD_PLAN
+    if early_head.is_file():
+        return run_trimmed_recovery_pair(root, work, state, settings, compute, cycle_clock, read(early_head), variant="early_head")
     head = work / TRIMMED_HEAD_PLAN
     if head.is_file():
-        return run_trimmed_recovery_pair(root, work, state, settings, compute, cycle_clock, read(head), head_only=True)
+        return run_trimmed_recovery_pair(root, work, state, settings, compute, cycle_clock, read(head), variant="head")
     refresh = work / TRIMMED_REFRESH_PLAN
     if refresh.is_file():
         return run_trimmed_recovery_pair(root, work, state, settings, compute, cycle_clock, read(refresh))

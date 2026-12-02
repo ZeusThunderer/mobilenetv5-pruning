@@ -449,6 +449,7 @@ def ensure_training(
     label_smoothing: float | None = None,
     label_smoothing_switch: dict | None = None,
     head_only: bool = False,
+    head_only_after: tuple[int, float] | None = None,
     bounded_minimum_net: int | None = None,
     timeout: Callable[[], float] | None = None,
     before_launch: Callable[[], None] | None = None,
@@ -487,6 +488,16 @@ def ensure_training(
         raise ValueError("Classifier-only recovery requires an unchanged mask")
     if head_only:
         options["train.head_only"] = True
+    if head_only_after is not None:
+        if (head_only or moving_budget is not None or selection is not None or attenuation or lr is None
+                or step_lr is not None or recovery_schedule is not None):
+            raise ValueError("Delayed classifier recovery requires an unmodified mask and an exclusive LR schedule")
+        step, head_lr = head_only_after
+        if (type(step) is not int or not end - steps < step < end or type(head_lr) not in (int, float)
+                or not math.isfinite(head_lr) or head_lr <= 0):
+            raise ValueError("Invalid classifier recovery transition")
+        options.update({"train.head_only_after": step, "optim.schedule": "classifier_recovery",
+                        "optim.classifier_start_step": step, "optim.classifier_lr": head_lr})
     if bounded_minimum_net is not None:
         if (type(bounded_minimum_net) is not int or bounded_minimum_net <= 0 or bounded_cut is None
                 or moving_budget is None or moving_negative_budget):
@@ -645,6 +656,7 @@ def ensure_training(
                 "train.recovery": None,
                 "train.label_smoothing_switch": None,
                 "train.head_only": None,
+                "train.head_only_after": None,
                 "train.bounded_minimum_net": None,
                 "prune.max_rms_wdw": None,
                 "prune.rms_backfill_cap": None,
