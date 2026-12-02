@@ -191,6 +191,8 @@ ALLOCATION_ENDPOINT_PLAN = "bounded_continuous_ce_allocation_endpoint.json"
 ALLOCATION_ENDPOINT_RESULT = "bounded_continuous_ce_allocation_endpoint_result.json"
 ALLOCATION_TAIL_PLAN = "bounded_continuous_ce_allocation_tail.json"
 ALLOCATION_TAIL_RESULT = "bounded_continuous_ce_allocation_tail_result.json"
+SMOOTHED_ALLOCATION_PLAN = "bounded_smoothed_allocation.json"
+SMOOTHED_ALLOCATION_RESULT = "bounded_smoothed_allocation_result.json"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -4537,6 +4539,55 @@ def run_allocation_tail(root, work, state, settings, compute, cycle_clock, reque
                                    extension_from=request["tail_start"], saved_reference=True)
 
 
+def smoothed_allocation_plan(root, work, state, settings, deadline):
+    """Keep the verified count policy while retesting the parent's qualified smoothing schedule."""
+    probe = work / "bounded_smoothed_allocation_probe"
+    result = work / ALLOCATION_ENDPOINT_RESULT
+    if not result.is_file():
+        result = work / ALLOCATION_RISK_RESULT
+    if (not result.is_file() or not (probe / "complete.json").is_file() or (work / "accepted.json").is_file()
+            or allocation_tail_plan(root, work, state, settings, deadline) is not None):
+        return None
+    failure, prior = read(result), read(work / ALLOCATION_RISK_PLAN)
+    previous = state["deadline_policy"]
+    anneal = previous.get("recovery_smoothing_switch") or {}
+    smoothing = previous.get("bounded_label_smoothing", 0.)
+    if ((failure["reason"], failure["source"], failure["dose"])
+            != ("Continuous CE trial failed: matched holdout", state["checkpoint"], prior["dose"])
+            or prior != allocation_risk_plan(root, work, state, settings, deadline, observed_cuts=prior["allocation_cuts"])
+            or not 0 < smoothing < 1 or anneal.get("value") != 0. or settings.get("bounded_label_smoothing") != smoothing):
+        return None
+    completion, tiers = read(probe / "complete.json"), read(probe / "tiers.json")
+    if (completion["source"], completion["deadline"], completion["count"]) != (state["checkpoint"], deadline, len(tiers)):
+        return None
+    dose, floor = prior["dose"], prior["pool_tier"]["noise_floor"]
+    known_caps = (dose["risk_cap"], *prior["risk_backfill_caps"])
+    candidates = [row for row in tiers if row["noise_floor"] == floor and row["count"] == row["target"] == dose["target"]
+                  and row["risk_cap"] in known_caps and row["budget"] == dose["budget"]
+                  and 0 < row["exact_minimum"] <= row["signed_spend"] <= row["budget"]
+                  and 0 <= row["activation_energy"] < math.inf]
+    if not candidates:
+        return None
+    tier = min(candidates, key=lambda row: (row["risk_cap"], row["activation_energy"]))
+    pack = Path(tier["pack"])
+    if pack.parent != probe or not pack.is_file() or not pack.with_suffix(".json").is_file():
+        return None
+    receipt = read(pack.with_suffix(".json"))
+    if ((receipt["source"], receipt["target"], receipt["budget"], receipt["risk_cap"], receipt["sha256"])
+            != (state["checkpoint"], dose["target"], dose["budget"], tier["risk_cap"], tier["sha256"])
+            or receipt["label_smoothing"] != smoothing or not receipt.get("activation_residual")
+            or receipt["initial_cut"]["noise_floor"] != floor or receipt["initial_cut"]["pos_n"] != dose["target"]):
+        return None
+    with pack.open("rb") as payload:
+        if hashlib.file_digest(payload, "sha256").hexdigest() != tier["sha256"]:
+            return None
+    caps = [value for value in known_caps if value > tier["risk_cap"]]
+    saved = work / ALLOCATION_ENDPOINT_PLAN
+    comparison_rate = read(saved).get("saved_candidate_rate", 0.) if saved.is_file() else 0.
+    return {**prior, "dose": {**dose, "risk_cap": tier["risk_cap"]}, "pool_tier": tier, "risk_backfill_caps": caps,
+            "smoothing": smoothing, "smoothing_switch": anneal, "plain_ce_candidate_rate": comparison_rate}
+
+
 def row_live_activation_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
     now = time.time() if now is None else now
     result = work / ROW_ACTIVATION_SPLIT_RESULT
@@ -4837,34 +4888,22 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
                    recent(root, state["cycle"]), {"cycle": cycle, "wall_start": state["accepted_at"]}, arm, policy)
 
 
-def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, request, *, pool_expansion=False,
-                            panel_backfill=False, signed_allocation=False, allocation_risk=False, saved_endpoint=False):
-    result_name, branch = CONTINUOUS_CE_RESULT, "bounded_continuous_ce"
-    if pool_expansion:
-        result_name, branch = SCORE_POOL_RESULT, "bounded_continuous_ce_score_pool"
-    if panel_backfill:
-        result_name, branch = SCORE_PANEL_RESULT, "bounded_continuous_ce_score_panels"
-    if signed_allocation:
-        result_name, branch = SIGNED_ALLOCATION_RESULT, "bounded_continuous_ce_signed_allocation_exact"
-    if allocation_risk:
-        result_name, branch = ALLOCATION_RISK_RESULT, "bounded_continuous_ce_allocation_risk"
-    if saved_endpoint:
-        result_name = ALLOCATION_ENDPOINT_RESULT
+def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, request, *, variant="continuous"):
+    result_name, branch, verify, observed = {
+        "continuous": (CONTINUOUS_CE_RESULT, "bounded_continuous_ce", continuous_ce_plan, "observed_cuts"),
+        "pool": (SCORE_POOL_RESULT, "bounded_continuous_ce_score_pool", score_pool_plan, None),
+        "panels": (SCORE_PANEL_RESULT, "bounded_continuous_ce_score_panels", score_panel_plan, "score_pool_cuts"),
+        "allocation": (SIGNED_ALLOCATION_RESULT, "bounded_continuous_ce_signed_allocation_exact", signed_allocation_plan, None),
+        "risk": (ALLOCATION_RISK_RESULT, "bounded_continuous_ce_allocation_risk", allocation_risk_plan, "allocation_cuts"),
+        "saved": (ALLOCATION_ENDPOINT_RESULT, "bounded_continuous_ce_allocation_risk", allocation_endpoint_plan, None),
+        "smoothed": (SMOOTHED_ALLOCATION_RESULT, "bounded_smoothed_allocation", smoothed_allocation_plan, None),
+    }[variant]
+    allocation_risk = variant in {"risk", "saved", "smoothed"}
     result = work / result_name
     if result.is_file():
         raise QualityStop(read(result)["reason"])
-    if saved_endpoint:
-        expected = allocation_endpoint_plan(root, work, state, settings, compute.deadline)
-    elif allocation_risk:
-        expected = allocation_risk_plan(root, work, state, settings, compute.deadline, observed_cuts=request["allocation_cuts"])
-    elif signed_allocation:
-        expected = signed_allocation_plan(root, work, state, settings, compute.deadline)
-    elif panel_backfill:
-        expected = score_panel_plan(root, work, state, settings, compute.deadline, observed_cuts=request["score_pool_cuts"])
-    elif pool_expansion:
-        expected = score_pool_plan(root, work, state, settings, compute.deadline)
-    else:
-        expected = continuous_ce_plan(root, work, state, settings, compute.deadline, observed_cuts=request["observed_cuts"])
+    evidence = {"observed_cuts": request[observed]} if observed else {}
+    expected = verify(root, work, state, settings, compute.deadline, **evidence)
     if expected != request:
         raise QualityStop("Continuous CE trial no longer matches the original signed shortfall")
     directory = work / branch
@@ -4884,23 +4923,25 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
     recipe = {**settings, "cut_cadence": request["cut_cadence"], "defrost_ratio": request["defrost_ratio"],
               "bounded_label_smoothing": 0., "bounded_minimum_net": request["minimum_net"]}
     recipe.pop("recovery_smoothing_switch", None)
-    if signed_allocation or allocation_risk:
+    if variant == "allocation" or allocation_risk:
         recipe.update(first_cut_only_spend_margin=False, live_activation_residual=True)
+    if variant == "smoothed":
+        recipe.update(bounded_label_smoothing=request["smoothing"], recovery_smoothing_switch=request["smoothing_switch"])
     dose = request["dose"]
-    expanded = {**dose, "budget": request["expanded_budget"]}
-    pack_options = {"block": True, "curvature": True, "label_smoothing": 0.,
+    pack_options = {"block": True, "curvature": True, "label_smoothing": recipe["bounded_label_smoothing"],
                     "pruning_config": Path(state["checkpoint"]).parents[1] / "config.json",
                     "row_cut_fraction": settings["row_cut_fraction"],
                     "first_row_cut_fraction_max": settings["row_cut_fraction_max"], "activation_residual": True,
                     "emphasize_signed_strength": settings.get("emphasize_signed_strength", False),
                     "minimize_signed_spend": True, "signed_spend_margin": settings["signed_spend_margin"]}
     try:
-        if pool_expansion or panel_backfill or signed_allocation or allocation_risk:
+        if variant != "continuous":
             frozen = Path(request["pool_tier"]["pack"])
             pack = prepare_pack(root, frozen.parent, state["checkpoint"], dose, compute, time_left,
                                 filename=frozen.name, **pack_options)
             first = read(Path(pack["pack"]).with_suffix(".json"))["initial_cut"]
         else:
+            expanded = {**dose, "budget": request["expanded_budget"]}
             primary, alternative = directory / "original_budget", directory / "expanded_budget"
             primary.mkdir(exist_ok=True)
             try:
@@ -4921,9 +4962,9 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
                                                      "first_cut": first, "pack_sha256": pack["sha256"]})
         cut = {**pack, "method": "curvature", "budget_carry": True,
                "row_cut_fraction_max": settings["row_cut_fraction_max"]}
-        if panel_backfill:
+        if variant == "panels":
             cut["live_panel_floor"] = request["live_panel_floor"]
-        if allocation_risk:
+        if allocation_risk and request["risk_backfill_caps"]:
             cut["risk_backfill_caps"] = request["risk_backfill_caps"]
         for key in ("carry_multiplier", "first_cut_only_spend_margin", "refresh_reconstruction",
                     "limit_compensation", "project_compensation",
@@ -4935,10 +4976,12 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         elapsed = arm["finished_at"] - start["wall_start"] + request.get("calibration_seconds", 0.)
         rate = arm["net"] * 3600 / elapsed if elapsed > 0 else 0.
         prior_rate = state["deadline_policy"].get("post_stop_split", {}).get("candidate_rate", 0.)
-        if saved_endpoint:
+        if variant == "saved":
             prior_rate = 0.
             if (arm["checkpoint"], rate) != (request["saved_endpoint"], request["saved_candidate_rate"]):
                 raise QualityStop("saved endpoint differs from the verified full-dose branch")
+        if variant == "smoothed" and request["plain_ce_candidate_rate"]:
+            prior_rate = min(prior_rate, request["plain_ce_candidate_rate"])
         if (not arm["checkpoint"] or arm["net"] < request["minimum_net"]
                 or not retains_cut_dose(arm["cuts"], dose["target"], request["cut_cadence"], .98 if allocation_risk else 1.)
                 or not 0 < rate < math.inf or rate < prior_rate):
@@ -4948,7 +4991,8 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
     except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
         if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
             raise
-        message = f"Continuous CE trial failed: {exc}"
+        description = "Smoothed allocation trial" if variant == "smoothed" else "Continuous CE trial"
+        message = f"{description} failed: {exc}"
         record(result, {"source": state["checkpoint"], "reason": message, "dose": dose})
         raise QualityStop(message) from exc
     return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock,
@@ -4982,25 +5026,13 @@ def run_cycle(root, work, state, settings, compute):
     allocation_tail = work / ALLOCATION_TAIL_PLAN
     if allocation_tail.is_file():
         return run_allocation_tail(root, work, state, settings, compute, clock, read(allocation_tail))
-    allocation_endpoint = work / ALLOCATION_ENDPOINT_PLAN
-    if allocation_endpoint.is_file():
-        return run_continuous_ce_trial(root, work, state, settings, compute, clock, read(allocation_endpoint),
-                                       allocation_risk=True, saved_endpoint=True)
-    allocation_risk = work / ALLOCATION_RISK_PLAN
-    if allocation_risk.is_file():
-        return run_continuous_ce_trial(root, work, state, settings, compute, clock, read(allocation_risk), allocation_risk=True)
-    allocation_plan = work / SIGNED_ALLOCATION_PLAN
-    if allocation_plan.is_file():
-        return run_continuous_ce_trial(root, work, state, settings, compute, clock, read(allocation_plan), signed_allocation=True)
-    panel_plan = work / SCORE_PANEL_PLAN
-    if panel_plan.is_file():
-        return run_continuous_ce_trial(root, work, state, settings, compute, clock, read(panel_plan), panel_backfill=True)
-    pool_plan = work / SCORE_POOL_PLAN
-    if pool_plan.is_file():
-        return run_continuous_ce_trial(root, work, state, settings, compute, clock, read(pool_plan), pool_expansion=True)
-    continuous_ce = work / CONTINUOUS_CE_PLAN
-    if continuous_ce.is_file():
-        return run_continuous_ce_trial(root, work, state, settings, compute, clock, read(continuous_ce))
+    allocation_trials = ((SMOOTHED_ALLOCATION_PLAN, "smoothed"), (ALLOCATION_ENDPOINT_PLAN, "saved"),
+                         (ALLOCATION_RISK_PLAN, "risk"), (SIGNED_ALLOCATION_PLAN, "allocation"),
+                         (SCORE_PANEL_PLAN, "panels"), (SCORE_POOL_PLAN, "pool"), (CONTINUOUS_CE_PLAN, "continuous"))
+    for filename, variant in allocation_trials:
+        path = work / filename
+        if path.is_file():
+            return run_continuous_ce_trial(root, work, state, settings, compute, clock, read(path), variant=variant)
     post_stop = work / POST_STOP_SPLIT_PLAN
     if post_stop.is_file():
         return run_post_stop_split(root, work, state, settings, compute, clock, read(post_stop))

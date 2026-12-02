@@ -165,6 +165,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         SCORE_POOL_RESULT,
         SIGNED_ALLOCATION_PLAN,
         SIGNED_ALLOCATION_RESULT,
+        SMOOTHED_ALLOCATION_PLAN,
+        SMOOTHED_ALLOCATION_RESULT,
         SWITCHED_CE_TAIL,
         TRIMMED_CE_SPLIT_PLAN,
         TRIMMED_EARLY_HEAD_PLAN,
@@ -209,6 +211,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         score_panel_plan,
         score_pool_plan,
         signed_allocation_plan,
+        smoothed_allocation_plan,
         split_dropout_plan,
         split_extension_plan,
         trimmed_ce_split_plan,
@@ -221,6 +224,11 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
     try:
         cycle = cursor["cycle"] + 1
         work = root / f"cycle_{cycle:03d}"
+        smoothed = work / SMOOTHED_ALLOCATION_PLAN
+        if smoothed.is_file() and not (work / SMOOTHED_ALLOCATION_RESULT).is_file():
+            settings = json.loads((work / "bounded_settings.json").read_text())
+            if smoothed_allocation_plan(root, work, cursor, settings, deadline) == json.loads(smoothed.read_text()):
+                return True
         tail = work / ALLOCATION_TAIL_PLAN
         if reason == "Continuous CE trial failed: matched holdout" and not (work / ALLOCATION_TAIL_RESULT).is_file():
             settings = json.loads((work / "bounded_settings.json").read_text())

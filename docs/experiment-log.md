@@ -809,6 +809,13 @@ and paired limits stay in force. The compact schedules also use the
 supported-count reduction rule, so an isolated small cut cannot set the
 fallback dose for an otherwise full run.
 
+If the completed plain-CE arm misses its paired checks and a same-mask
+continuation is ineligible, the controller can retest the C380 smoothing
+schedule with the measured full-count risk policy. It requires a fresh
+opening calibration on the same smoothing objective, carries the same
+per-cut target and signed allowance, and matches the no-cut control to
+the same smoothing change. The original holdout limits apply.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

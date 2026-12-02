@@ -1413,6 +1413,38 @@ def test_saved_allocation_tail_requires_a_close_reproduced_pair_and_same_parent(
     assert policy.allocation_tail_plan(tmp_path, work, state, settings, deadline) is None
 
 
+def test_smoothed_allocation_is_qualified_against_the_frozen_parent_recipe(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_381"
+    probe = work / "bounded_smoothed_allocation_probe"
+    probe.mkdir(parents=True)
+    deadline = time.time() + 36000
+    dose = {"target": 100, "budget": .03, "risk_cap": .001}
+    switch = {"offset": 1000, "value": 0.}
+    state = {"checkpoint": "parent", "deadline_policy": {"bounded_label_smoothing": .1, "recovery_smoothing_switch": switch}}
+    prior = {"dose": dose, "allocation_cuts": 4, "pool_tier": {"noise_floor": 1e-8}, "risk_backfill_caps": [.0011, .00125]}
+    policy.record(work / policy.ALLOCATION_RISK_PLAN, prior)
+    policy.record(work / policy.ALLOCATION_ENDPOINT_RESULT,
+                  {"source": "parent", "dose": dose, "reason": "Continuous CE trial failed: matched holdout"})
+    monkeypatch.setattr(policy, "allocation_risk_plan", lambda *a, **k: prior)
+    monkeypatch.setattr(policy, "allocation_tail_plan", lambda *a: None)
+    pack = probe / "tier_01.pt"
+    pack.write_bytes(b"matched")
+    digest = hashlib.sha256(b"matched").hexdigest()
+    tier = {"pack": str(pack), "count": 100, "target": 100, "signed_spend": .025, "budget": .03, "risk_cap": .001,
+            "exact_minimum": .022, "noise_floor": 1e-8, "activation_energy": 7., "sha256": digest}
+    policy.record(probe / "complete.json", {"source": "parent", "deadline": deadline, "count": 1})
+    policy.record(probe / "tiers.json", [tier])
+    receipt = {"source": "parent", "target": 100, "budget": .03, "risk_cap": .001, "sha256": digest,
+               "label_smoothing": .1, "activation_residual": True, "initial_cut": {"noise_floor": 1e-8, "pos_n": 100}}
+    policy.record(pack.with_suffix(".json"), receipt)
+    settings = {"bounded_label_smoothing": .1}
+    plan = policy.smoothed_allocation_plan(tmp_path, work, state, settings, deadline)
+    assert plan["dose"] == dose and plan["risk_backfill_caps"] == [.0011, .00125]
+    assert plan["smoothing"] == .1 and plan["smoothing_switch"] == switch
+    policy.record(pack.with_suffix(".json"), {**receipt, "label_smoothing": 0.})
+    assert policy.smoothed_allocation_plan(tmp_path, work, state, settings, deadline) is None
+
+
 def test_row_affine_recovery_uses_the_complete_full_dose_and_the_matching_control(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"
