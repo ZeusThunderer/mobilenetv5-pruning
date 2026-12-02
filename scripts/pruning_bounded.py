@@ -757,8 +757,7 @@ def longer_matched_cadence(root, state, required, *, remaining_seconds=0.):
     nominal_net = cadence * (target - round(ratio * target))
     crop = policy.get("bounded_train_img_size") is not None
     observed_fraction = .98 if crop else 1.
-    if (not 0 < rate < 1.10 * required or measured.get("cuts") != cadence
-            or not math.ceil(observed_fraction * nominal_net) <= net <= nominal_net):
+    if not 0 < rate < 1.10 * required or measured.get("cuts") != cadence or net < (98 * nominal_net + 99) // 100:
         return None
     cycle, end = state["cycle"], state["step"]
     run = split.get("run", "")
@@ -799,7 +798,6 @@ def longer_matched_cadence(root, state, required, *, remaining_seconds=0.):
     if ([row["step"] for row in cuts] != list(range(anchor, anchor + cadence * interval, interval))
             or not retains_cut_dose(cuts, target, cadence, observed_fraction)
             or cuts[0]["pos_n"] != target or min(row["pos_n"] for row in cuts) != measured.get("min_count")
-            or sum(row["pos_n"] - round(ratio * row["pos_n"]) for row in cuts) != net
             or any(not 0 < row.get("sec", 0.) < math.inf for row in cuts[1:])):
         return None
     holdouts = {row["step"]: row for row in events if row["kind"] == "holdout"}
@@ -808,6 +806,14 @@ def longer_matched_cadence(root, state, required, *, remaining_seconds=0.):
     intervals = [holdouts[b]["t"] - holdouts[a]["t"] for a, b in pairwise(steps)]
     if not all(0 < seconds < math.inf for seconds in intervals):
         return None
+    scheduled = sum(row["pos_n"] - round(ratio * row["pos_n"]) for row in cuts)
+    if scheduled != net:
+        settings_path = root / "settings.json"
+        if (not settings_path.is_file() or previous["live_weights"] - state["live_weights"] != net
+                or not saved_mask_removals_match(Path(previous["checkpoint"]), Path(state["checkpoint"]),
+                                                 read(settings_path)["prunable_weights"], previous["live_weights"],
+                                                 state["live_weights"], scheduled)):
+            return None
     choices = COMPACT_PLAIN_CE_CADENCES if compact else (LONG_PLAIN_CE_CADENCE,)
     minimum_rate = max(required, 1.10 * rate)
     comparison_seconds = 4700 if compact else MATCHED_SPLIT_DEFROST_SECONDS
@@ -832,7 +838,7 @@ def longer_matched_cadence(root, state, required, *, remaining_seconds=0.):
         extra = (longer - cadence) * (max(row["sec"] for row in cuts[1:]) + 4.)
         projected_seconds = 3600 * net / rate + extra + extra_windows * max(intervals)
         projected_net = longer * (target - round(ratio * target))
-        projected_rate = 3600 * (net * longer / cadence) / projected_seconds
+        projected_rate = 3600 * (min(net, scheduled) * longer / cadence) / projected_seconds
         margin = 1.03 if compact else 1.05
         trial = {"cut_cadence": longer, "same_dose_cadence": True, "minimum_net": (98 * projected_net + 99) // 100,
                  "reference_cycles": [cycle], "projected_seconds": projected_seconds, "gross_fraction": .98 if compact else 1.,

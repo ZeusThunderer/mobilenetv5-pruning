@@ -951,6 +951,9 @@ cadences is projected to reach the deadline rate immediately, it can compare
 the fastest projected option with the incumbent. This requires at least a
 15% measured rate improvement and enough remaining calendar time to recover
 the full comparison cost even if the comparison removes zero weights.
+If incidental trainable zeros grow back, the planner verifies the scheduled
+change directly in the saved masks and uses the physical net removals for the
+rate and floor.
 
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 

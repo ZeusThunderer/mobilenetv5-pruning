@@ -1255,7 +1255,7 @@ def test_score_panel_retry_preserves_first_mask_and_requires_a_realized_shortfal
                           (3250, 2016., 36, 4_500_000, .1, 0), (3250, 2016., 37, 4_570_000, .1, 0),
                           (3250, 2016., 36, 6_500_000, 0., 17000)])
 def test_longer_cadence_uses_a_matched_recovery_at_the_existing_dose(
-    policy, tmp_path, steps, seconds, expected_cadence, required, smoothing, shortfall,
+    policy, tmp_path, monkeypatch, steps, seconds, expected_cadence, required, smoothing, shortfall,
 ):
     work = tmp_path / "cycle_381"
     work.mkdir()
@@ -1284,7 +1284,8 @@ def test_longer_cadence_uses_a_matched_recovery_at_the_existing_dose(
         saved["deadline_policy"]["recovery_smoothing_switch"] = {"offset": 1000, "value": 0.}
         pair["control_schedule"]["label_smoothing_switch"] = {"step": anchor + 1000, "value": 0.}
     (tmp_path / "cycle_380").mkdir()
-    policy.record(tmp_path / "cycle_380/accepted.json", {"checkpoint": "parent", "step": anchor})
+    before_live = 126050430
+    policy.record(tmp_path / "cycle_380/accepted.json", {"checkpoint": "parent", "step": anchor, "live_weights": before_live})
     policy.record(work / f"{run}_pair.json", pair)
     rows = [{"kind": "prune", "step": anchor + i * 64, "pos_n": 131000, "sec": 11.} for i in range(15)]
     remaining = 71000 if shortfall else 0
@@ -1306,6 +1307,22 @@ def test_longer_cadence_uses_a_matched_recovery_at_the_existing_dose(
     if shortfall:
         assert trial["minimum_arm_rate"] == pytest.approx(1.15 * previous["post_stop_split"]["candidate_rate"])
         assert policy.longer_matched_cadence(tmp_path, saved, required, remaining_seconds=20000) is None
+        physical_net = saved["net_removed"] - 13
+        regrown = {**saved, "net_removed": physical_net, "live_weights": before_live - physical_net}
+        total = 295889472
+        policy.record(tmp_path / "settings.json", {"prunable_weights": total})
+        args = (Path("parent"), Path("candidate"), total, before_live, regrown["live_weights"], saved["net_removed"])
+        checked = []
+
+        def verify_masks(*values):
+            checked.append(values)
+            return values == args
+
+        monkeypatch.setattr(policy, "saved_mask_removals_match", verify_masks)
+        assert policy.longer_matched_cadence(tmp_path, regrown, required, remaining_seconds=remaining)[0] == dose
+        assert checked == [args]
+        monkeypatch.setattr(policy, "saved_mask_removals_match", lambda *a: False)
+        assert policy.longer_matched_cadence(tmp_path, regrown, required, remaining_seconds=remaining) is None
     else:
         assert trial["minimum_arm_rate"] >= required
     interval, return_offset, _ = policy.BOUNDED_SCHEDULE[expected_cadence]
