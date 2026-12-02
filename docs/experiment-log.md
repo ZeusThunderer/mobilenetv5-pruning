@@ -624,6 +624,14 @@ The first trial must retain its proposed removals, improve rate by at least 2%,
 and pass the same absolute and matched holdout gates. The 15% trial still needs
 three comparable cycle receipts at 25% and its own matched qualification.
 
+On the full-model recovery replay, the 7.5e-6 bridge reached 83.80% top-1 and a
+paired CE gap of 0.004936 at the shared starting step. The first two 3e-5
+checks fell to 83.00% and 82.52% top-1, below the 83.50% gate. A follow-up
+can keep the full mask and use 7.5e-6 for both arms from the matched step
+when the bridge passes and the LR rise immediately drops below the floor.
+If an observed candidate holdout makes the fixed acceptance window impossible,
+the lower-LR trial saves the checkpoint and stops before running its control.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

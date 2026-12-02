@@ -52,7 +52,11 @@ from pruning_profile_study import matched_window
 
 from sparsify.pruning.curvature_selection import budget_with_carry
 from sparsify.pruning.reconstruction import BLOCK_METHODS
-from sparsify.train.recovery import RECOVERY_INTERVAL, recovery_window_passes
+from sparsify.train.recovery import (
+    RECOVERY_INTERVAL,
+    RECOVERY_LOOKAHEAD,
+    recovery_window_passes,
+)
 
 METHODS = ("direct", "compensated")
 COMPARE_SECONDS = 7200
@@ -156,6 +160,9 @@ ROW_AFFINE_RECOVERY_SECONDS = 1900
 ROW_FULL_RECOVERY_PLAN = "bounded_row_full_recovery.json"
 ROW_FULL_RECOVERY_RESULT = "bounded_row_full_recovery_result.json"
 ROW_FULL_RECOVERY_SECONDS = 1800
+ROW_LOW_RECOVERY_PLAN = "bounded_row_low_recovery.json"
+ROW_LOW_RECOVERY_RESULT = "bounded_row_low_recovery_result.json"
+ROW_FULL_ABSOLUTE_FAILURE = "Row-capped full-model recovery failed: absolute recovery or net count"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -3006,10 +3013,13 @@ def run_trimmed_recovery_pair(root, work, state, settings, compute, cycle_clock,
                        "row_affine", "Row-capped affine recovery"),
         "row_full": (ROW_FULL_RECOVERY_PLAN, ROW_FULL_RECOVERY_RESULT, row_full_recovery_plan,
                      "row_full_recovery", "Row-capped full-model recovery"),
+        "row_low": (ROW_LOW_RECOVERY_PLAN, ROW_LOW_RECOVERY_RESULT, row_low_recovery_plan,
+                    "row_low_recovery", "Row-capped lower-LR recovery"),
     }
     plan_name, result_name, propose, name, label = routes[variant]
     path, result = work / plan_name, work / result_name
     head_only = variant in {"head", "early_head", "row_affine"}
+    full_model_row = variant in {"row_full", "row_low"}
     if result.is_file():
         raise QualityStop(read(result)["reason"])
     now = plan.get("admitted_at", time.time())
@@ -3029,19 +3039,29 @@ def run_trimmed_recovery_pair(root, work, state, settings, compute, cycle_clock,
 
     start, end = plan["start"], plan["end"]
 
-    def advance(source, start, *, bridge_end=None):
+    def advance(source, start, *, bridge_end=None, candidate=False):
         parent = Path(source)
         run = parent.parents[1]
         options = {"timeout": time_left, "eval_relative": True, "label_smoothing": plan["smoothing"],
                    "head_only": head_only and bridge_end is None}
         if variant == "row_affine":
             options["recovery_affine"] = True
+        if variant == "row_low" and candidate and end - start >= RECOVERY_LOOKAHEAD:
+            options["gate"] = RecoveryGate(end - start, settings["max_loss"], settings["min_top1"],
+                                           end - start, stop_infeasible=True)
         lr = plan.get("learning_rate", settings["extension_lr"])
-        if bridge_end is not None:
+        if bridge_end is not None and (head_only or lr != plan["bridge_lr"]):
             options["head_only_after" if head_only else "fixed_mask_lr_rise"] = bridge_end, lr
             lr = plan["bridge_lr"]
-        checkpoint = train(f"{run.name}_{name}_{end}", root, parent, None, start, end - start,
-                           lr=lr, before_launch=lambda: check_launch(root, compute, 0), training_options=options)
+        try:
+            checkpoint = train(f"{run.name}_{name}_{end}", root, parent, None, start, end - start,
+                               lr=lr, before_launch=lambda: check_launch(root, compute, 0), training_options=options)
+        except RuntimeError as exc:
+            if full_model_row and str(exc).endswith(": safety stop recorded"):
+                raise QualityStop("absolute recovery or net count") from exc
+            raise
+        if variant == "row_low" and candidate and checkpoint.name != f"step_{end:08d}":
+            raise QualityStop("absolute recovery or net count")
         if not same_checkpoint_masks(parent, checkpoint):
             raise QualityStop("Fixed mask changed")
         if bridge_end is not None and head_only:
@@ -3049,20 +3069,21 @@ def run_trimmed_recovery_pair(root, work, state, settings, compute, cycle_clock,
             switched = next((row for _, row in events if row["kind"] == "classifier_recovery"), {})
             if (switched.get("step"), switched.get("configured_step")) != (bridge_end, bridge_end):
                 raise QualityStop("Classifier recovery did not switch at its planned step")
-        if variant == "row_full":
+        if full_model_row:
             events = complete_metric_lines((checkpoint.parents[1] / "metrics.jsonl").read_bytes())
             start_high = bridge_end if bridge_end is not None else start
             logged_high = [row for _, row in events if row["kind"] == "train" and row["step"] > start_high]
             if not logged_high or any(not math.isclose(row["lr"], plan["learning_rate"]) for row in logged_high):
-                raise QualityStop("Full-model recovery did not record the planned higher learning rate")
+                raise QualityStop("Full-model recovery did not record its planned learning rate")
         return checkpoint, holdout(checkpoint.parents[1])
 
     try:
         control_start = plan.get("control_start", start)
-        candidate, scores = advance(plan["candidate"], start, bridge_end=control_start if control_start > start else None)
+        candidate, scores = advance(plan["candidate"], start, bridge_end=control_start if control_start > start else None,
+                                    candidate=True)
         net = state["live_weights"] - round(settings["prunable_weights"] / compression(candidate.parents[1], end))
-        minimum = math.ceil(.98 * plan["minimum_net"]) if variant == "row_full" else plan["minimum_net"]
-        if (net < minimum or (variant != "row_full" and net != minimum)
+        minimum = math.ceil(.98 * plan["minimum_net"]) if full_model_row else plan["minimum_net"]
+        if (net < minimum or (not full_model_row and net != minimum)
                 or not recovery_window_passes(scores, end, settings["max_loss"], settings["min_top1"])):
             raise QualityStop("absolute recovery or net count")
         control, reference = advance(plan["control"], control_start)
@@ -3080,8 +3101,8 @@ def run_trimmed_recovery_pair(root, work, state, settings, compute, cycle_clock,
         message = f"{label} failed: {exc}"
         record(result, {"source": state["checkpoint"], "reason": message})
         raise QualityStop(message) from exc
-    if variant in {"row_affine", "row_full"}:
-        if variant == "row_full":
+    if variant == "row_affine" or full_model_row:
+        if full_model_row:
             split_plan, directory = ROW_MAXIMUM_PANEL_PLAN, "bounded_row_maximum_panel_split_curvature"
         else:
             split_plan, _, directory = row_recovery_source(plan["failed_match"])
@@ -3747,14 +3768,14 @@ def row_maximum_panel_plan(root, work, state, deadline, reason, *, now=None, all
             "signed_spend_margin": margin, "failed_training_panel": reason, "soft_panel_gain": gain}
 
 
-def row_full_recovery_plan(root, work, state, deadline, reason, *, now=None):
+def row_full_recovery_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
     """Keep the exact cut dose and test a higher LR with all weights trainable behind the fixed mask."""
     now = time.time() if now is None else now
     result = work / ROW_MAXIMUM_PANEL_RESULT
     if (reason not in {"Maximum training panel agreement failed: matched holdout",
                        "Maximum training panel agreement failed: absolute holdout"}
             or deadline is None or deadline - now < ROW_FULL_RECOVERY_SECONDS + CHECKPOINT_GRACE_SECONDS
-            or not result.is_file() or (work / ROW_FULL_RECOVERY_RESULT).is_file()
+            or not result.is_file() or ((work / ROW_FULL_RECOVERY_RESULT).is_file() and not allow_completed)
             or (work / "accepted.json").is_file()):
         return None
     failure, base = read(result), read(work / ROW_MAXIMUM_PANEL_PLAN)
@@ -3793,6 +3814,40 @@ def row_full_recovery_plan(root, work, state, deadline, reason, *, now=None):
             "learning_rate": 3e-5, "bridge_lr": settings["extension_lr"], "parent_cut_step": start}
 
 
+def row_low_recovery_plan(root, work, state, deadline, reason, *, now=None):
+    """Keep the full dose when its matched bridge passes and the LR rise immediately hurts accuracy."""
+    now = time.time() if now is None else now
+    result = work / ROW_FULL_RECOVERY_RESULT
+    if (reason != ROW_FULL_ABSOLUTE_FAILURE or deadline is None or deadline - now < ROW_FULL_RECOVERY_SECONDS
+            + CHECKPOINT_GRACE_SECONDS or not result.is_file() or (work / ROW_LOW_RECOVERY_RESULT).is_file()
+            or (work / "accepted.json").is_file()):
+        return None
+    failure, prior = read(result), read(work / ROW_FULL_RECOVERY_PLAN)
+    if (failure["source"], failure["reason"]) != (state["checkpoint"], reason):
+        return None
+    verified = row_full_recovery_plan(root, work, state, deadline, prior["failed_match"],
+                                      now=prior["admitted_at"], allow_completed=True)
+    if verified is None or any(prior[key] != value for key, value in verified.items()):
+        return None
+    switch, end = prior["control_start"], prior["end"]
+    if switch <= prior["start"]:
+        return None
+    source = Path(prior["candidate"]).parents[1]
+    run = root / f"{source.name}_row_full_recovery_{end}"
+    control = Path(prior["control"]).parents[1]
+    scores = holdout(run, allow_past_stop=True)
+    bridge, baseline, first_high = scores.get(switch), holdout(control).get(switch), scores.get(switch + RECOVERY_INTERVAL)
+    settings = read(work / "bounded_settings.json")
+    if (not bridge or not baseline or not first_high or not recovered(bridge, baseline)
+            or not first_high["top1"] < settings["min_top1"] <= bridge["top1"]):
+        return None
+    updates = complete_metric_lines((run / "metrics.jsonl").read_bytes())
+    if not any(row["kind"] == "train" and switch < row["step"] <= switch + RECOVERY_INTERVAL
+               and math.isclose(row["lr"], prior["learning_rate"]) for _, row in updates):
+        return None
+    return {**verified, "failed_match": reason, "learning_rate": verified["bridge_lr"]}
+
+
 def run_post_stop_split(root, work, state, settings, compute, cycle_clock, request):
     blocker = work / "bounded_blocker.json"
     if request.get("before_reduction"):
@@ -3818,6 +3873,10 @@ def run_post_stop_split(root, work, state, settings, compute, cycle_clock, reque
     row_spend_margin = work / ROW_SPEND_MARGIN_PLAN
     row_training_panel = work / ROW_TRAINING_PANEL_PLAN
     row_maximum_panel = work / ROW_MAXIMUM_PANEL_PLAN
+    row_low_recovery = work / ROW_LOW_RECOVERY_PLAN
+    if row_low_recovery.is_file():
+        return run_trimmed_recovery_pair(root, work, state, settings, compute, cycle_clock, read(row_low_recovery),
+                                         variant="row_low")
     row_full_recovery = work / ROW_FULL_RECOVERY_PLAN
     if row_full_recovery.is_file():
         return run_trimmed_recovery_pair(root, work, state, settings, compute, cycle_clock, read(row_full_recovery),

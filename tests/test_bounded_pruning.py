@@ -1150,6 +1150,37 @@ def test_full_model_recovery_keeps_the_verified_mask_and_joins_the_control_clock
     assert policy.row_full_recovery_plan(root, work, state, deadline, reason) is None
 
 
+def test_full_model_lr_failure_retries_the_proven_lower_rate_on_the_same_mask(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_380"
+    work.mkdir()
+    state = {"cycle": 379, "checkpoint": "accepted"}
+    reason = "Row-capped full-model recovery failed: absolute recovery or net count"
+    candidate = str(root / "cut/ckpt/step_01007500")
+    control = str(root / "control/ckpt/step_01007750")
+    start, end = 1007750, 1008500
+    high = {"source": "accepted", "failed_match": "matched holdout", "candidate": candidate, "control": control,
+            "start": 1007500, "control_start": start, "end": end, "learning_rate": 3e-5, "bridge_lr": 7.5e-6,
+            "parent_cut_step": 1007500, "minimum_net": 1375500}
+    policy.record(work / policy.ROW_FULL_RECOVERY_PLAN, {**high, "admitted_at": 1})
+    policy.record(work / policy.ROW_FULL_RECOVERY_RESULT, {"source": "accepted", "reason": reason})
+    policy.record(work / "bounded_settings.json", {"min_top1": .835})
+    monkeypatch.setattr(policy, "row_full_recovery_plan", lambda *a, **k: high)
+    high_run = root / "cut_row_full_recovery_1008500"
+    high_run.mkdir()
+    (high_run / "metrics.jsonl").write_text(json.dumps({"kind": "train", "step": start + 50, "lr": 3e-5}) + "\n")
+    reference = {start: {"loss": .61636, "top1": .84}}
+    scores = {start: {"loss": .62129, "top1": .838}, start + 250: {"loss": .65014, "top1": .83}}
+    monkeypatch.setattr(policy, "holdout", lambda folder, **kwargs: scores if folder == high_run else reference)
+    plan = policy.row_low_recovery_plan(root, work, state, time.time() + 3600, reason)
+    assert (plan["learning_rate"], plan["bridge_lr"]) == (7.5e-6, 7.5e-6)
+    assert (plan["candidate"], plan["control"], plan["start"], plan["control_start"], plan["end"]) == (
+        candidate, control, 1007500, start, end,
+    )
+    scores[start]["loss"] = .622
+    assert policy.row_low_recovery_plan(root, work, state, time.time() + 3600, reason) is None
+
+
 def test_strength_preflight_requires_a_distinct_selection_from_equivalent_fresh_packs(policy, tmp_path):
     original, candidate = tmp_path / "ordinary.pt", tmp_path / "strength.pt"
     base = {"source": "parent", "target": 2, "budget": .008, "block": True, "curvature": True,

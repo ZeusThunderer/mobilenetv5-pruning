@@ -139,6 +139,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         ROW_COMPENSATION_SPLIT_PLAN,
         ROW_FULL_RECOVERY_PLAN,
         ROW_LOCAL_COMPENSATION_PLAN,
+        ROW_LOW_RECOVERY_PLAN,
         ROW_MAXIMUM_PANEL_PLAN,
         ROW_MINIMUM_SPEND_PLAN,
         ROW_PROJECTED_SPLIT_PLAN,
@@ -171,6 +172,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         row_compensation_split_plan,
         row_full_recovery_plan,
         row_local_compensation_plan,
+        row_low_recovery_plan,
         row_maximum_panel_plan,
         row_minimum_spend_plan,
         row_projected_split_plan,
@@ -221,6 +223,13 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         if recovered_anchor_reference_evidence(root, work, cursor, deadline, reason) is not None:
             return True
         if plain_ce_reference_evidence(root, work, cursor, deadline, reason) is not None:
+            return True
+        lower_lr = row_low_recovery_plan(root, work, cursor, deadline, reason)
+        if lower_lr is not None:
+            path = work / ROW_LOW_RECOVERY_PLAN
+            if path.is_file():
+                return json.loads(path.read_text()) == lower_lr
+            record(path, lower_lr)
             return True
         full_recovery = row_full_recovery_plan(root, work, cursor, deadline, reason)
         if full_recovery is not None:
