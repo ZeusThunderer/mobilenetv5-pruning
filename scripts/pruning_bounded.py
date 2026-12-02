@@ -406,7 +406,10 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
     cadence = previous.get("cut_cadence", CADENCE)
     defrost_ratio = previous.get("defrost_ratio", DEFROST)
     if not pace["on_pace"] and method == previous["active"] == "curvature":
-        split_defrost = matched_split_lower_defrost(state, pace["required"], switched_ce_cut_seconds(root, state))
+        split_defrost = matched_split_lower_defrost(
+            state, pace["required"], switched_ce_cut_seconds(root, state),
+            calibration_seconds=reused_pack_calibration_seconds(root, state),
+        )
         if split_defrost is not None:
             return split_defrost
     if (state["cycle"] - previous.get("recovery_profile_changed_cycle", -2) < 2
@@ -504,13 +507,51 @@ def switched_ce_cut_seconds(root, state):
     return seconds if 0 < seconds < math.inf else None
 
 
-def matched_split_lower_defrost(state, required, switched_cut_seconds=None):
+def reused_pack_calibration_seconds(root, state):
+    """Recover the measured setup cost omitted by an accepted frozen-pack trial."""
+    policy = state["deadline_policy"]
+    split = policy.get("post_stop_split", {})
+    if not policy.get("comparison_complete") or "calibration_source" not in split:
+        return 0.
+    prefix = f"fast_c{state['cycle']:03d}_deadline_"
+    run = split.get("run", "")
+    name = run.removeprefix(prefix)
+    trials = {"bounded_split_early_ce_curvature": EARLY_CE_SPLIT_PLAN,
+              "bounded_split_intermediate_ce_curvature": INTERMEDIATE_CE_SPLIT_PLAN}
+    if run != prefix + name or name not in trials:
+        return 0.
+    work = root / f"cycle_{state['cycle']:03d}"
+    plan_path, arm_path = work / trials[name], work / name / "arm.json"
+    if not plan_path.is_file() or not arm_path.is_file():
+        return 0.
+    try:
+        plan, arm = read(plan_path), read(arm_path)
+        pack = Path(plan["frozen_pack_directory"])
+        inputs = (state["previous_checkpoint"], policy["dose"], state["checkpoint"], state["step"], state["net_removed"],
+                  split["calibration_source"], run, str(pack / "calibration.pt"))
+        observed = (plan["source"], plan["dose"], arm["checkpoint"], arm["step"], arm["net"], arm["source"], arm["run"],
+                    arm["bounded_cut"]["pack"])
+        if inputs != observed or pack == arm_path.parent:
+            return 0.
+        calibration = read(pack / "calibration.json")
+        if (calibration["source"], calibration["sha256"]) != (arm["source"], arm["bounded_cut"]["sha256"]):
+            return 0.
+        seconds = read(pack / "clock.json")["occupied_seconds"] - read(pack / "phase_clock.json")["occupied_seconds"]
+    except (OSError, ValueError, TypeError, KeyError):
+        return 0.
+    return seconds if 0 < seconds < math.inf else 0.
+
+
+def matched_split_lower_defrost(state, required, switched_cut_seconds=None, *, calibration_seconds=0.):
     """Use a fully delivered, matched split as the reference for an immediate 25% trial."""
     policy = state["deadline_policy"]
     measured = policy.get("measured") or {}
     rate = policy.get("post_stop_split", {}).get("candidate_rate", 0.)
     if switched_cut_seconds is not None:
         rate = state["net_removed"] * 3600 / switched_cut_seconds
+    elif 0 < rate < math.inf and calibration_seconds:
+        arm_seconds = state["net_removed"] * 3600 / rate
+        rate = state["net_removed"] * 3600 / (arm_seconds + calibration_seconds)
     rejected = policy.get("lower_defrost_failed_live", 0)
     dose, cadence = policy["dose"], policy.get("cut_cadence", CADENCE)
     if (cadence != SPLIT_CADENCE or not policy.get("budget_carry") or not policy.get("comparison_complete")

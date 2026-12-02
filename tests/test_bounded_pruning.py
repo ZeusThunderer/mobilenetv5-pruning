@@ -2557,6 +2557,39 @@ def test_fully_matched_split_can_try_lower_defrost_on_the_next_parent(policy, tm
     assert policy.pace_challenger(tmp_path, switched, pace, [], "curvature") is None
 
 
+def test_frozen_first_mask_rate_uses_measured_calibration_for_the_next_cycle(policy, tmp_path):
+    target, net = 131000, 1362400
+    dose = {"target": target, "budget": .0084835303347286, "risk_cap": .0000256}
+    run = "fast_c380_deadline_bounded_split_early_ce_curvature"
+    work = tmp_path / "cycle_380"
+    arm = work / "bounded_split_early_ce_curvature"
+    pack = work / "original_calibration"
+    arm.mkdir(parents=True)
+    pack.mkdir()
+    accepted = {"cycle": 380, "step": 1007750, "checkpoint": "new accepted", "previous_checkpoint": "old accepted",
+                "net_removed": net, "live_weights": 126063530, "deadline_policy": {
+                    "active": "curvature", "dose": dose, "cut_cadence": 16, "cut_cadence_changed_cycle": 380,
+                    "budget_carry": True, "comparison_complete": True, "measured": {"cuts": 16, "min_count": target},
+                    "post_stop_split": {"run": run, "calibration_source": "anchor", "candidate_rate": 3425993.5},
+                }}
+    pace = {"required": 3.08e6, "on_pace": False}
+    assert policy.pace_challenger(tmp_path, accepted, pace, [], "curvature") is None
+    policy.record(work / policy.EARLY_CE_SPLIT_PLAN, {"source": "old accepted", "dose": dose,
+                  "frozen_pack_directory": str(pack)})
+    policy.record(arm / "arm.json", {"checkpoint": "new accepted", "step": accepted["step"], "net": net,
+                  "source": "anchor", "run": run, "bounded_cut": {"pack": str(pack / "calibration.pt"), "sha256": "first-mask"}})
+    policy.record(pack / "calibration.json", {"source": "anchor", "sha256": "first-mask"})
+    policy.record(pack / "phase_clock.json", {"occupied_seconds": 1000.})
+    policy.record(pack / "clock.json", {"occupied_seconds": 1138.334})
+    assert policy.reused_pack_calibration_seconds(tmp_path, accepted) == pytest.approx(138.334)
+    chosen, trial = policy.pace_challenger(tmp_path, accepted, pace, [], "curvature")
+    assert chosen == dose and trial["defrost_ratio"] == .25 and trial["minimum_net"] == 1540560
+    routine_rate = net * 3600 / (net * 3600 / 3425993.5 + 138.334)
+    assert trial["minimum_arm_rate"] == pytest.approx(routine_rate * 1.02)
+    policy.record(pack / "calibration.json", {"source": "anchor", "sha256": "different-mask"})
+    assert policy.pace_challenger(tmp_path, accepted, pace, [], "curvature") is None
+
+
 def test_fixed_mask_acceptance_uses_preceding_cut_rules_and_initial_label_objective(policy, tmp_path):
     fixed, moving = tmp_path / "fixed", tmp_path / "moving"
     fixed.mkdir()
