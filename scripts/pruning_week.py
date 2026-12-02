@@ -125,11 +125,14 @@ def verified_legacy_control_stop(root, cursor):
 def request_post_stop_split(root, config, cursor, reason, deadline):
     from pruning_bounded import (
         DROPOUT_TRIAL_PLAN,
+        EARLY_CE_SPLIT_PLAN,
         PLAIN_CE_TRIAL_PLAN,
         POST_STOP_SPLIT_PLAN,
         RECOVERED_ANCHOR_PLAN,
         RECOVERED_ANCHOR_REPAIR,
+        SWITCHED_CE_TAIL,
         dropout_reference_evidence,
+        early_ce_split_plan,
         paired_tail_checkpoint_plan,
         paired_tail_paths,
         plain_ce_reference_evidence,
@@ -146,6 +149,15 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
     try:
         cycle = cursor["cycle"] + 1
         work = root / f"cycle_{cycle:03d}"
+        switched = work / SWITCHED_CE_TAIL
+        if switched.is_file() and json.loads(switched.read_text())["failed_match"] == reason:
+            early = early_ce_split_plan(root, work, cursor, deadline)
+            if early is not None:
+                path = work / EARLY_CE_SPLIT_PLAN
+                if path.is_file():
+                    return json.loads(path.read_text()) == early
+                record(path, early)
+                return True
         repair = recovered_anchor_repair(root, work, cursor, deadline, reason)
         if repair is not None:
             path = work / RECOVERED_ANCHOR_REPAIR

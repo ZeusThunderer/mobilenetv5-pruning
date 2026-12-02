@@ -1270,6 +1270,23 @@ def test_earlier_ce_split_keeps_first_mask_and_moves_only_the_recovery_switch(po
     )
 
 
+def test_weekly_launcher_authorizes_only_the_verified_early_ce_plan(policy, tmp_path, monkeypatch):
+    week = importlib.import_module("pruning_week")
+    work = tmp_path / "cycle_380"
+    work.mkdir()
+    reason = "Recovered-anchor split failed: matched holdout"
+    state = {"cycle": 379, "checkpoint": "source"}
+    planned = {"source": "source", "cycle": 380, "recovery_smoothing_switch": {"offset": 1000, "value": 0.}}
+    policy.record(work / policy.SWITCHED_CE_TAIL, {"failed_match": reason})
+    monkeypatch.setattr(policy, "early_ce_split_plan", lambda *args: planned)
+    assert week.request_post_stop_split(tmp_path, {}, state, reason, time.time() + 38 * 3600)
+    path = work / policy.EARLY_CE_SPLIT_PLAN
+    assert policy.read(path) == planned
+    assert week.request_post_stop_split(tmp_path, {}, state, reason, time.time() + 38 * 3600)
+    policy.record(path, {**planned, "source": "foreign"})
+    assert not week.request_post_stop_split(tmp_path, {}, state, reason, time.time() + 38 * 3600)
+
+
 def test_plain_ce_switch_is_eligible_only_after_the_full_plain_cut_cannot_deliver(policy, tmp_path):
     start = 1005250
     target, cadence = 131000, 16
