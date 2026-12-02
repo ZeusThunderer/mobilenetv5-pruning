@@ -33,6 +33,8 @@ from sparsify.train.recovery import (
 
 RUNS = Path("runs")
 MIN_FREE = 24 * 2**30
+# Count maps to the prune interval, return offset, and protection ticks.
+BOUNDED_SCHEDULE = {8: (132, 69, 8), 16: (64, 33, 17)}
 
 
 class ResourceUnavailable(RuntimeError):
@@ -555,19 +557,24 @@ def ensure_training(
                 "prune.every": 132, "prune.until_offset": 1056, "prune.max_count": 830640,
                 "defrost.every": 132, "defrost.offset": 69, "defrost.protect_ticks": 8,
             })
-        elif moving_cadence != 4:
+        elif moving_cadence != 4 and (bounded_cut is None or moving_cadence not in BOUNDED_SCHEDULE):
             raise ValueError("Unsupported moving cadence")
     if bounded_cut is not None:
         from sparsify.pruning.reconstruction import BLOCK_METHODS
 
-        if (moving_cadence != 8 or adaptive_cut_target is None or moving_negative_budget
+        if (moving_cadence not in BOUNDED_SCHEDULE or adaptive_cut_target is None or moving_negative_budget
                 or bounded_cut["method"] not in ("direct", "compensated", *BLOCK_METHODS)):
-            raise ValueError("Bounded pruning needs eight fresh positive cuts")
+            raise ValueError("Bounded pruning requires a supported schedule of fresh positive cuts")
+        interval, return_offset, protect_ticks = BOUNDED_SCHEDULE[moving_cadence]
+        last_cut = interval * (moving_cadence - 1)
+        last_return = last_cut + return_offset
         local_calibration = bounded_cut.get("loaded_calibration")
         digest = None if local_calibration else bounded_cut["sha256"]
         options.update({"prune.bounded_pack": bounded_cut["pack"], "prune.bounded_digest": digest,
                         "prune.bounded_method": bounded_cut["method"], "prune.bounded_risk_cap": bounded_cut["risk_cap"],
-                        "prune.until_offset": 924, "defrost.until_offset": 993, "train.collect_until_step": end - steps + 993})
+                        "prune.every": interval, "prune.until_offset": last_cut, "prune.max_count": 830640,
+                        "defrost.every": interval, "defrost.offset": return_offset, "defrost.protect_ticks": protect_ticks,
+                        "defrost.until_offset": last_return, "train.collect_until_step": end - steps + last_return})
         if local_calibration:
             options["prune.loaded_calibration"] = True
     if attenuation:

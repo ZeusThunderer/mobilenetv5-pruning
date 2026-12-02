@@ -148,6 +148,13 @@ def main() -> None:
         for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap", "loaded_calibration"):
             if previous_config.get("prune", {}).get(key) != getattr(cfg.prune, key, None):
                 raise ValueError(f"Bounded pruning {key} changed on resume")
+        if pack_path:
+            for section, keys in (("prune", ("every", "until_offset")),
+                                  ("defrost", ("every", "offset", "until_offset", "protect_ticks", "ratio")),
+                                  ("train", ("collect_until_step",))):
+                previous = previous_config.get(section, {})
+                if any(previous.get(key) != getattr(getattr(cfg, section), key, None) for key in keys):
+                    raise ValueError(f"Bounded training {section} schedule changed on resume")
         if previous_config.get("prune", {}).get("max_rms_wdw") != getattr(cfg.prune, "max_rms_wdw", None):
             raise ValueError("Pruning RMS wdw cap changed on resume")
         if previous_config.get("prune", {}).get("rms_backfill_cap") != getattr(cfg.prune, "rms_backfill_cap", None):

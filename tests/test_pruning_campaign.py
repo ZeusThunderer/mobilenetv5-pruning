@@ -328,6 +328,59 @@ def test_guarded_gradient_clip_is_frozen_in_training_inputs(tmp_path, monkeypatc
         runner.ensure_training(*args)
 
 
+def test_split_bounded_training_launches_with_the_exact_staggered_offsets(tmp_path, monkeypatch, runner):
+    from sparsify.train.recovery import RecoveryGate
+
+    def launch(script, flag, config, *args):
+        assert script == "scripts/train.py" and flag == "--config" and config == "configs/prune_moving.yaml"
+        expected = {"prune.every=64", "prune.until_offset=960", "defrost.every=64", "defrost.offset=33",
+                    "defrost.until_offset=993", "defrost.protect_ticks=17", "train.collect_until_step=170993",
+                    "prune.budget_pos=0.002", "defrost.ratio=0.35", "prune.bounded_method=curvature"}
+        assert expected <= set(args)
+        raise InterruptedError("verified split schedule")
+
+    monkeypatch.setattr(runner, "run_script", launch)
+    with pytest.raises(InterruptedError, match="verified split schedule"):
+        runner.ensure_training("split", tmp_path / "parent", None, 172000, 2000,
+                               gate=RecoveryGate(1750, .69, .835), moving_cadence=16, moving_budget=.002,
+                               adaptive_cut_target=40, moving_defrost_ratio=.35,
+                               bounded_cut={"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt"})
+
+
+def test_split_schedule_preserves_the_earliest_recut_age(runner):
+    from sparsify.pruning.halt import HaltWeights
+
+    for cadence in (8, 16):
+        period, offset, protected = runner.BOUNDED_SCHEDULE[cadence]
+        halted = HaltWeights([torch.zeros(1)])
+        halted.masks[0][0] = True
+        halted.restore([torch.ones(1, dtype=torch.bool)], protected)
+        for _ in range(protected):
+            assert not halted.prunable(0).item()
+            halted.tick()
+        assert halted.prunable(0).item()
+        assert (protected + 1) * period - offset == 1119
+
+
+@pytest.mark.parametrize("override", ["prune.every=132", "defrost.protect_ticks=8", "train.collect_until_step=1000"])
+def test_bounded_training_resume_rejects_changed_schedule(tmp_path, monkeypatch, override):
+    from sparsify.train.config import load, to_dict
+
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "scripts"))
+    entrypoint = importlib.import_module("train")
+    monkeypatch.chdir(tmp_path)
+    config = root / "configs/prune_moving.yaml"
+    original = ["prune.bounded_pack=frozen.pt", "prune.every=64", "defrost.protect_ticks=17", "train.collect_until_step=993"]
+    run = tmp_path / "runs/prune_moving"
+    run.mkdir(parents=True)
+    (run / "config.json").write_text(json.dumps(to_dict(load(config, original))))
+    monkeypatch.setattr(sys, "argv", ["train", "--config", str(config), "--resume", "latest", "--set", *original, override])
+    monkeypatch.setattr(entrypoint, "build_state", lambda _: pytest.fail("Changed schedule reached model setup"))
+    with pytest.raises(ValueError, match="Bounded training .* schedule changed"):
+        entrypoint.main()
+
+
 @pytest.mark.parametrize("opt", ["optim.clip_grad=64", "optim.clip_grad_before_collect=false"])
 def test_training_entrypoint_rejects_changed_precollection_clip_on_resume(tmp_path, monkeypatch, opt):
     from sparsify.train.config import load, to_dict

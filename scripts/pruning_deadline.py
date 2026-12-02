@@ -22,6 +22,7 @@ from fast_pruning import (
     train,
 )
 from pruning_campaign import (
+    BOUNDED_SCHEDULE,
     ResourceUnavailable,
     TrialTimeLimit,
     complete_metric_lines,
@@ -179,22 +180,36 @@ def resolved_bounded_cut(cut, source, budget, target):
     return {**cut, "sha256": receipt["sha256"]}
 
 
+def split_cut_fits_limits(cut, budget, target, risk_cap):
+    count, spend, rms = cut["pos_n"], cut["pos_sum"], cut["pos_rms_ceiling"]
+    if cut.get("neg_n") != 0 or type(count) is not int or not 0 <= count <= target:
+        return False
+    if count == 0:
+        return spend == 0 and rms is None
+    return isinstance(spend, (int, float)) and 0 < spend <= budget and isinstance(rms, (int, float)) and 0 < rms <= risk_cap
+
+
 def cut_arm(root, work, state, settings, compute, label, mode, budget, target, ratio=0., *, bounded_cut=None, timeout=None):
     directory = work / label
     directory.mkdir(exist_ok=True)
     receipt = directory / "arm.json"
     identity = {"mode": mode, "source": state["checkpoint"], "budget_per_cut": budget, "target": target,
                 "negative_ratio": ratio}
+    cadence = settings.get("cut_cadence", CADENCE) if bounded_cut else CADENCE
+    if cadence not in BOUNDED_SCHEDULE:
+        raise ValueError("Unsupported bounded cut cadence")
+    if cadence != CADENCE:
+        identity["cut_cadence"] = cadence
     if "bounded_grad_clip" in settings:
         identity["gradient_cap"] = settings["bounded_grad_clip"]
     if receipt.is_file():
         if bounded_cut:
             identity["bounded_cut"] = resolved_bounded_cut(bounded_cut, state["checkpoint"], budget, target)
         result = read(receipt)
-        if any(result.get(k) != v for k, v in identity.items()):
+        if result.get("cut_cadence", CADENCE) != cadence or any(result.get(k) != v for k, v in identity.items()):
             raise ValueError("Saved deadline arm differs from frozen inputs")
         return result
-    recipe = {**settings, "cut_cadence": CADENCE, "defrost_ratio": DEFROST}
+    recipe = {**settings, "cut_cadence": cadence, "defrost_ratio": DEFROST}
     if mode == "legacy":
         recipe.update(max_rms_wdw=5e-7, rms_backfill_cap=3e-6)
     else:
@@ -202,7 +217,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         if bounded_cut:
             recipe["bounded_cut"] = bounded_cut
     parent, anchor = Path(state["checkpoint"]), state["step"]
-    four = budget * CADENCE / 4
+    four = budget * cadence / 4
     horizon = recovery_horizon(root, directory, state, parent, anchor, recipe, 0, four)
     clock = directory / "clock.json"
     if not clock.exists():
@@ -215,7 +230,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
     elapsed = charged_since(compute, read(clock), compute.checkpoint())
     net = state["live_weights"] - round(settings["prunable_weights"] / compression(run, step)) if chosen else 0
     passed = chosen is not None and net > 0 and acceptable(run, step, recipe["max_loss"], recipe["min_top1"])
-    cuts = [r for _, r in complete_metric_lines((run / "metrics.jsonl").read_bytes()) if r["kind"] == "prune"]
+    events = [r for _, r in complete_metric_lines((run / "metrics.jsonl").read_bytes())]
+    cuts = [r for r in events if r["kind"] == "prune"]
     if bounded_cut:
         identity["bounded_cut"] = resolved_bounded_cut(bounded_cut, state["checkpoint"], budget, target)
     result = {**identity, "checkpoint": str(chosen) if passed else None, "run": run.name, "step": step, "reason": reason,
@@ -224,13 +240,28 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
               "next_budget": next_budget(budget, cuts) if passed and mode != "legacy" else budget}
     if bounded_cut:
         result["cuts"] = [{k: row[k] for k in ("step", "pos_n", "pos_sum", "pos_rms_ceiling")} for row in cuts]
-        if passed and len(cuts) != CADENCE:
-            raise ValueError("Bounded candidate did not exercise the frozen eight-cut recipe")
-        if cuts and (passed or bounded_cut.get("loaded_calibration")) and (
+        for saved, row in zip(result["cuts"], cuts, strict=True):
+            if "pos_limit" in row:
+                saved["pos_limit"] = row["pos_limit"]
+        if passed and len(cuts) != cadence:
+            raise ValueError("Bounded candidate did not exercise the frozen cut count")
+        if cuts and (passed or cadence != CADENCE or bounded_cut.get("loaded_calibration")) and (
             cuts[0].get("first_mask_sha256") != identity["bounded_cut"]["sha256"]
             or any(row.get("method") != mode for row in cuts)
         ):
             raise ValueError("Bounded candidate cuts differ from the frozen calibration")
+        if cadence != CADENCE:
+            interval, return_offset, _ = BOUNDED_SCHEDULE[cadence]
+            cut_steps = list(range(anchor, anchor + cadence * interval, interval))
+            returns = [row for row in events if row["kind"] == "defrost"]
+            if ([row["step"] for row in cuts] != [planned for planned in cut_steps if planned <= step]
+                    or [row["step"] for row in returns] != [s + return_offset for s in cut_steps if s + return_offset <= step]
+                    or any(row.get("collector_steps") != interval for row in cuts[1:])
+                    or any(not split_cut_fits_limits(row, budget, target, bounded_cut["risk_cap"]) for row in cuts)
+                    or any(not 0 <= row["restored"] <= round(cut["pos_n"] * DEFROST)
+                           for row, cut in zip(returns, cuts[:len(returns)], strict=True))):
+                raise ValueError("Bounded candidate did not exercise the frozen split cadence")
+            result["finished_at"] = time.time()
     record(receipt, result)
     return result
 
@@ -375,7 +406,7 @@ def publish(root, work, state, values, compute, clock, rows, plan, chosen, polic
     remaining = compute.checkpoint()
     cost = charged_since(compute, read(clock), remaining)
     result = {"initial": state["initial"], "cycle": plan["cycle"], "step": end, "checkpoint": str(cp),
-              "previous_checkpoint": state["checkpoint"], "budget": chosen["budget_per_cut"] * CADENCE / 4,
+              "previous_checkpoint": state["checkpoint"], "budget": chosen["budget_per_cut"] * chosen.get("cut_cadence", CADENCE) / 4,
               "attempt": chosen["recovery"]["attempt"], "reason": chosen["reason"], "compression": compression(run, end),
               "holdout": holdout(run)[end], "recovery_horizon": chosen["recovery"], "live_weights": live, "net_removed": net,
               "cycle_compute_seconds": cost, "accepted_weights_per_hour": net * 3600 / cost if cost > 0 else None,

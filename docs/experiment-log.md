@@ -227,6 +227,23 @@ requested cycle until the first eligible plan uses it. Its accepted or rejected 
 that request. The timing and quality gates for the trial are unchanged.
 [Cycle 377 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_377/accepted.json) · [Cycle 378 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_378/bounded_plan.json)
 
+Cycle 378's first six warm holdouts took 12.82–12.87 seconds with the holdout pages
+still resident between checks. At the seventh cut, the selector spent 0.01696692945 of
+0.01696706067 and removed 217,615 of the requested 219,884. There were 2,187,110 eligible
+positive candidates. The other seven cuts filled. [Cycle 378 metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c378_deadline_bounded_regular_curvature/metrics.jsonl)
+
+When two matching routine cycles both underfill the signed budget and their complete calendar
+rate falls below pace, the controller can test 16 smaller cuts before increasing the requested
+dose. It halves the per-cut count and signed budget, preserves the finite Adam RMS cap, and
+shares calibration with the incumbent. Cuts are 64 updates apart with staggered returns ending
+at the incumbent's +993. The earliest recut age for restored weights is still 1,119 updates.
+The calibration must fill the first cut before training starts. The candidate must complete
+the frozen cadence, achieve the deadline rate including calibration and startup, and pass the
+same absolute and matched holdout gates before the schedule can become routine. The entire
+trial and control remain charged to calendar progress. Rejection restores the full incumbent
+recipe and suppresses another split trial in the same density band. The strategy is waiting for
+its first GPU comparison.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
