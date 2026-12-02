@@ -1076,6 +1076,23 @@ def test_row_affine_recovery_uses_the_complete_full_dose_and_the_matching_contro
     assert policy.row_affine_recovery_plan(root, work, state, deadline, reason, now=now) is None
 
 
+def test_strength_preflight_requires_a_distinct_selection_from_equivalent_fresh_packs(policy, tmp_path):
+    original, candidate = tmp_path / "ordinary.pt", tmp_path / "strength.pt"
+    base = {"source": "parent", "target": 2, "budget": .008, "block": True, "curvature": True,
+            "stats": {"pos_n": 2, "pos_sum": .007}, "edits": {"layer": {"index": torch.tensor([2, 4])}}}
+    torch.save(base, original)
+    strong = {**base, "emphasize_signed_strength": True, "edits": {"layer": {"index": torch.tensor([2, 6])}}}
+    torch.save(strong, candidate)
+    policy.compare_strength_packs(tmp_path, candidate, original, 2)
+    assert policy.read(tmp_path / "ranking_comparison.json")["overlap"] == 1
+    torch.save({**strong, "edits": base["edits"]}, candidate)
+    with pytest.raises(policy.QualityStop, match="same weights"):
+        policy.compare_strength_packs(tmp_path, candidate, original, 2)
+    torch.save({**strong, "source": "different parent"}, candidate)
+    with pytest.raises(policy.QualityStop, match="equivalent full-dose"):
+        policy.compare_strength_packs(tmp_path, candidate, original, 2)
+
+
 def test_wrong_anchor_calibration_can_retry_only_before_any_training_or_cut(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"

@@ -177,7 +177,8 @@ def resolved_bounded_cut(cut, source, budget, target):
     from pruning_reconstruction import calibration_receipt
 
     receipt = calibration_receipt(Path(cut["pack"]), source, budget, target, cut["risk_cap"],
-                                  block=True, curvature=cut["method"] == "curvature", row_cut_fraction=cut.get("row_cut_fraction"))
+                                  block=True, curvature=cut["method"] == "curvature", row_cut_fraction=cut.get("row_cut_fraction"),
+                                  emphasize_signed_strength=cut.get("emphasize_signed_strength", False))
     return {**cut, "sha256": receipt["sha256"]}
 
 
@@ -303,13 +304,15 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         carry = bounded_cut.get("budget_carry", False)
         fields = ("pos_limit", "pos_available", "pos_target", "pos_min_target_spend", "pos_min_half_spend", "budget_pos",
                   "collector_steps", "neg_n", "pos_carry_min_spend", "pos_carry_multiplier", "row_cut_fraction",
-                  "row_cut_base_shortfall")
+                  "row_cut_base_shortfall", "emphasize_signed_strength")
         result["cuts"] = [{key: row[key] for key in ("step", "pos_n", "pos_sum", "pos_rms_ceiling")}
                           | {key: row[key] for key in fields if key in row} for row in cuts]
         if passed and len(cuts) != cadence:
             raise ValueError("Bounded candidate did not exercise the frozen cut count")
         if not row_cut_limits_match(cuts, bounded_cut):
             raise ValueError("Bounded candidate cuts have a different row limit")
+        if any(row.get("emphasize_signed_strength", False) != bounded_cut.get("emphasize_signed_strength", False) for row in cuts):
+            raise ValueError("Bounded candidate cuts have a different signed-strength ranking")
         if cuts and (passed or cadence != CADENCE or bounded_cut.get("loaded_calibration") or carry or lower_defrost) and (
             cuts[0].get("first_mask_sha256") != identity["bounded_cut"]["sha256"]
             or any(row.get("method") != mode for row in cuts)

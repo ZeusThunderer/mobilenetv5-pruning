@@ -91,6 +91,20 @@ def test_equal_curvature_prefers_cheaper_items_and_then_original_index():
     assert selected.tolist() == [1, 3]
 
 
+def test_weak_signed_scores_are_penalized_without_changing_their_budget_cost():
+    cost = torch.tensor([1e-8, 2e-8, 8e-8, 9e-8])
+    rms = torch.tensor([2e-7, 2e-7, 2e-7, 2e-7])
+    discount = torch.tensor([.1, .2, .3, .4])
+    base = rms.square() * discount
+    stronger = reconstruction.curvature_penalty(cost, rms, discount, emphasize_signed_strength=True)
+    budget = 1.05e-7
+    unweighted = curvature_selection.ranked_signed_prefix(cost, base, 2, budget)
+    selected = curvature_selection.ranked_signed_prefix(cost, stronger, 2, budget)
+    assert set(unweighted.tolist()) == {0, 1}
+    assert 2 in selected.tolist()
+    assert float(cost[selected].sum(dtype=torch.float64)) <= budget
+
+
 @pytest.mark.parametrize(("scores", "target", "budget"), [([], 5, 3.), ([1.], 0, 3.), ([1.], 1, 0.)])
 def test_empty_selection(scores, target, budget):
     score = torch.tensor(scores)

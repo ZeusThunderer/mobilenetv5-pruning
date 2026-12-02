@@ -136,6 +136,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         ROW_AFFINE_RECOVERY_PLAN,
         ROW_CAPPED_SPLIT_PLAN,
         ROW_CARRY_SPLIT_PLAN,
+        ROW_STRENGTH_SPLIT_PLAN,
         SWITCHED_CE_TAIL,
         TRIMMED_CE_SPLIT_PLAN,
         TRIMMED_EARLY_HEAD_PLAN,
@@ -157,6 +158,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         row_affine_recovery_plan,
         row_capped_split_plan,
         row_carry_split_plan,
+        row_strength_split_plan,
         saved_split_count_miss,
         split_dropout_plan,
         split_extension_plan,
@@ -199,6 +201,13 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         if recovered_anchor_reference_evidence(root, work, cursor, deadline, reason) is not None:
             return True
         if plain_ce_reference_evidence(root, work, cursor, deadline, reason) is not None:
+            return True
+        strength = row_strength_split_plan(root, work, cursor, deadline, reason)
+        if strength is not None:
+            path = work / ROW_STRENGTH_SPLIT_PLAN
+            if path.is_file():
+                return json.loads(path.read_text()) == strength
+            record(path, strength)
             return True
         affine = row_affine_recovery_plan(root, work, cursor, deadline, reason)
         if affine is not None:

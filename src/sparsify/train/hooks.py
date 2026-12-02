@@ -44,17 +44,18 @@ def prune_hook(logger, *, start=0):
                 window = len(steps) + 1, math.fsum(row["pos_sum"] for row in previous)
             row_cut_fraction = getattr(state.cfg.prune, "row_cut_fraction", None)
             row_options = {"row_cut_fraction": row_cut_fraction} if row_cut_fraction is not None else {}
+            ranking = ({"emphasize_signed_strength": True} if getattr(state.cfg.prune, "emphasize_signed_strength", False) else {})
             edits, st = select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
                                      state.cfg.prune.bounded_risk_cap, block=method in BLOCK_METHODS,
                                      curvature=method == "curvature", budget_window=window,
-                                     **row_options)
+                                     **row_options, **ranking)
             row_maximum = getattr(state.cfg.prune, "row_cut_fraction_max", None)
             if row_maximum is not None and st["pos_n"] < st["cut_target"]:
                 shortfall = st["cut_target"] - st["pos_n"]
                 for fraction in dict.fromkeys((min(row_cut_fraction * 2, row_maximum), row_maximum)):
                     wider, stats = select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
                                                 state.cfg.prune.bounded_risk_cap, block=True, curvature=True,
-                                                budget_window=window, row_cut_fraction=fraction)
+                                                budget_window=window, row_cut_fraction=fraction, **ranking)
                     if stats["pos_n"] > st["pos_n"]:
                         edits, st = wider, {**stats, "row_cut_base_shortfall": shortfall}
                     if st["pos_n"] == st["cut_target"]:
@@ -64,7 +65,7 @@ def prune_hook(logger, *, start=0):
                     wider, stats = select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
                                                 state.cfg.prune.bounded_risk_cap, block=True, curvature=True,
                                                 budget_window=window, row_cut_fraction=row_maximum,
-                                                carry_multiplier=carry_multiplier)
+                                                carry_multiplier=carry_multiplier, **ranking)
                     if stats["pos_n"] > st["pos_n"]:
                         edits, st = wider, {**stats, "row_cut_base_shortfall": shortfall,
                                            "pos_carry_multiplier": carry_multiplier}

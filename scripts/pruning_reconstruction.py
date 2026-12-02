@@ -32,9 +32,12 @@ def sample_inputs(module, data):
 
 
 def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, block, images, unobserved, curvature=False,
-                model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None):
+                model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None,
+                emphasize_signed_strength=False):
     state.pruner.budget_pos, state.pruner.budget_neg, state.pruner.max_count = budget, 0., target
     options = {"row_cut_fraction": row_cut_fraction} if row_cut_fraction is not None else {}
+    if emphasize_signed_strength:
+        options["emphasize_signed_strength"] = True
     edits, stats = select_edits(state, layout, target, risk_cap, block=block, curvature=curvature, **options)
     identity = {"source": str(parent), "target": target, "budget": budget, "risk_cap": risk_cap, "block": block}
     if curvature:
@@ -47,6 +50,8 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
         identity["label_smoothing"] = label_smoothing
     if row_cut_fraction is not None:
         identity["row_cut_fraction"] = row_cut_fraction
+    if emphasize_signed_strength:
+        identity["emphasize_signed_strength"] = True
     payload = {**identity, "layout": {k: v.cpu() if block else tuple(x.cpu() for x in v) for k, v in layout.items()},
                "edits": {k: {field: x.cpu() for field, x in v.items()} for k, v in edits.items()}, "stats": stats}
     tmp = output.with_suffix(".partial")
@@ -58,13 +63,15 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
                                          "unobserved": unobserved, "initial_cut": stats})
 
 
-def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvature, row_cut_fraction=None):
+def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvature, row_cut_fraction=None,
+                        emphasize_signed_strength=False):
     receipt = json.loads(path.with_suffix(".json").read_text())
     expected = {"source": str(Path(source).resolve()), "budget": budget, "target": target, "risk_cap": risk_cap}
     if (not isinstance(receipt, dict) or not path.is_file()
             or any(receipt.get(k) != v for k, v in expected.items())
             or receipt.get("block", False) != block or receipt.get("curvature", False) != curvature
-            or receipt.get("row_cut_fraction") != row_cut_fraction):
+            or receipt.get("row_cut_fraction") != row_cut_fraction
+            or receipt.get("emphasize_signed_strength", False) != emphasize_signed_strength):
         raise ValueError("Frozen reconstruction inputs do not match this branch")
     digest = receipt.get("sha256")
     if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
@@ -73,7 +80,8 @@ def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvat
 
 
 def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block, curvature=False, also=None,
-                       model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None):
+                       model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None,
+                       emphasize_signed_strength=False, baseline_output=None):
     cfg = state.cfg
     restored = time.monotonic()
     autotune_headroom(3., cfg.device)
@@ -134,15 +142,20 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
         options["label_smoothing"] = label_smoothing
     if row_cut_fraction is not None:
         options["row_cut_fraction"] = row_cut_fraction
+    if emphasize_signed_strength:
+        options["emphasize_signed_strength"] = True
     # Publish the fallback first. A completed primary receipt means both packs were written.
     if also is not None:
         freeze_pack(state, layout, parent, *also, **options)
+    if baseline_output is not None:
+        baseline_options = {key: value for key, value in options.items() if key != "emphasize_signed_strength"}
+        freeze_pack(state, layout, parent, baseline_output, budget, target, risk_cap, **baseline_options)
     freeze_pack(state, layout, parent, output, budget, target, risk_cap, **options)
     return measured - restored, time.monotonic() - measured
 
 
 def prepare_loaded(state, parent, output, budget, target, risk_cap, *, block, curvature=False,
-                   row_cut_fraction=None, label_smoothing=None):
+                   row_cut_fraction=None, label_smoothing=None, emphasize_signed_strength=False):
     """Calibrate on a restored training branch and leave its optimizer and fresh gradient window intact."""
     if state.collector is None or state.collector.steps or any(p.grad is not None for p in state.model.parameters()):
         raise ValueError("Loaded-state calibration requires a fresh training branch")
@@ -153,7 +166,8 @@ def prepare_loaded(state, parent, output, budget, target, risk_cap, *, block, cu
     try:
         with torch.random.fork_rng(devices=devices):
             return collect_and_freeze(state, parent, output, budget, target, risk_cap, block=block, curvature=curvature,
-                                      row_cut_fraction=row_cut_fraction, label_smoothing=label_smoothing)
+                                      row_cut_fraction=row_cut_fraction, label_smoothing=label_smoothing,
+                                      emphasize_signed_strength=emphasize_signed_strength)
     finally:
         random.setstate(py_rng)
         np.random.set_state(np_rng)
@@ -167,12 +181,19 @@ def prepare_loaded(state, parent, output, budget, target, risk_cap, *, block, cu
 
 
 def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=False, also=None, model_drop_rate=None,
-            pruning_config=None, label_smoothing=None, row_cut_fraction=None):
+            pruning_config=None, label_smoothing=None, row_cut_fraction=None, emphasize_signed_strength=False,
+            baseline_output=None):
     from train import load_training_checkpoint
 
     if curvature and not block:
         raise ValueError("Curvature ranking requires block reconstruction")
+    if baseline_output is not None and (not emphasize_signed_strength or not curvature or output.resolve() == baseline_output.resolve()):
+        raise ValueError("A ranking comparison requires distinct output paths for both curvature recipes")
     options = {"row_cut_fraction": row_cut_fraction} if row_cut_fraction is not None else {}
+    if emphasize_signed_strength:
+        options["emphasize_signed_strength"] = True
+    if baseline_output is not None:
+        options["baseline_output"] = baseline_output
     started = time.monotonic()
     cfg = load(parent.parents[1] / "config.json")
     if pruning_config is not None:
@@ -203,7 +224,7 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
                                               block=block, curvature=curvature, also=also, model_drop_rate=model_drop_rate,
                                               pruning_config=pruning_config, label_smoothing=label_smoothing, **options)
     print(f"Calibration seconds build and restore {restored-started:.1f}, gradients {gradients:.1f}, "
-          f"selection and write {selection:.1f}, packs {1 + (also is not None)}", flush=True)
+          f"selection and write {selection:.1f}, packs {1 + (also is not None) + (baseline_output is not None)}", flush=True)
 
 
 if __name__ == "__main__":
@@ -219,6 +240,8 @@ if __name__ == "__main__":
     parser.add_argument("--pruning-config", type=Path, help="Use this moving recipe's score floor and excluded groups")
     parser.add_argument("--label-smoothing", type=float, help="Match the branch's training loss for calibration")
     parser.add_argument("--row-cut-fraction", type=float, help="Limit victims per output by its live input count")
+    parser.add_argument("--emphasize-signed-strength", action="store_true", help="Penalize weak signed effects in curvature ranking")
+    parser.add_argument("--baseline-output", type=Path, help="Save the original curvature ranking from the same gradients")
     parser.add_argument("--also", nargs=4, metavar=("OUTPUT", "BUDGET", "TARGET", "RISK_CAP"),
                         help="Freeze another selection using exactly the same parent and training gradients")
     args = parser.parse_args()
@@ -230,4 +253,5 @@ if __name__ == "__main__":
         also = Path(output), float(budget), int(target), float(risk_cap)
     prepare(args.checkpoint.resolve(), args.output, args.budget, args.target, args.risk_cap,
             block=args.block, curvature=args.curvature, also=also, model_drop_rate=args.model_drop_rate,
-            pruning_config=args.pruning_config, label_smoothing=args.label_smoothing, row_cut_fraction=args.row_cut_fraction)
+            pruning_config=args.pruning_config, label_smoothing=args.label_smoothing, row_cut_fraction=args.row_cut_fraction,
+            emphasize_signed_strength=args.emphasize_signed_strength, baseline_output=args.baseline_output)

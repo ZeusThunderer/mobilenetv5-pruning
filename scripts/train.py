@@ -59,6 +59,7 @@ def loaded_calibration_digest(state, source, path, *, resume):
         raise ValueError("Loaded-state calibration requires a block selector and a receipt-owned digest")
     curvature = prune.bounded_method == "curvature"
     row_cap = getattr(prune, "row_cut_fraction", None)
+    strength = getattr(prune, "emphasize_signed_strength", False)
     dose = prune.budget_pos, prune.adaptive_cut_target, prune.bounded_risk_cap
     if not path.with_suffix(".json").is_file() and not resume:
         previous = load(source.parents[1] / "config.json")
@@ -71,9 +72,12 @@ def loaded_calibration_digest(state, source, path, *, resume):
                 or any(getattr(cfg.model, k) != getattr(previous.model, k) for k in model_options)):
             raise ValueError("Loaded-state calibration would change the standalone calibration recipe")
         options = {"row_cut_fraction": row_cap, "label_smoothing": cfg.aug.smoothing} if row_cap is not None else {}
+        if strength:
+            options["emphasize_signed_strength"] = True
         gradients, selection = prepare_loaded(state, source.resolve(), path, *dose, block=True, curvature=curvature, **options)
         print(f"Loaded-state calibration seconds gradients {gradients:.1f}, selection and write {selection:.1f}", flush=True)
-    receipt = calibration_receipt(path, source, *dose, block=True, curvature=curvature, row_cut_fraction=row_cap)
+    receipt = calibration_receipt(path, source, *dose, block=True, curvature=curvature, row_cut_fraction=row_cap,
+                                  emphasize_signed_strength=strength)
     if receipt["initial_cut"]["pos_n"] <= 0 or receipt["initial_cut"]["pos_sum"] <= 0:
         raise QualityStop("Loaded-state calibration has no eligible positive signed victim")
     return receipt["sha256"]
@@ -99,6 +103,8 @@ def verified_bounded_pack(state, source, path, digest):
         raise ValueError("Reconstruction calibration has a different label smoothing")
     if pack.get("row_cut_fraction") != getattr(prune, "row_cut_fraction", None):
         raise ValueError("Reconstruction calibration has a different row cut limit")
+    if pack.get("emphasize_signed_strength", False) != getattr(prune, "emphasize_signed_strength", False):
+        raise ValueError("Reconstruction calibration has a different signed-strength ranking")
     row_limit = getattr(prune, "row_cut_fraction_max", None)
     if row_limit is not None and (pack.get("row_cut_fraction") is None or prune.bounded_method != "curvature"
                                   or type(row_limit) not in (float, int)
@@ -166,7 +172,8 @@ def main() -> None:
         previous_config = json.loads(config_path.read_text())
         previous_train = previous_config["train"]
         for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap", "loaded_calibration",
-                    "bounded_budget_carry", "bounded_budget_carry_multiplier", "row_cut_fraction", "row_cut_fraction_max"):
+                    "bounded_budget_carry", "bounded_budget_carry_multiplier", "row_cut_fraction", "row_cut_fraction_max",
+                    "emphasize_signed_strength"):
             if previous_config.get("prune", {}).get(key) != getattr(cfg.prune, key, None):
                 raise ValueError(f"Bounded pruning {key} changed on resume")
         if pack_path:
