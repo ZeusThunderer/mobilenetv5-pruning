@@ -1216,8 +1216,14 @@ def test_switched_recovery_applies_plain_ce_to_both_saved_masks(policy, tmp_path
     assert result["passed"] and [row["step"] for row in result["window"]] == [1008250, 1008500, 1008750]
 
 
-@pytest.mark.parametrize("failed_index", [0, 1, 2])
-def test_ce_split_continuation_reuses_the_same_schedule_and_two_saved_masks(policy, tmp_path, monkeypatch, failed_index):
+@pytest.mark.parametrize("control_losses, last_failed", [
+    ((.623, .626, .626), 0), ((.626, .623, .626), 1), ((.626, .626, .623), 2),
+    ((.622, .6221, .626), 1), ((.622, .6221, .6235), 2),
+    ((.622, .6221, .6222), None),
+])
+def test_ce_split_continuation_reuses_the_same_schedule_and_two_saved_masks(
+    policy, tmp_path, monkeypatch, control_losses, last_failed,
+):
     week = importlib.import_module("pruning_week")
     work = tmp_path / "cycle_380"
     directory = work / "bounded_split_early_ce_curvature"
@@ -1248,8 +1254,7 @@ def test_ce_split_continuation_reuses_the_same_schedule_and_two_saved_masks(poli
     policy.record(directory / "arm.json", arm)
     steps = list(range(cutoff - 500, cutoff + 1, 250))
     history = {s: {"loss": .629, "top1": .836} for s in steps}
-    control = {s: {"loss": .626, "top1": .838} for s in steps}
-    control[steps[failed_index]]["loss"] = .623
+    control = {step: {"loss": loss, "top1": .838} for step, loss in zip(steps, control_losses, strict=True)}
     segments = [{"source": anchor, "end": cutoff, "checkpoint": "original control"}]
     policy.record(work / f"bounded_controls{suffix}.json", segments)
 
@@ -1273,8 +1278,11 @@ def test_ce_split_continuation_reuses_the_same_schedule_and_two_saved_masks(poli
     monkeypatch.setattr(policy, "control_reference", lambda chain: continued_control if len(chain) > 1 else control)
     monkeypatch.setattr(policy, "full_reference_duration", lambda *a, **k: 500.)
     plan = policy.paired_tail_checkpoint_plan(tmp_path, work, state, deadline, reason, now=now)
+    if last_failed is None:
+        assert plan is None
+        return
     assert plan["ce_split_plan"] == policy.EARLY_CE_SPLIT_PLAN
-    assert plan["end"] == cutoff + 250 * (1 + failed_index) and plan["allowance"] == 1550
+    assert plan["end"] == cutoff + 250 * (1 + last_failed) and plan["allowance"] == 1550
     assert week.request_post_stop_split(tmp_path, {}, state, reason, deadline)
     assert policy.read(work / policy.CE_SPLIT_TAIL_PLAN) == plan
     compute = SimpleNamespace(deadline=deadline, checkpoint=lambda: deadline - now)
@@ -1304,7 +1312,7 @@ def test_ce_split_continuation_reuses_the_same_schedule_and_two_saved_masks(poli
     saved_parent, timing, accepted = policy.run_paired_tail_trial(tmp_path, work, state, settings, compute, None, plan)
     assert saved_parent == state and accepted == {"calibration_source": anchor, "saved_reference": True, "extension_from": cutoff}
     assert timing["post_stop_routine_candidate_seconds"] == 1568
-    control[steps[failed_index]]["loss"] = .62
+    control[steps[last_failed]]["loss"] = .62
     write_pair()
     assert policy.paired_tail_checkpoint_plan(tmp_path, work, state, deadline, reason, now=now) is None
 
@@ -2600,6 +2608,21 @@ def test_lower_defrost_uses_realized_rates_and_keeps_the_qualified_gross_dose(po
     assert policy.lower_defrost_proposal(rows, state, 2.73e6) is None
 
 
+def test_stable_lower_defrost_can_try_fifteen_percent_without_changing_the_gross_dose(policy):
+    dose = {"target": 131000, "budget": .0084835303347286, "risk_cap": .0000256}
+    recipe = {"dose": dose, "active": "curvature", "cut_cadence": 16, "budget_carry": True, "defrost_ratio": .25}
+    rows = [{"cycle": i, "wall_start": start, "accepted_at": start + 1890, "net_removed": 1572000,
+             "deadline_policy": dict(recipe)} for i, start in enumerate(range(0, 5670, 1890), 382)]
+    state = {**rows[-1], "live_weights": 122000000}
+    trial_dose, proposal = policy.lower_defrost_proposal(rows, state, 3.1e6)
+    assert trial_dose == dose and proposal["reference_cycles"] == [382, 383, 384]
+    assert proposal["defrost_ratio"] == .15 and proposal["minimum_net"] == 1745968
+    assert proposal["minimum_arm_rate"] == 3.1e6
+    assert policy.lower_defrost_proposal(rows, state, 3.5e6) is None
+    state["deadline_policy"].update(lower_defrost_failed_live=state["live_weights"], lower_defrost_failed_ratio=.15)
+    assert policy.lower_defrost_proposal(rows, state, 3.1e6) is None
+
+
 def test_fully_matched_split_can_try_lower_defrost_on_the_next_parent(policy, tmp_path, monkeypatch):
     now = time.time()
     dose = {"target": 131000, "budget": .0084835303347286, "risk_cap": .0000256}
@@ -2866,19 +2889,19 @@ def test_same_dose_comparison_keeps_the_frozen_fallback(policy, tmp_path, monkey
             assert rejection["reason"] == "Bounded cut cannot reach its frozen net minimum"
 
 
-@pytest.mark.parametrize("pace_driven", [True, False])
+@pytest.mark.parametrize("pace_driven, starting, fallback", [(True, .25, .35), (False, .25, .35), (True, .15, .25)])
 def test_qualified_lower_defrost_quality_failure_retries_original_returns_at_same_dose(
-    policy, tmp_path, monkeypatch, pace_driven,
+    policy, tmp_path, monkeypatch, pace_driven, starting, fallback,
 ):
     meter = importlib.import_module("pruning_compute")
     now = time.time()
     dose = {"target": 219884, "budget": .0169670606694572, "risk_cap": .0000256}
-    previous = {"active": "curvature", "dose": dose, "bounded": True, "wins": 4, "defrost_ratio": .25,
+    previous = {"active": "curvature", "dose": dose, "bounded": True, "wins": 4, "defrost_ratio": starting,
                 "last_comparison": now, "comparison_complete": False, "failures": []}
     state = {"cycle": 382, "checkpoint": "parent", "live_weights": 125000000, "deadline_policy": previous}
     settings = {"mode": "moving", "recovery_profile": "baseline", "pace_driven_pruning": pace_driven}
     plan = {"cycle": 383, "source": "parent", "wall_start": now - 1200, "methods": ["curvature"],
-            "dose": dose, "compare": False, "failures": [], "defrost_ratio": .25, "pace_driven": pace_driven}
+            "dose": dose, "compare": False, "failures": [], "defrost_ratio": starting, "pace_driven": pace_driven}
     monkeypatch.setattr(policy, "cycle_plan", lambda *args: plan)
     monkeypatch.setattr(policy, "pin_rollout", lambda *args: None)
     monkeypatch.setattr(policy, "recent", lambda *args: [])
@@ -2893,7 +2916,7 @@ def test_qualified_lower_defrost_quality_failure_retries_original_returns_at_sam
         calls.append((ratio, budget, target, bounded_cut["sha256"]))
         cuts = [{"pos_n": target, "pos_sum": budget, "pos_rms_ceiling": bounded_cut["risk_cap"]} for _ in range(8)]
         return {"run": label, "mode": method, "net": 1143400, "seconds": 1000., "cuts": cuts,
-                "checkpoint": "winner" if ratio == .35 else None, "finished_at": now}
+                "checkpoint": "winner" if ratio == fallback else None, "finished_at": now}
 
     def qualify(root, work, state, recipe, compute, candidate, left):
         paired.append(recipe["defrost_ratio"])
@@ -2903,9 +2926,10 @@ def test_qualified_lower_defrost_quality_failure_retries_original_returns_at_sam
     monkeypatch.setattr(policy, "qualify", qualify)
     with meter.ComputeBudget(tmp_path / "ledger.json", 10000, deadline=now+48*3600) as compute:
         result = policy.run_cycle(tmp_path, tmp_path, state, settings, compute)
-    assert calls == [(ratio, dose["budget"], dose["target"], "shared") for ratio in (.25, .35)]
-    assert paired == [.35] and result["dose"] == dose and "defrost_ratio" not in result
+    assert calls == [(ratio, dose["budget"], dose["target"], "shared") for ratio in (starting, fallback)]
+    assert paired == [fallback] and result["dose"] == dose and result.get("defrost_ratio", .35) == fallback
     assert result["lower_defrost_failed_live"] == state["live_weights"]
+    assert result.get("lower_defrost_failed_ratio", .25) == starting
 
 
 def test_slow_late_recovery_does_not_trigger_a_larger_positive_cut(policy, tmp_path, monkeypatch):

@@ -56,6 +56,7 @@ METHODS = ("direct", "compensated")
 COMPARE_SECONDS = 7200
 PACE_TRIAL_SECONDS = 3000
 MATCHED_SPLIT_DEFROST_SECONDS = 3600
+LOWER_DEFROST = {DEFROST: .25, .25: .15}
 SPLIT_CADENCE = 16
 SPLIT_EXTRA_HOOK_SECONDS = 48
 EARLY_TRIAL_SECONDS = 2800
@@ -566,14 +567,14 @@ def matched_split_lower_defrost(state, required, switched_cut_seconds=None, *, c
     elif 0 < rate < math.inf and calibration_seconds:
         arm_seconds = state["net_removed"] * 3600 / rate
         rate = state["net_removed"] * 3600 / (arm_seconds + calibration_seconds)
-    rejected = policy.get("lower_defrost_failed_live", 0)
+    ratio = LOWER_DEFROST[DEFROST]
     dose, cadence = policy["dose"], policy.get("cut_cadence", CADENCE)
     if (cadence != SPLIT_CADENCE or not policy.get("budget_carry") or not policy.get("comparison_complete")
             or policy.get("defrost_ratio", DEFROST) != DEFROST or not 0 < rate < 1.05 * required
             or measured.get("cuts") != cadence or measured.get("min_count") != dose["target"]
-            or rejected and abs(rejected - state["live_weights"]) <= .05 * rejected):
+            or recently_rejected_defrost(state, ratio)):
         return None
-    target, ratio = dose["target"], .25
+    target = dose["target"]
     observed_net = state["net_removed"]
     if observed_net != cadence * (target - round(DEFROST * target)):
         return None
@@ -594,13 +595,19 @@ def matched_split_lower_defrost(state, required, switched_cut_seconds=None, *, c
     return dose, proposal
 
 
+def recently_rejected_defrost(state, ratio):
+    policy = state["deadline_policy"]
+    live = policy.get("lower_defrost_failed_live", 0)
+    return (live > 0 and policy.get("lower_defrost_failed_ratio", LOWER_DEFROST[DEFROST]) == ratio
+            and abs(live - state["live_weights"]) <= .05 * live)
+
+
 def lower_defrost_proposal(regular, state, required):
     """Qualify fewer returns when the established cut dose cannot meet deadline pace."""
     policy = state["deadline_policy"]
-    rejected = policy.get("lower_defrost_failed_live", 0)
-    ratio = .25
-    if (policy.get("defrost_ratio", DEFROST) != DEFROST
-            or rejected and abs(rejected - state["live_weights"]) <= .05 * rejected):
+    incumbent = policy.get("defrost_ratio", DEFROST)
+    ratio = LOWER_DEFROST.get(incumbent)
+    if ratio is None or recently_rejected_defrost(state, ratio):
         return None
     dose = policy["dose"]
     rows = regular[-3:]
@@ -608,20 +615,29 @@ def lower_defrost_proposal(regular, state, required):
         return None
     durations = [row["accepted_at"] - row["wall_start"] for row in rows]
     counts = [row["net_removed"] for row in rows]
-    if (any(row["deadline_policy"]["dose"] != dose for row in rows)
+    if (any(row["deadline_policy"]["dose"] != dose or row["deadline_policy"].get("defrost_ratio", DEFROST) != incumbent
+            for row in rows)
             or any(t <= 0 for t in durations) or min(counts) <= 0):
         return None
     if 3600 * sum(counts) >= required * sum(durations):
         return None
     recent_net = state.get("net_removed", min(counts))
-    projected_net = min(recent_net, *counts) * (1 - ratio) / (1 - DEFROST)
+    if incumbent != DEFROST:
+        target = dose["target"]
+        cadence = policy.get("cut_cadence", CADENCE)
+        if min(recent_net, *counts) < .98 * cadence * (target - round(incumbent * target)):
+            return None
+    projected_net = min(recent_net, *counts) * (1 - ratio) / (1 - incumbent)
     net = math.ceil(max(1.05 * min(counts), .98 * projected_net))
     fastest = max(3600 * n / t for n, t in zip(counts, durations, strict=True))
     rate = max(required, 1.02 * fastest)
     if projected_net < net or projected_net * 3600 < rate * (sum(durations) / len(durations)):
         return None
-    return dose, {"defrost_ratio": ratio, "minimum_net": net, "minimum_arm_rate": rate,
-                  "reference_cycles": [r["cycle"] for r in rows]}
+    proposal = {"defrost_ratio": ratio, "minimum_net": net, "minimum_arm_rate": rate,
+                "reference_cycles": [r["cycle"] for r in rows]}
+    if incumbent != DEFROST:
+        proposal["comparison_seconds"] = MATCHED_SPLIT_DEFROST_SECONDS
+    return dose, proposal
 
 
 def budget_carry_proposal(steady, state, required):
@@ -2067,10 +2083,13 @@ def paired_tail_checkpoint_plan(root, work, state, deadline, reason, *, now=None
         updates, phase_seconds = 3 * RECOVERY_INTERVAL, SWITCHED_CE_TAIL_SECONDS
     elif ce_split:
         failures = [i for i, row in enumerate(window) if not row["passed"]]
-        if (len(failures) != 1 or any(row["ce_gap"] > .0075 or row["top1_gap"] < -.005 for row in window)
+        latest_gap = window[-1]["ce_gap"]
+        closing = latest_gap <= .0065 and latest_gap <= window[0]["ce_gap"] - .001
+        if (not failures or len(failures) > 1 and not (window[-1]["passed"] or closing)
+                or any(row["ce_gap"] > .0075 or row["top1_gap"] < -.005 for row in window)
                 or not retains_cut_dose(arm["cuts"], request["dose"]["target"], request["cut_cadence"], 1.)):
             return None
-        updates, phase_seconds = RECOVERY_INTERVAL * (1 + failures[0]), SWITCHED_CE_TAIL_SECONDS
+        updates, phase_seconds = RECOVERY_INTERVAL * (1 + failures[-1]), SWITCHED_CE_TAIL_SECONDS
         evidence = {"ce_split_plan": request_name, "reference_checkpoint": controls[-1]["checkpoint"]}
     else:
         if not window[-1]["passed"]:
@@ -2803,9 +2822,10 @@ def run_cycle(root, work, state, settings, compute):
     def recover_qualified_dose(incumbent, misses, label, pack_label):
         nonlocal dose, methods, compare, defrost_ratio
         compare = True
-        if defrost_ratio < DEFROST:
-            # Restore the qualified gross dose with the original returns before reducing the cut count.
-            defrost_ratio, methods, label = DEFROST, [incumbent], "defrost_baseline"
+        while defrost_ratio < DEFROST:
+            fallback_ratio = next((baseline for baseline, lower in LOWER_DEFROST.items() if lower == defrost_ratio), DEFROST)
+            label = "defrost_baseline" if fallback_ratio == DEFROST else "defrost_previous"
+            defrost_ratio, methods = fallback_ratio, [incumbent]
             misses = run_round(label, pack_label, True)
             if winners:
                 return
@@ -3142,8 +3162,12 @@ def run_cycle(root, work, state, settings, compute):
         policy.update(failures=[], wins=1, defrost_ratio_changed_cycle=state["cycle"] + 1)
     if (defrost_trial and trial_rejection.is_file()) or chosen["defrost_ratio"] > previous_defrost:
         policy["lower_defrost_failed_live"] = state["live_weights"]
+        rejected_baseline = chosen["defrost_ratio"]
+        policy["lower_defrost_failed_ratio"] = LOWER_DEFROST.get(rejected_baseline, previous_defrost)
     elif "lower_defrost_failed_live" in previous:
         policy["lower_defrost_failed_live"] = previous["lower_defrost_failed_live"]
+        if "lower_defrost_failed_ratio" in previous:
+            policy["lower_defrost_failed_ratio"] = previous["lower_defrost_failed_ratio"]
     if split_trial and trial_rejection.is_file():
         policy["split_cadence_failed_live"] = state["live_weights"]
     elif "split_cadence_failed_live" in previous:
