@@ -560,6 +560,18 @@ cut across all original prefixes and individual limits. Fresh selection must aga
 fit the original ceilings and all holdout checks. The measured safety margin comes
 from the previous trajectory.
 
+A metered replay from C379 at batch size 64 measured 163 synchronized images/s with
+stage 3 selective checkpointing and 158 with the stock model. Backward decreased
+from 295.0 to 279.0 ms per step. Peak allocated memory increased from 9.45 to 10.31 GiB,
+and the warmup took 180.5 seconds versus 62.9 seconds. Both arms completed 40 measured
+updates. The replay charged about 469 seconds to the campaign and measured no holdout
+quality. The production trainer kept stock checkpointing for the signed-margin trial.
+
+For subsequent minimum-spend routine cycles, a checkpoint must retain at least 98% of
+the scheduled net removals as well as passing the existing quality checks. A controller
+regression exercises a quality-passing four-weight result and verifies that the next
+arm uses the prior dose with the existing paired recovery gates.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

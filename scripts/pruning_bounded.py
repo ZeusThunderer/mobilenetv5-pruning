@@ -3911,6 +3911,9 @@ def run_cycle(root, work, state, settings, compute):
                 arm["net"] >= trial.get("minimum_net", 0)
                 and rate >= trial.get("minimum_arm_rate", 0)))
             full = not retaining or retains_cut_dose(arm["cuts"], dose["target"], cadence, retained_fraction)
+            if cut.get("minimize_signed_spend"):
+                scheduled_net = cadence * (dose["target"] - round(defrost_ratio * dose["target"]))
+                full &= arm["net"] >= math.ceil(.98 * scheduled_net)
             if promoting and split_trial:
                 minimum_cut = 1 if expanded_split_trial else dose["target"]
                 full &= len(arm["cuts"]) == cadence and all(minimum_cut <= cut["pos_n"] <= dose["target"] for cut in arm["cuts"])
