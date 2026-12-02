@@ -392,6 +392,19 @@ recorded 250-update control intervals. A smaller cut and its fresh matched contr
 need at least seven intervals each, plus initialization and checkpointing. The controller
 records both the available time and this measured lower bound and keeps all earlier
 costs in the cycle ledger. A branch with new training metrics keeps running.
+When a complete block endpoint passes absolute quality, the same time check uses the
+number of intervals needed to match that endpoint. If the original allowance cannot
+cover them, the endpoint is preserved and the split uses the already complete early
+control. The new comparison has its own cap inside the unchanged calendar deadline.
+
+C380's block branch reached its trend stop at step 1005750 with CE 0.696585 and 83.61%
+top-1. The controller reloaded at the completed checkpoint. The request recorded
+1,080.52 seconds left in the original comparison against a measured 1,531.60-second
+minimum for a smaller cut and fresh control. It started the single early-LR 16-cut trial
+from C379 at 131,000 per cut, with the original total signed budget and RMS cap. The
+frozen minimum is 1,335,152 net and 2.817M/hour, and the saved control covers up to step
+1005250. Acceptance and realized throughput remain pending.
+[Live request](/mnt/d/efficient-nn-runs/week_moving_production/cycle_380/bounded_post_stop_split.json)
 
 The C380 block comparison completed all eight cuts and returns with 1,114,342 provisional
 net removals. Three windows filled fewer than 219,884. A rule requiring every window to

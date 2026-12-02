@@ -855,22 +855,30 @@ def saved_early_endpoint(root, work, state, settings, method, dose, cadence):
     return arm
 
 
-def completed_block_failure(root, work, state):
+def completed_block_comparison(root, work, state):
     receipt = work / "bounded_rescue_block/arm.json"
     if not receipt.is_file():
         return None
     arm = read(receipt)
     dose = state["deadline_policy"]["dose"]
     expected_run = f"fast_c{state['cycle']+1:03d}_deadline_bounded_rescue_block"
-    if (arm.get("checkpoint") or arm.get("run") != expected_run
-            or arm.get("reason") not in {"integrated_safety_stop", "integrated_plateau", "integrated_trend_stop", "integrated_ceiling"}
-            or (arm.get("source"), arm.get("mode"), arm.get("target"), arm.get("budget_per_cut"),
-                arm.get("bounded_cut", {}).get("risk_cap")) != (
-                    state["checkpoint"], "block", dose["target"], dose["budget"], dose["risk_cap"],
-                )):
+    if arm.get("run") != expected_run or (arm.get("source"), arm.get("mode"), arm.get("target"), arm.get("budget_per_cut"),
+                                           arm.get("bounded_cut", {}).get("risk_cap")) != (
+            state["checkpoint"], "block", dose["target"], dose["budget"], dose["risk_cap"],
+    ):
         return None
-    complete_checkpoint(root / expected_run, arm["step"])
-    return f"Completed {expected_run} failed at step {arm['step']}: {arm['reason']}"
+    run, step = root / expected_run, arm["step"]
+    endpoint = complete_checkpoint(run, step)
+    if arm.get("checkpoint"):
+        intervals, remainder = divmod(step - state["step"], RECOVERY_INTERVAL)
+        settings = read(work / "bounded_settings.json")
+        if (endpoint.resolve() != Path(arm["checkpoint"]).resolve() or remainder or intervals < 7
+                or not acceptable(run, step, settings["max_loss"], settings["min_top1"])):
+            return None
+        return f"Completed {expected_run} needs a matched control through step {step}", intervals
+    if arm.get("reason") in {"integrated_safety_stop", "integrated_plateau", "integrated_trend_stop", "integrated_ceiling"}:
+        return f"Completed {expected_run} failed at step {step}: {arm['reason']}", 14
+    return None
 
 
 def post_stop_split_plan(root, work, state, settings, deadline, reason, *, now=None, before_reduction=False):
@@ -882,9 +890,10 @@ def post_stop_split_plan(root, work, state, settings, deadline, reason, *, now=N
             or (work / POST_STOP_SPLIT_RESULT).exists() or (work / "accepted.json").exists()):
         return None
     if before_reduction:
-        reason = completed_block_failure(root, work, state)
-        if reason is None or (work / "bounded_controls.json").is_file():
+        block = completed_block_comparison(root, work, state)
+        if block is None or (work / "bounded_controls.json").is_file():
             return None
+        reason, required_intervals = block
     else:
         stopped = read(blocker)
         if (stopped.get("source") != state["checkpoint"]
@@ -937,8 +946,7 @@ def post_stop_split_plan(root, work, state, settings, deadline, reason, *, now=N
                      if step - RECOVERY_INTERVAL in reference]
         if not intervals or not all(0 < interval < math.inf for interval in intervals):
             return None
-        # A new cut arm and baseline control each need seven 250-update intervals at a minimum.
-        minimum_seconds = 14 * min(intervals)
+        minimum_seconds = required_intervals * min(intervals)
         occupied = read(root / "compute.json")["occupied_seconds"]
         initial = read(work / "bounded_clock.json")["occupied_seconds"]
         left = COMPARE_SECONDS - (occupied - initial)
@@ -959,7 +967,8 @@ def post_stop_split_plan(root, work, state, settings, deadline, reason, *, now=N
 def run_post_stop_split(root, work, state, settings, compute, cycle_clock, request):
     blocker = work / "bounded_blocker.json"
     if request.get("before_reduction"):
-        original_stop = completed_block_failure(root, work, state)
+        block = completed_block_comparison(root, work, state)
+        original_stop = block[0] if block is not None else None
     else:
         stopped = read(blocker)
         if stopped.get("source") != state["checkpoint"]:
