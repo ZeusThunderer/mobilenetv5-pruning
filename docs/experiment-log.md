@@ -165,6 +165,22 @@ from that selector and recovery profile. A cycle-375 planning replay with an off
 hour previously proposed a 295,674-weight cut immediately after a hypothetical full-dose
 curvature pass. The revised plan retains 219,884 until it has measured the next two cycles.
 
+Cycle 375's curvature branch applied all eight full cuts. Its moving-cut hooks took 34.96 seconds,
+compared with 78.34 on the stopped branch. Its maximum sampled gradient norm through +1,000 was
+20.92. It passed the three absolute checks at +1,750 with mean CE 0.68516 and minimum top-1
+83.69%. The largest paired CE increase was 0.002556 and the largest paired top-1 drop was 0.04
+percentage points. The no-cut checkpoint's mask matched the original parent.
+
+Cycle 375 accepted **1,143,400 net removals** at **2.24200×, 83.77% top-1 and 0.67919 CE**. The
+saved model had 131,975,625 actual nonzero weights across 283 conv and linear tensors. The
+curvature branch delivered **3.879M/hour** during its own training. The complete cycle, including
+the stopped block branch, separate calibration replay, and no-cut comparison, delivered
+**1.204M/calendar hour**. The old supervisor had already frozen an unstarted 274,855-weight
+promotion for cycle 376. The reload archived that plan, carried its original compute stamp
+forward, and started cycle 376 calibration at the qualified **219,884** from the accepted
+curvature checkpoint. Cycle 376 also froze the new evidence-triggered recovery options.
+[Cycle 375 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_375/accepted.json) · [Matched holdouts](/mnt/d/efficient-nn-runs/week_moving_production/cycle_375/fast_c375_deadline_bounded_rescue_curvature_pair.json) · [Cycle 376 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_376/bounded_plan.json)
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

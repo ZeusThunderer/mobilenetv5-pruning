@@ -16,7 +16,10 @@
   3.187M removals/hour, all six absolute checks passed, and cycle 372 accepted at the same dose.
 - [x] Deploy the same-dose rescue at a complete checkpoint. The controller reloaded after cycle 372
   and kept the qualified 219,884-weight dose for cycle 373. The three routine cycles together averaged
-  3.134M/hour. The alternate selector still needs a live paired qualification if it is invoked.
+  3.134M/hour.
+- [x] Qualify the alternate selector after a genuine failure at the full dose. Cycle 375 advanced at
+  219,884 per cut and passed all three matched checks. The cycle-376 controller retained that dose.
+- [ ] Measure two complete routine cycles after the live selector change and check deadline pace.
 - [ ] Verify a complete accepted checkpoint at or below 14,794,473 nonzero conv and linear weights
   by December 4 at 01:35:45 Moscow time.
 
