@@ -1452,8 +1452,12 @@ def recovered_anchor_plan(root, work, state, deadline, reason, *, now=None):
                    for step in range(end - 2 * RECOVERY_INTERVAL, end + 1, RECOVERY_INTERVAL))):
         return None
     anchor_schedule, _ = control_schedule(recipe, end)
-    return {**request, **anchor_schedule, "anchor_checkpoint": str(checkpoint), "anchor_step": end, "control_end": end + 3000,
+    plan = {**request, **anchor_schedule, "anchor_checkpoint": str(checkpoint), "anchor_step": end, "control_end": end + 3000,
             "budget_carry": True, "failed_dropout": reason}
+    existing = work / RECOVERED_ANCHOR_PLAN
+    if not existing.is_file() or "stop_infeasible_recovery" in read(existing):
+        plan["stop_infeasible_recovery"] = True
+    return plan
 
 
 def run_recovered_anchor_split(root, work, state, settings, compute, cycle_clock, request):
@@ -1464,7 +1468,8 @@ def run_recovered_anchor_split(root, work, state, settings, compute, cycle_clock
         raise QualityStop("Saved fixed-mask anchor no longer matches the verified checkpoint and quality window")
     anchor = {**state, "checkpoint": request["anchor_checkpoint"], "step": request["anchor_step"]}
     recipe = {**settings, "cut_cadence": request["cut_cadence"], "defrost_ratio": state["deadline_policy"].get("defrost_ratio", DEFROST),
-              "recovery_profile": "early", "recovery_ceiling_updates": request["control_end"] - anchor["step"]}
+              "recovery_profile": "early", "recovery_ceiling_updates": request["control_end"] - anchor["step"],
+              "stop_infeasible_recovery": request.get("stop_infeasible_recovery", False)}
     directory = work / "bounded_split_recovered_anchor_curvature"
     try:
         arm, rate = run_full_split_trial(root, work, anchor, recipe, compute, request, directory, RECOVERED_ANCHOR_SECONDS)

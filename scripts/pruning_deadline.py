@@ -230,6 +230,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         identity["model_drop_rate"] = settings["bounded_drop_rate"]
     if "recovery_ceiling_updates" in settings:
         identity["recovery_ceiling_updates"] = settings["recovery_ceiling_updates"]
+    if settings.get("stop_infeasible_recovery"):
+        identity["stop_infeasible_recovery"] = True
     if receipt.is_file():
         if bounded_cut:
             identity["bounded_cut"] = resolved_bounded_cut(bounded_cut, state["checkpoint"], budget, target)

@@ -283,6 +283,8 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
         recipe["bounded_grad_clip"] = values["bounded_grad_clip"]
     if "recovery_ceiling_updates" in values:
         recipe["recovery_ceiling_updates"] = values["recovery_ceiling_updates"]
+    if values.get("stop_infeasible_recovery"):
+        recipe["stop_infeasible_recovery"] = True
     if "adaptive_cut_target" in values:
         recipe.update(adaptive_cut_target=values["adaptive_cut_target"], negative_budget=values["negative_budget"])
     identity = {
@@ -585,7 +587,8 @@ def recover_in_process(
         if type(ceiling) is not int or not 2000 <= ceiling <= 2000 + RECOVERY_GRACE_LIMIT or ceiling % RECOVERY_INTERVAL:
             raise ValueError("Fixed-control coverage must end at a scheduled recovery evaluation")
         gate = RecoveryGate(1750, values["max_loss"], values["min_top1"], RECOVERY_LOOKAHEAD,
-                            trend_offset=ceiling - RECOVERY_LOOKAHEAD)
+                            trend_offset=ceiling - RECOVERY_LOOKAHEAD,
+                            stop_infeasible=values.get("stop_infeasible_recovery", False))
     lr, step_lr = profile_lr(values, anchor)
     cadence = values.get("cut_cadence", 4)
     options = {

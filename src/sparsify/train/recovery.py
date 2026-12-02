@@ -39,10 +39,15 @@ class RecoveryGate:
     grace_policy: str | None = None
     grace_max_steps: int | None = None
     trend_offset: int = 0
+    stop_infeasible: bool = False
 
     def __post_init__(self) -> None:
         if type(self.window_trial) is not bool or (self.window_trial and self.max_steps is None):
             raise ValueError("Window trial requires a dynamic recovery ceiling")
+        if type(self.stop_infeasible) is not bool or self.stop_infeasible and (
+            self.max_steps is None or self.grace_max_steps is not None
+        ):
+            raise ValueError("Infeasible-window stopping requires a fixed recovery ceiling")
         if type(self.min_steps) is not int or self.min_steps <= 0:
             raise ValueError("Recovery requires a positive minimum number of steps")
         if any(not isinstance(value, (float, int)) or isinstance(value, bool) or not math.isfinite(value)
@@ -109,6 +114,14 @@ class RecoveryGate:
             raise ValueError("Dynamic recovery evaluation exceeds the grace step limit")
         if self.passes(results, start, step, every):
             return {"offset": offset, "status": "passed", "censored": False}
+        end = start + self.trend_offset + self.max_steps
+        if self.stop_infeasible and end - 2 * every <= step < end:
+            # Every remaining three-sample window contains these observed steps.
+            for sample in range(end - 2 * every, step + 1, every):
+                row = results.get(sample)
+                if row is not None and (not math.isfinite(row["loss"]) or row["loss"] > RAW_LOSS_LIMIT
+                                        or not math.isfinite(row["top1"]) or row["top1"] < self.min_top1):
+                    return {"offset": offset, "status": "trend_stop", "censored": False, "infeasible_step": sample}
         if offset < max(RECOVERY_LOOKAHEAD, self.min_steps - self.trend_offset):
             return None
         steps = range(step - 4 * every, step + every, every)

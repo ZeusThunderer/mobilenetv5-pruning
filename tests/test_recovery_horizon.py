@@ -46,17 +46,34 @@ def test_dynamic_recovery_keeps_pre_lookahead_windows_eligible():
     assert gate.decision(curve([0.7] * 4), 170000, 170750, every=250) is None
 
 
-@pytest.mark.parametrize("terminal_steps,terminal_loss,status", [
-    (1250, 0.68, "passed"), (1250, 0.696, "trend_stop"), (1000, 0.696, "plateau"),
+@pytest.mark.parametrize(("loss", "top1"), [(.701, .84), (.689, .834)])
+def test_fixed_ceiling_stops_only_when_a_bad_sample_cannot_age_out(loss, top1):
+    start = 170000
+    gate = RecoveryGate(1750, .69, .835, max_steps=1000, trend_offset=2000, stop_infeasible=True)
+    history = curve([.688] * 13, start=start)
+    history[start + 2250] = {"loss": loss, "top1": top1}
+    assert gate.decision(history, start, start + 2250, every=250) is None
+    assert gate.decision(history, start, start + 3000, every=250)["status"] == "passed"
+    history[start + 2500] = {"loss": loss, "top1": top1}
+    assert gate.decision(history, start, start + 2500, every=250) == {
+        "offset": 500, "status": "trend_stop", "censored": False, "infeasible_step": start + 2500,
+    }
+
+
+@pytest.mark.parametrize("terminal_steps,terminal_loss,status,stop_infeasible", [
+    (1250, 0.68, "passed", False), (1250, 0.696, "trend_stop", False),
+    (1000, 0.696, "plateau", False), (750, 0.701, "trend_stop", True),
 ])
 def test_training_hook_checkpoints_each_terminal_decision_on_its_actual_weight_state(
-    tmp_path, monkeypatch, terminal_steps, terminal_loss, status,
+    tmp_path, monkeypatch, terminal_steps, terminal_loss, status, stop_infeasible,
 ):
     from sparsify.train import hooks
     from sparsify.train.log import Logger
 
     start = 170750
     losses = [0.710, 0.708, 0.700, 0.693, 0.687, terminal_loss] if terminal_steps == 1250 else [terminal_loss] * 5
+    if stop_infeasible:
+        losses = [.699, .695, .691, terminal_loss]
     results = curve(losses, start=start)
     state = SimpleNamespace(
         tracker={"best": None}, fwd=None, prunables=[], stop=False,
@@ -65,7 +82,7 @@ def test_training_hook_checkpoints_each_terminal_decision_on_its_actual_weight_s
     monkeypatch.setattr(hooks, "evaluate", lambda *_: {**results[state.step], "top5": 0.96})
     monkeypatch.setattr(hooks, "density", lambda _: {"compression": 1.1})
     logger = Logger(tmp_path, tensorboard=False)
-    gate = RecoveryGate(500, 0.69, 0.835, max_steps=1250)
+    gate = RecoveryGate(500, 0.69, 0.835, max_steps=1250, stop_infeasible=stop_infeasible)
     evaluate = hooks.eval_hook(logger, {"holdout": list}, tmp_path, recovery=gate, start=start, every=250)
     try:
         for step in results:
@@ -77,6 +94,8 @@ def test_training_hook_checkpoints_each_terminal_decision_on_its_actual_weight_s
     endpoint = tmp_path / "ckpt" / f"step_{start + terminal_steps:08d}"
     meta = json.loads((endpoint / "meta.json").read_text())
     assert meta["tracker"][RECOVERY_DECISION]["status"] == status
+    if stop_infeasible:
+        assert meta["tracker"][RECOVERY_DECISION]["infeasible_step"] == start + terminal_steps
     assert len(list(endpoint.parent.glob("step_*"))) == 1
 
 

@@ -919,11 +919,12 @@ def test_full_dose_reanchor_requires_a_better_verified_fixed_mask_window(policy,
     plan = policy.recovered_anchor_plan(root, work, state, deadline, reason, now=now)
     assert plan["source"] == "parent" and plan["anchor_checkpoint"] == str(checkpoint)
     assert plan["dose"] == dose and plan["control_end"] == 8250 and plan["budget_carry"]
+    assert plan["stop_infeasible_recovery"]
     assert plan["control_schedule"]["switch"] == [6500, 7.5e-6]
 
     def run(root, work, anchor, recipe, compute, frozen, directory, seconds):
         assert anchor["checkpoint"] == str(checkpoint) and anchor["step"] == 5250 and anchor["cycle"] == 379
-        assert recipe["recovery_ceiling_updates"] == 3000 and recipe["cut_cadence"] == 16
+        assert recipe["recovery_ceiling_updates"] == 3000 and recipe["cut_cadence"] == 16 and recipe["stop_infeasible_recovery"]
         assert frozen == plan and seconds == policy.RECOVERED_ANCHOR_SECONDS
         return {"checkpoint": "passing cut", "net": 1362400}, 3e6
 

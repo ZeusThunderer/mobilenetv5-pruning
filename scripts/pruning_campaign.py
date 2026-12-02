@@ -480,7 +480,7 @@ def ensure_training(
             raise ValueError("Recovery minimum exceeds the training interval")
         options["train.recovery"] = {
             key: value for key, value in asdict(recovery).items()
-            if value is not None and (key not in {"window_trial", "trend_offset"} or value)
+            if value is not None and (key not in {"window_trial", "trend_offset", "stop_infeasible"} or value)
         }
     if gate is not None and gate.max_steps is not None and (
         end - anchor != gate.trend_offset + (gate.grace_max_steps or gate.max_steps)
