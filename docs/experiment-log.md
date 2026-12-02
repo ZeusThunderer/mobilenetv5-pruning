@@ -135,6 +135,21 @@ The one-restore optimization requires a live matched holdout trial before use. P
 resumed the qualified recipe from the complete cycle-374 checkpoint.
 [One-restore GPU replay](/mnt/d/efficient-nn-runs/week_moving_production/bounded_pruning/load_once_c373_proof/loaded-proof.json)
 
+The earlier recovery profile is available after a full-dose branch passes the three quality
+checks ending at +1,250 and subsequently misses its recovery gate. It reuses the failed arm's
+verified first-cut pack and moves the existing low-LR switch from +2,000 to +1,250. It must pass
+the absolute gates and all three holdouts against a separate no-cut control with the same LR
+schedule. The stage is time-limited, and a passing profile carries its dose into the next two
+routine cycles. This is a prospective recovery option. At cycle 68 the early profile improved
+time to the absolute gate and still missed the matched CE limit.
+
+Cycle 375's regular branch logged a gradient norm of 438,557 at +650 and hit the hard safety
+stop at +1,000 with CE 0.74710 and 82.92% top-1. It realized 219,884 removals in seven cuts and
+215,123 in one. The early-profile condition was absent because the branch stopped before the
+switch point. The controller started the curvature selector at the original 219,884 target
+from the accepted cycle-374 parent.
+[Cycle 375 safety stop](/mnt/d/efficient-nn-runs/week_moving_production/fast_c375_deadline_bounded_regular_block/metrics.jsonl)
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

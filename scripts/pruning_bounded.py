@@ -1,5 +1,6 @@
 """Deadline campaign using measured cut doses, shared controls and a persistent hourly alarm."""
 import argparse
+import hashlib
 import json
 import math
 import subprocess
@@ -8,6 +9,7 @@ import time
 from pathlib import Path
 
 from fast_pruning import (
+    PROFILE_OFFSETS,
     ComputeStop,
     QualityStop,
     check_launch,
@@ -36,10 +38,15 @@ from pruning_pilot import holdout
 from pruning_profile_study import matched_window
 
 from sparsify.pruning.reconstruction import BLOCK_METHODS
+from sparsify.train.recovery import recovery_window_passes
 
 METHODS = ("direct", "compensated")
 COMPARE_SECONDS = 7200
 PACE_TRIAL_SECONDS = 3000
+EARLY_TRIAL_SECONDS = 2800
+EARLY_RESERVE_SECONDS = 2600
+EARLY_MIN_TRIAL_SECONDS = 2300
+EARLY_FOLLOWUP_SECONDS = 3800
 
 
 def cut_measurements(events, dose):
@@ -218,10 +225,12 @@ def measured_history(root, state, failures):
     return winner
 
 
-def routine_cycles(rows):
+def routine_cycles(rows, state):
+    profile = state["deadline_policy"].get("recovery_profile", "baseline")
     return [r for r in rows if r.get("deadline_policy", {}).get("bounded")
             and not r["deadline_policy"]["comparison_complete"] and r.get("cycle_compute_seconds")
-            and r["deadline_policy"].get("pace_trial_failed_cycle") != r["cycle"]]
+            and r["deadline_policy"].get("pace_trial_failed_cycle") != r["cycle"]
+            and r["deadline_policy"].get("recovery_profile", "baseline") == profile]
 
 
 def steady_cycles(regular, state, dose):
@@ -236,7 +245,7 @@ def steady_cycles(regular, state, dose):
 
 def pace_retreat(rows, state, dose, misses, required):
     """Size a smaller trial using two observed routine cycles and the failed cut's realized limits."""
-    steady = steady_cycles(routine_cycles(rows), state, dose)
+    steady = steady_cycles(routine_cycles(rows, state), state, dose)
     realized = cut_measurements(misses, dose)
     if not steady or not realized or required <= 0:
         return None
@@ -260,10 +269,11 @@ def pace_challenger(root, state, pace, failures, method="block"):
     """Propose a pace-sized trial, bracketed by this recipe's recent measured failures."""
     previous = state["deadline_policy"]
     incumbent = previous["dose"]
-    if pace["on_pace"] or any(f["method"] == method and f.get("cycle", 0) > state["cycle"] - 2 for f in failures):
+    if (pace["on_pace"] or state["cycle"] - previous.get("recovery_profile_changed_cycle", -2) < 2
+            or any(f["method"] == method and f.get("cycle", 0) > state["cycle"] - 2 for f in failures)):
         return None
     rows = recent(root, state["cycle"], 8)
-    regular = routine_cycles(rows)
+    regular = routine_cycles(rows, state)
     steady = steady_cycles(regular, state, incumbent)
     if steady:
         # A rolling hour can exclude a whole acceptance just across its boundary.
@@ -337,6 +347,9 @@ def cycle_plan(root, work, state, settings, compute):
             "failures": failures, "bootstrap": evidence, "pace_before": pace}
     if settings.get("pace_driven_pruning"):
         plan.update(pace_driven=True, pace_trial=pace_trial)
+        if settings.get("pace_early_profile_recovery") or "recovery_profile" in previous:
+            plan["recovery_profile"] = previous.get("recovery_profile", settings["recovery_profile"])
+            plan["early_profile_recovery"] = bool(settings.get("pace_early_profile_recovery"))
     record(path, plan)
     return plan
 
@@ -391,40 +404,52 @@ def same_checkpoint_masks(parent, control):
 
 def qualify(root, work, state, settings, compute, arm, time_left):
     path = work / f"{arm['run']}_pair.json"
+    profile = settings.get("recovery_profile", "baseline")
+    schedule, suffix = {}, ""
+    if profile != "baseline":
+        lr, switch = profile_lr(settings, state["step"])
+        schedule = {"control_schedule": {"profile": profile, "initial_lr": lr,
+                                         "switch": list(switch) if switch else None}}
+        digest = hashlib.sha256(json.dumps(schedule, sort_keys=True).encode()).hexdigest()[:12]
+        suffix = f"_{profile}_{digest}"
     cached = read(path) if path.is_file() else {}
     if cached:
         if (cached["source"], cached["checkpoint"]) != (state["checkpoint"], arm["checkpoint"]):
             raise ValueError("Saved comparison belongs to a different candidate")
+        if cached.get("control_schedule") != schedule.get("control_schedule"):
+            raise ValueError("Saved comparison has a different learning-rate schedule")
         if cached.get("first_control_per_step") or len(cached.get("controls", [])) <= 1:
             return cached["passed"]
-    controls = work / "bounded_controls.json"
+    controls = work / f"bounded_controls{suffix}.json"
     segments = cached["controls"] if cached else (read(controls) if controls.is_file() else [])
     source, start = Path(state["checkpoint"]), state["step"]
     for segment in segments:
         if segment["source"] != str(source):
             raise ValueError("Broken shared-control checkpoint chain")
+        if segment.get("control_schedule") != schedule.get("control_schedule"):
+            raise ValueError("Shared control has a different learning-rate schedule")
         source, start = Path(segment["checkpoint"]), segment["end"]
     end = arm["step"]
     if end > start:
         lr, switch = profile_lr(settings, state["step"])
         try:
-            checkpoint = train(f"fast_c{state['cycle']+1:03d}_bounded_control_{start}_{end}", root, source, None,
+            checkpoint = train(f"fast_c{state['cycle']+1:03d}_bounded_control{suffix}_{start}_{end}", root, source, None,
                                start, end-start, lr=lr, before_launch=lambda: check_launch(root, compute, 0),
                                training_options={"step_lr": switch, "timeout": time_left, "eval_relative": True})
         except RuntimeError as exc:
             if "safety stop recorded" not in str(exc):
                 raise
             record(path, {"source": state["checkpoint"], "checkpoint": arm["checkpoint"],
-                          "passed": False, "reason": "control_safety_stop"})
+                          "passed": False, "reason": "control_safety_stop", **schedule})
             return False
         if not same_checkpoint_masks(Path(state["checkpoint"]), checkpoint):
             raise ValueError("Shared control changed pruning-mask positions")
         segments.append({"source": str(source), "checkpoint": str(checkpoint), "end": end,
-                         "mask_positions_verified": True, "compression": compression(checkpoint.parents[1], end)})
+                         "mask_positions_verified": True, "compression": compression(checkpoint.parents[1], end), **schedule})
         record(controls, segments)
     passed, window = matched_window(holdout(Path(arm["checkpoint"]).parents[1]), control_reference(segments), end)
     result = {"source": state["checkpoint"], "checkpoint": arm["checkpoint"], "controls": segments,
-              "first_control_per_step": True, "window": window, "passed": passed}
+              "first_control_per_step": True, "window": window, "passed": passed, **schedule}
     if cached and (passed != cached["passed"] or window != cached["window"]):
         result["previous_comparison"] = {"window": cached["window"], "passed": cached["passed"]}
     record(path, result)
@@ -444,15 +469,19 @@ def run_cycle(root, work, state, settings, compute):
     stamp = read(clock)
     limit_seconds = COMPARE_SECONDS
     reserve_seconds = 0
+    calendar_reserve_seconds = 0
 
     def time_left():
         remaining = limit_seconds - charged_since(compute, stamp, compute.checkpoint())
-        remaining = min(remaining, compute.remaining_seconds - CHECKPOINT_GRACE_SECONDS) - reserve_seconds
+        remaining = min(remaining, compute.remaining_seconds - CHECKPOINT_GRACE_SECONDS - calendar_reserve_seconds)
+        remaining -= reserve_seconds
         if remaining <= 20:
             raise TrialTimeLimit("Bounded comparison reached its GPU time or calendar limit")
         return remaining
 
     plan = cycle_plan(root, work, state, settings, compute)
+    if "recovery_profile" in plan:
+        settings = {**settings, "recovery_profile": plan["recovery_profile"]}
     if not effective.exists():
         record(effective, {**settings, "cut_cadence": 8, "defrost_ratio": .35, "bounded_plan": plan})
     elif settings["bounded_plan"] != plan:
@@ -487,9 +516,11 @@ def run_cycle(root, work, state, settings, compute):
             return True
         return False
 
-    def run_round(label, pack_label, paired, *, monitor=False, promoting=False, retaining=False, minimum_net=0):
+    def run_round(label, pack_label, paired, *, monitor=False, promoting=False, retaining=False, minimum_net=0,
+                  recovery_profile=None, frozen_cut=None):
         if not methods:
             return []
+        recipe = settings if recovery_profile is None else {**settings, "recovery_profile": recovery_profile}
         directory = work / f"bounded_{pack_label}"
         directory.mkdir(exist_ok=True)
         old_receipt = directory / "calibration.json"
@@ -500,7 +531,9 @@ def run_cycle(root, work, state, settings, compute):
                 raise PaceInterrupt("Hourly pace alarm at training boundary")
             token = PACE_INTERRUPT.set(check_alarm if monitor else None)
             try:
-                if method in BLOCK_METHODS:
+                if frozen_cut is not None:
+                    shared = frozen_cut
+                elif method in BLOCK_METHODS:
                     # The ordinary method and block fitting use different packs, even if a
                     # restart changes which methods remain eligible at this same dose.
                     block_dir = directory if method == "block" and legacy_block else directory / method
@@ -516,7 +549,7 @@ def run_cycle(root, work, state, settings, compute):
                     shared = prepare_pack(root, pair_dir, state["checkpoint"], dose, compute, time_left)
                 cached = work / f"bounded_regular_{method}/arm.json"
                 arm_label = "regular" if label == "alarm" and cached.is_file() else label
-                arm = cut_arm(root, work, state, settings, compute, f"bounded_{arm_label}_{method}", method,
+                arm = cut_arm(root, work, state, recipe, compute, f"bounded_{arm_label}_{method}", method,
                               dose["budget"], dose["target"], bounded_cut={**shared, "method": method}, timeout=time_left)
             finally:
                 PACE_INTERRUPT.reset(token)
@@ -526,8 +559,8 @@ def run_cycle(root, work, state, settings, compute):
                 and arm["net"] * 3600 / max(.001, arm["seconds"]) >= trial.get("minimum_arm_rate", 0)))
             full = not retaining or all(cut["pos_n"] == dose["target"] for cut in arm["cuts"])
             if (arm["checkpoint"] and faster and full
-                    and (not paired or qualify(root, work, state, settings, compute, arm, time_left))):
-                winners.append(arm)
+                    and (not paired or qualify(root, work, state, recipe, compute, arm, time_left))):
+                winners.append({**arm, "recovery_profile": recipe["recovery_profile"]})
             else:
                 reason = "holdout"
                 if arm["checkpoint"]:
@@ -547,10 +580,88 @@ def run_cycle(root, work, state, settings, compute):
         smaller["risk_cap"] = min(smaller["risk_cap"], previous.get("dose", dose)["risk_cap"])
         return smaller
 
-    def try_pace_retreat(incumbent, misses, matched_miss):
+    def matched_holdout_miss(run):
+        path = work / f"{run}_pair.json"
+        if not path.is_file():
+            return False
+        pair = read(path)
+        return (pair.get("source") == state["checkpoint"] and pair.get("passed") is False
+                and len(pair.get("window", [])) == 3)
+
+    def try_early_recovery(incumbent, label, pack_label):
+        nonlocal methods, limit_seconds, calendar_reserve_seconds
+        if not plan.get("early_profile_recovery") or settings["recovery_profile"] != "baseline":
+            return
+        failed_arm = work / f"bounded_{label}_{incumbent}/arm.json"
+        if not failed_arm.is_file():
+            return
+        arm = read(failed_arm)
+        if (arm["source"], arm["mode"]) != (state["checkpoint"], incumbent):
+            raise ValueError("Early recovery incumbent belongs to a different source or method")
+        switch = state["step"] + PROFILE_OFFSETS["early"]
+        if (arm["checkpoint"] is not None or arm["step"] <= switch
+                or arm["reason"] not in ("integrated_plateau", "integrated_trend_stop", "integrated_ceiling")
+                or len(arm["cuts"]) != 8 or any(c["pos_n"] != dose["target"] for c in arm["cuts"])):
+            return
+        frozen = {key: arm["bounded_cut"][key] for key in ("pack", "sha256", "risk_cap", "method")}
+        metrics = root / arm["run"] / "metrics.jsonl"
+        first_cut = next((r for _, r in complete_metric_lines(metrics.read_bytes()) if r["kind"] == "prune"), {})
+        if (first_cut.get("first_mask_sha256"), first_cut.get("method"), frozen["method"]) != (
+            frozen["sha256"], incumbent, incumbent
+        ):
+            raise ValueError("Early recovery first cut differs from the incumbent's frozen selection")
+        path = work / "bounded_early_recovery.json"
+        identity = {"source": state["checkpoint"], "failed_run": arm["run"], "dose": dose,
+                    "method": incumbent, "first_mask_sha256": frozen["sha256"]}
+        if path.is_file():
+            trial = read(path)
+            if any(trial.get(k) != v for k, v in identity.items()):
+                raise ValueError("Saved early recovery differs from its failed incumbent")
+            if "rejection" in trial:
+                costs.update(trial["arm_seconds"])
+                return trial
+        else:
+            holdouts = holdout(root / arm["run"], allow_past_stop=True)
+            if not recovery_window_passes(holdouts, switch, settings["max_loss"], settings["min_top1"]):
+                return
+            remaining = time_left()
+            if remaining < EARLY_RESERVE_SECONDS + EARLY_MIN_TRIAL_SECONDS:
+                return
+            elapsed = charged_since(compute, stamp, compute.checkpoint())
+            trial = {**identity, "limit_seconds": elapsed + min(EARLY_TRIAL_SECONDS, remaining - EARLY_RESERVE_SECONDS)}
+            record(path, trial)
+        methods = [incumbent]
+        prior_limit, prior_failures, prior_costs = limit_seconds, len(failures), set(costs)
+        limit_seconds = min(limit_seconds, trial["limit_seconds"])
+        calendar_reserve_seconds = EARLY_RESERVE_SECONDS
+        matched_miss = False
+        try:
+            run_round("early", pack_label, True, retaining=True, recovery_profile="early", frozen_cut=frozen)
+        except (TrialTimeLimit, QualityStop, subprocess.CalledProcessError) as exc:
+            if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+                raise
+            reason = (f"Earlier recovery process exited with status {exc.returncode}"
+                      if isinstance(exc, subprocess.CalledProcessError) else str(exc))
+        else:
+            reason = None if winners else failures[-1]["reason"]
+            if reason == "holdout":
+                matched_miss = matched_holdout_miss(failures[-1]["run"])
+        finally:
+            limit_seconds = prior_limit
+            calendar_reserve_seconds = 0
+        if reason is not None:
+            del failures[prior_failures:]
+            trial = {**trial, "rejection": reason, "matched_miss": matched_miss,
+                     "arm_seconds": {name: seconds for name, seconds in costs.items() if name not in prior_costs}}
+            record(path, trial)
+        return trial
+
+    def try_pace_retreat(incumbent, misses, matched_miss, *, recovery_profile=None):
         nonlocal dose, methods, reserve_seconds
         path = work / "bounded_retreat.json"
         identity = {"source": state["checkpoint"], "failed_dose": dose, "method": incumbent}
+        if recovery_profile is not None:
+            identity["recovery_profile"] = recovery_profile
         if path.is_file():
             retreat = read(path)
             if any(retreat.get(k) != v for k, v in identity.items()):
@@ -562,7 +673,8 @@ def run_cycle(root, work, state, settings, compute):
             needed = max(0, state["live_weights"] - settings["prunable_weights"] // 20)
             required = max(plan["pace_before"]["required"], needed * 3600 / max(1, compute.deadline - time.time()))
             retreat = pace_retreat(recent(root, state["cycle"], 2), state, dose, misses, required)
-            if not retreat or not eligible_methods(retreat["dose"], failures, (incumbent,)):
+            same_profile_failures = failures if recovery_profile is None else []
+            if not retreat or not eligible_methods(retreat["dose"], same_profile_failures, (incumbent,)):
                 return
             if time_left() < 2 * retreat["routine_seconds"] + 60:
                 return
@@ -573,7 +685,8 @@ def run_cycle(root, work, state, settings, compute):
             earlier = set(costs)
             reserve_seconds = retreat["routine_seconds"]
             try:
-                run_round("retreat", "retreat", True, retaining=True, minimum_net=retreat["minimum_net"])
+                run_round("retreat", "retreat", True, retaining=True, minimum_net=retreat["minimum_net"],
+                          recovery_profile=recovery_profile)
             except (TrialTimeLimit, QualityStop, subprocess.CalledProcessError) as exc:
                 if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
                     raise
@@ -585,9 +698,24 @@ def run_cycle(root, work, state, settings, compute):
             finally:
                 reserve_seconds = 0
 
-    def recover_qualified_dose(incumbent, misses):
+    def recover_qualified_dose(incumbent, misses, label, pack_label):
         nonlocal dose, methods, compare
         compare = True
+        early_trial = try_early_recovery(incumbent, label, pack_label)
+        if winners:
+            return
+        if early_trial is not None and "followup" not in early_trial:
+            early_trial["followup"] = "selector" if time_left() >= EARLY_FOLLOWUP_SECONDS else "smaller"
+            record(work / "bounded_early_recovery.json", early_trial)
+        if early_trial is not None and early_trial["followup"] == "smaller":
+            smaller = reduced(misses)
+            matched_miss = early_trial.get("matched_miss", False)
+            profile = "early" if matched_miss else None
+            try_pace_retreat(incumbent, misses, matched_miss, recovery_profile=profile)
+            if not winners:
+                dose, methods = smaller, [incumbent]
+                run_round("smaller", "smaller", True, recovery_profile=profile)
+            return
         alternatives = tuple(method for method in BLOCK_METHODS if method != incumbent)
         methods = eligible_methods(dose, failures, alternatives)
         matched_miss = False
@@ -611,11 +739,7 @@ def run_cycle(root, work, state, settings, compute):
                 else:
                     saved = None
                     if not winners and failures[-1]["reason"] == "holdout":
-                        path = work / f"{failures[-1]['run']}_pair.json"
-                        if path.is_file():
-                            pair = read(path)
-                            matched_miss = (pair.get("source") == state["checkpoint"] and pair.get("passed") is False
-                                            and len(pair.get("window", [])) == 3)
+                        matched_miss = matched_holdout_miss(failures[-1]["run"])
             if saved:
                 failures.append({**saved, "live": state["live_weights"], "cycle": state["cycle"] + 1})
         if not winners and misses:
@@ -698,13 +822,13 @@ def run_cycle(root, work, state, settings, compute):
                 misses = run_round("incumbent", "incumbent", False)
                 if not winners and misses:
                     if incumbent["method"] in BLOCK_METHODS:
-                        recover_qualified_dose(incumbent["method"], misses)
+                        recover_qualified_dose(incumbent["method"], misses, "incumbent", "incumbent")
                     else:
                         dose = reduced(misses)
                         compare, methods = True, [incumbent["method"]]
                         run_round("smaller", "smaller", True)
         elif same_dose_recovery:
-            recover_qualified_dose(previous["active"], prior_misses)
+            recover_qualified_dose(previous["active"], prior_misses, "regular", "base")
         elif compare:
             misses = prior_misses + run_round(first_label, first_pack, True)
             if not winners and first_label != "smaller" and misses:
@@ -734,6 +858,12 @@ def run_cycle(root, work, state, settings, compute):
               "comparison_complete": compare and not incomplete, "needs_comparison": incomplete,
               "risk_limited": any(c["pos_n"] < dose["target"] and c["pos_sum"] < .99 * dose["budget"] for c in chosen["cuts"]),
               "comparison_rates_including_shared_cost": rates}
+    if "recovery_profile" in plan:
+        policy["recovery_profile"] = chosen["recovery_profile"]
+        if "recovery_profile_changed_cycle" in previous:
+            policy["recovery_profile_changed_cycle"] = previous["recovery_profile_changed_cycle"]
+        if chosen["recovery_profile"] != settings["recovery_profile"]:
+            policy.update(failures=[], wins=1, recovery_profile_changed_cycle=state["cycle"]+1)
     if plan.get("pace_driven"):
         failed_cycle = (state["cycle"] + 1 if trial and trial_rejection.is_file()
                         else previous.get("pace_trial_failed_cycle"))

@@ -616,6 +616,135 @@ def test_frozen_plan_survives_authorized_deadline_extension(policy, tmp_path):
         policy.cycle_plan(tmp_path, tmp_path, state, {}, SimpleNamespace(deadline=now))
 
 
+@pytest.mark.parametrize("outcome", ["early_pass", "early_rejected", "early_timeout", "early_retreat", "bad_prefix",
+                                     "insufficient_time"])
+def test_late_quality_miss_can_retry_the_same_mask_with_earlier_recovery(policy, tmp_path, monkeypatch, outcome):
+    meter = importlib.import_module("pruning_compute")
+    now = time.time()
+    dose = {"target": 200, "budget": .004, "risk_cap": .001}
+    state = {"step": 1000, "cycle": 7, "checkpoint": "parent", "live_weights": 130000, "deadline_policy": {
+        "bounded": True, "active": "block", "wins": 2, "dose": dose, "last_comparison": now,
+        "comparison_complete": False}}
+    work = tmp_path / "cycle_008"
+    work.mkdir()
+    settings = {"mode": "moving", "recovery_profile": "baseline", "prunable_weights": 295889472,
+                "max_loss": .690, "min_top1": .835}
+    plan = {"dose": dose, "methods": ["block"], "compare": False, "failures": [], "pace_driven": True,
+            "early_profile_recovery": True, "recovery_profile": "baseline", "pace_before": {"required": 2340}}
+    history = [{"cycle": i, "accepted_at": now + (i - 7) * 1300, "wall_start": now + (i - 8) * 1300,
+                "net_removed": 1040, "cycle_compute_seconds": 1300, "deadline_policy": state["deadline_policy"]}
+               for i in (6, 7)]
+    elapsed = 3200. if outcome == "insufficient_time" else 1600.
+    monkeypatch.setattr(policy, "pin_rollout", lambda *args: None)
+    monkeypatch.setattr(policy, "cycle_plan", lambda *args: plan)
+    monkeypatch.setattr(policy, "publish", lambda *args: args[-1])
+    monkeypatch.setattr(policy, "charged_since", lambda *args: elapsed)
+    monkeypatch.setattr(policy, "recent", lambda *args: history)
+    prefix = {state["step"] + offset: {"loss": .680, "top1": .838} for offset in (750, 1000, 1250)}
+    if outcome == "bad_prefix":
+        prefix[state["step"] + 1000]["top1"] = .830
+    monkeypatch.setattr(policy, "holdout", lambda *args, **kwargs: prefix)
+    calls = []
+
+    def pack(root, directory, source, tier, compute, left, **options):
+        return {"pack": str(directory), "sha256": str(directory), "risk_cap": tier["risk_cap"]}
+
+    def arm(root, work, state, settings, compute, label, method, budget, target, *, bounded_cut, timeout):
+        calls.append((label, settings["recovery_profile"], target, bounded_cut["sha256"]))
+        if outcome == "early_timeout" and label == "bounded_rescue_curvature" and len(calls) == 3:
+            raise InterruptedError("restart during the next selector")
+        regular = label == "bounded_regular_block"
+        result = {"run": label, "source": state["checkpoint"], "checkpoint": None if regular else label,
+                  "mode": method, "seconds": 1200., "net": 0 if regular else 26 * target // 5, "bounded_cut": bounded_cut,
+                  "step": 3750, "reason": "integrated_plateau" if regular else "base_accepted",
+                  "cuts": [{"pos_n": target, "pos_sum": budget, "pos_rms_ceiling": .001}] * 8}
+        if regular:
+            path = work / label / "arm.json"
+            path.parent.mkdir(exist_ok=True)
+            policy.record(path, result)
+            metrics = root / label / "metrics.jsonl"
+            metrics.parent.mkdir(exist_ok=True)
+            metrics.write_text(json.dumps({"kind": "prune", "method": method,
+                                           "first_mask_sha256": bounded_cut["sha256"]}) + "\n")
+        return result
+
+    def qualify(root, work, state, settings, compute, candidate, left):
+        nonlocal elapsed
+        if candidate["run"] == "bounded_retreat_block":
+            assert outcome == "early_retreat" and settings["recovery_profile"] == "early"
+            return True
+        assert settings["recovery_profile"] == ("early" if candidate["run"] == "bounded_early_block" else "baseline")
+        if outcome == "early_timeout" and settings["recovery_profile"] == "early":
+            raise policy.TrialTimeLimit("early comparison reached its allowance")
+        if outcome == "early_retreat" and settings["recovery_profile"] == "early":
+            elapsed = 4200.
+            path = work / f"{candidate['run']}_pair.json"
+            policy.record(path, {"source": state["checkpoint"], "passed": False, "window": [{"step": i} for i in range(3)]})
+        return settings["recovery_profile"] != "early" or outcome == "early_pass"
+
+    monkeypatch.setattr(policy, "prepare_pack", pack)
+    monkeypatch.setattr(policy, "cut_arm", arm)
+    monkeypatch.setattr(policy, "qualify", qualify)
+    with meter.ComputeBudget(tmp_path / "meter.json", 10000, deadline=now+48*3600) as compute:
+        if outcome == "early_timeout":
+            with pytest.raises(InterruptedError, match="restart during the next"):
+                policy.run_cycle(tmp_path, work, state, settings, compute)
+        result = policy.run_cycle(tmp_path, work, state, settings, compute)
+    initial = ("bounded_regular_block", "baseline", 200, str(work / "bounded_base/block"))
+    early = ("bounded_early_block", "early", 200, initial[3])
+    alternate = ("bounded_rescue_curvature", "baseline", 200, str(work / "bounded_rescue/curvature"))
+    assert calls == [initial] + {
+        "early_pass": [early], "early_rejected": [early, alternate],
+        "early_timeout": [early, alternate, alternate],
+        "early_retreat": [early, ("bounded_retreat_block", "early", 165, str(work / "bounded_retreat/block"))],
+        "bad_prefix": [alternate], "insufficient_time": [alternate],
+    }[outcome]
+    assert result["recovery_profile"] == ("early" if outcome in {"early_pass", "early_retreat"} else "baseline")
+    assert result["dose"]["target"] == (165 if outcome == "early_retreat" else 200) and result["comparison_complete"]
+    assert all(f["run"] != "bounded_early_block" for f in result["failures"])
+    if outcome == "early_timeout":
+        decision = policy.read(work / "bounded_early_recovery.json")
+        assert decision["arm_seconds"] == {"bounded_early_block": 1200.}
+
+
+def test_earlier_learning_rate_uses_a_distinct_no_cut_control(policy, tmp_path, monkeypatch):
+    state = {"cycle": 1, "step": 1000, "checkpoint": str(tmp_path / "parent/ckpt/step_00001000")}
+    settings = {"training_lr": 1.5e-5, "extension_lr": 7.5e-6, "recovery_profile": "baseline"}
+    early_settings = {**settings, "recovery_profile": "early"}
+    calls = []
+
+    def train(name, root, source, selection, start, updates, **options):
+        calls.append((name, options["training_options"]["step_lr"]))
+        return root / name / "ckpt" / f"step_{start+updates:08d}"
+
+    monkeypatch.setattr(policy, "train", train)
+    monkeypatch.setattr(policy, "same_checkpoint_masks", lambda *args: True)
+    monkeypatch.setattr(policy, "compression", lambda *args: 2.)
+    monkeypatch.setattr(policy, "holdout", lambda *args: {i: {"loss": .680, "top1": .839} for i in (2250, 2500, 2750)})
+    baseline = {"run": "baseline", "checkpoint": str(tmp_path / "baseline/ckpt/model"), "step": 2750}
+    early = {"run": "early", "checkpoint": str(tmp_path / "early/ckpt/model"), "step": 2750}
+    assert policy.qualify(tmp_path, tmp_path, state, settings, None, baseline, None)
+    assert policy.qualify(tmp_path, tmp_path, state, early_settings, None, early, None)
+    assert policy.qualify(tmp_path, tmp_path, state, early_settings, None, early, None)
+    assert len(calls) == 2 and calls[0][0] != calls[1][0]
+    assert [switch for _, switch in calls] == [(3000, 7.5e-6), (2250, 7.5e-6)]
+    with pytest.raises(ValueError, match="learning-rate schedule"):
+        policy.qualify(tmp_path, tmp_path, state, {**early_settings, "extension_lr": 8e-6}, None, early, None)
+
+
+def test_qualified_recovery_profile_is_frozen_for_later_routine_cycles(policy, tmp_path, monkeypatch):
+    now = time.time()
+    dose = {"target": 219884, "budget": .016967, "risk_cap": .0000256}
+    state = {"cycle": 7, "checkpoint": "parent", "live_weights": 134000000, "accepted_at": now,
+             "deadline_policy": {"bounded": True, "active": "block", "dose": dose, "recovery_profile": "early",
+                                 "last_comparison": now, "wins": 1, "failures": [], "recovery_profile_changed_cycle": 7}}
+    monkeypatch.setattr(policy, "hour_at", lambda *args: {"on_pace": False, "stalled": False, "required": 2.67e6})
+    settings = {"pace_driven_pruning": True, "recovery_profile": "baseline", "prunable_weights": 295889472}
+    frozen = policy.cycle_plan(tmp_path, tmp_path, state, settings, SimpleNamespace(deadline=now+3600))
+    assert frozen["recovery_profile"] == "early" and frozen["dose"] == dose
+    assert frozen["methods"] == ["block"] and not frozen["compare"]
+
+
 @pytest.mark.parametrize("promoted", [False, True])
 @pytest.mark.parametrize("rescue_result", ["passed", "quality", "underfill", "child_exit"])
 def test_pace_recovery_tries_another_selector_at_the_qualified_dose_first(
