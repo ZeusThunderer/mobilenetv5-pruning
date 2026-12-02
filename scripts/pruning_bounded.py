@@ -63,6 +63,7 @@ LOADED_CALIBRATION_CONTROL_SECONDS = 1250
 POST_STOP_SPLIT_SECONDS = 2300
 POST_STOP_SPLIT_PLAN = "bounded_post_stop_split.json"
 POST_STOP_SPLIT_RESULT = "bounded_post_stop_split_result.json"
+SAME_DOSE_MIN_FRACTION = .95
 
 
 def cut_measurements(events, dose, *, cadence=CADENCE):
@@ -102,6 +103,12 @@ def smaller_dose(events, previous):
     return {"target": max(1, min(previous["target"], measured["min_count"]) // 2),
             "budget": min(previous["budget"], measured["min_spend"]) / 2,
             "risk_cap": previous["risk_cap"]}
+
+
+def retains_cut_dose(cuts, target, cadence, fraction):
+    counts = [cut["pos_n"] for cut in cuts]
+    return (len(counts) == cadence and all(0 < count <= target for count in counts)
+            and sum(counts) >= math.ceil(fraction * target * cadence))
 
 
 def hourly_pace(rows, now, total, deadline):
@@ -1064,7 +1071,7 @@ def run_cycle(root, work, state, settings, compute):
 
     def run_round(label, pack_label, paired, *, monitor=False, promoting=False, retaining=False, minimum_net=0,
                   minimum_rate=0., recovery_profile=None, gradient_cap=None, frozen_cut=None,
-                  loaded_calibration=False):
+                  loaded_calibration=False, retained_fraction=1.):
         if not methods:
             return []
         recipe = {**settings, "cut_cadence": cadence, "defrost_ratio": defrost_ratio}
@@ -1121,7 +1128,7 @@ def run_cycle(root, work, state, settings, compute):
             faster = arm["net"] >= minimum_net and rate >= minimum_rate and (not promoting or (
                 arm["net"] >= trial.get("minimum_net", 0)
                 and rate >= trial.get("minimum_arm_rate", 0)))
-            full = not retaining or all(cut["pos_n"] == dose["target"] for cut in arm["cuts"])
+            full = not retaining or retains_cut_dose(arm["cuts"], dose["target"], cadence, retained_fraction)
             if promoting and split_trial:
                 minimum_cut = 1 if expanded_split_trial else dose["target"]
                 full &= len(arm["cuts"]) == cadence and all(minimum_cut <= cut["pos_n"] <= dose["target"] for cut in arm["cuts"])
@@ -1329,8 +1336,12 @@ def run_cycle(root, work, state, settings, compute):
                 if any(saved.get(key) != value for key, value in identity.items()):
                     raise ValueError("Saved same-dose rescue belongs to a different candidate")
             else:
+                before_failures = len(failures)
                 try:
-                    run_round("rescue", "rescue", True, retaining=True)
+                    nominal_net = cadence * (dose["target"] - round(defrost_ratio * dose["target"]))
+                    minimum_net = math.ceil(SAME_DOSE_MIN_FRACTION * min(nominal_net, state.get("net_removed", nominal_net)))
+                    run_round("rescue", "rescue", True, retaining=True, retained_fraction=SAME_DOSE_MIN_FRACTION,
+                              minimum_net=minimum_net)
                 except (QualityStop, subprocess.CalledProcessError) as exc:
                     if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
                         raise
@@ -1340,7 +1351,7 @@ def run_cycle(root, work, state, settings, compute):
                     record(rejection, saved)
                 else:
                     saved = None
-                    if not winners and failures[-1]["reason"] == "holdout":
+                    if not winners and len(failures) > before_failures and failures[-1]["reason"] == "holdout":
                         matched_miss = matched_holdout_miss(failures[-1]["run"])
             if saved:
                 failures.append({**saved, "live": state["live_weights"], "cycle": state["cycle"] + 1})

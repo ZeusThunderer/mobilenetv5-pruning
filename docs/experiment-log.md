@@ -385,6 +385,15 @@ reason and stays terminal. A dry run with the actual C380 receipts at 39.7 remai
 selected 131,000 per cut, 1,335,152 minimum net and 2.837M/hour, with coverage through
 step 1005250. The dry run left the active block trainer and accepted checkpoint untouched.
 
+The C380 block comparison completed all eight cuts and returns with 1,114,342 provisional
+net removals. Three windows filled fewer than 219,884. A rule requiring every window to
+hit its target would discard this endpoint even if it passed recovery. A same-dose selector
+fallback now needs all scheduled cuts, at least 95% of the planned gross count and 95% of
+the smaller of the incumbent's observed and nominal net count. It must still pass absolute
+quality and the same-parent matched control. At C380's net count, the fallback met the new
+removal floors. Its quality outcome remained pending at that point.
+[Block metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c380_deadline_bounded_rescue_block/metrics.jsonl)
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

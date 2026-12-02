@@ -643,7 +643,7 @@ def test_frozen_plan_survives_authorized_deadline_extension(policy, tmp_path):
 
 
 @pytest.mark.parametrize("outcome", ["early_pass", "early_rejected", "early_timeout", "early_retreat", "bad_prefix",
-                                     "insufficient_time", "guard_pass", "guard_small_spike"])
+                                     "insufficient_time", "guard_pass", "guard_small_spike", "rescue_partial", "rescue_net_miss"])
 def test_late_quality_miss_can_retry_the_same_mask_with_earlier_recovery(policy, tmp_path, monkeypatch, outcome):
     meter = importlib.import_module("pruning_compute")
     now = time.time()
@@ -670,7 +670,7 @@ def test_late_quality_miss_can_retry_the_same_mask_with_earlier_recovery(policy,
     monkeypatch.setattr(policy, "charged_since", lambda *args: elapsed)
     monkeypatch.setattr(policy, "recent", lambda *args: history)
     prefix = {state["step"] + offset: {"loss": .680, "top1": .838} for offset in (750, 1000, 1250)}
-    if outcome == "bad_prefix":
+    if outcome in {"bad_prefix", "rescue_partial", "rescue_net_miss"}:
         prefix[state["step"] + 1000]["top1"] = .830
     monkeypatch.setattr(policy, "holdout", lambda *args, **kwargs: prefix)
     calls = []
@@ -687,6 +687,9 @@ def test_late_quality_miss_can_retry_the_same_mask_with_earlier_recovery(policy,
                   "mode": method, "seconds": 1200., "net": 0 if regular else 26 * target // 5, "bounded_cut": bounded_cut,
                   "step": 3750, "reason": "integrated_plateau" if regular else "base_accepted",
                   "cuts": [{"pos_n": target, "pos_sum": budget, "pos_rms_ceiling": .001} for _ in range(8)]}
+        if label == "bounded_rescue_curvature" and outcome in {"rescue_partial", "rescue_net_miss"}:
+            result["cuts"][-1]["pos_n"] -= 10
+            result["net"] = 983 if outcome == "rescue_net_miss" else 1000
         if label == "bounded_guard_block":
             assert settings["bounded_grad_clip"] == 128.
         if regular:
@@ -740,9 +743,12 @@ def test_late_quality_miss_can_retry_the_same_mask_with_earlier_recovery(policy,
         "bad_prefix": [alternate], "insufficient_time": [alternate],
         "guard_pass": [("bounded_guard_block", "baseline", 200, initial[3])],
         "guard_small_spike": [alternate],
+        "rescue_partial": [alternate],
+        "rescue_net_miss": [alternate, ("bounded_smaller_block", "baseline", 100, str(work / "bounded_smaller/block"))],
     }[outcome]
     assert result["recovery_profile"] == ("early" if outcome in {"early_pass", "early_retreat"} else "baseline")
-    assert result["dose"]["target"] == (165 if outcome == "early_retreat" else 200) and result["comparison_complete"]
+    expected_target = {"early_retreat": 165, "rescue_net_miss": 100}.get(outcome, 200)
+    assert result["dose"]["target"] == expected_target and result["comparison_complete"]
     assert all(f["run"] != "bounded_early_block" for f in result["failures"])
     assert result.get("gradient_cap") == (128. if outcome == "guard_pass" else None)
     if outcome == "early_timeout":
@@ -1014,8 +1020,8 @@ def test_pace_recovery_tries_another_selector_at_the_qualified_dose_first(
             raise InterruptedError("restart after saved rescue rejection")
         count = 60 if "rescue" in label and rescue_result == "underfill" else target
         checkpoint = label if "rescue" in label or "smaller" in label else None
-        arms[label] = {"run": label, "checkpoint": checkpoint, "mode": method, "seconds": 50., "net": 5 * target,
-                       "cuts": [{"pos_n": count, "pos_sum": budget * count / target, "pos_rms_ceiling": .001}]}
+        arms[label] = {"run": label, "checkpoint": checkpoint, "mode": method, "seconds": 50., "net": 5 * count,
+                       "cuts": [{"pos_n": count, "pos_sum": budget * count / target, "pos_rms_ceiling": .001} for _ in range(8)]}
         return arms[label]
 
     def qualify(root, work, state, settings, compute, candidate, left):
