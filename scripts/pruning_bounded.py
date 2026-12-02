@@ -176,6 +176,8 @@ ROW_LIVE_ACTIVATION_RESULT = "bounded_row_live_activation_split_result.json"
 CONTINUOUS_CE_PLAN = "bounded_continuous_ce.json"
 CONTINUOUS_CE_RESULT = "bounded_continuous_ce_result.json"
 CONTINUOUS_CE_SECONDS = 3900
+SCORE_POOL_PLAN = "bounded_continuous_ce_score_pool.json"
+SCORE_POOL_RESULT = "bounded_continuous_ce_score_pool_result.json"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -4124,6 +4126,51 @@ def continuous_ce_plan(root, work, state, settings, deadline, *, observed_cuts=N
             "expanded_budget": expanded, "observed_cuts": len(cuts), "first_mask_sha256": calibration["sha256"]}
 
 
+def score_pool_plan(root, work, state, settings, deadline):
+    """Keep the original score floor and admit the smallest proven finite Adam expansion."""
+    stopped = work / CONTINUOUS_CE_RESULT
+    probe = work / "bounded_score_pool_risk_probe"
+    if not stopped.is_file() or not (probe / "complete.json").is_file() or (work / "accepted.json").is_file():
+        return None
+    prior, failure = read(work / CONTINUOUS_CE_PLAN), read(stopped)
+    if ((failure["source"], failure["reason"]) != (
+            state["checkpoint"],
+            "Continuous CE trial failed: neither verified signed budget can fill the first cut at the existing Adam cap",
+        ) or continuous_ce_plan(root, work, state, settings, deadline, observed_cuts=prior["observed_cuts"]) != prior):
+        return None
+    completion, tiers = read(probe / "complete.json"), read(probe / "tiers.json")
+    if (completion["source"], completion["deadline"], completion["count"]) != (state["checkpoint"], deadline, len(tiers)):
+        return None
+    dose, floor = prior["dose"], read(work / "bounded_base/curvature/calibration.json")["initial_cut"]["noise_floor"]
+    admissible = [row for row in tiers
+                  if row["noise_floor"] == floor and row["count"] == row["target"] == dose["target"]
+                  and 1. < row["risk_multiplier"] <= 2. and row["risk_cap"] == dose["risk_cap"] * row["risk_multiplier"]
+                  and row["budget"] in {dose["budget"], prior["expanded_budget"]}
+                  and 0 < row["exact_minimum"] <= row["signed_spend"] <= row["budget"]
+                  and 0 <= row["activation_energy"] < math.inf]
+    if not admissible:
+        return None
+    tier = min(admissible, key=lambda row: (row["risk_multiplier"], row["budget"], row["activation_energy"]))
+    pack = Path(tier["pack"])
+    if pack.parent != probe or not pack.is_file():
+        return None
+    receipt = read(pack.with_suffix(".json"))
+    if ((receipt["source"], receipt["target"], receipt["budget"], receipt["risk_cap"], receipt["sha256"])
+            != (state["checkpoint"], dose["target"], tier["budget"], tier["risk_cap"], tier["sha256"])
+            or receipt["label_smoothing"] != 0. or not receipt.get("activation_residual")
+            or receipt["initial_cut"]["noise_floor"] != floor or receipt["initial_cut"]["pos_n"] != dose["target"]):
+        return None
+    with pack.open("rb") as payload:
+        if hashlib.file_digest(payload, "sha256").hexdigest() != tier["sha256"]:
+            return None
+    original = work / "bounded_continuous_ce"
+    seconds = (original / "original_budget/calibration.json").stat().st_mtime - read(original / "phase_clock.json")["wall_start"]
+    if not 0 < seconds < CONTINUOUS_CE_SECONDS:
+        return None
+    selected = {**dose, "risk_cap": tier["risk_cap"], "budget": tier["budget"]}
+    return {**prior, "dose": selected, "pool_tier": tier, "calibration_seconds": seconds}
+
+
 def row_live_activation_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
     now = time.time() if now is None else now
     result = work / ROW_ACTIVATION_SPLIT_RESULT
@@ -4410,14 +4457,17 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
                    recent(root, state["cycle"]), {"cycle": cycle, "wall_start": state["accepted_at"]}, arm, policy)
 
 
-def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, request):
-    result = work / CONTINUOUS_CE_RESULT
+def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, request, *, pool_expansion=False):
+    result = work / (SCORE_POOL_RESULT if pool_expansion else CONTINUOUS_CE_RESULT)
     if result.is_file():
         raise QualityStop(read(result)["reason"])
-    expected = continuous_ce_plan(root, work, state, settings, compute.deadline, observed_cuts=request["observed_cuts"])
+    if pool_expansion:
+        expected = score_pool_plan(root, work, state, settings, compute.deadline)
+    else:
+        expected = continuous_ce_plan(root, work, state, settings, compute.deadline, observed_cuts=request["observed_cuts"])
     if expected != request:
         raise QualityStop("Continuous CE trial no longer matches the original signed shortfall")
-    directory = work / "bounded_continuous_ce"
+    directory = work / ("bounded_continuous_ce_score_pool" if pool_expansion else "bounded_continuous_ce")
     directory.mkdir(exist_ok=True)
     clock = directory / "phase_clock.json"
     if not clock.is_file():
@@ -4436,8 +4486,6 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
     recipe.pop("recovery_smoothing_switch", None)
     dose = request["dose"]
     expanded = {**dose, "budget": request["expanded_budget"]}
-    primary, alternative = directory / "original_budget", directory / "expanded_budget"
-    primary.mkdir(exist_ok=True)
     pack_options = {"block": True, "curvature": True, "label_smoothing": 0.,
                     "pruning_config": Path(state["checkpoint"]).parents[1] / "config.json",
                     "row_cut_fraction": settings["row_cut_fraction"],
@@ -4445,31 +4493,40 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
                     "emphasize_signed_strength": settings.get("emphasize_signed_strength", False),
                     "minimize_signed_spend": True, "signed_spend_margin": settings["signed_spend_margin"]}
     try:
-        try:
-            pack = prepare_pack(root, primary, state["checkpoint"], dose, compute, time_left,
-                                also=(alternative, expanded), **pack_options)
-        except QualityStop:
-            if not (alternative / "calibration.json").is_file():
-                raise
-            pack = None
-        first = read(Path(pack["pack"]).with_suffix(".json"))["initial_cut"] if pack is not None else {"pos_n": 0}
-        if first["pos_n"] != dose["target"]:
-            dose = expanded
-            pack = prepare_pack(root, alternative, state["checkpoint"], dose, compute, time_left, **pack_options)
+        if pool_expansion:
+            frozen = Path(request["pool_tier"]["pack"])
+            pack = prepare_pack(root, frozen.parent, state["checkpoint"], dose, compute, time_left,
+                                filename=frozen.name, **pack_options)
             first = read(Path(pack["pack"]).with_suffix(".json"))["initial_cut"]
+        else:
+            primary, alternative = directory / "original_budget", directory / "expanded_budget"
+            primary.mkdir(exist_ok=True)
+            try:
+                pack = prepare_pack(root, primary, state["checkpoint"], dose, compute, time_left,
+                                    also=(alternative, expanded), **pack_options)
+            except QualityStop:
+                if not (alternative / "calibration.json").is_file():
+                    raise
+                pack = None
+            first = read(Path(pack["pack"]).with_suffix(".json"))["initial_cut"] if pack is not None else {"pos_n": 0}
+            if first["pos_n"] != dose["target"]:
+                dose = expanded
+                pack = prepare_pack(root, alternative, state["checkpoint"], dose, compute, time_left, **pack_options)
+                first = read(Path(pack["pack"]).with_suffix(".json"))["initial_cut"]
         if first["pos_n"] != dose["target"]:
             raise QualityStop("neither verified signed budget can fill the first cut at the existing Adam cap")
         record(directory / "selected_budget.json", {"source": state["checkpoint"], "dose": dose,
                                                      "first_cut": first, "pack_sha256": pack["sha256"]})
         cut = {**pack, "method": "curvature", "budget_carry": True,
                "row_cut_fraction_max": settings["row_cut_fraction_max"]}
-        for key in ("carry_multiplier", "first_cut_only_spend_margin", "limit_compensation", "project_compensation",
+        for key in ("carry_multiplier", "first_cut_only_spend_margin", "refresh_reconstruction",
+                    "limit_compensation", "project_compensation",
                     "repair_recent_defrost", "localize_compensation", "live_activation_residual"):
             if settings.get(key):
                 cut[key] = settings[key]
         arm = cut_arm(root, work, state, recipe, compute, directory.name, "curvature", dose["budget"], dose["target"],
                       bounded_cut=cut, timeout=time_left)
-        elapsed = arm["finished_at"] - start["wall_start"]
+        elapsed = arm["finished_at"] - start["wall_start"] + request.get("calibration_seconds", 0.)
         rate = arm["net"] * 3600 / elapsed if elapsed > 0 else 0.
         prior_rate = state["deadline_policy"].get("post_stop_split", {}).get("candidate_rate", 0.)
         if (not arm["checkpoint"] or arm["net"] < request["minimum_net"]
@@ -4511,6 +4568,9 @@ def run_cycle(root, work, state, settings, compute):
     clock = work / "bounded_clock.json"
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
+    pool_plan = work / SCORE_POOL_PLAN
+    if pool_plan.is_file():
+        return run_continuous_ce_trial(root, work, state, settings, compute, clock, read(pool_plan), pool_expansion=True)
     continuous_ce = work / CONTINUOUS_CE_PLAN
     if continuous_ce.is_file():
         return run_continuous_ce_trial(root, work, state, settings, compute, clock, read(continuous_ce))

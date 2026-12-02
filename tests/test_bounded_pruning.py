@@ -1175,6 +1175,45 @@ def test_continuous_ce_trial_compares_the_expanded_full_cut_at_the_same_objectiv
     assert policy.read(work / policy.CONTINUOUS_CE_RESULT)["source"] == source
 
 
+def test_score_pool_recovery_requires_full_count_and_the_original_positive_floor(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_381"
+    probe = work / "bounded_score_pool_risk_probe"
+    probe.mkdir(parents=True)
+    original = work / "bounded_continuous_ce"
+    (original / "original_budget").mkdir(parents=True)
+    base = work / "bounded_base/curvature"
+    base.mkdir(parents=True)
+    state = {"checkpoint": "accepted"}
+    deadline = time.time() + 36000
+    dose = {"target": 100, "budget": .008, "risk_cap": .001}
+    prior = {"source": "accepted", "dose": dose, "observed_cuts": 10, "expanded_budget": .0104}
+    policy.record(work / policy.CONTINUOUS_CE_PLAN, prior)
+    policy.record(work / policy.CONTINUOUS_CE_RESULT, {
+        "source": "accepted", "reason":
+        "Continuous CE trial failed: neither verified signed budget can fill the first cut at the existing Adam cap",
+    })
+    policy.record(base / "calibration.json", {"initial_cut": {"noise_floor": 1e-8}})
+    policy.record(original / "phase_clock.json", {"wall_start": time.time() - 150})
+    policy.record(original / "original_budget/calibration.json", {})
+    monkeypatch.setattr(policy, "continuous_ce_plan", lambda *a, **k: prior)
+    pack = probe / "tier_02.pt"
+    pack.write_bytes(b"frozen")
+    digest = hashlib.sha256(b"frozen").hexdigest()
+    tier = {"pack": str(pack), "sha256": digest, "noise_floor": 1e-8, "risk_multiplier": 1.25, "risk_cap": .00125,
+            "budget": .008, "count": 100, "target": 100, "exact_minimum": .007, "signed_spend": .0075,
+            "activation_energy": 100.}
+    policy.record(pack.with_suffix(".json"), {"source": "accepted", "target": 100, "budget": .008, "risk_cap": .00125,
+                  "sha256": digest, "label_smoothing": 0., "activation_residual": True,
+                  "initial_cut": {"noise_floor": 1e-8, "pos_n": 100}})
+    policy.record(probe / "complete.json", {"source": "accepted", "deadline": deadline, "count": 2})
+    policy.record(probe / "tiers.json", [{**tier, "noise_floor": 1e-9, "risk_multiplier": 1.10, "risk_cap": .0011}, tier])
+    plan = policy.score_pool_plan(root, work, state, {}, deadline)
+    assert plan["pool_tier"] == tier and plan["dose"] == {**dose, "risk_cap": .00125}
+    pack.write_bytes(b"changed")
+    assert policy.score_pool_plan(root, work, state, {}, deadline) is None
+
+
 def test_row_affine_recovery_uses_the_complete_full_dose_and_the_matching_control(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"

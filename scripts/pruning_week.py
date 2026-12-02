@@ -153,6 +153,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         ROW_SPEND_MARGIN_PLAN,
         ROW_STRENGTH_SPLIT_PLAN,
         ROW_TRAINING_PANEL_PLAN,
+        SCORE_POOL_PLAN,
+        SCORE_POOL_RESULT,
         SWITCHED_CE_TAIL,
         TRIMMED_CE_SPLIT_PLAN,
         TRIMMED_EARLY_HEAD_PLAN,
@@ -191,6 +193,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         row_strength_split_plan,
         row_training_panel_plan,
         saved_split_count_miss,
+        score_pool_plan,
         split_dropout_plan,
         split_extension_plan,
         trimmed_ce_split_plan,
@@ -203,6 +206,12 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
     try:
         cycle = cursor["cycle"] + 1
         work = root / f"cycle_{cycle:03d}"
+        pool = work / SCORE_POOL_PLAN
+        if pool.is_file() and not (work / SCORE_POOL_RESULT).is_file():
+            saved = json.loads(pool.read_text())
+            settings = json.loads((work / "bounded_settings.json").read_text())
+            if score_pool_plan(root, work, cursor, settings, deadline) == saved:
+                return True
         continuing_ce = work / CONTINUOUS_CE_PLAN
         if continuing_ce.is_file() and not (work / CONTINUOUS_CE_RESULT).is_file():
             saved = json.loads(continuing_ce.read_text())

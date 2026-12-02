@@ -723,6 +723,16 @@ ceiling derives from the measured later minima and is capped at 30%
 above the original. The trial retains the finite Adam cap, the row ranges,
 the full cut count, and both holdout gates.
 
+On the shared plain-CE gradient, the adaptive original and expanded budgets
+reached 98,285 and 106,371 victims at the old Adam cap. Their exact full-count
+minimum was 0.02154908. A positive score floor of 1e-9 filled the first cut at
+the old cap, providing a separate calibration result. At the original 1e-8
+floor, the 10% Adam-cap increase reached 112,097 and 122,920 with the two
+signed budgets. A 25% cap increase filled all 131,000 at the original
+0.0084835303 signed budget and base 0.5% row limit. It spent 0.0084835006.
+The next trial binds this exact pack, carries forward refreshed reconstruction,
+and uses the existing full schedule and absolute and paired holdouts.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
