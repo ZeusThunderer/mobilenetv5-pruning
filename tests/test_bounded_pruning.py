@@ -1432,6 +1432,45 @@ def test_repeated_signed_budget_underfill_switches_to_a_same_total_dose_trial(po
     assert policy.pace_challenger(tmp_path, rows[-1], pace, [], "curvature") is None
 
 
+def test_recorded_signed_frontier_supports_more_16_cut_removals_at_same_cycle_budget(policy, tmp_path, monkeypatch):
+    dose = {"target": 219884, "budget": .0169670606694572, "risk_cap": .000025607192583265714}
+    previous = {"bounded": True, "active": "curvature", "dose": dose, "comparison_complete": False,
+                "last_comparison": 0., "failures": [], "used_saved_early": "earlier_endpoint"}
+    rows = [{"cycle": i, "wall_start": 0, "accepted_at": seconds, "net_removed": net,
+             "cycle_compute_seconds": seconds, "deadline_policy": dict(previous)} for i, seconds, net in
+            ((377, 1519, 1143400), (378, 1837, 1141925), (379, 1512, 1120970))]
+    state = {"cycle": 380, "checkpoint": "earlier_checkpoint", "previous_checkpoint": "parent",
+             "deadline_policy": dict(previous), "live_weights": 126000000}
+    work = tmp_path / "cycle_380/bounded_incumbent_curvature"
+    work.mkdir(parents=True)
+    run = tmp_path / "incumbent"
+    run.mkdir()
+    policy.record(work / "arm.json", {"source": "parent", "mode": "curvature", "target": dose["target"],
+                  "budget_per_cut": dose["budget"], "bounded_cut": {"risk_cap": dose["risk_cap"]}, "run": run.name})
+    events = []
+    for i, (half, full) in enumerate(((None, None), (.00337, .01609), (.00361, .02182), (.00378, .02094),
+                                    (.00394, .02141), (.00331, .01522), (.004527, .02397), (.00355, .01655))):
+        short = full is not None and full > dose["budget"]
+        events.append({"kind": "prune", "step": 13350 + i * 132, "method": "curvature", "pos_target": dose["target"],
+                       "budget_pos": dose["budget"], "risk_cap": dose["risk_cap"], "pos_limit": "budget" if short else "target",
+                       "pos_n": 190000 if short else dose["target"], "pos_min_half_spend": half, "pos_min_target_spend": full})
+    metrics = run / "metrics.jsonl"
+    metrics.write_text("".join(json.dumps(row) + "\n" for row in events))
+    monkeypatch.setattr(policy, "recent", lambda *args: rows)
+    pace = {"on_pace": False, "required": 2.77e6}
+    failure = {"method": "curvature", "cycle": 380}
+    candidate, trial = policy.pace_challenger(tmp_path, state, pace, [failure], "curvature")
+    assert 130000 <= candidate["target"] <= 132000 and candidate["risk_cap"] == dose["risk_cap"]
+    assert candidate["budget"] * trial["cut_cadence"] == dose["budget"] * 8
+    assert trial["expanded_split"] and trial["minimum_net"] > 1280000
+    assert trial["minimum_arm_rate"] == 2.77e6 and trial["reference_cycles"] == [377, 378, 379]
+
+    assert policy.pace_challenger(tmp_path, state, {**pace, "required": 3.2e6}, [failure], "curvature") is None
+    events[2]["risk_cap"] *= 1.1
+    metrics.write_text("".join(json.dumps(row) + "\n" for row in events))
+    assert policy.pace_challenger(tmp_path, state, pace, [failure], "curvature") is None
+
+
 def test_signed_budget_carry_needs_complete_affordable_snapshots(policy):
     nominal = .0169670606694572
     dose = {"target": 219884, "budget": nominal, "risk_cap": .0000256}
@@ -1732,19 +1771,24 @@ def test_earlier_lr_pace_trial_reuses_the_incumbents_dose_and_frozen_pack(policy
         assert ("used_saved_early" in result) == (outcome == "saved_endpoint")
 
 
-@pytest.mark.parametrize("outcome", ["accepted", "resumed_arm", "underfill", "first_cut", "paired_miss", "slow", "restart"])
+@pytest.mark.parametrize("outcome", ["accepted", "resumed_arm", "underfill", "first_cut", "paired_miss", "slow", "restart",
+                                     "expanded_partial", "expanded_net_miss"])
 def test_split_trial_publishes_only_the_qualified_cadence_or_restores_eight(policy, tmp_path, monkeypatch, outcome):
     meter = importlib.import_module("pruning_compute")
     now = time.time()
     source = str(tmp_path / "parent")
     original = {"target": 219884, "budget": .0169670606694572, "risk_cap": .0000256}
-    split = {**original, "target": 109942, "budget": original["budget"] / 2}
+    expanded = outcome.startswith("expanded")
+    split = {**original, "target": 131000 if expanded else 109942, "budget": original["budget"] / 2}
     incumbent = {"method": "curvature", "dose": original, "cut_cadence": 8}
     state = {"cycle": 7, "checkpoint": source, "live_weights": 60_000_000,
              "deadline_policy": {"active": "curvature", "dose": original, "bounded": True, "wins": 3,
                                  "last_comparison": now, "comparison_complete": False, "failures": []}}
     settings = {"mode": "moving", "recovery_profile": "baseline", "pace_driven_pruning": True}
-    trial = {"cut_cadence": 16, "minimum_net": 1130000, "minimum_arm_rate": 2.7e6, "incumbent": incumbent}
+    trial = {"cut_cadence": 16, "minimum_net": 1330000 if expanded else 1130000, "minimum_arm_rate": 2.7e6,
+             "incumbent": incumbent}
+    if expanded:
+        trial["expanded_split"] = True
     wall_elapsed = {"resumed_arm": 2200, "slow": 1600}.get(outcome, 1100)
     plan = {"cycle": 8, "source": source, "wall_start": now - wall_elapsed,
             "methods": ["curvature"], "dose": split, "compare": True, "failures": [], "cut_cadence": 16,
@@ -1772,15 +1816,16 @@ def test_split_trial_publishes_only_the_qualified_cadence_or_restores_eight(poli
         if outcome == "restart" and cadence == 8 and calls.count(8) == 1:
             raise InterruptedError("restart during restored incumbent")
         cuts = [{"pos_n": target, "pos_sum": budget, "pos_rms_ceiling": bounded_cut["risk_cap"]} for _ in range(cadence)]
-        if cadence == 16 and outcome == "underfill":
+        if cadence == 16 and (outcome == "underfill" or expanded):
             cuts[-1]["pos_n"] -= 1
         finish = now - 1100 if outcome == "resumed_arm" else now
-        return {"run": label, "mode": mode, "net": 1143392, "seconds": 1000., "cuts": cuts,
+        net = 1360000 if outcome == "expanded_partial" else 1143392
+        return {"run": label, "mode": mode, "net": net, "seconds": 1000., "cuts": cuts,
                 "checkpoint": "winner", "finished_at": finish}
 
     def qualify(*args):
         matched.append(args[-2]["run"])
-        return outcome in {"accepted", "resumed_arm"}
+        return outcome in {"accepted", "resumed_arm", "expanded_partial"}
 
     monkeypatch.setattr(policy, "prepare_pack", pack)
     monkeypatch.setattr(policy, "cut_arm", arm)
@@ -1790,7 +1835,7 @@ def test_split_trial_publishes_only_the_qualified_cadence_or_restores_eight(poli
             with pytest.raises(InterruptedError, match="restored incumbent"):
                 policy.run_cycle(tmp_path, tmp_path, state, settings, compute)
         result = policy.run_cycle(tmp_path, tmp_path, state, settings, compute)
-    if outcome in {"accepted", "resumed_arm"}:
+    if outcome in {"accepted", "resumed_arm", "expanded_partial"}:
         assert calls == [16] and matched and result["comparison_complete"]
         assert result["cut_cadence"] == 16 and result["dose"] == split and result["cut_cadence_changed_cycle"] == 8
         monkeypatch.setattr(policy, "hour_at", lambda *args: {"on_pace": False, "stalled": False, "required": 2.7e6})

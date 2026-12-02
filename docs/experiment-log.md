@@ -343,6 +343,25 @@ and the full cut schedule. It runs the matched fixed-mask control once within th
 time limit. Acceptance adds those removals at that endpoint and preserves the baseline
 schedule for future cycles.
 
+The seven later C380 fallback windows provide exact signed costs for 109,942 and
+219,884 weights. The sorted-score prefix is convex, so interpolating those costs
+bounds the minimum for 130,000 from above. Its highest upper bound was 0.00807345,
+below half the nominal budget of 0.00848353. The first frozen selection's cheapest
+130,000 scores summed to 0.00324702. The controller can now size a 16-cut challenger
+using those bounds, with the original total signed budget, RMS cap, floor and returns.
+It requires the full first cut, 15 subsequent independently collected 64-update cuts,
+more net removals than the reference cycles, deadline pace and the existing paired
+holdout checks. The C380 measurements screen affordability. The shorter live gradients
+and recovery still need to qualify.
+[C380 signed costs](/mnt/d/efficient-nn-runs/week_moving_production/fast_c380_deadline_bounded_incumbent_curvature/metrics.jsonl)
+
+A separate CPU sample of 1.44M positions in the C379 accepted model estimates that
+the saved 69-update gradient and existing cap and budget could buy 255,800 weights at
+the current floor and 311,600 at half the floor. A 10% wider RMS cap at the original
+floor estimated 290,800. Those are sampled affordability estimates from one gradient
+window. The new cadence trial keeps the existing floor and cap.
+[CPU frontier](../runs/diag/goal48_c379_floor_frontier.json)
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

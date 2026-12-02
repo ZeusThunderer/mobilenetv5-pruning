@@ -340,8 +340,7 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
             or state["cycle"] - previous.get("cut_cadence_changed_cycle", -2) < 2
             or state["cycle"] - previous.get("budget_carry_changed_cycle", -2) < 2
             or state["cycle"] - previous.get("defrost_ratio_changed_cycle", -2) < 2
-            or state["cycle"] - previous.get("loaded_trial_cycle", -2) < 2
-            or any(f["method"] == method and f.get("cycle", 0) > state["cycle"] - 2 for f in failures)):
+            or state["cycle"] - previous.get("loaded_trial_cycle", -2) < 2):
         return None
     extension = accepted_extension_steps(state)
     consider_early = (early_profile and extension >= RECOVERY_INTERVAL and method == previous["active"]
@@ -371,6 +370,14 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
         if (accepted_extension_steps(steady[0]) >= 3 * RECOVERY_INTERVAL and extension == 0
                 and latest_seconds > 0 and steady[-1]["net_removed"] * 3600 >= pace["required"] * latest_seconds):
             return None
+    if (not pace["on_pace"] and cadence == CADENCE and method == previous["active"] == "curvature"
+            and not previous.get("budget_carry")):
+        expanded_split = expanded_split_proposal(root, regular, state, pace["required"])
+        if expanded_split:
+            return expanded_split
+    if any(f["method"] == method and f.get("cycle", 0) > state["cycle"] - 2 for f in failures):
+        return None
+    if steady:
         if cadence == CADENCE and method == previous["active"] == "curvature" and not previous.get("budget_carry"):
             carry = budget_carry_proposal(steady, state, pace["required"])
             if carry:
@@ -485,6 +492,71 @@ def split_cadence_proposal(steady, state, required):
         return None
     return {**dose, "target": target, "budget": dose["budget"] / 2}, {
         "cut_cadence": SPLIT_CADENCE, "minimum_net": minimum_net, "minimum_arm_rate": required,
+    }
+
+
+def expanded_split_proposal(root, regular, state, required):
+    """Use measured convex signed-cost prefixes to bound a larger 16-cut target."""
+    policy = state["deadline_policy"]
+    rejected = policy.get("split_cadence_failed_live", 0)
+    if rejected and abs(rejected - state["live_weights"]) <= .02 * rejected:
+        return None
+    dose = policy["dose"]
+    reference = [row for row in regular[-3:] if row["deadline_policy"]["dose"] == dose]
+    if (len(reference) < 2 or reference[0]["cycle"] < state["cycle"] - 3
+            or reference[-1]["cycle"] < state["cycle"] - 1):
+        return None
+    durations = [row["accepted_at"] - row["wall_start"] for row in reference]
+    counts = [row["net_removed"] for row in reference]
+    if any(duration <= 0 for duration in durations) or min(counts) <= 0 or 3600 * sum(counts) >= required * sum(durations):
+        return None
+    checkpoint = state.get("checkpoint")
+    if not checkpoint:
+        return None
+    metrics = Path(checkpoint).parent.parent / "metrics.jsonl" if Path(checkpoint).is_absolute() else None
+    if policy.get("used_saved_early"):
+        path = root / f"cycle_{state['cycle']:03d}/bounded_incumbent_curvature/arm.json"
+        if not path.is_file():
+            return None
+        arm = read(path)
+        if (arm["source"], arm["mode"], arm["target"], arm["budget_per_cut"], arm["bounded_cut"]["risk_cap"]) != (
+            state["previous_checkpoint"], "curvature", dose["target"], dose["budget"], dose["risk_cap"],
+        ):
+            return None
+        metrics = root / arm["run"] / "metrics.jsonl"
+    if metrics is None or not metrics.is_file():
+        return None
+    cuts = [row for _, row in complete_metric_lines(metrics.read_bytes()) if row["kind"] == "prune"]
+    if len(cuts) != CADENCE or not any(row.get("pos_limit") == "budget" and row["pos_n"] < dose["target"] for row in cuts):
+        return None
+    interval = BOUNDED_SCHEDULE[CADENCE][0]
+    target, budget = dose["target"], dose["budget"]
+    if any((row["step"], row.get("method"), row.get("pos_target"), row.get("budget_pos"), row.get("risk_cap")) != (
+        cuts[0]["step"] + i * interval, "curvature", target, budget, dose["risk_cap"],
+    ) for i, row in enumerate(cuts)):
+        return None
+    half, limit = target // 2, .98 * budget / 2
+    sizes = [math.floor(.60 * target)]
+    for row in cuts[1:]:
+        lower, upper = row.get("pos_min_half_spend"), row.get("pos_min_target_spend")
+        if (not isinstance(lower, (int, float)) or not isinstance(upper, (int, float))
+                or not 0 < lower <= limit or not 2 * lower <= upper < math.inf):
+            return None
+        # Sorted positive costs yield a convex running sum. Its chord is an upper bound.
+        sizes.append(half + math.floor((target - half) * (limit - lower) / (upper - lower)))
+    split_target = min(sizes) // 1000 * 1000
+    if split_target < math.ceil(.55 * target):
+        return None
+    ratio = policy.get("defrost_ratio", DEFROST)
+    nominal_net = SPLIT_CADENCE * (split_target - round(ratio * split_target))
+    minimum_net = math.ceil(max(.98 * nominal_net, 1.05 * max(counts)))
+    rate = max(required, 1.02 * max(3600 * n / t for n, t in zip(counts, durations, strict=True)))
+    seconds = sum(durations) / len(durations) + SPLIT_EXTRA_HOOK_SECONDS
+    if minimum_net > nominal_net or minimum_net * 3600 < rate * seconds:
+        return None
+    return {**dose, "target": split_target, "budget": budget / 2}, {
+        "cut_cadence": SPLIT_CADENCE, "expanded_split": True, "minimum_net": minimum_net,
+        "minimum_arm_rate": rate, "reference_cycles": [row["cycle"] for row in reference],
     }
 
 
@@ -775,6 +847,7 @@ def run_cycle(root, work, state, settings, compute):
     dose, methods, compare = plan["dose"], plan["methods"], plan["compare"]
     trial = plan.get("pace_trial")
     split_trial = bool(trial and "cut_cadence" in trial)
+    expanded_split_trial = bool(split_trial and trial.get("expanded_split"))
     profile_trial = trial.get("recovery_profile") if trial else None
     carry_trial = bool(trial and trial.get("budget_carry"))
     defrost_trial = bool(trial and "defrost_ratio" in trial)
@@ -867,9 +940,10 @@ def run_cycle(root, work, state, settings, compute):
             faster = arm["net"] >= minimum_net and rate >= minimum_rate and (not promoting or (
                 arm["net"] >= trial.get("minimum_net", 0)
                 and rate >= trial.get("minimum_arm_rate", 0)))
-            full = not (retaining or promoting and split_trial) or all(cut["pos_n"] == dose["target"] for cut in arm["cuts"])
+            full = not retaining or all(cut["pos_n"] == dose["target"] for cut in arm["cuts"])
             if promoting and split_trial:
-                full &= len(arm["cuts"]) == cadence
+                minimum_cut = 1 if expanded_split_trial else dose["target"]
+                full &= len(arm["cuts"]) == cadence and all(minimum_cut <= cut["pos_n"] <= dose["target"] for cut in arm["cuts"])
             if promoting and shared_trial_pack:
                 full &= len(arm["cuts"]) == cadence and all(cut["pos_n"] > 0 for cut in arm["cuts"])
             if (arm["checkpoint"] and faster and full
@@ -1186,6 +1260,8 @@ def run_cycle(root, work, state, settings, compute):
             identity = {"source": state["checkpoint"], "dose": dose, "passed": False}
             if split_trial:
                 identity["cut_cadence"] = cadence
+            if expanded_split_trial:
+                identity["expanded_split"] = True
             if profile_trial:
                 identity["recovery_profile"] = profile_trial
             if carry_trial:
