@@ -1,6 +1,7 @@
 import hashlib
 import importlib
 import json
+import math
 import os
 import subprocess
 import time
@@ -2312,6 +2313,35 @@ def test_lower_defrost_uses_realized_rates_and_keeps_the_qualified_gross_dose(po
     assert policy.lower_defrost_proposal(rows, {**state, "cycle": 381}, 2.73e6) is None
     state["deadline_policy"]["lower_defrost_failed_live"] = state["live_weights"]
     assert policy.lower_defrost_proposal(rows, state, 2.73e6) is None
+
+
+def test_fully_matched_split_can_try_lower_defrost_on_the_next_parent(policy, tmp_path, monkeypatch):
+    now = time.time()
+    dose = {"target": 131000, "budget": .0084835303347286, "risk_cap": .0000256}
+    prior = {"bounded": True, "active": "curvature", "dose": dose, "last_comparison": now, "wins": 1,
+             "comparison_complete": True, "failures": [], "cut_cadence": 16, "budget_carry": True,
+             "cut_cadence_changed_cycle": 380, "budget_carry_changed_cycle": 380, "recovery_profile": "early",
+             "post_stop_split": {"candidate_rate": 2.951e6}, "measured": {"cuts": 16, "min_count": 131000}}
+    state = {"cycle": 380, "checkpoint": "parent", "accepted_at": now, "net_removed": 1362400,
+             "live_weights": 126063530, "deadline_policy": prior}
+    pace = {"on_pace": False, "stalled": False, "required": 2.98e6}
+    monkeypatch.setattr(policy, "recent", lambda *args: [])
+    monkeypatch.setattr(policy, "hour_at", lambda *args: pace)
+    settings = {"prunable_weights": 295889472, "pace_driven_pruning": True, "recovery_profile": "early"}
+    compute = SimpleNamespace(deadline=now + 37 * 3600)
+    plan = policy.cycle_plan(tmp_path, tmp_path, state, settings, compute)
+    trial = plan["pace_trial"]
+    assert plan["dose"] == dose and plan["cut_cadence"] == 16 and plan["budget_carry"]
+    assert plan["compare"] and trial["reference_cycles"] == [380]
+    assert trial["defrost_ratio"] == .25 and trial["comparison_seconds"] == 3600
+    assert trial["minimum_net"] == math.ceil(.98 * 1572000) and trial["minimum_arm_rate"] >= pace["required"]
+    assert trial["incumbent"] == {"dose": dose, "method": "curvature", "cut_cadence": 16,
+                                  "budget_carry": True, "defrost_ratio": .35}
+    for changed in ({"comparison_complete": False}, {"measured": {"cuts": 16, "min_count": 130999}},
+                    {"post_stop_split": {"candidate_rate": 2.1e6}}, {"lower_defrost_failed_live": 126050000}):
+        altered = {**state, "deadline_policy": {**prior, **changed}}
+        assert policy.pace_challenger(tmp_path, altered, pace, [], "curvature") is None
+    assert policy.pace_challenger(tmp_path, state, {**pace, "required": 2.8e6}, [], "curvature") is None
 
 
 def test_sixteen_cut_low_dropout_can_qualify_fewer_returns_at_the_same_dose(policy, tmp_path, monkeypatch):

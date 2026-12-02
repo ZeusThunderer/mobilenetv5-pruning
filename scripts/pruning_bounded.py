@@ -54,6 +54,7 @@ from sparsify.train.recovery import RECOVERY_INTERVAL, recovery_window_passes
 METHODS = ("direct", "compensated")
 COMPARE_SECONDS = 7200
 PACE_TRIAL_SECONDS = 3000
+MATCHED_SPLIT_DEFROST_SECONDS = 3600
 SPLIT_CADENCE = 16
 SPLIT_EXTRA_HOOK_SECONDS = 48
 EARLY_TRIAL_SECONDS = 2800
@@ -394,6 +395,10 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
     incumbent = previous["dose"]
     cadence = previous.get("cut_cadence", CADENCE)
     defrost_ratio = previous.get("defrost_ratio", DEFROST)
+    if not pace["on_pace"] and method == previous["active"] == "curvature":
+        split_defrost = matched_split_lower_defrost(state, pace["required"])
+        if split_defrost is not None:
+            return split_defrost
     if (state["cycle"] - previous.get("recovery_profile_changed_cycle", -2) < 2
             or state["cycle"] - previous.get("cut_cadence_changed_cycle", -2) < 2
             or state["cycle"] - previous.get("budget_carry_changed_cycle", -2) < 2
@@ -472,6 +477,32 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
     incumbent_net = state.get("net_removed", 0)
     return dose, {"minimum_net": math.ceil(incumbent_net * 1.15),
                   "minimum_arm_rate": incumbent_net * 3600 / seconds}
+
+
+def matched_split_lower_defrost(state, required):
+    """Use a fully delivered, matched split as the reference for an immediate 25% trial."""
+    policy = state["deadline_policy"]
+    measured = policy.get("measured") or {}
+    rate = policy.get("post_stop_split", {}).get("candidate_rate", 0.)
+    rejected = policy.get("lower_defrost_failed_live", 0)
+    dose, cadence = policy["dose"], policy.get("cut_cadence", CADENCE)
+    if (cadence != SPLIT_CADENCE or not policy.get("budget_carry") or not policy.get("comparison_complete")
+            or policy.get("defrost_ratio", DEFROST) != DEFROST or not 0 < rate < required
+            or measured.get("cuts") != cadence or measured.get("min_count") != dose["target"]
+            or rejected and abs(rejected - state["live_weights"]) <= .05 * rejected):
+        return None
+    target, ratio = dose["target"], .25
+    observed_net = state["net_removed"]
+    if observed_net != cadence * (target - round(DEFROST * target)):
+        return None
+    projected_net = cadence * (target - round(ratio * target))
+    minimum_rate = max(required, 1.02 * rate)
+    # Leave room for the variation in startup and training time on the next parent.
+    if rate * projected_net < 1.05 * minimum_rate * observed_net:
+        return None
+    return dose, {"defrost_ratio": ratio, "minimum_net": math.ceil(.98 * projected_net),
+                  "minimum_arm_rate": minimum_rate, "reference_cycles": [state["cycle"]],
+                  "comparison_seconds": MATCHED_SPLIT_DEFROST_SECONDS}
 
 
 def lower_defrost_proposal(regular, state, required):
@@ -705,7 +736,8 @@ def cycle_plan(root, work, state, settings, compute):
                 challenger, minimum = proposal
                 split = "cut_cadence" in minimum
                 guarded = split or "recovery_profile" in minimum or minimum.get("budget_carry") or "defrost_ratio" in minimum
-                if not guarded or compute.deadline - now >= PACE_TRIAL_SECONDS + EARLY_RESERVE_SECONDS:
+                seconds = minimum.get("comparison_seconds", PACE_TRIAL_SECONDS)
+                if not guarded or compute.deadline - now >= seconds + EARLY_RESERVE_SECONDS:
                     incumbent = {"dose": dose, "method": previous["active"]}
                     if split or cadence != CADENCE:
                         incumbent["cut_cadence"] = cadence
@@ -2567,7 +2599,7 @@ def run_cycle(root, work, state, settings, compute):
                 costs.update(saved.get("arm_seconds", {}))
             else:
                 trial_error = None
-                limit_seconds = PACE_TRIAL_SECONDS
+                limit_seconds = trial.get("comparison_seconds", PACE_TRIAL_SECONDS)
                 if guarded_trial:
                     calendar_reserve_seconds = EARLY_RESERVE_SECONDS
                 earlier_failures = len(failures)
