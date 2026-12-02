@@ -321,6 +321,21 @@ also retains these pages until the full trainer restores the parent. Low availab
 preserves immediate eviction. Checkpoint contents and the quality gates are unchanged.
 Full-cycle savings remain to be measured.
 
+After the early-LR trial missed its removal floor, the baseline fallback also encountered
+four cuts that exhausted their signed budgets before the count target. The measured cheapest
+full cuts in those windows needed between 23% and 41% more signed budget. The controller can
+now qualify 25% defrost from the same parent and first mask, with the original count, signed
+budget, finite RMS cap and eight fresh cut windows. It uses three comparable routine
+acceptances to set the minimum removal count and candidate calendar pace. Cycles 377–379
+set the candidate pace floor at 2.764M/hour. The lower of the recent comparable removal counts
+and latest accepted count determines the projection. Cycle 380's fallback had provisionally
+retained 1,086,458 after all eight cuts and returns, equivalent to about 1.254M at 25% with
+the same gross count. The candidate must meet the measured pace floor at its actual net count.
+The candidate must also pass the existing absolute and matched holdout gates. If it fails,
+the original 35% defrost recipe runs from the same pack and dose. If a qualified 25% recipe
+later fails recovery, the controller retries 35% at the same gross dose before lowering the
+count. GPU qualification is pending.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

@@ -181,7 +181,7 @@ def resolved_bounded_cut(cut, source, budget, target):
     return {**cut, "sha256": receipt["sha256"]}
 
 
-def split_cut_fits_limits(cut, budget, target, risk_cap):
+def bounded_cut_fits_limits(cut, budget, target, risk_cap):
     count, spend, rms = cut["pos_n"], cut["pos_sum"], cut["pos_rms_ceiling"]
     if cut.get("neg_n") != 0 or type(count) is not int or not 0 <= count <= target:
         return False
@@ -201,7 +201,7 @@ def carried_cuts_fit_budget(cuts, budget, target, risk_cap):
             expected = budget_with_carry(budget, slot, math.fsum(spends), minimum)
         effective = row.get("budget_pos")
         if (not isinstance(effective, (int, float)) or not math.isclose(effective, expected, rel_tol=1e-12, abs_tol=1e-15)
-                or not split_cut_fits_limits(row, effective, target, risk_cap)):
+                or not bounded_cut_fits_limits(row, effective, target, risk_cap)):
             return False
         spends.append(row["pos_sum"])
     return True
@@ -216,20 +216,26 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
     cadence = settings.get("cut_cadence", CADENCE) if bounded_cut else CADENCE
     if cadence not in BOUNDED_SCHEDULE:
         raise ValueError("Unsupported bounded cut cadence")
+    defrost_ratio = settings.get("defrost_ratio", DEFROST) if bounded_cut else DEFROST
+    if type(defrost_ratio) not in (int, float) or not 0 < defrost_ratio <= DEFROST:
+        raise ValueError("Invalid bounded defrost ratio")
+    lower_defrost = defrost_ratio != DEFROST
     if cadence != CADENCE:
         identity["cut_cadence"] = cadence
+    if lower_defrost:
+        identity["defrost_ratio"] = defrost_ratio
     if "bounded_grad_clip" in settings:
         identity["gradient_cap"] = settings["bounded_grad_clip"]
     if receipt.is_file():
         if bounded_cut:
             identity["bounded_cut"] = resolved_bounded_cut(bounded_cut, state["checkpoint"], budget, target)
         result = read(receipt)
-        if (result.get("cut_cadence", CADENCE) != cadence
+        if (result.get("cut_cadence", CADENCE) != cadence or result.get("defrost_ratio", DEFROST) != defrost_ratio
                 or result.get("recovery_profile", settings.get("recovery_profile")) != settings.get("recovery_profile")
                 or any(result.get(k) != v for k, v in identity.items())):
             raise ValueError("Saved deadline arm differs from frozen inputs")
         return result
-    recipe = {**settings, "cut_cadence": cadence, "defrost_ratio": DEFROST}
+    recipe = {**settings, "cut_cadence": cadence, "defrost_ratio": defrost_ratio}
     if mode == "legacy":
         recipe.update(max_rms_wdw=5e-7, rms_backfill_cap=3e-6)
     else:
@@ -266,24 +272,25 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                           | {key: row[key] for key in fields if key in row} for row in cuts]
         if passed and len(cuts) != cadence:
             raise ValueError("Bounded candidate did not exercise the frozen cut count")
-        if cuts and (passed or cadence != CADENCE or bounded_cut.get("loaded_calibration") or carry) and (
+        if cuts and (passed or cadence != CADENCE or bounded_cut.get("loaded_calibration") or carry or lower_defrost) and (
             cuts[0].get("first_mask_sha256") != identity["bounded_cut"]["sha256"]
             or any(row.get("method") != mode for row in cuts)
         ):
             raise ValueError("Bounded candidate cuts differ from the frozen calibration")
-        if cadence != CADENCE or carry:
+        if cadence != CADENCE or carry or lower_defrost:
             interval, return_offset, _ = BOUNDED_SCHEDULE[cadence]
             cut_steps = list(range(anchor, anchor + cadence * interval, interval))
             returns = [row for row in events if row["kind"] == "defrost"]
             valid_budget = (carried_cuts_fit_budget(cuts, budget, target, bounded_cut["risk_cap"]) if carry
-                            else all(split_cut_fits_limits(row, budget, target, bounded_cut["risk_cap"]) for row in cuts))
+                            else all(bounded_cut_fits_limits(row, budget, target, bounded_cut["risk_cap"]) for row in cuts))
             if ([row["step"] for row in cuts] != [planned for planned in cut_steps if planned <= step]
                     or [row["step"] for row in returns] != [s + return_offset for s in cut_steps if s + return_offset <= step]
                     or any(row.get("collector_steps") != interval for row in cuts[1:])
                     or not valid_budget
-                    or any(not 0 <= row["restored"] <= round(cut["pos_n"] * DEFROST)
+                    or any(not 0 <= row["restored"] <= round(cut["pos_n"] * defrost_ratio)
+                           or lower_defrost and row.get("target", 0) != round(cut["pos_n"] * defrost_ratio)
                            for row, cut in zip(returns, cuts[:len(returns)], strict=True))):
-                variant = "signed budget carry" if carry else "split cadence"
+                variant = "lower defrost" if lower_defrost else "signed budget carry" if carry else "split cadence"
                 raise ValueError(f"Bounded candidate did not exercise the frozen {variant}")
         result["finished_at"] = (chosen / "meta.json").stat().st_mtime if passed else time.time()
         if "recovery_profile" in settings:

@@ -265,6 +265,7 @@ def routine_cycles(rows, state):
             and r["deadline_policy"]["active"] == policy["active"]
             and r["deadline_policy"].get("cut_cadence", CADENCE) == cadence
             and r["deadline_policy"].get("budget_carry", False) == policy.get("budget_carry", False)
+            and r["deadline_policy"].get("defrost_ratio", DEFROST) == policy.get("defrost_ratio", DEFROST)
             and r["deadline_policy"].get("recovery_profile", "baseline") == profile
             and r["deadline_policy"].get("gradient_cap") == cap]
 
@@ -332,9 +333,11 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
     previous = state["deadline_policy"]
     incumbent = previous["dose"]
     cadence = previous.get("cut_cadence", CADENCE)
+    defrost_ratio = previous.get("defrost_ratio", DEFROST)
     if (state["cycle"] - previous.get("recovery_profile_changed_cycle", -2) < 2
             or state["cycle"] - previous.get("cut_cadence_changed_cycle", -2) < 2
             or state["cycle"] - previous.get("budget_carry_changed_cycle", -2) < 2
+            or state["cycle"] - previous.get("defrost_ratio_changed_cycle", -2) < 2
             or state["cycle"] - previous.get("loaded_trial_cycle", -2) < 2
             or any(f["method"] == method and f.get("cycle", 0) > state["cycle"] - 2 for f in failures)):
         return None
@@ -377,13 +380,17 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
             profile_trial = early_profile_proposal(steady, state, pace["required"])
             if profile_trial:
                 return profile_trial
+    if not pace["on_pace"] and cadence == CADENCE and method == previous["active"] == "curvature":
+        lower_defrost = lower_defrost_proposal(regular, state, pace["required"])
+        if lower_defrost:
+            return lower_defrost
     # Keep the qualified dose after a long holdout recovery.
     if pace["on_pace"] or recovery_limited or extension >= 3 * RECOVERY_INTERVAL:
         return None
     durations = sorted(r["cycle_compute_seconds"] for r in regular)
     seconds = durations[len(durations) // 2] if durations else 1300
     # Allow for one qualification per four cycles at the current defrost ratio.
-    requested = math.ceil(pace["required"] * (seconds + 300) / (3600 * cadence * (1 - DEFROST)))
+    requested = math.ceil(pace["required"] * (seconds + 300) / (3600 * cadence * (1 - defrost_ratio)))
     count = min(830640, max(requested, math.ceil(incumbent["target"] * 1.25)))
     limit = min((realized_limits(f)["target"] for f in failures if f["method"] == method
                  and f.get("cycle", 0) >= state["cycle"] - 6), default=None)
@@ -397,6 +404,36 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
     incumbent_net = state.get("net_removed", 0)
     return dose, {"minimum_net": math.ceil(incumbent_net * 1.15),
                   "minimum_arm_rate": incumbent_net * 3600 / seconds}
+
+
+def lower_defrost_proposal(regular, state, required):
+    """Qualify fewer returns when the established cut dose cannot meet deadline pace."""
+    policy = state["deadline_policy"]
+    rejected = policy.get("lower_defrost_failed_live", 0)
+    ratio = .25
+    if (policy.get("defrost_ratio", DEFROST) != DEFROST
+            or rejected and abs(rejected - state["live_weights"]) <= .05 * rejected):
+        return None
+    dose = policy["dose"]
+    rows = regular[-3:]
+    if len(rows) != 3 or rows[0]["cycle"] < state["cycle"] - 3 or rows[-1]["cycle"] < state["cycle"] - 1:
+        return None
+    durations = [row["accepted_at"] - row["wall_start"] for row in rows]
+    counts = [row["net_removed"] for row in rows]
+    if (any(row["deadline_policy"]["dose"] != dose for row in rows)
+            or any(t <= 0 for t in durations) or min(counts) <= 0):
+        return None
+    if 3600 * sum(counts) >= required * sum(durations):
+        return None
+    recent_net = state.get("net_removed", min(counts))
+    projected_net = min(recent_net, *counts) * (1 - ratio) / (1 - DEFROST)
+    net = math.ceil(max(1.05 * min(counts), .98 * projected_net))
+    fastest = max(3600 * n / t for n, t in zip(counts, durations, strict=True))
+    rate = max(required, 1.02 * fastest)
+    if projected_net < net or projected_net * 3600 < rate * (sum(durations) / len(durations)):
+        return None
+    return dose, {"defrost_ratio": ratio, "minimum_net": net, "minimum_arm_rate": rate,
+                  "reference_cycles": [r["cycle"] for r in rows]}
 
 
 def budget_carry_proposal(steady, state, required):
@@ -419,7 +456,8 @@ def budget_carry_proposal(steady, state, required):
                 return None
             # A hypothetical donor spends its whole allowance in this replay.
             charge.append(cap)
-    nominal_net = CADENCE * (dose["target"] - round(DEFROST * dose["target"]))
+    ratio = policy.get("defrost_ratio", DEFROST)
+    nominal_net = CADENCE * (dose["target"] - round(ratio * dose["target"]))
     minimum_net = math.ceil(.995 * nominal_net)
     seconds = max(r["accepted_at"] - r["wall_start"] for r in steady)
     if minimum_net <= max(r["net_removed"] for r in steady) or minimum_net * 3600 < required * seconds:
@@ -438,7 +476,7 @@ def split_cadence_proposal(steady, state, required):
         return None
     dose = policy["dose"]
     target = dose["target"] // 2
-    net = SPLIT_CADENCE * (target - round(DEFROST * target))
+    net = SPLIT_CADENCE * (target - round(policy.get("defrost_ratio", DEFROST) * target))
     seconds = max(r["accepted_at"] - r["wall_start"] for r in steady) + SPLIT_EXTRA_HOOK_SECONDS
     minimum_net = math.ceil(.995 * net)
     if minimum_net <= max(r["net_removed"] for r in steady) or minimum_net * 3600 < required * seconds:
@@ -482,6 +520,7 @@ def cycle_plan(root, work, state, settings, compute):
     previous = state.get("deadline_policy", {})
     cadence = previous.get("cut_cadence", CADENCE)
     carry_budget = previous.get("budget_carry", False)
+    defrost_ratio = previous.get("defrost_ratio", DEFROST)
     now = time.time()
     pace = hour_at(root, state, settings["prunable_weights"], compute.deadline, now)
     alarm = read(root / "bounded_pace.json").get("last_alarm", 0) if (root / "bounded_pace.json").exists() else 0
@@ -503,16 +542,19 @@ def cycle_plan(root, work, state, settings, compute):
             if proposal:
                 challenger, minimum = proposal
                 split = "cut_cadence" in minimum
-                guarded = split or "recovery_profile" in minimum or minimum.get("budget_carry")
+                guarded = split or "recovery_profile" in minimum or minimum.get("budget_carry") or "defrost_ratio" in minimum
                 if not guarded or compute.deadline - now >= PACE_TRIAL_SECONDS + EARLY_RESERVE_SECONDS:
                     incumbent = {"dose": dose, "method": previous["active"]}
                     if split or cadence != CADENCE:
                         incumbent["cut_cadence"] = cadence
                     if carry_budget:
                         incumbent["budget_carry"] = True
+                    if defrost_ratio != DEFROST or "defrost_ratio" in minimum:
+                        incumbent["defrost_ratio"] = defrost_ratio
                     pace_trial = {**minimum, "incumbent": incumbent}
                     cadence = minimum.get("cut_cadence", cadence)
                     carry_budget = minimum.get("budget_carry", carry_budget)
+                    defrost_ratio = minimum.get("defrost_ratio", defrost_ratio)
                     dose, compare, candidates = challenger, True, [method]
         elif previous["wins"] >= 2 and not pace["on_pace"]:
             realized = realized_limits({"dose": dose, "measured": measured})
@@ -533,6 +575,8 @@ def cycle_plan(root, work, state, settings, compute):
         plan["cut_cadence"] = cadence
     if carry_budget:
         plan["budget_carry"] = True
+    if defrost_ratio != DEFROST:
+        plan["defrost_ratio"] = defrost_ratio
     if settings.get("pace_driven_pruning"):
         plan.update(pace_driven=True, pace_trial=pace_trial)
         if settings.get("pace_early_profile_recovery") or "recovery_profile" in previous:
@@ -690,8 +734,9 @@ def run_cycle(root, work, state, settings, compute):
         settings = {**settings, "bounded_grad_clip": plan["gradient_cap"]}
     cadence = plan.get("cut_cadence", CADENCE)
     carry_budget = plan.get("budget_carry", False)
+    defrost_ratio = plan.get("defrost_ratio", DEFROST)
     if not effective.exists():
-        record(effective, {**settings, "cut_cadence": cadence, "defrost_ratio": DEFROST, "bounded_plan": plan})
+        record(effective, {**settings, "cut_cadence": cadence, "defrost_ratio": defrost_ratio, "bounded_plan": plan})
     elif settings["bounded_plan"] != plan:
         raise ValueError("Frozen bounded settings differ from the cycle plan")
     dose, methods, compare = plan["dose"], plan["methods"], plan["compare"]
@@ -699,8 +744,9 @@ def run_cycle(root, work, state, settings, compute):
     split_trial = bool(trial and "cut_cadence" in trial)
     profile_trial = trial.get("recovery_profile") if trial else None
     carry_trial = bool(trial and trial.get("budget_carry"))
-    guarded_trial = split_trial or profile_trial is not None or carry_trial
-    shared_trial_pack = profile_trial is not None or carry_trial
+    defrost_trial = bool(trial and "defrost_ratio" in trial)
+    shared_trial_pack = profile_trial is not None or carry_trial or defrost_trial
+    guarded_trial = split_trial or shared_trial_pack
     previous = state.get("deadline_policy", {})
     failures, winners = list(plan["failures"]), []
     reason = "no candidate passed absolute and matched holdout quality"
@@ -734,7 +780,7 @@ def run_cycle(root, work, state, settings, compute):
                   loaded_calibration=False):
         if not methods:
             return []
-        recipe = {**settings, "cut_cadence": cadence}
+        recipe = {**settings, "cut_cadence": cadence, "defrost_ratio": defrost_ratio}
         if recovery_profile is not None:
             recipe["recovery_profile"] = recovery_profile
         if gradient_cap is not None:
@@ -769,7 +815,7 @@ def run_cycle(root, work, state, settings, compute):
                     pair_dir = directory / "pair" if legacy_block else directory
                     pair_dir.mkdir(exist_ok=True)
                     shared = prepare_pack(root, pair_dir, state["checkpoint"], dose, compute, time_left)
-                if promoting and (split_trial or carry_trial):
+                if promoting and (split_trial or carry_trial or defrost_trial):
                     initial = read(Path(shared["pack"]).with_suffix(".json"))["initial_cut"]
                     if initial["pos_n"] != dose["target"]:
                         raise QualityStop("The pace trial could not fill its first signed-budget cut")
@@ -797,7 +843,8 @@ def run_cycle(root, work, state, settings, compute):
                     and (not paired or qualify(root, work, state, recipe, compute, arm, time_left))):
                 winners.append({**arm, "recovery_profile": recipe["recovery_profile"],
                                 "gradient_cap": recipe.get("bounded_grad_clip"),
-                                "loaded_calibration": loaded_calibration, "budget_carry": cut.get("budget_carry", False)})
+                                "loaded_calibration": loaded_calibration, "budget_carry": cut.get("budget_carry", False),
+                                "defrost_ratio": defrost_ratio})
             else:
                 reason = "holdout"
                 if arm["checkpoint"]:
@@ -953,8 +1000,14 @@ def run_cycle(root, work, state, settings, compute):
                 reserve_seconds = 0
 
     def recover_qualified_dose(incumbent, misses, label, pack_label):
-        nonlocal dose, methods, compare
+        nonlocal dose, methods, compare, defrost_ratio
         compare = True
+        if defrost_ratio < DEFROST:
+            # Restore the qualified gross dose with the original returns before reducing the cut count.
+            defrost_ratio, methods, label = DEFROST, [incumbent], "defrost_baseline"
+            misses = run_round(label, pack_label, True)
+            if winners:
+                return
         retry = try_recovery_change(incumbent, label, pack_label)
         if winners:
             return
@@ -1061,7 +1114,8 @@ def run_cycle(root, work, state, settings, compute):
         elif recovery["cause"] != "regular_quality":
             first_label = "alarm"
         else:
-            same_dose_recovery = plan.get("pace_driven") and previous.get("active") in BLOCK_METHODS and bool(prior_misses)
+            same_dose_recovery = ((plan.get("pace_driven") or defrost_ratio < DEFROST)
+                                  and previous.get("active") in BLOCK_METHODS and bool(prior_misses))
         if "arm_seconds" in recovery:
             costs.update(recovery["arm_seconds"])
         else:
@@ -1084,6 +1138,8 @@ def run_cycle(root, work, state, settings, compute):
                 identity["recovery_profile"] = profile_trial
             if carry_trial:
                 identity["budget_carry"] = True
+            if defrost_trial:
+                identity["defrost_ratio"] = defrost_ratio
             if trial_rejection.is_file():
                 saved = read(trial_rejection)
                 if any(saved.get(key) != value for key, value in identity.items()):
@@ -1100,6 +1156,8 @@ def run_cycle(root, work, state, settings, compute):
                     label = f"pace_{profile_trial}" if profile_trial else "base"
                     if carry_trial:
                         label = "pace_budget_carry"
+                    if defrost_trial:
+                        label = "pace_lower_defrost"
                     run_round(label, "base", True, promoting=True, recovery_profile=profile_trial)
                 except (TrialTimeLimit, QualityStop) as exc:
                     trial_error = str(exc)
@@ -1128,6 +1186,7 @@ def run_cycle(root, work, state, settings, compute):
                 dose, methods = incumbent["dose"], [incumbent["method"]]
                 cadence = incumbent.get("cut_cadence", CADENCE)
                 carry_budget = incumbent.get("budget_carry", False)
+                defrost_ratio = incumbent.get("defrost_ratio", DEFROST)
                 compare = False
                 pack_label = "base" if shared_trial_pack else "incumbent"
                 misses = run_round("incumbent", pack_label, False)
@@ -1196,6 +1255,17 @@ def run_cycle(root, work, state, settings, compute):
         policy["budget_carry_failed_live"] = state["live_weights"]
     elif "budget_carry_failed_live" in previous:
         policy["budget_carry_failed_live"] = previous["budget_carry_failed_live"]
+    if chosen["defrost_ratio"] != DEFROST:
+        policy["defrost_ratio"] = chosen["defrost_ratio"]
+    if "defrost_ratio_changed_cycle" in previous:
+        policy["defrost_ratio_changed_cycle"] = previous["defrost_ratio_changed_cycle"]
+    previous_defrost = previous.get("defrost_ratio", DEFROST)
+    if chosen["defrost_ratio"] != previous_defrost:
+        policy.update(failures=[], wins=1, defrost_ratio_changed_cycle=state["cycle"] + 1)
+    if (defrost_trial and trial_rejection.is_file()) or chosen["defrost_ratio"] > previous_defrost:
+        policy["lower_defrost_failed_live"] = state["live_weights"]
+    elif "lower_defrost_failed_live" in previous:
+        policy["lower_defrost_failed_live"] = previous["lower_defrost_failed_live"]
     if split_trial and trial_rejection.is_file():
         policy["split_cadence_failed_live"] = state["live_weights"]
     elif "split_cadence_failed_live" in previous:
