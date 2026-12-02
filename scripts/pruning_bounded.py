@@ -974,6 +974,10 @@ def loaded_calibration_trial(root, state, settings, pace):
         request["prefer_agreeing_panels"] = True
     if settings.get("maximize_agreeing_panels"):
         request["maximize_agreeing_panels"] = True
+    if settings.get("activation_residual"):
+        request["activation_residual"] = True
+    if settings.get("live_activation_residual"):
+        request["live_activation_residual"] = True
     if settings.get("first_cut_only_spend_margin"):
         request["first_cut_only_spend_margin"] = True
     return request
@@ -1127,8 +1131,7 @@ def cycle_plan(root, work, state, settings, compute):
             plan["gradient_cap"] = previous["gradient_cap"]
         requested = settings.get("pace_loaded_calibration_trial")
         armed = type(requested) is int and previous.get("loaded_trial_cycle", 0) < requested <= plan["cycle"]
-        if (not compare and not dose_retry and not settings.get("activation_residual")
-                and loaded_calibration_uses_same_training_inputs(state, settings)
+        if (not compare and not dose_retry and loaded_calibration_uses_same_training_inputs(state, settings)
                 and candidates[0] in BLOCK_METHODS):
             loaded = loaded_calibration_trial(root, state, settings, pace) if armed else None
             qualified = previous.get("loaded_calibration_qualified")
@@ -1147,6 +1150,8 @@ def cycle_plan(root, work, state, settings, compute):
                   and qualified.get("signed_spend_margin", 0.) == settings.get("signed_spend_margin", 0.)
                   and qualified.get("prefer_agreeing_panels", False) == settings.get("prefer_agreeing_panels", False)
                   and qualified.get("maximize_agreeing_panels", False) == settings.get("maximize_agreeing_panels", False)
+                  and qualified.get("activation_residual", False) == settings.get("activation_residual", False)
+                  and qualified.get("live_activation_residual", False) == settings.get("live_activation_residual", False)
                   and qualified.get("first_cut_only_spend_margin", False) == settings.get("first_cut_only_spend_margin", False)
                   and compute.deadline - now >= qualified["seconds"] + EARLY_RESERVE_SECONDS + CHECKPOINT_GRACE_SECONDS):
                 plan["loaded_calibration"] = qualified
@@ -4480,6 +4485,8 @@ def run_cycle(root, work, state, settings, compute):
                             shared["prefer_agreeing_panels"] = True
                         if maximize_panels:
                             shared["maximize_agreeing_panels"] = True
+                        if method == "curvature" and recipe.get("activation_residual"):
+                            shared["activation_residual"] = True
                     else:
                         if method == "curvature" and "row_cut_fraction" in recipe:
                             options["row_cut_fraction"] = recipe["row_cut_fraction"]

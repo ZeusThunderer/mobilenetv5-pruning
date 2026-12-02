@@ -186,7 +186,7 @@ def resolved_bounded_cut(cut, source, budget, target):
                                   signed_spend_margin=cut.get("signed_spend_margin", 0.),
                                   prefer_agreeing_panels=cut.get("prefer_agreeing_panels", False),
                                   maximize_agreeing_panels=cut.get("maximize_agreeing_panels", False),
-                                  pruning_config=cut.get("pruning_config"))
+                                  pruning_config=cut.get("pruning_config"), activation_residual=cut.get("activation_residual", False))
     return {**cut, "sha256": receipt["sha256"]}
 
 

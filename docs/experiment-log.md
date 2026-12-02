@@ -684,6 +684,19 @@ checks the exact saved mask delta and the existing 98% measured net floor.
 Acceptance still requires the absolute and paired holdouts. The reported
 rate and compression use the measured nonzeros.
 
+The first activation-ranked trial accepted cycle 380 at step 1007500. A direct
+count of the saved tensors verified 126,050,430 nonzero conv and linear weights
+and 2.34739× compression. It retained 1,375,500 net and completed the last
+three holdouts at 83.50%, 83.58% and 83.70% top-1. The corresponding paired
+loss gaps were 0.004513, 0.001923 and 0.002603. The qualifying branch rate was
+3.203M/hour. The full calendar interval since C379 yielded 0.102M/hour,
+including the failed experiments, and the deadline required 3.937M/hour.
+C381 froze the same 131,000-weight, 30%-defrost recipe. The one-restore
+calibration route can now check and preserve the activation ranking through
+resume and its regular same-dose qualification. Its GPU speed still needs
+a matched comparison.
+[C380 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_380/accepted.json) · [Paired holdouts](/mnt/d/efficient-nn-runs/week_moving_production/cycle_380/fast_c380_deadline_bounded_row_activation_split_curvature_pair.json)
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

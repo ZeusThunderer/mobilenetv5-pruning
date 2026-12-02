@@ -69,6 +69,7 @@ def loaded_calibration_digest(state, source, path, *, resume):
     spend_margin = getattr(prune, "signed_spend_margin", 0.)
     prefer_panels = getattr(prune, "prefer_agreeing_panels", False)
     maximize_panels = getattr(prune, "maximize_agreeing_panels", False)
+    activation_residual = getattr(prune, "activation_residual", False)
     pruning_config = getattr(prune, "loaded_pruning_config", None)
     if pruning_config is not None:
         pruning_config = Path(pruning_config).resolve()
@@ -95,6 +96,8 @@ def loaded_calibration_digest(state, source, path, *, resume):
             options["prefer_agreeing_panels"] = True
         if maximize_panels:
             options["maximize_agreeing_panels"] = True
+        if activation_residual:
+            options["activation_residual"] = True
         if pruning_config is not None:
             options["pruning_config"] = pruning_config
         gradients, selection = prepare_loaded(state, source.resolve(), path, *dose, block=True, curvature=curvature, **options)
@@ -102,7 +105,8 @@ def loaded_calibration_digest(state, source, path, *, resume):
     receipt = calibration_receipt(path, source, *dose, block=True, curvature=curvature, row_cut_fraction=row_cap,
                                   emphasize_signed_strength=strength, minimize_signed_spend=minimum_spend,
                                   signed_spend_margin=spend_margin, prefer_agreeing_panels=prefer_panels,
-                                  maximize_agreeing_panels=maximize_panels, pruning_config=pruning_config)
+                                  maximize_agreeing_panels=maximize_panels, pruning_config=pruning_config,
+                                  activation_residual=activation_residual)
     if receipt["initial_cut"]["pos_n"] <= 0 or receipt["initial_cut"]["pos_sum"] <= 0:
         raise QualityStop("Loaded-state calibration has no eligible positive signed victim")
     return receipt["sha256"]
@@ -144,6 +148,10 @@ def verified_bounded_pack(state, source, path, digest):
         raise ValueError("Reconstruction calibration has a different training gradient panel ranking")
     if pack.get("maximize_agreeing_panels", False) != getattr(prune, "maximize_agreeing_panels", False):
         raise ValueError("Reconstruction calibration has a different maximum panel agreement setting")
+    if getattr(prune, "loaded_calibration", False) and (
+        pack.get("activation_residual", False) != getattr(prune, "activation_residual", False)
+    ):
+        raise ValueError("Loaded calibration has a different activation ranking")
     if getattr(prune, "live_activation_residual", False) and (
         not pack.get("activation_residual") or not getattr(prune, "bounded_budget_carry", False)
         or not getattr(prune, "first_cut_only_spend_margin", False)
@@ -251,7 +259,8 @@ def main() -> None:
                     "bounded_budget_carry", "bounded_budget_carry_multiplier", "row_cut_fraction", "row_cut_fraction_max",
                     "emphasize_signed_strength", "refresh_reconstruction", "limit_compensation", "project_compensation",
                     "localize_compensation", "minimize_signed_spend", "signed_spend_margin", "prefer_agreeing_panels",
-                    "first_cut_only_spend_margin", "maximize_agreeing_panels", "live_activation_residual", "loaded_pruning_config"):
+                    "first_cut_only_spend_margin", "maximize_agreeing_panels", "activation_residual",
+                    "live_activation_residual", "loaded_pruning_config"):
             if previous_config.get("prune", {}).get(key) != getattr(cfg.prune, key, None):
                 raise ValueError(f"Bounded pruning {key} changed on resume")
         if pack_path:

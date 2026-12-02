@@ -702,10 +702,15 @@ def ensure_training(
             raise ValueError("Local compensation requires projected reconstruction")
         if localize_compensation:
             options["prune.localize_compensation"] = True
+        activation_residual = bounded_cut.get("activation_residual", False)
+        if type(activation_residual) is not bool or activation_residual and (
+            bounded_cut["method"] != "curvature" or not minimum_spend or not margin or prefer_panels
+        ):
+            raise ValueError("Activation ranking requires minimum-spend curvature with a signed margin")
         live_activation = bounded_cut.get("live_activation_residual", False)
         if type(live_activation) is not bool or live_activation and (
             bounded_cut["method"] != "curvature" or not minimum_spend or not first_cut_only
-            or not bounded_cut.get("activation_residual") or not bounded_cut.get("budget_carry")
+            or not activation_residual or not bounded_cut.get("budget_carry")
         ):
             raise ValueError("Live activation ranking requires the first-cut ranking and minimum-spend budget carry")
         if live_activation:
@@ -723,6 +728,8 @@ def ensure_training(
                         "defrost.until_offset": last_return, "train.collect_until_step": end - steps + last_return})
         if local_calibration:
             options["prune.loaded_calibration"] = True
+            if activation_residual:
+                options["prune.activation_residual"] = True
             if pruning_config := bounded_cut.get("pruning_config"):
                 path = Path(pruning_config).resolve()
                 pruning = load(path).prune
@@ -789,6 +796,7 @@ def ensure_training(
                 "prune.limit_compensation": None,
                 "prune.project_compensation": None,
                 "prune.localize_compensation": None,
+                "prune.activation_residual": None,
                 "prune.live_activation_residual": None,
                 "defrost.repair_recent": None,
                 "optim.clip_grad_before_collect": False,

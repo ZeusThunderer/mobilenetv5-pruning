@@ -3061,9 +3061,11 @@ def test_qualified_one_restore_keeps_accelerating_routine_cycles(policy, tmp_pat
     assert result["dose"] == dose and result["loaded_trial_cycle"] == 8 and not result["comparison_complete"]
 
 
-@pytest.mark.parametrize("row_cap", [None, .005])
+@pytest.mark.parametrize(("row_cap", "activation_residual"), [(None, False), (.005, False), (.005, True)])
 @pytest.mark.parametrize("override_pruning", [False, True])
-def test_loaded_calibration_keeps_the_receipt_digest_across_resume(policy, tmp_path, monkeypatch, row_cap, override_pruning):
+def test_loaded_calibration_keeps_the_receipt_digest_across_resume(
+    policy, tmp_path, monkeypatch, row_cap, override_pruning, activation_residual,
+):
     calibration = importlib.import_module("pruning_reconstruction")
     trainer = importlib.import_module("train")
     deadline = importlib.import_module("pruning_deadline")
@@ -3080,6 +3082,10 @@ def test_loaded_calibration_keeps_the_receipt_digest_across_resume(policy, tmp_p
                                      "adaptive_cut_target": 1, "exclude_groups": [] if override_pruning else ["stem"]}})
     state = tiny_state()
     state.cfg = load(config)
+    if activation_residual:
+        state.cfg.prune.activation_residual = True
+        state.cfg.prune.minimize_signed_spend = True
+        state.cfg.prune.signed_spend_margin = .001
     pruning_config = tmp_path / "pruning.json" if override_pruning else None
     if pruning_config is not None:
         policy.record(pruning_config, {"prune": {"noise_floor": 1e-8, "exclude_groups": ["stem"]}})
@@ -3095,6 +3101,7 @@ def test_loaded_calibration_keeps_the_receipt_digest_across_resume(policy, tmp_p
         prepared.append(parent)
         assert options.get("row_cut_fraction") == row_cap
         assert options.get("pruning_config") == pruning_config
+        assert options.get("activation_residual", False) == activation_residual
         if row_cap:
             assert options["label_smoothing"] == .1
         layout = {"0.weight": calibration.block_gram(torch.ones(8, 4))}
@@ -3109,6 +3116,8 @@ def test_loaded_calibration_keeps_the_receipt_digest_across_resume(policy, tmp_p
     assert trainer.loaded_calibration_digest(state, source, path, resume=True) == digest
     assert prepared == [source]
     cut = {"pack": str(path), "risk_cap": 1., "method": state.cfg.prune.bounded_method, "loaded_calibration": True}
+    if activation_residual:
+        cut.update(activation_residual=True, minimize_signed_spend=True, signed_spend_margin=.001)
     if pruning_config is not None:
         cut["pruning_config"] = str(pruning_config)
         with pytest.raises(ValueError, match="different|do not match"):
@@ -3118,6 +3127,9 @@ def test_loaded_calibration_keeps_the_receipt_digest_across_resume(policy, tmp_p
         with pytest.raises(ValueError, match="different|do not match"):
             deadline.resolved_bounded_cut({**cut, "row_cut_fraction": .01}, str(source), .02, 1)
     assert deadline.resolved_bounded_cut(cut, str(source), .02, 1) == {**cut, "sha256": digest}
+    if activation_residual:
+        with pytest.raises(ValueError, match="different|do not match"):
+            deadline.resolved_bounded_cut({**cut, "activation_residual": False}, str(source), .02, 1)
     with pytest.raises(ValueError, match="different|do not match"):
         deadline.resolved_bounded_cut(cut, str(source), .01, 1)
     assert digest == hashlib.sha256(path.read_bytes()).hexdigest()

@@ -111,9 +111,10 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
 
 def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvature, row_cut_fraction=None,
                         emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.,
-                        prefer_agreeing_panels=False, pruning_config=None, maximize_agreeing_panels=False):
+                        prefer_agreeing_panels=False, pruning_config=None, maximize_agreeing_panels=False,
+                        activation_residual=False):
     ranking = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
-                               maximize_agreeing_panels)
+                               maximize_agreeing_panels, activation_residual)
     receipt = json.loads(path.with_suffix(".json").read_text())
     expected = {"source": str(Path(source).resolve()), "budget": budget, "target": target, "risk_cap": risk_cap}
     if pruning_config is not None:
@@ -127,6 +128,7 @@ def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvat
             or type(receipt.get("signed_spend_margin", 0.)) not in (int, float)
             or receipt.get("signed_spend_margin", 0.) != ranking.get("signed_spend_margin", 0.)
             or receipt.get("prefer_agreeing_panels", False) is not prefer_agreeing_panels
+            or receipt.get("activation_residual", False) is not activation_residual
             or receipt.get("maximize_agreeing_panels", False) is not maximize_agreeing_panels):
         raise ValueError("Frozen reconstruction inputs do not match this branch")
     digest = receipt.get("sha256")
@@ -257,10 +259,10 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
 def prepare_loaded(state, parent, output, budget, target, risk_cap, *, block, curvature=False,
                    row_cut_fraction=None, label_smoothing=None, emphasize_signed_strength=False,
                    minimize_signed_spend=False, signed_spend_margin=0., prefer_agreeing_panels=False,
-                   pruning_config=None, maximize_agreeing_panels=False):
+                   pruning_config=None, maximize_agreeing_panels=False, activation_residual=False):
     """Calibrate on a restored training branch and leave its optimizer and fresh gradient window intact."""
     options = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
-                               maximize_agreeing_panels)
+                               maximize_agreeing_panels, activation_residual)
     if pruning_config is not None:
         options["pruning_config"] = Path(pruning_config).resolve()
     if state.collector is None or state.collector.steps or any(p.grad is not None for p in state.model.parameters()):
