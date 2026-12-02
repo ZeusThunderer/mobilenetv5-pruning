@@ -100,6 +100,16 @@ checkpoint and froze cycle 373 at the same dose and method. At 04:32 Moscow time
 the 48-hour run was 5,899,500 accepted removals, with 120,610,668 left and **2.677M/hour** required.
 [Cycle 372 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_372/accepted.json) · [Cycle 373 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_373/bounded_plan.json)
 
+After the full-dose attempt and its replacement selector miss quality, a complete same-parent
+paired rejection can qualify a smaller experiment before the controller halves the cut. The
+controller uses the slower of the two latest complete routine cycles at the same dose and method,
+the lower net count, and the current deadline requirement. It checks all eight actual cuts, the
+projected net floor, and the existing absolute and paired gates. The frozen experiment reserves a
+routine cycle's time for the half-dose fallback. Replaying the cycle-372 parent after 4,200 seconds
+spent without an acceptance sizes this attempt at 201,235 weights per cut with signed budget
+0.01552788, compared with 109,942 in the half-dose fallback. This is a forecast from recorded
+cycles. The retreat has yet to run on the GPU.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

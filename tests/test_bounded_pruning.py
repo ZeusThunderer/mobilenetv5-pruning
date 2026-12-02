@@ -684,6 +684,96 @@ def test_pace_recovery_tries_another_selector_at_the_qualified_dose_first(
     assert result["comparison_complete"]
 
 
+@pytest.mark.parametrize("outcome", ["accept", "rejected", "underfill", "low_net", "timeout", "no_time",
+                                     "control_incomplete", "previously_rejected", "restart"])
+def test_pace_recovery_tries_rate_sized_retreat_before_half_dose(policy, tmp_path, monkeypatch, outcome):
+    meter = importlib.import_module("pruning_compute")
+    now = time.time()
+    dose = {"target": 200, "budget": .004, "risk_cap": .001}
+    deadline_policy = {"bounded": True, "active": "block", "wins": 2, "dose": dose,
+                       "last_comparison": now, "comparison_complete": False}
+    history = [{"cycle": i, "accepted_at": now + (i - 7) * 1300, "wall_start": now + (i - 8) * 1300,
+                "net_removed": 1040, "cycle_compute_seconds": 1300, "deadline_policy": deadline_policy}
+               for i in (6, 7)]
+    state = {**history[-1], "checkpoint": "parent", "live_weights": 130000}
+    work = tmp_path / "cycle_008"
+    work.mkdir()
+    settings = {"mode": "moving", "recovery_profile": "baseline", "prunable_weights": 295889472}
+    plan = {"dose": dose, "methods": ["block"], "compare": False, "failures": [],
+            "pace_driven": True, "pace_before": {"required": 2340}}
+    if outcome == "previously_rejected":
+        plan["failures"] = [{"method": "block", "dose": {"target": 150, "budget": .003, "risk_cap": .001}}]
+    elapsed = 5000 if outcome == "no_time" else 4200
+    monkeypatch.setattr(policy, "recent", lambda *args: history)
+    monkeypatch.setattr(policy, "pin_rollout", lambda *args: None)
+    monkeypatch.setattr(policy, "cycle_plan", lambda *args: plan)
+    monkeypatch.setattr(policy, "publish", lambda *args: args[-1])
+    monkeypatch.setattr(policy, "charged_since", lambda *args: elapsed)
+    launches, cached = [], {}
+
+    def pack(root, directory, source, tier, compute, left, **options):
+        return {"pack": str(directory), "sha256": directory.name, "risk_cap": tier["risk_cap"]}
+
+    def arm(root, work, state, settings, compute, label, method, budget, target, *, bounded_cut, timeout):
+        if label not in cached:
+            launches.append((label, target, budget))
+            retreating = label == "bounded_retreat_block"
+            if retreating and outcome == "restart" and len(launches) == 3:
+                raise InterruptedError("restart during the rate-sized retry")
+            if outcome == "timeout" and label == "bounded_smaller_block" and len(launches) == 4:
+                raise InterruptedError("restart after retreat timed out")
+            assert 0 < timeout() < 7200
+            cuts = [{"pos_n": target, "pos_sum": budget, "pos_rms_ceiling": .001} for _ in range(8)]
+            if retreating and outcome == "underfill":
+                cuts[-1]["pos_n"] -= 1
+            net = 800 if retreating and outcome == "low_net" else 26 * target // 5
+            cached[label] = {"run": label, "checkpoint": label if "regular" not in label else None,
+                             "mode": method, "seconds": 1000., "net": net, "cuts": cuts}
+        return cached[label]
+
+    def qualify(root, work, state, settings, compute, candidate, left):
+        run = candidate["run"]
+        if run == "bounded_rescue_curvature":
+            window = [{"step": i, "passed": False} for i in (0, 250, 500)]
+            policy.record(work / f"{run}_pair.json", {"source": "parent", "checkpoint": run, "passed": False,
+                                                     "window": [] if outcome == "control_incomplete" else window})
+            return False
+        if run == "bounded_retreat_block":
+            assert outcome not in {"underfill", "low_net"}
+            if outcome == "timeout":
+                raise policy.TrialTimeLimit("paired comparison exceeded the reserved allowance")
+        return run == "bounded_smaller_block" or outcome != "rejected"
+
+    monkeypatch.setattr(policy, "prepare_pack", pack)
+    monkeypatch.setattr(policy, "cut_arm", arm)
+    monkeypatch.setattr(policy, "qualify", qualify)
+    with meter.ComputeBudget(tmp_path / "meter.json", 10_000, deadline=now+48*3600) as compute:
+        if outcome == "restart":
+            with pytest.raises(InterruptedError, match="rate-sized"):
+                policy.run_cycle(tmp_path, work, state, settings, compute)
+            elapsed = 4600  # Insufficient time to open a new retry. Resume the frozen one.
+        if outcome == "timeout":
+            with pytest.raises(InterruptedError, match="timed out"):
+                policy.run_cycle(tmp_path, work, state, settings, compute)
+        result = policy.run_cycle(tmp_path, work, state, settings, compute)
+    full_dose = [("bounded_regular_block", 200, .004), ("bounded_rescue_curvature", 200, .004)]
+    retreat = ("bounded_retreat_block", 165, .0033)
+    smaller = ("bounded_smaller_block", 100, .002)
+    assert launches == full_dose + {
+        "accept": [retreat], "rejected": [retreat, smaller], "no_time": [smaller],
+        "control_incomplete": [smaller], "previously_rejected": [smaller], "restart": [retreat, retreat],
+        "underfill": [retreat, smaller], "low_net": [retreat, smaller], "timeout": [retreat, smaller, smaller],
+    }[outcome]
+    assert result["dose"]["target"] == launches[-1][1]
+    assert result["comparison_complete"]
+    if outcome == "timeout":
+        receipt = policy.read(work / "bounded_retreat.json")
+        assert "reserved allowance" in receipt["rejection"]
+        assert receipt["arm_seconds"] == {"bounded_retreat_block": 1000.}
+    if outcome in {"low_net", "timeout"}:
+        assert all(f["dose"]["target"] != 165 for f in result["failures"])
+
+
 @pytest.mark.parametrize("curvature", [False, True])
 def test_block_calibration_prepares_two_frozen_doses_in_one_launch(policy, tmp_path, monkeypatch, curvature):
     proposed = {"target": 274855, "budget": .023712, "risk_cap": .0000256}

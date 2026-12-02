@@ -218,6 +218,44 @@ def measured_history(root, state, failures):
     return winner
 
 
+def routine_cycles(rows):
+    return [r for r in rows if r.get("deadline_policy", {}).get("bounded")
+            and not r["deadline_policy"]["comparison_complete"] and r.get("cycle_compute_seconds")
+            and r["deadline_policy"].get("pace_trial_failed_cycle") != r["cycle"]]
+
+
+def steady_cycles(regular, state, dose):
+    latest = regular[-2:]
+    if [r["cycle"] for r in latest] != [state["cycle"] - 1, state["cycle"]]:
+        return []
+    if any((r["deadline_policy"]["active"], r["deadline_policy"]["dose"])
+           != (state["deadline_policy"]["active"], dose) for r in latest):
+        return []
+    return latest
+
+
+def pace_retreat(rows, state, dose, misses, required):
+    """Size a smaller trial using two observed routine cycles and the failed cut's realized limits."""
+    steady = steady_cycles(routine_cycles(rows), state, dose)
+    realized = cut_measurements(misses, dose)
+    if not steady or not realized or required <= 0:
+        return None
+    seconds = max(r["accepted_at"] - r["wall_start"] for r in steady)
+    net = min(r["net_removed"] for r in steady)
+    if seconds <= 0 or net <= 0:
+        return None
+    min_net = math.ceil(required * seconds / 3600)
+    target = math.ceil(min_net * 1.01 * dose["target"] / net)
+    realized_count = min(dose["target"], realized["min_count"])
+    # Leave meaningful margin from the failed dose, while an ordinary half dose
+    # already suffices when the projected count is below it.
+    if not realized_count // 2 < target <= .92 * realized_count:
+        return None
+    budget = min(dose["budget"], realized["min_spend"]) * (target / realized_count)
+    return {"dose": {"target": target, "budget": budget, "risk_cap": dose["risk_cap"]},
+            "routine_seconds": seconds, "minimum_net": min_net, "required_per_hour": required}
+
+
 def pace_challenger(root, state, pace, failures, method="block"):
     """Propose a pace-sized trial, bracketed by this recipe's recent measured failures."""
     previous = state["deadline_policy"]
@@ -225,14 +263,9 @@ def pace_challenger(root, state, pace, failures, method="block"):
     if pace["on_pace"] or any(f["method"] == method and f.get("cycle", 0) > state["cycle"] - 2 for f in failures):
         return None
     rows = recent(root, state["cycle"], 8)
-    regular = [r for r in rows if r.get("deadline_policy", {}).get("bounded")
-               and not r["deadline_policy"]["comparison_complete"] and r.get("cycle_compute_seconds")
-               and r["deadline_policy"].get("pace_trial_failed_cycle") != r["cycle"]]
-    steady = regular[-2:]
-    if len(steady) == 2 and [r["cycle"] for r in steady] == [state["cycle"] - 1, state["cycle"]] and all(
-        (r["deadline_policy"]["active"], r["deadline_policy"]["dose"]) == (previous["active"], incumbent)
-        for r in steady
-    ):
+    regular = routine_cycles(rows)
+    steady = steady_cycles(regular, state, incumbent)
+    if steady:
         # A rolling hour can exclude a whole acceptance just across its boundary.
         # Time both complete cycles using wall time, including their startup delays.
         elapsed = steady[-1]["accepted_at"] - steady[0]["wall_start"]
@@ -410,10 +443,11 @@ def run_cycle(root, work, state, settings, compute):
         record(clock, meter_stamp(compute, compute.checkpoint()))
     stamp = read(clock)
     limit_seconds = COMPARE_SECONDS
+    reserve_seconds = 0
 
     def time_left():
         remaining = limit_seconds - charged_since(compute, stamp, compute.checkpoint())
-        remaining = min(remaining, compute.remaining_seconds - CHECKPOINT_GRACE_SECONDS)
+        remaining = min(remaining, compute.remaining_seconds - CHECKPOINT_GRACE_SECONDS) - reserve_seconds
         if remaining <= 20:
             raise TrialTimeLimit("Bounded comparison reached its GPU time or calendar limit")
         return remaining
@@ -453,7 +487,7 @@ def run_cycle(root, work, state, settings, compute):
             return True
         return False
 
-    def run_round(label, pack_label, paired, *, monitor=False, promoting=False, retaining=False):
+    def run_round(label, pack_label, paired, *, monitor=False, promoting=False, retaining=False, minimum_net=0):
         if not methods:
             return []
         directory = work / f"bounded_{pack_label}"
@@ -487,8 +521,9 @@ def run_cycle(root, work, state, settings, compute):
             finally:
                 PACE_INTERRUPT.reset(token)
             costs[arm["run"]] = arm["seconds"]
-            faster = not promoting or (arm["net"] >= trial.get("minimum_net", 0)
-                                       and arm["net"] * 3600 / max(.001, arm["seconds"]) >= trial.get("minimum_arm_rate", 0))
+            faster = arm["net"] >= minimum_net and (not promoting or (
+                arm["net"] >= trial.get("minimum_net", 0)
+                and arm["net"] * 3600 / max(.001, arm["seconds"]) >= trial.get("minimum_arm_rate", 0)))
             full = not retaining or all(cut["pos_n"] == dose["target"] for cut in arm["cuts"])
             if (arm["checkpoint"] and faster and full
                     and (not paired or qualify(root, work, state, settings, compute, arm, time_left))):
@@ -497,10 +532,11 @@ def run_cycle(root, work, state, settings, compute):
                 reason = "holdout"
                 if arm["checkpoint"]:
                     reason = "throughput" if not faster else "underfill" if not full else reason
-                failures.append({"method": method, "dose": dose, "live": state["live_weights"], "run": arm["run"],
-                                 "cycle": state["cycle"] + 1,
-                                 "reason": reason,
-                                 "measured": cut_measurements(arm["cuts"], dose)})
+                # Falling below the retreat's minimum net count cannot rule out a larger dose.
+                if not (minimum_net and reason == "throughput"):
+                    failures.append({"method": method, "dose": dose, "live": state["live_weights"], "run": arm["run"],
+                                     "cycle": state["cycle"] + 1, "reason": reason,
+                                     "measured": cut_measurements(arm["cuts"], dose)})
                 misses.extend(arm["cuts"])
             completed.append((method, dose))
         return misses
@@ -511,11 +547,50 @@ def run_cycle(root, work, state, settings, compute):
         smaller["risk_cap"] = min(smaller["risk_cap"], previous.get("dose", dose)["risk_cap"])
         return smaller
 
+    def try_pace_retreat(incumbent, misses, matched_miss):
+        nonlocal dose, methods, reserve_seconds
+        path = work / "bounded_retreat.json"
+        identity = {"source": state["checkpoint"], "failed_dose": dose, "method": incumbent}
+        if path.is_file():
+            retreat = read(path)
+            if any(retreat.get(k) != v for k, v in identity.items()):
+                raise ValueError("Saved pace retreat belongs to a different candidate")
+            costs.update(retreat.get("arm_seconds", {}))
+        else:
+            if not matched_miss or (work / f"bounded_smaller_{incumbent}").is_dir():
+                return
+            needed = max(0, state["live_weights"] - settings["prunable_weights"] // 20)
+            required = max(plan["pace_before"]["required"], needed * 3600 / max(1, compute.deadline - time.time()))
+            retreat = pace_retreat(recent(root, state["cycle"], 2), state, dose, misses, required)
+            if not retreat or not eligible_methods(retreat["dose"], failures, (incumbent,)):
+                return
+            if time_left() < 2 * retreat["routine_seconds"] + 60:
+                return
+            retreat.update(identity)
+            record(path, retreat)
+        dose, methods = retreat["dose"], [incumbent]
+        if "rejection" not in retreat:
+            earlier = set(costs)
+            reserve_seconds = retreat["routine_seconds"]
+            try:
+                run_round("retreat", "retreat", True, retaining=True, minimum_net=retreat["minimum_net"])
+            except (TrialTimeLimit, QualityStop, subprocess.CalledProcessError) as exc:
+                if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+                    raise
+                message = (f"Pace retreat process exited with status {exc.returncode}"
+                           if isinstance(exc, subprocess.CalledProcessError) else str(exc))
+                retreat["rejection"] = message
+                retreat["arm_seconds"] = {run: seconds for run, seconds in costs.items() if run not in earlier}
+                record(path, retreat)
+            finally:
+                reserve_seconds = 0
+
     def recover_qualified_dose(incumbent, misses):
         nonlocal dose, methods, compare
         compare = True
         alternatives = tuple(method for method in BLOCK_METHODS if method != incumbent)
         methods = eligible_methods(dose, failures, alternatives)
+        matched_miss = False
         if methods:
             identity = {"source": state["checkpoint"], "dose": dose, "method": methods[0]}
             rejection = work / "bounded_rescue_rejection.json"
@@ -535,12 +610,20 @@ def run_cycle(root, work, state, settings, compute):
                     record(rejection, saved)
                 else:
                     saved = None
+                    if not winners and failures[-1]["reason"] == "holdout":
+                        path = work / f"{failures[-1]['run']}_pair.json"
+                        if path.is_file():
+                            pair = read(path)
+                            matched_miss = (pair.get("source") == state["checkpoint"] and pair.get("passed") is False
+                                            and len(pair.get("window", [])) == 3)
             if saved:
                 failures.append({**saved, "live": state["live_weights"], "cycle": state["cycle"] + 1})
         if not winners and misses:
-            dose = reduced(misses)
-            methods = [incumbent]
-            run_round("smaller", "smaller", True)
+            smaller = reduced(misses)
+            try_pace_retreat(incumbent, misses, matched_miss)
+            if not winners:
+                dose, methods = smaller, [incumbent]
+                run_round("smaller", "smaller", True)
 
     if not compare and not transition.exists():
         try:
