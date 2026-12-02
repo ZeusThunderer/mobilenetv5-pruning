@@ -58,6 +58,7 @@ def loaded_calibration_digest(state, source, path, *, resume):
     if prune.bounded_method not in BLOCK_METHODS or getattr(prune, "bounded_digest", None) is not None:
         raise ValueError("Loaded-state calibration requires a block selector and a receipt-owned digest")
     curvature = prune.bounded_method == "curvature"
+    row_cap = getattr(prune, "row_cut_fraction", None)
     dose = prune.budget_pos, prune.adaptive_cut_target, prune.bounded_risk_cap
     if not path.with_suffix(".json").is_file() and not resume:
         previous = load(source.parents[1] / "config.json")
@@ -69,9 +70,10 @@ def loaded_calibration_digest(state, source, path, *, resume):
                 or prune.exclude_groups != previous.prune.exclude_groups
                 or any(getattr(cfg.model, k) != getattr(previous.model, k) for k in model_options)):
             raise ValueError("Loaded-state calibration would change the standalone calibration recipe")
-        gradients, selection = prepare_loaded(state, source.resolve(), path, *dose, block=True, curvature=curvature)
+        options = {"row_cut_fraction": row_cap, "label_smoothing": cfg.aug.smoothing} if row_cap is not None else {}
+        gradients, selection = prepare_loaded(state, source.resolve(), path, *dose, block=True, curvature=curvature, **options)
         print(f"Loaded-state calibration seconds gradients {gradients:.1f}, selection and write {selection:.1f}", flush=True)
-    receipt = calibration_receipt(path, source, *dose, block=True, curvature=curvature)
+    receipt = calibration_receipt(path, source, *dose, block=True, curvature=curvature, row_cut_fraction=row_cap)
     if receipt["initial_cut"]["pos_n"] <= 0 or receipt["initial_cut"]["pos_sum"] <= 0:
         raise QualityStop("Loaded-state calibration has no eligible positive signed victim")
     return receipt["sha256"]

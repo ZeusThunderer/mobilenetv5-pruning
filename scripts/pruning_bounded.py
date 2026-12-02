@@ -799,8 +799,11 @@ def loaded_calibration_trial(root, state, settings, pace):
     savings = 3600 * needed / fastest * (1 - 1 / LOADED_CALIBRATION_RATE_GAIN)
     if savings < LOADED_CALIBRATION_CONTROL_SECONDS:
         return None
-    return {"minimum_net": net, "minimum_arm_rate": fastest * LOADED_CALIBRATION_RATE_GAIN,
-            "reference_cycles": [r["cycle"] for r in steady]}
+    request = {"minimum_net": net, "minimum_arm_rate": fastest * LOADED_CALIBRATION_RATE_GAIN,
+               "reference_cycles": [r["cycle"] for r in steady]}
+    if "row_cut_fraction" in settings:
+        request["row_cut_fraction"] = settings["row_cut_fraction"]
+    return request
 
 
 def qualified_dose_retry(state, policy, chosen, plan):
@@ -932,13 +935,14 @@ def cycle_plan(root, work, state, settings, compute):
             plan["gradient_cap"] = previous["gradient_cap"]
         requested = settings.get("pace_loaded_calibration_trial")
         armed = type(requested) is int and previous.get("loaded_trial_cycle", 0) < requested <= plan["cycle"]
-        if (not compare and not dose_retry and not settings.get("pruning_calibration_config") and "row_cut_fraction" not in settings
+        if (not compare and not dose_retry and not settings.get("pruning_calibration_config")
                 and candidates[0] in BLOCK_METHODS):
             loaded = loaded_calibration_trial(root, state, settings, pace) if armed else None
             qualified = previous.get("loaded_calibration_qualified")
             if loaded is not None:
                 plan["loaded_trial"] = loaded
-            elif qualified and compute.deadline - now >= qualified["seconds"] + EARLY_RESERVE_SECONDS + CHECKPOINT_GRACE_SECONDS:
+            elif (qualified and qualified.get("row_cut_fraction") == settings.get("row_cut_fraction")
+                  and compute.deadline - now >= qualified["seconds"] + EARLY_RESERVE_SECONDS + CHECKPOINT_GRACE_SECONDS):
                 plan["loaded_calibration"] = qualified
     record(path, plan)
     return plan
@@ -3150,6 +3154,8 @@ def run_cycle(root, work, state, settings, compute):
                     if loaded_calibration:
                         shared = {"pack": str(block_dir / "calibration.pt"), "risk_cap": dose["risk_cap"],
                                   "loaded_calibration": True}
+                        if method == "curvature" and "row_cut_fraction" in recipe:
+                            shared["row_cut_fraction"] = recipe["row_cut_fraction"]
                     else:
                         if method == "curvature" and "row_cut_fraction" in recipe:
                             options["row_cut_fraction"] = recipe["row_cut_fraction"]

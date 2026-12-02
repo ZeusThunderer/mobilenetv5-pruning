@@ -177,7 +177,7 @@ def resolved_bounded_cut(cut, source, budget, target):
     from pruning_reconstruction import calibration_receipt
 
     receipt = calibration_receipt(Path(cut["pack"]), source, budget, target, cut["risk_cap"],
-                                  block=True, curvature=cut["method"] == "curvature")
+                                  block=True, curvature=cut["method"] == "curvature", row_cut_fraction=cut.get("row_cut_fraction"))
     return {**cut, "sha256": receipt["sha256"]}
 
 

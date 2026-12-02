@@ -58,12 +58,13 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
                                          "unobserved": unobserved, "initial_cut": stats})
 
 
-def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvature):
+def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvature, row_cut_fraction=None):
     receipt = json.loads(path.with_suffix(".json").read_text())
     expected = {"source": str(Path(source).resolve()), "budget": budget, "target": target, "risk_cap": risk_cap}
     if (not isinstance(receipt, dict) or not path.is_file()
             or any(receipt.get(k) != v for k, v in expected.items())
-            or receipt.get("block", False) != block or receipt.get("curvature", False) != curvature):
+            or receipt.get("block", False) != block or receipt.get("curvature", False) != curvature
+            or receipt.get("row_cut_fraction") != row_cut_fraction):
         raise ValueError("Frozen reconstruction inputs do not match this branch")
     digest = receipt.get("sha256")
     if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
@@ -140,7 +141,8 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
     return measured - restored, time.monotonic() - measured
 
 
-def prepare_loaded(state, parent, output, budget, target, risk_cap, *, block, curvature=False):
+def prepare_loaded(state, parent, output, budget, target, risk_cap, *, block, curvature=False,
+                   row_cut_fraction=None, label_smoothing=None):
     """Calibrate on a restored training branch and leave its optimizer and fresh gradient window intact."""
     if state.collector is None or state.collector.steps or any(p.grad is not None for p in state.model.parameters()):
         raise ValueError("Loaded-state calibration requires a fresh training branch")
@@ -150,7 +152,8 @@ def prepare_loaded(state, parent, output, budget, target, risk_cap, *, block, cu
     devices = [state.device] if state.device.type == "cuda" else []
     try:
         with torch.random.fork_rng(devices=devices):
-            return collect_and_freeze(state, parent, output, budget, target, risk_cap, block=block, curvature=curvature)
+            return collect_and_freeze(state, parent, output, budget, target, risk_cap, block=block, curvature=curvature,
+                                      row_cut_fraction=row_cut_fraction, label_smoothing=label_smoothing)
     finally:
         random.setstate(py_rng)
         np.random.set_state(np_rng)
