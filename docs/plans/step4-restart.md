@@ -11,8 +11,9 @@
   passed all three paired checks. [Experiment log](../experiment-log.md#2026-12-02--test-cuts-sized-for-the-48-hour-target)
 - [x] Observe a repeat of the qualified dose or a larger passing trial, with the new accepted rate.
   The cycle-369 fallback accepted at 219,884, and cycle 370 repeated it at 3.221M calendar removals/hour.
-- [ ] Reconcile the next two complete routine cycles and verify the pace decision preserves the
-  qualified cut size while the full-cycle rate meets the deadline.
+- [x] Reconcile the next two complete routine cycles and verify the pace decision preserves the
+  qualified cut size while the full-cycle rate meets the deadline. Cycles 370–371 averaged
+  3.187M removals/hour, all six absolute checks passed, and cycle 372 continued at 219,884 per cut.
 - [ ] Verify a complete accepted checkpoint at or below 14,794,473 nonzero conv and linear weights
   by December 4 at 01:35:45 Moscow time.
 

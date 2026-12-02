@@ -73,6 +73,14 @@ same qualified dose. This is the first routine cycle with the new calibration an
 complete interval above the required rate.
 [Cycle 369 fallback](/mnt/d/efficient-nn-runs/week_moving_production/cycle_369/accepted.json) · [Cycle 370 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_370/accepted.json) · [Cycle 371 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_371/bounded_plan.json)
 
+Cycle 371 again made eight full cuts at 219,884 weights each and accepted 1,143,400 further
+removals at **2.16692×, 83.60% top-1 and 0.67924 CE**. Its wall rate was **3.154M/hour**.
+The accepted intervals for cycles 370 and 371 total 2,286,788 removals in 2,582.76 seconds,
+or **3.187M/hour**, with startup and checkpointing included. All six absolute holdouts passed.
+At 04:09 Moscow time, the 48-hour run had accepted 4,756,100 removals in total, with 121,754,068
+remaining and **2.679M/hour** required. Cycle 372 froze the same dose and began calibrating from
+the new accepted checkpoint. [Cycle 371 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_371/accepted.json) · [Cycle 372 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_372/bounded_plan.json)
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
