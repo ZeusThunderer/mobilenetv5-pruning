@@ -1343,6 +1343,32 @@ def test_carried_cut_verifies_finite_risk_retry_and_the_original_signed_prefix(p
                                             risk_backfill_caps=[.0011])
 
 
+def test_saved_allocation_rechecks_a_speed_miss_only_with_the_complete_frozen_endpoint(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_381"
+    trial = work / "bounded_continuous_ce_allocation_risk"
+    trial.mkdir(parents=True)
+    dose = {"target": 100, "budget": .03, "risk_cap": .001}
+    state = {"checkpoint": "parent", "step": 0, "deadline_policy": {"post_stop_split": {"candidate_rate": 3800.}}}
+    plan = {"dose": dose, "cut_cadence": 15, "allocation_cuts": 4, "minimum_net": 1029,
+            "pool_tier": {"sha256": "frozen"}, "risk_backfill_caps": [.0011]}
+    policy.record(work / policy.ALLOCATION_RISK_PLAN, plan)
+    policy.record(work / policy.ALLOCATION_RISK_RESULT, {"source": "parent", "dose": dose, "reason":
+                  "Continuous CE trial failed: full-count recovery or throughput"})
+    policy.record(trial / "phase_clock.json", {"wall_start": 10.})
+    saved = tmp_path / "checkpoint"
+    arm = {"checkpoint": str(saved), "step": 2000, "source": "parent", "net": 1040, "run": "cut", "finished_at": 1050.,
+           "cuts": [{"pos_n": 100} for _ in range(15)], "bounded_cut": {"sha256": "frozen", "risk_backfill_caps": [.0011]}}
+    policy.record(trial / "arm.json", arm)
+    monkeypatch.setattr(policy, "allocation_risk_plan", lambda *a, **k: plan)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda *a: saved)
+    monkeypatch.setattr(policy, "acceptable", lambda *a: True)
+    settings = {"max_loss": .69, "min_top1": .835}
+    recovered = policy.allocation_endpoint_plan(tmp_path, work, state, settings, time.time() + 36000)
+    assert recovered["saved_endpoint"] == str(saved) and recovered["saved_candidate_rate"] == 3600.
+    policy.record(trial / "arm.json", {**arm, "finished_at": 1500.})
+    assert policy.allocation_endpoint_plan(tmp_path, work, state, settings, time.time() + 36000) is None
+
+
 def test_row_affine_recovery_uses_the_complete_full_dose_and_the_matching_control(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"

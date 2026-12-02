@@ -775,6 +775,15 @@ candidate pool underfills. Every retry uses the same fresh gradient,
 keeps 131,000 as the target and qualifies against the 98% aggregate net
 floor and the same absolute and paired holdouts.
 
+The risk-tier arm completed all 15 cuts of 131,000 and all 15 returns
+of 39,300. Eleven cuts needed a wider eligible pool. It spent 0.43134532
+of the 0.45000000 signed allowance and provisionally retained 1,375,500
+removals. The +1,000 holdout measured 83.27% and CE 0.643294, so recovery
+and paired qualification remain pending. A complete endpoint with the
+required net count and absolute quality can receive one paired check
+without recutting if its candidate speed falls less than 10% below the
+reference. Acceptance and the calendar rate still use the full cost.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

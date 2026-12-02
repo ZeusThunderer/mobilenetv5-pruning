@@ -186,6 +186,8 @@ SIGNED_ALLOCATION_PLAN = "bounded_continuous_ce_signed_allocation.json"
 SIGNED_ALLOCATION_RESULT = "bounded_continuous_ce_signed_allocation_exact_result.json"
 ALLOCATION_RISK_PLAN = "bounded_continuous_ce_allocation_risk.json"
 ALLOCATION_RISK_RESULT = "bounded_continuous_ce_allocation_risk_result.json"
+ALLOCATION_ENDPOINT_PLAN = "bounded_continuous_ce_allocation_endpoint.json"
+ALLOCATION_ENDPOINT_RESULT = "bounded_continuous_ce_allocation_endpoint_result.json"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -4378,6 +4380,38 @@ def allocation_risk_plan(root, work, state, settings, deadline, *, observed_cuts
     return {**prior, "risk_backfill_caps": caps, "allocation_cuts": len(cuts), "maximum_allocation_net": maximum}
 
 
+def allocation_endpoint_plan(root, work, state, settings, deadline):
+    """Retain a complete same-dose arm for one paired check after a modest speed miss."""
+    failure = work / ALLOCATION_RISK_RESULT
+    trial = work / "bounded_continuous_ce_allocation_risk"
+    if not failure.is_file() or not (trial / "arm.json").is_file():
+        return None
+    outcome, prior = read(failure), read(work / ALLOCATION_RISK_PLAN)
+    if ((outcome["source"], outcome["reason"], outcome["dose"])
+            != (state["checkpoint"], "Continuous CE trial failed: full-count recovery or throughput", prior["dose"])
+            or prior != allocation_risk_plan(root, work, state, settings, deadline, observed_cuts=prior["allocation_cuts"])):
+        return None
+    arm, phase = read(trial / "arm.json"), read(trial / "phase_clock.json")
+    dose, cadence = prior["dose"], prior["cut_cadence"]
+    if (not arm.get("checkpoint") or arm["source"] != state["checkpoint"] or arm["net"] < prior["minimum_net"]
+            or (arm["step"] - state["step"]) % RECOVERY_INTERVAL
+            or not state["step"] + 1750 <= arm["step"] <= state["step"] + 3750
+            or arm["bounded_cut"].get("sha256") != prior["pool_tier"]["sha256"]
+            or arm["bounded_cut"].get("risk_backfill_caps") != prior["risk_backfill_caps"]
+            or not retains_cut_dose(arm["cuts"], dose["target"], cadence, .98)):
+        return None
+    elapsed = arm["finished_at"] - phase["wall_start"] + prior.get("calibration_seconds", 0.)
+    rate = arm["net"] * 3600 / elapsed if elapsed > 0 else 0.
+    incumbent = state["deadline_policy"].get("post_stop_split", {}).get("candidate_rate", 0.)
+    if not 0 < .90 * incumbent <= rate < incumbent:
+        return None
+    run = root / arm["run"]
+    if (complete_checkpoint(run, arm["step"]).resolve() != Path(arm["checkpoint"]).resolve()
+            or not acceptable(run, arm["step"], settings["max_loss"], settings["min_top1"])):
+        return None
+    return {**prior, "saved_endpoint": arm["checkpoint"], "saved_candidate_rate": rate}
+
+
 def row_live_activation_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
     now = time.time() if now is None else now
     result = work / ROW_ACTIVATION_SPLIT_RESULT
@@ -4679,7 +4713,7 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
 
 
 def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, request, *, pool_expansion=False,
-                            panel_backfill=False, signed_allocation=False, allocation_risk=False):
+                            panel_backfill=False, signed_allocation=False, allocation_risk=False, saved_endpoint=False):
     result_name, branch = CONTINUOUS_CE_RESULT, "bounded_continuous_ce"
     if pool_expansion:
         result_name, branch = SCORE_POOL_RESULT, "bounded_continuous_ce_score_pool"
@@ -4689,10 +4723,14 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         result_name, branch = SIGNED_ALLOCATION_RESULT, "bounded_continuous_ce_signed_allocation_exact"
     if allocation_risk:
         result_name, branch = ALLOCATION_RISK_RESULT, "bounded_continuous_ce_allocation_risk"
+    if saved_endpoint:
+        result_name = ALLOCATION_ENDPOINT_RESULT
     result = work / result_name
     if result.is_file():
         raise QualityStop(read(result)["reason"])
-    if allocation_risk:
+    if saved_endpoint:
+        expected = allocation_endpoint_plan(root, work, state, settings, compute.deadline)
+    elif allocation_risk:
         expected = allocation_risk_plan(root, work, state, settings, compute.deadline, observed_cuts=request["allocation_cuts"])
     elif signed_allocation:
         expected = signed_allocation_plan(root, work, state, settings, compute.deadline)
@@ -4772,6 +4810,10 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         elapsed = arm["finished_at"] - start["wall_start"] + request.get("calibration_seconds", 0.)
         rate = arm["net"] * 3600 / elapsed if elapsed > 0 else 0.
         prior_rate = state["deadline_policy"].get("post_stop_split", {}).get("candidate_rate", 0.)
+        if saved_endpoint:
+            prior_rate *= .90
+            if (arm["checkpoint"], rate) != (request["saved_endpoint"], request["saved_candidate_rate"]):
+                raise QualityStop("saved endpoint differs from the verified full-dose branch")
         if (not arm["checkpoint"] or arm["net"] < request["minimum_net"]
                 or not retains_cut_dose(arm["cuts"], dose["target"], request["cut_cadence"], .98 if allocation_risk else 1.)
                 or not 0 < rate < math.inf or rate < prior_rate):
@@ -4812,6 +4854,10 @@ def run_cycle(root, work, state, settings, compute):
     clock = work / "bounded_clock.json"
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
+    allocation_endpoint = work / ALLOCATION_ENDPOINT_PLAN
+    if allocation_endpoint.is_file():
+        return run_continuous_ce_trial(root, work, state, settings, compute, clock, read(allocation_endpoint),
+                                       allocation_risk=True, saved_endpoint=True)
     allocation_risk = work / ALLOCATION_RISK_PLAN
     if allocation_risk.is_file():
         return run_continuous_ce_trial(root, work, state, settings, compute, clock, read(allocation_risk), allocation_risk=True)
