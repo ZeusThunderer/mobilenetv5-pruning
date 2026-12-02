@@ -804,6 +804,86 @@ def test_earlier_learning_rate_uses_a_distinct_no_cut_control(policy, tmp_path, 
         policy.qualify(tmp_path, tmp_path, state, {**early_settings, "extension_lr": 8e-6}, None, early, None)
 
 
+def test_saved_full_dose_reference_budget_requires_both_wall_and_forward_pace(policy):
+    remaining = 39 * 3600
+    inputs = {"net": 1362400, "required": 2.87e6, "arm_seconds": 1775., "startup_excess": 145.,
+              "reference_seconds": 1500., "occupied_left": 2000., "remaining": remaining}
+    allowance = policy.saved_reference_allowance(**inputs)
+    assert allowance == pytest.approx(1362400 * 3600 / 2.87e6)
+    for changed in ({"startup_excess": 30.}, {"reference_seconds": 1800.}, {"occupied_left": 1400.},
+                    {"remaining": 900.}, {"net": 0}):
+        assert policy.saved_reference_allowance(**(inputs | changed)) is None
+
+
+def test_saved_dropout_arm_keeps_full_dose_and_checks_readmission_evidence(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_380"
+    trial = work / "bounded_split_dropout_curvature"
+    original = work / "bounded_post_stop_split_curvature"
+    trial.mkdir(parents=True)
+    original.mkdir()
+    now = time.time()
+    anchor, old_end, end, net = 2750, 5250, 5750, 1362400
+    deadline = now + 39 * 3600
+    total, live = 295889472, 127425930
+    state = {"cycle": 379, "step": anchor, "checkpoint": "parent", "live_weights": live}
+    settings = {"prunable_weights": total, "max_loss": .69, "min_top1": .835, "recovery_profile": "early",
+                "training_lr": 1.5e-5, "extension_lr": 7.5e-6}
+    policy.record(work / "bounded_settings.json", settings)
+    dose = {"budget": .0085, "target": 131000, "risk_cap": .0000256}
+    request = {"source": "parent", "cycle": 380, "deadline": deadline, "dose": dose, "cut_cadence": 16,
+               "minimum_net": 1335152, "minimum_arm_rate": 2.82e6, "control_end": end, "bounded_drop_rate": .1}
+    reason = "Bounded dropout comparison failed: throughput"
+    policy.record(work / policy.DROPOUT_TRIAL_PLAN, request)
+    policy.record(work / policy.DROPOUT_TRIAL_RESULT, {"source": "parent", "reason": reason})
+    policy.record(root / "compute.json", {"occupied_seconds": 5000})
+    policy.record(trial / "phase_clock.json", {"wall_start": now - 1870, "occupied_seconds": 3130})
+    policy.record(original / "phase_clock.json", {"wall_start": now - 6000})
+    common = {"source": "parent", "training_images": 8000, **dose}
+    policy.record(trial / "calibration.json", {**common, "sha256": "new pack", "model_drop_rate": .1})
+    policy.record(original / "calibration.json", common)
+    os.utime(trial / "calibration.json", (now - 1620, now - 1620))
+    os.utime(original / "calibration.json", (now - 5870, now - 5870))
+    name = f"fast_c380_deadline_{trial.name}"
+    cp = root / name / "ckpt" / "step_00005750"
+    cuts = [{"step": anchor + i * 64, "pos_n": dose["target"]} for i in range(16)]
+    arm = {"source": "parent", "checkpoint": str(cp), "run": name, "mode": "curvature", "cut_cadence": 16,
+           "model_drop_rate": .1, "recovery_profile": "early", "step": end, "net": net, "finished_at": now,
+           "budget_per_cut": dose["budget"], "target": dose["target"], "cuts": cuts,
+           "bounded_cut": {"risk_cap": dose["risk_cap"], "sha256": "new pack", "budget_carry": True}}
+    policy.record(trial / "arm.json", arm)
+    reference_cp = root / "control" / "ckpt" / "step_00005250"
+    reference_cp.mkdir(parents=True)
+    policy.record(reference_cp / "meta.json", {"step": old_end})
+    initial = {"kind": "init", "step": anchor, "t": now - 1390, "load_seconds": 50}
+    (reference_cp.parents[1] / "metrics.jsonl").write_text(json.dumps(initial) + "\n")
+    _, suffix = policy.control_schedule(settings, anchor)
+    policy.record(work / f"bounded_controls{suffix}.json", [{"checkpoint": str(reference_cp)}])
+
+    def history(ceiling, first_interval, startup_evaluation, base):
+        return {step: {"t": base + (first_interval + (i - 1) * 109 if i else 0), "sec": startup_evaluation,
+                       "loss": .686, "top1": .838} for i, step in enumerate(range(anchor, ceiling + 1, 250))}
+
+    control = history(old_end, 169, 64., now - 1320)
+    os.utime(reference_cp / "meta.json", (control[old_end]["t"] + 55, control[old_end]["t"] + 55))
+    incumbent = history(old_end, 184, 64., now - 5800)
+    current = history(end, 420, 94., now - 1640)
+    monkeypatch.setattr(policy, "holdout", lambda run: current if run.name == name else incumbent)
+    monkeypatch.setattr(policy, "verified_control_end", lambda *args: old_end)
+    monkeypatch.setattr(policy, "control_reference", lambda segments: control)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda *args: cp)
+    monkeypatch.setattr(policy, "compression", lambda *args: total / (live - net))
+    monkeypatch.setattr(policy, "carried_cuts_fit_budget", lambda *args: True)
+    chosen, plan = policy.dropout_reference_evidence(root, work, state, deadline, reason, now=now)
+    assert chosen == arm and plan["net"] == net
+    assert plan["startup_excess"] == pytest.approx(386)
+    assert plan["estimate"] < plan["allowance"] < 1800
+    weekly = importlib.import_module("pruning_week")
+    assert weekly.request_post_stop_split(root, settings, state, reason, deadline)
+    current[end]["top1"] = .83
+    assert policy.dropout_reference_evidence(root, work, state, deadline, reason, now=now) is None
+
+
 def test_reduced_dropout_uses_its_own_control_identity(policy):
     settings = {"recovery_profile": "early", "training_lr": 1.5e-5, "extension_lr": 7.5e-6}
     old, legacy_suffix = policy.control_schedule(settings, 1002750)

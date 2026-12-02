@@ -126,6 +126,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
     from pruning_bounded import (
         DROPOUT_TRIAL_PLAN,
         POST_STOP_SPLIT_PLAN,
+        dropout_reference_evidence,
         post_stop_split_plan,
         saved_split_count_miss,
         split_dropout_plan,
@@ -135,6 +136,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
     try:
         cycle = cursor["cycle"] + 1
         work = root / f"cycle_{cycle:03d}"
+        if dropout_reference_evidence(root, work, cursor, deadline, reason) is not None:
+            return True
         dropout = split_dropout_plan(root, work, cursor, deadline, reason)
         if dropout is not None:
             path = work / DROPOUT_TRIAL_PLAN
