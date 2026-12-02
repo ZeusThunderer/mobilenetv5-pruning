@@ -611,6 +611,13 @@ the candidate with the saved no-cut control, then fine-tunes both full models fo
 still requires the scheduled net floor and all three absolute and paired holdouts.
 [C380 training metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c380_deadline_bounded_row_maximum_panel_split_curvature/metrics.jsonl)
 
+The candidate held 83.70%, 83.57% and 83.67% top-1 at the final three checks.
+The first two met the paired CE limit and the final one missed by 0.000649.
+The mask retained all 1,375,500 scheduled net removals and remained provisional.
+An off-pace routine can now qualify one-restore calibration if two comparable
+cycles show enough measured restore time to cover the deficit and the paired
+comparison. The trial must itself meet the deadline rate and the quality gates.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

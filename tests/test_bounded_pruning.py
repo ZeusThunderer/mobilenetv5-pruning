@@ -2873,6 +2873,31 @@ def test_loaded_calibration_request_survives_tight_pace_and_is_used_once(policy,
         assert plan == policy.cycle_plan(tmp_path, directory, state, {}, compute)
 
 
+def test_one_restore_can_qualify_when_measured_duplicate_restores_explain_the_pace_gap(policy, tmp_path, monkeypatch):
+    dose = {"target": 131000, "budget": .00848, "risk_cap": .0000256}
+    recipe = {"bounded": True, "active": "curvature", "comparison_complete": False, "dose": dose}
+    rows = []
+    for cycle in (378, 379):
+        run = tmp_path / f"regular_{cycle}"
+        run.mkdir()
+        parent = str(tmp_path / f"checkpoint_{cycle-1}")
+        (run / "metrics.jsonl").write_text(json.dumps({"kind": "init", "step": cycle * 250,
+                                                      "ckpt": parent, "load_seconds": 72.,
+                                                      "fresh_gradient_window": True}) + "\n")
+        rows.append({"cycle": cycle, "checkpoint": str(run / "ckpt/final"), "previous_checkpoint": parent,
+                     "accepted_at": cycle * 1300., "wall_start": (cycle - 1) * 1300., "cycle_compute_seconds": 1300.,
+                     "net_removed": 1375500, "deadline_policy": recipe})
+    state = {**rows[-1], "live_weights": 127425930}
+    monkeypatch.setattr(policy, "recent", lambda *args: rows)
+    settings = {"prunable_weights": 295889472}
+    trial = policy.loaded_calibration_trial(tmp_path, state, settings, {"required": 3.85e6})
+    assert trial["minimum_arm_rate"] == pytest.approx(3.885258e6, rel=1e-6)
+    assert trial["reference_cycles"] == [378, 379]
+    assert policy.loaded_calibration_trial(tmp_path, state, settings, {"required": 4.1e6}) is None
+    (tmp_path / "regular_378/metrics.jsonl").unlink()
+    assert policy.loaded_calibration_trial(tmp_path, state, settings, {"required": 3.85e6}) is None
+
+
 @pytest.mark.parametrize("fallback", [False, True])
 def test_qualified_one_restore_keeps_accelerating_routine_cycles(policy, tmp_path, monkeypatch, fallback):
     meter = importlib.import_module("pruning_compute")

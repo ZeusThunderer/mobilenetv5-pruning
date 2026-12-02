@@ -849,6 +849,21 @@ def expanded_split_proposal(root, regular, state, required, *, rejected_arm=None
     }
 
 
+def routine_restore_seconds(row):
+    """Read the fresh parent restore from a comparable, uninterrupted training run."""
+    try:
+        run = Path(row["checkpoint"]).parents[1]
+        events = complete_metric_lines((run / "metrics.jsonl").read_bytes())
+        initial = [event for _, event in events if event["kind"] == "init"]
+        if (len(initial) != 1 or initial[0].get("ckpt") != row["previous_checkpoint"]
+                or initial[0].get("fresh_gradient_window") is not True):
+            return 0.
+        seconds = initial[0]["load_seconds"]
+    except (OSError, ValueError, IndexError, KeyError, TypeError):
+        return 0.
+    return seconds if type(seconds) in (int, float) and 0 < seconds < math.inf else 0.
+
+
 def loaded_calibration_trial(root, state, settings, pace):
     """Use live routine timings to bound the cost of a one-restore qualification."""
     dose = state["deadline_policy"]["dose"]
@@ -860,16 +875,29 @@ def loaded_calibration_trial(root, state, settings, pace):
     net = min(r["net_removed"] for r in steady)
     needed = state["live_weights"] - settings["prunable_weights"] // 20
     required = pace["required"]
-    if needed <= 0 or not 0 < required <= min(rates):
-        return None
-    slack = 3600 * needed * (1 / required - 1 / min(rates))
-    if slack < PACE_TRIAL_SECONDS:
+    if needed <= 0 or required <= 0:
         return None
     fastest = max(rates)
-    savings = 3600 * needed / fastest * (1 - 1 / LOADED_CALIBRATION_RATE_GAIN)
-    if savings < LOADED_CALIBRATION_CONTROL_SECONDS:
-        return None
-    request = {"minimum_net": net, "minimum_arm_rate": fastest * LOADED_CALIBRATION_RATE_GAIN,
+    minimum_rate = fastest * LOADED_CALIBRATION_RATE_GAIN
+    if required > min(rates):
+        # A standalone calibration uses a lighter optimizer restore than the
+        # subsequent trainer. Discount the measured trainer restore when
+        # estimating the saving, then require a real on-pace paired result.
+        saved = .75 * min(routine_restore_seconds(row) for row in steady)
+        durations = [row["accepted_at"] - row["wall_start"] - saved for row in steady]
+        if saved <= 0 or min(durations) <= 0:
+            return None
+        projected = min(3600 * row["net_removed"] / seconds for row, seconds in zip(steady, durations, strict=True))
+        minimum_rate = max(minimum_rate, required)
+        if (projected < minimum_rate
+                or 3600 * needed * (1 / required - 1 / projected) < LOADED_CALIBRATION_CONTROL_SECONDS):
+            return None
+    else:
+        slack = 3600 * needed * (1 / required - 1 / min(rates))
+        savings = 3600 * needed / fastest * (1 - 1 / LOADED_CALIBRATION_RATE_GAIN)
+        if slack < PACE_TRIAL_SECONDS or savings < LOADED_CALIBRATION_CONTROL_SECONDS:
+            return None
+    request = {"minimum_net": net, "minimum_arm_rate": minimum_rate,
                "reference_cycles": [r["cycle"] for r in steady]}
     if "row_cut_fraction" in settings:
         request["row_cut_fraction"] = settings["row_cut_fraction"]
