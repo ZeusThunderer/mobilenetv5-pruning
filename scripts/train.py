@@ -169,6 +169,13 @@ def verified_bounded_pack(state, source, path, digest):
         not pack.get("activation_residual") or not getattr(prune, "bounded_budget_carry", False)
     ):
         raise ValueError("Live activation ranking requires the frozen first-cut method and carried budget")
+    risk_caps = getattr(prune, "bounded_risk_backfill_caps", None)
+    if risk_caps is not None:
+        from sparsify.pruning.curvature_selection import risk_backfill_valid
+
+        if not (getattr(prune, "live_activation_residual", False)
+                and risk_backfill_valid(prune.bounded_risk_cap, risk_caps)):
+            raise ValueError("Invalid bounded live risk backfill")
     if pack.get("prefer_agreeing_panels"):
         stats = pack["stats"]
         if (not margin or stats.get("prefer_agreeing_panels") is not True
@@ -275,6 +282,7 @@ def main() -> None:
         previous_config = json.loads(config_path.read_text())
         previous_train = previous_config["train"]
         for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap", "loaded_calibration",
+                    "bounded_risk_backfill_caps",
                     "bounded_budget_carry", "bounded_budget_carry_multiplier", "row_cut_fraction", "row_cut_fraction_max",
                     "emphasize_signed_strength", "refresh_reconstruction", "limit_compensation", "project_compensation",
                     "localize_compensation", "minimize_signed_spend", "signed_spend_margin", "prefer_agreeing_panels",

@@ -124,6 +124,8 @@ def verified_legacy_control_stop(root, cursor):
 
 def request_post_stop_split(root, config, cursor, reason, deadline):
     from pruning_bounded import (
+        ALLOCATION_RISK_PLAN,
+        ALLOCATION_RISK_RESULT,
         CE_SPLIT_TAIL_PLAN,
         CONTINUOUS_CE_PLAN,
         CONTINUOUS_CE_RESULT,
@@ -165,6 +167,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         TRIMMED_HEAD_PLAN,
         TRIMMED_REFRESH_PLAN,
         TRIMMED_STABILIZATION_PLAN,
+        allocation_risk_plan,
         continuous_ce_plan,
         dropout_reference_evidence,
         early_ce_split_plan,
@@ -212,6 +215,12 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
     try:
         cycle = cursor["cycle"] + 1
         work = root / f"cycle_{cycle:03d}"
+        risk = work / ALLOCATION_RISK_PLAN
+        if risk.is_file() and not (work / ALLOCATION_RISK_RESULT).is_file():
+            saved = json.loads(risk.read_text())
+            settings = json.loads((work / "bounded_settings.json").read_text())
+            if allocation_risk_plan(root, work, cursor, settings, deadline, observed_cuts=saved["allocation_cuts"]) == saved:
+                return True
         allocation = work / SIGNED_ALLOCATION_PLAN
         if allocation.is_file() and not (work / SIGNED_ALLOCATION_RESULT).is_file():
             settings = json.loads((work / "bounded_settings.json").read_text())

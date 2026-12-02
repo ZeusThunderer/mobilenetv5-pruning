@@ -74,6 +74,12 @@ def carried_budget_cap(nominal, slot, spent, *, multiplier=1.5):
     return min(.05, multiplier * nominal, slot * nominal - spent)
 
 
+def risk_backfill_valid(base, caps):
+    return (isinstance(caps, (list, tuple)) and 0 < len(caps) <= 2
+            and all(type(cap) in (int, float) and base < cap <= base * 1.25 for cap in caps)
+            and list(caps) == sorted(set(caps)))
+
+
 def budget_with_carry(nominal, slot, spent, minimum_spend, *, multiplier=1.5, signed_spend_margin=0.):
     """Leave room for curvature ranking and carry surplus budget into later cuts."""
     if type(signed_spend_margin) not in (int, float) or not 0 <= signed_spend_margin < math.inf:

@@ -1313,6 +1313,36 @@ def test_signed_allocation_uses_original_risk_when_verified_above_the_late_signe
     assert policy.signed_allocation_plan(tmp_path, work, state, settings, deadline) is None
 
 
+@pytest.mark.parametrize("paired", [False, True])
+def test_accepted_split_carries_verified_first_row_widening_to_the_next_cycle(policy, tmp_path, monkeypatch, paired):
+    state = {"cycle": 380, "checkpoint": "parent", "accepted_at": 10., "deadline_policy": {"defrost_ratio": .3}}
+    request = {"dose": {"target": 100, "budget": .03, "risk_cap": .001}, "cut_cadence": 15, "control_end": 1750}
+    arm = {"run": "cut", "checkpoint": "candidate", "step": 1750,
+           "cuts": [{"step": 0, "pos_n": 100, "pos_sum": .023, "pos_rms_ceiling": .001,
+                     "row_cut_fraction": .01, "row_cut_base_shortfall": 4}],
+           "bounded_cut": {"row_cut_fraction": .005, "row_cut_fraction_max": .02, "first_row_cut_fraction_max": .02}}
+    policy.record(tmp_path / "cut_pair.json", {"source": "parent", "checkpoint": "candidate", "passed": paired,
+                  "window": [{"step": step, "passed": paired} for step in (1250, 1500, 1750)]})
+    monkeypatch.setattr(policy, "recent", lambda *a: [])
+    monkeypatch.setattr(policy, "publish", lambda *args: args[-1])
+    result = policy.publish_post_stop_split(tmp_path, tmp_path, state, {}, None, None, request, arm, 4e6)
+    assert result.get("first_row_limit_qualified", False) is paired
+    assert result.get("first_row_limit_qualified_to") == (.01 if paired else None)
+
+
+def test_carried_cut_verifies_finite_risk_retry_and_the_original_signed_prefix(policy):
+    base = .001
+    first = {"budget_pos": .03, "pos_n": 100, "pos_sum": .023, "pos_rms_ceiling": .0009, "neg_n": 0, "risk_cap": base}
+    live = {"budget_pos": .018, "pos_carry_min_spend": .012, "pos_n": 100, "pos_sum": .015,
+            "pos_rms_ceiling": .00105, "neg_n": 0, "risk_cap": .0011, "risk_backfill_base_shortfall": 5}
+    limits = (.03, 100, base)
+    assert not policy.carried_cuts_fit_budget([first, live], *limits)
+    assert policy.carried_cuts_fit_budget([first, live], *limits, risk_backfill_caps=[.0011, .00125])
+    assert not policy.carried_cuts_fit_budget([first, {**live, "pos_sum": .019}], *limits, risk_backfill_caps=[.0011])
+    assert not policy.carried_cuts_fit_budget([first, {**live, "risk_backfill_base_shortfall": 0}], *limits,
+                                            risk_backfill_caps=[.0011])
+
+
 def test_row_affine_recovery_uses_the_complete_full_dose_and_the_matching_control(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"

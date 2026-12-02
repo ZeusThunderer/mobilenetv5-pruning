@@ -104,6 +104,25 @@ def prune_hook(logger, *, start=0):
                         st["row_cut_base_shortfall"] = shortfall
                     if carry_multiplier is not None:
                         st["pos_carry_multiplier"] = carry_multiplier
+            caps = getattr(state.cfg.prune, "bounded_risk_backfill_caps", ())
+            if caps and st["pos_n"] < st["cut_target"]:
+                original_shortfall = st["cut_target"] - st["pos_n"]
+                risk_row = {"row_cut_fraction": row_maximum} if row_maximum is not None else row_options
+                carry = {"carry_multiplier": carry_multiplier} if carry_multiplier is not None else {}
+                for risk in caps:
+                    wider, measured = select_edits(
+                        state, state.channel_pairs, state.cfg.prune.adaptive_cut_target, risk,
+                        block=True, curvature=True, budget_window=window, **risk_row, **ranking, **carry,
+                    )
+                    if measured["pos_n"] > st["pos_n"]:
+                        edits, st = wider, {**measured, "risk_backfill_base_shortfall": original_shortfall}
+                        backfill = {}
+                        if row_maximum is not None:
+                            st["row_cut_base_shortfall"] = shortfall
+                        if carry_multiplier is not None:
+                            st["pos_carry_multiplier"] = carry_multiplier
+                    if st["pos_n"] == st["cut_target"]:
+                        break
             layout = state.channel_pairs
             if ranking.get("activation_residual"):
                 st["selection_sec"] = time.time() - t0

@@ -496,3 +496,28 @@ def test_live_two_panel_backfill_resumes_and_rejects_a_rounded_false_sign(resume
     assert events[0].get("panel_half_updates") == (32 if target == 2 else None)
     assert events[0]["pos_sum"] <= 3.e-8
     assert resumed.steps == 0 and not resumed.panel_history
+
+
+def test_live_risk_backfill_uses_the_first_finite_tier_that_fills_the_cut():
+    p = torch.nn.Parameter(torch.tensor([[1., 1., 1., 100.]]))
+    p.grad = torch.tensor([[.02, .03, .04, 0.]])
+    collector = GradientsCollector([p], 0.)
+    collector.collect()
+    optimizer = torch.optim.AdamW([p])
+    risk = torch.tensor([[.6, 1.05, 1.21, 1.]])
+    optimizer.state[p].update(step=torch.tensor(1.), exp_avg_sq=.001 * (risk / p.detach()).square())
+    state = SimpleNamespace(
+        cfg=SimpleNamespace(prune=SimpleNamespace(
+            bounded_method="curvature", bounded_risk_cap=1., bounded_risk_backfill_caps=[1.10, 1.25],
+            adaptive_cut_target=2, fresh_window=True,
+        )),
+        optimizer=optimizer, collector=collector, halt=HaltWeights([p]), pruner=SignedPruner(.1, noise_floor=1e-8),
+        channel_pairs={"head": reconstruction.block_gram(torch.eye(4))},
+        prunables=[SimpleNamespace(name="head", group="head", param=p)],
+        step=64, removed_since_defrost=0,
+    )
+    rows = []
+    prune_hook(SimpleNamespace(log=lambda step, kind, **stats: rows.append(stats)))(state)
+    assert state.halt.masks[0].tolist() == [[True, True, False, False]]
+    assert rows[0]["risk_cap"] == 1.10 and rows[0]["risk_backfill_base_shortfall"] == 1
+    assert rows[0]["pos_sum"] <= .1

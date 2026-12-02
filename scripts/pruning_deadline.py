@@ -216,7 +216,7 @@ def row_cut_limits_match(cuts, cut):
 
 
 def carried_cuts_fit_budget(cuts, budget, target, risk_cap, *, carry_multiplier=None, signed_spend_margin=0.,
-                           first_cut_only_spend_margin=False):
+                           first_cut_only_spend_margin=False, risk_backfill_caps=()):
     spends = []
     for slot, row in enumerate(cuts, 1):
         margin = 0. if first_cut_only_spend_margin and slot > 1 else signed_spend_margin
@@ -239,8 +239,15 @@ def carried_cuts_fit_budget(cuts, budget, target, risk_cap, *, carry_multiplier=
                 return False
             expected = min(budget, minimum + margin)
         effective = row.get("budget_pos")
+        actual_risk = row.get("risk_cap", risk_cap)
+        shortfall = row.get("risk_backfill_base_shortfall")
+        if actual_risk != risk_cap and (slot == 1 or actual_risk not in risk_backfill_caps or type(shortfall) is not int
+                                       or not 0 < shortfall <= target or row["pos_n"] <= target - shortfall):
+            return False
+        if actual_risk == risk_cap and shortfall is not None:
+            return False
         if (not isinstance(effective, (int, float)) or not math.isclose(effective, expected, rel_tol=1e-12, abs_tol=1e-15)
-                or not bounded_cut_fits_limits(row, effective, target, risk_cap)):
+                or not bounded_cut_fits_limits(row, effective, target, actual_risk)):
             return False
         spends.append(row["pos_sum"])
     return True
@@ -348,6 +355,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                   "row_cut_base_shortfall", "emphasize_signed_strength", "minimize_signed_spend", "signed_spend_margin",
                   "prefer_agreeing_panels", "maximize_agreeing_panels", "panel_agreement_selected", "panel_agreement_available",
                   "live_panel_floor", "panel_backfill_n", "panel_half_updates", "noise_floor", "risk_cap",
+                  "risk_backfill_base_shortfall",
                   "activation_residual", "activation_energy",
                   "pos_selection_cap", "pos_minimum_energy_penalty", "pos_selection_energy_penalty", "selection_sec",
                   "reconstruction_refresh_layers",
@@ -367,7 +375,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         first_cut_only = bounded_cut.get("first_cut_only_spend_margin", False)
         for i, row in enumerate(cuts):
             margin = 0. if i and first_cut_only else first_margin
-            if (row.get("risk_cap", bounded_cut["risk_cap"]) != bounded_cut["risk_cap"]
+            if (row.get("risk_cap", bounded_cut["risk_cap"]) not in (bounded_cut["risk_cap"], *bounded_cut.get("risk_backfill_caps", ()))
                     or row.get("noise_floor") != cuts[0].get("noise_floor")):
                 raise ValueError("Bounded candidate did not preserve the calibrated score and risk limits")
             if "live_panel_floor" in row and (
@@ -439,7 +447,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
             returns = [row for row in events if row["kind"] == "defrost"]
             valid_budget = (carried_cuts_fit_budget(cuts, budget, target, bounded_cut["risk_cap"],
                                                     carry_multiplier=bounded_cut.get("carry_multiplier"),
-                                                    signed_spend_margin=first_margin, first_cut_only_spend_margin=first_cut_only) if carry
+                                                    signed_spend_margin=first_margin, first_cut_only_spend_margin=first_cut_only,
+                                                    risk_backfill_caps=bounded_cut.get("risk_backfill_caps", ())) if carry
                             else all(bounded_cut_fits_limits(row, budget, target, bounded_cut["risk_cap"]) for row in cuts))
             if ([row["step"] for row in cuts] != [planned for planned in cut_steps if planned <= step]
                     or [row["step"] for row in returns] != [s + return_offset for s in cut_steps if s + return_offset <= step]

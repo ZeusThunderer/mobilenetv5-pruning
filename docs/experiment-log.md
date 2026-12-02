@@ -764,6 +764,17 @@ opening cut at the original Adam cap and uses the carried signed margin
 for activation ranking at every later cut. Recovery still needs the
 absolute and same-parent paired holdouts.
 
+After correcting a floating-point round trip in the trainer arguments,
+the 0.030 opening cut applied its exact frozen mask. The next three
+cuts filled 120,250, 102,964 and 114,074. The second live cut would have
+needed 0.06471 at the original Adam cap, above the 0.05 hard limit even
+with full carry. The next arm keeps the exact opening mask and tries
+the measured 10% and 25% Adam expansions only where the ordinary
+candidate pool underfills. Every retry uses the same fresh gradient,
+1e-8 floor, signed prefix cap and activation ranking. The controller
+keeps 131,000 as the target and qualifies against the 98% aggregate net
+floor and the same absolute and paired holdouts.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

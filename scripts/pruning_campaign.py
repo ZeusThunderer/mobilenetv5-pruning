@@ -720,6 +720,14 @@ def ensure_training(
             raise ValueError("Live activation ranking requires the first-cut ranking and minimum-spend budget carry")
         if live_activation:
             options["prune.live_activation_residual"] = True
+        risk_caps = bounded_cut.get("risk_backfill_caps")
+        if risk_caps is not None:
+            from sparsify.pruning.curvature_selection import risk_backfill_valid
+
+            if not (bounded_cut.get("budget_carry") and live_activation
+                    and risk_backfill_valid(bounded_cut["risk_cap"], risk_caps)):
+                raise ValueError("Risk backfill requires finite tiers within the carried activation recipe")
+            options["prune.bounded_risk_backfill_caps"] = list(risk_caps)
         panel_floor = bounded_cut.get("live_panel_floor")
         if panel_floor is not None:
             if (type(panel_floor) not in (int, float) or not 0 < panel_floor < math.inf or interval != 64
@@ -791,6 +799,7 @@ def ensure_training(
                 "prune.bounded_digest": None,
                 "prune.bounded_method": None,
                 "prune.bounded_risk_cap": None,
+                "prune.bounded_risk_backfill_caps": None,
                 "prune.loaded_calibration": None,
                 "prune.loaded_pruning_config": None,
                 "prune.bounded_budget_carry": None,
