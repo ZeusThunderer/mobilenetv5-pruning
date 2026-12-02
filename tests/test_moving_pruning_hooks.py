@@ -153,6 +153,25 @@ def test_bounded_net_shortfall_after_actual_return(tmp_path, monkeypatch):
     assert events[-1] == (109, "bounded_net_shortfall", {"maximum_net": 9, "minimum_net": 10})
 
 
+def test_exact_recent_returns_expose_a_proven_net_shortfall_before_later_cuts():
+    from sparsify.train.hooks import BoundedNetShortfall, _bounded_net_guard
+    from sparsify.train.loop import Hook
+
+    events = []
+    logger = SimpleNamespace(log=lambda step, kind, **stats: events.append((step, kind, stats)))
+    prune = Hook(4, lambda _: None, 100, "prune", after=100, until=108)
+    defrost = Hook(4, lambda _: None, 102, "defrost", after=100, until=110)
+    state = SimpleNamespace(step=104, pruner=SimpleNamespace(history=[{"step": 100, "pos_n": 4, "neg_n": 0},
+                                                                     {"step": 104, "pos_n": 2, "neg_n": 0}]),
+                            defroster=SimpleNamespace(history=[{"step": 102, "restored": 2, "target": 2}]))
+    conservative = _bounded_net_guard(logger, range(100, 109, 4), prune, defrost, 4, 6)
+    exact = _bounded_net_guard(logger, range(100, 109, 4), prune, defrost, 4, 6, exact_return_ratio=.5)
+    conservative(state)
+    with pytest.raises(BoundedNetShortfall, match="maximum net 5.*minimum 6"):
+        exact(state)
+    assert events == [(104, "bounded_net_shortfall", {"maximum_net": 5, "minimum_net": 6})]
+
+
 def test_bounded_net_shortfall_with_no_defrost(tmp_path, monkeypatch):
     state, events, tick = _bounded_mask_hooks(tmp_path, monkeypatch)
     state.defroster = None

@@ -188,7 +188,7 @@ def _bounded_history(history, start, step, *, schedule=None):
     return rows
 
 
-def _bounded_net_guard(logger, cuts, prune, defrost, target, minimum):
+def _bounded_net_guard(logger, cuts, prune, defrost, target, minimum, *, exact_return_ratio=None):
     def fn(state):
         step = state.step
         if not (prune.due(step) or (defrost is not None and defrost.due(step))):
@@ -199,15 +199,18 @@ def _bounded_net_guard(logger, cuts, prune, defrost, target, minimum):
         if removed is None or removed.keys() != set(completed):
             return
         gross = 0
+        completed_net = 0
         for row in removed.values():
             positive = row.get("pos_n")
             negative = row.get("neg_n")
             if type(positive) is not int or not 0 <= positive <= target or type(negative) is not int or negative != 0:
                 return
             gross += positive
+            if exact_return_ratio is not None:
+                completed_net += positive - round(positive * exact_return_ratio)
 
         restored = 0
-        if defrost is not None:
+        if defrost is not None and exact_return_ratio is None:
             returned = _bounded_history(state.defroster.history, cuts.start + 1, step, schedule=defrost)
             if returned is None:
                 return
@@ -219,7 +222,12 @@ def _bounded_net_guard(logger, cuts, prune, defrost, target, minimum):
                     return
                 restored += count
 
-        maximum = gross - restored + (len(cuts) - len(completed)) * target
+        remaining = len(cuts) - len(completed)
+        if exact_return_ratio is None:
+            maximum = gross - restored + remaining * target
+        else:
+            # Recent-victim qualification requires every configured return in full.
+            maximum = completed_net + remaining * (target - round(target * exact_return_ratio))
         if maximum < minimum:
             logger.log(step, "bounded_net_shortfall", maximum_net=maximum, minimum_net=minimum)
             raise BoundedNetShortfall(f"Bounded pruning maximum net {maximum} is below minimum {minimum}")
@@ -384,7 +392,11 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
         if (type(target) is int and target > 0 and state.pruner.budget_neg == 0
                 and type(prune.every) is int and prune.every > 0 and type(prune.until) is int and prune.until >= start):
             cuts = range(start, prune.until + 1, prune.every)
-            hooks.append(Hook(1, _bounded_net_guard(logger, cuts, prune, defrost, target, minimum),
+            ratio = None
+            if (defrost is not None and getattr(c.defrost, "repair_recent", False)
+                    and all(defrost.due(cut + c.defrost.offset) for cut in cuts)):
+                ratio = state.defroster.ratio
+            hooks.append(Hook(1, _bounded_net_guard(logger, cuts, prune, defrost, target, minimum, exact_return_ratio=ratio),
                               name="bounded_net", after=start))
     if evals:
         t = c.train

@@ -35,7 +35,15 @@ from sparsify.train.recovery import (
 RUNS = Path("runs")
 MIN_FREE = 24 * 2**30
 # Count maps to the prune interval, return offset, and protection ticks.
-BOUNDED_SCHEDULE = {8: (132, 69, 8), 15: (64, 33, 17), 16: (64, 33, 17), 20: (64, 33, 21)}
+BOUNDED_SCHEDULE = {
+    8: (132, 69, 8),
+    15: (64, 33, 17),
+    16: (64, 33, 17),
+    20: (64, 33, 21),
+    30: (40, 21, 32),
+    32: (40, 21, 34),
+    34: (40, 21, 36),
+}
 
 
 class ResourceUnavailable(RuntimeError):

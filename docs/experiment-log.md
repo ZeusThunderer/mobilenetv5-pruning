@@ -785,6 +785,16 @@ without recutting if its candidate speed falls below the reference and the
 original comparison has time left. Acceptance and the calendar rate still
 use the full cost.
 
+After a matched full-dose result with verified risk backfill, the
+controller can size one comparison at 30, 32 or 34 cuts on fresh
+40-update gradient windows. It uses the measured recovery and cut times
+to choose the smallest schedule projected to beat the deadline pace.
+It keeps the 131,000 target, 30% returns, the checked finite risk tiers
+and both holdout gates. The 34-cut schedule would retain 3,117,800 at full
+count. It is experimental and needs actual paired qualification. If the
+required complete returns already make the net floor unreachable, the
+trainer stops that comparison at the cut that proves the shortfall.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

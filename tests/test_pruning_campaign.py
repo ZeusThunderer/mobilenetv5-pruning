@@ -374,7 +374,8 @@ def test_proven_net_shortfall_is_a_terminal_quality_decision(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize(("cadence", "interval", "last_cut", "last_return", "protect"),
-                         [(8, 132, 924, 993, 8), (16, 64, 960, 993, 17), (20, 64, 1216, 1249, 21)])
+                         [(8, 132, 924, 993, 8), (16, 64, 960, 993, 17), (20, 64, 1216, 1249, 21),
+                          (34, 40, 1320, 1341, 36)])
 def test_carried_budget_training_launch_keeps_same_nominal_budget_and_cadence(
     tmp_path, monkeypatch, runner, cadence, interval, last_cut, last_return, protect,
 ):
