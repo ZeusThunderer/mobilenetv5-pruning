@@ -786,12 +786,12 @@ original comparison has time left. Acceptance and the calendar rate still
 use the full cost.
 
 After a matched full-dose result with verified risk backfill, the
-controller can size one comparison at 30, 32 or 34 cuts on fresh
+controller can size one comparison at 30, 32, 34, 36 or 37 cuts on fresh
 40-update gradient windows. It uses the measured recovery and cut times
 to choose the smallest schedule projected to beat the deadline pace.
 It keeps the 131,000 target, 30% returns, the checked finite risk tiers
-and both holdout gates. The 34-cut schedule would retain 3,117,800 at full
-count. It is experimental and needs actual paired qualification. If the
+and both holdout gates. Full-count net removals range from 2,751,000 at 30
+cuts to 3,392,900 at 37. The schedules need actual paired qualification. If the
 required complete returns already make the net floor unreachable, the
 trainer stops that comparison at the cut that proves the shortfall.
 If the qualifying run uses smoothing through the cuts, a longer comparison

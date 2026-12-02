@@ -1240,8 +1240,9 @@ def test_score_panel_retry_preserves_first_mask_and_requires_a_realized_shortfal
 
 @pytest.mark.parametrize(("steps", "seconds", "expected_cadence", "required", "smoothing"),
                          [(1750, 1300., 20, 4_050_000, 0.), (3250, 2016., 34, 4_200_000, 0.),
-                          (3250, 2016., 34, 4_200_000, .1)])
-def test_longer_cadence_uses_a_matched_plain_ce_recovery_at_the_existing_dose(
+                          (3250, 2016., 34, 4_200_000, .1), (3250, 2016., 36, 4_500_000, .1),
+                          (3250, 2016., 37, 4_570_000, .1)])
+def test_longer_cadence_uses_a_matched_recovery_at_the_existing_dose(
     policy, tmp_path, steps, seconds, expected_cadence, required, smoothing,
 ):
     work = tmp_path / "cycle_381"
