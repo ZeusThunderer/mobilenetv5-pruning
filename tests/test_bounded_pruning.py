@@ -1216,6 +1216,99 @@ def test_switched_recovery_applies_plain_ce_to_both_saved_masks(policy, tmp_path
     assert result["passed"] and [row["step"] for row in result["window"]] == [1008250, 1008500, 1008750]
 
 
+@pytest.mark.parametrize("failed_index", [0, 1, 2])
+def test_ce_split_continuation_reuses_the_same_schedule_and_two_saved_masks(policy, tmp_path, monkeypatch, failed_index):
+    week = importlib.import_module("pruning_week")
+    work = tmp_path / "cycle_380"
+    directory = work / "bounded_split_early_ce_curvature"
+    directory.mkdir(parents=True)
+    anchor, cutoff, now = "anchor", 1007750, time.time()
+    deadline = now + 37 * 3600
+    state = {"cycle": 379, "checkpoint": str(tmp_path / "parent/ckpt/start"), "live_weights": 127425930}
+    switch = {"offset": 1000, "value": 0.}
+    request = {"anchor_checkpoint": anchor, "anchor_step": 1005250, "minimum_arm_rate": 2.82e6, "minimum_net": 1335152,
+               "dose": {"target": 131000}, "cut_cadence": 16, "bounded_label_smoothing": .1,
+               "recovery_smoothing_switch": switch, "frozen_pack_directory": str(work / "original_pack")}
+    settings = {"recovery_profile": "early", "training_lr": 1.5e-5, "extension_lr": 7.5e-6,
+                "prunable_weights": 295889472}
+    recipe = {**settings, "bounded_label_smoothing": .1, "recovery_smoothing_switch": switch}
+    schedule, suffix = policy.control_schedule(recipe, request["anchor_step"])
+    reason = "Earlier CE switch failed: matched holdout"
+    policy.record(work / policy.EARLY_CE_SPLIT_PLAN, request)
+    policy.record(work / policy.EARLY_CE_SPLIT_RESULT, {"source": state["checkpoint"], "reason": reason})
+    policy.record(work / "bounded_settings.json", settings)
+    policy.record(directory / "phase_clock.json", {"wall_start": now - 1430})
+    pack = Path(request["frozen_pack_directory"])
+    pack.mkdir()
+    policy.record(pack / "calibration.json", {"source": anchor, "sha256": "first-mask"})
+    policy.record(pack / "phase_clock.json", {"occupied_seconds": 1000.})
+    policy.record(pack / "clock.json", {"occupied_seconds": 1138.})
+    arm = {"checkpoint": "candidate", "step": cutoff, "net": 1362400, "finished_at": now,
+           "run": "early-cut", "cuts": [{"pos_n": 131000}] * 16, "bounded_cut": {"sha256": "first-mask"}}
+    policy.record(directory / "arm.json", arm)
+    steps = list(range(cutoff - 500, cutoff + 1, 250))
+    history = {s: {"loss": .629, "top1": .836} for s in steps}
+    control = {s: {"loss": .626, "top1": .838} for s in steps}
+    control[steps[failed_index]]["loss"] = .623
+    segments = [{"source": anchor, "end": cutoff, "checkpoint": "original control"}]
+    policy.record(work / f"bounded_controls{suffix}.json", segments)
+
+    def write_pair():
+        passed, window = policy.matched_window(history, control, cutoff)
+        policy.record(work / "early-cut_pair.json", {"source": anchor, "checkpoint": arm["checkpoint"],
+                      "controls": segments, "first_control_per_step": True, **schedule, "window": window, "passed": passed})
+
+    write_pair()
+    monkeypatch.setattr(policy, "early_ce_split_plan", lambda *a, **k: request if k["allow_completed"] else None)
+
+    def endpoint(root, source, directory, request, effective, **options):
+        assert effective == recipe
+        assert options["frozen_calibration"] == Path(request["frozen_pack_directory"])
+        return arm, history
+
+    monkeypatch.setattr(policy, "verified_full_split_endpoint", endpoint)
+    monkeypatch.setattr(policy, "verified_control_end", lambda chain, source, matched:
+                        chain[-1].get("end", cutoff) if matched == schedule else None)
+    continued_control = dict(control)
+    monkeypatch.setattr(policy, "control_reference", lambda chain: continued_control if len(chain) > 1 else control)
+    monkeypatch.setattr(policy, "full_reference_duration", lambda *a, **k: 500.)
+    plan = policy.paired_tail_checkpoint_plan(tmp_path, work, state, deadline, reason, now=now)
+    assert plan["ce_split_plan"] == policy.EARLY_CE_SPLIT_PLAN
+    assert plan["end"] == cutoff + 250 * (1 + failed_index) and plan["allowance"] == 1550
+    assert week.request_post_stop_split(tmp_path, {}, state, reason, deadline)
+    assert policy.read(work / policy.CE_SPLIT_TAIL_PLAN) == plan
+    compute = SimpleNamespace(deadline=deadline, checkpoint=lambda: deadline - now)
+    monkeypatch.setattr(policy, "meter_stamp", lambda *args: {"occupied_seconds": 0.})
+    monkeypatch.setattr(policy, "charged_since", lambda *args: 600.)
+    new_steps = range(cutoff + 250, plan["end"] + 1, 250)
+    continued_cut = {**history, **{step: {"loss": .629, "top1": .836} for step in new_steps}}
+    continued_control.update({step: {"loss": .626, "top1": .838} for step in new_steps})
+    monkeypatch.setattr(policy, "holdout", lambda path: continued_cut)
+
+    def resume(root, state, recipe, compute, trial, end, minimum, time_left):
+        assert state["checkpoint"] == anchor and trial == arm
+        assert recipe["recovery_smoothing_switch"] == switch and recipe["bounded_label_smoothing"] == .1
+        assert time_left() == 950 and end == plan["end"]
+        return {**arm, "checkpoint": str(tmp_path / "continued_cut/ckpt/end"), "step": end, "run": "continued_cut"}
+
+    def qualify(root, work, source, effective, compute, arm, left):
+        assert effective == recipe
+        passed, window = policy.matched_window(continued_cut, continued_control, arm["step"])
+        policy.record(work / "continued_cut_pair.json", {"checkpoint": arm["checkpoint"], "source": anchor,
+                      "controls": [*segments, {"end": arm["step"]}], "first_control_per_step": True, "window": window})
+        return passed
+
+    monkeypatch.setattr(policy, "continue_saved_split", resume)
+    monkeypatch.setattr(policy, "qualify", qualify)
+    monkeypatch.setattr(policy, "publish_post_stop_split", lambda *a, **k: (a[2], a[3], k))
+    saved_parent, timing, accepted = policy.run_paired_tail_trial(tmp_path, work, state, settings, compute, None, plan)
+    assert saved_parent == state and accepted == {"calibration_source": anchor, "saved_reference": True, "extension_from": cutoff}
+    assert timing["post_stop_routine_candidate_seconds"] == 1568
+    control[steps[failed_index]]["loss"] = .62
+    write_pair()
+    assert policy.paired_tail_checkpoint_plan(tmp_path, work, state, deadline, reason, now=now) is None
+
+
 def test_earlier_ce_split_keeps_first_mask_and_moves_only_the_recovery_switch(policy, tmp_path, monkeypatch):
     deadline = time.time() + 38 * 3600
     anchor = str(tmp_path / "anchor/ckpt/start")

@@ -124,6 +124,7 @@ def verified_legacy_control_stop(root, cursor):
 
 def request_post_stop_split(root, config, cursor, reason, deadline):
     from pruning_bounded import (
+        CE_SPLIT_TAIL_PLAN,
         DROPOUT_TRIAL_PLAN,
         EARLY_CE_SPLIT_PLAN,
         INTERMEDIATE_CE_SPLIT_PLAN,
@@ -183,7 +184,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
             return True
         paired_tail = paired_tail_checkpoint_plan(root, work, cursor, deadline, reason)
         if paired_tail is not None:
-            path, _ = paired_tail_paths(work, paired_tail["plain_ce"])
+            path = work / CE_SPLIT_TAIL_PLAN if "ce_split_plan" in paired_tail else paired_tail_paths(work, paired_tail["plain_ce"])[0]
             if path.is_file():
                 saved = json.loads(path.read_text())
                 return all(saved.get(key) == value for key, value in paired_tail.items() if key != "allowance")

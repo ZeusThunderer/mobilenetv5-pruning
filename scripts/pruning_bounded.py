@@ -96,6 +96,9 @@ EARLY_CE_SPLIT_RESULT = "bounded_split_early_ce_result.json"
 EARLY_CE_SPLIT_SECONDS = 3900
 INTERMEDIATE_CE_SPLIT_PLAN = "bounded_split_intermediate_ce.json"
 INTERMEDIATE_CE_SPLIT_RESULT = "bounded_split_intermediate_ce_result.json"
+CE_SPLIT_TAIL_PLAN = "bounded_ce_split_paired_tail.json"
+CE_SPLIT_TAIL_RESULT = "bounded_ce_split_paired_tail_result.json"
+CE_SPLIT_MATCH_FAILURES = {"Earlier CE switch failed: matched holdout", "Intermediate CE switch failed: matched holdout"}
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -533,8 +536,15 @@ def reused_pack_calibration_seconds(root, state):
                     arm["bounded_cut"]["pack"])
         if inputs != observed or pack == arm_path.parent:
             return 0.
+    except (OSError, ValueError, TypeError, KeyError):
+        return 0.
+    return measured_pack_setup_seconds(pack, arm["source"], arm["bounded_cut"]["sha256"])
+
+
+def measured_pack_setup_seconds(pack, source, digest):
+    try:
         calibration = read(pack / "calibration.json")
-        if (calibration["source"], calibration["sha256"]) != (arm["source"], arm["bounded_cut"]["sha256"]):
+        if (calibration["source"], calibration["sha256"]) != (source, digest):
             return 0.
         seconds = read(pack / "clock.json")["occupied_seconds"] - read(pack / "phase_clock.json")["occupied_seconds"]
     except (OSError, ValueError, TypeError, KeyError):
@@ -546,9 +556,13 @@ def matched_split_lower_defrost(state, required, switched_cut_seconds=None, *, c
     """Use a fully delivered, matched split as the reference for an immediate 25% trial."""
     policy = state["deadline_policy"]
     measured = policy.get("measured") or {}
-    rate = policy.get("post_stop_split", {}).get("candidate_rate", 0.)
+    split = policy.get("post_stop_split", {})
+    rate = split.get("candidate_rate", 0.)
+    routine_seconds = split.get("routine_candidate_seconds", 0.)
     if switched_cut_seconds is not None:
         rate = state["net_removed"] * 3600 / switched_cut_seconds
+    elif 0 < routine_seconds < math.inf:
+        rate = state["net_removed"] * 3600 / routine_seconds
     elif 0 < rate < math.inf and calibration_seconds:
         arm_seconds = state["net_removed"] * 3600 / rate
         rate = state["net_removed"] * 3600 / (arm_seconds + calibration_seconds)
@@ -1400,7 +1414,7 @@ def first_interval_spike(history, start, end):
     return max(0., intervals[0] - max(intervals[1:]))
 
 
-def verified_full_split_endpoint(root, state, trial, request, recipe, *, pruning_config=None):
+def verified_full_split_endpoint(root, state, trial, request, recipe, *, pruning_config=None, frozen_calibration=None):
     """Verify the saved model, cut budget and absolute holdout at a carried split endpoint."""
     arm = read(trial / "arm.json")
     dose, cadence = request["dose"], request["cut_cadence"]
@@ -1411,7 +1425,8 @@ def verified_full_split_endpoint(root, state, trial, request, recipe, *, pruning
     if (not cp or not anchor + 1750 <= end <= request["control_end"]
             or (arm["source"], arm["run"], arm["mode"], arm["cut_cadence"], arm.get("model_drop_rate"), arm["recovery_profile"])
             != (state["checkpoint"], expected_run, "curvature", cadence, dropout, "early")
-            or arm.get("label_smoothing") != smoothing):
+            or arm.get("label_smoothing") != smoothing
+            or arm.get("recovery_smoothing_switch") != recipe.get("recovery_smoothing_switch")):
         return None
     run = root / expected_run
     if complete_checkpoint(run, end).resolve() != Path(cp).resolve():
@@ -1419,10 +1434,11 @@ def verified_full_split_endpoint(root, state, trial, request, recipe, *, pruning
     current = holdout(run)
     if not recovery_window_passes(current, end, recipe["max_loss"], recipe["min_top1"]):
         return None
-    calibration, cut = read(trial / "calibration.json"), arm["bounded_cut"]
+    calibration, cut = read((frozen_calibration or trial) / "calibration.json"), arm["bounded_cut"]
     if ((calibration["source"], calibration.get("model_drop_rate"), calibration["sha256"], cut["risk_cap"], cut.get("budget_carry"))
             != (state["checkpoint"], dropout, cut["sha256"], dose["risk_cap"], True)
-            or calibration.get("label_smoothing") != smoothing
+            or calibration.get("label_smoothing") != (None if frozen_calibration else smoothing)
+            or frozen_calibration is not None and Path(cut["pack"]) != frozen_calibration / "calibration.pt"
             or pruning_config is not None and calibration.get("pruning_config") != pruning_config
             or (arm["budget_per_cut"], arm["target"]) != (dose["budget"], dose["target"])):
         return None
@@ -1961,19 +1977,35 @@ def paired_tail_checkpoint_plan(root, work, state, deadline, reason, *, now=None
                                 allow_completed=False):
     """Reuse a saved cut for a short repeat or a new paired recovery objective."""
     conditional = {"Recovered-anchor split failed: matched holdout", "Saved recovered-anchor reference failed: matched holdout",
-                   "Plain-CE split failed: matched holdout", "Saved plain-CE reference failed: matched holdout"}
+                   "Plain-CE split failed: matched holdout", "Saved plain-CE reference failed: matched holdout"} | CE_SPLIT_MATCH_FAILURES
     now = time.time() if now is None else now
     if (reason not in conditional or deadline is None or now >= deadline or (work / "accepted.json").is_file()):
         return None
     plain_ce = "plain-ce" in reason.lower()
-    if switch_to_plain and plain_ce:
+    ce_split = reason in CE_SPLIT_MATCH_FAILURES
+    if switch_to_plain and (plain_ce or ce_split):
         return None
     completed = work / SWITCHED_CE_TAIL_RESULT if switch_to_plain else paired_tail_paths(work, plain_ce)[1]
+    if ce_split:
+        completed = work / CE_SPLIT_TAIL_RESULT
     if completed.is_file() and not allow_completed:
         return None
-    request = read(work / (PLAIN_CE_TRIAL_PLAN if plain_ce else RECOVERED_ANCHOR_PLAN))
     recipe = {**read(work / "bounded_settings.json"), "recovery_profile": "early"}
-    if plain_ce:
+    frozen_calibration = None
+    if ce_split:
+        intermediate = reason.startswith("Intermediate")
+        request_name = INTERMEDIATE_CE_SPLIT_PLAN if intermediate else EARLY_CE_SPLIT_PLAN
+        result_name = INTERMEDIATE_CE_SPLIT_RESULT if intermediate else EARLY_CE_SPLIT_RESULT
+        directory = work / f"bounded_split_{'intermediate_ce' if intermediate else 'early_ce'}_curvature"
+        request = read(work / request_name)
+        propose = intermediate_ce_split_plan if intermediate else early_ce_split_plan
+        if propose(root, work, state, deadline, now=now, allow_completed=True) != request:
+            return None
+        recipe.update(bounded_label_smoothing=request["bounded_label_smoothing"],
+                      recovery_smoothing_switch=request["recovery_smoothing_switch"])
+        frozen_calibration = Path(request["frozen_pack_directory"])
+    elif plain_ce:
+        request = read(work / PLAIN_CE_TRIAL_PLAN)
         if plain_ce_trial_plan(root, work, state, deadline, request["failed_anchor_recovery"], now=now,
                                allow_terminal=True) != request:
             return None
@@ -1981,6 +2013,7 @@ def paired_tail_checkpoint_plan(root, work, state, deadline, reason, *, now=None
         result_name = PLAIN_CE_REFERENCE_RESULT if reason.startswith("Saved ") else PLAIN_CE_TRIAL_RESULT
         recipe["bounded_label_smoothing"] = request["bounded_label_smoothing"]
     else:
+        request = read(work / RECOVERED_ANCHOR_PLAN)
         if recovered_anchor_plan(root, work, state, deadline, request["failed_dropout"], now=now,
                                  after_calibration_failure=True) != request:
             return None
@@ -1994,7 +2027,8 @@ def paired_tail_checkpoint_plan(root, work, state, deadline, reason, *, now=None
         return None
     anchor = {**state, "checkpoint": request["anchor_checkpoint"], "step": request["anchor_step"]}
     pruning_config = str((Path(state["checkpoint"]).parent.parent / "config.json").resolve())
-    endpoint = verified_full_split_endpoint(root, anchor, directory, request, recipe, pruning_config=pruning_config)
+    options = {"frozen_calibration": frozen_calibration} if frozen_calibration is not None else {}
+    endpoint = verified_full_split_endpoint(root, anchor, directory, request, recipe, pruning_config=pruning_config, **options)
     if endpoint is None:
         return None
     arm, history = endpoint
@@ -2031,6 +2065,13 @@ def paired_tail_checkpoint_plan(root, work, state, deadline, reason, *, now=None
             return None
         evidence = {"switch_to_plain": True, "reference_checkpoint": controls[-1]["checkpoint"], "plain_cut": shortfall}
         updates, phase_seconds = 3 * RECOVERY_INTERVAL, SWITCHED_CE_TAIL_SECONDS
+    elif ce_split:
+        failures = [i for i, row in enumerate(window) if not row["passed"]]
+        if (len(failures) != 1 or any(row["ce_gap"] > .0075 or row["top1_gap"] < -.005 for row in window)
+                or not retains_cut_dose(arm["cuts"], request["dose"]["target"], request["cut_cadence"], 1.)):
+            return None
+        updates, phase_seconds = RECOVERY_INTERVAL * (1 + failures[0]), SWITCHED_CE_TAIL_SECONDS
+        evidence = {"ce_split_plan": request_name, "reference_checkpoint": controls[-1]["checkpoint"]}
     else:
         if not window[-1]["passed"]:
             return None
@@ -2056,13 +2097,20 @@ def paired_tail_checkpoint_plan(root, work, state, deadline, reason, *, now=None
 
 def run_paired_tail_trial(root, work, state, settings, compute, cycle_clock, plan):
     switched = plan.get("switch_to_plain", False)
+    ce_split = plan.get("ce_split_plan")
     path, completed = ((work / SWITCHED_CE_TAIL, work / SWITCHED_CE_TAIL_RESULT) if switched
                        else paired_tail_paths(work, plan["plain_ce"]))
-    fresh = paired_tail_checkpoint_plan(root, work, state, compute.deadline, plan["failed_match"], switch_to_plain=switched)
+    if ce_split:
+        path, completed = work / CE_SPLIT_TAIL_PLAN, work / CE_SPLIT_TAIL_RESULT
+    options = {"now": plan["admitted_at"]} if ce_split and "admitted_at" in plan else {}
+    fresh = paired_tail_checkpoint_plan(root, work, state, compute.deadline, plan["failed_match"], switch_to_plain=switched,
+                                       **options)
     if fresh is None or any(plan[key] != value for key, value in fresh.items() if key != "allowance"):
         raise QualityStop("Saved paired tail no longer matches the verified checkpoint and comparison")
     if "clock" not in plan:
         plan = {**plan, "clock": meter_stamp(compute, compute.checkpoint())}
+        if ce_split:
+            plan["admitted_at"] = time.time()
         record(path, plan)
 
     def time_left():
@@ -2073,9 +2121,12 @@ def run_paired_tail_trial(root, work, state, settings, compute, cycle_clock, pla
             raise TrialTimeLimit("Saved paired tail reached its time allowance")
         return available
 
-    request = read(work / (PLAIN_CE_TRIAL_PLAN if plan["plain_ce"] else RECOVERED_ANCHOR_PLAN))
+    request = read(work / (ce_split or (PLAIN_CE_TRIAL_PLAN if plan["plain_ce"] else RECOVERED_ANCHOR_PLAN)))
     anchor = {**state, "checkpoint": plan["anchor_checkpoint"], "step": request["anchor_step"]}
     recipe = {**settings, "recovery_profile": "early"}
+    if ce_split:
+        recipe.update(bounded_label_smoothing=request["bounded_label_smoothing"],
+                      recovery_smoothing_switch=request["recovery_smoothing_switch"])
     recovery_recipe = recipe
     if plan["plain_ce"] or switched:
         recovery_recipe = {**recipe, "bounded_label_smoothing": 0. if switched else request["bounded_label_smoothing"]}
@@ -2100,9 +2151,27 @@ def run_paired_tail_trial(root, work, state, settings, compute, cycle_clock, pla
                    "cut_parent": plan["checkpoint"], "control_parent": str(source), "label_smoothing": 0.,
                    "window": window, "passed": passed})
         else:
+            if ce_split:
+                schedule, suffix = control_schedule(recovery_recipe, anchor["step"])
+                segments = read(work / f"bounded_controls{suffix}.json")
+                original = [row for row in segments if row["end"] <= plan["start"]]
+                if (verified_control_end(original, anchor, schedule) != plan["start"]
+                        or original[-1]["checkpoint"] != plan["reference_checkpoint"]):
+                    raise QualityStop("Saved paired tail lost its original no-cut checkpoint")
             passed = qualify(root, work, anchor, recovery_recipe, compute, arm, time_left)
         if not passed:
             raise QualityStop("Saved paired tail failed matched holdout")
+        if ce_split:
+            pair = read(work / f"{arm['run']}_pair.json")
+            schedule, _ = control_schedule(recovery_recipe, anchor["step"])
+            controls = pair["controls"]
+            verified = (pair.get("source"), pair.get("checkpoint"), pair.get("first_control_per_step"))
+            if (verified != (anchor["checkpoint"], arm["checkpoint"], True)
+                    or controls[:len(original)] != original
+                    or verified_control_end(controls, anchor, schedule) != arm["step"]
+                    or matched_window(holdout(Path(arm["checkpoint"]).parents[1]), control_reference(controls), arm["step"])
+                    != (True, pair["window"])):
+                raise QualityStop("Saved paired tail receipt differs from the verified final window")
         elapsed = charged_since(compute, plan["clock"], compute.checkpoint())
         if elapsed > plan["allowance"]:
             raise TrialTimeLimit("Saved paired tail exceeded its time allowance")
@@ -2120,6 +2189,11 @@ def run_paired_tail_trial(root, work, state, settings, compute, cycle_clock, pla
     rate = arm["net"] * 3600 / (plan["arm_seconds"] + elapsed)
     if switched:
         recipe = {**recipe, "post_stop_recovery_smoothing": 0.}
+    if ce_split:
+        setup = measured_pack_setup_seconds(Path(request["frozen_pack_directory"]),
+                                            anchor["checkpoint"], trial["bounded_cut"]["sha256"])
+        if setup > 0:
+            recipe = {**recipe, "post_stop_routine_candidate_seconds": plan["arm_seconds"] + setup}
     return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock, request, arm, rate,
                                    calibration_source=anchor["checkpoint"], saved_reference=True, extension_from=plan["start"])
 
@@ -2128,7 +2202,8 @@ def early_ce_split_plan(root, work, state, deadline, *, now=None, allow_complete
     """Move the recovery switch to the end of cutting after a verified narrow late-switch miss."""
     now = time.time() if now is None else now
     outcome = work / SWITCHED_CE_TAIL_RESULT
-    if (deadline is None or deadline - now < EARLY_CE_SPLIT_SECONDS + CHECKPOINT_GRACE_SECONDS
+    if (deadline is None or now >= deadline
+            or not allow_completed and deadline - now < EARLY_CE_SPLIT_SECONDS + CHECKPOINT_GRACE_SECONDS
             or not outcome.is_file() or ((work / EARLY_CE_SPLIT_RESULT).is_file() and not allow_completed)
             or (work / "accepted.json").is_file()):
         return None
@@ -2172,10 +2247,13 @@ def early_ce_split_plan(root, work, state, deadline, *, now=None, allow_complete
             "frozen_pack_directory": late["arm_directory"]}
 
 
-def intermediate_ce_split_plan(root, work, state, deadline, *, now=None):
+def intermediate_ce_split_plan(root, work, state, deadline, *, now=None, allow_completed=False):
     """Use a middle objective after full-dose plain CE narrowly misses absolute top-1."""
+    now = time.time() if now is None else now
     outcome = work / EARLY_CE_SPLIT_RESULT
-    if not outcome.is_file() or (work / INTERMEDIATE_CE_SPLIT_RESULT).is_file():
+    if (deadline is None or now >= deadline
+            or not allow_completed and deadline - now < EARLY_CE_SPLIT_SECONDS + CHECKPOINT_GRACE_SECONDS
+            or not outcome.is_file() or (work / INTERMEDIATE_CE_SPLIT_RESULT).is_file() and not allow_completed):
         return None
     terminal = read(outcome)
     if (terminal["source"], terminal["reason"]) != (state["checkpoint"], "Earlier CE switch failed: absolute holdout"):
@@ -2266,6 +2344,9 @@ def run_post_stop_split(root, work, state, settings, compute, cycle_clock, reque
     if (request["source"], request["cycle"], request["deadline"], request["original_stop"]) != (
             state["checkpoint"], state["cycle"] + 1, compute.deadline, original_stop):
         raise ValueError("Terminal split request differs from the accepted cursor or stopped comparison")
+    ce_tail = work / CE_SPLIT_TAIL_PLAN
+    if ce_tail.is_file() and not (work / CE_SPLIT_TAIL_RESULT).is_file():
+        return run_paired_tail_trial(root, work, state, settings, compute, cycle_clock, read(ce_tail))
     intermediate = work / INTERMEDIATE_CE_SPLIT_PLAN
     if intermediate.is_file():
         return run_early_ce_split(root, work, state, settings, compute, cycle_clock, read(intermediate), intermediate=True)
@@ -2375,6 +2456,8 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
         policy["post_stop_split"]["saved_reference"] = True
     if "post_stop_recovery_smoothing" in settings:
         policy["post_stop_split"]["recovery_label_smoothing"] = settings["post_stop_recovery_smoothing"]
+    if "post_stop_routine_candidate_seconds" in settings:
+        policy["post_stop_split"]["routine_candidate_seconds"] = settings["post_stop_routine_candidate_seconds"]
     if calibration_source is not None:
         policy["post_stop_split"].update(calibration_source=calibration_source, control_end=arm["step"])
     if "bounded_drop_rate" in settings:
