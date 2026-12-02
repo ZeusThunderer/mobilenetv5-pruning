@@ -132,6 +132,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         POST_STOP_SPLIT_PLAN,
         RECOVERED_ANCHOR_PLAN,
         RECOVERED_ANCHOR_REPAIR,
+        ROW_CAPPED_SPLIT_PLAN,
         SWITCHED_CE_TAIL,
         TRIMMED_CE_SPLIT_PLAN,
         TRIMMED_EARLY_HEAD_PLAN,
@@ -149,6 +150,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         recovered_anchor_plan,
         recovered_anchor_reference_evidence,
         recovered_anchor_repair,
+        row_capped_split_plan,
         saved_split_count_miss,
         split_dropout_plan,
         split_extension_plan,
@@ -191,6 +193,13 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         if recovered_anchor_reference_evidence(root, work, cursor, deadline, reason) is not None:
             return True
         if plain_ce_reference_evidence(root, work, cursor, deadline, reason) is not None:
+            return True
+        row_split = row_capped_split_plan(root, work, cursor, deadline, reason)
+        if row_split is not None:
+            path = work / ROW_CAPPED_SPLIT_PLAN
+            if path.is_file():
+                return json.loads(path.read_text()) == row_split
+            record(path, row_split)
             return True
         early_head = trimmed_early_head_plan(root, work, cursor, deadline, reason)
         if early_head is not None:

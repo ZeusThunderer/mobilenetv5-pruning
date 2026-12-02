@@ -60,7 +60,17 @@ def block_candidates(weights, live, gram):
     return live.scatter(1, columns, False), anchors, diagonal
 
 
-def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=None):
+def cap_row_cuts(scores, live, eligible, fraction):
+    """Keep the cheapest signed coordinates up to each output's live-input limit."""
+    limits = (live.sum(dim=1) * fraction).ceil().to(torch.long)
+    width = math.ceil(scores.shape[1] * fraction)
+    costs, columns = scores.masked_fill(~eligible, torch.inf).topk(width, dim=1, largest=False)
+    positions = torch.arange(width, device=scores.device)
+    kept = torch.isfinite(costs) & (positions[None, :] < limits[:, None])
+    return torch.zeros_like(eligible).scatter_(1, columns, kept)
+
+
+def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=None, row_cut_fraction=None):
     from .curvature_selection import budget_with_carry, ranked_signed_prefix
 
     pruner, halt = state.pruner, state.halt
@@ -77,6 +87,8 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
         risk = w.abs() * (matrix(adam["exp_avg_sq"]) / correction).sqrt()
         scores = w * matrix(state.collector.grads[i])
         allowed &= torch.isfinite(scores) & (scores > pruner.noise_floor) & (risk <= risk_cap)
+        if row_cut_fraction is not None:
+            allowed = cap_row_cuts(scores, ~matrix(halt.masks[i]) & (w != 0), allowed, row_cut_fraction)
         index = allowed.flatten().nonzero().flatten()
         if not index.numel():
             continue
@@ -99,6 +111,8 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
     sizes = [c[2].numel() for c in candidates]
     stats.update(pos_n=0, pos_sum=0., pos_thr=None, pos_rms_ceiling=None, pos_available=sum(sizes), pos_limit="pool",
                  pos_min_target_spend=None, pos_min_half_spend=None)
+    if row_cut_fraction is not None:
+        stats["row_cut_fraction"] = row_cut_fraction
     if not candidates:
         if budget_window is not None:
             slot, spent = budget_window
@@ -128,14 +142,16 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
 
 
 @torch.no_grad()
-def select_edits(state, layout, target, risk_cap, *, block=False, curvature=False, budget_window=None):
+def select_edits(state, layout, target, risk_cap, *, block=False, curvature=False, budget_window=None, row_cut_fraction=None):
     pruner, halt = state.pruner, state.halt
     if pruner.budget_neg:
         raise ValueError("Reconstruction requires a positive-only signed budget")
+    if row_cut_fraction is not None and (not curvature or type(row_cut_fraction) not in (int, float) or not 0 < row_cut_fraction <= 1):
+        raise ValueError("A row cut limit requires curvature ranking and a fraction in (0, 1]")
     if curvature:
         if not block:
             raise ValueError("Curvature ranking requires block activation statistics")
-        return select_curvature_edits(state, layout, target, risk_cap, budget_window=budget_window)
+        return select_curvature_edits(state, layout, target, risk_cap, budget_window=budget_window, row_cut_fraction=row_cut_fraction)
     if budget_window is not None:
         raise ValueError("Signed budget carry requires curvature ranking")
     allowed = {}

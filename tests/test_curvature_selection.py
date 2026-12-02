@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from sparsify.pruning import curvature_selection
+from sparsify.pruning import curvature_selection, reconstruction
 
 
 def test_selects_lowest_curvature_when_budget_does_not_bind():
@@ -88,3 +88,11 @@ def test_empty_selection(scores, target, budget):
 def test_rejects_invalid_candidate_values(scores, curvatures):
     with pytest.raises(ValueError):
         curvature_selection.ranked_signed_prefix(torch.tensor(scores), torch.tensor(curvatures), 1, 2.)
+
+
+def test_row_cut_limit_uses_live_fan_in_and_keeps_affordable_positive_candidates():
+    scores = torch.tensor([[.40, .12, .11, .13, .05], [.02, .10, .09, .11, .01]])
+    live = torch.tensor([[True, True, True, True, True], [True, False, True, False, False]])
+    eligible = torch.tensor([[True, True, True, True, False], [True, False, True, False, False]])
+    actual = reconstruction.cap_row_cuts(scores, live, eligible, .25)
+    assert actual.tolist() == [[False, True, True, False, False], [True, False, False, False, False]]

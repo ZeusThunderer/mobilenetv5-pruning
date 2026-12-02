@@ -286,11 +286,13 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
     if bounded_cut:
         carry = bounded_cut.get("budget_carry", False)
         fields = ("pos_limit", "pos_available", "pos_target", "pos_min_target_spend", "pos_min_half_spend", "budget_pos",
-                  "collector_steps", "neg_n", "pos_carry_min_spend")
+                  "collector_steps", "neg_n", "pos_carry_min_spend", "row_cut_fraction")
         result["cuts"] = [{key: row[key] for key in ("step", "pos_n", "pos_sum", "pos_rms_ceiling")}
                           | {key: row[key] for key in fields if key in row} for row in cuts]
         if passed and len(cuts) != cadence:
             raise ValueError("Bounded candidate did not exercise the frozen cut count")
+        if any(row.get("row_cut_fraction") != bounded_cut.get("row_cut_fraction") for row in cuts):
+            raise ValueError("Bounded candidate cuts have a different row limit")
         if cuts and (passed or cadence != CADENCE or bounded_cut.get("loaded_calibration") or carry or lower_defrost) and (
             cuts[0].get("first_mask_sha256") != identity["bounded_cut"]["sha256"]
             or any(row.get("method") != mode for row in cuts)

@@ -42,9 +42,12 @@ def prune_hook(logger, *, start=0):
                 if not steps or [row["step"] for row in previous] != steps:
                     raise ValueError("Signed budget carry requires the complete current cut history")
                 window = len(steps) + 1, math.fsum(row["pos_sum"] for row in previous)
+            row_cut_fraction = getattr(state.cfg.prune, "row_cut_fraction", None)
+            row_options = {"row_cut_fraction": row_cut_fraction} if row_cut_fraction is not None else {}
             edits, st = select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
                                      state.cfg.prune.bounded_risk_cap, block=method in BLOCK_METHODS,
-                                     curvature=method == "curvature", budget_window=window)
+                                     curvature=method == "curvature", budget_window=window,
+                                     **row_options)
             apply_edits(state, state.channel_pairs, edits, st, method, budget_limit=st["budget_pos"] if window else None)
             st.update(step=state.step, method=method)
             state.pruner.history.append(dict(st))

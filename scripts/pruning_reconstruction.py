@@ -32,9 +32,10 @@ def sample_inputs(module, data):
 
 
 def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, block, images, unobserved, curvature=False,
-                model_drop_rate=None, pruning_config=None, label_smoothing=None):
+                model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None):
     state.pruner.budget_pos, state.pruner.budget_neg, state.pruner.max_count = budget, 0., target
-    edits, stats = select_edits(state, layout, target, risk_cap, block=block, curvature=curvature)
+    options = {"row_cut_fraction": row_cut_fraction} if row_cut_fraction is not None else {}
+    edits, stats = select_edits(state, layout, target, risk_cap, block=block, curvature=curvature, **options)
     identity = {"source": str(parent), "target": target, "budget": budget, "risk_cap": risk_cap, "block": block}
     if curvature:
         identity["curvature"] = True
@@ -44,6 +45,8 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
         identity["pruning_config"] = str(pruning_config)
     if label_smoothing is not None:
         identity["label_smoothing"] = label_smoothing
+    if row_cut_fraction is not None:
+        identity["row_cut_fraction"] = row_cut_fraction
     payload = {**identity, "layout": {k: v.cpu() if block else tuple(x.cpu() for x in v) for k, v in layout.items()},
                "edits": {k: {field: x.cpu() for field, x in v.items()} for k, v in edits.items()}, "stats": stats}
     tmp = output.with_suffix(".partial")
@@ -69,7 +72,7 @@ def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvat
 
 
 def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block, curvature=False, also=None,
-                       model_drop_rate=None, pruning_config=None, label_smoothing=None):
+                       model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None):
     cfg = state.cfg
     restored = time.monotonic()
     autotune_headroom(3., cfg.device)
@@ -128,6 +131,8 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
         options["pruning_config"] = pruning_config
     if label_smoothing is not None:
         options["label_smoothing"] = label_smoothing
+    if row_cut_fraction is not None:
+        options["row_cut_fraction"] = row_cut_fraction
     # Publish the fallback first. A completed primary receipt means both packs were written.
     if also is not None:
         freeze_pack(state, layout, parent, *also, **options)
@@ -159,11 +164,12 @@ def prepare_loaded(state, parent, output, budget, target, risk_cap, *, block, cu
 
 
 def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=False, also=None, model_drop_rate=None,
-            pruning_config=None, label_smoothing=None):
+            pruning_config=None, label_smoothing=None, row_cut_fraction=None):
     from train import load_training_checkpoint
 
     if curvature and not block:
         raise ValueError("Curvature ranking requires block reconstruction")
+    options = {"row_cut_fraction": row_cut_fraction} if row_cut_fraction is not None else {}
     started = time.monotonic()
     cfg = load(parent.parents[1] / "config.json")
     if pruning_config is not None:
@@ -180,12 +186,17 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
         cfg.aug.smoothing = label_smoothing
     cfg.model.pretrained, cfg.model.head, cfg.device = False, None, "cuda:0"
     cfg.prune.enabled = cfg.collector.enabled = True
+    train_cfg = getattr(cfg, "train", None)
+    if getattr(train_cfg, "head_only", False):
+        train_cfg.head_only = False
+    if getattr(train_cfg, "head_only_after", None) is not None:
+        train_cfg.head_only_after = None
     state = build_state(cfg)
     load_training_checkpoint(state, parent, branch=True, fresh_gradients=True, adam_second_moments_only=True)
     restored = time.monotonic()
     gradients, selection = collect_and_freeze(state, parent, output, budget, target, risk_cap,
                                               block=block, curvature=curvature, also=also, model_drop_rate=model_drop_rate,
-                                              pruning_config=pruning_config, label_smoothing=label_smoothing)
+                                              pruning_config=pruning_config, label_smoothing=label_smoothing, **options)
     print(f"Calibration seconds build and restore {restored-started:.1f}, gradients {gradients:.1f}, "
           f"selection and write {selection:.1f}, packs {1 + (also is not None)}", flush=True)
 
@@ -202,6 +213,7 @@ if __name__ == "__main__":
     parser.add_argument("--model-drop-rate", type=float, help="Use the trial's classifier dropout during gradient collection")
     parser.add_argument("--pruning-config", type=Path, help="Use this moving recipe's score floor and excluded groups")
     parser.add_argument("--label-smoothing", type=float, help="Match the branch's training loss for calibration")
+    parser.add_argument("--row-cut-fraction", type=float, help="Limit victims per output by its live input count")
     parser.add_argument("--also", nargs=4, metavar=("OUTPUT", "BUDGET", "TARGET", "RISK_CAP"),
                         help="Freeze another selection using exactly the same parent and training gradients")
     args = parser.parse_args()
@@ -213,4 +225,4 @@ if __name__ == "__main__":
         also = Path(output), float(budget), int(target), float(risk_cap)
     prepare(args.checkpoint.resolve(), args.output, args.budget, args.target, args.risk_cap,
             block=args.block, curvature=args.curvature, also=also, model_drop_rate=args.model_drop_rate,
-            pruning_config=args.pruning_config, label_smoothing=args.label_smoothing)
+            pruning_config=args.pruning_config, label_smoothing=args.label_smoothing, row_cut_fraction=args.row_cut_fraction)

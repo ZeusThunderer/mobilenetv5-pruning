@@ -2176,6 +2176,24 @@ def test_same_calibration_state_freezes_independent_signed_doses(policy, tmp_pat
     assert torch.equal(state.halt.params[0], before) and state.halt.n_pruned() == 0
 
 
+def test_fresh_calibration_unfreezes_an_accepted_classifier_recovery(policy, tmp_path, monkeypatch):
+    calibration = importlib.import_module("pruning_reconstruction")
+    trainer = importlib.import_module("train")
+    cfg = SimpleNamespace(model=SimpleNamespace(), prune=SimpleNamespace(enabled=False),
+                          collector=SimpleNamespace(enabled=False), train=SimpleNamespace(head_only=True, head_only_after=250))
+    monkeypatch.setattr(calibration, "load", lambda path: cfg)
+    monkeypatch.setattr(calibration, "build_state", lambda config: SimpleNamespace(cfg=config))
+    monkeypatch.setattr(trainer, "load_training_checkpoint", lambda *a, **k: None)
+
+    def collect(state, *args, **kwargs):
+        assert state.cfg.prune.enabled and state.cfg.collector.enabled
+        assert state.cfg.train.head_only is False and state.cfg.train.head_only_after is None
+        return 0., 0.
+
+    monkeypatch.setattr(calibration, "collect_and_freeze", collect)
+    calibration.prepare(tmp_path / "fixed/ckpt/step_00000250", tmp_path / "pack.pt", .01, 1, 1., block=True, curvature=True)
+
+
 def test_calibration_only_loads_adam_fields_needed_for_exact_signed_selection(policy, tmp_path):
     from sparsify.train import checkpoint
 

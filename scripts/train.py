@@ -95,6 +95,8 @@ def verified_bounded_pack(state, source, path, digest):
         raise ValueError("Reconstruction calibration has a different signed score floor")
     if "label_smoothing" in pack and pack["label_smoothing"] != state.cfg.aug.smoothing:
         raise ValueError("Reconstruction calibration has a different label smoothing")
+    if pack.get("row_cut_fraction") != getattr(prune, "row_cut_fraction", None):
+        raise ValueError("Reconstruction calibration has a different row cut limit")
     return pack
 
 
@@ -153,7 +155,7 @@ def main() -> None:
         previous_config = json.loads(config_path.read_text())
         previous_train = previous_config["train"]
         for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap", "loaded_calibration",
-                    "bounded_budget_carry"):
+                    "bounded_budget_carry", "row_cut_fraction"):
             if previous_config.get("prune", {}).get(key) != getattr(cfg.prune, key, None):
                 raise ValueError(f"Bounded pruning {key} changed on resume")
         if pack_path:

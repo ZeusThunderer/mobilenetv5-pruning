@@ -619,6 +619,12 @@ def ensure_training(
         last_cut = interval * (moving_cadence - 1)
         last_return = last_cut + return_offset
         local_calibration = bounded_cut.get("loaded_calibration")
+        row_cut_fraction = bounded_cut.get("row_cut_fraction")
+        if row_cut_fraction is not None:
+            if (bounded_cut["method"] != "curvature" or local_calibration or type(row_cut_fraction) not in (int, float)
+                    or not 0 < row_cut_fraction <= 1):
+                raise ValueError("A row cut limit requires a frozen curvature calibration")
+            options["prune.row_cut_fraction"] = row_cut_fraction
         digest = None if local_calibration else bounded_cut["sha256"]
         options.update({"prune.bounded_pack": bounded_cut["pack"], "prune.bounded_digest": digest,
                         "prune.bounded_method": bounded_cut["method"], "prune.bounded_risk_cap": bounded_cut["risk_cap"],
@@ -667,6 +673,7 @@ def ensure_training(
                 "prune.bounded_risk_cap": None,
                 "prune.loaded_calibration": None,
                 "prune.bounded_budget_carry": None,
+                "prune.row_cut_fraction": None,
                 "optim.clip_grad_before_collect": False,
                 **options,
             },

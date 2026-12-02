@@ -115,6 +115,9 @@ TRIMMED_HEAD_PLAN = "bounded_trimmed_head_recovery.json"
 TRIMMED_HEAD_RESULT = "bounded_trimmed_head_recovery_result.json"
 TRIMMED_EARLY_HEAD_PLAN = "bounded_trimmed_early_head.json"
 TRIMMED_EARLY_HEAD_RESULT = "bounded_trimmed_early_head_result.json"
+ROW_CAPPED_SPLIT_PLAN = "bounded_row_capped_split.json"
+ROW_CAPPED_SPLIT_RESULT = "bounded_row_capped_split_result.json"
+ROW_CAPPED_SPLIT_SECONDS = 1800
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -332,6 +335,7 @@ def routine_cycles(rows, state):
             and r["deadline_policy"].get("bounded_drop_rate") == policy.get("bounded_drop_rate")
             and r["deadline_policy"].get("bounded_label_smoothing") == policy.get("bounded_label_smoothing")
             and r["deadline_policy"].get("recovery_smoothing_switch") == policy.get("recovery_smoothing_switch")
+            and r["deadline_policy"].get("row_cut_fraction") == policy.get("row_cut_fraction")
             and r["deadline_policy"].get("defrost_ratio", DEFROST) == policy.get("defrost_ratio", DEFROST)
             and r["deadline_policy"].get("recovery_profile", "baseline") == profile
             and r["deadline_policy"].get("gradient_cap") == cap]
@@ -927,7 +931,7 @@ def cycle_plan(root, work, state, settings, compute):
             plan["gradient_cap"] = previous["gradient_cap"]
         requested = settings.get("pace_loaded_calibration_trial")
         armed = type(requested) is int and previous.get("loaded_trial_cycle", 0) < requested <= plan["cycle"]
-        if (not compare and not dose_retry and not settings.get("pruning_calibration_config")
+        if (not compare and not dose_retry and not settings.get("pruning_calibration_config") and "row_cut_fraction" not in settings
                 and candidates[0] in BLOCK_METHODS):
             loaded = loaded_calibration_trial(root, state, settings, pace) if armed else None
             qualified = previous.get("loaded_calibration_qualified")
@@ -940,7 +944,7 @@ def cycle_plan(root, work, state, settings, compute):
 
 
 def prepare_pack(root, directory, source, dose, compute, time_left, *, block=False, curvature=False, also=None,
-                 model_drop_rate=None, pruning_config=None, label_smoothing=None):
+                 model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None):
     path = directory / "calibration.pt"
     receipt = path.with_suffix(".json")
     if not receipt.exists():
@@ -954,6 +958,8 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
             options += ("--pruning-config", pruning_config.resolve())
         if label_smoothing is not None:
             options += ("--label-smoothing", label_smoothing)
+        if row_cut_fraction is not None:
+            options += ("--row-cut-fraction", row_cut_fraction)
         if also:
             reserve_dir, reserve = also
             reserve_path = reserve_dir / "calibration.pt"
@@ -967,12 +973,16 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
             or data.get("curvature", False) != curvature
             or data.get("model_drop_rate") != model_drop_rate
             or data.get("label_smoothing") != label_smoothing
+            or data.get("row_cut_fraction") != row_cut_fraction
             or data.get("pruning_config") != (str(pruning_config.resolve()) if pruning_config is not None else None)
             or any(data[k] != v for k, v in dose.items())):
         raise ValueError("Frozen reconstruction inputs do not match this branch")
     if data["initial_cut"]["pos_n"] <= 0 or data["initial_cut"]["pos_sum"] <= 0:
         raise QualityStop(f"No eligible signed victim in the frozen first cut at {receipt}")
-    return {"pack": str(path), "sha256": data["sha256"], "risk_cap": dose["risk_cap"]}
+    cut = {"pack": str(path), "sha256": data["sha256"], "risk_cap": dose["risk_cap"]}
+    if row_cut_fraction is not None:
+        cut["row_cut_fraction"] = row_cut_fraction
+    return cut
 
 
 def control_reference(segments):
@@ -1644,10 +1654,16 @@ def run_full_split_trial(root, work, state, recipe, compute, request, directory,
     options = {"model_drop_rate": recipe["bounded_drop_rate"]} if "bounded_drop_rate" in recipe else {}
     if "bounded_label_smoothing" in recipe:
         options["label_smoothing"] = recipe["bounded_label_smoothing"]
+    if "row_cut_fraction" in recipe:
+        options["row_cut_fraction"] = recipe["row_cut_fraction"]
     if pruning_config is not None:
         options["pruning_config"] = pruning_config
     pack = frozen_pack or prepare_pack(root, directory, state["checkpoint"], dose, compute, time_left,
                                        block=True, curvature=True, **options)
+    if "row_cut_fraction" in recipe:
+        initial = read(Path(pack["pack"]).with_suffix(".json"))["initial_cut"]
+        if initial["pos_n"] != dose["target"]:
+            raise QualityStop("Row cut limit could not fill the frozen first target")
     arm = cut_arm(root, work, state, recipe, compute, directory.name, "curvature", dose["budget"], dose["target"],
                   bounded_cut={**pack, "method": "curvature", "budget_carry": True}, timeout=time_left)
     elapsed = arm["finished_at"] - start["wall_start"] + calibration_seconds
@@ -2650,12 +2666,12 @@ def trimmed_head_recovery_plan(root, work, state, deadline, reason, *, now=None,
             "parent_cut_step": previous["parent_cut_step"]}
 
 
-def trimmed_early_head_plan(root, work, state, deadline, reason, *, now=None):
+def trimmed_early_head_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
     """Use fast head recovery from the earlier checkpoint pair that still matched loss."""
     now = time.time() if now is None else now
     if (reason != "Classifier-only recovery failed: matched holdout" or deadline is None
             or deadline - now < SWITCHED_CE_TAIL_SECONDS + CHECKPOINT_GRACE_SECONDS
-            or (work / TRIMMED_EARLY_HEAD_RESULT).is_file() or (work / "accepted.json").is_file()):
+            or ((work / TRIMMED_EARLY_HEAD_RESULT).is_file() and not allow_completed) or (work / "accepted.json").is_file()):
         return None
     failure, last = read(work / TRIMMED_HEAD_RESULT), read(work / TRIMMED_HEAD_PLAN)
     if (failure["source"], failure["reason"]) != (state["checkpoint"], reason):
@@ -2771,6 +2787,58 @@ def run_trimmed_recovery_pair(root, work, state, settings, compute, cycle_clock,
                                    calibration_source=base["anchor_checkpoint"], saved_reference=True, extension_from=plan["parent_cut_step"])
 
 
+def row_capped_split_plan(root, work, state, deadline, reason, *, now=None):
+    now = time.time() if now is None else now
+    if (reason not in {"Early classifier-only recovery failed: matched holdout",
+                       "Early classifier-only recovery failed: absolute recovery or net count"}
+            or deadline is None or deadline - now < ROW_CAPPED_SPLIT_SECONDS + CHECKPOINT_GRACE_SECONDS
+            or (work / ROW_CAPPED_SPLIT_RESULT).is_file() or (work / "accepted.json").is_file()):
+        return None
+    failure, last = read(work / TRIMMED_EARLY_HEAD_RESULT), read(work / TRIMMED_EARLY_HEAD_PLAN)
+    if (failure["source"], failure["reason"]) != (state["checkpoint"], reason):
+        return None
+    early = trimmed_early_head_plan(root, work, state, deadline, last["failed_match"],
+                                    now=last["admitted_at"], allow_completed=True)
+    if early is None or any(last[key] != value for key, value in early.items()):
+        return None
+    trimmed = read(work / TRIMMED_CE_SPLIT_PLAN)
+    return {**trimmed, "row_cut_fraction": .005, "failed_head": reason}
+
+
+def run_row_capped_split(root, work, state, settings, compute, cycle_clock, request):
+    result = work / ROW_CAPPED_SPLIT_RESULT
+    if result.is_file():
+        raise QualityStop(read(result)["reason"])
+    if row_capped_split_plan(root, work, state, compute.deadline, request["failed_head"]) != request:
+        raise QualityStop("Row-capped split no longer matches the verified checkpoint and recovery evidence")
+    anchor = {**state, "checkpoint": request["anchor_checkpoint"], "step": request["anchor_step"]}
+    recipe = {**settings, "cut_cadence": request["cut_cadence"], "defrost_ratio": request["defrost_ratio"],
+              "recovery_profile": "early", "bounded_label_smoothing": request["bounded_label_smoothing"],
+              "recovery_smoothing_switch": request["recovery_smoothing_switch"], "row_cut_fraction": request["row_cut_fraction"],
+              "recovery_ceiling_updates": request["control_end"] - anchor["step"]}
+    schedule, suffix = control_schedule(recipe, anchor["step"])
+    controls = read(work / f"bounded_controls{suffix}.json")
+    if ((verified_control_end(controls, anchor, schedule) or 0) < request["control_end"]
+            or not any(row["checkpoint"] == request["reference_checkpoint"] for row in controls)):
+        raise QualityStop("Row-capped split lacks its verified no-cut control")
+    pruning_config = Path(state["checkpoint"]).parents[1] / "config.json"
+    directory = work / "bounded_row_capped_split_curvature"
+    try:
+        arm, rate = run_full_split_trial(root, work, anchor, recipe, compute, request, directory, ROW_CAPPED_SPLIT_SECONDS,
+                                        pruning_config=pruning_config, existing_only=True)
+        if (arm["net"] != request["minimum_net"]
+                or not retains_cut_dose(arm["cuts"], request["dose"]["target"], request["cut_cadence"], 1.)):
+            raise QualityStop("Row-capped split did not deliver the full planned cuts and returns")
+    except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+            raise
+        message = f"Row-capped split failed: {exc}"
+        record(result, {"source": state["checkpoint"], "reason": message})
+        raise QualityStop(message) from exc
+    return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock, request, arm, rate,
+                                   calibration_source=anchor["checkpoint"], saved_reference=True)
+
+
 def run_post_stop_split(root, work, state, settings, compute, cycle_clock, request):
     blocker = work / "bounded_blocker.json"
     if request.get("before_reduction"):
@@ -2784,6 +2852,9 @@ def run_post_stop_split(root, work, state, settings, compute, cycle_clock, reque
     if (request["source"], request["cycle"], request["deadline"], request["original_stop"]) != (
             state["checkpoint"], state["cycle"] + 1, compute.deadline, original_stop):
         raise ValueError("Terminal split request differs from the accepted cursor or stopped comparison")
+    row_split = work / ROW_CAPPED_SPLIT_PLAN
+    if row_split.is_file():
+        return run_row_capped_split(root, work, state, settings, compute, cycle_clock, read(row_split))
     early_head = work / TRIMMED_EARLY_HEAD_PLAN
     if early_head.is_file():
         return run_trimmed_recovery_pair(root, work, state, settings, compute, cycle_clock, read(early_head), variant="early_head")
@@ -2925,6 +2996,8 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
         policy["recovery_smoothing_switch"] = settings["recovery_smoothing_switch"]
     if arm.get("bounded_cut", {}).get("budget_carry"):
         policy.update(budget_carry=True, budget_carry_changed_cycle=cycle)
+    if row_cap := arm.get("bounded_cut", {}).get("row_cut_fraction"):
+        policy["row_cut_fraction"] = row_cap
     if "bounded_grad_clip" in settings:
         policy["gradient_cap"] = settings["bounded_grad_clip"]
     entire_cycle = work / "compute_start.json"
@@ -2942,6 +3015,8 @@ def run_cycle(root, work, state, settings, compute):
         settings = {**settings, "bounded_label_smoothing": state["deadline_policy"]["bounded_label_smoothing"]}
     if "recovery_smoothing_switch" in state.get("deadline_policy", {}):
         settings = {**settings, "recovery_smoothing_switch": state["deadline_policy"]["recovery_smoothing_switch"]}
+    if "row_cut_fraction" in state.get("deadline_policy", {}):
+        settings = {**settings, "row_cut_fraction": state["deadline_policy"]["row_cut_fraction"]}
     settings = cutting_settings_from_fixed_recovery(state, settings)
     if compute is None or compute.deadline is None or settings.get("mode") != "moving" or not settings.get("recovery_profile"):
         raise ValueError("Bounded pruning needs metered moving-mask recovery with a calendar deadline")
@@ -3058,6 +3133,8 @@ def run_cycle(root, work, state, settings, compute):
                         shared = {"pack": str(block_dir / "calibration.pt"), "risk_cap": dose["risk_cap"],
                                   "loaded_calibration": True}
                     else:
+                        if method == "curvature" and "row_cut_fraction" in recipe:
+                            options["row_cut_fraction"] = recipe["row_cut_fraction"]
                         shared = prepare_pack(root, block_dir, state["checkpoint"], dose, compute, time_left,
                                               block=True, **options, **pack_options)
                 else:
@@ -3593,6 +3670,8 @@ def run_cycle(root, work, state, settings, compute):
         policy.update(failures=[], wins=1, cut_cadence_changed_cycle=state["cycle"] + 1)
     if chosen["budget_carry"]:
         policy["budget_carry"] = True
+    if row_cap := chosen.get("bounded_cut", {}).get("row_cut_fraction"):
+        policy["row_cut_fraction"] = row_cap
     if "budget_carry_changed_cycle" in previous:
         policy["budget_carry_changed_cycle"] = previous["budget_carry_changed_cycle"]
     if chosen["budget_carry"] != previous.get("budget_carry", False):
