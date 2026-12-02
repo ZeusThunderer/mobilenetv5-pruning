@@ -280,7 +280,8 @@ def hourly_pace(rows, now, total, deadline):
     before = next((r for r in reversed(rows) if r["accepted_at"] <= now - 3600), None)
     required = max(0, current["live_weights"] - total // 20) * 3600 / max(1, deadline - now)
     net = before["live_weights"] - current["live_weights"] if before else None
-    return {"at": now, "net": net, "required": required, "stalled": net is not None and net < .1 * required,
+    return {"at": now, "net": net, "required": required, "remaining_seconds": max(0., deadline - now),
+            "stalled": net is not None and net < .1 * required,
             "on_pace": net is not None and net >= required, "live_weights": current["live_weights"]}
 
 
@@ -557,7 +558,7 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
     cadence = previous.get("cut_cadence", CADENCE)
     defrost_ratio = previous.get("defrost_ratio", DEFROST)
     if not pace["on_pace"] and method == previous["active"] == "curvature":
-        longer = longer_matched_cadence(root, state, pace["required"])
+        longer = longer_matched_cadence(root, state, pace["required"], remaining_seconds=pace.get("remaining_seconds", 0.))
         if longer is not None:
             return longer
         split_defrost = matched_split_lower_defrost(
@@ -733,7 +734,7 @@ def staged_defrost_rate(state, ratio, required, observed_rate, projected_rate):
     return {"minimum_arm_rate": minimum_rate, "following_defrost_ratio": following}
 
 
-def longer_matched_cadence(root, state, required):
+def longer_matched_cadence(root, state, required, *, remaining_seconds=0.):
     """Size a same-dose cadence trial from the measured paired recovery and wall time."""
     policy = state["deadline_policy"]
     cadence, ratio = policy.get("cut_cadence"), policy.get("defrost_ratio")
@@ -753,8 +754,11 @@ def longer_matched_cadence(root, state, required):
     rate = split.get("candidate_rate", 0.)
     dose, measured = policy["dose"], policy.get("measured") or {}
     target, net = dose["target"], state["net_removed"]
-    if (not 0 < rate < 1.10 * required or measured.get("cuts") != cadence or measured.get("min_count") != target
-            or net != cadence * (target - round(ratio * target))):
+    nominal_net = cadence * (target - round(ratio * target))
+    crop = policy.get("bounded_train_img_size") is not None
+    observed_fraction = .98 if crop else 1.
+    if (not 0 < rate < 1.10 * required or measured.get("cuts") != cadence
+            or not math.ceil(observed_fraction * nominal_net) <= net <= nominal_net):
         return None
     cycle, end = state["cycle"], state["step"]
     run = split.get("run", "")
@@ -768,10 +772,10 @@ def longer_matched_cadence(root, state, required):
     previous, pair = read(previous_path), read(pair_path)
     anchor = previous["step"]
     baseline_updates = end - anchor
-    compact = baseline_updates != 1750
+    compact = crop or baseline_updates != 1750
     verified_risk = (split.get("calibrated_risk_cap") == dose["risk_cap"]
                      or risk_backfill_valid(dose["risk_cap"], policy.get("risk_backfill_caps")))
-    if compact and (not verified_risk or not 2000 <= baseline_updates <= 3250):
+    if compact and (not verified_risk or not (1750 if crop else 2000) <= baseline_updates <= 3250):
         return None
     if ((pair.get("source"), pair.get("checkpoint"), pair.get("passed"))
             != (previous["checkpoint"], state["checkpoint"], True)
@@ -793,7 +797,9 @@ def longer_matched_cadence(root, state, required):
     events = [row for _, row in complete_metric_lines(metrics.read_bytes())]
     cuts = [row for row in events if row["kind"] == "prune"]
     if ([row["step"] for row in cuts] != list(range(anchor, anchor + cadence * interval, interval))
-            or not retains_cut_dose(cuts, target, cadence, 1.)
+            or not retains_cut_dose(cuts, target, cadence, observed_fraction)
+            or cuts[0]["pos_n"] != target or min(row["pos_n"] for row in cuts) != measured.get("min_count")
+            or sum(row["pos_n"] - round(ratio * row["pos_n"]) for row in cuts) != net
             or any(not 0 < row.get("sec", 0.) < math.inf for row in cuts[1:])):
         return None
     holdouts = {row["step"]: row for row in events if row["kind"] == "holdout"}
@@ -804,6 +810,11 @@ def longer_matched_cadence(root, state, required):
         return None
     choices = COMPACT_PLAIN_CE_CADENCES if compact else (LONG_PLAIN_CE_CADENCE,)
     minimum_rate = max(required, 1.10 * rate)
+    comparison_seconds = 4700 if compact else MATCHED_SPLIT_DEFROST_SECONDS
+    bridge_rate = 1.15 * rate
+    # Charge the full comparison with no credit for its candidate removals.
+    bridge_pays_back = crop and bridge_rate * (remaining_seconds - comparison_seconds) > rate * remaining_seconds
+    best_rate, best = 0., None
     for longer in choices:
         new_interval, new_return, _ = BOUNDED_SCHEDULE[longer]
         final_return = (longer - 1) * new_interval + new_return
@@ -821,13 +832,16 @@ def longer_matched_cadence(root, state, required):
         extra = (longer - cadence) * (max(row["sec"] for row in cuts[1:]) + 4.)
         projected_seconds = 3600 * net / rate + extra + extra_windows * max(intervals)
         projected_net = longer * (target - round(ratio * target))
-        if projected_net * 3600 < (1.03 if compact else 1.05) * minimum_rate * projected_seconds:
-            continue
-        return dose, {"cut_cadence": longer, "same_dose_cadence": True, "minimum_net": (98 * projected_net + 99) // 100,
-                      "minimum_arm_rate": minimum_rate, "reference_cycles": [cycle],
-                      "projected_seconds": projected_seconds, "gross_fraction": .98 if compact else 1.,
-                      "comparison_seconds": 4700 if compact else MATCHED_SPLIT_DEFROST_SECONDS, **retimed}
-    return None
+        projected_rate = 3600 * (net * longer / cadence) / projected_seconds
+        margin = 1.03 if compact else 1.05
+        trial = {"cut_cadence": longer, "same_dose_cadence": True, "minimum_net": (98 * projected_net + 99) // 100,
+                 "reference_cycles": [cycle], "projected_seconds": projected_seconds, "gross_fraction": .98 if compact else 1.,
+                 "comparison_seconds": comparison_seconds, **retimed}
+        if projected_rate >= margin * minimum_rate:
+            return dose, {**trial, "minimum_arm_rate": minimum_rate}
+        if bridge_pays_back and projected_rate >= margin * bridge_rate and projected_rate > best_rate:
+            best_rate, best = projected_rate, {**trial, "minimum_arm_rate": bridge_rate, "projected_rate": projected_rate}
+    return (dose, best) if best is not None else None
 
 
 def matched_split_lower_defrost(state, required, switched_cut_seconds=None, *, calibration_seconds=0.):
@@ -4956,12 +4970,16 @@ def training_crop_staged_plan(root, work, state, settings, deadline):
         return None
     rows = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes())]
     cuts = [row for row in rows if row["kind"] == "prune"]
-    offset = 2 * RECOVERY_INTERVAL
-    expected = list(range(anchor, anchor + offset, BOUNDED_SCHEDULE[cadence][0]))
-    opening = [row for row in cuts if row["step"] < anchor + offset]
-    if ([row["step"] for row in opening] != expected or opening[0].get("first_mask_sha256") != digest
-            or any(row["pos_n"] != dose["target"] for row in opening)
-            or not any(row["step"] == anchor + offset and row["kind"] == "holdout" for row in rows)):
+    if not cuts or (cuts[0].get("first_mask_sha256"), cuts[0]["pos_n"]) != (digest, dose["target"]):
+        return None
+    holdout_steps = {row["step"] for row in rows if row["kind"] == "holdout"}
+    for offset in (2 * RECOVERY_INTERVAL, RECOVERY_INTERVAL):
+        expected = list(range(anchor, anchor + offset, BOUNDED_SCHEDULE[cadence][0]))
+        opening = [row for row in cuts if row["step"] < anchor + offset]
+        if (anchor + offset in holdout_steps and [row["step"] for row in opening] == expected
+                and retains_cut_dose(opening, dose["target"], len(expected), .99)):
+            break
+    else:
         return None
     seconds = measured_pack_setup_seconds(directory, source, digest)
     if not 0 < seconds < CONTINUOUS_CE_SECONDS or not pack.is_file():

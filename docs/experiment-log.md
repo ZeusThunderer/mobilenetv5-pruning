@@ -938,11 +938,19 @@ the ceiling stays at its observed count in that projection.
 The 0.050 trial applied the first full 131,000-weight cut with 0.014693 signed
 spend. Its first 224-pixel holdout measured 83.67% top-1 and 0.625903 plain CE.
 A contingent comparison reuses that verified opening pack if the 160-pixel
-trial fails after delivering the first eight cuts. It switches training to 224
-pixels after 500 updates, in the same process, before the late shortfalls observed
-with the smaller crop. Candidate and fixed-mask control switch at the same
+trial fails after delivering at least 99% of the scheduled cuts at its 250-
+or 500-update check. It switches training to 224 pixels at the latest
+qualifying check, in the same process. Candidate and fixed-mask control switch at the same
 absolute update. The data stream, optimizer and holdout checks continue through
 the switch. This comparison still needs a GPU result.
+
+A paired, faster-crop acceptance that retains at least 98% of its scheduled
+removals can now open a longer cadence trial. The controller projects the
+longer cadence using the observed net removals per slot. If none of the
+cadences is projected to reach the deadline rate immediately, it can compare
+the fastest projected option with the incumbent. This requires at least a
+15% measured rate improvement and enough remaining calendar time to recover
+the full comparison cost even if the comparison removes zero weights.
 
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 

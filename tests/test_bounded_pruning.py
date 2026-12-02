@@ -1249,12 +1249,13 @@ def test_score_panel_retry_preserves_first_mask_and_requires_a_realized_shortfal
     assert policy.score_panel_plan(tmp_path, work, state, settings, deadline, observed_cuts=2) is None
 
 
-@pytest.mark.parametrize(("steps", "seconds", "expected_cadence", "required", "smoothing"),
-                         [(1750, 1300., 20, 4_050_000, 0.), (1750, 1300., 20, 4_050_000, .1), (3250, 2016., 34, 4_200_000, 0.),
-                          (3250, 2016., 34, 4_200_000, .1), (3250, 2016., 36, 4_500_000, .1),
-                          (3250, 2016., 37, 4_570_000, .1)])
+@pytest.mark.parametrize(("steps", "seconds", "expected_cadence", "required", "smoothing", "shortfall"),
+                         [(1750, 1300., 20, 4_050_000, 0., 0), (1750, 1300., 20, 4_050_000, .1, 0),
+                          (3250, 2016., 34, 4_200_000, 0., 0), (3250, 2016., 34, 4_200_000, .1, 0),
+                          (3250, 2016., 36, 4_500_000, .1, 0), (3250, 2016., 37, 4_570_000, .1, 0),
+                          (3250, 2016., 36, 6_500_000, 0., 17000)])
 def test_longer_cadence_uses_a_matched_recovery_at_the_existing_dose(
-    policy, tmp_path, steps, seconds, expected_cadence, required, smoothing,
+    policy, tmp_path, steps, seconds, expected_cadence, required, smoothing, shortfall,
 ):
     work = tmp_path / "cycle_381"
     work.mkdir()
@@ -1286,24 +1287,37 @@ def test_longer_cadence_uses_a_matched_recovery_at_the_existing_dose(
     policy.record(tmp_path / "cycle_380/accepted.json", {"checkpoint": "parent", "step": anchor})
     policy.record(work / f"{run}_pair.json", pair)
     rows = [{"kind": "prune", "step": anchor + i * 64, "pos_n": 131000, "sec": 11.} for i in range(15)]
+    remaining = 71000 if shortfall else 0
+    if shortfall:
+        rows[-1]["pos_n"] -= shortfall
+        previous = saved["deadline_policy"]
+        previous["bounded_train_img_size"] = pair["control_schedule"]["train_img_size"] = 160
+        previous["measured"]["min_count"] = rows[-1]["pos_n"]
+        saved["net_removed"] -= shortfall - round(.3 * shortfall)
+        previous["post_stop_split"]["candidate_rate"] = 3600. * saved["net_removed"] / seconds
+        policy.record(work / f"{run}_pair.json", pair)
     minimum_top1 = .839 if steps == 1750 else .8353
     rows += [{"kind": "holdout", "step": r["step"], "t": 1000 + i * 110, "loss": .628, "top1": minimum_top1}
              for i, r in enumerate(pair["window"])]
     (run_dir / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
-    chosen, trial = policy.longer_matched_cadence(tmp_path, saved, required)
+    chosen, trial = policy.longer_matched_cadence(tmp_path, saved, required, remaining_seconds=remaining)
     assert chosen == dose and trial["cut_cadence"] == expected_cadence
     assert trial["minimum_net"] == (98 * expected_cadence * 91700 + 99) // 100
-    assert trial["minimum_arm_rate"] >= required
+    if shortfall:
+        assert trial["minimum_arm_rate"] == pytest.approx(1.15 * previous["post_stop_split"]["candidate_rate"])
+        assert policy.longer_matched_cadence(tmp_path, saved, required, remaining_seconds=20000) is None
+    else:
+        assert trial["minimum_arm_rate"] >= required
     interval, return_offset, _ = policy.BOUNDED_SCHEDULE[expected_cadence]
     final_return = (expected_cadence - 1) * interval + return_offset
     assert trial.get("recovery_smoothing_switch") == ({"offset": final_return + 1, "value": 0.} if smoothing else None)
     below_floor = [{**row, "top1": .8349} if row["kind"] == "holdout" else row for row in rows]
     (run_dir / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in below_floor))
-    assert policy.longer_matched_cadence(tmp_path, saved, required) is None
+    assert policy.longer_matched_cadence(tmp_path, saved, required, remaining_seconds=remaining) is None
     (run_dir / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
     pair["window"][-1]["ce_gap"] = .0051
     policy.record(work / f"{run}_pair.json", pair)
-    assert policy.longer_matched_cadence(tmp_path, saved, required) is None
+    assert policy.longer_matched_cadence(tmp_path, saved, required, remaining_seconds=remaining) is None
 
 
 def test_signed_allocation_uses_original_risk_when_verified_above_the_late_signed_minima(policy, tmp_path, monkeypatch):
@@ -1744,16 +1758,22 @@ def test_staged_crop_reuses_a_verified_opening_after_the_ceiling_arm_stops(polic
                                        "prune": {"bounded_digest": digest}, "train": {}})
     cuts = [{"kind": "prune", "step": step, "pos_n": dose["target"]} for step in range(anchor, anchor + 500, 64)]
     cuts[0]["first_mask_sha256"] = digest
-    holdout = {"kind": "holdout", "step": anchor + 500}
+    holdouts = [{"kind": "holdout", "step": anchor + step} for step in (250, 500)]
     log = run / "metrics.jsonl"
-    log.write_text("".join(json.dumps(row) + "\n" for row in [*cuts, holdout]))
+    log.write_text("".join(json.dumps(row) + "\n" for row in [*cuts, *holdouts]))
     deadline = time.time() + 36000
     plan = policy.training_crop_staged_plan(root, work, state, {}, deadline)
     assert plan["recovery_full_resolution_offset"] == 500
     assert plan["pool_tier"] == {"pack": str(pack)} and plan["calibration_seconds"] == 121
     assert plan["dose"] == dose and plan["train_img_size"] == 160
-    cuts[-1]["pos_n"] -= 1
-    log.write_text("".join(json.dumps(row) + "\n" for row in [*cuts, holdout]))
+    cuts[-1]["pos_n"] -= 725
+    log.write_text("".join(json.dumps(row) + "\n" for row in [*cuts, *holdouts]))
+    assert policy.training_crop_staged_plan(root, work, state, {}, deadline) == plan
+    cuts[-1]["pos_n"] -= 11000
+    log.write_text("".join(json.dumps(row) + "\n" for row in [*cuts, *holdouts]))
+    assert policy.training_crop_staged_plan(root, work, state, {}, deadline)["recovery_full_resolution_offset"] == 250
+    cuts[2]["pos_n"] -= 7000
+    log.write_text("".join(json.dumps(row) + "\n" for row in [*cuts, *holdouts]))
     assert policy.training_crop_staged_plan(root, work, state, {}, deadline) is None
 
 
