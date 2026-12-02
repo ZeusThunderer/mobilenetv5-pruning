@@ -1114,6 +1114,42 @@ def test_row_affine_recovery_uses_the_complete_full_dose_and_the_matching_contro
     assert policy.row_affine_recovery_plan(root, work, state, deadline, reason, now=now) is None
 
 
+def test_full_model_recovery_keeps_the_verified_mask_and_joins_the_control_clock(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_380"
+    phase = work / "bounded_row_maximum_panel_split_curvature"
+    phase.mkdir(parents=True)
+    state = {"cycle": 379, "checkpoint": "accepted"}
+    reason = "Maximum training panel agreement failed: matched holdout"
+    run = root / "fast_c380_deadline_bounded_row_maximum_panel_split_curvature"
+    control = root / "control/ckpt/step_01007750"
+    base = {"cycle": 380, "anchor_checkpoint": "anchor", "anchor_step": 1005250, "control_end": 1007500,
+            "reference_checkpoint": str(control), "minimum_net": 1375500, "failed_training_panel": "panel screen",
+            "bounded_label_smoothing": .1, "recovery_smoothing_switch": {"offset": 1000, "value": 0.}}
+    policy.record(work / policy.ROW_MAXIMUM_PANEL_PLAN, base)
+    policy.record(work / policy.ROW_MAXIMUM_PANEL_RESULT, {"source": "accepted", "reason": reason})
+    policy.record(work / "bounded_settings.json", {"extension_lr": 7.5e-6})
+    policy.record(work / "bounded_controls.json", [{"end": 1007750, "checkpoint": str(control)}])
+    policy.record(phase / "arm.json", {"step": 1007000})
+    monkeypatch.setattr(policy, "row_maximum_panel_plan", lambda *a, **k: base)
+    monkeypatch.setattr(policy, "verified_row_split_net", lambda *a, **k: True)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda run, step: run / "ckpt" / f"step_{step:08d}")
+    monkeypatch.setattr(policy, "control_schedule", lambda *a: ({}, ""))
+    monkeypatch.setattr(policy, "verified_control_end", lambda *a: 1007750)
+    reference = {s: {"loss": .620, "top1": .836} for s in (1006500, 1006750, 1007000)}
+    candidate = {s: {"loss": .627, "top1": .835} for s in reference}
+    monkeypatch.setattr(policy, "holdout", lambda folder: candidate if folder == run else reference)
+    deadline = time.time() + 3600
+    plan = policy.row_full_recovery_plan(root, work, state, deadline, reason)
+    assert plan["candidate"] == str(run / "ckpt/step_01007000")
+    assert (plan["control"], plan["start"], plan["control_start"], plan["end"]) == (
+        str(control), 1007000, 1007750, 1008500,
+    )
+    assert (plan["learning_rate"], plan["bridge_lr"], plan["minimum_net"]) == (3e-5, 7.5e-6, 1375500)
+    candidate[1007000]["loss"] = .66
+    assert policy.row_full_recovery_plan(root, work, state, deadline, reason) is None
+
+
 def test_strength_preflight_requires_a_distinct_selection_from_equivalent_fresh_packs(policy, tmp_path):
     original, candidate = tmp_path / "ordinary.pt", tmp_path / "strength.pt"
     base = {"source": "parent", "target": 2, "budget": .008, "block": True, "curvature": True,

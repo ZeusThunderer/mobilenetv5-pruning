@@ -436,6 +436,7 @@ def ensure_training(
     gate: RecoveryGate | None = None,
     recovery_prefix: dict | None = None,
     step_lr: tuple[int, float] | None = None,
+    fixed_mask_lr_rise: tuple[int, float] | None = None,
     checkpoint_offset: int | None = None,
     moving_cadence: int = 4,
     moving_defrost_ratio: float | None = None,
@@ -553,6 +554,15 @@ def ensure_training(
             "optim.schedule": "step_recovery", "optim.recovery_switch_step": step_lr[0],
             "optim.recovery_lr": step_lr[1],
         })
+    if fixed_mask_lr_rise is not None:
+        switch, raised_lr = fixed_mask_lr_rise
+        if (selection is not None or moving_budget is not None or attenuation or head_only or head_only_after is not None
+                or step_lr is not None or recovery_schedule is not None or lr is None
+                or type(switch) is not int or not end - steps < switch < end
+                or type(raised_lr) not in (int, float) or not 0 < lr < raised_lr < math.inf):
+            raise ValueError("An LR rise requires an exclusive fixed-mask full-model recovery schedule")
+        options.update({"optim.schedule": "fixed_mask_recovery", "optim.recovery_switch_step": switch,
+                        "optim.recovery_lr": raised_lr})
     if checkpoint_offset is not None:
         if not 0 < checkpoint_offset < steps or checkpoint_offset % RECOVERY_INTERVAL:
             raise ValueError("Saved prefix must be a scheduled evaluation before the end")

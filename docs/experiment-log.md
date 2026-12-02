@@ -602,6 +602,15 @@ floor of 1e-8 and excluded the stem. The loaded receipt binds the effective reci
 and still matches the parent's training-data, model and augmentation settings. Its
 live speed and quality benefit with this override are unmeasured.
 
+The exact two-panel selector raised agreement from 75,915 to 92,107 of 131,000
+weights at the same first-cut signed ceiling. Cycle 380 applied all 15 cut targets,
+spending 0.116631479 against the cumulative limit of 0.127252955. A bounded fallback
+is available if the complete mask narrowly misses holdout qualification. It aligns
+the candidate with the saved no-cut control, then fine-tunes both full models for
+750 updates at 3e-5 with fixed masks and plain labelled cross-entropy. Publishing
+still requires the scheduled net floor and all three absolute and paired holdouts.
+[C380 training metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c380_deadline_bounded_row_maximum_panel_split_curvature/metrics.jsonl)
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

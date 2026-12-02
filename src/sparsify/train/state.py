@@ -35,6 +35,13 @@ def lr_lambda(o):
             raise ValueError("Recovery switch requires a nonnegative step and a positive lower LR")
         return lambda step: low / o.lr if step >= switch else 1.0
 
+    if o.schedule == "fixed_mask_recovery":
+        switch = o.recovery_switch_step
+        raised = o.recovery_lr
+        if type(switch) is not int or switch < 0 or not 0 < o.lr < raised < math.inf:
+            raise ValueError("Fixed-mask recovery requires a nonnegative step and a higher finite LR")
+        return lambda step: raised / o.lr if step >= switch else 1.0
+
     if o.schedule == "linear_recovery":
         anchor = getattr(o, "recovery_start_step", None)
         duration = getattr(o, "recovery_decay_steps", None)

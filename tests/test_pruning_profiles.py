@@ -176,6 +176,20 @@ def test_campaign_reuses_passed_study_branch_and_carries_only_qualified_recipe(
     assert backfill_caps == [None, None, study.RMS_BACKFILL_CAP if fill_passed else None]
 
 
+def test_fixed_mask_lr_rise_uses_the_absolute_shared_step():
+    from sparsify.train.state import lr_lambda
+
+    options = SimpleNamespace(
+        schedule="fixed_mask_recovery", lr=7.5e-6, recovery_lr=3e-5, recovery_switch_step=1007750,
+    )
+    schedule = lr_lambda(options)
+    assert schedule(1007749) == 1.
+    assert schedule(1007750) == schedule(1008000) == 4.
+    options.schedule = "step_recovery"
+    with pytest.raises(ValueError, match="lower LR"):
+        lr_lambda(options)
+
+
 def test_lr_switch_is_anchored_to_optimizer_step_and_survives_scheduler_reload():
     options = SimpleNamespace(
         schedule="step_recovery", lr=1.5e-5, recovery_lr=7.5e-6, recovery_switch_step=1250,
