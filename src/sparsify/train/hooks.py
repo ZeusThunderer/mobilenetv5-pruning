@@ -16,6 +16,13 @@ class BoundedNetShortfall(RuntimeError):
     """The remaining scheduled cuts cannot reach the branch's net removal floor."""
 
 
+def stage_bounded_defrost(state, edits):
+    if getattr(getattr(state.cfg, "defrost", None), "repair_recent", False):
+        victims = {i: (edits[item.name]["index"], edits[item.name]["value"])
+                   for i, item in enumerate(state.prunables) if item.name in edits}
+        state.defroster.stage_recent_victims(state.step, victims)
+
+
 def prune_hook(logger, *, start=0):
     def fn(state):
         t0 = time.time()
@@ -81,6 +88,7 @@ def prune_hook(logger, *, start=0):
                 st["reconstruction_refresh_layers"] = len(layout)
             apply_edits(state, layout, edits, st, method, budget_limit=st["budget_pos"] if window else None,
                         limit_compensation=limit_compensation, project_compensation=project_compensation)
+            stage_bounded_defrost(state, edits)
             st.update(step=state.step, method=method)
             state.pruner.history.append(dict(st))
         else:
@@ -106,10 +114,11 @@ def prune_hook(logger, *, start=0):
     return fn
 
 
-def defrost_hook(logger):
+def defrost_hook(logger, *, recent_offset=None):
     def fn(state):
+        recent = {"recent_cut_step": state.step - recent_offset} if recent_offset is not None else {}
         st = state.defroster(state.halt, state.collector, state.optimizer, state.removed_since_defrost,
-                             step=state.step)
+                             step=state.step, **recent)
         state.removed_since_defrost = 0
         logger.log(state.step, "defrost", **{k: v for k, v in st.items() if k != "step"})
     return fn
@@ -313,12 +322,14 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
             hooks.append(prune)
     if state.defroster is not None:
         defrost_until = getattr(c.defrost, "until_offset", None)
+        recent_offset = c.defrost.offset if getattr(c.defrost, "repair_recent", False) else None
+        return_victims = defrost_hook(logger, recent_offset=recent_offset)
         if defrost_until is None:
-            defrost = Hook(c.defrost.every, defrost_hook(logger), c.defrost.offset, "defrost")
+            defrost = Hook(c.defrost.every, return_victims, c.defrost.offset, "defrost")
         else:
             # A staggered return belongs to a preceding prune, including on resume.
             after = max(start, first_bounded_prune - 1) if first_bounded_prune is not None else start
-            defrost = Hook(c.defrost.every, defrost_hook(logger), start + c.defrost.offset,
+            defrost = Hook(c.defrost.every, return_victims, start + c.defrost.offset,
                            "defrost", after=after, until=start + defrost_until)
         hooks.append(defrost)
     minimum = getattr(c.train, "bounded_minimum_net", None)

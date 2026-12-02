@@ -138,6 +138,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         ROW_CARRY_SPLIT_PLAN,
         ROW_COMPENSATION_SPLIT_PLAN,
         ROW_PROJECTED_SPLIT_PLAN,
+        ROW_RECENT_DEFROST_PLAN,
         ROW_REFRESH_SPLIT_PLAN,
         ROW_STRENGTH_SPLIT_PLAN,
         SWITCHED_CE_TAIL,
@@ -163,6 +164,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         row_carry_split_plan,
         row_compensation_split_plan,
         row_projected_split_plan,
+        row_recent_defrost_plan,
         row_refresh_split_plan,
         row_strength_split_plan,
         saved_split_count_miss,
@@ -207,6 +209,13 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         if recovered_anchor_reference_evidence(root, work, cursor, deadline, reason) is not None:
             return True
         if plain_ce_reference_evidence(root, work, cursor, deadline, reason) is not None:
+            return True
+        repaired = row_recent_defrost_plan(root, work, cursor, deadline, reason)
+        if repaired is not None:
+            path = work / ROW_RECENT_DEFROST_PLAN
+            if path.is_file():
+                return json.loads(path.read_text()) == repaired
+            record(path, repaired)
             return True
         projected = row_projected_split_plan(root, work, cursor, deadline, reason)
         if projected is not None:

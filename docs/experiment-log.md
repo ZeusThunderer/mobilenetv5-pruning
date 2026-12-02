@@ -502,6 +502,16 @@ matched logits, parameter gradients and post-backward RNG. Calibration and holdo
 the original forward path. GPU timings, peak memory and holdout quality still need
 qualification.
 
+The projected reconstruction trial resumed at 18:07 from the same anchor and first
+selection. Its first live update removed 131,000 weights and applied the signed limit
+to 33,481 rows, with no row reverted. The next trial can use the existing 30% return
+allowance to repair recent pruning decisions. After 33 new training updates, it restarts
+recent victims at half their original values when that change has a positive signed
+training benefit. The original Adam selector fills the remaining slots. The controller
+requires the exact scheduled return count and retains the original cut dose, signed and
+RMS budgets, and holdout gates. This method is eligible only after an observed quality
+miss with the projected trial's full saved dose. GPU qualification is pending.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

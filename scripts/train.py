@@ -24,7 +24,11 @@ from sparsify.pruning import damage
 from sparsify.pruning.exchange import FixedDensityExchange
 from sparsify.train import checkpoint
 from sparsify.train.config import load, to_dict
-from sparsify.train.hooks import BoundedNetShortfall, standard_hooks
+from sparsify.train.hooks import (
+    BoundedNetShortfall,
+    stage_bounded_defrost,
+    standard_hooks,
+)
 from sparsify.train.log import Logger
 from sparsify.train.loop import Hook, train
 from sparsify.train.recovery import RECOVERY_INTERVAL
@@ -139,6 +143,15 @@ def main() -> None:
     if type(carries_budget) is not bool or carries_budget and (
             not pack_path or cfg.prune.bounded_method != "curvature" or cfg.prune.every not in (132, 64)):
         raise ValueError("Signed budget carry requires a bounded eight- or sixteen-cut curvature branch")
+    repairs_recent = getattr(cfg.defrost, "repair_recent", False)
+    last_cut_offset = getattr(cfg.prune, "until_offset", None)
+    if type(repairs_recent) is not bool or repairs_recent and (
+            not pack_path or cfg.prune.bounded_method != "curvature" or not cfg.prune.enabled
+            or not cfg.defrost.enabled or not cfg.collector.enabled or not cfg.prune.fresh_window
+            or cfg.defrost.every != cfg.prune.every or not 0 < cfg.defrost.offset < cfg.prune.every
+            or type(last_cut_offset) is not int
+            or getattr(cfg.defrost, "until_offset", None) != last_cut_offset + cfg.defrost.offset):
+        raise ValueError("Recent-victim defrost requires one fresh return window after each bounded curvature cut")
     run_dir = Path("runs") / cfg.run
     if not a.resume and (run_dir / "metrics.jsonl").exists():
         raise ValueError(f"Run {run_dir} already exists; use --resume latest or a new run name")
@@ -189,6 +202,8 @@ def main() -> None:
                 previous = previous_config.get(section, {})
                 if any(previous.get(key) != getattr(getattr(cfg, section), key, None) for key in keys):
                     raise ValueError(f"Bounded training {section} schedule changed on resume")
+        if previous_config.get("defrost", {}).get("repair_recent", False) != repairs_recent:
+            raise ValueError("Recent-victim defrost changed on resume")
         if previous_config.get("prune", {}).get("max_rms_wdw") != getattr(cfg.prune, "max_rms_wdw", None):
             raise ValueError("Pruning RMS wdw cap changed on resume")
         if previous_config.get("prune", {}).get("rms_backfill_cap") != getattr(cfg.prune, "rms_backfill_cap", None):
@@ -282,6 +297,8 @@ def main() -> None:
     if pack_path and (not init or not cfg.prune.enabled or not cfg.prune.fresh_window or cfg.init.damage
                       or getattr(cfg.init, "selection", None) or cfg.prune.budget_neg):
         raise ValueError("Bounded cuts require an unmodified parent with fresh positive gradients")
+    if repairs_recent and not a.resume and (state.removed_since_defrost or state.defroster.pending_recent is not None):
+        raise ValueError("Recent-victim defrost requires a parent that finished its scheduled returns")
     if pack_path:
         from fast_pruning import QualityStop
 
@@ -317,6 +334,7 @@ def main() -> None:
         apply_initial(state, state.channel_pairs, pack["edits"], pack["stats"], cfg.prune.bounded_method, digest,
                       resume=bool(a.resume))
         if not a.resume:
+            stage_bounded_defrost(state, pack["edits"])
             logger.log(state.step, "prune", **pack["stats"], method=cfg.prune.bounded_method,
                        first_mask_sha256=digest, collector_source="fresh_parent_training_images")
         del pack

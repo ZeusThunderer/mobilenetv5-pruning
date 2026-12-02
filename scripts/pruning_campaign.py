@@ -661,6 +661,11 @@ def ensure_training(
             raise ValueError("Projecting compensation requires the signed survivor limit")
         if project_compensation:
             options["prune.project_compensation"] = True
+        repair_recent_defrost = bounded_cut.get("repair_recent_defrost", False)
+        if type(repair_recent_defrost) is not bool or repair_recent_defrost and bounded_cut["method"] != "curvature":
+            raise ValueError("Recent-victim defrost requires bounded curvature")
+        if repair_recent_defrost:
+            options["defrost.repair_recent"] = True
         digest = None if local_calibration else bounded_cut["sha256"]
         options.update({"prune.bounded_pack": bounded_cut["pack"], "prune.bounded_digest": digest,
                         "prune.bounded_method": bounded_cut["method"], "prune.bounded_risk_cap": bounded_cut["risk_cap"],
@@ -723,6 +728,7 @@ def ensure_training(
                 "prune.refresh_reconstruction": None,
                 "prune.limit_compensation": None,
                 "prune.project_compensation": None,
+                "defrost.repair_recent": None,
                 "optim.clip_grad_before_collect": False,
                 **options,
             },

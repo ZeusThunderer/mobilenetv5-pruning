@@ -974,6 +974,10 @@ def test_full_split_can_keep_a_faster_full_dose_below_deadline_pace(policy, tmp_
     result, rate = policy.run_full_split_trial(*args, **options, retain_faster_full_dose=True)
     assert result is arm and rate == pytest.approx(1375500 * 3600 / 1550)
     assert matches == [arm]
+    arm["net"] += 1
+    result, rate = policy.run_full_split_trial(*args, **options, retain_faster_full_dose=True)
+    assert result is arm and rate == pytest.approx(1375501 * 3600 / 1550)
+    arm["net"] -= 1
     monkeypatch.setattr(policy, "qualify", lambda *a, **k: False)
     with pytest.raises(policy.QualityStop, match="matched holdout"):
         policy.run_full_split_trial(*args, **options, retain_faster_full_dose=True)
@@ -1115,9 +1119,28 @@ def test_limited_compensation_retry_preserves_the_full_dose_and_reference(policy
     limited_stop = "Signed-limited reconstruction failed: matched holdout"
     policy.record(tmp_path / policy.ROW_COMPENSATION_SPLIT_PLAN, limited)
     policy.record(tmp_path / policy.ROW_COMPENSATION_SPLIT_RESULT, {"source": "accepted", "reason": limited_stop})
-    assert policy.row_projected_split_plan(tmp_path, tmp_path, state, 100., limited_stop) == {
+    projected = policy.row_projected_split_plan(tmp_path, tmp_path, state, 100., limited_stop)
+    assert projected == {
         **limited, "project_compensation": True, "failed_compensation": limited_stop,
     }
+    projected_stop = "Projected reconstruction failed: matched holdout"
+    policy.record(tmp_path / policy.ROW_PROJECTED_SPLIT_PLAN, projected)
+    policy.record(tmp_path / policy.ROW_PROJECTED_SPLIT_RESULT, {"source": "accepted", "reason": projected_stop})
+    assert policy.row_recent_defrost_plan(tmp_path, tmp_path, state, 100., "Projected reconstruction failed: throughput") is None
+    assert policy.row_recent_defrost_plan(tmp_path, tmp_path, state, 100., projected_stop) == {
+        **projected, "repair_recent_defrost": True, "failed_projection": projected_stop,
+    }
+
+
+def test_recent_return_receipt_proves_one_fresh_window_and_the_exact_return_count(policy):
+    deadline = importlib.import_module("pruning_deadline")
+    cuts = [{"step": 100, "pos_n": 10}, {"step": 164, "pos_n": 10}]
+    valid = {"step": 133, "restored": 3, "target": 3, "recent_cut_step": 100, "recent_gradient_steps": 33,
+             "recent_restarted": 2, "recent_signed_benefit": .001}
+    assert deadline.recent_defrost_matches([valid], cuts, .3, 33)
+    for fields in ({"recent_cut_step": 99}, {"recent_gradient_steps": 31}, {"restored": 2}, {"recent_restarted": 4},
+                   {"recent_signed_benefit": float("nan")}, {"recent_signed_benefit": 0.0}):
+        assert not deadline.recent_defrost_matches([{**valid, **fields}], cuts, .3, 33)
 
 
 def test_full_dose_retry_distinguishes_trainable_zeros_from_missing_cuts(policy, tmp_path, monkeypatch):

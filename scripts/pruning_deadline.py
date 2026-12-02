@@ -224,6 +224,21 @@ def carried_cuts_fit_budget(cuts, budget, target, risk_cap, *, carry_multiplier=
     return True
 
 
+def recent_defrost_matches(returns, cuts, ratio, return_offset):
+    if len(returns) > len(cuts):
+        return False
+    for row, cut in zip(returns, cuts[:len(returns)], strict=True):
+        restored, recent, benefit = (row.get(key) for key in ("restored", "recent_restarted", "recent_signed_benefit"))
+        target = round(cut["pos_n"] * ratio)
+        if (row.get("recent_cut_step") != cut["step"] or row.get("target") != target
+                or row.get("recent_gradient_steps") != return_offset
+                or type(restored) is not int or restored != target or type(recent) is not int or not 0 <= recent <= restored
+                or type(benefit) not in (int, float) or not math.isfinite(benefit) or benefit < 0
+                or (recent == 0) != (benefit == 0)):
+            return False
+    return True
+
+
 def cut_arm(root, work, state, settings, compute, label, mode, budget, target, ratio=0., *, bounded_cut=None, timeout=None):
     directory = work / label
     directory.mkdir(exist_ok=True)
@@ -304,6 +319,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
               "next_budget": next_budget(budget, cuts) if passed and mode != "legacy" else budget}
     if bounded_cut:
         carry = bounded_cut.get("budget_carry", False)
+        repair_recent = bounded_cut.get("repair_recent_defrost", False)
         fields = ("pos_limit", "pos_available", "pos_target", "pos_min_target_spend", "pos_min_half_spend", "budget_pos",
                   "collector_steps", "neg_n", "pos_carry_min_spend", "pos_carry_multiplier", "row_cut_fraction",
                   "row_cut_base_shortfall", "emphasize_signed_strength", "reconstruction_refresh_layers",
@@ -335,12 +351,12 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                 projected_rows = row.get("compensation_projected_rows")
                 if bounded_cut.get("project_compensation") and (type(projected_rows) is not int or not 0 <= projected_rows <= limited):
                     raise ValueError("Bounded candidate did not verify its projected survivor rows")
-        if cuts and (passed or cadence != CADENCE or bounded_cut.get("loaded_calibration") or carry or lower_defrost) and (
+        if cuts and (passed or cadence != CADENCE or bounded_cut.get("loaded_calibration") or carry or lower_defrost or repair_recent) and (
             cuts[0].get("first_mask_sha256") != identity["bounded_cut"]["sha256"]
             or any(row.get("method") != mode for row in cuts)
         ):
             raise ValueError("Bounded candidate cuts differ from the frozen calibration")
-        if cadence != CADENCE or carry or lower_defrost:
+        if cadence != CADENCE or carry or lower_defrost or repair_recent:
             interval, return_offset, _ = BOUNDED_SCHEDULE[cadence]
             cut_steps = list(range(anchor, anchor + cadence * interval, interval))
             returns = [row for row in events if row["kind"] == "defrost"]
@@ -356,6 +372,11 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                            for row, cut in zip(returns, cuts[:len(returns)], strict=True))):
                 variant = "lower defrost" if lower_defrost else "signed budget carry" if carry else "split cadence"
                 raise ValueError(f"Bounded candidate did not exercise the frozen {variant}")
+            if repair_recent:
+                if (not recent_defrost_matches(returns, cuts, defrost_ratio, return_offset)
+                        or passed and not any(row["recent_restarted"] > 0 for row in returns)):
+                    raise ValueError("Bounded candidate did not exercise the frozen recent-victim returns")
+                result["defrosts"] = returns
         result["finished_at"] = (chosen / "meta.json").stat().st_mtime if passed else time.time()
         if "recovery_profile" in settings:
             result["recovery_profile"] = settings["recovery_profile"]

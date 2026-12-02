@@ -132,6 +132,8 @@ ROW_COMPENSATION_SPLIT_PLAN = "bounded_row_compensation_split.json"
 ROW_COMPENSATION_SPLIT_RESULT = "bounded_row_compensation_split_result.json"
 ROW_PROJECTED_SPLIT_PLAN = "bounded_row_projected_split.json"
 ROW_PROJECTED_SPLIT_RESULT = "bounded_row_projected_split_result.json"
+ROW_RECENT_DEFROST_PLAN = "bounded_row_recent_defrost_split.json"
+ROW_RECENT_DEFROST_RESULT = "bounded_row_recent_defrost_split_result.json"
 ROW_CAPPED_NET_FAILURE = "Row-capped split failed: Bounded cut cannot reach its frozen net minimum"
 ROW_ADAPTIVE_NET_FAILURE = "Adaptive row-capped split failed: Bounded cut cannot reach its frozen net minimum"
 ROW_AFFINE_RECOVERY_PLAN = "bounded_row_affine_recovery.json"
@@ -361,6 +363,7 @@ def routine_cycles(rows, state):
             and r["deadline_policy"].get("refresh_reconstruction", False) == policy.get("refresh_reconstruction", False)
             and r["deadline_policy"].get("limit_compensation", False) == policy.get("limit_compensation", False)
             and r["deadline_policy"].get("project_compensation", False) == policy.get("project_compensation", False)
+            and r["deadline_policy"].get("repair_recent_defrost", False) == policy.get("repair_recent_defrost", False)
             and r["deadline_policy"].get("defrost_ratio", DEFROST) == policy.get("defrost_ratio", DEFROST)
             and r["deadline_policy"].get("recovery_profile", "baseline") == profile
             and r["deadline_policy"].get("gradient_cap") == cap]
@@ -845,6 +848,8 @@ def loaded_calibration_trial(root, state, settings, pace):
         request["limit_compensation"] = True
     if settings.get("project_compensation"):
         request["project_compensation"] = True
+    if settings.get("repair_recent_defrost"):
+        request["repair_recent_defrost"] = True
     return request
 
 
@@ -863,7 +868,8 @@ def qualified_dose_retry(state, policy, chosen, plan):
               "recovery_profile": "baseline", "gradient_cap": None, "bounded_drop_rate": None,
               "bounded_label_smoothing": None, "recovery_smoothing_switch": None, "row_cut_fraction": None,
               "row_cut_fraction_max": None, "carry_multiplier": None, "emphasize_signed_strength": False,
-              "refresh_reconstruction": False, "limit_compensation": False, "project_compensation": False}
+              "refresh_reconstruction": False, "limit_compensation": False, "project_compensation": False,
+              "repair_recent_defrost": False}
     if any(previous.get(key, default) != policy.get(key, default) for key, default in fields.items()):
         return None
     return {"dose": prior, "method": previous["active"], "fallback_seconds": chosen["seconds"]}
@@ -992,6 +998,7 @@ def cycle_plan(root, work, state, settings, compute):
                   and qualified.get("refresh_reconstruction", False) == settings.get("refresh_reconstruction", False)
                   and qualified.get("limit_compensation", False) == settings.get("limit_compensation", False)
                   and qualified.get("project_compensation", False) == settings.get("project_compensation", False)
+                  and qualified.get("repair_recent_defrost", False) == settings.get("repair_recent_defrost", False)
                   and compute.deadline - now >= qualified["seconds"] + EARLY_RESERVE_SECONDS + CHECKPOINT_GRACE_SECONDS):
                 plan["loaded_calibration"] = qualified
     record(path, plan)
@@ -1748,6 +1755,8 @@ def run_full_split_trial(root, work, state, recipe, compute, request, directory,
         cut["limit_compensation"] = True
     if recipe.get("project_compensation"):
         cut["project_compensation"] = True
+    if recipe.get("repair_recent_defrost"):
+        cut["repair_recent_defrost"] = True
     arm = cut_arm(root, work, state, recipe, compute, directory.name, "curvature", dose["budget"], dose["target"],
                   bounded_cut=cut, timeout=time_left)
     elapsed = arm["finished_at"] - start["wall_start"] + calibration_seconds
@@ -1758,8 +1767,7 @@ def run_full_split_trial(root, work, state, recipe, compute, request, directory,
         raise QualityStop("matched holdout" if decision.get("paired_holdout_passed") is False else "absolute holdout")
     rate_floor = request["minimum_arm_rate"]
     if retain_faster_full_dose:
-        if (not existing_only or arm["net"] != request["minimum_net"]
-                or not retains_cut_dose(arm["cuts"], dose["target"], cadence, 1.)):
+        if not existing_only or not retains_cut_dose(arm["cuts"], dose["target"], cadence, 1.):
             raise QualityStop("throughput")
     else:
         rate_floor = max(rate_floor, required)
@@ -3010,7 +3018,11 @@ def run_row_capped_split(root, work, state, settings, compute, cycle_clock, requ
     refresh = request.get("refresh_reconstruction", False)
     limit_compensation = request.get("limit_compensation", False)
     project_compensation = request.get("project_compensation", False)
-    if project_compensation:
+    repair_recent = request.get("repair_recent_defrost", False)
+    if repair_recent:
+        result, name = work / ROW_RECENT_DEFROST_RESULT, "bounded_row_recent_defrost_split_curvature"
+        expected = row_recent_defrost_plan(root, work, state, compute.deadline, request["failed_projection"], allow_completed=True)
+    elif project_compensation:
         result, name = work / ROW_PROJECTED_SPLIT_RESULT, "bounded_row_projected_split_curvature"
         expected = row_projected_split_plan(root, work, state, compute.deadline, request["failed_compensation"], allow_completed=True)
     elif limit_compensation:
@@ -3067,6 +3079,8 @@ def run_row_capped_split(root, work, state, settings, compute, cycle_clock, requ
             recipe["limit_compensation"] = True
         if project_compensation:
             recipe["project_compensation"] = True
+        if repair_recent:
+            recipe["repair_recent_defrost"] = True
         if adaptive and (refresh or not signed_strength):
             pack = prepare_pack(root, Path(request["frozen_row_pack"]), anchor["checkpoint"], request["dose"], compute,
                                 lambda: 0., block=True, curvature=True, pruning_config=pruning_config,
@@ -3078,7 +3092,8 @@ def run_row_capped_split(root, work, state, settings, compute, cycle_clock, requ
     except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
         if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
             raise
-        prefix = ("Projected reconstruction" if project_compensation else "Signed-limited reconstruction" if limit_compensation else
+        prefix = ("Recent-victim defrost" if repair_recent else "Projected reconstruction" if project_compensation else
+                  "Signed-limited reconstruction" if limit_compensation else
                   "Fresh-activation reconstruction" if refresh else
                   "Strength-ranked row-capped split" if signed_strength else
                   "Row-capped split with extra carry" if use_credit else
@@ -3224,6 +3239,7 @@ def verified_row_split_net(root, work, state, base, phase, pack_dir):
             or not cut.get("emphasize_signed_strength") or not frozen.get("emphasize_signed_strength")
             or cut.get("refresh_reconstruction", False) != base.get("refresh_reconstruction", False)
             or cut.get("limit_compensation", False) != base.get("limit_compensation", False)
+            or cut.get("project_compensation", False) != base.get("project_compensation", False)
             or not row_cut_limits_match(arm["cuts"], cut) or not retains_cut_dose(arm["cuts"], dose["target"], cadence, 1.)
             or not carried_cuts_fit_budget(arm["cuts"], dose["budget"], dose["target"], dose["risk_cap"],
                                           carry_multiplier=base.get("carry_multiplier"))):
@@ -3284,6 +3300,22 @@ def row_projected_split_plan(root, work, state, deadline, reason, *, now=None, a
     return {**base, "project_compensation": True, "failed_compensation": reason}
 
 
+def row_recent_defrost_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
+    result = work / ROW_PROJECTED_SPLIT_RESULT
+    if (reason not in {"Projected reconstruction failed: absolute holdout",
+                       "Projected reconstruction failed: matched holdout"}
+            or not result.is_file() or ((work / ROW_RECENT_DEFROST_RESULT).is_file() and not allow_completed)):
+        return None
+    failed, base = read(result), read(work / ROW_PROJECTED_SPLIT_PLAN)
+    if ((failed["source"], failed["reason"]) != (state["checkpoint"], reason)
+            or row_projected_split_plan(root, work, state, deadline, base["failed_compensation"], now=now,
+                                        allow_completed=True) != base
+            or not verified_row_split_net(root, work, state, base, work / "bounded_row_projected_split_curvature",
+                                         Path(base["frozen_row_pack"]))):
+        return None
+    return {**base, "repair_recent_defrost": True, "failed_projection": reason}
+
+
 def run_post_stop_split(root, work, state, settings, compute, cycle_clock, request):
     blocker = work / "bounded_blocker.json"
     if request.get("before_reduction"):
@@ -3303,6 +3335,9 @@ def run_post_stop_split(root, work, state, settings, compute, cycle_clock, reque
     row_refresh = work / ROW_REFRESH_SPLIT_PLAN
     row_compensation = work / ROW_COMPENSATION_SPLIT_PLAN
     row_projected = work / ROW_PROJECTED_SPLIT_PLAN
+    row_recent_defrost = work / ROW_RECENT_DEFROST_PLAN
+    if row_recent_defrost.is_file():
+        return run_row_capped_split(root, work, state, settings, compute, cycle_clock, read(row_recent_defrost), adaptive=True)
     if row_projected.is_file():
         return run_row_capped_split(root, work, state, settings, compute, cycle_clock, read(row_projected), adaptive=True)
     if row_compensation.is_file():
@@ -3478,6 +3513,8 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
         policy["limit_compensation"] = True
     if arm.get("bounded_cut", {}).get("project_compensation"):
         policy["project_compensation"] = True
+    if arm.get("bounded_cut", {}).get("repair_recent_defrost"):
+        policy["repair_recent_defrost"] = True
     if "bounded_grad_clip" in settings:
         policy["gradient_cap"] = settings["bounded_grad_clip"]
     entire_cycle = work / "compute_start.json"
@@ -3496,7 +3533,7 @@ def run_cycle(root, work, state, settings, compute):
     if "recovery_smoothing_switch" in state.get("deadline_policy", {}):
         settings = {**settings, "recovery_smoothing_switch": state["deadline_policy"]["recovery_smoothing_switch"]}
     for key in ("row_cut_fraction", "row_cut_fraction_max", "carry_multiplier", "emphasize_signed_strength",
-                "refresh_reconstruction", "limit_compensation", "project_compensation"):
+                "refresh_reconstruction", "limit_compensation", "project_compensation", "repair_recent_defrost"):
         if key in state.get("deadline_policy", {}):
             settings = {**settings, key: state["deadline_policy"][key]}
     settings = cutting_settings_from_fixed_recovery(state, settings)
@@ -3643,6 +3680,8 @@ def run_cycle(root, work, state, settings, compute):
                     cut["limit_compensation"] = True
                 if method == "curvature" and recipe.get("project_compensation"):
                     cut["project_compensation"] = True
+                if method == "curvature" and recipe.get("repair_recent_defrost"):
+                    cut["repair_recent_defrost"] = True
                 if method == "curvature" and "row_cut_fraction_max" in recipe:
                     cut["row_cut_fraction_max"] = recipe["row_cut_fraction_max"]
                     if carry_budget and "carry_multiplier" in recipe:
@@ -4183,6 +4222,8 @@ def run_cycle(root, work, state, settings, compute):
         policy["limit_compensation"] = True
     if chosen.get("bounded_cut", {}).get("project_compensation"):
         policy["project_compensation"] = True
+    if chosen.get("bounded_cut", {}).get("repair_recent_defrost"):
+        policy["repair_recent_defrost"] = True
     if "budget_carry_changed_cycle" in previous:
         policy["budget_carry_changed_cycle"] = previous["budget_carry_changed_cycle"]
     if chosen["budget_carry"] != previous.get("budget_carry", False):
