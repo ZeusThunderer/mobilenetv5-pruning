@@ -618,6 +618,12 @@ An off-pace routine can now qualify one-restore calibration if two comparable
 cycles show enough measured restore time to cover the deficit and the paired
 comparison. The trial must itself meet the deadline rate and the quality gates.
 
+The 15-cut controller can now qualify 25% defrost as a step toward 15% when the
+qualified 30% recipe and measured cycle durations support the two-step rate.
+The first trial must retain its proposed removals, improve rate by at least 2%,
+and pass the same absolute and matched holdout gates. The 15% trial still needs
+three comparable cycle receipts at 25% and its own matched qualification.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

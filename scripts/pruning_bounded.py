@@ -637,6 +637,22 @@ def measured_pack_setup_seconds(pack, source, digest):
     return seconds if 0 < seconds < math.inf else 0.
 
 
+def staged_defrost_rate(state, ratio, required, observed_rate, projected_rate):
+    """Make room for 25% returns if 15% could subsequently reach the deadline."""
+    policy = state["deadline_policy"]
+    following = LOWER_DEFROST.get(ratio)
+    if (policy.get("defrost_ratio") != TRIMMED_DEFROST or policy.get("cut_cadence") != TRIMMED_SPLIT_CADENCE
+            or following is None or recently_rejected_defrost(state, following)):
+        return None
+    target = policy["dose"]["target"]
+    retained = target - round(ratio * target)
+    final_retained = target - round(following * target)
+    minimum_rate = 1.02 * max(observed_rate, required * retained / final_retained)
+    if projected_rate < 1.03 * minimum_rate:
+        return None
+    return {"minimum_arm_rate": minimum_rate, "following_defrost_ratio": following}
+
+
 def matched_split_lower_defrost(state, required, switched_cut_seconds=None, *, calibration_seconds=0.):
     """Use a fully delivered, matched split as the reference for an immediate 25% trial."""
     policy = state["deadline_policy"]
@@ -671,11 +687,15 @@ def matched_split_lower_defrost(state, required, switched_cut_seconds=None, *, c
     projected_net = cadence * (target - round(ratio * target))
     minimum_rate = max(required, 1.02 * rate)
     # Leave room for the variation in startup and training time on the next parent.
-    if rate * projected_net < 1.05 * minimum_rate * observed_net:
+    projected_rate = rate * projected_net / observed_net
+    stage = {} if projected_rate >= 1.05 * minimum_rate else staged_defrost_rate(
+        state, ratio, required, rate, projected_rate,
+    )
+    if stage is None:
         return None
     proposal = {"defrost_ratio": ratio, "minimum_net": math.ceil(.98 * projected_net),
                 "minimum_arm_rate": minimum_rate, "reference_cycles": [state["cycle"]],
-                "comparison_seconds": MATCHED_SPLIT_DEFROST_SECONDS}
+                "comparison_seconds": MATCHED_SPLIT_DEFROST_SECONDS, **stage}
     if switched_cut_seconds is not None:
         interval, offset, _ = BOUNDED_SCHEDULE[cadence]
         last_return = (cadence - 1) * interval + offset
@@ -721,9 +741,11 @@ def lower_defrost_proposal(regular, state, required):
     net = math.ceil(max(1.05 * min(counts), .98 * projected_net))
     fastest = max(3600 * n / t for n, t in zip(counts, durations, strict=True))
     rate = max(required, 1.02 * fastest)
-    if projected_net < net or projected_net * 3600 < rate * (sum(durations) / len(durations)):
+    projected_rate = projected_net * 3600 / (sum(durations) / len(durations))
+    stage = {} if projected_rate >= rate else staged_defrost_rate(state, ratio, required, fastest, projected_rate)
+    if projected_net < net or stage is None:
         return None
-    proposal = {"defrost_ratio": ratio, "minimum_net": net, "minimum_arm_rate": rate,
+    proposal = {"defrost_ratio": ratio, "minimum_net": net, "minimum_arm_rate": rate, **stage,
                 "reference_cycles": [r["cycle"] for r in rows]}
     if incumbent != DEFROST:
         proposal["comparison_seconds"] = MATCHED_SPLIT_DEFROST_SECONDS

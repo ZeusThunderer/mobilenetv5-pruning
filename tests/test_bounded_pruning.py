@@ -3293,6 +3293,20 @@ def test_stable_fifteen_cut_schedule_can_try_twenty_five_percent_returns(policy)
     assert trial["comparison_seconds"] == 3600 and trial["minimum_arm_rate"] > 3.15e6
 
 
+def test_stable_fifteen_cut_schedule_can_qualify_twenty_five_percent_in_stages(policy):
+    dose = {"target": 131000, "budget": .00848, "risk_cap": .0000256}
+    recipe = {"dose": dose, "active": "curvature", "cut_cadence": 15, "budget_carry": True, "defrost_ratio": .30}
+    rows = [{"cycle": i, "wall_start": start, "accepted_at": start + 1450, "net_removed": 1375500,
+             "deadline_policy": dict(recipe)} for i, start in enumerate(range(0, 4350, 1450), 382)]
+    state = {**rows[-1], "live_weights": 122000000}
+    _, trial = policy.lower_defrost_proposal(rows, state, 3.8e6)
+    assert trial["reference_cycles"] == [382, 383, 384]
+    assert trial["defrost_ratio"] == .25 and trial["following_defrost_ratio"] == .15
+    assert trial["minimum_arm_rate"] == pytest.approx(1.02 * 1375500 * 3600 / 1450)
+    state["deadline_policy"].update(lower_defrost_failed_live=state["live_weights"], lower_defrost_failed_ratio=.15)
+    assert policy.lower_defrost_proposal(rows, state, 3.8e6) is None
+
+
 def test_fully_matched_split_can_try_lower_defrost_on_the_next_parent(policy, tmp_path, monkeypatch):
     now = time.time()
     dose = {"target": 131000, "budget": .0084835303347286, "risk_cap": .0000256}
@@ -3353,8 +3367,12 @@ def test_full_row_limited_cycle_can_qualify_fewer_returns_immediately(policy):
     chosen, trial = policy.matched_split_lower_defrost(state, 3.35e6)
     assert chosen == dose and trial["reference_cycles"] == [380] and trial["defrost_ratio"] == .25
     assert trial["minimum_net"] == math.ceil(.98 * 1473750) and trial["minimum_arm_rate"] == pytest.approx(3.4068e6)
+    _, bridge = policy.matched_split_lower_defrost(state, 3.8e6)
+    assert bridge["defrost_ratio"] == .25 and bridge["following_defrost_ratio"] == .15
+    assert bridge["minimum_arm_rate"] == pytest.approx(3.42e6)
+    assert policy.matched_split_lower_defrost(state, 4.2e6) is None
     assert policy.matched_split_lower_defrost({**state, "net_removed": 1375499}, 3.35e6) is None
-    for changed in ({"saved_reference": False}, {"recovery_affine": True}, {"candidate_rate": 3.1e6}):
+    for changed in ({"saved_reference": False}, {"recovery_affine": True}, {"candidate_rate": 2.7e6}):
         altered = {**state, "deadline_policy": {**prior, "post_stop_split": {**split, **changed}}}
         assert policy.matched_split_lower_defrost(altered, 3.35e6) is None
 
