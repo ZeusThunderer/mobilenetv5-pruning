@@ -884,6 +884,63 @@ def test_saved_dropout_arm_keeps_full_dose_and_checks_readmission_evidence(polic
     assert policy.dropout_reference_evidence(root, work, state, deadline, reason, now=now) is None
 
 
+def test_full_dose_reanchor_requires_a_better_verified_fixed_mask_window(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_380"
+    trial = work / "bounded_split_dropout_curvature"
+    trial.mkdir(parents=True)
+    now = time.time()
+    deadline = now + 38 * 3600
+    state = {"cycle": 379, "step": 2750, "checkpoint": "parent", "compression": 2.322, "deadline_policy": {},
+             "holdout": {"loss": .684556, "top1": .8396}}
+    settings = {"recovery_profile": "baseline", "training_lr": 1.5e-5, "extension_lr": 7.5e-6,
+                "max_loss": .69, "min_top1": .835}
+    policy.record(work / "bounded_settings.json", settings)
+    dose = {"budget": .0084835303, "target": 131000, "risk_cap": .0000256}
+    policy.record(work / policy.POST_STOP_SPLIT_PLAN, {"source": "parent", "deadline": deadline, "cycle": 380,
+                  "dose": dose, "cut_cadence": 16, "minimum_net": 1335152, "minimum_arm_rate": 2.82e6, "control_end": 5250})
+    policy.record(work / policy.DROPOUT_TRIAL_PLAN, {"source": "parent", "deadline": deadline, "cycle": 380,
+                  "dose": dose, "cut_cadence": 16, "bounded_drop_rate": .1})
+    reason = "Bounded dropout comparison failed: absolute holdout"
+    policy.record(work / policy.DROPOUT_TRIAL_RESULT, {"source": "parent", "reason": reason})
+    run = "fast_c380_deadline_bounded_split_dropout_curvature"
+    policy.record(trial / "arm.json", {"source": "parent", "mode": "curvature", "run": run, "checkpoint": None, "step": 5750,
+                  "model_drop_rate": .1, "reason": "integrated_trend_stop"})
+    checkpoint = root / "control" / "ckpt" / "step_00005250"
+    _, suffix = policy.control_schedule({**settings, "recovery_profile": "early"}, state["step"])
+    policy.record(work / f"bounded_controls{suffix}.json",
+                  [{"source": "parent", "checkpoint": str(checkpoint), "end": 5250, "compression": state["compression"]}])
+    reference = {4750: {"loss": .683925, "top1": .8366}, 5000: {"loss": .683705, "top1": .8378},
+                 5250: {"loss": .682419, "top1": .8393}}
+    monkeypatch.setattr(policy, "verified_control_end", lambda *args: 5250)
+    monkeypatch.setattr(policy, "verify_control_anchor", lambda root, state, cp: 5250 if cp == checkpoint else None)
+    monkeypatch.setattr(policy, "control_reference", lambda segments: reference)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda run, step: run / "ckpt" / f"step_{step:08d}")
+    plan = policy.recovered_anchor_plan(root, work, state, deadline, reason, now=now)
+    assert plan["source"] == "parent" and plan["anchor_checkpoint"] == str(checkpoint)
+    assert plan["dose"] == dose and plan["control_end"] == 8250 and plan["budget_carry"]
+    assert plan["control_schedule"]["switch"] == [6500, 7.5e-6]
+
+    def run(root, work, anchor, recipe, compute, frozen, directory, seconds):
+        assert anchor["checkpoint"] == str(checkpoint) and anchor["step"] == 5250 and anchor["cycle"] == 379
+        assert recipe["recovery_ceiling_updates"] == 3000 and recipe["cut_cadence"] == 16
+        assert frozen == plan and seconds == policy.RECOVERED_ANCHOR_SECONDS
+        return {"checkpoint": "passing cut", "net": 1362400}, 3e6
+
+    def publish(root, work, parent, settings, compute, clock, frozen, arm, rate, *, calibration_source):
+        assert parent == state and parent["checkpoint"] == "parent"
+        assert calibration_source == str(checkpoint) and arm["checkpoint"] == "passing cut" and rate == 3e6
+        return arm
+
+    monkeypatch.setattr(policy, "run_full_split_trial", run)
+    monkeypatch.setattr(policy, "publish_post_stop_split", publish)
+    compute = SimpleNamespace(deadline=deadline)
+    approved = policy.run_recovered_anchor_split(root, work, state, settings, compute, None, plan)
+    assert approved["net"] == 1362400
+    reference[5000]["loss"] = .685
+    assert policy.recovered_anchor_plan(root, work, state, deadline, reason, now=now) is None
+
+
 def test_reduced_dropout_uses_its_own_control_identity(policy):
     settings = {"recovery_profile": "early", "training_lr": 1.5e-5, "extension_lr": 7.5e-6}
     old, legacy_suffix = policy.control_schedule(settings, 1002750)
