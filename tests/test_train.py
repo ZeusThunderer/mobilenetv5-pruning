@@ -242,6 +242,49 @@ def test_training_rejects_invalid_label_smoothing_switch(packed, tmp_path, switc
     assert state.step == 0
 
 
+@pytest.mark.parametrize("start", [0, 3])
+def test_training_resolution_switch_preserves_sample_order_and_updates(tmp_path, start):
+    cfg = load(ROOT / "configs/base.yaml", [
+        *OVERRIDES, "aug.img_size=64", "aug.train_img_size=48", "train.full_resolution_after=2",
+    ])
+    state = build_state(cfg, model=TinyNet(), num_classes=2)
+    state.step = start
+    seen = []
+
+    def make_loader(size):
+        labels = torch.arange(20) % 2
+        indices = torch.arange(20, dtype=torch.uint8).reshape(-1, 1, 1, 1)
+        dataset = SeededDataset(TensorDataset(indices.expand(-1, 3, size, size).clone(), labels), cfg.seed)
+        sampler = EpochSampler(len(dataset), cfg.seed)
+        return DataLoader(dataset, sampler=sampler, batch_size=4), sampler
+
+    def gpu_train(images, labels):
+        seen.append((state.step, images.shape[-1], images[:, 0, 0, 0].tolist()))
+        return images.float() / 255, labels
+
+    state.gpu_train = gpu_train
+    loader, sampler = make_loader(48)
+    logger = Logger(tmp_path, tensorboard=False)
+    try:
+        train(state, loader, sampler, 6, [], logger,
+              full_resolution_loader=lambda: make_loader(cfg.aug.img_size))
+    finally:
+        logger.close()
+
+    expected = []
+    for step in range(start, 6):
+        epoch, offset = divmod(step, 5)
+        indices = sampler.order(epoch)[offset * 4:(offset + 1) * 4].tolist()
+        expected.append((step, 48 if step < 2 else cfg.aug.img_size, indices))
+    assert seen == expected
+    assert state.step == 6 and state.scheduler.last_epoch == 6 - start
+    events = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
+    switches = [row for row in events if row["kind"] == "training_resolution_switch"]
+    assert [(row["step"], row["configured_step"], row["img_size"]) for row in switches] == [
+        (max(2, start), 2, cfg.aug.img_size),
+    ]
+
+
 def test_masked_weights_are_zero_and_logged(packed, tmp_path):
     s, l, sa, h, lg = _make(packed, tmp_path)
     train(s, l, sa, 12, h, lg, 5)

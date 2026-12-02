@@ -1717,6 +1717,46 @@ def test_training_crop_can_use_the_full_signed_ceiling_when_the_replay_fits_the_
     assert policy.training_crop_ceiling_plan(tmp_path, work, state, {}, deadline) is None
 
 
+def test_staged_crop_reuses_a_verified_opening_after_the_ceiling_arm_stops(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_381"
+    phase = work / "bounded_training_crop_ceiling"
+    phase.mkdir(parents=True)
+    run = root / "fast_c381_deadline_bounded_training_crop_ceiling"
+    run.mkdir()
+    anchor, source = 1007500, "parent"
+    state = {"cycle": 380, "checkpoint": source, "step": anchor}
+    dose = {"target": 131000, "budget": .05, "risk_cap": .00125}
+    prior = {"source": source, "dose": dose, "cut_cadence": 15, "train_img_size": 160}
+    monkeypatch.setattr(policy, "training_crop_ceiling_plan", lambda *a: prior)
+    policy.record(work / policy.TRAINING_CROP_CEILING_PLAN, prior)
+    reason = "Training crop ceiling trial failed: full-count recovery or throughput"
+    policy.record(work / policy.TRAINING_CROP_CEILING_RESULT, {"source": source, "reason": reason, "dose": dose})
+    first, digest = {"pos_n": dose["target"]}, "verified"
+    pack = phase / "calibration.pt"
+    pack.touch()
+    policy.record(pack.with_suffix(".json"), {**dose, "source": source, "train_img_size": 160, "label_smoothing": 0.,
+                                              "initial_cut": first, "sha256": digest})
+    policy.record(phase / "selected_budget.json", {"source": source, "dose": dose, "first_cut": first, "pack_sha256": digest})
+    policy.record(phase / "phase_clock.json", {"occupied_seconds": 1000})
+    policy.record(phase / "clock.json", {"occupied_seconds": 1121})
+    policy.record(run / "config.json", {"init": {"ckpt": source}, "aug": {"img_size": 224, "train_img_size": 160},
+                                       "prune": {"bounded_digest": digest}, "train": {}})
+    cuts = [{"kind": "prune", "step": step, "pos_n": dose["target"]} for step in range(anchor, anchor + 500, 64)]
+    cuts[0]["first_mask_sha256"] = digest
+    holdout = {"kind": "holdout", "step": anchor + 500}
+    log = run / "metrics.jsonl"
+    log.write_text("".join(json.dumps(row) + "\n" for row in [*cuts, holdout]))
+    deadline = time.time() + 36000
+    plan = policy.training_crop_staged_plan(root, work, state, {}, deadline)
+    assert plan["recovery_full_resolution_offset"] == 500
+    assert plan["pool_tier"] == {"pack": str(pack)} and plan["calibration_seconds"] == 121
+    assert plan["dose"] == dose and plan["train_img_size"] == 160
+    cuts[-1]["pos_n"] -= 1
+    log.write_text("".join(json.dumps(row) + "\n" for row in [*cuts, holdout]))
+    assert policy.training_crop_staged_plan(root, work, state, {}, deadline) is None
+
+
 def test_row_affine_recovery_uses_the_complete_full_dose_and_the_matching_control(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"
@@ -2286,6 +2326,34 @@ def test_training_crop_uses_an_independent_no_cut_control(policy, tmp_path, monk
     assert calls == [160]
     with pytest.raises(ValueError, match="learning-rate schedule"):
         policy.qualify(tmp_path, tmp_path, state, settings, None, candidate, None)
+
+
+def test_staged_resolution_is_part_of_the_matched_control_identity(policy, tmp_path, monkeypatch):
+    settings = {"recovery_profile": "early", "training_lr": 1.5e-5, "extension_lr": 7.5e-6,
+                "bounded_train_img_size": 160}
+    state = {"cycle": 381, "step": 1007500, "checkpoint": "parent"}
+    end = 1009750
+    arm = {"run": "staged", "checkpoint": str(tmp_path / "staged/ckpt" / f"step_{end:08d}"), "step": end}
+    recipe = {**settings, "recovery_full_resolution_offset": 930}
+    calls = []
+
+    def train(name, root, source, selection, start, updates, **options):
+        calls.append(options["training_options"]["full_resolution_after"])
+        return root / name / "ckpt" / f"step_{start+updates:08d}"
+
+    monkeypatch.setattr(policy, "train", train)
+    monkeypatch.setattr(policy, "same_checkpoint_masks", lambda *a: True)
+    monkeypatch.setattr(policy, "compression", lambda *a: 2.)
+    monkeypatch.setattr(policy, "holdout", lambda *a: {i: {"loss": .680, "top1": .839}
+                                                       for i in (end - 500, end - 250, end)})
+    _, smaller_suffix = policy.control_schedule(settings, state["step"])
+    schedule, staged_suffix = policy.control_schedule(recipe, state["step"])
+    assert schedule["control_schedule"]["full_resolution_after"] == 1008430
+    assert smaller_suffix != staged_suffix
+    assert policy.qualify(tmp_path, tmp_path, state, recipe, None, arm, None)
+    assert calls == [1008430]
+    with pytest.raises(ValueError, match="learning-rate schedule"):
+        policy.qualify(tmp_path, tmp_path, state, settings, None, arm, None)
 
 
 def test_plain_ce_trial_keeps_the_same_dose_and_anchor_after_verified_quality_failure(policy, tmp_path, monkeypatch):

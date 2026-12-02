@@ -15,6 +15,7 @@ import os
 import resource
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import torch
@@ -334,6 +335,8 @@ def main() -> None:
             raise ValueError("Label smoothing changed on resume")
         if previous_config.get("aug", {}).get("train_img_size") != getattr(cfg.aug, "train_img_size", None):
             raise ValueError("Training image size changed on resume")
+        if previous_train.get("full_resolution_after") != getattr(cfg.train, "full_resolution_after", None):
+            raise ValueError("Training resolution switch changed on resume")
         if previous_train.get("label_smoothing_switch") != to_dict(getattr(cfg.train, "label_smoothing_switch", None)):
             raise ValueError("Label smoothing switch changed on resume")
         if previous_train.get("head_only", False) != getattr(cfg.train, "head_only", False):
@@ -483,7 +486,15 @@ def main() -> None:
         logger.log(state.step, "damage", **st)
     max_steps = start + cfg.train.steps if cfg.train.steps else cfg.train.max_steps
 
-    loader, sampler = train_loader(cfg.data.root, aug_cfg(cfg), cfg.data.batch_size, cfg.seed, cfg.data.workers)
+    augmentation = aug_cfg(cfg)
+    staged_resolution = getattr(cfg.train, "full_resolution_after", None) is not None
+    loader_options = {"persistent_workers": False} if staged_resolution else {}
+    loader, sampler = train_loader(cfg.data.root, augmentation, cfg.data.batch_size, cfg.seed, cfg.data.workers,
+                                   **loader_options)
+
+    def full_resolution_loader():
+        return train_loader(cfg.data.root, replace(augmentation, train_img_size=None),
+                            cfg.data.batch_size, cfg.seed, cfg.data.workers)
     evals = {}
     for split in cfg.data.eval_splits:
         if not paths(cfg.data.root, split, cfg.aug.img_size, cfg.aug.eval_crop_pct)[0].exists():
@@ -521,8 +532,9 @@ def main() -> None:
     try:
         if cfg.train.eval_at_start and evals and not a.resume:
             next(h for h in hooks if h.name == "eval").fn(state, track=False)
+        resolution_options = {"full_resolution_loader": full_resolution_loader} if staged_resolution else {}
         train(state, loader, sampler, max_steps, hooks, logger, cfg.train.log_every,
-              before_step=before_step, after_backward=after_backward)
+              before_step=before_step, after_backward=after_backward, **resolution_options)
         trained_cleanly = True
     except BoundedNetShortfall as exc:
         # This guard runs after a complete cut or return, so its mask can still support a new branch.

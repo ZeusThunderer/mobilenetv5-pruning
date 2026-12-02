@@ -298,6 +298,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         identity["label_smoothing"] = settings["bounded_label_smoothing"]
     if "bounded_train_img_size" in settings:
         identity["train_img_size"] = settings["bounded_train_img_size"]
+    if "recovery_full_resolution_offset" in settings:
+        identity["recovery_full_resolution_offset"] = settings["recovery_full_resolution_offset"]
     if "recovery_smoothing_switch" in settings:
         identity["recovery_smoothing_switch"] = settings["recovery_smoothing_switch"]
     if "bounded_minimum_net" in settings:
@@ -315,6 +317,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         if (result.get("cut_cadence", CADENCE) != cadence or result.get("defrost_ratio", DEFROST) != defrost_ratio
                 or result.get("recovery_profile", settings.get("recovery_profile")) != settings.get("recovery_profile")
                 or result.get("recovery_smoothing_switch") != settings.get("recovery_smoothing_switch")
+                or result.get("recovery_full_resolution_offset") != settings.get("recovery_full_resolution_offset")
                 or result.get("bounded_minimum_net") != settings.get("bounded_minimum_net")
                 or any(result.get(k) != v for k, v in identity.items())):
             raise ValueError("Saved deadline arm differs from frozen inputs")

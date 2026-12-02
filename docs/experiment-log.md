@@ -935,6 +935,15 @@ gates. Applying the ceiling to the observed prefix and assuming the remaining
 windows fill projects 1,363,250 net removals. The middle shortfall above
 the ceiling stays at its observed count in that projection.
 
+The 0.050 trial applied the first full 131,000-weight cut with 0.014693 signed
+spend. Its first 224-pixel holdout measured 83.67% top-1 and 0.625903 plain CE.
+A contingent comparison reuses that verified opening pack if the 160-pixel
+trial fails after delivering the first eight cuts. It switches training to 224
+pixels after 500 updates, in the same process, before the late shortfalls observed
+with the smaller crop. Candidate and fixed-mask control switch at the same
+absolute update. The data stream, optimizer and holdout checks continue through
+the switch. This comparison still needs a GPU result.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

@@ -583,6 +583,15 @@ def recovery_smoothing_switch(values: dict, start: int) -> dict:
     return {"label_smoothing_switch": {"step": start + switch["offset"], "value": switch["value"]}} if switch else {}
 
 
+def recovery_resolution_switch(values: dict, start: int) -> dict:
+    offset = values.get("recovery_full_resolution_offset")
+    if offset is None:
+        return {}
+    if type(offset) is not int or offset <= 0 or values.get("bounded_train_img_size") is None:
+        raise ValueError("Full-resolution recovery requires a positive offset and an initial training crop")
+    return {"full_resolution_after": start + offset}
+
+
 def recover_in_process(
     name, root, parent, anchor, values, budget, horizon, *, before_launch=None,
     checkpoint_offset=None, prefix=None, timeout=None,
@@ -617,6 +626,7 @@ def recover_in_process(
         "moving_cadence": cadence,
         "timeout": timeout,
         **recovery_smoothing_switch(values, anchor),
+        **recovery_resolution_switch(values, anchor),
     }
     if "bounded_grad_clip" in values:
         options["grad_clip"] = values["bounded_grad_clip"]

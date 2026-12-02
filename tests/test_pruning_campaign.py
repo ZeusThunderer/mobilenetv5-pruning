@@ -336,7 +336,8 @@ def test_split_bounded_training_launches_with_the_exact_staggered_offsets(tmp_pa
         expected = {"prune.every=64", "prune.until_offset=960", "defrost.every=64", "defrost.offset=33",
                     "defrost.until_offset=993", "defrost.protect_ticks=17", "train.collect_until_step=170993",
                     "prune.budget_pos=0.002", "defrost.ratio=0.35", "prune.bounded_method=curvature",
-                    "train.label_smoothing_switch={'step': 171000, 'value': 0.0}", "train.bounded_minimum_net=400"}
+                    "train.label_smoothing_switch={'step': 171000, 'value': 0.0}", "train.bounded_minimum_net=400",
+                    "aug.train_img_size=160", "train.full_resolution_after=170500"}
         assert expected <= set(args)
         raise InterruptedError("verified split schedule")
 
@@ -347,6 +348,7 @@ def test_split_bounded_training_launches_with_the_exact_staggered_offsets(tmp_pa
                                adaptive_cut_target=40, moving_defrost_ratio=.35,
                                bounded_minimum_net=400,
                                label_smoothing_switch={"step": 171000, "value": 0.},
+                               train_img_size=160, full_resolution_after=170500,
                                bounded_cut={"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt"})
 
 

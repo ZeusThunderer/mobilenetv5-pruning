@@ -179,6 +179,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         TRAINING_CROP_CARRY_COUNT_MISS,
         TRAINING_CROP_CARRY_PLAN,
         TRAINING_CROP_CARRY_RESULT,
+        TRAINING_CROP_CEILING_MISSES,
         TRAINING_CROP_CEILING_PLAN,
         TRAINING_CROP_CEILING_RESULT,
         TRAINING_CROP_COUNT_MISS,
@@ -186,6 +187,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         TRAINING_CROP_RESULT,
         TRAINING_CROP_RETRY_PLAN,
         TRAINING_CROP_RETRY_RESULT,
+        TRAINING_CROP_STAGED_PLAN,
+        TRAINING_CROP_STAGED_RESULT,
         TRIMMED_CE_SPLIT_PLAN,
         TRIMMED_EARLY_HEAD_PLAN,
         TRIMMED_HEAD_PLAN,
@@ -237,6 +240,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         training_crop_ceiling_plan,
         training_crop_plan,
         training_crop_retry_plan,
+        training_crop_staged_plan,
         trimmed_ce_split_plan,
         trimmed_early_head_plan,
         trimmed_head_recovery_plan,
@@ -247,11 +251,12 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
     try:
         cycle = cursor["cycle"] + 1
         work = root / f"cycle_{cycle:03d}"
-        for blocker, filename, result, planner in (
-            (TRAINING_CROP_CARRY_COUNT_MISS, TRAINING_CROP_CEILING_PLAN, TRAINING_CROP_CEILING_RESULT, training_crop_ceiling_plan),
-            (TRAINING_CROP_COUNT_MISS, TRAINING_CROP_CARRY_PLAN, TRAINING_CROP_CARRY_RESULT, training_crop_carry_plan),
+        for blockers, filename, result, planner in (
+            (TRAINING_CROP_CEILING_MISSES, TRAINING_CROP_STAGED_PLAN, TRAINING_CROP_STAGED_RESULT, training_crop_staged_plan),
+            ({TRAINING_CROP_CARRY_COUNT_MISS}, TRAINING_CROP_CEILING_PLAN, TRAINING_CROP_CEILING_RESULT, training_crop_ceiling_plan),
+            ({TRAINING_CROP_COUNT_MISS}, TRAINING_CROP_CARRY_PLAN, TRAINING_CROP_CARRY_RESULT, training_crop_carry_plan),
         ):
-            if reason != blocker or (work / result).is_file():
+            if not isinstance(reason, str) or reason not in blockers or (work / result).is_file():
                 continue
             settings = json.loads((work / "bounded_settings.json").read_text())
             ready = planner(root, work, cursor, settings, deadline)

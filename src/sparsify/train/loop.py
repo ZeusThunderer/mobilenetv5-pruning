@@ -93,13 +93,21 @@ def configure_training(state):
 
 
 def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None, log_every: int = 20,
-          *, before_step=None, after_backward=None) -> None:
+          *, before_step=None, after_backward=None, full_resolution_loader=None) -> None:
     cfg = state.cfg
     accumulation = state.grad_accum_steps
     batch_size = loader.batch_size * accumulation
     steps_per_epoch = len(sampler.order(0)) // batch_size
     if not steps_per_epoch:
         raise ValueError("Effective training batch exceeds the size of the dataset")
+    resolution_step = getattr(cfg.train, "full_resolution_after", None)
+    if resolution_step is not None:
+        initial_size = getattr(cfg.aug, "train_img_size", None)
+        if (type(resolution_step) is not int or resolution_step <= 0 or not callable(full_resolution_loader)
+                or type(initial_size) is not int or not 0 < initial_size < cfg.aug.img_size):
+            raise ValueError("train.full_resolution_after requires a positive step and a smaller initial crop")
+    elif full_resolution_loader is not None:
+        raise ValueError("Full-resolution loader requires train.full_resolution_after")
     smoothing = cfg.aug.smoothing
     smoothing_switch = _label_smoothing_switch(cfg.train)
     classifier_step = getattr(cfg.train, "head_only_after", None)
@@ -136,6 +144,16 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
     t_log, n_log, loss_acc, wait_acc = time.time(), 0, 0.0, 0.0
     try:
         while state.step < end and not state.stop:
+            if resolution_step is not None and state.step >= resolution_step:
+                new_loader, new_sampler = full_resolution_loader()
+                if ((new_loader.batch_size, new_sampler.n, new_sampler.seed, new_sampler.shuffle)
+                        != (loader.batch_size, sampler.n, sampler.seed, sampler.shuffle)):
+                    raise ValueError("Training resolution switch changed the batch or sample order")
+                loader, sampler = new_loader, new_sampler
+                if logger is not None:
+                    logger.log(state.step, "training_resolution_switch",
+                               configured_step=resolution_step, img_size=cfg.aug.img_size)
+                resolution_step = None
             epoch, pos = divmod(state.step, steps_per_epoch)
             sampler.set_position(epoch, pos * batch_size)
             t_wait = time.time()
@@ -254,9 +272,10 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                                 del reconstruction_inputs
                         else:
                             h.fn(state)
-                if state.step >= end or state.stop:
+                if state.step >= end or state.stop or state.step == resolution_step:
                     break
                 t_wait = time.time()
+            del batches
     finally:
         for s, h in old.items():
             signal.signal(s, h)

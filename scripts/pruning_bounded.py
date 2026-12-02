@@ -18,6 +18,7 @@ from fast_pruning import (
     compression,
     profile_lr,
     record,
+    recovery_resolution_switch,
     recovery_smoothing_switch,
     terminal_recovery,
     train,
@@ -211,8 +212,13 @@ TRAINING_CROP_CARRY_PLAN = "bounded_training_crop_carry.json"
 TRAINING_CROP_CARRY_RESULT = "bounded_training_crop_carry_result.json"
 TRAINING_CROP_CEILING_PLAN = "bounded_training_crop_ceiling.json"
 TRAINING_CROP_CEILING_RESULT = "bounded_training_crop_ceiling_result.json"
+TRAINING_CROP_STAGED_PLAN = "bounded_training_crop_staged.json"
+TRAINING_CROP_STAGED_RESULT = "bounded_training_crop_staged_result.json"
 TRAINING_CROP_CARRY_COUNT_MISS = "Training crop carry trial failed: Bounded cut cannot reach its frozen net minimum"
 TRAINING_CROP_COUNT_MISS = "Static training crop trial failed: Bounded cut cannot reach its frozen net minimum"
+TRAINING_CROP_CEILING_MISSES = frozenset(f"Training crop ceiling trial failed: {reason}" for reason in (
+    "Bounded cut cannot reach its frozen net minimum", "full-count recovery or throughput", "matched holdout",
+))
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -438,6 +444,7 @@ def routine_cycles(rows, state):
             and r["deadline_policy"].get("bounded_drop_rate") == policy.get("bounded_drop_rate")
             and r["deadline_policy"].get("bounded_label_smoothing") == policy.get("bounded_label_smoothing")
             and r["deadline_policy"].get("bounded_train_img_size") == policy.get("bounded_train_img_size")
+            and r["deadline_policy"].get("recovery_full_resolution_offset") == policy.get("recovery_full_resolution_offset")
             and r["deadline_policy"].get("recovery_smoothing_switch") == policy.get("recovery_smoothing_switch")
             and r["deadline_policy"].get("row_cut_fraction") == policy.get("row_cut_fraction")
             and r["deadline_policy"].get("row_cut_fraction_max") == policy.get("row_cut_fraction_max")
@@ -777,6 +784,7 @@ def longer_matched_cadence(root, state, required):
     smoothing_switch = {"step": anchor + anneal["offset"], "value": 0.} if anneal else None
     if (schedule.get("label_smoothing") != smoothing or schedule.get("profile") != "early"
             or schedule.get("train_img_size") != policy.get("bounded_train_img_size")
+            or schedule.get("full_resolution_after") != recovery_resolution_switch(policy, anchor).get("full_resolution_after")
             or not switch or switch[0] != anchor + PROFILE_OFFSETS["early"]
             or schedule.get("label_smoothing_switch") != smoothing_switch or [row["step"] for row in window] != steps
             or any(row["passed"] is not True or not row["ce_gap"] <= pair_margin or not row["top1_gap"] >= -pair_margin
@@ -1172,7 +1180,7 @@ def qualified_dose_retry(state, policy, chosen, plan):
     fields = {"active": None, "cut_cadence": CADENCE, "budget_carry": False, "defrost_ratio": DEFROST,
               "recovery_profile": "baseline", "gradient_cap": None, "bounded_drop_rate": None,
               "bounded_label_smoothing": None, "bounded_train_img_size": None,
-              "recovery_smoothing_switch": None, "row_cut_fraction": None,
+              "recovery_smoothing_switch": None, "recovery_full_resolution_offset": None, "row_cut_fraction": None,
               "row_cut_fraction_max": None, "carry_multiplier": None, "emphasize_signed_strength": False,
               "refresh_reconstruction": False, "limit_compensation": False, "project_compensation": False,
               "repair_recent_defrost": False, "localize_compensation": False, "minimize_signed_spend": False,
@@ -1455,8 +1463,10 @@ def control_schedule(settings, start):
     smoothing = settings.get("bounded_label_smoothing")
     train_img_size = settings.get("bounded_train_img_size")
     switch_smoothing = recovery_smoothing_switch(settings, start)
+    switch_resolution = recovery_resolution_switch(settings, start)
     schedule, suffix = {}, ""
-    if profile != "baseline" or cap is not None or drop_rate is not None or smoothing is not None or train_img_size is not None or switch_smoothing:
+    if (profile != "baseline" or cap is not None or drop_rate is not None or smoothing is not None
+            or train_img_size is not None or switch_smoothing or switch_resolution):
         lr, switch = profile_lr(settings, start)
         schedule = {"control_schedule": {"profile": profile, "initial_lr": lr,
                                          "switch": list(switch) if switch else None}}
@@ -1469,6 +1479,7 @@ def control_schedule(settings, start):
         if train_img_size is not None:
             schedule["control_schedule"]["train_img_size"] = train_img_size
         schedule["control_schedule"].update(switch_smoothing)
+        schedule["control_schedule"].update(switch_resolution)
         digest = hashlib.sha256(json.dumps(schedule, sort_keys=True).encode()).hexdigest()[:12]
         suffix = f"_{profile}_{digest}"
     return schedule, suffix
@@ -1504,7 +1515,8 @@ def qualify(root, work, state, settings, compute, arm, time_left, *, existing_on
         lr, switch = profile_lr(settings, state["step"])
         try:
             options = {"step_lr": switch, "timeout": time_left, "eval_relative": True,
-                       **recovery_smoothing_switch(settings, state["step"])}
+                       **recovery_smoothing_switch(settings, state["step"]),
+                       **recovery_resolution_switch(settings, state["step"])}
             if cap is not None:
                 options["grad_clip"] = cap
             if "bounded_drop_rate" in settings:
@@ -1806,7 +1818,7 @@ def continue_saved_split(root, state, recipe, compute, trial, end, minimum_net, 
     updates = end - state["step"]
     gate = RecoveryGate(updates, recipe["max_loss"], recipe["min_top1"], 1000, trend_offset=updates - 1000)
     options = {"gate": gate, "step_lr": step_lr, "recovery_prefix": prefix, "timeout": time_left,
-               **recovery_smoothing_switch(recipe, state["step"])}
+               **recovery_smoothing_switch(recipe, state["step"]), **recovery_resolution_switch(recipe, state["step"])}
     for key, option in (("bounded_grad_clip", "grad_clip"), ("bounded_drop_rate", "model_drop_rate"),
                         ("bounded_label_smoothing", "label_smoothing"), ("bounded_train_img_size", "train_img_size")):
         if key in recipe:
@@ -4917,6 +4929,47 @@ def training_crop_ceiling_plan(root, work, state, settings, deadline):
             "observed_prefix_net_bound": projection}
 
 
+def training_crop_staged_plan(root, work, state, settings, deadline):
+    """Keep the faster opening and switch to full training resolution before late shortfalls."""
+    stopped = work / TRAINING_CROP_CEILING_RESULT
+    if not stopped.is_file() or (work / "accepted.json").is_file():
+        return None
+    failure, prior = read(stopped), read(work / TRAINING_CROP_CEILING_PLAN)
+    source, anchor = state["checkpoint"], state["step"]
+    dose, cadence = prior["dose"], prior["cut_cadence"]
+    if (failure["reason"] not in TRAINING_CROP_CEILING_MISSES or (failure["source"], failure["dose"]) != (source, dose)
+            or prior != training_crop_ceiling_plan(root, work, state, settings, deadline)):
+        return None
+    directory = work / "bounded_training_crop_ceiling"
+    pack = directory / "calibration.pt"
+    receipt, selected = read(pack.with_suffix(".json")), read(directory / "selected_budget.json")
+    first, digest = receipt["initial_cut"], receipt["sha256"]
+    if (selected != {"source": source, "dose": dose, "first_cut": first, "pack_sha256": digest}
+            or (receipt["source"], receipt["train_img_size"], receipt["label_smoothing"])
+            != (source, prior["train_img_size"], 0.)
+            or any(receipt[key] != value for key, value in dose.items()) or first["pos_n"] != dose["target"]):
+        return None
+    run = root / f"fast_c{state['cycle']+1:03d}_deadline_bounded_training_crop_ceiling"
+    config = read(run / "config.json")
+    if ((config["init"]["ckpt"], config["aug"]["train_img_size"], config["aug"]["img_size"], config["prune"]["bounded_digest"])
+            != (source, prior["train_img_size"], 224, digest) or config["train"].get("full_resolution_after") is not None):
+        return None
+    rows = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes())]
+    cuts = [row for row in rows if row["kind"] == "prune"]
+    offset = 2 * RECOVERY_INTERVAL
+    expected = list(range(anchor, anchor + offset, BOUNDED_SCHEDULE[cadence][0]))
+    opening = [row for row in cuts if row["step"] < anchor + offset]
+    if ([row["step"] for row in opening] != expected or opening[0].get("first_mask_sha256") != digest
+            or any(row["pos_n"] != dose["target"] for row in opening)
+            or not any(row["step"] == anchor + offset and row["kind"] == "holdout" for row in rows)):
+        return None
+    seconds = measured_pack_setup_seconds(directory, source, digest)
+    if not 0 < seconds < CONTINUOUS_CE_SECONDS or not pack.is_file():
+        return None
+    return {**prior, "recovery_full_resolution_offset": offset, "pool_tier": {"pack": str(pack)},
+            "calibration_seconds": seconds, "resolution_switch_reason": failure["reason"]}
+
+
 def row_live_activation_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
     now = time.time() if now is None else now
     result = work / ROW_ACTIVATION_SPLIT_RESULT
@@ -5162,6 +5215,8 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
         policy["post_stop_split"].update(control_end=arm["step"], label_smoothing=settings["bounded_label_smoothing"])
     if "bounded_train_img_size" in settings:
         policy["bounded_train_img_size"] = settings["bounded_train_img_size"]
+    if "recovery_full_resolution_offset" in settings:
+        policy["recovery_full_resolution_offset"] = settings["recovery_full_resolution_offset"]
     if "recovery_smoothing_switch" in settings:
         policy["recovery_smoothing_switch"] = settings["recovery_smoothing_switch"]
     if arm.get("bounded_cut", {}).get("budget_carry"):
@@ -5236,9 +5291,10 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         "crop_static": (TRAINING_CROP_RETRY_RESULT, "bounded_training_crop_static", training_crop_retry_plan, None),
         "crop_carry": (TRAINING_CROP_CARRY_RESULT, "bounded_training_crop_carry", training_crop_carry_plan, None),
         "crop_ceiling": (TRAINING_CROP_CEILING_RESULT, "bounded_training_crop_ceiling", training_crop_ceiling_plan, None),
+        "crop_staged": (TRAINING_CROP_STAGED_RESULT, "bounded_training_crop_staged", training_crop_staged_plan, None),
     }[variant]
     smoothed = variant in {"smoothed", "energy"}
-    crop = variant in {"crop", "crop_static", "crop_carry", "crop_ceiling"}
+    crop = variant in {"crop", "crop_static", "crop_carry", "crop_ceiling", "crop_staged"}
     fresh_crop = variant in {"crop_carry", "crop_ceiling"}
     allocation_risk = smoothed or crop or variant in {"risk", "saved"}
     result = work / result_name
@@ -5271,6 +5327,8 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         recipe.update(bounded_label_smoothing=request["smoothing"], recovery_smoothing_switch=request["smoothing_switch"])
     if crop:
         recipe["bounded_train_img_size"] = request["train_img_size"]
+    if variant == "crop_staged":
+        recipe["recovery_full_resolution_offset"] = request["recovery_full_resolution_offset"]
     dose = request["dose"]
     pack_options = {"block": True, "curvature": True, "label_smoothing": recipe["bounded_label_smoothing"],
                     "pruning_config": Path(state["checkpoint"]).parents[1] / "config.json",
@@ -5352,7 +5410,8 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
             raise
         descriptions = {"smoothed": "Smoothed allocation trial", "energy": "Smoothed energy trial",
                         "crop": "Training crop trial", "crop_static": "Static training crop trial",
-                        "crop_carry": "Training crop carry trial", "crop_ceiling": "Training crop ceiling trial"}
+                        "crop_carry": "Training crop carry trial", "crop_ceiling": "Training crop ceiling trial",
+                        "crop_staged": "Staged training crop trial"}
         description = descriptions.get(variant, "Continuous CE trial")
         message = f"{description} failed: {exc}"
         record(result, {"source": state["checkpoint"], "reason": message, "dose": dose})
@@ -5373,7 +5432,8 @@ def run_cycle(root, work, state, settings, compute):
         settings = {**settings, "bounded_label_smoothing": state["deadline_policy"]["bounded_label_smoothing"]}
     if "recovery_smoothing_switch" in state.get("deadline_policy", {}):
         settings = {**settings, "recovery_smoothing_switch": state["deadline_policy"]["recovery_smoothing_switch"]}
-    for key in ("bounded_train_img_size", "row_cut_fraction", "row_cut_fraction_max", "carry_multiplier", "emphasize_signed_strength",
+    for key in ("bounded_train_img_size", "recovery_full_resolution_offset", "row_cut_fraction", "row_cut_fraction_max",
+                "carry_multiplier", "emphasize_signed_strength",
                 "refresh_reconstruction", "limit_compensation", "project_compensation", "repair_recent_defrost",
                 "localize_compensation", "minimize_signed_spend", "signed_spend_margin", "prefer_agreeing_panels",
                 "first_cut_only_spend_margin", "maximize_agreeing_panels", "activation_residual", "live_activation_residual",
@@ -5387,7 +5447,8 @@ def run_cycle(root, work, state, settings, compute):
     clock = work / "bounded_clock.json"
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
-    for filename, variant in ((TRAINING_CROP_CEILING_PLAN, "crop_ceiling"), (TRAINING_CROP_CARRY_PLAN, "crop_carry"),
+    for filename, variant in ((TRAINING_CROP_STAGED_PLAN, "crop_staged"), (TRAINING_CROP_CEILING_PLAN, "crop_ceiling"),
+                              (TRAINING_CROP_CARRY_PLAN, "crop_carry"),
                               (TRAINING_CROP_RETRY_PLAN, "crop_static"),
                               (TRAINING_CROP_PLAN, "crop")):
         crop = work / filename
@@ -6174,6 +6235,8 @@ def run_cycle(root, work, state, settings, compute):
         policy["bounded_label_smoothing"] = settings["bounded_label_smoothing"]
     if "bounded_train_img_size" in settings:
         policy["bounded_train_img_size"] = settings["bounded_train_img_size"]
+    if "recovery_full_resolution_offset" in settings:
+        policy["recovery_full_resolution_offset"] = settings["recovery_full_resolution_offset"]
     smoothing_switch = chosen.get("recovery_smoothing_switch", settings.get("recovery_smoothing_switch"))
     if smoothing_switch is not None:
         policy["recovery_smoothing_switch"] = smoothing_switch

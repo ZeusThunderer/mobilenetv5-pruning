@@ -461,6 +461,7 @@ def ensure_training(
     label_smoothing: float | None = None,
     label_smoothing_switch: dict | None = None,
     train_img_size: int | None = None,
+    full_resolution_after: int | None = None,
     head_only: bool = False,
     head_only_after: tuple[int, float] | None = None,
     recovery_affine: bool = False,
@@ -495,6 +496,10 @@ def ensure_training(
         if type(train_img_size) is not int or train_img_size <= 0:
             raise ValueError("Training image size must be a positive integer")
         options["aug.train_img_size"] = train_img_size
+    if full_resolution_after is not None:
+        if type(full_resolution_after) is not int or full_resolution_after <= 0 or train_img_size is None:
+            raise ValueError("Full-resolution recovery requires a positive step and an initial training crop")
+        options["train.full_resolution_after"] = full_resolution_after
     if label_smoothing_switch is not None:
         if not isinstance(label_smoothing_switch, dict) or label_smoothing_switch.keys() != {"step", "value"}:
             raise ValueError("Invalid training label smoothing switch")
