@@ -1201,14 +1201,10 @@ def split_dropout_plan(root, work, state, deadline, reason, *, now=None):
             "control_end": source["end"], "budget_carry": True}
 
 
-def saved_reference_allowance(*, net, required, arm_seconds, startup_excess, reference_seconds, occupied_left, remaining):
+def saved_reference_allowance(*, net, required, reference_seconds, occupied_left, remaining):
     """Bound a saved candidate's remaining cost by both the trial and deadline pace."""
     limit = min(net * 3600 / required, occupied_left, remaining - CHECKPOINT_GRACE_SECONDS) if required > 0 else 0
-    if 0 < startup_excess < arm_seconds and 0 < reference_seconds <= limit and (
-        arm_seconds - startup_excess <= net * 3600 / required
-    ):
-        return limit
-    return None
+    return limit if 0 < reference_seconds <= limit else None
 
 
 def first_interval_spike(history, start, end):
@@ -1303,10 +1299,12 @@ def dropout_reference_evidence(root, work, state, deadline, reason, *, now=None)
         return None
     estimate = trained_through + max(0, end - covered) // RECOVERY_INTERVAL * warm_interval + write_seconds + 60
     arm_seconds = arm["finished_at"] - phase["wall_start"]
+    if not 0 < arm_seconds <= DROPOUT_TRIAL_SECONDS:
+        return None
     required = max(request["minimum_arm_rate"], (state["live_weights"] - total // 20) * 3600 / max(1, deadline - now))
     occupied_left = DROPOUT_TRIAL_SECONDS - (read(root / "compute.json")["occupied_seconds"] - phase["occupied_seconds"])
-    allowance = saved_reference_allowance(net=net, required=required, arm_seconds=arm_seconds, startup_excess=startup_excess,
-                                          reference_seconds=estimate, occupied_left=occupied_left, remaining=deadline - now)
+    allowance = saved_reference_allowance(net=net, required=required, reference_seconds=estimate, occupied_left=occupied_left,
+                                          remaining=deadline - now)
     if allowance is None:
         return None
     return arm, {"source": state["checkpoint"], "checkpoint": cp, "deadline": deadline, "end": end, "net": net,

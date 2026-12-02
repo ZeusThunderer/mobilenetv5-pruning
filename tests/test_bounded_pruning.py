@@ -806,11 +806,11 @@ def test_earlier_learning_rate_uses_a_distinct_no_cut_control(policy, tmp_path, 
 
 def test_saved_full_dose_reference_budget_requires_both_wall_and_forward_pace(policy):
     remaining = 39 * 3600
-    inputs = {"net": 1362400, "required": 2.87e6, "arm_seconds": 1775., "startup_excess": 145.,
-              "reference_seconds": 1500., "occupied_left": 2000., "remaining": remaining}
+    inputs = {"net": 1362400, "required": 2.87e6, "reference_seconds": 1500.,
+              "occupied_left": 2000., "remaining": remaining}
     allowance = policy.saved_reference_allowance(**inputs)
     assert allowance == pytest.approx(1362400 * 3600 / 2.87e6)
-    for changed in ({"startup_excess": 30.}, {"reference_seconds": 1800.}, {"occupied_left": 1400.},
+    for changed in ({"reference_seconds": 1800.}, {"occupied_left": 1400.},
                     {"remaining": 900.}, {"net": 0}):
         assert policy.saved_reference_allowance(**(inputs | changed)) is None
 
@@ -837,12 +837,12 @@ def test_saved_dropout_arm_keeps_full_dose_and_checks_readmission_evidence(polic
     policy.record(work / policy.DROPOUT_TRIAL_PLAN, request)
     policy.record(work / policy.DROPOUT_TRIAL_RESULT, {"source": "parent", "reason": reason})
     policy.record(root / "compute.json", {"occupied_seconds": 5000})
-    policy.record(trial / "phase_clock.json", {"wall_start": now - 1870, "occupied_seconds": 3130})
+    policy.record(trial / "phase_clock.json", {"wall_start": now - 2160, "occupied_seconds": 2840})
     policy.record(original / "phase_clock.json", {"wall_start": now - 6000})
     common = {"source": "parent", "training_images": 8000, **dose}
     policy.record(trial / "calibration.json", {**common, "sha256": "new pack", "model_drop_rate": .1})
     policy.record(original / "calibration.json", common)
-    os.utime(trial / "calibration.json", (now - 1620, now - 1620))
+    os.utime(trial / "calibration.json", (now - 1910, now - 1910))
     os.utime(original / "calibration.json", (now - 5870, now - 5870))
     name = f"fast_c380_deadline_{trial.name}"
     cp = root / name / "ckpt" / "step_00005750"
@@ -878,6 +878,7 @@ def test_saved_dropout_arm_keeps_full_dose_and_checks_readmission_evidence(polic
     assert chosen == arm and plan["net"] == net
     assert plan["startup_excess"] == pytest.approx(386)
     assert plan["estimate"] < plan["allowance"] < 1800
+    assert plan["arm_seconds"] - plan["startup_excess"] > plan["allowance"]
     weekly = importlib.import_module("pruning_week")
     assert weekly.request_post_stop_split(root, settings, state, reason, deadline)
     current[end]["top1"] = .83
