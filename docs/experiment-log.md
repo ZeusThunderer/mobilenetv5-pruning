@@ -632,6 +632,15 @@ when the bridge passes and the LR rise immediately drops below the floor.
 If an observed candidate holdout makes the fixed acceptance window impossible,
 the lower-LR trial saves the checkpoint and stops before running its control.
 
+On the eight largest edited layers from C380's first-cut pack, compacting
+the reconstruction solver to active row and input-block pairs reproduced
+both dense CPU outputs exactly. The summed fit and projection time dropped
+from 5.05 to 0.83 seconds. The metered RTX 5070 Ti screen failed the
+numerical comparison with production TF32 enabled. On the first failing
+tensor 2,147 of 2.84M entries differed outside tolerance, with maximum
+absolute difference 0.000577. The 18-second screen ended at the saved
+checkpoint boundary and the production service resumed the lower-LR arm.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
