@@ -56,8 +56,10 @@ METHODS = ("direct", "compensated")
 COMPARE_SECONDS = 7200
 PACE_TRIAL_SECONDS = 3000
 MATCHED_SPLIT_DEFROST_SECONDS = 3600
-LOWER_DEFROST = {DEFROST: .25, .25: .15}
 SPLIT_CADENCE = 16
+TRIMMED_SPLIT_CADENCE = 15
+TRIMMED_DEFROST = .30
+LOWER_DEFROST = {DEFROST: .25, TRIMMED_DEFROST: .25, .25: .15}
 SPLIT_EXTRA_HOOK_SECONDS = 48
 EARLY_TRIAL_SECONDS = 2800
 EARLY_RESERVE_SECONDS = 2600
@@ -2381,7 +2383,7 @@ def trimmed_ce_split_plan(root, work, state, deadline, reason, *, now=None):
     if (cadence != SPLIT_CADENCE or len(spends) != cadence or spends[-1] != max(spends)
             or spends[-1] < 1.10 * dose["budget"]):
         return None
-    cadence, ratio = cadence - 1, .30
+    cadence, ratio = TRIMMED_SPLIT_CADENCE, TRIMMED_DEFROST
     target = dose["target"]
     net = cadence * (target - round(ratio * target))
     cutoff = early["anchor_step"] + 2250
@@ -2644,6 +2646,7 @@ def run_cycle(root, work, state, settings, compute):
     completed, costs = [], {}
     transition = work / "bounded_transition.json"
     trial_rejection = work / "bounded_pace_trial.json"
+    rejected_defrost = None
 
     def request_comparison(cause, *, failed_cuts=None):
         if not transition.exists():
@@ -2908,11 +2911,16 @@ def run_cycle(root, work, state, settings, compute):
                 reserve_seconds = 0
 
     def recover_qualified_dose(incumbent, misses, label, pack_label):
-        nonlocal dose, methods, compare, defrost_ratio
+        nonlocal dose, methods, compare, defrost_ratio, rejected_defrost
         compare = True
         while defrost_ratio < DEFROST:
-            fallback_ratio = next((baseline for baseline, lower in LOWER_DEFROST.items() if lower == defrost_ratio), DEFROST)
-            label = "defrost_baseline" if fallback_ratio == DEFROST else "defrost_previous"
+            rejected_defrost = defrost_ratio
+            fallback_ratio = DEFROST
+            if defrost_ratio == .15:
+                fallback_ratio = .25
+            elif defrost_ratio == .25 and cadence == TRIMMED_SPLIT_CADENCE:
+                fallback_ratio = TRIMMED_DEFROST
+            label = "defrost_baseline" if fallback_ratio == DEFROST else f"defrost_{round(100 * fallback_ratio)}"
             defrost_ratio, methods = fallback_ratio, [incumbent]
             misses = run_round(label, pack_label, True)
             if winners:
@@ -3254,10 +3262,11 @@ def run_cycle(root, work, state, settings, compute):
     previous_defrost = previous.get("defrost_ratio", DEFROST)
     if chosen["defrost_ratio"] != previous_defrost:
         policy.update(failures=[], wins=1, defrost_ratio_changed_cycle=state["cycle"] + 1)
-    if (defrost_trial and trial_rejection.is_file()) or chosen["defrost_ratio"] > previous_defrost:
+    if rejected_defrost is None and defrost_trial and trial_rejection.is_file():
+        rejected_defrost = trial["defrost_ratio"]
+    if rejected_defrost is not None:
         policy["lower_defrost_failed_live"] = state["live_weights"]
-        rejected_baseline = chosen["defrost_ratio"]
-        policy["lower_defrost_failed_ratio"] = LOWER_DEFROST.get(rejected_baseline, previous_defrost)
+        policy["lower_defrost_failed_ratio"] = rejected_defrost
     elif "lower_defrost_failed_live" in previous:
         policy["lower_defrost_failed_live"] = previous["lower_defrost_failed_live"]
         if "lower_defrost_failed_ratio" in previous:
