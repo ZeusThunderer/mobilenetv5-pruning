@@ -226,6 +226,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         identity["defrost_ratio"] = defrost_ratio
     if "bounded_grad_clip" in settings:
         identity["gradient_cap"] = settings["bounded_grad_clip"]
+    if "bounded_drop_rate" in settings:
+        identity["model_drop_rate"] = settings["bounded_drop_rate"]
     if "recovery_ceiling_updates" in settings:
         identity["recovery_ceiling_updates"] = settings["recovery_ceiling_updates"]
     if receipt.is_file():

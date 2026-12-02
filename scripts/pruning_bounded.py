@@ -67,6 +67,9 @@ POST_STOP_SPLIT_PLAN = "bounded_post_stop_split.json"
 POST_STOP_SPLIT_RESULT = "bounded_post_stop_split_result.json"
 SPLIT_EXTENSION_SECONDS = 1250
 SPLIT_EXTENSION_PLAN = "bounded_split_extension.json"
+DROPOUT_TRIAL_SECONDS = 3900
+DROPOUT_TRIAL_PLAN = "bounded_split_dropout.json"
+DROPOUT_TRIAL_RESULT = "bounded_split_dropout_result.json"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -712,7 +715,8 @@ def cycle_plan(root, work, state, settings, compute):
     return plan
 
 
-def prepare_pack(root, directory, source, dose, compute, time_left, *, block=False, curvature=False, also=None):
+def prepare_pack(root, directory, source, dose, compute, time_left, *, block=False, curvature=False, also=None,
+                 model_drop_rate=None):
     path = directory / "calibration.pt"
     receipt = path.with_suffix(".json")
     if not receipt.exists():
@@ -720,6 +724,8 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
         options = ("--block",) if block else ()
         if curvature:
             options += ("--curvature",)
+        if model_drop_rate is not None:
+            options += ("--model-drop-rate", model_drop_rate)
         if also:
             reserve_dir, reserve = also
             reserve_path = reserve_dir / "calibration.pt"
@@ -731,6 +737,7 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
     data = read(receipt)
     if (not path.is_file() or data["source"] != source or data.get("block", False) != block
             or data.get("curvature", False) != curvature
+            or data.get("model_drop_rate") != model_drop_rate
             or any(data[k] != v for k, v in dose.items())):
         raise ValueError("Frozen reconstruction inputs do not match this branch")
     if data["initial_cut"]["pos_n"] <= 0 or data["initial_cut"]["pos_sum"] <= 0:
@@ -763,13 +770,16 @@ def same_checkpoint_masks(parent, control):
 def control_schedule(settings, start):
     profile = settings.get("recovery_profile", "baseline")
     cap = settings.get("bounded_grad_clip")
+    drop_rate = settings.get("bounded_drop_rate")
     schedule, suffix = {}, ""
-    if profile != "baseline" or cap is not None:
+    if profile != "baseline" or cap is not None or drop_rate is not None:
         lr, switch = profile_lr(settings, start)
         schedule = {"control_schedule": {"profile": profile, "initial_lr": lr,
                                          "switch": list(switch) if switch else None}}
         if cap is not None:
             schedule["control_schedule"]["gradient_cap"] = cap
+        if drop_rate is not None:
+            schedule["control_schedule"]["model_drop_rate"] = drop_rate
         digest = hashlib.sha256(json.dumps(schedule, sort_keys=True).encode()).hexdigest()[:12]
         suffix = f"_{profile}_{digest}"
     return schedule, suffix
@@ -807,6 +817,8 @@ def qualify(root, work, state, settings, compute, arm, time_left, *, existing_on
             options = {"step_lr": switch, "timeout": time_left, "eval_relative": True}
             if cap is not None:
                 options["grad_clip"] = cap
+            if "bounded_drop_rate" in settings:
+                options["model_drop_rate"] = settings["bounded_drop_rate"]
             checkpoint = train(f"fast_c{state['cycle']+1:03d}_bounded_control{suffix}_{start}_{end}", root, source, None,
                                start, end-start, lr=lr, before_launch=lambda: check_launch(root, compute, 0),
                                training_options=options)
@@ -1148,6 +1160,89 @@ def extend_post_stop_split(root, work, state, settings, compute, cycle_clock, re
                                    extension_from=start)
 
 
+def split_dropout_plan(root, work, state, deadline, reason, *, now=None):
+    """Admit one same-dose retuning trial after the original continuation fails quality."""
+    now = time.time() if now is None else now
+    old_plan = work / SPLIT_EXTENSION_PLAN
+    if (reason not in {"Saved split continuation failed the absolute holdout gate",
+                       "Saved split continuation failed the matched holdout gate"}
+            or deadline is None or deadline - now < DROPOUT_TRIAL_SECONDS + CHECKPOINT_GRACE_SECONDS
+            or not old_plan.is_file() or (work / DROPOUT_TRIAL_RESULT).is_file()
+            or "bounded_drop_rate" in state.get("deadline_policy", {})):
+        return None
+    source = split_extension_plan(root, work, state, deadline, "Bounded terminal split failed: quality", now=now)
+    saved = read(old_plan)
+    if source is None or any(saved.get(key) != value for key, value in source.items()):
+        return None
+    tail_name = f"{Path(source['checkpoint']).parents[1].name}_tail_{source['end']}"
+    tail = root / tail_name
+    endpoint = complete_checkpoint(tail, source["end"])
+    settings = read(work / "bounded_settings.json")
+    passed = acceptable(tail, source["end"], settings["max_loss"], settings["min_top1"])
+    if passed != (reason == "Saved split continuation failed the matched holdout gate"):
+        return None
+    if passed:
+        pair = read(work / f"{tail_name}_pair.json")
+        if (pair.get("source") != state["checkpoint"] or pair.get("passed") is not False
+                or pair.get("checkpoint") != str(endpoint.resolve())):
+            return None
+    request = read(work / POST_STOP_SPLIT_PLAN)
+    recipe = {**settings, "recovery_profile": "early", "bounded_drop_rate": .1}
+    schedule, _ = control_schedule(recipe, state["step"])
+    return {**request, **schedule, "failed_continuation": reason, "failed_run": tail_name, "bounded_drop_rate": .1,
+            "control_end": source["end"], "budget_carry": True}
+
+
+def run_split_dropout(root, work, state, settings, compute, cycle_clock, request):
+    result_path = work / DROPOUT_TRIAL_RESULT
+    if result_path.exists():
+        raise QualityStop(read(result_path)["reason"])
+    expected = split_dropout_plan(root, work, state, compute.deadline, request["failed_continuation"])
+    if expected != request:
+        raise QualityStop("Saved dropout trial no longer fits the verified source or calendar")
+    directory = work / "bounded_split_dropout_curvature"
+    directory.mkdir(exist_ok=True)
+    phase_clock = directory / "phase_clock.json"
+    if not phase_clock.is_file():
+        record(phase_clock, {**meter_stamp(compute, compute.checkpoint()), "wall_start": time.time()})
+    start = read(phase_clock)
+
+    def time_left():
+        remaining = compute.checkpoint()
+        available = min(DROPOUT_TRIAL_SECONDS - charged_since(compute, start, remaining),
+                        remaining - CHECKPOINT_GRACE_SECONDS)
+        if available <= 20:
+            raise TrialTimeLimit("Dropout comparison reached its time allowance")
+        return available
+
+    dose, cadence = request["dose"], request["cut_cadence"]
+    ratio = state["deadline_policy"].get("defrost_ratio", DEFROST)
+    recipe = {**settings, "cut_cadence": cadence, "defrost_ratio": ratio, "recovery_profile": "early",
+              "bounded_drop_rate": request["bounded_drop_rate"], "recovery_ceiling_updates": request["control_end"] - state["step"]}
+    try:
+        pack = prepare_pack(root, directory, state["checkpoint"], dose, compute, time_left, block=True, curvature=True,
+                            model_drop_rate=recipe["bounded_drop_rate"])
+        arm = cut_arm(root, work, state, recipe, compute, directory.name, "curvature", dose["budget"], dose["target"],
+                      bounded_cut={**pack, "method": "curvature", "budget_carry": True}, timeout=time_left)
+        elapsed = arm["finished_at"] - start["wall_start"]
+        rate = arm["net"] * 3600 / elapsed if elapsed > 0 else 0.
+        required = (state["live_weights"] - settings["prunable_weights"] // 20) * 3600 / max(1, compute.deadline - time.time())
+        if not arm["checkpoint"]:
+            raise QualityStop("absolute holdout")
+        if (len(arm["cuts"]) != cadence or not all(cut["pos_n"] > 0 for cut in arm["cuts"])
+                or arm["net"] < request["minimum_net"] or rate < max(required, request["minimum_arm_rate"])):
+            raise QualityStop("throughput")
+        if not qualify(root, work, state, recipe, compute, arm, time_left):
+            raise QualityStop("matched holdout")
+    except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+            raise
+        message = f"Bounded dropout comparison failed: {exc}"
+        record(result_path, {"source": state["checkpoint"], "reason": message})
+        raise QualityStop(message) from exc
+    return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock, request, arm, rate)
+
+
 def run_post_stop_split(root, work, state, settings, compute, cycle_clock, request):
     blocker = work / "bounded_blocker.json"
     if request.get("before_reduction"):
@@ -1161,6 +1256,8 @@ def run_post_stop_split(root, work, state, settings, compute, cycle_clock, reque
     if (request["source"], request["cycle"], request["deadline"], request["original_stop"]) != (
             state["checkpoint"], state["cycle"] + 1, compute.deadline, original_stop):
         raise ValueError("Terminal split request differs from the accepted cursor or stopped comparison")
+    if (work / DROPOUT_TRIAL_PLAN).is_file():
+        return run_split_dropout(root, work, state, settings, compute, cycle_clock, read(work / DROPOUT_TRIAL_PLAN))
     result_path = work / POST_STOP_SPLIT_RESULT
     if result_path.exists():
         reason = read(result_path)["reason"]
@@ -1244,6 +1341,11 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
         policy["post_stop_split"]["accepted_after_count_miss"] = True
     if extension_from is not None:
         policy["post_stop_split"].update(extension_from=extension_from, control_end=arm["step"])
+    if "bounded_drop_rate" in settings:
+        policy["bounded_drop_rate"] = settings["bounded_drop_rate"]
+        policy["post_stop_split"].update(control_end=arm["step"], model_drop_rate=settings["bounded_drop_rate"])
+        if arm["bounded_cut"].get("budget_carry"):
+            policy.update(budget_carry=True, budget_carry_changed_cycle=cycle)
     if "bounded_grad_clip" in settings:
         policy["gradient_cap"] = settings["bounded_grad_clip"]
     entire_cycle = work / "compute_start.json"
@@ -1255,6 +1357,8 @@ def run_cycle(root, work, state, settings, compute):
     effective = work / "bounded_settings.json"
     if effective.exists():
         settings = read(effective)
+    if "bounded_drop_rate" in state.get("deadline_policy", {}):
+        settings = {**settings, "bounded_drop_rate": state["deadline_policy"]["bounded_drop_rate"]}
     if compute is None or compute.deadline is None or settings.get("mode") != "moving" or not settings.get("recovery_profile"):
         raise ValueError("Bounded pruning needs metered moving-mask recovery with a calendar deadline")
     pin_rollout(root, state, "bounded_pruning")
@@ -1341,6 +1445,7 @@ def run_cycle(root, work, state, settings, compute):
         old_receipt = directory / "calibration.json"
         legacy_block = old_receipt.is_file() and read(old_receipt).get("block", False)
         misses = []
+        pack_options = ({"model_drop_rate": recipe["bounded_drop_rate"]} if "bounded_drop_rate" in recipe else {})
         for method in methods:
             if monitor and check_alarm():
                 raise PaceInterrupt("Hourly pace alarm at training boundary")
@@ -1361,11 +1466,11 @@ def run_cycle(root, work, state, settings, compute):
                                   "loaded_calibration": True}
                     else:
                         shared = prepare_pack(root, block_dir, state["checkpoint"], dose, compute, time_left,
-                                              block=True, **options)
+                                              block=True, **options, **pack_options)
                 else:
                     pair_dir = directory / "pair" if legacy_block else directory
                     pair_dir.mkdir(exist_ok=True)
-                    shared = prepare_pack(root, pair_dir, state["checkpoint"], dose, compute, time_left)
+                    shared = prepare_pack(root, pair_dir, state["checkpoint"], dose, compute, time_left, **pack_options)
                 if promoting and (split_trial or carry_trial or defrost_trial):
                     initial = read(Path(shared["pack"]).with_suffix(".json"))["initial_cut"]
                     if initial["pos_n"] != dose["target"]:
@@ -1815,6 +1920,8 @@ def run_cycle(root, work, state, settings, compute):
               "comparison_rates_including_shared_cost": rates}
     if "recovery_profile" in plan:
         policy["recovery_profile"] = chosen["recovery_profile"]
+    if "bounded_drop_rate" in settings:
+        policy["bounded_drop_rate"] = settings["bounded_drop_rate"]
     if chosen.get("used_saved_early"):
         policy["used_saved_early"] = chosen["run"]
     if chosen["loaded_calibration"]:

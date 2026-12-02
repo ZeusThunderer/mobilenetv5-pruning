@@ -595,6 +595,8 @@ def recover_in_process(
     }
     if "bounded_grad_clip" in values:
         options["grad_clip"] = values["bounded_grad_clip"]
+    if "bounded_drop_rate" in values:
+        options["model_drop_rate"] = values["bounded_drop_rate"]
     if prefix is None and "defrost_ratio" in values:
         options["moving_defrost_ratio"] = values["defrost_ratio"]
     if prefix is None and "adaptive_cut_target" in values:

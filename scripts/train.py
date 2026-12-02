@@ -90,7 +90,7 @@ def verified_bounded_pack(state, source, path, digest):
         str(source.resolve()), prune.adaptive_cut_target, prune.budget_pos, prune.bounded_risk_cap
     ) or (pack.get("block", False), pack.get("curvature", False)) != (
         prune.bounded_method in BLOCK_METHODS, prune.bounded_method == "curvature"
-    ):
+    ) or ("model_drop_rate" in pack and pack["model_drop_rate"] != state.cfg.model.drop_rate):
         raise ValueError("Reconstruction calibration belongs to a different parent or dose")
     return pack
 
@@ -182,6 +182,8 @@ def main() -> None:
             raise ValueError("Holdout recovery gate changed on resume")
         if previous_config["train"].get("recovery_prefix") != to_dict(recovery_prefix):
             raise ValueError("Recovery history changed on resume")
+        if previous_config.get("model", {}).get("drop_rate", cfg.model.drop_rate) != cfg.model.drop_rate:
+            raise ValueError("Classifier dropout changed on resume")
         for field in ("recovery_switch_step", "recovery_lr"):
             if previous_config["optim"].get(field) != getattr(cfg.optim, field, None):
                 raise ValueError("Recovery LR phase changed on resume")

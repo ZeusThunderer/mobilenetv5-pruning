@@ -435,6 +435,7 @@ def ensure_training(
     eval_relative: bool = False,
     moving_negative_budget: float = 0.0,
     grad_clip: float | None = None,
+    model_drop_rate: float | None = None,
     timeout: Callable[[], float] | None = None,
     before_launch: Callable[[], None] | None = None,
 ) -> Path:
@@ -453,6 +454,10 @@ def ensure_training(
     }
     if eval_relative:
         options["train.eval_relative"] = True
+    if model_drop_rate is not None:
+        if type(model_drop_rate) not in (int, float) or not 0 <= model_drop_rate < 1:
+            raise ValueError("Invalid classifier dropout")
+        options["model.drop_rate"] = model_drop_rate
     if grad_clip is not None:
         if type(grad_clip) not in (int, float) or not math.isfinite(grad_clip) or grad_clip <= 0:
             raise ValueError("Training grad_clip must be positive and finite")

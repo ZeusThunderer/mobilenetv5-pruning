@@ -31,12 +31,15 @@ def sample_inputs(module, data):
     return x[::max(1, len(x) // 256)][:256]
 
 
-def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, block, images, unobserved, curvature=False):
+def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, block, images, unobserved, curvature=False,
+                model_drop_rate=None):
     state.pruner.budget_pos, state.pruner.budget_neg, state.pruner.max_count = budget, 0., target
     edits, stats = select_edits(state, layout, target, risk_cap, block=block, curvature=curvature)
     identity = {"source": str(parent), "target": target, "budget": budget, "risk_cap": risk_cap, "block": block}
     if curvature:
         identity["curvature"] = True
+    if model_drop_rate is not None:
+        identity["model_drop_rate"] = model_drop_rate
     payload = {**identity, "layout": {k: v.cpu() if block else tuple(x.cpu() for x in v) for k, v in layout.items()},
                "edits": {k: {field: x.cpu() for field, x in v.items()} for k, v in edits.items()}, "stats": stats}
     tmp = output.with_suffix(".partial")
@@ -61,7 +64,8 @@ def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvat
     return receipt
 
 
-def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block, curvature=False, also=None):
+def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block, curvature=False, also=None,
+                       model_drop_rate=None):
     cfg = state.cfg
     restored = time.monotonic()
     autotune_headroom(3., cfg.device)
@@ -114,6 +118,8 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
         p.grad = None
     layout = grams if block else {name: channel_pairs(g, widths[name]) for name, g in grams.items()}
     options = {"block": block, "curvature": curvature, "images": n, "unobserved": sorted(widths.keys() - layout.keys())}
+    if model_drop_rate is not None:
+        options["model_drop_rate"] = model_drop_rate
     # Publish the fallback first. A completed primary receipt means both packs were written.
     if also is not None:
         freeze_pack(state, layout, parent, *also, **options)
@@ -144,20 +150,24 @@ def prepare_loaded(state, parent, output, budget, target, risk_cap, *, block, cu
         state.pruner.budget_pos, state.pruner.budget_neg, state.pruner.max_count = settings
 
 
-def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=False, also=None):
+def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=False, also=None, model_drop_rate=None):
     from train import load_training_checkpoint
 
     if curvature and not block:
         raise ValueError("Curvature ranking requires block reconstruction")
     started = time.monotonic()
     cfg = load(parent.parents[1] / "config.json")
+    if model_drop_rate is not None:
+        if not 0 <= model_drop_rate < 1:
+            raise ValueError("Invalid calibration classifier dropout")
+        cfg.model.drop_rate = model_drop_rate
     cfg.model.pretrained, cfg.model.head, cfg.device = False, None, "cuda:0"
     cfg.prune.enabled = cfg.collector.enabled = True
     state = build_state(cfg)
     load_training_checkpoint(state, parent, branch=True, fresh_gradients=True, adam_second_moments_only=True)
     restored = time.monotonic()
     gradients, selection = collect_and_freeze(state, parent, output, budget, target, risk_cap,
-                                              block=block, curvature=curvature, also=also)
+                                              block=block, curvature=curvature, also=also, model_drop_rate=model_drop_rate)
     print(f"Calibration seconds build and restore {restored-started:.1f}, gradients {gradients:.1f}, "
           f"selection and write {selection:.1f}, packs {1 + (also is not None)}", flush=True)
 
@@ -171,6 +181,7 @@ if __name__ == "__main__":
     parser.add_argument("--risk-cap", type=float, required=True)
     parser.add_argument("--block", action="store_true", help="Fit all available survivors inside 64-input blocks")
     parser.add_argument("--curvature", action="store_true", help="Rank block candidates by discounted Adam curvature")
+    parser.add_argument("--model-drop-rate", type=float, help="Use the trial's classifier dropout during gradient collection")
     parser.add_argument("--also", nargs=4, metavar=("OUTPUT", "BUDGET", "TARGET", "RISK_CAP"),
                         help="Freeze another selection using exactly the same parent and training gradients")
     args = parser.parse_args()
@@ -181,4 +192,4 @@ if __name__ == "__main__":
             parser.error("Choose different outputs for the two doses")
         also = Path(output), float(budget), int(target), float(risk_cap)
     prepare(args.checkpoint.resolve(), args.output, args.budget, args.target, args.risk_cap,
-            block=args.block, curvature=args.curvature, also=also)
+            block=args.block, curvature=args.curvature, also=also, model_drop_rate=args.model_drop_rate)

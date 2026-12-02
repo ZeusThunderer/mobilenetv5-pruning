@@ -804,6 +804,66 @@ def test_earlier_learning_rate_uses_a_distinct_no_cut_control(policy, tmp_path, 
         policy.qualify(tmp_path, tmp_path, state, {**early_settings, "extension_lr": 8e-6}, None, early, None)
 
 
+def test_reduced_dropout_uses_its_own_control_identity(policy):
+    settings = {"recovery_profile": "early", "training_lr": 1.5e-5, "extension_lr": 7.5e-6}
+    old, legacy_suffix = policy.control_schedule(settings, 1002750)
+    trial, trial_suffix = policy.control_schedule({**settings, "bounded_drop_rate": .1}, 1002750)
+    assert old["control_schedule"]["switch"] == trial["control_schedule"]["switch"]
+    assert "model_drop_rate" not in old["control_schedule"]
+    assert trial["control_schedule"]["model_drop_rate"] == .1
+    assert trial_suffix != legacy_suffix
+
+
+def test_reduced_dropout_trial_preserves_dose_and_requires_a_new_match(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_380"
+    work.mkdir()
+    now = time.time()
+    deadline = now + 39 * 3600
+    state = {"cycle": 379, "step": 2750, "checkpoint": "parent", "live_weights": 127425930, "deadline_policy": {}}
+    settings = {"prunable_weights": 295889472, "max_loss": .69, "min_top1": .835,
+                "training_lr": 1.5e-5, "extension_lr": 7.5e-6}
+    dose = {"target": 131000, "budget": .0084835303, "risk_cap": .0000256}
+    request = {"source": "parent", "cycle": 380, "deadline": deadline, "dose": dose, "cut_cadence": 16,
+               "minimum_net": 1335152, "minimum_arm_rate": 2.82e6, "control_end": 5250}
+    cut_path = root / "original_cut" / "ckpt" / "step_00005250"
+    extension = {"source": "parent", "checkpoint": str(cut_path), "start": 5250, "end": 5750}
+    policy.record(work / policy.POST_STOP_SPLIT_PLAN, request)
+    policy.record(work / policy.SPLIT_EXTENSION_PLAN, extension)
+    policy.record(work / "bounded_settings.json", settings)
+    monkeypatch.setattr(policy, "split_extension_plan", lambda *args, **kwargs: extension)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda run, step: run / "ckpt" / f"step_{step:08d}")
+    monkeypatch.setattr(policy, "acceptable", lambda *args: False)
+    reason = "Saved split continuation failed the absolute holdout gate"
+    assert policy.split_dropout_plan(root, work, state, deadline, "unrelated stop") is None
+    plan = policy.split_dropout_plan(root, work, state, deadline, reason)
+    assert plan["dose"] == dose and plan["minimum_net"] == request["minimum_net"]
+    assert plan["control_end"] == 5750 and plan["bounded_drop_rate"] == .1 and plan["budget_carry"]
+    compute = SimpleNamespace(deadline=deadline, checkpoint=lambda: deadline - now, occupied_seconds=10)
+
+    def pack(root, directory, source, requested, compute, time_left, **options):
+        assert requested == dose and options == {"block": True, "curvature": True, "model_drop_rate": .1}
+        return {"sha256": "new pack"}
+
+    def cut(root, work, state, recipe, compute, label, mode, budget, target, *, bounded_cut, timeout):
+        assert recipe["bounded_drop_rate"] == .1 and recipe["recovery_ceiling_updates"] == 3000
+        assert (mode, budget, target) == ("curvature", dose["budget"], dose["target"])
+        assert bounded_cut["budget_carry"] is True
+        return {"finished_at": now + 1300, "checkpoint": "candidate", "net": 1362400, "cuts": [{"pos_n": 131000}] * 16}
+
+    def qualify(root, work, state, recipe, compute, arm, time_left):
+        assert recipe["bounded_drop_rate"] == .1 and arm["checkpoint"] == "candidate"
+        return False
+
+    monkeypatch.setattr(policy, "prepare_pack", pack)
+    monkeypatch.setattr(policy, "cut_arm", cut)
+    monkeypatch.setattr(policy, "qualify", qualify)
+    monkeypatch.setattr(policy, "publish_post_stop_split", lambda *args: pytest.fail("unmatched endpoint must not publish"))
+    with pytest.raises(policy.QualityStop, match="matched holdout"):
+        policy.run_split_dropout(root, work, state, settings, compute, None, plan)
+    assert policy.split_dropout_plan(root, work, state, deadline, reason) is None
+
+
 def test_terminal_split_requires_exact_completed_control_and_is_consumed_on_failure(policy, tmp_path, monkeypatch):
     work = tmp_path / "cycle_380"
     work.mkdir()
