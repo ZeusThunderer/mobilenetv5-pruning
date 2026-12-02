@@ -159,6 +159,12 @@ The original first-cut pack, the eight-cut count check and signed budgets still 
 replay and a separately identified clipped no-cut control must pass the existing quality gates.
 This retry awaits GPU qualification.
 
+A selector that qualifies at the incumbent count or above now repeats the qualified recipe
+for two routine cycles before another dose promotion. The promotion calculation uses durations
+from that selector and recovery profile. A cycle-375 planning replay with an off-pace trailing
+hour previously proposed a 295,674-weight cut immediately after a hypothetical full-dose
+curvature pass. The revised plan retains 219,884 until it has measured the next two cycles.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

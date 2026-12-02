@@ -6,6 +6,7 @@ import math
 import subprocess
 import tempfile
 import time
+from itertools import pairwise
 from pathlib import Path
 
 from fast_pruning import (
@@ -233,6 +234,7 @@ def routine_cycles(rows, state):
     return [r for r in rows if r.get("deadline_policy", {}).get("bounded")
             and not r["deadline_policy"]["comparison_complete"] and r.get("cycle_compute_seconds")
             and r["deadline_policy"].get("pace_trial_failed_cycle") != r["cycle"]
+            and r["deadline_policy"]["active"] == policy["active"]
             and r["deadline_policy"].get("recovery_profile", "baseline") == profile
             and r["deadline_policy"].get("gradient_cap") == cap]
 
@@ -277,6 +279,14 @@ def pace_challenger(root, state, pace, failures, method="block"):
             or any(f["method"] == method and f.get("cycle", 0) > state["cycle"] - 2 for f in failures)):
         return None
     rows = recent(root, state["cycle"], 8)
+    # Charge the comparison, then measure the selector at its qualified dose before promoting again.
+    for before, after in pairwise(rows[-3:]):
+        old, new = before.get("deadline_policy", {}), after.get("deadline_policy", {})
+        if (after["cycle"] >= state["cycle"] - 1 and after["cycle"] == before["cycle"] + 1
+                and old.get("bounded") and new.get("bounded") and new.get("comparison_complete")
+                and old["active"] != new["active"] == previous["active"]
+                and new["dose"]["target"] >= old["dose"]["target"]):
+            return None
     regular = routine_cycles(rows, state)
     steady = steady_cycles(regular, state, incumbent)
     if steady:

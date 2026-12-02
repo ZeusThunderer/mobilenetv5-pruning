@@ -1026,3 +1026,19 @@ def test_pace_does_not_interrupt_qualified_recipe_when_complete_cycles_meet_rate
     pace = {"on_pace": False, "required": 2_690_000, "net": 2_286_800}
     proposal = policy.pace_challenger(tmp_path, rows[-1], pace, [], method)
     assert (proposal is not None) == needs_challenger
+
+
+@pytest.mark.parametrize("cycle", [375, 376, 377])
+def test_pace_observes_two_routine_cycles_after_same_dose_selector_rescue(policy, tmp_path, monkeypatch, cycle):
+    dose = {"target": 219884, "budget": .016967, "risk_cap": .0000256}
+    rows = []
+    for i in range(373, cycle + 1):
+        seconds = 1750
+        rows.append({"cycle": i, "accepted_at": i * seconds, "wall_start": (i - 1) * seconds, "net_removed": 1143400,
+                     "cycle_compute_seconds": seconds, "deadline_policy": {
+                         "bounded": True, "active": "block" if i < 375 else "curvature", "dose": dose,
+                         "comparison_complete": i == 375}})
+    monkeypatch.setattr(policy, "recent", lambda *args: rows)
+    pace = {"on_pace": False, "required": 2.7e6, "net": 1143400}
+    proposal = policy.pace_challenger(tmp_path, rows[-1], pace, [], "curvature")
+    assert (proposal is not None) == (cycle == 377)
