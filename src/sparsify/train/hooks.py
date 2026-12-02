@@ -35,6 +35,7 @@ def prune_hook(logger, *, start=0):
         method = getattr(state.cfg.prune, "bounded_method", None)
         limit_compensation = method == "curvature" and getattr(state.cfg.prune, "limit_compensation", False)
         project_compensation = getattr(state.cfg.prune, "project_compensation", False)
+        localize_compensation = getattr(state.cfg.prune, "localize_compensation", False)
         if project_compensation and not limit_compensation:
             raise ValueError("Compensation projection requires the live curvature compensation limit")
         if method:
@@ -87,7 +88,8 @@ def prune_hook(logger, *, start=0):
                                               dtype=torch.float16 if state.scaler is not None else torch.bfloat16)
                 st["reconstruction_refresh_layers"] = len(layout)
             apply_edits(state, layout, edits, st, method, budget_limit=st["budget_pos"] if window else None,
-                        limit_compensation=limit_compensation, project_compensation=project_compensation)
+                        limit_compensation=limit_compensation, project_compensation=project_compensation,
+                        localize_compensation=localize_compensation)
             stage_bounded_defrost(state, edits)
             st.update(step=state.step, method=method)
             state.pruner.history.append(dict(st))

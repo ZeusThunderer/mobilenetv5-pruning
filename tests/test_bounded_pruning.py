@@ -1127,8 +1127,20 @@ def test_limited_compensation_retry_preserves_the_full_dose_and_reference(policy
     policy.record(tmp_path / policy.ROW_PROJECTED_SPLIT_PLAN, projected)
     policy.record(tmp_path / policy.ROW_PROJECTED_SPLIT_RESULT, {"source": "accepted", "reason": projected_stop})
     assert policy.row_recent_defrost_plan(tmp_path, tmp_path, state, 100., "Projected reconstruction failed: throughput") is None
-    assert policy.row_recent_defrost_plan(tmp_path, tmp_path, state, 100., projected_stop) == {
+    repaired = policy.row_recent_defrost_plan(tmp_path, tmp_path, state, 100., projected_stop)
+    assert repaired == {
         **projected, "repair_recent_defrost": True, "failed_projection": projected_stop,
+    }
+    repair_stop = "Recent-victim defrost failed: matched holdout"
+    policy.record(tmp_path / policy.ROW_RECENT_DEFROST_PLAN, repaired)
+    policy.record(tmp_path / policy.ROW_RECENT_DEFROST_RESULT, {"source": "accepted", "reason": repair_stop})
+    phase = tmp_path / "bounded_row_recent_defrost_split_curvature"
+    phase.mkdir()
+    policy.record(phase / "arm.json", {"defrosts": [{"recent_restarted": 0}]})
+    assert policy.row_local_compensation_plan(tmp_path, tmp_path, state, 100., repair_stop) is None
+    policy.record(phase / "arm.json", {"defrosts": [{"recent_restarted": 39300}]})
+    assert policy.row_local_compensation_plan(tmp_path, tmp_path, state, 100., repair_stop) == {
+        **repaired, "localize_compensation": True, "failed_recent_defrost": repair_stop,
     }
 
 

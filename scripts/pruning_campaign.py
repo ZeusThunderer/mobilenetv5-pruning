@@ -661,6 +661,11 @@ def ensure_training(
             raise ValueError("Projecting compensation requires the signed survivor limit")
         if project_compensation:
             options["prune.project_compensation"] = True
+        localize_compensation = bounded_cut.get("localize_compensation", False)
+        if type(localize_compensation) is not bool or localize_compensation and not project_compensation:
+            raise ValueError("Local compensation requires projected reconstruction")
+        if localize_compensation:
+            options["prune.localize_compensation"] = True
         repair_recent_defrost = bounded_cut.get("repair_recent_defrost", False)
         if type(repair_recent_defrost) is not bool or repair_recent_defrost and bounded_cut["method"] != "curvature":
             raise ValueError("Recent-victim defrost requires bounded curvature")
@@ -728,6 +733,7 @@ def ensure_training(
                 "prune.refresh_reconstruction": None,
                 "prune.limit_compensation": None,
                 "prune.project_compensation": None,
+                "prune.localize_compensation": None,
                 "defrost.repair_recent": None,
                 "optim.clip_grad_before_collect": False,
                 **options,

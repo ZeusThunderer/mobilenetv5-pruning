@@ -33,7 +33,7 @@ from pruning_pilot import complete_checkpoint, holdout
 from pruning_profile_study import matched_window
 
 from sparsify.pruning.curvature_selection import budget_with_carry
-from sparsify.pruning.reconstruction import BLOCK_METHODS
+from sparsify.pruning.reconstruction import BLOCK, BLOCK_METHODS
 
 RATIOS = (1 / 32, 1 / 16, 1 / 8)
 CADENCE = 8
@@ -324,7 +324,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                   "collector_steps", "neg_n", "pos_carry_min_spend", "pos_carry_multiplier", "row_cut_fraction",
                   "row_cut_base_shortfall", "emphasize_signed_strength", "reconstruction_refresh_layers",
                   "compensation_limited_rows", "compensation_reverted_rows", "compensation_projected_cost",
-                  "compensation_unlimited_cost", "compensation_projected_rows")
+                  "compensation_unlimited_cost", "compensation_projected_rows", "compensation_local_blocks",
+                  "compensation_local_survivors")
         result["cuts"] = [{key: row[key] for key in ("step", "pos_n", "pos_sum", "pos_rms_ceiling")}
                           | {key: row[key] for key in fields if key in row} for row in cuts]
         if passed and len(cuts) != cadence:
@@ -351,6 +352,11 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                 projected_rows = row.get("compensation_projected_rows")
                 if bounded_cut.get("project_compensation") and (type(projected_rows) is not int or not 0 <= projected_rows <= limited):
                     raise ValueError("Bounded candidate did not verify its projected survivor rows")
+                if bounded_cut.get("localize_compensation"):
+                    blocks, survivors = (row.get(key) for key in ("compensation_local_blocks", "compensation_local_survivors"))
+                    if (type(blocks) is not int or not limited <= blocks <= row["pos_n"] or type(survivors) is not int
+                            or not 0 <= survivors <= BLOCK * blocks - row["pos_n"]):
+                        raise ValueError("Bounded candidate did not verify its local survivor support")
         if cuts and (passed or cadence != CADENCE or bounded_cut.get("loaded_calibration") or carry or lower_defrost or repair_recent) and (
             cuts[0].get("first_mask_sha256") != identity["bounded_cut"]["sha256"]
             or any(row.get("method") != mode for row in cuts)

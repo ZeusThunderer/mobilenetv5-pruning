@@ -115,6 +115,8 @@ def verified_bounded_pack(state, source, path, digest):
         raise ValueError("Limiting compensation requires bounded curvature")
     if getattr(prune, "project_compensation", False) and not getattr(prune, "limit_compensation", False):
         raise ValueError("Projecting compensation requires the signed survivor limit")
+    if getattr(prune, "localize_compensation", False) and not getattr(prune, "project_compensation", False):
+        raise ValueError("Local compensation requires projected reconstruction")
     row_limit = getattr(prune, "row_cut_fraction_max", None)
     if row_limit is not None and (pack.get("row_cut_fraction") is None or prune.bounded_method != "curvature"
                                   or type(row_limit) not in (float, int)
@@ -192,7 +194,8 @@ def main() -> None:
         previous_train = previous_config["train"]
         for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap", "loaded_calibration",
                     "bounded_budget_carry", "bounded_budget_carry_multiplier", "row_cut_fraction", "row_cut_fraction_max",
-                    "emphasize_signed_strength", "refresh_reconstruction", "limit_compensation", "project_compensation"):
+                    "emphasize_signed_strength", "refresh_reconstruction", "limit_compensation", "project_compensation",
+                    "localize_compensation"):
             if previous_config.get("prune", {}).get(key) != getattr(cfg.prune, key, None):
                 raise ValueError(f"Bounded pruning {key} changed on resume")
         if pack_path:

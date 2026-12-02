@@ -512,6 +512,22 @@ requires the exact scheduled return count and retains the original cut dose, sig
 RMS budgets, and holdout gates. This method is eligible only after an observed quality
 miss with the projected trial's full saved dose. GPU qualification is pending.
 
+Projected reconstruction retained the full 1,375,500 provisional net removals and
+spent 0.099769663 of the signed allowance. It saved the full checkpoint at step
+1007000 after its 83.39% top-1 and 0.628874 CE missed the required holdout window.
+The paired CE gap was 0.008856. The next trial began automatically at 18:26 and filled
+each of the first eight cuts and returns. All 314,400 returned weights came from
+recent cuts after 33 fresh updates per return.
+
+The original projected solver can change a survivor in an input block that received
+no victim. The local variant restricts survivor changes to the row and Gram blocks
+that did receive victims. It keeps the original row-level signed bound and verifies
+the stored values after rounding. A CPU check reproduced the cross-block change and
+confirmed that the local variant leaves those weights bit-for-bit unchanged at the
+same removal count and signed spend. It also checks the receipt counts only rows whose
+projected values were actually applied. The branch requires a complete full-dose
+quality stop from the recent-victim trial and its GPU qualification is pending.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

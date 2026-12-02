@@ -283,7 +283,7 @@ def _project_survivor_rows(original, delta, live, gradient, cost, allowance, sol
     candidate = torch.where(overshot[:, None], inward, rounded)
     final = _survivor_projection((candidate.double() - original).masked_fill(~live, 0), gradient)
     feasible = valid & torch.isfinite(final) & (final <= allowance)
-    return candidate, feasible, valid.sum()
+    return candidate, feasible
 
 
 def _limit_block_compensation(weights, fitted, survivors, gradient, rows, benefit, *, solve=None):
@@ -300,35 +300,38 @@ def _limit_block_compensation(weights, fitted, survivors, gradient, rows, benefi
         limited = over | ~finite
         scale = torch.where(over & finite, allowance / cost, 1.)
         rounded = (original + delta * scale[:, None]).to(weights.dtype)
-        projected_rows = limited.new_zeros((), dtype=torch.long)
+        projected_rows = torch.zeros_like(limited)
         if solve is not None:
             selected = (over & finite).nonzero().flatten()
             if selected.numel():
-                projected, feasible, projected_rows = _project_survivor_rows(
+                projected, feasible = _project_survivor_rows(
                     original[selected], delta[selected], live[selected], grad[selected], cost[selected],
                     allowance[selected], solve, weights.dtype,
                 )
                 rounded[selected] = torch.where(feasible[:, None], projected, rounded[selected])
+                projected_rows[selected] = feasible
         candidate = torch.where(live & limited[:, None], rounded, fitted[slab])
         actual_delta = (candidate.double() - original).masked_fill_(~live, 0)
         actual_cost = _survivor_projection(actual_delta, grad)
         reverted = limited & (~torch.isfinite(actual_cost) | (actual_cost > allowance))
         fitted[slab] = torch.where(live & reverted[:, None], weights[slab], candidate)
         metrics += torch.stack((limited.sum(), reverted.sum(), actual_cost.masked_fill(reverted, 0).sum(),
-                                cost.sum(), projected_rows))
+                                cost.sum(), (projected_rows & ~reverted).sum()))
     limited, reverted, projected, unlimited, projected_rows = metrics.tolist()
     return int(limited), int(reverted), projected, unlimited, int(projected_rows)
 
 
 @torch.no_grad()
 def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit_compensation=False,
-                project_compensation=False):
+                project_compensation=False, localize_compensation=False):
     if method not in ("direct", "compensated", *BLOCK_METHODS):
         raise ValueError("Unknown reconstruction method")
     if limit_compensation and method != "curvature":
         raise ValueError("The compensation limit requires live curvature pruning")
     if project_compensation and not limit_compensation:
         raise ValueError("Compensation projection requires the live curvature compensation limit")
+    if localize_compensation and not project_compensation:
+        raise ValueError("Localized compensation requires projection")
     block_fit = method in BLOCK_METHODS
     pending, count, spent = [], 0, 0.
     by_name = {item.name: (i, item) for i, item in enumerate(state.prunables)}
@@ -378,7 +381,7 @@ def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit
             or not math.isclose(spent, stats["pos_sum"], rel_tol=1e-10, abs_tol=1e-15)):
         raise ValueError("Reconstruction selection differs from the verified signed dose")
     limited_rows = reverted_rows = projected_rows = 0
-    survivor_costs, unlimited_costs = [], []
+    survivor_costs, unlimited_costs, local_counts = [], [], []
     for w, mask, row, col, other, fit_data, gradient, score in pending:
         if block_fit:
             rows, inverse = row.unique(return_inverse=True)
@@ -386,6 +389,13 @@ def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit
             victims = torch.zeros_like(weights, dtype=torch.bool)
             victims[inverse, col] = True
             survivors = ~(mask[rows] | victims) & (other[rows] == 0) & (weights != 0)
+            if localize_compensation:
+                block_width = fit_data.shape[-1]
+                touched_blocks = victims.new_zeros((rows.numel(), fit_data.shape[0]))
+                touched_blocks[inverse, col // block_width] = True
+                columns = torch.arange(weights.shape[1], device=weights.device) // block_width
+                survivors &= touched_blocks[:, columns]
+                local_counts.append(torch.stack((touched_blocks.sum(), survivors.sum())))
             fitted = fit_block_survivors(weights, victims, survivors, fit_data)
             if not torch.isfinite(fitted).all():
                 raise ValueError("Block reconstruction produced nonfinite survivor weights")
@@ -400,7 +410,11 @@ def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit
                 projected_rows += projected_count
                 survivor_costs.append(projected)
                 unlimited_costs.append(unlimited)
-            w[rows] = fitted
+            if localize_compensation:
+                local_rows, local_columns = survivors.nonzero(as_tuple=True)
+                w[rows[local_rows], local_columns] = fitted[local_rows, local_columns]
+            else:
+                w[rows] = fitted
         elif method == "compensated":
             w[row, other] = fit_data
         w[row, col] = 0
@@ -412,6 +426,9 @@ def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit
                                                   if all(map(math.isfinite, unlimited_costs)) else None))
     if project_compensation:
         stats["compensation_projected_rows"] = projected_rows
+    if localize_compensation:
+        blocks, survivors = torch.stack(local_counts).sum(0).tolist() if local_counts else (0, 0)
+        stats.update(compensation_local_blocks=blocks, compensation_local_survivors=survivors)
     # Adam moments are gradient estimates. Keep them on surviving weights and for future defrost.
 
 
