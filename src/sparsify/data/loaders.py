@@ -9,7 +9,7 @@ from .transforms import AugCfg, eval_transform, train_transform
 
 def train_loader(root: str | Path, cfg: AugCfg, batch_size: int, seed: int, workers: int = 10,
                  split: str = "train", augment: bool = True, pin_memory: bool = False) -> tuple[DataLoader, EpochSampler]:
-    tf = train_transform(cfg) if augment else eval_transform(cfg.img_size, cfg.eval_crop_pct)
+    tf = train_transform(cfg) if augment else eval_transform(cfg.training_size, cfg.eval_crop_pct)
     ds = SeededDataset(PackedImageNet(root, split, tf), seed)
     sampler = EpochSampler(len(ds), seed)
     # unpinned by default: WSL's pinned-host budget is small and varies (failed at ~700 MB, and at bs 64 when two

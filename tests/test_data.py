@@ -1,6 +1,7 @@
 
 import torch
 
+from sparsify.data.loaders import eval_loader, train_loader
 from sparsify.data.packed import PackedImageNet
 from sparsify.data.seeding import EpochSampler, SeededDataset, seed_step
 from sparsify.data.transforms import AugCfg, GpuBatch, eval_transform, train_transform
@@ -48,6 +49,15 @@ def test_eval_transform(packed):
     ds = PackedImageNet(packed, "val", eval_transform(224, 0.875))
     x, _ = ds[0]
     assert x.dtype == torch.uint8 and x.shape == (3, 224, 224)
+
+
+def test_training_resolution_changes_train_crops_and_keeps_evaluation_size(packed):
+    cfg = AugCfg(img_size=64, train_img_size=48)
+    for augment in (True, False):
+        training, _ = train_loader(packed, cfg, 2, seed=7, workers=0, augment=augment)
+        assert next(iter(training))[0].shape == (2, 3, 48, 48)
+    evaluation = eval_loader(packed, "val", cfg.img_size, batch_size=2, workers=0)
+    assert next(iter(evaluation))[0].shape == (2, 3, 64, 64)
 
 
 def test_randaugment_posterize_at_max_magnitude():

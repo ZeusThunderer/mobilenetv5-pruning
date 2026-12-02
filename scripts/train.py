@@ -329,6 +329,8 @@ def main() -> None:
             raise ValueError("Selective activation checkpointing stages changed on resume")
         if previous_config.get("aug", {}).get("smoothing", cfg.aug.smoothing) != cfg.aug.smoothing:
             raise ValueError("Label smoothing changed on resume")
+        if previous_config.get("aug", {}).get("train_img_size") != getattr(cfg.aug, "train_img_size", None):
+            raise ValueError("Training image size changed on resume")
         if previous_train.get("label_smoothing_switch") != to_dict(getattr(cfg.train, "label_smoothing_switch", None)):
             raise ValueError("Label smoothing switch changed on resume")
         if previous_train.get("head_only", False) != getattr(cfg.train, "head_only", False):

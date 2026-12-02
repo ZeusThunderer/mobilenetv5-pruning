@@ -41,10 +41,19 @@ class AugCfg:
     mixup_switch_prob: float = 0.5
     smoothing: float = 0.1
     eval_crop_pct: float = 1.0
+    train_img_size: int | None = None
+
+    def __post_init__(self):
+        if self.train_img_size is not None and (type(self.train_img_size) is not int or self.train_img_size <= 0):
+            raise ValueError("Training image size must be a positive integer")
+
+    @property
+    def training_size(self) -> int:
+        return self.img_size if self.train_img_size is None else self.train_img_size
 
 
 def train_transform(cfg: AugCfg):
-    return create_transform(cfg.img_size, is_training=True, scale=cfg.scale, ratio=cfg.ratio, hflip=cfg.hflip,
+    return create_transform(cfg.training_size, is_training=True, scale=cfg.scale, ratio=cfg.ratio, hflip=cfg.hflip,
                             auto_augment=cfg.auto_augment, interpolation=cfg.interpolation,
                             mean=(0, 0, 0), std=(1, 1, 1), use_prefetcher=True)
 

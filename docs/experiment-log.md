@@ -878,6 +878,13 @@ The recorded duration predicts 1,544 seconds for both continuations
 against a 1,750-second allowance. The ordinary absolute, paired and net
 count gates apply to the new endpoint.
 
+The trainer can now use a smaller crop through `aug.train_img_size`.
+The holdout memmap still uses `aug.img_size`, including during resume.
+A shape-only MobileNetV5 trace emitted 1,000 logits at 224, 192 and 160
+pixels and counted 66.68G, 48.86G and 33.85G forward operations respectively.
+The live comparison retains its established inputs. GPU throughput and
+quality for smaller training crops remain to be measured.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
