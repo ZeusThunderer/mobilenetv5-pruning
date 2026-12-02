@@ -648,6 +648,12 @@ def ensure_training(
             if bounded_cut["method"] != "curvature":
                 raise ValueError("Signed budget carry requires a bounded curvature branch")
             options["prune.bounded_budget_carry"] = True
+        carry_multiplier = bounded_cut.get("carry_multiplier")
+        if carry_multiplier is not None:
+            if (not bounded_cut.get("budget_carry") or row_cut_fraction_max is None
+                    or type(carry_multiplier) not in (int, float) or not 1.5 < carry_multiplier <= 2.):
+                raise ValueError("Additional carry requires adaptive row limits and a bounded signed budget")
+            options["prune.bounded_budget_carry_multiplier"] = carry_multiplier
     if attenuation:
         if selection is None or steps != 2000:
             raise ValueError(
@@ -685,6 +691,7 @@ def ensure_training(
                 "prune.bounded_risk_cap": None,
                 "prune.loaded_calibration": None,
                 "prune.bounded_budget_carry": None,
+                "prune.bounded_budget_carry_multiplier": None,
                 "prune.row_cut_fraction": None,
                 "prune.row_cut_fraction_max": None,
                 "optim.clip_grad_before_collect": False,

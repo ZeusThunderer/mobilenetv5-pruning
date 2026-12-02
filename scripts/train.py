@@ -104,6 +104,10 @@ def verified_bounded_pack(state, source, path, digest):
                                   or type(row_limit) not in (float, int)
                                   or not pack["row_cut_fraction"] < row_limit <= 1):
         raise ValueError("Invalid adaptive curvature row limit")
+    multiplier = getattr(prune, "bounded_budget_carry_multiplier", None)
+    if multiplier is not None and (row_limit is None or not getattr(prune, "bounded_budget_carry", False)
+                                   or type(multiplier) not in (int, float) or not 1.5 < multiplier <= 2.):
+        raise ValueError("Additional carry requires adaptive row limits and a bounded signed budget")
     return pack
 
 
@@ -162,7 +166,7 @@ def main() -> None:
         previous_config = json.loads(config_path.read_text())
         previous_train = previous_config["train"]
         for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap", "loaded_calibration",
-                    "bounded_budget_carry", "row_cut_fraction", "row_cut_fraction_max"):
+                    "bounded_budget_carry", "bounded_budget_carry_multiplier", "row_cut_fraction", "row_cut_fraction_max"):
             if previous_config.get("prune", {}).get(key) != getattr(cfg.prune, key, None):
                 raise ValueError(f"Bounded pruning {key} changed on resume")
         if pack_path:

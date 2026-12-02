@@ -25,18 +25,18 @@ def _totals(cost, risk, selected):
     return spend, curvature
 
 
-def carried_budget_cap(nominal, slot, spent):
+def carried_budget_cap(nominal, slot, spent, *, multiplier=1.5):
     """The signed budget available at this cut, including unspent earlier allowance."""
-    return min(.05, 1.5 * nominal, slot * nominal - spent)
+    return min(.05, multiplier * nominal, slot * nominal - spent)
 
 
-def budget_with_carry(nominal, slot, spent, minimum_spend):
+def budget_with_carry(nominal, slot, spent, minimum_spend, *, multiplier=1.5):
     """Leave room for curvature ranking and carry surplus budget into later cuts."""
-    return min(carried_budget_cap(nominal, slot, spent), max(.60 * nominal, 1.02 * minimum_spend))
+    return min(carried_budget_cap(nominal, slot, spent, multiplier=multiplier), max(.60 * nominal, 1.02 * minimum_spend))
 
 
 @torch.no_grad()
-def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget_window=None):
+def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget_window=None, carry_multiplier=1.5):
     """Return unique indices of at most target cost-positive pruning candidates.
 
     Spend is measured in the original signed-score units and accumulated in
@@ -83,7 +83,7 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
         stats["pos_min_target_spend"] = cheapest_spend
     if budget_window is not None:
         slot, spent = budget_window
-        budget = budget_with_carry(budget, slot, spent, cheapest_spend)
+        budget = budget_with_carry(budget, slot, spent, cheapest_spend, multiplier=carry_multiplier)
         if budget < 0 or stats is None:
             raise ValueError("Invalid signed budget carry")
         stats["budget_pos"] = budget

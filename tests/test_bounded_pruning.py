@@ -1061,7 +1061,7 @@ def test_row_affine_recovery_uses_the_complete_full_dose_and_the_matching_contro
     monkeypatch.setattr(policy, "row_capped_split_plan", lambda *a, **k: request)
     monkeypatch.setattr(policy, "complete_checkpoint", lambda run, step: run / "ckpt" / f"step_{step:08d}")
     monkeypatch.setattr(policy, "compression", lambda *a: 295889472 / (127425930 - 1375500))
-    monkeypatch.setattr(policy, "carried_cuts_fit_budget", lambda *a: True)
+    monkeypatch.setattr(policy, "carried_cuts_fit_budget", lambda *a, **k: True)
     monkeypatch.setattr(policy, "verified_control_end", lambda *a: 1007750)
     monkeypatch.setattr(policy, "control_schedule", lambda *a: ({}, ""))
     policy.record(work / "bounded_controls.json", [{"end": 1007750, "checkpoint": reference}])

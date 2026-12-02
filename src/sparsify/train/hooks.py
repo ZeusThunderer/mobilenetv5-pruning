@@ -59,6 +59,15 @@ def prune_hook(logger, *, start=0):
                         edits, st = wider, {**stats, "row_cut_base_shortfall": shortfall}
                     if st["pos_n"] == st["cut_target"]:
                         break
+                carry_multiplier = getattr(state.cfg.prune, "bounded_budget_carry_multiplier", None)
+                if carry_multiplier is not None and st["pos_n"] < st["cut_target"]:
+                    wider, stats = select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
+                                                state.cfg.prune.bounded_risk_cap, block=True, curvature=True,
+                                                budget_window=window, row_cut_fraction=row_maximum,
+                                                carry_multiplier=carry_multiplier)
+                    if stats["pos_n"] > st["pos_n"]:
+                        edits, st = wider, {**stats, "row_cut_base_shortfall": shortfall,
+                                           "pos_carry_multiplier": carry_multiplier}
             apply_edits(state, state.channel_pairs, edits, st, method, budget_limit=st["budget_pos"] if window else None)
             st.update(step=state.step, method=method)
             state.pruner.history.append(dict(st))

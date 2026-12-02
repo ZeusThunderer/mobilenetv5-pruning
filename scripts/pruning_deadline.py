@@ -202,15 +202,19 @@ def row_cut_limits_match(cuts, cut):
     return True
 
 
-def carried_cuts_fit_budget(cuts, budget, target, risk_cap):
+def carried_cuts_fit_budget(cuts, budget, target, risk_cap, *, carry_multiplier=None):
     spends = []
     for slot, row in enumerate(cuts, 1):
         expected = budget
+        used_multiplier = row.get("pos_carry_multiplier")
+        if used_multiplier is not None and (slot == 1 or used_multiplier != carry_multiplier
+                                             or not row.get("row_cut_base_shortfall")):
+            return False
         if slot > 1:
             minimum = row.get("pos_carry_min_spend")
             if not isinstance(minimum, (int, float)) or not 0 <= minimum < math.inf:
                 return False
-            expected = budget_with_carry(budget, slot, math.fsum(spends), minimum)
+            expected = budget_with_carry(budget, slot, math.fsum(spends), minimum, multiplier=used_multiplier or 1.5)
         effective = row.get("budget_pos")
         if (not isinstance(effective, (int, float)) or not math.isclose(effective, expected, rel_tol=1e-12, abs_tol=1e-15)
                 or not bounded_cut_fits_limits(row, effective, target, risk_cap)):
@@ -298,7 +302,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
     if bounded_cut:
         carry = bounded_cut.get("budget_carry", False)
         fields = ("pos_limit", "pos_available", "pos_target", "pos_min_target_spend", "pos_min_half_spend", "budget_pos",
-                  "collector_steps", "neg_n", "pos_carry_min_spend", "row_cut_fraction", "row_cut_base_shortfall")
+                  "collector_steps", "neg_n", "pos_carry_min_spend", "pos_carry_multiplier", "row_cut_fraction",
+                  "row_cut_base_shortfall")
         result["cuts"] = [{key: row[key] for key in ("step", "pos_n", "pos_sum", "pos_rms_ceiling")}
                           | {key: row[key] for key in fields if key in row} for row in cuts]
         if passed and len(cuts) != cadence:
@@ -314,7 +319,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
             interval, return_offset, _ = BOUNDED_SCHEDULE[cadence]
             cut_steps = list(range(anchor, anchor + cadence * interval, interval))
             returns = [row for row in events if row["kind"] == "defrost"]
-            valid_budget = (carried_cuts_fit_budget(cuts, budget, target, bounded_cut["risk_cap"]) if carry
+            valid_budget = (carried_cuts_fit_budget(cuts, budget, target, bounded_cut["risk_cap"],
+                                                    carry_multiplier=bounded_cut.get("carry_multiplier")) if carry
                             else all(bounded_cut_fits_limits(row, budget, target, bounded_cut["risk_cap"]) for row in cuts))
             if ([row["step"] for row in cuts] != [planned for planned in cut_steps if planned <= step]
                     or [row["step"] for row in returns] != [s + return_offset for s in cut_steps if s + return_offset <= step]

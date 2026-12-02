@@ -70,6 +70,21 @@ def test_signed_budget_carry_preserves_the_charged_prefix_and_improves_later_cou
     assert len(selected) == 2 and without_credit["budget_pos"] == pytest.approx(nominal)
 
 
+def test_late_cut_can_use_saved_credit_with_a_larger_individual_limit():
+    nominal, prior_spend = .0084835303347286, .09942239771673922
+    score = torch.tensor([.005, .005, .00503734])
+    curvature = torch.ones_like(score)
+    current, expanded = {}, {}
+    original = curvature_selection.ranked_signed_prefix(score, curvature, 3, nominal, stats=current,
+                                                         budget_window=(14, prior_spend))
+    full = curvature_selection.ranked_signed_prefix(score, curvature, 3, nominal, stats=expanded,
+                                                     budget_window=(14, prior_spend), carry_multiplier=2.)
+    assert len(original) == 2 and len(full) == 3
+    assert current["budget_pos"] == pytest.approx(1.5 * nominal)
+    assert prior_spend + expanded["budget_pos"] <= 14 * nominal
+    assert float(score[full].sum(dtype=torch.float64)) <= expanded["budget_pos"]
+
+
 def test_equal_curvature_prefers_cheaper_items_and_then_original_index():
     score = torch.tensor([3., 1., 2., 1.])
     selected = curvature_selection.ranked_signed_prefix(score, torch.zeros_like(score), target=2, budget=6.)
