@@ -217,6 +217,16 @@ live prewarming was attempted. The trainer now retains reclaimable file-cache pa
 evaluations at intervals up to 250 steps. Verified inputs include the same image and label bytes
 in the same batch order across both cache policies. The first production measurement is pending.
 
+Cycle 377 accepted **1,143,400 net removals** at **2.28153× and 83.90% top-1** after +2,250 updates.
+The three qualifying holdouts averaged CE 0.689693 with minimum top-1 83.57%. The whole cycle
+delivered 2.710M/hour against 2.696M/hour required, and cycles 376–377 jointly delivered
+2.876M/hour. The slower individual cycle left 788 seconds of estimated calendar slack. That
+fell below the 3,000-second qualification reserve, so cycle 378 retained the same 219,884-weight
+curvature dose with separate calibration. The one-restore request now stays armed from its
+requested cycle until the first eligible plan uses it. Its accepted or rejected attempt consumes
+that request. The timing and quality gates for the trial are unchanged.
+[Cycle 377 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_377/accepted.json) · [Cycle 378 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_378/bounded_plan.json)
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

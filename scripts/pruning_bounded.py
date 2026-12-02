@@ -398,7 +398,8 @@ def cycle_plan(root, work, state, settings, compute):
         if "gradient_cap" in previous:
             plan["gradient_cap"] = previous["gradient_cap"]
         requested = settings.get("pace_loaded_calibration_trial")
-        if type(requested) is int and requested == plan["cycle"] and not compare and candidates[0] in BLOCK_METHODS:
+        armed = type(requested) is int and previous.get("loaded_trial_cycle", 0) < requested <= plan["cycle"]
+        if armed and not compare and candidates[0] in BLOCK_METHODS:
             loaded = loaded_calibration_trial(root, state, settings, pace)
             if loaded is not None:
                 plan["loaded_trial"] = loaded

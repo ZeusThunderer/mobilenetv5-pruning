@@ -1138,6 +1138,39 @@ def test_loaded_calibration_is_timed_and_paired_before_keeping_its_checkpoint(po
     assert not result["failures"] and bool(preparations) == (outcome != "accepted")
 
 
+def test_loaded_calibration_request_survives_tight_pace_and_is_used_once(policy, tmp_path, monkeypatch):
+    now = time.time()
+    dose = {"target": 219884, "budget": .016967, "risk_cap": .0000256}
+    prior = {"bounded": True, "active": "curvature", "wins": 3, "dose": dose, "last_comparison": now,
+             "failures": [], "comparison_complete": False}
+    history = []
+    for cycle, seconds in enumerate((1250, 1519, 1250, 1250, 2500, 1250, 1250), 6):
+        state = {"cycle": cycle, "wall_start": now, "accepted_at": now + seconds,
+                 "net_removed": 1143400, "cycle_compute_seconds": seconds, "deadline_policy": dict(prior),
+                 "checkpoint": f"checkpoint_{cycle}", "live_weights": 130_000_000}
+        if cycle >= 10:
+            state["deadline_policy"]["loaded_trial_cycle"] = 10
+        history.append(state)
+        now += seconds
+
+    def recent(_root, cycle, count):
+        return [row for row in history if row["cycle"] <= cycle][-count:]
+
+    monkeypatch.setattr(policy, "recent", recent)
+    monkeypatch.setattr(policy, "hour_at", lambda *args: {"on_pace": True, "stalled": False, "required": 2.696e6})
+    settings = {"mode": "moving", "recovery_profile": "baseline", "prunable_weights": 295889472,
+                "pace_driven_pruning": True, "pace_loaded_calibration_trial": 8}
+    compute = SimpleNamespace(deadline=now + 42 * 3600)
+    for parent_cycle, expected in ((7, None), (8, None), (9, [8, 9]), (12, None)):
+        state = history[parent_cycle - 6]
+        directory = tmp_path / f"cycle_{parent_cycle + 1:03d}"
+        directory.mkdir()
+        plan = policy.cycle_plan(tmp_path, directory, state, settings, compute)
+        assert plan["dose"] == dose and plan["methods"] == ["curvature"] and not plan["compare"]
+        assert plan.get("loaded_trial", {}).get("reference_cycles") == expected
+        assert plan == policy.cycle_plan(tmp_path, directory, state, {}, compute)
+
+
 def test_loaded_calibration_keeps_the_receipt_digest_across_resume(policy, tmp_path, monkeypatch):
     calibration = importlib.import_module("pruning_reconstruction")
     trainer = importlib.import_module("train")
