@@ -181,6 +181,8 @@ SCORE_POOL_PLAN = "bounded_continuous_ce_score_pool.json"
 SCORE_POOL_RESULT = "bounded_continuous_ce_score_pool_result.json"
 SCORE_PANEL_PLAN = "bounded_continuous_ce_score_panels.json"
 SCORE_PANEL_RESULT = "bounded_continuous_ce_score_panels_result.json"
+SIGNED_ALLOCATION_PLAN = "bounded_continuous_ce_signed_allocation.json"
+SIGNED_ALLOCATION_RESULT = "bounded_continuous_ce_signed_allocation_result.json"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -4278,6 +4280,61 @@ def score_panel_plan(root, work, state, settings, deadline, *, observed_cuts=Non
             "live_panel_floor": floor / 10}
 
 
+def signed_allocation_plan(root, work, state, settings, deadline):
+    """Buy a count-feasible signed offer while preserving the original score and risk limits where possible."""
+    outcome, frozen = work / SCORE_PANEL_RESULT, work / SCORE_PANEL_PLAN
+    probe = work / "bounded_signed_allocation_probe"
+    if not outcome.is_file() or not (probe / "complete.json").is_file() or (work / "accepted.json").is_file():
+        return None
+    previous, failure = read(frozen), read(outcome)
+    if (failure["reason"] != "Continuous CE trial failed: Bounded cut cannot reach its frozen net minimum"
+            or failure["source"] != state["checkpoint"]
+            or previous != score_panel_plan(root, work, state, settings, deadline, observed_cuts=previous["score_pool_cuts"])):
+        return None
+    metrics = root / f"fast_c{previous['cycle']:03d}_deadline_bounded_continuous_ce_score_panels/metrics.jsonl"
+    events = [row for _, row in complete_metric_lines(metrics.read_bytes())]
+    cuts = [row for row in events if row["kind"] == "prune"]
+    stops = [row for row in events if row["kind"] == "bounded_net_shortfall"]
+    target, floor = previous["dose"]["target"], previous["pool_tier"]["noise_floor"]
+    if (len(stops) != 1 or not cuts or stops[0]["step"] != cuts[-1]["step"]
+            or not stops[0]["maximum_net"] < stops[0]["minimum_net"] == previous["minimum_net"]
+            or cuts[0].get("first_mask_sha256") != previous["pool_tier"]["sha256"]):
+        return None
+    late = [row["pos_min_target_spend"] for row in cuts[-3:]
+            if row["pos_n"] < target and row["noise_floor"] == floor and row.get("panel_backfill_n", 0) > 0
+            and row["row_cut_fraction"] == settings["row_cut_fraction_max"]
+            and 0 < (row["pos_min_target_spend"] or 0.) < math.inf]
+    if len(late) != 3:
+        return None
+    completion, tiers = read(probe / "complete.json"), read(probe / "tiers.json")
+    if (completion["source"], completion["deadline"], completion["count"]) != (state["checkpoint"], deadline, len(tiers)):
+        return None
+    original_cap = read(work / "bounded_plan.json")["dose"]["risk_cap"]
+    offer_floor = min(.030, 1.12 * max(late))
+    candidates = [row for row in tiers if row["noise_floor"] == floor and row["count"] == row["target"] == target
+                  and 1. <= row["risk_multiplier"] <= 1.25 and row["risk_cap"] == original_cap * row["risk_multiplier"]
+                  and offer_floor <= row["budget"] <= .030
+                  and 0 < row["exact_minimum"] <= row["signed_spend"] <= row["budget"]
+                  and 0 <= row["activation_energy"] < math.inf]
+    if not candidates:
+        return None
+    tier = min(candidates, key=lambda row: (row["risk_multiplier"], row["activation_energy"], row["budget"]))
+    pack = Path(tier["pack"])
+    if pack.parent != probe or not pack.is_file() or not pack.with_suffix(".json").is_file():
+        return None
+    receipt = read(pack.with_suffix(".json"))
+    if ((receipt["source"], receipt["target"], receipt["budget"], receipt["risk_cap"], receipt["sha256"])
+            != (state["checkpoint"], target, tier["budget"], tier["risk_cap"], tier["sha256"])
+            or receipt["label_smoothing"] != 0. or not receipt.get("activation_residual")
+            or receipt["initial_cut"]["noise_floor"] != floor or receipt["initial_cut"]["pos_n"] != target):
+        return None
+    with pack.open("rb") as payload:
+        if hashlib.file_digest(payload, "sha256").hexdigest() != tier["sha256"]:
+            return None
+    dose = {"target": target, "budget": tier["budget"], "risk_cap": tier["risk_cap"]}
+    return {**previous, "dose": dose, "pool_tier": tier, "observed_late_minima": late, "offer_floor": offer_floor}
+
+
 def row_live_activation_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
     now = time.time() if now is None else now
     result = work / ROW_ACTIVATION_SPLIT_RESULT
@@ -4567,16 +4624,20 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
 
 
 def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, request, *, pool_expansion=False,
-                            panel_backfill=False):
+                            panel_backfill=False, signed_allocation=False):
     result_name, branch = CONTINUOUS_CE_RESULT, "bounded_continuous_ce"
     if pool_expansion:
         result_name, branch = SCORE_POOL_RESULT, "bounded_continuous_ce_score_pool"
     if panel_backfill:
         result_name, branch = SCORE_PANEL_RESULT, "bounded_continuous_ce_score_panels"
+    if signed_allocation:
+        result_name, branch = SIGNED_ALLOCATION_RESULT, "bounded_continuous_ce_signed_allocation"
     result = work / result_name
     if result.is_file():
         raise QualityStop(read(result)["reason"])
-    if panel_backfill:
+    if signed_allocation:
+        expected = signed_allocation_plan(root, work, state, settings, compute.deadline)
+    elif panel_backfill:
         expected = score_panel_plan(root, work, state, settings, compute.deadline, observed_cuts=request["score_pool_cuts"])
     elif pool_expansion:
         expected = score_pool_plan(root, work, state, settings, compute.deadline)
@@ -4601,6 +4662,8 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
     recipe = {**settings, "cut_cadence": request["cut_cadence"], "defrost_ratio": request["defrost_ratio"],
               "bounded_label_smoothing": 0., "bounded_minimum_net": request["minimum_net"]}
     recipe.pop("recovery_smoothing_switch", None)
+    if signed_allocation:
+        recipe.update(first_cut_only_spend_margin=False, live_activation_residual=True)
     dose = request["dose"]
     expanded = {**dose, "budget": request["expanded_budget"]}
     pack_options = {"block": True, "curvature": True, "label_smoothing": 0.,
@@ -4610,7 +4673,7 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
                     "emphasize_signed_strength": settings.get("emphasize_signed_strength", False),
                     "minimize_signed_spend": True, "signed_spend_margin": settings["signed_spend_margin"]}
     try:
-        if pool_expansion or panel_backfill:
+        if pool_expansion or panel_backfill or signed_allocation:
             frozen = Path(request["pool_tier"]["pack"])
             pack = prepare_pack(root, frozen.parent, state["checkpoint"], dose, compute, time_left,
                                 filename=frozen.name, **pack_options)
@@ -4641,8 +4704,8 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         for key in ("carry_multiplier", "first_cut_only_spend_margin", "refresh_reconstruction",
                     "limit_compensation", "project_compensation",
                     "repair_recent_defrost", "localize_compensation", "live_activation_residual"):
-            if settings.get(key):
-                cut[key] = settings[key]
+            if recipe.get(key):
+                cut[key] = recipe[key]
         arm = cut_arm(root, work, state, recipe, compute, directory.name, "curvature", dose["budget"], dose["target"],
                       bounded_cut=cut, timeout=time_left)
         elapsed = arm["finished_at"] - start["wall_start"] + request.get("calibration_seconds", 0.)
@@ -4688,6 +4751,9 @@ def run_cycle(root, work, state, settings, compute):
     clock = work / "bounded_clock.json"
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
+    allocation_plan = work / SIGNED_ALLOCATION_PLAN
+    if allocation_plan.is_file():
+        return run_continuous_ce_trial(root, work, state, settings, compute, clock, read(allocation_plan), signed_allocation=True)
     panel_plan = work / SCORE_PANEL_PLAN
     if panel_plan.is_file():
         return run_continuous_ce_trial(root, work, state, settings, compute, clock, read(panel_plan), panel_backfill=True)

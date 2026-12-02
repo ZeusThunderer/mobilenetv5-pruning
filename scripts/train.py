@@ -167,7 +167,6 @@ def verified_bounded_pack(state, source, path, digest):
         raise ValueError("Loaded calibration has a different activation ranking")
     if getattr(prune, "live_activation_residual", False) and (
         not pack.get("activation_residual") or not getattr(prune, "bounded_budget_carry", False)
-        or not getattr(prune, "first_cut_only_spend_margin", False)
     ):
         raise ValueError("Live activation ranking requires the frozen first-cut method and carried budget")
     if pack.get("prefer_agreeing_panels"):

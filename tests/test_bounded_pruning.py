@@ -1273,6 +1273,46 @@ def test_longer_cadence_uses_a_matched_plain_ce_recovery_at_the_existing_dose(po
     assert policy.longer_plain_ce_cadence(tmp_path, saved, 4_050_000) is None
 
 
+def test_signed_allocation_uses_original_risk_when_verified_above_the_late_signed_minima(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_381"
+    probe = work / "bounded_signed_allocation_probe"
+    probe.mkdir(parents=True)
+    dose = {"target": 100, "budget": .008, "risk_cap": .00125}
+    prior = {"source": "accepted", "cycle": 381, "dose": dose, "score_pool_cuts": 8,
+             "minimum_net": 1029, "pool_tier": {"noise_floor": 1e-8, "sha256": "original"}}
+    policy.record(work / policy.SCORE_PANEL_PLAN, prior)
+    policy.record(work / policy.SCORE_PANEL_RESULT, {"source": "accepted", "reason":
+                  "Continuous CE trial failed: Bounded cut cannot reach its frozen net minimum"})
+    policy.record(work / "bounded_plan.json", {"dose": {"risk_cap": .001}})
+    monkeypatch.setattr(policy, "score_panel_plan", lambda *a, **k: prior)
+    log = tmp_path / "fast_c381_deadline_bounded_continuous_ce_score_panels" / "metrics.jsonl"
+    log.parent.mkdir()
+    rows = [{"step": i * 64, "kind": "prune", "noise_floor": 1e-8, "pos_n": n,
+             "panel_backfill_n": 4, "pos_min_target_spend": spend, "row_cut_fraction": .02}
+            for i, (n, spend) in enumerate(((100, .008), (90, .016), (80, .020), (75, .023)))]
+    rows[0]["first_mask_sha256"] = "original"
+    rows.append({"kind": "bounded_net_shortfall", "step": 192, "maximum_net": 1020, "minimum_net": 1029})
+    log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    state, deadline = {"checkpoint": "accepted"}, time.time() + 36000
+    pack = probe / "tier_02.pt"
+    pack.write_bytes(b"matched")
+    digest = hashlib.sha256(b"matched").hexdigest()
+    tier = {"pack": str(pack), "count": 100, "target": 100, "signed_spend": .025, "budget": .027,
+            "exact_minimum": .022, "noise_floor": 1e-8, "risk_cap": .001, "risk_multiplier": 1.,
+            "activation_energy": 7., "sha256": digest}
+    policy.record(probe / "complete.json", {"source": "accepted", "deadline": deadline, "count": 2})
+    policy.record(probe / "tiers.json", [{**tier, "budget": .024, "signed_spend": .023}, tier])
+    policy.record(pack.with_suffix(".json"), {"source": "accepted", "target": 100, "budget": .027, "risk_cap": .001,
+                  "sha256": digest, "label_smoothing": 0., "activation_residual": True,
+                  "initial_cut": {"noise_floor": 1e-8, "pos_n": 100}})
+    settings = {"row_cut_fraction_max": .02}
+    plan = policy.signed_allocation_plan(tmp_path, work, state, settings, deadline)
+    assert plan["dose"] == {"target": 100, "budget": .027, "risk_cap": .001}
+    assert plan["offer_floor"] == pytest.approx(1.12 * .023)
+    pack.write_bytes(b"modified")
+    assert policy.signed_allocation_plan(tmp_path, work, state, settings, deadline) is None
+
+
 def test_row_affine_recovery_uses_the_complete_full_dose_and_the_matching_control(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"

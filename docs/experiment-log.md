@@ -752,6 +752,18 @@ The comparison requires observed timing with room above the deadline rate
 and a new same-parent control. On failure it reuses the first calibration
 for the established cadence. The longer schedule has yet to run on the GPU.
 
+The two-panel C381 run filled its first seven cuts. The next six still
+underfilled. Its last three measured full-count minima rose to 0.01672,
+0.01965 and 0.02319 against carried offers near 0.00848. The trainer
+stopped at update 768 on the saved net-count bound. A same-parent
+calibration compared signed offers from 0.024 to 0.030 using the
+original 1e-8 score floor. At the original Adam cap, the 0.030 offer
+filled all 131,000 and its measured activation energy was 18.08 million,
+versus 431.01 million at 0.027. The next arm freezes the lower-energy
+opening cut at the original Adam cap and uses the carried signed margin
+for activation ranking at every later cut. Recovery still needs the
+absolute and same-parent paired holdouts.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

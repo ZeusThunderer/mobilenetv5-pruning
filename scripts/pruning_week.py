@@ -157,6 +157,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         SCORE_PANEL_RESULT,
         SCORE_POOL_PLAN,
         SCORE_POOL_RESULT,
+        SIGNED_ALLOCATION_PLAN,
+        SIGNED_ALLOCATION_RESULT,
         SWITCHED_CE_TAIL,
         TRIMMED_CE_SPLIT_PLAN,
         TRIMMED_EARLY_HEAD_PLAN,
@@ -197,6 +199,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         saved_split_count_miss,
         score_panel_plan,
         score_pool_plan,
+        signed_allocation_plan,
         split_dropout_plan,
         split_extension_plan,
         trimmed_ce_split_plan,
@@ -209,6 +212,11 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
     try:
         cycle = cursor["cycle"] + 1
         work = root / f"cycle_{cycle:03d}"
+        allocation = work / SIGNED_ALLOCATION_PLAN
+        if allocation.is_file() and not (work / SIGNED_ALLOCATION_RESULT).is_file():
+            settings = json.loads((work / "bounded_settings.json").read_text())
+            if signed_allocation_plan(root, work, cursor, settings, deadline) == json.loads(allocation.read_text()):
+                return True
         panel = work / SCORE_PANEL_PLAN
         if panel.is_file() and not (work / SCORE_PANEL_RESULT).is_file():
             saved = json.loads(panel.read_text())

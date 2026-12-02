@@ -227,7 +227,8 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
                                                       signed_spend_margin=signed_spend_margin),
                          pos_carry_min_spend=0.)
             if use_carried_slack:
-                stats["pos_selection_cap"] = live_reconstruction_spend_cap(stats["budget_pos"], 0.)
+                stats["pos_selection_cap"] = live_reconstruction_spend_cap(stats["budget_pos"], 0.,
+                                                                          signed_spend_margin=signed_spend_margin)
         if signed_spend_margin:
             stats["signed_spend_margin"] = signed_spend_margin
         return {}, stats
@@ -294,7 +295,7 @@ def select_edits(state, layout, target, risk_cap, *, block=False, curvature=Fals
         raise ValueError("Maximum panel agreement requires training gradient panels")
     if type(activation_residual) is not bool or activation_residual and (
         not curvature or not minimize_signed_spend or panel_agreement is not None
-        or (budget_window is None) != bool(signed_spend_margin)
+        or (budget_window is None and not signed_spend_margin)
     ):
         raise ValueError("Activation ranking requires minimum-spend curvature with a frozen margin or carried budget")
     if curvature:

@@ -388,7 +388,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
             if live_activation:
                 minimum, offer, cap = (row.get(key) for key in ("pos_carry_min_spend", "budget_pos", "pos_selection_cap"))
                 if (any(type(value) not in (int, float) or not 0 <= value < math.inf for value in (minimum, offer, cap))
-                        or not math.isclose(cap, live_reconstruction_spend_cap(offer, minimum), rel_tol=1e-12, abs_tol=1e-15)
+                        or not math.isclose(cap, live_reconstruction_spend_cap(offer, minimum, signed_spend_margin=margin),
+                                            rel_tol=1e-12, abs_tol=1e-15)
                         or row["pos_sum"] > cap + 1e-14):
                     raise ValueError("Live activation ranking exceeded the proven signed selection cap")
                 if row["pos_n"] == target:

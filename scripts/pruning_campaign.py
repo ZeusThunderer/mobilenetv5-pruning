@@ -714,7 +714,7 @@ def ensure_training(
             raise ValueError("Activation ranking requires minimum-spend curvature with a signed margin")
         live_activation = bounded_cut.get("live_activation_residual", False)
         if type(live_activation) is not bool or live_activation and (
-            bounded_cut["method"] != "curvature" or not minimum_spend or not first_cut_only
+            bounded_cut["method"] != "curvature" or not minimum_spend
             or not activation_residual or not bounded_cut.get("budget_carry")
         ):
             raise ValueError("Live activation ranking requires the first-cut ranking and minimum-spend budget carry")

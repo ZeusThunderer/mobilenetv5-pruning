@@ -128,6 +128,20 @@ def test_live_residual_ranking_keeps_count_and_limits_the_offer_to_two_percent_a
     assert clipped["pos_selection_cap"] == pytest.approx(2.005 / 1024)
 
 
+def test_live_residual_ranking_spends_a_verified_margin_inside_the_signed_prefix():
+    score = torch.tensor([1., 1., 1.01, 1.03, 1.06]) / 1024
+    energy = torch.tensor([10., 8., 2., 1., 0.])
+    stats = {}
+    chosen = curvature_selection.ranked_signed_prefix(
+        score, energy, 2, 4.5 / 1024, stats=stats, budget_window=(2, 0.),
+        minimize_signed_spend=True, use_carried_slack=True, signed_spend_margin=.10 / 1024,
+    )
+    assert set(chosen.tolist()) == {3, 4}
+    assert stats["pos_selection_cap"] == stats["budget_pos"] == 2.10 / 1024
+    assert score[chosen].sum(dtype=torch.float64).item() <= stats["pos_selection_cap"]
+    assert stats["pos_selection_energy_penalty"] == 1. < stats["pos_minimum_energy_penalty"]
+
+
 @pytest.mark.parametrize("margin", [-1., float("nan"), float("inf"), True, .01])
 def test_invalid_spend_margin_is_rejected(margin):
     with pytest.raises(ValueError, match="signed spend margin"):
