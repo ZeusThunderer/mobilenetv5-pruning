@@ -244,11 +244,20 @@ trial and control remain charged to calendar progress. Rejection restores the fu
 recipe and suppresses another split trial in the same density band. The strategy is waiting for
 its first GPU comparison.
 
-A decision replay using the cycle-378 recovery timings projected a request for 274,855 weights
-after a late quality recovery, up from 219,884. A passing recovery at least three evaluation intervals
+A decision replay using the cycle-378 recovery timings and an off-pace trailing-hour reading
+projected a request for 274,855 weights after a late quality recovery, up from 219,884.
+A passing recovery at least three evaluation intervals
 past +2,000 now keeps the current cut dose. The shortfall in this case came from extra training
 and holdout checks. The measured affordability path can still compare schedules when two routine
 cycles show repeated budget underfill and the split has a projected rate advantage.
+
+Cycle 378 accepted **1,141,925 net removals** at **2.30180× and 83.98% top-1** after +3,250
+updates. The three qualifying checks averaged CE 0.683856 and reached at least 83.55% top-1.
+All 13 warm holdouts took 12.82–12.90 seconds. The extra training brought end-to-end throughput
+to 2.238M/hour against 2.701M/hour required. The live trailing hour included three acceptances
+and still met pace. The controller reloaded at the complete accepted checkpoint. Cycle 379
+applied the full 219,884-weight curvature cut at step 1000250 with signed spend 0.01696663163.
+[Cycle 378 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_378/accepted.json) · [Cycle 379 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_379/bounded_plan.json)
 
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
