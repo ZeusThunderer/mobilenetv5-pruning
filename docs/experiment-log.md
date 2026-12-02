@@ -925,6 +925,16 @@ prefix. The largest replayed offer is 0.046930 within the 0.050 per-cut
 ceiling. The controller admits one fresh 160-pixel calibration with
 this budget, using the existing finite cap and all holdout gates.
 
+The 0.040 trial filled its first nine windows. Its next three windows
+selected 119,089, 113,500 and 119,728 of 131,000 weights. Their measured
+minimum signed spends for a full cut were 0.049628, 0.055011 and 0.048541.
+The trainer stopped with a maximum of 1,347,022 net removals against a floor
+of 1,347,990. The next comparison makes the existing 0.050 per-cut ceiling
+available in each window and keeps the same target, risk cap and quality
+gates. Applying the ceiling to the observed prefix and assuming the remaining
+windows fill projects 1,363,250 net removals. The middle shortfall above
+the ceiling stays at its observed count in that projection.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

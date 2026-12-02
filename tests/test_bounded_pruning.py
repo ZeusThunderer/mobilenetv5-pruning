@@ -1687,6 +1687,36 @@ def test_training_crop_carry_retry_requires_a_proven_complete_prefix(policy, tmp
     assert policy.training_crop_carry_plan(tmp_path, work, state, {"signed_spend_margin": .004}, deadline) is None
 
 
+def test_training_crop_can_use_the_full_signed_ceiling_when_the_replay_fits_the_net_floor(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_381"
+    run = tmp_path / "fast_c381_deadline_bounded_training_crop_carry"
+    run.mkdir()
+    work.mkdir()
+    state = {"cycle": 380, "checkpoint": "parent", "step": 0}
+    dose = {"target": 100, "budget": .04, "risk_cap": .00125}
+    prior = {"source": "parent", "dose": dose, "cut_cadence": 15, "defrost_ratio": .3, "minimum_net": 1029,
+             "train_img_size": 160, "risk_backfill_caps": []}
+    policy.record(work / policy.TRAINING_CROP_CARRY_PLAN, prior)
+    reason = "Training crop carry trial failed: Bounded cut cannot reach its frozen net minimum"
+    policy.record(work / policy.TRAINING_CROP_CARRY_RESULT, {"source": "parent", "reason": reason, "dose": dose})
+    monkeypatch.setattr(policy, "training_crop_carry_plan", lambda *a: prior)
+    policy.record(run / "config.json", {"init": {"ckpt": "parent"}, "aug": {"train_img_size": 160},
+                  "prune": {"bounded_digest": "current", "budget_pos": .04, "bounded_risk_cap": .00125}})
+    cuts = [{"kind": "prune", "step": 64 * i, "pos_n": n, "pos_min_target_spend": low, "risk_cap": .00125,
+             "budget_pos": .04} for i, (n, low) in enumerate(((100, .014), (82, .045), (85, .055), (88, .049)))]
+    cuts[0]["first_mask_sha256"] = "current"
+    stop = {"kind": "bounded_net_shortfall", "step": 192, "maximum_net": 1018, "minimum_net": 1029}
+    log = run / "metrics.jsonl"
+    log.write_text("".join(json.dumps(row) + "\n" for row in [*cuts, stop]))
+    deadline = time.time() + 36000
+    plan = policy.training_crop_ceiling_plan(tmp_path, work, state, {}, deadline)
+    assert plan["dose"] == {**dose, "budget": .05}
+    assert plan["observed_prefix_net_bound"] == 1039
+    cuts[-1]["pos_min_target_spend"] = .051
+    log.write_text("".join(json.dumps(row) + "\n" for row in [*cuts, stop]))
+    assert policy.training_crop_ceiling_plan(tmp_path, work, state, {}, deadline) is None
+
+
 def test_row_affine_recovery_uses_the_complete_full_dose_and_the_matching_control(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"
