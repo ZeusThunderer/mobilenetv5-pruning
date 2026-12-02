@@ -1026,6 +1026,53 @@ def test_saved_recovered_anchor_uses_forward_budget_and_the_exact_anchor_for_qua
     assert policy.recovered_anchor_reference_evidence(root, work, state, deadline, reason, now=now) is None
 
 
+def test_plain_training_ce_uses_an_independent_no_cut_control(policy):
+    settings = {"recovery_profile": "early", "training_lr": 1.5e-5, "extension_lr": 7.5e-6}
+    old, legacy_suffix = policy.control_schedule(settings, 1005250)
+    trial, trial_suffix = policy.control_schedule({**settings, "bounded_label_smoothing": 0.}, 1005250)
+    assert old["control_schedule"]["switch"] == trial["control_schedule"]["switch"]
+    assert "label_smoothing" not in old["control_schedule"]
+    assert trial["control_schedule"]["label_smoothing"] == 0.
+    assert trial_suffix != legacy_suffix
+
+
+def test_plain_ce_trial_keeps_the_same_dose_and_anchor_after_verified_quality_failure(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_380"
+    directory = work / "bounded_split_recovered_anchor_corrected_curvature"
+    directory.mkdir(parents=True)
+    now = time.time()
+    deadline = now + 38 * 3600
+    state = {"checkpoint": str(root / "parent/ckpt/step_01002750"), "step": 1002750, "cycle": 379, "deadline_policy": {}}
+    anchor = str(root / "fixed/ckpt/step_01005250")
+    settings = {"training_lr": 1.5e-5, "extension_lr": 7.5e-6}
+    dose = {"budget": .0084835303, "target": 131000, "risk_cap": .0000256}
+    request = {"anchor_checkpoint": anchor, "anchor_step": 1005250, "cycle": 380, "failed_dropout": "quality",
+               "dose": dose, "cut_cadence": 16, "control_end": 1008250, "budget_carry": True}
+    reason = "Recovered-anchor split failed: absolute holdout"
+    policy.record(work / policy.RECOVERED_ANCHOR_PLAN, request)
+    policy.record(work / policy.RECOVERED_ANCHOR_REPAIR, {"source": state["checkpoint"]})
+    policy.record(work / policy.RECOVERED_ANCHOR_REPAIR_RESULT, {"source": state["checkpoint"], "reason": reason})
+    policy.record(work / "bounded_settings.json", settings)
+    arm = {"source": anchor, "mode": "curvature", "run": f"fast_c380_deadline_{directory.name}", "cut_cadence": 16,
+           "target": dose["target"], "budget_per_cut": dose["budget"], "step": 1008250, "checkpoint": None, "cuts": [True]}
+    policy.record(directory / "arm.json", arm)
+    monkeypatch.setattr(policy, "recovered_anchor_plan", lambda *args, **kwargs: request)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda run, step: run / "ckpt" / f"step_{step:08d}")
+    plan = policy.plain_ce_trial_plan(root, work, state, deadline, reason, now=now)
+    assert plan["dose"] == dose and plan["anchor_checkpoint"] == anchor
+    assert plan["bounded_label_smoothing"] == 0. and plan["control_schedule"]["label_smoothing"] == 0.
+    monkeypatch.setattr(policy, "run_full_split_trial", lambda *args, **kwargs: ("candidate", 3.2e6))
+    monkeypatch.setattr(policy, "publish_post_stop_split", lambda *args, **kwargs: (args[2], args[3], kwargs))
+    published_parent, recipe, metadata = policy.run_plain_ce_trial(
+        root, work, state, settings, SimpleNamespace(deadline=deadline), None, plan,
+    )
+    assert published_parent == state and metadata == {"calibration_source": anchor}
+    assert recipe["bounded_label_smoothing"] == 0. and recipe["recovery_ceiling_updates"] == 3000
+    policy.record(directory / "arm.json", {**arm, "budget_per_cut": dose["budget"] / 2})
+    assert policy.plain_ce_trial_plan(root, work, state, deadline, reason, now=now) is None
+
+
 def test_reduced_dropout_uses_its_own_control_identity(policy):
     settings = {"recovery_profile": "early", "training_lr": 1.5e-5, "extension_lr": 7.5e-6}
     old, legacy_suffix = policy.control_schedule(settings, 1002750)

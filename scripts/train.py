@@ -94,6 +94,8 @@ def verified_bounded_pack(state, source, path, digest):
         raise ValueError("Reconstruction calibration belongs to a different parent or dose")
     if "noise_floor" in pack["stats"] and pack["stats"]["noise_floor"] != prune.noise_floor:
         raise ValueError("Reconstruction calibration has a different signed score floor")
+    if "label_smoothing" in pack and pack["label_smoothing"] != state.cfg.aug.smoothing:
+        raise ValueError("Reconstruction calibration has a different label smoothing")
     return pack
 
 
@@ -186,6 +188,8 @@ def main() -> None:
             raise ValueError("Recovery history changed on resume")
         if previous_config.get("model", {}).get("drop_rate", cfg.model.drop_rate) != cfg.model.drop_rate:
             raise ValueError("Classifier dropout changed on resume")
+        if previous_config.get("aug", {}).get("smoothing", cfg.aug.smoothing) != cfg.aug.smoothing:
+            raise ValueError("Label smoothing changed on resume")
         for field in ("recovery_switch_step", "recovery_lr"):
             if previous_config["optim"].get(field) != getattr(cfg.optim, field, None):
                 raise ValueError("Recovery LR phase changed on resume")

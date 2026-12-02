@@ -125,10 +125,12 @@ def verified_legacy_control_stop(root, cursor):
 def request_post_stop_split(root, config, cursor, reason, deadline):
     from pruning_bounded import (
         DROPOUT_TRIAL_PLAN,
+        PLAIN_CE_TRIAL_PLAN,
         POST_STOP_SPLIT_PLAN,
         RECOVERED_ANCHOR_PLAN,
         RECOVERED_ANCHOR_REPAIR,
         dropout_reference_evidence,
+        plain_ce_trial_plan,
         post_stop_split_plan,
         recovered_anchor_plan,
         recovered_anchor_reference_evidence,
@@ -152,7 +154,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
             return True
         if recovered_anchor_reference_evidence(root, work, cursor, deadline, reason) is not None:
             return True
-        for name, propose in ((RECOVERED_ANCHOR_PLAN, recovered_anchor_plan), (DROPOUT_TRIAL_PLAN, split_dropout_plan)):
+        for name, propose in ((PLAIN_CE_TRIAL_PLAN, plain_ce_trial_plan), (RECOVERED_ANCHOR_PLAN, recovered_anchor_plan),
+                              (DROPOUT_TRIAL_PLAN, split_dropout_plan)):
             trial = propose(root, work, cursor, deadline, reason)
             if trial is not None:
                 path = work / name

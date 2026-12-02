@@ -81,6 +81,9 @@ RECOVERED_ANCHOR_REPAIR = "bounded_split_recovered_anchor_repair.json"
 RECOVERED_ANCHOR_REPAIR_RESULT = "bounded_split_recovered_anchor_repair_result.json"
 RECOVERED_ANCHOR_REFERENCE_PLAN = "bounded_split_recovered_anchor_reference.json"
 RECOVERED_ANCHOR_REFERENCE_RESULT = "bounded_split_recovered_anchor_reference_result.json"
+PLAIN_CE_TRIAL_SECONDS = 3600
+PLAIN_CE_TRIAL_PLAN = "bounded_split_plain_ce.json"
+PLAIN_CE_TRIAL_RESULT = "bounded_split_plain_ce_result.json"
 SAME_DOSE_MIN_FRACTION = .95
 
 
@@ -296,6 +299,7 @@ def routine_cycles(rows, state):
             and r["deadline_policy"].get("cut_cadence", CADENCE) == cadence
             and r["deadline_policy"].get("budget_carry", False) == policy.get("budget_carry", False)
             and r["deadline_policy"].get("bounded_drop_rate") == policy.get("bounded_drop_rate")
+            and r["deadline_policy"].get("bounded_label_smoothing") == policy.get("bounded_label_smoothing")
             and r["deadline_policy"].get("defrost_ratio", DEFROST) == policy.get("defrost_ratio", DEFROST)
             and r["deadline_policy"].get("recovery_profile", "baseline") == profile
             and r["deadline_policy"].get("gradient_cap") == cap]
@@ -728,7 +732,7 @@ def cycle_plan(root, work, state, settings, compute):
 
 
 def prepare_pack(root, directory, source, dose, compute, time_left, *, block=False, curvature=False, also=None,
-                 model_drop_rate=None, pruning_config=None):
+                 model_drop_rate=None, pruning_config=None, label_smoothing=None):
     path = directory / "calibration.pt"
     receipt = path.with_suffix(".json")
     if not receipt.exists():
@@ -740,6 +744,8 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
             options += ("--model-drop-rate", model_drop_rate)
         if pruning_config is not None:
             options += ("--pruning-config", pruning_config.resolve())
+        if label_smoothing is not None:
+            options += ("--label-smoothing", label_smoothing)
         if also:
             reserve_dir, reserve = also
             reserve_path = reserve_dir / "calibration.pt"
@@ -752,6 +758,7 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
     if (not path.is_file() or data["source"] != source or data.get("block", False) != block
             or data.get("curvature", False) != curvature
             or data.get("model_drop_rate") != model_drop_rate
+            or data.get("label_smoothing") != label_smoothing
             or data.get("pruning_config") != (str(pruning_config.resolve()) if pruning_config is not None else None)
             or any(data[k] != v for k, v in dose.items())):
         raise ValueError("Frozen reconstruction inputs do not match this branch")
@@ -786,8 +793,9 @@ def control_schedule(settings, start):
     profile = settings.get("recovery_profile", "baseline")
     cap = settings.get("bounded_grad_clip")
     drop_rate = settings.get("bounded_drop_rate")
+    smoothing = settings.get("bounded_label_smoothing")
     schedule, suffix = {}, ""
-    if profile != "baseline" or cap is not None or drop_rate is not None:
+    if profile != "baseline" or cap is not None or drop_rate is not None or smoothing is not None:
         lr, switch = profile_lr(settings, start)
         schedule = {"control_schedule": {"profile": profile, "initial_lr": lr,
                                          "switch": list(switch) if switch else None}}
@@ -795,6 +803,8 @@ def control_schedule(settings, start):
             schedule["control_schedule"]["gradient_cap"] = cap
         if drop_rate is not None:
             schedule["control_schedule"]["model_drop_rate"] = drop_rate
+        if smoothing is not None:
+            schedule["control_schedule"]["label_smoothing"] = smoothing
         digest = hashlib.sha256(json.dumps(schedule, sort_keys=True).encode()).hexdigest()[:12]
         suffix = f"_{profile}_{digest}"
     return schedule, suffix
@@ -834,6 +844,8 @@ def qualify(root, work, state, settings, compute, arm, time_left, *, existing_on
                 options["grad_clip"] = cap
             if "bounded_drop_rate" in settings:
                 options["model_drop_rate"] = settings["bounded_drop_rate"]
+            if "bounded_label_smoothing" in settings:
+                options["label_smoothing"] = settings["bounded_label_smoothing"]
             checkpoint = train(f"fast_c{state['cycle']+1:03d}_bounded_control{suffix}_{start}_{end}", root, source, None,
                                start, end-start, lr=lr, before_launch=lambda: check_launch(root, compute, 0),
                                training_options=options)
@@ -1227,9 +1239,11 @@ def verified_full_split_endpoint(root, state, trial, request, recipe, *, pruning
     anchor, end, cp = state["step"], arm["step"], arm["checkpoint"]
     expected_run = f"fast_c{request['cycle']:03d}_deadline_{trial.name}"
     dropout = recipe.get("bounded_drop_rate")
+    smoothing = recipe.get("bounded_label_smoothing")
     if (not cp or not anchor + 1750 <= end <= request["control_end"]
             or (arm["source"], arm["run"], arm["mode"], arm["cut_cadence"], arm.get("model_drop_rate"), arm["recovery_profile"])
-            != (state["checkpoint"], expected_run, "curvature", cadence, dropout, "early")):
+            != (state["checkpoint"], expected_run, "curvature", cadence, dropout, "early")
+            or arm.get("label_smoothing") != smoothing):
         return None
     run = root / expected_run
     if complete_checkpoint(run, end).resolve() != Path(cp).resolve():
@@ -1240,6 +1254,7 @@ def verified_full_split_endpoint(root, state, trial, request, recipe, *, pruning
     calibration, cut = read(trial / "calibration.json"), arm["bounded_cut"]
     if ((calibration["source"], calibration.get("model_drop_rate"), calibration["sha256"], cut["risk_cap"], cut.get("budget_carry"))
             != (state["checkpoint"], dropout, cut["sha256"], dose["risk_cap"], True)
+            or calibration.get("label_smoothing") != smoothing
             or pruning_config is not None and calibration.get("pruning_config") != pruning_config
             or (arm["budget_per_cut"], arm["target"]) != (dose["budget"], dose["target"])):
         return None
@@ -1398,6 +1413,8 @@ def run_full_split_trial(root, work, state, recipe, compute, request, directory,
 
     dose, cadence = request["dose"], request["cut_cadence"]
     options = {"model_drop_rate": recipe["bounded_drop_rate"]} if "bounded_drop_rate" in recipe else {}
+    if "bounded_label_smoothing" in recipe:
+        options["label_smoothing"] = recipe["bounded_label_smoothing"]
     if pruning_config is not None:
         options["pruning_config"] = pruning_config
     pack = prepare_pack(root, directory, state["checkpoint"], dose, compute, time_left, block=True, curvature=True, **options)
@@ -1622,6 +1639,71 @@ def run_recovered_anchor_split(root, work, state, settings, compute, cycle_clock
                                    calibration_source=anchor["checkpoint"])
 
 
+def plain_ce_trial_plan(root, work, state, deadline, reason, *, now=None):
+    """Try train-only CE gradients aligned with the holdout objective after failed recovery."""
+    failures = {"Recovered-anchor split failed: absolute holdout", "Recovered-anchor split failed: matched holdout",
+                "Saved recovered-anchor reference failed: matched holdout"}
+    now = time.time() if now is None else now
+    if (reason not in failures or deadline is None or deadline - now < PLAIN_CE_TRIAL_SECONDS + CHECKPOINT_GRACE_SECONDS
+            or (work / "accepted.json").is_file() or (work / PLAIN_CE_TRIAL_RESULT).is_file()
+            or "bounded_label_smoothing" in state.get("deadline_policy", {})):
+        return None
+    request = read(work / RECOVERED_ANCHOR_PLAN)
+    if recovered_anchor_plan(root, work, state, deadline, request["failed_dropout"], now=now,
+                             after_calibration_failure=True) != request:
+        return None
+    directory = work / "bounded_split_recovered_anchor_curvature"
+    result_name = RECOVERED_ANCHOR_RESULT
+    if (work / RECOVERED_ANCHOR_REPAIR).is_file():
+        directory = work / "bounded_split_recovered_anchor_corrected_curvature"
+        result_name = RECOVERED_ANCHOR_REPAIR_RESULT
+    if reason.startswith("Saved "):
+        result_name = RECOVERED_ANCHOR_REFERENCE_RESULT
+    result = read(work / result_name)
+    if (result["source"], result["reason"]) != (state["checkpoint"], reason):
+        return None
+    arm = read(directory / "arm.json")
+    dose, cadence = request["dose"], request["cut_cadence"]
+    expected_run = f"fast_c{request['cycle']:03d}_deadline_{directory.name}"
+    if ((arm["source"], arm["run"], arm["mode"], arm["target"], arm["budget_per_cut"], arm["cut_cadence"]) !=
+            (request["anchor_checkpoint"], expected_run, "curvature", dose["target"], dose["budget"], cadence)
+            or not arm["cuts"] or bool(arm["checkpoint"]) != reason.endswith("matched holdout")):
+        return None
+    endpoint = complete_checkpoint(root / expected_run, arm["step"])
+    if arm["checkpoint"] and endpoint.resolve() != Path(arm["checkpoint"]).resolve():
+        return None
+    settings = read(work / "bounded_settings.json")
+    recipe = {**settings, "recovery_profile": "early", "bounded_label_smoothing": 0.}
+    schedule, _ = control_schedule(recipe, request["anchor_step"])
+    return {**request, **schedule, "bounded_label_smoothing": 0., "failed_anchor_recovery": reason}
+
+
+def run_plain_ce_trial(root, work, state, settings, compute, cycle_clock, request):
+    result_path = work / PLAIN_CE_TRIAL_RESULT
+    if result_path.exists():
+        raise QualityStop(read(result_path)["reason"])
+    if plain_ce_trial_plan(root, work, state, compute.deadline, request["failed_anchor_recovery"]) != request:
+        raise QualityStop("Saved plain-CE comparison differs from the verified source and failed recovery")
+    anchor = {**state, "checkpoint": request["anchor_checkpoint"], "step": request["anchor_step"]}
+    recipe = {**settings, "cut_cadence": request["cut_cadence"], "defrost_ratio": state["deadline_policy"].get("defrost_ratio", DEFROST),
+              "recovery_profile": "early", "bounded_label_smoothing": request["bounded_label_smoothing"],
+              "recovery_ceiling_updates": request["control_end"] - anchor["step"],
+              "stop_infeasible_recovery": request.get("stop_infeasible_recovery", False)}
+    directory = work / "bounded_split_plain_ce_curvature"
+    pruning_config = Path(state["checkpoint"]).parent.parent / "config.json"
+    try:
+        arm, rate = run_full_split_trial(root, work, anchor, recipe, compute, request, directory, PLAIN_CE_TRIAL_SECONDS,
+                                        pruning_config=pruning_config)
+    except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+            raise
+        message = f"Plain-CE split failed: {exc}"
+        record(result_path, {"source": state["checkpoint"], "anchor": anchor["checkpoint"], "reason": message})
+        raise QualityStop(message) from exc
+    return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock, request, arm, rate,
+                                   calibration_source=anchor["checkpoint"])
+
+
 def run_post_stop_split(root, work, state, settings, compute, cycle_clock, request):
     blocker = work / "bounded_blocker.json"
     if request.get("before_reduction"):
@@ -1635,6 +1717,8 @@ def run_post_stop_split(root, work, state, settings, compute, cycle_clock, reque
     if (request["source"], request["cycle"], request["deadline"], request["original_stop"]) != (
             state["checkpoint"], state["cycle"] + 1, compute.deadline, original_stop):
         raise ValueError("Terminal split request differs from the accepted cursor or stopped comparison")
+    if (work / PLAIN_CE_TRIAL_PLAN).is_file():
+        return run_plain_ce_trial(root, work, state, settings, compute, cycle_clock, read(work / PLAIN_CE_TRIAL_PLAN))
     if (work / RECOVERED_ANCHOR_PLAN).is_file():
         return run_recovered_anchor_split(root, work, state, settings, compute, cycle_clock, read(work / RECOVERED_ANCHOR_PLAN))
     if (work / DROPOUT_TRIAL_PLAN).is_file():
@@ -1730,6 +1814,9 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
     if "bounded_drop_rate" in settings:
         policy["bounded_drop_rate"] = settings["bounded_drop_rate"]
         policy["post_stop_split"].update(control_end=arm["step"], model_drop_rate=settings["bounded_drop_rate"])
+    if "bounded_label_smoothing" in settings:
+        policy["bounded_label_smoothing"] = settings["bounded_label_smoothing"]
+        policy["post_stop_split"].update(control_end=arm["step"], label_smoothing=settings["bounded_label_smoothing"])
     if arm.get("bounded_cut", {}).get("budget_carry"):
         policy.update(budget_carry=True, budget_carry_changed_cycle=cycle)
     if "bounded_grad_clip" in settings:
@@ -1745,6 +1832,8 @@ def run_cycle(root, work, state, settings, compute):
         settings = read(effective)
     if "bounded_drop_rate" in state.get("deadline_policy", {}):
         settings = {**settings, "bounded_drop_rate": state["deadline_policy"]["bounded_drop_rate"]}
+    if "bounded_label_smoothing" in state.get("deadline_policy", {}):
+        settings = {**settings, "bounded_label_smoothing": state["deadline_policy"]["bounded_label_smoothing"]}
     if compute is None or compute.deadline is None or settings.get("mode") != "moving" or not settings.get("recovery_profile"):
         raise ValueError("Bounded pruning needs metered moving-mask recovery with a calendar deadline")
     pin_rollout(root, state, "bounded_pruning")
@@ -1832,6 +1921,8 @@ def run_cycle(root, work, state, settings, compute):
         legacy_block = old_receipt.is_file() and read(old_receipt).get("block", False)
         misses = []
         pack_options = ({"model_drop_rate": recipe["bounded_drop_rate"]} if "bounded_drop_rate" in recipe else {})
+        if "bounded_label_smoothing" in recipe:
+            pack_options["label_smoothing"] = recipe["bounded_label_smoothing"]
         for method in methods:
             if monitor and check_alarm():
                 raise PaceInterrupt("Hourly pace alarm at training boundary")
@@ -2308,6 +2399,8 @@ def run_cycle(root, work, state, settings, compute):
         policy["recovery_profile"] = chosen["recovery_profile"]
     if "bounded_drop_rate" in settings:
         policy["bounded_drop_rate"] = settings["bounded_drop_rate"]
+    if "bounded_label_smoothing" in settings:
+        policy["bounded_label_smoothing"] = settings["bounded_label_smoothing"]
     if chosen.get("used_saved_early"):
         policy["used_saved_early"] = chosen["run"]
     if chosen["loaded_calibration"]:

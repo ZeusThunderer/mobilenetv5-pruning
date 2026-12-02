@@ -281,6 +281,8 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
         recipe["rms_backfill_cap"] = values["rms_backfill_cap"]
     if "bounded_grad_clip" in values:
         recipe["bounded_grad_clip"] = values["bounded_grad_clip"]
+    if "bounded_label_smoothing" in values:
+        recipe["bounded_label_smoothing"] = values["bounded_label_smoothing"]
     if "recovery_ceiling_updates" in values:
         recipe["recovery_ceiling_updates"] = values["recovery_ceiling_updates"]
     if values.get("stop_infeasible_recovery"):
@@ -600,6 +602,8 @@ def recover_in_process(
         options["grad_clip"] = values["bounded_grad_clip"]
     if "bounded_drop_rate" in values:
         options["model_drop_rate"] = values["bounded_drop_rate"]
+    if "bounded_label_smoothing" in values:
+        options["label_smoothing"] = values["bounded_label_smoothing"]
     if prefix is None and "defrost_ratio" in values:
         options["moving_defrost_ratio"] = values["defrost_ratio"]
     if prefix is None and "adaptive_cut_target" in values:

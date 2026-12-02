@@ -228,6 +228,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         identity["gradient_cap"] = settings["bounded_grad_clip"]
     if "bounded_drop_rate" in settings:
         identity["model_drop_rate"] = settings["bounded_drop_rate"]
+    if "bounded_label_smoothing" in settings:
+        identity["label_smoothing"] = settings["bounded_label_smoothing"]
     if "recovery_ceiling_updates" in settings:
         identity["recovery_ceiling_updates"] = settings["recovery_ceiling_updates"]
     if settings.get("stop_infeasible_recovery"):
