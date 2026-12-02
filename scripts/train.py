@@ -220,7 +220,7 @@ def main() -> None:
         raise ValueError("A loaded calibration pruning config requires loaded-state calibration")
     if type(carries_budget) is not bool or carries_budget and (
             not pack_path or cfg.prune.bounded_method != "curvature" or cfg.prune.every not in (132, 64)):
-        raise ValueError("Signed budget carry requires a bounded eight- or sixteen-cut curvature branch")
+        raise ValueError("Signed budget carry requires a supported bounded curvature cadence")
     repairs_recent = getattr(cfg.defrost, "repair_recent", False)
     last_cut_offset = getattr(cfg.prune, "until_offset", None)
     panel_floor = getattr(cfg.prune, "live_panel_floor", None)

@@ -373,16 +373,17 @@ def test_proven_net_shortfall_is_a_terminal_quality_decision(tmp_path, monkeypat
     assert json.loads(metrics.read_text()) == proof
 
 
-@pytest.mark.parametrize(("cadence", "interval", "last_cut"), [(8, 132, 924), (16, 64, 960)])
+@pytest.mark.parametrize(("cadence", "interval", "last_cut", "last_return", "protect"),
+                         [(8, 132, 924, 993, 8), (16, 64, 960, 993, 17), (20, 64, 1216, 1249, 21)])
 def test_carried_budget_training_launch_keeps_same_nominal_budget_and_cadence(
-    tmp_path, monkeypatch, runner, cadence, interval, last_cut,
+    tmp_path, monkeypatch, runner, cadence, interval, last_cut, last_return, protect,
 ):
     from sparsify.train.recovery import RecoveryGate
 
     def launch(script, flag, config, *args):
         assert script == "scripts/train.py" and flag == "--config" and config == "configs/prune_moving.yaml"
         assert {"prune.bounded_budget_carry=True", f"prune.every={interval}", f"prune.until_offset={last_cut}", "prune.budget_pos=0.002",
-                "prune.bounded_digest=test"} <= set(args)
+                "prune.bounded_digest=test", f"defrost.until_offset={last_return}", f"defrost.protect_ticks={protect}"} <= set(args)
         raise InterruptedError("verified signed-budget carry launch")
 
     monkeypatch.setattr(runner, "run_script", launch)

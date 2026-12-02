@@ -67,6 +67,7 @@ PACE_TRIAL_SECONDS = 3000
 MATCHED_SPLIT_DEFROST_SECONDS = 3600
 SPLIT_CADENCE = 16
 TRIMMED_SPLIT_CADENCE = 15
+LONG_PLAIN_CE_CADENCE = 20
 TRIMMED_DEFROST = .30
 LOWER_DEFROST = {DEFROST: .25, TRIMMED_DEFROST: .25, .25: .15}
 SPLIT_EXTRA_HOOK_SECONDS = 48
@@ -515,6 +516,9 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
     cadence = previous.get("cut_cadence", CADENCE)
     defrost_ratio = previous.get("defrost_ratio", DEFROST)
     if not pace["on_pace"] and method == previous["active"] == "curvature":
+        longer = longer_plain_ce_cadence(root, state, pace["required"])
+        if longer is not None:
+            return longer
         split_defrost = matched_split_lower_defrost(
             state, pace["required"], switched_ce_cut_seconds(root, state),
             calibration_seconds=reused_pack_calibration_seconds(root, state),
@@ -686,6 +690,71 @@ def staged_defrost_rate(state, ratio, required, observed_rate, projected_rate):
     if projected_rate < 1.03 * minimum_rate:
         return None
     return {"minimum_arm_rate": minimum_rate, "following_defrost_ratio": following}
+
+
+def longer_plain_ce_cadence(root, state, required):
+    """Use a strong +1750 paired result to test five more cuts at the same dose and return ratio."""
+    policy = state["deadline_policy"]
+    cadence, ratio = policy.get("cut_cadence"), policy.get("defrost_ratio")
+    if ((cadence, ratio) != (TRIMMED_SPLIT_CADENCE, TRIMMED_DEFROST) or not policy.get("comparison_complete")
+            or not policy.get("activation_residual") or not policy.get("budget_carry")
+            or not policy.get("repair_recent_defrost")
+            or policy.get("recovery_profile") != "early" or policy.get("bounded_label_smoothing") != 0.
+            or policy.get("recovery_smoothing_switch") or required <= 0):
+        return None
+    split = policy.get("post_stop_split", {})
+    rate = split.get("candidate_rate", 0.)
+    dose, measured = policy["dose"], policy.get("measured") or {}
+    target, net = dose["target"], state["net_removed"]
+    if (not 0 < rate < 1.10 * required or measured.get("cuts") != cadence or measured.get("min_count") != target
+            or net != cadence * (target - round(ratio * target))):
+        return None
+    cycle, end = state["cycle"], state["step"]
+    run = split.get("run", "")
+    if not run.startswith(f"fast_c{cycle:03d}_deadline_") or Path(run).name != run:
+        return None
+    previous_path = root / f"cycle_{cycle-1:03d}/accepted.json"
+    pair_path = root / f"cycle_{cycle:03d}/{run}_pair.json"
+    metrics = root / run / "metrics.jsonl"
+    if not all(path.is_file() for path in (previous_path, pair_path, metrics)):
+        return None
+    previous, pair = read(previous_path), read(pair_path)
+    anchor = previous["step"]
+    if ((pair.get("source"), pair.get("checkpoint"), pair.get("passed"), end - anchor)
+            != (previous["checkpoint"], state["checkpoint"], True, 1750)
+            or previous["checkpoint"] != state["previous_checkpoint"]):
+        return None
+    schedule, window = pair.get("control_schedule", {}), pair.get("window", [])
+    steps = list(range(end - 2 * RECOVERY_INTERVAL, end + 1, RECOVERY_INTERVAL))
+    switch = schedule.get("switch") or []
+    if (schedule.get("label_smoothing") != 0. or schedule.get("profile") != "early"
+            or not switch or switch[0] != anchor + PROFILE_OFFSETS["early"]
+            or "label_smoothing_switch" in schedule or [row["step"] for row in window] != steps
+            or any(row["passed"] is not True or not row["ce_gap"] <= .00375 or not row["top1_gap"] >= -.00375 for row in window)):
+        return None
+    events = [row for _, row in complete_metric_lines(metrics.read_bytes())]
+    cuts = [row for row in events if row["kind"] == "prune"]
+    interval = BOUNDED_SCHEDULE[cadence][0]
+    if ([row["step"] for row in cuts] != list(range(anchor, anchor + cadence * interval, interval))
+            or not retains_cut_dose(cuts, target, cadence, 1.)
+            or any(not 0 < row.get("sec", 0.) < math.inf for row in cuts[1:])):
+        return None
+    holdouts = {row["step"]: row for row in events if row["kind"] == "holdout"}
+    if not recovery_window_passes(holdouts, end, .685, .836):
+        return None
+    intervals = [holdouts[b]["t"] - holdouts[a]["t"] for a, b in pairwise(steps)]
+    if not all(0 < seconds < math.inf for seconds in intervals):
+        return None
+    longer = LONG_PLAIN_CE_CADENCE
+    extra = (longer - cadence) * (max(row["sec"] for row in cuts[1:]) + 4.)
+    projected_seconds = 3600 * net / rate + extra + max(intervals)
+    projected_net = longer * (target - round(ratio * target))
+    minimum_rate = max(required, 1.10 * rate)
+    if projected_net * 3600 < 1.05 * minimum_rate * projected_seconds:
+        return None
+    return dose, {"cut_cadence": longer, "same_dose_cadence": True, "minimum_net": math.ceil(.98 * projected_net),
+                  "minimum_arm_rate": minimum_rate, "reference_cycles": [cycle],
+                  "projected_seconds": projected_seconds, "comparison_seconds": MATCHED_SPLIT_DEFROST_SECONDS}
 
 
 def matched_split_lower_defrost(state, required, switched_cut_seconds=None, *, calibration_seconds=0.):
@@ -4660,10 +4729,11 @@ def run_cycle(root, work, state, settings, compute):
     trial = plan.get("pace_trial")
     split_trial = bool(trial and "cut_cadence" in trial)
     expanded_split_trial = bool(split_trial and trial.get("expanded_split"))
+    same_dose_cadence_trial = bool(split_trial and trial.get("same_dose_cadence"))
     profile_trial = trial.get("recovery_profile") if trial else None
     carry_trial = bool(trial and trial.get("budget_carry"))
     defrost_trial = bool(trial and "defrost_ratio" in trial)
-    shared_trial_pack = profile_trial is not None or carry_trial or defrost_trial
+    shared_trial_pack = profile_trial is not None or carry_trial or defrost_trial or same_dose_cadence_trial
     guarded_trial = split_trial or shared_trial_pack
     previous = state.get("deadline_policy", {})
     failures, winners = list(plan["failures"]), []
@@ -4833,6 +4903,10 @@ def run_cycle(root, work, state, settings, compute):
             if promoting and split_trial:
                 minimum_cut = 1 if expanded_split_trial else dose["target"]
                 full &= len(arm["cuts"]) == cadence and all(minimum_cut <= cut["pos_n"] <= dose["target"] for cut in arm["cuts"])
+            if promoting and same_dose_cadence_trial:
+                returns = arm.get("defrosts", [])
+                expected_returns = round(defrost_ratio * dose["target"])
+                full &= len(returns) == cadence and all(row["restored"] == expected_returns for row in returns)
             if promoting and shared_trial_pack:
                 full &= len(arm["cuts"]) == cadence and all(cut["pos_n"] > 0 for cut in arm["cuts"])
             first_row_admitted = bool(cut.get("first_row_cut_fraction_max") is not None and arm["cuts"]
@@ -5216,6 +5290,8 @@ def run_cycle(root, work, state, settings, compute):
                 identity["cut_cadence"] = cadence
             if expanded_split_trial:
                 identity["expanded_split"] = True
+            if same_dose_cadence_trial:
+                identity["same_dose_cadence"] = True
             if profile_trial:
                 identity["recovery_profile"] = profile_trial
             if carry_trial:
@@ -5242,6 +5318,8 @@ def run_cycle(root, work, state, settings, compute):
                         label = "pace_budget_carry"
                     if defrost_trial:
                         label = "pace_lower_defrost"
+                    if same_dose_cadence_trial:
+                        label = "pace_longer_cadence"
                     run_round(label, "base", True, promoting=True, recovery_profile=profile_trial)
                 except (TrialTimeLimit, QualityStop) as exc:
                     trial_error = str(exc)

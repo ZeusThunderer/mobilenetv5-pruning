@@ -743,6 +743,15 @@ the original weight. The separate FP32 mean for the second panel avoids a sign
 flip seen when subtracting two rounded means. The full 64-update signed cost,
 finite Adam cap, row limits and holdout checks still apply.
 
+A matched plain-CE cycle that fills all 15 cuts and recovers after 1,750
+updates with holdout margin can qualify a 20-cut comparison. The cut size,
+signed offer per slot and 30% returns stay fixed. A full schedule retains
+1,834,000 weights. The last return moves to update 1,249, so the first
+eligible three-point recovery window is at 1,500, 1,750 and 2,000 updates.
+The comparison requires observed timing with room above the deadline rate
+and a new same-parent control. On failure it reuses the first calibration
+for the established cadence. The longer schedule has yet to run on the GPU.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

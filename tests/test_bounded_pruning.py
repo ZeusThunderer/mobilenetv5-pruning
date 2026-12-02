@@ -1238,6 +1238,41 @@ def test_score_panel_retry_preserves_first_mask_and_requires_a_realized_shortfal
     assert policy.score_panel_plan(tmp_path, work, state, settings, deadline, observed_cuts=2) is None
 
 
+def test_longer_cadence_uses_a_matched_plain_ce_recovery_at_the_existing_dose(policy, tmp_path):
+    work = tmp_path / "cycle_381"
+    work.mkdir()
+    run = "fast_c381_deadline_bounded_continuous_ce_score_panels"
+    run_dir = tmp_path / run
+    run_dir.mkdir()
+    dose = {"target": 131000, "budget": .0084835303347286, "risk_cap": 3.2e-5}
+    anchor, end = 1007500, 1009250
+    saved = {"step": end, "checkpoint": "candidate", "previous_checkpoint": "parent", "net_removed": 1375500,
+             "live_weights": 124674930, "cycle": 381,
+             "deadline_policy": {"active": "curvature", "cut_cadence": 15, "defrost_ratio": .3, "dose": dose,
+                                 "budget_carry": True, "comparison_complete": True, "recovery_profile": "early",
+                                 "bounded_label_smoothing": 0., "activation_residual": True,
+                                 "repair_recent_defrost": True,
+                                 "measured": {"cuts": 15, "min_count": 131000},
+                                 "post_stop_split": {"run": run, "candidate_rate": 3600. * 1375500 / 1300}}}
+    pair = {"source": "parent", "checkpoint": "candidate", "passed": True,
+            "control_schedule": {"profile": "early", "label_smoothing": 0., "switch": [anchor + 1250, 7.5e-6]},
+            "window": [{"step": step, "ce_gap": .002, "top1_gap": -.001, "passed": True}
+                       for step in (end - 500, end - 250, end)]}
+    (tmp_path / "cycle_380").mkdir()
+    policy.record(tmp_path / "cycle_380/accepted.json", {"checkpoint": "parent", "step": anchor})
+    policy.record(work / f"{run}_pair.json", pair)
+    rows = [{"kind": "prune", "step": anchor + i * 64, "pos_n": 131000, "sec": 11.} for i in range(15)]
+    rows += [{"kind": "holdout", "step": r["step"], "t": 1000 + i * 110, "loss": .628, "top1": .839}
+             for i, r in enumerate(pair["window"])]
+    (run_dir / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    chosen, trial = policy.longer_plain_ce_cadence(tmp_path, saved, 4_050_000)
+    assert chosen == dose and trial["cut_cadence"] == 20 and trial["minimum_net"] == 1_797_320
+    assert trial["minimum_arm_rate"] > 4_050_000
+    pair["window"][-1]["ce_gap"] = .0049
+    policy.record(work / f"{run}_pair.json", pair)
+    assert policy.longer_plain_ce_cadence(tmp_path, saved, 4_050_000) is None
+
+
 def test_row_affine_recovery_uses_the_complete_full_dose_and_the_matching_control(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"
@@ -2508,15 +2543,18 @@ def test_terminal_split_dispatch_keeps_original_cycle_clock_and_does_not_repeat_
     assert calls == ["bounded_post_stop_split_curvature"]
 
 
-def test_control_coverage_caps_the_real_training_recipe_without_relaxing_quality(policy, tmp_path, monkeypatch):
+@pytest.mark.parametrize(("cadence", "minimum"), [(16, 1750), (20, 2000)])
+def test_control_coverage_caps_the_real_training_recipe_without_relaxing_quality(policy, tmp_path, monkeypatch, cadence, minimum):
     fast = importlib.import_module("fast_pruning")
     start = 1002750
     parent = tmp_path / f"step_{start:08d}"
     settings = {"max_loss": .69, "min_top1": .835, "training_lr": 1.5e-5, "extension_lr": 7.5e-6,
-                "recovery_profile": "early", "cut_cadence": 16, "recovery_ceiling_updates": 2500}
+                "recovery_profile": "early", "cut_cadence": cadence, "recovery_ceiling_updates": 2500,
+                "bounded_cut": {"method": "curvature"}}
 
     def train(name, root, source, selection, step, steps, **kwargs):
         gate = kwargs["training_options"]["gate"]
+        assert gate.min_steps == minimum
         assert steps == 2500 and kwargs["training_options"]["step_lr"] == (start + 1250, 7.5e-6)
         history = {start + offset: {"loss": .701, "top1": .84} for offset in range(1500, 2501, 250)}
         assert gate.decision(history, start, start + 2250, 250) is None

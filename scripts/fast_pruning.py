@@ -19,6 +19,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from pruning_campaign import (
+    BOUNDED_SCHEDULE,
     RUNS,
     ResourceUnavailable,
     check_resources,
@@ -590,8 +591,15 @@ def recover_in_process(
     run = RUNS / name
     step = int(parent.name.removeprefix("step_"))
     ceiling = values.get("recovery_ceiling_updates")
+    cadence = values.get("cut_cadence", 4)
+    minimum = 1750
+    if prefix is None and values.get("bounded_cut") and cadence in BOUNDED_SCHEDULE:
+        interval, return_offset, _ = BOUNDED_SCHEDULE[cadence]
+        last_return = (cadence - 1) * interval + return_offset
+        first_recovery_eval = RECOVERY_INTERVAL * math.ceil(last_return / RECOVERY_INTERVAL) + RECOVERY_INTERVAL
+        minimum = max(minimum, first_recovery_eval + 2 * RECOVERY_INTERVAL)
     gate = RecoveryGate(
-        1750, values["max_loss"], values["min_top1"], horizon["planned_steps"], trend_offset=2000,
+        minimum, values["max_loss"], values["min_top1"], horizon["planned_steps"], trend_offset=2000,
         grace_policy=RECOVERY_GRACE_V1, grace_max_steps=RECOVERY_GRACE_LIMIT,
     )
     if ceiling is None:
@@ -599,12 +607,11 @@ def recover_in_process(
     else:
         if type(ceiling) is not int or not 2000 <= ceiling <= 2000 + RECOVERY_GRACE_LIMIT or ceiling % RECOVERY_INTERVAL:
             raise ValueError("Fixed-control coverage must end at a scheduled recovery evaluation")
-        gate = RecoveryGate(1750, values["max_loss"], values["min_top1"], RECOVERY_LOOKAHEAD,
+        gate = RecoveryGate(minimum, values["max_loss"], values["min_top1"], RECOVERY_LOOKAHEAD,
                             trend_offset=ceiling - RECOVERY_LOOKAHEAD,
                             stop_infeasible=values.get("stop_infeasible_recovery", False),
                             paired_holdout=values.get("paired_holdout"))
     lr, step_lr = profile_lr(values, anchor)
-    cadence = values.get("cut_cadence", 4)
     options = {
         "gate": gate, "step_lr": step_lr, "recovery_prefix": prefix, "checkpoint_offset": checkpoint_offset,
         "moving_cadence": cadence,
