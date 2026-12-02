@@ -1096,6 +1096,23 @@ def test_strength_preflight_requires_a_distinct_selection_from_equivalent_fresh_
         policy.compare_strength_packs(tmp_path, candidate, original, 2)
 
 
+def test_limited_compensation_retry_preserves_the_full_dose_and_reference(policy, tmp_path, monkeypatch):
+    state = {"checkpoint": "accepted"}
+    previous_stop = "Strength-ranked row-capped split failed: matched holdout"
+    reason = "Fresh-activation reconstruction failed: matched holdout"
+    base = {"failed_strength": previous_stop, "frozen_row_pack": "pack", "deadline": 100., "minimum_net": 1375500,
+            "dose": {"target": 131000, "budget": .0084835303347286}, "reference_checkpoint": "paired control"}
+    policy.record(tmp_path / policy.ROW_REFRESH_SPLIT_PLAN, base)
+    policy.record(tmp_path / policy.ROW_REFRESH_SPLIT_RESULT, {"source": "accepted", "reason": reason})
+    monkeypatch.setattr(policy, "row_refresh_split_plan", lambda *a, **k: base)
+    monkeypatch.setattr(policy, "verified_row_split_net", lambda *a, **k: False)
+    assert policy.row_compensation_split_plan(tmp_path, tmp_path, state, 100., reason) is None
+    monkeypatch.setattr(policy, "verified_row_split_net", lambda *a, **k: True)
+    assert policy.row_compensation_split_plan(tmp_path, tmp_path, state, 100., reason) == {
+        **base, "limit_compensation": True, "failed_refresh": reason,
+    }
+
+
 def test_wrong_anchor_calibration_can_retry_only_before_any_training_or_cut(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"

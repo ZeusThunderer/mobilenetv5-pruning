@@ -306,7 +306,9 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         carry = bounded_cut.get("budget_carry", False)
         fields = ("pos_limit", "pos_available", "pos_target", "pos_min_target_spend", "pos_min_half_spend", "budget_pos",
                   "collector_steps", "neg_n", "pos_carry_min_spend", "pos_carry_multiplier", "row_cut_fraction",
-                  "row_cut_base_shortfall", "emphasize_signed_strength", "reconstruction_refresh_layers")
+                  "row_cut_base_shortfall", "emphasize_signed_strength", "reconstruction_refresh_layers",
+                  "compensation_limited_rows", "compensation_reverted_rows", "compensation_projected_cost",
+                  "compensation_unlimited_cost")
         result["cuts"] = [{key: row[key] for key in ("step", "pos_n", "pos_sum", "pos_rms_ceiling")}
                           | {key: row[key] for key in fields if key in row} for row in cuts]
         if passed and len(cuts) != cadence:
@@ -319,6 +321,17 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
             layers = read(Path(identity["bounded_cut"]["pack"]).with_suffix(".json"))["layers"]
             if any(row.get("reconstruction_refresh_layers") != layers for row in cuts[1:]):
                 raise ValueError("Bounded candidate did not refresh its reconstruction from the current batch")
+        if bounded_cut.get("limit_compensation"):
+            for row in cuts[1:]:
+                limited, reverted, projected = (row.get(key) for key in (
+                    "compensation_limited_rows", "compensation_reverted_rows", "compensation_projected_cost"))
+                unlimited = row.get("compensation_unlimited_cost")
+                if (type(limited) is not int or type(reverted) is not int or not 0 <= reverted <= limited <= row["pos_n"]
+                        or type(projected) not in (int, float) or not math.isfinite(projected)
+                        or "compensation_unlimited_cost" not in row
+                        or unlimited is not None and (type(unlimited) not in (int, float) or not math.isfinite(unlimited))
+                        or projected > .5 * row["pos_sum"] + 1e-12):
+                    raise ValueError("Bounded candidate did not limit the projected survivor correction")
         if cuts and (passed or cadence != CADENCE or bounded_cut.get("loaded_calibration") or carry or lower_defrost) and (
             cuts[0].get("first_mask_sha256") != identity["bounded_cut"]["sha256"]
             or any(row.get("method") != mode for row in cuts)

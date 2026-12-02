@@ -261,10 +261,40 @@ def select_edits(state, layout, target, risk_cap, *, block=False, curvature=Fals
     return edits, stats
 
 
+def _survivor_projection(delta, gradient):
+    return (delta * gradient).masked_fill_(delta == 0, 0).sum(dim=1)
+
+
+def _limit_block_compensation(weights, fitted, survivors, gradient, rows, benefit):
+    # Work in row slabs, as in the least-squares fit, to bound FP64 scratch memory.
+    metrics = benefit.new_zeros(4)
+    for start in range(0, weights.shape[0], 256):
+        slab = slice(start, start + 256)
+        original, live = weights[slab].double(), survivors[slab]
+        grad, allowance = gradient[rows[slab]], benefit[slab] * .5
+        delta = (fitted[slab].double() - original).masked_fill_(~live, 0)
+        cost = _survivor_projection(delta, grad)
+        over = cost > allowance
+        finite = torch.isfinite(cost)
+        limited = over | ~finite
+        scale = torch.where(over & finite, allowance / cost, 1.)
+        rounded = (original + delta * scale[:, None]).to(weights.dtype)
+        candidate = torch.where(live & limited[:, None], rounded, fitted[slab])
+        actual_delta = (candidate.double() - original).masked_fill_(~live, 0)
+        actual_cost = _survivor_projection(actual_delta, grad)
+        reverted = limited & (~torch.isfinite(actual_cost) | (actual_cost > allowance))
+        fitted[slab] = torch.where(live & reverted[:, None], weights[slab], candidate)
+        metrics += torch.stack((limited.sum(), reverted.sum(), actual_cost.masked_fill(reverted, 0).sum(), cost.sum()))
+    limited, reverted, projected, unlimited = metrics.tolist()
+    return int(limited), int(reverted), projected, unlimited
+
+
 @torch.no_grad()
-def apply_edits(state, layout, edits, stats, method, *, budget_limit=None):
+def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit_compensation=False):
     if method not in ("direct", "compensated", *BLOCK_METHODS):
         raise ValueError("Unknown reconstruction method")
+    if limit_compensation and method != "curvature":
+        raise ValueError("The compensation limit requires live curvature pruning")
     block_fit = method in BLOCK_METHODS
     pending, count, spent = [], 0, 0.
     by_name = {item.name: (i, item) for i, item in enumerate(state.prunables)}
@@ -289,7 +319,12 @@ def apply_edits(state, layout, edits, stats, method, *, budget_limit=None):
         if block_fit:
             if index.unique().numel() != index.numel() or name not in layout:
                 raise ValueError(f"Duplicate or uncalibrated reconstruction selection in {name}")
-            pending.append((w, mask, row, col, protect, layout[name]))
+            gradient = matrix(state.collector.grads[i]) if limit_compensation else None
+            if gradient is not None and (
+                gradient.dtype != torch.float32 or not torch.equal(original * gradient[row, col], score)
+            ):
+                raise ValueError(f"Curvature selection differs from the current FP32 gradient in {name}")
+            pending.append((w, mask, row, col, protect, layout[name], gradient, score))
             continue
         survivor = edit["survivor_value"]
         partner, gain = layout[name]
@@ -303,12 +338,14 @@ def apply_edits(state, layout, edits, stats, method, *, budget_limit=None):
         fitted = survivor + original * gain[col] if method == "compensated" else survivor
         if not torch.all(torch.isfinite(fitted) & (fitted != 0)):
             raise ValueError(f"Invalid reconstruction survivor in {name}")
-        pending.append((w, mask, row, col, other, fitted))
+        pending.append((w, mask, row, col, other, fitted, None, None))
     limit = state.pruner.budget_pos if budget_limit is None else budget_limit
     if (count != stats["pos_n"] or count > stats["cut_target"] or not 0 <= spent <= limit
             or not math.isclose(spent, stats["pos_sum"], rel_tol=1e-10, abs_tol=1e-15)):
         raise ValueError("Reconstruction selection differs from the verified signed dose")
-    for w, mask, row, col, other, fitted in pending:
+    limited_rows = reverted_rows = 0
+    survivor_costs, unlimited_costs = [], []
+    for w, mask, row, col, other, fitted, gradient, score in pending:
         if block_fit:
             rows, inverse = row.unique(return_inverse=True)
             weights = w[rows]
@@ -318,11 +355,25 @@ def apply_edits(state, layout, edits, stats, method, *, budget_limit=None):
             fitted = fit_block_survivors(weights, victims, survivors, fitted)
             if not torch.isfinite(fitted).all():
                 raise ValueError("Block reconstruction produced nonfinite survivor weights")
+            if gradient is not None:
+                benefit = score.new_zeros(rows.shape, dtype=torch.float64).index_add_(0, inverse, score.double())
+                limited, reverted, projected, unlimited = _limit_block_compensation(
+                    weights, fitted, survivors, gradient, rows, benefit,
+                )
+                limited_rows += limited
+                reverted_rows += reverted
+                survivor_costs.append(projected)
+                unlimited_costs.append(unlimited)
             w[rows] = fitted
         elif method == "compensated":
             w[row, other] = fitted
         w[row, col] = 0
         mask[row, col] = True
+    if limit_compensation:
+        stats.update(compensation_limited_rows=limited_rows, compensation_reverted_rows=reverted_rows,
+                     compensation_projected_cost=math.fsum(survivor_costs),
+                     compensation_unlimited_cost=(math.fsum(unlimited_costs)
+                                                  if all(map(math.isfinite, unlimited_costs)) else None))
     # Adam moments are gradient estimates. Keep them on surviving weights and for future defrost.
 
 

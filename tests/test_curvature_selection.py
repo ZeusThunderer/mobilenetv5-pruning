@@ -1,7 +1,13 @@
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from sparsify.pruning import curvature_selection, reconstruction
+from sparsify.pruning.collector import GradientsCollector
+from sparsify.pruning.halt import HaltWeights
+from sparsify.pruning.pruner import SignedPruner
+from sparsify.train.hooks import prune_hook
 
 
 def test_selects_lowest_curvature_when_budget_does_not_bind():
@@ -120,6 +126,88 @@ def test_current_activations_improve_the_survivor_fit_without_mutating_the_paren
     assert error(fit(weights, victims, survivors, actual)) < .05 * error(fit(weights, victims, survivors, fixed_gram))
     assert torch.equal(model[0].weight, head) and torch.equal(layout["0.weight"], fixed_gram)
     assert torch.equal(torch.random.get_rng_state(), rng) and not model[0]._forward_pre_hooks
+
+
+def test_curvature_compensation_limit_preserves_victims_and_helpful_fit():
+    weights = torch.ones(3, 2)
+    gradient = torch.tensor([[.5, 2.], [.5, -2.], [.2, 1.]])
+    layout = {"head": torch.ones(1, 2, 2)}
+    edits = {"head": {"index": torch.tensor([0, 2, 4]), "value": weights[:, 0], "wdw": gradient[:, 0]}}
+    victim_benefit = gradient[:, 0].double()
+    initial_stats = {"pos_n": 3, "cut_target": 3, "pos_sum": float(victim_benefit.sum())}
+
+    def apply(**kwargs):
+        param = torch.nn.Parameter(weights.clone())
+        state = SimpleNamespace(
+            halt=HaltWeights([param]),
+            prunables=[SimpleNamespace(name="head", group="head", param=param)],
+            pruner=SignedPruner(2.),
+            collector=SimpleNamespace(grads=[gradient]),
+        )
+        stats = initial_stats.copy()
+        reconstruction.apply_edits(state, layout, edits, stats, "curvature", **kwargs)
+        fitted = param.detach()
+        cost = (fitted[:, 1].double() - weights[:, 1]) * gradient[:, 1]
+        return fitted, state.halt.masks[0], stats, cost
+
+    baseline, mask, default_stats, baseline_cost = apply()
+    assert baseline_cost[0] > victim_benefit[0]
+    assert baseline_cost[2] > victim_benefit[2]
+    assert default_stats == initial_stats
+    expected = reconstruction.fit_block_survivors(weights, mask, ~mask, layout["head"])
+    assert torch.equal(baseline, expected)
+
+    fitted, limited_mask, stats, limit_cost = apply(limit_compensation=True)
+    assert torch.equal(limited_mask, mask)
+    assert fitted[:, 0].tolist() == [0., 0., 0.]
+    assert limit_cost[0] == victim_benefit[0] / 2
+    assert fitted[1, 1] == baseline[1, 1]
+    assert fitted[2, 1] == weights[2, 1]  # Rounding the scaled fit would exceed the cap.
+    assert torch.all(limit_cost <= victim_benefit / 2)
+    assert stats == {
+        **initial_stats,
+        "compensation_limited_rows": 2,
+        "compensation_reverted_rows": 1,
+        "compensation_projected_cost": float(limit_cost.sum()),
+        "compensation_unlimited_cost": float(baseline_cost.sum()),
+    }
+
+
+@pytest.mark.parametrize("limit", [False, True])
+def test_live_curvature_logs_compensation_when_enabled(limit):
+    parameter = torch.nn.Parameter(torch.ones(1, 2))
+    parameter.grad = torch.tensor([[2., .5]])
+    collector = GradientsCollector([parameter], 0.)
+    collector.collect()
+    optimizer = torch.optim.AdamW([parameter])
+    optimizer.state[parameter].update(step=torch.tensor(1.), exp_avg_sq=torch.full_like(parameter, .0001))
+    cfg = SimpleNamespace(prune=SimpleNamespace(
+        bounded_method="curvature", adaptive_cut_target=1, bounded_risk_cap=1., limit_compensation=limit,
+        fresh_window=True,
+    ))
+    state = SimpleNamespace(
+        cfg=cfg, optimizer=optimizer, collector=collector, halt=HaltWeights([parameter]), pruner=SignedPruner(1.),
+        channel_pairs={"head": reconstruction.block_gram(torch.ones(8, 2))},
+        prunables=[SimpleNamespace(name="head", group="head", param=parameter)],
+        step=13, removed_since_defrost=0,
+    )
+    events = []
+    logger = SimpleNamespace(log=lambda step, kind, **stats: events.append((step, kind, stats)))
+
+    prune_hook(logger, start=9)(state)
+
+    assert state.halt.masks[0].tolist() == [[False, True]]
+    assert state.removed_since_defrost == 1 and collector.steps == 0
+    step, kind, stats = events[0]
+    assert (step, kind) == (13, "prune") and stats["collector_steps"] == 1
+    if limit:
+        assert parameter[0, 0].item() == 1.125
+        assert stats["compensation_projected_cost"] == .25
+        assert stats["compensation_unlimited_cost"] > stats["pos_sum"] == .5
+        assert state.pruner.history[-1]["compensation_limited_rows"] == 1
+    else:
+        assert parameter[0, 0].item() > 1.25
+        assert not any(key.startswith("compensation_") for key in stats)
 
 
 @pytest.mark.parametrize(("scores", "target", "budget"), [([], 5, 3.), ([1.], 0, 3.), ([1.], 1, 0.)])

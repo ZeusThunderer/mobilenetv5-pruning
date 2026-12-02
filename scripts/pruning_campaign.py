@@ -651,6 +651,11 @@ def ensure_training(
             raise ValueError("Refreshing the reconstruction requires bounded curvature")
         if refresh:
             options["prune.refresh_reconstruction"] = True
+        limit_compensation = bounded_cut.get("limit_compensation", False)
+        if type(limit_compensation) is not bool or limit_compensation and bounded_cut["method"] != "curvature":
+            raise ValueError("Limiting compensation requires bounded curvature")
+        if limit_compensation:
+            options["prune.limit_compensation"] = True
         digest = None if local_calibration else bounded_cut["sha256"]
         options.update({"prune.bounded_pack": bounded_cut["pack"], "prune.bounded_digest": digest,
                         "prune.bounded_method": bounded_cut["method"], "prune.bounded_risk_cap": bounded_cut["risk_cap"],
@@ -711,6 +716,7 @@ def ensure_training(
                 "prune.row_cut_fraction_max": None,
                 "prune.emphasize_signed_strength": None,
                 "prune.refresh_reconstruction": None,
+                "prune.limit_compensation": None,
                 "optim.clip_grad_before_collect": False,
                 **options,
             },
