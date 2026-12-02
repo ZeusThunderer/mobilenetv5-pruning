@@ -122,6 +122,25 @@ def verified_legacy_control_stop(root, cursor):
     return False
 
 
+def request_post_stop_split(root, config, cursor, reason, deadline):
+    from pruning_bounded import POST_STOP_SPLIT_PLAN, post_stop_split_plan
+
+    try:
+        cycle = cursor["cycle"] + 1
+        work = root / f"cycle_{cycle:03d}"
+        plan = post_stop_split_plan(root, work, cursor, config, deadline, reason)
+        if plan is None:
+            return False
+        path = work / POST_STOP_SPLIT_PLAN
+        if path.is_file():
+            prior = json.loads(path.read_text())
+            return all(prior.get(key) == value for key, value in plan.items() if key != "minimum_arm_rate")
+        record(path, plan)
+        return True
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+        return False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--comparison", type=Path, required=True)
@@ -165,6 +184,9 @@ def main():
         authorized = status == "quality_stop" and (
             requested_control_extension(root, stop, existing) or recoverable_quality_stop(root, stop.get("reason"), existing)
         )
+        if (status == "quality_stop" and not authorized and config.get("bounded_pruning")
+                and config.get("mode") == args.mode == "moving"):
+            authorized = request_post_stop_split(root, config, existing, stop.get("reason"), deadline)
         if status == "input_error" and config.get("bounded_pruning") and stop.get("reason") == "Shared control changed the parent mask":
             authorized = verified_legacy_control_stop(root, existing)
         if status == "compute_limit" and deadline is not None:

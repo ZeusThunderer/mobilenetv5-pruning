@@ -281,6 +281,8 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
         recipe["rms_backfill_cap"] = values["rms_backfill_cap"]
     if "bounded_grad_clip" in values:
         recipe["bounded_grad_clip"] = values["bounded_grad_clip"]
+    if "recovery_ceiling_updates" in values:
+        recipe["recovery_ceiling_updates"] = values["recovery_ceiling_updates"]
     if "adaptive_cut_target" in values:
         recipe.update(adaptive_cut_target=values["adaptive_cut_target"], negative_budget=values["negative_budget"])
     identity = {
@@ -386,6 +388,8 @@ def recovery_summary(plan: dict, run: Path, step: int, reason: str) -> dict:
             summary.update(steps=max(0, step - plan["step"] - 2000), status="safety_stop")
         else:
             outcome = terminal_recovery(run, step)
+            if "recovery_ceiling_updates" in plan["recipe"]:
+                outcome = {**outcome, "offset": step - plan["step"] - 2000}
             summary.update(status=outcome["status"], steps=max(0, outcome["offset"]),
                            censored=outcome["censored"], outcome=outcome)
     elif run.name.endswith("_ext"):
@@ -570,10 +574,18 @@ def recover_in_process(
     """Train through mask updates and the LR switch in one child with a continuous holdout history."""
     run = RUNS / name
     step = int(parent.name.removeprefix("step_"))
+    ceiling = values.get("recovery_ceiling_updates")
     gate = RecoveryGate(
         1750, values["max_loss"], values["min_top1"], horizon["planned_steps"], trend_offset=2000,
         grace_policy=RECOVERY_GRACE_V1, grace_max_steps=RECOVERY_GRACE_LIMIT,
     )
+    if ceiling is None:
+        ceiling = 2000 + RECOVERY_GRACE_LIMIT
+    else:
+        if type(ceiling) is not int or not 2000 <= ceiling <= 2000 + RECOVERY_GRACE_LIMIT or ceiling % RECOVERY_INTERVAL:
+            raise ValueError("Fixed-control coverage must end at a scheduled recovery evaluation")
+        gate = RecoveryGate(1750, values["max_loss"], values["min_top1"], RECOVERY_LOOKAHEAD,
+                            trend_offset=ceiling - RECOVERY_LOOKAHEAD)
     lr, step_lr = profile_lr(values, anchor)
     cadence = values.get("cut_cadence", 4)
     options = {
@@ -595,7 +607,7 @@ def recover_in_process(
             options["rms_backfill_cap"] = values["rms_backfill_cap"]
     try:
         checkpoint = train(
-            name, root, parent, None, step, anchor + 2000 + RECOVERY_GRACE_LIMIT - step,
+            name, root, parent, None, step, anchor + ceiling - step,
             moving_budget=None if prefix else budget * 4 / cadence, lr=lr,
             before_launch=before_launch, training_options=options,
         )

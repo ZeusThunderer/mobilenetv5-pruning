@@ -798,6 +798,171 @@ def test_earlier_learning_rate_uses_a_distinct_no_cut_control(policy, tmp_path, 
         policy.qualify(tmp_path, tmp_path, state, {**early_settings, "extension_lr": 8e-6}, None, early, None)
 
 
+def test_terminal_split_requires_exact_completed_control_and_is_consumed_on_failure(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_380"
+    work.mkdir()
+    dose = {"target": 219884, "budget": .0169670606694572, "risk_cap": .0000256}
+    state = {"cycle": 379, "step": 1002750, "checkpoint": "parent", "live_weights": 127425930,
+             "deadline_policy": {"active": "curvature", "dose": dose}}
+    settings = {"pace_driven_pruning": True, "prunable_weights": 295889472,
+                "training_lr": 1.5e-5, "extension_lr": 7.5e-6, "max_loss": .69, "min_top1": .835}
+    now = time.time()
+    deadline = now + 40 * 3600
+    original = {"source": "parent", "cycle": 380, "pace_trial": {"recovery_profile": "early"}}
+    blocker = work / "bounded_blocker.json"
+    policy.record(blocker, {"source": "parent", "reason": "Comparison limit"})
+    stop = f"Bounded pruning has no qualified branch: Comparison limit. See {blocker}"
+    policy.record(work / "bounded_plan.json", original)
+    policy.record(work / "bounded_settings.json", settings)
+    early = {"run": "early", "step": 1005250, "checkpoint": "earlier"}
+    monkeypatch.setattr(policy, "saved_early_endpoint", lambda *args: early)
+    monkeypatch.setattr(policy, "recent", lambda *args: [])
+    monkeypatch.setattr(policy, "routine_cycles", lambda *args: [])
+    split = {**dose, "target": 131000, "budget": dose["budget"] / 2}
+    monkeypatch.setattr(policy, "expanded_split_proposal", lambda *args, **kwargs: (
+        split, {"minimum_net": 1335152, "minimum_arm_rate": 2.8e6, "cut_cadence": 16},
+    ))
+    control_run = tmp_path / "control"
+    control_path = control_run / "ckpt" / "step_01005250"
+    control_path.mkdir(parents=True)
+    (control_path / "meta.json").write_text('{"step":1005250}')
+    for name in ("model", "optimizer", "scheduler", "collector", "halt"):
+        (control_path / f"{name}.pt").write_bytes(b"complete fixture")
+    schedule, suffix = policy.control_schedule({**settings, "recovery_profile": "early"}, state["step"])
+    controls = [{"source": "parent", "checkpoint": str(control_path), "end": 1005250,
+                 "mask_positions_verified": True, **schedule}]
+    policy.record(work / f"bounded_controls{suffix}.json", controls)
+    steps = (1004750, 1005000, 1005250)
+    matched = [{"step": step, "ce_gap": gap, "top1_gap": -.001, "passed": gap <= .005}
+               for step, gap in zip(steps, (.00513, .00688, .00214), strict=True)]
+    receipt = {"source": "parent", "checkpoint": "earlier", "passed": False, "window": matched,
+               "controls": controls, **schedule}
+    policy.record(work / "early_pair.json", receipt)
+    monkeypatch.setattr(policy, "holdout", lambda *args: {step: {"loss": .685, "top1": .84} for step in steps})
+    request = policy.post_stop_split_plan(tmp_path, work, state, settings, deadline, stop, now=now)
+    assert request["dose"] == split and request["control_end"] == 1005250
+    assert request["source"] == state["checkpoint"] and request["deadline"] == deadline
+    assert policy.post_stop_split_plan(tmp_path, work, state, settings, deadline, "unrelated stop", now=now) is None
+    matched[1]["ce_gap"] = .008
+    policy.record(work / "early_pair.json", receipt)
+    assert policy.post_stop_split_plan(tmp_path, work, state, settings, deadline, stop, now=now) is None
+    matched[1]["ce_gap"] = .00688
+    policy.record(work / "early_pair.json", receipt)
+    policy.record(work / "bounded_post_stop_split_result.json", {"passed": False})
+    assert policy.post_stop_split_plan(tmp_path, work, state, settings, deadline, stop, now=now) is None
+
+
+def test_paired_qualification_with_saved_control_never_extends_it(policy, tmp_path, monkeypatch):
+    state = {"cycle": 379, "step": 1002750, "checkpoint": str(tmp_path / "parent")}
+    settings = {"training_lr": 1.5e-5, "extension_lr": 7.5e-6, "recovery_profile": "early"}
+    schedule, suffix = policy.control_schedule(settings, state["step"])
+    end = 1005250
+    control_checkpoint = str(tmp_path / "control/ckpt/step_01005250")
+    segment = {"source": state["checkpoint"], "checkpoint": control_checkpoint, "end": end, "mask_positions_verified": True,
+               **schedule}
+    policy.record(tmp_path / f"bounded_controls{suffix}.json", [segment])
+    monkeypatch.setattr(policy, "train", lambda *args, **kwargs: pytest.fail("must reuse the same control"))
+    monkeypatch.setattr(policy, "holdout", lambda *args: {
+        step: {"loss": .685, "top1": .84} for step in (end - 500, end - 250, end)
+    })
+    arm = {"run": "candidate", "checkpoint": str(tmp_path / "candidate/ckpt/model"), "step": end}
+    assert policy.qualify(tmp_path, tmp_path, state, settings, None, arm, None, existing_only=True)
+    assert not policy.qualify(tmp_path, tmp_path, state, settings, None,
+                              {**arm, "run": "too_late", "step": end + 250}, None, existing_only=True)
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_terminal_split_dispatch_keeps_original_cycle_clock_and_does_not_repeat_rejection(
+    policy, tmp_path, monkeypatch, paired,
+):
+    meter = importlib.import_module("pruning_compute")
+    now = time.time()
+    deadline = now + 40 * 3600
+    state = {"cycle": 379, "step": 1002750, "checkpoint": "parent", "accepted_at": now - 7200,
+             "deadline_policy": {"active": "curvature"}}
+    settings = {"mode": "moving", "recovery_profile": "baseline", "training_lr": 1.5e-5, "extension_lr": 7.5e-6}
+    work = tmp_path / "cycle_380"
+    work.mkdir()
+    clock = work / "bounded_clock.json"
+    original_clock = {"occupied_seconds": 1234.5}
+    policy.record(clock, original_clock)
+    blocker = work / "bounded_blocker.json"
+    policy.record(blocker, {"source": "parent", "reason": "Comparison limit"})
+    schedule, _ = policy.control_schedule({**settings, "recovery_profile": "early"}, state["step"])
+    dose = {"target": 131000, "budget": .0084835303, "risk_cap": .0000256}
+    plan = {"source": "parent", "cycle": 380, "deadline": deadline, "dose": dose, "control_end": 1005250,
+            "original_stop": f"Bounded pruning has no qualified branch: Comparison limit. See {blocker}",
+            "cut_cadence": 16, "minimum_net": 1335152, "minimum_arm_rate": 2.8e6, **schedule}
+    policy.record(work / policy.POST_STOP_SPLIT_PLAN, plan)
+    calls = []
+
+    def pack(root, directory, source, tier, compute, left, **options):
+        assert tier == dose and source == state["checkpoint"] and options == {"block": True, "curvature": True}
+        path = directory / "calibration.pt"
+        policy.record(path.with_suffix(".json"), {"initial_cut": {"pos_n": dose["target"]}})
+        return {"pack": str(path), "sha256": "exact", "risk_cap": tier["risk_cap"]}
+
+    def arm(root, work, state, recipe, compute, label, mode, budget, target, *, bounded_cut, timeout):
+        calls.append(label)
+        assert recipe["recovery_ceiling_updates"] == 2500 and recipe["recovery_profile"] == "early"
+        assert (budget, target, mode) == (dose["budget"], dose["target"], "curvature")
+        cuts = [{"pos_n": target, "pos_sum": budget, "pos_rms_ceiling": dose["risk_cap"]} for _ in range(16)]
+        return {"checkpoint": "winner", "cut_cadence": 16, "cuts": cuts, "finished_at": now + 1500,
+                "net": 1362400, "run": label, "step": 1005250}
+
+    def qualify(*args, existing_only=False):
+        assert existing_only
+        return paired
+
+    def publish(root, work, state, settings, compute, used_clock, rows, plan, arm, accepted_policy):
+        assert used_clock == clock and policy.read(clock) == original_clock
+        assert plan["wall_start"] == state["accepted_at"] and accepted_policy["cut_cadence"] == 16
+        assert accepted_policy["recovery_profile"] == "early"
+        return accepted_policy
+
+    monkeypatch.setattr(policy, "pin_rollout", lambda *args: None)
+    monkeypatch.setattr(policy, "prepare_pack", pack)
+    monkeypatch.setattr(policy, "cut_arm", arm)
+    monkeypatch.setattr(policy, "qualify", qualify)
+    monkeypatch.setattr(policy, "recent", lambda *args: [])
+    monkeypatch.setattr(policy, "publish", publish)
+    with meter.ComputeBudget(tmp_path / "ledger.json", 10000, deadline=deadline) as compute:
+        if paired:
+            accepted = policy.run_cycle(tmp_path, work, state, settings, compute)
+            assert accepted["dose"] == dose and accepted["post_stop_split"]["candidate_rate"] > 3e6
+        else:
+            for _ in range(2):
+                with pytest.raises(policy.QualityStop, match="Terminal split failed|terminal split failed"):
+                    policy.run_cycle(tmp_path, work, state, settings, compute)
+            assert policy.read(work / policy.POST_STOP_SPLIT_RESULT)["passed"] is False
+    assert calls == ["bounded_post_stop_split_curvature"]
+
+
+def test_control_coverage_caps_the_real_training_recipe_without_relaxing_quality(policy, tmp_path, monkeypatch):
+    fast = importlib.import_module("fast_pruning")
+    start = 1002750
+    parent = tmp_path / f"step_{start:08d}"
+    settings = {"max_loss": .69, "min_top1": .835, "training_lr": 1.5e-5, "extension_lr": 7.5e-6,
+                "recovery_profile": "early", "cut_cadence": 16, "recovery_ceiling_updates": 2500}
+
+    def train(name, root, source, selection, step, steps, **kwargs):
+        gate = kwargs["training_options"]["gate"]
+        assert steps == 2500 and kwargs["training_options"]["step_lr"] == (start + 1250, 7.5e-6)
+        history = {start + offset: {"loss": .701, "top1": .84} for offset in range(1500, 2501, 250)}
+        assert gate.decision(history, start, start + 2250, 250) is None
+        assert gate.decision(history, start, start + 2500, 250)["status"] == "plateau"
+        passing = {key: {"loss": .685, "top1": .84} for key in history}
+        assert gate.decision(passing, start, start + 2500, 250)["status"] == "passed"
+        return tmp_path / f"step_{step+steps:08d}"
+
+    monkeypatch.setattr(fast, "train", train)
+    monkeypatch.setattr(fast, "terminal_recovery", lambda *args: {"status": "plateau", "offset": 1000, "censored": False})
+    horizon = {"step": start, "recipe": {"recovery_profile": "early", "recovery_ceiling_updates": 2500}, "planned_steps": 1250}
+    winner, step, run, reason = fast.recover_in_process("test", tmp_path, parent, start, settings, .034, horizon)
+    assert winner is None and step == start + 2500 and reason == "integrated_plateau"
+    assert fast.recovery_summary(horizon, run, step, reason)["outcome"]["offset"] == 500
+
+
 def test_qualified_recovery_profile_is_frozen_for_later_routine_cycles(policy, tmp_path, monkeypatch):
     now = time.time()
     dose = {"target": 219884, "budget": .016967, "risk_cap": .0000256}

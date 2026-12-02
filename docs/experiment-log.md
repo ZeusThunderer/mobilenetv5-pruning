@@ -374,6 +374,17 @@ would put the trigger at 814.18. Hard stops, comparison time limits and both hol
 gates still apply. The changed trigger has no live qualification yet.
 [Matched receipt](/mnt/d/efficient-nn-runs/week_moving_production/cycle_380/fast_c380_deadline_bounded_pace_early_curvature_pair.json)
 
+After the original comparison reaches a documented quality stop, the weekly controller
+can admit one separate, 2,300-second trial using the observed 16-cut frontier. It requires
+the exact same accepted parent, a complete same-parent early-LR no-cut control and a narrow
+miss in the original paired comparison. The trial trains no second control and stops at
+the last evaluation covered by the saved one. It requires measured marginal deadline pace,
+the normal absolute holdout gate and all three existing paired checks. Any acceptance still
+charges the original cycle wall time and complete GPU ledger. A failed trial records its
+reason and stays terminal. A dry run with the actual C380 receipts at 39.7 remaining hours
+selected 131,000 per cut, 1,335,152 minimum net and 2.837M/hour, with coverage through
+step 1005250. The dry run left the active block trainer and accepted checkpoint untouched.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
