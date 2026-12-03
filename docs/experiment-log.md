@@ -1149,6 +1149,16 @@ and rank objective. They retain the same signed and risk limits and must
 deliver the scheduled dose, rate and original absolute and paired quality.
 The baseline continues until a verified checkpoint boundary.
 
+The 35% return baseline saved step 1014461 when its shared comparison
+allowance ended. All 15 cuts and returns were complete, with 1,276,439
+scheduled net removals and a last holdout of 83.46% top-1 and 0.634354 CE.
+If the wider rank arm fails, the controller can resume this fixed-mask
+tail and pair it with the original same-parent control. The verified
+checkpoint, cut receipts and calibration identify the original branch.
+One 2,300-second allowance covers the remaining candidate and control
+work. The entire elapsed cycle is still charged. The original removal
+and quality gates govern acceptance.
+
 C383 spent 295.66 seconds in its 30 live pruning hooks, of which
 19.43 seconds went to selection. Successive C380 trials put median
 cut time at 5.52 seconds with a signed limiter and 10.03 seconds

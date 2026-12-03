@@ -180,6 +180,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         LATE_PLAIN_TAIL_RESULT,
         MARGIN_WINDOW_RESULT,
         MOVING_RANK_WINDOW_RESULT,
+        PARTIAL_DEFROST_RESUME_RESULT,
         PLAIN_CE_TRIAL_PLAN,
         POST_STOP_SPLIT_PLAN,
         RECOVERED_ANCHOR_PLAN,
@@ -259,6 +260,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         moving_rank_window_plan,
         paired_tail_checkpoint_plan,
         paired_tail_paths,
+        partial_defrost_resume_plan,
         plain_ce_reference_evidence,
         plain_ce_trial_plan,
         post_stop_split_plan,
@@ -330,6 +332,15 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
                 settings = json.loads((work / "bounded_settings.json").read_text())
                 settings = cutting_settings_from_fixed_recovery(cursor, settings)
                 if moving_rank_window_plan(root, work, cursor, settings, deadline) is not None:
+                    return True
+        if (blocker_path.is_file() and (work / MOVING_RANK_WINDOW_RESULT).is_file()
+                and (work / "bounded_settings.json").is_file() and not (work / PARTIAL_DEFROST_RESUME_RESULT).is_file()):
+            blocked = json.loads(blocker_path.read_text())
+            expected = f"Bounded pruning has no qualified branch: {blocked['reason']}. See {blocker_path}"
+            if blocked["source"] == cursor["checkpoint"] and reason == expected:
+                settings = json.loads((work / "bounded_settings.json").read_text())
+                settings = cutting_settings_from_fixed_recovery(cursor, settings)
+                if partial_defrost_resume_plan(root, work, cursor, settings, deadline) is not None:
                     return True
         if reason == f"Bounded pruning has no qualified branch: {BOUNDED_COMPARISON_TIMEOUT}. See {blocker_path}":
             blocker = json.loads(blocker_path.read_text())

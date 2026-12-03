@@ -60,6 +60,7 @@ from sparsify.pruning.curvature_selection import (
 )
 from sparsify.pruning.reconstruction import BLOCK_METHODS
 from sparsify.train.recovery import (
+    RECOVERY_DECISION,
     RECOVERY_INTERVAL,
     RECOVERY_LOOKAHEAD,
     averaged_top1_in_grace_band,
@@ -250,6 +251,9 @@ MARGIN_WINDOW_PLAN = "bounded_margin_window.json"
 MARGIN_WINDOW_RESULT = "bounded_margin_window_result.json"
 MOVING_RANK_WINDOW_PLAN = "bounded_moving_rank_window.json"
 MOVING_RANK_WINDOW_RESULT = "bounded_moving_rank_window_result.json"
+PARTIAL_DEFROST_RESUME_PLAN = "bounded_partial_defrost_resume.json"
+PARTIAL_DEFROST_RESUME_RESULT = "bounded_partial_defrost_resume_result.json"
+PARTIAL_DEFROST_RESUME_SECONDS = 2300
 MARGIN_STARTUP_PLAN = "bounded_margin_startup.json"
 MARGIN_SAVED_RESULT = "bounded_margin_saved_result.json"
 LONG_WINDOW_RATE_OR_PAIR_MISS = "Saved longer-window recovery failed the rate or matched holdout gate"
@@ -6244,6 +6248,95 @@ def moving_rank_window_plan(root, work, state, settings, deadline):
             "in_process_averaging": True}
 
 
+def partial_defrost_resume_plan(root, work, state, settings, deadline, *, now=None):
+    """Recover a full retained dose interrupted during a near-passing fixed-mask tail."""
+    now = time.time() if now is None else now
+    phase = work / "bounded_defrost_baseline_curvature"
+    saved = work / PARTIAL_DEFROST_RESUME_PLAN
+    if (deadline is None or deadline - now < CHECKPOINT_GRACE_SECONDS + (
+            25 if saved.is_file() else PARTIAL_DEFROST_RESUME_SECONDS)
+            or any((work / name).is_file() for name in ("accepted.json", PARTIAL_DEFROST_RESUME_RESULT))
+            or not all(path.is_file() for path in (work / MOVING_RANK_WINDOW_RESULT, work / "bounded_blocker.json",
+                                                   phase / "recovery_plan.json"))):
+        return None
+    source, start = state["checkpoint"], state["step"]
+    prior = state.get("deadline_policy", {})
+    if (prior.get("active"), prior.get("cut_cadence"), prior.get("budget_carry"), prior.get("defrost_ratio")) != (
+            "curvature", TRIMMED_SPLIT_CADENCE, True, TRIMMED_DEFROST):
+        return None
+    dose, cadence = prior["dose"], prior["cut_cadence"]
+    failure = read(work / MOVING_RANK_WINDOW_RESULT)
+    blocker = read(work / "bounded_blocker.json")
+    if (failure.get("source"), failure.get("dose"), blocker.get("source")) != (source, dose, source):
+        return None
+    if not saved.is_file() and blocker.get("reason") not in {"Comparison time allowance exhausted", BOUNDED_COMPARISON_TIMEOUT}:
+        return None
+    run = root / f"fast_c{state['cycle'] + 1:03d}_deadline_bounded_defrost_baseline_curvature"
+    config_path, metrics = run / "config.json", run / "metrics.jsonl"
+    pack = work / "bounded_base/curvature/calibration.pt"
+    if not all(p.is_file() for p in (config_path, metrics, pack, pack.with_suffix(".json"))):
+        return None
+    recovery, config, calibration = read(phase / "recovery_plan.json"), read(config_path), read(pack.with_suffix(".json"))
+    recipe, prune, defrost = recovery["recipe"], config["prune"], config["defrost"]
+    interval, offset, _ = BOUNDED_SCHEDULE[cadence]
+    last_cut = interval * (cadence - 1)
+    initial = {"sha256": calibration.get("sha256"), "method": "curvature"}
+    gates = {key: settings[key] for key in ("min_top1", "max_loss")}
+    if ((recovery["source"], recovery["step"], recipe["cut_cadence"], recipe["recovery_profile"],
+         recipe["defrost_ratio"], recipe["adaptive_cut_target"], config["run"], config["init"]["ckpt"],
+         calibration.get("source")) != (source, start, cadence, "early", DEFROST, dose["target"], run.name, source, source)
+            or not initial["sha256"]
+            or any(recipe.get(key) != value or config["train"]["recovery"].get(key) != value for key, value in gates.items())
+            or any(prune.get(key) != value for key, value in {
+                "bounded_method": "curvature", "bounded_pack": str(pack), "bounded_digest": initial["sha256"],
+                "bounded_budget_carry": True, "bounded_risk_cap": dose["risk_cap"], "budget_pos": dose["budget"],
+                "adaptive_cut_target": dose["target"], "every": interval, "until_offset": last_cut}.items())
+            or any(defrost.get(key) != value for key, value in {
+                "ratio": DEFROST, "every": interval, "offset": offset, "until_offset": last_cut + offset,
+                "repair_recent": True}.items())):
+        return None
+    checkpoints = sorted(p for p in (run / "ckpt").glob("step_*") if p.name.removeprefix("step_").isdecimal())
+    if not checkpoints:
+        return None
+    step = int(checkpoints[-1].name.removeprefix("step_"))
+    end = start + config["train"]["steps"]
+    if not start + last_cut + offset < step <= end:
+        return None
+    checkpoint = complete_checkpoint(run, step)
+    tracker = read(checkpoint / "meta.json").get("tracker") or {}
+    if (tracker.get("bounded_initial") != initial
+            or not all((checkpoint / f"{component}.pt").is_file() for component in ("pruner", "defroster"))):
+        return None
+    identity = {"source": source, "run": run.name, "dose": dose, "end": end, "sha256": initial["sha256"],
+                "config_sha256": hashlib.sha256(config_path.read_bytes()).hexdigest()}
+    if saved.is_file():
+        frozen = {key: value for key, value in read(saved).items() if key != "clock"}
+        if (all(frozen.get(key) == value for key, value in identity.items()) and frozen["step"] <= step):
+            return frozen
+        return None
+    if tracker.get(RECOVERY_DECISION) is not None or (phase / "arm.json").is_file():
+        return None
+    events = [row for _, row in complete_metric_lines(metrics.read_bytes()) if row["step"] <= step]
+    cuts = [row for row in events if row["kind"] == "prune"]
+    returns = [row for row in events if row["kind"] == "defrost"]
+    if (any(row["kind"] in {"safety_stop", "bounded_net_shortfall"} for row in events)
+            or [row["step"] for row in cuts] != list(range(start, start + last_cut + 1, interval))
+            or [row["step"] for row in returns] != list(range(start + offset, start + last_cut + offset + 1, interval))
+            or not retains_cut_dose(cuts, dose["target"], cadence, .98)
+            or not carried_cuts_fit_budget(cuts, dose["budget"], dose["target"], dose["risk_cap"],
+                                           carry_multiplier=prune.get("bounded_budget_carry_multiplier"),
+                                           signed_spend_margin=prune.get("signed_spend_margin", 0.))
+            or not recent_defrost_matches(returns, cuts, DEFROST, offset)):
+        return None
+    recent_holdout = next((row for row in reversed(events) if row["kind"] == "holdout"), None)
+    if (recent_holdout is None or not 0 <= step - recent_holdout["step"] < RECOVERY_INTERVAL
+            or not gates["min_top1"] - .001 <= recent_holdout["top1"] <= 1.
+            or not 0 < recent_holdout["loss"] <= gates["max_loss"]):
+        return None
+    net = sum(row["pos_n"] for row in cuts) - sum(row["restored"] for row in returns)
+    return {**identity, "checkpoint": str(checkpoint), "step": step, "net": net}
+
+
 def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, request, *, averaging=False,
                              saved_average=False):
     averaged_tail = request.get("averaged_window_tail", False)
@@ -7549,9 +7642,40 @@ def run_cycle(root, work, state, settings, compute):
         finally:
             reserve_seconds = 0
 
+    resumed = partial_defrost_resume_plan(root, work, state, settings, compute.deadline)
+    if resumed is not None:
+        resume_path = work / PARTIAL_DEFROST_RESUME_PLAN
+        if not resume_path.is_file():
+            record(resume_path, {**resumed, "clock": meter_stamp(compute, compute.checkpoint())})
+        original = (stamp, limit_seconds, dose, methods, cadence, carry_budget, defrost_ratio)
+        stamp, limit_seconds = read(resume_path)["clock"], PARTIAL_DEFROST_RESUME_SECONDS
+        dose, methods, cadence, carry_budget, defrost_ratio = resumed["dose"], ["curvature"], TRIMMED_SPLIT_CADENCE, True, DEFROST
+        minimum_net = math.ceil(.98 * cadence * (dose["target"] - round(DEFROST * dose["target"])))
+        for attempt in range(2):
+            try:
+                run_round("defrost_baseline", "base", True, minimum_net=minimum_net)
+            except TrialTimeLimit as exc:
+                reason = str(exc)
+                if attempt == 0:
+                    # The candidate or control can commit an endpoint during the timeout grace.
+                    continue
+            except (QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
+                if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+                    raise
+                reason = str(exc)
+            else:
+                if not winners and failures:
+                    reason = failures[-1]["reason"]
+            break
+        if winners:
+            compare, rejected_defrost = True, TRIMMED_DEFROST
+        else:
+            record(work / PARTIAL_DEFROST_RESUME_RESULT, {**resumed, "reason": reason})
+            stamp, limit_seconds, dose, methods, cadence, carry_budget, defrost_ratio = original
+
     loaded_trial = plan.get("loaded_trial")
     loaded_request = loaded_trial or plan.get("loaded_calibration")
-    if not compare and not transition.exists() and loaded_request:
+    if not winners and not compare and not transition.exists() and loaded_request:
         phase = "loaded_trial" if loaded_trial else "loaded_regular"
         rejected = work / f"bounded_{phase}_rejection.json"
         identity = {"source": state["checkpoint"], "dose": dose, "method": methods[0], "trial": loaded_request}
@@ -7639,7 +7763,7 @@ def run_cycle(root, work, state, settings, compute):
     first_label, first_pack = "base", "base"
     prior_misses = []
     same_dose_recovery = False
-    if transition.exists():
+    if not winners and transition.exists():
         recovery = read(transition)
         if recovery["source"] != state["checkpoint"]:
             raise ValueError("Pace comparison belongs to a different parent")
@@ -7667,7 +7791,7 @@ def run_cycle(root, work, state, settings, compute):
         winners.clear()
         completed.clear()
     try:
-        if trial:
+        if trial and not winners:
             identity = {"source": state["checkpoint"], "dose": dose, "passed": False}
             if split_trial:
                 identity["cut_cadence"] = cadence

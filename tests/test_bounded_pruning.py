@@ -5139,6 +5139,136 @@ def test_full_rank_recovery_shortfall_offers_rank_training_during_the_cuts(polic
     assert policy.moving_rank_window_plan(tmp_path, work, same, settings, deadline) is None
 
 
+def test_timed_out_defrost_resumes_the_original_mask_only_once(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_383"
+    pack = work / "bounded_base/curvature/calibration.pt"
+    pack.parent.mkdir(parents=True)
+    pack.touch()
+    run = tmp_path / "fast_c383_deadline_bounded_defrost_baseline_curvature"
+    parent, start, step, cadence = "accepted", 1012750, 1014461, 15
+    dose = {"target": 100, "budget": .05, "risk_cap": .000032}
+    settings = {"min_top1": .835, "max_loss": .69}
+    state = {"cycle": 382, "step": start, "checkpoint": parent,
+             "deadline_policy": {"active": "curvature", "dose": dose, "cut_cadence": cadence,
+                                 "budget_carry": True, "defrost_ratio": .30}}
+    now = time.time()
+    deadline = now + 65000
+    policy.record(work / "bounded_blocker.json", {"source": parent, "reason": "Comparison time allowance exhausted"})
+    phase = work / "bounded_defrost_baseline_curvature"
+    phase.mkdir()
+    policy.record(phase / "recovery_plan.json",
+                  {"source": parent, "step": start, "planned_steps": 1250,
+                   "recipe": {**settings, "cut_cadence": cadence, "adaptive_cut_target": dose["target"],
+                              "defrost_ratio": .35, "recovery_profile": "early"}})
+    policy.record(pack.with_suffix(".json"), {"source": parent, "sha256": "digest"})
+    defrost = {"ratio": .35, "every": 64, "offset": 33, "until_offset": 929, "repair_recent": True}
+    config = {"run": run.name, "init": {"ckpt": parent}, "defrost": defrost,
+              "train": {"steps": 3750, "recovery": {"min_steps": 1750, **settings}},
+              "prune": {"bounded_method": "curvature", "bounded_budget_carry": True, "budget_pos": .05,
+                        "every": 64, "until_offset": 896, "adaptive_cut_target": 100, "bounded_risk_cap": .000032,
+                        "bounded_pack": str(pack), "bounded_digest": "digest"}}
+    run.mkdir()
+    policy.record(run / "config.json", config)
+    checkpoint = run / f"ckpt/step_{step:08d}"
+    checkpoint.mkdir(parents=True)
+    policy.record(checkpoint / "meta.json",
+                  {"step": step, "tracker": {"bounded_initial": {"sha256": "digest", "method": "curvature"}}})
+    for name in ("model", "optimizer", "scheduler", "halt", "collector", "pruner", "defroster"):
+        (checkpoint / f"{name}.pt").touch()
+    events = []
+    for index in range(cadence):
+        cut = start + 64 * index
+        events.extend([{"kind": "prune", "step": cut, "pos_n": 100, "method": "curvature"},
+                       {"kind": "defrost", "step": cut + 33, "restored": 35, "target": 35,
+                        "recent_cut_step": cut, "recent_gradient_steps": 33,
+                        "recent_restarted": 35, "recent_signed_benefit": .05}])
+    near = {"kind": "holdout", "step": 1014250, "top1": .8346, "loss": .6343}
+    metrics = run / "metrics.jsonl"
+
+    def metric_rows(rows):
+        metrics.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    metric_rows([*events, near])
+    monkeypatch.setattr(policy, "carried_cuts_fit_budget", lambda *a, **k: True)
+    assert policy.partial_defrost_resume_plan(tmp_path, work, state, settings, deadline, now=now) is None
+    policy.record(work / policy.MOVING_RANK_WINDOW_RESULT,
+                  {"source": parent, "dose": dose, "reason": "Rank training during wide cuts failed: full-count recovery or throughput"})
+    metric_rows([*events[:-1], near])
+    assert policy.partial_defrost_resume_plan(tmp_path, work, state, settings, deadline, now=now) is None
+    metric_rows([*events, {**near, "top1": .8339}])
+    assert policy.partial_defrost_resume_plan(tmp_path, work, state, settings, deadline, now=now) is None
+    metric_rows([*events, near])
+    saved = policy.partial_defrost_resume_plan(tmp_path, work, state, settings, deadline, now=now)
+    assert (saved["step"], saved["net"], saved["checkpoint"]) == (step, 975, str(checkpoint))
+    assert policy.partial_defrost_resume_plan(tmp_path, work, state, settings, now + 300, now=now) is None
+    policy.record(work / "bounded_settings.json", settings)
+    recovery = importlib.import_module("pruning_week")
+    blocker = work / "bounded_blocker.json"
+    reason = f"Bounded pruning has no qualified branch: Comparison time allowance exhausted. See {blocker}"
+    assert recovery.request_post_stop_split(tmp_path, {}, state, reason, deadline)
+    assert not recovery.request_post_stop_split(tmp_path, {}, state, "unrelated stop", deadline)
+    policy.record(work / policy.PARTIAL_DEFROST_RESUME_PLAN, {**saved, "clock": {"occupied_seconds": 500.}})
+    later = run / "ckpt/step_01015000"
+    checkpoint.rename(later)
+    meta = policy.read(later / "meta.json")
+    policy.record(later / "meta.json", {**meta, "step": 1015000, "tracker": {**meta["tracker"], "recovery_decision": {"status": "passed"}}})
+    assert policy.partial_defrost_resume_plan(tmp_path, work, state, settings, deadline, now=now) == saved
+    policy.record(work / policy.PARTIAL_DEFROST_RESUME_RESULT, {"source": parent, "reason": "holdout"})
+    assert policy.partial_defrost_resume_plan(tmp_path, work, state, settings, deadline, now=now) is None
+
+
+def test_partial_defrost_publishes_only_after_its_original_paired_control(policy, tmp_path, monkeypatch):
+    meter = importlib.import_module("pruning_compute")
+    now = time.time()
+    work = tmp_path / "cycle_383"
+    work.mkdir()
+    dose = {"target": 100, "budget": .05, "risk_cap": .000032}
+    state = {"cycle": 382, "step": 1012750, "checkpoint": "parent", "live_weights": 100000,
+             "deadline_policy": {"active": "curvature", "dose": dose, "wins": 2, "last_comparison": now,
+                                 "cut_cadence": 15, "budget_carry": True, "defrost_ratio": .30}}
+    settings = {"mode": "moving", "recovery_profile": "early", "prunable_weights": 200000}
+    plan = {"dose": dose, "methods": ["curvature"], "compare": False, "failures": [], "cut_cadence": 15,
+            "defrost_ratio": .30, "budget_carry": True}
+    resume = {"source": "parent", "run": "saved", "dose": dose, "net": 975}
+    policy.record(work / "bounded_clock.json", {"occupied_seconds": 0.})
+    policy.record(work / policy.MOVING_RANK_WINDOW_RESULT, {"source": "parent", "dose": dose})
+    policy.record(work / "bounded_transition.json", {"source": "parent", "dose": dose})
+    monkeypatch.setattr(policy, "partial_defrost_resume_plan", lambda *a: resume)
+    monkeypatch.setattr(policy, "pin_rollout", lambda *a: None)
+    monkeypatch.setattr(policy, "cycle_plan", lambda *a: plan)
+    monkeypatch.setattr(policy, "publish", lambda *a: a[-1])
+    launches, pairs = [], []
+
+    def pack(root, directory, source, tier, compute, left, **options):
+        assert directory == work / "bounded_base/curvature"
+        assert 0 < left() <= policy.PARTIAL_DEFROST_RESUME_SECONDS
+        return {"pack": str(directory), "sha256": "exact", "risk_cap": tier["risk_cap"]}
+
+    def arm(root, work, state, recipe, compute, label, method, budget, target, *, bounded_cut, timeout):
+        launches.append(label)
+        assert state["checkpoint"] == "parent" and state["step"] == 1012750
+        assert recipe["defrost_ratio"] == .35 and bounded_cut["budget_carry"]
+        cuts = [{"pos_n": target, "pos_sum": budget, "pos_rms_ceiling": .000032}] * 15
+        return {"run": label, "checkpoint": "accepted", "mode": method, "seconds": 1500., "net": 974, "cuts": cuts}
+
+    def qualify(root, work, state, recipe, compute, arm, left):
+        pairs.append(left())
+        if len(pairs) == 1:
+            raise policy.TrialTimeLimit("Control committed while time expired")
+        return True
+
+    monkeypatch.setattr(policy, "prepare_pack", pack)
+    monkeypatch.setattr(policy, "cut_arm", arm)
+    monkeypatch.setattr(policy, "qualify", qualify)
+    with meter.ComputeBudget(tmp_path / "meter.json", 25000, initial_charge_seconds=9000, deadline=now+20000) as compute:
+        result = policy.run_cycle(tmp_path, work, state, settings, compute)
+    assert launches == ["bounded_defrost_baseline_curvature"] * 2 and len(pairs) == 2
+    assert pairs[1] <= pairs[0]
+    assert result["comparison_complete"] and result["dose"] == dose and result["lower_defrost_failed_ratio"] == .30
+    assert policy.read(work / policy.PARTIAL_DEFROST_RESUME_PLAN)["clock"]["occupied_seconds"] >= 9000
+    assert not (work / policy.PARTIAL_DEFROST_RESUME_RESULT).is_file()
+
+
 def test_margin_uses_unused_frozen_routine_without_replacing_its_plan(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_383"
