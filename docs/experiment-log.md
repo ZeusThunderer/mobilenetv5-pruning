@@ -327,6 +327,23 @@ recovery evaluations. The receipt records the control's saved endpoint and
 the exact comparison steps. A missing or mismatched prefix uses a fresh
 control under the original limits.
 
+Current-activation ranking completed the first 16 cuts and returns in
+758.6 seconds, compared with 754.2 seconds for the earlier recipe at the
+same 1,907,360 net. Through the 26th return it removed 4,513,597 weights and
+returned 1,579,760. Those 2,933,837 net removals remained provisional.
+It spent 1.299999708 against 1.3 signed allowance. At the next selection,
+the remaining schedule could retain at most 3,512,669 removals, which was
+15,589 below the frozen floor. The save at step 1018414 contains a pending
+ramp and did not enter fixed-mask recovery. The latest holdout was
+83.25% and 0.648258 CE. C382 remained accepted.
+[Current-activation trace](/mnt/d/efficient-nn-runs/week_moving_production/fast_c383_deadline_bounded_current_activation_ranking_curvature/metrics.jsonl)
+
+A CPU sample on 21,568 rows from a saved 8,000-image training gradient
+held the per-row quota until after curvature ranking. Across three doses
+the activation proxy decreased by 3.9% to 7.6% at the same dose and signed
+ceiling. Fewer than 0.7% of the selected coordinates changed. The result
+did not establish a quality benefit and no GPU comparison was started.
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero

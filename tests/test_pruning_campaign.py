@@ -578,6 +578,26 @@ def test_bounded_training_resume_rejects_changed_schedule(tmp_path, monkeypatch,
         entrypoint.main()
 
 
+def test_training_entrypoint_rejects_changed_reconstruction_ranking_on_resume(tmp_path, monkeypatch):
+    from sparsify.train.config import load, to_dict
+
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "scripts"))
+    entrypoint = importlib.import_module("train")
+    monkeypatch.chdir(tmp_path)
+    config = root / "configs/prune_moving.yaml"
+    original = ["prune.bounded_pack=frozen.pt", "prune.bounded_method=curvature", "prune.reconstruction_rank_samples=1024",
+                "prune.refresh_reconstruction=true", "prune.live_activation_residual=true"]
+    run = tmp_path / "runs/prune_moving"
+    run.mkdir(parents=True)
+    (run / "config.json").write_text(json.dumps(to_dict(load(config, original))))
+    monkeypatch.setattr(sys, "argv", ["train", "--config", str(config), "--resume", "latest", "--set", *original,
+                                      "prune.reconstruction_rank_samples=2048"])
+    monkeypatch.setattr(entrypoint, "build_state", lambda _: pytest.fail("Changed ranking reached model setup"))
+    with pytest.raises(ValueError, match="reconstruction_rank_samples changed on resume"):
+        entrypoint.main()
+
+
 @pytest.mark.parametrize("opt", ["optim.clip_grad=64", "optim.clip_grad_before_collect=false"])
 def test_training_entrypoint_rejects_changed_precollection_clip_on_resume(tmp_path, monkeypatch, opt):
     from sparsify.train.config import load, to_dict

@@ -31,6 +31,7 @@ from sparsify.pruning.compensated_attenuation import (
     recent_postmask_enabled,
 )
 from sparsify.pruning.exchange import FixedDensityExchange
+from sparsify.pruning.reconstruction import INITIAL_LAYOUT_SAMPLES
 from sparsify.pruning.saved_mask_repair import apply_saved_repair, digest_file
 from sparsify.train import checkpoint
 from sparsify.train.config import load, to_dict
@@ -256,6 +257,11 @@ def main() -> None:
     if type(carries_budget) is not bool or carries_budget and (
             not pack_path or cfg.prune.bounded_method != "curvature" or cfg.prune.every not in (132, 64, 40)):
         raise ValueError("Signed budget carry requires a supported bounded curvature cadence")
+    rank_samples = getattr(cfg.prune, "reconstruction_rank_samples", None)
+    if rank_samples is not None and (type(rank_samples) is not int or rank_samples <= INITIAL_LAYOUT_SAMPLES
+            or not pack_path or not cfg.prune.enabled or cfg.prune.bounded_method != "curvature"
+            or not getattr(cfg.prune, "refresh_reconstruction", False) or not getattr(cfg.prune, "live_activation_residual", False)):
+        raise ValueError("Refreshed ranking requires a denser live activation sample and compensation")
     repairs_recent = getattr(cfg.defrost, "repair_recent", False)
     recent_postmask = recent_postmask_enabled(cfg)
     compensate_returns = recent_compensated_returns_enabled(cfg)
@@ -367,7 +373,7 @@ def main() -> None:
         for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap", "loaded_calibration", "loaded_opening_floor",
                     "bounded_risk_backfill_caps",
                     "bounded_budget_carry", "bounded_budget_carry_multiplier", "bounded_carry_ceiling", "row_cut_fraction", "row_cut_fraction_max",
-                    "emphasize_signed_strength", "refresh_reconstruction", "limit_compensation", "project_compensation",
+                    "emphasize_signed_strength", "refresh_reconstruction", "reconstruction_rank_samples", "limit_compensation", "project_compensation",
                     "localize_compensation", "compensated_attenuation", "minimize_signed_spend", "signed_spend_margin", "prefer_agreeing_panels",
                     "first_cut_only_spend_margin", "maximize_agreeing_panels", "activation_residual", "first_row_cut_fraction_max",
                     "live_activation_residual", "live_panel_floor", "loaded_pruning_config"):
