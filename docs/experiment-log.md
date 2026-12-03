@@ -1171,7 +1171,11 @@ same-parent no-cut control uses the same prefix learning rates, softplus
 and averaging switch, followed by the same late-block recovery. The
 controller keeps the qualified routine dose after this comparison. The
 regular 35% return recovery remains available if the comparison fails.
-This continuation has not yet been measured on the GPU.
+The C383 continuation reached 472–473 images/s after its first training
+interval, against 167 images/s during full-model fixed-mask recovery.
+The checkpoint load took 56 seconds and the first holdout took 74 seconds.
+The one recorded holdout reached 83.40% top-1 and 0.632392 CE. The run
+exhausted its candidate allowance and did not reach a matched comparison.
 
 A wide rank arm that passes absolute quality and realizes its full dose
 can also enter a matched comparison if its only miss was the candidate
@@ -1184,6 +1188,16 @@ An exact saved averaging boundary can buy one more 250-update check when
 the latest two holdouts already cleared the floor and the only remaining
 miss was at most five images. The same signed removal floor and three
 absolute and paired checks apply to the continued mask.
+
+If both saved recovery paths fail, the controller can re-test the older
+eight-cut curvature recipe on the current accepted parent. Cycles 378
+and 379 retained 1.143M and 1.121M weights at 2.24M/h and 2.67M/h,
+respectively, following a matched C375 comparison using the same cut dose.
+In cycle 380 the baseline learning-rate schedule stopped at 83.01% and
+0.721001 CE. Switching LR earlier reached three passing absolute checks
+and retained 1.103M, but that arm was rejected on throughput before a
+matched control. The new comparison uses that earlier switch, fresh signed
+gradients at the historical finite risk cap, and both quality gates.
 
 C383 spent 295.66 seconds in its 30 live pruning hooks, of which
 19.43 seconds went to selection. Successive C380 trials put median

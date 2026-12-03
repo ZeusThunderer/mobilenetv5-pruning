@@ -5411,6 +5411,74 @@ def test_saved_wide_rank_pairs_an_absolute_pass_or_one_more_check(policy, tmp_pa
     assert pair["passed"] and pair["rate_missed"] and len(pair["window"]) == 3
 
 
+def test_historical_curvature_reuses_observed_early_recovery_and_requires_a_pair(policy, tmp_path, monkeypatch):
+    meter = importlib.import_module("pruning_compute")
+    now = time.time()
+    work = tmp_path / "cycle_383"
+    work.mkdir()
+    dose = {"target": 200000, "budget": .017, "risk_cap": .000025}
+    settings = {"training_lr": 1.5e-5, "extension_lr": 7.5e-6, "extension_schedule": None, "max_loss": .69,
+                "min_top1": .835, "dynamic_recovery": {"max_steps": 1750}, "prunable_weights": 295889472,
+                "row_cut_fraction": .005, "recovery_full_resolution_offset": 250}
+    state = {"cycle": 382, "step": 1012750, "checkpoint": "parent", "live_weights": 123325395, "accepted_at": now - 9000.}
+    rows = []
+    for cycle in (375, 378, 379):
+        run = tmp_path / f"prior_{cycle}"
+        run.mkdir()
+        row = {"cycle": cycle, "checkpoint": str(run / "ckpt/step_01000000"), "live_weights": 127400000,
+               "net_removed": 1040000, "wall_start": now - 1500., "accepted_at": now,
+               "deadline_policy": {"active": "curvature", "dose": dose, "comparison_complete": cycle == 375}}
+        policy.record(run / "config.json",
+                      {"prune": {"bounded_method": "curvature", "budget_pos": .017, "bounded_risk_cap": .000025,
+                                 "every": 132, "budget_neg": 0., "exclude_groups": ["stem"]},
+                       "aug": {"img_size": 224, "smoothing": .1}, "model": {"drop_rate": .2}, "defrost": {"ratio": .35},
+                       "optim": {"lr": 1.5e-5, "recovery_lr": 7.5e-6}})
+        rows.append(row)
+    monkeypatch.setattr(policy, "recent", lambda *a: rows)
+    assert policy.historical_curvature_plan(tmp_path, work, state, settings, now + 20000, now=now) is None
+    policy.record(work / policy.PARTIAL_DEFROST_RESUME_RESULT, {"source": "parent", "reason": "holdout"})
+    assert policy.historical_curvature_plan(tmp_path, work, state, settings, now + 20000, now=now)["recovery_profile"] == "baseline"
+    followup = tmp_path / "cycle_380"
+    early, failed = (followup / f"bounded_{label}_curvature" for label in ("pace_early", "incumbent"))
+    early.mkdir(parents=True)
+    failed.mkdir()
+    arm = {"source": rows[-1]["checkpoint"], "target": 200000, "budget_per_cut": .017, "bounded_cut": {"risk_cap": .000025},
+           "run": "fast_c380_deadline_bounded_pace_early_curvature", "recovery_profile": "early", "checkpoint": "absolute",
+           "step": 1002500, "net": 1040000, "cuts": [{"pos_n": 200000, "pos_sum": .017, "pos_rms_ceiling": .00002}] * 8}
+    policy.record(early / "arm.json", arm)
+    policy.record(failed / "arm.json", {**arm, "checkpoint": None, "reason": "integrated_safety_stop"})
+    monkeypatch.setattr(policy, "acceptable", lambda *a: True)
+    request = policy.historical_curvature_plan(tmp_path, work, state, settings, now + 20000, now=now)
+    assert request["recovery_profile"] == "early" and request["reference_cycles"] == [378, 379]
+    pack = work / "fresh.pt"
+    policy.record(pack.with_suffix(".json"), {"initial_cut": {"pos_n": 200000}})
+    calls = []
+
+    def prepare(root, work, source, tier, compute, left, **options):
+        assert source == "parent" and tier == dose and options["label_smoothing"] == .1 and left() > 0
+        calls.append("calibration")
+        return {"pack": str(pack)}
+
+    def train(root, work, state, recipe, compute, label, method, budget, target, *, bounded_cut, timeout):
+        assert recipe["cut_cadence"] == 8 and recipe["recovery_profile"] == "early"
+        assert recipe["bounded_label_smoothing"] == .1 and recipe["bounded_drop_rate"] == .2
+        assert not {"row_cut_fraction", "recovery_full_resolution_offset", "budget_carry"} & recipe.keys()
+        calls.append("candidate")
+        return arm
+
+    def qualify(*a):
+        calls.append("control")
+        return False
+
+    monkeypatch.setattr(policy, "prepare_pack", prepare)
+    monkeypatch.setattr(policy, "cut_arm", train)
+    monkeypatch.setattr(policy, "qualify", qualify)
+    with meter.ComputeBudget(tmp_path / "meter.json", 25000, deadline=now+20000) as compute:
+        assert policy.run_historical_curvature(tmp_path, work, state, settings, compute, None, request) is None
+    assert calls == ["calibration", "candidate", "control"]
+    assert policy.historical_curvature_plan(tmp_path, work, state, settings, now + 20000, now=now) is None
+
+
 def test_margin_uses_unused_frozen_routine_without_replacing_its_plan(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_383"

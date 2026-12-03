@@ -259,6 +259,9 @@ FIXED_FEATURE_TAIL_SECONDS = 3000
 PARTIAL_DEFROST_RESUME_PLAN = "bounded_partial_defrost_resume.json"
 PARTIAL_DEFROST_RESUME_RESULT = "bounded_partial_defrost_resume_result.json"
 PARTIAL_DEFROST_RESUME_SECONDS = 2300
+HISTORICAL_CURVATURE_PLAN = "bounded_historical_curvature.json"
+HISTORICAL_CURVATURE_RESULT = "bounded_historical_curvature_result.json"
+HISTORICAL_CURVATURE_SECONDS = 3600
 MARGIN_STARTUP_PLAN = "bounded_margin_startup.json"
 MARGIN_SAVED_RESULT = "bounded_margin_saved_result.json"
 LONG_WINDOW_RATE_OR_PAIR_MISS = "Saved longer-window recovery failed the rate or matched holdout gate"
@@ -6348,6 +6351,119 @@ def partial_defrost_resume_plan(root, work, state, settings, deadline, *, now=No
     return {**identity, "checkpoint": str(checkpoint), "step": step, "net": net}
 
 
+def historical_curvature_plan(root, work, state, settings, deadline, *, now=None):
+    """Re-test the last sustained curvature recipe after both saved recovery paths fail."""
+    now = time.time() if now is None else now
+    phase = work / HISTORICAL_CURVATURE_PLAN
+    miss = work / PARTIAL_DEFROST_RESUME_RESULT
+    if (deadline is None or deadline - now < CHECKPOINT_GRACE_SECONDS + (25 if phase.is_file() else HISTORICAL_CURVATURE_SECONDS)
+            or not miss.is_file() or read(miss).get("source") != state["checkpoint"]
+            or any((work / name).is_file() for name in ("accepted.json", HISTORICAL_CURVATURE_RESULT))):
+        return None
+    comparable = []
+    for row in recent(root, state["cycle"], 12):
+        policy = row.get("deadline_policy", {})
+        if ((policy.get("active"), policy.get("cut_cadence", CADENCE), policy.get("defrost_ratio", DEFROST),
+             policy.get("recovery_profile", "baseline")) != ("curvature", CADENCE, DEFROST, "baseline")
+                or any(policy.get(key) for key in ("budget_carry", "row_cut_fraction", "refresh_reconstruction",
+                                                  "limit_compensation", "repair_recent_defrost", "recovery_weight_average_every"))):
+            continue
+        path = Path(row["checkpoint"]).parents[1] / "config.json"
+        if not path.is_file():
+            continue
+        cfg = read(path)
+        prune, aug, optim = cfg["prune"], cfg["aug"], cfg["optim"]
+        dose = policy["dose"]
+        if ((prune.get("bounded_method"), prune["budget_pos"], prune.get("bounded_risk_cap"), prune["every"], prune["budget_neg"])
+                != ("curvature", dose["budget"], dose["risk_cap"], BOUNDED_SCHEDULE[CADENCE][0], 0.)
+                or not 0 < dose["risk_cap"] < math.inf or prune["exclude_groups"] != ["stem"]
+                or aug["img_size"] != 224 or aug.get("train_img_size") is not None
+                or any(aug.get(key) for key in ("mixup", "cutmix")) or cfg["defrost"]["ratio"] != DEFROST
+                or not 0 <= aug["smoothing"] < 1
+                or (optim["lr"], optim["recovery_lr"], optim.get("clip_grad"))
+                != (settings["training_lr"], settings["extension_lr"], None)):
+            continue
+        comparable.append((row, dose, aug["smoothing"], cfg["model"]["drop_rate"]))
+    routine = [entry for entry in comparable if not entry[0]["deadline_policy"]["comparison_complete"]][-2:]
+    if len(routine) != 2:
+        return None
+    (first, earlier_dose, earlier_smoothing, earlier_dropout), (last, dose, smoothing, dropout) = routine
+    if (last["cycle"] != first["cycle"] + 1 or (dose, smoothing, dropout) != (earlier_dose, earlier_smoothing, earlier_dropout)
+            or not last["live_weights"] * .9 <= state["live_weights"] <= last["live_weights"]
+            or not any(row["cycle"] < first["cycle"] and row["deadline_policy"]["comparison_complete"]
+                       and (tier, smoothed, dropped) == (dose, smoothing, dropout)
+                       for row, tier, smoothed, dropped in comparable)):
+        return None
+    rates = [row["net_removed"] * 3600 / max(1., row["accepted_at"] - row["wall_start"]) for row in (first, last)]
+    minimum = math.ceil(.98 * min(first["net_removed"], last["net_removed"]))
+    recovery_profile = "baseline"
+    followup = root / f"cycle_{last['cycle'] + 1:03d}"
+    early, failed = (followup / f"bounded_{label}_curvature/arm.json" for label in ("pace_early", "incumbent"))
+    if early.is_file() and failed.is_file():
+        better, baseline = read(early), read(failed)
+        run = root / f"fast_c{last['cycle'] + 1:03d}_deadline_bounded_pace_early_curvature"
+        identity = (last["checkpoint"], dose["target"], dose["budget"], dose["risk_cap"])
+        if (all((arm["source"], arm["target"], arm["budget_per_cut"], arm["bounded_cut"]["risk_cap"]) == identity
+                for arm in (better, baseline))
+                and baseline["checkpoint"] is None and baseline["reason"] == "integrated_safety_stop"
+                and better["recovery_profile"] == "early" and better["run"] == run.name and better["checkpoint"]
+                and better["net"] >= minimum and retains_cut_dose(better["cuts"], dose["target"], CADENCE, .95)
+                and acceptable(run, better["step"], settings["max_loss"], settings["min_top1"])):
+            recovery_profile = "early"
+    return {"source": state["checkpoint"], "dose": dose, "smoothing": smoothing, "drop_rate": dropout,
+            "minimum_net": minimum, "recovery_profile": recovery_profile,
+            "reference_cycles": [first["cycle"], last["cycle"]], "reference_rates": rates}
+
+
+def run_historical_curvature(root, work, state, settings, compute, cycle_clock, request):
+    phase = work / HISTORICAL_CURVATURE_PLAN
+    if not phase.is_file():
+        record(phase, {**request, "clock": meter_stamp(compute, compute.checkpoint())})
+    frozen = read(phase)
+    if any(frozen.get(key) != value for key, value in request.items()):
+        raise ValueError("Historical curvature trial differs from its verified plan")
+
+    def time_left():
+        remaining = compute.checkpoint()
+        available = min(HISTORICAL_CURVATURE_SECONDS - charged_since(compute, frozen["clock"], remaining),
+                        remaining - CHECKPOINT_GRACE_SECONDS)
+        if available <= 20:
+            raise TrialTimeLimit("Historical curvature comparison reached its allowance")
+        return available
+
+    recipe = {key: settings[key] for key in ("max_loss", "min_top1", "training_lr", "extension_lr", "extension_schedule",
+                                             "dynamic_recovery", "prunable_weights")}
+    recipe.update(recovery_profile=request["recovery_profile"], cut_cadence=CADENCE, defrost_ratio=DEFROST,
+                  bounded_label_smoothing=request["smoothing"], bounded_drop_rate=request["drop_rate"])
+    directory = work / "bounded_historical_curvature"
+    directory.mkdir(exist_ok=True)
+    dose = request["dose"]
+    try:
+        pack = prepare_pack(root, directory, state["checkpoint"], dose, compute, time_left, block=True, curvature=True,
+                            label_smoothing=request["smoothing"], model_drop_rate=request["drop_rate"])
+        if read(Path(pack["pack"]).with_suffix(".json"))["initial_cut"]["pos_n"] < math.ceil(.98 * dose["target"]):
+            raise QualityStop("The historical signed dose could not fill its opening cut")
+        arm = cut_arm(root, work, state, recipe, compute, directory.name, "curvature", dose["budget"], dose["target"],
+                      bounded_cut={**pack, "method": "curvature"}, timeout=time_left)
+        if (not arm["checkpoint"] or arm["net"] < request["minimum_net"]
+                or not retains_cut_dose(arm["cuts"], dose["target"], CADENCE, .95)
+                or not qualify(root, work, state, recipe, compute, arm, time_left)):
+            raise QualityStop("Historical curvature missed the removal or holdout gate")
+    except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+            raise
+        record(work / HISTORICAL_CURVATURE_RESULT, {"source": state["checkpoint"], "reason": str(exc)})
+        return None
+    policy = {"bounded": True, "active": "curvature", "dose": dose, "failures": [], "wins": 1,
+              "comparison_complete": True, "needs_comparison": False, "last_comparison": time.time(),
+              "risk_limited": False, "measured": cut_measurements(arm["cuts"], dose),
+              "recovery_profile": request["recovery_profile"], "bounded_label_smoothing": request["smoothing"],
+              "bounded_drop_rate": request["drop_rate"], "historical_curvature_reference": request["reference_cycles"]}
+    entire_cycle = work / "compute_start.json"
+    return publish(root, work, state, recipe, compute, entire_cycle if entire_cycle.exists() else cycle_clock,
+                   recent(root, state["cycle"]), {"cycle": state["cycle"] + 1, "wall_start": state["accepted_at"]}, arm, policy)
+
+
 def saved_moving_rank_plan(root, work, state, settings, deadline, *, now=None):
     """Keep a recovered wide mask, or one that needs just one more passing check."""
     now = time.time() if now is None else now
@@ -7999,6 +8115,11 @@ def run_cycle(root, work, state, settings, compute):
         else:
             record(work / PARTIAL_DEFROST_RESUME_RESULT, {**resumed, "reason": reason})
             stamp, limit_seconds, dose, methods, cadence, carry_budget, defrost_ratio = original
+
+    if not winners and (historical := historical_curvature_plan(root, work, state, settings, compute.deadline)) is not None:
+        recovered_historical = run_historical_curvature(root, work, state, settings, compute, clock, historical)
+        if recovered_historical is not None:
+            return recovered_historical
 
     loaded_trial = plan.get("loaded_trial")
     loaded_request = loaded_trial or plan.get("loaded_calibration")
