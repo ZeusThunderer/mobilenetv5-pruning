@@ -546,6 +546,34 @@ accepted endpoint and froze cycle 384 at the same dose and LR schedule.
 · [Physical audit](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_projected_count_high_lr_physical_audit.json)
 · [Cycle 383 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/accepted.json)
 
+Cycle 384 repeated the same 66,000-weight dose across all 15 rounds.
+Top-1 dipped to 83.00% in the early checks, then recovered to 83.60%,
+83.59%, and 83.59% at updates 2,500, 2,750, and 3,000. It accepted
+another 693,000 net removals at 83.59% top-1 and CE 0.626710. The
+accepted cursor recorded 121,939,395 nonzeros and 2.426529×. The complete
+regular cycle took 1,780.98 calendar seconds, yielding 1.401M accepted
+removals per hour. Cycle 385 froze the same dose and training schedule.
+[Cycle 384 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_384/accepted.json)
+
+The independent cutoff scan of cycle 384 confirmed 121,939,395 nonzeros
+and 173,946,240 halted zeros across all 283 Conv/Linear tensors. It
+verified 693,000 newly halted positions and zero inherited positions
+reopened relative to the pinned cycle 383 checkpoint.
+[Cycle 384 physical audit](/mnt/d/efficient-nn-runs/week_moving_production/cycle_384/deadline_physical_audit.json)
+
+Cycle 385 completed all 15 rounds at the same dose and saved a
+provisional endpoint with 693,000 removals. Its final three top-1
+checks were 83.16%, 83.42%, and 83.47%. The service exited at
+01:33:25 Moscow time on December 4 after saving step 1027750 in the
+reserved checkpoint window. Cycle 384 remained the accepted model.
+[Cycle 385 holdouts](/mnt/d/efficient-nn-runs/week_moving_production/fast_c385_deadline_bounded_regular_curvature/metrics.jsonl)
+
+The 48-hour window closed at 01:35:45 Moscow time on December 4 with
+19,365,246 accepted net removals from the cycle 366 parent, or 403,443
+per calendar hour. The remaining distance to 20× was 107,144,922 nonzero
+weights. The pruning service and trainer had stopped at the cutoff.
+[Cutoff report](/mnt/d/efficient-nn-runs/week_moving_production/bounded_pruning/deadline_report.json)
+
 After a quality stop, the weekly launcher now checks for a completed
 acceptance at the next cycle before applying the previous stop reason.
 It uses the same checkpoint and holdout verifier as the campaign's
