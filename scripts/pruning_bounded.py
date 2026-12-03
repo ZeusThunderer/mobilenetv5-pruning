@@ -275,6 +275,9 @@ INTEGRATED_FEATURE_EXTENSION_RESULT = "bounded_integrated_feature_extension_resu
 WIDER_FEATURE_TAIL_PLAN = "bounded_wider_feature_tail.json"
 WIDER_FEATURE_TAIL_RESULT = "bounded_wider_feature_tail_result.json"
 WIDER_FEATURE_TAIL_SECONDS = 2100
+SIGNED_MASK_REPAIR_PLAN = "bounded_signed_mask_repair.json"
+SIGNED_MASK_REPAIR_RESULT = "bounded_signed_mask_repair_result.json"
+SIGNED_MASK_REPAIR_SECONDS = 1800
 MARGIN_STARTUP_PLAN = "bounded_margin_startup.json"
 MARGIN_SAVED_RESULT = "bounded_margin_saved_result.json"
 LONG_WINDOW_RATE_OR_PAIR_MISS = "Saved longer-window recovery failed the rate or matched holdout gate"
@@ -6631,6 +6634,8 @@ def publish_saved_wide(root, work, state, settings, compute, cycle_clock, reques
               receipt: {"run": arm["run"], "cut_cadence": request["cut_cadence"], "candidate_rate": rate}}
     if "last_blocks" in request:
         policy[receipt]["last_blocks"] = request["last_blocks"]
+    if "returned" in request:
+        policy[receipt]["returned"] = request["returned"]
     entire_cycle = work / "compute_start.json"
     return publish(root, work, state, settings, compute, entire_cycle if entire_cycle.exists() else cycle_clock,
                    recent(root, state["cycle"]), {"cycle": cycle, "wall_start": state["accepted_at"]}, arm, policy)
@@ -7341,6 +7346,110 @@ def run_wider_feature_tail(root, work, state, settings, compute, cycle_clock, re
                               "wider_feature_tail", chosen["net"] * 3600 / candidate_seconds)
 
 
+def signed_mask_repair_plan(root, work, state, settings, deadline, *, now=None):
+    now = time.time() if now is None else now
+    path, artifact = work / SIGNED_MASK_REPAIR_PLAN, work / "signed_mask_repair.pt"
+    prior_plan, prior_result = work / WIDER_FEATURE_TAIL_PLAN, work / WIDER_FEATURE_TAIL_RESULT
+    if (deadline is None or deadline - now < CHECKPOINT_GRACE_SECONDS + (25 if path.is_file() else SIGNED_MASK_REPAIR_SECONDS)
+            or any((work / name).is_file() for name in ("accepted.json", SIGNED_MASK_REPAIR_RESULT))
+            or not all(item.is_file() for item in (artifact, prior_plan, prior_result))):
+        return None
+    previous, outcome = read(prior_plan), read(prior_result)
+    parent = state["checkpoint"]
+    if previous["source"] != parent or outcome.get("source") != parent or not outcome.get("reason"):
+        return None
+    import torch
+
+    from sparsify.pruning.saved_mask_repair import digest_file
+
+    candidate, control, step = Path(previous["candidate"]), Path(previous["control"]), previous["step"]
+    plan = torch.load(artifact, map_location="cpu", mmap=True, weights_only=True)
+    net, returned = plan["net_before"], plan["returned"]
+    if (plan["parent"]["path"] != parent or plan["candidate"]["path"] != str(candidate) or plan["step"] != step
+            or not 0 < returned <= 3 * net // 20 or net < previous["minimum_net"]
+            or any(complete_checkpoint(cp.parents[1], step).resolve() != cp for cp in (candidate, control))
+            or not acceptable(candidate.parents[1], step, settings["max_loss"], settings["min_top1"])):
+        return None
+    return {key: previous[key] for key in ("source", "candidate", "control", "step", "end", "learning_rate", "drop_rate",
+                                           "grad_clip", "dose", "cut_cadence")} | {
+        "artifact": str(artifact), "sha256": digest_file(artifact), "returned": returned, "last_blocks": 2,
+        "minimum_net": math.ceil(.998 * (net - returned)),
+        "candidate_seconds": previous["candidate_seconds"] + plan["gradient"]["elapsed_seconds"],
+    }
+
+
+def run_signed_mask_repair(root, work, state, settings, compute, cycle_clock, request):
+    from sparsify.pruning.saved_mask_repair import verify_repaired_checkpoint_mask
+
+    path = work / SIGNED_MASK_REPAIR_PLAN
+    if not path.is_file():
+        record(path, {**request, "clock": meter_stamp(compute, compute.checkpoint()), "wall_start": time.time()})
+    frozen = read(path)
+    if any(frozen.get(key) != value for key, value in request.items()):
+        raise ValueError("The signed mask repair differs from its calibrated selection or schedule")
+
+    def time_left():
+        remaining = compute.checkpoint()
+        available = min(SIGNED_MASK_REPAIR_SECONDS - charged_since(compute, frozen["clock"], remaining),
+                        remaining - CHECKPOINT_GRACE_SECONDS)
+        if available <= 20:
+            raise TrialTimeLimit("Signed mask repair reached its comparison allowance")
+        return available
+
+    candidate, control = (Path(request[key]) for key in ("candidate", "control"))
+    step, end = request["step"], request["end"]
+    span = end - step
+    options = {"eval_relative": True, "skip_fixed_mask_collection": True, "label_smoothing": 0., "train_img_size": 224,
+               "model_drop_rate": request["drop_rate"], "recovery_weight_average_every": RECOVERY_INTERVAL,
+               "fixed_recovery_average_start": step, "averaged_fixed_tail_blocks": request["last_blocks"], "timeout": time_left}
+    if request["grad_clip"] is not None:
+        options["grad_clip"] = request["grad_clip"]
+    gate = RecoveryGate(span, settings["max_loss"], settings["min_top1"])
+    cycle = state["cycle"] + 1
+    name = f"fast_c{cycle:03d}_deadline_signed_mask_repair_{end}"
+    try:
+        checkpoint = train(name, root, candidate, None, step, span, lr=request["learning_rate"],
+                           before_launch=lambda: check_launch(root, compute, 0),
+                           training_options={**options, "gate": gate, "saved_mask_repair": (request["artifact"], request["sha256"])})
+        run = checkpoint.parents[1]
+        if not acceptable(run, end, settings["max_loss"], settings["min_top1"]):
+            raise QualityStop("The signed repair missed the absolute holdout gate")
+        elapsed = (checkpoint / "meta.json").stat().st_mtime - frozen["wall_start"] + request["candidate_seconds"]
+        rows = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes()) if row["kind"] == "saved_mask_repair"]
+        if (len(rows) != 1 or (rows[0]["step"], rows[0]["sha256"], rows[0]["returned"]) != (step, request["sha256"], request["returned"])
+                or not verify_repaired_checkpoint_mask(candidate, checkpoint, Path(request["artifact"]))):
+            raise QualityStop("The signed repair did not apply exactly its frozen weight restoration")
+        net = state["live_weights"] - round(settings["prunable_weights"] / compression(run, end))
+        if net < request["minimum_net"]:
+            raise QualityStop("The signed repair fell below its net removal floor")
+        reference = train(f"fast_c{cycle:03d}_control_signed_mask_repair_{end}", root, control, None, step, span, lr=request["learning_rate"],
+                          before_launch=lambda: check_launch(root, compute, 0), training_options=options)
+        steps = list(range(end - 2 * RECOVERY_INTERVAL, end + 1, RECOVERY_INTERVAL))
+        if (not same_checkpoint_masks(control, reference)
+                or not all(observed_feature_recovery(item, step, request["last_blocks"], steps) for item in (run, reference.parents[1]))):
+            raise QualityStop("Signed repair changed its matched recovery schedule or control mask")
+        passed, window = matched_window(holdout(run), holdout(reference.parents[1]), end)
+        record(work / f"{name}_pair.json", {"source": state["checkpoint"], "checkpoint": str(checkpoint), "control": str(reference),
+                                            "passed": passed, "window": window})
+        if not passed:
+            raise QualityStop("The signed repair missed matched holdout")
+    except (RuntimeError, subprocess.CalledProcessError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+            raise
+        if (isinstance(exc, RuntimeError) and not isinstance(exc, (TrialTimeLimit, QualityStop, TrainingInputsError))
+                and "safety stop recorded" not in str(exc)):
+            raise
+        record(work / SIGNED_MASK_REPAIR_RESULT, {"source": state["checkpoint"], "reason": str(exc)})
+        return None
+    original = read(work / INTEGRATED_FEATURE_PHASE / "arm.json")
+    recovery = {**original["recovery"], "checkpoint": str(checkpoint), "step": end, "run": name, "status": "passed", "censored": False,
+                "outcome": {"offset": span, "status": "passed", "censored": False}}
+    chosen = {**original, "checkpoint": str(checkpoint), "step": end, "run": name, "net": net,
+              "reason": "extension_accepted", "recovery": recovery}
+    return publish_saved_wide(root, work, state, settings, compute, cycle_clock, request, chosen,
+                              "signed_mask_repair", net * 3600 / elapsed)
+
+
 def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, request, *, averaging=False,
                              saved_average=False):
     averaged_tail = request.get("averaged_window_tail", False)
@@ -8002,6 +8111,11 @@ def run_cycle(root, work, state, settings, compute):
     clock = work / "bounded_clock.json"
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
+    repair = signed_mask_repair_plan(root, work, state, settings, compute.deadline)
+    if repair is not None:
+        recovered_repair = run_signed_mask_repair(root, work, state, settings, compute, clock, repair)
+        if recovered_repair is not None:
+            return recovered_repair
     wider_tail = wider_feature_tail_plan(root, work, state, settings, compute.deadline)
     if wider_tail is not None:
         recovered_tail = run_wider_feature_tail(root, work, state, settings, compute, clock, wider_tail)

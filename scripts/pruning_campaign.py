@@ -497,6 +497,7 @@ def ensure_training(
     fixed_tail_blocks: int | None = None,
     averaged_fixed_tail_blocks: int | None = None,
     bounded_minimum_net: int | None = None,
+    saved_mask_repair: tuple[str, str] | None = None,
     timeout: Callable[[], float] | None = None,
     before_launch: Callable[[], None] | None = None,
 ) -> Path:
@@ -515,6 +516,11 @@ def ensure_training(
     }
     if eval_relative:
         options["train.eval_relative"] = True
+    if saved_mask_repair is not None:
+        path, digest = saved_mask_repair
+        if moving_budget is not None or attenuation or selection is not None or gate is None:
+            raise ValueError("A saved mask repair needs a separate recovery branch with a holdout gate")
+        options.update({"init.saved_mask_repair": str(Path(path).resolve()), "init.saved_mask_repair_sha256": digest})
     if model_drop_rate is not None:
         if type(model_drop_rate) not in (int, float) or not 0 <= model_drop_rate < 1:
             raise ValueError("Invalid classifier dropout")
@@ -911,6 +917,8 @@ def ensure_training(
                 "init.ckpt": str(source),
                 "init.damage": None,
                 "init.selection_offsets": None,
+                "init.saved_mask_repair": None,
+                "init.saved_mask_repair_sha256": None,
                 "train.recovery": None,
                 "train.recovery_weight_average_every": None,
                 "train.fixed_recovery_average_start": None,

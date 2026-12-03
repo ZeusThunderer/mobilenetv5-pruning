@@ -62,6 +62,8 @@ init:                          # start of a new run from another run's checkpoin
   ckpt: null                   # checkpoint dir; the run keeps its step (same data stream as the parent)
   damage: null                 # "magnitude:0.4" = per-tensor smallest-|w| 40% into the mask (step 2.5 b)
   selection: null              # audited named-weight JSON; apply once on init, never again on resume
+  saved_mask_repair: null      # sparse train-only restoration plan for a fixed-mask continuation
+  saved_mask_repair_sha256: null
 
 collector:
   enabled: true

@@ -5788,6 +5788,68 @@ def test_wider_tail_preserves_the_saved_pair_and_requires_a_new_match(policy, tm
         assert policy.wider_feature_tail_plan(tmp_path, work, state, settings, now + 20000, now=now) is None
 
 
+@pytest.mark.parametrize("paired", [False, True])
+def test_signed_repair_runs_exact_saved_branches_and_checks_net_and_pair(policy, tmp_path, monkeypatch, paired):
+    meter = importlib.import_module("pruning_compute")
+    repair = importlib.import_module("sparsify.pruning.saved_mask_repair")
+    work = tmp_path / "cycle_383"
+    phase = work / policy.INTEGRATED_FEATURE_PHASE
+    phase.mkdir(parents=True)
+    now = time.time()
+    start, end = 1016750, 1017500
+    candidate, control = [tmp_path / name / f"ckpt/step_{start:08d}" for name in ("candidate", "control")]
+    total, parent_live, returned = 295889472, 123325395, 395947
+    state = {"cycle": 382, "checkpoint": "accepted", "step": 1012750, "live_weights": parent_live}
+    settings = {"max_loss": .69, "min_top1": .835, "prunable_weights": total}
+    previous = {"source": "accepted", "candidate": str(candidate), "control": str(control), "step": start, "end": end,
+                "learning_rate": 1e-5, "drop_rate": .2, "grad_clip": None, "dose": {"target": 131000}, "cut_cadence": 31,
+                "minimum_net": 2586857, "candidate_seconds": 2195.}
+    policy.record(work / policy.WIDER_FEATURE_TAIL_PLAN, previous)
+    policy.record(work / policy.WIDER_FEATURE_TAIL_RESULT, {"source": "accepted", "reason": "absolute holdout"})
+    artifact = work / "signed_mask_repair.pt"
+    payload = {"candidate": {"path": str(candidate)}, "parent": {"path": "different"}, "step": start,
+               "net_before": 2639650, "returned": returned, "gradient": {"elapsed_seconds": 117.}}
+    torch.save(payload, artifact)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda run, at: run / f"ckpt/step_{at:08d}")
+    monkeypatch.setattr(policy, "acceptable", lambda *a: True)
+    assert policy.signed_mask_repair_plan(tmp_path, work, state, settings, now + 20000, now=now) is None
+    torch.save({**payload, "parent": {"path": "accepted"}}, artifact)
+    request = policy.signed_mask_repair_plan(tmp_path, work, state, settings, now + 20000, now=now)
+    assert request["minimum_net"] == math.ceil(.998 * (2639650 - returned))
+    assert request["candidate_seconds"] == 2312. and request["last_blocks"] == 2
+    policy.record(phase / "arm.json", {"recovery": {}})
+    trained = []
+
+    def train(name, root, source, selection, step, steps, *, lr, before_launch, training_options):
+        assert selection is None and (step, steps, lr) == (start, 750, 1e-5)
+        assert training_options["fixed_recovery_average_start"] == start and training_options["averaged_fixed_tail_blocks"] == 2
+        trained.append(source)
+        checkpoint = root / name / f"ckpt/step_{end:08d}"
+        checkpoint.mkdir(parents=True)
+        policy.record(checkpoint / "meta.json", {"step": end})
+        if source == candidate:
+            assert training_options["saved_mask_repair"] == (str(artifact), request["sha256"])
+            assert training_options["gate"].min_steps == 750
+            row = {"kind": "saved_mask_repair", "step": start, "sha256": request["sha256"], "returned": returned}
+            (checkpoint.parents[1] / "metrics.jsonl").write_text(json.dumps(row) + "\n")
+        else:
+            assert "saved_mask_repair" not in training_options
+        return checkpoint
+
+    monkeypatch.setattr(policy, "train", train)
+    monkeypatch.setattr(repair, "verify_repaired_checkpoint_mask", lambda *a: a[0] == candidate and a[2] == artifact)
+    monkeypatch.setattr(policy, "same_checkpoint_masks", lambda *a: a[0] == control)
+    monkeypatch.setattr(policy, "observed_feature_recovery", lambda *a: True)
+    monkeypatch.setattr(policy, "compression", lambda *a: total / (parent_live - 2639650 + returned))
+    monkeypatch.setattr(policy, "holdout", lambda *a: {})
+    monkeypatch.setattr(policy, "matched_window", lambda *a: (paired, []))
+    monkeypatch.setattr(policy, "publish_saved_wide", lambda *a: a[-3]["net"] if paired else pytest.fail("failed control published"))
+    with meter.ComputeBudget(tmp_path / "meter.json", 25000, deadline=now+20000) as compute:
+        result = policy.run_signed_mask_repair(tmp_path, work, state, settings, compute, None, request)
+    assert trained == [candidate, control]
+    assert result == (2639650 - returned if paired else None)
+
+
 def test_margin_uses_unused_frozen_routine_without_replacing_its_plan(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_383"

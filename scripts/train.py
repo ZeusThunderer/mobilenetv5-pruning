@@ -25,6 +25,7 @@ from sparsify.data.loaders import train_loader
 from sparsify.data.memmap import MemmapImages, paths
 from sparsify.pruning import damage
 from sparsify.pruning.exchange import FixedDensityExchange
+from sparsify.pruning.saved_mask_repair import apply_saved_repair, digest_file
 from sparsify.train import checkpoint
 from sparsify.train.config import load, to_dict
 from sparsify.train.hooks import (
@@ -257,6 +258,17 @@ def main() -> None:
             or type(last_cut_offset) is not int
             or getattr(cfg.defrost, "until_offset", None) != last_cut_offset + cfg.defrost.offset):
         raise ValueError("Recent-victim defrost requires one fresh return window after each bounded curvature cut")
+    repair_path = getattr(cfg.init, "saved_mask_repair", None)
+    repair_digest = getattr(cfg.init, "saved_mask_repair_sha256", None)
+    if repair_path is not None:
+        if (not cfg.init.ckpt or cfg.prune.enabled or cfg.defrost.enabled or pack_path or cfg.init.damage
+                or getattr(cfg.init, "selection", None) or "holdout" not in cfg.data.eval_splits
+                or cfg.train.max_holdout_loss is None or cfg.train.min_holdout_top1 is None):
+            raise ValueError("Saved mask repair needs a fixed-mask branch with holdout safety gates")
+        if repair_digest != digest_file(repair_path):
+            raise ValueError("Saved mask repair requires its verified plan digest")
+    elif repair_digest is not None:
+        raise ValueError("Saved mask repair digest requires a plan")
     run_dir = Path("runs") / cfg.run
     if not a.resume and (run_dir / "metrics.jsonl").exists():
         raise ValueError(f"Run {run_dir} already exists; use --resume latest or a new run name")
@@ -389,6 +401,9 @@ def main() -> None:
                 or clipped_collection and previous_config["optim"].get("clip_grad") != cfg.optim.clip_grad):
             raise ValueError("Gradient collection clipping changed on resume")
         previous = previous_config["init"]
+        if (previous.get("saved_mask_repair_sha256") != repair_digest
+                or repair_digest is not None and previous.get("ckpt") != cfg.init.ckpt):
+            raise ValueError("Saved mask repair changed on resume")
         if (previous.get("selection_sha256"), previous.get("selection_offsets")) != (schedule_id, offsets):
             raise ValueError("Selection schedule changed on resume")
         if schedule_id is not None and previous.get("ckpt") != cfg.init.ckpt:
@@ -416,7 +431,7 @@ def main() -> None:
     state = build_state(cfg)
     init = Path(cfg.init.ckpt) if cfg.init.ckpt else None
     start = json.loads((init / "meta.json").read_text())["step"] if init else 0
-    logger = Logger(run_dir)
+    repair_stats = None
     resume_path = None
     fresh_window = not a.resume and getattr(cfg.prune, "fresh_window", False)
     if fresh_window and (state.pruner is None or state.collector is None):
@@ -424,13 +439,21 @@ def main() -> None:
     if a.resume:
         resume_path = checkpoint.resolve(run_dir, a.resume)
         load_training_checkpoint(state, resume_path)
+        if state.tracker.get("saved_mask_repair", {}).get("sha256") != repair_digest:
+            raise ValueError("Resumed checkpoint differs from the saved mask repair plan")
     elif init:
         load_started = time.monotonic()
         load_training_checkpoint(state, init, branch=True, fresh_gradients=fresh_window)
-        logger.log(state.step, "init", ckpt=str(init), load_seconds=time.monotonic() - load_started,
-                   fresh_gradient_window=fresh_window)
+        load_seconds = time.monotonic() - load_started
+        if repair_path is not None:
+            repair_stats = apply_saved_repair(state, init, repair_path, repair_digest)
     elif fresh_window:
         state.collector.reset()
+    logger = Logger(run_dir)
+    if init and not a.resume:
+        logger.log(state.step, "init", ckpt=str(init), load_seconds=load_seconds, fresh_gradient_window=fresh_window)
+        if repair_stats is not None:
+            logger.log(state.step, "saved_mask_repair", **repair_stats)
     if pack_path and (not init or not cfg.prune.enabled or not cfg.prune.fresh_window or cfg.init.damage
                       or getattr(cfg.init, "selection", None) or cfg.prune.budget_neg):
         raise ValueError("Bounded cuts require an unmodified parent with fresh positive gradients")
@@ -561,7 +584,7 @@ def main() -> None:
                              after=start, until=start + attenuation_steps))
     trained_cleanly = False
     save_after_error = getattr(cfg.train, "save_on_error", True) and all(
-        action is None for action in (recovery, schedule, exchange, attenuation)
+        action is None for action in (recovery, schedule, exchange, attenuation, repair_path)
     )
     try:
         if cfg.train.eval_at_start and evals and not a.resume:

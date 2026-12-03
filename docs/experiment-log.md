@@ -34,6 +34,23 @@ and classifier can update in both branches. Each branch retains its exact mask.
 The three new holdouts must pass the original absolute and matched limits before
 the existing net removals can advance the accepted checkpoint.
 
+Cycle 383's matched top-1 gaps passed at −0.19, −0.24 and −0.25 percentage
+points. Its CE gaps were +0.015263, +0.015215 and +0.016503 against the
++0.005 limit. An independent scan found 120,685,745 nonzero Conv/Linear
+weights and verified that all 175,199,890 halted positions were zero, but
+the checkpoint remained provisional. The eight-block trial trained at
+about 437 images/s and missed the absolute top-1 floor at all three new
+checks, from 83.38% to 83.44%. The last two-block candidate remains the
+source for the targeted restoration trial.
+
+The repair ranks newly halted positions by `−0.5 × w_parent × g` using
+FP32 gradients from 8,000 augmented training images. It restores only
+positive-benefit positions at half their accepted parent values, bounded
+to 15% of the provisional net removals. Each subsequent holdout uses the
+existing CE and top-1 limits. The no-cut branch repeats the same recovery
+schedule from its own saved endpoint. The accepted cycle advances only if
+the matched checks pass and the physical masks and net floor agree.
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero
