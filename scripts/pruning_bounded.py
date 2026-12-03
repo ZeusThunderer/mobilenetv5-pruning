@@ -2028,6 +2028,7 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
     receipt = path.with_suffix(".json")
     if not receipt.exists():
         check_launch(root, compute, 0)
+        path.parent.mkdir(parents=True, exist_ok=True)
         options = ("--block",) if block else ()
         if curvature:
             options += ("--curvature",)

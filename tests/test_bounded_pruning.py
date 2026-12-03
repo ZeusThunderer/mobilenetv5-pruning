@@ -30,6 +30,25 @@ def test_retry_halves_the_realized_count_and_signed_spend(policy):
     assert dose == {"target": 138341, "budget": .00299, "risk_cap": .000025}
 
 
+def test_new_calibration_directory_exists_before_the_gpu_child_starts(policy, tmp_path, monkeypatch):
+    directory = tmp_path / "cycle_383" / "new_arm"
+    source = str(tmp_path / "accepted" / "ckpt" / "step_01021250")
+    dose = {"target": 100000, "budget": .05, "risk_cap": .000032}
+    monkeypatch.setattr(policy, "check_launch", lambda *_: None)
+
+    def calibrate(*arguments, timeout):
+        path = Path(arguments[arguments.index("--output") + 1])
+        assert path.parent.is_dir()
+        assert timeout == 90
+        path.write_bytes(b"verified calibration fixture")
+        policy.record(path.with_suffix(".json"), {**dose, "source": source, "sha256": "digest",
+                                                 "initial_cut": {"pos_n": 100000, "pos_sum": .013}})
+
+    monkeypatch.setattr(policy, "run_script", calibrate)
+    result = policy.prepare_pack(tmp_path, directory, source, dose, None, lambda: 90)
+    assert result == {"pack": str(directory / "calibration.pt"), "sha256": "digest", "risk_cap": .000032}
+
+
 def test_tiny_acceptance_and_no_new_acceptance_leave_rolling_hour_stalled(policy):
     rows = [{"accepted_at": t, "live_weights": n} for t, n in [(0, 100000), (3500, 99999)]]
     snapshot = policy.hourly_pace(rows, 3601, 200000, 7201)

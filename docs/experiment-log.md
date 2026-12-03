@@ -400,6 +400,26 @@ matched top-1 drops stayed within 0.14 percentage points, but the first
 and last CE checks missed. The 1,375,500 removals remained provisional.
 [Averaged matched holdouts](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_recovered_full_resolution_settlement_result.json)
 
+The next screen used one fresh 8,000-image labelled gradient and two
+disjoint augmented 2,000-image training panels. Tightening the Adam RMS
+ceiling to 65% of its original value filled 128,287 weights before the
+0.05 signed budget ran out. At 80% of the original ceiling, it filled
+156,879 of the requested 183,400. The original ceiling filled both
+157,200 and 183,400, at signed spends of 0.025160 and 0.032809, but neither
+larger cut improved CE on both independent panels. Halving or removing
+survivor compensation also failed that check at the 131,000-weight mask.
+[Risk and compensation screen](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_tighter_risk_full_resolution_screen.json)
+
+The 100,000-weight replay tests a smaller signed cut at 224 pixels from
+the recovered 84.20% checkpoint. It schedules 15 cuts with 30% returns,
+aiming for 1,050,000 net. The saved control from the same parent and
+schedule covers all possible three-check windows through update 3,000.
+Training can stop at the first absolute and matched pass. The original
+quality limits and independent physical check still determine acceptance.
+The first launch lost its calibration work when the output directory was
+missing. The launcher now creates the directory before starting the GPU
+child. The retry keeps the original plan and charges the first attempt.
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero
