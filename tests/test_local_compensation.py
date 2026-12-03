@@ -51,6 +51,29 @@ def test_local_projection_requires_projection():
         reconstruction.apply_edits(None, {}, {}, {}, "curvature", limit_compensation=True, localize_compensation=True)
 
 
+@pytest.mark.parametrize(("index", "original", "score", "error"), [
+    ([2], [1.], [.25], "Invalid reconstruction indexes"),
+    ([0], [2.], [.25], "Stale, protected or invalid"),
+    ([0, 0], [1., 1.], [.25, .25], "Duplicate or uncalibrated"),
+    ([0], [1.], [.5], "differs from the current FP32 gradient"),
+])
+def test_curvature_validates_all_layers_before_applying_the_first_edit(index, original, score, error):
+    params = [torch.nn.Parameter(torch.ones(1, 2)) for _ in range(2)]
+    prunables = [SimpleNamespace(name=name, group="head", param=param) for name, param in zip(("first", "last"), params)]
+    state = SimpleNamespace(halt=HaltWeights(params), prunables=prunables, pruner=SignedPruner(1.),
+                            collector=SimpleNamespace(grads=[torch.full_like(param, .25) for param in params]))
+    layout = {item.name: torch.eye(2)[None] for item in prunables}
+    edits = {"first": {"index": torch.tensor([0]), "value": torch.tensor([1.]), "wdw": torch.tensor([.25])},
+             "last": {"index": torch.tensor(index), "value": torch.tensor(original), "wdw": torch.tensor(score)}}
+    dose = {"pos_n": 1 + len(index), "cut_target": 3, "pos_sum": .25 + sum(score)}
+
+    with pytest.raises(ValueError, match=error):
+        reconstruction.apply_edits(state, layout, edits, dose, "curvature", limit_compensation=True)
+
+    assert all(torch.equal(param, torch.ones_like(param)) for param in params)
+    assert not any(mask.any() for mask in state.halt.masks)
+
+
 def test_projection_counter_excludes_rejected_rounded_weights():
     original = torch.ones(1, 2)
     fitted = torch.tensor([[2., 1.]])
@@ -60,9 +83,9 @@ def test_projection_counter_excludes_rejected_rounded_weights():
         # A tiny Gram block can produce a finite FP64 direction outside the FP32 range.
         return torch.tensor([[1., 1e100]], dtype=torch.float64)
 
-    limited, reverted, cost, unlimited, projected = reconstruction._limit_block_compensation(
+    metrics = reconstruction._limit_block_compensation(
         original, fitted, torch.ones_like(original, dtype=torch.bool), gradient, torch.tensor([0]),
         torch.ones(1, dtype=torch.float64), solve=unstable_solve,
     )
     assert torch.equal(fitted, torch.tensor([[1.5, 1.]]))
-    assert (limited, reverted, cost, unlimited, projected) == (1, 0, .5, 1., 0)
+    assert metrics.tolist() == [1, 0, .5, 1., 0]

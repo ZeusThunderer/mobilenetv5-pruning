@@ -1110,6 +1110,22 @@ endpoint solely on the old clock, the controller rechecks the complete
 checkpoint, its net count, the cut and return receipts, and the absolute
 holdouts before running the existing matched comparison.
 
+Cycle 383 filled all 31 targets at 131,000 removals per cut and restored
+exactly 39,300 per return. The provisional mask retained 2,842,700 removals.
+The final three holdouts scored 83.59%, 83.39% and 83.24% top-1 with CE
+0.637161, 0.634464 and 0.634401. The branch stopped on the top-1 trend.
+The incumbent resumed from the accepted cycle-382 checkpoint.
+[Candidate receipt](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_pace_margin_recovery_curvature/arm.json)
+
+C383 spent 295.66 seconds in its 30 live pruning hooks, of which
+19.43 seconds went to selection. Successive C380 trials put median
+cut time at 5.52 seconds with a signed limiter and 10.03 seconds
+when they also projected the survivor updates. Across C383's per-layer
+edit validation and projection reporting, the trainer now transfers
+the bounds, validation flags, signed costs and row counters in batches.
+It finishes the checks before editing the first layer and keeps the
+same solver and FP64 cost reductions. The production timing is pending.
+
 Each live signed-cost selection now also measures the minimum spend for a
 20% larger window on the same eligible weights. When two comparable
 accepted cycles show enough headroom at the same risk cap, the controller

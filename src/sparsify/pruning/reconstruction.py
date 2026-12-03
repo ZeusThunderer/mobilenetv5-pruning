@@ -409,8 +409,7 @@ def _limit_block_compensation(weights, fitted, survivors, gradient, rows, benefi
         fitted[slab] = torch.where(live & reverted[:, None], weights[slab], candidate)
         metrics += torch.stack((limited.sum(), reverted.sum(), actual_cost.masked_fill(reverted, 0).sum(),
                                 cost.sum(), (projected_rows & ~reverted).sum()))
-    limited, reverted, projected, unlimited, projected_rows = metrics.tolist()
-    return int(limited), int(reverted), projected, unlimited, int(projected_rows)
+    return metrics
 
 
 @torch.no_grad()
@@ -431,6 +430,7 @@ def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit
     block_fit = method in BLOCK_METHODS
     pending, count, spent, below = [], 0, 0., 0
     by_name = {item.name: (i, item) for i, item in enumerate(state.prunables)}
+    indexed, bounds = [], {}
     for name, edit in edits.items():
         i, item = by_name[name]
         if i in state.pruner.exclude or item.group == "stem" or not (
@@ -440,8 +440,20 @@ def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit
         w, mask = matrix(item.param), matrix(state.halt.masks[i])
         protect = matrix(state.halt.protect[i])
         index, original, score = (edit[k] for k in ("index", "value", "wdw"))
-        if index.dtype != torch.long or not torch.all((index >= 0) & (index < w.numel())):
+        if index.dtype != torch.long:
             raise ValueError(f"Invalid reconstruction indexes in {name}")
+        valid = ((index >= 0) & (index < w.numel())).all()
+        bounds.setdefault(valid.device, []).append((name, valid))
+        indexed.append((name, i, w, mask, protect, index, original, score))
+    for entries in bounds.values():
+        valid = torch.stack([flag for _, flag in entries]).tolist()
+        for (name, _), in_bounds in zip(entries, valid, strict=True):
+            if not in_bounds:
+                raise ValueError(f"Invalid reconstruction indexes in {name}")
+
+    block_checks = {}
+    block_spend = [0.] * len(indexed)
+    for order, (name, i, w, mask, protect, index, original, score) in enumerate(indexed):
         row, col = index // w.shape[1], index % w.shape[1]
         valid_score = score > state.pruner.noise_floor
         if live_panel_floor is not None and not valid_score.all():
@@ -453,22 +465,31 @@ def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit
                             & agreeing_positive_panels(original, first, second))
                 below += int(backfill.sum())
                 valid_score |= backfill
+        count += index.numel()
+        if block_fit:
+            if name not in layout:
+                raise ValueError(f"Duplicate or uncalibrated reconstruction selection in {name}")
+            if original.shape != index.shape or score.shape != index.shape:
+                raise ValueError(f"Stale, protected or invalid reconstruction selection in {name}")
+            ordered = index.flatten().sort().values
+            distinct = (ordered[1:] != ordered[:-1]).all()
+            current = ((w[row, col] == original) & ~mask[row, col] & (protect[row, col] == 0)
+                       & torch.isfinite(score) & valid_score & torch.isfinite(original) & (original != 0)).all()
+            gradient = matrix(state.collector.grads[i]) if limit_compensation else None
+            same_gradient = distinct.new_ones(())
+            if gradient is not None:
+                if gradient.dtype != torch.float32:
+                    raise ValueError(f"Curvature selection differs from the current FP32 gradient in {name}")
+                same_gradient = (original * gradient[row, col] == score).all()
+            checks = torch.stack((current, distinct, same_gradient, score.sum(dtype=torch.float64)))
+            block_checks.setdefault(checks.device, []).append((order, name, checks))
+            pending.append((w, mask, row, col, protect, layout[name], gradient, score))
+            continue
         if (not torch.equal(w[row, col], original) or (mask[row, col] | (protect[row, col] != 0)).any()
                 or not torch.all(torch.isfinite(score) & valid_score)
                 or not torch.all(torch.isfinite(original) & (original != 0))):
             raise ValueError(f"Stale, protected or invalid reconstruction selection in {name}")
-        count += index.numel()
         spent += float(score.sum(dtype=torch.float64))
-        if block_fit:
-            if index.unique().numel() != index.numel() or name not in layout:
-                raise ValueError(f"Duplicate or uncalibrated reconstruction selection in {name}")
-            gradient = matrix(state.collector.grads[i]) if limit_compensation else None
-            if gradient is not None and (
-                gradient.dtype != torch.float32 or not torch.equal(original * gradient[row, col], score)
-            ):
-                raise ValueError(f"Curvature selection differs from the current FP32 gradient in {name}")
-            pending.append((w, mask, row, col, protect, layout[name], gradient, score))
-            continue
         survivor = edit["survivor_value"]
         partner, gain = layout[name]
         other = partner[col]
@@ -482,14 +503,28 @@ def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit
         if not torch.all(torch.isfinite(fitted) & (fitted != 0)):
             raise ValueError(f"Invalid reconstruction survivor in {name}")
         pending.append((w, mask, row, col, other, fitted, None, None))
+    # Finish every validation before writing survivor weights or masks. Transfer
+    # the small results together so no layer needs its own CUDA synchronization.
+    for entries in block_checks.values():
+        results = torch.stack([checks for _, _, checks in entries]).tolist()
+        for (order, name, _), (current, distinct, same_gradient, cost) in zip(entries, results, strict=True):
+            if not current:
+                raise ValueError(f"Stale, protected or invalid reconstruction selection in {name}")
+            if not distinct:
+                raise ValueError(f"Duplicate or uncalibrated reconstruction selection in {name}")
+            if not same_gradient:
+                raise ValueError(f"Curvature selection differs from the current FP32 gradient in {name}")
+            block_spend[order] = cost
+    if block_fit:
+        for cost in block_spend:
+            spent += cost
     limit = state.pruner.budget_pos if budget_limit is None else budget_limit
     if (count != stats["pos_n"] or count > stats["cut_target"] or not 0 <= spent <= limit
             or not math.isclose(spent, stats["pos_sum"], rel_tol=1e-10, abs_tol=1e-15)):
         raise ValueError("Reconstruction selection differs from the verified signed dose")
     if live_panel_floor is not None:
         stats.update(live_panel_floor=live_panel_floor, panel_backfill_n=below, panel_half_updates=state.collector.panel_half)
-    limited_rows = reverted_rows = projected_rows = 0
-    survivor_costs, unlimited_costs, local_counts = [], [], []
+    compensation_metrics, local_counts = {}, []
     for w, mask, row, col, other, fit_data, gradient, score in pending:
         if block_fit:
             rows, inverse = row.unique(return_inverse=True)
@@ -513,14 +548,10 @@ def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit
                 raise ValueError("Block reconstruction produced nonfinite survivor weights")
             if gradient is not None:
                 benefit = score.new_zeros(rows.shape, dtype=torch.float64).index_add_(0, inverse, score.double())
-                limited, reverted, projected, unlimited, projected_count = _limit_block_compensation(
+                metrics = _limit_block_compensation(
                     weights, fitted, survivors, gradient, rows, benefit, solve=solve,
                 )
-                limited_rows += limited
-                reverted_rows += reverted
-                projected_rows += projected_count
-                survivor_costs.append(projected)
-                unlimited_costs.append(unlimited)
+                compensation_metrics.setdefault(metrics.device, []).append(metrics)
             if localize_compensation:
                 local_rows, local_columns = survivors.nonzero(as_tuple=True)
                 w[rows[local_rows], local_columns] = fitted[local_rows, local_columns]
@@ -531,12 +562,16 @@ def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit
         w[row, col] = 0
         mask[row, col] = True
     if limit_compensation:
-        stats.update(compensation_limited_rows=limited_rows, compensation_reverted_rows=reverted_rows,
-                     compensation_projected_cost=math.fsum(survivor_costs),
-                     compensation_unlimited_cost=(math.fsum(unlimited_costs)
-                                                  if all(map(math.isfinite, unlimited_costs)) else None))
-    if project_compensation:
-        stats["compensation_projected_rows"] = projected_rows
+        # Transfer one small array per device after all fits. Keep the per-layer
+        # FP64 costs for the same host-side summation used by the signed receipt.
+        measured = [row for layers in compensation_metrics.values() for row in torch.stack(layers).tolist()]
+        unlimited = [row[3] for row in measured]
+        stats.update(compensation_limited_rows=sum(int(row[0]) for row in measured),
+                     compensation_reverted_rows=sum(int(row[1]) for row in measured),
+                     compensation_projected_cost=math.fsum(row[2] for row in measured),
+                     compensation_unlimited_cost=math.fsum(unlimited) if all(map(math.isfinite, unlimited)) else None)
+        if project_compensation:
+            stats["compensation_projected_rows"] = sum(int(row[4]) for row in measured)
     if localize_compensation:
         blocks, survivors = torch.stack(local_counts).sum(0).tolist() if local_counts else (0, 0)
         stats.update(compensation_local_blocks=blocks, compensation_local_survivors=survivors)
