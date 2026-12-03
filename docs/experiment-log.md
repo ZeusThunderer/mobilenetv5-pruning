@@ -1103,6 +1103,12 @@ calibration remain available for the fallback.
 An accepted margin comparison can supply the next return-reduction trial
 with its measured elapsed time through the candidate checkpoint. The
 controller verifies the three saved paired checks before using that timing.
+The comparison clock starts when its plan supersedes the unused opening,
+before preparing its own calibration. The complete campaign clock still
+charges the discarded startup. If an earlier controller rejected a saved
+endpoint solely on the old clock, the controller rechecks the complete
+checkpoint, its net count, the cut and return receipts, and the absolute
+holdouts before running the existing matched comparison.
 
 Each live signed-cost selection now also measures the minimum spend for a
 20% larger window on the same eligible weights. When two comparable

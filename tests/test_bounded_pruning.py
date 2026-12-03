@@ -4847,7 +4847,7 @@ def test_paired_margin_acceptance_uses_measured_startup_for_next_return_trial(po
              "averaged_recovery_margin_weight": .10, "measured": {"cuts": 31, "min_count": 131000}}
     state = {"cycle": 383, "checkpoint": checkpoint, "previous_checkpoint": "parent", "net_removed": net,
              "step": step, "live_weights": 120000000, "deadline_policy": prior}
-    policy.record(work / policy.MARGIN_STARTUP_PLAN, {"plan": {"wall_start": 1000.}})
+    policy.record(work / policy.MARGIN_STARTUP_PLAN, {"plan": {"wall_start": 700., "comparison_wall_start": 1000.}})
     policy.record(arm_dir / "arm.json", {"source": "parent", "checkpoint": checkpoint, "net": net,
                                        "averaged_recovery_margin_weight": .10, "finished_at": 1000. + net * 3600 / 5.0e6})
     pair = {"source": "parent", "checkpoint": checkpoint, "passed": True,
@@ -4965,7 +4965,9 @@ def test_margin_uses_unused_frozen_routine_without_replacing_its_plan(policy, tm
            "cut_cadence": 15, "defrost_ratio": .3, "budget_carry": True, "pace_before": {"required": 5.7e6}}
     proposal = {"cut_cadence": 31, "comparison_seconds": 4700, "averaged_recovery_margin_weight": .1}
     monkeypatch.setattr(policy, "margin_recovery_proposal", lambda *a: (dose, proposal))
-    compute = SimpleNamespace(deadline=time.time() + 72000)
+    now = time.time()
+    compute = SimpleNamespace(deadline=now + 72000)
+    monkeypatch.setattr(policy.time, "time", lambda: now)
     (work / "bounded_plan.json").write_text(json.dumps(old))
     active = policy.margin_startup_plan(root, work, {}, {}, old, compute)
     assert active["compare"] and active["cut_cadence"] == 31 and active["pace_trial"]["incumbent"]["cut_cadence"] == 15
@@ -4985,6 +4987,85 @@ def test_margin_uses_unused_frozen_routine_without_replacing_its_plan(policy, tm
     with metrics.open("a") as handle:
         handle.write(json.dumps({"kind": "train", "step": opening["step"] + 50}) + "\n")
     assert policy.margin_startup_plan(root, work, state, {}, old, compute) == old
+
+
+def test_unused_routine_can_start_qualified_margin_return_comparison(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_384"
+    work.mkdir()
+    dose = {"target": 131000, "budget": .05, "risk_cap": .000032}
+    old = {"cycle": 384, "dose": dose, "methods": ["curvature"], "pace_driven": True, "compare": False,
+           "cut_cadence": 31, "defrost_ratio": .3, "budget_carry": True, "pace_before": {"required": 5.7e6}}
+    prior = {"dose": dose, "averaged_recovery_margin_weight": .1}
+    state = {"cycle": 383, "deadline_policy": prior}
+    reference = {"candidate_rate": 5.4e6, "saved_reference": True}
+    trial = {"defrost_ratio": .25, "comparison_seconds": 3600, "minimum_net": 2984835}
+    monkeypatch.setattr(policy, "margin_recovery_proposal", lambda *a: None)
+    monkeypatch.setattr(policy, "margin_comparison_reference", lambda *a: reference)
+
+    def lower_returns(source, rate):
+        assert source["deadline_policy"]["post_stop_split"] == reference and rate == 5.7e6
+        return dose, trial
+
+    monkeypatch.setattr(policy, "matched_split_lower_defrost", lower_returns)
+    active = policy.margin_startup_plan(tmp_path, work, state, {}, old, SimpleNamespace(deadline=time.time() + 72000))
+    assert active["compare"] and active["cut_cadence"] == 31 and active["defrost_ratio"] == .25
+    assert active["pace_trial"] == {**trial, "incumbent": {"dose": dose, "method": "curvature", "cut_cadence": 31,
+                                                          "defrost_ratio": .30, "budget_carry": True}}
+
+
+def test_saved_margin_trial_qualifies_absolute_endpoint_using_its_own_clock(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_383"
+    label = "bounded_pace_margin_recovery_curvature"
+    (work / label).mkdir(parents=True)
+    run = tmp_path / f"fast_c383_deadline_{label}"
+    checkpoint = run / "ckpt/step_01015500"
+    dose, cadence, net = {"target": 131000, "budget": .05}, 31, 2842700
+    trial = {"cut_cadence": cadence, "gross_fraction": .98, "minimum_net": 2785846, "minimum_arm_rate": 4.55e6,
+             "bounded_train_img_size": 224, "averaged_recovery_lr": 1e-5, "averaged_recovery_margin_weight": .1}
+    plan = {"source": "parent", "cycle": 383, "dose": dose, "defrost_ratio": .3, "wall_start": 700., "pace_trial": trial}
+    overlay = work / policy.MARGIN_STARTUP_PLAN
+    policy.record(overlay, {"plan": plan})
+    os.utime(overlay, (1000., 1000.))
+    rejection = work / "bounded_pace_trial.json"
+    policy.record(rejection, {"source": "parent", "reason": "throughput"})
+    cuts, returns = [{"pos_n": 131000}] * cadence, [{"restored": 39300}] * cadence
+    arm = {"source": "parent", "run": run.name, "mode": "curvature", "budget_per_cut": .05, "target": 131000,
+           "cut_cadence": cadence, "defrost_ratio": .3, "recovery_profile": "early", "train_img_size": 224,
+           "label_smoothing": 0., "recovery_weight_average_every": 250, "averaged_recovery_lr": 1e-5,
+           "averaged_recovery_margin_weight": .1, "checkpoint": str(checkpoint), "net": net, "step": 1015500,
+           "finished_at": 3200., "cuts": cuts, "defrosts": returns}
+    policy.record(work / label / "arm.json", arm)
+    state, settings = {"checkpoint": "parent", "live_weights": 123325395}, {"max_loss": .69, "min_top1": .835,
+                                                                          "prunable_weights": 295889472}
+    compute = SimpleNamespace(checkpoint=lambda: 50000.)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda *a: checkpoint)
+    monkeypatch.setattr(policy, "compression", lambda *a: settings["prunable_weights"] / (state["live_weights"] - net))
+    monkeypatch.setattr(policy, "acceptable", lambda *a: True)
+    checked = []
+
+    def qualify(root, work, source, recipe, compute, candidate, left):
+        assert candidate == arm and source == state and left() > 0
+        assert recipe["bounded_train_img_size"] == 224 and recipe["averaged_recovery_margin_weight"] == .1
+        assert recipe["post_stop_routine_candidate_seconds"] == 2200.
+        checked.append(candidate)
+        return True
+
+    def publish(root, work, source, recipe, compute, clock, request, candidate, rate, *, saved_reference):
+        assert saved_reference and clock == work / "bounded_clock.json"
+        assert request["control_end"] == 1015500 and request["in_process_averaging"]
+        assert 3600 * net / (3200. - plan["wall_start"]) < trial["minimum_arm_rate"]
+        assert rate == pytest.approx(3600 * net / 2200.)
+        return candidate
+
+    monkeypatch.setattr(policy, "qualify", qualify)
+    monkeypatch.setattr(policy, "publish_post_stop_split", publish)
+    clock = work / "bounded_clock.json"
+    policy.record(rejection, {"source": "parent", "reason": "holdout"})
+    assert policy.saved_margin_trial(tmp_path, work, state, settings, compute, clock) is None
+    assert not checked
+    policy.record(rejection, {"source": "parent", "reason": "throughput"})
+    assert policy.saved_margin_trial(tmp_path, work, state, settings, compute, clock) == arm
+    assert checked == [arm]
 
 
 def test_frozen_first_mask_rate_uses_measured_calibration_for_the_next_cycle(policy, tmp_path):

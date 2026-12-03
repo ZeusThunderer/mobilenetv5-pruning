@@ -248,6 +248,7 @@ AVERAGED_WINDOW_SETTLE_RESULT = "bounded_averaged_window_settle_result.json"
 MARGIN_WINDOW_PLAN = "bounded_margin_window.json"
 MARGIN_WINDOW_RESULT = "bounded_margin_window_result.json"
 MARGIN_STARTUP_PLAN = "bounded_margin_startup.json"
+MARGIN_SAVED_RESULT = "bounded_margin_saved_result.json"
 LONG_WINDOW_RATE_OR_PAIR_MISS = "Saved longer-window recovery failed the rate or matched holdout gate"
 TRAINING_CROP_CARRY_COUNT_MISS = "Training crop carry trial failed: Bounded cut cannot reach its frozen net minimum"
 TRAINING_CROP_COUNT_MISS = "Static training crop trial failed: Bounded cut cannot reach its frozen net minimum"
@@ -714,7 +715,7 @@ def margin_recovery_proposal(root, state, settings, required):
 
 
 def margin_startup_plan(root, work, state, settings, frozen, compute):
-    """Use a ready margin comparison before the ordinary recipe makes meaningful progress."""
+    """Use a ready margin or return comparison before the ordinary recipe makes meaningful progress."""
     path = work / MARGIN_STARTUP_PLAN
     if path.is_file():
         overlay = read(path)
@@ -737,13 +738,20 @@ def margin_startup_plan(root, work, state, settings, frozen, compute):
             return frozen
     proposal = margin_recovery_proposal(root, state, settings, required)
     if proposal is None:
+        reference = margin_comparison_reference(root, state)
+        if reference is not None:
+            policy = {**state["deadline_policy"], "post_stop_split": reference}
+            proposal = matched_split_lower_defrost({**state, "deadline_policy": policy}, required)
+    if proposal is None:
         return frozen
     dose, trial = proposal
     if dose != frozen["dose"] or compute.deadline - time.time() < trial["comparison_seconds"] + EARLY_RESERVE_SECONDS:
         return frozen
     incumbent = {"dose": dose, "method": "curvature", "cut_cadence": frozen.get("cut_cadence", CADENCE),
                  "defrost_ratio": frozen.get("defrost_ratio", DEFROST), "budget_carry": frozen.get("budget_carry", False)}
-    active = {**frozen, "compare": True, "cut_cadence": trial["cut_cadence"], "pace_trial": {**trial, "incumbent": incumbent}}
+    active = {**frozen, "compare": True, "comparison_wall_start": time.time(),
+              "cut_cadence": trial.get("cut_cadence", incumbent["cut_cadence"]),
+              "defrost_ratio": trial.get("defrost_ratio", incumbent["defrost_ratio"]), "pace_trial": {**trial, "incumbent": incumbent}}
     record(path, {"original": frozen, "plan": active})
     return active
 
@@ -777,11 +785,88 @@ def margin_comparison_reference(root, state):
             or (pair["source"], pair["checkpoint"], pair["passed"]) != (source, checkpoint, True)
             or [row["step"] for row in window] != points or not all(row["passed"] is True for row in window)):
         return None
-    elapsed = arm["finished_at"] - clock.get("plan", clock)["wall_start"]
+    start = (clock["plan"].get("comparison_wall_start", start_path.stat().st_mtime)
+             if "plan" in clock else clock["wall_start"])
+    elapsed = arm["finished_at"] - start
     if not 0 < elapsed < math.inf:
         return None
     return {"run": run, "control_end": state["step"], "saved_reference": True, "candidate_rate": 3600 * net / elapsed,
             "routine_candidate_seconds": elapsed}
+
+
+def saved_margin_trial(root, work, state, settings, compute, cycle_clock):
+    """Qualify a passing margin endpoint if the superseded opening was counted against its trial rate."""
+    overlay_path, rejection_path = work / MARGIN_STARTUP_PLAN, work / "bounded_pace_trial.json"
+    result = work / MARGIN_SAVED_RESULT
+    if not overlay_path.is_file() or not rejection_path.is_file() or result.is_file():
+        return None
+    plan = read(overlay_path)["plan"]
+    trial, rejection = plan["pace_trial"], read(rejection_path)
+    if ("averaged_recovery_margin_weight" not in trial or (plan["source"], rejection["source"], rejection["reason"])
+            != (state["checkpoint"], state["checkpoint"], "throughput")):
+        return None
+    label = "bounded_pace_margin_recovery_curvature"
+    arm_path = work / label / "arm.json"
+    if not arm_path.is_file():
+        return None
+    arm = read(arm_path)
+    run = root / f"fast_c{plan['cycle']:03d}_deadline_{label}"
+    dose, cadence, ratio = plan["dose"], trial["cut_cadence"], plan["defrost_ratio"]
+    limits = {"source": state["checkpoint"], "run": run.name, "mode": "curvature", "budget_per_cut": dose["budget"],
+              "target": dose["target"], "cut_cadence": cadence, "defrost_ratio": ratio, "recovery_profile": "early",
+              "train_img_size": trial["bounded_train_img_size"], "label_smoothing": 0.,
+              "recovery_weight_average_every": RECOVERY_INTERVAL, "averaged_recovery_lr": trial["averaged_recovery_lr"],
+              "averaged_recovery_margin_weight": trial["averaged_recovery_margin_weight"]}
+    if (not arm["checkpoint"] or any(arm.get(key) != value for key, value in limits.items()) or arm["net"] < trial["minimum_net"]
+            or not retains_cut_dose(arm["cuts"], dose["target"], cadence, trial["gross_fraction"])):
+        return None
+    returns = arm.get("defrosts", [])
+    if len(returns) != len(arm["cuts"]) or any(row["restored"] != round(ratio * cut["pos_n"])
+                                               for row, cut in zip(returns, arm["cuts"], strict=True)):
+        return None
+    start = plan.get("comparison_wall_start", overlay_path.stat().st_mtime)
+    elapsed = arm["finished_at"] - start
+    rate = arm["net"] * 3600 / elapsed if elapsed > 0 else 0.
+    if not trial["minimum_arm_rate"] <= rate < math.inf:
+        return None
+    step = arm["step"]
+    try:
+        if (str(complete_checkpoint(run, step).resolve()) != arm["checkpoint"]
+                or state["live_weights"] - round(settings["prunable_weights"] / compression(run, step)) != arm["net"]
+                or not acceptable(run, step, settings["max_loss"], settings["min_top1"])):
+            return None
+    except (OSError, RuntimeError, StopIteration, ValueError):
+        return None
+    clock = work / "bounded_margin_saved_clock.json"
+    if not clock.is_file():
+        record(clock, meter_stamp(compute, compute.checkpoint()))
+    persisted = read(clock)
+
+    def time_left():
+        remaining = compute.checkpoint()
+        available = min(CONTINUOUS_CE_SECONDS - charged_since(compute, persisted, remaining), remaining - CHECKPOINT_GRACE_SECONDS)
+        if available <= 20:
+            raise TrialTimeLimit("Saved margin comparison reached its time allowance")
+        return available
+
+    recipe = {**settings, "cut_cadence": cadence, "defrost_ratio": ratio, "recovery_profile": "early",
+              "bounded_train_img_size": trial["bounded_train_img_size"], "bounded_label_smoothing": 0.,
+              "recovery_weight_average_every": RECOVERY_INTERVAL, "averaged_recovery_lr": trial["averaged_recovery_lr"],
+              "averaged_recovery_margin_weight": trial["averaged_recovery_margin_weight"],
+              "post_stop_routine_candidate_seconds": elapsed}
+    recipe.pop("recovery_full_resolution_offset", None)
+    recipe.pop("recovery_smoothing_switch", None)
+    try:
+        if not qualify(root, work, state, recipe, compute, arm, time_left):
+            raise QualityStop("Saved margin endpoint failed its matched holdout")
+    except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+            raise
+        record(result, {"source": state["checkpoint"], "checkpoint": arm["checkpoint"], "reason": str(exc)})
+        return None
+    return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock,
+                                   {**trial, "dose": plan["dose"], "in_process_averaging": True, "control_end": arm["step"]},
+                                   arm, rate, saved_reference=True)
 
 
 def pace_challenger(root, state, pace, failures, method="block", *, early_profile=False):
@@ -6483,6 +6568,9 @@ def run_cycle(root, work, state, settings, compute):
     retimed = retry_long_window(root, work, state, settings, compute, clock)
     if retimed is not None:
         return retimed
+    saved_margin = saved_margin_trial(root, work, state, settings, compute, clock)
+    if saved_margin is not None:
+        return saved_margin
     if not (work / MARGIN_WINDOW_RESULT).is_file():
         margin = margin_window_plan(root, work, state, settings, compute.deadline)
         if margin is not None:
@@ -6740,7 +6828,13 @@ def run_cycle(root, work, state, settings, compute):
             finally:
                 PACE_INTERRUPT.reset(token)
             costs[arm["run"]] = arm["seconds"]
-            seconds = arm["finished_at"] - plan["wall_start"] if promoting and guarded_trial else arm["seconds"]
+            seconds = arm["seconds"]
+            if promoting and guarded_trial:
+                if plan is frozen_plan:
+                    comparison_start = plan["wall_start"]
+                else:
+                    comparison_start = plan.get("comparison_wall_start", (work / MARGIN_STARTUP_PLAN).stat().st_mtime)
+                seconds = arm["finished_at"] - comparison_start
             rate = arm["net"] * 3600 / seconds if seconds > 0 and math.isfinite(seconds) else 0.
             faster = arm["net"] >= minimum_net and rate >= minimum_rate and (not promoting or (
                 arm["net"] >= trial.get("minimum_net", 0)
@@ -7264,6 +7358,10 @@ def run_cycle(root, work, state, settings, compute):
                     record(trial_rejection, {**identity, "failures": failures, "arm_seconds": costs,
                                              "reason": why})
             if not winners:
+                if margin_trial is not None:
+                    saved_margin = saved_margin_trial(root, work, state, settings, compute, clock)
+                    if saved_margin is not None:
+                        return saved_margin
                 if same_dose_cadence_trial:
                     retimed = retry_long_window(root, work, state, settings, compute, clock)
                     if retimed is not None:
