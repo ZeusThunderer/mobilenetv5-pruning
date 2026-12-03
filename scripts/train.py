@@ -27,6 +27,7 @@ from sparsify.pruning import damage
 from sparsify.pruning.compensated_attenuation import (
     OFFSETS,
     attenuation_offsets,
+    recent_compensated_returns_enabled,
     recent_postmask_enabled,
 )
 from sparsify.pruning.exchange import FixedDensityExchange
@@ -257,6 +258,7 @@ def main() -> None:
         raise ValueError("Signed budget carry requires a supported bounded curvature cadence")
     repairs_recent = getattr(cfg.defrost, "repair_recent", False)
     recent_postmask = recent_postmask_enabled(cfg)
+    compensate_returns = recent_compensated_returns_enabled(cfg)
     long_ramp = attenuation_offsets(cfg) != OFFSETS
     last_cut_offset = getattr(cfg.prune, "until_offset", None)
     panel_floor = getattr(cfg.prune, "live_panel_floor", None)
@@ -382,6 +384,8 @@ def main() -> None:
             raise ValueError("Recent-victim defrost changed on resume")
         if previous_config.get("defrost", {}).get("recent_postmask_gradients", False) != recent_postmask:
             raise ValueError("Post-mask gradient mode changed on resume")
+        if previous_config.get("defrost", {}).get("recent_compensated_returns", False) != compensate_returns:
+            raise ValueError("Recent compensation mode changed on resume")
         if previous_config.get("prune", {}).get("max_rms_wdw") != getattr(cfg.prune, "max_rms_wdw", None):
             raise ValueError("Pruning RMS wdw cap changed on resume")
         if previous_config.get("prune", {}).get("rms_backfill_cap") != getattr(cfg.prune, "rms_backfill_cap", None):

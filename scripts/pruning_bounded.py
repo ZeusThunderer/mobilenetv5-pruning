@@ -303,6 +303,9 @@ LONG_RAMP_STAGE_BALANCED_PHASE = "bounded_stage_balanced_long_ramp_curvature"
 POSTMASK_RETURN_PLAN = "bounded_stage_balanced_postmask_return.json"
 POSTMASK_RETURN_RESULT = "bounded_stage_balanced_postmask_return_result.json"
 POSTMASK_RETURN_PHASE = "bounded_stage_balanced_postmask_return_curvature"
+COMPENSATED_RETURN_PLAN = "bounded_stage_balanced_compensated_return.json"
+COMPENSATED_RETURN_RESULT = "bounded_stage_balanced_compensated_return_result.json"
+COMPENSATED_RETURN_PHASE = "bounded_stage_balanced_compensated_return_curvature"
 INTEGRATED_FEATURE_EXTENSION = "bounded_integrated_feature_extension.json"
 INTEGRATED_FEATURE_EXTENSION_RESULT = "bounded_integrated_feature_extension_result.json"
 WIDER_FEATURE_TAIL_PLAN = "bounded_wider_feature_tail.json"
@@ -6949,8 +6952,9 @@ def qualified_integrated_feature_history(root, state):
               "stage_balanced_feature": (STAGE_BALANCED_FEATURE_PHASE, STAGE_BALANCED_FEATURE_PLAN),
               "continuous_stage_balanced_recovery": (CONTINUOUS_STAGE_BALANCED_PHASE, CONTINUOUS_STAGE_BALANCED_PLAN),
               "long_ramp_stage_balanced": (LONG_RAMP_STAGE_BALANCED_PHASE, LONG_RAMP_STAGE_BALANCED_PLAN),
-              "postmask_return": (POSTMASK_RETURN_PHASE, POSTMASK_RETURN_PLAN)}
-    for label in ("integrated_feature_capacity", "postmask_return", "continuous_stage_balanced_recovery",
+              "postmask_return": (POSTMASK_RETURN_PHASE, POSTMASK_RETURN_PLAN),
+              "compensated_return": (COMPENSATED_RETURN_PHASE, COMPENSATED_RETURN_PLAN)}
+    for label in ("integrated_feature_capacity", "compensated_return", "postmask_return", "continuous_stage_balanced_recovery",
                   "long_ramp_stage_balanced", "stage_balanced_feature",
                   "reanchored_feature", "attenuated_feature",
                   "energy_consensus_feature", "live_consensus_feature", "integrated_feature_extension",
@@ -6993,7 +6997,8 @@ def repeated_feature_capacity(root, state, qualified):
     earlier = qualified_integrated_feature_history(root, previous)
     keys = ("dose", "cut_cadence", "defrost_ratio", "last_blocks", "averaged_recovery_lr", "curvature",
             "compensated_attenuation", "live_panel_consensus", "live_panel_consensus_energy_cap", "live_stage2_cut_fraction",
-            "continuous_stage_balanced_recovery", "compensated_attenuation_long_ramp", "recent_postmask_gradients", "carry_ceiling")
+            "continuous_stage_balanced_recovery", "compensated_attenuation_long_ramp", "recent_postmask_gradients", "carry_ceiling",
+            "recent_compensated_returns")
     if earlier is None or any(earlier.get(key) != qualified.get(key) for key in keys):
         return None
     dose, cadence, ratio = qualified["dose"], qualified["cut_cadence"], qualified["defrost_ratio"]
@@ -7076,7 +7081,8 @@ def integrated_feature_capacity_plan(root, work, state, settings, deadline, *, n
         "frozen_pack": None, "calibration_seconds": 0., "late_feature_final_check": True,
         **{key: qualified[key] for key in ("compensated_attenuation", "live_panel_consensus", "live_panel_consensus_energy_cap",
                                            "live_stage2_cut_fraction", "continuous_stage_balanced_recovery",
-                                           "compensated_attenuation_long_ramp", "recent_postmask_gradients", "carry_ceiling")
+                                           "compensated_attenuation_long_ramp", "recent_postmask_gradients", "carry_ceiling",
+                                           "recent_compensated_returns")
            if qualified.get(key)},
     }
 
@@ -7139,7 +7145,8 @@ def integrated_feature_plan(root, work, state, settings, deadline, *, now=None, 
             "frozen_pack": None, "calibration_seconds": 0., "late_feature_final_check": True,
             **{key: qualified[key] for key in ("compensated_attenuation", "live_panel_consensus", "live_panel_consensus_energy_cap",
                                                "live_stage2_cut_fraction", "continuous_stage_balanced_recovery",
-                                               "compensated_attenuation_long_ramp", "recent_postmask_gradients", "carry_ceiling")
+                                               "compensated_attenuation_long_ramp", "recent_postmask_gradients", "carry_ceiling",
+                                               "recent_compensated_returns")
                if qualified.get(key)},
             **({"retained_qualified_dose": True} if retained else {}),
         }
@@ -7607,6 +7614,58 @@ def postmask_return_plan(root, work, state, deadline, *, now=None):
     return next_plan
 
 
+def compensated_return_plan(root, work, state, settings, deadline, *, now=None):
+    """Test a survivor correction once the full post-mask trial misses quality."""
+    from sparsify.pruning.compensated_attenuation import LONG_RETURN_OFFSET
+
+    now = time.time() if now is None else now
+    path = work / COMPENSATED_RETURN_PLAN
+    files = work / POSTMASK_RETURN_PLAN, work / POSTMASK_RETURN_RESULT, work / POSTMASK_RETURN_PHASE / "arm.json"
+    if (deadline is None or deadline - now < CHECKPOINT_GRACE_SECONDS + (25 if path.is_file() else ATTENUATED_FEATURE_SECONDS)
+            or any((work / name).is_file() for name in ("accepted.json", COMPENSATED_RETURN_RESULT))
+            or not all(item.is_file() for item in files)):
+        return None
+    original, miss, arm = (read(item) for item in files)
+    run = root / f"fast_c{state['cycle'] + 1:03d}_deadline_{POSTMASK_RETURN_PHASE}"
+    if (original["source"] != state["checkpoint"] or miss["source"] != state["checkpoint"]
+            or original.get("recent_postmask_gradients") is not True
+            or arm.get("run") != run.name or arm.get("source") != original["anchor_checkpoint"]
+            or miss["reason"] not in ("Integrated feature recovery missed its removal or absolute holdout gate",
+                                    "Integrated feature recovery missed matched holdout")):
+        return None
+    cuts, returns = arm["cuts"], arm.get("defrosts", [])
+    cadence, ratio = original["cut_cadence"], original["defrost_ratio"]
+    if (not retains_cut_dose(cuts, original["dose"]["target"], cadence, .95) or len(returns) != cadence
+            or not recent_defrost_matches(returns, cuts, ratio, LONG_RETURN_OFFSET, postmask=True)):
+        return None
+    total, singletons = 0, 0
+    for cut, returned in zip(cuts[1:], returns[1:], strict=True):
+        blocks, victims, restarted = cut.get("compensation_local_blocks"), cut["pos_n"], returned["recent_restarted"]
+        if type(blocks) is not int or not 1 <= blocks <= victims:
+            return None
+        total += restarted
+        # Every nonsingleton block accounts for at least one of the excess victims.
+        singletons += max(0, restarted - 2 * (victims - blocks))
+    if total <= 0 or singletons < .8 * total:
+        return None
+    step = arm["step"]
+    saved = complete_checkpoint(run, step).resolve()
+    endpoint = arm["checkpoint"] or (arm.get("recovery") or {}).get("checkpoint")
+    net = state["live_weights"] - round(settings["prunable_weights"] / compression(run, step))
+    scores = holdout(run)
+    window = [scores.get(point, {}) for point in range(step - 2 * RECOVERY_INTERVAL, step + 1, RECOVERY_INTERVAL)]
+    final_top1 = window[-1].get("top1", 0.)
+    if (str(saved) != endpoint or (saved / "compensated_attenuation.pt").exists()
+            or read(saved / "meta.json").get("recent_postmask_gradients") != {"pending_cut_step": None}
+            or net < original["minimum_net"] or any(not 0 < row.get("loss", 0.) <= settings["max_loss"] for row in window)
+            or not math.isfinite(final_top1) or final_top1 < settings["min_top1"] - .0025):
+        return None
+    return {key: value for key, value in original.items() if key not in ("clock", "wall_start")} | {
+        "recent_compensated_returns": True,
+        "singleton_return_evidence": {"checkpoint": str(saved), "staged_returns": total, "returned_lower_bound": singletons},
+    }
+
+
 def run_integrated_feature_comparison(root, work, state, settings, compute, cycle_clock, request):
     capacity = "opening_floor" in request
     reanchored = "anchor_checkpoint" in request
@@ -7617,9 +7676,14 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
     continuous = request.get("continuous_stage_balanced_recovery", False)
     long_ramp = request.get("compensated_attenuation_long_ramp", False)
     postmask = request.get("recent_postmask_gradients", False)
+    compensated_returns = request.get("recent_compensated_returns", False)
     origin = state
     if reanchored:
-        if postmask:
+        if compensated_returns:
+            plan = work / COMPENSATED_RETURN_PLAN
+            result = work / COMPENSATED_RETURN_RESULT
+            phase_name = COMPENSATED_RETURN_PHASE
+        elif postmask:
             plan = work / POSTMASK_RETURN_PLAN
             result = work / POSTMASK_RETURN_RESULT
             phase_name = POSTMASK_RETURN_PHASE
@@ -7729,6 +7793,8 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
             cut["compensated_attenuation_long_ramp"] = True
         if postmask:
             cut["recent_postmask_gradients"] = True
+        if compensated_returns:
+            cut["recent_compensated_returns"] = True
         if "carry_ceiling" in request:
             cut["carry_ceiling"] = request["carry_ceiling"]
         if live_consensus:
@@ -7771,6 +7837,7 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
         receipt = {CONTINUOUS_STAGE_BALANCED_PHASE: "continuous_stage_balanced_recovery",
                    LONG_RAMP_STAGE_BALANCED_PHASE: "long_ramp_stage_balanced",
                    POSTMASK_RETURN_PHASE: "postmask_return",
+                   COMPENSATED_RETURN_PHASE: "compensated_return",
                    STAGE_BALANCED_FEATURE_PHASE: "stage_balanced_feature", ENERGY_BOUNDED_CONSENSUS_PHASE: "energy_consensus_feature",
                    LIVE_CONSENSUS_FEATURE_PHASE: "live_consensus_feature",
                    ATTENUATED_FEATURE_PHASE: "attenuated_feature", REANCHORED_FEATURE_PHASE: "reanchored_feature"}[phase_name]
@@ -9012,6 +9079,11 @@ def run_cycle(root, work, state, settings, compute):
     postmask = postmask_return_plan(root, work, state, compute.deadline)
     if postmask is not None:
         recovered_stage = run_integrated_feature_comparison(root, work, state, settings, compute, clock, postmask)
+        if recovered_stage is not None:
+            return recovered_stage
+    compensated_returns = compensated_return_plan(root, work, state, settings, compute.deadline)
+    if compensated_returns is not None:
+        recovered_stage = run_integrated_feature_comparison(root, work, state, settings, compute, clock, compensated_returns)
         if recovered_stage is not None:
             return recovered_stage
     capacity = integrated_feature_capacity_plan(root, work, state, settings, compute.deadline)

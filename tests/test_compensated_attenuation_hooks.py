@@ -17,8 +17,8 @@ MASK = 188
 RETURN = 197
 
 
-def make_state(*, enabled=True, long_ramp=False, postmask=False):
-    model = torch.nn.Linear(8, 1, bias=False)
+def make_state(*, enabled=True, long_ramp=False, postmask=False, width=8):
+    model = torch.nn.Linear(width, 1, bias=False)
     weight = model.weight
     torch.nn.init.ones_(weight)
     optimizer = torch.optim.AdamW([{"params": [weight], "name": "decay/head", "kind": "decay"}],
@@ -254,6 +254,76 @@ def test_postmask_resume_requires_the_prefix_at_the_final_pulse(tmp_path, monkey
     torch.save(payload, defroster_path)
     with pytest.raises(ValueError, match="prefix does not match"):
         checkpoint.load(make_state(long_ramp=True, postmask=True), saved)
+
+
+@pytest.mark.parametrize("case", ["allowed", "cost", "protected", "halted", "multiple_victims"])
+def test_singleton_return_correction_obeys_bound_and_resumes(tmp_path, monkeypatch, case):
+    other_victim = 68 if case == "multiple_victims" else 130
+    survivor_gradient = -100. if case == "cost" else 1.
+
+    def setup(compensated):
+        state = make_state(long_ramp=True, postmask=True, width=192)
+        state.cfg.defrost.recent_compensated_returns = compensated
+        layout = torch.eye(64).expand(3, -1, -1).clone()
+        layout[1, 2, 3] = layout[1, 3, 2] = .8
+        state.channel_pairs = {"head": layout}
+        return state
+
+    def select(state, *_args, **_kwargs):
+        index = torch.tensor([66, other_victim])
+        value = state.model.weight.detach()[0, index]
+        wdw = value * state.collector.grads[0][0, index]
+        return {"head": {"index": index, "value": value, "wdw": wdw}}, {
+            "pos_n": 2, "neg_n": 0, "pos_sum": float(wdw.sum(dtype=torch.float64)), "cut_target": 2, "budget_pos": 2.,
+        }
+
+    def gradient(grad, step):
+        grad.zero_()
+        if step <= SELECT:
+            grad[0, [66, other_victim]] = .01
+        elif step > SELECT + 48:
+            grad[0, 66], grad[0, 67], grad[0, other_victim] = -2., survivor_gradient, 1.
+        else:
+            grad[0, 67] = .25
+
+    monkeypatch.setattr(reconstruction, "select_edits", select)
+    live, baseline = setup(True), setup(False)
+    for state in (live, baseline):
+        apply_opening(state)
+    log = []
+    run_ticks(live, SELECT + 47, tmp_path, log, gradient_fn=gradient)
+    staged = live.compensated_attenuation.state_dict()["layers"]["head"]
+    coord = staged["survivors"] == 67
+    expected_delta = float((staged["after"][coord] - staged["before"][coord]).item()) * -.5
+    assert expected_delta < 0
+    for state in (live, baseline):
+        run_ticks(state, SELECT + 48, tmp_path, log, gradient_fn=gradient)
+        if case == "protected":
+            state.halt.protect[0][0, 67] = 1
+        if case == "halted":
+            state.halt.masks[0][0, 67] = True
+            state.halt.apply()
+    restarted = setup(True)
+    checkpoint.load(restarted, checkpoint.save(live, tmp_path))
+    for state in (live, restarted, baseline):
+        run_ticks(state, SELECT + 57, tmp_path, [], gradient_fn=gradient)
+    assert torch.equal(live.model.weight, restarted.model.weight)
+    assert live.defroster.history == restarted.defroster.history
+    assert torch.equal(live.collector.grads[0], baseline.collector.grads[0])
+    assert torch.equal(live.halt.masks[0], baseline.halt.masks[0])
+    assert torch.equal(live.halt.protect[0], baseline.halt.protect[0])
+    assert live.halt.masks[0][0, [66, other_victim]].tolist() == [False, True]
+    assert live.defroster.history[-2]["recent_compensated_returns"] == 0
+    receipt = live.defroster.history[-1]
+    if case == "allowed":
+        assert receipt["recent_compensated_returns"] == 1
+        assert receipt["recent_compensation_cost"] == pytest.approx(expected_delta, rel=1e-5)
+        assert receipt["recent_compensation_benefit"] == receipt["recent_signed_benefit"]
+        assert live.model.weight[0, 67].item() == pytest.approx(baseline.model.weight[0, 67].item() + expected_delta)
+    else:
+        assert receipt["recent_compensated_returns"] == 0
+        assert receipt["recent_compensation_cost"] == receipt["recent_compensation_benefit"] == 0.
+        assert torch.equal(live.model.weight, baseline.model.weight)
 
 
 def test_long_and_short_checkpoints_cannot_cross_resume_before_the_first_cut(tmp_path):

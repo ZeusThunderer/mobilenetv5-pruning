@@ -359,13 +359,14 @@ def test_postmask_return_launch_freezes_the_long_ramp_and_resumes_legacy_runs(tm
     cut = {"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt",
            "compensated_attenuation": True, "compensated_attenuation_long_ramp": True,
            "limit_compensation": True, "project_compensation": True, "localize_compensation": True,
-           "repair_recent_defrost": True, "recent_postmask_gradients": True, "budget_carry": True,
+           "repair_recent_defrost": True, "recent_postmask_gradients": True, "recent_compensated_returns": True, "budget_carry": True,
            "carry_ceiling": .075, "minimize_signed_spend": True, "signed_spend_margin": .004,
            "activation_residual": True, "live_activation_residual": True}
 
     def launch(script, flag, config, *args):
         assert (script, flag, config) == ("scripts/train.py", "--config", "configs/prune_moving.yaml")
         assert {"prune.compensated_attenuation_long_ramp=True", "defrost.recent_postmask_gradients=True",
+                "defrost.recent_compensated_returns=True",
                 "defrost.offset=57", "defrost.until_offset=1977", "train.collect_until_step=171977",
                 "prune.bounded_carry_ceiling=0.075", "prune.budget_pos=0.05"} <= set(args)
         raise InterruptedError("verified post-mask schedule")

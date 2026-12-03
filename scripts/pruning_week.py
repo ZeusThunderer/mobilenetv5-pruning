@@ -282,6 +282,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         allocation_risk_plan,
         allocation_tail_plan,
         attenuated_feature_plan,
+        compensated_return_plan,
         continuous_ce_plan,
         continuous_stage_balanced_recovery_plan,
         cutting_settings_from_fixed_recovery,
@@ -406,7 +407,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
                         or stage_balanced_full_tail_plan(root, work, cursor, settings, deadline) is not None
                         or continuous_stage_balanced_recovery_plan(root, work, cursor, settings, deadline) is not None
                         or long_ramp_stage_balanced_plan(root, work, cursor, settings, deadline) is not None
-                        or postmask_return_plan(root, work, cursor, deadline) is not None):
+                        or postmask_return_plan(root, work, cursor, deadline) is not None
+                        or compensated_return_plan(root, work, cursor, settings, deadline) is not None):
                     return True
         if reason == f"Bounded pruning has no qualified branch: {BOUNDED_COMPARISON_TIMEOUT}. See {blocker_path}":
             blocker = json.loads(blocker_path.read_text())

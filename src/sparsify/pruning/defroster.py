@@ -10,6 +10,7 @@ import torch
 
 from .collector import GradientsCollector
 from .halt import HaltWeights
+from .return_compensation import ReturnCompensation, plan_return_compensation
 from .select import select_budget
 
 RecentVictims = dict[int, tuple[torch.Tensor, torch.Tensor]]
@@ -41,6 +42,7 @@ class Defroster:
     history: list = field(default_factory=list)
     pending_recent: tuple[int, RecentVictims] | None = field(default=None, repr=False)
     recent_gradient_prefix: tuple[int, int, dict[int, torch.Tensor]] | None = field(default=None, repr=False)
+    recent_compensation: tuple[int, str, ReturnCompensation] | None = field(default=None, repr=False)
 
     def _last_recent_cut(self):
         return next((row["recent_cut_step"] for row in reversed(self.history) if "recent_cut_step" in row), -1)
@@ -105,11 +107,11 @@ class Defroster:
     @torch.no_grad()
     def __call__(self, halt: HaltWeights, collector: GradientsCollector, optimizer: torch.optim.Optimizer,
                  n_removed: int, step: int | None = None, *, recent_cut_step: int | None = None,
-                 recent_postmask_gradients: bool = False) -> dict:
+                 recent_postmask_gradients: bool = False, recent_compensated_returns: bool = False) -> dict:
         n_target = round(self.ratio * n_removed)
         if recent_cut_step is not None:
             return self._defrost_recent(halt, collector, optimizer, n_removed, max(0, n_target), step,
-                                        recent_cut_step, recent_postmask_gradients)
+                                        recent_cut_step, recent_postmask_gradients, recent_compensated_returns)
         if n_target <= 0:
             return {"step": step, "restored": 0}
         gains = self.gain_fns(halt, collector, optimizer)
@@ -119,7 +121,7 @@ class Defroster:
         self.history.append(stats)
         return stats
 
-    def _defrost_recent(self, halt, collector, optimizer, n_removed, target, step, cut_step, postmask):
+    def _defrost_recent(self, halt, collector, optimizer, n_removed, target, step, cut_step, postmask, compensated):
         pending = self.pending_recent
         if (type(cut_step) is not int or type(step) is not int or step <= cut_step
                 or not isinstance(pending, tuple) or len(pending) != 2 or type(pending[0]) is not int
@@ -134,6 +136,9 @@ class Defroster:
         postmask_steps = collector.steps - prefix_steps
         if postmask_steps < 1:
             raise ValueError("Recent defrost requires training gradients after masking")
+        saved = self.recent_compensation
+        if (saved is not None) != bool(compensated and prefix_steps) or saved is not None and saved[0] != cut_step:
+            raise ValueError("Recent compensation does not match the pending post-mask return")
 
         candidates = []
         for slot, indices, values in victims:
@@ -164,6 +169,11 @@ class Defroster:
             candidates.append((slot, row[helpful], col[helpful], restart[helpful], benefit[helpful]))
 
         recent, restarted, benefit, prefixes = self._select_recent(candidates, target, n_removed)
+        correction, corrected, correction_cost, correction_benefit = {}, 0, 0., 0.
+        if saved is not None:
+            correction, corrected, correction_cost, correction_benefit = plan_return_compensation(
+                saved[2], recent, halt, collector, prefix_steps,
+            )
         remaining = target - restarted
         masks, gain_sum = [None] * len(halt.params), 0.
         if remaining:
@@ -171,7 +181,7 @@ class Defroster:
             def eligible(slot):
                 halted = halt.masks[slot]
                 if slot in recent:
-                    row, col, _ = recent[slot]
+                    row, col, _, _ = recent[slot]
                     halted = halted.clone()
                     _matrix(halted)[row, col] = False
                 return halted
@@ -180,23 +190,30 @@ class Defroster:
             masks, info = select_budget(gains, [lambda slot=slot: eligible(slot) for slot in range(len(halt.params))],
                                         max_count=remaining, floor=0., largest=True)
             gain_sum = info["sum"]
-        for slot, (row, col, _) in recent.items():
+        for slot, (row, col, _, _) in recent.items():
             if masks[slot] is None:
                 masks[slot] = torch.zeros_like(halt.masks[slot])
             _matrix(masks[slot])[row, col] = True
 
         restored = halt.restore(masks, self.protect_ticks)
-        for slot, (row, col, value) in recent.items():
+        for slot, (row, col, value, _) in recent.items():
             _matrix(halt.params[slot])[row, col] = value
+        for slot, (indices, value) in correction.items():
+            weight = _matrix(halt.params[slot])
+            weight[indices // weight.shape[1], indices % weight.shape[1]] = value
         stats = {"step": step, "restored": restored, "target": target, "gain_sum": gain_sum,
                  "recent_cut_step": cut_step, "recent_gradient_steps": collector.steps,
                  "recent_restarted": restarted, "recent_signed_benefit": benefit,
                  "recent_benefit_prefixes": prefixes}
         if postmask:
             stats["recent_postmask_gradient_steps"] = postmask_steps
+        if compensated:
+            stats.update(recent_compensated_returns=corrected, recent_compensation_cost=correction_cost,
+                         recent_compensation_benefit=correction_benefit)
         self.history.append(stats)
         self.pending_recent = None
         self.recent_gradient_prefix = None
+        self.recent_compensation = None
         return stats
 
     @staticmethod
@@ -224,7 +241,7 @@ class Defroster:
         for (slot, row, col, value, score), ids in zip(candidates, selected.split(counts), strict=True):
             if ids.numel():
                 local = ids - start
-                recent[slot] = row[local], col[local], value[local]
+                recent[slot] = row[local], col[local], value[local], score[local]
             start += score.numel()
         return recent, selected.numel(), benefit, prefixes
 
@@ -234,6 +251,8 @@ class Defroster:
             result["pending_recent"] = self.pending_recent
         if self.recent_gradient_prefix is not None:
             result["recent_gradient_prefix"] = self.recent_gradient_prefix
+        if self.recent_compensation is not None:
+            result["recent_compensation"] = self.recent_compensation
         return result
 
     def load_state_dict(self, d: dict) -> None:
@@ -242,3 +261,4 @@ class Defroster:
                 setattr(self, key, d[key])
         self.pending_recent = d.get("pending_recent")
         self.recent_gradient_prefix = d.get("recent_gradient_prefix")
+        self.recent_compensation = d.get("recent_compensation")

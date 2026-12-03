@@ -7,6 +7,7 @@ import math
 import torch
 
 from .reconstruction import apply_edits, matrix
+from .return_compensation import capture_return_compensation
 
 OFFSETS = (0, 8, 16, 24)
 LONG_OFFSETS = (0, 16, 32, 48)
@@ -39,6 +40,13 @@ def recent_postmask_enabled(cfg):
                     or not getattr(cfg.prune, "fresh_window", False)
                     or getattr(getattr(cfg, "collector", None), "beta", None) != 0.):
         raise ValueError("Post-mask recent gradients require long compensated attenuation and fresh unweighted windows")
+    return enabled
+
+
+def recent_compensated_returns_enabled(cfg):
+    enabled = getattr(getattr(cfg, "defrost", None), "recent_compensated_returns", False)
+    if type(enabled) is not bool or enabled and not recent_postmask_enabled(cfg):
+        raise ValueError("defrost.recent_compensated_returns must be boolean and requires post-mask recent gradients")
     return enabled
 
 
@@ -116,6 +124,11 @@ class CompensatedAttenuation:
     @property
     def receipt(self):
         return {"source": self._source, "selection_step": self._start, "digest": self.digest}
+
+    def capture_return_compensation(self, collector):
+        if self._applied != len(self._offsets):
+            raise ValueError("Recent compensation requires final masking")
+        return self._start, self.digest, capture_return_compensation(self._layers, self._slots, collector)
 
     def verify_pending(self, state, row, *, for_checkpoint=False):
         if (state is not self._state or row is None or row.get("step") != self._start

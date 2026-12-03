@@ -234,6 +234,48 @@ nominal and cumulative limits, and both holdout gates. If it qualifies, the cont
 that dose and net floor before evaluating a larger proposal on repeat
 evidence. The new ranking still needs a live quality comparison.
 
+The post-mask trial completed 31 physical ramps and returns. Its first
+25 cuts each reached 183,400. It removed 5,552,721 weights and returned
+1,943,452 in 1,428 seconds through the last return. The 3,609,269 net
+removals exceeded the floor by 81,011. Signed spend was 1.54999944 against
+1.55, with each prefix and each risk bound verified. All 30 staged returns
+used the nine fully masked updates, and the opening used 57.
+
+The final three holdouts were 83.48%, 83.49%, and 83.68% top-1 with CE
+0.639022, 0.636236, and 0.636260. The first two were two and one correct
+predictions short of the floor. The controller saved at the recovery
+ceiling without running the matched no-cut arm. An independent scan found
+119,716,126 actual nonzero Conv/Linear weights, or 2.471592×. Every halted
+weight was zero. C382 remained accepted at 2.399258×.
+
+A separate fixed-mask recovery used crops covering at least 35% of the
+image area, compared with the earlier 8% minimum. It started from the
+previous 2,639,650-cut endpoint, kept the same two trainable backbone
+blocks and used the same augmented hard-label objective, LR and averaging.
+Its three holdouts were 83.47%, 83.60%, and 83.51% top-1 at CE 0.635187,
+0.633932, and 0.633616. The first top-1 check missed the floor and the CE
+values did not improve on the corresponding smaller-crop recovery checks.
+The saved mask passed identity verification. The control was skipped.
+
+On 4,000 augmented training images, the best fixed-mask survivor blend
+reduced CE by 0.001707 with paired standard error 0.002116. It fell short
+of the 0.008 threshold for a second training panel. Separately, a paired
+40-step benchmark on the RTX 5070 Ti measured 158 images/s with standard
+checkpointing and 164 images/s with selective stage-3 checkpointing.
+Peak allocations were 9.45 and 10.31 GiB. Both measurements synchronized
+training phases and ran from the same complete checkpoint.
+
+Each localized survivor fit compensated for every weight removed in its
+block. Returning half of a victim restored part of its contribution and
+left the original survivor fit in place. The saved cut receipts bound
+singleton coverage below by 1,595,132 of 1,879,262 staged returns (84.88%).
+The next comparison reverses half the staged survivor displacement for
+those returns when the fresh signed survivor cost is at most half the
+victim's signed benefit. It validates the stored FP32 weights and keeps
+the exact cut, return, protection and holdout rules. CPU replay covers
+resume at masking and return. Live GPU timing and holdout quality still
+need verification.
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero

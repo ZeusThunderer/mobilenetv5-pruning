@@ -255,7 +255,7 @@ def carried_cuts_fit_budget(cuts, budget, target, risk_cap, *, carry_multiplier=
     return True
 
 
-def recent_defrost_matches(returns, cuts, ratio, return_offset, *, postmask=False):
+def recent_defrost_matches(returns, cuts, ratio, return_offset, *, postmask=False, compensated_returns=False):
     if len(returns) > len(cuts):
         return False
     for row, cut in zip(returns, cuts[:len(returns)], strict=True):
@@ -269,6 +269,18 @@ def recent_defrost_matches(returns, cuts, ratio, return_offset, *, postmask=Fals
                 or type(restored) is not int or restored != target or type(recent) is not int or not 0 <= recent <= restored
                 or type(benefit) not in (int, float) or not math.isfinite(benefit) or benefit < 0
                 or (recent == 0) != (benefit == 0)):
+            return False
+        corrected, cost, allowance = (row.get(key) for key in ("recent_compensated_returns", "recent_compensation_cost",
+                                                              "recent_compensation_benefit"))
+        if compensated_returns:
+            if (not postmask or type(corrected) is not int or not 0 <= corrected <= recent
+                    or (expected == return_offset and corrected != 0)
+                    or type(cost) not in (int, float) or not math.isfinite(cost)
+                    or type(allowance) not in (int, float) or not 0 <= allowance <= benefit + 1e-14
+                    or cost > .5 * allowance + 1e-14
+                    or (allowance == 0) != (corrected == 0) or (corrected == 0 and cost != 0)):
+                return False
+        elif any(value is not None for value in (corrected, cost, allowance)):
             return False
     return True
 
@@ -644,9 +656,12 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                 variant = "lower defrost" if lower_defrost else "signed budget carry" if carry else "split cadence"
                 raise ValueError(f"Bounded candidate did not exercise the frozen {variant}")
             if repair_recent:
+                compensated_returns = bounded_cut.get("recent_compensated_returns", False)
                 if (not recent_defrost_matches(returns, cuts, defrost_ratio, return_offset,
-                                               postmask=bounded_cut.get("recent_postmask_gradients", False))
-                        or passed and not any(row["recent_restarted"] > 0 for row in returns)):
+                                               postmask=bounded_cut.get("recent_postmask_gradients", False),
+                                               compensated_returns=compensated_returns)
+                        or passed and not any(row["recent_restarted"] > 0 for row in returns)
+                        or passed and compensated_returns and not any(row["recent_compensated_returns"] > 0 for row in returns)):
                     raise ValueError("Bounded candidate did not exercise the frozen recent-victim returns")
                 result["defrosts"] = returns
         result["finished_at"] = (chosen / "meta.json").stat().st_mtime if passed else time.time()

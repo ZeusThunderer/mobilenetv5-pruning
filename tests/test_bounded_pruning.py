@@ -2618,6 +2618,22 @@ def test_postmask_return_receipt_excludes_updates_before_physical_zero(policy):
     assert not deadline.recent_defrost_matches([opening, live], cuts, .3, 57)
 
 
+def test_compensated_return_receipt_binds_the_reconstruction_to_signed_benefit(policy):
+    deadline = importlib.import_module("pruning_deadline")
+    cuts = [{"step": 100, "pos_n": 10}, {"step": 164, "applied_step": 212, "pos_n": 10}]
+    base = {"restored": 3, "target": 3, "recent_gradient_steps": 57,
+            "recent_restarted": 3, "recent_signed_benefit": .01}
+    opening = {**base, "step": 157, "recent_cut_step": 100, "recent_postmask_gradient_steps": 57,
+               "recent_compensated_returns": 0, "recent_compensation_cost": 0., "recent_compensation_benefit": 0.}
+    live = {**base, "step": 221, "recent_cut_step": 164, "recent_postmask_gradient_steps": 9,
+            "recent_compensated_returns": 2, "recent_compensation_cost": .002, "recent_compensation_benefit": .004}
+    assert deadline.recent_defrost_matches([opening, live], cuts, .3, 57, postmask=True, compensated_returns=True)
+    for fields in ({"recent_compensated_returns": 4}, {"recent_compensation_cost": .0021},
+                   {"recent_compensation_benefit": .02}, {"recent_compensation_cost": float("inf")}):
+        assert not deadline.recent_defrost_matches([opening, {**live, **fields}], cuts, .3, 57,
+                                                  postmask=True, compensated_returns=True)
+
+
 def test_minimum_spend_retry_requires_feasibility_at_each_original_signed_prefix(policy, tmp_path, monkeypatch):
     work = tmp_path / "cycle_380"
     run = tmp_path / "fast_c380_deadline_bounded_row_recent_defrost_split_curvature"
@@ -5982,12 +5998,15 @@ def test_signed_repair_runs_exact_saved_branches_and_checks_net_and_pair(policy,
     assert result == (2639650 - returned if paired else None)
 
 
-@pytest.mark.parametrize("stage_balanced,continuous,long_ramp,postmask", [(False, False, False, False), (True, False, False, False),
-                                                                         (True, True, False, False), (True, False, True, False),
-                                                                         (True, False, True, True)])
+@pytest.mark.parametrize("variant", ["reanchored", "stage_balanced", "continuous", "long_ramp", "postmask", "compensated_return"])
 def test_reanchored_feature_uses_better_same_mask_control_and_retains_cursor_lineage(
-        policy, tmp_path, monkeypatch, stage_balanced, continuous, long_ramp, postmask):
+        policy, tmp_path, monkeypatch, variant):
     meter = importlib.import_module("pruning_compute")
+    stage_balanced = variant != "reanchored"
+    continuous = variant == "continuous"
+    long_ramp = variant in {"long_ramp", "postmask", "compensated_return"}
+    postmask = variant in {"postmask", "compensated_return"}
+    compensated_returns = variant == "compensated_return"
     work = tmp_path / "cycle_383"
     phase = work / policy.INTEGRATED_FEATURE_PHASE
     phase.mkdir(parents=True)
@@ -6040,6 +6059,9 @@ def test_reanchored_feature_uses_better_same_mask_control_and_retains_cursor_lin
     if postmask:
         target_phase = policy.POSTMASK_RETURN_PHASE
         request = {**request, "recent_postmask_gradients": True}
+    if compensated_returns:
+        target_phase = policy.COMPENSATED_RETURN_PHASE
+        request = {**request, "recent_compensated_returns": True}
 
     def candidate(root, work, state, recipe, compute, label, method, budget, target, *, bounded_cut, timeout):
         assert state["checkpoint"] == str(anchor) and state["step"] == step and label == target_phase and target == count
@@ -6049,6 +6071,7 @@ def test_reanchored_feature_uses_better_same_mask_control_and_retains_cursor_lin
         assert bounded_cut.get("live_stage2_cut_fraction") == (.18 if stage_balanced else None)
         assert bounded_cut.get("compensated_attenuation_long_ramp") == (True if long_ramp else None)
         assert bounded_cut.get("recent_postmask_gradients") == (True if postmask else None)
+        assert bounded_cut.get("recent_compensated_returns") == (True if compensated_returns else None)
         assert (recipe["bounded_train_img_size"], recipe["bounded_label_smoothing"], recipe["bounded_drop_rate"]) == (224, 0., .2)
         if continuous:
             assert (recipe["recovery_profile"], recipe["training_lr"], recipe["extension_lr"], recipe["averaged_fixed_tail_blocks"]) == (
@@ -6321,6 +6344,46 @@ def test_postmask_budget_replay_only_uses_previous_windows_unspent_allowance(pol
     assert policy.carried_postmask_count_gain(no_credit, 100, .35, **options) == 0
     missing_cost = [*cuts[:-1], {"budget_pos": .05, "pos_n": 75}]
     assert policy.carried_postmask_count_gain(missing_cost, 100, .35, **options) == 0
+
+
+def test_compensated_return_plan_uses_a_complete_wide_mask_and_mostly_singleton_returns(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_383"
+    phase = work / policy.POSTMASK_RETURN_PHASE
+    phase.mkdir(parents=True)
+    run = tmp_path / f"fast_c383_deadline_{phase.name}"
+    checkpoint = run / "ckpt/step_00004750"
+    checkpoint.mkdir(parents=True)
+    policy.record(checkpoint / "meta.json", {"recent_postmask_gradients": {"pending_cut_step": None}})
+    state = {"cycle": 382, "checkpoint": "accepted", "live_weights": 123325395}
+    source = {"source": "accepted", "anchor_checkpoint": "recovered", "recent_postmask_gradients": True,
+              "carry_ceiling": .075, "cut_cadence": 31, "defrost_ratio": .35, "dose": {"target": 183400},
+              "minimum_net": 3528258, "clock": {}, "wall_start": time.time()}
+    policy.record(work / policy.POSTMASK_RETURN_PLAN, source)
+    policy.record(work / policy.POSTMASK_RETURN_RESULT,
+                  {"source": "accepted", "reason": "Integrated feature recovery missed its removal or absolute holdout gate"})
+    cuts = [{"step": 1000, "pos_n": 183400}] + [
+        {"step": step, "applied_step": step + 48, "pos_n": 183400, "compensation_local_blocks": 181000}
+        for step in range(1064, 2984, 64)]
+    returns = [{"step": row["step"] + 57, "restored": 64190, "target": 64190, "recent_cut_step": row["step"],
+                "recent_gradient_steps": 57, "recent_postmask_gradient_steps": 9 if i else 57,
+                "recent_restarted": 64190, "recent_signed_benefit": .2} for i, row in enumerate(cuts)]
+    arm = {"source": "recovered", "run": run.name, "step": 4750, "checkpoint": None, "reason": "integrated_ceiling",
+           "cuts": cuts, "defrosts": returns, "recovery": {"checkpoint": str(checkpoint)}}
+    policy.record(phase / "arm.json", arm)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda *a: checkpoint)
+    monkeypatch.setattr(policy, "holdout", lambda *a: {step: {"top1": .8349, "loss": .636} for step in (4250, 4500, 4750)})
+    total = 295889472
+    monkeypatch.setattr(policy, "compression", lambda *a: total / 119716126)
+    now = time.time()
+    settings = {"min_top1": .835, "max_loss": .69, "prunable_weights": total}
+    plan = policy.compensated_return_plan(tmp_path, work, state, settings, now + 20000, now=now)
+    assert plan["recent_compensated_returns"] is True and plan["recent_postmask_gradients"] is True
+    assert plan["dose"] == source["dose"] and plan["minimum_net"] == source["minimum_net"] and plan["carry_ceiling"] == .075
+    assert plan["singleton_return_evidence"]["returned_lower_bound"] == 30 * (64190 - 4800)
+    for row in cuts[1:]:
+        row["compensation_local_blocks"] = 120000
+    policy.record(phase / "arm.json", arm)
+    assert policy.compensated_return_plan(tmp_path, work, state, settings, now + 20000, now=now) is None
 
 
 def test_stage_balanced_screen_binds_stage2_quota_to_physical_receipts(policy):

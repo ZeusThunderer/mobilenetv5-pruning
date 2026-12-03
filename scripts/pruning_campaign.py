@@ -324,8 +324,8 @@ def validate_training_inputs(run: Path, inputs: dict) -> None:
         raise TrainingInputsError(f"Training inputs are unavailable at {path}") from exc
     for key, expected in inputs.items():
         scope, _, field = key.partition(".")
-        default = False if key in {"optim.clip_grad_before_collect", "prune.live_panel_consensus",
-                                   "defrost.recent_postmask_gradients"} else None
+        default = False if key in {"optim.clip_grad_before_collect", "prune.live_panel_consensus", "defrost.recent_postmask_gradients",
+                                   "defrost.recent_compensated_returns"} else None
         actual = config.get(scope, {}).get(field, default) if field else config.get(scope)
         if key in {"init.ckpt", "init.selection"} and actual and expected:
             actual, expected = Path(actual).resolve(), Path(expected).resolve()
@@ -922,6 +922,11 @@ def ensure_training(
             raise ValueError("Post-mask return gradients require recent-victim defrost and the long ramp")
         if postmask:
             options["defrost.recent_postmask_gradients"] = True
+        compensated_returns = bounded_cut.get("recent_compensated_returns", False)
+        if type(compensated_returns) is not bool or compensated_returns and not postmask:
+            raise ValueError("Compensated returns require post-mask gradient ranking")
+        if compensated_returns:
+            options["defrost.recent_compensated_returns"] = True
         digest = None if local_calibration else bounded_cut["sha256"]
         options.update({"prune.bounded_pack": bounded_cut["pack"], "prune.bounded_digest": digest,
                         "prune.bounded_method": bounded_cut["method"], "prune.bounded_risk_cap": bounded_cut["risk_cap"],
@@ -1037,6 +1042,7 @@ def ensure_training(
                 "prune.live_stage2_cut_fraction": None,
                 "defrost.repair_recent": None,
                 "defrost.recent_postmask_gradients": False,
+                "defrost.recent_compensated_returns": False,
                 "optim.clip_grad_before_collect": False,
                 **options,
             },
