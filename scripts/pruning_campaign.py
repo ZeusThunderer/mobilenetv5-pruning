@@ -498,6 +498,7 @@ def ensure_training(
     averaged_fixed_tail_blocks: int | None = None,
     bounded_minimum_net: int | None = None,
     saved_mask_repair: tuple[str, str] | None = None,
+    guard_at_start: bool = False,
     timeout: Callable[[], float] | None = None,
     before_launch: Callable[[], None] | None = None,
 ) -> Path:
@@ -516,6 +517,8 @@ def ensure_training(
     }
     if eval_relative:
         options["train.eval_relative"] = True
+    if guard_at_start:
+        options["train.guard_at_start"] = True
     if saved_mask_repair is not None:
         path, digest = saved_mask_repair
         if moving_budget is not None or attenuation or selection is not None or gate is None:

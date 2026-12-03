@@ -2,12 +2,40 @@
 
 import hashlib
 import json
+import math
 from pathlib import Path
 
 import torch
 
 COMPONENTS = ("meta.json", "model.pt", "halt.pt")
 PROTECT_TICKS = 4
+RESTORE_SCALE_PROBES = (0., 1 / 32, 1 / 16, 1 / 8, 1 / 4)
+
+
+def select_restore_scale(panels):
+    if len(panels) != 2 or any(not isinstance(panel, list) or len(panel) != len(RESTORE_SCALE_PROBES) for panel in panels):
+        raise ValueError("Saved repair scale requires two complete training panels")
+    for panel in panels:
+        if any(row.get("scale") != scale or not math.isfinite(row.get("loss", math.nan))
+               or not 0 <= row.get("top1", math.nan) <= 1 for row, scale in zip(panel, RESTORE_SCALE_PROBES, strict=True)):
+            raise ValueError("Saved repair scale requires finite training losses and accuracies")
+    feasible = [index for index in range(1, len(RESTORE_SCALE_PROBES))
+                if all(panel[index]["loss"] < panel[0]["loss"] for panel in panels)
+                and sum(panel[index]["top1"] for panel in panels) >= sum(panel[0]["top1"] for panel in panels)]
+    if not feasible:
+        return None
+    best = min(feasible, key=lambda index: (max(panel[index]["loss"] - panel[0]["loss"] for panel in panels), index))
+    return RESTORE_SCALE_PROBES[best]
+
+
+def repair_scale(plan):
+    calibration = plan.get("scale_calibration")
+    if calibration is None:
+        return .5
+    scale = plan.get("restoration_scale")
+    if calibration.get("split") != "train" or scale is None or scale != select_restore_scale(calibration["panels"]):
+        raise ValueError("Saved repair amplitude differs from its train-only scale comparison")
+    return scale
 
 
 def digest_file(path):
@@ -111,6 +139,7 @@ def apply_repair(state, accepted, before, plan, *, digest, protect_ticks=PROTECT
     if "saved_mask_repair" in state.tracker:
         raise ValueError("Saved mask repair already applied")
     picks, returned, cap = (plan[key] for key in ("picks", "returned", "cap"))
+    scale = repair_scale(plan)
     if (type(picks) is not dict or not picks or type(returned) is not int or type(cap) is not int
             or not 0 < returned <= cap <= 3 * min(plan["net_before"], plan["net_halted"]) // 20
             or type(protect_ticks) is not int or not 0 < protect_ticks <= 255):
@@ -126,7 +155,7 @@ def apply_repair(state, accepted, before, plan, *, digest, protect_ticks=PROTECT
                 or int(flat[0]) < 0 or int(flat[-1]) >= item.param.numel() or not (flat[1:] > flat[:-1]).all()):
             raise ValueError(f"Invalid repair indices for {item.name}")
         target = _position(flat, item.param)
-        restart = original[_position(flat, original)] * .5
+        restart = original[_position(flat, original)] * scale
         if (not mask[_position(flat, mask)].all() or old_mask[_position(flat, old_mask)].any()
                 or item.param[target].count_nonzero() or not (torch.isfinite(restart) & (restart != 0)).all()):
             raise ValueError(f"Saved repair targets must be newly halted, finite and zero in {item.name}")
@@ -140,6 +169,8 @@ def apply_repair(state, accepted, before, plan, *, digest, protect_ticks=PROTECT
     receipt = {"sha256": digest, "returned": returned, "protect_ticks": protect_ticks,
                "parent_live_minus_candidate": plan["net_before"], "train_images": plan["images"],
                "signed_benefit": plan["signed_benefit"]}
+    if scale != .5:
+        receipt.update(restoration_scale=scale, signed_benefit=plan["signed_benefit"] * (2 * scale))
     state.tracker["saved_mask_repair"] = receipt
     return receipt
 

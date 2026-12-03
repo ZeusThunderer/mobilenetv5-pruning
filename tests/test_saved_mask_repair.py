@@ -8,15 +8,33 @@ from torch import nn
 from sparsify.models.params import prunable
 from sparsify.pruning.halt import HaltWeights
 from sparsify.pruning.saved_mask_repair import (
+    RESTORE_SCALE_PROBES,
     apply_repair,
     apply_saved_repair,
     digest_file,
     rank_repair,
     read_lineage,
+    repair_scale,
+    select_restore_scale,
     source_identity,
     verify_repaired_checkpoint_mask,
 )
 from sparsify.train import checkpoint
+
+
+def test_restore_scale_requires_a_train_improvement_on_each_panel_and_pooled_top1():
+    def panel(losses, top1):
+        return [{"scale": scale, "loss": loss, "top1": accuracy}
+                for scale, loss, accuracy in zip(RESTORE_SCALE_PROBES, losses, top1, strict=True)]
+
+    left = panel([.65, .64, .635, .625, .61], [.85, .85, .85, .84, .85])
+    right = panel([.67, .66, .657, .64, .68], [.84, .84, .84, .84, .85])
+    assert select_restore_scale([left, right]) == 1 / 16
+    calibrated = {"restoration_scale": 1 / 16, "scale_calibration": {"split": "train", "panels": [left, right]}}
+    assert repair_scale(calibrated) == 1 / 16 and repair_scale({}) == .5
+    with pytest.raises(ValueError, match="train-only scale comparison"):
+        repair_scale({**calibrated, "restoration_scale": 1 / 4})
+    assert select_restore_scale([left, panel([.67, .68, .69, .70, .71], [.84] * 5)]) is None
 
 
 def branch():

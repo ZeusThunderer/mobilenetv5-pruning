@@ -51,6 +51,15 @@ existing CE and top-1 limits. The no-cut branch repeats the same recovery
 schedule from its own saved endpoint. The accepted cycle advances only if
 the matched checks pass and the physical masks and net floor agree.
 
+Half-amplitude restoration applied exactly 395,947 positions, then opened at
+78.85% and 0.82796 CE. The first 250-update check reached 79.42% and 0.81031 CE,
+crossed the emergency limit and saved a provisional checkpoint. The full-
+amplitude result did not advance the accepted cursor. A bounded amplitude
+comparison now uses 4,000 different training images in two panels. Amplitudes
+from 1/32 to 1/4 of the parent values qualify for a new trial only if both
+panels reduce CE and pooled training top-1 holds. The repaired branch also
+checks the emergency limits at its opening evaluation.
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero

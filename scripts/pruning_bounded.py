@@ -277,6 +277,8 @@ WIDER_FEATURE_TAIL_RESULT = "bounded_wider_feature_tail_result.json"
 WIDER_FEATURE_TAIL_SECONDS = 2100
 SIGNED_MASK_REPAIR_PLAN = "bounded_signed_mask_repair.json"
 SIGNED_MASK_REPAIR_RESULT = "bounded_signed_mask_repair_result.json"
+SCALED_MASK_REPAIR_PLAN = "bounded_scaled_mask_repair.json"
+SCALED_MASK_REPAIR_RESULT = "bounded_scaled_mask_repair_result.json"
 SIGNED_MASK_REPAIR_SECONDS = 1800
 MARGIN_STARTUP_PLAN = "bounded_margin_startup.json"
 MARGIN_SAVED_RESULT = "bounded_margin_saved_result.json"
@@ -7348,10 +7350,13 @@ def run_wider_feature_tail(root, work, state, settings, compute, cycle_clock, re
 
 def signed_mask_repair_plan(root, work, state, settings, deadline, *, now=None):
     now = time.time() if now is None else now
-    path, artifact = work / SIGNED_MASK_REPAIR_PLAN, work / "signed_mask_repair.pt"
+    scaled = (work / SIGNED_MASK_REPAIR_RESULT).is_file()
+    plan_name, result_name, artifact_name = ((SCALED_MASK_REPAIR_PLAN, SCALED_MASK_REPAIR_RESULT, "scaled_mask_repair.pt") if scaled
+                                             else (SIGNED_MASK_REPAIR_PLAN, SIGNED_MASK_REPAIR_RESULT, "signed_mask_repair.pt"))
+    path, artifact = work / plan_name, work / artifact_name
     prior_plan, prior_result = work / WIDER_FEATURE_TAIL_PLAN, work / WIDER_FEATURE_TAIL_RESULT
     if (deadline is None or deadline - now < CHECKPOINT_GRACE_SECONDS + (25 if path.is_file() else SIGNED_MASK_REPAIR_SECONDS)
-            or any((work / name).is_file() for name in ("accepted.json", SIGNED_MASK_REPAIR_RESULT))
+            or any((work / name).is_file() for name in ("accepted.json", result_name))
             or not all(item.is_file() for item in (artifact, prior_plan, prior_result))):
         return None
     previous, outcome = read(prior_plan), read(prior_result)
@@ -7360,28 +7365,39 @@ def signed_mask_repair_plan(root, work, state, settings, deadline, *, now=None):
         return None
     import torch
 
-    from sparsify.pruning.saved_mask_repair import digest_file
+    from sparsify.pruning.saved_mask_repair import digest_file, repair_scale
 
     candidate, control, step = Path(previous["candidate"]), Path(previous["control"]), previous["step"]
     plan = torch.load(artifact, map_location="cpu", mmap=True, weights_only=True)
+    scale = repair_scale(plan)
     net, returned = plan["net_before"], plan["returned"]
     if (plan["parent"]["path"] != parent or plan["candidate"]["path"] != str(candidate) or plan["step"] != step
             or not 0 < returned <= 3 * net // 20 or net < previous["minimum_net"]
             or any(complete_checkpoint(cp.parents[1], step).resolve() != cp for cp in (candidate, control))
             or not acceptable(candidate.parents[1], step, settings["max_loss"], settings["min_top1"])):
         return None
+    if scaled:
+        calibration = plan["scale_calibration"]
+        original_repair = work / "signed_mask_repair.pt"
+        if (read(work / SIGNED_MASK_REPAIR_RESULT).get("source") != parent or scale == .5
+                or not original_repair.is_file() or calibration["original_plan_sha256"] != digest_file(original_repair)):
+            return None
+    else:
+        calibration = {}
     return {key: previous[key] for key in ("source", "candidate", "control", "step", "end", "learning_rate", "drop_rate",
                                            "grad_clip", "dose", "cut_cadence")} | {
         "artifact": str(artifact), "sha256": digest_file(artifact), "returned": returned, "last_blocks": 2,
         "minimum_net": math.ceil(.998 * (net - returned)),
         "candidate_seconds": previous["candidate_seconds"] + plan["gradient"]["elapsed_seconds"],
+        **({"restoration_scale": scale, "scale_calibration_seconds": calibration["elapsed_seconds"]} if scaled else {}),
     }
 
 
 def run_signed_mask_repair(root, work, state, settings, compute, cycle_clock, request):
     from sparsify.pruning.saved_mask_repair import verify_repaired_checkpoint_mask
 
-    path = work / SIGNED_MASK_REPAIR_PLAN
+    scaled = "restoration_scale" in request
+    path = work / (SCALED_MASK_REPAIR_PLAN if scaled else SIGNED_MASK_REPAIR_PLAN)
     if not path.is_file():
         record(path, {**request, "clock": meter_stamp(compute, compute.checkpoint()), "wall_start": time.time()})
     frozen = read(path)
@@ -7406,17 +7422,21 @@ def run_signed_mask_repair(root, work, state, settings, compute, cycle_clock, re
         options["grad_clip"] = request["grad_clip"]
     gate = RecoveryGate(span, settings["max_loss"], settings["min_top1"])
     cycle = state["cycle"] + 1
-    name = f"fast_c{cycle:03d}_deadline_signed_mask_repair_{end}"
+    variant = "scaled_mask_repair" if scaled else "signed_mask_repair"
+    name = f"fast_c{cycle:03d}_deadline_{variant}_{end}"
     try:
         checkpoint = train(name, root, candidate, None, step, span, lr=request["learning_rate"],
                            before_launch=lambda: check_launch(root, compute, 0),
-                           training_options={**options, "gate": gate, "saved_mask_repair": (request["artifact"], request["sha256"])})
+                           training_options={**options, "gate": gate, "saved_mask_repair": (request["artifact"], request["sha256"]),
+                                             **({"guard_at_start": True} if scaled else {})})
         run = checkpoint.parents[1]
         if not acceptable(run, end, settings["max_loss"], settings["min_top1"]):
             raise QualityStop("The signed repair missed the absolute holdout gate")
-        elapsed = (checkpoint / "meta.json").stat().st_mtime - frozen["wall_start"] + request["candidate_seconds"]
+        elapsed = ((checkpoint / "meta.json").stat().st_mtime - frozen["wall_start"] + request["candidate_seconds"]
+                   + request.get("scale_calibration_seconds", 0.))
         rows = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes()) if row["kind"] == "saved_mask_repair"]
         if (len(rows) != 1 or (rows[0]["step"], rows[0]["sha256"], rows[0]["returned"]) != (step, request["sha256"], request["returned"])
+                or scaled and rows[0].get("restoration_scale") != request["restoration_scale"]
                 or not verify_repaired_checkpoint_mask(candidate, checkpoint, Path(request["artifact"]))):
             raise QualityStop("The signed repair did not apply exactly its frozen weight restoration")
         net = state["live_weights"] - round(settings["prunable_weights"] / compression(run, end))
@@ -7439,15 +7459,15 @@ def run_signed_mask_repair(root, work, state, settings, compute, cycle_clock, re
         if (isinstance(exc, RuntimeError) and not isinstance(exc, (TrialTimeLimit, QualityStop, TrainingInputsError))
                 and "safety stop recorded" not in str(exc)):
             raise
-        record(work / SIGNED_MASK_REPAIR_RESULT, {"source": state["checkpoint"], "reason": str(exc)})
+        result = work / (SCALED_MASK_REPAIR_RESULT if scaled else SIGNED_MASK_REPAIR_RESULT)
+        record(result, {"source": state["checkpoint"], "reason": str(exc)})
         return None
     original = read(work / INTEGRATED_FEATURE_PHASE / "arm.json")
     recovery = {**original["recovery"], "checkpoint": str(checkpoint), "step": end, "run": name, "status": "passed", "censored": False,
                 "outcome": {"offset": span, "status": "passed", "censored": False}}
     chosen = {**original, "checkpoint": str(checkpoint), "step": end, "run": name, "net": net,
               "reason": "extension_accepted", "recovery": recovery}
-    return publish_saved_wide(root, work, state, settings, compute, cycle_clock, request, chosen,
-                              "signed_mask_repair", net * 3600 / elapsed)
+    return publish_saved_wide(root, work, state, settings, compute, cycle_clock, request, chosen, variant, net * 3600 / elapsed)
 
 
 def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, request, *, averaging=False,
