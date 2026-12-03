@@ -287,6 +287,9 @@ ENERGY_BOUNDED_CONSENSUS_PHASE = "bounded_energy_consensus_feature_curvature"
 STAGE_BALANCED_FEATURE_PLAN = "bounded_stage_balanced_feature.json"
 STAGE_BALANCED_FEATURE_RESULT = "bounded_stage_balanced_feature_result.json"
 STAGE_BALANCED_FEATURE_PHASE = "bounded_stage_balanced_feature_curvature"
+STAGE_BALANCED_SAVED_TAIL_PLAN = "bounded_stage_balanced_saved_tail.json"
+STAGE_BALANCED_SAVED_TAIL_RESULT = "bounded_stage_balanced_saved_tail_result.json"
+STAGE_BALANCED_SAVED_TAIL_SECONDS = 3300
 INTEGRATED_FEATURE_EXTENSION = "bounded_integrated_feature_extension.json"
 INTEGRATED_FEATURE_EXTENSION_RESULT = "bounded_integrated_feature_extension_result.json"
 WIDER_FEATURE_TAIL_PLAN = "bounded_wider_feature_tail.json"
@@ -2234,41 +2237,31 @@ def observed_feature_recovery(run, stage, blocks, steps, *, backbone_blocks=None
             and set(steps) <= averaged)
 
 
-def qualify_integrated_features(root, work, state, settings, compute, arm, time_left, *, existing_only=False):
-    parent, start, end = Path(state["checkpoint"]), state["step"], arm["step"]
-    config = read(root / arm["run"] / "config.json")
+def integrated_feature_schedule(config, start, end, expected_blocks):
     training, optim = config["train"], config["optim"]
     blocks, every = training["averaged_fixed_tail_blocks"], training["recovery_weight_average_every"]
     stage = start + ((training["collect_until_step"] - start) // every + 1) * every
-    if (blocks != settings["averaged_fixed_tail_blocks"] or every != RECOVERY_INTERVAL
+    if (blocks != expected_blocks or every != RECOVERY_INTERVAL
             or not start < stage < end or optim.get("averaged_recovery_switch_step", stage) != stage
             or any(training.get(key) is not None for key in ("full_resolution_after", "label_smoothing_switch"))):
         raise ValueError("The late-feature control differs from the original training phase")
-    schedule = {"average_start": stage, "every": every, "last_blocks": blocks, "initial_lr": optim["lr"],
-                "switch": [optim["recovery_switch_step"], optim["recovery_lr"]], "late_lr": optim.get("averaged_recovery_lr"),
-                "train_img_size": config["aug"]["train_img_size"], "label_smoothing": config["aug"]["smoothing"],
-                "drop_rate": config["model"]["drop_rate"], "grad_clip": optim.get("clip_grad"),
-                "margin_weight": training.get("averaged_recovery_margin_weight"),
-                "rank_temperature": training.get("averaged_recovery_rank_temperature"),
-                "rank_from_start": training.get("averaged_recovery_rank_from_start", False)}
-    receipt = work / f"{arm['run']}_pair.json"
-    identity = {"source": str(parent), "checkpoint": arm["checkpoint"], "feature_schedule": schedule}
+    return {"average_start": stage, "every": every, "last_blocks": blocks, "initial_lr": optim["lr"],
+            "switch": [optim["recovery_switch_step"], optim["recovery_lr"]], "late_lr": optim.get("averaged_recovery_lr"),
+            "train_img_size": config["aug"]["train_img_size"], "label_smoothing": config["aug"]["smoothing"],
+            "drop_rate": config["model"]["drop_rate"], "grad_clip": optim.get("clip_grad"),
+            "margin_weight": training.get("averaged_recovery_margin_weight"),
+            "rank_temperature": training.get("averaged_recovery_rank_temperature"),
+            "rank_from_start": training.get("averaged_recovery_rank_from_start", False)}
+
+
+def integrated_feature_control_name(state, schedule, end):
     digest = hashlib.sha256(json.dumps(schedule, sort_keys=True).encode()).hexdigest()[:12]
-    name = f"fast_c{state['cycle'] + 1:03d}_control_integrated_features_{digest}_{end}"
-    steps = list(range(end - 2 * every, end + 1, every))
-    if receipt.is_file():
-        pair = read(receipt)
-        if any(pair.get(key) != value for key, value in identity.items()):
-            raise ValueError("Saved feature control belongs to another checkpoint or schedule")
-        if pair["passed"] and (pair["control"] != str(complete_checkpoint(root / name, end).resolve())
-                               or [row["step"] for row in pair["window"]] != steps
-                               or not all(row["passed"] is True for row in pair["window"])):
-            raise ValueError("Saved feature control no longer matches its passing holdouts")
-        return pair["passed"]
-    if existing_only:
-        return False
-    if not observed_feature_recovery(root / arm["run"], stage, blocks, steps):
-        raise QualityStop("The candidate did not switch to its verified recovery phase")
+    return f"fast_c{state['cycle'] + 1:03d}_control_integrated_features_{digest}_{end}"
+
+
+def train_integrated_feature_control(root, state, schedule, compute, end, time_left):
+    parent, start = Path(state["checkpoint"]), state["step"]
+    stage, blocks, every = schedule["average_start"], schedule["last_blocks"], schedule["every"]
     options = {"eval_relative": True, "timeout": time_left, "skip_fixed_mask_collection": True,
                "train_img_size": schedule["train_img_size"], "label_smoothing": schedule["label_smoothing"],
                "step_lr": tuple(schedule["switch"]), "fixed_recovery_average_start": stage,
@@ -2279,11 +2272,38 @@ def qualify_integrated_features(root, work, state, settings, compute, arm, time_
                "averaged_fixed_tail_blocks": blocks, "model_drop_rate": schedule["drop_rate"]}
     if schedule["grad_clip"] is not None:
         options["grad_clip"] = schedule["grad_clip"]
-    control = train(name, root, parent, None, start, end - start, lr=schedule["initial_lr"],
+    control = train(integrated_feature_control_name(state, schedule, end), root, parent, None, start, end - start, lr=schedule["initial_lr"],
                     before_launch=lambda: check_launch(root, compute, 0), training_options=options)
+    steps = list(range(end - 2 * every, end + 1, every))
     if (not same_checkpoint_masks(parent, control)
             or not observed_feature_recovery(control.parents[1], stage, blocks, steps)):
         raise QualityStop("The integrated-feature control changed its mask or recovery phase")
+    return control
+
+
+def qualify_integrated_features(root, work, state, settings, compute, arm, time_left, *, existing_only=False):
+    parent, start, end = Path(state["checkpoint"]), state["step"], arm["step"]
+    config = read(root / arm["run"] / "config.json")
+    schedule = integrated_feature_schedule(config, start, end, settings["averaged_fixed_tail_blocks"])
+    stage, blocks, every = schedule["average_start"], schedule["last_blocks"], schedule["every"]
+    receipt = work / f"{arm['run']}_pair.json"
+    identity = {"source": str(parent), "checkpoint": arm["checkpoint"], "feature_schedule": schedule}
+    steps = list(range(end - 2 * every, end + 1, every))
+    if receipt.is_file():
+        pair = read(receipt)
+        if any(pair.get(key) != value for key, value in identity.items()):
+            raise ValueError("Saved feature control belongs to another checkpoint or schedule")
+        name = integrated_feature_control_name(state, schedule, end)
+        if pair["passed"] and (pair["control"] != str(complete_checkpoint(root / name, end).resolve())
+                               or [row["step"] for row in pair["window"]] != steps
+                               or not all(row["passed"] is True for row in pair["window"])):
+            raise ValueError("Saved feature control no longer matches its passing holdouts")
+        return pair["passed"]
+    if existing_only:
+        return False
+    if not observed_feature_recovery(root / arm["run"], stage, blocks, steps):
+        raise QualityStop("The candidate did not switch to its verified recovery phase")
+    control = train_integrated_feature_control(root, state, schedule, compute, end, time_left)
     passed, window = matched_window(holdout(root / arm["run"]), holdout(control.parents[1]), end)
     record(receipt, {**identity, "control": str(control), "passed": passed, "window": window})
     return passed
@@ -7669,10 +7689,74 @@ def targeted_feature_tail_plan(root, work, state, settings, deadline, *, now=Non
     return {key: value for key, value in prior.items() if key != "last_blocks"} | {"backbone_blocks": [[2, 17], [3, 4]]}
 
 
+def stage_balanced_saved_tail_plan(root, work, state, settings, deadline, *, now=None):
+    """Recover the largest verified mask without paying for the same cuts again."""
+    now = time.time() if now is None else now
+    path = work / STAGE_BALANCED_SAVED_TAIL_PLAN
+    if (deadline is None or deadline - now < CHECKPOINT_GRACE_SECONDS + (25 if path.is_file() else STAGE_BALANCED_SAVED_TAIL_SECONDS)
+            or any((work / name).is_file() for name in ("accepted.json", STAGE_BALANCED_SAVED_TAIL_RESULT))):
+        return None
+    phase = work / STAGE_BALANCED_FEATURE_PHASE
+    files = (work / STAGE_BALANCED_FEATURE_PLAN, work / STAGE_BALANCED_FEATURE_RESULT, phase / "arm.json")
+    if not all(item.is_file() for item in files):
+        return None
+    original, miss, arm = (read(item) for item in files)
+    if (original["source"] != state["checkpoint"] or miss["source"] != state["checkpoint"]
+            or arm["source"] != original["anchor_checkpoint"] or miss["reason"] not in (
+                "Integrated feature recovery missed its removal or absolute holdout gate",
+                "Integrated feature recovery missed matched holdout") or arm["reason"] not in (
+                    "integrated_trend_stop", "integrated_plateau", "integrated_ceiling", "base_accepted", "extension_accepted")):
+        return None
+    cadence, step = original["cut_cadence"], arm["step"]
+    if (len(arm["cuts"]) != cadence or len(arm.get("defrosts", ())) != cadence or len(arm.get("stage2_allocation_screens", ())) != 2
+            or not all(row.get("passed") is True for row in arm["stage2_allocation_screens"])):
+        return None
+    net = sum(cut["pos_n"] for cut in arm["cuts"]) - sum(row["restored"] for row in arm["defrosts"])
+    if net < original["minimum_net"]:
+        return None
+    run = root / arm["run"]
+    scores = holdout(run)
+    recent = [scores.get(step - offset * RECOVERY_INTERVAL, {}) for offset in (2, 1, 0)]
+    if (not all(row.get("top1", 0.) >= settings["min_top1"] - .006 and 0 < row.get("loss", 0.) <= settings["max_loss"]
+                for row in recent) or recent[-1]["loss"] > .652 or recent[-1]["loss"] > recent[0]["loss"]):
+        return None
+    if miss["reason"] == "Integrated feature recovery missed matched holdout":
+        pair_file = work / f"{arm['run']}_pair.json"
+        if not pair_file.is_file():
+            return None
+        pair = read(pair_file)
+        if (pair.get("passed") is not False or pair.get("source") != original["anchor_checkpoint"]
+                or pair.get("checkpoint") != arm["checkpoint"] or len(pair.get("window", ())) != 3
+                or any(row["ce_gap"] > .018 for row in pair["window"])):
+            return None
+    from pruning_saved_mask_repair import stage3_damage_blocks
+
+    try:
+        candidate = complete_checkpoint(run, step).resolve()
+        blocks = stage3_damage_blocks(Path(state["checkpoint"]), candidate, net)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    config = read(run / "config.json")
+    return {"source": state["checkpoint"], "candidate": str(candidate), "step": step, "end": step + 3 * RECOVERY_INTERVAL,
+            "backbone_blocks": blocks, "stage_balanced": True, "anchor_checkpoint": original["anchor_checkpoint"],
+            "anchor_step": original["anchor_step"], "prefix_blocks": original.get("last_blocks", 2),
+            "learning_rate": original["averaged_recovery_lr"], "drop_rate": config["model"]["drop_rate"],
+            "grad_clip": config["optim"].get("clip_grad"), "dose": original["dose"], "cut_cadence": cadence,
+            "minimum_net": original["minimum_net"], "candidate_seconds": arm["seconds"]}
+
+
 def run_wider_feature_tail(root, work, state, settings, compute, cycle_clock, request):
     backbone_blocks = request.get("backbone_blocks")
     targeted = backbone_blocks is not None
-    path = work / (TARGETED_FEATURE_TAIL_PLAN if targeted else WIDER_FEATURE_TAIL_PLAN)
+    stage_balanced = request.get("stage_balanced", False)
+    if stage_balanced:
+        path, result, phase = STAGE_BALANCED_SAVED_TAIL_PLAN, STAGE_BALANCED_SAVED_TAIL_RESULT, STAGE_BALANCED_FEATURE_PHASE
+        allowance, receipt = STAGE_BALANCED_SAVED_TAIL_SECONDS, "stage_balanced_saved_tail"
+    else:
+        path, result = (TARGETED_FEATURE_TAIL_PLAN, TARGETED_FEATURE_TAIL_RESULT) if targeted else (WIDER_FEATURE_TAIL_PLAN, WIDER_FEATURE_TAIL_RESULT)
+        phase, allowance = INTEGRATED_FEATURE_PHASE, WIDER_FEATURE_TAIL_SECONDS
+        receipt = "targeted_feature_tail" if targeted else "wider_feature_tail"
+    path = work / path
     if not path.is_file():
         record(path, {**request, "clock": meter_stamp(compute, compute.checkpoint()), "wall_start": time.time()})
     frozen = read(path)
@@ -7681,7 +7765,7 @@ def run_wider_feature_tail(root, work, state, settings, compute, cycle_clock, re
 
     def time_left():
         remaining = compute.checkpoint()
-        available = min(WIDER_FEATURE_TAIL_SECONDS - charged_since(compute, frozen["clock"], remaining),
+        available = min(allowance - charged_since(compute, frozen["clock"], remaining),
                         remaining - CHECKPOINT_GRACE_SECONDS)
         if available <= 20:
             raise TrialTimeLimit("Wider feature recovery reached its comparison allowance")
@@ -7700,10 +7784,11 @@ def run_wider_feature_tail(root, work, state, settings, compute, cycle_clock, re
         recipe.pop(key, None)
     if request["grad_clip"] is not None:
         recipe["bounded_grad_clip"] = request["grad_clip"]
-    original = read(work / INTEGRATED_FEATURE_PHASE / "arm.json")
-    candidate, control = (Path(request[key]) for key in ("candidate", "control"))
+    original = read(work / phase / "arm.json")
+    candidate = Path(request["candidate"])
+    recovery_state = ({**state, "checkpoint": request["anchor_checkpoint"], "step": request["anchor_step"]} if stage_balanced else state)
     try:
-        chosen = continue_saved_split(root, state, recipe, compute,
+        chosen = continue_saved_split(root, recovery_state, recipe, compute,
                                      {**original, "checkpoint": str(candidate), "step": step,
                                       "run": candidate.parents[1].name + suffix},
                                      end, request["minimum_net"], time_left)
@@ -7713,6 +7798,12 @@ def run_wider_feature_tail(root, work, state, settings, compute, cycle_clock, re
                    "fixed_recovery_average_start": step, "timeout": time_left, **scope}
         if request["grad_clip"] is not None:
             options["grad_clip"] = request["grad_clip"]
+        if stage_balanced:
+            prefix = integrated_feature_schedule(read(candidate.parents[1] / "config.json"), recovery_state["step"], step,
+                                                 request["prefix_blocks"])
+            control = train_integrated_feature_control(root, recovery_state, prefix, compute, step, time_left)
+        else:
+            control = Path(request["control"])
         reference = train(f"{control.parents[1].name}{suffix}_tail_{end}", root, control, None, step, end - step, lr=request["learning_rate"],
                           before_launch=lambda: check_launch(root, compute, 0), training_options=options)
         chosen_run, reference_run = Path(chosen["checkpoint"]).parents[1], reference.parents[1]
@@ -7733,11 +7824,10 @@ def run_wider_feature_tail(root, work, state, settings, compute, cycle_clock, re
         if (isinstance(exc, RuntimeError) and not isinstance(exc, (TrialTimeLimit, QualityStop, TrainingInputsError))
                 and "safety stop recorded" not in str(exc)):
             raise
-        result = TARGETED_FEATURE_TAIL_RESULT if targeted else WIDER_FEATURE_TAIL_RESULT
         record(work / result, {"source": state["checkpoint"], "reason": str(exc)})
         return None
     return publish_saved_wide(root, work, state, recipe, compute, cycle_clock, request, chosen,
-                              "targeted_feature_tail" if targeted else "wider_feature_tail", chosen["net"] * 3600 / candidate_seconds)
+                              receipt, chosen["net"] * 3600 / candidate_seconds)
 
 
 def signed_mask_repair_plan(root, work, state, settings, deadline, *, now=None):
@@ -8561,6 +8651,11 @@ def run_cycle(root, work, state, settings, compute):
     stage_balanced = stage_balanced_feature_plan(root, work, state, settings, compute.deadline)
     if stage_balanced is not None:
         recovered_stage = run_integrated_feature_comparison(root, work, state, settings, compute, clock, stage_balanced)
+        if recovered_stage is not None:
+            return recovered_stage
+    stage_saved_tail = stage_balanced_saved_tail_plan(root, work, state, settings, compute.deadline)
+    if stage_saved_tail is not None:
+        recovered_stage = run_wider_feature_tail(root, work, state, settings, compute, clock, stage_saved_tail)
         if recovered_stage is not None:
             return recovered_stage
     capacity = integrated_feature_capacity_plan(root, work, state, settings, compute.deadline)

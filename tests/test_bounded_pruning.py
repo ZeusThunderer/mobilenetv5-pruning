@@ -6132,6 +6132,107 @@ def test_stage_balanced_screen_binds_stage2_quota_to_physical_receipts(policy):
         deadline.verified_stage2_allocation(events, cuts, 1000, 100, .18, complete=True)
 
 
+def test_stage_balanced_saved_tail_requires_exact_full_mask_and_near_quality(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_383"
+    phase = work / policy.STAGE_BALANCED_FEATURE_PHASE
+    phase.mkdir(parents=True)
+    now = time.time()
+    state = {"cycle": 382, "checkpoint": "accepted"}
+    settings = {"min_top1": .835, "max_loss": .69, "prunable_weights": 295889472}
+    step = 1019750
+    first = 1016750
+    name = f"fast_c383_deadline_{policy.STAGE_BALANCED_FEATURE_PHASE}"
+    run = tmp_path / name
+    checkpoint = run / f"ckpt/step_{step:08d}"
+    checkpoint.mkdir(parents=True)
+    plan = {"source": "accepted", "anchor_checkpoint": "recovered", "anchor_step": first, "minimum_net": 3528258,
+            "dose": {"target": 183400}, "cut_cadence": 31, "defrost_ratio": .35, "averaged_recovery_lr": 1e-5}
+    policy.record(work / policy.STAGE_BALANCED_FEATURE_PLAN, plan)
+    miss = {"source": "accepted", "reason": "Integrated feature recovery missed its removal or absolute holdout gate"}
+    policy.record(work / policy.STAGE_BALANCED_FEATURE_RESULT, miss)
+    cuts = [{"pos_n": 183400}] * 31
+    returns = [{"restored": 64190}] * 31
+    arm = {"source": "recovered", "run": name, "step": step, "cuts": cuts, "defrosts": returns, "seconds": 2000.,
+           "checkpoint": None, "reason": "integrated_trend_stop", "stage2_allocation_screens": [{"passed": True}] * 2}
+    policy.record(phase / "arm.json", arm)
+    policy.record(run / "config.json", {"model": {"drop_rate": .2}, "optim": {"clip_grad": 128.}})
+    holdout = {s: {"top1": .833, "loss": .643} for s in (step - 500, step - 250, step)}
+    monkeypatch.setattr(policy, "holdout", lambda path: holdout)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda path, at: path / f"ckpt/step_{at:08d}")
+    repair = importlib.import_module("pruning_saved_mask_repair")
+    selected = [[3, 0], [3, 4], [3, 5], [3, 8]]
+
+    def stage3(parent, candidate, expected):
+        assert parent == Path("accepted") and candidate == checkpoint and expected == 3695510
+        return selected
+
+    monkeypatch.setattr(repair, "stage3_damage_blocks", stage3, raising=False)
+    request = policy.stage_balanced_saved_tail_plan(tmp_path, work, state, settings, now + 20000, now=now)
+    assert request["backbone_blocks"] == selected and request["end"] == step + 750
+    assert request["candidate"] == str(checkpoint) and request["minimum_net"] == 3528258
+    holdout[step]["loss"] = .659
+    assert policy.stage_balanced_saved_tail_plan(tmp_path, work, state, settings, now + 20000, now=now) is None
+
+
+def test_saved_stage_tail_pairs_the_original_prefix_and_the_same_new_scope(policy, tmp_path, monkeypatch):
+    meter = importlib.import_module("pruning_compute")
+    work = tmp_path / "cycle_383"
+    phase = work / policy.STAGE_BALANCED_FEATURE_PHASE
+    phase.mkdir(parents=True)
+    now, anchor_step, step = time.time(), 1016750, 1019750
+    end = step + 750
+    candidate, final, control = [tmp_path / tag / f"ckpt/step_{at:08d}" for tag, at in (
+        ("candidate", step), ("targeted", end), ("control_prefix", step))]
+    candidate.mkdir(parents=True)
+    final.mkdir(parents=True)
+    policy.record(final / "meta.json", {"step": end})
+    policy.record(candidate.parents[1] / "config.json", {"name": "original"})
+    policy.record(phase / "arm.json", {"recovery": {}})
+    state, settings = {"cycle": 382, "checkpoint": "accepted", "step": 1012750}, {}
+    scope = [[3, 0], [3, 4], [3, 5], [3, 8]]
+    request = {"source": "accepted", "candidate": str(candidate), "step": step, "end": end, "stage_balanced": True,
+               "anchor_checkpoint": "recovered", "anchor_step": anchor_step, "prefix_blocks": 2, "backbone_blocks": scope,
+               "drop_rate": .2, "grad_clip": None, "learning_rate": 1e-5, "dose": {"target": 183400},
+               "minimum_net": 3528258, "cut_cadence": 31, "candidate_seconds": 1800.}
+    launched = []
+
+    def candidate_tail(root, parent, recipe, compute, trial, until, minimum, left):
+        assert (parent["checkpoint"], parent["step"], trial["checkpoint"], until, minimum) == (
+            "recovered", anchor_step, str(candidate), end, 3528258)
+        assert recipe["averaged_fixed_backbone_blocks"] == scope
+        launched.append("candidate tail")
+        return {"checkpoint": str(final), "run": "targeted", "net": 3550941}
+
+    def original_schedule(config, source_step, boundary, blocks):
+        assert (config, source_step, boundary, blocks) == ({"name": "original"}, anchor_step, step, 2)
+        return {"prefix": True}
+
+    def control_prefix(root, parent, schedule, compute, boundary, left):
+        assert (parent["checkpoint"], parent["step"], schedule, boundary) == ("recovered", anchor_step, {"prefix": True}, step)
+        launched.append("control prefix")
+        return control
+
+    def control_tail(name, root, source, selection, start, steps, *, lr, before_launch, training_options):
+        assert (source, selection, start, steps, lr) == (control, None, step, 750, 1e-5)
+        assert training_options["averaged_fixed_backbone_blocks"] == scope
+        launched.append("control tail")
+        return root / name / f"ckpt/step_{end:08d}"
+
+    monkeypatch.setattr(policy, "continue_saved_split", candidate_tail)
+    monkeypatch.setattr(policy, "integrated_feature_schedule", original_schedule)
+    monkeypatch.setattr(policy, "train_integrated_feature_control", control_prefix)
+    monkeypatch.setattr(policy, "train", control_tail)
+    monkeypatch.setattr(policy, "same_checkpoint_masks", lambda *a: True)
+    monkeypatch.setattr(policy, "observed_feature_recovery", lambda *a, **k: k["backbone_blocks"] == scope)
+    monkeypatch.setattr(policy, "holdout", lambda *a: {})
+    monkeypatch.setattr(policy, "matched_window", lambda *a: (True, []))
+    monkeypatch.setattr(policy, "publish_saved_wide", lambda *a: (a[2]["checkpoint"], a[-2], a[-3]["net"]))
+    with meter.ComputeBudget(tmp_path / "meter.json", 25000, deadline=now+20000) as compute:
+        result = policy.run_wider_feature_tail(tmp_path, work, state, settings, compute, None, request)
+    assert launched == ["candidate tail", "control prefix", "control tail"]
+    assert result == ("accepted", "stage_balanced_saved_tail", 3550941)
+
+
 def test_margin_uses_unused_frozen_routine_without_replacing_its_plan(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_383"

@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +21,65 @@ from sparsify.pruning.saved_mask_repair import (
     verify_repaired_checkpoint_mask,
 )
 from sparsify.train import checkpoint
+
+
+@pytest.mark.parametrize(("damage", "expected", "error"), [
+    ("valid", 19, None),
+    ("valid", 18, "expected"),
+    ("valid", 0, "positive"),
+    ("unhalt", 18, "unhalt"),
+    ("shape", 19, "shape"),
+    ("weights_order", 19, "order"),
+    ("mask_order", 19, "mask order"),
+    ("lineage", 19, "descend"),
+    ("few_blocks", 16, "four stage 3"),
+])
+def test_stage3_damage_blocks_only_uses_verified_monotonic_masks(tmp_path, monkeypatch, damage, expected, error):
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "scripts"))
+    import pruning_saved_mask_repair as helper
+
+    def model():
+        net = nn.Module()
+        net.stem = nn.Linear(8, 1, bias=False)
+        net.blocks = nn.Sequential(nn.Sequential(), nn.Sequential(), nn.Sequential(),
+                                   nn.Sequential(*(nn.Conv2d(2, 1, 2, bias=False) for _ in range(6))))
+        return net
+
+    monkeypatch.setattr(helper, "build_model", lambda **_: model())
+    items = prunable(model())
+    parent = tmp_path / "accepted" / "ckpt" / "step_00000010"
+    candidate = tmp_path / "provisional" / "ckpt" / "step_00000020"
+    config = candidate.parents[1] / "config.json"
+    config.parent.mkdir()
+    config.write_text(json.dumps({"init": {"ckpt": str(parent) if damage != "lineage" else None}}))
+    for path, step in ((parent, 10), (candidate, 20)):
+        path.mkdir(parents=True)
+        (path / "meta.json").write_text(json.dumps({"step": step}))
+        masks = [torch.zeros_like(item.param, dtype=torch.bool) for item in items]
+        masks[0][0, 7] = step == 10 or damage != "unhalt"
+        if step == 20:
+            counts = (3, 4, 0, 5, 4, 0, 0) if damage == "few_blocks" else (3, 4, 2, 5, 4, 0, 1)
+            for mask, count in zip(masks, counts, strict=True):
+                mask.reshape(-1)[:count] = True
+        masks = [mask.contiguous(memory_format=torch.channels_last) if mask.ndim == 4 else mask for mask in masks]
+        weights = {item.name: torch.ones_like(item.param).masked_fill(mask, 0.)
+                   for item, mask in zip(items, masks, strict=True)}
+        weights = {name: weight.contiguous(memory_format=torch.channels_last) if weight.ndim == 4 else weight
+                   for name, weight in weights.items()}
+        if step == 20 and damage == "shape":
+            masks[-1] = masks[-1].reshape(-1)
+        if step == 20 and damage == "weights_order":
+            weights = dict(reversed(weights.items()))
+        if step == 20 and damage == "mask_order":
+            masks[1], masks[2] = masks[2], masks[1]
+        torch.save({"masks": masks}, path / "halt.pt")
+        torch.save(weights, path / "model.pt")
+    if error is None:
+        assert helper.stage3_damage_blocks(parent, candidate, expected) == [[3, 2], [3, 0], [3, 3], [3, 1]]
+    else:
+        with pytest.raises(ValueError, match=error):
+            helper.stage3_damage_blocks(parent, candidate, expected)
 
 
 def test_restore_scale_requires_a_train_improvement_on_each_panel_and_pooled_top1():

@@ -167,6 +167,19 @@ opening must reach at least 157,200, and the first two capped live cuts
 must reach all 183,400 before the remaining comparison runs. The frozen
 net floor is 3,528,258 and both holdout gates still apply.
 
+The stage-balanced arm completed 31 physical cuts and 31 returns, totaling
+5,462,987 gross and 3,550,941 net removals. All stage 2, budget, risk and
+exact-return checks passed. Its final three top-1 values were 83.28%, 83.23%
+and 83.17%. The absolute trend stop saved step 1019750 and kept C382 accepted.
+
+A fixed-mask continuation can reuse this checkpoint after verifying the
+exact physical mask change and identifying the four stage 3 blocks with
+the most newly halted weights. It trains those blocks, MSFA and the
+classifier for 750 labelled updates. If it passes absolute holdout, the
+matched reference reproduces the original no-cut prefix and then runs
+the same four-block recovery. The original removal floor and both holdout
+gates still apply.
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero

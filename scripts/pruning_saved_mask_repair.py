@@ -4,11 +4,14 @@ import argparse
 import hashlib
 import json
 import os
+import pickle
 import tempfile
 import time
 from dataclasses import replace
+from math import prod
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from sparsify.diagnostics.grads import load_dump
@@ -22,6 +25,67 @@ from sparsify.pruning.saved_mask_repair import (
     read_lineage,
     source_identity,
 )
+
+
+def _newly_halted(name, old_weight, new_weight, old_mask, new_mask):
+    old, new, before, after = (tensor.detach().numpy() for tensor in (old_weight, new_weight, old_mask, new_mask))
+    added = 0
+    # Keep temporary data bounded and use single-threaded array operations on
+    # the mapped storages, including channels-last Conv2d tensors.
+    rows = max(1, 1_000_000 // max(1, prod(before.shape[1:])))
+    for start in range(0, len(before), rows):
+        part = slice(start, start + rows)
+        if np.any(before[part] & ~after[part]):
+            raise ValueError(f"Saved candidate unhalts a parent position in {name}")
+        if np.any((old[part] != 0) & before[part]) or np.any((new[part] != 0) & after[part]):
+            raise ValueError(f"Saved mask order or zero positions differ from the model in {name}")
+        added += np.count_nonzero(after[part] & ~before[part])
+    return added
+
+
+def stage3_damage_blocks(parent: Path, candidate: Path, expected_net: int) -> list[list[int]]:
+    """Choose the four last-stage blocks with the most verified new mask positions."""
+    if type(expected_net) is not int or expected_net <= 0:
+        raise ValueError("Block selection requires a positive expected net mask count")
+    try:
+        read_lineage(parent, candidate)
+        old_weights, new_weights = (torch.load(path / "model.pt", map_location="cpu", mmap=True, weights_only=True)
+                                    for path in (parent, candidate))
+        before, after = (torch.load(path / "halt.pt", map_location="cpu", mmap=True, weights_only=True)["masks"]
+                         for path in (parent, candidate))
+    except (OSError, EOFError, KeyError, TypeError, IndexError, AttributeError, RuntimeError, pickle.UnpicklingError) as exc:
+        raise ValueError("Cannot verify saved damage checkpoint inputs") from exc
+    with torch.device("meta"):
+        items = prunable(build_model(pretrained=False, grad_checkpointing=False))
+    order = tuple(item.name for item in items)
+    names = set(order)
+    if (not isinstance(old_weights, dict) or not isinstance(new_weights, dict)
+            or tuple(old_weights) != tuple(new_weights)
+            or tuple(name for name in old_weights if name in names) != order):
+        raise ValueError("Saved model order differs from the canonical prunable order")
+    if not isinstance(before, list) or not isinstance(after, list) or len(before) != len(after) or len(after) != len(items):
+        raise ValueError("Saved mask order has a different number of prunable tensors")
+
+    total, damage = 0, {}
+    for item, old_mask, new_mask in zip(items, before, after, strict=True):
+        name = item.name
+        old, new = old_weights[name], new_weights[name]
+        tensors = (old, new, old_mask, new_mask)
+        dtypes = (torch.float32, torch.float32, torch.bool, torch.bool)
+        if any(not isinstance(tensor, torch.Tensor) or tensor.shape != item.param.shape or tensor.dtype != dtype
+               or tensor.layout != torch.strided or tensor.device.type != "cpu"
+               for tensor, dtype in zip(tensors, dtypes, strict=True)):
+            raise ValueError(f"Saved mask or weight shape or dtype differs in {name}")
+        added = _newly_halted(name, *tensors)
+        total += added
+        if added and name.startswith("blocks.3."):
+            block = int(name.split(".")[2])
+            damage[block] = damage.get(block, 0) + added
+    if total != expected_net:
+        raise ValueError(f"Saved mask adds {total} positions, expected {expected_net}")
+    if len(damage) < 4:
+        raise ValueError("Saved mask does not show damage in four stage 3 blocks")
+    return [[3, block] for block in sorted(damage, key=lambda block: (-damage[block], block))[:4]]
 
 
 def write_plan(path, plan):
