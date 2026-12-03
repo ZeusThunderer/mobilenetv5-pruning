@@ -5451,7 +5451,7 @@ def test_historical_curvature_reuses_observed_early_recovery_and_requires_a_pair
     request = policy.historical_curvature_plan(tmp_path, work, state, settings, now + 20000, now=now)
     assert request["recovery_profile"] == "early" and request["reference_cycles"] == [378, 379]
     pack = work / "fresh.pt"
-    policy.record(pack.with_suffix(".json"), {"initial_cut": {"pos_n": 200000}})
+    policy.record(pack.with_suffix(".json"), {"initial_cut": {"pos_n": 185000}})
     calls = []
 
     def prepare(root, work, source, tier, compute, left, **options):

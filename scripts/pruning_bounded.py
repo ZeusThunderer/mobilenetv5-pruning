@@ -6444,8 +6444,11 @@ def run_historical_curvature(root, work, state, settings, compute, cycle_clock, 
     try:
         pack = prepare_pack(root, directory, state["checkpoint"], dose, compute, time_left, block=True, curvature=True,
                             label_smoothing=request["smoothing"], model_drop_rate=request["drop_rate"], train_img_size=224)
-        if read(Path(pack["pack"]).with_suffix(".json"))["initial_cut"]["pos_n"] < math.ceil(.98 * dose["target"]):
-            raise QualityStop("The historical signed dose could not fill its opening cut")
+        opening = read(Path(pack["pack"]).with_suffix(".json"))["initial_cut"]["pos_n"]
+        gross = opening + (CADENCE - 1) * dose["target"]
+        returns = round(DEFROST * opening) + (CADENCE - 1) * round(DEFROST * dose["target"])
+        if gross - returns < request["minimum_net"] or gross < math.ceil(.95 * CADENCE * dose["target"]):
+            raise QualityStop("The historical opening leaves too little room for the minimum retained dose")
         arm = cut_arm(root, work, state, recipe, compute, directory.name, "curvature", dose["budget"], dose["target"],
                       bounded_cut={**pack, "method": "curvature"}, timeout=time_left)
         if (not arm["checkpoint"] or arm["net"] < request["minimum_net"]
