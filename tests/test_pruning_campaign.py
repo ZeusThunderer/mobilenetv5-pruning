@@ -352,10 +352,10 @@ def test_split_bounded_training_launches_with_the_exact_staggered_offsets(tmp_pa
                                bounded_cut={"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt"})
 
 
-@pytest.mark.parametrize(("cadence", "last_cut", "last_return", "average_switch"),
-                         [(31, 1920, 1953, 172000), (35, 2176, 2209, 172250)])
+@pytest.mark.parametrize(("cadence", "last_cut", "last_return", "average_switch", "temperature"),
+                         [(31, 1920, 1953, 172000, .25), (35, 2176, 2209, 172250, None)])
 def test_moving_average_launch_preserves_the_full_cut_and_return_schedule(
-    tmp_path, monkeypatch, runner, cadence, last_cut, last_return, average_switch,
+    tmp_path, monkeypatch, runner, cadence, last_cut, last_return, average_switch, temperature,
 ):
     from sparsify.train.recovery import RecoveryGate
 
@@ -369,6 +369,8 @@ def test_moving_average_launch_preserves_the_full_cut_and_return_schedule(
             f"optim.averaged_recovery_switch_step={average_switch}", "optim.averaged_recovery_lr=1e-05",
             "train.averaged_recovery_margin_weight=0.1", "aug.smoothing=0.0",
         } <= set(args)
+        temperature_overrides = [arg for arg in args if str(arg).startswith("train.averaged_recovery_rank_temperature=")]
+        assert temperature_overrides == ([] if temperature is None else [f"train.averaged_recovery_rank_temperature={temperature}"])
         raise InterruptedError("verified moving recovery averaging")
 
     monkeypatch.setattr(runner, "run_script", launch)
@@ -377,7 +379,7 @@ def test_moving_average_launch_preserves_the_full_cut_and_return_schedule(
                                gate=RecoveryGate(2750, .69, .835), moving_cadence=cadence, moving_budget=.002,
                                adaptive_cut_target=40, moving_defrost_ratio=.30, recovery_weight_average_every=250,
                                lr=1.5e-5, step_lr=(171250, 7.5e-6), averaged_recovery_lr=1e-5,
-                               averaged_recovery_margin_weight=.1, label_smoothing=0.,
+                               averaged_recovery_margin_weight=.1, averaged_recovery_rank_temperature=temperature, label_smoothing=0.,
                                bounded_cut={"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt"})
 
 

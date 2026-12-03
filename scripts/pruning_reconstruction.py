@@ -365,6 +365,8 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
         train_cfg.recovery_weight_average_every = None
     if getattr(train_cfg, "averaged_recovery_margin_weight", None) is not None:
         train_cfg.averaged_recovery_margin_weight = None
+    if getattr(train_cfg, "averaged_recovery_rank_temperature", None) is not None:
+        train_cfg.averaged_recovery_rank_temperature = None
     optimizer = getattr(cfg, "optim", None)
     if getattr(optimizer, "averaged_recovery_lr", None) is not None:
         optimizer.averaged_recovery_lr = optimizer.averaged_recovery_switch_step = None

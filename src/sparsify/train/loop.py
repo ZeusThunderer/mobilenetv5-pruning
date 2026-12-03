@@ -42,7 +42,8 @@ def soft_ce(logits: torch.Tensor, y: torch.Tensor, smoothing: float) -> torch.Te
     return torch.nn.functional.cross_entropy(logits, y, label_smoothing=smoothing)
 
 
-def averaged_recovery_loss(logits: torch.Tensor, labels: torch.Tensor, margin_weight: float) -> torch.Tensor:
+def averaged_recovery_loss(logits: torch.Tensor, labels: torch.Tensor, margin_weight: float,
+                           rank_temperature: float | None = None) -> torch.Tensor:
     if (logits.ndim != 2 or logits.shape[1] < 2 or labels.ndim != 1
             or labels.shape[0] != logits.shape[0] or labels.dtype != torch.long):
         raise ValueError("Averaged recovery margin requires hard class labels and at least two logits")
@@ -51,7 +52,12 @@ def averaged_recovery_loss(logits: torch.Tensor, labels: torch.Tensor, margin_we
     largest, indices = logits.topk(2, dim=1)
     competitor = torch.where(indices[:, 0] == labels, largest[:, 1], largest[:, 0])
     correct = logits.gather(1, labels[:, None]).squeeze(1)
-    return ce + margin_weight * torch.nn.functional.softplus(competitor - correct).mean()
+    gap = competitor - correct
+    # The bounded ranking penalty concentrates its gradient near ties. CE
+    # still supplies a gradient to large mistakes and the other classes.
+    penalty = (torch.nn.functional.softplus(gap) if rank_temperature is None
+               else torch.sigmoid(gap / rank_temperature))
+    return ce + margin_weight * penalty.mean()
 
 
 def compile_forward(forward, cfg):
@@ -123,6 +129,7 @@ def configure_training(state):
     ):
         raise ValueError("Averaged recovery LR must switch at the first bounded weight-averaging anchor")
     margin_weight = getattr(train_cfg, "averaged_recovery_margin_weight", None)
+    rank_temperature = getattr(train_cfg, "averaged_recovery_rank_temperature", None)
     if margin_weight is not None and (
         type(margin_weight) not in (int, float) or not 0 < margin_weight <= 1
         or activation_step is None or state.cfg.aug.smoothing != 0
@@ -131,6 +138,9 @@ def configure_training(state):
     ):
         raise ValueError("Averaged recovery margin requires bounded moving-mask averaging and unsmoothed hard labels, "
                          "with a weight in (0, 1]")
+    if rank_temperature is not None and (margin_weight is None or type(rank_temperature) not in (int, float)
+                                          or not math.isfinite(rank_temperature) or rank_temperature <= 0):
+        raise ValueError("Averaged recovery rank temperature requires a margin weight and a finite positive temperature")
     state.recovery_average = (
         RecoveryWeightAverage(state.model.parameters(), average_every, activation_step=activation_step)
         if average_every else None
@@ -201,6 +211,7 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                 raise ValueError("Recovery averaging does not follow the bounded return and evaluation hooks")
         average.begin(state.step)
     margin_weight = getattr(cfg.train, "averaged_recovery_margin_weight", None)
+    rank_temperature = getattr(cfg.train, "averaged_recovery_rank_temperature", None)
     margin_start = average.activation_step if margin_weight is not None else None
 
     old = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
@@ -264,7 +275,7 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                         x, y = state.gpu_train(x, y)
                         with torch.autocast(state.device.type, dtype=amp_dtype, enabled=cuda or scaler is not None):
                             logits = getattr(state, "training_forward", state.fwd)(x)
-                        loss = (averaged_recovery_loss(logits, y, margin_weight) if use_margin
+                        loss = (averaged_recovery_loss(logits, y, margin_weight, rank_temperature) if use_margin
                                 else soft_ce(logits, y, smoothing))
                         if micro_step == 0:
                             step_loss = loss.detach()

@@ -494,6 +494,7 @@ def routine_cycles(rows, state):
             and r["deadline_policy"].get("recovery_weight_average_every") == policy.get("recovery_weight_average_every")
             and r["deadline_policy"].get("averaged_recovery_lr") == policy.get("averaged_recovery_lr")
             and r["deadline_policy"].get("averaged_recovery_margin_weight") == policy.get("averaged_recovery_margin_weight")
+            and r["deadline_policy"].get("averaged_recovery_rank_temperature") == policy.get("averaged_recovery_rank_temperature")
             and r["deadline_policy"].get("row_cut_fraction") == policy.get("row_cut_fraction")
             and r["deadline_policy"].get("row_cut_fraction_max") == policy.get("row_cut_fraction_max")
             and r["deadline_policy"].get("carry_multiplier") == policy.get("carry_multiplier")
@@ -659,6 +660,9 @@ def margin_recovery_proposal(root, state, settings, required):
         return None
     reference = state
     work = root / f"cycle_{reference['cycle']:03d}"
+    rank = rank_recovery_proposal(root, work, state, settings, required)
+    if rank is not None:
+        return rank
     if not (work / AVERAGED_WINDOW_SETTLE_PLAN).is_file() and state["cycle"] > 1:
         tried = work / "bounded_pace_trial.json"
         earlier = root / f"cycle_{state['cycle']-1:03d}"
@@ -712,6 +716,43 @@ def margin_recovery_proposal(root, state, settings, required):
                             "averaged_recovery_margin_weight": .10, "minimum_net": plan["minimum_net"],
                             "minimum_arm_rate": max(plan["minimum_arm_rate"], .8 * required), "comparison_seconds": 4700,
                             "reference_cycles": [reference["cycle"]]}
+
+
+def rank_recovery_proposal(root, work, state, settings, required):
+    """Change the recovery objective after a full-width arm loses accuracy while CE remains within its limit."""
+    label = "bounded_pace_margin_recovery_curvature"
+    overlay_path = work / MARGIN_STARTUP_PLAN
+    result_path, arm_path = work / "bounded_pace_trial.json", work / label / "arm.json"
+    if not all(path.is_file() for path in (overlay_path, result_path, arm_path)):
+        return None
+    plan, result, arm = read(overlay_path)["plan"], read(result_path), read(arm_path)
+    trial = plan["pace_trial"]
+    source, dose = state["previous_checkpoint"], state["deadline_policy"]["dose"]
+    cadence, ratio = AVERAGED_WINDOW_CADENCE, TRIMMED_DEFROST
+    run = f"fast_c{state['cycle']:03d}_deadline_{label}"
+    if ((plan["source"], result["source"], arm["source"], plan["dose"], result["reason"], arm["run"], arm["reason"],
+         arm.get("cut_cadence"), arm.get("defrost_ratio"), arm.get("train_img_size"), arm.get("averaged_recovery_margin_weight"))
+            != (source, source, source, dose, "holdout", run, "integrated_plateau", cadence, ratio, 224, .10)
+            or arm["checkpoint"] or trial.get("averaged_recovery_rank_temperature") is not None):
+        return None
+    cuts, returns = arm["cuts"], arm.get("defrosts", [])
+    target = dose["target"]
+    if (not retains_cut_dose(cuts, target, cadence, trial["gross_fraction"]) or len(returns) != cadence
+            or any(row["restored"] != round(ratio * cut["pos_n"]) for row, cut in zip(returns, cuts, strict=True))):
+        return None
+    outcome = arm["recovery"]["outcome"]
+    history = holdout(root / run)
+    step = arm["step"]
+    window = [history.get(point) for point in range(step - 2 * RECOVERY_INTERVAL, step + 1, RECOVERY_INTERVAL)]
+    floor = settings["min_top1"]
+    if (outcome.get("top1_fails") is not True or outcome.get("loss_fails") is not False
+            or not all(row and 0 < row["loss"] <= settings["max_loss"] and floor - .003 <= row["top1"] for row in window)
+            or not any(row["top1"] >= floor for row in window)):
+        return None
+    return dose, {**{key: trial[key] for key in ("cut_cadence", "same_dose_cadence", "gross_fraction", "bounded_train_img_size",
+                                                "averaged_recovery_lr", "minimum_net", "comparison_seconds")},
+                  "averaged_recovery_margin_weight": .15, "averaged_recovery_rank_temperature": .25,
+                  "minimum_arm_rate": max(trial["minimum_arm_rate"], .8 * required), "reference_cycles": [state["cycle"]]}
 
 
 def margin_startup_plan(root, work, state, settings, frozen, compute):
@@ -782,6 +823,7 @@ def margin_comparison_reference(root, state):
     window = pair["window"]
     if ((arm["source"], arm["checkpoint"], arm["net"], arm.get("averaged_recovery_margin_weight"))
             != (source, checkpoint, net, prior["averaged_recovery_margin_weight"])
+            or arm.get("averaged_recovery_rank_temperature") != prior.get("averaged_recovery_rank_temperature")
             or (pair["source"], pair["checkpoint"], pair["passed"]) != (source, checkpoint, True)
             or [row["step"] for row in window] != points or not all(row["passed"] is True for row in window)):
         return None
@@ -818,6 +860,7 @@ def saved_margin_trial(root, work, state, settings, compute, cycle_clock):
               "recovery_weight_average_every": RECOVERY_INTERVAL, "averaged_recovery_lr": trial["averaged_recovery_lr"],
               "averaged_recovery_margin_weight": trial["averaged_recovery_margin_weight"]}
     if (not arm["checkpoint"] or any(arm.get(key) != value for key, value in limits.items()) or arm["net"] < trial["minimum_net"]
+            or arm.get("averaged_recovery_rank_temperature") != trial.get("averaged_recovery_rank_temperature")
             or not retains_cut_dose(arm["cuts"], dose["target"], cadence, trial["gross_fraction"])):
         return None
     returns = arm.get("defrosts", [])
@@ -854,6 +897,8 @@ def saved_margin_trial(root, work, state, settings, compute, cycle_clock):
               "recovery_weight_average_every": RECOVERY_INTERVAL, "averaged_recovery_lr": trial["averaged_recovery_lr"],
               "averaged_recovery_margin_weight": trial["averaged_recovery_margin_weight"],
               "post_stop_routine_candidate_seconds": elapsed}
+    if "averaged_recovery_rank_temperature" in trial:
+        recipe["averaged_recovery_rank_temperature"] = trial["averaged_recovery_rank_temperature"]
     recipe.pop("recovery_full_resolution_offset", None)
     recipe.pop("recovery_smoothing_switch", None)
     try:
@@ -1553,7 +1598,8 @@ def qualified_dose_retry(state, policy, chosen, plan):
               "recovery_profile": "baseline", "gradient_cap": None, "bounded_drop_rate": None,
               "bounded_label_smoothing": None, "bounded_train_img_size": None,
               "recovery_smoothing_switch": None, "recovery_full_resolution_offset": None, "recovery_weight_average_every": None,
-              "averaged_recovery_lr": None, "averaged_recovery_margin_weight": None, "row_cut_fraction": None,
+              "averaged_recovery_lr": None, "averaged_recovery_margin_weight": None,
+              "averaged_recovery_rank_temperature": None, "row_cut_fraction": None,
               "row_cut_fraction_max": None, "carry_multiplier": None, "emphasize_signed_strength": False,
               "refresh_reconstruction": False, "limit_compensation": False, "project_compensation": False,
               "repair_recent_defrost": False, "localize_compensation": False, "minimize_signed_spend": False,
@@ -5915,7 +5961,7 @@ def margin_window_plan(root, work, state, settings, deadline):
     remaining = incumbent["clock"]["remaining_seconds"]
     required = (state["live_weights"] - settings["prunable_weights"] // 20) * 3600 / max(1., remaining)
     match = margin_recovery_proposal(root, {**state, "cycle": cycle, "previous_checkpoint": state["checkpoint"]}, settings, required)
-    if match is None or match[0] != dose:
+    if match is None or match[0] != dose or "averaged_recovery_rank_temperature" in match[1]:
         return None
     tested = read(work / AVERAGED_WINDOW_SETTLE_PLAN)
     return {**match[1], "source": state["checkpoint"], "dose": dose, "defrost_ratio": ratio,
@@ -6278,7 +6324,7 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
         policy["post_stop_split"]["qualified_saved_average_below_trial_rate"] = True
     if request.get("in_process_averaging"):
         policy["recovery_weight_average_every"] = settings["recovery_weight_average_every"]
-        for key in ("averaged_recovery_lr", "averaged_recovery_margin_weight"):
+        for key in ("averaged_recovery_lr", "averaged_recovery_margin_weight", "averaged_recovery_rank_temperature"):
             if key in settings:
                 policy[key] = settings[key]
     if request.get("averaged_window_tail"):
@@ -6549,7 +6595,7 @@ def run_cycle(root, work, state, settings, compute):
     if "recovery_smoothing_switch" in state.get("deadline_policy", {}):
         settings = {**settings, "recovery_smoothing_switch": state["deadline_policy"]["recovery_smoothing_switch"]}
     for key in ("bounded_train_img_size", "recovery_full_resolution_offset", "recovery_weight_average_every", "averaged_recovery_lr",
-                "averaged_recovery_margin_weight",
+                "averaged_recovery_margin_weight", "averaged_recovery_rank_temperature",
                 "row_cut_fraction", "row_cut_fraction_max",
                 "carry_multiplier", "emphasize_signed_strength",
                 "refresh_reconstruction", "limit_compensation", "project_compensation", "repair_recent_defrost",
@@ -6651,6 +6697,7 @@ def run_cycle(root, work, state, settings, compute):
     defrost_trial = bool(trial and "defrost_ratio" in trial)
     averaged_lr_trial = trial.get("averaged_recovery_lr") if trial else None
     margin_trial = trial.get("averaged_recovery_margin_weight") if trial else None
+    rank_trial = trial.get("averaged_recovery_rank_temperature") if trial else None
     shared_trial_pack = margin_trial is None and (profile_trial is not None or carry_trial or defrost_trial
                                                    or same_dose_cadence_trial or averaged_lr_trial is not None)
     guarded_trial = split_trial or shared_trial_pack
@@ -6698,6 +6745,8 @@ def run_cycle(root, work, state, settings, compute):
         if promoting and margin_trial is not None:
             recipe.update(averaged_recovery_margin_weight=margin_trial, recovery_weight_average_every=RECOVERY_INTERVAL,
                           bounded_train_img_size=trial["bounded_train_img_size"], bounded_label_smoothing=0.)
+            if rank_trial is not None:
+                recipe["averaged_recovery_rank_temperature"] = rank_trial
             recipe.pop("recovery_full_resolution_offset", None)
             recipe.pop("recovery_smoothing_switch", None)
         if recipe["recovery_profile"] != "early":
@@ -7307,6 +7356,8 @@ def run_cycle(root, work, state, settings, compute):
                 identity["averaged_recovery_lr"] = averaged_lr_trial
             if margin_trial is not None:
                 identity["averaged_recovery_margin_weight"] = margin_trial
+            if rank_trial is not None:
+                identity["averaged_recovery_rank_temperature"] = rank_trial
             if "recovery_smoothing_switch" in trial:
                 identity["recovery_smoothing_switch"] = trial["recovery_smoothing_switch"]
             if trial_rejection.is_file():
@@ -7461,6 +7512,8 @@ def run_cycle(root, work, state, settings, compute):
         policy["averaged_recovery_lr"] = chosen["averaged_recovery_lr"]
     if chosen.get("averaged_recovery_margin_weight") is not None:
         policy["averaged_recovery_margin_weight"] = chosen["averaged_recovery_margin_weight"]
+    if chosen.get("averaged_recovery_rank_temperature") is not None:
+        policy["averaged_recovery_rank_temperature"] = chosen["averaged_recovery_rank_temperature"]
     if chosen.get("used_saved_early"):
         policy["used_saved_early"] = chosen["run"]
     if chosen["loaded_calibration"] and loaded_trial:

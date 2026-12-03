@@ -4956,6 +4956,42 @@ def test_same_parent_margin_trial_waits_until_narrow_fallback_cannot_fill(policy
     assert policy.margin_window_plan(root, work, state, settings, deadline) == plan
 
 
+def test_full_margin_plateau_offers_one_rank_recovery_comparison(policy, tmp_path, monkeypatch):
+    label = "bounded_pace_margin_recovery_curvature"
+    work = tmp_path / "cycle_383"
+    (work / label).mkdir(parents=True)
+    dose, cadence = {"target": 131000, "budget": .05, "risk_cap": .000032}, 31
+    prior = {"active": "curvature", "recovery_profile": "early", "cut_cadence": 15, "budget_carry": True,
+             "defrost_ratio": .3, "dose": dose}
+    state = {"cycle": 383, "checkpoint": "accepted", "previous_checkpoint": "parent", "deadline_policy": prior}
+    trial = {"cut_cadence": cadence, "same_dose_cadence": True, "gross_fraction": .98,
+             "bounded_train_img_size": 224, "averaged_recovery_lr": 1e-5, "minimum_net": 2785846,
+             "minimum_arm_rate": 4.55e6, "comparison_seconds": 4700}
+    overlay = work / policy.MARGIN_STARTUP_PLAN
+    plan = {"source": "parent", "dose": dose, "pace_trial": trial}
+    policy.record(overlay, {"plan": plan})
+    policy.record(work / "bounded_pace_trial.json", {"source": "parent", "reason": "holdout",
+                                                    "averaged_recovery_margin_weight": .10})
+    arm = {"source": "parent", "checkpoint": None, "run": f"fast_c383_deadline_{label}", "reason": "integrated_plateau",
+           "cut_cadence": cadence, "defrost_ratio": .3, "train_img_size": 224, "averaged_recovery_margin_weight": .10,
+           "cuts": [{"pos_n": 131000}] * cadence, "defrosts": [{"restored": 39300}] * cadence, "step": 1015750,
+           "recovery": {"outcome": {"loss_fails": False, "top1_fails": True}}}
+    policy.record(work / label / "arm.json", arm)
+    metrics = {step: {"top1": top1, "loss": .634} for step, top1 in [(1015250, .8359), (1015500, .8339), (1015750, .8324)]}
+    monkeypatch.setattr(policy, "holdout", lambda *a: metrics)
+    settings = {"max_loss": .69, "min_top1": .835}
+    proposed, rank_trial = policy.margin_recovery_proposal(tmp_path, state, settings, 6e6)
+    assert proposed == dose and rank_trial["cut_cadence"] == cadence and rank_trial["minimum_net"] == trial["minimum_net"]
+    assert rank_trial["averaged_recovery_rank_temperature"] == .25 and rank_trial["averaged_recovery_margin_weight"] == .15
+    assert rank_trial["minimum_arm_rate"] == 4.8e6
+    settings["min_top1"] = .837
+    assert policy.margin_recovery_proposal(tmp_path, state, settings, 6e6) is None
+    settings["min_top1"] = .835
+    trial["averaged_recovery_rank_temperature"] = .25
+    policy.record(overlay, {"plan": plan})
+    assert policy.margin_recovery_proposal(tmp_path, state, settings, 6e6) is None
+
+
 def test_margin_uses_unused_frozen_routine_without_replacing_its_plan(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_383"

@@ -471,6 +471,7 @@ def ensure_training(
     recovery_weight_average_every: int | None = None,
     averaged_recovery_lr: float | None = None,
     averaged_recovery_margin_weight: float | None = None,
+    averaged_recovery_rank_temperature: float | None = None,
     skip_fixed_mask_collection: bool = False,
     head_only: bool = False,
     head_only_after: tuple[int, float] | None = None,
@@ -523,6 +524,11 @@ def ensure_training(
             raise ValueError("Averaged recovery margin requires bounded moving-mask averaging and unsmoothed hard labels, "
                              "with a weight in (0, 1]")
         options["train.averaged_recovery_margin_weight"] = averaged_recovery_margin_weight
+    if averaged_recovery_rank_temperature is not None:
+        if (averaged_recovery_margin_weight is None or type(averaged_recovery_rank_temperature) not in (int, float)
+                or not math.isfinite(averaged_recovery_rank_temperature) or averaged_recovery_rank_temperature <= 0):
+            raise ValueError("Averaged recovery rank temperature requires a margin weight and a finite positive temperature")
+        options["train.averaged_recovery_rank_temperature"] = averaged_recovery_rank_temperature
     if skip_fixed_mask_collection:
         if moving_budget is not None or selection is not None or attenuation:
             raise ValueError("Only unchanged-mask training may skip gradient collection")
@@ -853,6 +859,7 @@ def ensure_training(
                 "train.recovery": None,
                 "train.recovery_weight_average_every": None,
                 "train.averaged_recovery_margin_weight": None,
+                "train.averaged_recovery_rank_temperature": None,
                 "optim.averaged_recovery_switch_step": None,
                 "optim.averaged_recovery_lr": None,
                 "train.label_smoothing_switch": None,

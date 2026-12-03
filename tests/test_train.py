@@ -416,7 +416,23 @@ def test_averaged_recovery_hard_label_margin_targets_the_strongest_competitor():
         averaged_recovery_loss(logits.detach(), torch.nn.functional.one_hot(labels, 3).float(), .10)
 
 
-def test_averaged_recovery_margin_keeps_pre_anchor_training_identical(packed, tmp_path):
+def test_averaged_recovery_rank_penalty_focuses_gradient_on_close_predictions():
+    from sparsify.train.loop import averaged_recovery_loss
+
+    logits = torch.tensor([[2., 2., 0.], [2., 4., 0.]], requires_grad=True)
+    labels = torch.tensor([0, 0])
+    ce = torch.nn.functional.cross_entropy(logits, labels)
+    loss = averaged_recovery_loss(logits, labels, .15, .25)
+    expected = ce + .15 * torch.sigmoid(torch.tensor([0., 8.])).mean()
+    assert torch.equal(loss, expected)
+    (rank_grad,) = torch.autograd.grad(loss - ce, logits)
+    assert rank_grad[0, 0] < rank_grad[1, 0] < 0
+    assert rank_grad[0, 1] > rank_grad[1, 1] > 0
+    assert torch.equal(rank_grad[:, 2], torch.zeros(2))
+
+
+@pytest.mark.parametrize("rank", [(), ("train.averaged_recovery_rank_temperature=.25",)])
+def test_averaged_recovery_margin_keeps_pre_anchor_training_identical(packed, tmp_path, rank):
     options = [
         *OVERRIDES, f"data.root={packed}", "aug.smoothing=0", "aug.mixup=0", "aug.cutmix=0",
         "prune.bounded_pack=calibration.pt", "prune.bounded_method=curvature", "prune.fresh_window=true",
@@ -445,12 +461,12 @@ def test_averaged_recovery_margin_keeps_pre_anchor_training_identical(packed, tm
 
     margin = "train.averaged_recovery_margin_weight=.10"
     _, baseline = run()
-    _, augmented = run(margin)
+    _, augmented = run(margin, *rank)
     for step in range(1, 7):
         assert torch.equal(baseline[step].view(torch.uint8), augmented[step].view(torch.uint8))
     assert not torch.equal(baseline[7], augmented[7])
-    partial, _ = run(margin, steps=7)
-    _, resumed = run(margin, resume=checkpoint.save(partial, tmp_path))
+    partial, _ = run(margin, *rank, steps=7)
+    _, resumed = run(margin, *rank, resume=checkpoint.save(partial, tmp_path))
     assert torch.equal(resumed[8].view(torch.uint8), augmented[8].view(torch.uint8))
 
 
@@ -458,6 +474,7 @@ def test_averaged_recovery_margin_keeps_pre_anchor_training_identical(packed, tm
     "train.averaged_recovery_margin_weight=.inf", "train.averaged_recovery_margin_weight=1.1",
     "train.averaged_recovery_margin_weight=0", "train.recovery_weight_average_every=null", "aug.smoothing=.10",
     "aug.mixup=.2", "aug.cutmix=.2", "train.label_smoothing_switch={step: 1, value: 0}",
+    "train.averaged_recovery_rank_temperature=0", "train.averaged_recovery_rank_temperature=.inf",
 ])
 def test_averaged_recovery_margin_rejects_invalid_training_inputs(packed, override):
     cfg = load(ROOT / "configs/base.yaml", [
@@ -467,7 +484,7 @@ def test_averaged_recovery_margin_rejects_invalid_training_inputs(packed, overri
         "train.eval_every=2", "train.eval_relative=true", "train.recovery_weight_average_every=2",
         "train.averaged_recovery_margin_weight=.10", override,
     ])
-    with pytest.raises(ValueError, match="Averaged recovery margin"):
+    with pytest.raises(ValueError, match="Averaged recovery (margin|rank temperature)"):
         build_state(cfg, model=TinyNet(), num_classes=2)
 
 

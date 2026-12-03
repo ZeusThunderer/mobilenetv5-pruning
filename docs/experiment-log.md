@@ -1117,6 +1117,17 @@ The final three holdouts scored 83.59%, 83.39% and 83.24% top-1 with CE
 The incumbent resumed from the accepted cycle-382 checkpoint.
 [Candidate receipt](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_pace_margin_recovery_curvature/arm.json)
 
+A full-width arm that fills its cuts and returns, reaches a passing top-1
+point, and then ends on an accuracy plateau with CE inside its gate can
+qualify a new recovery objective on the next accepted parent. The labelled
+CE gets an additional `0.15 × sigmoid((competitor − target) / 0.25)` term
+after the fixed-mask averaging anchor. The extra gradient is largest near
+tied predictions, while CE continues to train all examples. The previous
+unbounded penalty kept increasing on badly misclassified examples even
+after they were far from the decision boundary. The fresh cut scores,
+original holdout CE, absolute and paired gates, and timed fallback still
+apply. The same failed rank objective is not automatically repeated.
+
 C383 spent 295.66 seconds in its 30 live pruning hooks, of which
 19.43 seconds went to selection. Successive C380 trials put median
 cut time at 5.52 seconds with a signed limiter and 10.03 seconds
