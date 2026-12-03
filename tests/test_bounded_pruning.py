@@ -4884,6 +4884,9 @@ def test_margin_trial_uses_prior_wide_recovery_evidence_on_the_new_accepted_pare
     assert trial["minimum_net"] == 2785846 and trial["minimum_arm_rate"] == 4.4e6
     assert trial["averaged_recovery_margin_weight"] == .10 and trial["bounded_train_img_size"] == 224
     assert policy.margin_recovery_proposal(root, {**state, "previous_checkpoint": "different"}, settings, 5.5e6) is None
+    (run / "ckpt/latest").unlink()
+    (run / "metrics.jsonl").write_text(json.dumps({"kind": "recovery_decision", "step": step, "status": "trend_stop"}) + "\n")
+    assert policy.margin_recovery_proposal(root, state, settings, 5.5e6) == (proposed, trial)
     metrics[step]["top1"] = .8339
     assert policy.margin_recovery_proposal(root, state, settings, 5.5e6) is None
 
@@ -4920,6 +4923,30 @@ def test_same_parent_margin_trial_waits_until_narrow_fallback_cannot_fill(policy
     assert plan["fallback_maximum_net"] == 1022 and plan["fallback_minimum_net"] == 1029
     assert plan["pool_tier"] == pack and plan["train_img_size"] == 224 and plan["minimum_net"] == 2100
     assert policy.margin_window_plan(root, work, state, settings, deadline) == plan
+
+
+def test_margin_uses_unused_frozen_routine_without_replacing_its_plan(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_383"
+    work.mkdir()
+    dose = {"target": 131000, "budget": .05, "risk_cap": .000032}
+    old = {"cycle": 383, "dose": dose, "methods": ["curvature"], "pace_driven": True, "compare": False,
+           "cut_cadence": 15, "defrost_ratio": .3, "budget_carry": True, "pace_before": {"required": 5.7e6}}
+    proposal = {"cut_cadence": 31, "comparison_seconds": 4700, "averaged_recovery_margin_weight": .1}
+    monkeypatch.setattr(policy, "margin_recovery_proposal", lambda *a: (dose, proposal))
+    compute = SimpleNamespace(deadline=time.time() + 72000)
+    (work / "bounded_plan.json").write_text(json.dumps(old))
+    active = policy.margin_startup_plan(root, work, {}, {}, old, compute)
+    assert active["compare"] and active["cut_cadence"] == 31 and active["pace_trial"]["incumbent"]["cut_cadence"] == 15
+    assert policy.read(work / "bounded_plan.json") == old
+    assert policy.margin_startup_plan(root, work, {}, {}, old, compute) == active
+    with pytest.raises(ValueError, match="different startup plan"):
+        policy.margin_startup_plan(root, work, {}, {}, {**old, "cut_cadence": 16}, compute)
+    (work / policy.MARGIN_STARTUP_PLAN).unlink()
+    run = root / "fast_c383_deadline_bounded_regular_curvature"
+    run.mkdir()
+    (run / "metrics.jsonl").write_text(json.dumps({"kind": "prune"}) + "\n")
+    assert policy.margin_startup_plan(root, work, {}, {}, old, compute) == old
 
 
 def test_frozen_first_mask_rate_uses_measured_calibration_for_the_next_cycle(policy, tmp_path):

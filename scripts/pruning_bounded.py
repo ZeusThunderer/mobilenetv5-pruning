@@ -247,6 +247,7 @@ AVERAGED_WINDOW_SETTLE_PLAN = "bounded_averaged_window_settle.json"
 AVERAGED_WINDOW_SETTLE_RESULT = "bounded_averaged_window_settle_result.json"
 MARGIN_WINDOW_PLAN = "bounded_margin_window.json"
 MARGIN_WINDOW_RESULT = "bounded_margin_window_result.json"
+MARGIN_STARTUP_PLAN = "bounded_margin_startup.json"
 LONG_WINDOW_RATE_OR_PAIR_MISS = "Saved longer-window recovery failed the rate or matched holdout gate"
 TRAINING_CROP_CARRY_COUNT_MISS = "Training crop carry trial failed: Bounded cut cannot reach its frozen net minimum"
 TRAINING_CROP_COUNT_MISS = "Static training crop trial failed: Bounded cut cannot reach its frozen net minimum"
@@ -681,13 +682,24 @@ def margin_recovery_proposal(root, state, settings, required):
         return None
     run = root / f"{name}_tail_{plan['tail_end']}"
     latest = run / "ckpt/latest"
-    if not latest.is_file():
+    if latest.is_file():
+        finish = latest.read_text().strip().removeprefix("step_")
+        if not finish.isdecimal():
+            return None
+        step = int(finish)
+        complete_checkpoint(run, step)
+    else:
+        # Publication rotates provisional checkpoints. The prospective trial uses their logged evidence and a new parent.
+        metrics_path = run / "metrics.jsonl"
+        if not metrics_path.is_file():
+            return None
+        terminal = [row for _, row in complete_metric_lines(metrics_path.read_bytes())
+                    if row["kind"] == "recovery_decision" and row.get("status") in {"trend_stop", "plateau", "ceiling"}]
+        if not terminal:
+            return None
+        step = terminal[-1]["step"]
+    if not plan["minimum_end"] <= step <= plan["tail_end"]:
         return None
-    finish = latest.read_text().strip().removeprefix("step_")
-    if not finish.isdecimal() or not plan["minimum_end"] <= int(finish) <= plan["tail_end"]:
-        return None
-    step = int(finish)
-    complete_checkpoint(run, step)
     history = holdout(run)
     metrics = [history[point] for point in range(step - 2 * RECOVERY_INTERVAL, step + 1, RECOVERY_INTERVAL)]
     top1, floor = [row["top1"] for row in metrics], settings["min_top1"]
@@ -699,6 +711,37 @@ def margin_recovery_proposal(root, state, settings, required):
                             "averaged_recovery_margin_weight": .10, "minimum_net": plan["minimum_net"],
                             "minimum_arm_rate": max(plan["minimum_arm_rate"], .8 * required), "comparison_seconds": 4700,
                             "reference_cycles": [reference["cycle"]]}
+
+
+def margin_startup_plan(root, work, state, settings, frozen, compute):
+    """Use a ready margin comparison even if the previous controller froze an unused routine plan."""
+    path = work / MARGIN_STARTUP_PLAN
+    if path.is_file():
+        overlay = read(path)
+        if overlay["original"] != frozen:
+            raise ValueError("The margin comparison belongs to a different startup plan")
+        return overlay["plan"]
+    if (not frozen.get("pace_driven") or frozen.get("compare") or frozen.get("pace_trial") or frozen.get("dose_retry")
+            or frozen["methods"] != ["curvature"] or (work / "bounded_regular_curvature/arm.json").is_file()):
+        return frozen
+    cycle, required = frozen.get("cycle"), frozen.get("pace_before", {}).get("required", 0.)
+    if type(cycle) is not int or not 0 < required < math.inf:
+        return frozen
+    run = root / f"fast_c{cycle:03d}_deadline_bounded_regular_curvature"
+    metrics = run / "metrics.jsonl"
+    if metrics.is_file() and any(row["kind"] == "prune" for _, row in complete_metric_lines(metrics.read_bytes())):
+        return frozen
+    proposal = margin_recovery_proposal(root, state, settings, required)
+    if proposal is None:
+        return frozen
+    dose, trial = proposal
+    if dose != frozen["dose"] or compute.deadline - time.time() < trial["comparison_seconds"] + EARLY_RESERVE_SECONDS:
+        return frozen
+    incumbent = {"dose": dose, "method": "curvature", "cut_cadence": frozen.get("cut_cadence", CADENCE),
+                 "defrost_ratio": frozen.get("defrost_ratio", DEFROST), "budget_carry": frozen.get("budget_carry", False)}
+    active = {**frozen, "compare": True, "cut_cadence": trial["cut_cadence"], "pace_trial": {**trial, "incumbent": incumbent}}
+    record(path, {"original": frozen, "plan": active})
+    return active
 
 
 def pace_challenger(root, state, pace, failures, method="block", *, early_profile=False):
@@ -6455,7 +6498,8 @@ def run_cycle(root, work, state, settings, compute):
             raise TrialTimeLimit(BOUNDED_COMPARISON_TIMEOUT)
         return remaining
 
-    plan = cycle_plan(root, work, state, settings, compute)
+    frozen_plan = cycle_plan(root, work, state, settings, compute)
+    plan = margin_startup_plan(root, work, state, settings, frozen_plan, compute)
     if "recovery_profile" in plan:
         settings = {**settings, "recovery_profile": plan["recovery_profile"]}
     if "gradient_cap" in plan:
@@ -6465,7 +6509,7 @@ def run_cycle(root, work, state, settings, compute):
     defrost_ratio = plan.get("defrost_ratio", DEFROST)
     if not effective.exists():
         record(effective, {**settings, "cut_cadence": cadence, "defrost_ratio": defrost_ratio, "bounded_plan": plan})
-    elif settings["bounded_plan"] != plan:
+    elif settings["bounded_plan"] not in (frozen_plan, plan):
         raise ValueError("Frozen bounded settings differ from the cycle plan")
     dose, methods, compare = plan["dose"], plan["methods"], plan["compare"]
     trial = plan.get("pace_trial")
@@ -7153,7 +7197,8 @@ def run_cycle(root, work, state, settings, compute):
                         label = "pace_averaged_recovery"
                     if margin_trial is not None:
                         label = "pace_margin_recovery"
-                    run_round(label, "base", True, promoting=True, recovery_profile=profile_trial)
+                    run_round(label, "margin" if margin_trial is not None else "base", True, promoting=True,
+                              recovery_profile=profile_trial)
                 except (TrialTimeLimit, QualityStop) as exc:
                     trial_error = str(exc)
                 except (TrainingInputsError, ValueError) as exc:
@@ -7187,7 +7232,7 @@ def run_cycle(root, work, state, settings, compute):
                 carry_budget = incumbent.get("budget_carry", False)
                 defrost_ratio = incumbent.get("defrost_ratio", DEFROST)
                 compare = False
-                pack_label = "base" if shared_trial_pack else "incumbent"
+                pack_label = "base" if shared_trial_pack or margin_trial is not None else "incumbent"
                 misses = run_round("incumbent", pack_label, False)
                 if not winners and misses:
                     try_saved_early(incumbent["method"])
