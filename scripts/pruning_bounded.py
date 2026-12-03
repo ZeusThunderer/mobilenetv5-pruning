@@ -267,6 +267,9 @@ INTEGRATED_FEATURE_PLAN = "bounded_integrated_feature.json"
 INTEGRATED_FEATURE_RESULT = "bounded_integrated_feature_result.json"
 INTEGRATED_FEATURE_SECONDS = 4500
 INTEGRATED_FEATURE_PHASE = "bounded_integrated_feature_curvature"
+INTEGRATED_FEATURE_CAPACITY_PLAN = "bounded_integrated_feature_capacity.json"
+INTEGRATED_FEATURE_CAPACITY_RESULT = "bounded_integrated_feature_capacity_result.json"
+INTEGRATED_FEATURE_CAPACITY_PHASE = "bounded_integrated_feature_capacity_curvature"
 INTEGRATED_FEATURE_EXTENSION = "bounded_integrated_feature_extension.json"
 INTEGRATED_FEATURE_EXTENSION_RESULT = "bounded_integrated_feature_extension_result.json"
 MARGIN_STARTUP_PLAN = "bounded_margin_startup.json"
@@ -6854,16 +6857,19 @@ def run_fixed_feature_tail(root, work, state, settings, compute, cycle_clock, re
 
 def qualified_integrated_feature_history(root, state):
     policy = state.get("deadline_policy", {})
-    for label in ("integrated_feature_extension", "integrated_feature_recovery", "post_stop_split"):
+    for label in ("integrated_feature_capacity", "integrated_feature_extension", "integrated_feature_recovery", "post_stop_split"):
         evidence = policy.get(label, {})
         run = evidence.get("run")
         if not run:
             continue
-        prefix = f"fast_c{state['cycle']:03d}_deadline_{INTEGRATED_FEATURE_PHASE}"
+        capacity = label == "integrated_feature_capacity"
+        phase = INTEGRATED_FEATURE_CAPACITY_PHASE if capacity else INTEGRATED_FEATURE_PHASE
+        prefix = f"fast_c{state['cycle']:03d}_deadline_{phase}"
         if run != prefix and (not run.startswith(f"{prefix}_tail_") or run != f"{prefix}_tail_{state['step']}"):
             continue
         reference = root / f"cycle_{state['cycle']:03d}"
-        receipt, plan = reference / f"{run}_pair.json", reference / INTEGRATED_FEATURE_PLAN
+        receipt = reference / f"{run}_pair.json"
+        plan = reference / (INTEGRATED_FEATURE_CAPACITY_PLAN if capacity else INTEGRATED_FEATURE_PLAN)
         if not receipt.is_file() or not plan.is_file():
             continue
         pair, earlier = read(receipt), read(plan)
@@ -6876,6 +6882,50 @@ def qualified_integrated_feature_history(root, state):
                 == (AVERAGED_WINDOW_CADENCE, 2, DEFROST)):
             return earlier
     return None
+
+
+def integrated_feature_capacity_plan(root, work, state, settings, deadline, *, now=None):
+    """Spend the proven spare signed capacity in live windows before trying the original dose."""
+    now = time.time() if now is None else now
+    path = work / INTEGRATED_FEATURE_CAPACITY_PLAN
+    if (deadline is None or deadline - now < CHECKPOINT_GRACE_SECONDS + (25 if path.is_file() else INTEGRATED_FEATURE_SECONDS)
+            or any((work / name).is_file() for name in ("accepted.json", INTEGRATED_FEATURE_CAPACITY_RESULT))
+            or (not path.is_file() and (work / INTEGRATED_FEATURE_PLAN).is_file())):
+        return None
+    qualified = qualified_integrated_feature_history(root, state)
+    if qualified is None or qualified["dose"]["budget"] != .05 or not qualified["curvature"].get("live_activation_residual"):
+        return None
+    if path.is_file():
+        frozen = read(path)
+        if frozen["source"] != state["checkpoint"]:
+            raise ValueError("Saved feature capacity comparison belongs to another parent")
+        return {key: value for key, value in frozen.items() if key not in ("clock", "wall_start")}
+    needed = state["live_weights"] - settings["prunable_weights"] // 20
+    if needed <= 0:
+        return None
+    incumbent = qualified.get("incumbent_dose", qualified["dose"])
+    cadence, ratio = qualified["cut_cadence"], qualified["defrost_ratio"]
+    opening = incumbent["target"]
+    wider = (7 * opening + 4) // 5
+    if wider > 830640:
+        return None
+    if "incumbent_dose" in qualified:
+        projected = state["net_removed"]
+    else:
+        measured = state["deadline_policy"].get("measured") or {}
+        counts = carried_wider_count_floors(measured, qualified["curvature"], opening, wider, cadence, ceiling=.05)
+        if not counts:
+            return None
+        projected = sum(count - round(ratio * count) for count in counts)
+    minimum = max(math.ceil(.96 * projected), math.ceil(1.15 * cadence * (opening - round(ratio * opening))))
+    if minimum > projected:
+        return None
+    return {key: qualified[key] for key in ("cut_cadence", "defrost_ratio", "last_blocks", "averaged_recovery_lr",
+                                            "reference_train_images_per_second", "curvature")} | {
+        "source": state["checkpoint"], "dose": {**incumbent, "target": wider}, "incumbent_dose": incumbent,
+        "opening_floor": opening, "minimum_net": minimum, "minimum_rate": .75 * needed * 3600 / (deadline - now),
+        "frozen_pack": None, "calibration_seconds": 0., "late_feature_final_check": True,
+    }
 
 
 def integrated_feature_plan(root, work, state, settings, deadline, *, now=None, qualified_only=False):
@@ -6892,14 +6942,15 @@ def integrated_feature_plan(root, work, state, settings, deadline, *, now=None, 
     if replay_qualified:
         if qualified is None:
             return None
-        nominal = qualified["cut_cadence"] * (qualified["dose"]["target"] - round(DEFROST * qualified["dose"]["target"]))
+        dose = qualified.get("incumbent_dose", qualified["dose"])
+        nominal = qualified["cut_cadence"] * (dose["target"] - round(DEFROST * dose["target"]))
         needed = state["live_weights"] - settings["prunable_weights"] // 20
         if needed <= 0:
             return None
         minimum_rate = saved["minimum_rate"] if saved else .75 * needed * 3600 / (deadline - now)
-        return {key: qualified[key] for key in ("dose", "cut_cadence", "defrost_ratio", "last_blocks", "averaged_recovery_lr",
+        return {key: qualified[key] for key in ("cut_cadence", "defrost_ratio", "last_blocks", "averaged_recovery_lr",
                                                 "reference_train_images_per_second", "curvature")} | {
-            "source": source, "minimum_net": math.ceil(.98 * nominal), "minimum_rate": minimum_rate,
+            "source": source, "dose": dose, "minimum_net": math.ceil(.98 * nominal), "minimum_rate": minimum_rate,
             "frozen_pack": None, "calibration_seconds": 0., "late_feature_final_check": True,
         }
     if qualified_only:
@@ -6955,7 +7006,15 @@ def integrated_feature_plan(root, work, state, settings, deadline, *, now=None, 
 
 
 def run_integrated_feature_comparison(root, work, state, settings, compute, cycle_clock, request):
-    plan = work / INTEGRATED_FEATURE_PLAN
+    capacity = "opening_floor" in request
+    if capacity:
+        plan = work / INTEGRATED_FEATURE_CAPACITY_PLAN
+        result = work / INTEGRATED_FEATURE_CAPACITY_RESULT
+        phase_name = INTEGRATED_FEATURE_CAPACITY_PHASE
+    else:
+        plan = work / INTEGRATED_FEATURE_PLAN
+        result = work / INTEGRATED_FEATURE_RESULT
+        phase_name = INTEGRATED_FEATURE_PHASE
     if not plan.is_file():
         record(plan, {**request, "clock": meter_stamp(compute, compute.checkpoint()), "wall_start": time.time()})
     frozen = read(plan)
@@ -6981,13 +7040,17 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
                 "averaged_recovery_rank_temperature", "averaged_recovery_rank_from_start", "carry_ceiling", "risk_backfill_caps"):
         recipe.pop(key, None)
     requested_pack = request["frozen_pack"]
-    phase = work / INTEGRATED_FEATURE_PHASE
+    phase = work / phase_name
     phase.mkdir(exist_ok=True)
     options = continuous_pack_options(state["checkpoint"], recipe, recipe, rank_replay=True)
     dose = request["dose"]
     try:
         if requested_pack is None:
             pack = prepare_pack(root, phase, state["checkpoint"], dose, compute, time_left, **options)
+            if capacity:
+                opening = read(Path(pack["pack"]).with_suffix(".json"))["initial_cut"]["pos_n"]
+                if not request["opening_floor"] <= opening <= dose["target"]:
+                    raise QualityStop("The wider opening cannot retain the qualified signed count")
         else:
             path = Path(requested_pack["pack"])
             pack = prepare_pack(root, path.parent, state["checkpoint"], dose, compute, time_left, filename=path.name, **options)
@@ -6997,12 +7060,12 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
         for key in ("row_cut_fraction_max", "carry_multiplier", "refresh_reconstruction", "limit_compensation",
                     "project_compensation", "repair_recent_defrost", "localize_compensation", "live_activation_residual"):
             cut[key] = scope[key]
-        arm = cut_arm(root, work, state, recipe, compute, INTEGRATED_FEATURE_PHASE, "curvature",
+        arm = cut_arm(root, work, state, recipe, compute, phase_name, "curvature",
                       dose["budget"], dose["target"], bounded_cut=cut, timeout=time_left)
         elapsed = arm["finished_at"] - frozen["wall_start"] + request["calibration_seconds"]
         rate = arm["net"] * 3600 / elapsed if elapsed > 0 else 0.
         if (not arm["checkpoint"] or arm["net"] < request["minimum_net"] or not 0 < rate < math.inf
-                or not retains_cut_dose(arm["cuts"], dose["target"], request["cut_cadence"], .98)):
+                or not retains_cut_dose(arm["cuts"], dose["target"], request["cut_cadence"], 0. if capacity else .98)):
             raise QualityStop("Integrated feature recovery missed its removal or absolute holdout gate")
         if not qualify(root, work, state, recipe, compute, arm, time_left):
             raise QualityStop("Integrated feature recovery missed matched holdout")
@@ -7012,8 +7075,10 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
         if (isinstance(exc, RuntimeError) and not isinstance(exc, (TrialTimeLimit, QualityStop, TrainingInputsError))
                 and "safety stop recorded" not in str(exc)):
             raise
-        record(work / INTEGRATED_FEATURE_RESULT, {"source": state["checkpoint"], "reason": str(exc)})
+        record(result, {"source": state["checkpoint"], "reason": str(exc)})
         return None
+    if capacity:
+        return publish_saved_wide(root, work, state, recipe, compute, cycle_clock, request, arm, "integrated_feature_capacity", rate)
     if rate < request["minimum_rate"]:
         return publish_saved_wide(root, work, state, recipe, compute, cycle_clock, request, arm, "integrated_feature_recovery", rate)
     tier = {"sha256": pack["sha256"], "risk_cap": dose["risk_cap"]}
@@ -7806,6 +7871,11 @@ def run_cycle(root, work, state, settings, compute):
     clock = work / "bounded_clock.json"
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
+    capacity = integrated_feature_capacity_plan(root, work, state, settings, compute.deadline)
+    if capacity is not None:
+        recovered_capacity = run_integrated_feature_comparison(root, work, state, settings, compute, clock, capacity)
+        if recovered_capacity is not None:
+            return recovered_capacity
     early_features = integrated_feature_plan(root, work, state, settings, compute.deadline, qualified_only=True)
     if early_features is not None:
         recovered_features = run_integrated_feature_comparison(root, work, state, settings, compute, clock, early_features)

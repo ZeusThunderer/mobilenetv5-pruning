@@ -16,6 +16,17 @@ oldest misses by at most 0.10 percentage point, and the loss checks pass. The th
 absolute and three matched checks still determine acceptance. Existing frozen trials
 retain their original ceiling and replay behavior.
 
+A replay of cycle 383's signed cost probes projected 3.614M net removals at the
+original 0.05 signed ceiling, with the original opening count and 35% returns.
+Increasing the ceiling to 0.075 would add only 47,082 projected removals. The
+controller therefore tries up to 183,400 weights per live cut using the original
+ceiling and risk limit. It needs a newly calibrated opening of at least 131,000
+and at least 3.470M net across all 31 cuts for the recorded replay. Paid GPU time
+includes the matched control. At the observed candidate time of 2,195 seconds,
+the 3.614M projection alone corresponds to 5.93M removals/hour, below the deadline
+rate even before a control. The realized cut count and quality at the higher
+count remain to be tested.
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero

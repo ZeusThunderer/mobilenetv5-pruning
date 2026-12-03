@@ -5534,7 +5534,8 @@ def test_qualified_wide_feature_mask_takes_priority_from_its_accepted_endpoint(p
     settings = {"prunable_weights": 295889472}
     dose = {"target": 131000, "budget": .05, "risk_cap": .000032}
     prior_plan = {"source": "parent", "dose": dose, "cut_cadence": 31, "defrost_ratio": .35, "last_blocks": 2,
-                  "reference_train_images_per_second": 472., "averaged_recovery_lr": 1e-5, "curvature": {}}
+                  "reference_train_images_per_second": 472., "averaged_recovery_lr": 1e-5,
+                  "curvature": {"live_activation_residual": True, "signed_spend_margin": .00436584}}
     policy.record(prior / policy.INTEGRATED_FEATURE_PLAN, prior_plan)
     window = [{"step": earlier, "passed": True} for earlier in range(step - 500, step + 1, 250)]
     wrong = {"source": "parent", "checkpoint": "other", "passed": True, "window": window}
@@ -5545,12 +5546,21 @@ def test_qualified_wide_feature_mask_takes_priority_from_its_accepted_endpoint(p
 
     policy.record(receipt, wrong)
     assert plan(now) is None
+    assert policy.integrated_feature_capacity_plan(tmp_path, work, state, settings, now + 54000, now=now) is None
     policy.record(receipt, {**wrong, "checkpoint": state["checkpoint"]})
     request = plan(now)
     assert request["late_feature_final_check"] is True and request["source"] == state["checkpoint"]
     assert request["minimum_net"] == 2586857 and request["dose"] == dose and request["frozen_pack"] is None
+    assert policy.integrated_feature_capacity_plan(tmp_path, work, state, settings, now + 54000, now=now) is None
+    state["deadline_policy"]["measured"] = {"observed_wider_target": 183400, "min_count": 131000,
+                                                   "minimum_cut_spends": [.02] * 31, "wider_minimum_cut_spends": [.04] * 30}
+    capacity = policy.integrated_feature_capacity_plan(tmp_path, work, state, settings, now + 54000, now=now)
+    assert capacity["dose"] == {**dose, "target": 183400} and capacity["opening_floor"] == 131000
+    assert capacity["minimum_net"] == math.ceil(.96 * (85150 + 30 * 119210))
+    assert "carry_ceiling" not in capacity and capacity["defrost_ratio"] == .35
     policy.record(work / policy.INTEGRATED_FEATURE_PLAN, request)
     assert plan(now + 100) == request
+    assert policy.integrated_feature_capacity_plan(tmp_path, work, state, settings, now + 54000, now=now) is None
 
 
 def test_integrated_final_check_extends_only_a_bounded_late_feature_launch(policy, tmp_path, monkeypatch):
@@ -5576,14 +5586,15 @@ def test_integrated_final_check_extends_only_a_bounded_late_feature_launch(polic
         fast.recover_in_process("test", tmp_path, parent, start, {**settings, "averaged_fixed_tail_blocks": None}, .3875, horizon)
 
 
-def test_integrated_feature_winner_keeps_its_tested_return_ratio(policy, tmp_path, monkeypatch):
+@pytest.mark.parametrize("capacity", [False, True])
+def test_integrated_feature_winner_keeps_its_tested_return_ratio(policy, tmp_path, monkeypatch, capacity):
     meter = importlib.import_module("pruning_compute")
     now = time.time()
     work = tmp_path / "cycle_383"
     work.mkdir()
     state = {"cycle": 382, "step": 1012750, "checkpoint": "parent", "accepted_at": now - 9000.,
              "deadline_policy": {"cut_cadence": 15, "defrost_ratio": .30}}
-    dose = {"target": 131000, "budget": .05, "risk_cap": .000032}
+    dose = {"target": 183400 if capacity else 131000, "budget": .05, "risk_cap": .000032}
     curvature = {"row_cut_fraction": .005, "row_cut_fraction_max": .02, "carry_multiplier": 2.,
                  "refresh_reconstruction": True, "limit_compensation": True, "project_compensation": True,
                  "repair_recent_defrost": True, "localize_compensation": True, "live_activation_residual": True,
@@ -5592,23 +5603,35 @@ def test_integrated_feature_winner_keeps_its_tested_return_ratio(policy, tmp_pat
                "minimum_net": 2586857, "minimum_rate": 5e6, "averaged_recovery_lr": 1e-5,
                "curvature": curvature, "frozen_pack": None, "calibration_seconds": 0.}
     settings = {"recovery_full_resolution_offset": 250, "averaged_recovery_margin_weight": .15}
-    monkeypatch.setattr(policy, "prepare_pack", lambda *a, **k: {"sha256": "fresh", "risk_cap": dose["risk_cap"]})
+    if capacity:
+        request.update(opening_floor=131000, minimum_net=3400000, late_feature_final_check=True)
+    opening = tmp_path / "calibration.json"
+    policy.record(opening, {"initial_cut": {"pos_n": 131000}})
+    monkeypatch.setattr(policy, "prepare_pack", lambda *a, **k: {"sha256": "fresh", "risk_cap": dose["risk_cap"],
+                                                                 "pack": str(opening.with_suffix(".pt"))})
 
     def candidate(root, work, state, recipe, compute, label, method, budget, target, *, bounded_cut, timeout):
         assert recipe["defrost_ratio"] == .35 and recipe["cut_cadence"] == 31
         assert recipe["averaged_fixed_tail_blocks"] == 2 and recipe["recovery_weight_average_every"] == 250
         assert "averaged_recovery_margin_weight" not in recipe and "recovery_full_resolution_offset" not in recipe
         assert bounded_cut["budget_carry"]
-        cuts = [{"pos_n": 131000, "pos_sum": .03, "pos_rms_ceiling": .000028}] * 31
-        return {"run": label, "checkpoint": "wide", "step": 1015750, "net": 2639650,
+        assert recipe.get("late_feature_final_check", False) == capacity and budget == .05
+        counts = [131000] + ([176000] * 30 if capacity else [131000] * 30)
+        cuts = [{"pos_n": count, "pos_sum": .03, "pos_rms_ceiling": .000028} for count in counts]
+        return {"run": label, "checkpoint": "wide", "step": 1015750,
+                "net": sum(count - round(.35 * count) for count in counts),
                 "finished_at": time.time() + 1700., "cuts": cuts}
 
     monkeypatch.setattr(policy, "cut_arm", candidate)
     monkeypatch.setattr(policy, "qualify", lambda *a: True)
     monkeypatch.setattr(policy, "publish_post_stop_split", lambda *a, **k: (a[-3], a[-2]))
+    monkeypatch.setattr(policy, "publish_saved_wide", lambda *a: (a[-2], a[-3]))
     with meter.ComputeBudget(tmp_path / "meter.json", 25000, deadline=now+20000) as compute:
         comparison, chosen = policy.run_integrated_feature_comparison(tmp_path, work, state, settings, compute, None, request)
-    assert comparison["in_process_averaging"] and chosen["defrost_ratio"] == .35
+    if capacity:
+        assert comparison == "integrated_feature_capacity" and chosen["net"] == 3517150
+    else:
+        assert comparison["in_process_averaging"] and chosen["defrost_ratio"] == .35
 
 
 def test_saved_integrated_mask_uses_one_more_check_and_matches_the_original_control(policy, tmp_path, monkeypatch):
