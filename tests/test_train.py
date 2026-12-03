@@ -398,6 +398,79 @@ def test_averaged_recovery_rejects_an_invalid_lr_or_anchor(packed, override, err
         build_state(cfg, model=TinyNet(), num_classes=2)
 
 
+def test_averaged_recovery_hard_label_margin_targets_the_strongest_competitor():
+    from sparsify.train.loop import averaged_recovery_loss
+
+    logits = torch.tensor([[3., 2., 1.], [4., 2., 0.]], requires_grad=True)
+    labels = torch.tensor([0, 1])
+    ce = torch.nn.functional.cross_entropy(logits, labels)
+    loss = averaged_recovery_loss(logits, labels, .10)
+    expected = ce + .10 * torch.nn.functional.softplus(torch.tensor([-1., 2.])).mean()
+    assert torch.equal(loss, expected)
+    assert torch.equal(averaged_recovery_loss(logits.detach().bfloat16(), labels, .10), expected.detach())
+    (margin_grad,) = torch.autograd.grad(loss - ce, logits)
+    assert margin_grad[0, 0] < 0 < margin_grad[0, 1]
+    assert margin_grad[1, 1] < 0 < margin_grad[1, 0]
+    assert torch.equal(margin_grad[:, 2], torch.zeros(2))
+    with pytest.raises(ValueError, match="hard class labels"):
+        averaged_recovery_loss(logits.detach(), torch.nn.functional.one_hot(labels, 3).float(), .10)
+
+
+def test_averaged_recovery_margin_keeps_pre_anchor_training_identical(packed, tmp_path):
+    options = [
+        *OVERRIDES, f"data.root={packed}", "aug.smoothing=0", "aug.mixup=0", "aug.cutmix=0",
+        "prune.bounded_pack=calibration.pt", "prune.bounded_method=curvature", "prune.fresh_window=true",
+        "prune.budget_neg=0", "prune.until_offset=3", "defrost.until_offset=4", "train.collect_until_step=4",
+        "train.eval_every=2", "train.eval_relative=true", "train.recovery_weight_average_every=2",
+    ]
+    original = TinyNet().state_dict()
+
+    def run(*extra, steps=8, resume=None):
+        cfg = load(ROOT / "configs/base.yaml", [*options, *extra])
+        state = build_state(cfg, model=TinyNet(), num_classes=2)
+        state.model.load_state_dict(original)
+        if resume is not None:
+            checkpoint.load(state, resume)
+        loader, sampler = train_loader(packed, aug_cfg(cfg), 4, cfg.seed, workers=0)
+        snapshots = {}
+
+        def capture(state):
+            snapshots[state.step] = torch.cat([p.detach().flatten() for p in state.model.parameters()])
+
+        hooks = [Hook(3, lambda _state: None, name="prune", after=0, until=3),
+                 Hook(3, lambda _state: None, offset=1, name="defrost", after=0, until=4),
+                 Hook(2, lambda _state: None, name="eval"), Hook(1, capture)]
+        train(state, loader, sampler, steps, hooks)
+        return state, snapshots
+
+    margin = "train.averaged_recovery_margin_weight=.10"
+    _, baseline = run()
+    _, augmented = run(margin)
+    for step in range(1, 7):
+        assert torch.equal(baseline[step].view(torch.uint8), augmented[step].view(torch.uint8))
+    assert not torch.equal(baseline[7], augmented[7])
+    partial, _ = run(margin, steps=7)
+    _, resumed = run(margin, resume=checkpoint.save(partial, tmp_path))
+    assert torch.equal(resumed[8].view(torch.uint8), augmented[8].view(torch.uint8))
+
+
+@pytest.mark.parametrize("override", [
+    "train.averaged_recovery_margin_weight=.inf", "train.averaged_recovery_margin_weight=1.1",
+    "train.averaged_recovery_margin_weight=0", "train.recovery_weight_average_every=null", "aug.smoothing=.10",
+    "aug.mixup=.2", "aug.cutmix=.2", "train.label_smoothing_switch={step: 1, value: 0}",
+])
+def test_averaged_recovery_margin_rejects_invalid_training_inputs(packed, override):
+    cfg = load(ROOT / "configs/base.yaml", [
+        *OVERRIDES, f"data.root={packed}", "aug.smoothing=0", "aug.mixup=0", "aug.cutmix=0",
+        "prune.bounded_pack=calibration.pt", "prune.bounded_method=curvature", "prune.fresh_window=true",
+        "prune.budget_neg=0", "prune.until_offset=3", "defrost.until_offset=4", "train.collect_until_step=4",
+        "train.eval_every=2", "train.eval_relative=true", "train.recovery_weight_average_every=2",
+        "train.averaged_recovery_margin_weight=.10", override,
+    ])
+    with pytest.raises(ValueError, match="Averaged recovery margin"):
+        build_state(cfg, model=TinyNet(), num_classes=2)
+
+
 def test_delayed_weight_average_interpolates_at_the_following_boundaries():
     from sparsify.train.averaging import RecoveryWeightAverage
 

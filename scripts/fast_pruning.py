@@ -298,6 +298,8 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
         recipe["recovery_weight_average_every"] = values["recovery_weight_average_every"]
     if "averaged_recovery_lr" in values:
         recipe["averaged_recovery_lr"] = values["averaged_recovery_lr"]
+    if "averaged_recovery_margin_weight" in values:
+        recipe["averaged_recovery_margin_weight"] = values["averaged_recovery_margin_weight"]
     if "recovery_ceiling_updates" in values:
         recipe["recovery_ceiling_updates"] = values["recovery_ceiling_updates"]
     if "paired_holdout" in values:
@@ -660,6 +662,8 @@ def recover_in_process(
                 options["recovery_weight_average_every"] = values["recovery_weight_average_every"]
             if "averaged_recovery_lr" in values:
                 options["averaged_recovery_lr"] = values["averaged_recovery_lr"]
+            if "averaged_recovery_margin_weight" in values:
+                options["averaged_recovery_margin_weight"] = values["averaged_recovery_margin_weight"]
     if prefix is None and "max_rms_wdw" in values:
         options["max_rms_wdw"] = values["max_rms_wdw"]
         if "rms_backfill_cap" in values:

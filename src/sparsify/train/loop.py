@@ -42,6 +42,18 @@ def soft_ce(logits: torch.Tensor, y: torch.Tensor, smoothing: float) -> torch.Te
     return torch.nn.functional.cross_entropy(logits, y, label_smoothing=smoothing)
 
 
+def averaged_recovery_loss(logits: torch.Tensor, labels: torch.Tensor, margin_weight: float) -> torch.Tensor:
+    if (logits.ndim != 2 or logits.shape[1] < 2 or labels.ndim != 1
+            or labels.shape[0] != logits.shape[0] or labels.dtype != torch.long):
+        raise ValueError("Averaged recovery margin requires hard class labels and at least two logits")
+    logits = logits.float()
+    ce = soft_ce(logits, labels, 0.)
+    largest, indices = logits.topk(2, dim=1)
+    competitor = torch.where(indices[:, 0] == labels, largest[:, 1], largest[:, 0])
+    correct = logits.gather(1, labels[:, None]).squeeze(1)
+    return ce + margin_weight * torch.nn.functional.softplus(competitor - correct).mean()
+
+
 def compile_forward(forward, cfg):
     crop = getattr(cfg.aug, "train_img_size", None)
     if crop is not None and crop != cfg.aug.img_size:
@@ -110,6 +122,15 @@ def configure_training(state):
         activation_step is None or averaged_switch != activation_step
     ):
         raise ValueError("Averaged recovery LR must switch at the first bounded weight-averaging anchor")
+    margin_weight = getattr(train_cfg, "averaged_recovery_margin_weight", None)
+    if margin_weight is not None and (
+        type(margin_weight) not in (int, float) or not 0 < margin_weight <= 1
+        or activation_step is None or state.cfg.aug.smoothing != 0
+        or getattr(state.cfg.aug, "mixup", 0) or getattr(state.cfg.aug, "cutmix", 0)
+        or getattr(train_cfg, "label_smoothing_switch", None) is not None
+    ):
+        raise ValueError("Averaged recovery margin requires bounded moving-mask averaging and unsmoothed hard labels, "
+                         "with a weight in (0, 1]")
     state.recovery_average = (
         RecoveryWeightAverage(state.model.parameters(), average_every, activation_step=activation_step)
         if average_every else None
@@ -179,6 +200,8 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                     or before_step is not None):
                 raise ValueError("Recovery averaging does not follow the bounded return and evaluation hooks")
         average.begin(state.step)
+    margin_weight = getattr(cfg.train, "averaged_recovery_margin_weight", None)
+    margin_start = average.activation_step if margin_weight is not None else None
 
     old = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
 
@@ -233,6 +256,7 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                     event = before_step(state)
                     if event is not None and logger is not None:
                         logger.log(state.step, "damage", **event)
+                use_margin = margin_start is not None and state.step >= margin_start
                 for attempt in range(state.fp16_max_retries + 1):
                     state.optimizer.zero_grad(set_to_none=True)
                     for micro_step, (x, y) in enumerate(microbatches):
@@ -240,7 +264,8 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                         x, y = state.gpu_train(x, y)
                         with torch.autocast(state.device.type, dtype=amp_dtype, enabled=cuda or scaler is not None):
                             logits = getattr(state, "training_forward", state.fwd)(x)
-                        loss = soft_ce(logits, y, smoothing)
+                        loss = (averaged_recovery_loss(logits, y, margin_weight) if use_margin
+                                else soft_ce(logits, y, smoothing))
                         if micro_step == 0:
                             step_loss = loss.detach()
                         else:

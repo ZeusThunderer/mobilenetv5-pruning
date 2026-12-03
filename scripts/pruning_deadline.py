@@ -272,7 +272,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
     directory = work / label
     directory.mkdir(exist_ok=True)
     if bounded_cut is None and "recovery_weight_average_every" in settings:
-        settings = {key: value for key, value in settings.items() if key not in ("recovery_weight_average_every", "averaged_recovery_lr")}
+        settings = {key: value for key, value in settings.items()
+                    if key not in ("recovery_weight_average_every", "averaged_recovery_lr", "averaged_recovery_margin_weight")}
     recovery_plan = directory / "recovery_plan.json"
     if ("bounded_minimum_net" in settings and recovery_plan.is_file()
             and "bounded_minimum_net" not in read(recovery_plan)["recipe"]):
@@ -310,6 +311,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         identity["recovery_weight_average_every"] = settings["recovery_weight_average_every"]
     if "averaged_recovery_lr" in settings:
         identity["averaged_recovery_lr"] = settings["averaged_recovery_lr"]
+    if "averaged_recovery_margin_weight" in settings:
+        identity["averaged_recovery_margin_weight"] = settings["averaged_recovery_margin_weight"]
     if "recovery_ceiling_updates" in settings:
         identity["recovery_ceiling_updates"] = settings["recovery_ceiling_updates"]
     if "paired_holdout" in settings:
@@ -327,6 +330,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                 or result.get("bounded_minimum_net") != settings.get("bounded_minimum_net")
                 or result.get("recovery_weight_average_every") != settings.get("recovery_weight_average_every")
                 or result.get("averaged_recovery_lr") != settings.get("averaged_recovery_lr")
+                or result.get("averaged_recovery_margin_weight") != settings.get("averaged_recovery_margin_weight")
                 or any(result.get(k) != v for k, v in identity.items())):
             raise ValueError("Saved deadline arm differs from frozen inputs")
         return result

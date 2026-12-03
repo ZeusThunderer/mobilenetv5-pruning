@@ -367,6 +367,7 @@ def test_moving_average_launch_preserves_the_full_cut_and_return_schedule(
             f"train.collect_until_step={170000 + last_return}", "defrost.protect_ticks=17",
             "optim.schedule=step_recovery", "optim.recovery_switch_step=171250", "optim.recovery_lr=7.5e-06",
             f"optim.averaged_recovery_switch_step={average_switch}", "optim.averaged_recovery_lr=1e-05",
+            "train.averaged_recovery_margin_weight=0.1", "aug.smoothing=0.0",
         } <= set(args)
         raise InterruptedError("verified moving recovery averaging")
 
@@ -376,6 +377,7 @@ def test_moving_average_launch_preserves_the_full_cut_and_return_schedule(
                                gate=RecoveryGate(2750, .69, .835), moving_cadence=cadence, moving_budget=.002,
                                adaptive_cut_target=40, moving_defrost_ratio=.30, recovery_weight_average_every=250,
                                lr=1.5e-5, step_lr=(171250, 7.5e-6), averaged_recovery_lr=1e-5,
+                               averaged_recovery_margin_weight=.1, label_smoothing=0.,
                                bounded_cut={"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt"})
 
 

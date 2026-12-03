@@ -4856,6 +4856,72 @@ def test_qualified_fixed_recovery_offers_same_dose_integrated_lr_comparison(poli
     assert policy.integrated_average_recovery_proposal({**state, "deadline_policy": {**prior, "comparison_complete": False}}, settings) is None
 
 
+def test_margin_trial_uses_prior_wide_recovery_evidence_on_the_new_accepted_parent(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_382"
+    work.mkdir()
+    dose = {"target": 131000, "budget": .05, "risk_cap": .000032}
+    prior = {"active": "curvature", "recovery_profile": "early", "cut_cadence": 15, "defrost_ratio": .3,
+             "budget_carry": True, "dose": dose}
+    state = {"cycle": 382, "checkpoint": "new_accepted", "previous_checkpoint": "earlier_accepted", "deadline_policy": prior}
+    stem = "fast_c382_deadline_bounded_averaged_window_tail_1014500"
+    step = 1015000
+    run = root / f"{stem}_tail_1015500"
+    (run / "ckpt").mkdir(parents=True)
+    (run / "ckpt/latest").write_text(f"step_{step:08d}")
+    plan = {"source": "earlier_accepted", "dose": dose, "defrost_ratio": .3, "cut_cadence": 31, "fixed_tail_lr": 1e-5,
+            "settle_run": stem, "minimum_end": step, "tail_end": 1015500, "train_img_size": 224,
+            "minimum_net": 2785846, "minimum_arm_rate": 3.2e6}
+    policy.record(work / policy.AVERAGED_WINDOW_SETTLE_PLAN, plan)
+    policy.record(work / policy.AVERAGED_WINDOW_SETTLE_RESULT,
+                  {"source": "earlier_accepted", "reason": policy.TRAINING_CROP_STAGED_TAIL_MISS})
+    metrics = {at: {"top1": top1, "loss": .625} for at, top1 in ((step - 500, .8364), (step - 250, .8351), (step, .8345))}
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda *a: run / f"ckpt/step_{step:08d}")
+    monkeypatch.setattr(policy, "holdout", lambda *a: metrics)
+    settings = {"max_loss": .69, "min_top1": .835, "extension_lr": 7.5e-6, "training_lr": 1.5e-5}
+    proposed, trial = policy.margin_recovery_proposal(root, state, settings, 5.5e6)
+    assert proposed == dose and trial["cut_cadence"] == 31 and trial["same_dose_cadence"]
+    assert trial["minimum_net"] == 2785846 and trial["minimum_arm_rate"] == 4.4e6
+    assert trial["averaged_recovery_margin_weight"] == .10 and trial["bounded_train_img_size"] == 224
+    assert policy.margin_recovery_proposal(root, {**state, "previous_checkpoint": "different"}, settings, 5.5e6) is None
+    metrics[step]["top1"] = .8339
+    assert policy.margin_recovery_proposal(root, state, settings, 5.5e6) is None
+
+
+def test_same_parent_margin_trial_waits_until_narrow_fallback_cannot_fill(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_382"
+    work.mkdir()
+    dose = {"target": 100, "budget": .05, "risk_cap": .000032}
+    state = {"cycle": 381, "step": 1010750, "checkpoint": "prior", "live_weights": 124674930, "deadline_policy": {"dose": dose}}
+    incumbent = {"source": "prior", "method": "curvature", "dose": dose, "cut_cadence": 15, "defrost_ratio": .3,
+                 "clock": {"remaining_seconds": 70000}}
+    policy.record(work / policy.INCUMBENT_RECOVERY_PATH, incumbent)
+    pack = {"pack": "verified", "sha256": "exact", "risk_cap": .000032}
+    policy.record(work / policy.AVERAGED_WINDOW_SETTLE_PLAN, {"pool_tier": pack, "train_img_size": 224})
+    run = root / "fast_c382_deadline_bounded_incumbent_after_comparison_curvature"
+    run.mkdir()
+    policy.record(run / "config.json", {"init": {"ckpt": "prior"}, "prune": {"adaptive_cut_target": 100},
+                                         "defrost": {"ratio": .3, "repair_recent": True}})
+    metrics = run / "metrics.jsonl"
+    cuts = [{"kind": "prune", "step": state["step"] + i * 64, "pos_n": n, "risk_cap": .000032}
+            for i, n in enumerate((100, 95, 85, 80))]
+
+    def write(rows):
+        metrics.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    proposal = {"cut_cadence": 31, "minimum_net": 2100, "averaged_recovery_lr": 1e-5, "averaged_recovery_margin_weight": .10}
+    monkeypatch.setattr(policy, "margin_recovery_proposal", lambda *a: (dose, proposal))
+    settings, deadline = {"prunable_weights": 295889472}, time.time() + 70000
+    write(cuts[:3])
+    assert policy.margin_window_plan(root, work, state, settings, deadline) is None
+    write(cuts)
+    plan = policy.margin_window_plan(root, work, state, settings, deadline)
+    assert plan["fallback_maximum_net"] == 1022 and plan["fallback_minimum_net"] == 1029
+    assert plan["pool_tier"] == pack and plan["train_img_size"] == 224 and plan["minimum_net"] == 2100
+    assert policy.margin_window_plan(root, work, state, settings, deadline) == plan
+
+
 def test_frozen_first_mask_rate_uses_measured_calibration_for_the_next_cycle(policy, tmp_path):
     target, net = 131000, 1362400
     dose = {"target": target, "budget": .0084835303347286, "risk_cap": .0000256}

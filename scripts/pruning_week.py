@@ -143,6 +143,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         INTERMEDIATE_CE_SPLIT_PLAN,
         LATE_PLAIN_TAIL_PLAN,
         LATE_PLAIN_TAIL_RESULT,
+        MARGIN_WINDOW_RESULT,
         PLAIN_CE_TRIAL_PLAN,
         POST_STOP_SPLIT_PLAN,
         RECOVERED_ANCHOR_PLAN,
@@ -214,9 +215,11 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         allocation_risk_plan,
         allocation_tail_plan,
         continuous_ce_plan,
+        cutting_settings_from_fixed_recovery,
         dropout_reference_evidence,
         early_ce_split_plan,
         intermediate_ce_split_plan,
+        margin_window_plan,
         paired_tail_checkpoint_plan,
         paired_tail_paths,
         plain_ce_reference_evidence,
@@ -271,6 +274,16 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         cycle = cursor["cycle"] + 1
         work = root / f"cycle_{cycle:03d}"
         blocker_path = work / "bounded_blocker.json"
+        if (blocker_path.is_file() and (work / INCUMBENT_RECOVERY_PATH).is_file()
+                and not (work / MARGIN_WINDOW_RESULT).is_file() and deadline is not None
+                and deadline - time.time() > CHECKPOINT_GRACE_SECONDS + 25):
+            blocker = json.loads(blocker_path.read_text())
+            if (blocker["source"] == cursor["checkpoint"]
+                    and reason == f"Bounded pruning has no qualified branch: {blocker['reason']}. See {blocker_path}"):
+                settings = json.loads((work / "bounded_settings.json").read_text())
+                settings = cutting_settings_from_fixed_recovery(cursor, settings)
+                if margin_window_plan(root, work, cursor, settings, deadline) is not None:
+                    return True
         if reason == f"Bounded pruning has no qualified branch: {BOUNDED_COMPARISON_TIMEOUT}. See {blocker_path}":
             blocker = json.loads(blocker_path.read_text())
             prior = cursor.get("deadline_policy", {})

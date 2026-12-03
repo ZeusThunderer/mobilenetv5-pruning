@@ -1088,6 +1088,15 @@ metered attempt if needed. The controller charges all of that time to the
 same cycle and retains the campaign deadline, checkpoint grace, quality
 limits and removal floor.
 
+The rolling continuation stopped at 83.45% and CE 0.625481. The qualified
+15-cut recipe then started under its separate clock. The next eligible
+wider trial keeps plain training CE during all cuts and returns. After the
+last return, it adds a training-only penalty on the gap between the correct
+class and its strongest competitor. The loss is still anchored by ordinary
+CE. Both holdout criteria and the no-cut comparison use their existing
+definitions. The new objective, crop and wider cadence require their own
+qualification before routine use.
+
 Each live signed-cost selection now also measures the minimum spend for a
 20% larger window on the same eligible weights. When two comparable
 accepted cycles show enough headroom at the same risk cap, the controller

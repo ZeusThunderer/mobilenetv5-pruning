@@ -470,6 +470,7 @@ def ensure_training(
     full_resolution_after: int | None = None,
     recovery_weight_average_every: int | None = None,
     averaged_recovery_lr: float | None = None,
+    averaged_recovery_margin_weight: float | None = None,
     skip_fixed_mask_collection: bool = False,
     head_only: bool = False,
     head_only_after: tuple[int, float] | None = None,
@@ -515,6 +516,13 @@ def ensure_training(
                 or moving_budget is not None and (bounded_cut is None or gate is None)):
             raise ValueError("Recovery weight averaging requires the fixed-mask cadence or bounded moving recovery")
         options["train.recovery_weight_average_every"] = recovery_weight_average_every
+    if averaged_recovery_margin_weight is not None:
+        if (type(averaged_recovery_margin_weight) not in (int, float) or not 0 < averaged_recovery_margin_weight <= 1
+                or moving_budget is None or bounded_cut is None or recovery_weight_average_every is None
+                or label_smoothing != 0 or label_smoothing_switch is not None):
+            raise ValueError("Averaged recovery margin requires bounded moving-mask averaging and unsmoothed hard labels, "
+                             "with a weight in (0, 1]")
+        options["train.averaged_recovery_margin_weight"] = averaged_recovery_margin_weight
     if skip_fixed_mask_collection:
         if moving_budget is not None or selection is not None or attenuation:
             raise ValueError("Only unchanged-mask training may skip gradient collection")
@@ -844,6 +852,7 @@ def ensure_training(
                 "init.selection_offsets": None,
                 "train.recovery": None,
                 "train.recovery_weight_average_every": None,
+                "train.averaged_recovery_margin_weight": None,
                 "optim.averaged_recovery_switch_step": None,
                 "optim.averaged_recovery_lr": None,
                 "train.label_smoothing_switch": None,

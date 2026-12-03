@@ -342,6 +342,8 @@ def main() -> None:
             previous_train.get("eval_every"), previous_train.get("eval_relative", False)
         ) != (cfg.train.eval_every, getattr(cfg.train, "eval_relative", False))):
             raise ValueError("Recovery weight averaging changed on resume")
+        if previous_train.get("averaged_recovery_margin_weight") != getattr(cfg.train, "averaged_recovery_margin_weight", None):
+            raise ValueError("Averaged recovery margin weight changed on resume")
         if previous_config.get("collector", {}).get("enabled", True) != cfg.collector.enabled:
             raise ValueError("Gradient collection changed on resume")
         if previous_train.get("label_smoothing_switch") != to_dict(getattr(cfg.train, "label_smoothing_switch", None)):
