@@ -54,7 +54,11 @@ def _normalized_system(weights, gram, damping):
 
 def block_compensation_solver(weights, gram):
     """Prepare a survivor-restricted inverse of the damped Gram for row slabs."""
-    matrix, inverse_diagonal, scale = _normalized_system(weights, gram, damping=.01)
+    return _compensation_solver(weights, _normalized_system(weights, gram, damping=.01))
+
+
+def _compensation_solver(weights, system):
+    matrix, inverse_diagonal, scale = system
     width = matrix.shape[-1]
 
     def solve(gradient, survivors):
@@ -69,7 +73,6 @@ def block_compensation_solver(weights, gram):
     return solve
 
 
-@torch.no_grad()
 def fit_block_survivors(weights, victims, survivors, gram, *, damping=0.01, max_iterations=16, row_chunk=256):
     """Return a fitted copy of 2-D weights for the supplied disjoint masks.
 
@@ -82,6 +85,18 @@ def fit_block_survivors(weights, victims, survivors, gram, *, damping=0.01, max_
     copied verbatim. Iterate over row slabs to share each Gram matrix across
     rows without allocating a row-specific square matrix.
     """
+    fitted, _ = _fit_block_survivors(weights, victims, survivors, gram, damping, max_iterations, row_chunk)
+    return fitted
+
+
+def fit_block_survivors_and_solver(weights, victims, survivors, gram):
+    """Fit survivors and prepare the projection solve from the same damped Gram."""
+    fitted, system = _fit_block_survivors(weights, victims, survivors, gram, .01, 16, 256)
+    return fitted, _compensation_solver(weights, system)
+
+
+@torch.no_grad()
+def _fit_block_survivors(weights, victims, survivors, gram, damping, max_iterations, row_chunk):
     if weights.ndim != 2 or not weights.is_floating_point() or weights.shape[1] == 0:
         raise ValueError("Expected floating-point weights with shape [rows, inputs]")
     if any(mask.shape != weights.shape or mask.dtype != torch.bool or mask.device != weights.device
@@ -97,7 +112,8 @@ def fit_block_survivors(weights, victims, survivors, gram, *, damping=0.01, max_
         raise ValueError("Damping, iteration limit and row chunk must be positive")
 
     width = gram.shape[-1]
-    matrix, inverse_diagonal, _ = _normalized_system(weights, gram, damping)
+    system = _normalized_system(weights, gram, damping)
+    matrix, inverse_diagonal, _ = system
     fitted = torch.empty_like(weights)
 
     with torch.autocast(weights.device.type, enabled=False):
@@ -111,4 +127,4 @@ def fit_block_survivors(weights, victims, survivors, gram, *, damping=0.01, max_
             updated = (weights[rows] + update).to(weights.dtype)
             fitted[rows] = torch.where(victims[rows], 0, torch.where(survivors[rows], updated, weights[rows]))
 
-    return fitted
+    return fitted, system

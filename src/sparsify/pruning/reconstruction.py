@@ -5,7 +5,7 @@ import torch
 from torch.nn.functional import pad
 
 from .adaptive import adaptive_masks
-from .block_reconstruction import block_compensation_solver, fit_block_survivors
+from .block_reconstruction import fit_block_survivors, fit_block_survivors_and_solver
 
 BLOCK = 64
 BLOCK_METHODS = ("block", "curvature")
@@ -504,12 +504,15 @@ def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit
                 columns = torch.arange(weights.shape[1], device=weights.device) // block_width
                 survivors &= touched_blocks[:, columns]
                 local_counts.append(torch.stack((touched_blocks.sum(), survivors.sum())))
-            fitted = fit_block_survivors(weights, victims, survivors, fit_data)
+            if project_compensation:
+                fitted, solve = fit_block_survivors_and_solver(weights, victims, survivors, fit_data)
+            else:
+                fitted = fit_block_survivors(weights, victims, survivors, fit_data)
+                solve = None
             if not torch.isfinite(fitted).all():
                 raise ValueError("Block reconstruction produced nonfinite survivor weights")
             if gradient is not None:
                 benefit = score.new_zeros(rows.shape, dtype=torch.float64).index_add_(0, inverse, score.double())
-                solve = block_compensation_solver(weights, fit_data) if project_compensation else None
                 limited, reverted, projected, unlimited, projected_count = _limit_block_compensation(
                     weights, fitted, survivors, gradient, rows, benefit, solve=solve,
                 )

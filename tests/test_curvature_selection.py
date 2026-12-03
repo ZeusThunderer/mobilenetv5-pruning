@@ -188,6 +188,17 @@ def test_signed_affordability_reports_the_full_and_half_frontiers(target, minimu
     assert stats["pos_min_half_spend"] == half
 
 
+def test_live_signed_probe_measures_larger_count_without_cutting_it():
+    scores = torch.tensor([.003, .001, .007, .005, .006, .002, .004])
+    stats = {}
+    selected = curvature_selection.ranked_signed_prefix(scores, scores, 5, .05, stats=stats,
+                                                         budget_window=(2, 0.), minimize_signed_spend=True,
+                                                         use_carried_slack=True)
+    assert set(selected.tolist()) == {0, 1, 3, 5, 6}
+    assert stats["pos_larger_target"] == 6
+    assert stats["pos_larger_minimum_spend"] == pytest.approx(.021)
+
+
 def test_signed_budget_carry_preserves_the_charged_prefix_and_improves_later_count():
     curvature = torch.tensor([1., 2., 4., 0.])
     nominal = 0.02
@@ -305,7 +316,9 @@ def test_current_activations_improve_the_survivor_fit_without_mutating_the_paren
     assert torch.equal(torch.random.get_rng_state(), rng) and not model[0]._forward_pre_hooks
 
 
-def test_curvature_compensation_limit_preserves_victims_and_helpful_fit():
+def test_curvature_compensation_limit_preserves_victims_and_helpful_fit(monkeypatch):
+    from sparsify.pruning import block_reconstruction
+
     weights = torch.ones(3, 2)
     gradient = torch.tensor([[.5, 2.], [.5, -2.], [.2, 1.]])
     layout = {"head": torch.ones(1, 2, 2)}
@@ -348,13 +361,31 @@ def test_curvature_compensation_limit_preserves_victims_and_helpful_fit():
         "compensation_projected_cost": float(limit_cost.sum()),
         "compensation_unlimited_cost": float(baseline_cost.sum()),
     }
+    calls = []
+    normalize = block_reconstruction._normalized_system
+
+    def tracked(*args, **kwargs):
+        calls.append(1)
+        return normalize(*args, **kwargs)
+
+    monkeypatch.setattr(block_reconstruction, "_normalized_system", tracked)
     inward, inward_mask, projected_stats, inward_cost = apply(limit_compensation=True, project_compensation=True)
+    assert len(calls) == 1
     assert torch.equal(inward_mask, mask)
     assert inward[1, 1] == baseline[1, 1]
     assert torch.all(inward_cost <= victim_benefit / 2)
     assert inward_cost[2].item() == pytest.approx(.1, abs=1e-6)
     assert projected_stats["compensation_projected_rows"] == 2
     assert projected_stats["compensation_reverted_rows"] == 0
+
+    def separate_fit_and_solver(weights, victims, survivors, gram):
+        return (block_reconstruction.fit_block_survivors(weights, victims, survivors, gram),
+                block_reconstruction.block_compensation_solver(weights, gram))
+
+    monkeypatch.setattr(reconstruction, "fit_block_survivors_and_solver", separate_fit_and_solver)
+    old_weights, old_mask, old_stats, old_cost = apply(limit_compensation=True, project_compensation=True)
+    assert torch.equal(inward, old_weights) and torch.equal(inward_mask, old_mask)
+    assert projected_stats == old_stats and torch.equal(inward_cost, old_cost)
 
 
 def test_curvature_compensation_projection_preserves_the_higher_energy_block():

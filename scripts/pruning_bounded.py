@@ -279,6 +279,10 @@ def cut_measurements(events, dose, *, cadence=CADENCE):
         half_minimums = [row.get("pos_min_half_spend") for row in events]
         if all(value is not None and 0 < value < math.inf for value in half_minimums):
             result["maximum_half_cut_minimum_spend"] = max(half_minimums)
+        larger = (6 * dose["target"] + 4) // 5
+        probes = [row.get("pos_larger_minimum_spend") for row in events[1:] if row.get("pos_larger_target") == larger]
+        if probes and len(probes) == cadence - 1 and all(type(value) in (float, int) and 0 < value < math.inf for value in probes):
+            result.update(observed_larger_target=larger, maximum_larger_cut_minimum_spend=max(probes))
     return result
 
 
@@ -592,6 +596,25 @@ def early_profile_proposal(steady, state, required):
                               "minimum_arm_rate": max(required, 1.02 * fastest)}
 
 
+def measured_larger_dose(steady, policy, requested, limit):
+    """Use live signed-cost probes to size a fresh, paired count trial."""
+    cadence, incumbent = policy.get("cut_cadence", CADENCE), policy["dose"]
+    if len(steady) < 2 or not policy.get("budget_carry"):
+        return None
+    target = (6 * incumbent["target"] + 4) // 5
+    if not requested <= target <= 830640 or limit is not None and target >= limit:
+        return None
+    budget = min(.05, incumbent["budget"] * (target / incumbent["target"]) ** 1.5)
+    margin = policy.get("signed_spend_margin", 0.)
+    for row in steady:
+        measured = row["deadline_policy"].get("measured") or {}
+        if ((measured.get("cuts"), measured.get("min_count"), measured.get("observed_larger_target"))
+                != (cadence, incumbent["target"], target)
+                or not 0 < measured.get("maximum_larger_cut_minimum_spend", math.inf) <= .95 * budget - margin):
+            return None
+    return {"target": target, "budget": budget, "risk_cap": incumbent["risk_cap"]}
+
+
 def pace_challenger(root, state, pace, failures, method="block", *, early_profile=False):
     """Propose a pace-sized trial, bracketed by this recipe's recent measured failures."""
     previous = state["deadline_policy"]
@@ -687,6 +710,12 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
     count = min(830640, max(requested, math.ceil(incumbent["target"] * 1.25)))
     limit = min((realized_limits(f)["target"] for f in failures if f["method"] == method
                  and f.get("cycle", 0) >= state["cycle"] - 6), default=None)
+    if minimum_spend and method == previous["active"] == "curvature":
+        measured = measured_larger_dose(steady, previous, requested, limit)
+        if measured is not None:
+            net = cadence * (measured["target"] - round(defrost_ratio * measured["target"]))
+            return measured, {"minimum_net": math.ceil(.98 * net), "minimum_arm_rate": pace["required"],
+                              "observed_capacity_growth": True, "reference_cycles": [row["cycle"] for row in steady]}
     if limit is not None and count >= limit:
         count = math.isqrt(incumbent["target"] * limit)
     if count < incumbent["target"] * 1.15:
@@ -6362,7 +6391,7 @@ def run_cycle(root, work, state, settings, compute):
                     pair_dir = directory / "pair" if legacy_block else directory
                     pair_dir.mkdir(exist_ok=True)
                     shared = prepare_pack(root, pair_dir, state["checkpoint"], dose, compute, time_left, **pack_options)
-                if promoting and (split_trial or carry_trial or defrost_trial):
+                if promoting and (split_trial or carry_trial or defrost_trial or trial.get("observed_capacity_growth")):
                     initial = read(Path(shared["pack"]).with_suffix(".json"))["initial_cut"]
                     if initial["pos_n"] != dose["target"]:
                         raise QualityStop("The pace trial could not fill its first signed-budget cut")

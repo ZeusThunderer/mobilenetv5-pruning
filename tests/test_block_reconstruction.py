@@ -4,6 +4,33 @@ import torch
 from sparsify.pruning import block_reconstruction
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_shared_block_system_preserves_fit_and_projection_bits(dtype, monkeypatch):
+    generator = torch.Generator().manual_seed(7)
+    weights = torch.randn(4, 7, generator=generator, dtype=dtype)
+    samples = torch.randn(2, 12, 4, generator=generator, dtype=dtype)
+    gram = samples.transpose(1, 2).bmm(samples)
+    victims = torch.tensor([[False, True, False, False, True, False, False]]).expand_as(weights)
+    survivors = ~victims
+    survivors[:, 3] = False
+    gradient = torch.randn(4, 7, generator=generator, dtype=torch.float64)
+    expected_fit = block_reconstruction.fit_block_survivors(weights, victims, survivors, gram)
+    expected_solve = block_reconstruction.block_compensation_solver(weights, gram)
+    calls = []
+    normalize = block_reconstruction._normalized_system
+
+    def tracked(*args, **kwargs):
+        calls.append(1)
+        return normalize(*args, **kwargs)
+
+    monkeypatch.setattr(block_reconstruction, "_normalized_system", tracked)
+    actual_fit, actual_solve = block_reconstruction.fit_block_survivors_and_solver(weights, victims, survivors, gram)
+    assert len(calls) == 1
+    for actual, expected in ((actual_fit, expected_fit),
+                             (actual_solve(gradient, survivors), expected_solve(gradient, survivors))):
+        assert torch.equal(actual.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))
+
+
 def test_block_fit_matches_exact_masked_solve_and_keeps_fixed_weights():
     generator = torch.Generator().manual_seed(7)
     weights = torch.randn(5, 7, generator=generator, dtype=torch.float64)

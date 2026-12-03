@@ -5033,6 +5033,29 @@ def test_minimum_spend_promotion_uses_complete_wall_intervals_and_respects_recen
     assert policy.pace_challenger(tmp_path, rows[-1], {**reported, "on_pace": False}, [], "curvature") is None
 
 
+def test_pace_growth_prefers_a_larger_count_measured_at_the_same_risk(policy, tmp_path, monkeypatch):
+    cadence, target = 31, 131000
+    dose = {"target": target, "budget": .05, "risk_cap": .000032}
+    cut = {"pos_n": target, "pos_sum": .023, "pos_min_target_spend": .020}
+    probe = {**cut, "pos_larger_target": 157200, "pos_larger_minimum_spend": .040}
+    measured = policy.cut_measurements([cut, *([probe] * 30)], dose, cadence=cadence)
+    assert measured["observed_larger_target"] == 157200 and measured["maximum_larger_cut_minimum_spend"] == .040
+    prior = {"bounded": True, "active": "curvature", "dose": dose, "comparison_complete": False, "cut_cadence": cadence,
+             "budget_carry": True, "defrost_ratio": .25, "recovery_profile": "early", "minimize_signed_spend": True,
+             "signed_spend_margin": .004, "measured": measured}
+    rows = [{"cycle": i, "accepted_at": (i - 380) * 2300, "wall_start": (i - 381) * 2300, "net_removed": 3045750,
+             "cycle_compute_seconds": 2300, "deadline_policy": dict(prior)} for i in (381, 382)]
+    monkeypatch.setattr(policy, "recent", lambda *a: rows)
+    pace = {"on_pace": False, "required": 4.9e6}
+    proposed, trial = policy.pace_challenger(tmp_path, rows[-1], pace, [], "curvature")
+    assert proposed == {**dose, "target": 157200}
+    assert trial["observed_capacity_growth"] and trial["reference_cycles"] == [381, 382]
+    assert trial["minimum_net"] == math.ceil(.98 * cadence * 117900)
+    rows[0]["deadline_policy"]["measured"] = {**measured, "maximum_larger_cut_minimum_spend": .045}
+    proposed, trial = policy.pace_challenger(tmp_path, rows[-1], pace, [], "curvature")
+    assert proposed["target"] == 163750 and "observed_capacity_growth" not in trial
+
+
 @pytest.mark.parametrize("latest_seconds", [1750, 1400])
 def test_repeated_recovery_delay_requests_earlier_lr_at_the_qualified_dose(policy, tmp_path, monkeypatch, latest_seconds):
     dose = {"target": 219884, "budget": .0169670606694572, "risk_cap": .0000256}

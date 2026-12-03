@@ -361,6 +361,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         carry = bounded_cut.get("budget_carry", False)
         repair_recent = bounded_cut.get("repair_recent_defrost", False)
         fields = ("pos_limit", "pos_available", "pos_target", "pos_min_target_spend", "pos_min_half_spend", "budget_pos",
+                  "pos_larger_target", "pos_larger_minimum_spend",
                   "collector_steps", "neg_n", "pos_carry_min_spend", "pos_carry_multiplier", "row_cut_fraction",
                   "row_cut_base_shortfall", "emphasize_signed_strength", "minimize_signed_spend", "signed_spend_margin",
                   "prefer_agreeing_panels", "maximize_agreeing_panels", "panel_agreement_selected", "panel_agreement_available",

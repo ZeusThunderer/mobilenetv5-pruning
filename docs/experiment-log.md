@@ -1069,6 +1069,15 @@ observations to leave the three-check window. Both the endpoint and any
 existing no-cut comparison are reused. The continuation has the original
 removal and rate floors and must pass all three quality checks.
 
+Each live signed-cost selection now also measures the minimum spend for a
+20% larger window on the same eligible weights. When two comparable
+accepted cycles show enough headroom at the same risk cap, the controller
+can size the next trial from those measured costs. A fresh opening at the
+larger count and the original matched quality checks are still required.
+Projection also reuses the normalized Gram matrix from the survivor fit.
+The fit, projected weights and signed survivor costs match the separate
+normalizations byte for byte in the CPU checks.
+
 New no-cut comparisons skip the pruning gradient collector. A previous
 fixed-mask checkpoint spent part of its save and restore on a 1.18 GB
 collector even though that branch had no cut or return hooks. The model,
