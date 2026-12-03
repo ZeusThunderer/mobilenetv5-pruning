@@ -463,6 +463,11 @@ matched the parent exactly. The pruning comparison reuses the original
 750-update lower-rate control prefix.
 [Same-mask optimizer screen](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_recovered_full_resolution_low_lr_screen.json)
 
+After a quality stop, the weekly launcher now checks for a completed
+acceptance at the next cycle before applying the previous stop reason.
+It uses the same checkpoint and holdout verifier as the campaign's
+normal resume. An invalid pending receipt raises an input error.
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero

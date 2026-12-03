@@ -8,7 +8,13 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from fast_pruning import compression, record, run_campaign, unattended_recovery_enabled
+from fast_pruning import (
+    compression,
+    pending_dynamic_acceptance,
+    record,
+    run_campaign,
+    unattended_recovery_enabled,
+)
 from pruning_campaign import ServiceStop, stop_campaign
 from pruning_compute import CHECKPOINT_GRACE_SECONDS, ComputeBudget
 from pruning_pilot import complete_checkpoint, holdout
@@ -828,6 +834,13 @@ def main():
         authorized = status == "quality_stop" and (
             requested_control_extension(root, stop, existing) or recoverable_quality_stop(root, stop.get("reason"), existing)
         )
+        if status == "quality_stop" and not authorized and isinstance(existing, dict) and type(existing.get("cycle")) is int:
+            work = root / f"cycle_{existing['cycle'] + 1:03d}"
+            try:
+                authorized = pending_dynamic_acceptance(work, existing) is not None
+            except (LookupError, OSError, TypeError, ValueError, RuntimeError, StopIteration) as error:
+                print(f"Cannot verify pending acceptance at {work}: {error}", flush=True)
+                return 21
         if (status == "quality_stop" and not authorized and config.get("bounded_pruning")
                 and config.get("mode") == args.mode == "moving"):
             authorized = request_post_stop_split(root, config, existing, stop.get("reason"), deadline)

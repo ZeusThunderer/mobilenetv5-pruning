@@ -183,7 +183,8 @@ def test_week_rejects_ambiguous_calendar_cutoff(tmp_path, monkeypatch):
     assert not (tmp_path / "compute.json").exists()
 
 
-@pytest.mark.parametrize("resume_only", [False, True, "requested_control_extension", "rejected_pair", "legacy_control", "deadline"])
+@pytest.mark.parametrize("resume_only", [False, True, "requested_control_extension", "rejected_pair", "legacy_control", "deadline",
+                                         "verified_pending_acceptance"])
 def test_week_resume_keeps_later_cursor_and_does_not_reapply_initial_rate_gate(
     tmp_path, monkeypatch, resume_only
 ):
@@ -256,6 +257,26 @@ def test_week_resume_keeps_later_cursor_and_does_not_reapply_initial_rate_gate(
         (work / "reanchor.json").write_text(json.dumps({
             "passed": False, "reference": "cut_paired", "cut_run": "cut", "step": 214000,
         }))
+    if resume_only == "verified_pending_acceptance":
+        (root / "settings.json").write_text('{"mode":"moving","bounded_pruning":true}')
+        (root / "status.json").write_text(json.dumps({
+            "state": "quality_stop", "reason": "Bounded pruning has no qualified branch",
+        }))
+        work = root / "cycle_007"
+        work.mkdir()
+        step = 212750
+        candidate = endpoint(root / "pending_run", step)
+        holdouts = [{"kind": "holdout", "step": tick, "loss": .62, "top1": .839}
+                    for tick in (step - 500, step - 250, step)]
+        (candidate.parents[1] / "metrics.jsonl").write_text("\n".join(json.dumps(row) for row in (
+            *holdouts, {"kind": "sparsity", "step": step, "compression": 2.4},
+        )))
+        pending_path = work / "accepted.json"
+        pending = {**cursor, "cycle": 7, "checkpoint": str(candidate), "previous_checkpoint": str(latest),
+                   "step": step, "compression": 2.4, "holdout": holdouts[-1],
+                   "recovery_horizon": {"checkpoint": str(candidate), "status": "paired_fixed_tail",
+                                        "recipe": {"max_loss": .69, "min_top1": .835}}}
+        pending_path.write_text(json.dumps(pending))
     monkeypatch.setattr(
         sys,
         "argv",
@@ -304,6 +325,11 @@ def test_week_resume_keeps_later_cursor_and_does_not_reapply_initial_rate_gate(
         assert week.main() == 20
         request_path.write_text(valid)
         (work / "control_extension.json").write_text('{"passed":false}')
+        assert week.main() == 20
+    if resume_only == "verified_pending_acceptance":
+        pending_path.write_text(json.dumps({**pending, "previous_checkpoint": str(initial)}))
+        assert week.main() == 21
+        pending_path.unlink()
         assert week.main() == 20
 
 
