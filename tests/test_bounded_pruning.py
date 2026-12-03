@@ -5720,6 +5720,74 @@ def test_saved_integrated_mask_uses_one_more_check_and_matches_the_original_cont
     assert result["cut_cadence"] == 15 and policy.read(work / "tail_pair.json")["passed"]
 
 
+@pytest.mark.parametrize("passed", [False, True])
+def test_wider_tail_preserves_the_saved_pair_and_requires_a_new_match(policy, tmp_path, monkeypatch, passed):
+    meter = importlib.import_module("pruning_compute")
+    now = time.time()
+    work = tmp_path / "cycle_383"
+    phase = work / policy.INTEGRATED_FEATURE_PHASE
+    phase.mkdir(parents=True)
+    step = 1016750
+    state = {"cycle": 382, "checkpoint": "accepted", "step": 1012750}
+    settings = {"max_loss": .69, "min_top1": .835}
+    original = f"fast_c383_deadline_{phase.name}"
+    candidate, control = [tmp_path / name / f"ckpt/step_{step:08d}" for name in (
+        f"{original}_tail_{step}", f"fast_c383_control_feature_extension_{step}",
+    )]
+    for checkpoint in (candidate, control):
+        checkpoint.mkdir(parents=True)
+        policy.record(checkpoint / "meta.json", {"step": step})
+    trial = {"source": "accepted", "end": step, "run": original, "learning_rate": 1e-5, "drop_rate": .2, "grad_clip": None,
+             "dose": {"target": 131000}, "cut_cadence": 31, "minimum_net": 2586857,
+             "wall_start": now - 1200, "candidate_seconds": 1982.}
+    policy.record(work / policy.INTEGRATED_FEATURE_EXTENSION, trial)
+    policy.record(work / policy.INTEGRATED_FEATURE_EXTENSION_RESULT,
+                  {"source": "accepted", "reason": "Saved feature recovery missed matched holdout"})
+    pair = {"source": "accepted", "checkpoint": str(candidate), "control": str(control), "passed": False,
+            "window": [{"step": point, "ce_gap": .014, "top1_gap": -.004} for point in (step - 500, step - 250, step)]}
+    receipt = work / f"{candidate.parents[1].name}_pair.json"
+    policy.record(receipt, {**pair, "source": "bad"})
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda run, at: run / f"ckpt/step_{at:08d}")
+    monkeypatch.setattr(policy, "acceptable", lambda *a: True)
+    assert policy.wider_feature_tail_plan(tmp_path, work, state, settings, now + 20000, now=now) is None
+    policy.record(receipt, pair)
+    request = policy.wider_feature_tail_plan(tmp_path, work, state, settings, now + 20000, now=now)
+    assert request["candidate"] == str(candidate) and request["control"] == str(control)
+    policy.record(phase / "arm.json", {"recovery": {}})
+    end = request["end"]
+    final = tmp_path / "candidate_wider" / f"ckpt/step_{end:08d}"
+    final.mkdir(parents=True)
+    policy.record(final / "meta.json", {"step": end})
+
+    def continue_trial(root, state, recipe, compute, trial, until, minimum, left):
+        assert trial["checkpoint"] == str(candidate) and until - step == 750 and minimum == 2586857
+        assert recipe["fixed_recovery_average_start"] == step and recipe["averaged_fixed_tail_blocks"] == 8
+        return {"checkpoint": str(final), "run": "candidate_wider", "net": 2639650}
+
+    def train_control(name, root, source, selection, start, steps, *, lr, before_launch, training_options):
+        assert (source, selection, start, steps, lr) == (control, None, step, 750, 1e-5)
+        assert training_options["fixed_recovery_average_start"] == step and training_options["averaged_fixed_tail_blocks"] == 8
+        return root / name / f"ckpt/step_{end:08d}"
+
+    monkeypatch.setattr(policy, "continue_saved_split", continue_trial)
+    monkeypatch.setattr(policy, "train", train_control)
+    monkeypatch.setattr(policy, "same_checkpoint_masks", lambda *a: True)
+    monkeypatch.setattr(policy, "observed_feature_recovery", lambda run, at, blocks, steps: at == step and blocks == 8)
+    monkeypatch.setattr(policy, "holdout", lambda *a: {})
+    monkeypatch.setattr(policy, "matched_window", lambda *a: (passed, []))
+
+    def publish(*args):
+        assert passed and args[-3]["checkpoint"] == str(final) and args[-2] == "wider_feature_tail"
+        return "published"
+
+    monkeypatch.setattr(policy, "publish_saved_wide", publish)
+    with meter.ComputeBudget(tmp_path / "meter.json", 25000, deadline=now+20000) as compute:
+        result = policy.run_wider_feature_tail(tmp_path, work, state, settings, compute, None, request)
+    assert result == ("published" if passed else None)
+    if not passed:
+        assert policy.wider_feature_tail_plan(tmp_path, work, state, settings, now + 20000, now=now) is None
+
+
 def test_margin_uses_unused_frozen_routine_without_replacing_its_plan(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_383"

@@ -272,6 +272,9 @@ INTEGRATED_FEATURE_CAPACITY_RESULT = "bounded_integrated_feature_capacity_result
 INTEGRATED_FEATURE_CAPACITY_PHASE = "bounded_integrated_feature_capacity_curvature"
 INTEGRATED_FEATURE_EXTENSION = "bounded_integrated_feature_extension.json"
 INTEGRATED_FEATURE_EXTENSION_RESULT = "bounded_integrated_feature_extension_result.json"
+WIDER_FEATURE_TAIL_PLAN = "bounded_wider_feature_tail.json"
+WIDER_FEATURE_TAIL_RESULT = "bounded_wider_feature_tail_result.json"
+WIDER_FEATURE_TAIL_SECONDS = 2100
 MARGIN_STARTUP_PLAN = "bounded_margin_startup.json"
 MARGIN_SAVED_RESULT = "bounded_margin_saved_result.json"
 LONG_WINDOW_RATE_OR_PAIR_MISS = "Saved longer-window recovery failed the rate or matched holdout gate"
@@ -7238,6 +7241,106 @@ def run_integrated_feature_extension(root, work, state, settings, compute, cycle
                               "integrated_feature_extension", candidate["net"] * 3600 / elapsed)
 
 
+def wider_feature_tail_plan(root, work, state, settings, deadline, *, now=None):
+    """Use both complete saved branches when the fast two-block tail leaves a matched quality gap."""
+    now = time.time() if now is None else now
+    path = work / WIDER_FEATURE_TAIL_PLAN
+    if (deadline is None or deadline - now < CHECKPOINT_GRACE_SECONDS + (25 if path.is_file() else WIDER_FEATURE_TAIL_SECONDS)
+            or any((work / name).is_file() for name in ("accepted.json", WIDER_FEATURE_TAIL_RESULT))):
+        return None
+    extension, failure = (work / name for name in (INTEGRATED_FEATURE_EXTENSION, INTEGRATED_FEATURE_EXTENSION_RESULT))
+    if not extension.is_file() or not failure.is_file():
+        return None
+    trial, miss = read(extension), read(failure)
+    source, step = state["checkpoint"], trial["end"]
+    if (trial["source"] != source or miss != {"source": source, "reason": "Saved feature recovery missed matched holdout"}):
+        return None
+    name = f"{trial['run']}_tail_{step}"
+    receipt = work / f"{name}_pair.json"
+    if not receipt.is_file():
+        return None
+    pair = read(receipt)
+    if pair.get("source") != source or pair.get("passed") is not False:
+        return None
+    window = pair.get("window", ())
+    if ([row.get("step") for row in window] != [step - 500, step - 250, step]
+            or not any(.005 < row["ce_gap"] <= .021 for row in window)
+            or not all(-.008 <= row["top1_gap"] and row["ce_gap"] <= .021 for row in window)):
+        return None
+    candidate, control = Path(pair["checkpoint"]), Path(pair["control"])
+    control_run = f"fast_c{state['cycle'] + 1:03d}_control_feature_extension_{step}"
+    if (candidate != complete_checkpoint(root / name, step).resolve()
+            or control != complete_checkpoint(root / control_run, step).resolve()
+            or not acceptable(candidate.parents[1], step, settings["max_loss"], settings["min_top1"])):
+        return None
+    return {"source": source, "candidate": str(candidate), "control": str(control), "step": step,
+            "end": step + 3 * RECOVERY_INTERVAL, "last_blocks": 8, "learning_rate": trial["learning_rate"],
+            "drop_rate": trial["drop_rate"], "grad_clip": trial["grad_clip"], "dose": trial["dose"],
+            "cut_cadence": trial["cut_cadence"], "minimum_net": trial["minimum_net"],
+            "candidate_seconds": (candidate / "meta.json").stat().st_mtime - trial["wall_start"] + trial["candidate_seconds"]}
+
+
+def run_wider_feature_tail(root, work, state, settings, compute, cycle_clock, request):
+    path = work / WIDER_FEATURE_TAIL_PLAN
+    if not path.is_file():
+        record(path, {**request, "clock": meter_stamp(compute, compute.checkpoint()), "wall_start": time.time()})
+    frozen = read(path)
+    if any(frozen.get(key) != value for key, value in request.items()):
+        raise ValueError("The wider feature tail differs from its saved checkpoints or schedule")
+
+    def time_left():
+        remaining = compute.checkpoint()
+        available = min(WIDER_FEATURE_TAIL_SECONDS - charged_since(compute, frozen["clock"], remaining),
+                        remaining - CHECKPOINT_GRACE_SECONDS)
+        if available <= 20:
+            raise TrialTimeLimit("Wider feature recovery reached its comparison allowance")
+        return available
+
+    step, end = request["step"], request["end"]
+    recipe = {**settings, "bounded_train_img_size": 224, "bounded_label_smoothing": 0., "bounded_drop_rate": request["drop_rate"],
+              "fixed_tail_lr": request["learning_rate"], "skip_fixed_mask_collection": True,
+              "averaged_fixed_tail_blocks": request["last_blocks"], "recovery_weight_average_every": RECOVERY_INTERVAL,
+              "fixed_recovery_average_start": step}
+    for key in ("recovery_full_resolution_offset", "recovery_smoothing_switch", "bounded_grad_clip"):
+        recipe.pop(key, None)
+    if request["grad_clip"] is not None:
+        recipe["bounded_grad_clip"] = request["grad_clip"]
+    original = read(work / INTEGRATED_FEATURE_PHASE / "arm.json")
+    candidate, control = (Path(request[key]) for key in ("candidate", "control"))
+    try:
+        chosen = continue_saved_split(root, state, recipe, compute,
+                                     {**original, "checkpoint": str(candidate), "step": step, "run": candidate.parents[1].name},
+                                     end, request["minimum_net"], time_left)
+        candidate_seconds = (Path(chosen["checkpoint"]) / "meta.json").stat().st_mtime - frozen["wall_start"] + request["candidate_seconds"]
+        options = {"eval_relative": True, "skip_fixed_mask_collection": True, "label_smoothing": 0., "train_img_size": 224,
+                   "model_drop_rate": request["drop_rate"], "recovery_weight_average_every": RECOVERY_INTERVAL,
+                   "fixed_recovery_average_start": step, "averaged_fixed_tail_blocks": request["last_blocks"], "timeout": time_left}
+        if request["grad_clip"] is not None:
+            options["grad_clip"] = request["grad_clip"]
+        reference = train(f"{control.parents[1].name}_tail_{end}", root, control, None, step, end - step, lr=request["learning_rate"],
+                          before_launch=lambda: check_launch(root, compute, 0), training_options=options)
+        chosen_run, reference_run = Path(chosen["checkpoint"]).parents[1], reference.parents[1]
+        steps = list(range(end - 2 * RECOVERY_INTERVAL, end + 1, RECOVERY_INTERVAL))
+        if (not same_checkpoint_masks(control, reference)
+                or not all(observed_feature_recovery(run, step, request["last_blocks"], steps) for run in (chosen_run, reference_run))):
+            raise QualityStop("Wider feature recovery changed its control mask or matched scope")
+        passed, window = matched_window(holdout(chosen_run), holdout(reference_run), end)
+        record(work / f"{chosen['run']}_pair.json", {"source": state["checkpoint"], "checkpoint": chosen["checkpoint"],
+                                                     "control": str(reference), "passed": passed, "window": window})
+        if not passed:
+            raise QualityStop("Wider feature recovery missed matched holdout")
+    except (RuntimeError, subprocess.CalledProcessError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+            raise
+        if (isinstance(exc, RuntimeError) and not isinstance(exc, (TrialTimeLimit, QualityStop, TrainingInputsError))
+                and "safety stop recorded" not in str(exc)):
+            raise
+        record(work / WIDER_FEATURE_TAIL_RESULT, {"source": state["checkpoint"], "reason": str(exc)})
+        return None
+    return publish_saved_wide(root, work, state, recipe, compute, cycle_clock, request, chosen,
+                              "wider_feature_tail", chosen["net"] * 3600 / candidate_seconds)
+
+
 def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, request, *, averaging=False,
                              saved_average=False):
     averaged_tail = request.get("averaged_window_tail", False)
@@ -7899,6 +8002,11 @@ def run_cycle(root, work, state, settings, compute):
     clock = work / "bounded_clock.json"
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
+    wider_tail = wider_feature_tail_plan(root, work, state, settings, compute.deadline)
+    if wider_tail is not None:
+        recovered_tail = run_wider_feature_tail(root, work, state, settings, compute, clock, wider_tail)
+        if recovered_tail is not None:
+            return recovered_tail
     capacity = integrated_feature_capacity_plan(root, work, state, settings, compute.deadline)
     if capacity is not None:
         recovered_capacity = run_integrated_feature_comparison(root, work, state, settings, compute, clock, capacity)

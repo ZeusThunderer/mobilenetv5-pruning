@@ -27,6 +27,13 @@ the 3.614M projection alone corresponds to 5.93M removals/hour, below the deadli
 rate even before a control. The realized cut count and quality at the higher
 count remain to be tested.
 
+If the 31-cut candidate meets the absolute gate and misses its matched control
+by a bounded CE gap, the controller can use both saved endpoints for one new
+750-update comparison. The last eight backbone blocks, multiscale aggregation
+and classifier can update in both branches. Each branch retains its exact mask.
+The three new holdouts must pass the original absolute and matched limits before
+the existing net removals can advance the accepted checkpoint.
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero
