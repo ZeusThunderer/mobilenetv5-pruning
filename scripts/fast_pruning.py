@@ -411,6 +411,12 @@ def record_window_trial(root: Path, plan: dict, run: Path) -> None:
         record(path, result)
 
 
+def reported_recovery_outcome(recipe: dict, outcome: dict, start: int, step: int) -> dict:
+    if any(key in recipe for key in ("recovery_ceiling_updates", "moving_recovery_average_offset")):
+        return {**outcome, "offset": step - start - 2000}
+    return outcome
+
+
 def recovery_summary(plan: dict, run: Path, step: int, reason: str) -> dict:
     summary = {**plan, "status": reason, "run": run.name, "step": step, "steps": 0, "censored": False}
     checkpoint = run / "ckpt" / f"step_{step:08d}"
@@ -420,9 +426,7 @@ def recovery_summary(plan: dict, run: Path, step: int, reason: str) -> dict:
         if reason.endswith("safety_stop"):
             summary.update(steps=max(0, step - plan["step"] - 2000), status="safety_stop")
         else:
-            outcome = terminal_recovery(run, step)
-            if any(key in plan["recipe"] for key in ("recovery_ceiling_updates", "moving_recovery_average_offset")):
-                outcome = {**outcome, "offset": step - plan["step"] - 2000}
+            outcome = reported_recovery_outcome(plan["recipe"], terminal_recovery(run, step), plan["step"], step)
             summary.update(status=outcome["status"], steps=max(0, outcome["offset"]),
                            censored=outcome["censored"], outcome=outcome)
     elif run.name.endswith("_ext"):
@@ -442,6 +446,14 @@ def recovery_time(plan: dict) -> int:
     return extra_intervals * RECOVERY_INTERVAL_SECONDS
 
 
+def matches_reported_recovery(horizon: dict, run: Path, step: int) -> bool:
+    outcome = terminal_recovery(run, step)
+    if outcome == horizon["outcome"]:
+        return True
+    anchor = Path(horizon.get("source") or "").name.removeprefix("step_")
+    return anchor.isdecimal() and reported_recovery_outcome(horizon["recipe"], outcome, int(anchor), step) == horizon["outcome"]
+
+
 def pending_dynamic_acceptance(work: Path, state: dict) -> dict | None:
     """Finish publishing a dynamic acceptance saved just before a launcher died."""
     path = work / "accepted.json"
@@ -459,7 +471,7 @@ def pending_dynamic_acceptance(work: Path, state: dict) -> dict | None:
         or complete_checkpoint(run, step) != chosen or horizon["checkpoint"] != str(chosen)
         or holdout(run)[step] != pending["holdout"] or compression(run, step) != pending["compression"]
         or not acceptable(run, step, horizon["recipe"]["max_loss"], horizon["recipe"]["min_top1"])
-        or (horizon["status"] == "passed" and terminal_recovery(run, step) != horizon["outcome"])
+        or (horizon["status"] == "passed" and not matches_reported_recovery(horizon, run, step))
     ):
         raise RuntimeError(f"Pending acceptance differs from its checkpoint or current parent at {path}")
     return pending

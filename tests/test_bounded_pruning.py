@@ -3794,6 +3794,38 @@ def test_saved_average_control_bounds_all_confirmation_steps(policy, tmp_path, m
         fast.recover_in_process("test", tmp_path, parent, start, {**settings, "paired_holdout": None}, .05, horizon)
 
 
+def test_pending_acceptance_replays_the_reported_offset_from_the_training_anchor(policy, tmp_path, monkeypatch):
+    fast = importlib.import_module("fast_pruning")
+    anchor, end = 1021250, 1023000
+    source = tmp_path / "anchor" / "ckpt" / f"step_{anchor:08d}"
+    previous = tmp_path / "previous" / "ckpt" / "step_01012750"
+    run = tmp_path / "candidate"
+    candidate = run / "ckpt" / f"step_{end:08d}"
+    candidate.mkdir(parents=True)
+    terminal = {"status": "passed", "offset": 1000, "censored": False}
+    score = {"step": end, "kind": "holdout", "loss": .625, "top1": .839}
+    monkeypatch.setattr(fast, "complete_checkpoint", lambda path, step: candidate)
+    monkeypatch.setattr(fast, "holdout", lambda path: {end: score})
+    monkeypatch.setattr(fast, "compression", lambda path, step: 2.4)
+    monkeypatch.setattr(fast, "acceptable", lambda *args: True)
+    monkeypatch.setattr(fast, "terminal_recovery", lambda path, step: terminal)
+    recipe = {"max_loss": .69, "min_top1": .835, "recovery_profile": "low", "recovery_ceiling_updates": 1750}
+    horizon = fast.recovery_summary({"source": str(source), "step": anchor, "recipe": recipe}, run, end, "base_accepted")
+    assert horizon["outcome"]["offset"] == -250
+    work = tmp_path / "cycle_383"
+    work.mkdir()
+    state = {"initial": "initial", "cycle": 382, "step": 1012750, "checkpoint": str(previous)}
+    pending = {"initial": "initial", "cycle": 383, "step": end, "previous_checkpoint": str(previous),
+               "checkpoint": str(candidate), "holdout": score, "compression": 2.4, "recovery_horizon": horizon}
+    policy.record(work / "accepted.json", pending)
+    assert fast.pending_dynamic_acceptance(work, state) == pending
+
+    horizon["outcome"]["offset"] += 250
+    policy.record(work / "accepted.json", pending)
+    with pytest.raises(RuntimeError, match="Pending acceptance differs"):
+        fast.pending_dynamic_acceptance(work, state)
+
+
 def test_saved_split_count_miss_requires_actual_pace_and_all_three_quality_checks(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"
