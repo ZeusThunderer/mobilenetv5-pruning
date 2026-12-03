@@ -5523,6 +5523,59 @@ def test_integrated_feature_comparison_matches_the_training_switch_and_scope(pol
         policy.qualify(tmp_path, work, state, settings, None, {**arm, "checkpoint": "changed"}, None, existing_only=True)
 
 
+def test_qualified_wide_feature_mask_takes_priority_from_its_accepted_endpoint(policy, tmp_path):
+    prior, work = tmp_path / "cycle_383", tmp_path / "cycle_384"
+    prior.mkdir()
+    work.mkdir()
+    step = 1016750
+    name = f"fast_c383_deadline_{policy.INTEGRATED_FEATURE_PHASE}_tail_{step}"
+    state = {"cycle": 383, "checkpoint": "accepted-wide", "step": step, "previous_checkpoint": "parent",
+             "live_weights": 120685745, "deadline_policy": {"integrated_feature_extension": {"run": name}}}
+    settings = {"prunable_weights": 295889472}
+    dose = {"target": 131000, "budget": .05, "risk_cap": .000032}
+    prior_plan = {"source": "parent", "dose": dose, "cut_cadence": 31, "defrost_ratio": .35, "last_blocks": 2,
+                  "reference_train_images_per_second": 472., "averaged_recovery_lr": 1e-5, "curvature": {}}
+    policy.record(prior / policy.INTEGRATED_FEATURE_PLAN, prior_plan)
+    window = [{"step": earlier, "passed": True} for earlier in range(step - 500, step + 1, 250)]
+    wrong = {"source": "parent", "checkpoint": "other", "passed": True, "window": window}
+    receipt = prior / f"{name}_pair.json"
+    now = time.time()
+    def plan(at):
+        return policy.integrated_feature_plan(tmp_path, work, state, settings, now + 54000, now=at, qualified_only=True)
+
+    policy.record(receipt, wrong)
+    assert plan(now) is None
+    policy.record(receipt, {**wrong, "checkpoint": state["checkpoint"]})
+    request = plan(now)
+    assert request["late_feature_final_check"] is True and request["source"] == state["checkpoint"]
+    assert request["minimum_net"] == 2586857 and request["dose"] == dose and request["frozen_pack"] is None
+    policy.record(work / policy.INTEGRATED_FEATURE_PLAN, request)
+    assert plan(now + 100) == request
+
+
+def test_integrated_final_check_extends_only_a_bounded_late_feature_launch(policy, tmp_path, monkeypatch):
+    fast = importlib.import_module("fast_pruning")
+    start = 1016750
+    parent = tmp_path / f"step_{start:08d}"
+    settings = {"max_loss": .69, "min_top1": .835, "training_lr": 1.5e-5, "extension_lr": 7.5e-6,
+                "recovery_profile": "early", "cut_cadence": 31, "bounded_cut": {"method": "curvature"},
+                "bounded_budget_per_cut": .05, "adaptive_cut_target": 131000, "negative_budget": .0175,
+                "averaged_fixed_tail_blocks": 2, "recovery_weight_average_every": 250}
+    horizon = {"recipe": {"grace_policy": "late_feature_top1_v1"}, "planned_steps": 1250}
+
+    def train(name, root, source, selection, step, steps, *, lr, moving_budget, before_launch, training_options):
+        assert steps == 4000 and moving_budget == .05
+        gate = training_options["gate"]
+        assert gate.grace_max_steps == 2000 and gate.min_top1 == .835 and gate.max_loss == .69
+        return tmp_path / f"step_{step + steps:08d}"
+
+    monkeypatch.setattr(fast, "train", train)
+    monkeypatch.setattr(fast, "terminal_recovery", lambda *a: {"status": "ceiling"})
+    assert fast.recover_in_process("test", tmp_path, parent, start, settings, .3875, horizon)[1] == start + 4000
+    with pytest.raises(ValueError, match="requires an integrated bounded cut"):
+        fast.recover_in_process("test", tmp_path, parent, start, {**settings, "averaged_fixed_tail_blocks": None}, .3875, horizon)
+
+
 def test_integrated_feature_winner_keeps_its_tested_return_ratio(policy, tmp_path, monkeypatch):
     meter = importlib.import_module("pruning_compute")
     now = time.time()

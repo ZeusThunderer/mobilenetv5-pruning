@@ -316,7 +316,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
     if "averaged_recovery_lr" in settings:
         identity["averaged_recovery_lr"] = settings["averaged_recovery_lr"]
     for key in ("averaged_recovery_margin_weight", "averaged_recovery_rank_temperature", "averaged_recovery_rank_from_start",
-                "averaged_fixed_tail_blocks"):
+                "averaged_fixed_tail_blocks", "late_feature_final_check"):
         if key in settings:
             identity[key] = settings[key]
     if "recovery_ceiling_updates" in settings:
@@ -340,6 +340,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                 or result.get("averaged_recovery_rank_temperature") != settings.get("averaged_recovery_rank_temperature")
                 or result.get("averaged_recovery_rank_from_start", False) != settings.get("averaged_recovery_rank_from_start", False)
                 or result.get("averaged_fixed_tail_blocks") != settings.get("averaged_fixed_tail_blocks")
+                or result.get("late_feature_final_check", False) != settings.get("late_feature_final_check", False)
                 or any(result.get(k) != v for k, v in identity.items())):
             raise ValueError("Saved deadline arm differs from frozen inputs")
         return result

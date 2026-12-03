@@ -1,5 +1,21 @@
 # Experiment log
 
+## 2026-12-03 — Keep a viable wide mask until its final holdout
+
+Cycle 383 removed 131,000 weights at each of 31 scheduled cuts and restored 45,850
+each time. The 2,639,650 net removals remained provisional at the training ceiling.
+The last three holdouts were 83.42%, 83.56% and 83.58%. One additional 250-update
+interval on the fixed mask gave 83.52% and 0.63416 CE. The new three-check window
+passed the absolute gate. The same-parent no-cut comparison was still running when
+this result was recorded.
+
+After a matched acceptance, the controller tries that wide recipe from the new parent
+before spending compute on incumbent retries. At the old ceiling it runs one additional
+interval in the same process only when both recent top-1 values already pass, the
+oldest misses by at most 0.10 percentage point, and the loss checks pass. The three
+absolute and three matched checks still determine acceptance. Existing frozen trials
+retain their original ceiling and replay behavior.
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero

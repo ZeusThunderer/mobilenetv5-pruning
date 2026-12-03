@@ -40,8 +40,10 @@ from pruning_compute import (
 from pruning_pilot import complete_checkpoint, holdout, recovered
 
 from sparsify.train.recovery import (
+    LATE_FEATURE_GRACE_LIMIT,
     RECOVERY_DECISION,
     RECOVERY_GRACE_AVERAGED,
+    RECOVERY_GRACE_LATE_FEATURE,
     RECOVERY_GRACE_LIMIT,
     RECOVERY_GRACE_V1,
     RECOVERY_INTERVAL,
@@ -278,6 +280,8 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
         grace = RECOVERY_GRACE_V1
         if values.get("recovery_weight_average_every") and (saved is None or saved["recipe"].get("grace_policy") != RECOVERY_GRACE_V1):
             grace = RECOVERY_GRACE_AVERAGED
+        if values.get("late_feature_final_check"):
+            grace = RECOVERY_GRACE_LATE_FEATURE
         recipe.update(recovery_profile=values["recovery_profile"], cut_cadence=values.get("cut_cadence", 4),
                       grace_policy=grace)
     if "defrost_ratio" in values:
@@ -627,12 +631,20 @@ def recover_in_process(
     minimum = 1750
     if prefix is None and values.get("bounded_cut") and cadence in BOUNDED_SCHEDULE:
         minimum = bounded_recovery_minimum(cadence)
+    grace_policy = horizon.get("recipe", {}).get("grace_policy", RECOVERY_GRACE_V1)
+    grace_limit = RECOVERY_GRACE_LIMIT
+    if grace_policy == RECOVERY_GRACE_LATE_FEATURE:
+        if (ceiling is not None or prefix is not None or not values.get("bounded_cut")
+                or values.get("averaged_fixed_tail_blocks") is None
+                or values.get("recovery_weight_average_every") != RECOVERY_INTERVAL):
+            raise ValueError("The final feature holdout requires an integrated bounded cut and averaged recovery")
+        grace_limit = LATE_FEATURE_GRACE_LIMIT
     gate = RecoveryGate(
         minimum, values["max_loss"], values["min_top1"], horizon["planned_steps"], trend_offset=2000,
-        grace_policy=horizon.get("recipe", {}).get("grace_policy", RECOVERY_GRACE_V1), grace_max_steps=RECOVERY_GRACE_LIMIT,
+        grace_policy=grace_policy, grace_max_steps=grace_limit,
     )
     if ceiling is None:
-        ceiling = 2000 + RECOVERY_GRACE_LIMIT
+        ceiling = 2000 + grace_limit
     else:
         if type(ceiling) is not int or not 2000 <= ceiling <= 2000 + RECOVERY_GRACE_LIMIT or ceiling % RECOVERY_INTERVAL:
             raise ValueError("Fixed-control coverage must end at a scheduled recovery evaluation")

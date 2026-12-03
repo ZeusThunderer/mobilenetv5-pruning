@@ -156,12 +156,43 @@ def test_averaged_grace_stops_when_raw_quality_is_outside_the_recovery_band(loss
     assert gate.decision(rows, start, start + 1000, 250)["status"] != "continue"
 
 
+def test_late_feature_ceiling_keeps_the_passing_end_of_the_c383_window():
+    start = 1012750
+    step = 1016500
+    rows = holdout([.639, .638, .637, .635469, .633736, .633672],
+                   [.834, .834, .8341, .8342, .8356, .8358], start=step - 1250)
+    gate = RecoveryGate(2500, .69, .835, 1250, trend_offset=2000,
+                        grace_policy="late_feature_top1_v1", grace_max_steps=2000)
+    legacy = RecoveryGate(2500, .69, .835, 1250, trend_offset=2000,
+                          grace_policy=RECOVERY_GRACE_AVERAGED, grace_max_steps=1750)
+    assert gate.decision(rows, start, step - 250, 250)["status"] == legacy.decision(rows, start, step - 250, 250)["status"]
+    assert legacy.decision(rows, start, step, 250)["status"] == "ceiling"
+    assert gate.decision(rows, start, step, 250)["status"] == "continue"
+    assert not gate.passes(rows, start, step, 250)
+    rows[step + 250] = {"loss": .634164, "top1": .8352}
+    assert gate.decision(rows, start, step + 250, 250)["status"] == "passed"
+    rows[step + 250]["top1"] = .8349
+    assert gate.decision(rows, start, step + 250, 250)["status"] != "continue"
+
+
+@pytest.mark.parametrize("loss,top1s", [(.701, [.8342, .8356, .8358]),
+                                         (.632, [.8339, .8356, .8358]),
+                                         (.632, [.8342, .8349, .8358])])
+def test_late_feature_ceiling_stops_when_one_step_cannot_repair_the_top1_window(loss, top1s):
+    rows = holdout([.638, .637, .635469, .633736, loss], [.834, .8341, *top1s], start=1015500)
+    gate = RecoveryGate(2500, .69, .835, 1250, trend_offset=2000,
+                        grace_policy="late_feature_top1_v1", grace_max_steps=2000)
+    assert gate.decision(rows, 1012750, 1016500, 250)["status"] != "continue"
+
+
 @pytest.mark.parametrize("settings", [
     {"grace_policy": "unknown", "grace_max_steps": 1750},
     {"grace_policy": POLICY},
     {"grace_max_steps": 1750},
     {"grace_policy": POLICY, "grace_max_steps": 1000},
     {"grace_policy": POLICY, "grace_max_steps": 2000},
+    {"grace_policy": "late_feature_top1_v1", "grace_max_steps": 2000},
+    {"grace_policy": "late_feature_top1_v1", "grace_max_steps": 1750, "trend_offset": 2000},
     {"trend_offset": 1234},
 ])
 def test_recovery_rejects_invalid_policy_and_step_limits(settings):

@@ -64,6 +64,7 @@ from sparsify.train.recovery import (
     RECOVERY_INTERVAL,
     RECOVERY_LOOKAHEAD,
     averaged_top1_in_grace_band,
+    late_feature_window_one_check_away,
     recovery_window_passes,
 )
 
@@ -6851,7 +6852,33 @@ def run_fixed_feature_tail(root, work, state, settings, compute, cycle_clock, re
     return publish_saved_wide(root, work, state, recipe, compute, cycle_clock, request, candidate, "fixed_feature_recovery", rate)
 
 
-def integrated_feature_plan(root, work, state, settings, deadline, *, now=None):
+def qualified_integrated_feature_history(root, state):
+    policy = state.get("deadline_policy", {})
+    for label in ("integrated_feature_extension", "integrated_feature_recovery", "post_stop_split"):
+        evidence = policy.get(label, {})
+        run = evidence.get("run")
+        if not run:
+            continue
+        prefix = f"fast_c{state['cycle']:03d}_deadline_{INTEGRATED_FEATURE_PHASE}"
+        if run != prefix and (not run.startswith(f"{prefix}_tail_") or run != f"{prefix}_tail_{state['step']}"):
+            continue
+        reference = root / f"cycle_{state['cycle']:03d}"
+        receipt, plan = reference / f"{run}_pair.json", reference / INTEGRATED_FEATURE_PLAN
+        if not receipt.is_file() or not plan.is_file():
+            continue
+        pair, earlier = read(receipt), read(plan)
+        steps = list(range(state["step"] - 2 * RECOVERY_INTERVAL, state["step"] + 1, RECOVERY_INTERVAL))
+        if (pair.get("passed") is True and pair.get("source") == earlier.get("source") == state.get("previous_checkpoint")
+                and pair.get("checkpoint") == state["checkpoint"]
+                and [row.get("step") for row in pair.get("window", ())] == steps
+                and all(row.get("passed") is True for row in pair["window"])
+                and (earlier.get("cut_cadence"), earlier.get("last_blocks"), earlier.get("defrost_ratio"))
+                == (AVERAGED_WINDOW_CADENCE, 2, DEFROST)):
+            return earlier
+    return None
+
+
+def integrated_feature_plan(root, work, state, settings, deadline, *, now=None, qualified_only=False):
     """Use the verified fast tail inside the trainer, without a second checkpoint restore."""
     now = time.time() if now is None else now
     phase = work / INTEGRATED_FEATURE_PLAN
@@ -6859,6 +6886,24 @@ def integrated_feature_plan(root, work, state, settings, deadline, *, now=None):
             or any((work / name).is_file() for name in ("accepted.json", INTEGRATED_FEATURE_RESULT))):
         return None
     source = state["checkpoint"]
+    saved = read(phase) if phase.is_file() else None
+    qualified = qualified_integrated_feature_history(root, state)
+    replay_qualified = saved.get("late_feature_final_check") if saved is not None else qualified is not None
+    if replay_qualified:
+        if qualified is None:
+            return None
+        nominal = qualified["cut_cadence"] * (qualified["dose"]["target"] - round(DEFROST * qualified["dose"]["target"]))
+        needed = state["live_weights"] - settings["prunable_weights"] // 20
+        if needed <= 0:
+            return None
+        minimum_rate = saved["minimum_rate"] if saved else .75 * needed * 3600 / (deadline - now)
+        return {key: qualified[key] for key in ("dose", "cut_cadence", "defrost_ratio", "last_blocks", "averaged_recovery_lr",
+                                                "reference_train_images_per_second", "curvature")} | {
+            "source": source, "minimum_net": math.ceil(.98 * nominal), "minimum_rate": minimum_rate,
+            "frozen_pack": None, "calibration_seconds": 0., "late_feature_final_check": True,
+        }
+    if qualified_only:
+        return None
     historical = work / HISTORICAL_CURVATURE_RESULT
     if historical.is_file() and read(historical).get("source") == source:
         reference = work
@@ -6930,6 +6975,8 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
               "defrost_ratio": request["defrost_ratio"], "bounded_label_smoothing": 0., "bounded_train_img_size": 224,
               "averaged_fixed_tail_blocks": request["last_blocks"], "recovery_weight_average_every": RECOVERY_INTERVAL,
               "averaged_recovery_lr": request["averaged_recovery_lr"], "bounded_minimum_net": request["minimum_net"]}
+    if request.get("late_feature_final_check"):
+        recipe["late_feature_final_check"] = True
     for key in ("recovery_full_resolution_offset", "recovery_smoothing_switch", "averaged_recovery_margin_weight",
                 "averaged_recovery_rank_temperature", "averaged_recovery_rank_from_start", "carry_ceiling", "risk_backfill_caps"):
         recipe.pop(key, None)
@@ -6987,6 +7034,7 @@ def integrated_feature_extension_plan(root, work, state, settings, deadline, *, 
     source, step = state["checkpoint"], arm["step"]
     run = root / f"fast_c{state['cycle'] + 1:03d}_deadline_{INTEGRATED_FEATURE_PHASE}"
     if ((plan["source"], failure["source"], arm["source"], arm["run"]) != (source, source, source, run.name)
+            or plan.get("late_feature_final_check")
             or failure["reason"] != "Integrated feature recovery missed its removal or absolute holdout gate"
             or arm["checkpoint"] is not None or arm["reason"] not in {"integrated_trend_stop", "integrated_ceiling", "integrated_plateau"}):
         return None
@@ -7005,8 +7053,8 @@ def integrated_feature_extension_plan(root, work, state, settings, deadline, *, 
     optim = config["optim"]
     floor = settings["min_top1"]
     if (str(checkpoint) != saved["checkpoint"] or net < plan["minimum_net"]
-            or not all(0 < row.get("loss", 0.) <= settings["max_loss"] and math.isfinite(row.get("top1", math.nan)) for row in window)
-            or not floor - .001 <= window[0]["top1"] < floor or any(row["top1"] < floor for row in window[1:])
+            or not late_feature_window_one_check_away([row.get("loss", 0.) for row in window],
+                                                      [row.get("top1", math.nan) for row in window], settings["max_loss"], floor)
             or not observed_feature_recovery(run, optim["averaged_recovery_switch_step"], plan["last_blocks"], steps)):
         return None
     averages = checkpoint / "recovery_average.pt"
@@ -7758,6 +7806,11 @@ def run_cycle(root, work, state, settings, compute):
     clock = work / "bounded_clock.json"
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
+    early_features = integrated_feature_plan(root, work, state, settings, compute.deadline, qualified_only=True)
+    if early_features is not None:
+        recovered_features = run_integrated_feature_comparison(root, work, state, settings, compute, clock, early_features)
+        if recovered_features is not None:
+            return recovered_features
     retimed = retry_long_window(root, work, state, settings, compute, clock)
     if retimed is not None:
         return retimed

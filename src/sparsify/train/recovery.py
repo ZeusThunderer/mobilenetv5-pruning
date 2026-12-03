@@ -9,7 +9,9 @@ RECOVERY_INTERVAL = 250
 RECOVERY_LOOKAHEAD = 1000
 RECOVERY_GRACE_V1 = "rolling_ce_v1"
 RECOVERY_GRACE_AVERAGED = "averaged_top1_v1"
+RECOVERY_GRACE_LATE_FEATURE = "late_feature_top1_v1"
 RECOVERY_GRACE_LIMIT = 1750
+LATE_FEATURE_GRACE_LIMIT = RECOVERY_GRACE_LIMIT + RECOVERY_INTERVAL
 RAW_LOSS_LIMIT = 0.70
 GRACE_MIN_TOP1 = 0.835
 
@@ -22,6 +24,13 @@ def averaged_top1_in_grace_band(top1s, minimum):
     best = max(top1s)
     return (minimum > min(top1s) >= minimum - .0025
             and (best >= minimum or best >= minimum - .0005 and top1s[-1] >= minimum - .001))
+
+
+def late_feature_window_one_check_away(losses, top1s, max_loss, min_top1):
+    return (len(losses) == len(top1s) == 3
+            and all(0 < loss <= min(max_loss, RAW_LOSS_LIMIT) for loss in losses)
+            and all(math.isfinite(top1) for top1 in top1s)
+            and min_top1 - .001 <= top1s[0] < min_top1 <= min(top1s[1:]))
 
 
 def recovery_window_passes(
@@ -83,13 +92,18 @@ class RecoveryGate:
             or self.min_steps > self.trend_offset + self.max_steps or self.max_steps < RECOVERY_LOOKAHEAD
         ):
             raise ValueError("Invalid dynamic recovery step limit")
-        if self.grace_policy not in (None, RECOVERY_GRACE_V1, RECOVERY_GRACE_AVERAGED) or (
+        if self.grace_policy not in (None, RECOVERY_GRACE_V1, RECOVERY_GRACE_AVERAGED, RECOVERY_GRACE_LATE_FEATURE) or (
             (self.grace_policy is None) != (self.grace_max_steps is None)
         ):
             raise ValueError("Recovery grace requires a supported policy and an explicit step limit")
+        late_feature = self.grace_policy == RECOVERY_GRACE_LATE_FEATURE
+        if late_feature and (self.trend_offset != 2000 or self.grace_max_steps != LATE_FEATURE_GRACE_LIMIT):
+            raise ValueError("Late feature grace requires the integrated recovery horizon and one extra check")
+        limit = LATE_FEATURE_GRACE_LIMIT if late_feature else RECOVERY_GRACE_LIMIT
         if self.grace_max_steps is not None and (
             type(self.grace_max_steps) is not int or self.grace_max_steps % RECOVERY_INTERVAL
-            or self.max_steps is None or not self.max_steps <= self.grace_max_steps <= RECOVERY_GRACE_LIMIT
+            or self.max_steps is None or not self.max_steps <= min(self.grace_max_steps, RECOVERY_GRACE_LIMIT)
+            or self.grace_max_steps > limit
         ):
             raise ValueError("Invalid recovery grace step limit")
 
@@ -126,7 +140,11 @@ class RecoveryGate:
         top1s = [results[s]["top1"] for s in steps]
         if not all(math.isfinite(value) for value in losses + top1s):
             return False
-        if (self.grace_policy == RECOVERY_GRACE_AVERAGED and max(losses[-3:]) <= RAW_LOSS_LIMIT
+        if offset == RECOVERY_GRACE_LIMIT:
+            return self.grace_policy == RECOVERY_GRACE_LATE_FEATURE and late_feature_window_one_check_away(
+                losses[-3:], top1s[-3:], self.max_loss, self.min_top1,
+            )
+        if (self.grace_policy in (RECOVERY_GRACE_AVERAGED, RECOVERY_GRACE_LATE_FEATURE) and max(losses[-3:]) <= RAW_LOSS_LIMIT
                 and sum(losses[-3:]) / 3 <= self.max_loss and averaged_top1_in_grace_band(top1s[-3:], self.min_top1)):
             return True
         return (
@@ -227,7 +245,9 @@ class RecoveryGate:
         else:
             status = "trend_stop"
         grace = {}
-        may_extend = status in ("trend_stop", "ceiling") or (status == "plateau" and self.grace_policy == RECOVERY_GRACE_AVERAGED)
+        may_extend = status in ("trend_stop", "ceiling") or (
+            status == "plateau" and self.grace_policy in (RECOVERY_GRACE_AVERAGED, RECOVERY_GRACE_LATE_FEATURE)
+        )
         if may_extend and self.grace_eligible(results, start, step, every):
             grace = {"grace_policy": self.grace_policy, "would_stop": status}
             status = "continue"
