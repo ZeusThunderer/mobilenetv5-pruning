@@ -5555,6 +5555,50 @@ def test_integrated_feature_comparison_matches_the_training_switch_and_scope(pol
         policy.qualify(tmp_path, work, state, settings, None, {**arm, "checkpoint": "changed"}, None, existing_only=True)
 
 
+def test_integrated_comparison_reuses_a_longer_control_with_matching_inputs(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_383"
+    work.mkdir()
+    candidate = tmp_path / "candidate"
+    candidate.mkdir()
+    start, average, end, coverage = 1016750, 1018750, 1019750, 1020500
+    parent = tmp_path / "parent/ckpt/step_01016750"
+    state = {"cycle": 382, "step": start, "checkpoint": str(parent)}
+    arm = {"step": end, "run": candidate.name, "checkpoint": "wide-candidate"}
+    training = {"precision": "bf16", "recovery_weight_average_every": 250, "collect_until_step": average - 23}
+    config = {"seed": 0, "device": "cuda:0", "data": {"root": "data/imagenet"},
+              "init": {"ckpt": str(parent)}, "model": {"drop_rate": .2},
+              "aug": {"train_img_size": 224, "smoothing": 0.}, "train": training,
+              "optim": {"lr": 1.5e-5, "recovery_switch_step": start + 1250, "recovery_lr": 7.5e-6,
+                        "averaged_recovery_switch_step": average, "averaged_recovery_lr": 1e-5}}
+    policy.record(candidate / "config.json", config)
+    steps = list(range(end - 500, end + 1, 250))
+    metrics = "".join(json.dumps({"kind": "recovery_weight_average", "step": step}) + "\n" for step in steps)
+    (candidate / "metrics.jsonl").write_text(metrics)
+    schedule = policy.integrated_feature_schedule(config, start, end, None)
+    reference = tmp_path / policy.integrated_feature_control_name(state, schedule, coverage)
+    endpoint = reference / f"ckpt/step_{coverage:08d}"
+    endpoint.mkdir(parents=True)
+    control_train = {"precision": "bf16", "fixed_recovery_average_start": average,
+                     "recovery_weight_average_every": 250, "eval_relative": True}
+    control_config = {**config, "train": control_train, "collector": {"enabled": False},
+                      "prune": {"enabled": False}, "defrost": {"enabled": False}}
+    policy.record(reference / "config.json", control_config)
+    (reference / "metrics.jsonl").write_text(metrics)
+    rows = {step: {"step": step, "top1": .839, "loss": .625} for step in steps}
+    monkeypatch.setattr(policy, "holdout", lambda path: rows)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda path, step: endpoint if (path, step) == (reference, coverage) else None)
+    monkeypatch.setattr(policy, "same_checkpoint_masks", lambda before, after: (before, after) == (parent, endpoint))
+    monkeypatch.setattr(policy, "train_integrated_feature_control", lambda *a: pytest.fail("retrained a verified shared control"))
+    settings = {"averaged_fixed_tail_blocks": None}
+    assert policy.qualify_integrated_features(tmp_path, work, state, settings, None, arm, None)
+    receipt = policy.read(work / "candidate_pair.json")
+    assert receipt["control"] == str(endpoint) and receipt["control_coverage_end"] == coverage
+    assert policy.qualify_integrated_features(tmp_path, work, state, settings, None, arm, None, existing_only=True)
+    policy.record(reference / "config.json", {**control_config, "data": {"root": "different"}})
+    with pytest.raises(ValueError, match="no longer matches"):
+        policy.qualify_integrated_features(tmp_path, work, state, settings, None, arm, None, existing_only=True)
+
+
 def test_qualified_wide_feature_mask_takes_priority_from_its_accepted_endpoint(policy, tmp_path):
     prior, work = tmp_path / "cycle_383", tmp_path / "cycle_384"
     prior.mkdir()

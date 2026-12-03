@@ -320,6 +320,13 @@ spaced samples per layer at the original aggregate weight. It reuses the
 completed no-cut trace through the identical training schedule. The
 three absolute and paired checks and the 3,528,258 net floor still apply.
 
+Integrated comparisons can now reuse an already completed no-cut run at
+earlier evaluation steps. The controller checks the parent, training and
+evaluation inputs, schedule, unchanged control mask and the three observed
+recovery evaluations. The receipt records the control's saved endpoint and
+the exact comparison steps. A missing or mismatched prefix uses a fresh
+control under the original limits.
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero

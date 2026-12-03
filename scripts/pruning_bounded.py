@@ -2312,6 +2312,47 @@ def train_integrated_feature_control(root, state, schedule, compute, end, time_l
     return control
 
 
+def verified_integrated_feature_prefix(root, state, schedule, config, end, coverage):
+    every = schedule["every"]
+    if type(coverage) is not int or coverage <= end or (coverage - end) % every:
+        return None
+    run = root / integrated_feature_control_name(state, schedule, coverage)
+    parent = Path(state["checkpoint"])
+    stage, blocks = schedule["average_start"], schedule["last_blocks"]
+    try:
+        reference = read(run / "config.json")
+        # A longer fixed-mask run can differ in checkpointing and evaluation bookkeeping.
+        ignored = {"max_steps", "ckpt_every", "keep_last", "recovery", "eval_relative", "bounded_minimum_net",
+                   "fixed_recovery_average_start", "collect_until_step"}
+        train_inputs = lambda cfg: {key: value for key, value in cfg["train"].items() if key not in ignored}
+        if (reference["init"]["ckpt"] != str(parent)
+                or any(reference[key] != config[key] for key in ("device", "seed", "data", "model", "aug", "optim", "init"))
+                or train_inputs(reference) != train_inputs(config)
+                or reference["train"].get("fixed_recovery_average_start") != stage
+                or reference["train"].get("eval_relative") is not True
+                or any(reference[key].get("enabled") is not False for key in ("collector", "prune", "defrost"))):
+            return None
+        checkpoint = complete_checkpoint(run, coverage).resolve()
+        steps = list(range(end - 2 * every, end + 1, every))
+        observed = (observed_full_recovery(run, stage, steps) if blocks is None
+                    else observed_feature_recovery(run, stage, blocks, steps))
+        if observed and set(steps) <= holdout(run).keys() and same_checkpoint_masks(parent, checkpoint):
+            return checkpoint
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+        return None
+    return None
+
+
+def reuse_integrated_feature_prefix(root, state, schedule, config, end):
+    prefix = integrated_feature_control_name(state, schedule, 0).removesuffix("0")
+    suffixes = (run.name.removeprefix(prefix) for run in root.glob(f"{prefix}*"))
+    for coverage in sorted(int(suffix) for suffix in suffixes if suffix.isdecimal() and int(suffix) > end):
+        checkpoint = verified_integrated_feature_prefix(root, state, schedule, config, end, coverage)
+        if checkpoint is not None:
+            return checkpoint, coverage
+    return None
+
+
 def qualify_integrated_features(root, work, state, settings, compute, arm, time_left, *, existing_only=False):
     parent, start, end = Path(state["checkpoint"]), state["step"], arm["step"]
     config = read(root / arm["run"] / "config.json")
@@ -2324,8 +2365,17 @@ def qualify_integrated_features(root, work, state, settings, compute, arm, time_
         pair = read(receipt)
         if any(pair.get(key) != value for key, value in identity.items()):
             raise ValueError("Saved feature control belongs to another checkpoint or schedule")
-        name = integrated_feature_control_name(state, schedule, end)
-        if pair["passed"] and (pair["control"] != str(complete_checkpoint(root / name, end).resolve())
+        if "control_coverage_end" in pair:
+            control = verified_integrated_feature_prefix(root, state, schedule, config, end, pair["control_coverage_end"])
+            if control is None or pair["control"] != str(control):
+                raise ValueError("Saved feature control no longer matches its passing holdouts")
+            observed = matched_window(holdout(root / arm["run"]), holdout(control.parents[1]), end)
+            if observed != (pair["passed"], pair["window"]):
+                raise ValueError("Saved feature control no longer matches its recorded holdouts")
+        elif pair["passed"]:
+            name = integrated_feature_control_name(state, schedule, end)
+            control = complete_checkpoint(root / name, end).resolve()
+        if pair["passed"] and (pair["control"] != str(control)
                                or [row["step"] for row in pair["window"]] != steps
                                or not all(row["passed"] is True for row in pair["window"])):
             raise ValueError("Saved feature control no longer matches its passing holdouts")
@@ -2336,7 +2386,12 @@ def qualify_integrated_features(root, work, state, settings, compute, arm, time_
                 else observed_feature_recovery(root / arm["run"], stage, blocks, steps))
     if not observed:
         raise QualityStop("The candidate did not switch to its verified recovery phase")
-    control = train_integrated_feature_control(root, state, schedule, compute, end, time_left)
+    reused = reuse_integrated_feature_prefix(root, state, schedule, config, end)
+    if reused is None:
+        control = train_integrated_feature_control(root, state, schedule, compute, end, time_left)
+    else:
+        control, coverage = reused
+        identity["control_coverage_end"] = coverage
     passed, window = matched_window(holdout(root / arm["run"]), holdout(control.parents[1]), end)
     record(receipt, {**identity, "control": str(control), "passed": passed, "window": window})
     return passed
