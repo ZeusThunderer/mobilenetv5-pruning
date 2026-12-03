@@ -371,6 +371,8 @@ def main() -> None:
             raise ValueError("Affine recovery changed on resume")
         if previous_train.get("fixed_tail_blocks") != getattr(cfg.train, "fixed_tail_blocks", None):
             raise ValueError("Fixed tail blocks changed on resume")
+        if previous_train.get("averaged_fixed_tail_blocks") != getattr(cfg.train, "averaged_fixed_tail_blocks", None):
+            raise ValueError("Averaged fixed tail blocks changed on resume")
         if previous_train.get("bounded_minimum_net") != getattr(cfg.train, "bounded_minimum_net", None):
             raise ValueError("Bounded minimum net removals changed on resume")
         for field in ("recovery_switch_step", "recovery_lr", "averaged_recovery_switch_step", "averaged_recovery_lr",

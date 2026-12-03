@@ -37,6 +37,21 @@ class TinyNet(nn.Module):
         return self.classifier(torch.relu(self.pw(self.dw(torch.relu(self.c1(x))))).mean((2, 3)))
 
 
+class TinyBackbone(TinyNet):
+    def __init__(self):
+        super().__init__()
+        self.blocks = nn.Sequential(nn.Sequential(nn.Linear(32, 32), nn.Linear(32, 32)))
+        self.msfa = nn.Linear(32, 32)
+        self.grad_checkpointing = True
+
+    def set_grad_checkpointing(self, enabled):
+        self.grad_checkpointing = enabled
+
+    def forward(self, x):
+        h = self.pw(self.dw(torch.relu(self.c1(x)))).mean((2, 3))
+        return self.classifier(self.msfa(self.blocks(h)))
+
+
 def _make(packed, run_dir):
     cfg = load(ROOT / "configs/base.yaml", OVERRIDES + [f"data.root={packed}"])
     torch.manual_seed(0)
@@ -97,20 +112,6 @@ def test_classifier_only_recovery_updates_head_with_the_encoder_and_mask_fixed(p
 
 @pytest.mark.parametrize("last_blocks", [0, 1])
 def test_fixed_tail_keeps_full_adam_and_updates_only_late_layers(packed, tmp_path, last_blocks):
-    class TinyBackbone(TinyNet):
-        def __init__(self):
-            super().__init__()
-            self.blocks = nn.Sequential(nn.Sequential(nn.Linear(32, 32), nn.Linear(32, 32)))
-            self.msfa = nn.Linear(32, 32)
-            self.grad_checkpointing = True
-
-        def set_grad_checkpointing(self, enabled):
-            self.grad_checkpointing = enabled
-
-        def forward(self, x):
-            h = self.pw(self.dw(torch.relu(self.c1(x)))).mean((2, 3))
-            return self.classifier(self.msfa(self.blocks(h)))
-
     common = [*OVERRIDES, f"data.root={packed}", "prune.enabled=false", "defrost.enabled=false", "collector.enabled=false"]
     cfg = load(ROOT / "configs/base.yaml", [*common, f"train.fixed_tail_blocks={last_blocks}"])
     loader, sampler = train_loader(packed, aug_cfg(cfg), 4, cfg.seed, workers=0)
@@ -449,6 +450,39 @@ def test_fixed_control_reproduces_bounded_softplus_prefix(packed):
         states.append(state)
     for a, b in zip(states[0].model.parameters(), states[1].model.parameters(), strict=True):
         assert torch.equal(a, b)
+
+
+def test_averaged_feature_phase_switches_at_the_anchor_and_resumes(packed, tmp_path):
+    cfg = load(ROOT / "configs/base.yaml", [
+        *OVERRIDES, f"data.root={packed}", "prune.enabled=false", "defrost.enabled=false", "collector.enabled=false",
+        "train.eval_every=2", "train.recovery_weight_average_every=2", "train.fixed_recovery_average_start=4",
+        "train.averaged_fixed_tail_blocks=1",
+    ])
+    original = TinyBackbone().state_dict()
+
+    def setup():
+        state = build_state(cfg, model=TinyBackbone(), num_classes=2)
+        state.model.load_state_dict(original)
+        loader, sampler = train_loader(packed, aug_cfg(cfg), 4, cfg.seed, workers=0)
+        return state, loader, sampler
+
+    def eval_weights(state):
+        seen.append((state.step, state.model.c1.weight.requires_grad))
+
+    seen = []
+    hooks = [Hook(2, eval_weights, name="eval")]
+    whole, loader, sampler = setup()
+    train(whole, loader, sampler, 8, hooks)
+    assert seen == [(2, True), (4, True), (6, False), (8, False)]
+    assert whole.optimizer.state[whole.model.c1.weight]["step"] == 4
+    assert whole.optimizer.state[whole.model.classifier.weight]["step"] == 8
+    split, loader, sampler = setup()
+    train(split, loader, sampler, 6, hooks)
+    resumed, loader, sampler = setup()
+    checkpoint.load(resumed, checkpoint.save(split, tmp_path))
+    train(resumed, loader, sampler, 8, hooks)
+    for wanted, actual in zip(whole.model.parameters(), resumed.model.parameters(), strict=True):
+        assert torch.equal(wanted, actual)
 
 
 def test_weight_average_rejects_moving_mask_without_a_finite_return(packed):

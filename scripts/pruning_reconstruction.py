@@ -363,6 +363,8 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
         train_cfg.recovery_affine = False
     if getattr(train_cfg, "fixed_tail_blocks", None) is not None:
         train_cfg.fixed_tail_blocks = None
+    if getattr(train_cfg, "averaged_fixed_tail_blocks", None) is not None:
+        train_cfg.averaged_fixed_tail_blocks = None
     if getattr(train_cfg, "recovery_weight_average_every", None) is not None:
         train_cfg.recovery_weight_average_every = None
     if getattr(train_cfg, "fixed_recovery_average_start", None) is not None:

@@ -25,6 +25,8 @@ def measure(parent, budget, target):
     cfg.prune.enabled = cfg.collector.enabled = True
     if getattr(getattr(cfg, "train", None), "fixed_tail_blocks", None) is not None:
         cfg.train.fixed_tail_blocks = None
+    if getattr(getattr(cfg, "train", None), "averaged_fixed_tail_blocks", None) is not None:
+        cfg.train.averaged_fixed_tail_blocks = None
     cfg.device = "cuda:0"
     state = build_state(cfg)
     load_training_checkpoint(state, parent, branch=True, fresh_gradients=True)

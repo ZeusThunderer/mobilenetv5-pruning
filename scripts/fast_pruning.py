@@ -296,6 +296,8 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
         recipe["bounded_minimum_net"] = values["bounded_minimum_net"]
     if "recovery_weight_average_every" in values:
         recipe["recovery_weight_average_every"] = values["recovery_weight_average_every"]
+    if "averaged_fixed_tail_blocks" in values:
+        recipe["averaged_fixed_tail_blocks"] = values["averaged_fixed_tail_blocks"]
     if "averaged_recovery_lr" in values:
         recipe["averaged_recovery_lr"] = values["averaged_recovery_lr"]
     for key in ("averaged_recovery_margin_weight", "averaged_recovery_rank_temperature", "averaged_recovery_rank_from_start"):
@@ -666,7 +668,8 @@ def recover_in_process(
                 options["recovery_weight_average_every"] = values["recovery_weight_average_every"]
             if "averaged_recovery_lr" in values:
                 options["averaged_recovery_lr"] = values["averaged_recovery_lr"]
-            for key in ("averaged_recovery_margin_weight", "averaged_recovery_rank_temperature", "averaged_recovery_rank_from_start"):
+            for key in ("averaged_recovery_margin_weight", "averaged_recovery_rank_temperature", "averaged_recovery_rank_from_start",
+                        "averaged_fixed_tail_blocks"):
                 if key in values:
                     options[key] = values[key]
     if prefix is None and "max_rms_wdw" in values:

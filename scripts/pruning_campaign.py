@@ -479,6 +479,7 @@ def ensure_training(
     head_only_after: tuple[int, float] | None = None,
     recovery_affine: bool = False,
     fixed_tail_blocks: int | None = None,
+    averaged_fixed_tail_blocks: int | None = None,
     bounded_minimum_net: int | None = None,
     timeout: Callable[[], float] | None = None,
     before_launch: Callable[[], None] | None = None,
@@ -570,6 +571,13 @@ def ensure_training(
                 or moving_budget is not None or selection is not None or attenuation or head_only or head_only_after is not None):
             raise ValueError("Fixed tail blocks require a fresh fixed-mask training phase without gradient collection")
         options["train.fixed_tail_blocks"] = fixed_tail_blocks
+    if averaged_fixed_tail_blocks is not None:
+        if (type(averaged_fixed_tail_blocks) is not int or averaged_fixed_tail_blocks < 0
+                or recovery_weight_average_every is None or fixed_tail_blocks is not None
+                or head_only or head_only_after is not None
+                or (fixed_recovery_average_start is None and (moving_budget is None or bounded_cut is None))):
+            raise ValueError("Late feature recovery requires an exclusive fixed-mask averaging anchor")
+        options["train.averaged_fixed_tail_blocks"] = averaged_fixed_tail_blocks
     if head_only_after is not None:
         if (head_only or moving_budget is not None or selection is not None or attenuation or lr is None
                 or step_lr is not None or recovery_schedule is not None):
@@ -900,6 +908,7 @@ def ensure_training(
                 "train.head_only_after": None,
                 "train.recovery_affine": None,
                 "train.fixed_tail_blocks": None,
+                "train.averaged_fixed_tail_blocks": None,
                 "train.bounded_minimum_net": None,
                 "aug.train_img_size": None,
                 "prune.max_rms_wdw": None,

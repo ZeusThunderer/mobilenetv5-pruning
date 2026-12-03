@@ -5480,6 +5480,84 @@ def test_historical_curvature_reuses_observed_early_recovery_and_requires_a_pair
     assert policy.historical_curvature_plan(tmp_path, work, state, settings, now + 20000, now=now) is None
 
 
+def test_integrated_feature_comparison_matches_the_training_switch_and_scope(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_383"
+    work.mkdir()
+    run = tmp_path / "staged"
+    run.mkdir()
+    state = {"cycle": 382, "step": 1012750, "checkpoint": "parent"}
+    arm = {"step": 1015750, "run": run.name, "checkpoint": "late_model"}
+    settings = {"averaged_fixed_tail_blocks": 2}
+    cfg = {"train": {"averaged_fixed_tail_blocks": 2, "recovery_weight_average_every": 250, "collect_until_step": 1014703},
+           "aug": {"train_img_size": 224, "smoothing": 0.}, "model": {"drop_rate": .2},
+           "optim": {"averaged_recovery_switch_step": 1014750, "averaged_recovery_lr": 1e-5,
+                     "lr": 1.5e-5, "recovery_switch_step": 1014000, "recovery_lr": 7.5e-6}}
+    policy.record(run / "config.json", cfg)
+    event = {"kind": "fixed_feature_recovery", "step": 1014750, "configured_step": 1014750, "last_blocks": 2}
+    metrics = run / "metrics.jsonl"
+    metrics.write_text(json.dumps({**event, "step": 1014751}) + "\n")
+    assert not policy.qualify(tmp_path, work, state, settings, None, arm, None, existing_only=True)
+    with pytest.raises(policy.QualityStop, match="verified recovery phase"):
+        policy.qualify(tmp_path, work, state, settings, None, arm, None)
+    rows = {step: {"step": step, "top1": .836, "loss": .637} for step in (1015250, 1015500, 1015750)}
+    events = [event, *({"kind": "recovery_weight_average", "step": step} for step in rows)]
+    metrics.write_text("".join(json.dumps(row) + "\n" for row in events))
+
+    def control(name, root, source, selection, start, steps, *, lr, before_launch, training_options):
+        assert (source, selection, start, steps) == (Path("parent"), None, 1012750, 3000)
+        assert training_options["fixed_recovery_average_start"] == 1014750
+        assert training_options["step_lr"] == (1014000, 7.5e-6) and training_options["averaged_recovery_lr"] == 1e-5
+        assert training_options["averaged_fixed_tail_blocks"] == 2 and training_options["skip_fixed_mask_collection"]
+        checkpoint = root / name / "ckpt/step_01015750"
+        checkpoint.mkdir(parents=True)
+        (checkpoint.parents[1] / "metrics.jsonl").write_text(metrics.read_text())
+        return checkpoint
+
+    monkeypatch.setattr(policy, "train", control)
+    monkeypatch.setattr(policy, "holdout", lambda *a: rows)
+    monkeypatch.setattr(policy, "same_checkpoint_masks", lambda *a: True)
+    assert policy.qualify(tmp_path, work, state, settings, None, arm, None)
+    receipt = policy.read(work / "staged_pair.json")
+    assert receipt["feature_schedule"]["average_start"] == 1014750 and len(receipt["window"]) == 3
+    with pytest.raises(ValueError, match="another checkpoint"):
+        policy.qualify(tmp_path, work, state, settings, None, {**arm, "checkpoint": "changed"}, None, existing_only=True)
+
+
+def test_integrated_feature_winner_keeps_its_tested_return_ratio(policy, tmp_path, monkeypatch):
+    meter = importlib.import_module("pruning_compute")
+    now = time.time()
+    work = tmp_path / "cycle_383"
+    work.mkdir()
+    state = {"cycle": 382, "step": 1012750, "checkpoint": "parent", "accepted_at": now - 9000.,
+             "deadline_policy": {"cut_cadence": 15, "defrost_ratio": .30}}
+    dose = {"target": 131000, "budget": .05, "risk_cap": .000032}
+    curvature = {"row_cut_fraction": .005, "row_cut_fraction_max": .02, "carry_multiplier": 2.,
+                 "refresh_reconstruction": True, "limit_compensation": True, "project_compensation": True,
+                 "repair_recent_defrost": True, "localize_compensation": True, "live_activation_residual": True,
+                 "signed_spend_margin": .004}
+    request = {"source": "parent", "dose": dose, "cut_cadence": 31, "defrost_ratio": .35, "last_blocks": 2,
+               "minimum_net": 2586857, "minimum_rate": 5e6, "averaged_recovery_lr": 1e-5,
+               "curvature": curvature, "frozen_pack": None, "calibration_seconds": 0.}
+    settings = {"recovery_full_resolution_offset": 250, "averaged_recovery_margin_weight": .15}
+    monkeypatch.setattr(policy, "prepare_pack", lambda *a, **k: {"sha256": "fresh", "risk_cap": dose["risk_cap"]})
+
+    def candidate(root, work, state, recipe, compute, label, method, budget, target, *, bounded_cut, timeout):
+        assert recipe["defrost_ratio"] == .35 and recipe["cut_cadence"] == 31
+        assert recipe["averaged_fixed_tail_blocks"] == 2 and recipe["recovery_weight_average_every"] == 250
+        assert "averaged_recovery_margin_weight" not in recipe and "recovery_full_resolution_offset" not in recipe
+        assert bounded_cut["budget_carry"]
+        cuts = [{"pos_n": 131000, "pos_sum": .03, "pos_rms_ceiling": .000028}] * 31
+        return {"run": label, "checkpoint": "wide", "step": 1015750, "net": 2639650,
+                "finished_at": time.time() + 1700., "cuts": cuts}
+
+    monkeypatch.setattr(policy, "cut_arm", candidate)
+    monkeypatch.setattr(policy, "qualify", lambda *a: True)
+    monkeypatch.setattr(policy, "publish_post_stop_split", lambda *a, **k: (a[-3], a[-2]))
+    with meter.ComputeBudget(tmp_path / "meter.json", 25000, deadline=now+20000) as compute:
+        comparison, chosen = policy.run_integrated_feature_comparison(tmp_path, work, state, settings, compute, None, request)
+    assert comparison["in_process_averaging"] and chosen["defrost_ratio"] == .35
+
+
 def test_margin_uses_unused_frozen_routine_without_replacing_its_plan(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_383"

@@ -96,8 +96,7 @@ def freeze_encoder(model, *, include_affine=False):
         parameter.requires_grad_(id(parameter) in head_parameters or affine)
 
 
-def freeze_backbone_prefix(model, last_blocks):
-    """Train the multiscale aggregation, classifier and a suffix of the final stage."""
+def feature_tail_modules(model, last_blocks):
     stages = getattr(model, "blocks", None)
     aggregation, head = getattr(model, "msfa", None), getattr(model, "classifier", None)
     if (not isinstance(stages, torch.nn.Sequential) or not len(stages)
@@ -107,7 +106,12 @@ def freeze_backbone_prefix(model, last_blocks):
     if type(last_blocks) is not int or not 0 <= last_blocks <= len(stages[-1]):
         raise ValueError("Fixed tail recovery must select a suffix of the last stage")
     suffix = stages[-1][len(stages[-1]) - last_blocks:]
-    trainable = {id(parameter) for module in (suffix, aggregation, head) for parameter in module.parameters()}
+    return suffix, aggregation, head
+
+
+def freeze_backbone_prefix(model, last_blocks):
+    """Train the multiscale aggregation, classifier and a suffix of the final stage."""
+    trainable = {id(parameter) for module in feature_tail_modules(model, last_blocks) for parameter in module.parameters()}
     for parameter in model.parameters():
         parameter.requires_grad_(id(parameter) in trainable)
     # Frozen layers need no saved activations. The trainable late blocks run at
@@ -153,6 +157,12 @@ def configure_training(state):
         activation_step is None or averaged_switch != activation_step
     ):
         raise ValueError("Averaged recovery LR must switch at the first bounded weight-averaging anchor")
+    feature_tail = getattr(train_cfg, "averaged_fixed_tail_blocks", None)
+    if feature_tail is not None:
+        if (activation_step is None or getattr(train_cfg, "fixed_tail_blocks", None) is not None
+                or getattr(state, "training_forward", None) is not None):
+            raise ValueError("Late feature recovery requires an exclusive fixed-mask averaging anchor")
+        feature_tail_modules(state.model, feature_tail)
     margin_weight = getattr(train_cfg, "averaged_recovery_margin_weight", None)
     rank_temperature = getattr(train_cfg, "averaged_recovery_rank_temperature", None)
     rank_from_start = getattr(train_cfg, "averaged_recovery_rank_from_start", False)
@@ -244,6 +254,7 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
     margin_start = average.activation_step if margin_weight is not None else None
     if getattr(cfg.train, "averaged_recovery_rank_from_start", False):
         margin_start = 0
+    feature_tail = getattr(cfg.train, "averaged_fixed_tail_blocks", None)
 
     old = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
 
@@ -286,6 +297,14 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                     if logger is not None:
                         logger.log(state.step, "classifier_recovery", configured_step=classifier_step)
                     classifier_step = None
+                if feature_tail is not None and state.step >= average.activation_step:
+                    freeze_backbone_prefix(state.model, feature_tail)
+                    if getattr(cfg.model, "compile", False):
+                        state.fwd = compile_forward(state.model, cfg)
+                    if logger is not None:
+                        logger.log(state.step, "fixed_feature_recovery", configured_step=average.activation_step,
+                                   last_blocks=feature_tail)
+                    feature_tail = None
                 if smoothing_switch is not None and state.step >= smoothing_switch[0]:
                     switch_step, smoothing = smoothing_switch
                     mixup = getattr(state.gpu_train, "mix", None)

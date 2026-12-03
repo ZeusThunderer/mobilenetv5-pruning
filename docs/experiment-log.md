@@ -1199,6 +1199,20 @@ and retained 1.103M, but that arm was rejected on throughput before a
 matched control. The new comparison uses that earlier switch, fresh signed
 gradients at the historical finite risk cap, and both quality gates.
 
+The fresh eight-cut calibration on C382 found 100,351 candidates at
+the historical signed budget and Adam cap. It could not reach the
+minimum retained count even if the remaining seven cuts filled, so
+the controller stopped before applying this opening.
+
+The next wide comparison uses 31 cuts with 35% returns. It switches
+to the measured two-block feature recovery inside the same trainer
+after the last return, at the existing averaging anchor. This removes
+the second checkpoint restore and keeps the full optimizer and exact
+mask. The same-parent control reproduces the scope change, averaging,
+learning rates and augmentations. Both three-check holdout gates and
+the removal floor govern acceptance. The measured candidate rate also
+governs promotion to subsequent routine cycles.
+
 C383 spent 295.66 seconds in its 30 live pruning hooks, of which
 19.43 seconds went to selection. Successive C380 trials put median
 cut time at 5.52 seconds with a signed limiter and 10.03 seconds

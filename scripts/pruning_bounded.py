@@ -262,6 +262,10 @@ PARTIAL_DEFROST_RESUME_SECONDS = 2300
 HISTORICAL_CURVATURE_PLAN = "bounded_historical_curvature.json"
 HISTORICAL_CURVATURE_RESULT = "bounded_historical_curvature_result.json"
 HISTORICAL_CURVATURE_SECONDS = 3600
+INTEGRATED_FEATURE_PLAN = "bounded_integrated_feature.json"
+INTEGRATED_FEATURE_RESULT = "bounded_integrated_feature_result.json"
+INTEGRATED_FEATURE_SECONDS = 4500
+INTEGRATED_FEATURE_PHASE = "bounded_integrated_feature_curvature"
 MARGIN_STARTUP_PLAN = "bounded_margin_startup.json"
 MARGIN_SAVED_RESULT = "bounded_margin_saved_result.json"
 LONG_WINDOW_RATE_OR_PAIR_MISS = "Saved longer-window recovery failed the rate or matched holdout gate"
@@ -542,6 +546,7 @@ def routine_cycles(rows, state):
             and r["deadline_policy"].get("recovery_smoothing_switch") == policy.get("recovery_smoothing_switch")
             and r["deadline_policy"].get("recovery_weight_average_every") == policy.get("recovery_weight_average_every")
             and r["deadline_policy"].get("averaged_recovery_lr") == policy.get("averaged_recovery_lr")
+            and r["deadline_policy"].get("averaged_fixed_tail_blocks") == policy.get("averaged_fixed_tail_blocks")
             and r["deadline_policy"].get("averaged_recovery_margin_weight") == policy.get("averaged_recovery_margin_weight")
             and r["deadline_policy"].get("averaged_recovery_rank_temperature") == policy.get("averaged_recovery_rank_temperature")
             and r["deadline_policy"].get("averaged_recovery_rank_from_start", False) == policy.get("averaged_recovery_rank_from_start", False)
@@ -1787,7 +1792,8 @@ def qualified_dose_retry(state, policy, chosen, plan):
               "bounded_label_smoothing": None, "bounded_train_img_size": None,
               "recovery_smoothing_switch": None, "recovery_full_resolution_offset": None, "recovery_weight_average_every": None,
               "averaged_recovery_lr": None, "averaged_recovery_margin_weight": None,
-              "averaged_recovery_rank_temperature": None, "averaged_recovery_rank_from_start": False, "row_cut_fraction": None,
+              "averaged_recovery_rank_temperature": None, "averaged_recovery_rank_from_start": False,
+              "averaged_fixed_tail_blocks": None, "row_cut_fraction": None,
               "row_cut_fraction_max": None, "carry_multiplier": None, "carry_ceiling": None, "emphasize_signed_strength": False,
               "refresh_reconstruction": False, "limit_compensation": False, "project_compensation": False,
               "repair_recent_defrost": False, "localize_compensation": False, "minimize_signed_spend": False,
@@ -2117,6 +2123,8 @@ def control_schedule(settings, start):
 
 
 def qualify(root, work, state, settings, compute, arm, time_left, *, existing_only=False):
+    if "averaged_fixed_tail_blocks" in settings:
+        return qualify_integrated_features(root, work, state, settings, compute, arm, time_left, existing_only=existing_only)
     path = work / f"{arm['run']}_pair.json"
     schedule, suffix = control_schedule(settings, state["step"])
     cap = settings.get("bounded_grad_clip")
@@ -2180,6 +2188,70 @@ def qualify(root, work, state, settings, compute, arm, time_left, *, existing_on
     if cached and (passed != cached["passed"] or window != cached["window"]):
         result["previous_comparison"] = {"window": cached["window"], "passed": cached["passed"]}
     record(path, result)
+    return passed
+
+
+def observed_feature_recovery(run, stage, blocks, steps):
+    rows = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes())]
+    transitions = [row for row in rows if row["kind"] == "fixed_feature_recovery"]
+    averaged = {row["step"] for row in rows if row["kind"] == "recovery_weight_average"}
+    return (bool(transitions) and transitions[0]["step"] == stage
+            and all(row["configured_step"] == stage and row["last_blocks"] == blocks for row in transitions)
+            and set(steps) <= averaged)
+
+
+def qualify_integrated_features(root, work, state, settings, compute, arm, time_left, *, existing_only=False):
+    parent, start, end = Path(state["checkpoint"]), state["step"], arm["step"]
+    config = read(root / arm["run"] / "config.json")
+    training, optim = config["train"], config["optim"]
+    blocks, every = training["averaged_fixed_tail_blocks"], training["recovery_weight_average_every"]
+    stage = start + ((training["collect_until_step"] - start) // every + 1) * every
+    if (blocks != settings["averaged_fixed_tail_blocks"] or every != RECOVERY_INTERVAL
+            or not start < stage < end or optim.get("averaged_recovery_switch_step", stage) != stage
+            or any(training.get(key) is not None for key in ("full_resolution_after", "label_smoothing_switch"))):
+        raise ValueError("The late-feature control differs from the original training phase")
+    schedule = {"average_start": stage, "every": every, "last_blocks": blocks, "initial_lr": optim["lr"],
+                "switch": [optim["recovery_switch_step"], optim["recovery_lr"]], "late_lr": optim.get("averaged_recovery_lr"),
+                "train_img_size": config["aug"]["train_img_size"], "label_smoothing": config["aug"]["smoothing"],
+                "drop_rate": config["model"]["drop_rate"], "grad_clip": optim.get("clip_grad"),
+                "margin_weight": training.get("averaged_recovery_margin_weight"),
+                "rank_temperature": training.get("averaged_recovery_rank_temperature"),
+                "rank_from_start": training.get("averaged_recovery_rank_from_start", False)}
+    receipt = work / f"{arm['run']}_pair.json"
+    identity = {"source": str(parent), "checkpoint": arm["checkpoint"], "feature_schedule": schedule}
+    digest = hashlib.sha256(json.dumps(schedule, sort_keys=True).encode()).hexdigest()[:12]
+    name = f"fast_c{state['cycle'] + 1:03d}_control_integrated_features_{digest}_{end}"
+    steps = list(range(end - 2 * every, end + 1, every))
+    if receipt.is_file():
+        pair = read(receipt)
+        if any(pair.get(key) != value for key, value in identity.items()):
+            raise ValueError("Saved feature control belongs to another checkpoint or schedule")
+        if pair["passed"] and (pair["control"] != str(complete_checkpoint(root / name, end).resolve())
+                               or [row["step"] for row in pair["window"]] != steps
+                               or not all(row["passed"] is True for row in pair["window"])):
+            raise ValueError("Saved feature control no longer matches its passing holdouts")
+        return pair["passed"]
+    if existing_only:
+        return False
+    if not observed_feature_recovery(root / arm["run"], stage, blocks, steps):
+        raise QualityStop("The candidate did not switch to its verified recovery phase")
+    options = {"eval_relative": True, "timeout": time_left, "skip_fixed_mask_collection": True,
+               "train_img_size": schedule["train_img_size"], "label_smoothing": schedule["label_smoothing"],
+               "step_lr": tuple(schedule["switch"]), "fixed_recovery_average_start": stage,
+               "recovery_weight_average_every": every, "averaged_recovery_lr": schedule["late_lr"],
+               "averaged_recovery_margin_weight": schedule["margin_weight"],
+               "averaged_recovery_rank_temperature": schedule["rank_temperature"],
+               "averaged_recovery_rank_from_start": schedule["rank_from_start"],
+               "averaged_fixed_tail_blocks": blocks, "model_drop_rate": schedule["drop_rate"]}
+    if schedule["grad_clip"] is not None:
+        options["grad_clip"] = schedule["grad_clip"]
+    control = train(name, root, parent, None, start, end - start, lr=schedule["initial_lr"],
+                    before_launch=lambda: check_launch(root, compute, 0), training_options=options)
+    if (not same_checkpoint_masks(parent, control)
+            or not observed_feature_recovery(control.parents[1], stage, blocks, steps)):
+        raise QualityStop("The integrated-feature control changed its mask or recovery phase")
+    passed, window = matched_window(holdout(root / arm["run"]), holdout(control.parents[1]), end)
+    record(receipt, {**identity, "control": str(control), "passed": passed, "window": window})
     return passed
 
 
@@ -6777,6 +6849,130 @@ def run_fixed_feature_tail(root, work, state, settings, compute, cycle_clock, re
     return publish_saved_wide(root, work, state, recipe, compute, cycle_clock, request, candidate, "fixed_feature_recovery", rate)
 
 
+def integrated_feature_plan(root, work, state, settings, deadline, *, now=None):
+    """Use the verified fast tail inside the trainer, without a second checkpoint restore."""
+    now = time.time() if now is None else now
+    phase = work / INTEGRATED_FEATURE_PLAN
+    if (deadline is None or deadline - now < CHECKPOINT_GRACE_SECONDS + (25 if phase.is_file() else INTEGRATED_FEATURE_SECONDS)
+            or any((work / name).is_file() for name in ("accepted.json", INTEGRATED_FEATURE_RESULT))):
+        return None
+    source = state["checkpoint"]
+    historical = work / HISTORICAL_CURVATURE_RESULT
+    if historical.is_file() and read(historical).get("source") == source:
+        reference = work
+        reference_source = source
+    elif state.get("previous_checkpoint"):
+        reference = root / f"cycle_{state['cycle']:03d}"
+        reference_source = state["previous_checkpoint"]
+        previous_historical = reference / HISTORICAL_CURVATURE_RESULT
+        if not (state.get("deadline_policy", {}).get("historical_curvature_reference")
+                or previous_historical.is_file() and read(previous_historical).get("source") == reference_source):
+            return None
+    else:
+        return None
+    anchor, result, earlier = (reference / name for name in (FIXED_FEATURE_TAIL_PLAN, FIXED_FEATURE_TAIL_RESULT, MOVING_RANK_WINDOW_PLAN))
+    if not all(path.is_file() for path in (anchor, result, earlier)):
+        return None
+    feature, miss, rank = read(anchor), read(result), read(earlier)
+    if ((feature.get("source"), miss.get("source"), rank.get("source")) != (reference_source,) * 3
+            or (feature.get("last_blocks"), rank.get("cut_cadence"), rank.get("train_img_size")) != (2, AVERAGED_WINDOW_CADENCE, 224)
+            or feature["dose"] != rank["dose"] or rank["defrost_ratio"] != TRIMMED_DEFROST):
+        return None
+    name = f"{feature['cut_run']}_fixed_features_tail_{feature['end']}"
+    metrics = root / name / "metrics.jsonl"
+    if not metrics.is_file():
+        return None
+    throughput = [row["img_s"] for _, row in complete_metric_lines(metrics.read_bytes())
+                  if row["kind"] == "train" and row["step"] > feature["step"] + 50]
+    if len(throughput) < 3 or min(throughput[:3]) < 300.:
+        return None
+    dose, cadence = rank["dose"], rank["cut_cadence"]
+    nominal = cadence * (dose["target"] - round(DEFROST * dose["target"]))
+    remaining = deadline - (phase.stat().st_mtime if phase.is_file() else now)
+    needed = state["live_weights"] - settings["prunable_weights"] // 20
+    floor = max(.75 * needed * 3600 / remaining, 1.15 * feature["minimum_rate"])
+    if phase.is_file():
+        floor = read(phase)["minimum_rate"]
+    if not 0 < floor < math.inf or nominal * 3600 / floor < 1600:
+        return None
+    old = read(reference / "bounded_settings.json")
+    keys = ("row_cut_fraction", "row_cut_fraction_max", "carry_multiplier", "emphasize_signed_strength", "refresh_reconstruction",
+            "limit_compensation", "project_compensation", "repair_recent_defrost", "localize_compensation", "minimize_signed_spend",
+            "signed_spend_margin", "activation_residual", "live_activation_residual")
+    curvature = {key: old[key] for key in keys}
+    return {"source": source, "dose": dose, "cut_cadence": cadence, "defrost_ratio": DEFROST, "last_blocks": feature["last_blocks"],
+            "minimum_net": math.ceil(.98 * nominal), "minimum_rate": floor, "averaged_recovery_lr": feature["learning_rate"],
+            "reference_train_images_per_second": min(throughput[:3]), "curvature": curvature,
+            "frozen_pack": rank["pool_tier"] if source == reference_source else None,
+            "calibration_seconds": rank["calibration_seconds"] if source == reference_source else 0.}
+
+
+def run_integrated_feature_comparison(root, work, state, settings, compute, cycle_clock, request):
+    plan = work / INTEGRATED_FEATURE_PLAN
+    if not plan.is_file():
+        record(plan, {**request, "clock": meter_stamp(compute, compute.checkpoint()), "wall_start": time.time()})
+    frozen = read(plan)
+    if any(frozen.get(key) != value for key, value in request.items()):
+        raise ValueError("Integrated feature recovery differs from its frozen comparison")
+
+    def time_left():
+        remaining = compute.checkpoint()
+        available = min(INTEGRATED_FEATURE_SECONDS - charged_since(compute, frozen["clock"], remaining),
+                        remaining - CHECKPOINT_GRACE_SECONDS)
+        if available <= 20:
+            raise TrialTimeLimit("Integrated-feature comparison reached its allowance")
+        return available
+
+    scope = request["curvature"]
+    recipe = {**settings, **scope, "recovery_profile": "early", "cut_cadence": request["cut_cadence"],
+              "defrost_ratio": request["defrost_ratio"], "bounded_label_smoothing": 0., "bounded_train_img_size": 224,
+              "averaged_fixed_tail_blocks": request["last_blocks"], "recovery_weight_average_every": RECOVERY_INTERVAL,
+              "averaged_recovery_lr": request["averaged_recovery_lr"], "bounded_minimum_net": request["minimum_net"]}
+    for key in ("recovery_full_resolution_offset", "recovery_smoothing_switch", "averaged_recovery_margin_weight",
+                "averaged_recovery_rank_temperature", "averaged_recovery_rank_from_start", "carry_ceiling", "risk_backfill_caps"):
+        recipe.pop(key, None)
+    requested_pack = request["frozen_pack"]
+    phase = work / INTEGRATED_FEATURE_PHASE
+    phase.mkdir(exist_ok=True)
+    options = continuous_pack_options(state["checkpoint"], recipe, recipe, rank_replay=True)
+    dose = request["dose"]
+    try:
+        if requested_pack is None:
+            pack = prepare_pack(root, phase, state["checkpoint"], dose, compute, time_left, **options)
+        else:
+            path = Path(requested_pack["pack"])
+            pack = prepare_pack(root, path.parent, state["checkpoint"], dose, compute, time_left, filename=path.name, **options)
+            if pack["sha256"] != requested_pack["sha256"]:
+                raise ValueError("Integrated late recovery has a different saved opening cut")
+        cut = {**pack, "method": "curvature", "budget_carry": True}
+        for key in ("row_cut_fraction_max", "carry_multiplier", "refresh_reconstruction", "limit_compensation",
+                    "project_compensation", "repair_recent_defrost", "localize_compensation", "live_activation_residual"):
+            cut[key] = scope[key]
+        arm = cut_arm(root, work, state, recipe, compute, INTEGRATED_FEATURE_PHASE, "curvature",
+                      dose["budget"], dose["target"], bounded_cut=cut, timeout=time_left)
+        elapsed = arm["finished_at"] - frozen["wall_start"] + request["calibration_seconds"]
+        rate = arm["net"] * 3600 / elapsed if elapsed > 0 else 0.
+        if (not arm["checkpoint"] or arm["net"] < request["minimum_net"] or not 0 < rate < math.inf
+                or not retains_cut_dose(arm["cuts"], dose["target"], request["cut_cadence"], .98)):
+            raise QualityStop("Integrated feature recovery missed its removal or absolute holdout gate")
+        if not qualify(root, work, state, recipe, compute, arm, time_left):
+            raise QualityStop("Integrated feature recovery missed matched holdout")
+    except (RuntimeError, subprocess.CalledProcessError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+            raise
+        if (isinstance(exc, RuntimeError) and not isinstance(exc, (TrialTimeLimit, QualityStop, TrainingInputsError))
+                and "safety stop recorded" not in str(exc)):
+            raise
+        record(work / INTEGRATED_FEATURE_RESULT, {"source": state["checkpoint"], "reason": str(exc)})
+        return None
+    if rate < request["minimum_rate"]:
+        return publish_saved_wide(root, work, state, recipe, compute, cycle_clock, request, arm, "integrated_feature_recovery", rate)
+    tier = {"sha256": pack["sha256"], "risk_cap": dose["risk_cap"]}
+    arm = {**arm, "defrost_ratio": request["defrost_ratio"]}
+    return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock,
+                                   {**request, "pool_tier": tier, "in_process_averaging": True, "control_end": arm["step"]}, arm, rate)
+
+
 def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, request, *, averaging=False,
                              saved_average=False):
     averaged_tail = request.get("averaged_window_tail", False)
@@ -7133,7 +7329,7 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
     if request.get("in_process_averaging"):
         policy["recovery_weight_average_every"] = settings["recovery_weight_average_every"]
         for key in ("averaged_recovery_lr", "averaged_recovery_margin_weight", "averaged_recovery_rank_temperature",
-                    "averaged_recovery_rank_from_start"):
+                    "averaged_recovery_rank_from_start", "averaged_fixed_tail_blocks"):
             if key in settings:
                 policy[key] = settings[key]
     if request.get("averaged_window_tail"):
@@ -7423,7 +7619,7 @@ def run_cycle(root, work, state, settings, compute):
         settings = {**settings, "recovery_smoothing_switch": state["deadline_policy"]["recovery_smoothing_switch"]}
     for key in ("bounded_train_img_size", "recovery_full_resolution_offset", "recovery_weight_average_every", "averaged_recovery_lr",
                 "averaged_recovery_margin_weight", "averaged_recovery_rank_temperature", "averaged_recovery_rank_from_start",
-                "row_cut_fraction", "row_cut_fraction_max",
+                "averaged_fixed_tail_blocks", "row_cut_fraction", "row_cut_fraction_max",
                 "carry_multiplier", "carry_ceiling", "emphasize_signed_strength",
                 "refresh_reconstruction", "limit_compensation", "project_compensation", "repair_recent_defrost",
                 "localize_compensation", "minimize_signed_spend", "signed_spend_margin", "prefer_agreeing_panels",
@@ -8127,6 +8323,10 @@ def run_cycle(root, work, state, settings, compute):
         recovered_historical = run_historical_curvature(root, work, state, settings, compute, clock, historical)
         if recovered_historical is not None:
             return recovered_historical
+    if not winners and (integrated := integrated_feature_plan(root, work, state, settings, compute.deadline)) is not None:
+        recovered_features = run_integrated_feature_comparison(root, work, state, settings, compute, clock, integrated)
+        if recovered_features is not None:
+            return recovered_features
 
     loaded_trial = plan.get("loaded_trial")
     loaded_request = loaded_trial or plan.get("loaded_calibration")
@@ -8438,6 +8638,8 @@ def run_cycle(root, work, state, settings, compute):
         policy["averaged_recovery_rank_temperature"] = chosen["averaged_recovery_rank_temperature"]
     if chosen.get("averaged_recovery_rank_from_start"):
         policy["averaged_recovery_rank_from_start"] = True
+    if chosen.get("averaged_fixed_tail_blocks") is not None:
+        policy["averaged_fixed_tail_blocks"] = chosen["averaged_fixed_tail_blocks"]
     if chosen.get("used_saved_early"):
         policy["used_saved_early"] = chosen["run"]
     if chosen["loaded_calibration"] and loaded_trial:
