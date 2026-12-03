@@ -176,6 +176,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         SMOOTHED_ENERGY_RECOVERY_MISS,
         SMOOTHED_ENERGY_RESULT,
         SWITCHED_CE_TAIL,
+        TRAINING_CROP_AVERAGE_PAIRED_MISS,
         TRAINING_CROP_AVERAGE_PLAN,
         TRAINING_CROP_AVERAGE_RESULT,
         TRAINING_CROP_CARRY_COUNT_MISS,
@@ -185,6 +186,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         TRAINING_CROP_CEILING_PLAN,
         TRAINING_CROP_CEILING_RESULT,
         TRAINING_CROP_COUNT_MISS,
+        TRAINING_CROP_NUMERIC_PLAN,
         TRAINING_CROP_PLAN,
         TRAINING_CROP_RESULT,
         TRAINING_CROP_RETRY_PLAN,
@@ -248,6 +250,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         training_crop_average_plan,
         training_crop_carry_plan,
         training_crop_ceiling_plan,
+        training_crop_numeric_plan,
         training_crop_plan,
         training_crop_retry_plan,
         training_crop_staged_endpoint_plan,
@@ -262,6 +265,15 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
     try:
         cycle = cursor["cycle"] + 1
         work = root / f"cycle_{cycle:03d}"
+        if reason == TRAINING_CROP_AVERAGE_PAIRED_MISS:
+            settings = json.loads((work / "bounded_settings.json").read_text())
+            ready = training_crop_numeric_plan(root, work, cursor, settings, deadline)
+            if ready is not None:
+                path = work / TRAINING_CROP_NUMERIC_PLAN
+                if path.is_file():
+                    return json.loads(path.read_text()) == ready
+                record(path, ready)
+                return True
         for blockers, filename, result, planner in (
             ({TRAINING_CROP_STAGED_TAIL_MISS}, TRAINING_CROP_AVERAGE_PLAN, TRAINING_CROP_AVERAGE_RESULT, training_crop_average_plan),
             ({TRAINING_CROP_STAGED_PAIRED_MISS}, TRAINING_CROP_STAGED_TAIL_PLAN, TRAINING_CROP_STAGED_TAIL_RESULT,

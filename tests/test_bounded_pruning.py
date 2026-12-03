@@ -1882,6 +1882,28 @@ def test_staged_crop_average_requires_the_exact_saved_fixed_mask_and_a_close_abs
     assert policy.training_crop_average_plan(root, work, state, settings, deadline) is None
 
 
+def test_precise_recovery_check_keeps_both_quality_limits_and_earlier_pairs(policy):
+    pair = {"passed": False, "window": [
+        {"step": 250, "ce_gap": .0045, "top1_gap": -.001, "passed": True},
+        {"step": 500, "ce_gap": .0032, "top1_gap": -.002, "passed": True},
+        {"step": 750, "ce_gap": .005013, "top1_gap": -.001, "passed": False},
+    ]}
+    duplicate = [.617717, .617744]
+    audit = {"precision": "deterministic_fp32", "duplicate_control_ce": duplicate, "original_gap": .005013,
+             "passed": True, "candidate": {"n": 10000, "loss": .6228, "top1": .8363},
+             "control": {"n": 10000, "loss": .6182, "top1": .8388}}
+    window = policy.numeric_recovery_window(pair, audit, duplicate, .69, .835)
+    assert window[:2] == pair["window"][:2]
+    assert window[-1] == {"step": 750, "ce_gap": pytest.approx(.0046), "top1_gap": pytest.approx(-.0025), "passed": True}
+    audit["candidate"]["loss"] = .6234
+    assert policy.numeric_recovery_window(pair, audit, duplicate, .69, .835) is None
+    audit["candidate"].update(loss=.6228, top1=.8349)
+    assert policy.numeric_recovery_window(pair, audit, duplicate, .69, .835) is None
+    audit["candidate"]["top1"] = .8363
+    pair["window"][-1]["ce_gap"] = audit["original_gap"] = .00504
+    assert policy.numeric_recovery_window(pair, audit, duplicate, .69, .835) is None
+
+
 def test_row_affine_recovery_uses_the_complete_full_dose_and_the_matching_control(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"

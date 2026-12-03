@@ -220,11 +220,13 @@ TRAINING_CROP_STAGED_TAIL_PLAN = "bounded_training_crop_staged_tail.json"
 TRAINING_CROP_STAGED_TAIL_RESULT = "bounded_training_crop_staged_tail_result.json"
 TRAINING_CROP_AVERAGE_PLAN = "bounded_training_crop_average.json"
 TRAINING_CROP_AVERAGE_RESULT = "bounded_training_crop_average_result.json"
+TRAINING_CROP_NUMERIC_PLAN = "bounded_training_crop_numeric.json"
 TRAINING_CROP_CARRY_COUNT_MISS = "Training crop carry trial failed: Bounded cut cannot reach its frozen net minimum"
 TRAINING_CROP_COUNT_MISS = "Static training crop trial failed: Bounded cut cannot reach its frozen net minimum"
 TRAINING_CROP_STAGED_RECOVERY_MISS = "Staged training crop trial failed: full-count recovery or throughput"
 TRAINING_CROP_STAGED_PAIRED_MISS = "Staged training crop endpoint failed: matched holdout"
 TRAINING_CROP_STAGED_TAIL_MISS = "Saved split continuation failed the absolute holdout gate"
+TRAINING_CROP_AVERAGE_PAIRED_MISS = "Averaged recovery failed matched holdout"
 TRAINING_CROP_CEILING_MISSES = frozenset(f"Training crop ceiling trial failed: {reason}" for reason in (
     "Bounded cut cannot reach its frozen net minimum", "full-count recovery or throughput", "matched holdout",
 ))
@@ -773,7 +775,10 @@ def longer_matched_cadence(root, state, required, *, remaining_seconds=0.):
     if not run.startswith(f"fast_c{cycle:03d}_deadline_") or Path(run).name != run:
         return None
     previous_path = root / f"cycle_{cycle-1:03d}/accepted.json"
-    pair_path = root / f"cycle_{cycle:03d}/{run}_pair.json"
+    pair_name = split.get("qualified_pair", f"{run}_pair.json")
+    if Path(pair_name).name != pair_name:
+        return None
+    pair_path = root / f"cycle_{cycle:03d}" / pair_name
     cut_run = split.get("cut_run", run)
     if not cut_run.startswith(f"fast_c{cycle:03d}_deadline_") or Path(cut_run).name != cut_run:
         return None
@@ -5147,6 +5152,82 @@ def run_training_crop_average(root, work, state, settings, compute, cycle_clock,
                                    saved_reference=True)
 
 
+def numeric_recovery_window(pair, audit, duplicate, max_loss, min_top1):
+    """Resolve a sub-variation CE miss from both complete endpoints at higher precision."""
+    window, candidate, control = pair["window"], audit["candidate"], audit["control"]
+    if (pair["passed"] or [row["passed"] for row in window] != [True, True, False]
+            or window[-1]["top1_gap"] < -.005 or audit["precision"] != "deterministic_fp32"
+            or audit["duplicate_control_ce"] != duplicate or audit["original_gap"] != window[-1]["ce_gap"]
+            or not 0 < window[-1]["ce_gap"] - .005 <= abs(duplicate[1] - duplicate[0])):
+        return None
+    ce_gap, top1_gap = candidate["loss"] - control["loss"], candidate["top1"] - control["top1"]
+    if (not audit["passed"] or (candidate["n"], control["n"]) != (10000, 10000)
+            or not all(math.isfinite(row[key]) for row in (candidate, control) for key in ("loss", "top1"))
+            or not 0 <= candidate["loss"] <= max_loss or candidate["top1"] < min_top1 or ce_gap > .005 or top1_gap < -.005):
+        return None
+    return [*window[:2], {**window[-1], "ce_gap": ce_gap, "top1_gap": top1_gap, "passed": True}]
+
+
+def training_crop_numeric_plan(root, work, state, settings, deadline):
+    stopped = work / TRAINING_CROP_AVERAGE_RESULT
+    audit_path = work / "bounded_numeric_pair_check/complete.json"
+    if not stopped.is_file() or not audit_path.is_file() or (work / "accepted.json").is_file():
+        return None
+    failure, original, audit = read(stopped), read(work / TRAINING_CROP_AVERAGE_PLAN), read(audit_path)
+    if ((failure["source"], failure["reason"]) != (state["checkpoint"], TRAINING_CROP_AVERAGE_PAIRED_MISS)
+            or original != training_crop_average_plan(root, work, state, settings, deadline)):
+        return None
+    step = original["average_end"]
+    run = root / f"{original['source_run']}_average_{step}"
+    pair_path = work / f"{run.name}_pair.json"
+    checkpoint, pair = complete_checkpoint(run, step), read(pair_path)
+    controls = pair["controls"]
+    recipe = allocation_tail_recipe(settings, original, False, staged=True)
+    schedule, _ = control_schedule(recipe, state["step"])
+    if (len(controls) != 2 or (pair["source"], pair["checkpoint"], pair["control_schedule"])
+            != (state["checkpoint"], str(checkpoint), schedule["control_schedule"])
+            or verified_control_end(controls, state, schedule) != step
+            or (audit["source"], audit["pair"], audit["step"], audit["candidate"]["checkpoint"], audit["control"]["checkpoint"])
+            != (state["checkpoint"], str(pair_path), step, str(checkpoint), controls[-1]["checkpoint"])
+            or not acceptable(run, step, settings["max_loss"], settings["min_top1"])):
+        return None
+    passes, measured = matched_window(holdout(run), control_reference(controls), step)
+    if passes or measured != pair["window"]:
+        return None
+    shared = controls[0]["end"]
+    duplicate = [holdout(Path(row["checkpoint"]).parents[1])[shared]["loss"] for row in controls]
+    verified = numeric_recovery_window(pair, audit, duplicate, settings["max_loss"], settings["min_top1"])
+    if verified is None:
+        return None
+    return {**original, "endpoint": str(checkpoint), "qualification": {**pair, "window": verified, "passed": True,
+            "numeric_check": str(audit_path), "original_comparison": str(pair_path)}}
+
+
+def publish_training_crop_numeric(root, work, state, settings, compute, cycle_clock, request):
+    if request != training_crop_numeric_plan(root, work, state, settings, compute.deadline):
+        raise QualityStop("Precise endpoint evaluation no longer matches the original saved pair")
+    endpoint = Path(request["endpoint"])
+    run, step = endpoint.parents[1], request["average_end"]
+    net = state["live_weights"] - round(settings["prunable_weights"] / compression(run, step))
+    average_seconds = (endpoint / "meta.json").stat().st_mtime - read(work / "bounded_training_crop_average_clock.json")["wall_start"]
+    seconds = request["candidate_seconds"] + average_seconds
+    original = read(work / "bounded_training_crop_staged/arm.json")
+    if (net < request["minimum_net"] or not 0 < average_seconds < math.inf
+            or not same_checkpoint_masks(Path(original["checkpoint"]), endpoint)):
+        raise QualityStop("Precise endpoint evaluation lacks the verified pruning dose")
+    recipe = allocation_tail_recipe(settings, request, False, staged=True)
+    recovery = {**original["recovery"], "step": step, "steps": step - state["step"], "status": "passed",
+                "run": run.name, "checkpoint": str(endpoint), "outcome": {"offset": step - state["step"], "status": "passed"}}
+    arm = {**original, "checkpoint": str(endpoint), "step": step, "run": run.name, "net": net,
+           "reason": "extension_accepted", "recovery": recovery}
+    name = f"{run.name}_fp32_pair.json"
+    record(work / name, request["qualification"])
+    tier = {key: arm["bounded_cut"][key] for key in ("sha256", "risk_cap")}
+    return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock,
+                                   {**request, "pool_tier": tier, "qualified_pair": name, "control_end": step},
+                                   arm, net * 3600 / seconds, saved_reference=True)
+
+
 def row_live_activation_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
     now = time.time() if now is None else now
     result = work / ROW_ACTIVATION_SPLIT_RESULT
@@ -5376,6 +5457,8 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
         policy["post_stop_split"].update(extension_from=extension_from, control_end=arm["step"])
     if request.get("staged_crop"):
         policy["post_stop_split"]["cut_run"] = request["source_run"]
+    if request.get("qualified_pair"):
+        policy["post_stop_split"]["qualified_pair"] = request["qualified_pair"]
     if saved_reference:
         policy["post_stop_split"]["saved_reference"] = True
     if "post_stop_recovery_smoothing" in settings:
@@ -5628,6 +5711,9 @@ def run_cycle(root, work, state, settings, compute):
     clock = work / "bounded_clock.json"
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
+    numeric = work / TRAINING_CROP_NUMERIC_PLAN
+    if numeric.is_file():
+        return publish_training_crop_numeric(root, work, state, settings, compute, clock, read(numeric))
     average = work / TRAINING_CROP_AVERAGE_PLAN
     if average.is_file():
         return run_training_crop_average(root, work, state, settings, compute, clock, read(average))

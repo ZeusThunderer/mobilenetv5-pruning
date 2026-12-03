@@ -981,6 +981,15 @@ checkpoint has the same 124,674,930 nonzeros and starts at the later step.
 It must qualify on its own holdouts at the start and after 250 and 500 updates
 against the matched control.
 
+The averaged branch passed its three absolute checks. Its paired CE gaps
+were 0.004577, 0.003216 and 0.005013. Re-evaluating the unchanged no-cut
+checkpoint at step 1010000 had already moved CE by 0.00002685, larger
+than the last gap's 0.00001331 excess. A one-time deterministic FP32
+check of both saved final checkpoints measured 83.81% and CE 0.620084
+for the candidate and 83.89% and CE 0.616380 for the control. The CE
+gap was 0.003705. The controller preserves the original BF16 comparison
+alongside the precise evaluation and the three-check qualification record.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283
