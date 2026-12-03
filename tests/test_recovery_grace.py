@@ -1,6 +1,6 @@
 import pytest
 
-from sparsify.train.recovery import RecoveryGate
+from sparsify.train.recovery import RECOVERY_GRACE_AVERAGED, RecoveryGate
 
 POLICY = "rolling_ce_v1"
 
@@ -128,6 +128,32 @@ def test_integrated_moving_cycle_counts_extension_time_from_end_of_base():
     assert policy.decision(rows, start, 362250, 250) is None
     assert policy.decision(rows, start, 362750, 250)["offset"] == 1250
     assert policy.grace_eligible(rows, start, 362750)
+
+
+def test_averaged_grace_keeps_training_after_a_close_top1_plateau():
+    start = 361500
+    rows = holdout([.632] * 5, [.836, .8357, .8353, .8349, .8342], start=start)
+    legacy = RecoveryGate(1000, .69, .835, 1250, grace_policy=POLICY, grace_max_steps=1750)
+    averaged = RecoveryGate(1000, .69, .835, 1250, grace_policy=RECOVERY_GRACE_AVERAGED, grace_max_steps=1750)
+    assert legacy.decision(rows, start, start + 1000, 250)["status"] == "plateau"
+    first = averaged.decision(rows, start, start + 1000, 250)
+    assert first["status"] == "continue" and first["would_stop"] == "plateau"
+    assert not averaged.passes(rows, start, start + 1000, 250)
+    for offset, top1 in ((1250, .8355), (1500, .8354), (1750, .8356)):
+        rows[start + offset] = {"loss": .631, "top1": top1}
+    assert averaged.decision(rows, start, start + 1500, 250)["status"] == "continue"
+    assert averaged.decision(rows, start, start + 1750, 250)["status"] == "passed"
+    rows[start + 1750]["top1"] = .8349
+    assert averaged.decision(rows, start, start + 1750, 250)["status"] != "continue"
+
+
+@pytest.mark.parametrize("loss,top1", [(.701, .8342), (.631, .8319)])
+def test_averaged_grace_stops_when_raw_quality_is_outside_the_recovery_band(loss, top1):
+    start = 361500
+    rows = holdout([.632] * 4 + [loss], [.836, .8357, .8353, .8349, top1], start=start)
+    gate = RecoveryGate(1000, .69, .835, 1250, grace_policy=RECOVERY_GRACE_AVERAGED, grace_max_steps=1750)
+    assert not gate.grace_eligible(rows, start, start + 1000)
+    assert gate.decision(rows, start, start + 1000, 250)["status"] != "continue"
 
 
 @pytest.mark.parametrize("settings", [

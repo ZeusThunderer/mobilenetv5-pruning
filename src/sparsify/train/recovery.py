@@ -8,6 +8,7 @@ RECOVERY_DECISION = "recovery_decision"
 RECOVERY_INTERVAL = 250
 RECOVERY_LOOKAHEAD = 1000
 RECOVERY_GRACE_V1 = "rolling_ce_v1"
+RECOVERY_GRACE_AVERAGED = "averaged_top1_v1"
 RECOVERY_GRACE_LIMIT = 1750
 RAW_LOSS_LIMIT = 0.70
 GRACE_MIN_TOP1 = 0.835
@@ -76,7 +77,7 @@ class RecoveryGate:
             or self.min_steps > self.trend_offset + self.max_steps or self.max_steps < RECOVERY_LOOKAHEAD
         ):
             raise ValueError("Invalid dynamic recovery step limit")
-        if self.grace_policy not in (None, RECOVERY_GRACE_V1) or (
+        if self.grace_policy not in (None, RECOVERY_GRACE_V1, RECOVERY_GRACE_AVERAGED) or (
             (self.grace_policy is None) != (self.grace_max_steps is None)
         ):
             raise ValueError("Recovery grace requires a supported policy and an explicit step limit")
@@ -117,9 +118,14 @@ class RecoveryGate:
             return False
         losses = [results[s]["loss"] for s in steps]
         top1s = [results[s]["top1"] for s in steps]
+        if not all(math.isfinite(value) for value in losses + top1s):
+            return False
+        if (self.grace_policy == RECOVERY_GRACE_AVERAGED and max(losses[-3:]) <= RAW_LOSS_LIMIT
+                and sum(losses[-3:]) / 3 <= self.max_loss and self.min_top1 > min(top1s[-3:]) >= self.min_top1 - .0025
+                and (max(top1s[-3:]) >= self.min_top1 or top1s[-1] >= self.min_top1 - .0005)):
+            return True
         return (
-            all(math.isfinite(value) for value in losses + top1s)
-            and max(losses[-2:]) <= RAW_LOSS_LIMIT
+            max(losses[-2:]) <= RAW_LOSS_LIMIT
             and min(top1s[-3:]) >= max(self.min_top1, GRACE_MIN_TOP1)
             # Each shifted mean drops exactly when its entering loss is smaller than its leaving loss.
             and losses[3] < losses[0]
@@ -216,7 +222,8 @@ class RecoveryGate:
         else:
             status = "trend_stop"
         grace = {}
-        if status in ("trend_stop", "ceiling") and self.grace_eligible(results, start, step, every):
+        may_extend = status in ("trend_stop", "ceiling") or (status == "plateau" and self.grace_policy == RECOVERY_GRACE_AVERAGED)
+        if may_extend and self.grace_eligible(results, start, step, every):
             grace = {"grace_policy": self.grace_policy, "would_stop": status}
             status = "continue"
         return {

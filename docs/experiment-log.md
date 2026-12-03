@@ -1055,6 +1055,19 @@ qualifies at full count and its measured rate supports the staged return
 plan. The projection charges the measured original calibration cost even
 when the 31-cut trial reuses its pack. The 25% arm still needs a fresh
 matched comparison. A 15% arm remains a separate qualification.
+New averaged runs can use the remaining recovery intervals when the
+holdout loss is inside its limits and a close top-1 miss would otherwise
+stop the trainer. The worst of the recent three readings must be within
+25 images of the floor. At least one of those readings must pass, or the
+latest must be within five images. The original maximum update count and
+the three-check acceptance criteria still apply. In-progress runs keep
+their saved recovery policy.
+If the in-process arm has already saved all 31 cuts and narrowly misses
+an absolute or paired check, the controller can continue from its exact
+averaging boundary. It adds only the updates needed for the failed
+observations to leave the three-check window. Both the endpoint and any
+existing no-cut comparison are reused. The continuation has the original
+removal and rate floors and must pass all three quality checks.
 
 New no-cut comparisons skip the pruning gradient collector. A previous
 fixed-mask checkpoint spent part of its save and restore on a 1.18 GB

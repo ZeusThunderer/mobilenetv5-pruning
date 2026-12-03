@@ -237,6 +237,8 @@ LONG_WINDOW_AVERAGE_RESULT = "bounded_long_window_average_result.json"
 LONG_WINDOW_AVERAGE_SAVED_RESULT = "bounded_long_window_average_saved_result.json"
 AVERAGED_WINDOW_PLAN = "bounded_averaged_window.json"
 AVERAGED_WINDOW_RESULT = "bounded_averaged_window_result.json"
+AVERAGED_WINDOW_TAIL_PLAN = "bounded_averaged_window_tail.json"
+AVERAGED_WINDOW_TAIL_RESULT = "bounded_averaged_window_tail_result.json"
 LONG_WINDOW_RATE_OR_PAIR_MISS = "Saved longer-window recovery failed the rate or matched holdout gate"
 TRAINING_CROP_CARRY_COUNT_MISS = "Training crop carry trial failed: Bounded cut cannot reach its frozen net minimum"
 TRAINING_CROP_COUNT_MISS = "Static training crop trial failed: Bounded cut cannot reach its frozen net minimum"
@@ -1924,7 +1926,8 @@ def continue_saved_split(root, state, recipe, compute, trial, end, minimum_net, 
                **recovery_smoothing_switch(recipe, state["step"]), **recovery_resolution_switch(recipe, state["step"])}
     for key, option in (("bounded_grad_clip", "grad_clip"), ("bounded_drop_rate", "model_drop_rate"),
                         ("bounded_label_smoothing", "label_smoothing"), ("bounded_train_img_size", "train_img_size"),
-                        ("recovery_weight_average_every", "recovery_weight_average_every")):
+                        ("recovery_weight_average_every", "recovery_weight_average_every"),
+                        ("skip_fixed_mask_collection", "skip_fixed_mask_collection")):
         if key in recipe:
             options[option] = recipe[key]
     cp = train(f"{trial['run']}_tail_{end}", root, source, None, start, end - start, lr=lr,
@@ -5382,6 +5385,24 @@ def long_window_recovery_plan(root, work, state, settings, deadline):
             or arm["checkpoint"] is not None or arm["reason"] not in {"integrated_trend_stop", "integrated_plateau", "integrated_ceiling"}):
         return None
     run = root / f"fast_c{state['cycle']+1:03d}_deadline_bounded_long_window"
+    saved = verified_window_checkpoint(run, phase, state, settings, original, arm)
+    if saved is None:
+        return None
+    step = arm["step"]
+    history = holdout(run)
+    recent_rows = [history[point] for point in range(step - 2 * RECOVERY_INTERVAL, step + 1, RECOVERY_INTERVAL)]
+    top1 = [row["top1"] for row in recent_rows]
+    if (top1[-1] < settings["min_top1"] - .003 or max(top1) < settings["min_top1"] - .0015
+            or any(not 0 < row["loss"] <= settings["max_loss"] for row in recent_rows)
+            or all(value >= settings["min_top1"] for value in top1)):
+        return None
+    updates = RECOVERY_INTERVAL * (1 + max(index for index, value in enumerate(top1) if value < settings["min_top1"]))
+    checkpoint, elapsed = saved
+    return {**original, "endpoint": str(checkpoint), "tail_start": step, "tail_end": step + updates,
+            "candidate_seconds": elapsed, "cut_run": run.name}
+
+
+def verified_window_checkpoint(run, phase, state, settings, original, arm):
     step, cadence, dose, ratio = arm["step"], original["cut_cadence"], original["dose"], original["defrost_ratio"]
     cuts, returns = arm["cuts"], arm["defrosts"]
     if ((arm["source"], arm["run"]) != (state["checkpoint"], run.name)
@@ -5391,26 +5412,15 @@ def long_window_recovery_plan(root, work, state, settings, deadline):
         return None
     checkpoint = complete_checkpoint(run, step).resolve()
     net = state["live_weights"] - round(settings["prunable_weights"] / compression(run, step))
-    bounds = range(step - 2 * RECOVERY_INTERVAL, step + 1, RECOVERY_INTERVAL)
-    history = holdout(run)
-    recent_rows = [history[point] for point in bounds]
-    top1 = [row["top1"] for row in recent_rows]
-    if (net < original["minimum_net"] or top1[-1] < settings["min_top1"] - .003
-            or max(top1) < settings["min_top1"] - .0015
-            or any(not 0 < row["loss"] <= settings["max_loss"] for row in recent_rows)
-            or all(value >= settings["min_top1"] for value in top1)):
+    if net < original["minimum_net"]:
         return None
     scheduled = sum(cut["pos_n"] - restored["restored"] for cut, restored in zip(cuts, returns, strict=True))
     if scheduled != net and not saved_mask_removals_match(Path(state["checkpoint"]), checkpoint,
                                                           settings["prunable_weights"], state["live_weights"],
                                                           state["live_weights"] - net, scheduled):
         return None
-    updates = RECOVERY_INTERVAL * (1 + max(index for index, value in enumerate(top1) if value < settings["min_top1"]))
     elapsed = (checkpoint / "meta.json").stat().st_mtime - read(phase / "phase_clock.json")["wall_start"]
-    if not 0 < elapsed < math.inf:
-        return None
-    return {**original, "endpoint": str(checkpoint), "tail_start": step, "tail_end": step + updates,
-            "candidate_seconds": elapsed, "cut_run": run.name}
+    return (checkpoint, elapsed) if 0 < elapsed < math.inf else None
 
 
 def long_window_average_plan(root, work, state, settings, deadline):
@@ -5483,14 +5493,72 @@ def averaged_window_plan(root, work, state, settings, deadline):
             "pool_tier": {key: cut[key] for key in ("pack", "sha256", "risk_cap")}}
 
 
+def averaged_window_tail_plan(root, work, state, settings, deadline):
+    """Finish a close 31-cut quality miss using the complete mask and existing averaging boundary."""
+    path = work / AVERAGED_WINDOW_RESULT
+    phase = work / "bounded_averaged_window"
+    if not path.is_file() or not (phase / "arm.json").is_file() or (work / "accepted.json").is_file():
+        return None
+    failure, original, arm = read(path), read(work / AVERAGED_WINDOW_PLAN), read(phase / "arm.json")
+    if ((failure["source"], failure["dose"]) != (state["checkpoint"], original["dose"])
+            or original != averaged_window_plan(root, work, state, settings, deadline)):
+        return None
+    run = root / f"fast_c{state['cycle']+1:03d}_deadline_bounded_averaged_window"
+    step = arm["step"]
+    if not (run / "ckpt" / f"step_{step:08d}" / "meta.json").is_file():
+        return None
+    saved = verified_window_checkpoint(run, phase, state, settings, original, arm)
+    if saved is None:
+        return None
+    checkpoint, elapsed = saved
+    points = list(range(step - 2 * RECOVERY_INTERVAL, step + 1, RECOVERY_INTERVAL))
+    events = complete_metric_lines((run / "metrics.jsonl").read_bytes())
+    if not set(points) <= {row["step"] for _, row in events if row["kind"] == "recovery_weight_average"}:
+        return None
+    kind = failure["reason"].removeprefix("Averaged 64-update-window trial failed: ")
+    history = holdout(run)
+    top1, losses = ([history[point][key] for point in points] for key in ("top1", "loss"))
+    if not all(math.isfinite(value) for value in top1 + losses):
+        return None
+    if kind == "full-count recovery or throughput" and arm["checkpoint"] is None:
+        if (arm["reason"] not in {"integrated_trend_stop", "integrated_plateau", "integrated_ceiling"}
+                or not settings["min_top1"] - .0025 <= min(top1) < settings["min_top1"]
+                or not all(0 < loss <= settings["max_loss"] for loss in losses)
+                or max(top1) < settings["min_top1"] and top1[-1] < settings["min_top1"] - .0005):
+            return None
+        failed = [index for index, value in enumerate(top1) if value < settings["min_top1"]]
+    elif kind == "matched holdout" and arm["checkpoint"] == str(checkpoint):
+        pair_path = work / f"{run.name}_pair.json"
+        if not pair_path.is_file():
+            return None
+        pair = read(pair_path)
+        window = pair["window"]
+        if ((pair["source"], pair["checkpoint"], pair["passed"]) != (state["checkpoint"], str(checkpoint), False)
+                or [row["step"] for row in window] != points or not acceptable(run, step, settings["max_loss"], settings["min_top1"])
+                or any(not row["ce_gap"] <= .0065 or not row["top1_gap"] >= -.006 for row in window)):
+            return None
+        failed = [index for index, row in enumerate(window) if not row["passed"]]
+    else:
+        return None
+    if not failed:
+        return None
+    return {**original, "endpoint": str(checkpoint), "tail_start": step, "tail_end": step + RECOVERY_INTERVAL * (1 + max(failed)),
+            "candidate_seconds": elapsed, "cut_run": run.name, "recovery_weight_average_every": RECOVERY_INTERVAL,
+            "averaged_window_tail": True}
+
+
 def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, request, *, averaging=False,
                              saved_average=False):
-    planner = long_window_average_plan if averaging else long_window_recovery_plan
-    result = LONG_WINDOW_AVERAGE_SAVED_RESULT if saved_average else (
-        LONG_WINDOW_AVERAGE_RESULT if averaging else LONG_WINDOW_RECOVERY_RESULT)
+    averaged_tail = request.get("averaged_window_tail", False)
+    if averaged_tail:
+        planner, result, phase = averaged_window_tail_plan, AVERAGED_WINDOW_TAIL_RESULT, work / "bounded_averaged_window"
+    else:
+        planner = long_window_average_plan if averaging else long_window_recovery_plan
+        result = LONG_WINDOW_AVERAGE_SAVED_RESULT if saved_average else (
+            LONG_WINDOW_AVERAGE_RESULT if averaging else LONG_WINDOW_RECOVERY_RESULT)
+        phase = work / "bounded_long_window"
     if request != planner(root, work, state, settings, compute.deadline):
         raise QualityStop("Saved longer-window recovery no longer matches the original mask")
-    phase = work / "bounded_long_window"
     clock = phase / ("averaging_clock.json" if averaging else "recovery_clock.json")
     if not clock.is_file():
         record(clock, {**meter_stamp(compute, compute.checkpoint()), "wall_start": time.time()})
@@ -5509,7 +5577,10 @@ def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, 
     trial = {**read(phase / "arm.json"), "checkpoint": request["endpoint"], "step": request["tail_start"]}
     if averaging:
         recipe["recovery_weight_average_every"] = request["recovery_weight_average_every"]
-        trial["run"] += "_averaged"
+        if not averaged_tail:
+            trial["run"] += "_averaged"
+    if averaged_tail:
+        recipe["skip_fixed_mask_collection"] = True
     try:
         arm = continue_saved_split(root, state, recipe, compute, trial, request["tail_end"], request["minimum_net"], time_left)
         elapsed = (Path(arm["checkpoint"]) / "meta.json").stat().st_mtime - started["wall_start"] + request["candidate_seconds"]
@@ -5557,8 +5628,13 @@ def retry_long_window(root, work, state, settings, compute, cycle_clock):
                 averaging = False
                 filename, result, variant = AVERAGED_WINDOW_PLAN, AVERAGED_WINDOW_RESULT, "averaged_window"
                 if (work / result).is_file():
-                    return None
-                request = averaged_window_plan(root, work, state, settings, compute.deadline)
+                    filename, result = AVERAGED_WINDOW_TAIL_PLAN, AVERAGED_WINDOW_TAIL_RESULT
+                    if (work / result).is_file():
+                        return None
+                    request = averaged_window_tail_plan(root, work, state, settings, compute.deadline)
+                    averaging = True
+                else:
+                    request = averaged_window_plan(root, work, state, settings, compute.deadline)
     if request is None:
         return None
     path = work / filename

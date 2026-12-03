@@ -41,6 +41,7 @@ from pruning_pilot import complete_checkpoint, holdout, recovered
 
 from sparsify.train.recovery import (
     RECOVERY_DECISION,
+    RECOVERY_GRACE_AVERAGED,
     RECOVERY_GRACE_LIMIT,
     RECOVERY_GRACE_V1,
     RECOVERY_INTERVAL,
@@ -267,13 +268,18 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
     """Freeze a ceiling and the observations that selected it before starting a cut."""
     setting = values["dynamic_recovery"]
     maximum = setting["max_steps"]
+    path = work / "recovery_plan.json"
+    saved = json.loads(path.read_text()) if path.is_file() else None
     recipe = {
         key: values.get(key)
         for key in ("max_loss", "min_top1", "training_lr", "extension_lr", "extension_schedule")
     }
     if values.get("recovery_profile"):
+        grace = RECOVERY_GRACE_V1
+        if values.get("recovery_weight_average_every") and (saved is None or saved["recipe"].get("grace_policy") != RECOVERY_GRACE_V1):
+            grace = RECOVERY_GRACE_AVERAGED
         recipe.update(recovery_profile=values["recovery_profile"], cut_cadence=values.get("cut_cadence", 4),
-                      grace_policy=RECOVERY_GRACE_V1)
+                      grace_policy=grace)
     if "defrost_ratio" in values:
         recipe["defrost_ratio"] = values["defrost_ratio"]
     if "max_rms_wdw" in values:
@@ -306,13 +312,11 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
         identity["window_trial_requested"] = True
     if tested_steps is not None:
         identity["tested_steps"] = tested_steps
-    path = work / "recovery_plan.json"
-    if path.is_file():
-        plan = json.loads(path.read_text())
+    if saved is not None:
         ceilings = range(INITIAL_RECOVERY_CEILING, maximum + 1, RECOVERY_INTERVAL)
-        if any(plan.get(key) != value for key, value in identity.items()) or plan.get("planned_steps") not in ceilings:
+        if any(saved.get(key) != value for key, value in identity.items()) or saved.get("planned_steps") not in ceilings:
             raise RuntimeError(f"Recovery plan inputs differ at {path}")
-        return plan
+        return saved
 
     cycle = state["cycle"] + 1
     history = []
@@ -615,7 +619,7 @@ def recover_in_process(
         minimum = bounded_recovery_minimum(cadence)
     gate = RecoveryGate(
         minimum, values["max_loss"], values["min_top1"], horizon["planned_steps"], trend_offset=2000,
-        grace_policy=RECOVERY_GRACE_V1, grace_max_steps=RECOVERY_GRACE_LIMIT,
+        grace_policy=horizon.get("recipe", {}).get("grace_policy", RECOVERY_GRACE_V1), grace_max_steps=RECOVERY_GRACE_LIMIT,
     )
     if ceiling is None:
         ceiling = 2000 + RECOVERY_GRACE_LIMIT

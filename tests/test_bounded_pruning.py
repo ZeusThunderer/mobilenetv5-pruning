@@ -1953,6 +1953,51 @@ def test_averaged_window_keeps_cut_dose_and_verified_opening_after_larger_qualit
     assert policy.averaged_window_plan(root, work, state, settings, 99999) is None
 
 
+def test_averaged_window_tail_only_replaces_the_failing_holdouts(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_382"
+    phase = work / "bounded_averaged_window"
+    phase.mkdir(parents=True)
+    step = 1013750
+    run = root / "fast_c382_deadline_bounded_averaged_window"
+    checkpoint = run / f"ckpt/step_{step:08d}"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "meta.json").touch()
+    points = [step - 500, step - 250, step]
+    (run / "metrics.jsonl").write_text("".join(json.dumps({"kind": "recovery_weight_average", "step": point}) + "\n"
+                                                 for point in points))
+    original = {"dose": {"target": 131000}}
+    policy.record(work / policy.AVERAGED_WINDOW_PLAN, original)
+    arm = {"step": step, "checkpoint": None, "reason": "integrated_plateau"}
+    policy.record(phase / "arm.json", arm)
+    failure = {"source": "accepted", "dose": original["dose"]}
+    result = work / policy.AVERAGED_WINDOW_RESULT
+    policy.record(result, {**failure, "reason": "Averaged 64-update-window trial failed: full-count recovery or throughput"})
+    state, settings = {"cycle": 381, "checkpoint": "accepted"}, {"max_loss": .69, "min_top1": .835}
+    metrics = {point: {"top1": top1, "loss": .632} for point, top1 in zip(points, [.8342, .8351, .836], strict=True)}
+    monkeypatch.setattr(policy, "averaged_window_plan", lambda *a: original)
+    monkeypatch.setattr(policy, "verified_window_checkpoint", lambda *a: (checkpoint, 1900.))
+    monkeypatch.setattr(policy, "holdout", lambda *a: metrics)
+    monkeypatch.setattr(policy, "acceptable", lambda run, at, loss, top1: policy.recovery_window_passes(metrics, at, loss, top1))
+    tail = policy.averaged_window_tail_plan(root, work, state, settings, 99999)
+    assert tail["tail_start"] == step and tail["tail_end"] == step + 250 and tail["candidate_seconds"] == 1900.
+    assert tail["endpoint"] == str(checkpoint) and tail["recovery_weight_average_every"] == 250
+    metrics[points[0]]["top1"] = .8319
+    assert policy.averaged_window_tail_plan(root, work, state, settings, 99999) is None
+    metrics[points[0]]["top1"] = .8353
+    policy.record(phase / "arm.json", {**arm, "checkpoint": str(checkpoint)})
+    policy.record(result, {**failure, "reason": "Averaged 64-update-window trial failed: matched holdout"})
+    window = [{"step": point, "ce_gap": .004, "top1_gap": 0., "passed": True} for point in points]
+    window[1].update(ce_gap=.0056, passed=False)
+    pair = {"source": "accepted", "checkpoint": str(checkpoint), "passed": False, "window": window}
+    policy.record(work / f"{run.name}_pair.json", pair)
+    tail = policy.averaged_window_tail_plan(root, work, state, settings, 99999)
+    assert tail["tail_end"] == step + 500
+    window[1]["ce_gap"] = .0066
+    policy.record(work / f"{run.name}_pair.json", pair)
+    assert policy.averaged_window_tail_plan(root, work, state, settings, 99999) is None
+
+
 def test_staged_crop_reuses_a_verified_opening_after_the_ceiling_arm_stops(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_381"
