@@ -290,6 +290,8 @@ STAGE_BALANCED_FEATURE_PHASE = "bounded_stage_balanced_feature_curvature"
 STAGE_BALANCED_SAVED_TAIL_PLAN = "bounded_stage_balanced_saved_tail.json"
 STAGE_BALANCED_SAVED_TAIL_RESULT = "bounded_stage_balanced_saved_tail_result.json"
 STAGE_BALANCED_SAVED_TAIL_SECONDS = 3300
+STAGE_BALANCED_FULL_TAIL_PLAN = "bounded_stage_balanced_full_tail.json"
+STAGE_BALANCED_FULL_TAIL_RESULT = "bounded_stage_balanced_full_tail_result.json"
 INTEGRATED_FEATURE_EXTENSION = "bounded_integrated_feature_extension.json"
 INTEGRATED_FEATURE_EXTENSION_RESULT = "bounded_integrated_feature_extension_result.json"
 WIDER_FEATURE_TAIL_PLAN = "bounded_wider_feature_tail.json"
@@ -2234,6 +2236,18 @@ def observed_feature_recovery(run, stage, blocks, steps, *, backbone_blocks=None
     scope_key, scope = ("last_blocks", blocks) if backbone_blocks is None else ("backbone_blocks", backbone_blocks)
     return (bool(transitions) and transitions[0]["step"] == stage
             and all(row["configured_step"] == stage and row.get(scope_key) == scope for row in transitions)
+            and set(steps) <= averaged)
+
+
+def observed_full_recovery(run, stage, steps):
+    training = read(run / "config.json")["train"]
+    rows = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes())]
+    averaged = {row["step"] for row in rows if row["kind"] == "recovery_weight_average"}
+    return (training.get("fixed_recovery_average_start") == stage
+            and all(training.get(key) is None for key in ("head_only_after", "fixed_tail_blocks", "averaged_fixed_tail_blocks",
+                                                          "averaged_fixed_backbone_blocks"))
+            and not training.get("head_only", False)
+            and not any(row["kind"] in ("fixed_feature_recovery", "classifier_recovery", "prune", "defrost") for row in rows)
             and set(steps) <= averaged)
 
 
@@ -7745,11 +7759,44 @@ def stage_balanced_saved_tail_plan(root, work, state, settings, deadline, *, now
             "minimum_net": original["minimum_net"], "candidate_seconds": arm["seconds"]}
 
 
+def stage_balanced_full_tail_plan(root, work, state, settings, deadline, *, now=None):
+    """Let all layers recover the validated mask when the selected scope falls short."""
+    now = time.time() if now is None else now
+    path = work / STAGE_BALANCED_FULL_TAIL_PLAN
+    if (deadline is None or deadline - now < CHECKPOINT_GRACE_SECONDS + (25 if path.is_file() else STAGE_BALANCED_SAVED_TAIL_SECONDS)
+            or any((work / name).is_file() for name in ("accepted.json", STAGE_BALANCED_FULL_TAIL_RESULT))):
+        return None
+    files = (work / STAGE_BALANCED_SAVED_TAIL_PLAN, work / STAGE_BALANCED_SAVED_TAIL_RESULT)
+    if not all(item.is_file() for item in files):
+        return None
+    prior, miss = (read(item) for item in files)
+    if (prior.get("source") != state["checkpoint"] or not prior.get("stage_balanced")
+            or miss != {"source": state["checkpoint"], "reason": "Saved split continuation failed the absolute holdout gate"}):
+        return None
+    original, step = Path(prior["candidate"]), prior["end"]
+    name = f"{original.parents[1].name}_selected_backbone_tail_{step}"
+    try:
+        candidate = complete_checkpoint(root / name, step).resolve()
+    except (OSError, RuntimeError, ValueError):
+        return None
+    candidate_seconds = (candidate / "meta.json").stat().st_mtime - prior["wall_start"] + prior["candidate_seconds"]
+    return {key: value for key, value in prior.items() if key not in ("clock", "wall_start", "backbone_blocks")} | {
+        "full_recovery": True, "candidate": str(candidate), "step": step, "learning_rate": 2e-5,
+        "minimum_end": step + 3 * RECOVERY_INTERVAL, "end": step + 4 * RECOVERY_INTERVAL,
+        "candidate_seconds": candidate_seconds, "prefix_candidate": str(original), "prefix_step": prior["step"],
+        "prefix_backbone_blocks": prior["backbone_blocks"], "prefix_backbone_lr": prior["learning_rate"],
+    }
+
+
 def run_wider_feature_tail(root, work, state, settings, compute, cycle_clock, request):
     backbone_blocks = request.get("backbone_blocks")
     targeted = backbone_blocks is not None
     stage_balanced = request.get("stage_balanced", False)
-    if stage_balanced:
+    full_recovery = request.get("full_recovery", False)
+    if full_recovery:
+        path, result, phase = STAGE_BALANCED_FULL_TAIL_PLAN, STAGE_BALANCED_FULL_TAIL_RESULT, STAGE_BALANCED_FEATURE_PHASE
+        allowance, receipt = STAGE_BALANCED_SAVED_TAIL_SECONDS, "stage_balanced_full_tail"
+    elif stage_balanced:
         path, result, phase = STAGE_BALANCED_SAVED_TAIL_PLAN, STAGE_BALANCED_SAVED_TAIL_RESULT, STAGE_BALANCED_FEATURE_PHASE
         allowance, receipt = STAGE_BALANCED_SAVED_TAIL_SECONDS, "stage_balanced_saved_tail"
     else:
@@ -7772,13 +7819,17 @@ def run_wider_feature_tail(root, work, state, settings, compute, cycle_clock, re
         return available
 
     step, end = request["step"], request["end"]
-    scope = ({"averaged_fixed_backbone_blocks": backbone_blocks} if targeted
-             else {"averaged_fixed_tail_blocks": request["last_blocks"]})
-    suffix = "_selected_backbone" if targeted else ""
+    if full_recovery:
+        scope, suffix = {}, "_full_model"
+    elif targeted:
+        scope, suffix = {"averaged_fixed_backbone_blocks": backbone_blocks}, "_selected_backbone"
+    else:
+        scope, suffix = {"averaged_fixed_tail_blocks": request["last_blocks"]}, ""
     recipe = {**settings, "bounded_train_img_size": 224, "bounded_label_smoothing": 0., "bounded_drop_rate": request["drop_rate"],
               "fixed_tail_lr": request["learning_rate"], "skip_fixed_mask_collection": True,
               "recovery_weight_average_every": RECOVERY_INTERVAL, "fixed_recovery_average_start": step, **scope}
-    if targeted:
+    if targeted or full_recovery:
+        recipe.pop("fixed_tail_blocks", None)
         recipe.pop("averaged_fixed_tail_blocks", None)
     for key in ("recovery_full_resolution_offset", "recovery_smoothing_switch", "bounded_grad_clip"):
         recipe.pop(key, None)
@@ -7788,10 +7839,13 @@ def run_wider_feature_tail(root, work, state, settings, compute, cycle_clock, re
     candidate = Path(request["candidate"])
     recovery_state = ({**state, "checkpoint": request["anchor_checkpoint"], "step": request["anchor_step"]} if stage_balanced else state)
     try:
+        trial = {**original, "checkpoint": str(candidate), "step": step, "run": candidate.parents[1].name + suffix}
+        if full_recovery:
+            trial["minimum_end"] = request["minimum_end"]
         chosen = continue_saved_split(root, recovery_state, recipe, compute,
-                                     {**original, "checkpoint": str(candidate), "step": step,
-                                      "run": candidate.parents[1].name + suffix},
-                                     end, request["minimum_net"], time_left)
+                                     trial, end, request["minimum_net"], time_left)
+        if full_recovery:
+            end = chosen["step"]
         candidate_seconds = (Path(chosen["checkpoint"]) / "meta.json").stat().st_mtime - frozen["wall_start"] + request["candidate_seconds"]
         options = {"eval_relative": True, "skip_fixed_mask_collection": True, "label_smoothing": 0., "train_img_size": 224,
                    "model_drop_rate": request["drop_rate"], "recovery_weight_average_every": RECOVERY_INTERVAL,
@@ -7799,19 +7853,33 @@ def run_wider_feature_tail(root, work, state, settings, compute, cycle_clock, re
         if request["grad_clip"] is not None:
             options["grad_clip"] = request["grad_clip"]
         if stage_balanced:
-            prefix = integrated_feature_schedule(read(candidate.parents[1] / "config.json"), recovery_state["step"], step,
+            prefix_candidate, prefix_step = ((Path(request["prefix_candidate"]), request["prefix_step"])
+                                             if full_recovery else (candidate, step))
+            prefix = integrated_feature_schedule(read(prefix_candidate.parents[1] / "config.json"), recovery_state["step"], prefix_step,
                                                  request["prefix_blocks"])
-            control = train_integrated_feature_control(root, recovery_state, prefix, compute, step, time_left)
+            control = train_integrated_feature_control(root, recovery_state, prefix, compute, prefix_step, time_left)
+            if full_recovery:
+                blocks = request["prefix_backbone_blocks"]
+                intermediate = {**options, "fixed_recovery_average_start": prefix_step, "averaged_fixed_backbone_blocks": blocks}
+                compared = train(f"{control.parents[1].name}_selected_backbone_tail_{step}", root, control, None,
+                                 prefix_step, step - prefix_step, lr=request["prefix_backbone_lr"],
+                                 before_launch=lambda: check_launch(root, compute, 0), training_options=intermediate)
+                intermediates = list(range(step - 2 * RECOVERY_INTERVAL, step + 1, RECOVERY_INTERVAL))
+                if (not same_checkpoint_masks(control, compared)
+                        or not observed_feature_recovery(compared.parents[1], prefix_step, None, intermediates, backbone_blocks=blocks)):
+                    raise QualityStop("The replayed stage 3 control changed its mask or recovery scope")
+                control = compared
         else:
             control = Path(request["control"])
         reference = train(f"{control.parents[1].name}{suffix}_tail_{end}", root, control, None, step, end - step, lr=request["learning_rate"],
                           before_launch=lambda: check_launch(root, compute, 0), training_options=options)
         chosen_run, reference_run = Path(chosen["checkpoint"]).parents[1], reference.parents[1]
         steps = list(range(end - 2 * RECOVERY_INTERVAL, end + 1, RECOVERY_INTERVAL))
-        if (not same_checkpoint_masks(control, reference)
-                or not all(observed_feature_recovery(run, step, request.get("last_blocks"), steps,
-                                                    **({"backbone_blocks": backbone_blocks} if targeted else {}))
-                           for run in (chosen_run, reference_run))):
+        runs = (chosen_run, reference_run)
+        same_scope = (all(observed_full_recovery(run, step, steps) for run in runs) if full_recovery
+                      else all(observed_feature_recovery(run, step, request.get("last_blocks"), steps,
+                                                        **({"backbone_blocks": backbone_blocks} if targeted else {})) for run in runs))
+        if not same_checkpoint_masks(control, reference) or not same_scope:
             raise QualityStop("Wider feature recovery changed its control mask or matched scope")
         passed, window = matched_window(holdout(chosen_run), holdout(reference_run), end)
         record(work / f"{chosen['run']}_pair.json", {"source": state["checkpoint"], "checkpoint": chosen["checkpoint"],
@@ -8656,6 +8724,11 @@ def run_cycle(root, work, state, settings, compute):
     stage_saved_tail = stage_balanced_saved_tail_plan(root, work, state, settings, compute.deadline)
     if stage_saved_tail is not None:
         recovered_stage = run_wider_feature_tail(root, work, state, settings, compute, clock, stage_saved_tail)
+        if recovered_stage is not None:
+            return recovered_stage
+    stage_full_tail = stage_balanced_full_tail_plan(root, work, state, settings, compute.deadline)
+    if stage_full_tail is not None:
+        recovered_stage = run_wider_feature_tail(root, work, state, settings, compute, clock, stage_full_tail)
         if recovered_stage is not None:
             return recovered_stage
     capacity = integrated_feature_capacity_plan(root, work, state, settings, compute.deadline)

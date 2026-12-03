@@ -180,6 +180,14 @@ matched reference reproduces the original no-cut prefix and then runs
 the same four-block recovery. The original removal floor and both holdout
 gates still apply.
 
+The saved four-block candidate ran at about 328 images/s and scored
+83.26%, 83.17%, and 83.38% top-1. It did not qualify. Its final CE was
+0.644985, down from 0.647720 at the earlier checkpoint. The next recovery
+uses the improved four-block endpoint and trains the whole model on its
+fixed mask at 2e-5 for up to 1,000 updates. It can stop after the first
+passing three-check window. Its no-cut reference replays both preceding
+recovery scopes before training the whole model on the same schedule.
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero

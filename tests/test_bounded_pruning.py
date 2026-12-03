@@ -6174,7 +6174,8 @@ def test_stage_balanced_saved_tail_requires_exact_full_mask_and_near_quality(pol
     assert policy.stage_balanced_saved_tail_plan(tmp_path, work, state, settings, now + 20000, now=now) is None
 
 
-def test_saved_stage_tail_pairs_the_original_prefix_and_the_same_new_scope(policy, tmp_path, monkeypatch):
+@pytest.mark.parametrize("full", [False, True])
+def test_saved_stage_tail_pairs_the_original_prefix_and_the_same_new_scope(policy, tmp_path, monkeypatch, full):
     meter = importlib.import_module("pruning_compute")
     work = tmp_path / "cycle_383"
     phase = work / policy.STAGE_BALANCED_FEATURE_PHASE
@@ -6190,31 +6191,58 @@ def test_saved_stage_tail_pairs_the_original_prefix_and_the_same_new_scope(polic
     policy.record(phase / "arm.json", {"recovery": {}})
     state, settings = {"cycle": 382, "checkpoint": "accepted", "step": 1012750}, {}
     scope = [[3, 0], [3, 4], [3, 5], [3, 8]]
+    prefix_step = step
+    intermediate_control = tmp_path / "control_named" / f"ckpt/step_{end:08d}"
     request = {"source": "accepted", "candidate": str(candidate), "step": step, "end": end, "stage_balanced": True,
                "anchor_checkpoint": "recovered", "anchor_step": anchor_step, "prefix_blocks": 2, "backbone_blocks": scope,
                "drop_rate": .2, "grad_clip": None, "learning_rate": 1e-5, "dose": {"target": 183400},
                "minimum_net": 3528258, "cut_cadence": 31, "candidate_seconds": 1800.}
+    if full:
+        candidate_source = work / policy.STAGE_BALANCED_SAVED_TAIL_PLAN
+        policy.record(candidate_source, {**request, "clock": {}, "wall_start": now})
+        assert policy.stage_balanced_full_tail_plan(tmp_path, work, state, settings, now + 20000, now=now) is None
+        policy.record(work / policy.STAGE_BALANCED_SAVED_TAIL_RESULT,
+                      {"source": "accepted", "reason": "Saved split continuation failed the absolute holdout gate"})
+        candidate = tmp_path / f"candidate_selected_backbone_tail_{end}" / f"ckpt/step_{end:08d}"
+        candidate.mkdir(parents=True)
+        policy.record(candidate / "meta.json", {"step": end})
+        monkeypatch.setattr(policy, "complete_checkpoint", lambda run, at: run / f"ckpt/step_{at:08d}")
+        request = policy.stage_balanced_full_tail_plan(tmp_path, work, state, settings, now + 20000, now=now)
+        step, end = end, end + 750
+        final = tmp_path / "full_candidate" / f"ckpt/step_{end:08d}"
+        final.mkdir(parents=True)
+        policy.record(final / "meta.json", {"step": end})
+        assert "backbone_blocks" not in request and request["minimum_end"] == end and request["end"] == step + 1000
     launched = []
 
     def candidate_tail(root, parent, recipe, compute, trial, until, minimum, left):
         assert (parent["checkpoint"], parent["step"], trial["checkpoint"], until, minimum) == (
-            "recovered", anchor_step, str(candidate), end, 3528258)
-        assert recipe["averaged_fixed_backbone_blocks"] == scope
+            "recovered", anchor_step, str(candidate), request["end"], 3528258)
+        assert recipe.get("averaged_fixed_backbone_blocks") == (None if full else scope)
+        if full:
+            assert trial["minimum_end"] == end
         launched.append("candidate tail")
-        return {"checkpoint": str(final), "run": "targeted", "net": 3550941}
+        return {"checkpoint": str(final), "run": "targeted", "net": 3550941, "step": end}
 
     def original_schedule(config, source_step, boundary, blocks):
-        assert (config, source_step, boundary, blocks) == ({"name": "original"}, anchor_step, step, 2)
+        assert (config, source_step, boundary, blocks) == ({"name": "original"}, anchor_step, prefix_step, 2)
         return {"prefix": True}
 
     def control_prefix(root, parent, schedule, compute, boundary, left):
-        assert (parent["checkpoint"], parent["step"], schedule, boundary) == ("recovered", anchor_step, {"prefix": True}, step)
+        assert (parent["checkpoint"], parent["step"], schedule, boundary) == (
+            "recovered", anchor_step, {"prefix": True}, prefix_step)
         launched.append("control prefix")
         return control
 
     def control_tail(name, root, source, selection, start, steps, *, lr, before_launch, training_options):
-        assert (source, selection, start, steps, lr) == (control, None, step, 750, 1e-5)
-        assert training_options["averaged_fixed_backbone_blocks"] == scope
+        if full and training_options.get("averaged_fixed_backbone_blocks") is not None:
+            assert (source, selection, start, steps, lr) == (control, None, prefix_step, 750, 1e-5)
+            assert training_options["averaged_fixed_backbone_blocks"] == scope
+            launched.append("control intermediate")
+            return intermediate_control
+        expected = intermediate_control if full else control
+        assert (source, selection, start, steps, lr) == (expected, None, step, 750, request["learning_rate"])
+        assert training_options.get("averaged_fixed_backbone_blocks") == (None if full else scope)
         launched.append("control tail")
         return root / name / f"ckpt/step_{end:08d}"
 
@@ -6224,13 +6252,14 @@ def test_saved_stage_tail_pairs_the_original_prefix_and_the_same_new_scope(polic
     monkeypatch.setattr(policy, "train", control_tail)
     monkeypatch.setattr(policy, "same_checkpoint_masks", lambda *a: True)
     monkeypatch.setattr(policy, "observed_feature_recovery", lambda *a, **k: k["backbone_blocks"] == scope)
+    monkeypatch.setattr(policy, "observed_full_recovery", lambda run, at, steps: full and at == step, raising=False)
     monkeypatch.setattr(policy, "holdout", lambda *a: {})
     monkeypatch.setattr(policy, "matched_window", lambda *a: (True, []))
     monkeypatch.setattr(policy, "publish_saved_wide", lambda *a: (a[2]["checkpoint"], a[-2], a[-3]["net"]))
     with meter.ComputeBudget(tmp_path / "meter.json", 25000, deadline=now+20000) as compute:
         result = policy.run_wider_feature_tail(tmp_path, work, state, settings, compute, None, request)
-    assert launched == ["candidate tail", "control prefix", "control tail"]
-    assert result == ("accepted", "stage_balanced_saved_tail", 3550941)
+    assert launched == ["candidate tail", "control prefix", *(["control intermediate"] if full else []), "control tail"]
+    assert result == ("accepted", "stage_balanced_full_tail" if full else "stage_balanced_saved_tail", 3550941)
 
 
 def test_margin_uses_unused_frozen_routine_without_replacing_its_plan(policy, tmp_path, monkeypatch):
