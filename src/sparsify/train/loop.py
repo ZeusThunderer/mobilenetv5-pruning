@@ -81,13 +81,34 @@ def freeze_encoder(model, *, include_affine=False):
 def configure_training(state):
     train_cfg = state.cfg.train
     average_every = getattr(train_cfg, "recovery_weight_average_every", None)
+    activation_step = None
     if average_every is not None and (
         type(average_every) is not int or average_every <= 0 or average_every != train_cfg.eval_every
-        or state.pruner is not None or state.defroster is not None
         or getattr(train_cfg, "head_only", False) or getattr(train_cfg, "head_only_after", None) is not None
     ):
-        raise ValueError("Recovery weight averaging requires fixed-mask full-model training at the evaluation cadence")
-    state.recovery_average = RecoveryWeightAverage(state.model.parameters(), average_every) if average_every else None
+        raise ValueError("Recovery weight averaging requires full-model training at the evaluation cadence")
+    if average_every is not None and (state.pruner is not None or state.defroster is not None):
+        prune, defrost = state.cfg.prune, state.cfg.defrost
+        last_cut = getattr(prune, "until_offset", None)
+        last_return = getattr(defrost, "until_offset", None)
+        collect_until = getattr(train_cfg, "collect_until_step", None)
+        if (state.pruner is None or state.defroster is None or state.collector is None
+                or not getattr(prune, "bounded_pack", None) or not getattr(prune, "bounded_method", None)
+                or not getattr(prune, "fresh_window", False) or not prune.budget_pos > 0 or prune.budget_neg
+                or type(prune.every) is not int or prune.every <= 0 or type(last_cut) is not int
+                or last_cut < prune.every or last_cut % prune.every or defrost.every != prune.every
+                or type(defrost.offset) is not int or not 0 < defrost.offset < prune.every
+                or type(last_return) is not int or last_return != last_cut + defrost.offset
+                or type(collect_until) is not int or collect_until < last_return
+                or not (getattr(train_cfg, "recovery", None) or getattr(train_cfg, "eval_relative", False))):
+            raise ValueError("Moving-mask recovery averaging requires a bounded schedule with a finite return and collection")
+        # Evaluations are relative to the branch start. Even a return exactly
+        # on an evaluation boundary must finish before the first anchor.
+        activation_step = collect_until + average_every - last_return % average_every
+    state.recovery_average = (
+        RecoveryWeightAverage(state.model.parameters(), average_every, activation_step=activation_step)
+        if average_every else None
+    )
     state.precision = getattr(train_cfg, "precision", "bf16")
     state.grad_accum_steps = getattr(train_cfg, "grad_accum_steps", 1)
     state.fp16_max_retries = getattr(train_cfg, "fp16_max_retries", 8)
@@ -142,6 +163,16 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
     end = max_steps
     average = getattr(state, "recovery_average", None)
     if average is not None:
+        if average.activation_step is not None:
+            prune = next((h for h in hooks if h.name == "prune"), None)
+            defrost = next((h for h in hooks if h.name == "defrost"), None)
+            evaluation = next((h for h in hooks if h.name == "eval"), None)
+            if (prune is None or defrost is None or evaluation is None
+                    or prune.until != collect_until - cfg.defrost.offset or not prune.due(prune.until)
+                    or defrost.until != collect_until or not defrost.due(defrost.until)
+                    or evaluation.every != average.interval or not evaluation.due(average.activation_step)
+                    or before_step is not None):
+                raise ValueError("Recovery averaging does not follow the bounded return and evaluation hooks")
         average.begin(state.step)
 
     old = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
@@ -260,6 +291,9 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                 state.halt.apply()
                 state.scheduler.step()
                 state.step += 1
+                if (average is not None and state.step == average.activation_step
+                        and (state.removed_since_defrost or getattr(state.defroster, "pending_recent", None) is not None)):
+                    raise ValueError("Recovery averaging requires all scheduled returns to finish")
                 if average is not None and average.update(state.step) and logger is not None:
                     logger.log(state.step, "recovery_weight_average")
                 loss_acc += step_loss / accumulation if accumulation > 1 else step_loss

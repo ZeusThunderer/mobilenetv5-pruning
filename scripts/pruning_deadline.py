@@ -271,6 +271,8 @@ def recent_defrost_matches(returns, cuts, ratio, return_offset):
 def cut_arm(root, work, state, settings, compute, label, mode, budget, target, ratio=0., *, bounded_cut=None, timeout=None):
     directory = work / label
     directory.mkdir(exist_ok=True)
+    if bounded_cut is None and "recovery_weight_average_every" in settings:
+        settings = {key: value for key, value in settings.items() if key != "recovery_weight_average_every"}
     recovery_plan = directory / "recovery_plan.json"
     if ("bounded_minimum_net" in settings and recovery_plan.is_file()
             and "bounded_minimum_net" not in read(recovery_plan)["recipe"]):
@@ -304,6 +306,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         identity["recovery_smoothing_switch"] = settings["recovery_smoothing_switch"]
     if "bounded_minimum_net" in settings:
         identity["bounded_minimum_net"] = settings["bounded_minimum_net"]
+    if "recovery_weight_average_every" in settings:
+        identity["recovery_weight_average_every"] = settings["recovery_weight_average_every"]
     if "recovery_ceiling_updates" in settings:
         identity["recovery_ceiling_updates"] = settings["recovery_ceiling_updates"]
     if "paired_holdout" in settings:
@@ -319,6 +323,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                 or result.get("recovery_smoothing_switch") != settings.get("recovery_smoothing_switch")
                 or result.get("recovery_full_resolution_offset") != settings.get("recovery_full_resolution_offset")
                 or result.get("bounded_minimum_net") != settings.get("bounded_minimum_net")
+                or result.get("recovery_weight_average_every") != settings.get("recovery_weight_average_every")
                 or any(result.get(k) != v for k, v in identity.items())):
             raise ValueError("Saved deadline arm differs from frozen inputs")
         return result

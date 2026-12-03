@@ -41,6 +41,7 @@ BOUNDED_SCHEDULE = {
     16: (64, 33, 17),
     20: (64, 33, 21),
     30: (40, 21, 32),
+    31: (64, 33, 17),
     32: (40, 21, 34),
     34: (40, 21, 36),
     35: (64, 33, 17),
@@ -509,8 +510,9 @@ def ensure_training(
         options["train.full_resolution_after"] = full_resolution_after
     if recovery_weight_average_every is not None:
         if (type(recovery_weight_average_every) is not int or recovery_weight_average_every != RECOVERY_INTERVAL
-                or moving_budget is not None or selection is not None or attenuation):
-            raise ValueError("Recovery weight averaging requires the fixed-mask evaluation cadence")
+                or selection is not None or attenuation
+                or moving_budget is not None and (bounded_cut is None or gate is None)):
+            raise ValueError("Recovery weight averaging requires the fixed-mask cadence or bounded moving recovery")
         options["train.recovery_weight_average_every"] = recovery_weight_average_every
     if skip_fixed_mask_collection:
         if moving_budget is not None or selection is not None or attenuation:
@@ -675,6 +677,10 @@ def ensure_training(
         interval, return_offset, protect_ticks = BOUNDED_SCHEDULE[moving_cadence]
         last_cut = interval * (moving_cadence - 1)
         last_return = last_cut + return_offset
+        if recovery_weight_average_every is not None and steps < (
+            last_return // recovery_weight_average_every + 2
+        ) * recovery_weight_average_every:
+            raise ValueError("Bounded recovery ends before its first weight interpolation")
         local_calibration = bounded_cut.get("loaded_calibration")
         row_cut_fraction = bounded_cut.get("row_cut_fraction")
         row_cut_fraction_max = bounded_cut.get("row_cut_fraction_max")

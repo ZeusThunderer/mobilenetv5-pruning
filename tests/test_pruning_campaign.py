@@ -352,6 +352,29 @@ def test_split_bounded_training_launches_with_the_exact_staggered_offsets(tmp_pa
                                bounded_cut={"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt"})
 
 
+@pytest.mark.parametrize(("cadence", "last_cut", "last_return"), [(31, 1920, 1953), (35, 2176, 2209)])
+def test_moving_average_launch_preserves_the_full_cut_and_return_schedule(
+    tmp_path, monkeypatch, runner, cadence, last_cut, last_return,
+):
+    from sparsify.train.recovery import RecoveryGate
+
+    def launch(script, flag, config, *args):
+        assert script == "scripts/train.py" and flag == "--config" and config == "configs/prune_moving.yaml"
+        assert {
+            "train.recovery_weight_average_every=250", "prune.every=64", f"prune.until_offset={last_cut}",
+            "defrost.offset=33", f"defrost.until_offset={last_return}",
+            f"train.collect_until_step={170000 + last_return}", "defrost.protect_ticks=17",
+        } <= set(args)
+        raise InterruptedError("verified moving recovery averaging")
+
+    monkeypatch.setattr(runner, "run_script", launch)
+    with pytest.raises(InterruptedError, match="verified moving recovery averaging"):
+        runner.ensure_training("split", tmp_path / "parent", None, 173000, 3000,
+                               gate=RecoveryGate(2750, .69, .835), moving_cadence=cadence, moving_budget=.002,
+                               adaptive_cut_target=40, moving_defrost_ratio=.30, recovery_weight_average_every=250,
+                               bounded_cut={"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt"})
+
+
 def test_training_timeout_leaves_loader_workers_alive_for_the_checkpoint(monkeypatch, runner):
     calls = []
 

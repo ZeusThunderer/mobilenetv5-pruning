@@ -73,7 +73,9 @@ TRIMMED_SPLIT_CADENCE = 15
 LONG_PLAIN_CE_CADENCE = 20
 COMPACT_PLAIN_CE_CADENCES = (30, 32, 34, 36, 37)
 LONG_WINDOW_CADENCE = 35
-PACE_CADENCES = (TRIMMED_SPLIT_CADENCE, LONG_PLAIN_CE_CADENCE, LONG_WINDOW_CADENCE, *COMPACT_PLAIN_CE_CADENCES)
+AVERAGED_WINDOW_CADENCE = 31
+PACE_CADENCES = (TRIMMED_SPLIT_CADENCE, LONG_PLAIN_CE_CADENCE, AVERAGED_WINDOW_CADENCE, LONG_WINDOW_CADENCE,
+                 *COMPACT_PLAIN_CE_CADENCES)
 TRIMMED_DEFROST = .30
 LOWER_DEFROST = {DEFROST: .25, TRIMMED_DEFROST: .25, .25: .15}
 SPLIT_EXTRA_HOOK_SECONDS = 48
@@ -233,6 +235,8 @@ LONG_WINDOW_RECOVERY_RESULT = "bounded_long_window_recovery_result.json"
 LONG_WINDOW_AVERAGE_PLAN = "bounded_long_window_average.json"
 LONG_WINDOW_AVERAGE_RESULT = "bounded_long_window_average_result.json"
 LONG_WINDOW_AVERAGE_SAVED_RESULT = "bounded_long_window_average_saved_result.json"
+AVERAGED_WINDOW_PLAN = "bounded_averaged_window.json"
+AVERAGED_WINDOW_RESULT = "bounded_averaged_window_result.json"
 LONG_WINDOW_RATE_OR_PAIR_MISS = "Saved longer-window recovery failed the rate or matched holdout gate"
 TRAINING_CROP_CARRY_COUNT_MISS = "Training crop carry trial failed: Bounded cut cannot reach its frozen net minimum"
 TRAINING_CROP_COUNT_MISS = "Static training crop trial failed: Bounded cut cannot reach its frozen net minimum"
@@ -471,6 +475,7 @@ def routine_cycles(rows, state):
             and r["deadline_policy"].get("bounded_train_img_size") == policy.get("bounded_train_img_size")
             and r["deadline_policy"].get("recovery_full_resolution_offset") == policy.get("recovery_full_resolution_offset")
             and r["deadline_policy"].get("recovery_smoothing_switch") == policy.get("recovery_smoothing_switch")
+            and r["deadline_policy"].get("recovery_weight_average_every") == policy.get("recovery_weight_average_every")
             and r["deadline_policy"].get("row_cut_fraction") == policy.get("row_cut_fraction")
             and r["deadline_policy"].get("row_cut_fraction_max") == policy.get("row_cut_fraction_max")
             and r["deadline_policy"].get("carry_multiplier") == policy.get("carry_multiplier")
@@ -1241,7 +1246,8 @@ def qualified_dose_retry(state, policy, chosen, plan):
     fields = {"active": None, "cut_cadence": CADENCE, "budget_carry": False, "defrost_ratio": DEFROST,
               "recovery_profile": "baseline", "gradient_cap": None, "bounded_drop_rate": None,
               "bounded_label_smoothing": None, "bounded_train_img_size": None,
-              "recovery_smoothing_switch": None, "recovery_full_resolution_offset": None, "row_cut_fraction": None,
+              "recovery_smoothing_switch": None, "recovery_full_resolution_offset": None, "recovery_weight_average_every": None,
+              "row_cut_fraction": None,
               "row_cut_fraction_max": None, "carry_multiplier": None, "emphasize_signed_strength": False,
               "refresh_reconstruction": False, "limit_compensation": False, "project_compensation": False,
               "repair_recent_defrost": False, "localize_compensation": False, "minimize_signed_spend": False,
@@ -5428,6 +5434,36 @@ def saved_long_window_average(root, work, state, settings, request):
     return acceptable(run, step, settings["max_loss"], settings["min_top1"])
 
 
+def averaged_window_plan(root, work, state, settings, deadline):
+    """Keep the verified opening and 64-update windows after the 35-cut mask misses quality."""
+    failure = work / LONG_WINDOW_AVERAGE_RESULT
+    if not failure.is_file() or (work / "accepted.json").is_file():
+        return None
+    receipt = read(failure)
+    if (receipt["source"], receipt["reason"]) != (state["checkpoint"], TRAINING_CROP_STAGED_TAIL_MISS):
+        return None
+    wider = long_window_average_plan(root, work, state, settings, deadline)
+    if wider is None or wider["cut_cadence"] != LONG_WINDOW_CADENCE:
+        return None
+    step = wider["tail_end"]
+    run = root / f"{wider['cut_run']}_averaged_tail_{step}"
+    endpoint = complete_checkpoint(run, step)
+    if (acceptable(run, step, settings["max_loss"], settings["min_top1"])
+            or not same_checkpoint_masks(Path(wider["endpoint"]), endpoint)):
+        return None
+    cut = read(work / "bounded_long_window/arm.json")["bounded_cut"]
+    dose, ratio = wider["dose"], wider["defrost_ratio"]
+    if cut["risk_cap"] != dose["risk_cap"] or not cut.get("sha256") or not Path(cut["pack"]).is_file():
+        return None
+    target = AVERAGED_WINDOW_CADENCE * (dose["target"] - round(ratio * dose["target"]))
+    prior_rate = state["deadline_policy"]["post_stop_split"]["candidate_rate"]
+    return {"source": state["checkpoint"], "dose": dose, "cut_cadence": AVERAGED_WINDOW_CADENCE,
+            "defrost_ratio": ratio, "minimum_net": math.ceil(.98 * target), "risk_backfill_caps": [],
+            "train_img_size": wider["train_img_size"], "in_process_averaging": True,
+            "minimum_arm_rate": max(1.15 * prior_rate, .90 * wider["minimum_arm_rate"]),
+            "pool_tier": {key: cut[key] for key in ("pack", "sha256", "risk_cap")}}
+
+
 def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, request, *, averaging=False,
                              saved_average=False):
     planner = long_window_average_plan if averaging else long_window_recovery_plan
@@ -5487,6 +5523,7 @@ def retry_long_window(root, work, state, settings, compute, cycle_clock):
     recover = saved and request is None and not (work / LONG_WINDOW_RECOVERY_RESULT).is_file()
     averaging = saved and request is None and (work / LONG_WINDOW_RECOVERY_RESULT).is_file()
     saved_average = False
+    variant = "long_window_saved" if saved else "long_window"
     if recover:
         request = long_window_recovery_plan(root, work, state, settings, compute.deadline)
         filename, result = LONG_WINDOW_RECOVERY_PLAN, LONG_WINDOW_RECOVERY_RESULT
@@ -5495,9 +5532,14 @@ def retry_long_window(root, work, state, settings, compute, cycle_clock):
         request = long_window_average_plan(root, work, state, settings, compute.deadline)
         if (work / result).is_file():
             result = LONG_WINDOW_AVERAGE_SAVED_RESULT
-            if request is None or (work / result).is_file() or not saved_long_window_average(root, work, state, settings, request):
-                return None
-            saved_average = True
+            saved_average = (request is not None and not (work / result).is_file()
+                             and saved_long_window_average(root, work, state, settings, request))
+            if not saved_average:
+                averaging = False
+                filename, result, variant = AVERAGED_WINDOW_PLAN, AVERAGED_WINDOW_RESULT, "averaged_window"
+                if (work / result).is_file():
+                    return None
+                request = averaged_window_plan(root, work, state, settings, compute.deadline)
     if request is None:
         return None
     path = work / filename
@@ -5509,8 +5551,7 @@ def retry_long_window(root, work, state, settings, compute, cycle_clock):
         if recover or averaging:
             return run_long_window_recovery(root, work, state, settings, compute, cycle_clock, request, averaging=averaging,
                                             saved_average=saved_average)
-        return run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, request,
-                                       variant="long_window_saved" if saved else "long_window")
+        return run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, request, variant=variant)
     except QualityStop:
         if not (work / result).is_file():
             raise
@@ -5754,6 +5795,8 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
         policy["post_stop_split"]["saved_reference"] = True
     if request.get("saved_average"):
         policy["post_stop_split"]["qualified_saved_average_below_trial_rate"] = True
+    if request.get("in_process_averaging"):
+        policy["recovery_weight_average_every"] = settings["recovery_weight_average_every"]
     if "post_stop_recovery_smoothing" in settings:
         policy["post_stop_split"]["recovery_label_smoothing"] = settings["post_stop_recovery_smoothing"]
     if settings.get("post_stop_recovery_affine"):
@@ -5850,12 +5893,13 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         "crop_staged_saved": (TRAINING_CROP_STAGED_ENDPOINT_RESULT, "bounded_training_crop_staged", training_crop_staged_endpoint_plan, None),
         "long_window": (LONG_WINDOW_RESULT, "bounded_long_window", long_window_plan, None),
         "long_window_saved": (LONG_WINDOW_ENDPOINT_RESULT, "bounded_long_window", long_window_endpoint_plan, None),
+        "averaged_window": (AVERAGED_WINDOW_RESULT, "bounded_averaged_window", averaged_window_plan, None),
     }[variant]
     smoothed = variant in {"smoothed", "energy"}
     staged = variant in {"crop_staged", "crop_staged_saved"}
-    long_window = variant in {"long_window", "long_window_saved"}
+    long_window = variant in {"long_window", "long_window_saved", "averaged_window"}
     crop = staged or long_window or variant in {"crop", "crop_static", "crop_carry", "crop_ceiling"}
-    fresh_crop = long_window or variant in {"crop_carry", "crop_ceiling"}
+    fresh_crop = variant in {"long_window", "long_window_saved", "crop_carry", "crop_ceiling"}
     allocation_risk = smoothed or crop or variant in {"risk", "saved"}
     result = work / result_name
     if result.is_file():
@@ -5892,6 +5936,8 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         recipe["recovery_full_resolution_offset"] = request["recovery_full_resolution_offset"]
     if long_window:
         recipe.pop("recovery_full_resolution_offset", None)
+    if request.get("in_process_averaging"):
+        recipe["recovery_weight_average_every"] = RECOVERY_INTERVAL
     dose = request["dose"]
     pack_options = {"block": True, "curvature": True, "label_smoothing": recipe["bounded_label_smoothing"],
                     "pruning_config": Path(recipe.get("pruning_calibration_config", Path(state["checkpoint"]).parents[1] / "config.json")),
@@ -5909,6 +5955,8 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
             frozen = Path(request["pool_tier"]["pack"])
             pack = prepare_pack(root, frozen.parent, state["checkpoint"], dose, compute, time_left,
                                 filename=frozen.name, **pack_options)
+            if request.get("in_process_averaging") and pack["sha256"] != request["pool_tier"]["sha256"]:
+                raise QualityStop("Averaged recovery requires the verified longer-window opening")
             first = read(Path(pack["pack"]).with_suffix(".json"))["initial_cut"]
         else:
             if crop:
@@ -5967,6 +6015,12 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
                 or not retains_cut_dose(arm["cuts"], dose["target"], request["cut_cadence"], .98 if allocation_risk else 1.)
                 or not 0 < rate < math.inf or rate < prior_rate):
             raise QualityStop("full-count recovery or throughput")
+        if request.get("in_process_averaging"):
+            metrics = root / arm["run"] / "metrics.jsonl"
+            averaged_steps = {row["step"] for _, row in complete_metric_lines(metrics.read_bytes())
+                              if row["kind"] == "recovery_weight_average"}
+            if not set(range(arm["step"] - 2 * RECOVERY_INTERVAL, arm["step"] + 1, RECOVERY_INTERVAL)) <= averaged_steps:
+                raise QualityStop("The three recovery checks must use the averaged weights")
         if not qualify(root, work, state, recipe, compute, arm, time_left):
             raise QualityStop("matched holdout")
     except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
@@ -5976,7 +6030,8 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
                         "crop": "Training crop trial", "crop_static": "Static training crop trial",
                         "crop_carry": "Training crop carry trial", "crop_ceiling": "Training crop ceiling trial",
                         "crop_staged": "Staged training crop trial", "crop_staged_saved": "Staged training crop endpoint",
-                        "long_window": "Longer gradient-window trial", "long_window_saved": "Longer gradient-window endpoint"}
+                        "long_window": "Longer gradient-window trial", "long_window_saved": "Longer gradient-window endpoint",
+                        "averaged_window": "Averaged 64-update-window trial"}
         description = descriptions.get(variant, "Continuous CE trial")
         message = f"{description} failed: {exc}"
         record(result, {"source": state["checkpoint"], "reason": message, "dose": dose})
@@ -5997,7 +6052,8 @@ def run_cycle(root, work, state, settings, compute):
         settings = {**settings, "bounded_label_smoothing": state["deadline_policy"]["bounded_label_smoothing"]}
     if "recovery_smoothing_switch" in state.get("deadline_policy", {}):
         settings = {**settings, "recovery_smoothing_switch": state["deadline_policy"]["recovery_smoothing_switch"]}
-    for key in ("bounded_train_img_size", "recovery_full_resolution_offset", "row_cut_fraction", "row_cut_fraction_max",
+    for key in ("bounded_train_img_size", "recovery_full_resolution_offset", "recovery_weight_average_every",
+                "row_cut_fraction", "row_cut_fraction_max",
                 "carry_multiplier", "emphasize_signed_strength",
                 "refresh_reconstruction", "limit_compensation", "project_compensation", "repair_recent_defrost",
                 "localize_compensation", "minimize_signed_spend", "signed_spend_margin", "prefer_agreeing_panels",
@@ -6822,6 +6878,8 @@ def run_cycle(root, work, state, settings, compute):
     smoothing_switch = chosen.get("recovery_smoothing_switch", settings.get("recovery_smoothing_switch"))
     if smoothing_switch is not None:
         policy["recovery_smoothing_switch"] = smoothing_switch
+    if chosen.get("recovery_weight_average_every") is not None:
+        policy["recovery_weight_average_every"] = chosen["recovery_weight_average_every"]
     if chosen.get("used_saved_early"):
         policy["used_saved_early"] = chosen["run"]
     if chosen["loaded_calibration"] and loaded_trial:

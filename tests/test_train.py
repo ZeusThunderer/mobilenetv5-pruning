@@ -312,6 +312,70 @@ def test_fixed_mask_weight_average_resumes_mid_interval(packed, tmp_path):
     assert resumed.recovery_average.state_dict()["anchors"] is None
 
 
+@pytest.mark.parametrize("resume_step", [5, 6, 7, 8])
+def test_bounded_weight_average_starts_after_final_return_and_resumes(packed, tmp_path, resume_step):
+    start = 13
+    cfg = load(ROOT / "configs/base.yaml", [
+        *OVERRIDES, f"data.root={packed}", "prune.bounded_pack=calibration.pt", "prune.bounded_method=curvature",
+        "prune.fresh_window=true", "prune.budget_neg=0", "prune.until_offset=3", "defrost.until_offset=4",
+        f"train.collect_until_step={start + 4}", "train.eval_every=2", "train.eval_relative=true",
+        "train.recovery_weight_average_every=2",
+    ])
+    original = TinyNet().state_dict()
+
+    def replay():
+        state = build_state(cfg, model=TinyNet(), num_classes=2)
+        state.model.load_state_dict(original)
+        state.step = start
+        loader, sampler = train_loader(packed, aug_cfg(cfg), 4, cfg.seed, workers=0)
+        observed = []
+
+        def watch(state):
+            observed.append((state.step, state.recovery_average.anchor_step))
+
+        hooks = [Hook(3, lambda _state: None, offset=start, name="prune", after=start, until=start + 3),
+                 Hook(3, lambda _state: None, offset=start + 1, name="defrost", after=start, until=start + 4),
+                 Hook(2, watch, offset=start, name="eval")]
+        return state, loader, sampler, hooks, observed
+
+    whole, loader, sampler, hooks, observed = replay()
+    train(whole, loader, sampler, start + 10, hooks)
+    assert observed == [(15, None), (17, None), (19, 19), (21, 21), (23, 23)]
+    partial, loader, sampler, hooks, _ = replay()
+    train(partial, loader, sampler, start + resume_step, hooks)
+    assert (partial.recovery_average.anchors is None) == (resume_step < 6)
+    stored = checkpoint.save(partial, tmp_path)
+    saved = torch.load(stored / "recovery_average.pt", weights_only=True)
+    assert (saved["anchors"] is not None) == (resume_step == 7)
+    resumed, loader, sampler, hooks, _ = replay()
+    checkpoint.load(resumed, stored)
+    train(resumed, loader, sampler, start + 10, hooks)
+    for wanted, actual in zip(whole.model.parameters(), resumed.model.parameters(), strict=True):
+        assert torch.equal(actual, wanted)
+
+
+def test_weight_average_rejects_moving_mask_without_a_finite_return(packed):
+    cfg = load(ROOT / "configs/base.yaml", [
+        *OVERRIDES, f"data.root={packed}", "train.eval_every=2", "train.recovery_weight_average_every=2",
+    ])
+    with pytest.raises(ValueError, match="fixed-mask|bounded"):
+        build_state(cfg, model=TinyNet(), num_classes=2)
+
+
+def test_delayed_weight_average_interpolates_at_the_following_boundaries():
+    from sparsify.train.averaging import RecoveryWeightAverage
+
+    parameter = nn.Parameter(torch.tensor([0.]))
+    average = RecoveryWeightAverage([parameter], 2, activation_step=3)
+    average.begin(0)
+    observed = []
+    with torch.no_grad():
+        for step in range(1, 8):
+            parameter.fill_(step)
+            observed.append((average.update(step), parameter.item()))
+    assert observed == [(False, 1.), (False, 2.), (False, 3.), (False, 4.), (True, 4.), (False, 6.), (True, 5.5)]
+
+
 def test_fixed_mask_training_without_collection_keeps_weights_and_resume(packed, tmp_path):
     options = [*OVERRIDES, f"data.root={packed}", "prune.enabled=false", "defrost.enabled=false"]
     with_collection = load(ROOT / "configs/base.yaml", options)

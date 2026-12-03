@@ -1926,6 +1926,33 @@ def test_saved_average_can_finish_quality_comparison_without_relaunching(policy,
     assert policy.saved_long_window_average(root, work, state, settings, request)
 
 
+def test_averaged_window_keeps_cut_dose_and_verified_opening_after_larger_quality_miss(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_382"
+    phase = work / "bounded_long_window"
+    phase.mkdir(parents=True)
+    pack = phase / "calibration.pt"
+    pack.touch()
+    dose = {"target": 131000, "budget": .05, "risk_cap": .000032}
+    cut = {"pack": str(pack), "risk_cap": dose["risk_cap"], "sha256": "calibrated"}
+    policy.record(phase / "arm.json", {"bounded_cut": cut})
+    failure = work / policy.LONG_WINDOW_AVERAGE_RESULT
+    policy.record(failure, {"source": "accepted", "reason": policy.TRAINING_CROP_STAGED_TAIL_MISS})
+    wider = {"cut_run": "long_window", "tail_end": 1015250, "cut_cadence": 35, "endpoint": "fixed_mask",
+             "train_img_size": 224, "defrost_ratio": .3, "dose": dose, "minimum_arm_rate": 3.6e6}
+    state = {"checkpoint": "accepted", "deadline_policy": {"post_stop_split": {"candidate_rate": 2.0e6}}}
+    settings = {"max_loss": .69, "min_top1": .835}
+    monkeypatch.setattr(policy, "long_window_average_plan", lambda *a: wider)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda *a: root / "averaged_endpoint")
+    monkeypatch.setattr(policy, "same_checkpoint_masks", lambda before, after: before == Path("fixed_mask"))
+    monkeypatch.setattr(policy, "acceptable", lambda *a: False)
+    plan = policy.averaged_window_plan(root, work, state, settings, 99999)
+    assert plan["dose"] == dose and plan["pool_tier"] == cut and plan["defrost_ratio"] == .3
+    assert plan["cut_cadence"] == 31 and plan["minimum_net"] == 2785846 and plan["in_process_averaging"]
+    monkeypatch.setattr(policy, "acceptable", lambda *a: True)
+    assert policy.averaged_window_plan(root, work, state, settings, 99999) is None
+
+
 def test_staged_crop_reuses_a_verified_opening_after_the_ceiling_arm_stops(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_381"

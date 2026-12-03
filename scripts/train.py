@@ -337,7 +337,10 @@ def main() -> None:
             raise ValueError("Training image size changed on resume")
         if previous_train.get("full_resolution_after") != getattr(cfg.train, "full_resolution_after", None):
             raise ValueError("Training resolution switch changed on resume")
-        if previous_train.get("recovery_weight_average_every") != getattr(cfg.train, "recovery_weight_average_every", None):
+        averaged = getattr(cfg.train, "recovery_weight_average_every", None)
+        if (previous_train.get("recovery_weight_average_every") != averaged or averaged is not None and pack_path and (
+            previous_train.get("eval_every"), previous_train.get("eval_relative", False)
+        ) != (cfg.train.eval_every, getattr(cfg.train, "eval_relative", False))):
             raise ValueError("Recovery weight averaging changed on resume")
         if previous_config.get("collector", {}).get("enabled", True) != cfg.collector.enabled:
             raise ValueError("Gradient collection changed on resume")

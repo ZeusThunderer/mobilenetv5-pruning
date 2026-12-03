@@ -288,6 +288,8 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
         recipe["recovery_smoothing_switch"] = values["recovery_smoothing_switch"]
     if "bounded_minimum_net" in values:
         recipe["bounded_minimum_net"] = values["bounded_minimum_net"]
+    if "recovery_weight_average_every" in values:
+        recipe["recovery_weight_average_every"] = values["recovery_weight_average_every"]
     if "recovery_ceiling_updates" in values:
         recipe["recovery_ceiling_updates"] = values["recovery_ceiling_updates"]
     if "paired_holdout" in values:
@@ -648,6 +650,8 @@ def recover_in_process(
             options["bounded_cut"] = values["bounded_cut"]
             if "bounded_minimum_net" in values:
                 options["bounded_minimum_net"] = values["bounded_minimum_net"]
+            if "recovery_weight_average_every" in values:
+                options["recovery_weight_average_every"] = values["recovery_weight_average_every"]
     if prefix is None and "max_rms_wdw" in values:
         options["max_rms_wdw"] = values["max_rms_wdw"]
         if "rms_backfill_cap" in values:

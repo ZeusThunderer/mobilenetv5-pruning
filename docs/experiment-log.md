@@ -1041,6 +1041,16 @@ rate at least 15% above the prior acceptance, the same removal floor and
 the full matched holdout comparison. The acceptance records when this
 saved-endpoint route was used.
 
+The 35-cut averaged tail reached 83.53%, 83.42% and 83.49% with CE near
+0.6318. Its absolute gate stopped the branch. The next comparison uses 31
+64-update windows, reuses the originally verified 131,000-weight opening,
+and keeps 30% returns, the same signed and risk limits and 224 px training.
+It averages in the active trainer after the final return. The first three
+eligible checks evaluate averaged weights, with no second restore or new
+calibration. The nominal net is 2,842,700, and all absolute and paired
+quality limits still apply. On acceptance the controller carries the
+averaging schedule into subsequent cycles.
+
 New no-cut comparisons skip the pruning gradient collector. A previous
 fixed-mask checkpoint spent part of its save and restore on a 1.18 GB
 collector even though that branch had no cut or return hooks. The model,
