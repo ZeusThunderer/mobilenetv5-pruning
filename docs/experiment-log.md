@@ -942,7 +942,10 @@ trial fails after delivering at least 99% of the scheduled cuts at its 250-
 or 500-update check. It switches training to 224 pixels at the latest
 qualifying check, in the same process. Candidate and fixed-mask control switch at the same
 absolute update. The data stream, optimizer and holdout checks continue through
-the switch. This comparison still needs a GPU result.
+the switch. The staged trial switched after 250 updates and completed all 15
+cuts and returns. Its saved checkpoint contained 124,674,930 actual nonzero
+weights and passed the absolute holdouts. The matched CE gaps were 0.005155,
+0.004260 and 0.004784, so the first paired check missed its limit.
 
 A paired, faster-crop acceptance that retains at least 98% of its scheduled
 removals can now open a longer cadence trial. The controller projects the
@@ -966,6 +969,17 @@ one continuation of both saved checkpoints. The continuation preserves the
 masks, uses the same absolute and matched holdout limits, and extends the
 rolling window until the failed checks expire. Any accepted extension keeps
 the original cut log for sizing the next cycle.
+
+The candidate's extra 250 updates reached 83.49% top-1, one image below
+the absolute floor. A metered diagnostic on the saved pair found that
+training-only logit fitting increased holdout CE. Transferring the same mask
+onto the unmasked control weights reached 83.31% top-1 and 0.645469 CE.
+The midpoint between control and sparse weights reached 83.49% and 0.628550.
+The next branch instead averages the two saved candidate checkpoints from
+the same sparse training trajectory. They have identical masks. The derived
+checkpoint has the same 124,674,930 nonzeros and starts at the later step.
+It must qualify on its own holdouts at the start and after 250 and 500 updates
+against the matched control.
 
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 

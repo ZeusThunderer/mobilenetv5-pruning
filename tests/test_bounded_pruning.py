@@ -1842,6 +1842,46 @@ def test_staged_crop_can_pair_a_complete_slow_endpoint_without_recutting(policy,
     assert policy.training_crop_staged_endpoint_plan(root, work, state, settings, deadline) is None
 
 
+def test_staged_crop_average_requires_the_exact_saved_fixed_mask_and_a_close_absolute_miss(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_381"
+    phase = work / "bounded_training_crop_average_source"
+    step = 1010250
+    average = phase / "ckpt" / f"step_{step:08d}"
+    later_run = root / f"candidate_tail_{step}"
+    later = later_run / "ckpt" / f"step_{step:08d}"
+    for path in (later, average):
+        path.mkdir(parents=True)
+        (path / "model.pt").touch()
+    (later / "halt.pt").touch()
+    os.link(later / "halt.pt", average / "halt.pt")
+    meta = later / "meta.json"
+    meta.touch()
+    state = {"checkpoint": "parent", "live_weights": 126050430}
+    prior = {"endpoint": "previous candidate", "source_run": "candidate", "tail_end": step,
+             "candidate_seconds": 1600., "staged_crop": True}
+    policy.record(work / policy.TRAINING_CROP_STAGED_TAIL_PLAN, prior)
+    policy.record(work / policy.TRAINING_CROP_STAGED_TAIL_RESULT,
+                  {"source": "parent", "reason": policy.TRAINING_CROP_STAGED_TAIL_MISS})
+    (work / "bounded_training_crop_staged").mkdir()
+    policy.record(work / "bounded_training_crop_staged/arm.json", {"net": 1375500})
+    policy.record(work / "bounded_training_crop_staged_tail_clock.json", {"wall_start": meta.stat().st_mtime - 250.})
+    policy.record(phase / "average.json", {"accepted_parent": "parent", "earlier": "previous candidate",
+                                          "later": str(later), "checkpoint": str(average), "step": step,
+                                          "live_weights": 124674930, "weights": [.5, .5], "setup_seconds": 20.})
+    monkeypatch.setattr(policy, "allocation_tail_plan", lambda *a, **k: prior)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda run, s: run / "ckpt" / f"step_{s:08d}")
+    metric = {"top1": .8349, "loss": .6242}
+    monkeypatch.setattr(policy, "holdout", lambda *a: {step: metric})
+    settings = {"max_loss": .69, "min_top1": .835}
+    deadline = time.time() + 36000
+    plan = policy.training_crop_average_plan(root, work, state, settings, deadline)
+    assert (plan["average"], plan["average_start"], plan["average_end"]) == (str(average), step, step + 500)
+    assert plan["candidate_seconds"] == pytest.approx(1870.)
+    metric["top1"] = .831
+    assert policy.training_crop_average_plan(root, work, state, settings, deadline) is None
+
+
 def test_row_affine_recovery_uses_the_complete_full_dose_and_the_matching_control(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"

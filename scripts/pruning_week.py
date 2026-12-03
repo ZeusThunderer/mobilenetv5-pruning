@@ -176,6 +176,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         SMOOTHED_ENERGY_RECOVERY_MISS,
         SMOOTHED_ENERGY_RESULT,
         SWITCHED_CE_TAIL,
+        TRAINING_CROP_AVERAGE_PLAN,
+        TRAINING_CROP_AVERAGE_RESULT,
         TRAINING_CROP_CARRY_COUNT_MISS,
         TRAINING_CROP_CARRY_PLAN,
         TRAINING_CROP_CARRY_RESULT,
@@ -193,6 +195,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         TRAINING_CROP_STAGED_PLAN,
         TRAINING_CROP_STAGED_RECOVERY_MISS,
         TRAINING_CROP_STAGED_RESULT,
+        TRAINING_CROP_STAGED_TAIL_MISS,
         TRAINING_CROP_STAGED_TAIL_PLAN,
         TRAINING_CROP_STAGED_TAIL_RESULT,
         TRIMMED_CE_SPLIT_PLAN,
@@ -242,6 +245,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         smoothed_energy_plan,
         split_dropout_plan,
         split_extension_plan,
+        training_crop_average_plan,
         training_crop_carry_plan,
         training_crop_ceiling_plan,
         training_crop_plan,
@@ -259,6 +263,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         cycle = cursor["cycle"] + 1
         work = root / f"cycle_{cycle:03d}"
         for blockers, filename, result, planner in (
+            ({TRAINING_CROP_STAGED_TAIL_MISS}, TRAINING_CROP_AVERAGE_PLAN, TRAINING_CROP_AVERAGE_RESULT, training_crop_average_plan),
             ({TRAINING_CROP_STAGED_PAIRED_MISS}, TRAINING_CROP_STAGED_TAIL_PLAN, TRAINING_CROP_STAGED_TAIL_RESULT,
              lambda *args: allocation_tail_plan(*args, staged=True)),
             ({TRAINING_CROP_STAGED_RECOVERY_MISS}, TRAINING_CROP_STAGED_ENDPOINT_PLAN, TRAINING_CROP_STAGED_ENDPOINT_RESULT,

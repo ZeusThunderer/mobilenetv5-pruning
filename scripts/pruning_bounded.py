@@ -218,10 +218,13 @@ TRAINING_CROP_STAGED_ENDPOINT_PLAN = "bounded_training_crop_staged_endpoint.json
 TRAINING_CROP_STAGED_ENDPOINT_RESULT = "bounded_training_crop_staged_endpoint_result.json"
 TRAINING_CROP_STAGED_TAIL_PLAN = "bounded_training_crop_staged_tail.json"
 TRAINING_CROP_STAGED_TAIL_RESULT = "bounded_training_crop_staged_tail_result.json"
+TRAINING_CROP_AVERAGE_PLAN = "bounded_training_crop_average.json"
+TRAINING_CROP_AVERAGE_RESULT = "bounded_training_crop_average_result.json"
 TRAINING_CROP_CARRY_COUNT_MISS = "Training crop carry trial failed: Bounded cut cannot reach its frozen net minimum"
 TRAINING_CROP_COUNT_MISS = "Static training crop trial failed: Bounded cut cannot reach its frozen net minimum"
 TRAINING_CROP_STAGED_RECOVERY_MISS = "Staged training crop trial failed: full-count recovery or throughput"
 TRAINING_CROP_STAGED_PAIRED_MISS = "Staged training crop endpoint failed: matched holdout"
+TRAINING_CROP_STAGED_TAIL_MISS = "Saved split continuation failed the absolute holdout gate"
 TRAINING_CROP_CEILING_MISSES = frozenset(f"Training crop ceiling trial failed: {reason}" for reason in (
     "Bounded cut cannot reach its frozen net minimum", "full-count recovery or throughput", "matched holdout",
 ))
@@ -5052,6 +5055,98 @@ def training_crop_staged_endpoint_plan(root, work, state, settings, deadline):
     return {**prior, "saved_endpoint": arm["checkpoint"], "saved_candidate_rate": rate}
 
 
+def training_crop_average_plan(root, work, state, settings, deadline):
+    """Try a fixed-mask weight average only from the two verified saved candidate endpoints."""
+    stopped = work / TRAINING_CROP_STAGED_TAIL_RESULT
+    phase = work / "bounded_training_crop_average_source"
+    if (deadline is None or deadline - time.time() <= SPLIT_EXTENSION_SECONDS + CHECKPOINT_GRACE_SECONDS
+            or not stopped.is_file() or not (phase / "average.json").is_file() or (work / "accepted.json").is_file()):
+        return None
+    failure, prior = read(stopped), read(work / TRAINING_CROP_STAGED_TAIL_PLAN)
+    if ((failure["source"], failure["reason"]) != (state["checkpoint"], TRAINING_CROP_STAGED_TAIL_MISS)
+            or prior != allocation_tail_plan(root, work, state, settings, deadline, staged=True)):
+        return None
+    source, step = read(phase / "average.json"), prior["tail_end"]
+    run = root / f"{prior['source_run']}_tail_{step}"
+    later, average = complete_checkpoint(run, step), complete_checkpoint(phase, step)
+    arm = read(work / "bounded_training_crop_staged/arm.json")
+    if ((source["accepted_parent"], source["earlier"], source["later"], source["checkpoint"], source["step"],
+         source["live_weights"], source["weights"])
+            != (state["checkpoint"], prior["endpoint"], str(later), str(average), step,
+                state["live_weights"] - arm["net"], [.5, .5])
+            or not (later / "halt.pt").samefile(average / "halt.pt") or (later / "model.pt").samefile(average / "model.pt")):
+        return None
+    metric = holdout(run)[step]
+    if (not settings["min_top1"] - .002 <= metric["top1"] < settings["min_top1"]
+            or not 0 < metric["loss"] <= settings["max_loss"]):
+        return None
+    tail_elapsed = (later / "meta.json").stat().st_mtime - read(work / "bounded_training_crop_staged_tail_clock.json")["wall_start"]
+    if not 0 < tail_elapsed < math.inf or not 0 < source["setup_seconds"] < math.inf:
+        return None
+    return {**prior, "average": source["checkpoint"], "average_start": step, "average_end": step + 2 * RECOVERY_INTERVAL,
+            "candidate_seconds": prior["candidate_seconds"] + tail_elapsed + source["setup_seconds"]}
+
+
+def run_training_crop_average(root, work, state, settings, compute, cycle_clock, request):
+    result = work / TRAINING_CROP_AVERAGE_RESULT
+    if result.is_file():
+        raise QualityStop(read(result)["reason"])
+    if request != training_crop_average_plan(root, work, state, settings, compute.deadline):
+        raise QualityStop("Saved average no longer matches the original pruning and recovery checkpoints")
+    clock = work / "bounded_training_crop_average_clock.json"
+    if not clock.is_file():
+        record(clock, {**meter_stamp(compute, compute.checkpoint()), "wall_start": time.time()})
+    started = read(clock)
+
+    def time_left():
+        remaining = compute.checkpoint()
+        available = min(SPLIT_EXTENSION_SECONDS - charged_since(compute, started, remaining),
+                        remaining - CHECKPOINT_GRACE_SECONDS)
+        if available <= 20:
+            raise TrialTimeLimit("Averaged recovery reached its time allowance")
+        return available
+
+    recipe = allocation_tail_recipe(settings, request, False, staged=True)
+    start, end = request["average_start"], request["average_end"]
+    lr, step_lr = profile_lr(recipe, state["step"])
+    source = Path(request["average"])
+    arm = read(work / "bounded_training_crop_staged/arm.json")
+    options = {"gate": RecoveryGate(end - start, recipe["max_loss"], recipe["min_top1"]),
+               "step_lr": step_lr, "eval_relative": True, "timeout": time_left, "label_smoothing": 0.,
+               "train_img_size": recipe["bounded_train_img_size"], **recovery_resolution_switch(recipe, state["step"])}
+    for key, option in (("bounded_grad_clip", "grad_clip"), ("bounded_drop_rate", "model_drop_rate")):
+        if key in recipe:
+            options[option] = recipe[key]
+    try:
+        checkpoint = train(f"{arm['run']}_average_{end}", root, source, None, start, end - start, lr=lr,
+                           before_launch=lambda: check_launch(root, compute, 0), training_options=options)
+        run = checkpoint.parents[1]
+        if checkpoint != complete_checkpoint(run, end).resolve() or not same_checkpoint_masks(source, checkpoint):
+            raise ValueError("Averaged recovery changed the checkpoint step or mask")
+        net = state["live_weights"] - round(recipe["prunable_weights"] / compression(run, end))
+        if net < request["minimum_net"] or not acceptable(run, end, recipe["max_loss"], recipe["min_top1"]):
+            raise QualityStop("Averaged recovery missed its absolute holdout or net removal minimum")
+        elapsed = (checkpoint / "meta.json").stat().st_mtime - started["wall_start"] + request["candidate_seconds"]
+        recovery = {**arm["recovery"], "step": end, "steps": end - state["step"], "status": "passed",
+                    "run": run.name, "checkpoint": str(checkpoint), "outcome": {"offset": end - state["step"], "status": "passed"}}
+        arm = {**arm, "checkpoint": str(checkpoint), "step": end, "run": run.name, "net": net,
+               "reason": "extension_accepted", "recovery": recovery}
+        if not 0 < elapsed < math.inf or not qualify(root, work, state, recipe, compute, arm, time_left):
+            raise QualityStop("Averaged recovery failed matched holdout")
+    except (subprocess.CalledProcessError, RuntimeError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+            raise
+        if (isinstance(exc, RuntimeError) and not isinstance(exc, (TrialTimeLimit, TrainingInputsError, QualityStop))
+                and "safety stop recorded" not in str(exc)):
+            raise
+        record(result, {"source": state["checkpoint"], "reason": str(exc)})
+        raise QualityStop(str(exc)) from exc
+    tier = {key: arm["bounded_cut"][key] for key in ("sha256", "risk_cap")}
+    return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock,
+                                   {**request, "pool_tier": tier, "control_end": end}, arm, net * 3600 / elapsed,
+                                   saved_reference=True)
+
+
 def row_live_activation_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
     now = time.time() if now is None else now
     result = work / ROW_ACTIVATION_SPLIT_RESULT
@@ -5279,8 +5374,8 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
         policy["post_stop_split"]["accepted_after_count_miss"] = True
     if extension_from is not None:
         policy["post_stop_split"].update(extension_from=extension_from, control_end=arm["step"])
-        if request.get("staged_crop"):
-            policy["post_stop_split"]["cut_run"] = request["source_run"]
+    if request.get("staged_crop"):
+        policy["post_stop_split"]["cut_run"] = request["source_run"]
     if saved_reference:
         policy["post_stop_split"]["saved_reference"] = True
     if "post_stop_recovery_smoothing" in settings:
@@ -5533,6 +5628,9 @@ def run_cycle(root, work, state, settings, compute):
     clock = work / "bounded_clock.json"
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
+    average = work / TRAINING_CROP_AVERAGE_PLAN
+    if average.is_file():
+        return run_training_crop_average(root, work, state, settings, compute, clock, read(average))
     staged_tail = work / TRAINING_CROP_STAGED_TAIL_PLAN
     if staged_tail.is_file():
         return run_allocation_tail(root, work, state, settings, compute, clock, read(staged_tail))
