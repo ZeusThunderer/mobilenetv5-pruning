@@ -733,7 +733,8 @@ def staged_defrost_rate(state, ratio, required, observed_rate, projected_rate):
     """Make room for 25% returns if 15% could subsequently reach the deadline."""
     policy = state["deadline_policy"]
     following = LOWER_DEFROST.get(ratio)
-    if (policy.get("defrost_ratio") != TRIMMED_DEFROST or policy.get("cut_cadence") != TRIMMED_SPLIT_CADENCE
+    schedules = (TRIMMED_SPLIT_CADENCE, LONG_PLAIN_CE_CADENCE, *COMPACT_PLAIN_CE_CADENCES)
+    if (policy.get("defrost_ratio") != TRIMMED_DEFROST or policy.get("cut_cadence") not in schedules
             or following is None or recently_rejected_defrost(state, following)):
         return None
     target = policy["dose"]["target"]
@@ -930,6 +931,7 @@ def lower_defrost_proposal(regular, state, required):
     """Qualify fewer returns when the established cut dose cannot meet deadline pace."""
     policy = state["deadline_policy"]
     incumbent = policy.get("defrost_ratio", DEFROST)
+    cadence = policy.get("cut_cadence", CADENCE)
     ratio = LOWER_DEFROST.get(incumbent)
     if ratio is None or recently_rejected_defrost(state, ratio):
         return None
@@ -940,6 +942,7 @@ def lower_defrost_proposal(regular, state, required):
     durations = [row["accepted_at"] - row["wall_start"] for row in rows]
     counts = [row["net_removed"] for row in rows]
     if (any(row["deadline_policy"]["dose"] != dose or row["deadline_policy"].get("defrost_ratio", DEFROST) != incumbent
+            or row["deadline_policy"].get("cut_cadence", CADENCE) != cadence
             for row in rows)
             or any(t <= 0 for t in durations) or min(counts) <= 0):
         return None
@@ -948,7 +951,6 @@ def lower_defrost_proposal(regular, state, required):
     recent_net = state.get("net_removed", min(counts))
     if incumbent != DEFROST:
         target = dose["target"]
-        cadence = policy.get("cut_cadence", CADENCE)
         if min(recent_net, *counts) < .98 * cadence * (target - round(incumbent * target)):
             return None
     projected_net = min(recent_net, *counts) * (1 - ratio) / (1 - incumbent)

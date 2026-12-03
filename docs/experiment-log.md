@@ -1000,6 +1000,11 @@ checkpoint came from fixed-mask averaging or recovery. The mismatched
 pack and both initialization records were preserved without altering
 the 36-cut plan.
 
+The staged return policy now accepts matching history from the longer
+supported schedules. If 25% returns can put a later 15% trial within
+deadline pace, the controller can test 25% at the same cut dose and cadence.
+The 15% setting still requires its own throughput and matched quality checks.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

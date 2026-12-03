@@ -4358,6 +4358,22 @@ def test_stable_fifteen_cut_schedule_can_qualify_twenty_five_percent_in_stages(p
     assert policy.lower_defrost_proposal(rows, state, 3.8e6) is None
 
 
+def test_stable_compact_cadence_can_qualify_fewer_returns_without_fewer_cuts(policy):
+    dose = {"target": 131000, "budget": .05, "risk_cap": .000032}
+    recipe = {"dose": dose, "active": "curvature", "cut_cadence": 36, "budget_carry": True, "defrost_ratio": .30}
+    net, rate = 3301200, 4_400_000
+    seconds = 3600 * net / rate
+    rows = [{"cycle": cycle, "wall_start": 0., "accepted_at": seconds, "net_removed": net,
+             "deadline_policy": dict(recipe)} for cycle in (383, 384, 385)]
+    state = {**rows[-1], "deadline_policy": dict(recipe), "live_weights": 112000000}
+    alternative, trial = policy.lower_defrost_proposal(rows, state, 5_030_000)
+    assert alternative == dose and trial["reference_cycles"] == [383, 384, 385]
+    assert (trial["defrost_ratio"], trial["following_defrost_ratio"]) == (.25, .15)
+    assert trial["minimum_arm_rate"] == pytest.approx(1.02 * 5_030_000 * .75 / .85)
+    rows[0]["deadline_policy"]["cut_cadence"] = 30
+    assert policy.lower_defrost_proposal(rows, state, 5_030_000) is None
+
+
 def test_fully_matched_split_can_try_lower_defrost_on_the_next_parent(policy, tmp_path, monkeypatch):
     now = time.time()
     dose = {"target": 131000, "budget": .0084835303347286, "risk_cap": .0000256}
