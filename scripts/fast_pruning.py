@@ -592,6 +592,13 @@ def recovery_resolution_switch(values: dict, start: int) -> dict:
     return {"full_resolution_after": start + offset}
 
 
+def bounded_recovery_minimum(cadence: int) -> int:
+    interval, return_offset, _ = BOUNDED_SCHEDULE[cadence]
+    last_return = (cadence - 1) * interval + return_offset
+    first_recovery_eval = RECOVERY_INTERVAL * math.ceil(last_return / RECOVERY_INTERVAL) + RECOVERY_INTERVAL
+    return max(1750, first_recovery_eval + 2 * RECOVERY_INTERVAL)
+
+
 def recover_in_process(
     name, root, parent, anchor, values, budget, horizon, *, before_launch=None,
     checkpoint_offset=None, prefix=None, timeout=None,
@@ -603,10 +610,7 @@ def recover_in_process(
     cadence = values.get("cut_cadence", 4)
     minimum = 1750
     if prefix is None and values.get("bounded_cut") and cadence in BOUNDED_SCHEDULE:
-        interval, return_offset, _ = BOUNDED_SCHEDULE[cadence]
-        last_return = (cadence - 1) * interval + return_offset
-        first_recovery_eval = RECOVERY_INTERVAL * math.ceil(last_return / RECOVERY_INTERVAL) + RECOVERY_INTERVAL
-        minimum = max(minimum, first_recovery_eval + 2 * RECOVERY_INTERVAL)
+        minimum = bounded_recovery_minimum(cadence)
     gate = RecoveryGate(
         minimum, values["max_loss"], values["min_top1"], horizon["planned_steps"], trend_offset=2000,
         grace_policy=RECOVERY_GRACE_V1, grace_max_steps=RECOVERY_GRACE_LIMIT,

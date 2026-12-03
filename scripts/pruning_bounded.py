@@ -14,6 +14,7 @@ from fast_pruning import (
     ComputeStop,
     QualityStop,
     acceptable,
+    bounded_recovery_minimum,
     check_launch,
     compression,
     profile_lr,
@@ -542,7 +543,12 @@ def pace_retreat(rows, state, dose, misses, required):
 
 def accepted_extension_steps(row):
     outcome = row.get("recovery_horizon", {}).get("outcome") or {}
-    return outcome.get("offset", 0) if outcome.get("status") == "passed" else 0
+    if outcome.get("status") != "passed":
+        return 0
+    cadence = row.get("deadline_policy", {}).get("cut_cadence")
+    scheduled = max(0, bounded_recovery_minimum(cadence) - 2000) if cadence in BOUNDED_SCHEDULE else 0
+    offset = outcome.get("offset", 0)
+    return max(0, offset - scheduled) if scheduled else offset
 
 
 def repeated_recovery_delay(steady):

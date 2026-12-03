@@ -4414,6 +4414,15 @@ def test_stable_compact_cadence_can_qualify_fewer_returns_without_fewer_cuts(pol
     assert policy.lower_defrost_proposal(rows, state, 5_030_000) is None
 
 
+@pytest.mark.parametrize(("cadence", "offset", "extra"), [
+    (15, -250, -250), (15, 750, 750), (36, 250, 0), (35, 1000, 0), (35, 1250, 250), (35, 1750, 750),
+])
+def test_pace_recovery_delay_excludes_the_required_post_cut_holdout_window(policy, cadence, offset, extra):
+    row = {"deadline_policy": {"cut_cadence": cadence},
+           "recovery_horizon": {"outcome": {"offset": offset, "status": "passed"}}}
+    assert policy.accepted_extension_steps(row) == extra
+
+
 def test_fully_matched_split_can_try_lower_defrost_on_the_next_parent(policy, tmp_path, monkeypatch):
     now = time.time()
     dose = {"target": 131000, "budget": .0084835303347286, "risk_cap": .0000256}
