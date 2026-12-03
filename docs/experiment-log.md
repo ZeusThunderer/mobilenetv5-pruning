@@ -188,6 +188,14 @@ fixed mask at 2e-5 for up to 1,000 updates. It can stop after the first
 passing three-check window. Its no-cut reference replays both preceding
 recovery scopes before training the whole model on the same schedule.
 
+Whole-model continuation improved the second check to 83.44% and
+0.644641 CE. The controller stopped at 500 updates because the remaining
+two checks could no longer complete a passing three-check window. The
+next 183,400-weight comparison keeps the entire model trainable during
+cuts and recovery, with 2.5e-5 through the final return and 1.5e-5
+thereafter. It reuses the verified opening and stage 2 limit. The matched
+reference repeats the two learning rates and the same averaging boundary.
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero

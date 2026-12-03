@@ -5480,15 +5480,17 @@ def test_historical_curvature_reuses_observed_early_recovery_and_requires_a_pair
     assert policy.historical_curvature_plan(tmp_path, work, state, settings, now + 20000, now=now) is None
 
 
-def test_integrated_feature_comparison_matches_the_training_switch_and_scope(policy, tmp_path, monkeypatch):
+@pytest.mark.parametrize("full", [False, True])
+def test_integrated_feature_comparison_matches_the_training_switch_and_scope(policy, tmp_path, monkeypatch, full):
     work = tmp_path / "cycle_383"
     work.mkdir()
     run = tmp_path / "staged"
     run.mkdir()
     state = {"cycle": 382, "step": 1012750, "checkpoint": "parent"}
     arm = {"step": 1015750, "run": run.name, "checkpoint": "late_model"}
-    settings = {"averaged_fixed_tail_blocks": 2}
-    cfg = {"train": {"averaged_fixed_tail_blocks": 2, "recovery_weight_average_every": 250, "collect_until_step": 1014703},
+    blocks = None if full else 2
+    settings = {"averaged_fixed_tail_blocks": blocks}
+    cfg = {"train": {"averaged_fixed_tail_blocks": blocks, "recovery_weight_average_every": 250, "collect_until_step": 1014703},
            "aug": {"train_img_size": 224, "smoothing": 0.}, "model": {"drop_rate": .2},
            "optim": {"averaged_recovery_switch_step": 1014750, "averaged_recovery_lr": 1e-5,
                      "lr": 1.5e-5, "recovery_switch_step": 1014000, "recovery_lr": 7.5e-6}}
@@ -5500,16 +5502,17 @@ def test_integrated_feature_comparison_matches_the_training_switch_and_scope(pol
     with pytest.raises(policy.QualityStop, match="verified recovery phase"):
         policy.qualify(tmp_path, work, state, settings, None, arm, None)
     rows = {step: {"step": step, "top1": .836, "loss": .637} for step in (1015250, 1015500, 1015750)}
-    events = [event, *({"kind": "recovery_weight_average", "step": step} for step in rows)]
+    events = ([] if full else [event]) + [{"kind": "recovery_weight_average", "step": step} for step in rows]
     metrics.write_text("".join(json.dumps(row) + "\n" for row in events))
 
     def control(name, root, source, selection, start, steps, *, lr, before_launch, training_options):
         assert (source, selection, start, steps) == (Path("parent"), None, 1012750, 3000)
         assert training_options["fixed_recovery_average_start"] == 1014750
         assert training_options["step_lr"] == (1014000, 7.5e-6) and training_options["averaged_recovery_lr"] == 1e-5
-        assert training_options["averaged_fixed_tail_blocks"] == 2 and training_options["skip_fixed_mask_collection"]
+        assert training_options["averaged_fixed_tail_blocks"] == blocks and training_options["skip_fixed_mask_collection"]
         checkpoint = root / name / "ckpt/step_01015750"
         checkpoint.mkdir(parents=True)
+        policy.record(checkpoint.parents[1] / "config.json", {"train": {"fixed_recovery_average_start": 1014750}})
         (checkpoint.parents[1] / "metrics.jsonl").write_text(metrics.read_text())
         return checkpoint
 
@@ -5902,8 +5905,9 @@ def test_signed_repair_runs_exact_saved_branches_and_checks_net_and_pair(policy,
     assert result == (2639650 - returned if paired else None)
 
 
-@pytest.mark.parametrize("stage_balanced", [False, True])
-def test_reanchored_feature_uses_better_same_mask_control_and_retains_cursor_lineage(policy, tmp_path, monkeypatch, stage_balanced):
+@pytest.mark.parametrize("stage_balanced,continuous", [(False, False), (True, False), (True, True)])
+def test_reanchored_feature_uses_better_same_mask_control_and_retains_cursor_lineage(
+        policy, tmp_path, monkeypatch, stage_balanced, continuous):
     meter = importlib.import_module("pruning_compute")
     work = tmp_path / "cycle_383"
     phase = work / policy.INTEGRATED_FEATURE_PHASE
@@ -5948,13 +5952,21 @@ def test_reanchored_feature_uses_better_same_mask_control_and_retains_cursor_lin
         count = 183400
         request = {**request, "dose": {**dose, "target": count}, "anchor_opening_floor": 157200,
                    "live_stage2_cut_fraction": .18, "compensated_attenuation": True}
+    if continuous:
+        target_phase = policy.CONTINUOUS_STAGE_BALANCED_PHASE
+        request = {**request, "continuous_stage_balanced_recovery": True, "last_blocks": None, "averaged_recovery_lr": 1.5e-5}
 
     def candidate(root, work, state, recipe, compute, label, method, budget, target, *, bounded_cut, timeout):
         assert state["checkpoint"] == str(anchor) and state["step"] == step and label == target_phase and target == count
         assert bounded_cut["loaded_calibration"] and bounded_cut["opening_floor"] == request["anchor_opening_floor"]
-        assert Path(bounded_cut["pack"]) == work / target_phase / "calibration.pt"
+        calibration = policy.STAGE_BALANCED_FEATURE_PHASE if continuous else target_phase
+        assert Path(bounded_cut["pack"]) == work / calibration / "calibration.pt"
         assert bounded_cut.get("live_stage2_cut_fraction") == (.18 if stage_balanced else None)
         assert (recipe["bounded_train_img_size"], recipe["bounded_label_smoothing"], recipe["bounded_drop_rate"]) == (224, 0., .2)
+        if continuous:
+            assert (recipe["recovery_profile"], recipe["training_lr"], recipe["extension_lr"], recipe["averaged_fixed_tail_blocks"]) == (
+                "baseline", 2.5e-5, 1.5e-5, None)
+            assert "late_feature_final_check" not in recipe
         return {"checkpoint": "candidate", "run": label, "step": step + 3500, "net": 3100000,
                 "cuts": [{"pos_n": request["anchor_opening_floor"]}] + [{"pos_n": count}] * 30, "finished_at": now + 1800}
 
@@ -6118,6 +6130,24 @@ def test_stage_balanced_feature_uses_measured_capacity_and_fresh_opening(policy,
     for row in cuts[2:]:
         row["pos_larger_minimum_spend"] = .055
     assert policy.stage_balanced_feature_plan(tmp_path, work, state, {}, now + 20000, now=now) is None
+
+
+def test_stage_balanced_continuous_recovery_keeps_the_verified_cut_dose(policy, tmp_path):
+    work = tmp_path / "cycle_383"
+    work.mkdir()
+    state = {"cycle": 382, "checkpoint": "accepted"}
+    now = time.time()
+    original = {"source": "accepted", "anchor_checkpoint": "recovered", "dose": {"target": 183400},
+                "minimum_net": 3528258, "live_stage2_cut_fraction": .18, "last_blocks": 2, "clock": {},
+                "late_feature_final_check": True, "averaged_recovery_lr": 1e-5, "compensated_attenuation": True}
+    policy.record(work / policy.STAGE_BALANCED_FEATURE_PLAN, original)
+    assert policy.continuous_stage_balanced_recovery_plan(tmp_path, work, state, {}, now + 20000, now=now) is None
+    policy.record(work / policy.STAGE_BALANCED_FULL_TAIL_RESULT,
+                  {"source": "accepted", "reason": "Saved split continuation failed the absolute holdout gate"})
+    plan = policy.continuous_stage_balanced_recovery_plan(tmp_path, work, state, {}, now + 20000, now=now)
+    assert plan["dose"] == original["dose"] and plan["minimum_net"] == original["minimum_net"]
+    assert plan["last_blocks"] is None and plan["averaged_recovery_lr"] == 1.5e-5
+    assert plan["continuous_stage_balanced_recovery"] is True and "late_feature_final_check" not in plan
 
 
 def test_stage_balanced_screen_binds_stage2_quota_to_physical_receipts(policy):

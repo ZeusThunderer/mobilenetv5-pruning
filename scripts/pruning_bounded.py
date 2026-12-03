@@ -292,6 +292,9 @@ STAGE_BALANCED_SAVED_TAIL_RESULT = "bounded_stage_balanced_saved_tail_result.jso
 STAGE_BALANCED_SAVED_TAIL_SECONDS = 3300
 STAGE_BALANCED_FULL_TAIL_PLAN = "bounded_stage_balanced_full_tail.json"
 STAGE_BALANCED_FULL_TAIL_RESULT = "bounded_stage_balanced_full_tail_result.json"
+CONTINUOUS_STAGE_BALANCED_PLAN = "bounded_stage_balanced_continuous_recovery.json"
+CONTINUOUS_STAGE_BALANCED_RESULT = "bounded_stage_balanced_continuous_recovery_result.json"
+CONTINUOUS_STAGE_BALANCED_PHASE = "bounded_stage_balanced_continuous_recovery_curvature"
 INTEGRATED_FEATURE_EXTENSION = "bounded_integrated_feature_extension.json"
 INTEGRATED_FEATURE_EXTENSION_RESULT = "bounded_integrated_feature_extension_result.json"
 WIDER_FEATURE_TAIL_PLAN = "bounded_wider_feature_tail.json"
@@ -2239,21 +2242,23 @@ def observed_feature_recovery(run, stage, blocks, steps, *, backbone_blocks=None
             and set(steps) <= averaged)
 
 
-def observed_full_recovery(run, stage, steps):
+def observed_full_recovery(run, stage, steps, *, moving=False):
     training = read(run / "config.json")["train"]
     rows = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes())]
     averaged = {row["step"] for row in rows if row["kind"] == "recovery_weight_average"}
-    return (training.get("fixed_recovery_average_start") == stage
+    anchor = training.get("fixed_recovery_average_start")
+    return ((anchor is None if moving else anchor == stage)
             and all(training.get(key) is None for key in ("head_only_after", "fixed_tail_blocks", "averaged_fixed_tail_blocks",
                                                           "averaged_fixed_backbone_blocks"))
             and not training.get("head_only", False)
-            and not any(row["kind"] in ("fixed_feature_recovery", "classifier_recovery", "prune", "defrost") for row in rows)
+            and not any(row["kind"] in ("fixed_feature_recovery", "classifier_recovery")
+                        or row["kind"] in ("prune", "defrost") and (not moving or row["step"] >= stage) for row in rows)
             and set(steps) <= averaged)
 
 
 def integrated_feature_schedule(config, start, end, expected_blocks):
     training, optim = config["train"], config["optim"]
-    blocks, every = training["averaged_fixed_tail_blocks"], training["recovery_weight_average_every"]
+    blocks, every = training.get("averaged_fixed_tail_blocks"), training["recovery_weight_average_every"]
     stage = start + ((training["collect_until_step"] - start) // every + 1) * every
     if (blocks != expected_blocks or every != RECOVERY_INTERVAL
             or not start < stage < end or optim.get("averaged_recovery_switch_step", stage) != stage
@@ -2289,8 +2294,9 @@ def train_integrated_feature_control(root, state, schedule, compute, end, time_l
     control = train(integrated_feature_control_name(state, schedule, end), root, parent, None, start, end - start, lr=schedule["initial_lr"],
                     before_launch=lambda: check_launch(root, compute, 0), training_options=options)
     steps = list(range(end - 2 * every, end + 1, every))
-    if (not same_checkpoint_masks(parent, control)
-            or not observed_feature_recovery(control.parents[1], stage, blocks, steps)):
+    observed = (observed_full_recovery(control.parents[1], stage, steps) if blocks is None
+                else observed_feature_recovery(control.parents[1], stage, blocks, steps))
+    if not same_checkpoint_masks(parent, control) or not observed:
         raise QualityStop("The integrated-feature control changed its mask or recovery phase")
     return control
 
@@ -2315,7 +2321,9 @@ def qualify_integrated_features(root, work, state, settings, compute, arm, time_
         return pair["passed"]
     if existing_only:
         return False
-    if not observed_feature_recovery(root / arm["run"], stage, blocks, steps):
+    observed = (observed_full_recovery(root / arm["run"], stage, steps, moving=True) if blocks is None
+                else observed_feature_recovery(root / arm["run"], stage, blocks, steps))
+    if not observed:
         raise QualityStop("The candidate did not switch to its verified recovery phase")
     control = train_integrated_feature_control(root, state, schedule, compute, end, time_left)
     passed, window = matched_window(holdout(root / arm["run"]), holdout(control.parents[1]), end)
@@ -6930,8 +6938,9 @@ def qualified_integrated_feature_history(root, state):
               "attenuated_feature": (ATTENUATED_FEATURE_PHASE, ATTENUATED_FEATURE_PLAN),
               "live_consensus_feature": (LIVE_CONSENSUS_FEATURE_PHASE, LIVE_CONSENSUS_FEATURE_PLAN),
               "energy_consensus_feature": (ENERGY_BOUNDED_CONSENSUS_PHASE, ENERGY_BOUNDED_CONSENSUS_PLAN),
-              "stage_balanced_feature": (STAGE_BALANCED_FEATURE_PHASE, STAGE_BALANCED_FEATURE_PLAN)}
-    for label in ("integrated_feature_capacity", "stage_balanced_feature", "reanchored_feature", "attenuated_feature",
+              "stage_balanced_feature": (STAGE_BALANCED_FEATURE_PHASE, STAGE_BALANCED_FEATURE_PLAN),
+              "continuous_stage_balanced_recovery": (CONTINUOUS_STAGE_BALANCED_PHASE, CONTINUOUS_STAGE_BALANCED_PLAN)}
+    for label in ("integrated_feature_capacity", "continuous_stage_balanced_recovery", "stage_balanced_feature", "reanchored_feature", "attenuated_feature",
                   "energy_consensus_feature", "live_consensus_feature", "integrated_feature_extension",
                   "integrated_feature_recovery", "post_stop_split"):
         evidence = policy.get(label, {})
@@ -6955,7 +6964,7 @@ def qualified_integrated_feature_history(root, state):
                 and [row.get("step") for row in pair.get("window", ())] == steps
                 and all(row.get("passed") is True for row in pair["window"])
                 and (earlier.get("cut_cadence"), earlier.get("last_blocks"), earlier.get("defrost_ratio"))
-                == (AVERAGED_WINDOW_CADENCE, 2, DEFROST)):
+                == (AVERAGED_WINDOW_CADENCE, None if earlier.get("continuous_stage_balanced_recovery") else 2, DEFROST)):
             return earlier
     return None
 
@@ -6970,7 +6979,8 @@ def repeated_feature_capacity(root, state, qualified):
         return None
     earlier = qualified_integrated_feature_history(root, previous)
     keys = ("dose", "cut_cadence", "defrost_ratio", "last_blocks", "averaged_recovery_lr", "curvature",
-            "compensated_attenuation", "live_panel_consensus", "live_panel_consensus_energy_cap", "live_stage2_cut_fraction")
+            "compensated_attenuation", "live_panel_consensus", "live_panel_consensus_energy_cap", "live_stage2_cut_fraction",
+            "continuous_stage_balanced_recovery")
     if earlier is None or any(earlier.get(key) != qualified.get(key) for key in keys):
         return None
     dose, cadence, ratio = qualified["dose"], qualified["cut_cadence"], qualified["defrost_ratio"]
@@ -7049,7 +7059,7 @@ def integrated_feature_capacity_plan(root, work, state, settings, deadline, *, n
         "opening_floor": opening, "minimum_net": minimum, "minimum_rate": .75 * needed * 3600 / (deadline - now),
         "frozen_pack": None, "calibration_seconds": 0., "late_feature_final_check": True,
         **{key: qualified[key] for key in ("compensated_attenuation", "live_panel_consensus", "live_panel_consensus_energy_cap",
-                                           "live_stage2_cut_fraction")
+                                           "live_stage2_cut_fraction", "continuous_stage_balanced_recovery")
            if qualified.get(key)},
     }
 
@@ -7107,7 +7117,7 @@ def integrated_feature_plan(root, work, state, settings, deadline, *, now=None, 
             "source": source, "dose": dose, "minimum_net": minimum, "minimum_rate": minimum_rate,
             "frozen_pack": None, "calibration_seconds": 0., "late_feature_final_check": True,
             **{key: qualified[key] for key in ("compensated_attenuation", "live_panel_consensus", "live_panel_consensus_energy_cap",
-                                               "live_stage2_cut_fraction")
+                                               "live_stage2_cut_fraction", "continuous_stage_balanced_recovery")
                if qualified.get(key)},
             **({"retained_qualified_dose": True} if retained else {}),
         }
@@ -7374,6 +7384,24 @@ def stage_balanced_feature_plan(root, work, state, settings, deadline, *, now=No
     }
 
 
+def continuous_stage_balanced_recovery_plan(root, work, state, settings, deadline, *, now=None):
+    """Keep whole-model adaptation active through the wider signed pruning schedule."""
+    now = time.time() if now is None else now
+    path = work / CONTINUOUS_STAGE_BALANCED_PLAN
+    files = work / STAGE_BALANCED_FEATURE_PLAN, work / STAGE_BALANCED_FULL_TAIL_RESULT
+    if (deadline is None or deadline - now < CHECKPOINT_GRACE_SECONDS + (25 if path.is_file() else ATTENUATED_FEATURE_SECONDS)
+            or any((work / name).is_file() for name in ("accepted.json", CONTINUOUS_STAGE_BALANCED_RESULT))
+            or not all(item.is_file() for item in files)):
+        return None
+    original, miss = (read(item) for item in files)
+    if (original["source"] != state["checkpoint"]
+            or miss != {"source": state["checkpoint"], "reason": "Saved split continuation failed the absolute holdout gate"}):
+        return None
+    return {key: value for key, value in original.items() if key not in ("clock", "wall_start", "late_feature_final_check")} | {
+        "continuous_stage_balanced_recovery": True, "last_blocks": None, "averaged_recovery_lr": 1.5e-5,
+    }
+
+
 def run_integrated_feature_comparison(root, work, state, settings, compute, cycle_clock, request):
     capacity = "opening_floor" in request
     reanchored = "anchor_checkpoint" in request
@@ -7381,9 +7409,14 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
     live_consensus = request.get("live_panel_consensus", False)
     energy_cap = request.get("live_panel_consensus_energy_cap")
     stage2_fraction = request.get("live_stage2_cut_fraction")
+    continuous = request.get("continuous_stage_balanced_recovery", False)
     origin = state
     if reanchored:
-        if stage2_fraction is not None:
+        if continuous:
+            plan = work / CONTINUOUS_STAGE_BALANCED_PLAN
+            result = work / CONTINUOUS_STAGE_BALANCED_RESULT
+            phase_name = CONTINUOUS_STAGE_BALANCED_PHASE
+        elif stage2_fraction is not None:
             plan = work / STAGE_BALANCED_FEATURE_PLAN
             result = work / STAGE_BALANCED_FEATURE_RESULT
             phase_name = STAGE_BALANCED_FEATURE_PHASE
@@ -7432,7 +7465,10 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
               "defrost_ratio": request["defrost_ratio"], "bounded_label_smoothing": 0., "bounded_train_img_size": 224,
               "averaged_fixed_tail_blocks": request["last_blocks"], "recovery_weight_average_every": RECOVERY_INTERVAL,
               "averaged_recovery_lr": request["averaged_recovery_lr"], "bounded_minimum_net": request["minimum_net"]}
-    if request.get("late_feature_final_check"):
+    if continuous:
+        recipe.update(recovery_profile="baseline", training_lr=2.5e-5, extension_lr=1.5e-5)
+        recipe.pop("late_feature_final_check", None)
+    elif request.get("late_feature_final_check"):
         recipe["late_feature_final_check"] = True
     for key in ("recovery_full_resolution_offset", "recovery_smoothing_switch", "averaged_recovery_margin_weight",
                 "averaged_recovery_rank_temperature", "averaged_recovery_rank_from_start", "carry_ceiling", "risk_backfill_caps"):
@@ -7448,7 +7484,10 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
         options["also"] = work / INTEGRATED_FEATURE_PHASE, request["incumbent_dose"]
     try:
         if reanchored:
-            calibration = phase if stage2_fraction is not None else work / REANCHORED_FEATURE_PHASE
+            if continuous:
+                calibration = work / STAGE_BALANCED_FEATURE_PHASE
+            else:
+                calibration = phase if stage2_fraction is not None else work / REANCHORED_FEATURE_PHASE
             pack = {"pack": str(calibration / "calibration.pt"), "risk_cap": dose["risk_cap"], "loaded_calibration": True,
                     "row_cut_fraction": scope["row_cut_fraction"], "first_row_cut_fraction_max": scope["row_cut_fraction_max"],
                     "emphasize_signed_strength": scope["emphasize_signed_strength"], "minimize_signed_spend": True,
@@ -7506,7 +7545,8 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
         record(result, {"source": origin["checkpoint"], "reason": reason})
         return None
     if reanchored:
-        receipt = {STAGE_BALANCED_FEATURE_PHASE: "stage_balanced_feature", ENERGY_BOUNDED_CONSENSUS_PHASE: "energy_consensus_feature",
+        receipt = {CONTINUOUS_STAGE_BALANCED_PHASE: "continuous_stage_balanced_recovery",
+                   STAGE_BALANCED_FEATURE_PHASE: "stage_balanced_feature", ENERGY_BOUNDED_CONSENSUS_PHASE: "energy_consensus_feature",
                    LIVE_CONSENSUS_FEATURE_PHASE: "live_consensus_feature",
                    ATTENUATED_FEATURE_PHASE: "attenuated_feature", REANCHORED_FEATURE_PHASE: "reanchored_feature"}[phase_name]
         return publish_saved_wide(root, work, origin, recipe, compute, cycle_clock, request, arm, receipt, rate)
@@ -8729,6 +8769,11 @@ def run_cycle(root, work, state, settings, compute):
     stage_full_tail = stage_balanced_full_tail_plan(root, work, state, settings, compute.deadline)
     if stage_full_tail is not None:
         recovered_stage = run_wider_feature_tail(root, work, state, settings, compute, clock, stage_full_tail)
+        if recovered_stage is not None:
+            return recovered_stage
+    continuous = continuous_stage_balanced_recovery_plan(root, work, state, settings, compute.deadline)
+    if continuous is not None:
+        recovered_stage = run_integrated_feature_comparison(root, work, state, settings, compute, clock, continuous)
         if recovered_stage is not None:
             return recovered_stage
     capacity = integrated_feature_capacity_plan(root, work, state, settings, compute.deadline)
