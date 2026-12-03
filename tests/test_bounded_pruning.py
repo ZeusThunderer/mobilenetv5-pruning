@@ -5417,7 +5417,7 @@ def test_historical_curvature_reuses_observed_early_recovery_and_requires_a_pair
     work = tmp_path / "cycle_383"
     work.mkdir()
     dose = {"target": 200000, "budget": .017, "risk_cap": .000025}
-    settings = {"training_lr": 1.5e-5, "extension_lr": 7.5e-6, "extension_schedule": None, "max_loss": .69,
+    settings = {"training_lr": 1.5e-5, "extension_lr": 7.5e-6, "max_loss": .69,
                 "min_top1": .835, "dynamic_recovery": {"max_steps": 1750}, "prunable_weights": 295889472,
                 "row_cut_fraction": .005, "recovery_full_resolution_offset": 250}
     state = {"cycle": 382, "step": 1012750, "checkpoint": "parent", "live_weights": 123325395, "accepted_at": now - 9000.}
@@ -5456,12 +5456,13 @@ def test_historical_curvature_reuses_observed_early_recovery_and_requires_a_pair
 
     def prepare(root, work, source, tier, compute, left, **options):
         assert source == "parent" and tier == dose and options["label_smoothing"] == .1 and left() > 0
+        assert options["train_img_size"] == 224
         calls.append("calibration")
         return {"pack": str(pack)}
 
     def train(root, work, state, recipe, compute, label, method, budget, target, *, bounded_cut, timeout):
         assert recipe["cut_cadence"] == 8 and recipe["recovery_profile"] == "early"
-        assert recipe["bounded_label_smoothing"] == .1 and recipe["bounded_drop_rate"] == .2
+        assert (recipe["bounded_label_smoothing"], recipe["bounded_drop_rate"], recipe["bounded_train_img_size"]) == (.1, .2, 224)
         assert not {"row_cut_fraction", "recovery_full_resolution_offset", "budget_carry"} & recipe.keys()
         calls.append("candidate")
         return arm

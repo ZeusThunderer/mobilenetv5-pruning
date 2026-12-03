@@ -6431,16 +6431,19 @@ def run_historical_curvature(root, work, state, settings, compute, cycle_clock, 
             raise TrialTimeLimit("Historical curvature comparison reached its allowance")
         return available
 
-    recipe = {key: settings[key] for key in ("max_loss", "min_top1", "training_lr", "extension_lr", "extension_schedule",
+    recipe = {key: settings[key] for key in ("max_loss", "min_top1", "training_lr", "extension_lr",
                                              "dynamic_recovery", "prunable_weights")}
+    if "extension_schedule" in settings:
+        recipe["extension_schedule"] = settings["extension_schedule"]
     recipe.update(recovery_profile=request["recovery_profile"], cut_cadence=CADENCE, defrost_ratio=DEFROST,
-                  bounded_label_smoothing=request["smoothing"], bounded_drop_rate=request["drop_rate"])
+                  bounded_label_smoothing=request["smoothing"], bounded_drop_rate=request["drop_rate"],
+                  bounded_train_img_size=224)
     directory = work / "bounded_historical_curvature"
     directory.mkdir(exist_ok=True)
     dose = request["dose"]
     try:
         pack = prepare_pack(root, directory, state["checkpoint"], dose, compute, time_left, block=True, curvature=True,
-                            label_smoothing=request["smoothing"], model_drop_rate=request["drop_rate"])
+                            label_smoothing=request["smoothing"], model_drop_rate=request["drop_rate"], train_img_size=224)
         if read(Path(pack["pack"]).with_suffix(".json"))["initial_cut"]["pos_n"] < math.ceil(.98 * dose["target"]):
             raise QualityStop("The historical signed dose could not fill its opening cut")
         arm = cut_arm(root, work, state, recipe, compute, directory.name, "curvature", dose["budget"], dose["target"],
@@ -6458,7 +6461,8 @@ def run_historical_curvature(root, work, state, settings, compute, cycle_clock, 
               "comparison_complete": True, "needs_comparison": False, "last_comparison": time.time(),
               "risk_limited": False, "measured": cut_measurements(arm["cuts"], dose),
               "recovery_profile": request["recovery_profile"], "bounded_label_smoothing": request["smoothing"],
-              "bounded_drop_rate": request["drop_rate"], "historical_curvature_reference": request["reference_cycles"]}
+              "bounded_drop_rate": request["drop_rate"], "bounded_train_img_size": 224,
+              "historical_curvature_reference": request["reference_cycles"]}
     entire_cycle = work / "compute_start.json"
     return publish(root, work, state, recipe, compute, entire_cycle if entire_cycle.exists() else cycle_clock,
                    recent(root, state["cycle"]), {"cycle": state["cycle"] + 1, "wall_start": state["accepted_at"]}, arm, policy)
