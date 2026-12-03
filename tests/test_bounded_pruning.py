@@ -5011,6 +5011,12 @@ def test_full_margin_plateau_offers_one_rank_recovery_comparison(policy, tmp_pat
     settings["min_top1"] = .837
     assert policy.margin_recovery_proposal(tmp_path, state, settings, 6e6) is None
     settings["min_top1"] = .835
+    replay, replay_result = work / policy.MARGIN_WINDOW_PLAN, work / policy.MARGIN_WINDOW_RESULT
+    policy.record(replay, rank_trial)
+    policy.record(replay_result, {"reason": "matched holdout"})
+    assert policy.margin_recovery_proposal(tmp_path, state, settings, 6e6) is None
+    replay.unlink()
+    replay_result.unlink()
     trial["averaged_recovery_rank_temperature"] = .25
     policy.record(overlay, {"plan": plan})
     assert policy.margin_recovery_proposal(tmp_path, state, settings, 6e6) is None

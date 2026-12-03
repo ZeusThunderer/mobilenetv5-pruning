@@ -842,6 +842,10 @@ def rank_recovery_proposal(root, work, state, settings, required):
     result_path, arm_path = work / "bounded_pace_trial.json", work / label / "arm.json"
     if not all(path.is_file() for path in (overlay_path, result_path, arm_path)):
         return None
+    replay_plan = work / MARGIN_WINDOW_PLAN
+    if ((work / MARGIN_WINDOW_RESULT).is_file() and replay_plan.is_file()
+            and read(replay_plan).get("averaged_recovery_rank_temperature") is not None):
+        return None
     plan, result, arm = read(overlay_path)["plan"], read(result_path), read(arm_path)
     trial = plan["pace_trial"]
     source, dose = state["previous_checkpoint"], state["deadline_policy"]["dose"]
