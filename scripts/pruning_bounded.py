@@ -7044,6 +7044,8 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
     phase.mkdir(exist_ok=True)
     options = continuous_pack_options(state["checkpoint"], recipe, recipe, rank_replay=True)
     dose = request["dose"]
+    if capacity:
+        options["also"] = work / INTEGRATED_FEATURE_PHASE, request["incumbent_dose"]
     try:
         if requested_pack is None:
             pack = prepare_pack(root, phase, state["checkpoint"], dose, compute, time_left, **options)

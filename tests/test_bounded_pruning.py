@@ -5604,11 +5604,19 @@ def test_integrated_feature_winner_keeps_its_tested_return_ratio(policy, tmp_pat
                "curvature": curvature, "frozen_pack": None, "calibration_seconds": 0.}
     settings = {"recovery_full_resolution_offset": 250, "averaged_recovery_margin_weight": .15}
     if capacity:
-        request.update(opening_floor=131000, minimum_net=3400000, late_feature_final_check=True)
+        request.update(opening_floor=131000, minimum_net=3400000, late_feature_final_check=True,
+                       incumbent_dose={**dose, "target": 131000})
     opening = tmp_path / "calibration.json"
     policy.record(opening, {"initial_cut": {"pos_n": 131000}})
-    monkeypatch.setattr(policy, "prepare_pack", lambda *a, **k: {"sha256": "fresh", "risk_cap": dose["risk_cap"],
-                                                                 "pack": str(opening.with_suffix(".pt"))})
+
+    def prepare(*args, **options):
+        if capacity:
+            assert options["also"] == (work / policy.INTEGRATED_FEATURE_PHASE, request["incumbent_dose"])
+        else:
+            assert "also" not in options
+        return {"sha256": "fresh", "risk_cap": dose["risk_cap"], "pack": str(opening.with_suffix(".pt"))}
+
+    monkeypatch.setattr(policy, "prepare_pack", prepare)
 
     def candidate(root, work, state, recipe, compute, label, method, budget, target, *, bounded_cut, timeout):
         assert recipe["defrost_ratio"] == .35 and recipe["cut_cadence"] == 31
