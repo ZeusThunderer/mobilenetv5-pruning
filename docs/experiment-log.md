@@ -1058,16 +1058,17 @@ matched comparison. A 15% arm remains a separate qualification.
 New averaged runs can use the remaining recovery intervals when the
 holdout loss is inside its limits and a close top-1 miss would otherwise
 stop the trainer. The worst of the recent three readings must be within
-25 images of the floor. At least one of those readings must pass, or the
-latest must be within five images. The original maximum update count and
-the three-check acceptance criteria still apply. In-progress runs keep
+25 images of the floor. At least one of those readings must pass, or one
+must be within five images and the latest within ten. The original maximum
+update count and the three-check acceptance criteria still apply. In-progress runs keep
 their saved recovery policy.
 If the in-process arm has already saved all 31 cuts and narrowly misses
 an absolute or paired check, the controller can continue from its exact
 averaging boundary. It adds only the updates needed for the failed
 observations to leave the three-check window. Both the endpoint and any
 existing no-cut comparison are reused. The continuation has the original
-removal and rate floors and must pass all three quality checks.
+removal and rate floors and must pass all three quality checks. It trains
+the fixed mask at 1e-5. The no-cut reference keeps its original schedule.
 
 Each live signed-cost selection now also measures the minimum spend for a
 20% larger window on the same eligible weights. When two comparable

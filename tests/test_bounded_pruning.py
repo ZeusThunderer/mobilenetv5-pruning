@@ -1981,10 +1981,14 @@ def test_averaged_window_tail_only_replaces_the_failing_holdouts(policy, tmp_pat
     monkeypatch.setattr(policy, "acceptable", lambda run, at, loss, top1: policy.recovery_window_passes(metrics, at, loss, top1))
     tail = policy.averaged_window_tail_plan(root, work, state, settings, 99999)
     assert tail["tail_start"] == step and tail["tail_end"] == step + 250 and tail["candidate_seconds"] == 1900.
-    assert tail["endpoint"] == str(checkpoint) and tail["recovery_weight_average_every"] == 250
+    assert tail["endpoint"] == str(checkpoint) and tail["recovery_weight_average_every"] == 250 and tail["fixed_tail_lr"] == 1e-5
+    for point, top1 in zip(points, [.8344, .8345, .8343], strict=True):
+        metrics[point]["top1"] = top1
+    assert policy.averaged_window_tail_plan(root, work, state, settings, 99999)["tail_end"] == step + 750
     metrics[points[0]]["top1"] = .8319
     assert policy.averaged_window_tail_plan(root, work, state, settings, 99999) is None
-    metrics[points[0]]["top1"] = .8353
+    for point in points:
+        metrics[point]["top1"] = .8353
     policy.record(phase / "arm.json", {**arm, "checkpoint": str(checkpoint)})
     policy.record(result, {**failure, "reason": "Averaged 64-update-window trial failed: matched holdout"})
     window = [{"step": point, "ce_gap": .004, "top1_gap": 0., "passed": True} for point in points]
@@ -1996,6 +2000,35 @@ def test_averaged_window_tail_only_replaces_the_failing_holdouts(policy, tmp_pat
     window[1]["ce_gap"] = .0066
     policy.record(work / f"{run.name}_pair.json", pair)
     assert policy.averaged_window_tail_plan(root, work, state, settings, 99999) is None
+
+
+def test_averaged_saved_tail_uses_candidate_lr_and_keeps_reference_schedule(policy, tmp_path, monkeypatch):
+    state = {"step": 1010750, "live_weights": 124674930}
+    start, end = 1013750, 1014500
+    checkpoint = tmp_path / "saved" / f"ckpt/step_{start:08d}"
+    endpoint = tmp_path / "finished" / f"ckpt/step_{end:08d}"
+    recipe = {"recovery_profile": "early", "training_lr": 1.5e-5, "extension_lr": 7.5e-6,
+              "min_top1": .835, "max_loss": .69, "prunable_weights": 295889472,
+              "recovery_weight_average_every": 250, "fixed_tail_lr": 1e-5, "skip_fixed_mask_collection": True}
+
+    def train(name, root, source, selection, step, steps, *, lr, training_options, **kwargs):
+        assert (source, selection, step, steps, lr) == (checkpoint, None, start, 750, 1e-5)
+        assert training_options["step_lr"] is None and training_options["recovery_weight_average_every"] == 250
+        assert training_options["skip_fixed_mask_collection"] is True
+        return endpoint
+
+    monkeypatch.setattr(policy, "train", train)
+    monkeypatch.setattr(policy, "holdout", lambda *a: {})
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda *a: endpoint)
+    monkeypatch.setattr(policy, "same_checkpoint_masks", lambda before, after: (before, after) == (checkpoint, endpoint))
+    monkeypatch.setattr(policy, "compression", lambda *a: 295889472 / 121832230)
+    monkeypatch.setattr(policy, "terminal_recovery", lambda *a: {"status": "passed", "offset": 1000})
+    monkeypatch.setattr(policy, "acceptable", lambda *a: True)
+    trial = {"checkpoint": str(checkpoint), "step": start, "run": "original", "recovery": {}}
+    arm = policy.continue_saved_split(tmp_path, state, recipe, None, trial, end, 2785846, lambda: 1000.)
+    assert arm["net"] == 2842700
+    schedule, _ = policy.control_schedule(recipe, state["step"])
+    assert schedule["control_schedule"]["switch"][1] == 7.5e-6
 
 
 def test_staged_crop_reuses_a_verified_opening_after_the_ceiling_arm_stops(policy, tmp_path, monkeypatch):

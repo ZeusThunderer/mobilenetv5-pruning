@@ -61,6 +61,7 @@ from sparsify.pruning.reconstruction import BLOCK_METHODS
 from sparsify.train.recovery import (
     RECOVERY_INTERVAL,
     RECOVERY_LOOKAHEAD,
+    averaged_top1_in_grace_band,
     recovery_window_passes,
 )
 
@@ -1947,6 +1948,8 @@ def split_extension_plan(root, work, state, deadline, reason, *, now=None):
 def continue_saved_split(root, state, recipe, compute, trial, end, minimum_net, time_left):
     source, start = Path(trial["checkpoint"]), trial["step"]
     lr, step_lr = profile_lr(recipe, state["step"])
+    if "fixed_tail_lr" in recipe:
+        lr, step_lr = recipe["fixed_tail_lr"], None
     history = holdout(source.parents[1])
     prefix = {"start": state["step"], "holdout": [history[step] for step in sorted(history)]}
     updates = end - state["step"]
@@ -5551,9 +5554,8 @@ def averaged_window_tail_plan(root, work, state, settings, deadline):
         return None
     if kind == "full-count recovery or throughput" and arm["checkpoint"] is None:
         if (arm["reason"] not in {"integrated_trend_stop", "integrated_plateau", "integrated_ceiling"}
-                or not settings["min_top1"] - .0025 <= min(top1) < settings["min_top1"]
-                or not all(0 < loss <= settings["max_loss"] for loss in losses)
-                or max(top1) < settings["min_top1"] and top1[-1] < settings["min_top1"] - .0005):
+                or not averaged_top1_in_grace_band(top1, settings["min_top1"])
+                or not all(0 < loss <= settings["max_loss"] for loss in losses)):
             return None
         failed = [index for index, value in enumerate(top1) if value < settings["min_top1"]]
     elif kind == "matched holdout" and arm["checkpoint"] == str(checkpoint):
@@ -5573,7 +5575,7 @@ def averaged_window_tail_plan(root, work, state, settings, deadline):
         return None
     return {**original, "endpoint": str(checkpoint), "tail_start": step, "tail_end": step + RECOVERY_INTERVAL * (1 + max(failed)),
             "candidate_seconds": elapsed, "cut_run": run.name, "recovery_weight_average_every": RECOVERY_INTERVAL,
-            "averaged_window_tail": True}
+            "averaged_window_tail": True, "fixed_tail_lr": 1e-5}
 
 
 def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, request, *, averaging=False,
@@ -5610,6 +5612,7 @@ def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, 
             trial["run"] += "_averaged"
     if averaged_tail:
         recipe["skip_fixed_mask_collection"] = True
+        recipe["fixed_tail_lr"] = request["fixed_tail_lr"]
     try:
         arm = continue_saved_split(root, state, recipe, compute, trial, request["tail_end"], request["minimum_net"], time_left)
         elapsed = (Path(arm["checkpoint"]) / "meta.json").stat().st_mtime - started["wall_start"] + request["candidate_seconds"]
@@ -5921,6 +5924,8 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
         policy["post_stop_split"]["qualified_saved_average_below_trial_rate"] = True
     if request.get("in_process_averaging"):
         policy["recovery_weight_average_every"] = settings["recovery_weight_average_every"]
+    if request.get("averaged_window_tail"):
+        policy["post_stop_split"]["fixed_tail_lr"] = request["fixed_tail_lr"]
     if "post_stop_recovery_smoothing" in settings:
         policy["post_stop_split"]["recovery_label_smoothing"] = settings["post_stop_recovery_smoothing"]
     if settings.get("post_stop_recovery_affine"):

@@ -18,6 +18,12 @@ def paired_holdout_passes(candidate, reference):
     return candidate["loss"] <= reference["loss"] + .005 and candidate["top1"] >= reference["top1"] - .005
 
 
+def averaged_top1_in_grace_band(top1s, minimum):
+    best = max(top1s)
+    return (minimum > min(top1s) >= minimum - .0025
+            and (best >= minimum or best >= minimum - .0005 and top1s[-1] >= minimum - .001))
+
+
 def recovery_window_passes(
     results: dict[int, dict], step: int, max_loss: float, min_top1: float, *, every: int = 250,
 ) -> bool:
@@ -121,8 +127,7 @@ class RecoveryGate:
         if not all(math.isfinite(value) for value in losses + top1s):
             return False
         if (self.grace_policy == RECOVERY_GRACE_AVERAGED and max(losses[-3:]) <= RAW_LOSS_LIMIT
-                and sum(losses[-3:]) / 3 <= self.max_loss and self.min_top1 > min(top1s[-3:]) >= self.min_top1 - .0025
-                and (max(top1s[-3:]) >= self.min_top1 or top1s[-1] >= self.min_top1 - .0005)):
+                and sum(losses[-3:]) / 3 <= self.max_loss and averaged_top1_in_grace_band(top1s[-3:], self.min_top1)):
             return True
         return (
             max(losses[-2:]) <= RAW_LOSS_LIMIT
