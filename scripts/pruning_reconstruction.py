@@ -361,8 +361,12 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
         train_cfg.head_only_after = None
     if getattr(train_cfg, "recovery_affine", False):
         train_cfg.recovery_affine = False
+    if getattr(train_cfg, "fixed_tail_blocks", None) is not None:
+        train_cfg.fixed_tail_blocks = None
     if getattr(train_cfg, "recovery_weight_average_every", None) is not None:
         train_cfg.recovery_weight_average_every = None
+    if getattr(train_cfg, "fixed_recovery_average_start", None) is not None:
+        train_cfg.fixed_recovery_average_start = None
     if getattr(train_cfg, "averaged_recovery_margin_weight", None) is not None:
         train_cfg.averaged_recovery_margin_weight = None
     if getattr(train_cfg, "averaged_recovery_rank_temperature", None) is not None:

@@ -5269,6 +5269,67 @@ def test_partial_defrost_publishes_only_after_its_original_paired_control(policy
     assert not (work / policy.PARTIAL_DEFROST_RESUME_RESULT).is_file()
 
 
+@pytest.mark.parametrize("absolute_pass", [True, False])
+def test_fixed_feature_recovery_pairs_the_identical_tail_only_after_absolute_pass(policy, tmp_path, monkeypatch, absolute_pass):
+    meter = importlib.import_module("pruning_compute")
+    now = time.time()
+    work = tmp_path / "cycle_383"
+    phase = work / "bounded_pace_margin_recovery_curvature"
+    phase.mkdir(parents=True)
+    policy.record(phase / "arm.json", {"source": "parent", "step": 4000})
+    state = {"cycle": 382, "step": 1000, "checkpoint": "parent", "accepted_at": now - 1900.,
+             "deadline_policy": {"cut_cadence": 15}}
+    settings = {"training_lr": 1.5e-5, "extension_lr": 7.5e-6, "recovery_full_resolution_offset": 250}
+    request = {"last_blocks": 2, "learning_rate": 1e-5, "cut_run": "wide", "endpoint": "wide_endpoint",
+               "step": 4000, "end": 4750, "minimum_net": 2700000, "minimum_rate": 4.5e6, "already_spent": 1900.,
+               "time_for_candidate": 300., "average_start": 3000, "margin_weight": .1, "prefix_lr_switch": 2250,
+               "dose": {"target": 131000, "budget": .05, "risk_cap": .000032}, "cut_cadence": 31}
+    candidate = tmp_path / "fixed/ckpt/step_00004750"
+    candidate.mkdir(parents=True)
+    rows = {step: {"step": step, "top1": .836, "loss": .637} for step in (4250, 4500, 4750)}
+    policy.record(candidate / "meta.json", {"step": 4750})
+    launches = []
+
+    def continuation(root, source, recipe, compute, trial, end, net, left):
+        assert trial["checkpoint"] == "wide_endpoint" and trial["step"] == 4000
+        assert recipe["bounded_train_img_size"] == 224 and "recovery_full_resolution_offset" not in recipe
+        assert recipe["fixed_tail_blocks"] == 2 and recipe["fixed_tail_lr"] == 1e-5
+        assert end == 4750 and net == 2700000 and 0 < left() <= 300 + policy.CHECKPOINT_GRACE_SECONDS
+        if not absolute_pass:
+            raise policy.QualityStop("Saved split continuation failed the absolute holdout gate")
+        cuts = [{"pos_n": 131000, "pos_sum": .03, "pos_rms_ceiling": .000028}] * 31
+        return {"run": candidate.parents[1].name, "net": 2800000, "checkpoint": str(candidate), "cuts": cuts}
+
+    def train(name, root, source, selection, start, steps, *, lr, before_launch, training_options):
+        assert selection is None and training_options["skip_fixed_mask_collection"]
+        launches.append((str(source), start, steps, lr, training_options.get("fixed_tail_blocks")))
+        if start == 1000:
+            assert training_options["fixed_recovery_average_start"] == 3000
+            assert training_options["averaged_recovery_margin_weight"] == .1
+            assert training_options["averaged_recovery_lr"] == 1e-5
+            assert training_options["recovery_weight_average_every"] == 250
+        else:
+            assert "fixed_recovery_average_start" not in training_options
+        return tmp_path / name / "ckpt" / f"step_{start + steps:08d}"
+
+    monkeypatch.setattr(policy, "continue_saved_split", continuation)
+    monkeypatch.setattr(policy, "train", train)
+    monkeypatch.setattr(policy, "same_checkpoint_masks", lambda *a: True)
+    monkeypatch.setattr(policy, "holdout", lambda *a: rows)
+    monkeypatch.setattr(policy, "publish", lambda *a: (a[-2], a[-1]))
+    with meter.ComputeBudget(tmp_path / "meter.json", 25000, deadline=now+20000) as compute:
+        result = policy.run_fixed_feature_tail(tmp_path, work, state, settings, compute, None, request)
+    if not absolute_pass:
+        assert not launches and result is None and (work / policy.FIXED_FEATURE_TAIL_RESULT).is_file()
+        return
+    assert launches == [("parent", 1000, 3000, 1.5e-5, None),
+                        (str(tmp_path / "fast_c383_control_fixed_features_prefix_4000/ckpt/step_00004000"), 4000, 750, 1e-5, 2)]
+    pair = policy.read(work / "fixed_pair.json")
+    assert pair["passed"] and pair["last_blocks"] == 2 and len(pair["window"]) == 3
+    assert result[0]["checkpoint"] == str(candidate)
+    assert result[1]["cut_cadence"] == 15 and result[1]["fixed_feature_recovery"]["cut_cadence"] == 31
+
+
 def test_margin_uses_unused_frozen_routine_without_replacing_its_plan(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_383"

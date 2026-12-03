@@ -96,13 +96,38 @@ def freeze_encoder(model, *, include_affine=False):
         parameter.requires_grad_(id(parameter) in head_parameters or affine)
 
 
+def freeze_backbone_prefix(model, last_blocks):
+    """Train the multiscale aggregation, classifier and a suffix of the final stage."""
+    stages = getattr(model, "blocks", None)
+    aggregation, head = getattr(model, "msfa", None), getattr(model, "classifier", None)
+    if (not isinstance(stages, torch.nn.Sequential) or not len(stages)
+            or not isinstance(stages[-1], torch.nn.Sequential)
+            or not all(isinstance(module, torch.nn.Module) for module in (aggregation, head))):
+        raise ValueError("Fixed tail recovery requires a staged backbone with multiscale aggregation and a classifier")
+    if type(last_blocks) is not int or not 0 <= last_blocks <= len(stages[-1]):
+        raise ValueError("Fixed tail recovery must select a suffix of the last stage")
+    suffix = stages[-1][len(stages[-1]) - last_blocks:]
+    trainable = {id(parameter) for module in (suffix, aggregation, head) for parameter in module.parameters()}
+    for parameter in model.parameters():
+        parameter.requires_grad_(id(parameter) in trainable)
+    # Frozen layers need no saved activations. The trainable late blocks run at
+    # low spatial resolution and can keep their activations instead of recomputing them.
+    model.set_grad_checkpointing(False)
+
+
 def configure_training(state):
     train_cfg = state.cfg.train
     average_every = getattr(train_cfg, "recovery_weight_average_every", None)
-    activation_step = None
+    activation_step = getattr(train_cfg, "fixed_recovery_average_start", None)
+    if activation_step is not None and (
+        type(activation_step) is not int or activation_step < 0 or average_every is None
+        or state.pruner is not None or state.defroster is not None or state.collector is not None
+    ):
+        raise ValueError("An explicit recovery average anchor requires an unchanged mask and no gradient collection")
     if average_every is not None and (
         type(average_every) is not int or average_every <= 0 or average_every != train_cfg.eval_every
         or getattr(train_cfg, "head_only", False) or getattr(train_cfg, "head_only_after", None) is not None
+        or getattr(train_cfg, "fixed_tail_blocks", None) is not None
     ):
         raise ValueError("Recovery weight averaging requires full-model training at the evaluation cadence")
     if average_every is not None and (state.pruner is not None or state.defroster is not None):
@@ -203,15 +228,16 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
     average = getattr(state, "recovery_average", None)
     if average is not None:
         if average.activation_step is not None:
-            prune = next((h for h in hooks if h.name == "prune"), None)
-            defrost = next((h for h in hooks if h.name == "defrost"), None)
             evaluation = next((h for h in hooks if h.name == "eval"), None)
-            if (prune is None or defrost is None or evaluation is None
-                    or prune.until != collect_until - cfg.defrost.offset or not prune.due(prune.until)
-                    or defrost.until != collect_until or not defrost.due(defrost.until)
-                    or evaluation.every != average.interval or not evaluation.due(average.activation_step)
-                    or before_step is not None):
-                raise ValueError("Recovery averaging does not follow the bounded return and evaluation hooks")
+            if (evaluation is None or evaluation.every != average.interval
+                    or not evaluation.due(average.activation_step) or before_step is not None):
+                raise ValueError("Recovery averaging does not follow the evaluation hooks")
+            if state.pruner is not None:
+                prune = next((h for h in hooks if h.name == "prune"), None)
+                defrost = next((h for h in hooks if h.name == "defrost"), None)
+                if (prune is None or defrost is None or prune.until != collect_until - cfg.defrost.offset
+                        or not prune.due(prune.until) or defrost.until != collect_until or not defrost.due(defrost.until)):
+                    raise ValueError("Recovery averaging does not follow the bounded return and evaluation hooks")
         average.begin(state.step)
     margin_weight = getattr(cfg.train, "averaged_recovery_margin_weight", None)
     rank_temperature = getattr(cfg.train, "averaged_recovery_rank_temperature", None)

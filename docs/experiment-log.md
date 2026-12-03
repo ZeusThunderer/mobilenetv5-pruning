@@ -1159,6 +1159,20 @@ One 2,300-second allowance covers the remaining candidate and control
 work. The entire elapsed cycle is still charged. The original removal
 and quality gates govern acceptance.
 
+The completed softplus arm provides an alternative to cutting again. It
+retained a 2,842,700-weight mask and reached 83.59% in one of its last
+three holdouts, with CE below 0.638 in all three. A new 750-update tail
+can train the last two backbone blocks, the multiscale aggregation and
+the classifier, covering 28.0M parameters. It uses 224 px augmentation,
+hard-label CE and a constant 1e-5 learning rate. The entire mask, full
+Adam state and global update cursor survive the continuation. A passing
+candidate needs three new holdouts and the original candidate rate. Its
+same-parent no-cut control uses the same prefix learning rates, softplus
+and averaging switch, followed by the same late-block recovery. The
+controller keeps the qualified routine dose after this comparison. The
+regular 35% return recovery remains available if the comparison fails.
+This continuation has not yet been measured on the GPU.
+
 C383 spent 295.66 seconds in its 30 live pruning hooks, of which
 19.43 seconds went to selection. Successive C380 trials put median
 cut time at 5.52 seconds with a signed limiter and 10.03 seconds

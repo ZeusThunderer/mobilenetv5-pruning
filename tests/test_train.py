@@ -95,6 +95,60 @@ def test_classifier_only_recovery_updates_head_with_the_encoder_and_mask_fixed(p
     assert restored.step == 3 and torch.equal(restored.halt.masks[index], state.halt.masks[index])
 
 
+@pytest.mark.parametrize("last_blocks", [0, 1])
+def test_fixed_tail_keeps_full_adam_and_updates_only_late_layers(packed, tmp_path, last_blocks):
+    class TinyBackbone(TinyNet):
+        def __init__(self):
+            super().__init__()
+            self.blocks = nn.Sequential(nn.Sequential(nn.Linear(32, 32), nn.Linear(32, 32)))
+            self.msfa = nn.Linear(32, 32)
+            self.grad_checkpointing = True
+
+        def set_grad_checkpointing(self, enabled):
+            self.grad_checkpointing = enabled
+
+        def forward(self, x):
+            h = self.pw(self.dw(torch.relu(self.c1(x)))).mean((2, 3))
+            return self.classifier(self.msfa(self.blocks(h)))
+
+    common = [*OVERRIDES, f"data.root={packed}", "prune.enabled=false", "defrost.enabled=false", "collector.enabled=false"]
+    cfg = load(ROOT / "configs/base.yaml", [*common, f"train.fixed_tail_blocks={last_blocks}"])
+    loader, sampler = train_loader(packed, aug_cfg(cfg), 4, cfg.seed, workers=0)
+    normal_cfg = load(ROOT / "configs/base.yaml", common)
+    normal = build_state(normal_cfg, model=TinyBackbone(), num_classes=2)
+    train(normal, loader, sampler, 1, [])
+    for weight, mask in zip(normal.halt.params, normal.halt.masks, strict=True):
+        with torch.no_grad():
+            idx = (0,) * weight.ndim
+            mask[idx] = True
+            weight[idx] = 0
+    wide_endpoint = checkpoint.save(normal, tmp_path / "wide")
+    state = build_state(cfg, model=TinyBackbone(), num_classes=2)
+    checkpoint.load(state, wide_endpoint, branch=True)
+    before = {name: p.detach().clone() for name, p in state.model.named_parameters()}
+    train(state, loader, sampler, 3, [])
+    changed = {name for name, p in state.model.named_parameters() if not torch.equal(before[name], p)}
+    trainable = {name for name, p in state.model.named_parameters() if p.requires_grad}
+    expected = {name for name in before if name.startswith(("msfa.", "classifier.")) or
+                (last_blocks and name.startswith("blocks.0.1."))}
+    assert changed == trainable == expected and not state.model.grad_checkpointing
+    for (name, p), initial in zip(state.model.named_parameters(), normal.model.parameters(), strict=True):
+        adam, saved_adam = state.optimizer.state[p], normal.optimizer.state[initial]
+        assert adam["step"] == (3 if name in expected else 1)
+        if name not in expected:
+            assert all(torch.equal(value, saved_adam[key]) for key, value in adam.items())
+    assert all(torch.equal(old, new) for old, new in zip(normal.halt.masks, state.halt.masks, strict=True))
+    tail = checkpoint.save(state, tmp_path / "tail")
+    resumed = build_state(cfg, model=TinyBackbone(), num_classes=2)
+    checkpoint.load(resumed, tail)
+    assert {name for name, p in resumed.model.named_parameters() if p.requires_grad} == expected
+    full = build_state(normal_cfg, model=TinyBackbone(), num_classes=2)
+    checkpoint.load(full, tail, branch=True)
+    assert all(p.requires_grad and full.optimizer.state[p]["step"] >= 1 for p in full.model.parameters())
+    train(full, loader, sampler, 4, [])
+    assert not torch.equal(full.model.c1.weight, state.model.c1.weight)
+
+
 def test_affine_recovery_updates_norm_and_layer_scale_with_the_mask_fixed(packed, tmp_path):
     class AffineNet(TinyNet):
         def __init__(self):
@@ -367,6 +421,34 @@ def test_bounded_weight_average_starts_after_final_return_and_resumes(packed, tm
     assert resumed_rates == rates[resume_step:]
     for wanted, actual in zip(whole.model.parameters(), resumed.model.parameters(), strict=True):
         assert torch.equal(actual, wanted)
+
+
+def test_fixed_control_reproduces_bounded_softplus_prefix(packed):
+    base = ROOT / "configs/base.yaml"
+    common = [*OVERRIDES, f"data.root={packed}", "aug.smoothing=0", "aug.mixup=0", "aug.cutmix=0",
+              "train.eval_every=2", "train.eval_relative=true",
+              "train.recovery_weight_average_every=2", "train.averaged_recovery_margin_weight=.1",
+              "optim.schedule=step_recovery", "optim.recovery_switch_step=2", "optim.recovery_lr=.005",
+              "optim.averaged_recovery_switch_step=6", "optim.averaged_recovery_lr=.0075"]
+    moving = load(base, [*common, "prune.bounded_pack=frozen.pt", "prune.bounded_method=curvature", "prune.fresh_window=true",
+                         "prune.budget_neg=0", "prune.until_offset=3", "defrost.until_offset=4", "train.collect_until_step=4"])
+    fixed = load(base, [*common, "prune.enabled=false", "defrost.enabled=false", "collector.enabled=false",
+                        "train.fixed_recovery_average_start=6"])
+    original = TinyNet().state_dict()
+    states = []
+    for cfg in (moving, fixed):
+        state = build_state(cfg, model=TinyNet(), num_classes=2)
+        state.model.load_state_dict(original)
+        loader, sampler = train_loader(packed, aug_cfg(cfg), 4, cfg.seed, workers=0)
+        hooks = [Hook(2, lambda _state: None, name="eval")]
+        if cfg.prune.enabled:
+            hooks.extend([Hook(3, lambda _state: None, name="prune", until=3),
+                          Hook(3, lambda _state: None, name="defrost", offset=1, until=4)])
+        train(state, loader, sampler, 10, hooks)
+        assert state.recovery_average.anchor_step == 10 and state.optimizer.param_groups[0]["lr"] == .0075
+        states.append(state)
+    for a, b in zip(states[0].model.parameters(), states[1].model.parameters(), strict=True):
+        assert torch.equal(a, b)
 
 
 def test_weight_average_rejects_moving_mask_without_a_finite_return(packed):

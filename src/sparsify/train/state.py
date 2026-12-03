@@ -10,7 +10,12 @@ from ..pruning.collector import GradientsCollector
 from ..pruning.defroster import Defroster
 from ..pruning.halt import HaltWeights
 from ..pruning.pruner import SignedPruner
-from .loop import compile_forward, configure_training, freeze_encoder
+from .loop import (
+    compile_forward,
+    configure_training,
+    freeze_backbone_prefix,
+    freeze_encoder,
+)
 
 
 def aug_cfg(cfg) -> AugCfg:
@@ -154,6 +159,8 @@ def build_state(cfg, model: torch.nn.Module | None = None, num_classes: int = 10
         raise ValueError("Moving masks require gradient collection")
     head_only = getattr(cfg.train, "head_only", False)
     recovery_affine = getattr(cfg.train, "recovery_affine", False)
+    fixed_tail = getattr(cfg.train, "fixed_tail_blocks", None)
+    stages = getattr(cfg.model, "selective_checkpoint_stages", None)
     if type(head_only) is not bool:
         raise ValueError("train.head_only must be boolean")
     if type(recovery_affine) is not bool or recovery_affine and (
@@ -164,9 +171,15 @@ def build_state(cfg, model: torch.nn.Module | None = None, num_classes: int = 10
         if p.enabled or d.enabled:
             raise ValueError("Classifier-only recovery requires a fixed mask")
         freeze_encoder(model, include_affine=recovery_affine)
+    if fixed_tail is not None:
+        if (p.enabled or d.enabled or cfg.collector.enabled or head_only or stages is not None
+                or getattr(cfg.train, "head_only_after", None) is not None):
+            raise ValueError("Fixed tail recovery needs an unchanged mask and an exclusive training phase")
+        # Build the optimizer before freezing so every parameter retains its
+        # original group and moments for the next full-model branch.
+        freeze_backbone_prefix(model, fixed_tail)
     compile_model = getattr(cfg.model, "compile", False)
     forward = compile_forward(model, cfg) if compile_model else model
-    stages = getattr(cfg.model, "selective_checkpoint_stages", None)
     training = {}
     if stages is not None:
         from ..models.mnv5 import SelectiveCheckpointForward

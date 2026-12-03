@@ -469,6 +469,7 @@ def ensure_training(
     train_img_size: int | None = None,
     full_resolution_after: int | None = None,
     recovery_weight_average_every: int | None = None,
+    fixed_recovery_average_start: int | None = None,
     averaged_recovery_lr: float | None = None,
     averaged_recovery_margin_weight: float | None = None,
     averaged_recovery_rank_temperature: float | None = None,
@@ -477,6 +478,7 @@ def ensure_training(
     head_only: bool = False,
     head_only_after: tuple[int, float] | None = None,
     recovery_affine: bool = False,
+    fixed_tail_blocks: int | None = None,
     bounded_minimum_net: int | None = None,
     timeout: Callable[[], float] | None = None,
     before_launch: Callable[[], None] | None = None,
@@ -518,9 +520,19 @@ def ensure_training(
                 or moving_budget is not None and (bounded_cut is None or gate is None)):
             raise ValueError("Recovery weight averaging requires the fixed-mask cadence or bounded moving recovery")
         options["train.recovery_weight_average_every"] = recovery_weight_average_every
+    if fixed_recovery_average_start is not None:
+        if (type(fixed_recovery_average_start) is not int or not end - steps <= fixed_recovery_average_start < end
+                or not skip_fixed_mask_collection or moving_budget is not None or recovery_weight_average_every is None
+                or (fixed_recovery_average_start - (end - steps)) % recovery_weight_average_every):
+            raise ValueError("Explicit weight averaging requires a fixed-mask evaluation anchor")
+        options["train.fixed_recovery_average_start"] = fixed_recovery_average_start
+        if averaged_recovery_lr is not None:
+            options.update({"optim.averaged_recovery_switch_step": fixed_recovery_average_start,
+                            "optim.averaged_recovery_lr": averaged_recovery_lr})
     if averaged_recovery_margin_weight is not None:
         if (type(averaged_recovery_margin_weight) not in (int, float) or not 0 < averaged_recovery_margin_weight <= 1
-                or moving_budget is None or bounded_cut is None or recovery_weight_average_every is None
+                or (fixed_recovery_average_start is None and (moving_budget is None or bounded_cut is None))
+                or recovery_weight_average_every is None
                 or label_smoothing != 0 or label_smoothing_switch is not None):
             raise ValueError("Averaged recovery margin requires bounded moving-mask averaging and unsmoothed hard labels, "
                              "with a weight in (0, 1]")
@@ -553,6 +565,11 @@ def ensure_training(
         raise ValueError("Affine recovery requires a fixed-mask classifier phase")
     if recovery_affine:
         options["train.recovery_affine"] = True
+    if fixed_tail_blocks is not None:
+        if (type(fixed_tail_blocks) is not int or fixed_tail_blocks < 0 or not skip_fixed_mask_collection
+                or moving_budget is not None or selection is not None or attenuation or head_only or head_only_after is not None):
+            raise ValueError("Fixed tail blocks require a fresh fixed-mask training phase without gradient collection")
+        options["train.fixed_tail_blocks"] = fixed_tail_blocks
     if head_only_after is not None:
         if (head_only or moving_budget is not None or selection is not None or attenuation or lr is None
                 or step_lr is not None or recovery_schedule is not None):
@@ -613,7 +630,8 @@ def ensure_training(
             "optim.recovery_lr": step_lr[1],
         })
     if averaged_recovery_lr is not None and (
-        moving_budget is None or bounded_cut is None or recovery_weight_average_every is None
+        (fixed_recovery_average_start is None and (moving_budget is None or bounded_cut is None))
+        or recovery_weight_average_every is None
         or step_lr is None or type(lr) not in (int, float)
         or type(step_lr[1]) not in (int, float) or type(averaged_recovery_lr) not in (int, float)
         or not 0 < step_lr[1] < averaged_recovery_lr <= lr < math.inf
@@ -871,6 +889,7 @@ def ensure_training(
                 "init.selection_offsets": None,
                 "train.recovery": None,
                 "train.recovery_weight_average_every": None,
+                "train.fixed_recovery_average_start": None,
                 "train.averaged_recovery_margin_weight": None,
                 "train.averaged_recovery_rank_temperature": None,
                 "train.averaged_recovery_rank_from_start": None,
@@ -880,6 +899,7 @@ def ensure_training(
                 "train.head_only": None,
                 "train.head_only_after": None,
                 "train.recovery_affine": None,
+                "train.fixed_tail_blocks": None,
                 "train.bounded_minimum_net": None,
                 "aug.train_img_size": None,
                 "prune.max_rms_wdw": None,
