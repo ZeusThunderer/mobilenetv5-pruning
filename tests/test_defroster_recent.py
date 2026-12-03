@@ -62,6 +62,17 @@ def test_recent_defrost_fills_remaining_adam_gain_and_matches_ordinary_count():
     assert halt.params[1].flatten().detach().tolist() == [0., 0.]
 
 
+def test_recent_benefit_prefixes_use_the_same_signed_order_as_the_real_return():
+    indices = torch.arange(20)
+    values = indices.double() + 1
+    pools = [(0, indices, indices, values, values), (1, indices[:0], indices[:0], values[:0], values[:0])]
+    restored, count, benefit, prefixes = Defroster._select_recent(pools, 7, 20)
+    assert count == 7 and benefit == 119.
+    assert restored[0][0].tolist() == list(range(13, 20))
+    assert [(row["count"], row["signed_benefit"]) for row in prefixes] == [(3, 57.), (4, 74.), (5, 90.), (6, 105.)]
+    assert Defroster._select_recent(pools, 4, 20)[-1] == prefixes[:2]
+
+
 @pytest.mark.parametrize("stale", ["cut_step", "empty_collector", "already_live", "nonzero_halted", "duplicates", "nonfinite"])
 def test_recent_defrost_rejects_stale_or_invalid_selection_before_mutation(stale):
     halt, collector, optimizer = _case()

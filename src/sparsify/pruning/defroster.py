@@ -13,6 +13,7 @@ from .halt import HaltWeights
 from .select import select_budget
 
 RecentVictims = dict[int, tuple[torch.Tensor, torch.Tensor]]
+RECENT_RETURN_PROBES = (.15, .20, .25, .30)
 
 
 def _victim_items(victims):
@@ -119,7 +120,7 @@ class Defroster:
             helpful = torch.isfinite(benefit) & (benefit > 0)
             candidates.append((slot, row[helpful], col[helpful], restart[helpful], benefit[helpful]))
 
-        recent, restarted, benefit = self._select_recent(candidates, target)
+        recent, restarted, benefit, prefixes = self._select_recent(candidates, target, n_removed)
         remaining = target - restarted
         masks, gain_sum = [None] * len(halt.params), 0.
         if remaining:
@@ -146,19 +147,31 @@ class Defroster:
             _matrix(halt.params[slot])[row, col] = value
         stats = {"step": step, "restored": restored, "target": target, "gain_sum": gain_sum,
                  "recent_cut_step": cut_step, "recent_gradient_steps": collector.steps,
-                 "recent_restarted": restarted, "recent_signed_benefit": benefit}
+                 "recent_restarted": restarted, "recent_signed_benefit": benefit,
+                 "recent_benefit_prefixes": prefixes}
         self.history.append(stats)
         self.pending_recent = None
         return stats
 
     @staticmethod
-    def _select_recent(candidates, target):
+    def _select_recent(candidates, target, removed):
         if not candidates or not target:
-            return {}, 0, 0.
+            return {}, 0, 0., []
         scores = torch.cat([group[4] for group in candidates])
-        selected = scores.argsort(descending=True, stable=True)[:target].sort().values
-        if not selected.numel():
-            return {}, 0, 0.
+        ranked = scores.argsort(descending=True, stable=True)[:target]
+        if not ranked.numel():
+            return {}, 0, 0., []
+        selected = ranked.sort().values
+        # Report how much of the observed signed benefit smaller return counts retain.
+        probes = [(ratio, round(removed * ratio)) for ratio in RECENT_RETURN_PROBES]
+        probes = [(ratio, count) for ratio, count in probes if 0 < count <= ranked.numel()]
+        total = scores[selected].sum().reshape(1)
+        if probes:
+            ends = ranked.new_tensor([count - 1 for _, count in probes])
+            total = torch.cat((total, scores[ranked].cumsum(0)[ends]))
+        benefit, *observed = total.tolist()
+        prefixes = [{"fraction": ratio, "count": count, "signed_benefit": value}
+                    for (ratio, count), value in zip(probes, observed, strict=True)]
         ends = selected.new_tensor([group[4].numel() for group in candidates]).cumsum(0)
         counts = torch.searchsorted(selected, ends).diff(prepend=ends.new_zeros(1)).tolist()
         recent, start = {}, 0
@@ -167,7 +180,7 @@ class Defroster:
                 local = ids - start
                 recent[slot] = row[local], col[local], value[local]
             start += score.numel()
-        return recent, selected.numel(), float(scores[selected].sum())
+        return recent, selected.numel(), benefit, prefixes
 
     def state_dict(self) -> dict:
         result = {"ratio": self.ratio, "protect_ticks": self.protect_ticks, "history": self.history}
