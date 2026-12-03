@@ -6907,6 +6907,40 @@ def qualified_integrated_feature_history(root, state):
     return None
 
 
+def repeated_feature_capacity(root, state, qualified):
+    """Use two comparable matched passes to justify another increase in the live target."""
+    previous_path = root / f"cycle_{state['cycle'] - 1:03d}" / "accepted.json"
+    if not previous_path.is_file():
+        return None
+    previous = read(previous_path)
+    if previous.get("checkpoint") != state.get("previous_checkpoint"):
+        return None
+    earlier = qualified_integrated_feature_history(root, previous)
+    keys = ("dose", "cut_cadence", "defrost_ratio", "last_blocks", "averaged_recovery_lr", "curvature", "compensated_attenuation")
+    if earlier is None or any(earlier.get(key) != qualified.get(key) for key in keys):
+        return None
+    dose, cadence, ratio = qualified["dose"], qualified["cut_cadence"], qualified["defrost_ratio"]
+    opening = dose["target"]
+    baseline = max(state["net_removed"], previous["net_removed"])
+    bounds = [record["deadline_policy"].get("measured") or {} for record in (previous, state)]
+    for advance in (7, 6):
+        target = (advance * opening + 4) // 5
+        if target > 830640:
+            continue
+        projections = []
+        for measured in bounds:
+            if advance == 7:
+                counts = carried_wider_count_floors(measured, qualified["curvature"], opening, target, cadence, ceiling=.05)
+            else:
+                counts = measured.get("larger_count_floors", ()) if measured.get("observed_larger_target") == target else ()
+            if len(counts) != cadence or counts[0] != opening or not all(type(count) is int and 0 < count <= target for count in counts):
+                break
+            projections.append(sum(count - round(ratio * count) for count in counts))
+        if len(projections) == 2 and math.ceil(.96 * min(projections)) >= 1.10 * baseline:
+            return dose, target, min(projections)
+    return None
+
+
 def integrated_feature_capacity_plan(root, work, state, settings, deadline, *, now=None):
     """Spend the proven spare signed capacity in live windows before trying the original dose."""
     now = time.time() if now is None else now
@@ -6928,11 +6962,17 @@ def integrated_feature_capacity_plan(root, work, state, settings, deadline, *, n
         return None
     incumbent = qualified.get("incumbent_dose", qualified["dose"])
     cadence, ratio = qualified["cut_cadence"], qualified["defrost_ratio"]
-    opening = incumbent["target"]
-    if "incumbent_dose" in qualified:
+    growth = repeated_feature_capacity(root, state, qualified)
+    if growth is not None:
+        incumbent, wider, projected = growth
+        if wider in rejected_feature_capacity_targets(root, state, incumbent, ratio):
+            growth = None
+    if growth is None and "incumbent_dose" in qualified:
+        incumbent = qualified["incumbent_dose"]
         wider = qualified["dose"]["target"]
         projected = state["net_removed"]
-    else:
+    elif growth is None:
+        opening = incumbent["target"]
         measured = state["deadline_policy"].get("measured") or {}
         rejected = rejected_feature_capacity_targets(root, state, incumbent, ratio)
         wider = (7 * opening + 4) // 5
@@ -6945,6 +6985,7 @@ def integrated_feature_capacity_plan(root, work, state, settings, deadline, *, n
                 or not all(type(count) is int and 0 < count <= wider for count in counts)):
             return None
         projected = sum(count - round(ratio * count) for count in counts)
+    opening = incumbent["target"]
     minimum = max(math.ceil(.96 * projected), math.ceil(1.10 * cadence * (opening - round(ratio * opening))))
     if minimum > projected:
         return None
@@ -6993,16 +7034,24 @@ def integrated_feature_plan(root, work, state, settings, deadline, *, now=None, 
         if qualified is None:
             return None
         dose = qualified.get("incumbent_dose", qualified["dose"])
+        capacity = work / INTEGRATED_FEATURE_CAPACITY_PLAN
+        retained = False
+        if capacity.is_file():
+            latest = read(capacity)
+            if latest["source"] == source and latest["dose"]["target"] > qualified["dose"]["target"]:
+                dose, retained = qualified["dose"], True
         nominal = qualified["cut_cadence"] * (dose["target"] - round(DEFROST * dose["target"]))
         needed = state["live_weights"] - settings["prunable_weights"] // 20
         if needed <= 0:
             return None
         minimum_rate = saved["minimum_rate"] if saved else .75 * needed * 3600 / (deadline - now)
+        minimum = math.ceil(.96 * state["net_removed"]) if retained else math.ceil(.98 * nominal)
         return {key: qualified[key] for key in ("cut_cadence", "defrost_ratio", "last_blocks", "averaged_recovery_lr",
                                                 "reference_train_images_per_second", "curvature")} | {
-            "source": source, "dose": dose, "minimum_net": math.ceil(.98 * nominal), "minimum_rate": minimum_rate,
+            "source": source, "dose": dose, "minimum_net": minimum, "minimum_rate": minimum_rate,
             "frozen_pack": None, "calibration_seconds": 0., "late_feature_final_check": True,
             **({"compensated_attenuation": True} if qualified.get("compensated_attenuation") else {}),
+            **({"retained_qualified_dose": True} if retained else {}),
         }
     if qualified_only:
         return None
@@ -7238,7 +7287,8 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
         elapsed = arm["finished_at"] - frozen["wall_start"] + request["calibration_seconds"]
         rate = arm["net"] * 3600 / elapsed if elapsed > 0 else 0.
         if (not arm["checkpoint"] or arm["net"] < request["minimum_net"] or not 0 < rate < math.inf
-                or not retains_cut_dose(arm["cuts"], dose["target"], request["cut_cadence"], 0. if capacity or reanchored else .98)
+                or not retains_cut_dose(arm["cuts"], dose["target"], request["cut_cadence"],
+                                        0. if capacity or reanchored or request.get("retained_qualified_dose") else .98)
                 or reanchored and arm["cuts"][0]["pos_n"] < request["anchor_opening_floor"]):
             raise QualityStop("Integrated feature recovery missed its removal or absolute holdout gate")
         if not qualify(root, work, state, recipe, compute, arm, time_left):

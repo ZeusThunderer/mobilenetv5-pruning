@@ -85,6 +85,11 @@ matched the abrupt endpoint with no intervening optimizer updates and matched
 uninterrupted training across a mid-cut restart. This route still needs GPU
 timing and absolute and paired holdouts.
 
+After two comparable matched passes, the controller can use the measured
+signed-cost prefixes to try a further count increase. If that challenger
+fails, its fallback retains the latest qualified dose and realized net floor.
+The recorded dose remains eligible even when a wider candidate is rejected.
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero

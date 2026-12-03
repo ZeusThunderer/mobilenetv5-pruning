@@ -5594,6 +5594,39 @@ def test_integrated_final_check_extends_only_a_bounded_late_feature_launch(polic
         fast.recover_in_process("test", tmp_path, parent, start, {**settings, "averaged_fixed_tail_blocks": None}, .3875, horizon)
 
 
+def test_repeated_wide_doses_can_grow_without_losing_the_last_qualified_fallback(policy, tmp_path, monkeypatch):
+    now = time.time()
+    prior, work = tmp_path / "cycle_384", tmp_path / "cycle_386"
+    prior.mkdir()
+    work.mkdir()
+    dose = {"target": 157200, "budget": .05, "risk_cap": .000032}
+    measured = {"observed_wider_target": 220080, "min_count": 157200,
+                "minimum_cut_spends": [.02] * 31, "wider_minimum_cut_spends": [.04] * 30}
+    qualified = {"dose": dose, "incumbent_dose": {**dose, "target": 131000}, "cut_cadence": 31, "defrost_ratio": .35,
+                 "last_blocks": 2, "averaged_recovery_lr": 1e-5, "reference_train_images_per_second": 500.,
+                 "curvature": {"live_activation_residual": True, "signed_spend_margin": .00436584}}
+    prev_state = {"cycle": 384, "checkpoint": "earlier", "net_removed": 3120000, "deadline_policy": {"measured": measured}}
+    state = {"cycle": 385, "checkpoint": "current", "previous_checkpoint": prev_state["checkpoint"],
+             "net_removed": 3140000, "live_weights": 117000000, "deadline_policy": {"measured": measured}}
+    settings = {"prunable_weights": 295889472}
+    policy.record(prior / "accepted.json", prev_state)
+
+    def histories(root, accepted):
+        return {**qualified, "defrost_ratio": .30} if accepted is not state else qualified
+
+    monkeypatch.setattr(policy, "qualified_integrated_feature_history", histories)
+    unproved = policy.integrated_feature_capacity_plan(tmp_path, work, state, settings, now + 50000, now=now)
+    assert unproved["dose"] == dose and unproved["opening_floor"] == 131000
+    monkeypatch.setattr(policy, "qualified_integrated_feature_history", lambda *a: qualified)
+    stronger = policy.integrated_feature_capacity_plan(tmp_path, work, state, settings, now + 50000, now=now)
+    assert stronger["dose"] == {**dose, "target": 220080} and stronger["opening_floor"] == dose["target"]
+    assert stronger["minimum_net"] > 1.10 * state["net_removed"]
+    policy.record(work / policy.INTEGRATED_FEATURE_CAPACITY_PLAN, stronger)
+    fallback = policy.integrated_feature_plan(tmp_path, work, state, settings, now + 50000, now=now, qualified_only=True)
+    assert fallback["retained_qualified_dose"] and fallback["dose"] == dose
+    assert fallback["minimum_net"] == math.ceil(.96 * state["net_removed"])
+
+
 @pytest.mark.parametrize("capacity", [False, True])
 def test_integrated_feature_winner_keeps_its_tested_return_ratio(policy, tmp_path, monkeypatch, capacity):
     meter = importlib.import_module("pruning_compute")
