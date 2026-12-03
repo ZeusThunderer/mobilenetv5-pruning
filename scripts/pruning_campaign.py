@@ -109,6 +109,7 @@ def wait_training(process, seconds, check_alarm):
 
 def run_script(path: str, *args: object, timeout: float | None = None) -> None:
     command = [sys.executable, "-u", path, *map(str, args)]
+    training = path == "scripts/train.py"
     deadline = ACTIVE_DEADLINE.get()
     calendar_limited = False
     if deadline is not None:
@@ -123,14 +124,17 @@ def run_script(path: str, *args: object, timeout: float | None = None) -> None:
         else:
             with subprocess.Popen(command, start_new_session=True) as process:
                 try:
-                    grace = min(timeout, CHECKPOINT_GRACE_SECONDS if calendar_limited else 20)
-                    check_alarm = PACE_INTERRUPT.get() if path == "scripts/train.py" else None
+                    grace = min(timeout, CHECKPOINT_GRACE_SECONDS if calendar_limited or training else 20)
+                    check_alarm = PACE_INTERRUPT.get() if training else None
                     if check_alarm:
                         code = wait_training(process, max(0, timeout - grace), check_alarm)
                     else:
                         code = process.wait(timeout=max(0, timeout - grace))
                 except subprocess.TimeoutExpired as exc:
-                    os.killpg(process.pid, signal.SIGTERM)
+                    if training:
+                        process.terminate()
+                    else:
+                        os.killpg(process.pid, signal.SIGTERM)
                     try:
                         process.wait(timeout=grace)
                     except subprocess.TimeoutExpired:

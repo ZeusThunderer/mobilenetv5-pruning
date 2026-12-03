@@ -352,6 +352,35 @@ def test_split_bounded_training_launches_with_the_exact_staggered_offsets(tmp_pa
                                bounded_cut={"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt"})
 
 
+def test_training_timeout_leaves_loader_workers_alive_for_the_checkpoint(monkeypatch, runner):
+    calls = []
+
+    class Process:
+        pid = 123
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def wait(self, timeout):
+            calls.append(("wait", timeout))
+            if len(calls) == 1:
+                raise subprocess.TimeoutExpired("trainer", timeout)
+            return 0
+
+        def terminate(self):
+            calls.append(("terminate trainer", self.pid))
+
+    monkeypatch.setattr(runner.subprocess, "Popen", lambda *a, **k: Process())
+    monkeypatch.setattr(runner.os, "killpg", lambda *a: pytest.fail("The checkpoint would lose its loader workers"))
+    with pytest.raises(runner.TrialTimeLimit, match="allowance exhausted"):
+        runner.run_script("scripts/train.py", timeout=300)
+    grace = runner.CHECKPOINT_GRACE_SECONDS
+    assert calls == [("wait", 300 - grace), ("terminate trainer", 123), ("wait", grace)]
+
+
 def test_proven_net_shortfall_is_a_terminal_quality_decision(tmp_path, monkeypatch, runner):
     import os
     import subprocess

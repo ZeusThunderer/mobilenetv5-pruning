@@ -1013,6 +1013,9 @@ The longer schedule uses the amount of time set aside for the original
 time limit after saving a candidate that passed its absolute and rate gates,
 the controller can finish evaluating the same matched control from the saved
 state within the original time allowance.
+An interrupted training comparison now gives the trainer the existing
+checkpoint grace period and leaves its data workers alive until the trainer
+exits or that grace period expires.
 
 The staged return policy now accepts matching history from the longer
 supported schedules. If 25% returns can put a later 15% trial within
