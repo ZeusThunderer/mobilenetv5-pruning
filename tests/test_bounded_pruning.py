@@ -5908,6 +5908,24 @@ def test_reanchored_feature_uses_better_same_mask_control_and_retains_cursor_lin
     assert result == (state, 3100000)
 
 
+def test_attenuation_checks_physical_mask_timing_before_normalizing_the_signed_slot(policy):
+    deadline = importlib.import_module("pruning_deadline")
+    digest, start = "a" * 64, 1064
+    opening = {"kind": "prune", "step": 1000, "pos_n": 4, "pos_sum": .015}
+    reservation = {"kind": "prune_staged", "step": start, "selection_step": start, "attenuation_digest": digest,
+                   "planned_count": 4, "planned_signed_spend": .012}
+    fractions = [{"kind": "prune_attenuation", "step": start + offset, "selection_step": start, "attenuation_digest": digest,
+                  "fraction": (index + 1) / 4} for index, offset in enumerate((0, 8, 16, 24))]
+    physical = {"kind": "prune", "step": start + 24, "selection_step": start, "applied_step": start + 24,
+                "attenuation_digest": digest, "pos_n": 4, "pos_sum": .012}
+    cuts = [opening, physical]
+    assert deadline.verified_attenuated_cuts([opening, reservation, *fractions, physical], cuts, 1000) == [
+        opening, {**physical, "step": start},
+    ]
+    with pytest.raises(ValueError, match="lacks its complete checked physical ramp"):
+        deadline.verified_attenuated_cuts([opening, reservation, *fractions[:-1], physical], cuts, 1000)
+
+
 def test_margin_uses_unused_frozen_routine_without_replacing_its_plan(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_383"

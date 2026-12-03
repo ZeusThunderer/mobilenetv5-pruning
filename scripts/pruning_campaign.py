@@ -833,6 +833,13 @@ def ensure_training(
             raise ValueError("Local compensation requires projected reconstruction")
         if localize_compensation:
             options["prune.localize_compensation"] = True
+        compensated_attenuation = bounded_cut.get("compensated_attenuation", False)
+        if type(compensated_attenuation) is not bool or compensated_attenuation and (
+            not localize_compensation or interval != 64 or not bounded_cut.get("repair_recent_defrost")
+        ):
+            raise ValueError("Compensated attenuation requires a 64-update localized curvature window with recent returns")
+        if compensated_attenuation:
+            options["prune.compensated_attenuation"] = True
         activation_residual = bounded_cut.get("activation_residual", False)
         if type(activation_residual) is not bool or activation_residual and (
             bounded_cut["method"] != "curvature" or not minimum_spend or not margin or prefer_panels
@@ -969,6 +976,7 @@ def ensure_training(
                 "prune.limit_compensation": None,
                 "prune.project_compensation": None,
                 "prune.localize_compensation": None,
+                "prune.compensated_attenuation": None,
                 "prune.activation_residual": None,
                 "prune.live_activation_residual": None,
                 "prune.live_panel_floor": None,

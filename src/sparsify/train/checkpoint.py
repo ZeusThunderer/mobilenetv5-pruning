@@ -13,10 +13,18 @@ from pathlib import Path
 import torch
 
 from ..oscache import drop_page_cache
+from ..pruning.compensated_attenuation import (
+    CompensatedAttenuation,
+    attenuation_enabled,
+    attenuation_source,
+    pending_reservation,
+)
 
 COMPONENTS = ("model", "optimizer", "scheduler", "collector", "halt", "pruner", "defroster", "exchange", "scaler", "recovery_average")
 NEXT_BRANCH_COMPONENTS = frozenset(("model", "optimizer", "halt"))
 CHECKPOINT_CACHE_MIN_AVAILABLE_KIB = 6 * 2**20
+ATTENUATION_COMPONENT = "compensated_attenuation"
+ATTENUATION_SOURCE = "compensated_attenuation_source"
 
 
 def _obj(state, name):
@@ -34,6 +42,15 @@ def enough_memory_for_parent_pages() -> bool:
 
 
 def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, cache_for_next_branch=False) -> Path:
+    attenuation = _obj(state, ATTENUATION_COMPONENT)
+    reservation = pending_reservation(getattr(_obj(state, "pruner"), "history", ()))
+    source = attenuation_source(state) if attenuation_enabled(state) else None
+    if (attenuation is None) != (reservation is None):
+        raise ValueError("Compensated attenuation checkpoint differs from its pending reservation")
+    if attenuation is not None:
+        if attenuation.receipt["source"] != source:
+            raise ValueError("Compensated attenuation checkpoint differs from its pending branch source")
+        attenuation.verify_pending(state, reservation, for_checkpoint=True)
     ck = Path(run_dir) / "ckpt"
     ck.mkdir(parents=True, exist_ok=True)
     name = f"step_{state.step:08d}" + (f"_{tag}" if tag else "")
@@ -54,6 +71,13 @@ def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, ca
                 drop_page_cache(file, sync=True)
     meta = {"step": state.step, "removed_since_defrost": state.removed_since_defrost, "tag": tag,
             "tracker": getattr(state, "tracker", None), "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+    if source is not None:
+        meta[ATTENUATION_SOURCE] = source
+    if attenuation is not None:
+        file = tmp / f"{ATTENUATION_COMPONENT}.pt"
+        torch.save(attenuation.state_dict(), file)
+        drop_page_cache(file, sync=True)
+        meta[ATTENUATION_COMPONENT] = attenuation.receipt
     (tmp / "meta.json").write_text(json.dumps(meta, indent=2))
     shutil.rmtree(final, ignore_errors=True)
     tmp.rename(final)
@@ -116,6 +140,25 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
         raise ValueError("Only a new branch can start with a fresh gradient window")
     if adam_second_moments_only and not (branch and fresh_gradients):
         raise ValueError("Partial Adam state requires fresh-branch calibration")
+    meta = json.loads((path / "meta.json").read_text())
+    attenuation_file = path / f"{ATTENUATION_COMPONENT}.pt"
+    has_marker = ATTENUATION_COMPONENT in meta
+    has_payload = attenuation_file.exists()
+    if branch and (has_marker or has_payload):
+        raise ValueError("Cannot branch from a checkpoint with pending compensated attenuation")
+    if has_marker != has_payload or has_marker and not attenuation_enabled(state):
+        raise ValueError("Compensated attenuation resume requires the pending marker, payload and enabled mode")
+    source = meta.get(ATTENUATION_SOURCE)
+    if not branch and source != (attenuation_source(state) if attenuation_enabled(state) else None):
+        raise ValueError("Compensated attenuation resume changed its configured source or mode")
+    if source is not None:
+        pruner_file = path / "pruner.pt"
+        if not pruner_file.is_file():
+            raise ValueError("Compensated attenuation checkpoint requires saved pruning history")
+        if branch and _obj(state, "pruner") is None:
+            saved_pruner = torch.load(pruner_file, map_location="cpu", weights_only=True)
+            if pending_reservation(saved_pruner["history"]) is not None:
+                raise ValueError("Cannot branch from a checkpoint with a pending attenuation reservation")
     fp16 = _obj(state, "scaler") is not None
     if fp16 and not branch and not (path / "scaler.pt").is_file():
         raise ValueError(f"FP16 resume requires saved scaler state: {path}")
@@ -147,11 +190,26 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
             obj.load_state_dict(torch.load(f, map_location=device, weights_only=False, mmap=fp16))
         if c not in reusable:
             drop_page_cache(f)
-    meta = json.loads((path / "meta.json").read_text())
     state.step = meta["step"]
     state.removed_since_defrost = meta["removed_since_defrost"]
     if not branch and meta.get("tracker") is not None and hasattr(state, "tracker"):
         state.tracker = meta["tracker"]
+    reservation = pending_reservation(getattr(_obj(state, "pruner"), "history", ()))
+    if branch and reservation is not None:
+        raise ValueError("Cannot branch from a checkpoint with a pending attenuation reservation")
+    if has_marker != (reservation is not None):
+        raise ValueError("Compensated attenuation checkpoint differs from its pending reservation")
+    attenuation = None
+    if has_marker:
+        marker = meta[ATTENUATION_COMPONENT]
+        if marker != {"source": source, "selection_step": reservation["step"], "digest": reservation["attenuation_digest"]}:
+            raise ValueError("Compensated attenuation checkpoint differs from its pending source or digest")
+        saved = torch.load(attenuation_file, map_location="cpu", weights_only=True, mmap=True)
+        attenuation = CompensatedAttenuation.restore(state, saved, source=source, digest=marker["digest"])
+        attenuation.verify_pending(state, reservation, for_checkpoint=True)
+        drop_page_cache(attenuation_file)
+    if attenuation is not None or hasattr(state, ATTENUATION_COMPONENT):
+        state.compensated_attenuation = attenuation
     if hasattr(state, "cfg"):
         apply_hparams(state)
     print(f"{'branched' if branch else 'resumed'} from {path} at step {state.step}", flush=True)

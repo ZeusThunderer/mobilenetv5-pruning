@@ -273,6 +273,10 @@ INTEGRATED_FEATURE_CAPACITY_PHASE = "bounded_integrated_feature_capacity_curvatu
 REANCHORED_FEATURE_PLAN = "bounded_reanchored_feature.json"
 REANCHORED_FEATURE_RESULT = "bounded_reanchored_feature_result.json"
 REANCHORED_FEATURE_PHASE = "bounded_reanchored_feature_curvature"
+ATTENUATED_FEATURE_PLAN = "bounded_attenuated_feature.json"
+ATTENUATED_FEATURE_RESULT = "bounded_attenuated_feature_result.json"
+ATTENUATED_FEATURE_PHASE = "bounded_attenuated_feature_curvature"
+ATTENUATED_FEATURE_SECONDS = 5400
 INTEGRATED_FEATURE_EXTENSION = "bounded_integrated_feature_extension.json"
 INTEGRATED_FEATURE_EXTENSION_RESULT = "bounded_integrated_feature_extension_result.json"
 WIDER_FEATURE_TAIL_PLAN = "bounded_wider_feature_tail.json"
@@ -6873,8 +6877,9 @@ def run_fixed_feature_tail(root, work, state, settings, compute, cycle_clock, re
 def qualified_integrated_feature_history(root, state):
     policy = state.get("deadline_policy", {})
     phases = {"integrated_feature_capacity": (INTEGRATED_FEATURE_CAPACITY_PHASE, INTEGRATED_FEATURE_CAPACITY_PLAN),
-              "reanchored_feature": (REANCHORED_FEATURE_PHASE, REANCHORED_FEATURE_PLAN)}
-    for label in ("integrated_feature_capacity", "reanchored_feature", "integrated_feature_extension",
+              "reanchored_feature": (REANCHORED_FEATURE_PHASE, REANCHORED_FEATURE_PLAN),
+              "attenuated_feature": (ATTENUATED_FEATURE_PHASE, ATTENUATED_FEATURE_PLAN)}
+    for label in ("integrated_feature_capacity", "reanchored_feature", "attenuated_feature", "integrated_feature_extension",
                   "integrated_feature_recovery", "post_stop_split"):
         evidence = policy.get(label, {})
         run = evidence.get("run")
@@ -6948,6 +6953,7 @@ def integrated_feature_capacity_plan(root, work, state, settings, deadline, *, n
         "source": state["checkpoint"], "dose": {**incumbent, "target": wider}, "incumbent_dose": incumbent,
         "opening_floor": opening, "minimum_net": minimum, "minimum_rate": .75 * needed * 3600 / (deadline - now),
         "frozen_pack": None, "calibration_seconds": 0., "late_feature_final_check": True,
+        **({"compensated_attenuation": True} if qualified.get("compensated_attenuation") else {}),
     }
 
 
@@ -6996,6 +7002,7 @@ def integrated_feature_plan(root, work, state, settings, deadline, *, now=None, 
                                                 "reference_train_images_per_second", "curvature")} | {
             "source": source, "dose": dose, "minimum_net": math.ceil(.98 * nominal), "minimum_rate": minimum_rate,
             "frozen_pack": None, "calibration_seconds": 0., "late_feature_final_check": True,
+            **({"compensated_attenuation": True} if qualified.get("compensated_attenuation") else {}),
         }
     if qualified_only:
         return None
@@ -7114,14 +7121,50 @@ def reanchored_feature_plan(root, work, state, settings, deadline, *, now=None):
     }
 
 
+def attenuated_feature_plan(root, work, state, settings, deadline, *, now=None):
+    """Change the way a fully exercised reanchored cut reaches its mask after a recovery failure."""
+    now = time.time() if now is None else now
+    path = work / ATTENUATED_FEATURE_PLAN
+    if (deadline is None or deadline - now < CHECKPOINT_GRACE_SECONDS + (25 if path.is_file() else ATTENUATED_FEATURE_SECONDS)
+            or any((work / name).is_file() for name in ("accepted.json", ATTENUATED_FEATURE_RESULT))):
+        return None
+    phase = work / REANCHORED_FEATURE_PHASE
+    files = (work / REANCHORED_FEATURE_PLAN, work / REANCHORED_FEATURE_RESULT, phase / "arm.json")
+    if not all(item.is_file() for item in files) or not (phase / "calibration.pt").is_file():
+        return None
+    original, miss, arm = (read(item) for item in files)
+    if (original["source"] != state["checkpoint"] or miss["source"] != state["checkpoint"]
+            or arm["source"] != original["anchor_checkpoint"]
+            or miss["reason"] not in ("Integrated feature recovery missed its removal or absolute holdout gate",
+                                      "Integrated feature recovery missed matched holdout")):
+        return None
+    target, cadence = original["dose"]["target"], original["cut_cadence"]
+    rows = arm["cuts"]
+    if (not retains_cut_dose(rows, target, cadence, .96) or len(arm.get("defrosts", ())) != cadence
+            or rows[0]["pos_n"] < original["anchor_opening_floor"]):
+        return None
+    limit = settings["min_top1"] - .006
+    scores = holdout(root / arm["run"])
+    window = [scores.get(arm["step"] - index * RECOVERY_INTERVAL, {}) for index in (2, 1, 0)]
+    if not all(row.get("top1", 0.) >= limit and 0 < row.get("loss", 0.) <= settings["max_loss"] for row in window):
+        return None
+    return {key: value for key, value in original.items() if key not in ("clock", "wall_start")} | {"compensated_attenuation": True}
+
+
 def run_integrated_feature_comparison(root, work, state, settings, compute, cycle_clock, request):
     capacity = "opening_floor" in request
     reanchored = "anchor_checkpoint" in request
+    attenuated = request.get("compensated_attenuation", False)
     origin = state
     if reanchored:
-        plan = work / REANCHORED_FEATURE_PLAN
-        result = work / REANCHORED_FEATURE_RESULT
-        phase_name = REANCHORED_FEATURE_PHASE
+        if attenuated:
+            plan = work / ATTENUATED_FEATURE_PLAN
+            result = work / ATTENUATED_FEATURE_RESULT
+            phase_name = ATTENUATED_FEATURE_PHASE
+        else:
+            plan = work / REANCHORED_FEATURE_PLAN
+            result = work / REANCHORED_FEATURE_RESULT
+            phase_name = REANCHORED_FEATURE_PHASE
         state = {**state, "checkpoint": request["anchor_checkpoint"], "step": request["anchor_step"]}
     elif capacity:
         plan = work / INTEGRATED_FEATURE_CAPACITY_PLAN
@@ -7139,7 +7182,8 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
 
     def time_left():
         remaining = compute.checkpoint()
-        available = min(INTEGRATED_FEATURE_SECONDS - charged_since(compute, frozen["clock"], remaining),
+        allowance = ATTENUATED_FEATURE_SECONDS if attenuated else INTEGRATED_FEATURE_SECONDS
+        available = min(allowance - charged_since(compute, frozen["clock"], remaining),
                         remaining - CHECKPOINT_GRACE_SECONDS)
         if available <= 20:
             raise TrialTimeLimit("Integrated-feature comparison reached its allowance")
@@ -7166,7 +7210,7 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
         options["also"] = work / INTEGRATED_FEATURE_PHASE, request["incumbent_dose"]
     try:
         if reanchored:
-            pack = {"pack": str(phase / "calibration.pt"), "risk_cap": dose["risk_cap"], "loaded_calibration": True,
+            pack = {"pack": str(work / REANCHORED_FEATURE_PHASE / "calibration.pt"), "risk_cap": dose["risk_cap"], "loaded_calibration": True,
                     "row_cut_fraction": scope["row_cut_fraction"], "first_row_cut_fraction_max": scope["row_cut_fraction_max"],
                     "emphasize_signed_strength": scope["emphasize_signed_strength"], "minimize_signed_spend": True,
                     "signed_spend_margin": scope["signed_spend_margin"], "activation_residual": True,
@@ -7184,6 +7228,8 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
             if pack["sha256"] != requested_pack["sha256"]:
                 raise ValueError("Integrated late recovery has a different saved opening cut")
         cut = {**pack, "method": "curvature", "budget_carry": True}
+        if attenuated:
+            cut["compensated_attenuation"] = True
         for key in ("row_cut_fraction_max", "carry_multiplier", "refresh_reconstruction", "limit_compensation",
                     "project_compensation", "repair_recent_defrost", "localize_compensation", "live_activation_residual"):
             cut[key] = scope[key]
@@ -7214,10 +7260,11 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
         record(result, {"source": origin["checkpoint"], "reason": reason})
         return None
     if reanchored:
-        return publish_saved_wide(root, work, origin, recipe, compute, cycle_clock, request, arm, "reanchored_feature", rate)
+        receipt = "attenuated_feature" if attenuated else "reanchored_feature"
+        return publish_saved_wide(root, work, origin, recipe, compute, cycle_clock, request, arm, receipt, rate)
     if capacity:
         return publish_saved_wide(root, work, state, recipe, compute, cycle_clock, request, arm, "integrated_feature_capacity", rate)
-    if rate < request["minimum_rate"]:
+    if attenuated or rate < request["minimum_rate"]:
         return publish_saved_wide(root, work, state, recipe, compute, cycle_clock, request, arm, "integrated_feature_recovery", rate)
     tier = {"sha256": pack["sha256"], "risk_cap": dose["risk_cap"]}
     arm = {**arm, "defrost_ratio": request["defrost_ratio"]}
@@ -8231,6 +8278,11 @@ def run_cycle(root, work, state, settings, compute):
     clock = work / "bounded_clock.json"
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
+    attenuated = attenuated_feature_plan(root, work, state, settings, compute.deadline)
+    if attenuated is not None:
+        recovered_attenuation = run_integrated_feature_comparison(root, work, state, settings, compute, clock, attenuated)
+        if recovered_attenuation is not None:
+            return recovered_attenuation
     reanchored = reanchored_feature_plan(root, work, state, settings, compute.deadline)
     if reanchored is not None:
         recovered_anchor = run_integrated_feature_comparison(root, work, state, settings, compute, clock, reanchored)

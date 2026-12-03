@@ -420,7 +420,10 @@ def _limit_block_compensation(weights, fitted, survivors, gradient, rows, benefi
 
 @torch.no_grad()
 def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit_compensation=False,
-                project_compensation=False, localize_compensation=False, live_panel_floor=None):
+                project_compensation=False, localize_compensation=False, live_panel_floor=None,
+                stage_local_fit=None):
+    if stage_local_fit is not None and not localize_compensation:
+        raise ValueError("Staged compensation requires a localized fit")
     if method not in ("direct", "compensated", *BLOCK_METHODS):
         raise ValueError("Unknown reconstruction method")
     if limit_compensation and method != "curvature":
@@ -531,7 +534,7 @@ def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit
     if live_panel_floor is not None:
         stats.update(live_panel_floor=live_panel_floor, panel_backfill_n=below, panel_half_updates=state.collector.panel_half)
     compensation_metrics, local_counts = {}, []
-    for w, mask, row, col, other, fit_data, gradient, score in pending:
+    for name, (w, mask, row, col, other, fit_data, gradient, score) in zip(edits, pending, strict=True):
         if block_fit:
             rows, inverse = row.unique(return_inverse=True)
             weights = w[rows]
@@ -560,7 +563,13 @@ def apply_edits(state, layout, edits, stats, method, *, budget_limit=None, limit
                 compensation_metrics.setdefault(metrics.device, []).append(metrics)
             if localize_compensation:
                 local_rows, local_columns = survivors.nonzero(as_tuple=True)
-                w[rows[local_rows], local_columns] = fitted[local_rows, local_columns]
+                survivor_rows = rows[local_rows]
+                replacement = fitted[local_rows, local_columns]
+                if stage_local_fit is not None:
+                    stage_local_fit(name, survivor_rows * w.shape[1] + local_columns,
+                                    weights[local_rows, local_columns], replacement)
+                    continue
+                w[survivor_rows, local_columns] = replacement
             else:
                 w[rows] = fitted
         elif method == "compensated":

@@ -75,6 +75,16 @@ opening and 3,020,287 net across all cuts. It calibrates after loading the
 trainer once. The new matched control must start from the same recovered
 source. Capacity and holdout quality from that source still need live proof.
 
+A separate comparison can reuse the verified opening pack if the recovered
+branch exercises the full dose and misses near the quality limits. Each live
+cut applies the same verified victim selection and localized survivor fit in
+four steps at offsets 0, 8, 16 and 24. The final increment writes the mask.
+The recent return remains at +33. The checkpoint stores pending edits and
+the signed reservation, so a restart resumes the same increment. CPU checks
+matched the abrupt endpoint with no intervening optimizer updates and matched
+uninterrupted training across a mid-cut restart. This route still needs GPU
+timing and absolute and paired holdouts.
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero

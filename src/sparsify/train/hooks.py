@@ -6,6 +6,13 @@ from pathlib import Path
 import torch
 
 from ..models.params import density
+from ..pruning.compensated_attenuation import (
+    OFFSETS,
+    CompensatedAttenuation,
+    attenuation_enabled,
+    attenuation_source,
+    pending_reservation,
+)
 from . import checkpoint
 from .evaluate import autotune_headroom, evaluate
 from .loop import Hook
@@ -23,9 +30,10 @@ def stage_bounded_defrost(state, edits):
         state.defroster.stage_recent_victims(state.step, victims)
 
 
-def prune_hook(logger, *, start=0):
+def prune_hook(logger, *, start=0, attenuation=False):
     def fn(state):
         t0 = time.time()
+        stage = None
         cap = getattr(state.cfg.prune, "max_rms_wdw", None)
         options = {} if cap is None else {"optimizer": state.optimizer, "max_rms_wdw": cap}
         if getattr(state.cfg.prune, "rms_backfill_cap", None) is not None:
@@ -133,18 +141,27 @@ def prune_hook(logger, *, start=0):
                                               dtype=torch.float16 if state.scaler is not None else torch.bfloat16)
                 st["reconstruction_refresh_layers"] = len(layout)
             budget_limit = st.get("pos_selection_cap", st["budget_pos"]) if window else None
-            apply_edits(state, layout, edits, st, method, budget_limit=budget_limit,
-                        limit_compensation=limit_compensation, project_compensation=project_compensation,
-                        localize_compensation=localize_compensation, **backfill)
+            if attenuation:
+                if getattr(state, "compensated_attenuation", None) is not None or state.removed_since_defrost:
+                    raise ValueError("Cannot stage a cut before the preceding pruning slot finishes")
+                stage = CompensatedAttenuation.stage(
+                    state, layout, edits, st, source=attenuation_source(state), budget_limit=budget_limit, **backfill,
+                )
+            else:
+                apply_edits(state, layout, edits, st, method, budget_limit=budget_limit,
+                            limit_compensation=limit_compensation, project_compensation=project_compensation,
+                            localize_compensation=localize_compensation, **backfill)
             stage_bounded_defrost(state, edits)
             st.update(step=state.step, method=method)
-            state.pruner.history.append(dict(st))
+            if stage is None:
+                state.pruner.history.append(dict(st))
         else:
             st = dict(state.pruner(state.halt, state.collector, step=state.step, **options))
         st["sec"] = time.time() - t0
         state.halt.tick()
         removed = st["pos_n"] + st["neg_n"]
-        state.removed_since_defrost += removed
+        if stage is None:
+            state.removed_since_defrost += removed
         pc = state.cfg.prune
         if getattr(pc, "fresh_window", False):
             st["collector_steps"] = state.collector.steps
@@ -158,12 +175,44 @@ def prune_hook(logger, *, start=0):
             st["scale"] = state.pruner.retarget(alive, round(total / pc.target_compression), ticks_left,
                                                 removed, ratio)
             st["budget_pos"], st["budget_neg"], st["alive"] = state.pruner.budget_pos, state.pruner.budget_neg, alive
-        logger.log(state.step, "prune", **{k: v for k, v in st.items() if k != "step"})
+        if stage is not None:
+            st.update(attenuation_digest=stage.digest, applied_step=None)
+            state.pruner.history.append(dict(st))
+            state.compensated_attenuation = stage
+            logger.log(state.step, "prune_staged", selection_step=state.step, attenuation_digest=stage.digest,
+                       planned_count=st["pos_n"], planned_signed_spend=st["pos_sum"])
+        else:
+            logger.log(state.step, "prune", **{k: v for k, v in st.items() if k != "step"})
+    return fn
+
+
+def compensated_attenuation_hook(logger):
+    def fn(state):
+        stage = getattr(state, "compensated_attenuation", None)
+        if stage is None:
+            return
+        reservation = pending_reservation(state.pruner.history)
+        stage.verify_pending(state, reservation)
+        start = time.monotonic()
+        event = stage.apply_due(state)
+        if event is None:
+            return
+        fraction = event["fraction"]
+        logger.log(state.step, "prune_attenuation", selection_step=event["selection_step"],
+                   attenuation_digest=stage.digest, fraction=fraction, sec=time.monotonic() - start)
+        if fraction == 1.:
+            state.removed_since_defrost += event["n"]
+            reservation["applied_step"] = state.step
+            state.compensated_attenuation = None
+            logger.log(state.step, "prune", selection_step=event["selection_step"],
+                       **{k: v for k, v in reservation.items() if k != "step"})
     return fn
 
 
 def defrost_hook(logger, *, recent_offset=None):
     def fn(state):
+        if getattr(state, "compensated_attenuation", None) is not None:
+            raise ValueError("Defrost would interrupt pending compensated attenuation")
         recent = {"recent_cut_step": state.step - recent_offset} if recent_offset is not None else {}
         st = state.defroster(state.halt, state.collector, state.optimizer, state.removed_since_defrost,
                              step=state.step, **recent)
@@ -367,15 +416,39 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
     hooks = []
     first_bounded_prune = None
     prune = defrost = None
+    attenuation = attenuation_enabled(state)
+    if attenuation:
+        p = c.prune
+        if (state.pruner is None or state.collector is None or getattr(p, "bounded_method", None) != "curvature"
+                or not all(getattr(p, key, False) for key in ("limit_compensation", "project_compensation",
+                                                            "localize_compensation", "fresh_window"))
+                or getattr(p, "target_compression", None) or state.pruner.budget_neg):
+            raise ValueError("Compensated attenuation requires fresh, positive localized curvature cuts")
+        d = getattr(c, "defrost", None)
+        interval = OFFSETS[1]
+        prune_until = getattr(p, "until_offset", None)
+        if (state.defroster is None or not getattr(d, "repair_recent", False)
+                or type(p.every) is not int or p.every <= OFFSETS[-1] or p.every % interval
+                or type(prune_until) is not int or prune_until < p.every or prune_until % p.every
+                or type(d.offset) is not int or not OFFSETS[-1] < d.offset < p.every
+                or d.every != p.every or getattr(d, "until_offset", None) != prune_until + d.offset):
+            raise ValueError("Compensated attenuation requires each recent return after final masking")
+        attenuation_source(state)
     if state.pruner is not None:
         prune_until = getattr(c.prune, "until_offset", None)
         if prune_until is None:
             hooks.append(Hook(c.prune.every, prune_hook(logger), 0, "prune"))
         else:
             first_bounded_prune = start if getattr(c.prune, "bounded_method", None) else start + c.prune.every
-            prune = Hook(c.prune.every, prune_hook(logger, start=start), start, "prune",
+            prune = Hook(c.prune.every, prune_hook(logger, start=start, attenuation=attenuation), start, "prune",
                          after=start, until=start + prune_until)
             hooks.append(prune)
+            if attenuation:
+                pending = getattr(state, "compensated_attenuation", None)
+                if pending is not None and not prune.due(pending.receipt["selection_step"]):
+                    raise ValueError("Compensated attenuation resume changed the pending selection schedule")
+                hooks.append(Hook(OFFSETS[1], compensated_attenuation_hook(logger), start, "compensated_attenuation",
+                                  after=start, until=prune.until + OFFSETS[-1]))
     if state.defroster is not None:
         defrost_until = getattr(c.defrost, "until_offset", None)
         recent_offset = c.defrost.offset if getattr(c.defrost, "repair_recent", False) else None

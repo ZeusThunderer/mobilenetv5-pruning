@@ -317,7 +317,7 @@ def main() -> None:
                     "bounded_risk_backfill_caps",
                     "bounded_budget_carry", "bounded_budget_carry_multiplier", "bounded_carry_ceiling", "row_cut_fraction", "row_cut_fraction_max",
                     "emphasize_signed_strength", "refresh_reconstruction", "limit_compensation", "project_compensation",
-                    "localize_compensation", "minimize_signed_spend", "signed_spend_margin", "prefer_agreeing_panels",
+                    "localize_compensation", "compensated_attenuation", "minimize_signed_spend", "signed_spend_margin", "prefer_agreeing_panels",
                     "first_cut_only_spend_margin", "maximize_agreeing_panels", "activation_residual", "first_row_cut_fraction_max",
                     "live_activation_residual", "live_panel_floor", "loaded_pruning_config"):
             if previous_config.get("prune", {}).get(key) != getattr(cfg.prune, key, None):
@@ -591,7 +591,7 @@ def main() -> None:
     trained_cleanly = False
     save_after_error = getattr(cfg.train, "save_on_error", True) and all(
         action is None for action in (recovery, schedule, exchange, attenuation, repair_path)
-    )
+    ) and not getattr(cfg.prune, "compensated_attenuation", False)
     try:
         if cfg.train.eval_at_start and evals and not a.resume:
             next(h for h in hooks if h.name == "eval").fn(state, track=False)

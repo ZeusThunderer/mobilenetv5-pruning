@@ -1,0 +1,220 @@
+import json
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from sparsify.pruning import reconstruction
+from sparsify.pruning.collector import GradientsCollector
+from sparsify.pruning.defroster import Defroster
+from sparsify.pruning.halt import HaltWeights
+from sparsify.pruning.pruner import SignedPruner
+from sparsify.train import checkpoint, hooks
+
+START = 100
+SELECT = 164
+MASK = 188
+RETURN = 197
+
+
+def make_state(*, enabled=True):
+    model = torch.nn.Linear(8, 1, bias=False)
+    weight = model.weight
+    torch.nn.init.ones_(weight)
+    optimizer = torch.optim.AdamW([{"params": [weight], "name": "decay/head", "kind": "decay"}],
+                                  lr=.01, betas=(.9, .99))
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda _: 1.)
+    prune = SimpleNamespace(
+        compensated_attenuation=enabled, every=64, until_offset=128, bounded_method="curvature",
+        adaptive_cut_target=2, bounded_risk_cap=.01, limit_compensation=True, project_compensation=True,
+        localize_compensation=True, fresh_window=True, bounded_budget_carry=True,
+        budget_pos=2., budget_neg=0., noise_floor=0., max_count=None,
+    )
+    defrost = SimpleNamespace(every=64, offset=33, until_offset=161, repair_recent=True, ratio=.5, protect_ticks=4)
+    cfg = SimpleNamespace(
+        init=SimpleNamespace(ckpt="/verified/accepted/source"), prune=prune, defrost=defrost,
+        train=SimpleNamespace(ckpt_every=0, keep_last=1), collector=SimpleNamespace(beta=0.),
+        optim=SimpleNamespace(lr=.01, weight_decay=.01, betas=(.9, .99), eps=1e-8, schedule="constant",
+                              warmup_steps=0),
+    )
+    return SimpleNamespace(
+        cfg=cfg, model=model, optimizer=optimizer, scheduler=scheduler, device=torch.device("cpu"),
+        step=START, collector=GradientsCollector([weight], 0.), halt=HaltWeights([weight]),
+        pruner=SignedPruner(2.), defroster=Defroster(.5), removed_since_defrost=0, tracker={},
+        prunables=[SimpleNamespace(name="head", group="head", param=weight)],
+        channel_pairs={"head": torch.ones(4, 2, 2)},
+    )
+
+
+def apply_opening(state):
+    initial = {"head": {"index": torch.tensor([0]), "value": torch.tensor([1.]), "wdw": torch.tensor([.5])}}
+    stats = {"pos_n": 1, "neg_n": 0, "pos_sum": .5, "cut_target": 2}
+    reconstruction.apply_initial(state, state.channel_pairs, initial, stats, "curvature", "opening", resume=False)
+    hooks.stage_bounded_defrost(state, initial)
+
+
+def select_fixed_victims(state, _layout, _target, _risk, *, budget_window, **_):
+    ids = torch.tensor([2, 4])
+    values = state.model.weight.detach()[0, ids]
+    scores = values * state.collector.grads[0][0, ids]
+    edits = {"head": {"index": ids, "value": values, "wdw": scores}}
+    assert budget_window == (2, .5)
+    return edits, {"pos_n": 2, "neg_n": 0, "pos_sum": float(scores.sum(dtype=torch.float64)),
+                   "cut_target": 2, "budget_pos": 2.}
+
+
+def run_ticks(state, finish, path, rows):
+    logger = SimpleNamespace(log=lambda step, kind, **stats: rows.append((step, kind, stats)))
+    schedule = hooks.standard_hooks(state, logger, path, start=START)
+    for step in range(state.step + 1, finish + 1):
+        gradient = 1. if step <= SELECT else -1.
+        state.model.weight.grad = torch.full_like(state.model.weight, gradient)
+        state.collector.collect()
+        state.optimizer.step()
+        state.halt.apply()
+        state.scheduler.step()
+        state.step = step
+        for hook in schedule:
+            if hook.due(step):
+                hook.fn(state)
+
+
+def test_runtime_attenuation_resumes_and_preserves_return_order(tmp_path, monkeypatch):
+    monkeypatch.setattr(reconstruction, "select_edits", select_fixed_victims)
+    live, resumed = make_state(), make_state()
+    apply_opening(live)
+    assert live.halt.n_pruned() == 1
+    assert live.removed_since_defrost == 1
+    rows = []
+    run_ticks(live, SELECT + 10, tmp_path, rows)
+    started = next(row for step, kind, row in rows if step == SELECT and kind == "prune_staged")
+    digest = started["attenuation_digest"]
+    reservation = live.pruner.history[-1]
+    assert reservation["step"] == SELECT
+    assert reservation["applied_step"] is None
+    assert reservation["attenuation_digest"] == digest
+    assert reservation["pos_n"] == 2
+    assert reservation["collector_steps"] == SELECT - START
+    assert reservation["compensation_projected_rows"] == 1
+    assert live.halt.n_pruned() == 1
+    assert live.removed_since_defrost == 0
+    assert live.collector.steps == 10
+    assert live.defroster.pending_recent[0] == SELECT
+
+    saved = checkpoint.save(live, tmp_path / "live")
+    meta = json.loads((saved / "meta.json").read_text())
+    assert meta["compensated_attenuation"] == {
+        "source": live.cfg.init.ckpt, "selection_step": SELECT, "digest": digest,
+    }
+    assert (saved / "compensated_attenuation.pt").is_file()
+    checkpoint.load(resumed, saved)
+    with pytest.raises(ValueError, match="branch.*pending"):
+        checkpoint.load(make_state(enabled=False), saved, branch=True)
+
+    uninterrupted, resumed_rows = [], []
+    run_ticks(live, MASK, tmp_path, uninterrupted)
+    run_ticks(resumed, MASK, tmp_path, resumed_rows)
+    assert live.halt.n_pruned() == resumed.halt.n_pruned() == 3
+    assert live.removed_since_defrost == resumed.removed_since_defrost == 2
+    assert torch.equal(live.model.weight, resumed.model.weight)
+    assert resumed.pruner.history[-1]["applied_step"] == MASK
+    assert resumed.pruner.history[-1]["step"] == SELECT
+    for metrics in (uninterrupted, resumed_rows):
+        cuts = [(step, row) for step, kind, row in metrics if kind == "prune"]
+        assert len(cuts) == 1
+        step, row = cuts[0]
+        assert step == row["applied_step"] == MASK
+        assert row["selection_step"] == SELECT
+        assert row["attenuation_digest"] == digest
+        assert row["pos_n"] == 2
+        assert row["compensation_projected_rows"] == 1
+
+    post_mask = checkpoint.save(resumed, tmp_path / "resumed")
+    assert not (post_mask / "compensated_attenuation.pt").exists()
+    assert "compensated_attenuation" not in json.loads((post_mask / "meta.json").read_text())
+    returned = make_state()
+    checkpoint.load(returned, post_mask)
+    run_ticks(live, RETURN, tmp_path, uninterrupted)
+    run_ticks(returned, RETURN, tmp_path, resumed_rows)
+    assert torch.equal(live.model.weight, returned.model.weight)
+    assert torch.equal(live.halt.masks[0], returned.halt.masks[0])
+    assert returned.removed_since_defrost == 0
+    assert returned.defroster.pending_recent is None
+    returns = [(step, row) for step, kind, row in resumed_rows if kind == "defrost"]
+    assert [(step, row["recent_cut_step"], row["restored"]) for step, row in returns] == [(RETURN, SELECT, 1)]
+    assert [step for step, _, _ in rows + resumed_rows] == sorted(step for step, _, _ in rows + resumed_rows)
+
+
+@pytest.mark.parametrize("deleted", ["manifest", "payload", "both"])
+def test_resume_requires_pending_metadata_and_payload(tmp_path, monkeypatch, deleted):
+    monkeypatch.setattr(reconstruction, "select_edits", select_fixed_victims)
+    state = make_state()
+    apply_opening(state)
+    run_ticks(state, SELECT, tmp_path, [])
+    saved = checkpoint.save(state, tmp_path)
+    if deleted in ("manifest", "both"):
+        path = saved / "meta.json"
+        meta = json.loads(path.read_text())
+        del meta["compensated_attenuation"]
+        path.write_text(json.dumps(meta))
+    if deleted in ("payload", "both"):
+        (saved / "compensated_attenuation.pt").unlink()
+    with pytest.raises(ValueError, match="attenuation.*pending"):
+        checkpoint.load(make_state(), saved)
+    fixed_mask = make_state(enabled=False)
+    fixed_mask.pruner = None
+    with pytest.raises(ValueError, match="branch.*pending"):
+        checkpoint.load(fixed_mask, saved, branch=True)
+
+
+def test_resume_verifies_recent_victim_payload(tmp_path, monkeypatch):
+    monkeypatch.setattr(reconstruction, "select_edits", select_fixed_victims)
+    live = make_state()
+    apply_opening(live)
+    run_ticks(live, SELECT, tmp_path, [])
+    saved = checkpoint.save(live, tmp_path)
+    path = saved / "defroster.pt"
+    defroster = torch.load(path, weights_only=True)
+    defroster["pending_recent"][1][0][1].mul_(.5)
+    torch.save(defroster, path)
+    with pytest.raises(ValueError, match="pending recent victims"):
+        checkpoint.load(make_state(), saved)
+
+
+def test_attenuation_is_default_off_and_rejects_misaligned_return(tmp_path):
+    state = make_state(enabled=False)
+    assert all(hook.name != "compensated_attenuation" for hook in hooks.standard_hooks(state, None, tmp_path, start=START))
+    state.cfg.prune.compensated_attenuation = True
+    state.cfg.defrost.offset = 24
+    with pytest.raises(ValueError, match="attenuation.*return"):
+        hooks.standard_hooks(state, None, tmp_path, start=START)
+
+
+def test_resume_keeps_configured_mode_and_source_even_before_first_live_cut(tmp_path):
+    live = make_state()
+    apply_opening(live)
+    saved = checkpoint.save(live, tmp_path)
+    for resumed in (make_state(enabled=False), make_state()):
+        if resumed.cfg.prune.compensated_attenuation:
+            resumed.cfg.init.ckpt = "/different/source"
+        with pytest.raises(ValueError, match="resume changed its configured source or mode"):
+            checkpoint.load(resumed, saved)
+
+
+def test_empty_cohort_still_consumes_one_scheduled_slot(tmp_path, monkeypatch):
+    def empty(*_args, **_kwargs):
+        return {}, {"pos_n": 0, "neg_n": 0, "pos_sum": 0., "cut_target": 2, "budget_pos": 2.}
+
+    monkeypatch.setattr(reconstruction, "select_edits", empty)
+    live = make_state()
+    apply_opening(live)
+    rows = []
+    run_ticks(live, RETURN, tmp_path, rows)
+    cuts = [(step, row["pos_n"], row["compensation_local_survivors"])
+            for step, kind, row in rows if kind == "prune"]
+    returns = [(step, row["recent_cut_step"], row["restored"]) for step, kind, row in rows
+               if kind == "defrost" and step == RETURN]
+    assert cuts == [(MASK, 0, 0)]
+    assert returns == [(RETURN, SELECT, 0)]
+    assert live.halt.n_pruned() == 1
+    assert live.defroster.pending_recent is None
