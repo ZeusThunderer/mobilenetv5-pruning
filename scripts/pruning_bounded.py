@@ -6906,18 +6906,23 @@ def integrated_feature_capacity_plan(root, work, state, settings, deadline, *, n
     incumbent = qualified.get("incumbent_dose", qualified["dose"])
     cadence, ratio = qualified["cut_cadence"], qualified["defrost_ratio"]
     opening = incumbent["target"]
-    wider = (7 * opening + 4) // 5
-    if wider > 830640:
-        return None
     if "incumbent_dose" in qualified:
+        wider = qualified["dose"]["target"]
         projected = state["net_removed"]
     else:
         measured = state["deadline_policy"].get("measured") or {}
-        counts = carried_wider_count_floors(measured, qualified["curvature"], opening, wider, cadence, ceiling=.05)
-        if not counts:
+        rejected = rejected_feature_capacity_targets(root, state, incumbent, ratio)
+        wider = (7 * opening + 4) // 5
+        if wider in rejected:
+            wider = (6 * opening + 4) // 5
+            counts = measured.get("larger_count_floors", ()) if measured.get("observed_larger_target") == wider else ()
+        else:
+            counts = carried_wider_count_floors(measured, qualified["curvature"], opening, wider, cadence, ceiling=.05)
+        if (wider > 830640 or wider in rejected or len(counts) != cadence or counts[0] != opening
+                or not all(type(count) is int and 0 < count <= wider for count in counts)):
             return None
         projected = sum(count - round(ratio * count) for count in counts)
-    minimum = max(math.ceil(.96 * projected), math.ceil(1.15 * cadence * (opening - round(ratio * opening))))
+    minimum = max(math.ceil(.96 * projected), math.ceil(1.10 * cadence * (opening - round(ratio * opening))))
     if minimum > projected:
         return None
     return {key: qualified[key] for key in ("cut_cadence", "defrost_ratio", "last_blocks", "averaged_recovery_lr",
@@ -6926,6 +6931,27 @@ def integrated_feature_capacity_plan(root, work, state, settings, deadline, *, n
         "opening_floor": opening, "minimum_net": minimum, "minimum_rate": .75 * needed * 3600 / (deadline - now),
         "frozen_pack": None, "calibration_seconds": 0., "late_feature_final_check": True,
     }
+
+
+def rejected_feature_capacity_targets(root, state, incumbent, ratio):
+    rejected = set()
+    accepted = state
+    for cycle in range(state["cycle"], max(0, state["cycle"] - 3), -1):
+        work = root / f"cycle_{cycle:03d}"
+        result, plan = work / INTEGRATED_FEATURE_CAPACITY_RESULT, work / INTEGRATED_FEATURE_CAPACITY_PLAN
+        if result.is_file() and plan.is_file():
+            failure, frozen = read(result), read(plan)
+            if (failure.get("source") == frozen.get("source") == accepted.get("previous_checkpoint")
+                    and frozen.get("incumbent_dose") == incumbent and frozen.get("defrost_ratio") == ratio):
+                rejected.add(frozen["dose"]["target"])
+        previous = root / f"cycle_{cycle - 1:03d}" / "accepted.json"
+        if not previous.is_file():
+            break
+        parent = read(previous)
+        if parent.get("checkpoint") != accepted.get("previous_checkpoint"):
+            break
+        accepted = parent
+    return rejected
 
 
 def integrated_feature_plan(root, work, state, settings, deadline, *, now=None, qualified_only=False):

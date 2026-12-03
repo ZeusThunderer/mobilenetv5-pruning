@@ -5558,6 +5558,14 @@ def test_qualified_wide_feature_mask_takes_priority_from_its_accepted_endpoint(p
     assert capacity["dose"] == {**dose, "target": 183400} and capacity["opening_floor"] == 131000
     assert capacity["minimum_net"] == math.ceil(.96 * (85150 + 30 * 119210))
     assert "carry_ceiling" not in capacity and capacity["defrost_ratio"] == .35
+    state["deadline_policy"]["measured"].update(observed_larger_target=157200, larger_count_floors=[131000] + [155000] * 30)
+    failure = prior / policy.INTEGRATED_FEATURE_CAPACITY_RESULT
+    policy.record(prior / policy.INTEGRATED_FEATURE_CAPACITY_PLAN, {**capacity, "source": "parent"})
+    policy.record(failure, {"source": "other"})
+    assert policy.integrated_feature_capacity_plan(tmp_path, work, state, settings, now + 54000, now=now) == capacity
+    policy.record(failure, {"source": "parent"})
+    smaller = policy.integrated_feature_capacity_plan(tmp_path, work, state, settings, now + 54000, now=now)
+    assert smaller["dose"] == {**dose, "target": 157200} and smaller["opening_floor"] == capacity["opening_floor"]
     policy.record(work / policy.INTEGRATED_FEATURE_PLAN, request)
     assert plan(now + 100) == request
     assert policy.integrated_feature_capacity_plan(tmp_path, work, state, settings, now + 54000, now=now) is None
