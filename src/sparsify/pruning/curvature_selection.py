@@ -1,6 +1,7 @@
 """Rank signed pruning candidates by curvature subject to their true spend."""
 
 import math
+from functools import partial
 
 import torch
 
@@ -18,6 +19,19 @@ def _smallest(values, count, tie_break=None):
     if tie_break is not None and remaining < tied.numel():
         tied = tied[_smallest(tie_break[tied], remaining)]
     return torch.cat((below, tied[:remaining]))
+
+
+def _smallest_with_quota(values, count, tie_break=None, *, restricted, members, limit):
+    if count <= limit or members.numel() <= limit:
+        return _smallest(values, count, tie_break)
+    eligible = ~restricted
+    if limit:
+        member_tie = None if tie_break is None else tie_break[members]
+        kept = members[_smallest(values[members], limit, member_tie)]
+        eligible[kept] = True
+    indices = eligible.nonzero().flatten()
+    pool_tie = None if tie_break is None else tie_break[indices]
+    return indices[_smallest(values[indices], count, pool_tie)]
 
 
 def _totals(cost, risk, selected):
@@ -101,7 +115,7 @@ def live_reconstruction_spend_cap(offer, minimum_spend, *, signed_spend_margin=0
 @torch.no_grad()
 def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget_window=None, carry_multiplier=1.5,
                          minimize_signed_spend=False, signed_spend_margin=0., maximize_agreement: torch.Tensor | None = None,
-                         use_carried_slack=False, carry_ceiling=.05, agreement_energy_cap=None):
+                         use_carried_slack=False, carry_ceiling=.05, agreement_energy_cap=None, stage2_quota=None):
     """Return unique indices of at most target cost-positive pruning candidates.
 
     Spend is measured in the original signed-score units and accumulated in
@@ -124,6 +138,8 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
     2% over the exact local minimum, inside the already available carried offer.
     ``agreement_energy_cap`` limits agreement-biased proposals to a multiple of
     the ordinary ranking's raw energy and to the cheapest cohort's raw energy.
+    ``stage2_quota`` is a boolean membership vector and an absolute limit for
+    its members. The live ranking and its signed minimum both obey the limit.
 
     When supplied, ``stats`` receives exact minimum signed costs for the full
     target and half target in this candidate pool. Missing capacity is ``None``.
@@ -154,7 +170,20 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
     if not ((torch.isfinite(score) & (score > 0) & torch.isfinite(curvature) & (curvature >= 0)).all()):
         raise ValueError("Scores must be finite and positive and curvatures finite and nonnegative")
 
-    count = min(target, score.numel())
+    available = score.numel()
+    smallest = _smallest
+    if stage2_quota is not None:
+        if not isinstance(stage2_quota, tuple) or len(stage2_quota) != 2:
+            raise ValueError("Stage 2 quota requires candidate membership and an absolute limit")
+        restricted, limit = stage2_quota
+        if (not use_carried_slack or maximize_agreement is not None or not isinstance(restricted, torch.Tensor)
+                or restricted.dtype != torch.bool or restricted.shape != score.shape or restricted.device != score.device
+                or type(limit) is not int or limit < 0):
+            raise ValueError("Stage 2 quota requires live activation ranking without panel consensus")
+        members = restricted.nonzero().flatten()
+        available -= max(0, members.numel() - limit)
+        smallest = partial(_smallest_with_quota, restricted=restricted, members=members, limit=limit)
+    count = min(target, available)
     half = target // 2
     if stats is not None:
         stats.update(pos_min_target_spend=0. if target == 0 else None, pos_min_half_spend=0. if half == 0 else None)
@@ -162,7 +191,7 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
         return torch.empty(0, dtype=torch.long, device=score.device)
 
     cost = score.double()
-    cheapest = _smallest(cost, count) if count else torch.empty(0, dtype=torch.long, device=score.device)
+    cheapest = smallest(cost, count) if count else torch.empty(0, dtype=torch.long, device=score.device)
     if maximize_agreement is not None and agreement_energy_cap is None:
         # Match the coordinate order used to audit the stored spend.
         cheapest = cheapest.sort().values
@@ -182,9 +211,13 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
             probes, measured = [], []
             for name, numerator in (("larger", 6), ("wider", 7)):
                 probe_target = (numerator * target + 4) // 5
-                if 0 < target < probe_target <= score.numel():
+                if 0 < target < probe_target <= available:
                     probes.append((name, probe_target))
-                    measured.append(cost.topk(probe_target, largest=False, sorted=False).values.sum())
+                    # Keep the current absolute stage quota for a conservative
+                    # larger-prefix bound under any future fraction-derived limit.
+                    values = (cost.topk(probe_target, largest=False, sorted=False).values if stage2_quota is None
+                              else cost[smallest(cost, probe_target)])
+                    measured.append(values.sum())
             if measured:
                 for (name, probe_target), minimum_spend in zip(probes, torch.stack(measured).tolist(), strict=True):
                     stats[f"pos_{name}_target"] = probe_target
@@ -231,11 +264,11 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
         return best
 
     if minimize_signed_spend:
-        cheapest = _smallest(cost, count, curvature)
+        cheapest = smallest(cost, count, curvature)
         if not signed_spend_margin and not use_carried_slack:
             return cheapest
 
-    best = _lowest_curvature(cost, curvature, count, budget, cheapest, cheapest_spend)
+    best = _lowest_curvature(cost, curvature, count, budget, cheapest, cheapest_spend, smallest=smallest)
     if agreement_energy_cap is not None:
         return _energy_bounded_agreement(cost, curvature, budget, best, cheapest,
                                          maximize_agreement, agreement_energy_cap, stats)
@@ -244,14 +277,14 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
     return best
 
 
-def _lowest_curvature(cost, curvature, count, budget, cheapest, cheapest_spend):
+def _lowest_curvature(cost, curvature, count, budget, cheapest, cheapest_spend, *, smallest=_smallest):
     risk = curvature.double()
     risk = risk / risk.max().clamp_min(torch.finfo(risk.dtype).tiny)
     best = cheapest
     best_spend = cheapest_spend
     best_curvature = float(risk[best].sum())
 
-    proposal = _smallest(risk, count, cost)
+    proposal = smallest(risk, count, cost)
     rejected_spend, rejected_curvature = _totals(cost, risk, proposal)
     if rejected_spend <= budget:
         best = proposal
@@ -264,7 +297,7 @@ def _lowest_curvature(cost, curvature, count, budget, cheapest, cheapest_spend):
             if spend_gap <= 0 or curvature_gap <= 0:
                 break
             penalty = curvature_gap / spend_gap
-            proposal = _smallest(risk.add(cost, alpha=penalty), count, cost)
+            proposal = smallest(risk.add(cost, alpha=penalty), count, cost)
             spend, total_curvature = _totals(cost, risk, proposal)
             if spend <= budget:
                 if (total_curvature, spend) >= (best_curvature, best_spend):

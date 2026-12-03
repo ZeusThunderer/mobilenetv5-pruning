@@ -352,6 +352,36 @@ def verified_live_panel_consensus(events, cuts, anchor, *, complete=False, energ
     return screens
 
 
+def verified_stage2_allocation(events, cuts, anchor, target, fraction, *, complete=False):
+    screens = [row for row in events if row["kind"] == "stage2_allocation_screen"]
+    steps = (anchor + 64, anchor + 128)
+    limit = math.floor(target * fraction)
+    if [row["step"] for row in screens] != list(steps[:len(screens)]) or complete and len(screens) != len(steps):
+        raise ValueError("Stage 2 cut allocation requires two full-count screens")
+    for row in screens:
+        count, allocated = row.get("selected_count"), row.get("stage2_count")
+        if (row.get("target_count"), row.get("stage2_limit")) != (target, limit) or any(type(v) is not int for v in (count, allocated)):
+            raise ValueError("Stage 2 cut allocation has invalid screen counts")
+        passed = count == target and 0 <= allocated <= min(count, limit)
+        if row.get("passed") is not passed or complete and not passed:
+            raise ValueError("Stage 2 cut allocation recorded the wrong outcome")
+    screened = {row["step"]: row for row in screens}
+    for row in cuts:
+        if row["step"] == anchor:
+            if "live_stage2_cut_fraction" in row:
+                raise ValueError("Stage 2 cut allocation changed the frozen opening")
+            continue
+        count, allocated = row.get("pos_n"), row.get("stage2_count")
+        if (row.get("live_stage2_cut_fraction"), row.get("stage2_limit")) != (fraction, limit) or (
+                any(type(v) is not int for v in (count, allocated)) or not 0 <= allocated <= min(count, limit)):
+            raise ValueError("Live stage 2 cut allocation exceeds its frozen limit")
+        if row["step"] in steps:
+            screen = screened.get(row["step"], {})
+            if screen.get("passed") is not True or (screen.get("selected_count"), screen.get("stage2_count")) != (count, allocated):
+                raise ValueError("Stage 2 cut allocation differs from its screened selection")
+    return screens
+
+
 def cut_arm(root, work, state, settings, compute, label, mode, budget, target, ratio=0., *, bounded_cut=None, timeout=None):
     directory = work / label
     directory.mkdir(exist_ok=True)
@@ -462,6 +492,9 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
     consensus_screens = (verified_live_panel_consensus(events, cuts, anchor, complete=passed,
                                                       energy_cap=bounded_cut.get("live_panel_consensus_energy_cap"))
                          if bounded_cut and bounded_cut.get("live_panel_consensus") else None)
+    stage2_fraction = bounded_cut.get("live_stage2_cut_fraction") if bounded_cut else None
+    stage2_screens = (verified_stage2_allocation(events, cuts, anchor, target, stage2_fraction, complete=passed)
+                      if stage2_fraction is not None else None)
     if bounded_cut:
         identity["bounded_cut"] = resolved_bounded_cut(bounded_cut, state["checkpoint"], budget, target,
                                                        train_img_size=settings.get("bounded_train_img_size"))
@@ -478,7 +511,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                   "row_cut_base_shortfall", "emphasize_signed_strength", "minimize_signed_spend", "signed_spend_margin",
                   "prefer_agreeing_panels", "maximize_agreeing_panels", "panel_agreement_selected", "panel_agreement_available",
                   "live_panel_consensus", "live_panel_consensus_energy_cap", "baseline_activation_penalty", "live_panel_floor",
-                  "panel_backfill_n", "panel_half_updates", "noise_floor", "risk_cap",
+                  "panel_backfill_n", "panel_half_updates", "noise_floor", "risk_cap", "live_stage2_cut_fraction", "stage2_count",
+                  "stage2_limit",
                   "risk_backfill_base_shortfall",
                   "activation_residual", "activation_energy",
                   "pos_selection_cap", "pos_minimum_energy_penalty", "pos_selection_energy_penalty", "selection_sec",
@@ -490,6 +524,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                           | {key: row[key] for key in fields if key in row} for row in cuts]
         if consensus_screens is not None:
             result["panel_consensus_screens"] = consensus_screens
+        if stage2_screens is not None:
+            result["stage2_allocation_screens"] = stage2_screens
         if passed and len(cuts) != cadence:
             raise ValueError("Bounded candidate did not exercise the frozen cut count")
         if not row_cut_limits_match(cuts, bounded_cut):

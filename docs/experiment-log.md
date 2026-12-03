@@ -133,6 +133,12 @@ cannot gain one percentage point of agreement under those limits, the
 trainer stops before applying the failed cut. Quality still requires a
 fresh absolute and matched holdout result.
 
+The activation-capped proposal and ordinary ranking both selected 157,200
+positions. The proposal increased raw activation penalty by 7.1%
+and increased gradient-sign agreement from 8,728 to 9,170, a gain of 0.28
+percentage points. The trainer declined the live cut before editing and
+saved the checkpoint. The accepted state remained C382.
+
 An audit of the earlier C383 absolute-pass checkpoint found that the last
 two backbone blocks, MSFA and classifier covered only 99,552 of the
 2,639,650 newly halted positions. Stage 2 block 17 lost 22,060 of its
@@ -144,6 +150,22 @@ blocks, MSFA, and the classifier for 750 updates from the exact earlier
 candidate and control checkpoints. Both branches use the same selected
 blocks, averaging schedule, and CE and top-1 gates. Its GPU time and
 quality remain unmeasured.
+
+The selected-block candidate trained at about 280 images/s and passed all
+three absolute checks at 83.52%, 83.51%, and 83.53%. A physical audit found
+120,685,745 nonzero weights (2.451735×). Its three paired top-1 gaps passed,
+but its CE gaps were +0.016617, +0.016606, and +0.015602 against +0.005.
+It did not advance the accepted checkpoint.
+
+Stage 2 contained 31.1% of the wider abrupt mask changes and around 17.4%
+of the C382 live weights. The wider-dose experiment proposes 183,400 per
+cut at the same signed and Adam-risk limits, with stage 2 capped at 33,012
+positions per live cut. The earlier unconstrained signed prefixes supported
+that count in 24 of 30 live windows and projected 3,637,379 net with a
+157,200 opening. The projection precedes the stage cap. A fresh ordinary
+opening must reach at least 157,200, and the first two capped live cuts
+must reach all 183,400 before the remaining comparison runs. The frozen
+net floor is 3,528,258 and both holdout gates still apply.
 
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 

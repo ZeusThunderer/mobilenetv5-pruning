@@ -30,6 +30,7 @@ from sparsify.train import checkpoint
 from sparsify.train.config import load, to_dict
 from sparsify.train.hooks import (
     PANEL_CONSENSUS_STOP,
+    STAGE2_ALLOCATION_STOP,
     BoundedNetShortfall,
     stage_bounded_defrost,
     standard_hooks,
@@ -254,13 +255,19 @@ def main() -> None:
     panel_floor = getattr(cfg.prune, "live_panel_floor", None)
     live_consensus = getattr(cfg.prune, "live_panel_consensus", False)
     consensus_energy_cap = getattr(cfg.prune, "live_panel_consensus_energy_cap", None)
+    stage2_fraction = getattr(cfg.prune, "live_stage2_cut_fraction", None)
     if type(live_consensus) is not bool:
         raise ValueError("Live panel consensus must be boolean")
     if consensus_energy_cap is not None and (
         not live_consensus or type(consensus_energy_cap) not in (int, float) or not 1 <= consensus_energy_cap < math.inf
     ):
         raise ValueError("Live panel consensus energy cap requires consensus and a finite factor at least one")
-    if live_consensus:
+    if stage2_fraction is not None and (
+        type(stage2_fraction) not in (int, float) or not 0 < stage2_fraction < 1
+        or getattr(cfg.prune, "compensated_attenuation", False) is not True or not repairs_recent or live_consensus
+    ):
+        raise ValueError("A live stage 2 quota requires compensated attenuation and recent returns without panel consensus")
+    if live_consensus or stage2_fraction is not None:
         margin = getattr(cfg.prune, "signed_spend_margin", None)
         risk = getattr(cfg.prune, "bounded_risk_cap", None)
         if (not pack_path or not cfg.prune.enabled or not getattr(cfg.prune, "fresh_window", False)
@@ -274,7 +281,8 @@ def main() -> None:
                 or getattr(cfg.prune, "first_cut_only_spend_margin", False)
                 or panel_floor is not None or getattr(cfg.prune, "bounded_risk_backfill_caps", None) is not None
                 or getattr(cfg.prune, "rms_backfill_cap", None) is not None):
-            raise ValueError("Live panel consensus requires fresh carried activation curvature without score or risk backfill")
+            setting = "Live panel consensus" if live_consensus else "A live stage 2 quota"
+            raise ValueError(f"{setting} requires fresh carried activation curvature without score or risk backfill")
     if panel_floor is not None and (
         type(panel_floor) not in (int, float) or not 0 < panel_floor < cfg.prune.noise_floor
         or not pack_path or not carries_budget or cfg.prune.every != 64 or not cfg.collector.enabled
@@ -342,6 +350,9 @@ def main() -> None:
                 or previous_prune.get("live_panel_consensus_energy_cap") != consensus_energy_cap
                 or live_consensus and previous_prune.get("noise_floor") != cfg.prune.noise_floor):
             raise ValueError("Live panel consensus settings changed on resume")
+        if (previous_prune.get("live_stage2_cut_fraction") != stage2_fraction
+                or stage2_fraction is not None and previous_prune.get("noise_floor") != cfg.prune.noise_floor):
+            raise ValueError("Live stage 2 quota settings changed on resume")
         for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap", "loaded_calibration", "loaded_opening_floor",
                     "bounded_risk_backfill_caps",
                     "bounded_budget_carry", "bounded_budget_carry_multiplier", "bounded_carry_ceiling", "row_cut_fraction", "row_cut_fraction_max",
@@ -477,6 +488,8 @@ def main() -> None:
         resume_path = checkpoint.resolve(run_dir, a.resume)
         load_training_checkpoint(state, resume_path)
         if live_consensus and state.tracker.get(PANEL_CONSENSUS_STOP) == state.step:
+            state.stop = True
+        if stage2_fraction is not None and state.tracker.get(STAGE2_ALLOCATION_STOP) == state.step:
             state.stop = True
         if state.tracker.get("saved_mask_repair", {}).get("sha256") != repair_digest:
             raise ValueError("Resumed checkpoint differs from the saved mask repair plan")

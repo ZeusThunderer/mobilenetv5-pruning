@@ -284,6 +284,9 @@ LIVE_CONSENSUS_FEATURE_PHASE = "bounded_live_consensus_feature_curvature"
 ENERGY_BOUNDED_CONSENSUS_PLAN = "bounded_energy_consensus_feature.json"
 ENERGY_BOUNDED_CONSENSUS_RESULT = "bounded_energy_consensus_feature_result.json"
 ENERGY_BOUNDED_CONSENSUS_PHASE = "bounded_energy_consensus_feature_curvature"
+STAGE_BALANCED_FEATURE_PLAN = "bounded_stage_balanced_feature.json"
+STAGE_BALANCED_FEATURE_RESULT = "bounded_stage_balanced_feature_result.json"
+STAGE_BALANCED_FEATURE_PHASE = "bounded_stage_balanced_feature_curvature"
 INTEGRATED_FEATURE_EXTENSION = "bounded_integrated_feature_extension.json"
 INTEGRATED_FEATURE_EXTENSION_RESULT = "bounded_integrated_feature_extension_result.json"
 WIDER_FEATURE_TAIL_PLAN = "bounded_wider_feature_tail.json"
@@ -6892,9 +6895,10 @@ def qualified_integrated_feature_history(root, state):
               "reanchored_feature": (REANCHORED_FEATURE_PHASE, REANCHORED_FEATURE_PLAN),
               "attenuated_feature": (ATTENUATED_FEATURE_PHASE, ATTENUATED_FEATURE_PLAN),
               "live_consensus_feature": (LIVE_CONSENSUS_FEATURE_PHASE, LIVE_CONSENSUS_FEATURE_PLAN),
-              "energy_consensus_feature": (ENERGY_BOUNDED_CONSENSUS_PHASE, ENERGY_BOUNDED_CONSENSUS_PLAN)}
-    for label in ("integrated_feature_capacity", "reanchored_feature", "attenuated_feature", "energy_consensus_feature", "live_consensus_feature",
-                  "integrated_feature_extension",
+              "energy_consensus_feature": (ENERGY_BOUNDED_CONSENSUS_PHASE, ENERGY_BOUNDED_CONSENSUS_PLAN),
+              "stage_balanced_feature": (STAGE_BALANCED_FEATURE_PHASE, STAGE_BALANCED_FEATURE_PLAN)}
+    for label in ("integrated_feature_capacity", "stage_balanced_feature", "reanchored_feature", "attenuated_feature",
+                  "energy_consensus_feature", "live_consensus_feature", "integrated_feature_extension",
                   "integrated_feature_recovery", "post_stop_split"):
         evidence = policy.get(label, {})
         run = evidence.get("run")
@@ -6932,7 +6936,7 @@ def repeated_feature_capacity(root, state, qualified):
         return None
     earlier = qualified_integrated_feature_history(root, previous)
     keys = ("dose", "cut_cadence", "defrost_ratio", "last_blocks", "averaged_recovery_lr", "curvature",
-            "compensated_attenuation", "live_panel_consensus", "live_panel_consensus_energy_cap")
+            "compensated_attenuation", "live_panel_consensus", "live_panel_consensus_energy_cap", "live_stage2_cut_fraction")
     if earlier is None or any(earlier.get(key) != qualified.get(key) for key in keys):
         return None
     dose, cadence, ratio = qualified["dose"], qualified["cut_cadence"], qualified["defrost_ratio"]
@@ -7010,7 +7014,8 @@ def integrated_feature_capacity_plan(root, work, state, settings, deadline, *, n
         "source": state["checkpoint"], "dose": {**incumbent, "target": wider}, "incumbent_dose": incumbent,
         "opening_floor": opening, "minimum_net": minimum, "minimum_rate": .75 * needed * 3600 / (deadline - now),
         "frozen_pack": None, "calibration_seconds": 0., "late_feature_final_check": True,
-        **{key: qualified[key] for key in ("compensated_attenuation", "live_panel_consensus", "live_panel_consensus_energy_cap")
+        **{key: qualified[key] for key in ("compensated_attenuation", "live_panel_consensus", "live_panel_consensus_energy_cap",
+                                           "live_stage2_cut_fraction")
            if qualified.get(key)},
     }
 
@@ -7067,7 +7072,8 @@ def integrated_feature_plan(root, work, state, settings, deadline, *, now=None, 
                                                 "reference_train_images_per_second", "curvature")} | {
             "source": source, "dose": dose, "minimum_net": minimum, "minimum_rate": minimum_rate,
             "frozen_pack": None, "calibration_seconds": 0., "late_feature_final_check": True,
-            **{key: qualified[key] for key in ("compensated_attenuation", "live_panel_consensus", "live_panel_consensus_energy_cap")
+            **{key: qualified[key] for key in ("compensated_attenuation", "live_panel_consensus", "live_panel_consensus_energy_cap",
+                                               "live_stage2_cut_fraction")
                if qualified.get(key)},
             **({"retained_qualified_dose": True} if retained else {}),
         }
@@ -7295,15 +7301,59 @@ def energy_bounded_consensus_feature_plan(root, work, state, settings, deadline,
     return {**inputs, "live_panel_consensus": True, "live_panel_consensus_energy_cap": 1.10}
 
 
+def stage_balanced_feature_plan(root, work, state, settings, deadline, *, now=None):
+    """Try a higher count while reducing cuts in the disproportionately affected second stage."""
+    now = time.time() if now is None else now
+    path = work / STAGE_BALANCED_FEATURE_PLAN
+    previous = work / ENERGY_BOUNDED_CONSENSUS_RESULT
+    if (state["cycle"] != 382 or deadline is None
+            or deadline - now < CHECKPOINT_GRACE_SECONDS + (25 if path.is_file() else ATTENUATED_FEATURE_SECONDS)
+            or any((work / name).is_file() for name in ("accepted.json", STAGE_BALANCED_FEATURE_RESULT))
+            or not previous.is_file() or read(previous).get("source") != state["checkpoint"]):
+        return None
+    evidence = near_quality_reanchored_dose(root, work, state, settings, ATTENUATED_FEATURE_PLAN,
+                                         ATTENUATED_FEATURE_RESULT, ATTENUATED_FEATURE_PHASE, .003)
+    if evidence is None:
+        return None
+    staged, _, arm = evidence
+    dose, cadence, returns = staged["dose"], staged["cut_cadence"], staged["defrost_ratio"]
+    original, target = dose["target"], 183400
+    if original != 157200 or dose["budget"] != .05 or cadence != 31:
+        return None
+    available = dose["budget"] - staged["curvature"]["signed_spend_margin"]
+    counts = [original]
+    for row in arm["cuts"][1:]:
+        larger, low, high = (row.get(key) for key in ("pos_larger_target", "pos_min_target_spend", "pos_larger_minimum_spend"))
+        if (row.get("pos_target") != original or type(larger) is not int or larger < target
+                or any(type(cost) not in (int, float) for cost in (low, high)) or not 0 < low <= high < math.inf):
+            return None
+        counts.append(min(target, larger_count_floor(original, larger, low, high, available)))
+    if len(counts) != cadence or sum(count == target for count in counts) * 3 < 2 * (cadence - 1):
+        return None
+    projected = sum(count - round(returns * count) for count in counts)
+    minimum = math.ceil(.97 * projected)
+    if minimum < 1.10 * cadence * (original - round(returns * original)):
+        return None
+    return {key: value for key, value in staged.items() if key not in ("clock", "wall_start")} | {
+        "dose": {**dose, "target": target}, "anchor_opening_floor": original, "frozen_pack": None,
+        "calibration_seconds": 0., "minimum_net": minimum, "live_stage2_cut_fraction": .18,
+    }
+
+
 def run_integrated_feature_comparison(root, work, state, settings, compute, cycle_clock, request):
     capacity = "opening_floor" in request
     reanchored = "anchor_checkpoint" in request
     attenuated = request.get("compensated_attenuation", False)
     live_consensus = request.get("live_panel_consensus", False)
     energy_cap = request.get("live_panel_consensus_energy_cap")
+    stage2_fraction = request.get("live_stage2_cut_fraction")
     origin = state
     if reanchored:
-        if energy_cap is not None:
+        if stage2_fraction is not None:
+            plan = work / STAGE_BALANCED_FEATURE_PLAN
+            result = work / STAGE_BALANCED_FEATURE_RESULT
+            phase_name = STAGE_BALANCED_FEATURE_PHASE
+        elif energy_cap is not None:
             plan = work / ENERGY_BOUNDED_CONSENSUS_PLAN
             result = work / ENERGY_BOUNDED_CONSENSUS_RESULT
             phase_name = ENERGY_BOUNDED_CONSENSUS_PHASE
@@ -7364,7 +7414,8 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
         options["also"] = work / INTEGRATED_FEATURE_PHASE, request["incumbent_dose"]
     try:
         if reanchored:
-            pack = {"pack": str(work / REANCHORED_FEATURE_PHASE / "calibration.pt"), "risk_cap": dose["risk_cap"], "loaded_calibration": True,
+            calibration = phase if stage2_fraction is not None else work / REANCHORED_FEATURE_PHASE
+            pack = {"pack": str(calibration / "calibration.pt"), "risk_cap": dose["risk_cap"], "loaded_calibration": True,
                     "row_cut_fraction": scope["row_cut_fraction"], "first_row_cut_fraction_max": scope["row_cut_fraction_max"],
                     "emphasize_signed_strength": scope["emphasize_signed_strength"], "minimize_signed_spend": True,
                     "signed_spend_margin": scope["signed_spend_margin"], "activation_residual": True,
@@ -7388,6 +7439,8 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
             cut["live_panel_consensus"] = True
         if energy_cap is not None:
             cut["live_panel_consensus_energy_cap"] = energy_cap
+        if stage2_fraction is not None:
+            cut["live_stage2_cut_fraction"] = stage2_fraction
         for key in ("row_cut_fraction_max", "carry_multiplier", "refresh_reconstruction", "limit_compensation",
                     "project_compensation", "repair_recent_defrost", "localize_compensation", "live_activation_residual"):
             cut[key] = scope[key]
@@ -7419,7 +7472,8 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
         record(result, {"source": origin["checkpoint"], "reason": reason})
         return None
     if reanchored:
-        receipt = {ENERGY_BOUNDED_CONSENSUS_PHASE: "energy_consensus_feature", LIVE_CONSENSUS_FEATURE_PHASE: "live_consensus_feature",
+        receipt = {STAGE_BALANCED_FEATURE_PHASE: "stage_balanced_feature", ENERGY_BOUNDED_CONSENSUS_PHASE: "energy_consensus_feature",
+                   LIVE_CONSENSUS_FEATURE_PHASE: "live_consensus_feature",
                    ATTENUATED_FEATURE_PHASE: "attenuated_feature", REANCHORED_FEATURE_PHASE: "reanchored_feature"}[phase_name]
         return publish_saved_wide(root, work, origin, recipe, compute, cycle_clock, request, arm, receipt, rate)
     if capacity:
@@ -8504,6 +8558,11 @@ def run_cycle(root, work, state, settings, compute):
         recovered_consensus = run_integrated_feature_comparison(root, work, state, settings, compute, clock, bounded_consensus)
         if recovered_consensus is not None:
             return recovered_consensus
+    stage_balanced = stage_balanced_feature_plan(root, work, state, settings, compute.deadline)
+    if stage_balanced is not None:
+        recovered_stage = run_integrated_feature_comparison(root, work, state, settings, compute, clock, stage_balanced)
+        if recovered_stage is not None:
+            return recovered_stage
     capacity = integrated_feature_capacity_plan(root, work, state, settings, compute.deadline)
     if capacity is not None:
         recovered_capacity = run_integrated_feature_comparison(root, work, state, settings, compute, clock, capacity)

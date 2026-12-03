@@ -5902,7 +5902,8 @@ def test_signed_repair_runs_exact_saved_branches_and_checks_net_and_pair(policy,
     assert result == (2639650 - returned if paired else None)
 
 
-def test_reanchored_feature_uses_better_same_mask_control_and_retains_cursor_lineage(policy, tmp_path, monkeypatch):
+@pytest.mark.parametrize("stage_balanced", [False, True])
+def test_reanchored_feature_uses_better_same_mask_control_and_retains_cursor_lineage(policy, tmp_path, monkeypatch, stage_balanced):
     meter = importlib.import_module("pruning_compute")
     work = tmp_path / "cycle_383"
     phase = work / policy.INTEGRATED_FEATURE_PHASE
@@ -5940,13 +5941,22 @@ def test_reanchored_feature_uses_better_same_mask_control_and_retains_cursor_lin
     request = policy.reanchored_feature_plan(tmp_path, work, state, settings, now + 20000, now=now)
     assert request["anchor_checkpoint"] == str(anchor) and request["dose"] == {**dose, "target": 157200}
     assert request["anchor_opening_floor"] == 131000 and request["minimum_net"] > 3e6
+    target_phase = policy.REANCHORED_FEATURE_PHASE
+    count = 157200
+    if stage_balanced:
+        target_phase = policy.STAGE_BALANCED_FEATURE_PHASE
+        count = 183400
+        request = {**request, "dose": {**dose, "target": count}, "anchor_opening_floor": 157200,
+                   "live_stage2_cut_fraction": .18, "compensated_attenuation": True}
 
     def candidate(root, work, state, recipe, compute, label, method, budget, target, *, bounded_cut, timeout):
-        assert state["checkpoint"] == str(anchor) and state["step"] == step and label == policy.REANCHORED_FEATURE_PHASE
-        assert bounded_cut["loaded_calibration"] and bounded_cut["opening_floor"] == 131000
+        assert state["checkpoint"] == str(anchor) and state["step"] == step and label == target_phase and target == count
+        assert bounded_cut["loaded_calibration"] and bounded_cut["opening_floor"] == request["anchor_opening_floor"]
+        assert Path(bounded_cut["pack"]) == work / target_phase / "calibration.pt"
+        assert bounded_cut.get("live_stage2_cut_fraction") == (.18 if stage_balanced else None)
         assert (recipe["bounded_train_img_size"], recipe["bounded_label_smoothing"], recipe["bounded_drop_rate"]) == (224, 0., .2)
         return {"checkpoint": "candidate", "run": label, "step": step + 3500, "net": 3100000,
-                "cuts": [{"pos_n": 131000}] + [{"pos_n": 155000}] * 30, "finished_at": now + 1800}
+                "cuts": [{"pos_n": request["anchor_opening_floor"]}] + [{"pos_n": count}] * 30, "finished_at": now + 1800}
 
     def qualify(root, work, source, recipe, compute, arm, left):
         assert source["checkpoint"] == str(anchor) and source["step"] == step
@@ -6084,6 +6094,42 @@ def test_live_panel_receipts_audit_the_same_pool_energy_bound(policy):
     rows[-1]["pos_selection_energy_penalty"] = 111.
     with pytest.raises(ValueError, match="same-pool activation energy"):
         deadline.verified_live_panel_consensus(rows, cuts, 1000, complete=True, energy_cap=1.10)
+
+
+def test_stage_balanced_feature_uses_measured_capacity_and_fresh_opening(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_383"
+    work.mkdir()
+    state = {"cycle": 382, "checkpoint": "accepted"}
+    now = time.time()
+    dose = {"target": 157200, "budget": .05, "risk_cap": .000032}
+    staged = {"source": "accepted", "anchor_checkpoint": "recovered", "anchor_step": 1016750, "dose": dose,
+              "cut_cadence": 31, "defrost_ratio": .35, "compensated_attenuation": True, "frozen_pack": None,
+              "curvature": {"signed_spend_margin": .004}}
+    miss = {"source": "accepted", "reason": "Integrated feature recovery missed its removal or absolute holdout gate"}
+    cuts = [{"pos_n": 157200, "pos_target": 157200, "pos_larger_target": 188640,
+             "pos_min_target_spend": .025, "pos_larger_minimum_spend": .037} for _ in range(31)]
+    monkeypatch.setattr(policy, "near_quality_reanchored_dose", lambda *a: (staged, miss, {"cuts": cuts}))
+    assert policy.stage_balanced_feature_plan(tmp_path, work, state, {}, now + 20000, now=now) is None
+    policy.record(work / policy.ENERGY_BOUNDED_CONSENSUS_RESULT, miss)
+    plan = policy.stage_balanced_feature_plan(tmp_path, work, state, {}, now + 20000, now=now)
+    assert plan["dose"] == {**dose, "target": 183400} and plan["frozen_pack"] is None
+    assert plan["anchor_opening_floor"] == 157200 and plan["live_stage2_cut_fraction"] == .18
+    assert plan["minimum_net"] > 3.5e6
+    for row in cuts[2:]:
+        row["pos_larger_minimum_spend"] = .055
+    assert policy.stage_balanced_feature_plan(tmp_path, work, state, {}, now + 20000, now=now) is None
+
+
+def test_stage_balanced_screen_binds_stage2_quota_to_physical_receipts(policy):
+    deadline = importlib.import_module("pruning_deadline")
+    cuts = [{"step": 1000}] + [{"step": step, "pos_n": 100, "live_stage2_cut_fraction": .18,
+                                "stage2_count": 18, "stage2_limit": 18} for step in (1064, 1128)]
+    events = [{"kind": "stage2_allocation_screen", "step": step, "target_count": 100, "selected_count": 100,
+               "stage2_count": 18, "stage2_limit": 18, "passed": True} for step in (1064, 1128)]
+    assert deadline.verified_stage2_allocation(events, cuts, 1000, 100, .18, complete=True) == events
+    cuts[-1]["stage2_count"] = 19
+    with pytest.raises(ValueError, match="stage 2 cut allocation exceeds"):
+        deadline.verified_stage2_allocation(events, cuts, 1000, 100, .18, complete=True)
 
 
 def test_margin_uses_unused_frozen_routine_without_replacing_its_plan(policy, tmp_path, monkeypatch):

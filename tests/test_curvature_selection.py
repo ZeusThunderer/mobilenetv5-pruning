@@ -121,6 +121,38 @@ def test_energy_capped_consensus_uses_raw_energy_and_keeps_realized_spend_and_co
     )
 
 
+@pytest.mark.parametrize(("budget", "expected"), [(.05, [2, 3, 4]), (.0045, [0, 3])])
+def test_stage2_quota_restricts_exact_budget_minimum_and_curvature_ranking(budget, expected):
+    score = torch.tensor([.001, .001, .003, .005, .006])
+    curvature = torch.tensor([7., 1., .1, .2, .3])
+    stage2 = torch.tensor([True, True, True, False, False])
+    stats = {}
+    settings = {"budget_window": (3, 0.), "minimize_signed_spend": True,
+                "signed_spend_margin": .005, "use_carried_slack": True}
+    chosen = curvature_selection.ranked_signed_prefix(
+        score, curvature, 3, budget, stats=stats, stage2_quota=(stage2, 1), **settings,
+    )
+    assert sorted(chosen.tolist()) == expected
+    assert stage2[chosen].sum() == 1
+    assert stats["pos_min_target_spend"] == pytest.approx(.012)
+    assert score[chosen].sum(dtype=torch.float64) <= stats["pos_selection_cap"]
+    unbounded = curvature_selection.ranked_signed_prefix(score, curvature, 3, .05, stats={}, **settings)
+    assert stage2[unbounded].sum() > 1
+
+
+def test_stage2_quota_larger_prefix_probes_keep_the_original_absolute_limit():
+    score = torch.tensor([.001, .001, .003, .005, .006, .007, .008])
+    mask = torch.tensor([True, True, True, False, False, False, False])
+    stats = {}
+    curvature_selection.ranked_signed_prefix(
+        score, torch.ones_like(score), 3, .05, stats=stats, stage2_quota=(mask, 1),
+        budget_window=(3, 0.), minimize_signed_spend=True, signed_spend_margin=.005, use_carried_slack=True,
+    )
+    assert (stats["pos_larger_target"], stats["pos_wider_target"]) == (4, 5)
+    assert stats["pos_larger_minimum_spend"] == pytest.approx(.019)
+    assert stats["pos_wider_minimum_spend"] == pytest.approx(.027)
+
+
 @pytest.mark.parametrize(("slot", "spent", "expected"), [(2, .02734375, .00390625), (4, 0., .0234375)])
 def test_spend_margin_respects_earned_prefix_and_individual_cap(slot, spent, expected):
     score = torch.tensor([1., 2., 4., 6.]) / 1024

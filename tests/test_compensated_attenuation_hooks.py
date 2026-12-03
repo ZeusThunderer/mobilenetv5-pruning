@@ -201,6 +201,61 @@ def test_resume_keeps_configured_mode_and_source_even_before_first_live_cut(tmp_
             checkpoint.load(resumed, saved)
 
 
+@pytest.mark.parametrize(("stage", "selection_step", "passes"), [(3, SELECT, True), (2, SELECT + 64, False)])
+def test_live_stage2_quota_screens_exact_count_and_preserves_receipt_on_resume(tmp_path, stage, selection_step, passes):
+    def setup():
+        state = make_state()
+        p = state.model.weight
+        name = f"blocks.{stage}.0.pw_proj"
+        state.prunables[0].name = name
+        state.channel_pairs = {name: reconstruction.block_gram(torch.eye(8))}
+        state.cfg.prune.live_stage2_cut_fraction = .5
+        state.cfg.prune.live_activation_residual = True
+        state.cfg.prune.minimize_signed_spend = True
+        state.cfg.prune.budget_pos = state.pruner.budget_pos = .05
+        state.cfg.prune.signed_spend_margin = .005
+        state.optimizer.state[p].update(step=torch.tensor(1.), exp_avg=torch.zeros_like(p),
+                                        exp_avg_sq=torch.full_like(p, 1.e-8))
+        return state
+
+    state = setup()
+    state.step = selection_step
+    state.stop = False
+    state.pruner.history.extend({"step": step, "pos_sum": .001} for step in range(START, selection_step, 64))
+    for _ in range(64):
+        state.model.weight.grad = torch.tensor([[.001, .002, .003, .004, .005, .006, .007, 0.]])
+        state.collector.collect()
+    events = []
+    logger = SimpleNamespace(log=lambda step, kind, **stats: events.append((step, kind, stats)))
+    hooks.prune_hook(logger, start=START, attenuation=True)(state)
+    assert events[0] == (selection_step, "stage2_allocation_screen", {
+        "target_count": 2, "selected_count": 2 if passes else 1, "stage2_count": 0 if passes else 1,
+        "stage2_limit": 1, "passed": passes,
+    })
+    assert state.stop is not passes
+    assert state.halt.n_pruned() == 0
+    if not passes:
+        assert len(events) == 1 and state.pruner.history[-1]["step"] == selection_step - 64
+        resumed = setup()
+        checkpoint.load(resumed, checkpoint.save(state, tmp_path))
+        assert resumed.tracker[hooks.STAGE2_ALLOCATION_STOP] == selection_step
+        assert resumed.halt.n_pruned() == 0
+        return
+
+    advance = hooks.compensated_attenuation_hook(logger)
+    advance(state)
+    resumed = setup()
+    checkpoint.load(resumed, checkpoint.save(state, tmp_path))
+    for offset in (8, 16, 24):
+        resumed.step = selection_step + offset
+        advance(resumed)
+    assert resumed.halt.n_pruned() == 2
+    step, kind, receipt = events[-1]
+    assert (step, kind) == (selection_step + 24, "prune")
+    assert receipt["selection_step"] == selection_step and receipt["pos_n"] == 2
+    assert (receipt["live_stage2_cut_fraction"], receipt["stage2_count"], receipt["stage2_limit"]) == (.5, 0, 1)
+
+
 def test_empty_cohort_still_consumes_one_scheduled_slot(tmp_path, monkeypatch):
     def empty(*_args, **_kwargs):
         return {}, {"pos_n": 0, "neg_n": 0, "pos_sum": 0., "cut_target": 2, "budget_pos": 2.}

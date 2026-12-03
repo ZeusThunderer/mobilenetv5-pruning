@@ -392,6 +392,8 @@ def prepare_training(
             elif row["kind"] == "panel_consensus_stop" or (
                     row["kind"] == "panel_consensus_screen" and row.get("passed") is False):
                 reason = f"Live training-panel consensus stopped at {run}, step {row['step']}"
+            elif row["kind"] == "stage2_allocation_screen" and row.get("passed") is False:
+                reason = f"Stage 2 cut allocation did not fill its target at {run}, step {row['step']}"
             else:
                 continue
             from fast_pruning import QualityStop
@@ -895,6 +897,12 @@ def ensure_training(
             if not consensus or type(consensus_cap) not in (int, float) or not 1 <= consensus_cap < math.inf:
                 raise ValueError("An ordinary activation energy cap requires live training-panel consensus")
             options["prune.live_panel_consensus_energy_cap"] = consensus_cap
+        stage2_fraction = bounded_cut.get("live_stage2_cut_fraction")
+        if stage2_fraction is not None:
+            if (not compensated_attenuation or not live_activation or consensus or panel_floor is not None or risk_caps is not None
+                    or type(stage2_fraction) not in (int, float) or not 0 < stage2_fraction < 1):
+                raise ValueError("Stage 2 allocation requires staged live activation ranking at the original score and risk limits")
+            options["prune.live_stage2_cut_fraction"] = stage2_fraction
         repair_recent_defrost = bounded_cut.get("repair_recent_defrost", False)
         if type(repair_recent_defrost) is not bool or repair_recent_defrost and bounded_cut["method"] != "curvature":
             raise ValueError("Recent-victim defrost requires bounded curvature")
@@ -1011,6 +1019,7 @@ def ensure_training(
                 "prune.live_panel_floor": None,
                 "prune.live_panel_consensus": False,
                 "prune.live_panel_consensus_energy_cap": None,
+                "prune.live_stage2_cut_fraction": None,
                 "defrost.repair_recent": None,
                 "optim.clip_grad_before_collect": False,
                 **options,

@@ -19,6 +19,7 @@ from .loop import Hook
 from .recovery import COMPLETE_STEP, RECOVERY_DECISION, RECOVERY_INTERVAL, RecoveryGate
 
 PANEL_CONSENSUS_STOP = "panel_consensus_stop"
+STAGE2_ALLOCATION_STOP = "stage2_allocation_stop"
 
 
 class BoundedNetShortfall(RuntimeError):
@@ -98,6 +99,9 @@ def prune_hook(logger, *, start=0, attenuation=False):
 
             consensus = getattr(state.cfg.prune, "live_panel_consensus", False)
             energy_cap = getattr(state.cfg.prune, "live_panel_consensus_energy_cap", None)
+            stage2_fraction = getattr(state.cfg.prune, "live_stage2_cut_fraction", None)
+            if stage2_fraction is not None and not attenuation:
+                raise ValueError("A live stage 2 quota requires compensated attenuation")
             compare_consensus = consensus and state.step - start in (64, 128)
             if consensus and (not state.collector.panels_ready or state.collector.panel_half != 32):
                 check_panel_consensus(state, logger, {}, screen=compare_consensus, energy_cap=energy_cap)
@@ -124,6 +128,8 @@ def prune_hook(logger, *, start=0, attenuation=False):
                 ranking.update(live_panel_consensus=True, compare_panel_consensus=compare_consensus)
             if energy_cap is not None:
                 ranking["live_panel_consensus_energy_cap"] = energy_cap
+            if stage2_fraction is not None:
+                ranking["live_stage2_cut_fraction"] = stage2_fraction
             if (carry_ceiling := getattr(state.cfg.prune, "bounded_carry_ceiling", None)) is not None:
                 ranking["carry_ceiling"] = carry_ceiling
             edits, st = select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
@@ -149,7 +155,7 @@ def prune_hook(logger, *, start=0, attenuation=False):
                         edits, st = wider, {**stats, "row_cut_base_shortfall": shortfall,
                                            "pos_carry_multiplier": carry_multiplier}
             backfill = {}
-            panel_floor = None if consensus else getattr(state.cfg.prune, "live_panel_floor", None)
+            panel_floor = None if consensus or stage2_fraction is not None else getattr(state.cfg.prune, "live_panel_floor", None)
             if panel_floor is not None and st["pos_n"] < st["cut_target"] and state.collector.panels_ready:
                 panel_row = {"row_cut_fraction": row_maximum} if row_maximum is not None else row_options
                 carry = {"carry_multiplier": carry_multiplier} if carry_multiplier is not None else {}
@@ -165,7 +171,7 @@ def prune_hook(logger, *, start=0, attenuation=False):
                         st["row_cut_base_shortfall"] = shortfall
                     if carry_multiplier is not None:
                         st["pos_carry_multiplier"] = carry_multiplier
-            caps = () if consensus else getattr(state.cfg.prune, "bounded_risk_backfill_caps", ())
+            caps = () if consensus or stage2_fraction is not None else getattr(state.cfg.prune, "bounded_risk_backfill_caps", ())
             if caps and st["pos_n"] < st["cut_target"]:
                 original_shortfall = st["cut_target"] - st["pos_n"]
                 risk_row = {"row_cut_fraction": row_maximum} if row_maximum is not None else row_options
@@ -186,6 +192,21 @@ def prune_hook(logger, *, start=0, attenuation=False):
                         break
             if consensus and not check_panel_consensus(state, logger, st, screen=compare_consensus, energy_cap=energy_cap):
                 return
+            if stage2_fraction is not None:
+                target = state.cfg.prune.adaptive_cut_target
+                quota = math.floor(stage2_fraction * target)
+                within_quota = (st.get("live_stage2_cut_fraction") == stage2_fraction and st.get("stage2_limit") == quota
+                                and type(st.get("stage2_count")) is int and 0 <= st["stage2_count"] <= min(quota, st["pos_n"]))
+                if state.step - start in (64, 128):
+                    passed = within_quota and st["pos_n"] == target
+                    logger.log(state.step, "stage2_allocation_screen", target_count=target, selected_count=st["pos_n"],
+                               stage2_count=st.get("stage2_count"), stage2_limit=quota, passed=passed)
+                    if not passed:
+                        state.stop = True
+                        state.tracker[STAGE2_ALLOCATION_STOP] = state.step
+                        return
+                elif not within_quota:
+                    raise ValueError("Live stage 2 selection exceeded its quota")
             layout = state.channel_pairs
             if ranking.get("activation_residual"):
                 st["selection_sec"] = time.time() - t0
