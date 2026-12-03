@@ -136,7 +136,15 @@ def prune_hook(logger, *, start=0, attenuation=False):
                 ranking["live_stage2_cut_fraction"] = stage2_fraction
             if (carry_ceiling := getattr(state.cfg.prune, "bounded_carry_ceiling", None)) is not None:
                 ranking["carry_ceiling"] = carry_ceiling
-            edits, st = select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
+            layout = state.channel_pairs
+            refresh = getattr(state.cfg.prune, "refresh_reconstruction", False)
+            rank_samples = getattr(state.cfg.prune, "reconstruction_rank_samples", None)
+            if rank_samples is not None:
+                if method != "curvature" or not refresh or not ranking.get("activation_residual"):
+                    raise ValueError("Refreshed ranking requires live activation curvature and compensation")
+                layout = refresh_block_layout(state.model, layout, state.reconstruction_inputs, samples=rank_samples,
+                                              dtype=torch.float16 if state.scaler is not None else torch.bfloat16)
+            edits, st = select_edits(state, layout, state.cfg.prune.adaptive_cut_target,
                                      state.cfg.prune.bounded_risk_cap, block=method in BLOCK_METHODS,
                                      curvature=method == "curvature", budget_window=window,
                                      **row_options, **ranking)
@@ -145,13 +153,13 @@ def prune_hook(logger, *, start=0, attenuation=False):
             shortfall = st["cut_target"] - st["pos_n"]
             if row_maximum is not None and st["pos_n"] < st["cut_target"]:
                 def select(fraction):
-                    return select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
+                    return select_edits(state, layout, state.cfg.prune.adaptive_cut_target,
                                         state.cfg.prune.bounded_risk_cap, block=True, curvature=True,
                                         budget_window=window, row_cut_fraction=fraction, **ranking)
 
                 edits, st = widen_row_cuts(edits, st, row_cut_fraction, row_maximum, select)
                 if carry_multiplier is not None and st["pos_n"] < st["cut_target"]:
-                    wider, stats = select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
+                    wider, stats = select_edits(state, layout, state.cfg.prune.adaptive_cut_target,
                                                 state.cfg.prune.bounded_risk_cap, block=True, curvature=True,
                                                 budget_window=window, row_cut_fraction=row_maximum,
                                                 carry_multiplier=carry_multiplier, **ranking)
@@ -164,7 +172,7 @@ def prune_hook(logger, *, start=0, attenuation=False):
                 panel_row = {"row_cut_fraction": row_maximum} if row_maximum is not None else row_options
                 carry = {"carry_multiplier": carry_multiplier} if carry_multiplier is not None else {}
                 panel_edits, panel_stats = select_edits(
-                    state, state.channel_pairs, state.cfg.prune.adaptive_cut_target, state.cfg.prune.bounded_risk_cap,
+                    state, layout, state.cfg.prune.adaptive_cut_target, state.cfg.prune.bounded_risk_cap,
                     block=True, curvature=True, budget_window=window, live_panel_floor=panel_floor,
                     **panel_row, **ranking, **carry,
                 )
@@ -182,7 +190,7 @@ def prune_hook(logger, *, start=0, attenuation=False):
                 carry = {"carry_multiplier": carry_multiplier} if carry_multiplier is not None else {}
                 for risk in caps:
                     wider, measured = select_edits(
-                        state, state.channel_pairs, state.cfg.prune.adaptive_cut_target, risk,
+                        state, layout, state.cfg.prune.adaptive_cut_target, risk,
                         block=True, curvature=True, budget_window=window, **risk_row, **ranking, **carry,
                     )
                     if measured["pos_n"] > st["pos_n"]:
@@ -211,12 +219,14 @@ def prune_hook(logger, *, start=0, attenuation=False):
                         return
                 elif not within_quota:
                     raise ValueError("Live stage 2 selection exceeded its quota")
-            layout = state.channel_pairs
             if ranking.get("activation_residual"):
                 st["selection_sec"] = time.time() - t0
-            if getattr(state.cfg.prune, "refresh_reconstruction", False):
+            if rank_samples is not None:
+                st["reconstruction_rank_samples"] = rank_samples
+            elif refresh:
                 layout = refresh_block_layout(state.model, layout, state.reconstruction_inputs,
                                               dtype=torch.float16 if state.scaler is not None else torch.bfloat16)
+            if refresh:
                 st["reconstruction_refresh_layers"] = len(layout)
             budget_limit = st.get("pos_selection_cap", st["budget_pos"]) if window else None
             if attenuation:

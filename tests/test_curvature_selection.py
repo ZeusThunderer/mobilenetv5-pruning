@@ -336,7 +336,8 @@ def test_weak_signed_scores_are_penalized_without_changing_their_budget_cost():
     assert float(cost[selected].sum(dtype=torch.float64)) <= budget
 
 
-def test_activation_residual_ranking_changes_the_full_cut_within_the_same_signed_offer():
+@pytest.mark.parametrize("rank_samples", [None, 1024])
+def test_activation_residual_ranking_changes_the_full_cut_within_the_same_signed_offer(monkeypatch, rank_samples):
     parameter = torch.nn.Parameter(torch.tensor([[1., 2., 3., 100.]]))
     optimizer = torch.optim.Adam([parameter])
     risk = torch.tensor([[.7, .3, .1, 1.]])
@@ -368,6 +369,27 @@ def test_activation_residual_ranking_changes_the_full_cut_within_the_same_signed
     state.channel_pairs = {"head": gram}
     state.removed_since_defrost = 0
     state.pruner.history.append({"step": 0, "pos_sum": .02})
+    if rank_samples is not None:
+        state.cfg.prune.refresh_reconstruction = True
+        state.cfg.prune.reconstruction_rank_samples = rank_samples
+        state.model, state.reconstruction_inputs, state.scaler = object(), object(), None
+        refreshed = {"head": gram.clone()}
+        layouts = []
+
+        def refresh(model, layout, inputs, *, samples, dtype):
+            assert model is state.model and layout is state.channel_pairs and inputs is state.reconstruction_inputs
+            assert samples == rank_samples and dtype == torch.bfloat16
+            return refreshed
+
+        def observe(fn):
+            def watched(current_state, layout, *args, **kwargs):
+                layouts.append(layout)
+                return fn(current_state, layout, *args, **kwargs)
+            return watched
+
+        monkeypatch.setattr(reconstruction, "refresh_block_layout", refresh)
+        monkeypatch.setattr(reconstruction, "select_edits", observe(reconstruction.select_edits))
+        monkeypatch.setattr(reconstruction, "apply_edits", observe(reconstruction.apply_edits))
     updates = []
     prune_hook(SimpleNamespace(log=lambda step, kind, **stats: updates.append(stats)), start=0)(state)
     stats = updates[0]
@@ -375,6 +397,9 @@ def test_activation_residual_ranking_changes_the_full_cut_within_the_same_signed
     assert torch.equal(state.halt.masks[0], torch.tensor([[True, True, False, False]]))
     assert stats["pos_selection_energy_penalty"] <= stats["pos_minimum_energy_penalty"]
     assert stats["pos_sum"] <= stats["pos_selection_cap"] <= stats["budget_pos"]
+    if rank_samples is not None:
+        assert len(layouts) == 2 and all(layout is refreshed for layout in layouts)
+        assert stats["reconstruction_rank_samples"] == rank_samples
 
 
 def test_current_activations_improve_the_survivor_fit_without_mutating_the_parent():
@@ -392,6 +417,15 @@ def test_current_activations_improve_the_survivor_fit_without_mutating_the_paren
     assert error(fit(weights, victims, survivors, actual)) < .05 * error(fit(weights, victims, survivors, fixed_gram))
     assert torch.equal(model[0].weight, head) and torch.equal(layout["0.weight"], fixed_gram)
     assert torch.equal(torch.random.get_rng_state(), rng) and not model[0]._forward_pre_hooks
+
+
+def test_denser_current_activations_keep_the_frozen_to_current_weight():
+    model = torch.nn.Sequential(torch.nn.Linear(2, 1, bias=False))
+    x = torch.linspace(-1., 1., 2048).reshape(1024, 2)
+    frozen = reconstruction.block_gram(torch.ones_like(x[:256])) * reconstruction.INITIAL_LAYOUT_BATCHES
+    result = reconstruction.refresh_block_layout(model, {"0.weight": frozen}, x, samples=1024)
+    expected = frozen + reconstruction.block_gram(x) * (reconstruction.INITIAL_LAYOUT_BATCHES / 4)
+    assert torch.equal(result["0.weight"], expected)
 
 
 def test_curvature_compensation_limit_preserves_victims_and_helpful_fit(monkeypatch):

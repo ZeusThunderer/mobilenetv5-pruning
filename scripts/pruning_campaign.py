@@ -845,6 +845,14 @@ def ensure_training(
             raise ValueError("Refreshing the reconstruction requires bounded curvature")
         if refresh:
             options["prune.refresh_reconstruction"] = True
+        rank_samples = bounded_cut.get("reconstruction_rank_samples")
+        if rank_samples is not None:
+            from sparsify.pruning.reconstruction import INITIAL_LAYOUT_SAMPLES
+
+            if (type(rank_samples) is not int or rank_samples <= INITIAL_LAYOUT_SAMPLES or not refresh
+                    or not bounded_cut.get("live_activation_residual")):
+                raise ValueError("Refreshed ranking requires a denser live activation sample and compensation")
+            options["prune.reconstruction_rank_samples"] = rank_samples
         limit_compensation = bounded_cut.get("limit_compensation", False)
         if type(limit_compensation) is not bool or limit_compensation and bounded_cut["method"] != "curvature":
             raise ValueError("Limiting compensation requires bounded curvature")
@@ -1029,6 +1037,7 @@ def ensure_training(
                 "prune.prefer_agreeing_panels": None,
                 "prune.maximize_agreeing_panels": None,
                 "prune.refresh_reconstruction": None,
+                "prune.reconstruction_rank_samples": None,
                 "prune.limit_compensation": None,
                 "prune.project_compensation": None,
                 "prune.localize_compensation": None,

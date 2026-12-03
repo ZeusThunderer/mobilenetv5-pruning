@@ -544,7 +544,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                   "risk_backfill_base_shortfall",
                   "activation_residual", "activation_energy",
                   "pos_selection_cap", "pos_minimum_energy_penalty", "pos_selection_energy_penalty", "selection_sec",
-                  "reconstruction_refresh_layers",
+                  "reconstruction_refresh_layers", "reconstruction_rank_samples",
                   "compensation_limited_rows", "compensation_reverted_rows", "compensation_projected_cost",
                   "compensation_unlimited_cost", "compensation_projected_rows", "compensation_local_blocks",
                   "compensation_local_survivors", "applied_step", "attenuation_digest")
@@ -584,6 +584,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
             expected_activation = live_activation or (i == 0 and bounded_cut.get("activation_residual", False))
             if row.get("activation_residual", False) != expected_activation:
                 raise ValueError("Bounded candidate did not preserve its activation ranking")
+            if row.get("reconstruction_rank_samples") != (bounded_cut.get("reconstruction_rank_samples") if i else None):
+                raise ValueError("Bounded candidate did not preserve the live reconstruction sample")
             if live_activation:
                 minimum, offer, cap = (row.get(key) for key in ("pos_carry_min_spend", "budget_pos", "pos_selection_cap"))
                 if (any(type(value) not in (int, float) or not 0 <= value < math.inf for value in (minimum, offer, cap))

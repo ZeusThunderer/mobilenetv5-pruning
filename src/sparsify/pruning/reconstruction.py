@@ -10,6 +10,7 @@ from .block_reconstruction import fit_block_survivors, fit_block_survivors_and_s
 BLOCK = 64
 BLOCK_METHODS = ("block", "curvature")
 INITIAL_LAYOUT_BATCHES = 8
+INITIAL_LAYOUT_SAMPLES = 256
 
 
 def block_gram(samples):
@@ -20,20 +21,31 @@ def block_gram(samples):
         return x.transpose(1, 2).bmm(x)
 
 
-def sample_inputs(module, data):
+def sample_inputs(module, data, *, samples=None):
     x = data[0].detach()
     if isinstance(module, torch.nn.Conv2d):
         n, _, h, w = x.shape
-        stride = max(1, n * h * w // 256)
-        p = torch.arange(0, n * h * w, stride, device=x.device)[:256]
+        p = sample_positions(n * h * w, x.device, samples)
         return x[p // (h * w), :, p // w % h, p % w]
     x = x.reshape(-1, x.shape[-1])
-    return x[::max(1, len(x) // 256)][:256]
+    if samples is None:
+        return x[::max(1, len(x) // INITIAL_LAYOUT_SAMPLES)][:INITIAL_LAYOUT_SAMPLES]
+    return x[sample_positions(len(x), x.device, samples)]
+
+
+def sample_positions(size, device, samples):
+    if samples is None:
+        stride = max(1, size // INITIAL_LAYOUT_SAMPLES)
+        return torch.arange(0, size, stride, device=device)[:INITIAL_LAYOUT_SAMPLES]
+    count = min(samples, size)
+    return (torch.arange(count, device=device) * size + size // 2) // count
 
 
 @torch.no_grad()
-def refresh_block_layout(model, layout, training_inputs, *, dtype=torch.bfloat16):
+def refresh_block_layout(model, layout, training_inputs, *, dtype=torch.bfloat16, samples=None):
     """Mix the frozen input moments with equally weighted observations from the current batch."""
+    if samples is not None and (type(samples) is not int or samples <= INITIAL_LAYOUT_SAMPLES):
+        raise ValueError("The refreshed ranking requires more samples than the frozen input panel")
     fresh = {}
     handles = []
     buffers = [(value, value.clone()) for value in model.buffers()]
@@ -41,7 +53,9 @@ def refresh_block_layout(model, layout, training_inputs, *, dtype=torch.bfloat16
 
     def capture(name):
         def hook(module, inputs):
-            fresh[name] = block_gram(sample_inputs(module, inputs))
+            observed = sample_inputs(module, inputs, samples=samples)
+            weight = INITIAL_LAYOUT_BATCHES * min(INITIAL_LAYOUT_SAMPLES, len(observed)) / len(observed)
+            fresh[name] = block_gram(observed), weight
         return hook
 
     try:
@@ -59,7 +73,7 @@ def refresh_block_layout(model, layout, training_inputs, *, dtype=torch.bfloat16
             value.copy_(saved)
     if fresh.keys() != layout.keys():
         raise ValueError("The current training batch did not cover the frozen reconstruction layers")
-    return {name: layout[name].add(gram, alpha=INITIAL_LAYOUT_BATCHES) for name, gram in fresh.items()}
+    return {name: layout[name].add(gram, alpha=weight) for name, (gram, weight) in fresh.items()}
 
 
 def channel_pairs(gram, width):

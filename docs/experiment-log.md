@@ -276,6 +276,50 @@ the exact cut, return, protection and holdout rules. CPU replay covers
 resume at masking and return. Live GPU timing and holdout quality still
 need verification.
 
+The compensated-return arm completed 31 cuts and 31 returns, including
+27 full cuts and 1,166,387 singleton corrections. It removed 5,615,582
+weights and returned 1,965,453 in 1,440 seconds through the last return.
+The audit verified each signed limit and the 3,650,129 net removals.
+Recovery stopped at 83.19% top-1 and 0.641194 CE. The saved checkpoint had
+119,675,266 actual Conv/Linear nonzeros (2.472436×) and every halted weight
+was zero. The absolute stop precluded a matched control.
+
+A sparse classifier refit used 8,000 labelled augmented training inputs
+per arm and the same regularization for both heads. On the independent
+4,000-example training panel, CE rose by 0.020287 in the candidate and
+0.019996 in the no-cut model. Top-1 fell in both arms. The screen rejected
+the refit and wrote no checkpoint.
+
+Whole-model recovery resumed from the earlier 3,609,269-cut checkpoint,
+whose last top-1 had been 83.68%. At LR 7.5e-6 with averaging every 250
+updates, its three fresh checks reached 83.50%, 83.71% and 83.70% at CE
+0.635362, 0.632241 and 0.630587. The complete candidate still had 119,716,126
+nonzeros, with every halted position zero. It qualified for the exact
+matched no-cut replay.
+
+At the same three steps, the no-cut replay reached 83.80%, 84.12%, and
+84.20% top-1 at CE 0.613566, 0.610755, and 0.609227. All three top-1
+deltas passed. The paired CE gaps were +0.021796, +0.021486, and +0.021360,
+above the +0.005 limit. The gap closed by 0.000436 over 500 updates,
+so the wide mask did not advance the accepted cursor and the planned
+continuation at the same learning rate was declined.
+[Matched holdouts](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_saved_wide_full_recovery_result.json)
+
+A train-only screen ranked 400,000 newly halted weights by agreement across
+two disjoint, class-balanced gradient panels. It initialized them opposite
+the fresh gradient with a bounded amplitude. On a separate 2,000-image
+training panel, the largest CE improvement was 0.004566 with a paired
+standard error of 0.002416, while top-1 fell 0.25 percentage points.
+The screen ended without writing a candidate checkpoint.
+[Repair screen](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_gradient_return_screen_result.json)
+
+The next live comparison uses the same verified opening and 31-cut dose.
+Live curvature ranking and survivor fitting share the same refreshed
+activation moments. The current batch contributes up to 1,024 uniformly
+spaced samples per layer at the original aggregate weight. It reuses the
+completed no-cut trace through the identical training schedule. The
+three absolute and paired checks and the 3,528,258 net floor still apply.
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero
