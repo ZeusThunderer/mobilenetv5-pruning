@@ -24,7 +24,11 @@ import torch
 from sparsify.data.loaders import train_loader
 from sparsify.data.memmap import MemmapImages, paths
 from sparsify.pruning import damage
-from sparsify.pruning.compensated_attenuation import OFFSETS, attenuation_offsets
+from sparsify.pruning.compensated_attenuation import (
+    OFFSETS,
+    attenuation_offsets,
+    recent_postmask_enabled,
+)
 from sparsify.pruning.exchange import FixedDensityExchange
 from sparsify.pruning.saved_mask_repair import apply_saved_repair, digest_file
 from sparsify.train import checkpoint
@@ -252,6 +256,7 @@ def main() -> None:
             not pack_path or cfg.prune.bounded_method != "curvature" or cfg.prune.every not in (132, 64, 40)):
         raise ValueError("Signed budget carry requires a supported bounded curvature cadence")
     repairs_recent = getattr(cfg.defrost, "repair_recent", False)
+    recent_postmask = recent_postmask_enabled(cfg)
     long_ramp = attenuation_offsets(cfg) != OFFSETS
     last_cut_offset = getattr(cfg.prune, "until_offset", None)
     panel_floor = getattr(cfg.prune, "live_panel_floor", None)
@@ -375,6 +380,8 @@ def main() -> None:
                     raise ValueError(f"Bounded training {section} schedule changed on resume")
         if previous_config.get("defrost", {}).get("repair_recent", False) != repairs_recent:
             raise ValueError("Recent-victim defrost changed on resume")
+        if previous_config.get("defrost", {}).get("recent_postmask_gradients", False) != recent_postmask:
+            raise ValueError("Post-mask gradient mode changed on resume")
         if previous_config.get("prune", {}).get("max_rms_wdw") != getattr(cfg.prune, "max_rms_wdw", None):
             raise ValueError("Pruning RMS wdw cap changed on resume")
         if previous_config.get("prune", {}).get("rms_backfill_cap") != getattr(cfg.prune, "rms_backfill_cap", None):

@@ -209,6 +209,31 @@ spreads each live cut over steps 0, 16, 32, and 48 of the existing 64-update
 window. The return is at step 57, with the same count, signed budget and
 stage 2 limit. Both holdout gates still govern acceptance.
 
+After 21 cuts and returns, the long-ramp trial had 2,409,352 provisional
+net removals. Its update-1,250 holdout reached 83.47% top-1 and 0.651045 CE.
+The live receipt confirms that each staged return used a mean over all 57
+updates since selection. In that mean, 48 updates preceded physical masking.
+
+After 25 cuts and returns, the branch reached the frozen count stop. At most
+3,513,905 net removals were still possible, 14,353 below the 3,528,258 floor.
+It had 0.11904034 unused signed allowance. Replaying only the observed
+windows at the existing 0.075 carried ceiling adds 56,494 projected net
+removals while preserving each cumulative `window × 0.05` limit. The replay
+uses the measured minimum cost of the same target and charges each window
+its full permitted spend. It establishes a reason to test the ceiling on
+the new training trajectory.
+
+A follow-up can rank recent returns using the nine updates after each live
+mask is written. It stores a sparse FP32 gradient snapshot at masking and
+subtracts the pre-mask contribution from the complete gradient window.
+The full window remains available for the next positive-WDW cut. The
+abrupt opening uses all 57 updates after masking. Restart checks cover
+checkpoints immediately before and at masking and return. The follow-up
+keeps the original 183,400-weight dose, return count, net floor, signed
+nominal and cumulative limits, and both holdout gates. If it qualifies, the controller retains
+that dose and net floor before evaluating a larger proposal on repeat
+evidence. The new ranking still needs a live quality comparison.
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero

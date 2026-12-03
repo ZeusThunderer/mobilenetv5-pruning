@@ -17,7 +17,7 @@ MASK = 188
 RETURN = 197
 
 
-def make_state(*, enabled=True, long_ramp=False):
+def make_state(*, enabled=True, long_ramp=False, postmask=False):
     model = torch.nn.Linear(8, 1, bias=False)
     weight = model.weight
     torch.nn.init.ones_(weight)
@@ -34,6 +34,8 @@ def make_state(*, enabled=True, long_ramp=False):
     if long_ramp:
         prune.compensated_attenuation_long_ramp = True
         defrost.offset, defrost.until_offset = 57, 185
+    if postmask:
+        defrost.recent_postmask_gradients = True
     cfg = SimpleNamespace(
         init=SimpleNamespace(ckpt="/verified/accepted/source"), prune=prune, defrost=defrost,
         train=SimpleNamespace(ckpt_every=0, keep_last=1), collector=SimpleNamespace(beta=0.),
@@ -66,12 +68,14 @@ def select_fixed_victims(state, _layout, _target, _risk, *, budget_window, **_):
                    "cut_target": 2, "budget_pos": 2.}
 
 
-def run_ticks(state, finish, path, rows):
+def run_ticks(state, finish, path, rows, *, gradient_fn=None):
     logger = SimpleNamespace(log=lambda step, kind, **stats: rows.append((step, kind, stats)))
     schedule = hooks.standard_hooks(state, logger, path, start=START)
     for step in range(state.step + 1, finish + 1):
         gradient = 1. if step <= SELECT else -1.
         state.model.weight.grad = torch.full_like(state.model.weight, gradient)
+        if gradient_fn is not None:
+            gradient_fn(state.model.weight.grad, step)
         state.collector.collect()
         state.optimizer.step()
         state.halt.apply()
@@ -186,6 +190,70 @@ def test_long_ramp_masks_only_at_48_and_returns_at_57_after_resume(tmp_path, mon
     (step, returned), = [(step, row) for step, kind, row in events if kind == "defrost" and step > SELECT]
     assert (step, returned["restored"], returned["recent_gradient_steps"]) == (SELECT + 57, 1, 57)
     assert live.halt.n_pruned() == resumed.halt.n_pruned() == 2
+
+
+def test_postmask_return_uses_only_nine_zero_updates_across_checkpoints(tmp_path, monkeypatch):
+    def gradient(grad, step):
+        if SELECT < step <= SELECT + 48:
+            grad[0, 4] = -.1
+        elif step > SELECT + 48:
+            grad[0, 2], grad[0, 4] = 1., -2.
+
+    monkeypatch.setattr(reconstruction, "select_edits", select_fixed_victims)
+    live = make_state(long_ramp=True, postmask=True)
+    restarted = make_state(long_ramp=True, postmask=True)
+    legacy = make_state(long_ramp=True)
+    for state in (live, restarted, legacy):
+        apply_opening(state)
+    cutoff = SELECT + 57
+    expected, actual = [], []
+    run_ticks(legacy, cutoff, tmp_path, [], gradient_fn=gradient)
+    run_ticks(live, SELECT, tmp_path, expected, gradient_fn=gradient)
+    original = live.model.weight[0, 4].item() / .75
+    run_ticks(live, cutoff, tmp_path, expected, gradient_fn=gradient)
+    for offset in (47, 48, 56, 57):
+        run_ticks(restarted, SELECT + offset, tmp_path, actual, gradient_fn=gradient)
+        saved = checkpoint.save(restarted, tmp_path / "postmask")
+        restored = make_state(long_ramp=True, postmask=True)
+        checkpoint.load(restored, saved)
+        assert torch.equal(restored.model.weight, restarted.model.weight)
+        assert torch.equal(restored.collector.grads[0], restarted.collector.grads[0])
+        assert restored.collector.steps == restarted.collector.steps
+        restarted = restored
+
+    returned = [(step, row) for step, kind, row in actual if kind == "defrost"]
+    assert returned == [(step, row) for step, kind, row in expected if kind == "defrost"]
+    assert [(step, row["recent_gradient_steps"], row["recent_postmask_gradient_steps"]) for step, row in returned] == [
+        (START + 57, 57, 57), (cutoff, 57, 9),
+    ]
+    assert restarted.defroster.history[-1]["recent_restarted"] == 1
+    assert restarted.defroster.history[-1]["recent_signed_benefit"] == pytest.approx(original, rel=1e-6)
+    assert restarted.halt.masks[0][0, [2, 4]].tolist() == [True, False]
+    assert legacy.halt.masks[0][0, [2, 4]].tolist() == [False, True]
+    assert restarted.halt.protect[0][0, 4] == 4
+    assert torch.equal(live.model.weight, restarted.model.weight)
+    assert torch.equal(legacy.collector.grads[0], restarted.collector.grads[0])
+    assert restarted.collector.steps == 57
+    assert restarted.defroster.pending_recent is None
+
+
+def test_postmask_resume_requires_the_prefix_at_the_final_pulse(tmp_path, monkeypatch):
+    monkeypatch.setattr(reconstruction, "select_edits", select_fixed_victims)
+    state = make_state(long_ramp=True, postmask=True)
+    apply_opening(state)
+    run_ticks(state, SELECT + 48, tmp_path, [])
+    saved = checkpoint.save(state, tmp_path)
+    with pytest.raises(ValueError, match="mode changed on resume"):
+        checkpoint.load(make_state(long_ramp=True), saved)
+    with pytest.raises(ValueError, match="branch.*pending post-mask"):
+        checkpoint.load(make_state(enabled=False), saved, branch=True)
+
+    defroster_path = saved / "defroster.pt"
+    payload = torch.load(defroster_path, weights_only=True)
+    del payload["recent_gradient_prefix"]
+    torch.save(payload, defroster_path)
+    with pytest.raises(ValueError, match="prefix does not match"):
+        checkpoint.load(make_state(long_ramp=True, postmask=True), saved)
 
 
 def test_long_and_short_checkpoints_cannot_cross_resume_before_the_first_cut(tmp_path):

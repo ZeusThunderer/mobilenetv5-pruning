@@ -20,6 +20,7 @@ from ..pruning.compensated_attenuation import (
     attenuation_offsets,
     attenuation_source,
     pending_reservation,
+    recent_postmask_enabled,
 )
 
 COMPONENTS = ("model", "optimizer", "scheduler", "collector", "halt", "pruner", "defroster", "exchange", "scaler", "recovery_average")
@@ -28,10 +29,36 @@ CHECKPOINT_CACHE_MIN_AVAILABLE_KIB = 6 * 2**20
 ATTENUATION_COMPONENT = "compensated_attenuation"
 ATTENUATION_SOURCE = "compensated_attenuation_source"
 ATTENUATION_OFFSETS = "compensated_attenuation_offsets"
+RECENT_POSTMASK = "recent_postmask_gradients"
 
 
 def _obj(state, name):
     return getattr(state, name, None)
+
+
+def _postmask_receipt(state, attenuation):
+    defroster = _obj(state, "defroster")
+    if defroster is None:
+        raise ValueError("Post-mask gradients require a recent defroster")
+    pending = defroster.pending_recent
+    if pending is not None and (not isinstance(pending, tuple) or len(pending) != 2 or type(pending[0]) is not int
+                                or not pending[0] <= state.step < pending[0] + state.cfg.defrost.offset):
+        raise ValueError("Invalid pending post-mask return step")
+    if attenuation is not None or pending is None:
+        if defroster.recent_gradient_prefix is not None:
+            raise ValueError("Post-mask gradient prefix requires a pending cut that has finished masking")
+    else:
+        cut_step = pending[0]
+        history = state.pruner.history
+        if not history or history[-1].get("step") != cut_step:
+            raise ValueError("Post-mask gradient prefix does not match the pruning history")
+        row = history[-1]
+        prefix_steps = attenuation_offsets(state.cfg)[-1] if "attenuation_digest" in row else 0
+        if row.get("applied_step", cut_step) != cut_step + prefix_steps:
+            raise ValueError("Post-mask gradient prefix does not match the masking schedule")
+        defroster.verify_recent_gradient_prefix(state.collector, cut_step, state.step,
+                                                expected_steps=prefix_steps)
+    return {"pending_cut_step": pending[0] if pending is not None else None}
 
 
 def enough_memory_for_parent_pages() -> bool:
@@ -55,6 +82,7 @@ def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, ca
         if attenuation.receipt["source"] != source:
             raise ValueError("Compensated attenuation checkpoint differs from its pending branch source")
         attenuation.verify_pending(state, reservation, for_checkpoint=True)
+    postmask = _postmask_receipt(state, attenuation) if recent_postmask_enabled(getattr(state, "cfg", None)) else None
     ck = Path(run_dir) / "ckpt"
     ck.mkdir(parents=True, exist_ok=True)
     name = f"step_{state.step:08d}" + (f"_{tag}" if tag else "")
@@ -75,6 +103,8 @@ def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, ca
                 drop_page_cache(file, sync=True)
     meta = {"step": state.step, "removed_since_defrost": state.removed_since_defrost, "tag": tag,
             "tracker": getattr(state, "tracker", None), "time": time.strftime("%Y-%m-%d %H:%M:%S")}
+    if postmask is not None:
+        meta[RECENT_POSTMASK] = postmask
     if source is not None:
         meta[ATTENUATION_SOURCE] = source
         if offsets != OFFSETS:
@@ -147,6 +177,14 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
     if adam_second_moments_only and not (branch and fresh_gradients):
         raise ValueError("Partial Adam state requires fresh-branch calibration")
     meta = json.loads((path / "meta.json").read_text())
+    postmask = recent_postmask_enabled(getattr(state, "cfg", None))
+    saved_postmask = meta.get(RECENT_POSTMASK)
+    if RECENT_POSTMASK in meta and (not isinstance(saved_postmask, dict) or "pending_cut_step" not in saved_postmask):
+        raise ValueError("Invalid post-mask gradient checkpoint receipt")
+    if branch and saved_postmask is not None and saved_postmask["pending_cut_step"] is not None:
+        raise ValueError("Cannot branch from a checkpoint with a pending post-mask return")
+    if not branch and postmask != (saved_postmask is not None):
+        raise ValueError("Post-mask gradient mode changed on resume")
     attenuation_file = path / f"{ATTENUATION_COMPONENT}.pt"
     has_marker = ATTENUATION_COMPONENT in meta
     has_payload = attenuation_file.exists()
@@ -222,4 +260,6 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
         state.compensated_attenuation = attenuation
     if hasattr(state, "cfg"):
         apply_hparams(state)
+    if postmask and not branch and _postmask_receipt(state, attenuation) != saved_postmask:
+        raise ValueError("Post-mask gradient checkpoint differs from its pending cut")
     print(f"{'branched' if branch else 'resumed'} from {path} at step {state.step}", flush=True)

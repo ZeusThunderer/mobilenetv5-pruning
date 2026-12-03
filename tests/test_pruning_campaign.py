@@ -352,6 +352,40 @@ def test_split_bounded_training_launches_with_the_exact_staggered_offsets(tmp_pa
                                bounded_cut={"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt"})
 
 
+def test_postmask_return_launch_freezes_the_long_ramp_and_resumes_legacy_runs(tmp_path, monkeypatch, runner):
+    from sparsify.train.recovery import RecoveryGate
+
+    source = tmp_path / "parent"
+    cut = {"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt",
+           "compensated_attenuation": True, "compensated_attenuation_long_ramp": True,
+           "limit_compensation": True, "project_compensation": True, "localize_compensation": True,
+           "repair_recent_defrost": True, "recent_postmask_gradients": True, "budget_carry": True,
+           "carry_ceiling": .075, "minimize_signed_spend": True, "signed_spend_margin": .004,
+           "activation_residual": True, "live_activation_residual": True}
+
+    def launch(script, flag, config, *args):
+        assert (script, flag, config) == ("scripts/train.py", "--config", "configs/prune_moving.yaml")
+        assert {"prune.compensated_attenuation_long_ramp=True", "defrost.recent_postmask_gradients=True",
+                "defrost.offset=57", "defrost.until_offset=1977", "train.collect_until_step=171977",
+                "prune.bounded_carry_ceiling=0.075", "prune.budget_pos=0.05"} <= set(args)
+        raise InterruptedError("verified post-mask schedule")
+
+    monkeypatch.setattr(runner, "run_script", launch)
+    with pytest.raises(InterruptedError, match="verified post-mask schedule"):
+        runner.ensure_training("postmask", source, None, 173750, 3750, gate=RecoveryGate(2750, .69, .835),
+                               moving_cadence=31, moving_budget=.05, adaptive_cut_target=183400, bounded_cut=cut)
+
+    import pruning_campaign
+
+    config = tmp_path / "config.json"
+    config.write_text('{"defrost": {}}')
+    pruning_campaign.validate_training_inputs(tmp_path, {"defrost.recent_postmask_gradients": False})
+    config.write_text('{"defrost": {"recent_postmask_gradients": false}}')
+    pruning_campaign.validate_training_inputs(tmp_path, {"defrost.recent_postmask_gradients": False})
+    with pytest.raises(pruning_campaign.TrainingInputsError, match="defrost.recent_postmask_gradients"):
+        pruning_campaign.validate_training_inputs(tmp_path, {"defrost.recent_postmask_gradients": True})
+
+
 @pytest.mark.parametrize(("cadence", "last_cut", "last_return", "average_switch", "temperature"),
                          [(31, 1920, 1953, 172000, .25), (35, 2176, 2209, 172250, None)])
 def test_moving_average_launch_preserves_the_full_cut_and_return_schedule(

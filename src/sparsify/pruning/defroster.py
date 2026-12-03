@@ -40,6 +40,7 @@ class Defroster:
     protect_ticks: int = 4      # restored weights can't be pruned again for this many prune ticks
     history: list = field(default_factory=list)
     pending_recent: tuple[int, RecentVictims] | None = field(default=None, repr=False)
+    recent_gradient_prefix: tuple[int, int, dict[int, torch.Tensor]] | None = field(default=None, repr=False)
 
     def _last_recent_cut(self):
         return next((row["recent_cut_step"] for row in reversed(self.history) if "recent_cut_step" in row), -1)
@@ -51,6 +52,37 @@ class Defroster:
         copied = {slot: (indices.detach().clone(), values.detach().to(dtype=torch.float32, copy=True))
                   for slot, indices, values in _victim_items(victims)}
         self.pending_recent = cut_step, copied
+
+    @torch.no_grad()
+    def capture_recent_gradient_prefix(self, collector, cut_step: int, mask_step: int) -> None:
+        """Snapshot only the pending victims' means at the last update before masking."""
+        steps = mask_step - cut_step
+        if (self.pending_recent is None or self.pending_recent[0] != cut_step
+                or self.recent_gradient_prefix is not None or steps < 0 or steps != collector.steps
+                or collector.beta != 0.):
+            raise ValueError("Post-mask gradient prefix requires the pending cut and its full unweighted prefix")
+        observed = {}
+        if steps:
+            for slot, indices, _ in _victim_items(self.pending_recent[1]):
+                grad = _matrix(collector.grads[slot])
+                ids = indices.to(grad.device)
+                observed[slot] = grad[ids // grad.shape[1], ids % grad.shape[1]]
+        self.recent_gradient_prefix = cut_step, steps, observed
+
+    def verify_recent_gradient_prefix(self, collector, cut_step, step, *, expected_steps=None):
+        prefix = self.recent_gradient_prefix
+        if (not isinstance(prefix, tuple) or len(prefix) != 3 or type(prefix[0]) is not int or prefix[0] != cut_step
+                or type(prefix[1]) is not int or not 0 <= prefix[1] <= collector.steps
+                or collector.beta != 0. or collector.steps != step - cut_step
+                or expected_steps is not None and prefix[1] != expected_steps):
+            raise ValueError("Post-mask gradient prefix does not match the pending cut and collector window")
+        _, steps, observed = prefix
+        victims = self.pending_recent[1]
+        if (not isinstance(observed, dict) or observed.keys() != (victims.keys() if steps else set())
+                or any(not isinstance(grad, torch.Tensor) or grad.dtype != torch.float32
+                       or grad.shape != victims[slot][0].shape for slot, grad in observed.items())):
+            raise ValueError("Post-mask gradient prefix does not match the pending victim tensors")
+        return steps, observed
 
     @torch.no_grad()
     def gain_fns(self, halt: HaltWeights, collector: GradientsCollector, optimizer: torch.optim.Optimizer):
@@ -72,10 +104,12 @@ class Defroster:
 
     @torch.no_grad()
     def __call__(self, halt: HaltWeights, collector: GradientsCollector, optimizer: torch.optim.Optimizer,
-                 n_removed: int, step: int | None = None, *, recent_cut_step: int | None = None) -> dict:
+                 n_removed: int, step: int | None = None, *, recent_cut_step: int | None = None,
+                 recent_postmask_gradients: bool = False) -> dict:
         n_target = round(self.ratio * n_removed)
         if recent_cut_step is not None:
-            return self._defrost_recent(halt, collector, optimizer, n_removed, max(0, n_target), step, recent_cut_step)
+            return self._defrost_recent(halt, collector, optimizer, n_removed, max(0, n_target), step,
+                                        recent_cut_step, recent_postmask_gradients)
         if n_target <= 0:
             return {"step": step, "restored": 0}
         gains = self.gain_fns(halt, collector, optimizer)
@@ -85,7 +119,7 @@ class Defroster:
         self.history.append(stats)
         return stats
 
-    def _defrost_recent(self, halt, collector, optimizer, n_removed, target, step, cut_step):
+    def _defrost_recent(self, halt, collector, optimizer, n_removed, target, step, cut_step, postmask):
         pending = self.pending_recent
         if (type(cut_step) is not int or type(step) is not int or step <= cut_step
                 or not isinstance(pending, tuple) or len(pending) != 2 or type(pending[0]) is not int
@@ -96,6 +130,10 @@ class Defroster:
         victims = sorted(_victim_items(pending[1]))
         if sum(indices.numel() for _, indices, _ in victims) != n_removed:
             raise ValueError("Recent victim count differs from weights removed since the previous defrost")
+        prefix_steps, prefix = self.verify_recent_gradient_prefix(collector, cut_step, step) if postmask else (0, {})
+        postmask_steps = collector.steps - prefix_steps
+        if postmask_steps < 1:
+            raise ValueError("Recent defrost requires training gradients after masking")
 
         candidates = []
         for slot, indices, values in victims:
@@ -116,7 +154,12 @@ class Defroster:
                 raise ValueError("Recent defrost victims must still be halted at zero")
 
             restart = (originals * .5).to(param.dtype)
-            benefit = -restart.double() * _matrix(grad)[row, col]
+            gradient = _matrix(grad)[row, col]
+            if prefix_steps:
+                # Subtract the live part of the unweighted mean without touching the full collector.
+                gradient.mul_(collector.steps).add_(prefix[slot].to(gradient.device), alpha=-prefix_steps)
+                gradient.div_(postmask_steps)
+            benefit = -restart.double() * gradient
             helpful = torch.isfinite(benefit) & (benefit > 0)
             candidates.append((slot, row[helpful], col[helpful], restart[helpful], benefit[helpful]))
 
@@ -149,8 +192,11 @@ class Defroster:
                  "recent_cut_step": cut_step, "recent_gradient_steps": collector.steps,
                  "recent_restarted": restarted, "recent_signed_benefit": benefit,
                  "recent_benefit_prefixes": prefixes}
+        if postmask:
+            stats["recent_postmask_gradient_steps"] = postmask_steps
         self.history.append(stats)
         self.pending_recent = None
+        self.recent_gradient_prefix = None
         return stats
 
     @staticmethod
@@ -186,6 +232,8 @@ class Defroster:
         result = {"ratio": self.ratio, "protect_ticks": self.protect_ticks, "history": self.history}
         if self.pending_recent is not None:
             result["pending_recent"] = self.pending_recent
+        if self.recent_gradient_prefix is not None:
+            result["recent_gradient_prefix"] = self.recent_gradient_prefix
         return result
 
     def load_state_dict(self, d: dict) -> None:
@@ -193,3 +241,4 @@ class Defroster:
             if key in d:
                 setattr(self, key, d[key])
         self.pending_recent = d.get("pending_recent")
+        self.recent_gradient_prefix = d.get("recent_gradient_prefix")

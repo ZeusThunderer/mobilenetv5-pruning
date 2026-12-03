@@ -31,6 +31,17 @@ def attenuation_offsets(cfg):
     return LONG_OFFSETS
 
 
+def recent_postmask_enabled(cfg):
+    enabled = getattr(getattr(cfg, "defrost", None), "recent_postmask_gradients", False)
+    if type(enabled) is not bool:
+        raise ValueError("defrost.recent_postmask_gradients must be boolean")
+    if enabled and (attenuation_offsets(cfg) != LONG_OFFSETS
+                    or not getattr(cfg.prune, "fresh_window", False)
+                    or getattr(getattr(cfg, "collector", None), "beta", None) != 0.):
+        raise ValueError("Post-mask recent gradients require long compensated attenuation and fresh unweighted windows")
+    return enabled
+
+
 def attenuation_enabled(state):
     prune = getattr(getattr(state, "cfg", None), "prune", None)
     enabled = getattr(prune, "compensated_attenuation", False)

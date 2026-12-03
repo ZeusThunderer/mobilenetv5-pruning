@@ -324,7 +324,8 @@ def validate_training_inputs(run: Path, inputs: dict) -> None:
         raise TrainingInputsError(f"Training inputs are unavailable at {path}") from exc
     for key, expected in inputs.items():
         scope, _, field = key.partition(".")
-        default = False if key in {"optim.clip_grad_before_collect", "prune.live_panel_consensus"} else None
+        default = False if key in {"optim.clip_grad_before_collect", "prune.live_panel_consensus",
+                                   "defrost.recent_postmask_gradients"} else None
         actual = config.get(scope, {}).get(field, default) if field else config.get(scope)
         if key in {"init.ckpt", "init.selection"} and actual and expected:
             actual, expected = Path(actual).resolve(), Path(expected).resolve()
@@ -916,6 +917,11 @@ def ensure_training(
             raise ValueError("Recent-victim defrost requires bounded curvature")
         if repair_recent_defrost:
             options["defrost.repair_recent"] = True
+        postmask = bounded_cut.get("recent_postmask_gradients", False)
+        if type(postmask) is not bool or postmask and not (long_ramp and repair_recent_defrost):
+            raise ValueError("Post-mask return gradients require recent-victim defrost and the long ramp")
+        if postmask:
+            options["defrost.recent_postmask_gradients"] = True
         digest = None if local_calibration else bounded_cut["sha256"]
         options.update({"prune.bounded_pack": bounded_cut["pack"], "prune.bounded_digest": digest,
                         "prune.bounded_method": bounded_cut["method"], "prune.bounded_risk_cap": bounded_cut["risk_cap"],
@@ -1030,6 +1036,7 @@ def ensure_training(
                 "prune.live_panel_consensus_energy_cap": None,
                 "prune.live_stage2_cut_fraction": None,
                 "defrost.repair_recent": None,
+                "defrost.recent_postmask_gradients": False,
                 "optim.clip_grad_before_collect": False,
                 **options,
             },

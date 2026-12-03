@@ -49,6 +49,8 @@ from pruning_deadline import (
     recent_defrost_matches,
     rollout_progress,
     row_cut_limits_match,
+    verified_attenuated_cuts,
+    verified_stage2_allocation,
 )
 from pruning_pilot import complete_checkpoint, holdout, recovered
 from pruning_profile_study import matched_window
@@ -298,6 +300,9 @@ CONTINUOUS_STAGE_BALANCED_PHASE = "bounded_stage_balanced_continuous_recovery_cu
 LONG_RAMP_STAGE_BALANCED_PLAN = "bounded_stage_balanced_long_ramp.json"
 LONG_RAMP_STAGE_BALANCED_RESULT = "bounded_stage_balanced_long_ramp_result.json"
 LONG_RAMP_STAGE_BALANCED_PHASE = "bounded_stage_balanced_long_ramp_curvature"
+POSTMASK_RETURN_PLAN = "bounded_stage_balanced_postmask_return.json"
+POSTMASK_RETURN_RESULT = "bounded_stage_balanced_postmask_return_result.json"
+POSTMASK_RETURN_PHASE = "bounded_stage_balanced_postmask_return_curvature"
 INTEGRATED_FEATURE_EXTENSION = "bounded_integrated_feature_extension.json"
 INTEGRATED_FEATURE_EXTENSION_RESULT = "bounded_integrated_feature_extension_result.json"
 WIDER_FEATURE_TAIL_PLAN = "bounded_wider_feature_tail.json"
@@ -6943,8 +6948,10 @@ def qualified_integrated_feature_history(root, state):
               "energy_consensus_feature": (ENERGY_BOUNDED_CONSENSUS_PHASE, ENERGY_BOUNDED_CONSENSUS_PLAN),
               "stage_balanced_feature": (STAGE_BALANCED_FEATURE_PHASE, STAGE_BALANCED_FEATURE_PLAN),
               "continuous_stage_balanced_recovery": (CONTINUOUS_STAGE_BALANCED_PHASE, CONTINUOUS_STAGE_BALANCED_PLAN),
-              "long_ramp_stage_balanced": (LONG_RAMP_STAGE_BALANCED_PHASE, LONG_RAMP_STAGE_BALANCED_PLAN)}
-    for label in ("integrated_feature_capacity", "continuous_stage_balanced_recovery", "long_ramp_stage_balanced", "stage_balanced_feature",
+              "long_ramp_stage_balanced": (LONG_RAMP_STAGE_BALANCED_PHASE, LONG_RAMP_STAGE_BALANCED_PLAN),
+              "postmask_return": (POSTMASK_RETURN_PHASE, POSTMASK_RETURN_PLAN)}
+    for label in ("integrated_feature_capacity", "postmask_return", "continuous_stage_balanced_recovery",
+                  "long_ramp_stage_balanced", "stage_balanced_feature",
                   "reanchored_feature", "attenuated_feature",
                   "energy_consensus_feature", "live_consensus_feature", "integrated_feature_extension",
                   "integrated_feature_recovery", "post_stop_split"):
@@ -6986,7 +6993,7 @@ def repeated_feature_capacity(root, state, qualified):
     earlier = qualified_integrated_feature_history(root, previous)
     keys = ("dose", "cut_cadence", "defrost_ratio", "last_blocks", "averaged_recovery_lr", "curvature",
             "compensated_attenuation", "live_panel_consensus", "live_panel_consensus_energy_cap", "live_stage2_cut_fraction",
-            "continuous_stage_balanced_recovery", "compensated_attenuation_long_ramp")
+            "continuous_stage_balanced_recovery", "compensated_attenuation_long_ramp", "recent_postmask_gradients", "carry_ceiling")
     if earlier is None or any(earlier.get(key) != qualified.get(key) for key in keys):
         return None
     dose, cadence, ratio = qualified["dose"], qualified["cut_cadence"], qualified["defrost_ratio"]
@@ -7000,7 +7007,8 @@ def repeated_feature_capacity(root, state, qualified):
         projections = []
         for measured in bounds:
             if advance == 7:
-                counts = carried_wider_count_floors(measured, qualified["curvature"], opening, target, cadence, ceiling=.05)
+                counts = carried_wider_count_floors(measured, qualified["curvature"], opening, target, cadence,
+                                                   ceiling=qualified.get("carry_ceiling", .05))
             else:
                 counts = measured.get("larger_count_floors", ()) if measured.get("observed_larger_target") == target else ()
             if len(counts) != cadence or counts[0] != opening or not all(type(count) is int and 0 < count <= target for count in counts):
@@ -7037,6 +7045,8 @@ def integrated_feature_capacity_plan(root, work, state, settings, deadline, *, n
         incumbent, wider, projected = growth
         if wider in rejected_feature_capacity_targets(root, state, incumbent, ratio):
             growth = None
+    if growth is None and qualified.get("recent_postmask_gradients"):
+        return None
     if growth is None and "incumbent_dose" in qualified:
         incumbent = qualified["incumbent_dose"]
         wider = qualified["dose"]["target"]
@@ -7065,7 +7075,8 @@ def integrated_feature_capacity_plan(root, work, state, settings, deadline, *, n
         "opening_floor": opening, "minimum_net": minimum, "minimum_rate": .75 * needed * 3600 / (deadline - now),
         "frozen_pack": None, "calibration_seconds": 0., "late_feature_final_check": True,
         **{key: qualified[key] for key in ("compensated_attenuation", "live_panel_consensus", "live_panel_consensus_energy_cap",
-                                           "live_stage2_cut_fraction", "continuous_stage_balanced_recovery", "compensated_attenuation_long_ramp")
+                                           "live_stage2_cut_fraction", "continuous_stage_balanced_recovery",
+                                           "compensated_attenuation_long_ramp", "recent_postmask_gradients", "carry_ceiling")
            if qualified.get(key)},
     }
 
@@ -7107,7 +7118,9 @@ def integrated_feature_plan(root, work, state, settings, deadline, *, now=None, 
             return None
         dose = qualified.get("incumbent_dose", qualified["dose"])
         capacity = work / INTEGRATED_FEATURE_CAPACITY_PLAN
-        retained = False
+        retained = bool(qualified.get("recent_postmask_gradients"))
+        if retained:
+            dose = qualified["dose"]
         if capacity.is_file():
             latest = read(capacity)
             if latest["source"] == source and latest["dose"]["target"] > qualified["dose"]["target"]:
@@ -7118,12 +7131,15 @@ def integrated_feature_plan(root, work, state, settings, deadline, *, now=None, 
             return None
         minimum_rate = saved["minimum_rate"] if saved else .75 * needed * 3600 / (deadline - now)
         minimum = math.ceil(.96 * state["net_removed"]) if retained else math.ceil(.98 * nominal)
+        if qualified.get("recent_postmask_gradients"):
+            minimum = max(minimum, qualified["minimum_net"])
         return {key: qualified[key] for key in ("cut_cadence", "defrost_ratio", "last_blocks", "averaged_recovery_lr",
                                                 "reference_train_images_per_second", "curvature")} | {
             "source": source, "dose": dose, "minimum_net": minimum, "minimum_rate": minimum_rate,
             "frozen_pack": None, "calibration_seconds": 0., "late_feature_final_check": True,
             **{key: qualified[key] for key in ("compensated_attenuation", "live_panel_consensus", "live_panel_consensus_energy_cap",
-                                               "live_stage2_cut_fraction", "continuous_stage_balanced_recovery", "compensated_attenuation_long_ramp")
+                                               "live_stage2_cut_fraction", "continuous_stage_balanced_recovery",
+                                               "compensated_attenuation_long_ramp", "recent_postmask_gradients", "carry_ceiling")
                if qualified.get(key)},
             **({"retained_qualified_dose": True} if retained else {}),
         }
@@ -7478,6 +7494,119 @@ def long_ramp_stage_balanced_plan(root, work, state, setting, deadline, *, now=N
     }
 
 
+def carried_postmask_count_gain(cuts, target, ratio, *, nominal, margin, multiplier):
+    """Replay the same observed count prefixes while charging their full allowed spend."""
+    spent = [cuts[0]["pos_sum"]]
+    gain = 0
+    for slot, cut in enumerate(cuts[1:], 2):
+        minimum = cut.get("pos_min_target_spend")
+        if type(minimum) not in (int, float) or not 0 < minimum < math.inf:
+            return 0
+        offer = budget_with_carry(nominal, slot, math.fsum(spent), minimum,
+                                  multiplier=multiplier, signed_spend_margin=margin, ceiling=.075)
+        if offer >= minimum:
+            count = target
+        elif offer + 1e-14 >= cut["budget_pos"]:
+            count = cut["pos_n"]
+        else:
+            return 0
+        gain += count - round(ratio * count) - (cut["pos_n"] - round(ratio * cut["pos_n"]))
+        spent.append(offer)
+    return gain
+
+
+def postmask_shortfall_credit(run, original):
+    """Admit the existing carried ceiling when a measured prefix can explain the count miss."""
+    from sparsify.pruning.compensated_attenuation import LONG_RETURN_OFFSET
+
+    events = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes())]
+    stops = [row for row in events if row["kind"] == "bounded_net_shortfall"]
+    if len(stops) != 1 or any(row["kind"] == "safety_stop" for row in events):
+        return None
+    stop, = stops
+    target, nominal, risk = (original["dose"][key] for key in ("target", "budget", "risk_cap"))
+    cadence, ratio, anchor = (original[key] for key in ("cut_cadence", "defrost_ratio", "anchor_step"))
+    margin, multiplier = (original["curvature"][key] for key in ("signed_spend_margin", "carry_multiplier"))
+    cuts = verified_attenuated_cuts(events, [row for row in events if row["kind"] == "prune"], anchor,
+                                    long_ramp=True)
+    returns = [row for row in events if row["kind"] == "defrost"]
+    if (nominal != .05 or not 2 <= len(cuts) < cadence or len(cuts) != len(returns)
+            or [row["step"] for row in cuts] != [anchor + 64 * offset for offset in range(len(cuts))]
+            or not recent_defrost_matches(returns, cuts, ratio, LONG_RETURN_OFFSET)
+            or not carried_cuts_fit_budget(cuts, nominal, target, risk, carry_multiplier=multiplier, signed_spend_margin=margin)):
+        return None
+    verified_stage2_allocation(events, cuts, anchor, target, original["live_stage2_cut_fraction"])
+    saved = complete_checkpoint(run, stop["step"])
+    checkpoint = read(saved / "meta.json")
+    reserved_step = anchor + 64 * len(cuts)
+    prior_steps = {row["step"] for row in cuts}
+    pending = [row for row in events if row["kind"] in ("prune_staged", "prune_attenuation")
+               and row["selection_step"] not in prior_steps]
+    if len(pending) != 2 or stop["step"] != reserved_step:
+        return None
+    reservation, pulse = pending
+    digest, count = (reservation.get(key) for key in ("attenuation_digest", "planned_count"))
+    if (reservation["kind"] != "prune_staged" or pulse["kind"] != "prune_attenuation"
+            or reservation["step"] != reserved_step or pulse["step"] != reserved_step
+            or reservation["selection_step"] != reserved_step or pulse["selection_step"] != reserved_step
+            or pulse["fraction"] != .25 or pulse["attenuation_digest"] != digest or not isinstance(digest, str)
+            or type(count) is not int or not 0 < count <= target
+            or not (saved / "compensated_attenuation.pt").is_file()
+            or checkpoint.get("compensated_attenuation") != {"source": original["anchor_checkpoint"],
+                                                             "selection_step": reserved_step, "digest": digest}):
+        return None
+    retained = sum(cut["pos_n"] - row["restored"] for cut, row in zip(cuts, returns, strict=True))
+    maximum = retained + count - round(ratio * count) + (cadence - len(cuts) - 1) * (target - round(ratio * target))
+    if (stop["minimum_net"], stop["maximum_net"]) != (original["minimum_net"], maximum) or maximum >= original["minimum_net"]:
+        return None
+    gain = carried_postmask_count_gain(cuts, target, ratio, nominal=nominal, margin=margin, multiplier=multiplier)
+    if maximum + gain < original["minimum_net"]:
+        return None
+    return {"carry_ceiling": .075, "count_replay": {"observed_cuts": len(cuts), "maximum_prior_net": maximum,
+                                                   "replayed_net_gain": gain, "terminal_reserved_count": count,
+                                                   "checkpoint": str(saved.resolve())}}
+
+
+def postmask_return_plan(root, work, state, deadline, *, now=None):
+    """Change the return signal after the wider comparison fails."""
+    from sparsify.pruning.compensated_attenuation import LONG_RETURN_OFFSET
+
+    now = time.time() if now is None else now
+    path = work / POSTMASK_RETURN_PLAN
+    files = work / LONG_RAMP_STAGE_BALANCED_PLAN, work / LONG_RAMP_STAGE_BALANCED_RESULT
+    if (deadline is None or deadline - now < CHECKPOINT_GRACE_SECONDS + (25 if path.is_file() else ATTENUATED_FEATURE_SECONDS)
+            or any((work / name).is_file() for name in ("accepted.json", POSTMASK_RETURN_RESULT))
+            or not all(item.is_file() for item in files)):
+        return None
+    original, miss = (read(item) for item in files)
+    run = root / f"fast_c{state['cycle'] + 1:03d}_deadline_{LONG_RAMP_STAGE_BALANCED_PHASE}"
+    if (original["source"] != state["checkpoint"] or miss["source"] != state["checkpoint"]
+            or original.get("compensated_attenuation_long_ramp") is not True):
+        return None
+    next_plan = {key: value for key, value in original.items() if key not in ("clock", "wall_start")}
+    next_plan["recent_postmask_gradients"] = True
+    if miss["reason"] in ("Bounded cut cannot reach its frozen net minimum", f"Bounded cut cannot reach its frozen net minimum at {run}"):
+        credit = postmask_shortfall_credit(run, original)
+        return next_plan | credit if credit is not None else None
+    arm_path = work / LONG_RAMP_STAGE_BALANCED_PHASE / "arm.json"
+    if (miss["reason"] not in ("Integrated feature recovery missed its removal or absolute holdout gate",
+                               "Integrated feature recovery missed matched holdout") or not arm_path.is_file()):
+        return None
+    arm = read(arm_path)
+    if arm.get("run") != run.name or arm.get("source") != original["anchor_checkpoint"]:
+        return None
+    cuts, returns = arm["cuts"], arm.get("defrosts", [])
+    cadence, ratio = original["cut_cadence"], original["defrost_ratio"]
+    if (not retains_cut_dose(cuts, original["dose"]["target"], cadence, .95) or len(returns) != cadence
+            or not recent_defrost_matches(returns, cuts, ratio, LONG_RETURN_OFFSET)
+            or sum(cut["pos_n"] - row["restored"] for cut, row in zip(cuts, returns, strict=True)) < original["minimum_net"]):
+        return None
+    endpoint = arm["checkpoint"] or (arm.get("recovery") or {}).get("checkpoint")
+    if not endpoint or str(complete_checkpoint(run, arm["step"]).resolve()) != endpoint:
+        return None
+    return next_plan
+
+
 def run_integrated_feature_comparison(root, work, state, settings, compute, cycle_clock, request):
     capacity = "opening_floor" in request
     reanchored = "anchor_checkpoint" in request
@@ -7487,9 +7616,14 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
     stage2_fraction = request.get("live_stage2_cut_fraction")
     continuous = request.get("continuous_stage_balanced_recovery", False)
     long_ramp = request.get("compensated_attenuation_long_ramp", False)
+    postmask = request.get("recent_postmask_gradients", False)
     origin = state
     if reanchored:
-        if long_ramp:
+        if postmask:
+            plan = work / POSTMASK_RETURN_PLAN
+            result = work / POSTMASK_RETURN_RESULT
+            phase_name = POSTMASK_RETURN_PHASE
+        elif long_ramp:
             plan = work / LONG_RAMP_STAGE_BALANCED_PLAN
             result = work / LONG_RAMP_STAGE_BALANCED_RESULT
             phase_name = LONG_RAMP_STAGE_BALANCED_PHASE
@@ -7593,6 +7727,10 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
             cut["compensated_attenuation"] = True
         if long_ramp:
             cut["compensated_attenuation_long_ramp"] = True
+        if postmask:
+            cut["recent_postmask_gradients"] = True
+        if "carry_ceiling" in request:
+            cut["carry_ceiling"] = request["carry_ceiling"]
         if live_consensus:
             cut["live_panel_consensus"] = True
         if energy_cap is not None:
@@ -7632,6 +7770,7 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
     if reanchored:
         receipt = {CONTINUOUS_STAGE_BALANCED_PHASE: "continuous_stage_balanced_recovery",
                    LONG_RAMP_STAGE_BALANCED_PHASE: "long_ramp_stage_balanced",
+                   POSTMASK_RETURN_PHASE: "postmask_return",
                    STAGE_BALANCED_FEATURE_PHASE: "stage_balanced_feature", ENERGY_BOUNDED_CONSENSUS_PHASE: "energy_consensus_feature",
                    LIVE_CONSENSUS_FEATURE_PHASE: "live_consensus_feature",
                    ATTENUATED_FEATURE_PHASE: "attenuated_feature", REANCHORED_FEATURE_PHASE: "reanchored_feature"}[phase_name]
@@ -8868,6 +9007,11 @@ def run_cycle(root, work, state, settings, compute):
     long_ramp = long_ramp_stage_balanced_plan(root, work, state, settings, compute.deadline)
     if long_ramp is not None:
         recovered_stage = run_integrated_feature_comparison(root, work, state, settings, compute, clock, long_ramp)
+        if recovered_stage is not None:
+            return recovered_stage
+    postmask = postmask_return_plan(root, work, state, compute.deadline)
+    if postmask is not None:
+        recovered_stage = run_integrated_feature_comparison(root, work, state, settings, compute, clock, postmask)
         if recovered_stage is not None:
             return recovered_stage
     capacity = integrated_feature_capacity_plan(root, work, state, settings, compute.deadline)

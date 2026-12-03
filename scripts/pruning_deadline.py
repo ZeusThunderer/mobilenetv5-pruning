@@ -255,14 +255,17 @@ def carried_cuts_fit_budget(cuts, budget, target, risk_cap, *, carry_multiplier=
     return True
 
 
-def recent_defrost_matches(returns, cuts, ratio, return_offset):
+def recent_defrost_matches(returns, cuts, ratio, return_offset, *, postmask=False):
     if len(returns) > len(cuts):
         return False
     for row, cut in zip(returns, cuts[:len(returns)], strict=True):
         restored, recent, benefit = (row.get(key) for key in ("restored", "recent_restarted", "recent_signed_benefit"))
         target = round(cut["pos_n"] * ratio)
+        postmask_steps = row.get("recent_postmask_gradient_steps")
+        expected = return_offset + cut["step"] - cut.get("applied_step", cut["step"]) if postmask else None
         if (row.get("recent_cut_step") != cut["step"] or row.get("target") != target
                 or row.get("recent_gradient_steps") != return_offset
+                or postmask_steps != expected or postmask and (type(postmask_steps) is not int or postmask_steps <= 0)
                 or type(restored) is not int or restored != target or type(recent) is not int or not 0 <= recent <= restored
                 or type(benefit) not in (int, float) or not math.isfinite(benefit) or benefit < 0
                 or (recent == 0) != (benefit == 0)):
@@ -641,7 +644,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                 variant = "lower defrost" if lower_defrost else "signed budget carry" if carry else "split cadence"
                 raise ValueError(f"Bounded candidate did not exercise the frozen {variant}")
             if repair_recent:
-                if (not recent_defrost_matches(returns, cuts, defrost_ratio, return_offset)
+                if (not recent_defrost_matches(returns, cuts, defrost_ratio, return_offset,
+                                               postmask=bounded_cut.get("recent_postmask_gradients", False))
                         or passed and not any(row["recent_restarted"] > 0 for row in returns)):
                     raise ValueError("Bounded candidate did not exercise the frozen recent-victim returns")
                 result["defrosts"] = returns

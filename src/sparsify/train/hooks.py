@@ -12,6 +12,7 @@ from ..pruning.compensated_attenuation import (
     attenuation_offsets,
     attenuation_source,
     pending_reservation,
+    recent_postmask_enabled,
 )
 from . import checkpoint
 from .evaluate import autotune_headroom, evaluate
@@ -26,11 +27,13 @@ class BoundedNetShortfall(RuntimeError):
     """The remaining scheduled cuts cannot reach the branch's net removal floor."""
 
 
-def stage_bounded_defrost(state, edits):
+def stage_bounded_defrost(state, edits, *, attenuated=False):
     if getattr(getattr(state.cfg, "defrost", None), "repair_recent", False):
         victims = {i: (edits[item.name]["index"], edits[item.name]["value"])
                    for i, item in enumerate(state.prunables) if item.name in edits}
         state.defroster.stage_recent_victims(state.step, victims)
+        if not attenuated and recent_postmask_enabled(state.cfg):
+            state.defroster.capture_recent_gradient_prefix(state.collector, state.step, state.step)
 
 
 def check_panel_consensus(state, logger, stats, *, screen, energy_cap=None):
@@ -225,7 +228,7 @@ def prune_hook(logger, *, start=0, attenuation=False):
                 apply_edits(state, layout, edits, st, method, budget_limit=budget_limit,
                             limit_compensation=limit_compensation, project_compensation=project_compensation,
                             localize_compensation=localize_compensation, **backfill)
-            stage_bounded_defrost(state, edits)
+            stage_bounded_defrost(state, edits, attenuated=stage is not None)
             st.update(step=state.step, method=method)
             if stage is None:
                 state.pruner.history.append(dict(st))
@@ -275,6 +278,8 @@ def compensated_attenuation_hook(logger):
         logger.log(state.step, "prune_attenuation", selection_step=event["selection_step"],
                    attenuation_digest=stage.digest, fraction=fraction, sec=time.monotonic() - start)
         if fraction == 1.:
+            if recent_postmask_enabled(state.cfg):
+                state.defroster.capture_recent_gradient_prefix(state.collector, event["selection_step"], state.step)
             state.removed_since_defrost += event["n"]
             reservation["applied_step"] = state.step
             state.compensated_attenuation = None
@@ -283,11 +288,12 @@ def compensated_attenuation_hook(logger):
     return fn
 
 
-def defrost_hook(logger, *, recent_offset=None):
+def defrost_hook(logger, *, recent_offset=None, postmask=False):
     def fn(state):
         if getattr(state, "compensated_attenuation", None) is not None:
             raise ValueError("Defrost would interrupt pending compensated attenuation")
-        recent = {"recent_cut_step": state.step - recent_offset} if recent_offset is not None else {}
+        recent = ({"recent_cut_step": state.step - recent_offset, "recent_postmask_gradients": postmask}
+                  if recent_offset is not None else {})
         st = state.defroster(state.halt, state.collector, state.optimizer, state.removed_since_defrost,
                              step=state.step, **recent)
         state.removed_since_defrost = 0
@@ -492,6 +498,7 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
     prune = defrost = None
     attenuation = attenuation_enabled(state)
     offsets = attenuation_offsets(c)
+    postmask = recent_postmask_enabled(c)
     if attenuation:
         p = c.prune
         if (state.pruner is None or state.collector is None or getattr(p, "bounded_method", None) != "curvature"
@@ -527,7 +534,7 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
     if state.defroster is not None:
         defrost_until = getattr(c.defrost, "until_offset", None)
         recent_offset = c.defrost.offset if getattr(c.defrost, "repair_recent", False) else None
-        return_victims = defrost_hook(logger, recent_offset=recent_offset)
+        return_victims = defrost_hook(logger, recent_offset=recent_offset, postmask=postmask)
         if defrost_until is None:
             defrost = Hook(c.defrost.every, return_victims, c.defrost.offset, "defrost")
         else:

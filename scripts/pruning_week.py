@@ -303,6 +303,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         plain_ce_reference_evidence,
         plain_ce_trial_plan,
         post_stop_split_plan,
+        postmask_return_plan,
         reanchored_feature_plan,
         recovered_anchor_plan,
         recovered_anchor_reference_evidence,
@@ -404,7 +405,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
                         or stage_balanced_saved_tail_plan(root, work, cursor, settings, deadline) is not None
                         or stage_balanced_full_tail_plan(root, work, cursor, settings, deadline) is not None
                         or continuous_stage_balanced_recovery_plan(root, work, cursor, settings, deadline) is not None
-                        or long_ramp_stage_balanced_plan(root, work, cursor, settings, deadline) is not None):
+                        or long_ramp_stage_balanced_plan(root, work, cursor, settings, deadline) is not None
+                        or postmask_return_plan(root, work, cursor, deadline) is not None):
                     return True
         if reason == f"Bounded pruning has no qualified branch: {BOUNDED_COMPARISON_TIMEOUT}. See {blocker_path}":
             blocker = json.loads(blocker_path.read_text())
