@@ -507,6 +507,26 @@ gaps. The new comparison keeps the exact reduced opening and uses that
 saved control.
 [Reduced-dose comparison](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/fast_c383_deadline_bounded_reduced_count_integrated_average_curvature_pair.json)
 
+The delayed 100,000-weight trial completed the same 15 rounds and kept
+1,050,000 provisional removals. The first two averaged checks reached
+83.60% and 83.71% top-1 with matched CE gaps of +0.007537 and +0.007343.
+That second check was required by the last possible window through
+4,000 updates. The in-process gate saved the endpoint at 3,500 updates
+and ended the comparison 500 updates early. Cycle 382 remained accepted.
+[Delayed-averaging receipt](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_reduced_count_late_average_result.json)
+
+The 66,000-weight trial used the count estimated from the two early
+averaging comparisons against the same no-cut reference. Fresh training
+calibration supplied the full target, and 15 cuts and returns produced
+693,000 provisional net removals. The first averaged holdout was 83.75%
+top-1 and 0.621410 CE. Its +0.007580 gap was only 0.000476 below the
+100,000-weight trial's gap at the same check. The in-process comparison
+stopped at update 1,250, saving 500 updates. The loss reduction was much
+smaller than the extrapolation predicted. The next comparison keeps
+the exact 66,000-weight opening, uses the earlier 1.5e-5 to 7.5e-6
+learning-rate schedule, and checks its saved same-schedule no-cut run.
+[Projected-dose receipt](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_projected_count_early_average_result.json)
+
 After a quality stop, the weekly launcher now checks for a completed
 acceptance at the next cycle before applying the previous stop reason.
 It uses the same checkpoint and holdout verifier as the campaign's
