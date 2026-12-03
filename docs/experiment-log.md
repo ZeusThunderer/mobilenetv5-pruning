@@ -420,6 +420,49 @@ The first launch lost its calibration work when the output directory was
 missing. The launcher now creates the directory before starting the GPU
 child. The retry keeps the original plan and charges the first attempt.
 
+The replay completed all 15 cuts and returns for 1,050,000 provisional
+removals. The cut phase took 652.3 seconds and spent 0.242500 signed
+WDW. At update 2,500 it reached 83.64% and 0.630645 CE with the
+fixed mask. The matched no-cut model had 83.78% and 0.624734 CE. The
++0.005911 CE gap made every remaining window ineligible. The gate saved
+the provisional endpoint without advancing the accepted cursor. It
+avoided 500 further candidate updates and reused the saved control.
+[Early stop receipt](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_reduced_count_full_resolution_result.json)
+
+A scan of the exact opening selections found signed WDW at or below
+1e-7 for 40.76% of the 100,000-cut opening and 35.86% of the 131,000-cut
+opening. The next screen tests eligibility floors of 5e-8 and 1e-7 at
+the original 131,000 and wider 157,200 targets. It holds the Adam risk
+cap and signed budget constant and compares a single verified cut on
+disjoint augmented training panels.
+
+Both proposed floors filled both cut targets under the 0.05 ceiling. At
+157,200 weights the 1e-7 variant spent 0.038139. Its CE changed by
+0.000744 and 0.001568 versus the original train model, compared with
+0.000876 and 0.000419 at the same count under the original floor. No
+floor variant improved both confirmation panels by the required amount.
+The calibration and screen took about 614 seconds. An unrelated tensor
+audit was interrupted while both jobs waited on checkpoint reads.
+[Signed floor screen](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_positive_score_floor_screen.json)
+
+Positive classifier scale factors of 1.01147 and 1.01383 were fitted
+separately to the saved pruned and no-cut models, using only augmented
+training labels. Physically scaling their heads widened the BF16 CE
+gap by 0.003896 and 0.005523 on the two disjoint augmented panels and by
+0.001593 on the clean train view. Since the relative CE deteriorated on
+every view, the screen wrote neither a checkpoint nor any holdout result.
+[Classifier scale screen](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_recovered_full_resolution_logit_scale_screen.json)
+
+With the C382 mask fixed, moving from 1.5e-5 to 7.5e-6 from the first
+update improved all three full-resolution holdouts. At updates 250,
+500 and 750 the lower-rate model had 83.96%, 84.05% and 84.15% top-1.
+The corresponding gains were 0.53, 0.46 and 0.50 percentage points.
+CE decreased by 0.014597, 0.012835 and 0.013012. The checkpoint's mask
+matched the parent exactly. The pruning comparison reuses the original
+131,000-weight opening selection from that parent and the verified
+750-update lower-rate control prefix.
+[Same-mask optimizer screen](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_recovered_full_resolution_low_lr_screen.json)
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero
