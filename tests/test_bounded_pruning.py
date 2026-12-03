@@ -4945,8 +4945,15 @@ def test_margin_uses_unused_frozen_routine_without_replacing_its_plan(policy, tm
     (work / policy.MARGIN_STARTUP_PLAN).unlink()
     run = root / "fast_c383_deadline_bounded_regular_curvature"
     run.mkdir()
-    (run / "metrics.jsonl").write_text(json.dumps({"kind": "prune"}) + "\n")
-    assert policy.margin_startup_plan(root, work, {}, {}, old, compute) == old
+    metrics = run / "metrics.jsonl"
+    opening = {"kind": "prune", "step": 1012750}
+    metrics.write_text(json.dumps(opening) + "\n")
+    state = {"step": opening["step"]}
+    assert policy.margin_startup_plan(root, work, state, {}, old, compute) == active
+    (work / policy.MARGIN_STARTUP_PLAN).unlink()
+    with metrics.open("a") as handle:
+        handle.write(json.dumps({"kind": "train", "step": opening["step"] + 50}) + "\n")
+    assert policy.margin_startup_plan(root, work, state, {}, old, compute) == old
 
 
 def test_frozen_first_mask_rate_uses_measured_calibration_for_the_next_cycle(policy, tmp_path):

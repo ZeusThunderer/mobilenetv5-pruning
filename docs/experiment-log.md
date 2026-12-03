@@ -1097,7 +1097,8 @@ CE. Both holdout criteria and the no-cut comparison use their existing
 definitions. The new objective, crop and wider cadence require their own
 qualification before routine use.
 If the previous controller has already prepared the next routine plan,
-the new comparison can run before its first cut. The original plan and
+the new comparison can run during its opening, before it records any
+training or returns. The original plan and
 calibration remain available for the fallback.
 
 Each live signed-cost selection now also measures the minimum spend for a

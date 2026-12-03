@@ -714,7 +714,7 @@ def margin_recovery_proposal(root, state, settings, required):
 
 
 def margin_startup_plan(root, work, state, settings, frozen, compute):
-    """Use a ready margin comparison even if the previous controller froze an unused routine plan."""
+    """Use a ready margin comparison before the ordinary recipe makes meaningful progress."""
     path = work / MARGIN_STARTUP_PLAN
     if path.is_file():
         overlay = read(path)
@@ -729,8 +729,12 @@ def margin_startup_plan(root, work, state, settings, frozen, compute):
         return frozen
     run = root / f"fast_c{cycle:03d}_deadline_bounded_regular_curvature"
     metrics = run / "metrics.jsonl"
-    if metrics.is_file() and any(row["kind"] == "prune" for _, row in complete_metric_lines(metrics.read_bytes())):
-        return frozen
+    if metrics.is_file():
+        rows = [row for _, row in complete_metric_lines(metrics.read_bytes())]
+        opening = state.get("step")
+        if (any(row["kind"] in {"train", "defrost", "recovery_decision"} for row in rows)
+                or any(type(opening) is not int or row["step"] != opening for row in rows if row["kind"] == "prune")):
+            return frozen
     proposal = margin_recovery_proposal(root, state, settings, required)
     if proposal is None:
         return frozen
