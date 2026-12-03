@@ -1013,6 +1013,8 @@ The staged return policy now accepts matching history from the longer
 supported schedules. If 25% returns can put a later 15% trial within
 deadline pace, the controller can test 25% at the same cut dose and cadence.
 The 15% setting still requires its own throughput and matched quality checks.
+The same schedule history can also qualify one-restore calibration, with
+measured restore savings and the existing matched-control requirement.
 
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 

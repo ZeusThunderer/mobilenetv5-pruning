@@ -72,6 +72,7 @@ TRIMMED_SPLIT_CADENCE = 15
 LONG_PLAIN_CE_CADENCE = 20
 COMPACT_PLAIN_CE_CADENCES = (30, 32, 34, 36, 37)
 LONG_WINDOW_CADENCE = 35
+PACE_CADENCES = (TRIMMED_SPLIT_CADENCE, LONG_PLAIN_CE_CADENCE, LONG_WINDOW_CADENCE, *COMPACT_PLAIN_CE_CADENCES)
 TRIMMED_DEFROST = .30
 LOWER_DEFROST = {DEFROST: .25, TRIMMED_DEFROST: .25, .25: .15}
 SPLIT_EXTRA_HOOK_SECONDS = 48
@@ -736,8 +737,7 @@ def staged_defrost_rate(state, ratio, required, observed_rate, projected_rate):
     """Make room for 25% returns if 15% could subsequently reach the deadline."""
     policy = state["deadline_policy"]
     following = LOWER_DEFROST.get(ratio)
-    schedules = (TRIMMED_SPLIT_CADENCE, LONG_PLAIN_CE_CADENCE, LONG_WINDOW_CADENCE, *COMPACT_PLAIN_CE_CADENCES)
-    if (policy.get("defrost_ratio") != TRIMMED_DEFROST or policy.get("cut_cadence") not in schedules
+    if (policy.get("defrost_ratio") != TRIMMED_DEFROST or policy.get("cut_cadence") not in PACE_CADENCES
             or following is None or recently_rejected_defrost(state, following)):
         return None
     target = policy["dose"]["target"]
@@ -1142,7 +1142,7 @@ def loaded_calibration_trial(root, state, settings, pace):
             final_net = cadence * (target - round(following * target))
             minimum_rate = max(minimum_rate, required * incumbent_net / final_net)
             if (not prior.get("activation_residual") or not prior.get("budget_carry")
-                    or (cadence, prior.get("defrost_ratio")) != (TRIMMED_SPLIT_CADENCE, TRIMMED_DEFROST)
+                    or cadence not in PACE_CADENCES or prior.get("defrost_ratio") != TRIMMED_DEFROST
                     or any(recently_rejected_defrost(state, ratio) for ratio in (intermediate, following))
                     or net < .98 * incumbent_net or projected < minimum_rate
                     or needed * saved / net < LOADED_CALIBRATION_CONTROL_SECONDS):
@@ -6081,7 +6081,7 @@ def run_cycle(root, work, state, settings, compute):
 
     def reduced(events):
         keep_supported = (plan.get("pace_driven") and settings.get("minimize_signed_spend")
-                          and cadence in (TRIMMED_SPLIT_CADENCE, LONG_PLAIN_CE_CADENCE, *COMPACT_PLAIN_CE_CADENCES))
+                          and cadence in PACE_CADENCES)
         smaller = smaller_dose(events, dose, cadence=cadence, keep_well_supported=keep_supported)
         # A failed attempt can include an experimental, higher RMS cap. Only a passing tier can become the fallback.
         smaller["risk_cap"] = min(smaller["risk_cap"], previous.get("dose", dose)["risk_cap"])
