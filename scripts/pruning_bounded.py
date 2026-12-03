@@ -36,7 +36,12 @@ from pruning_campaign import (
     complete_metric_lines,
     run_script,
 )
-from pruning_compute import CHECKPOINT_GRACE_SECONDS, charged_since, meter_stamp
+from pruning_compute import (
+    CHECKPOINT_GRACE_SECONDS,
+    DeadlineReached,
+    charged_since,
+    meter_stamp,
+)
 from pruning_deadline import (
     CADENCE,
     DEFROST,
@@ -9146,6 +9151,46 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
                                    {**request, "dose": dose, "control_end": arm["step"]}, arm, rate, saved_reference=True)
 
 
+def legacy_regular_calendar_pause(root, work, state, plan, cycle_stamp, transition, deadline):
+    original_deadline = plan.get("deadline")
+    if (original_deadline is None or original_deadline > time.time() or deadline <= original_deadline
+            or plan["compare"] or plan.get("pace_trial") or len(plan["methods"]) != 1):
+        return False
+    dose, method = plan["dose"], plan["methods"][0]
+    saved = read(transition)
+    if (saved.get("cause") not in {"Comparison time allowance exhausted", BOUNDED_COMPARISON_TIMEOUT}
+            or saved.get("source") != state["checkpoint"] or saved.get("dose") != dose
+            or saved.get("failed_cuts") or saved.get("arm_seconds") or saved.get("failures") != plan["failures"]):
+        return False
+    stopped = saved["stamp"]
+    remaining = stopped.get("remaining_seconds")
+    start, end = cycle_stamp.get("occupied_seconds"), stopped.get("occupied_seconds")
+    # Older callers reserved checkpoint time twice. Allow for both reserves, and
+    # require the occupied-time comparison to still have more than that left.
+    if (remaining is None or not 0 <= remaining <= 2 * CHECKPOINT_GRACE_SECONDS + 20
+            or start is None or end is None or not 0 <= end - start < COMPARE_SECONDS - 2 * CHECKPOINT_GRACE_SECONDS):
+        return False
+    label = f"bounded_regular_{method}"
+    if (work / label / "arm.json").is_file():
+        return False
+    run = root / f"fast_c{state['cycle']+1:03d}_deadline_{label}"
+    try:
+        config = read(run / "config.json")
+        pruning = config["prune"]
+        if (config["init"]["ckpt"], pruning["bounded_method"], pruning["adaptive_cut_target"],
+                pruning["budget_pos"], pruning["bounded_risk_cap"]) != (
+                state["checkpoint"], method, dose["target"], dose["budget"], dose["risk_cap"]):
+            return False
+        latest = (run / "ckpt" / "latest").read_text().strip().removeprefix("step_")
+        if not latest.isdecimal() or int(latest) <= state["step"]:
+            return False
+        checkpoint = complete_checkpoint(run, int(latest))
+        return all((checkpoint / f"{name}.pt").stat().st_size > 0
+                   for name in ("model", "optimizer", "scheduler", "collector", "halt", "pruner", "defroster"))
+    except (OSError, KeyError, RuntimeError, ValueError):
+        return False
+
+
 def run_cycle(root, work, state, settings, compute):
     effective = work / "bounded_settings.json"
     if effective.exists():
@@ -9343,6 +9388,16 @@ def run_cycle(root, work, state, settings, compute):
             raise TrialTimeLimit(BOUNDED_COMPARISON_TIMEOUT)
         return remaining
 
+    def regular_time_left():
+        remaining = compute.checkpoint()
+        if remaining <= CHECKPOINT_GRACE_SECONDS + 20:
+            raise DeadlineReached("Reached the final checkpoint window")
+        remaining = COMPARE_SECONDS - charged_since(compute, stamp, remaining)
+        if remaining <= 20:
+            raise TrialTimeLimit(BOUNDED_COMPARISON_TIMEOUT)
+        # The worker applies the campaign deadline and reserves its checkpoint grace.
+        return remaining
+
     frozen_plan = cycle_plan(root, work, state, settings, compute)
     plan = margin_startup_plan(root, work, state, settings, frozen_plan, compute)
     if "recovery_profile" in plan:
@@ -9406,6 +9461,7 @@ def run_cycle(root, work, state, settings, compute):
                   loaded_calibration=False, retained_fraction=1., minimum_live_spend=False, saved_aggregate_floor=0):
         if not methods:
             return []
+        phase_time_left = regular_time_left if label == "regular" else time_left
         recipe = {**settings, "cut_cadence": cadence, "defrost_ratio": defrost_ratio}
         if minimum_live_spend:
             recipe.update(live_activation_residual=False, first_cut_only_spend_margin=True)
@@ -9517,12 +9573,12 @@ def run_cycle(root, work, state, settings, compute):
                             options["activation_residual"] = True
                         if first_row_max is not None:
                             options["first_row_cut_fraction_max"] = first_row_max
-                        shared = prepare_pack(root, block_dir, state["checkpoint"], dose, compute, time_left,
+                        shared = prepare_pack(root, block_dir, state["checkpoint"], dose, compute, phase_time_left,
                                               block=True, **options, **pack_options)
                 else:
                     pair_dir = directory / "pair" if legacy_block else directory
                     pair_dir.mkdir(exist_ok=True)
-                    shared = prepare_pack(root, pair_dir, state["checkpoint"], dose, compute, time_left, **pack_options)
+                    shared = prepare_pack(root, pair_dir, state["checkpoint"], dose, compute, phase_time_left, **pack_options)
                 if promoting and (split_trial or carry_trial or defrost_trial or averaged_lr_trial is not None
                                   or trial.get("observed_capacity_growth") or aggregate_trial is not None):
                     initial = read(Path(shared["pack"]).with_suffix(".json"))["initial_cut"]
@@ -9559,7 +9615,7 @@ def run_cycle(root, work, state, settings, compute):
                     if carry_ceiling is not None:
                         cut["carry_ceiling"] = carry_ceiling
                 arm = cut_arm(root, work, state, recipe, compute, f"bounded_{arm_label}_{method}", method,
-                              dose["budget"], dose["target"], bounded_cut=cut, timeout=time_left)
+                              dose["budget"], dose["target"], bounded_cut=cut, timeout=phase_time_left)
             finally:
                 PACE_INTERRUPT.reset(token)
             costs[arm["run"]] = arm["seconds"]
@@ -9602,7 +9658,7 @@ def run_cycle(root, work, state, settings, compute):
                 not previous.get("first_row_limit_qualified") or previous.get("active") != method or previous.get("dose") != dose
                 or arm["cuts"][0]["row_cut_fraction"] > prior_first_row)
             if (arm["checkpoint"] and faster and full
-                    and (not (paired or needs_first_row_pair) or qualify(root, work, state, recipe, compute, arm, time_left))):
+                    and (not (paired or needs_first_row_pair) or qualify(root, work, state, recipe, compute, arm, phase_time_left))):
                 winners.append({**arm, "recovery_profile": recipe["recovery_profile"],
                                 "gradient_cap": recipe.get("bounded_grad_clip"),
                                 "recovery_smoothing_switch": recipe.get("recovery_smoothing_switch"),
@@ -10031,6 +10087,13 @@ def run_cycle(root, work, state, settings, compute):
                     del failures[failure_count:]
                     record(outcome, {**identity, "reason": retry_failure,
                                      "arm_seconds": {name: sec for name, sec in costs.items() if name not in previous_costs}})
+
+    if (not winners and not compare and transition.is_file()
+            and legacy_regular_calendar_pause(root, work, state, plan, stamp, transition, compute.deadline)):
+        archived = work / "bounded_calendar_pause.json"
+        if archived.exists():
+            raise ValueError("An earlier regular calendar pause was already archived")
+        transition.replace(archived)
 
     if not winners and not compare and not transition.exists():
         try:

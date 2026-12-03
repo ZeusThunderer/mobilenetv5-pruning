@@ -678,6 +678,63 @@ def test_regular_failure_preserves_an_eligible_alternative_at_the_same_dose(poli
     assert result["comparison_complete"]
 
 
+@pytest.mark.parametrize("interruption", ["calendar", "legacy_calendar", "comparison", "same_deadline"])
+def test_regular_arm_preserves_its_saved_mask_after_calendar_pause(policy, tmp_path, monkeypatch, interruption):
+    meter = importlib.import_module("pruning_compute")
+    now = time.time()
+    dose = {"target": 100, "budget": .003, "risk_cap": .001}
+    parent = str(tmp_path / "accepted" / "ckpt" / "step_00001000")
+    state = {"cycle": 7, "checkpoint": parent, "step": 1000, "live_weights": 100000,
+             "deadline_policy": {"active": "direct", "last_comparison": now, "dose": dose}}
+    settings = {"mode": "moving", "recovery_profile": "baseline", "prunable_weights": 200000}
+    work = tmp_path / "cycle_008"
+    work.mkdir()
+    deadline = now + 175 if interruption in {"calendar", "same_deadline"} else now + 3600
+    original_deadline = now - 60 if interruption in {"legacy_calendar", "comparison"} else deadline
+    plan = {"source": parent, "deadline": original_deadline, "dose": dose, "methods": ["direct"],
+            "compare": False, "failures": [], "pace_driven": True}
+    transition = work / "bounded_transition.json"
+    legacy = {"source": parent, "cause": "Comparison time allowance exhausted", "dose": dose,
+              "failed_cuts": [], "failures": [], "arm_seconds": {},
+              "stamp": {"remaining_seconds": 175., "occupied_seconds":
+                        1255. if interruption != "comparison" else policy.COMPARE_SECONDS - 50.}}
+    if interruption != "calendar":
+        policy.record(transition, legacy)
+        policy.record(work / "bounded_clock.json", {"remaining_seconds": 1430., "occupied_seconds": 0.})
+        run = tmp_path / "fast_c008_deadline_bounded_regular_direct"
+        cp = run / "ckpt" / "step_00002750"
+        cp.mkdir(parents=True)
+        (cp.parent / "latest").write_text(cp.name)
+        policy.record(cp / "meta.json", {"step": 2750})
+        for component in ("model", "optimizer", "scheduler", "collector", "halt", "pruner", "defroster"):
+            (cp / f"{component}.pt").write_bytes(b"complete fixture")
+        policy.record(run / "config.json", {"init": {"ckpt": parent}, "prune": {
+            "enabled": True, "adaptive_cut_target": dose["target"], "bounded_method": "direct",
+            "bounded_risk_cap": dose["risk_cap"], "budget_pos": dose["budget"]}})
+    monkeypatch.setattr(policy, "pin_rollout", lambda *args: None)
+    monkeypatch.setattr(policy, "cycle_plan", lambda *args: plan)
+    monkeypatch.setattr(policy, "prepare_pack", lambda *args: {"pack": "fixture", "risk_cap": dose["risk_cap"]})
+
+    def interrupt(root, work, state, settings, compute, label, method, budget, target, *, bounded_cut, timeout):
+        expected = "regular" if interruption in {"calendar", "legacy_calendar"} else "alarm"
+        assert label == f"bounded_{expected}_direct"
+        assert (budget, target, bounded_cut["risk_cap"]) == (dose["budget"], dose["target"], dose["risk_cap"])
+        if interruption == "calendar":
+            assert timeout() >= compute.remaining_seconds
+        raise meter.DeadlineReached("checkpoint saved")
+
+    monkeypatch.setattr(policy, "cut_arm", interrupt)
+    with (meter.ComputeBudget(tmp_path / "ledger.json", 3600, deadline=deadline) as compute,
+          pytest.raises(meter.DeadlineReached, match="checkpoint saved")):
+        policy.run_cycle(tmp_path, work, state, settings, compute)
+    if interruption in {"calendar", "legacy_calendar"}:
+        assert not transition.exists()
+    else:
+        assert policy.read(transition) == legacy
+    if interruption == "legacy_calendar":
+        assert policy.read(work / "bounded_calendar_pause.json") == legacy
+
+
 @pytest.mark.parametrize("swapped", [False, True])
 def test_control_checks_saved_mask_positions_and_resumes_only_a_verified_count_stop(policy, tmp_path, monkeypatch, swapped):
     week = importlib.import_module("pruning_week")

@@ -574,6 +574,16 @@ per calendar hour. The remaining distance to 20× was 107,144,922 nonzero
 weights. The pruning service and trainer had stopped at the cutoff.
 [Cutoff report](/mnt/d/efficient-nn-runs/week_moving_production/bounded_pruning/deadline_report.json)
 
+The regular-arm controller had reserved checkpoint time twice and classified
+the cutoff as an exhausted comparison. C385 recorded that transition with
+175 seconds left on the calendar and 1,255 of 7,200 comparison seconds charged.
+That transition would have sent a subsequent launch to a new comparison arm.
+The worker launcher now applies the calendar reserve once. With a later authorized
+deadline, the controller archives the old transition when its clock, frozen
+dose and complete regular checkpoint agree. A read-only check of the C385
+receipts and a local copy of its resume state verified that the trainer selects
+`--resume latest` at step 1027750. The original calendar allocation had ended.
+
 After a quality stop, the weekly launcher now checks for a completed
 acceptance at the next cycle before applying the previous stop reason.
 It uses the same checkpoint and holdout verifier as the campaign's
