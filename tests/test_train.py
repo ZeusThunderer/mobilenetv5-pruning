@@ -285,6 +285,33 @@ def test_training_resolution_switch_preserves_sample_order_and_updates(tmp_path,
     ]
 
 
+def test_fixed_mask_weight_average_resumes_mid_interval(packed, tmp_path):
+    cfg = load(ROOT / "configs/base.yaml", [
+        *OVERRIDES, f"data.root={packed}", "prune.enabled=false", "defrost.enabled=false",
+        "train.eval_every=2", "train.recovery_weight_average_every=2",
+    ])
+    original = TinyNet().state_dict()
+
+    def replay():
+        state = build_state(cfg, model=TinyNet(), num_classes=2)
+        state.model.load_state_dict(original)
+        loader, sampler = train_loader(packed, aug_cfg(cfg), 4, cfg.seed, workers=0)
+        return state, loader, sampler
+
+    whole, loader, sampler = replay()
+    train(whole, loader, sampler, 4, [])
+    partial, loader, sampler = replay()
+    train(partial, loader, sampler, 1, [])
+    stored = checkpoint.save(partial, tmp_path)
+    resumed, loader, sampler = replay()
+    checkpoint.load(resumed, stored)
+    assert resumed.recovery_average.anchors is not None
+    train(resumed, loader, sampler, 4, [])
+    for wanted, actual in zip(whole.model.parameters(), resumed.model.parameters(), strict=True):
+        assert torch.equal(actual, wanted)
+    assert resumed.recovery_average.state_dict()["anchors"] is None
+
+
 def test_masked_weights_are_zero_and_logged(packed, tmp_path):
     s, l, sa, h, lg = _make(packed, tmp_path)
     train(s, l, sa, 12, h, lg, 5)

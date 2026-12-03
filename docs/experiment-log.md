@@ -1024,6 +1024,17 @@ saved mask after this kind of close absolute miss, using fresh fixed-mask
 training to replace the failed holdout checks. The saved cut dose, rate
 floor and matched holdout criteria remain in force.
 
+The first fixed-mask continuation finished at 83.60% and 0.633665 CE.
+Its two earlier checks were 83.24% and 83.42%, so it missed the three-check
+gate. The next trial trains the same mask for 750 more updates at 224 px.
+Every 250 updates it averages the trained weights with their previous
+anchor before evaluation, then continues training from the average. The
+comparison uses the usual no-cut fine-tuning reference at the same steps
+and the existing absolute and paired quality limits. The rate calculation
+charges the original cuts and both recovery attempts. Its exploratory
+rate floor is 95% of the original wider trial's floor and at least 15%
+above the previous accepted candidate's rate.
+
 The staged return policy now accepts matching history from the longer
 supported schedules. If 25% returns can put a later 15% trial within
 deadline pace, the controller can test 25% at the same cut dose and cadence.

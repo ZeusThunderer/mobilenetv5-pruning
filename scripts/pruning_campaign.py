@@ -467,6 +467,7 @@ def ensure_training(
     label_smoothing_switch: dict | None = None,
     train_img_size: int | None = None,
     full_resolution_after: int | None = None,
+    recovery_weight_average_every: int | None = None,
     head_only: bool = False,
     head_only_after: tuple[int, float] | None = None,
     recovery_affine: bool = False,
@@ -505,6 +506,11 @@ def ensure_training(
         if type(full_resolution_after) is not int or full_resolution_after <= 0 or train_img_size is None:
             raise ValueError("Full-resolution recovery requires a positive step and an initial training crop")
         options["train.full_resolution_after"] = full_resolution_after
+    if recovery_weight_average_every is not None:
+        if (type(recovery_weight_average_every) is not int or recovery_weight_average_every != RECOVERY_INTERVAL
+                or moving_budget is not None or selection is not None or attenuation):
+            raise ValueError("Recovery weight averaging requires the fixed-mask evaluation cadence")
+        options["train.recovery_weight_average_every"] = recovery_weight_average_every
     if label_smoothing_switch is not None:
         if not isinstance(label_smoothing_switch, dict) or label_smoothing_switch.keys() != {"step", "value"}:
             raise ValueError("Invalid training label smoothing switch")

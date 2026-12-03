@@ -14,7 +14,7 @@ import torch
 
 from ..oscache import drop_page_cache
 
-COMPONENTS = ("model", "optimizer", "scheduler", "collector", "halt", "pruner", "defroster", "exchange", "scaler")
+COMPONENTS = ("model", "optimizer", "scheduler", "collector", "halt", "pruner", "defroster", "exchange", "scaler", "recovery_average")
 NEXT_BRANCH_COMPONENTS = frozenset(("model", "optimizer", "halt"))
 CHECKPOINT_CACHE_MIN_AVAILABLE_KIB = 6 * 2**20
 
@@ -126,6 +126,11 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
     reusable = NEXT_BRANCH_COMPONENTS if adam_second_moments_only and enough_memory_for_parent_pages() else ()
     for c in COMPONENTS:
         obj, f = _obj(state, c), path / f"{c}.pt"
+        if c == "recovery_average":
+            if branch:
+                continue
+            if obj is not None and not f.is_file():
+                raise ValueError("Recovery weight averaging requires its saved state on resume")
         if c == "collector" and obj is not None and fresh_gradients:
             obj.reset()
             continue

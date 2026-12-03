@@ -1866,6 +1866,41 @@ def test_long_window_reuses_all_cuts_after_a_close_absolute_miss(policy, tmp_pat
     assert policy.long_window_recovery_plan(root, work, state, settings, deadline) is None
 
 
+def test_long_window_average_charges_saved_recovery_and_requires_its_mask(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_382"
+    phase = work / "bounded_long_window"
+    phase.mkdir(parents=True)
+    cut_run = "fast_c382_deadline_bounded_long_window"
+    step = 1014500
+    endpoint = root / f"{cut_run}_tail_{step}" / "ckpt" / f"step_{step:08d}"
+    endpoint.mkdir(parents=True)
+    meta = endpoint / "meta.json"
+    meta.touch()
+    state = {"checkpoint": "accepted", "live_weights": 124674930,
+             "deadline_policy": {"post_stop_split": {"candidate_rate": 2.0e6}}}
+    original = {"endpoint": "saved_cut", "tail_end": step, "cut_run": cut_run, "candidate_seconds": 2134.,
+                "minimum_net": 3145310, "minimum_arm_rate": 3.8e6}
+    policy.record(work / policy.LONG_WINDOW_RECOVERY_PLAN, original)
+    policy.record(work / policy.LONG_WINDOW_RECOVERY_RESULT,
+                  {"source": "accepted", "reason": policy.TRAINING_CROP_STAGED_TAIL_MISS})
+    policy.record(phase / "recovery_clock.json", {"wall_start": meta.stat().st_mtime - 530})
+    total = 295889472
+    settings = {"max_loss": .69, "min_top1": .835, "prunable_weights": total}
+    deadline = time.time() + 36000
+    monkeypatch.setattr(policy, "long_window_recovery_plan", lambda *a: original)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda *a: endpoint)
+    monkeypatch.setattr(policy, "compression", lambda *a: total / (state["live_weights"] - 3209500))
+    monkeypatch.setattr(policy, "holdout", lambda *a: {step: {"top1": .8325, "loss": .637}})
+    monkeypatch.setattr(policy, "same_checkpoint_masks", lambda before, after: (before, after) == (Path("saved_cut"), endpoint))
+    plan = policy.long_window_average_plan(root, work, state, settings, deadline)
+    assert plan["endpoint"] == str(endpoint) and plan["tail_start"] == step and plan["tail_end"] == step + 750
+    assert plan["candidate_seconds"] == pytest.approx(2664.) and plan["minimum_arm_rate"] == pytest.approx(3.61e6)
+    assert plan["recovery_weight_average_every"] == 250 and plan["minimum_net"] == original["minimum_net"]
+    monkeypatch.setattr(policy, "same_checkpoint_masks", lambda *a: False)
+    assert policy.long_window_average_plan(root, work, state, settings, deadline) is None
+
+
 def test_staged_crop_reuses_a_verified_opening_after_the_ceiling_arm_stops(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_381"

@@ -14,6 +14,7 @@ from types import SimpleNamespace
 import torch
 
 from ..data.seeding import seed_step
+from .averaging import RecoveryWeightAverage
 
 
 @dataclass
@@ -79,6 +80,14 @@ def freeze_encoder(model, *, include_affine=False):
 
 def configure_training(state):
     train_cfg = state.cfg.train
+    average_every = getattr(train_cfg, "recovery_weight_average_every", None)
+    if average_every is not None and (
+        type(average_every) is not int or average_every <= 0 or average_every != train_cfg.eval_every
+        or state.pruner is not None or state.defroster is not None
+        or getattr(train_cfg, "head_only", False) or getattr(train_cfg, "head_only_after", None) is not None
+    ):
+        raise ValueError("Recovery weight averaging requires fixed-mask full-model training at the evaluation cadence")
+    state.recovery_average = RecoveryWeightAverage(state.model.parameters(), average_every) if average_every else None
     state.precision = getattr(train_cfg, "precision", "bf16")
     state.grad_accum_steps = getattr(train_cfg, "grad_accum_steps", 1)
     state.fp16_max_retries = getattr(train_cfg, "fp16_max_retries", 8)
@@ -131,6 +140,9 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
     scaler = state.scaler
     amp_dtype = torch.float16 if scaler is not None else torch.bfloat16
     end = max_steps
+    average = getattr(state, "recovery_average", None)
+    if average is not None:
+        average.begin(state.step)
 
     old = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
 
@@ -248,6 +260,8 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                 state.halt.apply()
                 state.scheduler.step()
                 state.step += 1
+                if average is not None and average.update(state.step) and logger is not None:
+                    logger.log(state.step, "recovery_weight_average")
                 loss_acc += step_loss / accumulation if accumulation > 1 else step_loss
                 n_log += 1
                 if log_now:

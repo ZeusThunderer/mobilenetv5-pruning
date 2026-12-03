@@ -230,6 +230,8 @@ LONG_WINDOW_ENDPOINT_PLAN = "bounded_long_window_endpoint.json"
 LONG_WINDOW_ENDPOINT_RESULT = "bounded_long_window_endpoint_result.json"
 LONG_WINDOW_RECOVERY_PLAN = "bounded_long_window_recovery.json"
 LONG_WINDOW_RECOVERY_RESULT = "bounded_long_window_recovery_result.json"
+LONG_WINDOW_AVERAGE_PLAN = "bounded_long_window_average.json"
+LONG_WINDOW_AVERAGE_RESULT = "bounded_long_window_average_result.json"
 TRAINING_CROP_CARRY_COUNT_MISS = "Training crop carry trial failed: Bounded cut cannot reach its frozen net minimum"
 TRAINING_CROP_COUNT_MISS = "Static training crop trial failed: Bounded cut cannot reach its frozen net minimum"
 TRAINING_CROP_STAGED_RECOVERY_MISS = "Staged training crop trial failed: full-count recovery or throughput"
@@ -550,9 +552,14 @@ def accepted_extension_steps(row):
     if outcome.get("status") != "passed":
         return 0
     cadence = row.get("deadline_policy", {}).get("cut_cadence")
-    scheduled = max(0, bounded_recovery_minimum(cadence) - 2000) if cadence in BOUNDED_SCHEDULE else 0
+    earliest = max(2000, bounded_recovery_minimum(cadence)) if cadence in BOUNDED_SCHEDULE else 2000
     offset = outcome.get("offset", 0)
-    return max(0, offset - scheduled) if scheduled else offset
+    if earliest == 2000:
+        return offset
+    parent_step = Path(row.get("previous_checkpoint", "")).name.removeprefix("step_")
+    if parent_step.isdigit() and type(row.get("step")) is int:
+        return max(0, row["step"] - int(parent_step) - earliest)
+    return max(0, offset - (earliest - 2000))
 
 
 def repeated_recovery_delay(steady):
@@ -1885,7 +1892,8 @@ def continue_saved_split(root, state, recipe, compute, trial, end, minimum_net, 
     options = {"gate": gate, "step_lr": step_lr, "recovery_prefix": prefix, "timeout": time_left,
                **recovery_smoothing_switch(recipe, state["step"]), **recovery_resolution_switch(recipe, state["step"])}
     for key, option in (("bounded_grad_clip", "grad_clip"), ("bounded_drop_rate", "model_drop_rate"),
-                        ("bounded_label_smoothing", "label_smoothing"), ("bounded_train_img_size", "train_img_size")):
+                        ("bounded_label_smoothing", "label_smoothing"), ("bounded_train_img_size", "train_img_size"),
+                        ("recovery_weight_average_every", "recovery_weight_average_every")):
         if key in recipe:
             options[option] = recipe[key]
     cp = train(f"{trial['run']}_tail_{end}", root, source, None, start, end - start, lr=lr,
@@ -5374,11 +5382,40 @@ def long_window_recovery_plan(root, work, state, settings, deadline):
             "candidate_seconds": elapsed, "cut_run": run.name}
 
 
-def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, request):
-    if request != long_window_recovery_plan(root, work, state, settings, compute.deadline):
+def long_window_average_plan(root, work, state, settings, deadline):
+    stopped = work / LONG_WINDOW_RECOVERY_RESULT
+    if not stopped.is_file() or (work / "accepted.json").is_file():
+        return None
+    failure, original = read(stopped), read(work / LONG_WINDOW_RECOVERY_PLAN)
+    if ((failure["source"], failure["reason"]) != (state["checkpoint"], TRAINING_CROP_STAGED_TAIL_MISS)
+            or original != long_window_recovery_plan(root, work, state, settings, deadline)):
+        return None
+    step = original["tail_end"]
+    run = root / f"{original['cut_run']}_tail_{step}"
+    endpoint = complete_checkpoint(run, step).resolve()
+    metric = holdout(run)[step]
+    net = state["live_weights"] - round(settings["prunable_weights"] / compression(run, step))
+    if (metric["top1"] < settings["min_top1"] - .005 or not 0 < metric["loss"] <= settings["max_loss"]
+            or net < original["minimum_net"] or not same_checkpoint_masks(Path(original["endpoint"]), endpoint)):
+        return None
+    clock = read(work / "bounded_long_window/recovery_clock.json")
+    spent = (endpoint / "meta.json").stat().st_mtime - clock["wall_start"]
+    if not 0 < spent < math.inf:
+        return None
+    # Charge both failed and new recovery time while keeping a floor above the accepted route.
+    accepted_rate = state["deadline_policy"]["post_stop_split"]["candidate_rate"]
+    return {**original, "endpoint": str(endpoint), "tail_start": step, "tail_end": step + 3 * RECOVERY_INTERVAL,
+            "candidate_seconds": original["candidate_seconds"] + spent, "recovery_weight_average_every": RECOVERY_INTERVAL,
+            "minimum_arm_rate": max(.95 * original["minimum_arm_rate"], 1.15 * accepted_rate)}
+
+
+def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, request, *, averaging=False):
+    planner = long_window_average_plan if averaging else long_window_recovery_plan
+    result = LONG_WINDOW_AVERAGE_RESULT if averaging else LONG_WINDOW_RECOVERY_RESULT
+    if request != planner(root, work, state, settings, compute.deadline):
         raise QualityStop("Saved longer-window recovery no longer matches the original mask")
     phase = work / "bounded_long_window"
-    clock = phase / "recovery_clock.json"
+    clock = phase / ("averaging_clock.json" if averaging else "recovery_clock.json")
     if not clock.is_file():
         record(clock, {**meter_stamp(compute, compute.checkpoint()), "wall_start": time.time()})
     started = read(clock)
@@ -5393,7 +5430,10 @@ def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, 
 
     recipe = {**allocation_tail_recipe(settings, request, False), "bounded_train_img_size": request["train_img_size"]}
     recipe.pop("recovery_full_resolution_offset", None)
-    trial = {**read(phase / "arm.json"), "checkpoint": request["endpoint"]}
+    trial = {**read(phase / "arm.json"), "checkpoint": request["endpoint"], "step": request["tail_start"]}
+    if averaging:
+        recipe["recovery_weight_average_every"] = request["recovery_weight_average_every"]
+        trial["run"] += "_averaged"
     try:
         arm = continue_saved_split(root, state, recipe, compute, trial, request["tail_end"], request["minimum_net"], time_left)
         elapsed = (Path(arm["checkpoint"]) / "meta.json").stat().st_mtime - started["wall_start"] + request["candidate_seconds"]
@@ -5406,7 +5446,7 @@ def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, 
         if (isinstance(exc, RuntimeError) and not isinstance(exc, (TrialTimeLimit, TrainingInputsError, QualityStop))
                 and "safety stop recorded" not in str(exc)):
             raise
-        record(work / LONG_WINDOW_RECOVERY_RESULT, {"source": state["checkpoint"], "reason": str(exc)})
+        record(work / result, {"source": state["checkpoint"], "reason": str(exc)})
         raise QualityStop(str(exc)) from exc
     tier = {key: arm["bounded_cut"][key] for key in ("sha256", "risk_cap")}
     return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock,
@@ -5423,9 +5463,15 @@ def retry_long_window(root, work, state, settings, compute, cycle_clock):
     planner = long_window_endpoint_plan if saved else long_window_plan
     request = planner(root, work, state, settings, compute.deadline)
     recover = saved and request is None and not (work / LONG_WINDOW_RECOVERY_RESULT).is_file()
+    averaging = saved and request is None and (work / LONG_WINDOW_RECOVERY_RESULT).is_file()
     if recover:
         request = long_window_recovery_plan(root, work, state, settings, compute.deadline)
         filename, result = LONG_WINDOW_RECOVERY_PLAN, LONG_WINDOW_RECOVERY_RESULT
+    if averaging:
+        filename, result = LONG_WINDOW_AVERAGE_PLAN, LONG_WINDOW_AVERAGE_RESULT
+        if (work / result).is_file():
+            return None
+        request = long_window_average_plan(root, work, state, settings, compute.deadline)
     if request is None:
         return None
     path = work / filename
@@ -5434,8 +5480,8 @@ def retry_long_window(root, work, state, settings, compute, cycle_clock):
     if not path.is_file():
         record(path, request)
     try:
-        if recover:
-            return run_long_window_recovery(root, work, state, settings, compute, cycle_clock, request)
+        if recover or averaging:
+            return run_long_window_recovery(root, work, state, settings, compute, cycle_clock, request, averaging=averaging)
         return run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, request,
                                        variant="long_window_saved" if saved else "long_window")
     except QualityStop:

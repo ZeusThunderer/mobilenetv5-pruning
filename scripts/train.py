@@ -337,6 +337,8 @@ def main() -> None:
             raise ValueError("Training image size changed on resume")
         if previous_train.get("full_resolution_after") != getattr(cfg.train, "full_resolution_after", None):
             raise ValueError("Training resolution switch changed on resume")
+        if previous_train.get("recovery_weight_average_every") != getattr(cfg.train, "recovery_weight_average_every", None):
+            raise ValueError("Recovery weight averaging changed on resume")
         if previous_train.get("label_smoothing_switch") != to_dict(getattr(cfg.train, "label_smoothing_switch", None)):
             raise ValueError("Label smoothing switch changed on resume")
         if previous_train.get("head_only", False) != getattr(cfg.train, "head_only", False):
