@@ -886,7 +886,8 @@ def margin_comparison_reference(root, state):
         return None
     arm_path, pair_path = work / label / "arm.json", work / f"{run}_pair.json"
     if label == "bounded_margin_window":
-        start_path = work / label / "phase_clock.json"
+        rank_clock = work / label / "rank_clock.json"
+        start_path = rank_clock if rank_clock.is_file() else work / label / "phase_clock.json"
     else:
         overlay = work / MARGIN_STARTUP_PLAN
         start_path = overlay if overlay.is_file() else work / "bounded_plan.json"
@@ -6533,6 +6534,20 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
                    recent(root, state["cycle"]), {"cycle": cycle, "wall_start": state["accepted_at"]}, arm, policy)
 
 
+def continuous_pack_options(source, settings, recipe, *, rank_replay=False):
+    config = settings.get("pruning_calibration_config")
+    if config is None and not rank_replay:
+        config = Path(source).parents[1] / "config.json"
+    options = {"block": True, "curvature": True, "label_smoothing": recipe["bounded_label_smoothing"],
+               "pruning_config": Path(config) if config is not None else None,
+               "row_cut_fraction": settings["row_cut_fraction"], "first_row_cut_fraction_max": settings["row_cut_fraction_max"],
+               "activation_residual": True, "emphasize_signed_strength": settings.get("emphasize_signed_strength", False),
+               "minimize_signed_spend": True, "signed_spend_margin": settings["signed_spend_margin"]}
+    if "bounded_train_img_size" in recipe:
+        options["train_img_size"] = recipe["bounded_train_img_size"]
+    return options
+
+
 def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, request, *, variant="continuous"):
     result_name, branch, verify, observed = {
         "continuous": (CONTINUOUS_CE_RESULT, "bounded_continuous_ce", continuous_ce_plan, "observed_cuts"),
@@ -6569,7 +6584,8 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         raise QualityStop("Continuous CE trial no longer matches the original signed shortfall")
     directory = work / branch
     directory.mkdir(exist_ok=True)
-    clock = directory / "phase_clock.json"
+    rank_replay = variant == "margin_window" and "averaged_recovery_rank_temperature" in request
+    clock = directory / ("rank_clock.json" if rank_replay else "phase_clock.json")
     if not clock.is_file():
         record(clock, {**meter_stamp(compute, compute.checkpoint()), "wall_start": time.time()})
     start = read(clock)
@@ -6602,17 +6618,10 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
     if variant == "margin_window":
         recipe.update(averaged_recovery_lr=request["averaged_recovery_lr"],
                       averaged_recovery_margin_weight=request["averaged_recovery_margin_weight"])
-        if "averaged_recovery_rank_temperature" in request:
+        if rank_replay:
             recipe["averaged_recovery_rank_temperature"] = request["averaged_recovery_rank_temperature"]
     dose = request["dose"]
-    pack_options = {"block": True, "curvature": True, "label_smoothing": recipe["bounded_label_smoothing"],
-                    "pruning_config": Path(recipe.get("pruning_calibration_config", Path(state["checkpoint"]).parents[1] / "config.json")),
-                    "row_cut_fraction": settings["row_cut_fraction"],
-                    "first_row_cut_fraction_max": settings["row_cut_fraction_max"], "activation_residual": True,
-                    "emphasize_signed_strength": settings.get("emphasize_signed_strength", False),
-                    "minimize_signed_spend": True, "signed_spend_margin": settings["signed_spend_margin"]}
-    if "bounded_train_img_size" in recipe:
-        pack_options["train_img_size"] = recipe["bounded_train_img_size"]
+    pack_options = continuous_pack_options(state["checkpoint"], settings, recipe, rank_replay=rank_replay)
     try:
         if fresh_crop:
             pack = prepare_pack(root, directory, state["checkpoint"], dose, compute, time_left, **pack_options)

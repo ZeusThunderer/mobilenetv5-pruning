@@ -5015,13 +5015,14 @@ def test_full_margin_plateau_offers_one_rank_recovery_comparison(policy, tmp_pat
 
 
 def test_rank_recovery_reuses_full_resolution_opening_after_the_incumbent_plateaus(policy, tmp_path, monkeypatch):
+    week = importlib.import_module("pruning_week")
     work = tmp_path / "cycle_383"
     pack = work / "bounded_margin/curvature/calibration.pt"
     pack.parent.mkdir(parents=True)
     pack.touch()
     dose = {"target": 131000, "budget": .05, "risk_cap": .000032}
     state = {"cycle": 382, "checkpoint": "parent", "live_weights": 123325395, "deadline_policy": {"dose": dose}}
-    settings = {"prunable_weights": 295889472}
+    settings = {"prunable_weights": 295889472, "row_cut_fraction": .005, "row_cut_fraction_max": .02, "signed_spend_margin": .004}
     now = time.time()
     trial = {"comparison_seconds": 4700, "averaged_recovery_rank_temperature": .25}
 
@@ -5034,8 +5035,10 @@ def test_rank_recovery_reuses_full_resolution_opening_after_the_incumbent_platea
     overlay = work / policy.MARGIN_STARTUP_PLAN
     overlay.touch()
     os.utime(overlay, (now - 1200, now - 1200))
-    metadata = {**dose, "source": "parent", "train_img_size": 224, "label_smoothing": 0.,
-                "initial_cut": {"pos_n": 131000}, "sha256": "digest"}
+    metadata = {**dose, "source": "parent", "train_img_size": 224, "label_smoothing": 0., "block": True, "curvature": True,
+                "row_cut_fraction": .005, "first_row_cut_fraction_max": .02, "minimize_signed_spend": True,
+                "signed_spend_margin": .004, "activation_residual": True,
+                "initial_cut": {"pos_n": 131000, "pos_sum": .023}, "sha256": "digest"}
     sidecar = pack.with_suffix(".json")
     policy.record(sidecar, metadata)
     os.utime(sidecar, (now - 1080, now - 1080))
@@ -5049,13 +5052,26 @@ def test_rank_recovery_reuses_full_resolution_opening_after_the_incumbent_platea
     arm = {"source": "parent", "run": "fast_c383_deadline_bounded_incumbent_curvature", "checkpoint": None,
            "cut_cadence": 15, "defrost_ratio": .3, "target": 131000, "reason": "integrated_plateau", "finished_at": now}
     policy.record(fallback, arm)
-    assert policy.margin_window_plan(tmp_path, work, state, settings, deadline) == {
+    planned = policy.margin_window_plan(tmp_path, work, state, settings, deadline)
+    assert planned == {
         **trial, "source": "parent", "dose": dose, "defrost_ratio": .3, "train_img_size": 224,
         "risk_backfill_caps": [], "in_process_averaging": True, "calibration_seconds": pytest.approx(120.),
         "pool_tier": {"pack": str(pack), "sha256": "digest", "risk_cap": dose["risk_cap"]},
     }
+    policy.record(work / policy.MARGIN_WINDOW_PLAN, planned)
+    policy.record(work / "bounded_settings.json", settings)
+    phase = work / "bounded_margin_window"
+    phase.mkdir()
+    policy.record(phase / "phase_clock.json", {"wall_start": now})
+    stop = {"reason": "Frozen reconstruction inputs do not match this branch"}
+    assert week.verified_rank_pack_stop(tmp_path, state, stop, deadline)
+    assert not week.verified_rank_pack_stop(tmp_path, state, {"reason": "Training failed"}, deadline)
+    (phase / "rank_clock.json").touch()
+    assert not week.verified_rank_pack_stop(tmp_path, state, stop, deadline)
+    (phase / "rank_clock.json").unlink()
     policy.record(sidecar, {**metadata, "source": "another parent"})
     assert policy.margin_window_plan(tmp_path, work, state, settings, deadline) is None
+    assert not week.verified_rank_pack_stop(tmp_path, state, stop, deadline)
 
 
 def test_margin_uses_unused_frozen_routine_without_replacing_its_plan(policy, tmp_path, monkeypatch):

@@ -124,6 +124,41 @@ def verified_legacy_control_stop(root, cursor):
     return False
 
 
+def verified_rank_pack_stop(root, cursor, stop, deadline):
+    """Resume the corrected rank comparison only after verifying its original pack inputs."""
+    from pruning_bounded import (
+        MARGIN_WINDOW_PLAN,
+        continuous_pack_options,
+        cutting_settings_from_fixed_recovery,
+        margin_window_plan,
+        prepare_pack,
+        read,
+    )
+
+    if (stop.get("reason") != "Frozen reconstruction inputs do not match this branch"
+            or deadline is None or deadline - time.time() <= CHECKPOINT_GRACE_SECONDS):
+        return False
+    try:
+        cycle = cursor["cycle"] + 1
+        work = root / f"cycle_{cycle:03d}"
+        phase = work / "bounded_margin_window"
+        run = root / f"fast_c{cycle:03d}_deadline_bounded_margin_window"
+        if not (phase / "phase_clock.json").is_file() or (phase / "rank_clock.json").exists() or run.exists():
+            return False
+        request = read(work / MARGIN_WINDOW_PLAN)
+        settings = cutting_settings_from_fixed_recovery(cursor, read(work / "bounded_settings.json"))
+        if ("averaged_recovery_rank_temperature" not in request or request["source"] != cursor["checkpoint"]
+                or request != margin_window_plan(root, work, cursor, settings, deadline)):
+            return False
+        saved = Path(request["pool_tier"]["pack"])
+        recipe = {"bounded_label_smoothing": 0., "bounded_train_img_size": request["train_img_size"]}
+        options = continuous_pack_options(cursor["checkpoint"], settings, recipe, rank_replay=True)
+        pack = prepare_pack(root, saved.parent, cursor["checkpoint"], request["dose"], None, lambda: 0., filename=saved.name, **options)
+        return pack["sha256"] == request["pool_tier"]["sha256"]
+    except (OSError, KeyError, ValueError, TypeError, RuntimeError):
+        return False
+
+
 def request_post_stop_split(root, config, cursor, reason, deadline):
     from pruning_bounded import (
         ALLOCATION_ENDPOINT_PLAN,
@@ -705,8 +740,11 @@ def main():
         if (status == "quality_stop" and not authorized and config.get("bounded_pruning")
                 and config.get("mode") == args.mode == "moving"):
             authorized = request_post_stop_split(root, config, existing, stop.get("reason"), deadline)
-        if status == "input_error" and config.get("bounded_pruning") and stop.get("reason") == "Shared control changed the parent mask":
-            authorized = verified_legacy_control_stop(root, existing)
+        if status == "input_error" and config.get("bounded_pruning"):
+            if stop.get("reason") == "Shared control changed the parent mask":
+                authorized = verified_legacy_control_stop(root, existing)
+            else:
+                authorized = verified_rank_pack_stop(root, existing, stop, deadline)
         if status == "compute_limit" and deadline is not None:
             authorized = deadline > max(time.time(), stop.get("deadline", 0))
         if not authorized and status in ("quality_stop", "input_error", "compute_limit", "cycle_limit"):
