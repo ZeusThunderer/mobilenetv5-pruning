@@ -494,6 +494,19 @@ dose remained unaccepted. The recovered parent and exact no-cut reference
 can be reused when comparing a smaller dose at the same averaging boundary.
 [Early-averaging comparison](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/fast_c383_deadline_bounded_constant_low_lr_integrated_average_curvature_pair.json)
 
+The 100,000-weight trial completed all 15 cuts and returned 450,000
+weights. Early averaging retained 1,050,000 provisional removals and
+reached 83.75%, 83.91% and 83.86% top-1 at the first eligible window.
+The candidate occupied 1,156.21 seconds, yielding 3.269M provisional
+removals per GPU hour.
+Reusing the saved no-cut control removed a second training run from
+this comparison. All matched top-1 checks passed. CE gaps of +0.008057,
++0.006699 and +0.006862 missed the +0.005 limit. At 131,000 weights per
+cut, the trial that began averaging after 3,000 updates had smaller CE
+gaps. The new comparison keeps the exact reduced opening and uses that
+saved control.
+[Reduced-dose comparison](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/fast_c383_deadline_bounded_reduced_count_integrated_average_curvature_pair.json)
+
 After a quality stop, the weekly launcher now checks for a completed
 acceptance at the next cycle before applying the previous stop reason.
 It uses the same checkpoint and holdout verifier as the campaign's
