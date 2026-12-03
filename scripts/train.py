@@ -253,8 +253,13 @@ def main() -> None:
     last_cut_offset = getattr(cfg.prune, "until_offset", None)
     panel_floor = getattr(cfg.prune, "live_panel_floor", None)
     live_consensus = getattr(cfg.prune, "live_panel_consensus", False)
+    consensus_energy_cap = getattr(cfg.prune, "live_panel_consensus_energy_cap", None)
     if type(live_consensus) is not bool:
         raise ValueError("Live panel consensus must be boolean")
+    if consensus_energy_cap is not None and (
+        not live_consensus or type(consensus_energy_cap) not in (int, float) or not 1 <= consensus_energy_cap < math.inf
+    ):
+        raise ValueError("Live panel consensus energy cap requires consensus and a finite factor at least one")
     if live_consensus:
         margin = getattr(cfg.prune, "signed_spend_margin", None)
         risk = getattr(cfg.prune, "bounded_risk_cap", None)
@@ -333,9 +338,9 @@ def main() -> None:
         previous_config = json.loads(config_path.read_text())
         previous_train = previous_config["train"]
         previous_prune = previous_config.get("prune", {})
-        if previous_prune.get("live_panel_consensus", False) != live_consensus or (
-            live_consensus and previous_prune.get("noise_floor") != cfg.prune.noise_floor
-        ):
+        if (previous_prune.get("live_panel_consensus", False) != live_consensus
+                or previous_prune.get("live_panel_consensus_energy_cap") != consensus_energy_cap
+                or live_consensus and previous_prune.get("noise_floor") != cfg.prune.noise_floor):
             raise ValueError("Live panel consensus settings changed on resume")
         for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap", "loaded_calibration", "loaded_opening_floor",
                     "bounded_risk_backfill_caps",

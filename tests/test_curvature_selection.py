@@ -93,6 +93,34 @@ def test_maximum_agreement_requires_an_eligible_boolean_panel_vector_and_margin(
                                                  signed_spend_margin=1., maximize_agreement=panel)
 
 
+@pytest.mark.parametrize(("curvature", "budget", "target", "expected", "baseline", "cheapest"), [
+    ([8., 1., 1.08, 10.], .05, 1, 2, 1., 8.),
+    ([8., 1., 1.15, 10.], .05, 1, 1, 1., 8.),
+    ([1.04, 1., 1.08, 10.], .05, 1, 1, 1., 1.04),
+    ([5., 1.01, 1.02, 10.], .01, 2, 2, 5., 5.),
+])
+def test_energy_capped_consensus_uses_raw_energy_and_keeps_realized_spend_and_count(
+    curvature, budget, target, expected, baseline, cheapest,
+):
+    score = torch.tensor([.01, .012, .014, .03])
+    raw = torch.tensor(curvature)
+    stats = {}
+    chosen = curvature_selection.ranked_signed_prefix(
+        score, raw, target, budget, stats=stats, budget_window=(3, 0.),
+        minimize_signed_spend=True, signed_spend_margin=.008, use_carried_slack=True,
+        maximize_agreement=torch.tensor([False, False, True, True]), agreement_energy_cap=1.10,
+    )
+    assert chosen.tolist() == [expected]
+    assert score[chosen].sum(dtype=torch.float64) <= stats["pos_selection_cap"]
+    assert stats["baseline_count"] == 1 and stats["baseline_agreeing"] == 0
+    assert stats["baseline_activation_penalty"] == pytest.approx(baseline)
+    assert stats["pos_minimum_energy_penalty"] == pytest.approx(cheapest)
+    assert stats["pos_selection_energy_penalty"] == pytest.approx(curvature[expected])
+    assert stats["pos_selection_energy_penalty"] <= min(
+        stats["pos_minimum_energy_penalty"], 1.10 * stats["baseline_activation_penalty"]
+    )
+
+
 @pytest.mark.parametrize(("slot", "spent", "expected"), [(2, .02734375, .00390625), (4, 0., .0234375)])
 def test_spend_margin_respects_earned_prefix_and_individual_cap(slot, spent, expected):
     score = torch.tensor([1., 2., 4., 6.]) / 1024
@@ -639,3 +667,62 @@ def test_live_consensus_checks_first_two_windows_and_keeps_the_activation_energy
         assert [(row["kind"], row["reason"]) for row in events] == ([("panel_consensus_stop", reason)] if step > 128 else [])
         assert state.pruner.history[-1]["step"] == step - 64
         assert state.tracker["panel_consensus_stop"] == step
+
+
+@pytest.mark.parametrize(("step", "weight", "nominal", "target", "baseline", "selected"), [
+    (64, .51, .05, 1, .25, 2),
+    (64, 1., .05, 1, .25, None),
+    (192, 1., .05, 1, .25, 1),
+    (192, 1., .01, 2, 4., 2),
+])
+def test_live_energy_capped_consensus_logs_raw_evidence_and_applies_only_passing_cut(
+    step, weight, nominal, target, baseline, selected,
+):
+    p = torch.nn.Parameter(torch.tensor([[2., .5, weight, 100.]]))
+    gradient = torch.tensor([[.01, .012, .014, 0.]]) / p.detach()
+    collector = GradientsCollector([p], 0.)
+    collector.configure_panels([0], 64)
+    for window in (torch.tensor([[-.5, -.5, 1., 1.]]), torch.tensor([[2.5, 2.5, 1., 1.]])):
+        for _ in range(32):
+            p.grad = gradient * window
+            collector.collect()
+    optimizer = torch.optim.AdamW([p])
+    optimizer.state[p].update(step=torch.tensor(1.), exp_avg_sq=torch.full_like(p, 1.e-8))
+    pruner = SignedPruner(nominal, noise_floor=1e-8)
+    pruner.history.extend({"step": previous, "pos_sum": .005} for previous in range(0, step, 64))
+    state = SimpleNamespace(
+        cfg=SimpleNamespace(prune=SimpleNamespace(
+            bounded_method="curvature", bounded_risk_cap=1., adaptive_cut_target=target, fresh_window=True,
+            every=64, live_panel_consensus=True, live_panel_consensus_energy_cap=1.10,
+            bounded_budget_carry=True, minimize_signed_spend=True, signed_spend_margin=.008,
+            live_activation_residual=True, row_cut_fraction=.75,
+        )),
+        tracker={}, stop=False, optimizer=optimizer, collector=collector, halt=HaltWeights([p]), pruner=pruner,
+        channel_pairs={"head": reconstruction.block_gram(torch.eye(4))},
+        prunables=[SimpleNamespace(name="head", group="head", param=p)],
+        step=step, removed_since_defrost=0,
+    )
+    events = []
+    logger = SimpleNamespace(log=lambda step, kind, **stats: events.append({"kind": kind, "step": step, **stats}))
+
+    prune_hook(logger)(state)
+
+    expected_kinds = ["panel_consensus_screen"] if step == 64 else []
+    if selected is not None:
+        expected_kinds.append("prune")
+    assert [row["kind"] for row in events] == expected_kinds
+    expected_energy = weight**2 if selected == 2 else .25
+    for row in events:
+        assert row["baseline_activation_penalty"] == pytest.approx(baseline)
+        assert row["pos_minimum_energy_penalty"] == pytest.approx(4.)
+        assert row["pos_selection_energy_penalty"] == pytest.approx(expected_energy)
+        assert row["live_panel_consensus_energy_cap"] == 1.10
+    if step == 64:
+        assert events[0]["passed"] is (selected is not None)
+        assert events[0].get("reason") == ("agreement_gain" if selected is None else None)
+    assert state.stop is (selected is None)
+    assert state.halt.masks[0].tolist() == [[i == selected for i in range(4)]]
+    if selected is not None:
+        cut = events[-1]
+        assert "baseline_count" not in cut and cut["pos_n"] == 1 and cut["cut_target"] == target
+        assert cut["pos_sum"] <= cut["pos_selection_cap"]

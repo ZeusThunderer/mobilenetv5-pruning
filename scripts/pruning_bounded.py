@@ -8,6 +8,7 @@ import tempfile
 import time
 from itertools import pairwise
 from pathlib import Path
+from statistics import median
 
 from fast_pruning import (
     PROFILE_OFFSETS,
@@ -280,6 +281,9 @@ ATTENUATED_FEATURE_SECONDS = 5400
 LIVE_CONSENSUS_FEATURE_PLAN = "bounded_live_consensus_feature.json"
 LIVE_CONSENSUS_FEATURE_RESULT = "bounded_live_consensus_feature_result.json"
 LIVE_CONSENSUS_FEATURE_PHASE = "bounded_live_consensus_feature_curvature"
+ENERGY_BOUNDED_CONSENSUS_PLAN = "bounded_energy_consensus_feature.json"
+ENERGY_BOUNDED_CONSENSUS_RESULT = "bounded_energy_consensus_feature_result.json"
+ENERGY_BOUNDED_CONSENSUS_PHASE = "bounded_energy_consensus_feature_curvature"
 INTEGRATED_FEATURE_EXTENSION = "bounded_integrated_feature_extension.json"
 INTEGRATED_FEATURE_EXTENSION_RESULT = "bounded_integrated_feature_extension_result.json"
 WIDER_FEATURE_TAIL_PLAN = "bounded_wider_feature_tail.json"
@@ -6887,8 +6891,9 @@ def qualified_integrated_feature_history(root, state):
     phases = {"integrated_feature_capacity": (INTEGRATED_FEATURE_CAPACITY_PHASE, INTEGRATED_FEATURE_CAPACITY_PLAN),
               "reanchored_feature": (REANCHORED_FEATURE_PHASE, REANCHORED_FEATURE_PLAN),
               "attenuated_feature": (ATTENUATED_FEATURE_PHASE, ATTENUATED_FEATURE_PLAN),
-              "live_consensus_feature": (LIVE_CONSENSUS_FEATURE_PHASE, LIVE_CONSENSUS_FEATURE_PLAN)}
-    for label in ("integrated_feature_capacity", "reanchored_feature", "attenuated_feature", "live_consensus_feature",
+              "live_consensus_feature": (LIVE_CONSENSUS_FEATURE_PHASE, LIVE_CONSENSUS_FEATURE_PLAN),
+              "energy_consensus_feature": (ENERGY_BOUNDED_CONSENSUS_PHASE, ENERGY_BOUNDED_CONSENSUS_PLAN)}
+    for label in ("integrated_feature_capacity", "reanchored_feature", "attenuated_feature", "energy_consensus_feature", "live_consensus_feature",
                   "integrated_feature_extension",
                   "integrated_feature_recovery", "post_stop_split"):
         evidence = policy.get(label, {})
@@ -6927,7 +6932,7 @@ def repeated_feature_capacity(root, state, qualified):
         return None
     earlier = qualified_integrated_feature_history(root, previous)
     keys = ("dose", "cut_cadence", "defrost_ratio", "last_blocks", "averaged_recovery_lr", "curvature",
-            "compensated_attenuation", "live_panel_consensus")
+            "compensated_attenuation", "live_panel_consensus", "live_panel_consensus_energy_cap")
     if earlier is None or any(earlier.get(key) != qualified.get(key) for key in keys):
         return None
     dose, cadence, ratio = qualified["dose"], qualified["cut_cadence"], qualified["defrost_ratio"]
@@ -7005,7 +7010,8 @@ def integrated_feature_capacity_plan(root, work, state, settings, deadline, *, n
         "source": state["checkpoint"], "dose": {**incumbent, "target": wider}, "incumbent_dose": incumbent,
         "opening_floor": opening, "minimum_net": minimum, "minimum_rate": .75 * needed * 3600 / (deadline - now),
         "frozen_pack": None, "calibration_seconds": 0., "late_feature_final_check": True,
-        **{key: True for key in ("compensated_attenuation", "live_panel_consensus") if qualified.get(key)},
+        **{key: qualified[key] for key in ("compensated_attenuation", "live_panel_consensus", "live_panel_consensus_energy_cap")
+           if qualified.get(key)},
     }
 
 
@@ -7061,7 +7067,8 @@ def integrated_feature_plan(root, work, state, settings, deadline, *, now=None, 
                                                 "reference_train_images_per_second", "curvature")} | {
             "source": source, "dose": dose, "minimum_net": minimum, "minimum_rate": minimum_rate,
             "frozen_pack": None, "calibration_seconds": 0., "late_feature_final_check": True,
-            **{key: True for key in ("compensated_attenuation", "live_panel_consensus") if qualified.get(key)},
+            **{key: qualified[key] for key in ("compensated_attenuation", "live_panel_consensus", "live_panel_consensus_energy_cap")
+               if qualified.get(key)},
             **({"retained_qualified_dose": True} if retained else {}),
         }
     if qualified_only:
@@ -7248,14 +7255,59 @@ def live_consensus_feature_plan(root, work, state, settings, deadline, *, now=No
     return {key: value for key, value in original.items() if key not in ("clock", "wall_start")} | {"live_panel_consensus": True}
 
 
+def energy_bounded_consensus_feature_plan(root, work, state, settings, deadline, *, now=None):
+    """Retest agreement within the ordinary activation ranking's measured penalty."""
+    now = time.time() if now is None else now
+    path = work / ENERGY_BOUNDED_CONSENSUS_PLAN
+    if (deadline is None or deadline - now < CHECKPOINT_GRACE_SECONDS + (25 if path.is_file() else ATTENUATED_FEATURE_SECONDS)
+            or any((work / name).is_file() for name in ("accepted.json", ENERGY_BOUNDED_CONSENSUS_RESULT))):
+        return None
+    files = [work / name for name in (LIVE_CONSENSUS_FEATURE_PLAN, LIVE_CONSENSUS_FEATURE_RESULT, TARGETED_FEATURE_TAIL_RESULT)]
+    arm_path = work / LIVE_CONSENSUS_FEATURE_PHASE / "arm.json"
+    if not all(item.is_file() for item in (*files, arm_path)):
+        return None
+    original, failed, fallback = (read(item) for item in files)
+    live = read(arm_path)
+    if (any(item.get("source") != state["checkpoint"] for item in (original, failed, fallback))
+            or original.get("live_panel_consensus") is not True or live.get("reason") != "integrated_safety_stop"
+            or live.get("checkpoint") or live["source"] != original["anchor_checkpoint"]):
+        return None
+    evidence = near_quality_reanchored_dose(root, work, state, settings, ATTENUATED_FEATURE_PLAN,
+                                         ATTENUATED_FEATURE_RESULT, ATTENUATED_FEATURE_PHASE, .003)
+    if evidence is None:
+        return None
+    staged, _, ordinary = evidence
+    inputs = {key: value for key, value in original.items() if key not in ("clock", "wall_start", "live_panel_consensus")}
+    if inputs != {key: value for key, value in staged.items() if key not in ("clock", "wall_start")}:
+        return None
+    ordinary_by_step = {row["step"]: row for row in ordinary["cuts"]}
+    ratios = []
+    for row in live["cuts"][1:]:
+        reference = ordinary_by_step.get(row["step"], {})
+        if row["pos_n"] != reference.get("pos_n"):
+            continue
+        pair = [(cut.get("pos_selection_energy_penalty"), cut.get("pos_minimum_energy_penalty")) for cut in (row, reference)]
+        if all(type(selected) in (float, int) and type(cheapest) in (float, int) and 0 <= selected < math.inf
+               and 0 < cheapest < math.inf for selected, cheapest in pair):
+            ratios.append(tuple(selected / cheapest for selected, cheapest in pair))
+    if len(ratios) < 3 or median(a for a, _ in ratios) < .5 or median(b for _, b in ratios) > .1:
+        return None
+    return {**inputs, "live_panel_consensus": True, "live_panel_consensus_energy_cap": 1.10}
+
+
 def run_integrated_feature_comparison(root, work, state, settings, compute, cycle_clock, request):
     capacity = "opening_floor" in request
     reanchored = "anchor_checkpoint" in request
     attenuated = request.get("compensated_attenuation", False)
     live_consensus = request.get("live_panel_consensus", False)
+    energy_cap = request.get("live_panel_consensus_energy_cap")
     origin = state
     if reanchored:
-        if live_consensus:
+        if energy_cap is not None:
+            plan = work / ENERGY_BOUNDED_CONSENSUS_PLAN
+            result = work / ENERGY_BOUNDED_CONSENSUS_RESULT
+            phase_name = ENERGY_BOUNDED_CONSENSUS_PHASE
+        elif live_consensus:
             plan = work / LIVE_CONSENSUS_FEATURE_PLAN
             result = work / LIVE_CONSENSUS_FEATURE_RESULT
             phase_name = LIVE_CONSENSUS_FEATURE_PHASE
@@ -7334,6 +7386,8 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
             cut["compensated_attenuation"] = True
         if live_consensus:
             cut["live_panel_consensus"] = True
+        if energy_cap is not None:
+            cut["live_panel_consensus_energy_cap"] = energy_cap
         for key in ("row_cut_fraction_max", "carry_multiplier", "refresh_reconstruction", "limit_compensation",
                     "project_compensation", "repair_recent_defrost", "localize_compensation", "live_activation_residual"):
             cut[key] = scope[key]
@@ -7365,7 +7419,8 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
         record(result, {"source": origin["checkpoint"], "reason": reason})
         return None
     if reanchored:
-        receipt = "live_consensus_feature" if live_consensus else "attenuated_feature" if attenuated else "reanchored_feature"
+        receipt = {ENERGY_BOUNDED_CONSENSUS_PHASE: "energy_consensus_feature", LIVE_CONSENSUS_FEATURE_PHASE: "live_consensus_feature",
+                   ATTENUATED_FEATURE_PHASE: "attenuated_feature", REANCHORED_FEATURE_PHASE: "reanchored_feature"}[phase_name]
         return publish_saved_wide(root, work, origin, recipe, compute, cycle_clock, request, arm, receipt, rate)
     if capacity:
         return publish_saved_wide(root, work, state, recipe, compute, cycle_clock, request, arm, "integrated_feature_capacity", rate)
@@ -8444,6 +8499,11 @@ def run_cycle(root, work, state, settings, compute):
         recovered_tail = run_wider_feature_tail(root, work, state, settings, compute, clock, targeted_tail)
         if recovered_tail is not None:
             return recovered_tail
+    bounded_consensus = energy_bounded_consensus_feature_plan(root, work, state, settings, compute.deadline)
+    if bounded_consensus is not None:
+        recovered_consensus = run_integrated_feature_comparison(root, work, state, settings, compute, clock, bounded_consensus)
+        if recovered_consensus is not None:
+            return recovered_consensus
     capacity = integrated_feature_capacity_plan(root, work, state, settings, compute.deadline)
     if capacity is not None:
         recovered_capacity = run_integrated_feature_comparison(root, work, state, settings, compute, clock, capacity)

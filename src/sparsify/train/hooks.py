@@ -32,24 +32,32 @@ def stage_bounded_defrost(state, edits):
         state.defroster.stage_recent_victims(state.step, victims)
 
 
-def check_panel_consensus(state, logger, stats, *, screen):
+def check_panel_consensus(state, logger, stats, *, screen, energy_cap=None):
     baseline_count = stats.pop("baseline_count", 0)
     baseline_agreeing = stats.pop("baseline_agreeing", 0)
     count = stats.get("pos_n", 0)
     agreeing = stats.get("panel_agreement_selected", 0)
     minimum = stats.get("pos_minimum_energy_penalty")
     selected = stats.get("pos_selection_energy_penalty")
+    baseline_energy = stats.get("baseline_activation_penalty")
     reason = None
     if not stats:
         reason = "incomplete_panels"
-    elif count == stats["cut_target"] and (
+    elif (count == stats["cut_target"] or energy_cap is not None) and (
         any(type(value) not in (int, float) or not 0 <= value < math.inf for value in (minimum, selected))
         or selected > minimum + 1e-12 * max(1., minimum)
+        or energy_cap is not None and (
+            stats.get("live_panel_consensus_energy_cap") != energy_cap or baseline_count != count
+            or type(baseline_energy) not in (int, float) or not 0 <= baseline_energy < math.inf
+            or selected > min(minimum, energy_cap * baseline_energy)
+        )
     ):
         reason = "activation_energy"
     elif screen and (baseline_count != count or count <= 0 or 100 * (agreeing - baseline_agreeing) < count):
         reason = "agreement_gain"
     evidence = {"pos_minimum_energy_penalty": minimum, "pos_selection_energy_penalty": selected}
+    if energy_cap is not None:
+        evidence.update(baseline_activation_penalty=baseline_energy, live_panel_consensus_energy_cap=energy_cap)
     if reason is not None:
         evidence["reason"] = reason
         state.tracker[PANEL_CONSENSUS_STOP] = state.step
@@ -89,9 +97,10 @@ def prune_hook(logger, *, start=0, attenuation=False):
             )
 
             consensus = getattr(state.cfg.prune, "live_panel_consensus", False)
+            energy_cap = getattr(state.cfg.prune, "live_panel_consensus_energy_cap", None)
             compare_consensus = consensus and state.step - start in (64, 128)
             if consensus and (not state.collector.panels_ready or state.collector.panel_half != 32):
-                check_panel_consensus(state, logger, {}, screen=compare_consensus)
+                check_panel_consensus(state, logger, {}, screen=compare_consensus, energy_cap=energy_cap)
                 return
             if state.collector.steps <= 0:
                 raise ValueError("Bounded pruning requires fresh training gradients")
@@ -113,6 +122,8 @@ def prune_hook(logger, *, start=0, attenuation=False):
                 ranking["activation_residual"] = True
             if consensus:
                 ranking.update(live_panel_consensus=True, compare_panel_consensus=compare_consensus)
+            if energy_cap is not None:
+                ranking["live_panel_consensus_energy_cap"] = energy_cap
             if (carry_ceiling := getattr(state.cfg.prune, "bounded_carry_ceiling", None)) is not None:
                 ranking["carry_ceiling"] = carry_ceiling
             edits, st = select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
@@ -173,7 +184,7 @@ def prune_hook(logger, *, start=0, attenuation=False):
                             st["pos_carry_multiplier"] = carry_multiplier
                     if st["pos_n"] == st["cut_target"]:
                         break
-            if consensus and not check_panel_consensus(state, logger, st, screen=compare_consensus):
+            if consensus and not check_panel_consensus(state, logger, st, screen=compare_consensus, energy_cap=energy_cap):
                 return
             layout = state.channel_pairs
             if ranking.get("activation_residual"):

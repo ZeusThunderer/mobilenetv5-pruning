@@ -113,6 +113,26 @@ stops before editing if either screen fails or the full-count activation
 penalty exceeds the existing bound. The frozen opening, signed score floor,
 Adam risk limit, and absolute and paired quality gates govern the new trial.
 
+The first two live screens retained 157,200 cuts each and increased sign
+agreement from 7,939 to 25,614 and from 8,016 to 26,503. By the 16th cut,
+the last three equal-dose holdouts showed CE increases of 0.005346,
+0.006485 and 0.014094 against the completed staged arm. Top-1 fell to
+82.80%, 0.41 percentage points below the staged result at the same step.
+The median selection penalty was 98.5% of the cheapest cohort's penalty in
+the consensus arm and under 1% in both earlier rankings. At step 1018000,
+the emergency gate stopped the arm at 81.72% top-1 and 0.747197 CE after
+20 cuts and returns. Its 2,043,600 net removals remained provisional.
+The campaign kept the accepted C382 checkpoint.
+
+After the selected-block recovery comparison, one follow-up can keep the
+same frozen opening and use sign agreement only inside the ordinary
+ranking's measured activation allowance. At each live cut the alternative
+must keep the ordinary count, use at most 110% of its raw penalty, and
+stay inside the existing cheapest-cohort bound. If the first two cuts
+cannot gain one percentage point of agreement under those limits, the
+trainer stops before applying the failed cut. Quality still requires a
+fresh absolute and matched holdout result.
+
 An audit of the earlier C383 absolute-pass checkpoint found that the last
 two backbone blocks, MSFA and classifier covered only 99,552 of the
 2,639,650 newly halted positions. Stage 2 block 17 lost 22,060 of its

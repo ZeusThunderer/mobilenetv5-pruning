@@ -6042,6 +6042,50 @@ def test_live_panel_trial_uses_only_complete_near_quality_staged_evidence(policy
         original | {"live_panel_consensus": True})
 
 
+def test_energy_bounded_panel_trial_requires_measured_selection_regression(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_383"
+    now = time.time()
+    state = {"cycle": 382, "checkpoint": "accepted"}
+    staged = {"source": "accepted", "anchor_checkpoint": "recovered", "dose": {"target": 157200},
+              "compensated_attenuation": True}
+    live = {**staged, "live_panel_consensus": True}
+    evidence = {"source": "accepted", "reason": "Integrated feature recovery missed its removal or absolute holdout gate"}
+    (work / policy.LIVE_CONSENSUS_FEATURE_PHASE).mkdir(parents=True)
+    (work / policy.ATTENUATED_FEATURE_PHASE).mkdir()
+    policy.record(work / policy.LIVE_CONSENSUS_FEATURE_PLAN, {**live, "clock": {}})
+    policy.record(work / policy.LIVE_CONSENSUS_FEATURE_RESULT, evidence)
+    policy.record(work / policy.TARGETED_FEATURE_TAIL_RESULT, {"source": "accepted", "reason": "absolute holdout"})
+    arm = {"source": "recovered", "checkpoint": None, "reason": "integrated_safety_stop"}
+    opening = {"step": 1016750, "pos_n": 157200}
+    cuts = [{"step": opening["step"] + 64 * slot, "pos_n": 157200, "pos_minimum_energy_penalty": 100.,
+             "pos_selection_energy_penalty": 90.} for slot in (1, 2, 3)]
+    policy.record(work / policy.LIVE_CONSENSUS_FEATURE_PHASE / "arm.json", {**arm, "cuts": [opening, *cuts]})
+    baseline = [{**cut, "pos_selection_energy_penalty": 1.} for cut in cuts]
+    policy.record(work / policy.ATTENUATED_FEATURE_PHASE / "arm.json", {"cuts": [opening, *baseline]})
+    monkeypatch.setattr(policy, "near_quality_reanchored_dose",
+                        lambda *a: (staged, evidence, policy.read(work / policy.ATTENUATED_FEATURE_PHASE / "arm.json")))
+    request = policy.energy_bounded_consensus_feature_plan(tmp_path, work, state, {}, now + 20000, now=now)
+    assert request == {**live, "live_panel_consensus_energy_cap": 1.10}
+    policy.record(work / policy.ATTENUATED_FEATURE_PHASE / "arm.json", {"cuts": [opening, *cuts]})
+    assert policy.energy_bounded_consensus_feature_plan(tmp_path, work, state, {}, now + 20000, now=now) is None
+
+
+def test_live_panel_receipts_audit_the_same_pool_energy_bound(policy):
+    deadline = importlib.import_module("pruning_deadline")
+    opening = {"step": 1000}
+    values = {"live_panel_consensus_energy_cap": 1.10, "baseline_activation_penalty": 100.,
+              "pos_selection_energy_penalty": 109., "pos_minimum_energy_penalty": 500.}
+    rows = [{"kind": "panel_consensus_screen", "step": step, "baseline_count": 100, "consensus_count": 100,
+             "baseline_agreeing": 70, "consensus_agreeing": 71, "passed": True, **values} for step in (1064, 1128)]
+    cuts = [opening] + [{"step": step, "pos_n": 100, "live_panel_consensus": True, "panel_half_updates": 32,
+                         "panel_agreement_selected": 71, "panel_agreement_available": 800, **values} for step in (1064, 1128)]
+    assert deadline.verified_live_panel_consensus(rows, cuts, 1000, complete=True, energy_cap=1.10) == rows
+    cuts[-1]["pos_selection_energy_penalty"] = 111.
+    rows[-1]["pos_selection_energy_penalty"] = 111.
+    with pytest.raises(ValueError, match="same-pool activation energy"):
+        deadline.verified_live_panel_consensus(rows, cuts, 1000, complete=True, energy_cap=1.10)
+
+
 def test_margin_uses_unused_frozen_routine_without_replacing_its_plan(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_383"

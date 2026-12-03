@@ -890,6 +890,11 @@ def ensure_training(
             raise ValueError("Live training-panel consensus requires staged activation ranking at the original score and risk limits")
         if consensus:
             options["prune.live_panel_consensus"] = True
+        consensus_cap = bounded_cut.get("live_panel_consensus_energy_cap")
+        if consensus_cap is not None:
+            if not consensus or type(consensus_cap) not in (int, float) or not 1 <= consensus_cap < math.inf:
+                raise ValueError("An ordinary activation energy cap requires live training-panel consensus")
+            options["prune.live_panel_consensus_energy_cap"] = consensus_cap
         repair_recent_defrost = bounded_cut.get("repair_recent_defrost", False)
         if type(repair_recent_defrost) is not bool or repair_recent_defrost and bounded_cut["method"] != "curvature":
             raise ValueError("Recent-victim defrost requires bounded curvature")
@@ -1005,6 +1010,7 @@ def ensure_training(
                 "prune.live_activation_residual": None,
                 "prune.live_panel_floor": None,
                 "prune.live_panel_consensus": False,
+                "prune.live_panel_consensus_energy_cap": None,
                 "defrost.repair_recent": None,
                 "optim.clip_grad_before_collect": False,
                 **options,

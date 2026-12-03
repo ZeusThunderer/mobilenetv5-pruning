@@ -257,6 +257,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         cutting_settings_from_fixed_recovery,
         dropout_reference_evidence,
         early_ce_split_plan,
+        energy_bounded_consensus_feature_plan,
         fixed_feature_tail_plan,
         historical_curvature_plan,
         integrated_feature_extension_plan,
@@ -363,7 +364,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
                         or reanchored_feature_plan(root, work, cursor, settings, deadline) is not None
                         or attenuated_feature_plan(root, work, cursor, settings, deadline) is not None
                         or live_consensus_feature_plan(root, work, cursor, settings, deadline) is not None
-                        or targeted_feature_tail_plan(root, work, cursor, settings, deadline) is not None):
+                        or targeted_feature_tail_plan(root, work, cursor, settings, deadline) is not None
+                        or energy_bounded_consensus_feature_plan(root, work, cursor, settings, deadline) is not None):
                     return True
         if reason == f"Bounded pruning has no qualified branch: {BOUNDED_COMPARISON_TIMEOUT}. See {blocker_path}":
             blocker = json.loads(blocker_path.read_text())

@@ -307,7 +307,7 @@ def verified_attenuated_cuts(events, cuts, anchor, *, complete=False):
     return output
 
 
-def verified_live_panel_consensus(events, cuts, anchor, *, complete=False):
+def verified_live_panel_consensus(events, cuts, anchor, *, complete=False, energy_cap=None):
     """Check both prescreens against the physical ramp receipts they authorize."""
     screens = [row for row in events if row["kind"] == "panel_consensus_screen"]
     steps = (anchor + 64, anchor + 128)
@@ -339,6 +339,16 @@ def verified_live_panel_consensus(events, cuts, anchor, *, complete=False):
             screen = screens_by_step.get(step, {})
             if screen.get("passed") is not True or (screen.get("consensus_count"), screen.get("consensus_agreeing")) != (n, agree):
                 raise ValueError("Live training-panel consensus differs from the staged selection")
+            if energy_cap is not None and any(screen.get(key) != row.get(key) for key in (
+                    "baseline_activation_penalty", "pos_selection_energy_penalty", "live_panel_consensus_energy_cap")):
+                raise ValueError("Live training-panel consensus differs in its screened same-pool activation energy")
+        if energy_cap is not None:
+            ordinary, selected, cheapest = (row.get(key) for key in (
+                "baseline_activation_penalty", "pos_selection_energy_penalty", "pos_minimum_energy_penalty"))
+            if (row.get("live_panel_consensus_energy_cap") != energy_cap
+                    or any(type(value) not in (int, float) or not 0 <= value < math.inf for value in (ordinary, selected, cheapest))
+                    or selected > min(energy_cap * ordinary, cheapest) + 1e-12 * max(1., ordinary, cheapest)):
+                raise ValueError("Live training-panel consensus exceeded the same-pool activation energy bound")
     return screens
 
 
@@ -449,7 +459,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         if passed and ((chosen / "compensated_attenuation.pt").exists()
                        or read(chosen / "meta.json").get("compensated_attenuation") is not None):
             raise ValueError("An attenuated candidate cannot qualify with pending edits")
-    consensus_screens = (verified_live_panel_consensus(events, cuts, anchor, complete=passed)
+    consensus_screens = (verified_live_panel_consensus(events, cuts, anchor, complete=passed,
+                                                      energy_cap=bounded_cut.get("live_panel_consensus_energy_cap"))
                          if bounded_cut and bounded_cut.get("live_panel_consensus") else None)
     if bounded_cut:
         identity["bounded_cut"] = resolved_bounded_cut(bounded_cut, state["checkpoint"], budget, target,
@@ -466,7 +477,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                   "collector_steps", "neg_n", "pos_carry_min_spend", "pos_carry_multiplier", "pos_carry_ceiling", "row_cut_fraction",
                   "row_cut_base_shortfall", "emphasize_signed_strength", "minimize_signed_spend", "signed_spend_margin",
                   "prefer_agreeing_panels", "maximize_agreeing_panels", "panel_agreement_selected", "panel_agreement_available",
-                  "live_panel_consensus", "live_panel_floor", "panel_backfill_n", "panel_half_updates", "noise_floor", "risk_cap",
+                  "live_panel_consensus", "live_panel_consensus_energy_cap", "baseline_activation_penalty", "live_panel_floor",
+                  "panel_backfill_n", "panel_half_updates", "noise_floor", "risk_cap",
                   "risk_backfill_base_shortfall",
                   "activation_residual", "activation_energy",
                   "pos_selection_cap", "pos_minimum_energy_penalty", "pos_selection_energy_penalty", "selection_sec",

@@ -143,7 +143,8 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
                            emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.,
                            panel_agreement=None, prefer_agreeing_panels=False, maximize_agreeing_panels=False,
                            activation_residual=False, live_panel_floor=None, carry_ceiling=.05,
-                           live_panel_consensus=False, compare_panel_consensus=False):
+                           live_panel_consensus=False, compare_panel_consensus=False,
+                           live_panel_consensus_energy_cap=None):
     from .curvature_selection import (
         budget_with_carry,
         live_reconstruction_spend_cap,
@@ -232,6 +233,9 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
     if compare_panel_consensus:
         stats.update(baseline_count=0, baseline_agreeing=0)
     if not candidates:
+        if live_panel_consensus_energy_cap is not None:
+            stats.update(baseline_activation_penalty=0., live_panel_consensus_energy_cap=live_panel_consensus_energy_cap,
+                         pos_minimum_energy_penalty=0., pos_selection_energy_penalty=0.)
         if budget_window is not None:
             slot, spent = budget_window
             stats.update(budget_pos=budget_with_carry(pruner.budget_pos, slot, spent, 0., multiplier=carry_multiplier,
@@ -251,11 +255,12 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
     ranking = {"budget_window": budget_window, "carry_multiplier": carry_multiplier,
                "minimize_signed_spend": minimize_signed_spend, "signed_spend_margin": signed_spend_margin,
                "use_carried_slack": use_carried_slack, "carry_ceiling": carry_ceiling}
-    if compare_panel_consensus:
+    if compare_panel_consensus and live_panel_consensus_energy_cap is None:
         baseline = ranked_signed_prefix(score, penalty, count, pruner.budget_pos, stats={}, **ranking)
         stats.update(baseline_count=baseline.numel(), baseline_agreeing=int(maximize[baseline].sum()))
     chosen = ranked_signed_prefix(score, penalty, count, pruner.budget_pos, stats=stats,
-                                  maximize_agreement=maximize, **ranking).sort().values
+                                  maximize_agreement=maximize, agreement_energy_cap=live_panel_consensus_energy_cap,
+                                  **ranking).sort().values
     if not chosen.numel():
         return {}, {**stats, "pos_limit": "budget"}
     offsets = torch.as_tensor(sizes, device=score.device).cumsum(0)
@@ -285,7 +290,7 @@ def select_edits(state, layout, target, risk_cap, *, block=False, curvature=Fals
                  row_cut_fraction=None, carry_multiplier=1.5, emphasize_signed_strength=False, minimize_signed_spend=False,
                  signed_spend_margin=0., panel_agreement=None, prefer_agreeing_panels=False, maximize_agreeing_panels=False,
                  activation_residual=False, live_panel_floor=None, carry_ceiling=.05, live_panel_consensus=False,
-                 compare_panel_consensus=False):
+                 compare_panel_consensus=False, live_panel_consensus_energy_cap=None):
     pruner, halt = state.pruner, state.halt
     if live_panel_floor is not None and (
         not curvature or type(live_panel_floor) not in (int, float) or not 0 < live_panel_floor < pruner.noise_floor
@@ -328,6 +333,11 @@ def select_edits(state, layout, target, risk_cap, *, block=False, curvature=Fals
         raise ValueError("Live consensus requires two complete FP32 panels and minimum-spend carried activation ranking")
     if compare_panel_consensus and not live_panel_consensus:
         raise ValueError("A live panel comparison requires the consensus ranking")
+    if live_panel_consensus_energy_cap is not None and (
+        not live_panel_consensus or type(live_panel_consensus_energy_cap) not in (int, float)
+        or not 1 <= live_panel_consensus_energy_cap < math.inf
+    ):
+        raise ValueError("The live panel energy cap requires consensus and a finite factor at least one")
     if curvature:
         if not block:
             raise ValueError("Curvature ranking requires block activation statistics")
@@ -338,7 +348,8 @@ def select_edits(state, layout, target, risk_cap, *, block=False, curvature=Fals
                                       panel_agreement=panel_agreement, prefer_agreeing_panels=prefer_agreeing_panels,
                                       maximize_agreeing_panels=maximize_agreeing_panels, activation_residual=activation_residual,
                                       live_panel_floor=live_panel_floor, carry_ceiling=carry_ceiling,
-                                      live_panel_consensus=live_panel_consensus, compare_panel_consensus=compare_panel_consensus)
+                                      live_panel_consensus=live_panel_consensus, compare_panel_consensus=compare_panel_consensus,
+                                      live_panel_consensus_energy_cap=live_panel_consensus_energy_cap)
     if budget_window is not None:
         raise ValueError("Signed budget carry requires curvature ranking")
     allowed = {}
