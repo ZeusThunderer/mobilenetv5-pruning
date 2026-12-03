@@ -1127,6 +1127,11 @@ unbounded penalty kept increasing on badly misclassified examples even
 after they were far from the decision boundary. The fresh cut scores,
 original holdout CE, absolute and paired gates, and timed fallback still
 apply. The same failed rank objective is not automatically repeated.
+If the narrower fallback also finishes without a passing window,
+the rank comparison can use the original accepted parent and verified
+full-resolution cut pack. It verifies the frozen signed dose and pack
+digest from the wider arm and counts the original calibration time in
+its rate. The incumbent continues until it has a terminal receipt.
 
 C383 spent 295.66 seconds in its 30 live pruning hooks, of which
 19.43 seconds went to selection. Successive C380 trials put median

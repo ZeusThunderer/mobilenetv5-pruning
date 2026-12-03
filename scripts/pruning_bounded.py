@@ -837,6 +837,9 @@ def margin_comparison_reference(root, state):
     start = (clock["plan"].get("comparison_wall_start", start_path.stat().st_mtime)
              if "plan" in clock else clock["wall_start"])
     elapsed = arm["finished_at"] - start
+    window_plan = work / MARGIN_WINDOW_PLAN
+    if label == "bounded_margin_window" and window_plan.is_file():
+        elapsed += read(window_plan).get("calibration_seconds", 0.)
     if not 0 < elapsed < math.inf:
         return None
     return {"run": run, "control_end": state["step"], "saved_reference": True, "candidate_rate": 3600 * net / elapsed,
@@ -5928,8 +5931,50 @@ def averaged_window_settle_plan(root, work, state, settings, deadline):
             "minimum_end": failed[0] + 3 * RECOVERY_INTERVAL, "candidate_seconds": elapsed, "settle_run": run.name}
 
 
+def rank_window_after_incumbent(root, work, state, settings, deadline):
+    """Keep the verified wider opening available when both original recovery recipes miss accuracy."""
+    fallback = work / "bounded_incumbent_curvature/arm.json"
+    if deadline is None or (work / "accepted.json").is_file() or not fallback.is_file():
+        return None
+    arm = read(fallback)
+    prior = state["deadline_policy"]
+    source, cycle, dose = state["checkpoint"], state["cycle"] + 1, prior["dose"]
+    run = f"fast_c{cycle:03d}_deadline_bounded_incumbent_curvature"
+    if ((arm["source"], arm["run"], arm["checkpoint"], arm.get("cut_cadence"), arm.get("defrost_ratio"), arm["target"])
+            != (source, run, None, TRIMMED_SPLIT_CADENCE, TRIMMED_DEFROST, dose["target"])
+            or arm["reason"] not in {"integrated_plateau", "integrated_trend_stop", "integrated_ceiling"}):
+        return None
+    remaining = deadline - arm["finished_at"]
+    if not 0 < remaining < math.inf:
+        return None
+    required = (state["live_weights"] - settings["prunable_weights"] // 20) * 3600 / remaining
+    proposal = rank_recovery_proposal(root, work, {**state, "cycle": cycle, "previous_checkpoint": source}, settings, required)
+    if proposal is None or remaining < proposal[1]["comparison_seconds"] + CHECKPOINT_GRACE_SECONDS:
+        return None
+    pack = work / "bounded_margin/curvature/calibration.pt"
+    sidecar = pack.with_suffix(".json")
+    if not pack.is_file() or not sidecar.is_file():
+        return None
+    prior_arm = read(work / "bounded_pace_margin_recovery_curvature/arm.json")
+    calibration, cut = read(sidecar), prior_arm["bounded_cut"]
+    if ((calibration["source"], calibration["target"], calibration["budget"], calibration["risk_cap"],
+         calibration["train_img_size"], calibration["label_smoothing"], calibration["initial_cut"]["pos_n"], calibration["sha256"])
+            != (source, dose["target"], dose["budget"], dose["risk_cap"], 224, 0., dose["target"], cut["sha256"])
+            or Path(cut["pack"]).resolve() != pack.resolve()):
+        return None
+    opening_seconds = sidecar.stat().st_mtime - (work / MARGIN_STARTUP_PLAN).stat().st_mtime
+    if not 0 < opening_seconds < math.inf:
+        return None
+    return {**proposal[1], "source": source, "dose": dose, "defrost_ratio": TRIMMED_DEFROST,
+            "train_img_size": 224, "risk_backfill_caps": [], "in_process_averaging": True, "calibration_seconds": opening_seconds,
+            "pool_tier": {"pack": str(pack.resolve()), "sha256": cut["sha256"], "risk_cap": dose["risk_cap"]}}
+
+
 def margin_window_plan(root, work, state, settings, deadline):
-    """Use the already verified full-resolution opening when the narrow fallback cannot meet its count."""
+    """Use the verified full-resolution opening when the narrow fallback cannot deliver."""
+    rank = rank_window_after_incumbent(root, work, state, settings, deadline)
+    if rank is not None:
+        return rank
     incumbent_path = work / INCUMBENT_RECOVERY_PATH
     if not incumbent_path.is_file() or (work / "accepted.json").is_file() or deadline is None:
         return None
@@ -6483,6 +6528,8 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
     if variant == "margin_window":
         recipe.update(averaged_recovery_lr=request["averaged_recovery_lr"],
                       averaged_recovery_margin_weight=request["averaged_recovery_margin_weight"])
+        if "averaged_recovery_rank_temperature" in request:
+            recipe["averaged_recovery_rank_temperature"] = request["averaged_recovery_rank_temperature"]
     dose = request["dose"]
     pack_options = {"block": True, "curvature": True, "label_smoothing": recipe["bounded_label_smoothing"],
                     "pruning_config": Path(recipe.get("pruning_calibration_config", Path(state["checkpoint"]).parents[1] / "config.json")),
@@ -6584,9 +6631,12 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
     if crop:
         request = {**request, "pool_tier": {"sha256": pack["sha256"], "risk_cap": dose["risk_cap"]}}
     if request.get("in_process_averaging"):
-        calibration = measured_pack_setup_seconds(Path(pack["pack"]).parent, state["checkpoint"], pack["sha256"])
+        paid_calibration = request.get("calibration_seconds", 0.)
+        calibration = 0. if paid_calibration else measured_pack_setup_seconds(Path(pack["pack"]).parent, state["checkpoint"], pack["sha256"])
         if calibration:
             recipe["post_stop_routine_candidate_seconds"] = elapsed + calibration
+        elif paid_calibration:
+            recipe["post_stop_routine_candidate_seconds"] = elapsed
     return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock,
                                    {**request, "dose": dose, "control_end": arm["step"]}, arm, rate, saved_reference=True)
 

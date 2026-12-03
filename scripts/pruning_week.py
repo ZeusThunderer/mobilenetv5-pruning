@@ -274,7 +274,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         cycle = cursor["cycle"] + 1
         work = root / f"cycle_{cycle:03d}"
         blocker_path = work / "bounded_blocker.json"
-        if (blocker_path.is_file() and (work / INCUMBENT_RECOVERY_PATH).is_file()
+        if (blocker_path.is_file() and ((work / INCUMBENT_RECOVERY_PATH).is_file() or (work / "bounded_incumbent_curvature/arm.json").is_file())
                 and not (work / MARGIN_WINDOW_RESULT).is_file() and deadline is not None
                 and deadline - time.time() > CHECKPOINT_GRACE_SECONDS + 25):
             blocker = json.loads(blocker_path.read_text())
