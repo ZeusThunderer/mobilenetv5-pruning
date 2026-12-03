@@ -1034,6 +1034,12 @@ and the existing absolute and paired quality limits. The rate calculation
 charges the original cuts and both recovery attempts. Its exploratory
 rate floor is 95% of the original wider trial's floor and at least 15%
 above the previous accepted candidate's rate.
+If the averaged endpoint passes all three absolute checks and the
+exploratory rate check stops it before a control has run, the controller
+can compare that complete endpoint once. It still requires a candidate
+rate at least 15% above the prior acceptance, the same removal floor and
+the full matched holdout comparison. The acceptance records when this
+saved-endpoint route was used.
 
 New no-cut comparisons skip the pruning gradient collector. A previous
 fixed-mask checkpoint spent part of its save and restore on a 1.18 GB

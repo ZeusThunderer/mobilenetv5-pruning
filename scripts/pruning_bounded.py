@@ -232,6 +232,8 @@ LONG_WINDOW_RECOVERY_PLAN = "bounded_long_window_recovery.json"
 LONG_WINDOW_RECOVERY_RESULT = "bounded_long_window_recovery_result.json"
 LONG_WINDOW_AVERAGE_PLAN = "bounded_long_window_average.json"
 LONG_WINDOW_AVERAGE_RESULT = "bounded_long_window_average_result.json"
+LONG_WINDOW_AVERAGE_SAVED_RESULT = "bounded_long_window_average_saved_result.json"
+LONG_WINDOW_RATE_OR_PAIR_MISS = "Saved longer-window recovery failed the rate or matched holdout gate"
 TRAINING_CROP_CARRY_COUNT_MISS = "Training crop carry trial failed: Bounded cut cannot reach its frozen net minimum"
 TRAINING_CROP_COUNT_MISS = "Static training crop trial failed: Bounded cut cannot reach its frozen net minimum"
 TRAINING_CROP_STAGED_RECOVERY_MISS = "Staged training crop trial failed: full-count recovery or throughput"
@@ -5413,9 +5415,24 @@ def long_window_average_plan(root, work, state, settings, deadline):
             "minimum_arm_rate": max(.95 * original["minimum_arm_rate"], 1.15 * accepted_rate)}
 
 
-def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, request, *, averaging=False):
+def saved_long_window_average(root, work, state, settings, request):
+    failure = read(work / LONG_WINDOW_AVERAGE_RESULT)
+    if (failure["source"], failure["reason"]) != (state["checkpoint"], LONG_WINDOW_RATE_OR_PAIR_MISS):
+        return False
+    step = request["tail_end"]
+    run = root / f"{request['cut_run']}_averaged_tail_{step}"
+    pair = work / f"{run.name}_pair.json"
+    if (pair.is_file() and not read(pair)["passed"]) or not (run / "ckpt" / f"step_{step:08d}" / "meta.json").is_file():
+        return False
+    complete_checkpoint(run, step)
+    return acceptable(run, step, settings["max_loss"], settings["min_top1"])
+
+
+def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, request, *, averaging=False,
+                             saved_average=False):
     planner = long_window_average_plan if averaging else long_window_recovery_plan
-    result = LONG_WINDOW_AVERAGE_RESULT if averaging else LONG_WINDOW_RECOVERY_RESULT
+    result = LONG_WINDOW_AVERAGE_SAVED_RESULT if saved_average else (
+        LONG_WINDOW_AVERAGE_RESULT if averaging else LONG_WINDOW_RECOVERY_RESULT)
     if request != planner(root, work, state, settings, compute.deadline):
         raise QualityStop("Saved longer-window recovery no longer matches the original mask")
     phase = work / "bounded_long_window"
@@ -5442,8 +5459,9 @@ def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, 
         arm = continue_saved_split(root, state, recipe, compute, trial, request["tail_end"], request["minimum_net"], time_left)
         elapsed = (Path(arm["checkpoint"]) / "meta.json").stat().st_mtime - started["wall_start"] + request["candidate_seconds"]
         rate = arm["net"] * 3600 / elapsed if elapsed > 0 else 0.
-        if not request["minimum_arm_rate"] <= rate < math.inf or not qualify(root, work, state, recipe, compute, arm, time_left):
-            raise QualityStop("Saved longer-window recovery failed the rate or matched holdout gate")
+        minimum_rate = 1.15 * state["deadline_policy"]["post_stop_split"]["candidate_rate"] if saved_average else request["minimum_arm_rate"]
+        if not minimum_rate <= rate < math.inf or not qualify(root, work, state, recipe, compute, arm, time_left):
+            raise QualityStop(LONG_WINDOW_RATE_OR_PAIR_MISS)
     except (subprocess.CalledProcessError, RuntimeError) as exc:
         if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
             raise
@@ -5454,7 +5472,7 @@ def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, 
         raise QualityStop(str(exc)) from exc
     tier = {key: arm["bounded_cut"][key] for key in ("sha256", "risk_cap")}
     return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock,
-                                   {**request, "pool_tier": tier, "control_end": arm["step"]},
+                                   {**request, "pool_tier": tier, "control_end": arm["step"], "saved_average": saved_average},
                                    arm, rate, saved_reference=True)
 
 
@@ -5468,14 +5486,18 @@ def retry_long_window(root, work, state, settings, compute, cycle_clock):
     request = planner(root, work, state, settings, compute.deadline)
     recover = saved and request is None and not (work / LONG_WINDOW_RECOVERY_RESULT).is_file()
     averaging = saved and request is None and (work / LONG_WINDOW_RECOVERY_RESULT).is_file()
+    saved_average = False
     if recover:
         request = long_window_recovery_plan(root, work, state, settings, compute.deadline)
         filename, result = LONG_WINDOW_RECOVERY_PLAN, LONG_WINDOW_RECOVERY_RESULT
     if averaging:
         filename, result = LONG_WINDOW_AVERAGE_PLAN, LONG_WINDOW_AVERAGE_RESULT
-        if (work / result).is_file():
-            return None
         request = long_window_average_plan(root, work, state, settings, compute.deadline)
+        if (work / result).is_file():
+            result = LONG_WINDOW_AVERAGE_SAVED_RESULT
+            if request is None or (work / result).is_file() or not saved_long_window_average(root, work, state, settings, request):
+                return None
+            saved_average = True
     if request is None:
         return None
     path = work / filename
@@ -5485,7 +5507,8 @@ def retry_long_window(root, work, state, settings, compute, cycle_clock):
         record(path, request)
     try:
         if recover or averaging:
-            return run_long_window_recovery(root, work, state, settings, compute, cycle_clock, request, averaging=averaging)
+            return run_long_window_recovery(root, work, state, settings, compute, cycle_clock, request, averaging=averaging,
+                                            saved_average=saved_average)
         return run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, request,
                                        variant="long_window_saved" if saved else "long_window")
     except QualityStop:
@@ -5729,6 +5752,8 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
         policy["post_stop_split"]["qualified_pair"] = request["qualified_pair"]
     if saved_reference:
         policy["post_stop_split"]["saved_reference"] = True
+    if request.get("saved_average"):
+        policy["post_stop_split"]["qualified_saved_average_below_trial_rate"] = True
     if "post_stop_recovery_smoothing" in settings:
         policy["post_stop_split"]["recovery_label_smoothing"] = settings["post_stop_recovery_smoothing"]
     if settings.get("post_stop_recovery_affine"):

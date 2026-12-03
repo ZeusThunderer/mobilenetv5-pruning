@@ -1901,6 +1901,31 @@ def test_long_window_average_charges_saved_recovery_and_requires_its_mask(policy
     assert policy.long_window_average_plan(root, work, state, settings, deadline) is None
 
 
+def test_saved_average_can_finish_quality_comparison_without_relaunching(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_382"
+    work.mkdir()
+    request = {"cut_run": "long_window", "tail_end": 1015250}
+    run = root / "long_window_averaged_tail_1015250"
+    endpoint = run / "ckpt/step_01015250"
+    endpoint.mkdir(parents=True)
+    (endpoint / "meta.json").touch()
+    state = {"checkpoint": "accepted"}
+    settings = {"max_loss": .69, "min_top1": .835}
+    result = work / policy.LONG_WINDOW_AVERAGE_RESULT
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda *a: endpoint)
+    monkeypatch.setattr(policy, "acceptable", lambda *a: True)
+    policy.record(result, {"source": "different_parent", "reason": policy.LONG_WINDOW_RATE_OR_PAIR_MISS})
+    assert not policy.saved_long_window_average(root, work, state, settings, request)
+    policy.record(result, {"source": "accepted", "reason": policy.LONG_WINDOW_RATE_OR_PAIR_MISS})
+    assert policy.saved_long_window_average(root, work, state, settings, request)
+    pair = work / f"{run.name}_pair.json"
+    policy.record(pair, {"passed": False})
+    assert not policy.saved_long_window_average(root, work, state, settings, request)
+    policy.record(pair, {"passed": True})
+    assert policy.saved_long_window_average(root, work, state, settings, request)
+
+
 def test_staged_crop_reuses_a_verified_opening_after_the_ceiling_arm_stops(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_381"
