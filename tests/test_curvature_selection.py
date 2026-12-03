@@ -197,6 +197,24 @@ def test_live_signed_probe_measures_larger_count_without_cutting_it():
     assert set(selected.tolist()) == {0, 1, 3, 5, 6}
     assert stats["pos_larger_target"] == 6
     assert stats["pos_larger_minimum_spend"] == pytest.approx(.021)
+    assert stats["pos_wider_target"] == 7
+    assert stats["pos_wider_minimum_spend"] == pytest.approx(.028)
+
+
+def test_wider_live_offer_still_spends_only_the_carried_prefix():
+    scores = torch.tensor([.021, .023, .024])
+    stats = {}
+    existing = curvature_selection.ranked_signed_prefix(scores, scores, 3, .05, stats={}, budget_window=(2, .02),
+                                                          minimize_signed_spend=True, use_carried_slack=True)
+    widened = curvature_selection.ranked_signed_prefix(scores, scores, 3, .05, stats=stats, budget_window=(2, .02),
+                                                         minimize_signed_spend=True, use_carried_slack=True, carry_ceiling=.075)
+    assert existing.numel() == 2 and widened.numel() == 3 and stats["pos_carry_ceiling"] == .075
+    spent = .02 + float(scores[widened].double().sum())
+    next_cut = curvature_selection.ranked_signed_prefix(scores, scores, 3, .05, stats=stats, budget_window=(3, spent),
+                                                          minimize_signed_spend=True, use_carried_slack=True, carry_ceiling=.075)
+    assert next_cut.numel() == 2
+    assert spent + float(scores[next_cut].double().sum()) <= 3 * .05
+    assert stats["budget_pos"] <= 3 * .05 - spent
 
 
 def test_signed_budget_carry_preserves_the_charged_prefix_and_improves_later_count():

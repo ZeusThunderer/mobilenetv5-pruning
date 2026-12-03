@@ -301,6 +301,9 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
     for key in ("averaged_recovery_margin_weight", "averaged_recovery_rank_temperature"):
         if key in values:
             recipe[key] = values[key]
+    bounded_cut = values.get("bounded_cut", {})
+    if "carry_ceiling" in bounded_cut:
+        recipe["carry_ceiling"] = bounded_cut["carry_ceiling"]
     if "recovery_ceiling_updates" in values:
         recipe["recovery_ceiling_updates"] = values["recovery_ceiling_updates"]
     if "paired_holdout" in values:

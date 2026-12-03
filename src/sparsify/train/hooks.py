@@ -65,6 +65,8 @@ def prune_hook(logger, *, start=0):
                 ranking["signed_spend_margin"] = margin
             if getattr(state.cfg.prune, "live_activation_residual", False):
                 ranking["activation_residual"] = True
+            if (carry_ceiling := getattr(state.cfg.prune, "bounded_carry_ceiling", None)) is not None:
+                ranking["carry_ceiling"] = carry_ceiling
             edits, st = select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
                                      state.cfg.prune.bounded_risk_cap, block=method in BLOCK_METHODS,
                                      curvature=method == "curvature", budget_window=window,

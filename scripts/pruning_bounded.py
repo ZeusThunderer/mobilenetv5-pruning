@@ -54,6 +54,7 @@ from pruning_profile_study import matched_window
 
 from sparsify.pruning.curvature_selection import (
     budget_with_carry,
+    carried_budget_cap,
     live_reconstruction_spend_cap,
     risk_backfill_valid,
 )
@@ -288,6 +289,7 @@ def cut_measurements(events, dose, *, cadence=CADENCE):
         result["budget_underfills"] = underfills
     if len(events) == cadence:
         minimums = [row.get("pos_min_target_spend") for row in events]
+        same_risk = all(row.get("risk_cap", dose["risk_cap"]) == dose["risk_cap"] for row in events)
         if all(value is not None and 0 < value < math.inf for value in minimums):
             prefix_deficit = max(math.fsum(minimums[:i]) - i * dose["budget"] for i in range(1, cadence + 1))
             result.update(minimum_cut_spends=minimums, minimum_cycle_spend=math.fsum(minimums),
@@ -304,7 +306,6 @@ def cut_measurements(events, dose, *, cadence=CADENCE):
         probes = [row.get("pos_larger_minimum_spend") for row in events[1:] if row.get("pos_larger_target") == larger]
         if probes and len(probes) == cadence - 1 and all(type(value) in (float, int) and 0 < value < math.inf for value in probes):
             result.update(observed_larger_target=larger, maximum_larger_cut_minimum_spend=max(probes))
-            same_risk = all(row.get("risk_cap", dose["risk_cap"]) == dose["risk_cap"] for row in events)
             if (dose["budget"] == .05 and all(count == dose["target"] for count in counts) and len(counts) == cadence
                     and same_risk and all(type(base) in (int, float) and 0 < base <= upper
                                           for base, upper in zip(minimums[1:], probes, strict=True))):
@@ -315,6 +316,11 @@ def cut_measurements(events, dose, *, cadence=CADENCE):
                     ceiling = dose["budget"] - row.get("signed_spend_margin", 0.)
                     floors.append(larger_count_floor(dose["target"], larger, base, upper, ceiling))
                 result["larger_count_floors"] = floors
+        wider = (7 * dose["target"] + 4) // 5
+        wider_probes = [row.get("pos_wider_minimum_spend") for row in events[1:] if row.get("pos_wider_target") == wider]
+        if (same_risk and wider_probes and len(wider_probes) == cadence - 1
+                and all(type(value) in (float, int) and 0 < value < math.inf for value in wider_probes)):
+            result.update(observed_wider_target=wider, wider_minimum_cut_spends=wider_probes)
     return result
 
 
@@ -525,6 +531,7 @@ def routine_cycles(rows, state):
             and r["deadline_policy"].get("averaged_recovery_margin_weight") == policy.get("averaged_recovery_margin_weight")
             and r["deadline_policy"].get("averaged_recovery_rank_temperature") == policy.get("averaged_recovery_rank_temperature")
             and r["deadline_policy"].get("aggregate_net_floor") == policy.get("aggregate_net_floor")
+            and r["deadline_policy"].get("carry_ceiling") == policy.get("carry_ceiling")
             and r["deadline_policy"].get("row_cut_fraction") == policy.get("row_cut_fraction")
             and r["deadline_policy"].get("row_cut_fraction_max") == policy.get("row_cut_fraction_max")
             and r["deadline_policy"].get("carry_multiplier") == policy.get("carry_multiplier")
@@ -658,25 +665,57 @@ def measured_larger_dose(steady, policy, requested, limit):
     return {"target": target, "budget": budget, "risk_cap": incumbent["risk_cap"]}
 
 
-def aggregate_larger_dose(steady, policy, pace, limit):
+def carried_wider_count_floors(measured, policy, target, wider, cadence, *, ceiling=.075):
+    minimums, probes = measured.get("minimum_cut_spends", []), measured.get("wider_minimum_cut_spends", [])
+    if (measured.get("observed_wider_target") != wider or measured.get("min_count") != target
+            or len(minimums) != cadence or len(probes) != cadence - 1):
+        return []
+    counts, spent = [target], [.05]
+    margin = 0. if policy.get("first_cut_only_spend_margin") else policy.get("signed_spend_margin", 0.)
+    for slot, (base, upper) in enumerate(zip(minimums[1:], probes, strict=True), 2):
+        if not 0 < base <= upper < math.inf:
+            return []
+        cap = carried_budget_cap(.05, slot, math.fsum(spent), ceiling=ceiling)
+        if cap < base:
+            count = math.floor(target * cap / base)
+        else:
+            count = larger_count_floor(target, wider, base, upper, cap)
+        if count <= 0:
+            return []
+        counts.append(count)
+        # A partial cut can spend its entire cap. A full cut is bounded by
+        # the exact prefix cost and ranking margin even if they leave carry.
+        spent.append(live_reconstruction_spend_cap(cap, upper, signed_spend_margin=margin))
+    return counts
+
+
+def aggregate_larger_dose(steady, policy, pace, limit, *, wider=False):
     """Size a wider nominal cut from two accepted runs' conservative per-slot prefixes."""
     incumbent = policy["dose"]
     cadence, ratio = policy.get("cut_cadence", CADENCE), policy.get("defrost_ratio", DEFROST)
-    target = (6 * incumbent["target"] + 4) // 5
+    target = ((7 if wider else 6) * incumbent["target"] + 4) // 5
     remaining = pace.get("remaining_seconds", 0.)
     if (len(steady) < 2 or cadence < AVERAGED_WINDOW_CADENCE or not policy.get("budget_carry")
             or incumbent["budget"] != .05 or target > 830640 or limit is not None and target >= limit):
         return None
-    projections, times, previous_rates = [], [], []
+    if wider and (policy.get("carry_ceiling") or not policy.get("live_activation_residual") or policy.get("risk_backfill_caps")):
+        return None
+    projections, original_projections, times, previous_rates = [], [], [], []
     for row in steady:
         measured = row["deadline_policy"].get("measured") or {}
-        counts = measured.get("larger_count_floors", [])
+        counts = (carried_wider_count_floors(measured, policy, incumbent["target"], target, cadence)
+                  if wider else measured.get("larger_count_floors", []))
         elapsed = row["accepted_at"] - row["wall_start"]
-        if (measured.get("observed_larger_target") != target or len(counts) != cadence
-                or not all(type(count) is int and incumbent["target"] <= count <= target for count in counts)
+        if (not wider and measured.get("observed_larger_target") != target or len(counts) != cadence
+                or not all(type(count) is int and 0 < count <= target for count in counts)
                 or counts[0] != incumbent["target"] or not 0 < elapsed < math.inf):
             return None
         projections.append(sum(count - round(ratio * count) for count in counts))
+        if wider:
+            original = carried_wider_count_floors(measured, policy, incumbent["target"], target, cadence, ceiling=.05)
+            if len(original) != cadence:
+                return None
+            original_projections.append(sum(count - round(ratio * count) for count in original))
         times.append(elapsed)
         previous_rates.append(3600 * row["net_removed"] / elapsed)
     # Charge a full routine interval for the new control, and allow for extra
@@ -687,18 +726,21 @@ def aggregate_larger_dose(steady, policy, pace, limit):
     minimum = math.ceil(.98 * min(projections))
     nominal = math.ceil(.98 * cadence * (target - round(ratio * target)))
     minimum_rate = max(1.02 * max(previous_rates), pace["required"] * remaining / (remaining - control_seconds))
-    if (not 1.02 * max(row["net_removed"] for row in steady) <= minimum < nominal
+    if (not 1.02 * max(row["net_removed"] for row in steady) <= minimum <= nominal
+            or wider and min(projections) <= 1.01 * min(original_projections)
             or minimum * 3600 / (control_seconds + cadence) < minimum_rate):
         return None
-    return {**incumbent, "target": target}, {"minimum_net": minimum, "minimum_arm_rate": minimum_rate,
-                                              "aggregate_opening_floor": incumbent["target"],
-                                              "comparison_seconds": 4700,
-                                              "reference_cycles": [row["cycle"] for row in steady]}
+    trial = {"minimum_net": minimum, "minimum_arm_rate": minimum_rate, "aggregate_opening_floor": incumbent["target"],
+             "comparison_seconds": 4700, "reference_cycles": [row["cycle"] for row in steady]}
+    if wider:
+        trial["carry_ceiling"] = .075
+    return {**incumbent, "target": target}, trial
 
 
-def qualified_aggregate_net(policy, dose, method, cadence, ratio):
-    qualified = (policy.get("dose"), policy.get("active"), policy.get("cut_cadence", CADENCE), policy.get("defrost_ratio", DEFROST))
-    if (dose, method, cadence, ratio) == qualified:
+def qualified_aggregate_net(policy, dose, method, cadence, ratio, *, carry_ceiling=None):
+    qualified = (policy.get("dose"), policy.get("active"), policy.get("cut_cadence", CADENCE), policy.get("defrost_ratio", DEFROST),
+                 policy.get("carry_ceiling"))
+    if (dose, method, cadence, ratio, carry_ceiling) == qualified:
         return policy.get("aggregate_net_floor", 0)
     return 0
 
@@ -1091,6 +1133,9 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
     limit = min((realized_limits(f)["target"] for f in failures if f["method"] == method
                  and f.get("cycle", 0) >= state["cycle"] - 6), default=None)
     if minimum_spend and method == previous["active"] == "curvature":
+        wider = aggregate_larger_dose(steady, previous, pace, limit, wider=True)
+        if wider is not None:
+            return wider
         measured = measured_larger_dose(steady, previous, requested, limit)
         if measured is not None:
             net = cadence * (measured["target"] - round(defrost_ratio * measured["target"]))
@@ -1618,6 +1663,8 @@ def loaded_calibration_trial(root, state, settings, pace):
             request["row_cut_fraction_max"] = settings["row_cut_fraction_max"]
         if "carry_multiplier" in settings:
             request["carry_multiplier"] = settings["carry_multiplier"]
+    if "carry_ceiling" in settings:
+        request["carry_ceiling"] = settings["carry_ceiling"]
     if settings.get("emphasize_signed_strength"):
         request["emphasize_signed_strength"] = True
     if settings.get("refresh_reconstruction"):
@@ -1682,7 +1729,7 @@ def qualified_dose_retry(state, policy, chosen, plan):
               "recovery_smoothing_switch": None, "recovery_full_resolution_offset": None, "recovery_weight_average_every": None,
               "averaged_recovery_lr": None, "averaged_recovery_margin_weight": None,
               "averaged_recovery_rank_temperature": None, "row_cut_fraction": None,
-              "row_cut_fraction_max": None, "carry_multiplier": None, "emphasize_signed_strength": False,
+              "row_cut_fraction_max": None, "carry_multiplier": None, "carry_ceiling": None, "emphasize_signed_strength": False,
               "refresh_reconstruction": False, "limit_compensation": False, "project_compensation": False,
               "repair_recent_defrost": False, "localize_compensation": False, "minimize_signed_spend": False,
               "signed_spend_margin": 0., "prefer_agreeing_panels": False, "first_cut_only_spend_margin": False,
@@ -1835,6 +1882,7 @@ def cycle_plan(root, work, state, settings, compute):
             elif (qualified and qualified.get("row_cut_fraction") == settings.get("row_cut_fraction")
                   and qualified.get("row_cut_fraction_max") == settings.get("row_cut_fraction_max")
                   and qualified.get("carry_multiplier") == settings.get("carry_multiplier")
+                  and qualified.get("carry_ceiling") == settings.get("carry_ceiling")
                   and qualified.get("emphasize_signed_strength", False) == settings.get("emphasize_signed_strength", False)
                   and qualified.get("refresh_reconstruction", False) == settings.get("refresh_reconstruction", False)
                   and qualified.get("limit_compensation", False) == settings.get("limit_compensation", False)
@@ -6737,7 +6785,7 @@ def run_cycle(root, work, state, settings, compute):
     for key in ("bounded_train_img_size", "recovery_full_resolution_offset", "recovery_weight_average_every", "averaged_recovery_lr",
                 "averaged_recovery_margin_weight", "averaged_recovery_rank_temperature",
                 "row_cut_fraction", "row_cut_fraction_max",
-                "carry_multiplier", "emphasize_signed_strength",
+                "carry_multiplier", "carry_ceiling", "emphasize_signed_strength",
                 "refresh_reconstruction", "limit_compensation", "project_compensation", "repair_recent_defrost",
                 "localize_compensation", "minimize_signed_spend", "signed_spend_margin", "prefer_agreeing_panels",
                 "first_cut_only_spend_margin", "maximize_agreeing_panels", "activation_residual", "live_activation_residual",
@@ -6905,6 +6953,7 @@ def run_cycle(root, work, state, settings, compute):
         old_receipt = directory / "calibration.json"
         legacy_block = old_receipt.is_file() and read(old_receipt).get("block", False)
         misses = []
+        planned_ceiling = trial.get("carry_ceiling", recipe.get("carry_ceiling")) if promoting else recipe.get("carry_ceiling")
         pack_options = ({"model_drop_rate": recipe["bounded_drop_rate"]} if "bounded_drop_rate" in recipe else {})
         if "pruning_calibration_config" in recipe:
             pack_options["pruning_config"] = Path(recipe["pruning_calibration_config"])
@@ -6913,8 +6962,15 @@ def run_cycle(root, work, state, settings, compute):
         if "bounded_train_img_size" in recipe:
             pack_options["train_img_size"] = recipe["bounded_train_img_size"]
         for method in methods:
+            carry_ceiling = None
+            if (method == "curvature" and cadence >= AVERAGED_WINDOW_CADENCE and dose["budget"] == .05 and carry_budget
+                    and recipe.get("live_activation_residual") and not recipe.get("risk_backfill_caps")):
+                carry_ceiling = planned_ceiling
+            if promoting and "carry_ceiling" in trial and carry_ceiling != trial["carry_ceiling"]:
+                raise QualityStop("The wider carry trial lost its frozen live inputs")
             aggregate_floor = (trial["minimum_net"] if promoting and aggregate_trial is not None
-                               else saved_aggregate_floor or qualified_aggregate_net(previous, dose, method, cadence, defrost_ratio))
+                               else saved_aggregate_floor or qualified_aggregate_net(previous, dose, method, cadence, defrost_ratio,
+                                                                                    carry_ceiling=carry_ceiling))
             if monitor and check_alarm():
                 raise PaceInterrupt("Hourly pace alarm at training boundary")
             token = PACE_INTERRUPT.set(check_alarm if monitor else None)
@@ -7016,6 +7072,8 @@ def run_cycle(root, work, state, settings, compute):
                         cut["carry_multiplier"] = recipe["carry_multiplier"]
                 if carry_budget and method == "curvature":
                     cut["budget_carry"] = True
+                    if carry_ceiling is not None:
+                        cut["carry_ceiling"] = carry_ceiling
                 arm = cut_arm(root, work, state, recipe, compute, f"bounded_{arm_label}_{method}", method,
                               dose["budget"], dose["target"], bounded_cut=cut, timeout=time_left)
             finally:
@@ -7105,7 +7163,7 @@ def run_cycle(root, work, state, settings, compute):
             return
         arm = read(receipt)
         cut = arm.get("bounded_cut", {})
-        if ((arm["source"], arm["target"], arm["budget_per_cut"], cut.get("risk_cap")) != (
+        if (cut.get("carry_ceiling") or (arm["source"], arm["target"], arm["budget_per_cut"], cut.get("risk_cap")) != (
                 state["checkpoint"], dose["target"], dose["budget"], dose["risk_cap"],
             ) or not cut.get("live_activation_residual") or not cut.get("sha256") or not 0 < arm["seconds"] < math.inf):
             return
@@ -7509,6 +7567,8 @@ def run_cycle(root, work, state, settings, compute):
                 identity["averaged_recovery_rank_temperature"] = rank_trial
             if aggregate_trial is not None:
                 identity.update(aggregate_opening_floor=aggregate_trial, minimum_net=trial["minimum_net"])
+            if "carry_ceiling" in trial:
+                identity["carry_ceiling"] = trial["carry_ceiling"]
             if "recovery_smoothing_switch" in trial:
                 identity["recovery_smoothing_switch"] = trial["recovery_smoothing_switch"]
             if trial_rejection.is_file():
@@ -7614,7 +7674,8 @@ def run_cycle(root, work, state, settings, compute):
             raise ValueError("The recovery after comparison belongs to a different qualified recipe")
         stamp, limit_seconds = fallback["clock"], INCUMBENT_RECOVERY_SECONDS
         reserve_seconds = calendar_reserve_seconds = 0
-        minimum_net = (qualified_aggregate_net(previous, dose, methods[0], cadence, defrost_ratio)
+        minimum_net = (qualified_aggregate_net(previous, dose, methods[0], cadence, defrost_ratio,
+                                               carry_ceiling=previous.get("carry_ceiling"))
                        or math.ceil(.98 * cadence * (dose["target"] - round(defrost_ratio * dose["target"]))))
         try:
             run_round("incumbent_after_comparison", "incumbent", False, retaining=True, minimum_net=minimum_net,
@@ -7649,6 +7710,8 @@ def run_cycle(root, work, state, settings, compute):
               "comparison_rates_including_shared_cost": rates}
     if chosen.get("aggregate_net_floor"):
         policy["aggregate_net_floor"] = chosen["aggregate_net_floor"]
+    if chosen.get("bounded_cut", {}).get("carry_ceiling"):
+        policy["carry_ceiling"] = chosen["bounded_cut"]["carry_ceiling"]
     if "recovery_profile" in plan:
         policy["recovery_profile"] = chosen["recovery_profile"]
     if "bounded_drop_rate" in settings:

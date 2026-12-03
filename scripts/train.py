@@ -210,6 +210,15 @@ def verified_bounded_pack(state, source, path, digest):
     if multiplier is not None and (row_limit is None or not getattr(prune, "bounded_budget_carry", False)
                                    or type(multiplier) not in (int, float) or not 1.5 < multiplier <= 2.):
         raise ValueError("Additional carry requires adaptive row limits and a bounded signed budget")
+    if (carry_ceiling := getattr(prune, "bounded_carry_ceiling", None)) is not None:
+        from sparsify.pruning.curvature_selection import wider_carry_ceiling_valid
+
+        interval, last = prune.every, getattr(prune, "until_offset", None)
+        cadence = last // interval + 1 if type(last) is int and type(interval) is int and interval > 0 and last % interval == 0 else 0
+        if (not wider_carry_ceiling_valid(carry_ceiling, prune.budget_pos, cadence)
+                or not getattr(prune, "bounded_budget_carry", False) or not getattr(prune, "live_activation_residual", False)
+                or prune.bounded_method != "curvature" or risk_caps or prune.budget_neg):
+            raise ValueError("The wider live spend ceiling requires carried curvature with the original risk and nominal budget")
     return pack
 
 
@@ -287,7 +296,7 @@ def main() -> None:
         previous_train = previous_config["train"]
         for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap", "loaded_calibration",
                     "bounded_risk_backfill_caps",
-                    "bounded_budget_carry", "bounded_budget_carry_multiplier", "row_cut_fraction", "row_cut_fraction_max",
+                    "bounded_budget_carry", "bounded_budget_carry_multiplier", "bounded_carry_ceiling", "row_cut_fraction", "row_cut_fraction_max",
                     "emphasize_signed_strength", "refresh_reconstruction", "limit_compensation", "project_compensation",
                     "localize_compensation", "minimize_signed_spend", "signed_spend_margin", "prefer_agreeing_panels",
                     "first_cut_only_spend_margin", "maximize_agreeing_panels", "activation_residual", "first_row_cut_fraction_max",

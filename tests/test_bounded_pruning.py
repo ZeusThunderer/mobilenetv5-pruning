@@ -2369,10 +2369,12 @@ def test_complete_arm_uses_aggregate_signed_capacity_for_a_retreat(policy):
 def test_larger_cut_projection_keeps_the_opening_and_proves_partial_windows(policy):
     dose = {"target": 100, "budget": .05, "risk_cap": .000032}
     opening = {"pos_n": 100, "pos_sum": .034, "pos_min_target_spend": .03}
-    first = {**opening, "pos_larger_target": 120, "pos_larger_minimum_spend": .06, "signed_spend_margin": .005}
-    second = {**first, "pos_larger_minimum_spend": .043}
+    first = {**opening, "pos_larger_target": 120, "pos_larger_minimum_spend": .06, "signed_spend_margin": .005,
+             "pos_wider_target": 140, "pos_wider_minimum_spend": .081}
+    second = {**first, "pos_larger_minimum_spend": .043, "pos_wider_minimum_spend": .067}
     measured = policy.cut_measurements([opening, first, second], dose, cadence=3)
     assert measured["larger_count_floors"] == [100, 110, 120]
+    assert measured["observed_wider_target"] == 140 and measured["wider_minimum_cut_spends"] == [.081, .067]
     wrong_risk = {**first, "risk_cap": .000034}
     assert "larger_count_floors" not in policy.cut_measurements([opening, wrong_risk, second], dose, cadence=3)
 
@@ -5532,7 +5534,8 @@ def test_pace_growth_prefers_a_larger_count_measured_at_the_same_risk(policy, tm
     assert proposed["target"] == 163750 and "observed_capacity_growth" not in trial
 
 
-def test_aggregate_opening_survives_qualification_and_the_following_routine_cycle(policy, tmp_path, monkeypatch):
+@pytest.mark.parametrize("carry_ceiling", [None, .075])
+def test_aggregate_opening_survives_qualification_and_the_following_routine_cycle(policy, tmp_path, monkeypatch, carry_ceiling):
     meter = importlib.import_module("pruning_compute")
     now = time.time()
     cadence, ratio, floor = 31, .3, 2450
@@ -5541,10 +5544,13 @@ def test_aggregate_opening_survives_qualification_and_the_following_routine_cycl
     prior = {"dose": old, "active": "curvature", "cut_cadence": cadence, "defrost_ratio": ratio,
              "budget_carry": True, "last_comparison": 0, "wins": 2}
     state = {"cycle": 7, "checkpoint": "parent", "live_weights": 100000, "deadline_policy": prior}
-    settings = {"mode": "moving", "recovery_profile": "early", "prunable_weights": 200000, "minimize_signed_spend": True}
+    settings = {"mode": "moving", "recovery_profile": "early", "prunable_weights": 200000, "minimize_signed_spend": True,
+                "live_activation_residual": True}
     trial = {"aggregate_opening_floor": 100, "minimum_net": floor, "minimum_arm_rate": 5000., "incumbent": {
         "dose": old, "method": "curvature", "cut_cadence": cadence, "defrost_ratio": ratio, "budget_carry": True,
     }}
+    if carry_ceiling is not None:
+        trial["carry_ceiling"] = carry_ceiling
     plan = {"cycle": 8, "wall_start": now - 1400, "dose": new, "methods": ["curvature"], "pace_driven": True,
             "failures": [], "compare": True, "pace_trial": trial, "cut_cadence": cadence, "defrost_ratio": ratio,
             "budget_carry": True}
@@ -5557,12 +5563,22 @@ def test_aggregate_opening_survives_qualification_and_the_following_routine_cycl
     counts = [100] + [115] * 30
     returns = [{"restored": round(ratio * count)} for count in counts]
     calls = []
+    failing = False
 
     def arm(root, work, state, recipe, compute, label, method, budget, target, *, bounded_cut, timeout):
-        assert target == 120 and budget == .05
         calls.append((label, recipe.get("bounded_minimum_net")))
+        if failing:
+            assert bounded_cut.get("carry_ceiling") == (carry_ceiling if method == "curvature" and budget == .05 else None)
+            if label == "bounded_smaller_curvature":
+                assert target == 5 and budget == .004
+                return {"run": label, "mode": method, "checkpoint": label, "seconds": 1400., "finished_at": now,
+                        "net": 93, "cuts": [{"pos_n": 5, "pos_sum": .004}] * cadence, "bounded_cut": bounded_cut}
+            return {"run": label, "mode": method, "checkpoint": None, "seconds": 1400., "finished_at": now,
+                    "net": 0, "cuts": [{"pos_n": 10, "pos_sum": .008}] * cadence, "bounded_cut": bounded_cut}
+        assert target == 120 and budget == .05 and bounded_cut.get("carry_ceiling") == carry_ceiling
         return {"run": label, "mode": method, "checkpoint": label, "seconds": 1400., "finished_at": now,
-                "net": 2500, "cuts": [{"pos_n": count, "pos_sum": .023} for count in counts], "defrosts": returns}
+                "net": 2500, "cuts": [{"pos_n": count, "pos_sum": .023} for count in counts], "defrosts": returns,
+                "bounded_cut": bounded_cut}
 
     compared = []
     monkeypatch.setattr(policy, "cut_arm", arm)
@@ -5576,9 +5592,19 @@ def test_aggregate_opening_survives_qualification_and_the_following_routine_cycl
         second = tmp_path / "cycle_009"
         second.mkdir()
         result = policy.run_cycle(tmp_path, second, {**state, "cycle": 8, "checkpoint": "accepted", "deadline_policy": policy_after}, settings, compute)
-    assert result["aggregate_net_floor"] == floor and result["dose"] == new
-    assert calls == [("bounded_pace_aggregate_capacity_curvature", floor), ("bounded_regular_curvature", None)]
-    assert compared == ["bounded_pace_aggregate_capacity_curvature"]
+        assert result["aggregate_net_floor"] == floor and result["dose"] == new
+        assert result.get("carry_ceiling") == carry_ceiling
+        assert calls == [("bounded_pace_aggregate_capacity_curvature", floor), ("bounded_regular_curvature", None)]
+        assert compared == ["bounded_pace_aggregate_capacity_curvature"]
+        if carry_ceiling is not None:
+            failing = True
+            plan = {**plan, "cycle": 10}
+            third = tmp_path / "cycle_010"
+            third.mkdir()
+            reduced = policy.run_cycle(tmp_path, third, {**state, "cycle": 9, "checkpoint": "routine", "net_removed": 2500,
+                                                          "deadline_policy": result}, settings, compute)
+            assert reduced["dose"]["budget"] == .004 and "carry_ceiling" not in reduced
+            assert compared[-1] == "bounded_smaller_curvature"
 
 
 def test_aggregate_growth_prices_the_saved_prefixes_and_the_new_comparison(policy):
@@ -5596,6 +5622,44 @@ def test_aggregate_growth_prices_the_saved_prefixes_and_the_new_comparison(polic
     assert policy.aggregate_larger_dose(rows, prior, {**pace, "remaining_seconds": 20000}, None) is None
     assert policy.aggregate_larger_dose(rows[:1], prior, pace, None) is None
     assert policy.aggregate_larger_dose(rows, prior, pace, 157200) is None
+
+
+def test_wide_aggregate_replays_carry_across_the_whole_cycle(policy):
+    prior = {"live_activation_residual": True, "signed_spend_margin": .004}
+    trace = {"observed_wider_target": 140, "min_count": 100, "minimum_cut_spends": [.02, .04, .044],
+             "wider_minimum_cut_spends": [.060, .070]}
+    # Reserve the original nominal opening. Slot two can spend .05 and
+    # hence cannot give slot three a budget above the original .05 either.
+    assert policy.carried_wider_count_floors(trace, prior, 100, 140, 3) == [100, 120, 109]
+    trace["wider_minimum_cut_spends"][0] = .033
+    assert policy.carried_wider_count_floors(trace, prior, 100, 140, 3) == []
+
+
+def test_wide_aggregate_trial_requires_more_capacity_than_the_original_live_limit(policy):
+    prior = {"live_activation_residual": True, "budget_carry": True, "signed_spend_margin": .004,
+             "dose": {"target": 131000, "budget": .05, "risk_cap": .000032}, "cut_cadence": 31, "defrost_ratio": .3}
+    trace = {"observed_wider_target": 183400, "min_count": 131000, "minimum_cut_spends": [.025] + [.03] * 30,
+             "wider_minimum_cut_spends": [.04] * 20 + [.069] * 10}
+    rows = [{"cycle": i, "accepted_at": i * 1800, "wall_start": (i - 1) * 1800, "net_removed": 2842700,
+             "deadline_policy": {"measured": trace}} for i in (381, 382)]
+    pace = {"required": 6e6, "remaining_seconds": 65000}
+    dose, trial = policy.aggregate_larger_dose(rows, prior, pace, None, wider=True)
+    assert dose == {**prior["dose"], "target": 183400}
+    assert trial["carry_ceiling"] == .075 and trial["aggregate_opening_floor"] == 131000
+    assert trial["minimum_net"] > 3250000 and trial["minimum_arm_rate"] > pace["required"]
+    trace["wider_minimum_cut_spends"] = [.04] * 30
+    assert policy.aggregate_larger_dose(rows, prior, pace, None, wider=True) is None
+
+
+def test_wide_arm_receipt_rebuilds_each_window_from_actual_signed_spend(policy):
+    signed = {"pos_n": 3, "neg_n": 0, "pos_rms_ceiling": .001, "signed_spend_margin": .004}
+    cuts = [{**signed, "budget_pos": .024, "pos_sum": .02, "pos_min_target_spend": .02},
+            {**signed, "budget_pos": .075, "pos_sum": .071, "pos_carry_min_spend": .071, "pos_carry_ceiling": .075},
+            {**signed, "budget_pos": .059, "pos_sum": .058, "pos_carry_min_spend": .058, "pos_carry_ceiling": .075}]
+    assert policy.carried_cuts_fit_budget(cuts, .05, 3, .001, signed_spend_margin=.004, carry_ceiling=.075)
+    assert not policy.carried_cuts_fit_budget(cuts, .05, 3, .001, signed_spend_margin=.004)
+    cuts[-1]["pos_sum"] = .06
+    assert not policy.carried_cuts_fit_budget(cuts, .05, 3, .001, signed_spend_margin=.004, carry_ceiling=.075)
 
 
 @pytest.mark.parametrize("latest_seconds", [1750, 1400])

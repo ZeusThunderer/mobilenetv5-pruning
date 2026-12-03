@@ -69,9 +69,13 @@ def _most_agreement(cost, curvature, count, budget, cheapest, agreement):
     return cheapest
 
 
-def carried_budget_cap(nominal, slot, spent, *, multiplier=1.5):
+def carried_budget_cap(nominal, slot, spent, *, multiplier=1.5, ceiling=.05):
     """The signed budget available at this cut, including unspent earlier allowance."""
-    return min(.05, multiplier * nominal, slot * nominal - spent)
+    return min(ceiling, multiplier * nominal, slot * nominal - spent)
+
+
+def wider_carry_ceiling_valid(ceiling, nominal, cadence):
+    return type(ceiling) in (float, int) and ceiling == .075 and nominal == .05 and type(cadence) is int and cadence >= 31
 
 
 def risk_backfill_valid(base, caps):
@@ -80,13 +84,13 @@ def risk_backfill_valid(base, caps):
             and list(caps) == sorted(set(caps)))
 
 
-def budget_with_carry(nominal, slot, spent, minimum_spend, *, multiplier=1.5, signed_spend_margin=0.):
+def budget_with_carry(nominal, slot, spent, minimum_spend, *, multiplier=1.5, signed_spend_margin=0., ceiling=.05):
     """Leave room for curvature ranking and carry surplus budget into later cuts."""
     if type(signed_spend_margin) not in (int, float) or not 0 <= signed_spend_margin < math.inf:
         raise ValueError("Invalid signed spend margin")
     offer = (minimum_spend + signed_spend_margin if signed_spend_margin
              else max(.60 * nominal, 1.02 * minimum_spend))
-    return min(carried_budget_cap(nominal, slot, spent, multiplier=multiplier), offer)
+    return min(carried_budget_cap(nominal, slot, spent, multiplier=multiplier, ceiling=ceiling), offer)
 
 
 def live_reconstruction_spend_cap(offer, minimum_spend, *, signed_spend_margin=0.):
@@ -97,7 +101,7 @@ def live_reconstruction_spend_cap(offer, minimum_spend, *, signed_spend_margin=0
 @torch.no_grad()
 def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget_window=None, carry_multiplier=1.5,
                          minimize_signed_spend=False, signed_spend_margin=0., maximize_agreement: torch.Tensor | None = None,
-                         use_carried_slack=False):
+                         use_carried_slack=False, carry_ceiling=.05):
     """Return unique indices of at most target cost-positive pruning candidates.
 
     Spend is measured in the original signed-score units and accumulated in
@@ -167,18 +171,27 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
             stats["pos_min_half_spend"] = cheapest_spend
     if stats is not None and count == target:
         stats["pos_min_target_spend"] = cheapest_spend
-        larger_target = (6 * target + 4) // 5
-        if use_carried_slack and 0 < target < larger_target <= score.numel():
-            larger_minimum = cost.topk(larger_target, largest=False, sorted=False).values.sum()
-            stats.update(pos_larger_target=larger_target, pos_larger_minimum_spend=float(larger_minimum))
+        if use_carried_slack:
+            probes, measured = [], []
+            for name, numerator in (("larger", 6), ("wider", 7)):
+                probe_target = (numerator * target + 4) // 5
+                if 0 < target < probe_target <= score.numel():
+                    probes.append((name, probe_target))
+                    measured.append(cost.topk(probe_target, largest=False, sorted=False).values.sum())
+            if measured:
+                for (name, probe_target), minimum_spend in zip(probes, torch.stack(measured).tolist(), strict=True):
+                    stats[f"pos_{name}_target"] = probe_target
+                    stats[f"pos_{name}_minimum_spend"] = minimum_spend
     if budget_window is not None:
         slot, spent = budget_window
         budget = budget_with_carry(budget, slot, spent, cheapest_spend, multiplier=carry_multiplier,
-                                   signed_spend_margin=signed_spend_margin)
+                                   signed_spend_margin=signed_spend_margin, ceiling=carry_ceiling)
         if budget < 0 or stats is None:
             raise ValueError("Invalid signed budget carry")
         stats["budget_pos"] = budget
         stats["pos_carry_min_spend"] = cheapest_spend
+        if carry_ceiling != .05:
+            stats["pos_carry_ceiling"] = carry_ceiling
         if use_carried_slack:
             budget = live_reconstruction_spend_cap(budget, cheapest_spend, signed_spend_margin=signed_spend_margin)
             stats["pos_selection_cap"] = budget

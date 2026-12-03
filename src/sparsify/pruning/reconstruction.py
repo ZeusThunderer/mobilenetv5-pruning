@@ -142,7 +142,7 @@ def agreeing_positive_panels(value, first, second):
 def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=None, row_cut_fraction=None, carry_multiplier=1.5,
                            emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.,
                            panel_agreement=None, prefer_agreeing_panels=False, maximize_agreeing_panels=False,
-                           activation_residual=False, live_panel_floor=None):
+                           activation_residual=False, live_panel_floor=None, carry_ceiling=.05):
     from .curvature_selection import (
         budget_with_carry,
         live_reconstruction_spend_cap,
@@ -224,8 +224,10 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
         if budget_window is not None:
             slot, spent = budget_window
             stats.update(budget_pos=budget_with_carry(pruner.budget_pos, slot, spent, 0., multiplier=carry_multiplier,
-                                                      signed_spend_margin=signed_spend_margin),
+                                                      signed_spend_margin=signed_spend_margin, ceiling=carry_ceiling),
                          pos_carry_min_spend=0.)
+            if carry_ceiling != .05:
+                stats["pos_carry_ceiling"] = carry_ceiling
             if use_carried_slack:
                 stats["pos_selection_cap"] = live_reconstruction_spend_cap(stats["budget_pos"], 0.,
                                                                           signed_spend_margin=signed_spend_margin)
@@ -238,7 +240,7 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
     chosen = ranked_signed_prefix(score, penalty, count, pruner.budget_pos, stats=stats,
                                   budget_window=budget_window, carry_multiplier=carry_multiplier,
                                   minimize_signed_spend=minimize_signed_spend, signed_spend_margin=signed_spend_margin,
-                                  maximize_agreement=maximize, use_carried_slack=use_carried_slack).sort().values
+                                  maximize_agreement=maximize, use_carried_slack=use_carried_slack, carry_ceiling=carry_ceiling).sort().values
     if not chosen.numel():
         return {}, {**stats, "pos_limit": "budget"}
     offsets = torch.as_tensor(sizes, device=score.device).cumsum(0)
@@ -267,7 +269,7 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
 def select_edits(state, layout, target, risk_cap, *, block=False, curvature=False, budget_window=None,
                  row_cut_fraction=None, carry_multiplier=1.5, emphasize_signed_strength=False, minimize_signed_spend=False,
                  signed_spend_margin=0., panel_agreement=None, prefer_agreeing_panels=False, maximize_agreeing_panels=False,
-                 activation_residual=False, live_panel_floor=None):
+                 activation_residual=False, live_panel_floor=None, carry_ceiling=.05):
     pruner, halt = state.pruner, state.halt
     if live_panel_floor is not None and (
         not curvature or type(live_panel_floor) not in (int, float) or not 0 < live_panel_floor < pruner.noise_floor
@@ -281,6 +283,10 @@ def select_edits(state, layout, target, risk_cap, *, block=False, curvature=Fals
     if carry_multiplier != 1.5 and (not curvature or budget_window is None
                                     or type(carry_multiplier) not in (int, float) or not 1.5 < carry_multiplier <= 2.):
         raise ValueError("Additional signed carry requires a bounded curvature budget window")
+    if carry_ceiling != .05 and (
+        carry_ceiling != .075 or pruner.budget_pos != .05 or budget_window is None or not curvature or not activation_residual
+    ):
+        raise ValueError("A wider live spend ceiling requires carried activation-ranked curvature at a .05 nominal budget")
     if type(emphasize_signed_strength) is not bool or emphasize_signed_strength and not curvature:
         raise ValueError("Signed-strength ranking requires bounded curvature")
     if type(minimize_signed_spend) is not bool or minimize_signed_spend and not curvature:
@@ -307,7 +313,7 @@ def select_edits(state, layout, target, risk_cap, *, block=False, curvature=Fals
                                       minimize_signed_spend=minimize_signed_spend, signed_spend_margin=signed_spend_margin,
                                       panel_agreement=panel_agreement, prefer_agreeing_panels=prefer_agreeing_panels,
                                       maximize_agreeing_panels=maximize_agreeing_panels, activation_residual=activation_residual,
-                                      live_panel_floor=live_panel_floor)
+                                      live_panel_floor=live_panel_floor, carry_ceiling=carry_ceiling)
     if budget_window is not None:
         raise ValueError("Signed budget carry requires curvature ranking")
     allowed = {}

@@ -1170,6 +1170,17 @@ floor. A qualified recipe carries that floor into routine cycles and
 the incumbent recovery. The absolute and matched holdout gates still
 decide whether the wider arm is accepted.
 
+The live scorer also records the exact 40%-larger signed prefix. Two
+accepted references with complete probes can qualify a test that spends
+up to .075 in a later window, when earlier cuts have left enough unused
+budget. The opening and nominal allowance stay at .05, and total signed
+spend through window `s` remains capped at `s × .05`. The planner replays
+both the .05 and .075 live limits with conservative carried spend and
+requires at least 1% more projected net at the larger limit, then measures
+the actual cut and return counts, rate and unchanged holdout gates.
+C383's failed margin trial had only the earlier 20% probes. It supplies
+no live qualification for the new limit.
+
 Each live signed-cost selection now also measures the minimum spend for a
 20% larger window on the same eligible weights. When two comparable
 accepted cycles show enough headroom at the same risk cap, the controller
