@@ -201,6 +201,14 @@ the trainer. The plan and averaging boundary stay fixed. The trainer applies
 the post-return learning rate once, and the restart verifies the same source
 and an empty run directory.
 
+After the restart, the first two aligned, equal-dose checks measured
+82.83% and 82.82% top-1 at the higher rate. Those checks lost 0.46 and 0.62
+percentage points against the lower-rate wider arm. CE increased by
+0.016042 and 0.021752. The next comparison returns to the earlier rates and
+spreads each live cut over steps 0, 16, 32, and 48 of the existing 64-update
+window. The return is at step 57, with the same count, signed budget and
+stage 2 limit. Both holdout gates still govern acceptance.
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero

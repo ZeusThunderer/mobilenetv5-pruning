@@ -294,6 +294,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         integrated_feature_plan,
         intermediate_ce_split_plan,
         live_consensus_feature_plan,
+        long_ramp_stage_balanced_plan,
         margin_window_plan,
         moving_rank_window_plan,
         paired_tail_checkpoint_plan,
@@ -402,7 +403,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
                         or stage_balanced_feature_plan(root, work, cursor, settings, deadline) is not None
                         or stage_balanced_saved_tail_plan(root, work, cursor, settings, deadline) is not None
                         or stage_balanced_full_tail_plan(root, work, cursor, settings, deadline) is not None
-                        or continuous_stage_balanced_recovery_plan(root, work, cursor, settings, deadline) is not None):
+                        or continuous_stage_balanced_recovery_plan(root, work, cursor, settings, deadline) is not None
+                        or long_ramp_stage_balanced_plan(root, work, cursor, settings, deadline) is not None):
                     return True
         if reason == f"Bounded pruning has no qualified branch: {BOUNDED_COMPARISON_TIMEOUT}. See {blocker_path}":
             blocker = json.loads(blocker_path.read_text())

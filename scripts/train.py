@@ -24,6 +24,7 @@ import torch
 from sparsify.data.loaders import train_loader
 from sparsify.data.memmap import MemmapImages, paths
 from sparsify.pruning import damage
+from sparsify.pruning.compensated_attenuation import OFFSETS, attenuation_offsets
 from sparsify.pruning.exchange import FixedDensityExchange
 from sparsify.pruning.saved_mask_repair import apply_saved_repair, digest_file
 from sparsify.train import checkpoint
@@ -251,6 +252,7 @@ def main() -> None:
             not pack_path or cfg.prune.bounded_method != "curvature" or cfg.prune.every not in (132, 64, 40)):
         raise ValueError("Signed budget carry requires a supported bounded curvature cadence")
     repairs_recent = getattr(cfg.defrost, "repair_recent", False)
+    long_ramp = attenuation_offsets(cfg) != OFFSETS
     last_cut_offset = getattr(cfg.prune, "until_offset", None)
     panel_floor = getattr(cfg.prune, "live_panel_floor", None)
     live_consensus = getattr(cfg.prune, "live_panel_consensus", False)
@@ -346,6 +348,8 @@ def main() -> None:
         previous_config = json.loads(config_path.read_text())
         previous_train = previous_config["train"]
         previous_prune = previous_config.get("prune", {})
+        if previous_prune.get("compensated_attenuation_long_ramp", False) != long_ramp:
+            raise ValueError("Compensated attenuation ramp schedule changed on resume")
         if (previous_prune.get("live_panel_consensus", False) != live_consensus
                 or previous_prune.get("live_panel_consensus_energy_cap") != consensus_energy_cap
                 or live_consensus and previous_prune.get("noise_floor") != cfg.prune.noise_floor):

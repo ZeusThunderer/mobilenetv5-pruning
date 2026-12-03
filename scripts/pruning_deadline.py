@@ -270,9 +270,15 @@ def recent_defrost_matches(returns, cuts, ratio, return_offset):
     return True
 
 
-def verified_attenuated_cuts(events, cuts, anchor, *, complete=False):
+def verified_attenuated_cuts(events, cuts, anchor, *, complete=False, long_ramp=False):
     """Use the selection step for signed accounting after verifying physical mask timing."""
     from sparsify.pruning.compensated_attenuation import OFFSETS
+
+    offsets = OFFSETS
+    if long_ramp:
+        from sparsify.pruning.compensated_attenuation import LONG_OFFSETS
+
+        offsets = LONG_OFFSETS
 
     staged, fractions = {}, {}
     for row in events:
@@ -293,13 +299,13 @@ def verified_attenuated_cuts(events, cuts, anchor, *, complete=False):
         reservation = staged.get(slot, {})
         digest = row.get("attenuation_digest")
         parts = fractions.get(slot, ())
-        if (type(slot) is not int or slot <= anchor or row["step"] != slot + OFFSETS[-1]
+        if (type(slot) is not int or slot <= anchor or row["step"] != slot + offsets[-1]
                 or row.get("applied_step") != row["step"]
                 or type(digest) is not str or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)
                 or reservation.get("attenuation_digest") != digest or reservation.get("planned_count") != row["pos_n"]
                 or not math.isclose(reservation.get("planned_signed_spend", math.inf), row["pos_sum"], rel_tol=1e-10, abs_tol=1e-15)
                 or [(part["step"], part["fraction"], part["attenuation_digest"]) for part in parts]
-                != [(slot + offset, (index + 1) / len(OFFSETS), digest) for index, offset in enumerate(OFFSETS)]):
+                != [(slot + offset, (index + 1) / len(offsets), digest) for index, offset in enumerate(offsets)]):
             raise ValueError("An attenuated cut lacks its complete checked physical ramp")
         output.append({**row, "step": slot})
     if complete and {row["step"] for row in output if row["step"] != anchor} != (staged.keys() | fractions.keys()):
@@ -482,10 +488,17 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
     events = [r for _, r in complete_metric_lines((run / "metrics.jsonl").read_bytes())]
     cuts = [r for r in events if r["kind"] == "prune"]
     attenuated = bounded_cut is not None and bounded_cut.get("compensated_attenuation", False)
+    long_ramp = bool(attenuated and bounded_cut.get("compensated_attenuation_long_ramp"))
+    final_offset = 0
     if attenuated:
         from sparsify.pruning.compensated_attenuation import OFFSETS
 
-        cuts = verified_attenuated_cuts(events, cuts, anchor, complete=passed)
+        final_offset = OFFSETS[-1]
+        if long_ramp:
+            from sparsify.pruning.compensated_attenuation import LONG_OFFSETS
+
+            final_offset = LONG_OFFSETS[-1]
+        cuts = verified_attenuated_cuts(events, cuts, anchor, complete=passed, long_ramp=long_ramp)
         if passed and ((chosen / "compensated_attenuation.pt").exists()
                        or read(chosen / "meta.json").get("compensated_attenuation") is not None):
             raise ValueError("An attenuated candidate cannot qualify with pending edits")
@@ -605,6 +618,10 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
             raise ValueError("Bounded candidate cuts differ from the frozen calibration")
         if cadence != CADENCE or carry or lower_defrost or repair_recent:
             interval, return_offset, _ = BOUNDED_SCHEDULE[cadence]
+            if long_ramp:
+                from sparsify.pruning.compensated_attenuation import LONG_RETURN_OFFSET
+
+                return_offset = LONG_RETURN_OFFSET
             cut_steps = list(range(anchor, anchor + cadence * interval, interval))
             returns = [row for row in events if row["kind"] == "defrost"]
             valid_budget = (carried_cuts_fit_budget(cuts, budget, target, bounded_cut["risk_cap"],
@@ -613,7 +630,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                                                     risk_backfill_caps=bounded_cut.get("risk_backfill_caps", ()),
                                                     carry_ceiling=bounded_cut.get("carry_ceiling", .05)) if carry
                             else all(bounded_cut_fits_limits(row, budget, target, bounded_cut["risk_cap"]) for row in cuts))
-            completed = [planned for planned in cut_steps if planned + (OFFSETS[-1] if attenuated and planned != anchor else 0) <= step]
+            completed = [planned for planned in cut_steps if planned + (final_offset if planned != anchor else 0) <= step]
             if ([row["step"] for row in cuts] != completed
                     or [row["step"] for row in returns] != [s + return_offset for s in cut_steps if s + return_offset <= step]
                     or any(row.get("collector_steps") != interval for row in cuts[1:])

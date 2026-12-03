@@ -17,7 +17,7 @@ MASK = 188
 RETURN = 197
 
 
-def make_state(*, enabled=True):
+def make_state(*, enabled=True, long_ramp=False):
     model = torch.nn.Linear(8, 1, bias=False)
     weight = model.weight
     torch.nn.init.ones_(weight)
@@ -31,6 +31,9 @@ def make_state(*, enabled=True):
         budget_pos=2., budget_neg=0., noise_floor=0., max_count=None,
     )
     defrost = SimpleNamespace(every=64, offset=33, until_offset=161, repair_recent=True, ratio=.5, protect_ticks=4)
+    if long_ramp:
+        prune.compensated_attenuation_long_ramp = True
+        defrost.offset, defrost.until_offset = 57, 185
     cfg = SimpleNamespace(
         init=SimpleNamespace(ckpt="/verified/accepted/source"), prune=prune, defrost=defrost,
         train=SimpleNamespace(ckpt_every=0, keep_last=1), collector=SimpleNamespace(beta=0.),
@@ -143,6 +146,67 @@ def test_runtime_attenuation_resumes_and_preserves_return_order(tmp_path, monkey
     returns = [(step, row) for step, kind, row in resumed_rows if kind == "defrost"]
     assert [(step, row["recent_cut_step"], row["restored"]) for step, row in returns] == [(RETURN, SELECT, 1)]
     assert [step for step, _, _ in rows + resumed_rows] == sorted(step for step, _, _ in rows + resumed_rows)
+
+
+@pytest.mark.parametrize("resume_offset", [8, 16, 33])
+def test_long_ramp_masks_only_at_48_and_returns_at_57_after_resume(tmp_path, monkeypatch, resume_offset):
+    monkeypatch.setattr(reconstruction, "select_edits", select_fixed_victims)
+    live, resumed = make_state(long_ramp=True), make_state(long_ramp=True)
+    apply_opening(live)
+    events = []
+    run_ticks(live, SELECT + resume_offset, tmp_path, events)
+    saved = checkpoint.save(live, tmp_path / "long")
+    meta = json.loads((saved / "meta.json").read_text())
+    assert meta["compensated_attenuation_offsets"] == [0, 16, 32, 48]
+    payload = torch.load(saved / "compensated_attenuation.pt", weights_only=True)
+    assert payload["offsets"] == [0, 16, 32, 48]
+    checkpoint.load(resumed, saved)
+    with pytest.raises(ValueError, match="attenuation.*schedule"):
+        checkpoint.load(make_state(), saved)
+
+    continuation = []
+    run_ticks(live, SELECT + 47, tmp_path, events)
+    run_ticks(resumed, SELECT + 47, tmp_path, continuation)
+    assert live.halt.n_pruned() == resumed.halt.n_pruned() == 1
+    assert live.removed_since_defrost == resumed.removed_since_defrost == 0
+    run_ticks(live, SELECT + 48, tmp_path, events)
+    run_ticks(resumed, SELECT + 48, tmp_path, continuation)
+    assert live.halt.n_pruned() == resumed.halt.n_pruned() == 3
+    assert live.removed_since_defrost == resumed.removed_since_defrost == 2
+    run_ticks(live, SELECT + 57, tmp_path, events)
+    run_ticks(resumed, SELECT + 57, tmp_path, continuation)
+    assert torch.equal(live.model.weight, resumed.model.weight)
+    assert torch.equal(live.halt.masks[0], resumed.halt.masks[0])
+
+    pulses = [(step - SELECT, row["fraction"]) for step, kind, row in events if kind == "prune_attenuation"]
+    assert pulses == [(0, .25), (16, .5), (32, .75), (48, 1.)]
+    (step, cut), = [(step, row) for step, kind, row in events if kind == "prune"]
+    assert step == cut["applied_step"] == SELECT + 48
+    assert cut["pos_n"] == 2 and cut["pos_sum"] == live.pruner.history[-1]["pos_sum"]
+    (step, returned), = [(step, row) for step, kind, row in events if kind == "defrost" and step > SELECT]
+    assert (step, returned["restored"], returned["recent_gradient_steps"]) == (SELECT + 57, 1, 57)
+    assert live.halt.n_pruned() == resumed.halt.n_pruned() == 2
+
+
+def test_long_and_short_checkpoints_cannot_cross_resume_before_the_first_cut(tmp_path):
+    for saved_mode in (False, True):
+        state = make_state(long_ramp=saved_mode)
+        apply_opening(state)
+        saved = checkpoint.save(state, tmp_path / str(saved_mode))
+        with pytest.raises(ValueError, match="attenuation.*schedule"):
+            checkpoint.load(make_state(long_ramp=not saved_mode), saved)
+
+
+@pytest.mark.parametrize("changed", ["cadence", "return", "disabled"])
+def test_long_ramp_rejects_nonmatching_cadence_or_return(tmp_path, changed):
+    state = make_state(long_ramp=True, enabled=changed != "disabled")
+    if changed == "cadence":
+        state.cfg.prune.every = state.cfg.defrost.every = 128
+    elif changed == "return":
+        state.cfg.defrost.offset = 33
+        state.cfg.defrost.until_offset = 161
+    with pytest.raises(ValueError, match="Long compensated attenuation"):
+        hooks.standard_hooks(state, None, tmp_path, start=START)
 
 
 @pytest.mark.parametrize("deleted", ["manifest", "payload", "both"])

@@ -771,6 +771,14 @@ def ensure_training(
                 or bounded_cut["method"] not in ("direct", "compensated", *BLOCK_METHODS)):
             raise ValueError("Bounded pruning requires a supported schedule of fresh positive cuts")
         interval, return_offset, protect_ticks = BOUNDED_SCHEDULE[moving_cadence]
+        long_ramp = bounded_cut.get("compensated_attenuation_long_ramp", False)
+        if type(long_ramp) is not bool or long_ramp and (interval != 64 or not bounded_cut.get("compensated_attenuation")):
+            raise ValueError("The longer compensated ramp requires staged cuts every 64 updates")
+        if long_ramp:
+            from sparsify.pruning.compensated_attenuation import LONG_RETURN_OFFSET
+
+            return_offset = LONG_RETURN_OFFSET
+            options["prune.compensated_attenuation_long_ramp"] = True
         last_cut = interval * (moving_cadence - 1)
         last_return = last_cut + return_offset
         if recovery_weight_average_every is not None:
@@ -1014,6 +1022,7 @@ def ensure_training(
                 "prune.project_compensation": None,
                 "prune.localize_compensation": None,
                 "prune.compensated_attenuation": None,
+                "prune.compensated_attenuation_long_ramp": None,
                 "prune.activation_residual": None,
                 "prune.live_activation_residual": None,
                 "prune.live_panel_floor": None,

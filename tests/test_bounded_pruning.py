@@ -5950,9 +5950,10 @@ def test_signed_repair_runs_exact_saved_branches_and_checks_net_and_pair(policy,
     assert result == (2639650 - returned if paired else None)
 
 
-@pytest.mark.parametrize("stage_balanced,continuous", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize("stage_balanced,continuous,long_ramp", [(False, False, False), (True, False, False),
+                                                                (True, True, False), (True, False, True)])
 def test_reanchored_feature_uses_better_same_mask_control_and_retains_cursor_lineage(
-        policy, tmp_path, monkeypatch, stage_balanced, continuous):
+        policy, tmp_path, monkeypatch, stage_balanced, continuous, long_ramp):
     meter = importlib.import_module("pruning_compute")
     work = tmp_path / "cycle_383"
     phase = work / policy.INTEGRATED_FEATURE_PHASE
@@ -6000,13 +6001,17 @@ def test_reanchored_feature_uses_better_same_mask_control_and_retains_cursor_lin
     if continuous:
         target_phase = policy.CONTINUOUS_STAGE_BALANCED_PHASE
         request = {**request, "continuous_stage_balanced_recovery": True, "last_blocks": None, "averaged_recovery_lr": 1.5e-5}
+    elif long_ramp:
+        target_phase = policy.LONG_RAMP_STAGE_BALANCED_PHASE
+        request = {**request, "compensated_attenuation_long_ramp": True, "last_blocks": None}
 
     def candidate(root, work, state, recipe, compute, label, method, budget, target, *, bounded_cut, timeout):
         assert state["checkpoint"] == str(anchor) and state["step"] == step and label == target_phase and target == count
         assert bounded_cut["loaded_calibration"] and bounded_cut["opening_floor"] == request["anchor_opening_floor"]
-        calibration = policy.STAGE_BALANCED_FEATURE_PHASE if continuous else target_phase
+        calibration = policy.STAGE_BALANCED_FEATURE_PHASE if continuous or long_ramp else target_phase
         assert Path(bounded_cut["pack"]) == work / calibration / "calibration.pt"
         assert bounded_cut.get("live_stage2_cut_fraction") == (.18 if stage_balanced else None)
+        assert bounded_cut.get("compensated_attenuation_long_ramp") == (True if long_ramp else None)
         assert (recipe["bounded_train_img_size"], recipe["bounded_label_smoothing"], recipe["bounded_drop_rate"]) == (224, 0., .2)
         if continuous:
             assert (recipe["recovery_profile"], recipe["training_lr"], recipe["extension_lr"], recipe["averaged_fixed_tail_blocks"]) == (
@@ -6027,22 +6032,24 @@ def test_reanchored_feature_uses_better_same_mask_control_and_retains_cursor_lin
     assert result == (state, 3100000)
 
 
-def test_attenuation_checks_physical_mask_timing_before_normalizing_the_signed_slot(policy):
+@pytest.mark.parametrize("long_ramp", [False, True])
+def test_attenuation_checks_physical_mask_timing_before_normalizing_the_signed_slot(policy, long_ramp):
     deadline = importlib.import_module("pruning_deadline")
     digest, start = "a" * 64, 1064
     opening = {"kind": "prune", "step": 1000, "pos_n": 4, "pos_sum": .015}
     reservation = {"kind": "prune_staged", "step": start, "selection_step": start, "attenuation_digest": digest,
                    "planned_count": 4, "planned_signed_spend": .012}
+    offsets = (0, 16, 32, 48) if long_ramp else (0, 8, 16, 24)
     fractions = [{"kind": "prune_attenuation", "step": start + offset, "selection_step": start, "attenuation_digest": digest,
-                  "fraction": (index + 1) / 4} for index, offset in enumerate((0, 8, 16, 24))]
-    physical = {"kind": "prune", "step": start + 24, "selection_step": start, "applied_step": start + 24,
+                  "fraction": (index + 1) / 4} for index, offset in enumerate(offsets)]
+    physical = {"kind": "prune", "step": start + offsets[-1], "selection_step": start, "applied_step": start + offsets[-1],
                 "attenuation_digest": digest, "pos_n": 4, "pos_sum": .012}
     cuts = [opening, physical]
-    assert deadline.verified_attenuated_cuts([opening, reservation, *fractions, physical], cuts, 1000) == [
+    assert deadline.verified_attenuated_cuts([opening, reservation, *fractions, physical], cuts, 1000, long_ramp=long_ramp) == [
         opening, {**physical, "step": start},
     ]
     with pytest.raises(ValueError, match="lacks its complete checked physical ramp"):
-        deadline.verified_attenuated_cuts([opening, reservation, *fractions[:-1], physical], cuts, 1000)
+        deadline.verified_attenuated_cuts([opening, reservation, *fractions[:-1], physical], cuts, 1000, long_ramp=long_ramp)
 
 
 def test_live_panel_screen_requires_two_verified_equal_count_improvements(policy, tmp_path):
@@ -6193,6 +6200,40 @@ def test_stage_balanced_continuous_recovery_keeps_the_verified_cut_dose(policy, 
     assert plan["dose"] == original["dose"] and plan["minimum_net"] == original["minimum_net"]
     assert plan["last_blocks"] is None and plan["averaged_recovery_lr"] == 1.5e-5
     assert plan["continuous_stage_balanced_recovery"] is True and "late_feature_final_check" not in plan
+
+
+def test_continuous_recovery_regression_requires_equal_physical_dose_and_two_holdouts(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_383"
+    work.mkdir()
+    state = {"cycle": 382, "checkpoint": "accepted"}
+    plan = {"source": "accepted", "anchor_checkpoint": "recovered", "anchor_step": 1000, "dose": {"target": 183400},
+            "live_stage2_cut_fraction": .18, "cut_cadence": 31, "defrost_ratio": .35}
+    policy.record(work / policy.CONTINUOUS_STAGE_BALANCED_PLAN, plan | {"continuous_stage_balanced_recovery": True})
+    policy.record(work / policy.STAGE_BALANCED_FEATURE_PLAN, plan)
+    for phase in (policy.CONTINUOUS_STAGE_BALANCED_PHASE, policy.STAGE_BALANCED_FEATURE_PHASE):
+        candidate = phase == policy.CONTINUOUS_STAGE_BALANCED_PHASE
+        run = tmp_path / f"fast_c383_deadline_{phase}"
+        run.mkdir()
+        rows = [{"kind": "prune", "step": 1000, "pos_n": 183400},
+                {"kind": "defrost", "step": 1033, "restored": 64190}]
+        rows.extend({"kind": "holdout", "step": step, "top1": .828 if candidate else .834,
+                     "loss": .664 if candidate else .64} for step in (1250, 1500))
+        (run / "metrics.jsonl").write_text("\n".join(map(json.dumps, rows)) + "\n")
+    assert policy.continuous_stage_balanced_regression(tmp_path, work, state, require_checkpoint=False)["step"] == 1500
+    assert policy.continuous_stage_balanced_regression(tmp_path, work, state) is None
+    run = tmp_path / f"fast_c383_deadline_{policy.CONTINUOUS_STAGE_BALANCED_PHASE}"
+    saved = run / "ckpt/step_00001503"
+    saved.mkdir(parents=True)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda *a: saved)
+    assert policy.continuous_stage_balanced_regression(tmp_path, work, state)["checkpoint"] == str(saved)
+    policy.record(work / policy.STAGE_BALANCED_FEATURE_PLAN, plan | {"compensated_attenuation": True, "last_blocks": 2,
+                                                                    "minimum_net": 3528258, "late_feature_final_check": True})
+    longer = policy.long_ramp_stage_balanced_plan(tmp_path, work, state, {}, time.time() + 20000)
+    assert longer["compensated_attenuation_long_ramp"] is True and longer["last_blocks"] is None
+    assert longer["dose"] == plan["dose"] and longer["minimum_net"] == 3528258 and "late_feature_final_check" not in longer
+    ref = tmp_path / f"fast_c383_deadline_{policy.STAGE_BALANCED_FEATURE_PHASE}/metrics.jsonl"
+    ref.write_text(ref.read_text().replace('"restored": 64190', '"restored": 64189'))
+    assert policy.continuous_stage_balanced_regression(tmp_path, work, state) is None
 
 
 def test_stage_balanced_screen_binds_stage2_quota_to_physical_receipts(policy):

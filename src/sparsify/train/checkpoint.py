@@ -14,8 +14,10 @@ import torch
 
 from ..oscache import drop_page_cache
 from ..pruning.compensated_attenuation import (
+    OFFSETS,
     CompensatedAttenuation,
     attenuation_enabled,
+    attenuation_offsets,
     attenuation_source,
     pending_reservation,
 )
@@ -25,6 +27,7 @@ NEXT_BRANCH_COMPONENTS = frozenset(("model", "optimizer", "halt"))
 CHECKPOINT_CACHE_MIN_AVAILABLE_KIB = 6 * 2**20
 ATTENUATION_COMPONENT = "compensated_attenuation"
 ATTENUATION_SOURCE = "compensated_attenuation_source"
+ATTENUATION_OFFSETS = "compensated_attenuation_offsets"
 
 
 def _obj(state, name):
@@ -45,6 +48,7 @@ def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, ca
     attenuation = _obj(state, ATTENUATION_COMPONENT)
     reservation = pending_reservation(getattr(_obj(state, "pruner"), "history", ()))
     source = attenuation_source(state) if attenuation_enabled(state) else None
+    offsets = attenuation_offsets(getattr(state, "cfg", None))
     if (attenuation is None) != (reservation is None):
         raise ValueError("Compensated attenuation checkpoint differs from its pending reservation")
     if attenuation is not None:
@@ -73,6 +77,8 @@ def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, ca
             "tracker": getattr(state, "tracker", None), "time": time.strftime("%Y-%m-%d %H:%M:%S")}
     if source is not None:
         meta[ATTENUATION_SOURCE] = source
+        if offsets != OFFSETS:
+            meta[ATTENUATION_OFFSETS] = list(offsets)
     if attenuation is not None:
         file = tmp / f"{ATTENUATION_COMPONENT}.pt"
         torch.save(attenuation.state_dict(), file)
@@ -151,6 +157,10 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
     source = meta.get(ATTENUATION_SOURCE)
     if not branch and source != (attenuation_source(state) if attenuation_enabled(state) else None):
         raise ValueError("Compensated attenuation resume changed its configured source or mode")
+    if not branch:
+        offsets = attenuation_offsets(getattr(state, "cfg", None))
+        if meta.get(ATTENUATION_OFFSETS, list(OFFSETS)) != list(offsets):
+            raise ValueError("Compensated attenuation resume changed its ramp schedule")
     if source is not None:
         pruner_file = path / "pruner.pt"
         if not pruner_file.is_file():

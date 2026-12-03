@@ -7,9 +7,9 @@ import torch
 
 from ..models.params import density
 from ..pruning.compensated_attenuation import (
-    OFFSETS,
     CompensatedAttenuation,
     attenuation_enabled,
+    attenuation_offsets,
     attenuation_source,
     pending_reservation,
 )
@@ -491,6 +491,7 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
     first_bounded_prune = None
     prune = defrost = None
     attenuation = attenuation_enabled(state)
+    offsets = attenuation_offsets(c)
     if attenuation:
         p = c.prune
         if (state.pruner is None or state.collector is None or getattr(p, "bounded_method", None) != "curvature"
@@ -499,12 +500,12 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
                 or getattr(p, "target_compression", None) or state.pruner.budget_neg):
             raise ValueError("Compensated attenuation requires fresh, positive localized curvature cuts")
         d = getattr(c, "defrost", None)
-        interval = OFFSETS[1]
+        interval = offsets[1]
         prune_until = getattr(p, "until_offset", None)
         if (state.defroster is None or not getattr(d, "repair_recent", False)
-                or type(p.every) is not int or p.every <= OFFSETS[-1] or p.every % interval
+                or type(p.every) is not int or p.every <= offsets[-1] or p.every % interval
                 or type(prune_until) is not int or prune_until < p.every or prune_until % p.every
-                or type(d.offset) is not int or not OFFSETS[-1] < d.offset < p.every
+                or type(d.offset) is not int or not offsets[-1] < d.offset < p.every
                 or d.every != p.every or getattr(d, "until_offset", None) != prune_until + d.offset):
             raise ValueError("Compensated attenuation requires each recent return after final masking")
         attenuation_source(state)
@@ -521,8 +522,8 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
                 pending = getattr(state, "compensated_attenuation", None)
                 if pending is not None and not prune.due(pending.receipt["selection_step"]):
                     raise ValueError("Compensated attenuation resume changed the pending selection schedule")
-                hooks.append(Hook(OFFSETS[1], compensated_attenuation_hook(logger), start, "compensated_attenuation",
-                                  after=start, until=prune.until + OFFSETS[-1]))
+                hooks.append(Hook(offsets[1], compensated_attenuation_hook(logger), start, "compensated_attenuation",
+                                  after=start, until=prune.until + offsets[-1]))
     if state.defroster is not None:
         defrost_until = getattr(c.defrost, "until_offset", None)
         recent_offset = c.defrost.offset if getattr(c.defrost, "repair_recent", False) else None
