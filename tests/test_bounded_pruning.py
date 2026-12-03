@@ -52,7 +52,7 @@ def test_new_calibration_directory_exists_before_the_gpu_child_starts(policy, tm
 def test_full_averaging_comparison_replays_the_candidate_boundary_from_a_verified_prefix(policy, tmp_path, monkeypatch):
     work = tmp_path / "cycle_383"
     work.mkdir()
-    start, boundary, end = 1021250, 1022250, 1023000
+    start, boundary, end = 1021250, 1022250, 1023250
 
     def endpoint(name, step):
         path = tmp_path / name / "ckpt" / f"step_{step:08d}"
@@ -62,8 +62,8 @@ def test_full_averaging_comparison_replays_the_candidate_boundary_from_a_verifie
             (path / f"{component}.pt").touch()
         return path
 
-    def observed(path, loss):
-        rows = [row for step in (end - 500, end - 250, end) for row in (
+    def observed(path, loss, coverage):
+        rows = [row for step in range(boundary + 250, coverage + 1, 250) for row in (
             {"step": step, "kind": "recovery_weight_average"}, {"step": step, "kind": "holdout", "loss": loss, "top1": .839},
         )]
         (path.parents[1] / "metrics.jsonl").write_text("\n".join(map(json.dumps, rows)))
@@ -75,10 +75,10 @@ def test_full_averaging_comparison_replays_the_candidate_boundary_from_a_verifie
     recipe = {"recovery_profile": "low", "training_lr": 1.5e-5, "extension_lr": 7.5e-6,
               "bounded_train_img_size": 224, "bounded_label_smoothing": 0., "bounded_drop_rate": .2,
               "recovery_weight_average_every": 250, "match_full_weight_averaging": True}
-    policy.record(candidate.parents[1] / "config.json", {"train": {"collect_until_step": start + 929,
-                                                                 "recovery_weight_average_every": 250},
-                                                       "defrost": {"until_offset": 929}})
-    observed(candidate, .624)
+    moving = {"train": {"collect_until_step": start + 929, "recovery_weight_average_every": 250},
+              "defrost": {"until_offset": 929}}
+    policy.record(candidate.parents[1] / "config.json", moving)
+    observed(candidate, .627, end)
     schedule, suffix = policy.control_schedule(recipe, start)
     policy.record(work / f"bounded_controls{suffix}.json", [{"source": str(parent), "checkpoint": str(prefix),
                                                            "end": start + 750, "mask_positions_verified": True, **schedule}])
@@ -89,15 +89,25 @@ def test_full_averaging_comparison_replays_the_candidate_boundary_from_a_verifie
         launches.append((source, step, steps, lr, training_options["fixed_recovery_average_start"]))
         control = endpoint(name, end)
         policy.record(control.parents[1] / "config.json", {"train": {"fixed_recovery_average_start": boundary}})
-        observed(control, .621)
+        observed(control, .621, end)
         return control
 
     monkeypatch.setattr(policy, "train", train)
     arm = {"run": "candidate", "step": end, "checkpoint": str(candidate), "recovery_weight_average_every": 250}
-    assert policy.qualify(tmp_path, work, state, recipe, None, arm, lambda: 900)
-    assert launches == [(prefix, start + 750, 1000, 7.5e-6, boundary)]
-    assert policy.qualify(tmp_path, work, state, recipe, None, arm, lambda: 900, existing_only=True)
+    assert not policy.qualify(tmp_path, work, state, recipe, None, arm, lambda: 900)
+    assert launches == [(prefix, start + 750, 1250, 7.5e-6, boundary)]
+    assert not policy.qualify(tmp_path, work, state, recipe, None, arm, lambda: 900, existing_only=True)
+
+    earlier = endpoint("earlier", end - 250)
+    policy.record(earlier.parents[1] / "config.json", moving)
+    observed(earlier, .623, end - 250)
+    shortened = {**arm, "run": "earlier", "step": end - 250, "checkpoint": str(earlier)}
+    assert policy.qualify(tmp_path, work, state, recipe, None, shortened, lambda: 900, existing_only=True)
+    assert policy.read(work / "earlier_pair.json")["control_coverage_end"] == end
     assert len(launches) == 1
+    monkeypatch.setattr(policy, "same_checkpoint_masks", lambda parent, control: False)
+    with pytest.raises(ValueError, match="no longer matches"):
+        policy.qualify(tmp_path, work, state, recipe, None, shortened, lambda: 900, existing_only=True)
 
 
 def test_tiny_acceptance_and_no_new_acceptance_leave_rolling_hour_stalled(policy):

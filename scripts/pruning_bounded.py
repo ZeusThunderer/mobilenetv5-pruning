@@ -2291,24 +2291,60 @@ def qualify_full_weight_averaging(root, work, state, settings, compute, arm, tim
         raise QualityStop("The moving candidate did not record its three averaged holdouts")
     schedule, suffix = control_schedule(settings, start)
     receipt = work / f"{arm['run']}_pair.json"
-    identity = {"source": state["checkpoint"], "checkpoint": arm["checkpoint"], "averaging_start": boundary, **schedule}
+    reference = {"source": state["checkpoint"], "averaging_start": boundary, **schedule}
+    identity = {**reference, "checkpoint": arm["checkpoint"]}
+    parent = Path(state["checkpoint"])
+
+    def verified(endpoint):
+        control = Path(endpoint["control"])
+        coverage = endpoint.get("control_coverage_end", end)
+        control_run = control.parents[1]
+        return (coverage >= end and complete_checkpoint(control_run, coverage).resolve() == control.resolve()
+                and same_checkpoint_masks(parent, control) and observed_full_recovery(control_run, boundary, steps)
+                and set(steps) <= holdout(control_run).keys())
+
+    def compare(endpoint):
+        return matched_window(holdout(run), holdout(Path(endpoint["control"]).parents[1]), end)
+
     if receipt.is_file():
         pair = read(receipt)
         if any(pair.get(key) != value for key, value in identity.items()):
             raise ValueError("Saved averaged comparison belongs to a different candidate or schedule")
         if not pair.get("control"):
             return False
-        control = Path(pair["control"])
-        if (complete_checkpoint(control.parents[1], end).resolve() != control.resolve()
-                or not same_checkpoint_masks(Path(state["checkpoint"]), control)
-                or not observed_full_recovery(control.parents[1], boundary, steps)
-                or matched_window(holdout(run), holdout(control.parents[1]), end) != (pair["passed"], pair["window"])):
+        if not verified(pair) or compare(pair) != (pair["passed"], pair["window"]):
             raise ValueError("Saved averaged control no longer matches its recorded holdouts")
         return pair["passed"]
-    if existing_only:
-        return False
+    shared = work / f"bounded_averaged_controls{suffix}_{boundary}.json"
+    controls = read(shared) if shared.is_file() else {**reference, "endpoints": []}
+    if any(controls.get(key) != value for key, value in reference.items()):
+        raise ValueError("Shared averaged control belongs to a different parent or schedule")
+    ordered = sorted(controls["endpoints"], key=lambda endpoint: endpoint["control_coverage_end"])
+    endpoint = next((candidate for candidate in ordered if verified(candidate)), None)
+    if endpoint is None:
+        if existing_only:
+            return False
+        try:
+            control, prefix = train_full_weight_control(root, work, state, settings, compute, boundary, end, time_left)
+        except RuntimeError as exc:
+            if "safety stop recorded" not in str(exc):
+                raise
+            record(receipt, {**identity, "passed": False, "reason": "control_safety_stop"})
+            return False
+        endpoint = {"control": str(control), "control_prefix": str(prefix), "control_coverage_end": end}
+        if not verified(endpoint):
+            raise QualityStop("The averaged control changed its parent mask or missed its three averaged holdouts")
+        controls["endpoints"].append(endpoint)
+        record(shared, controls)
+    passed, window = compare(endpoint)
+    record(receipt, {**identity, **endpoint, "passed": passed, "window": window})
+    return passed
 
-    parent, prefix, prefix_step = Path(state["checkpoint"]), Path(state["checkpoint"]), start
+
+def train_full_weight_control(root, work, state, settings, compute, boundary, end, time_left):
+    parent, start = Path(state["checkpoint"]), state["step"]
+    prefix, prefix_step = parent, start
+    schedule, suffix = control_schedule(settings, start)
     prefix_file = work / f"bounded_controls{suffix}.json"
     lr, switch = profile_lr(settings, start)
     smoothing = recovery_smoothing_switch(settings, start)
@@ -2324,26 +2360,16 @@ def qualify_full_weight_averaging(root, work, state, settings, compute, arm, tim
         if prefix_step is None or not same_checkpoint_masks(parent, prefix):
             raise ValueError("The averaged control prefix changed its checkpoint chain or parent mask")
     name = f"fast_c{state['cycle']+1:03d}_bounded_control{suffix}_{prefix_step}_average_{boundary}_{end}"
-    options = {"fixed_recovery_average_start": boundary, "recovery_weight_average_every": every,
+    options = {"fixed_recovery_average_start": boundary, "recovery_weight_average_every": settings["recovery_weight_average_every"],
                "skip_fixed_mask_collection": True, "eval_relative": True, "timeout": time_left,
                "step_lr": switch, **smoothing, **resolution}
     for key, field in (("bounded_grad_clip", "grad_clip"), ("bounded_drop_rate", "model_drop_rate"),
                        ("bounded_label_smoothing", "label_smoothing"), ("bounded_train_img_size", "train_img_size")):
         if key in settings:
             options[field] = settings[key]
-    try:
-        control = train(name, root, prefix, None, prefix_step, end - prefix_step, lr=lr,
-                        before_launch=lambda: check_launch(root, compute, 0), training_options=options)
-    except RuntimeError as exc:
-        if "safety stop recorded" not in str(exc):
-            raise
-        record(receipt, {**identity, "passed": False, "reason": "control_safety_stop"})
-        return False
-    if not same_checkpoint_masks(parent, control) or not observed_full_recovery(control.parents[1], boundary, steps):
-        raise QualityStop("The averaged control changed its parent mask or missed its three averaged holdouts")
-    passed, window = matched_window(holdout(run), holdout(control.parents[1]), end)
-    record(receipt, {**identity, "control_prefix": str(prefix), "control": str(control), "passed": passed, "window": window})
-    return passed
+    control = train(name, root, prefix, None, prefix_step, end - prefix_step, lr=lr,
+                    before_launch=lambda: check_launch(root, compute, 0), training_options=options)
+    return control, prefix
 
 
 def integrated_feature_schedule(config, start, end, expected_blocks):
