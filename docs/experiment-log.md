@@ -376,6 +376,30 @@ at 224 px with the same 15-cut dose, return ratio, source, optimizer and
 quality limits.
 [Matched early checks](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_recovered_crop_causal_control.json)
 
+At 224 pixels throughout, the 15-cut replay retained exactly 1,375,500
+removals after 589,500 returns. The cut phase took 662.6 seconds and spent
+0.384014 signed WDW. The equivalent mixed-crop run took 700.4 seconds,
+spent 0.528429, and retained 1,351,803 weights. An independent scan found
+121,949,895 physically nonzero Conv/Linear weights (2.426320×). All
+173,935,740 halted positions were zero, and no inherited halt reopened.
+
+The full-resolution candidate's three recovery checks reached 83.66%,
+83.63%, and 83.70% at CE 0.630752, 0.627771, and 0.628599. Paired top-1
+drops stayed within the limit at 0.12, 0.11, and 0.06 percentage points.
+Paired CE rose by 0.006019, 0.007093, and 0.007423, exceeding the +0.005
+limit all three times. C382 remained accepted at 2.399258× and 83.90%.
+[Full-resolution matched holdouts](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/fast_c383_deadline_bounded_recovered_full_resolution_curvature_pair.json)
+
+The fixed-mask continuation reuses the saved candidate and its exact
+matched reference. Both run at 224 pixels and 7.5e-6 learning rate, with
+weight averaging every 250 updates. The candidate qualified for the
+reference after 750 updates with 83.57%, 83.63%, and 83.57% at CE
+0.625687, 0.625457, and 0.624708. The retained mask stayed unchanged.
+The paired CE gaps were +0.006277, +0.004858, and +0.005297. All three
+matched top-1 drops stayed within 0.14 percentage points, but the first
+and last CE checks missed. The 1,375,500 removals remained provisional.
+[Averaged matched holdouts](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_recovered_full_resolution_settlement_result.json)
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero
