@@ -1008,6 +1008,11 @@ bound stopped the arm. The contingent comparison uses 35 windows of
 64 updates, full-resolution training, the same 131,000 target and 30%
 returns. Its nominal net is 3,209,500 and the rate and quality gates still
 apply. The same parent checkpoint remains available throughout.
+The longer schedule uses the amount of time set aside for the original
+36-cut comparison. If a previously launched comparison stops on its shorter
+time limit after saving a candidate that passed its absolute and rate gates,
+the controller can finish evaluating the same matched control from the saved
+state within the original time allowance.
 
 The staged return policy now accepts matching history from the longer
 supported schedules. If 25% returns can put a later 15% trial within

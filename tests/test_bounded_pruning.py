@@ -1800,6 +1800,34 @@ def test_early_signed_shortfalls_retime_the_larger_schedule_at_full_resolution(p
     assert policy.long_window_plan(root, work, state, settings, deadline) is None
 
 
+def test_long_window_saves_completed_mask_when_qualification_runs_out_of_time(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_382"
+    phase = work / "bounded_long_window"
+    phase.mkdir(parents=True)
+    state = {"cycle": 381, "checkpoint": "accepted"}
+    dose = {"target": 131000, "budget": .05, "risk_cap": .000032}
+    original = {"dose": dose, "minimum_net": 3145310, "cut_cadence": 35, "minimum_arm_rate": 3.8e6}
+    name = "fast_c382_deadline_bounded_long_window"
+    checkpoint = root / name / "ckpt" / "step_01014000"
+    arm = {"source": "accepted", "run": name, "checkpoint": str(checkpoint), "step": 1014000, "net": 3209500,
+           "finished_at": 3200, "cuts": [{"pos_n": dose["target"]}] * 35}
+    policy.record(work / policy.LONG_WINDOW_PLAN, original)
+    policy.record(phase / "arm.json", arm)
+    policy.record(phase / "phase_clock.json", {"wall_start": 1000})
+    result = {"source": "accepted", "dose": dose, "reason": "Longer gradient-window trial failed: Comparison time allowance exhausted"}
+    policy.record(work / policy.LONG_WINDOW_RESULT, result)
+    monkeypatch.setattr(policy, "long_window_plan", lambda *a: original)
+    monkeypatch.setattr(policy, "acceptable", lambda *a: True)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda *a: checkpoint)
+    settings = {"max_loss": .69, "min_top1": .835}
+    deadline = time.time() + 36000
+    saved = policy.long_window_endpoint_plan(root, work, state, settings, deadline)
+    assert saved["saved_endpoint"] == str(checkpoint) and saved["saved_candidate_rate"] == pytest.approx(3209500 * 3600 / 2200)
+    policy.record(work / policy.LONG_WINDOW_RESULT, {**result, "reason": "Longer gradient-window trial failed: matched holdout"})
+    assert policy.long_window_endpoint_plan(root, work, state, settings, deadline) is None
+
+
 def test_staged_crop_reuses_a_verified_opening_after_the_ceiling_arm_stops(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_381"

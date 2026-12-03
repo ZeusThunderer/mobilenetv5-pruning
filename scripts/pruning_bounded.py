@@ -226,6 +226,8 @@ TRAINING_CROP_AVERAGE_RESULT = "bounded_training_crop_average_result.json"
 TRAINING_CROP_NUMERIC_PLAN = "bounded_training_crop_numeric.json"
 LONG_WINDOW_PLAN = "bounded_long_window.json"
 LONG_WINDOW_RESULT = "bounded_long_window_result.json"
+LONG_WINDOW_ENDPOINT_PLAN = "bounded_long_window_endpoint.json"
+LONG_WINDOW_ENDPOINT_RESULT = "bounded_long_window_endpoint_result.json"
 TRAINING_CROP_CARRY_COUNT_MISS = "Training crop carry trial failed: Bounded cut cannot reach its frozen net minimum"
 TRAINING_CROP_COUNT_MISS = "Static training crop trial failed: Bounded cut cannot reach its frozen net minimum"
 TRAINING_CROP_STAGED_RECOVERY_MISS = "Staged training crop trial failed: full-count recovery or throughput"
@@ -5299,21 +5301,53 @@ def long_window_plan(root, work, state, settings, deadline):
             "minimum_arm_rate": max(trial["minimum_arm_rate"], .75 * original["pace_before"]["required"])}
 
 
-def retry_long_window(root, work, state, settings, compute, cycle_clock):
-    path = work / LONG_WINDOW_PLAN
-    if (work / LONG_WINDOW_RESULT).is_file():
+def long_window_endpoint_plan(root, work, state, settings, deadline):
+    """Spend the remainder of the original longer comparison on its saved control."""
+    stopped = work / LONG_WINDOW_RESULT
+    phase = work / "bounded_long_window"
+    if not stopped.is_file() or not (phase / "arm.json").is_file() or (work / "accepted.json").is_file():
         return None
-    request = long_window_plan(root, work, state, settings, compute.deadline)
+    failure, original, arm = read(stopped), read(work / LONG_WINDOW_PLAN), read(phase / "arm.json")
+    if ((failure["source"], failure["dose"]) != (state["checkpoint"], original["dose"])
+            or failure["reason"] not in {"Longer gradient-window trial failed: Comparison time allowance exhausted",
+                                         "Longer gradient-window trial failed: Continuous CE comparison reached its time allowance"}
+            or original != long_window_plan(root, work, state, settings, deadline)):
+        return None
+    run = root / f"fast_c{state['cycle']+1:03d}_deadline_bounded_long_window"
+    if (arm["source"] != state["checkpoint"] or arm["run"] != run.name or not arm["checkpoint"]
+            or arm["net"] < original["minimum_net"]
+            or not retains_cut_dose(arm["cuts"], original["dose"]["target"], original["cut_cadence"], .98)):
+        return None
+    if (str(complete_checkpoint(run, arm["step"]).resolve()) != arm["checkpoint"]
+            or not acceptable(run, arm["step"], settings["max_loss"], settings["min_top1"])):
+        return None
+    elapsed = arm["finished_at"] - read(phase / "phase_clock.json")["wall_start"]
+    rate = arm["net"] * 3600 / elapsed if elapsed > 0 else 0.
+    if not original["minimum_arm_rate"] <= rate < math.inf or elapsed >= CONTINUOUS_CE_SECONDS:
+        return None
+    return {**original, "saved_endpoint": arm["checkpoint"], "saved_candidate_rate": rate}
+
+
+def retry_long_window(root, work, state, settings, compute, cycle_clock):
+    saved = (work / LONG_WINDOW_RESULT).is_file()
+    filename = LONG_WINDOW_ENDPOINT_PLAN if saved else LONG_WINDOW_PLAN
+    result = LONG_WINDOW_ENDPOINT_RESULT if saved else LONG_WINDOW_RESULT
+    if (work / result).is_file():
+        return None
+    planner = long_window_endpoint_plan if saved else long_window_plan
+    request = planner(root, work, state, settings, compute.deadline)
     if request is None:
         return None
+    path = work / filename
     if path.is_file() and read(path) != request:
         raise ValueError("Frozen longer gradient windows changed")
     if not path.is_file():
         record(path, request)
     try:
-        return run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, request, variant="long_window")
+        return run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, request,
+                                       variant="long_window_saved" if saved else "long_window")
     except QualityStop:
-        if not (work / LONG_WINDOW_RESULT).is_file():
+        if not (work / result).is_file():
             raise
         return None
 
@@ -5646,11 +5680,13 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         "crop_staged": (TRAINING_CROP_STAGED_RESULT, "bounded_training_crop_staged", training_crop_staged_plan, None),
         "crop_staged_saved": (TRAINING_CROP_STAGED_ENDPOINT_RESULT, "bounded_training_crop_staged", training_crop_staged_endpoint_plan, None),
         "long_window": (LONG_WINDOW_RESULT, "bounded_long_window", long_window_plan, None),
+        "long_window_saved": (LONG_WINDOW_ENDPOINT_RESULT, "bounded_long_window", long_window_endpoint_plan, None),
     }[variant]
     smoothed = variant in {"smoothed", "energy"}
     staged = variant in {"crop_staged", "crop_staged_saved"}
-    crop = staged or variant in {"crop", "crop_static", "crop_carry", "crop_ceiling", "long_window"}
-    fresh_crop = variant in {"crop_carry", "crop_ceiling", "long_window"}
+    long_window = variant in {"long_window", "long_window_saved"}
+    crop = staged or long_window or variant in {"crop", "crop_static", "crop_carry", "crop_ceiling"}
+    fresh_crop = long_window or variant in {"crop_carry", "crop_ceiling"}
     allocation_risk = smoothed or crop or variant in {"risk", "saved"}
     result = work / result_name
     if result.is_file():
@@ -5665,10 +5701,11 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
     if not clock.is_file():
         record(clock, {**meter_stamp(compute, compute.checkpoint()), "wall_start": time.time()})
     start = read(clock)
+    allowance = read(work / "bounded_plan.json")["pace_trial"]["comparison_seconds"] if long_window else CONTINUOUS_CE_SECONDS
 
     def time_left():
         remaining = compute.checkpoint()
-        available = min(CONTINUOUS_CE_SECONDS - charged_since(compute, start, remaining), remaining - CHECKPOINT_GRACE_SECONDS)
+        available = min(allowance - charged_since(compute, start, remaining), remaining - CHECKPOINT_GRACE_SECONDS)
         if available <= 20:
             raise TrialTimeLimit("Continuous CE comparison reached its time allowance")
         return available
@@ -5684,7 +5721,7 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         recipe["bounded_train_img_size"] = request["train_img_size"]
     if staged:
         recipe["recovery_full_resolution_offset"] = request["recovery_full_resolution_offset"]
-    if variant == "long_window":
+    if long_window:
         recipe.pop("recovery_full_resolution_offset", None)
     dose = request["dose"]
     pack_options = {"block": True, "curvature": True, "label_smoothing": recipe["bounded_label_smoothing"],
@@ -5751,7 +5788,7 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         rate = arm["net"] * 3600 / elapsed if elapsed > 0 else 0.
         prior_rate = state["deadline_policy"].get("post_stop_split", {}).get("candidate_rate", 0.)
         prior_rate = max(prior_rate, request.get("minimum_arm_rate", 0.))
-        if variant in {"saved", "crop_staged_saved"}:
+        if variant in {"saved", "crop_staged_saved", "long_window_saved"}:
             prior_rate = 0.
             if (arm["checkpoint"], rate) != (request["saved_endpoint"], request["saved_candidate_rate"]):
                 raise QualityStop("saved endpoint differs from the verified full-dose branch")
@@ -5770,7 +5807,7 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
                         "crop": "Training crop trial", "crop_static": "Static training crop trial",
                         "crop_carry": "Training crop carry trial", "crop_ceiling": "Training crop ceiling trial",
                         "crop_staged": "Staged training crop trial", "crop_staged_saved": "Staged training crop endpoint",
-                        "long_window": "Longer gradient-window trial"}
+                        "long_window": "Longer gradient-window trial", "long_window_saved": "Longer gradient-window endpoint"}
         description = descriptions.get(variant, "Continuous CE trial")
         message = f"{description} failed: {exc}"
         record(result, {"source": state["checkpoint"], "reason": message, "dose": dose})
