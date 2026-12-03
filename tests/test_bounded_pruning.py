@@ -4646,6 +4646,25 @@ def test_full_row_limited_cycle_can_qualify_fewer_returns_immediately(policy):
         assert policy.matched_split_lower_defrost(altered, 3.35e6) is None
 
 
+def test_qualified_averaged_window_can_test_lower_returns_in_next_cycle(policy):
+    dose, cadence = {"target": 131000, "budget": .05, "risk_cap": .000032}, 31
+    net = cadence * 91700
+    split = {"candidate_rate": 5.5e6, "saved_reference": True, "routine_candidate_seconds": 3600 * net / 5.0e6}
+    prior = {"dose": dose, "cut_cadence": cadence, "budget_carry": True, "defrost_ratio": .3,
+             "comparison_complete": True, "recovery_weight_average_every": 250,
+             "post_stop_split": split, "measured": {"cuts": cadence, "min_count": 131000}}
+    state = {"cycle": 382, "net_removed": net, "live_weights": 121832230, "deadline_policy": prior}
+    chosen, trial = policy.matched_split_lower_defrost(state, 5.5e6)
+    assert chosen == dose and trial["reference_cycles"] == [382]
+    assert trial["defrost_ratio"] == .25 and trial["following_defrost_ratio"] == .15
+    assert trial["minimum_net"] == math.ceil(.98 * cadence * 98250) and trial["minimum_arm_rate"] == pytest.approx(5.1e6)
+    split.pop("routine_candidate_seconds")
+    assert policy.matched_split_lower_defrost(state, 5.5e6) is None
+    calibration = 3600 * net / 5.0e6 - 3600 * net / 5.5e6
+    _, restored = policy.matched_split_lower_defrost(state, 5.5e6, calibration_seconds=calibration)
+    assert restored == trial
+
+
 def test_frozen_first_mask_rate_uses_measured_calibration_for_the_next_cycle(policy, tmp_path):
     target, net = 131000, 1362400
     dose = {"target": target, "budget": .0084835303347286, "risk_cap": .0000256}

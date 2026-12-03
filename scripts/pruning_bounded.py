@@ -719,6 +719,21 @@ def reused_pack_calibration_seconds(root, state):
     """Recover the measured setup cost omitted by an accepted frozen-pack trial."""
     policy = state["deadline_policy"]
     split = policy.get("post_stop_split", {})
+    cycle = state["cycle"]
+    if (policy.get("comparison_complete") and policy.get("recovery_weight_average_every") == RECOVERY_INTERVAL
+            and split.get("run") == f"fast_c{cycle:03d}_deadline_bounded_averaged_window"):
+        work = root / f"cycle_{cycle:03d}"
+        plan_path, arm_path = work / AVERAGED_WINDOW_PLAN, work / "bounded_averaged_window/arm.json"
+        if not plan_path.is_file() or not arm_path.is_file():
+            return 0.
+        plan, arm = read(plan_path), read(arm_path)
+        tier = plan["pool_tier"]
+        if ((plan["source"], plan["dose"], arm["source"], arm["checkpoint"], arm["net"], arm["run"])
+                == (state["previous_checkpoint"], policy["dose"], state["previous_checkpoint"], state["checkpoint"],
+                    state["net_removed"], split["run"])
+                and all(arm["bounded_cut"].get(key) == value for key, value in tier.items())):
+            return measured_pack_setup_seconds(Path(tier["pack"]).parent, arm["source"], tier["sha256"])
+        return 0.
     if not policy.get("comparison_complete") or "calibration_source" not in split:
         return 0.
     prefix = f"fast_c{state['cycle']:03d}_deadline_"
@@ -911,10 +926,14 @@ def matched_split_lower_defrost(state, required, switched_cut_seconds=None, *, c
         rate = state["net_removed"] * 3600 / (arm_seconds + calibration_seconds)
     dose, cadence = policy["dose"], policy.get("cut_cadence", CADENCE)
     incumbent = policy.get("defrost_ratio", DEFROST)
+    averaged = (cadence == AVERAGED_WINDOW_CADENCE
+                and policy.get("recovery_weight_average_every") == RECOVERY_INTERVAL
+                and split.get("saved_reference") is True and (0 < routine_seconds < math.inf or calibration_seconds > 0))
     eligible = ((cadence, incumbent) == (SPLIT_CADENCE, DEFROST)
                 or ((cadence, incumbent) == (TRIMMED_SPLIT_CADENCE, TRIMMED_DEFROST)
                     and policy.get("row_cut_fraction") and split.get("saved_reference") is True
-                    and not split.get("recovery_affine")))
+                    and not split.get("recovery_affine"))
+                or averaged and incumbent == TRIMMED_DEFROST)
     if not eligible:
         return None
     ratio = LOWER_DEFROST[incumbent]
@@ -6038,6 +6057,10 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         raise QualityStop(message) from exc
     if crop:
         request = {**request, "pool_tier": {"sha256": pack["sha256"], "risk_cap": dose["risk_cap"]}}
+    if request.get("in_process_averaging"):
+        calibration = measured_pack_setup_seconds(Path(pack["pack"]).parent, state["checkpoint"], pack["sha256"])
+        if calibration:
+            recipe["post_stop_routine_candidate_seconds"] = elapsed + calibration
     return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock,
                                    {**request, "dose": dose, "control_end": arm["step"]}, arm, rate, saved_reference=True)
 

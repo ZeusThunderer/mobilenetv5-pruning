@@ -1050,6 +1050,11 @@ eligible checks evaluate averaged weights, with no second restore or new
 calibration. The nominal net is 2,842,700, and all absolute and paired
 quality limits still apply. On acceptance the controller carries the
 averaging schedule into subsequent cycles.
+The next cycle can test 25% returns immediately if the 31-cut comparison
+qualifies at full count and its measured rate supports the staged return
+plan. The projection charges the measured original calibration cost even
+when the 31-cut trial reuses its pack. The 25% arm still needs a fresh
+matched comparison. A 15% arm remains a separate qualification.
 
 New no-cut comparisons skip the pruning gradient collector. A previous
 fixed-mask checkpoint spent part of its save and restore on a 1.18 GB
