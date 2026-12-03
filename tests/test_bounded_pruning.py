@@ -4832,6 +4832,37 @@ def test_qualified_averaged_window_can_test_lower_returns_in_next_cycle(policy):
     assert restored == trial
 
 
+def test_paired_margin_acceptance_uses_measured_startup_for_next_return_trial(policy, tmp_path):
+    root = tmp_path
+    work = root / "cycle_383"
+    label = "bounded_pace_margin_recovery_curvature"
+    arm_dir = work / label
+    arm_dir.mkdir(parents=True)
+    run = "fast_c383_deadline_" + label
+    step, net = 1015750, 2842700
+    checkpoint = str(root / run / f"ckpt/step_{step:08d}")
+    dose = {"target": 131000, "budget": .05, "risk_cap": .000032}
+    prior = {"active": "curvature", "cut_cadence": 31, "budget_carry": True, "defrost_ratio": .3,
+             "comparison_complete": True, "dose": dose, "recovery_weight_average_every": 250,
+             "averaged_recovery_margin_weight": .10, "measured": {"cuts": 31, "min_count": 131000}}
+    state = {"cycle": 383, "checkpoint": checkpoint, "previous_checkpoint": "parent", "net_removed": net,
+             "step": step, "live_weights": 120000000, "deadline_policy": prior}
+    policy.record(work / policy.MARGIN_STARTUP_PLAN, {"plan": {"wall_start": 1000.}})
+    policy.record(arm_dir / "arm.json", {"source": "parent", "checkpoint": checkpoint, "net": net,
+                                       "averaged_recovery_margin_weight": .10, "finished_at": 1000. + net * 3600 / 5.0e6})
+    pair = {"source": "parent", "checkpoint": checkpoint, "passed": True,
+            "window": [{"step": point, "passed": True} for point in (step - 500, step - 250, step)]}
+    path = work / f"{run}_pair.json"
+    policy.record(path, pair)
+    reference = policy.margin_comparison_reference(root, state)
+    assert reference["candidate_rate"] == pytest.approx(5.0e6)
+    _, trial = policy.pace_challenger(root, state, {"on_pace": False, "required": 5.5e6}, [], "curvature")
+    assert trial["defrost_ratio"] == .25 and trial["following_defrost_ratio"] == .15
+    pair["window"][-1]["passed"] = False
+    policy.record(path, pair)
+    assert policy.margin_comparison_reference(root, state) is None
+
+
 def test_qualified_fixed_recovery_offers_same_dose_integrated_lr_comparison(policy, tmp_path, monkeypatch):
     now = time.time()
     dose, cadence = {"target": 131000, "budget": .05, "risk_cap": .000032}, 31

@@ -1100,6 +1100,9 @@ If the previous controller has already prepared the next routine plan,
 the new comparison can run during its opening, before it records any
 training or returns. The original plan and
 calibration remain available for the fallback.
+An accepted margin comparison can supply the next return-reduction trial
+with its measured elapsed time through the candidate checkpoint. The
+controller verifies the three saved paired checks before using that timing.
 
 Each live signed-cost selection now also measures the minimum spend for a
 20% larger window on the same eligible weights. When two comparable

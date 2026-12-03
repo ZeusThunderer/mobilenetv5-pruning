@@ -748,6 +748,42 @@ def margin_startup_plan(root, work, state, settings, frozen, compute):
     return active
 
 
+def margin_comparison_reference(root, state):
+    """Recover the measured training time of an accepted full-width paired margin arm."""
+    prior = state["deadline_policy"]
+    if not prior.get("comparison_complete") or not prior.get("averaged_recovery_margin_weight"):
+        return None
+    cycle = state["cycle"]
+    work = root / f"cycle_{cycle:03d}"
+    run = Path(state["checkpoint"]).parents[1].name
+    prefix = f"fast_c{cycle:03d}_deadline_"
+    label = run.removeprefix(prefix)
+    if run != prefix + label or label not in {"bounded_pace_margin_recovery_curvature", "bounded_margin_window"}:
+        return None
+    arm_path, pair_path = work / label / "arm.json", work / f"{run}_pair.json"
+    if label == "bounded_margin_window":
+        start_path = work / label / "phase_clock.json"
+    else:
+        overlay = work / MARGIN_STARTUP_PLAN
+        start_path = overlay if overlay.is_file() else work / "bounded_plan.json"
+    if not all(path.is_file() for path in (arm_path, pair_path, start_path)):
+        return None
+    arm, pair, clock = read(arm_path), read(pair_path), read(start_path)
+    source, checkpoint, net = state["previous_checkpoint"], state["checkpoint"], state["net_removed"]
+    points = list(range(state["step"] - 2 * RECOVERY_INTERVAL, state["step"] + 1, RECOVERY_INTERVAL))
+    window = pair["window"]
+    if ((arm["source"], arm["checkpoint"], arm["net"], arm.get("averaged_recovery_margin_weight"))
+            != (source, checkpoint, net, prior["averaged_recovery_margin_weight"])
+            or (pair["source"], pair["checkpoint"], pair["passed"]) != (source, checkpoint, True)
+            or [row["step"] for row in window] != points or not all(row["passed"] is True for row in window)):
+        return None
+    elapsed = arm["finished_at"] - clock.get("plan", clock)["wall_start"]
+    if not 0 < elapsed < math.inf:
+        return None
+    return {"run": run, "control_end": state["step"], "saved_reference": True, "candidate_rate": 3600 * net / elapsed,
+            "routine_candidate_seconds": elapsed}
+
+
 def pace_challenger(root, state, pace, failures, method="block", *, early_profile=False):
     """Propose a pace-sized trial, bracketed by this recipe's recent measured failures."""
     previous = state["deadline_policy"]
@@ -758,8 +794,10 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
         longer = longer_matched_cadence(root, state, pace["required"], remaining_seconds=pace.get("remaining_seconds", 0.))
         if longer is not None:
             return longer
+        margin_reference = margin_comparison_reference(root, state)
+        recovery_state = {**state, "deadline_policy": {**previous, "post_stop_split": margin_reference}} if margin_reference else state
         split_defrost = matched_split_lower_defrost(
-            state, pace["required"], switched_ce_cut_seconds(root, state),
+            recovery_state, pace["required"], switched_ce_cut_seconds(root, state),
             calibration_seconds=reused_pack_calibration_seconds(root, state),
         )
         if split_defrost is not None:
