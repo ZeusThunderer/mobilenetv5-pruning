@@ -1137,6 +1137,14 @@ the bounds, validation flags, signed costs and row counters in batches.
 It finishes the checks before editing the first layer and keeps the
 same solver and FP64 cost reductions. The production timing is pending.
 
+When a complete signed-budget arm realizes at least 90% of its scheduled
+gross count, several small underfills no longer force a half-dose retreat.
+C382's transition from 160 px to 224 px is the recorded example. The
+first four live windows fell short, and the complete 15-cut arm still
+realized 98.1% of its requested count. A subsequent recovery can test
+111,350 at the same signed and risk limits if such a run misses quality.
+The retreat still must prove its removal count and pass both holdout gates.
+
 Each live signed-cost selection now also measures the minimum spend for a
 20% larger window on the same eligible weights. When two comparable
 accepted cycles show enough headroom at the same risk cap, the controller

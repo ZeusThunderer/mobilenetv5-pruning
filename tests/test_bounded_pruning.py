@@ -2355,6 +2355,17 @@ def test_full_cut_evidence_prevents_a_single_underfill_from_halving_the_split_do
     assert policy.smaller_dose([full] * 14 + [short], dose)["target"] == 2
 
 
+def test_complete_arm_uses_aggregate_signed_capacity_for_a_retreat(policy):
+    dose = {"target": 131000, "budget": .05, "risk_cap": .000032}
+    counts = [131000, 104136, 127482, 124385, 130906, *([131000] * 10)]
+    cuts = [{"pos_n": count, "pos_sum": .03, "pos_rms_ceiling": .000031} for count in counts]
+    assert policy.smaller_dose(cuts, dose, cadence=15, keep_well_supported=True) == {**dose, "target": 111350}
+    assert policy.smaller_dose(cuts + [cuts[-1]], dose, cadence=15, keep_well_supported=True)["target"] == 111350
+    assert policy.smaller_dose(cuts[:-1], dose, cadence=15, keep_well_supported=True)["target"] == 52068
+    cuts[1]["pos_sum"] = .051
+    assert policy.smaller_dose(cuts, dose, cadence=15, keep_well_supported=True)["target"] == 52068
+
+
 def test_minimum_spend_replay_requires_feasibility_at_each_signed_prefix(policy):
     dose = {"target": 100, "budget": .01}
     cuts = [{"pos_n": 100, "pos_sum": .01},

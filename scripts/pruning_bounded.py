@@ -306,7 +306,14 @@ def smaller_dose(events, previous, *, cadence=CADENCE, keep_well_supported=False
         # count reduction through the ordinary matched qualification.
         target = previous["target"]
         supported = sum(row["pos_n"] == target and 0 < row["pos_sum"] < math.inf for row in events)
-        if supported >= math.ceil(.8 * cadence):
+        # A crop or gradient-window transition can cause several small
+        # shortfalls in one complete arm. Count their realized contribution
+        # before treating the whole dose as unaffordable.
+        aggregate = (len(events) == cadence
+                     and all(0 <= row["pos_n"] <= target and 0 <= row["pos_sum"] <= previous["budget"]
+                             and (row["pos_n"] > 0) == (row["pos_sum"] > 0) for row in events)
+                     and sum(row["pos_n"] for row in events) >= math.ceil(.9 * cadence * target))
+        if supported >= math.ceil(.8 * cadence) or aggregate:
             return {**previous, "target": max(1, target * 17 // 20)}
     return {"target": max(1, min(previous["target"], measured["min_count"]) // 2),
             "budget": min(previous["budget"], measured["min_spend"]) / 2,
