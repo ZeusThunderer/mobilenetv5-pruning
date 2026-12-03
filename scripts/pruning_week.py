@@ -161,6 +161,35 @@ def verified_rank_pack_stop(root, cursor, stop, deadline):
         return False
 
 
+def verified_unused_continuous_recovery_stop(root, cursor, stop, deadline):
+    """Retry the known redundant-LR rejection only before the trainer ran."""
+    from pruning_bounded import (
+        CONTINUOUS_STAGE_BALANCED_PHASE,
+        CONTINUOUS_STAGE_BALANCED_PLAN,
+        read,
+    )
+
+    if (stop.get("reason") != "Averaged recovery LR requires bounded moving-mask averaging and a scheduled lower LR"
+            or deadline is None or deadline - time.time() <= CHECKPOINT_GRACE_SECONDS):
+        return False
+    try:
+        cycle = cursor["cycle"] + 1
+        work = root / f"cycle_{cycle:03d}"
+        phase = work / CONTINUOUS_STAGE_BALANCED_PHASE
+        run = root / f"fast_c{cycle:03d}_deadline_{CONTINUOUS_STAGE_BALANCED_PHASE}"
+        if (phase / "arm.json").exists() or not run.is_dir() or any(run.iterdir()):
+            return False
+        plan = read(work / CONTINUOUS_STAGE_BALANCED_PLAN)
+        recovery = read(phase / "recovery_plan.json")
+        recipe = recovery["recipe"]
+        return (plan["source"] == cursor["checkpoint"] and plan.get("continuous_stage_balanced_recovery") is True
+                and (recovery["source"], recovery["step"]) == (plan["anchor_checkpoint"], plan["anchor_step"])
+                and recipe["recovery_profile"] == "baseline" and recipe["averaged_fixed_tail_blocks"] is None
+                and 0 < recipe["extension_lr"] == recipe["averaged_recovery_lr"] == plan["averaged_recovery_lr"] < recipe["training_lr"])
+    except (OSError, KeyError, ValueError, TypeError, RuntimeError):
+        return False
+
+
 def request_post_stop_split(root, config, cursor, reason, deadline):
     from pruning_bounded import (
         ALLOCATION_ENDPOINT_PLAN,
@@ -800,7 +829,8 @@ def main():
             if stop.get("reason") == "Shared control changed the parent mask":
                 authorized = verified_legacy_control_stop(root, existing)
             else:
-                authorized = verified_rank_pack_stop(root, existing, stop, deadline)
+                authorized = (verified_rank_pack_stop(root, existing, stop, deadline)
+                              or verified_unused_continuous_recovery_stop(root, existing, stop, deadline))
         if status == "compute_limit" and deadline is not None:
             authorized = deadline > max(time.time(), stop.get("deadline", 0))
         if not authorized and status in ("quality_stop", "input_error", "compute_limit", "cycle_limit"):

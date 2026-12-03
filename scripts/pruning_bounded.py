@@ -7466,7 +7466,7 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
               "averaged_fixed_tail_blocks": request["last_blocks"], "recovery_weight_average_every": RECOVERY_INTERVAL,
               "averaged_recovery_lr": request["averaged_recovery_lr"], "bounded_minimum_net": request["minimum_net"]}
     if continuous:
-        recipe.update(recovery_profile="baseline", training_lr=2.5e-5, extension_lr=1.5e-5)
+        recipe.update(recovery_profile="baseline", training_lr=2.5e-5, extension_lr=1.5e-5, continuous_stage_balanced_recovery=True)
         recipe.pop("late_feature_final_check", None)
     elif request.get("late_feature_final_check"):
         recipe["late_feature_final_check"] = True

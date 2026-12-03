@@ -679,7 +679,10 @@ def recover_in_process(
             if "recovery_weight_average_every" in values:
                 options["recovery_weight_average_every"] = values["recovery_weight_average_every"]
             if "averaged_recovery_lr" in values:
-                options["averaged_recovery_lr"] = values["averaged_recovery_lr"]
+                averaged_lr = values["averaged_recovery_lr"]
+                already_scheduled = values.get("continuous_stage_balanced_recovery") and step_lr is not None and averaged_lr == step_lr[1]
+                if not already_scheduled:
+                    options["averaged_recovery_lr"] = averaged_lr
             for key in ("averaged_recovery_margin_weight", "averaged_recovery_rank_temperature", "averaged_recovery_rank_from_start",
                         "averaged_fixed_tail_blocks"):
                 if key in values:

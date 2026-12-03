@@ -5597,6 +5597,51 @@ def test_integrated_final_check_extends_only_a_bounded_late_feature_launch(polic
         fast.recover_in_process("test", tmp_path, parent, start, {**settings, "averaged_fixed_tail_blocks": None}, .3875, horizon)
 
 
+def test_continuous_recovery_has_one_lr_switch_and_keeps_weight_averaging(policy, tmp_path, monkeypatch):
+    fast = importlib.import_module("fast_pruning")
+    start = 1016750
+    parent = tmp_path / f"step_{start:08d}"
+    settings = {"max_loss": .69, "min_top1": .835, "training_lr": 2.5e-5, "extension_lr": 1.5e-5,
+                "recovery_profile": "baseline", "cut_cadence": 31, "bounded_cut": {"method": "curvature"},
+                "bounded_budget_per_cut": .05, "adaptive_cut_target": 183400, "negative_budget": 0.,
+                "averaged_fixed_tail_blocks": None, "recovery_weight_average_every": 250, "averaged_recovery_lr": 1.5e-5,
+                "continuous_stage_balanced_recovery": True}
+    horizon = {"recipe": {"grace_policy": "averaged_top1_v1"}, "planned_steps": 1250}
+
+    def train(name, root, source, selection, step, steps, *, lr, moving_budget, before_launch, training_options):
+        assert lr == 2.5e-5 and training_options["step_lr"] == (start + 2000, 1.5e-5)
+        assert "averaged_recovery_lr" not in training_options
+        assert training_options["recovery_weight_average_every"] == 250 and training_options["averaged_fixed_tail_blocks"] is None
+        return tmp_path / f"step_{step + steps:08d}"
+
+    monkeypatch.setattr(fast, "train", train)
+    monkeypatch.setattr(fast, "terminal_recovery", lambda *a: {"status": "ceiling"})
+    fast.recover_in_process("test", tmp_path, parent, start, settings, .3875, horizon)
+
+
+def test_unused_continuous_recovery_can_retry_only_before_training(policy, tmp_path):
+    week = importlib.import_module("pruning_week")
+    work = tmp_path / "cycle_383"
+    phase = work / policy.CONTINUOUS_STAGE_BALANCED_PHASE
+    phase.mkdir(parents=True)
+    run = tmp_path / f"fast_c383_deadline_{policy.CONTINUOUS_STAGE_BALANCED_PHASE}"
+    run.mkdir()
+    state = {"cycle": 382, "checkpoint": "accepted"}
+    plan = {"source": "accepted", "anchor_checkpoint": "recovered", "anchor_step": 1016750,
+            "continuous_stage_balanced_recovery": True, "averaged_recovery_lr": 1.5e-5}
+    recovery = {"source": "recovered", "step": 1016750, "recipe": {"recovery_profile": "baseline",
+                "averaged_fixed_tail_blocks": None, "extension_lr": 1.5e-5, "averaged_recovery_lr": 1.5e-5,
+                "training_lr": 2.5e-5}}
+    policy.record(work / policy.CONTINUOUS_STAGE_BALANCED_PLAN, plan)
+    policy.record(phase / "recovery_plan.json", recovery)
+    stop = {"reason": "Averaged recovery LR requires bounded moving-mask averaging and a scheduled lower LR"}
+    deadline = time.time() + 2000
+    assert week.verified_unused_continuous_recovery_stop(tmp_path, state, stop, deadline)
+    assert not week.verified_unused_continuous_recovery_stop(tmp_path, {**state, "checkpoint": "other"}, stop, deadline)
+    (run / "metrics.jsonl").touch()
+    assert not week.verified_unused_continuous_recovery_stop(tmp_path, state, stop, deadline)
+
+
 def test_repeated_wide_doses_can_grow_without_losing_the_last_qualified_fallback(policy, tmp_path, monkeypatch):
     now = time.time()
     prior, work = tmp_path / "cycle_384", tmp_path / "cycle_386"

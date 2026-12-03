@@ -196,6 +196,11 @@ cuts and recovery, with 2.5e-5 through the final return and 1.5e-5
 thereafter. It reuses the verified opening and stage 2 limit. The matched
 reference repeats the two learning rates and the same averaging boundary.
 
+The first launch rejected a redundant learning-rate change before entering
+the trainer. The plan and averaging boundary stay fixed. The trainer applies
+the post-return learning rate once, and the restart verifies the same source
+and an empty run directory.
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero
