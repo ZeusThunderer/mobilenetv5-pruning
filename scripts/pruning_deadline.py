@@ -276,7 +276,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
     if bounded_cut is None and "recovery_weight_average_every" in settings:
         settings = {key: value for key, value in settings.items()
                     if key not in ("recovery_weight_average_every", "averaged_recovery_lr", "averaged_recovery_margin_weight",
-                                   "averaged_recovery_rank_temperature")}
+                                   "averaged_recovery_rank_temperature", "averaged_recovery_rank_from_start")}
     recovery_plan = directory / "recovery_plan.json"
     if ("bounded_minimum_net" in settings and recovery_plan.is_file()
             and "bounded_minimum_net" not in read(recovery_plan)["recipe"]):
@@ -314,7 +314,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         identity["recovery_weight_average_every"] = settings["recovery_weight_average_every"]
     if "averaged_recovery_lr" in settings:
         identity["averaged_recovery_lr"] = settings["averaged_recovery_lr"]
-    for key in ("averaged_recovery_margin_weight", "averaged_recovery_rank_temperature"):
+    for key in ("averaged_recovery_margin_weight", "averaged_recovery_rank_temperature", "averaged_recovery_rank_from_start"):
         if key in settings:
             identity[key] = settings[key]
     if "recovery_ceiling_updates" in settings:
@@ -336,6 +336,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                 or result.get("averaged_recovery_lr") != settings.get("averaged_recovery_lr")
                 or result.get("averaged_recovery_margin_weight") != settings.get("averaged_recovery_margin_weight")
                 or result.get("averaged_recovery_rank_temperature") != settings.get("averaged_recovery_rank_temperature")
+                or result.get("averaged_recovery_rank_from_start", False) != settings.get("averaged_recovery_rank_from_start", False)
                 or any(result.get(k) != v for k, v in identity.items())):
             raise ValueError("Saved deadline arm differs from frozen inputs")
         return result

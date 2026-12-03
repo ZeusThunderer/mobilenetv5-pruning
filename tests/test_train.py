@@ -431,8 +431,11 @@ def test_averaged_recovery_rank_penalty_focuses_gradient_on_close_predictions():
     assert torch.equal(rank_grad[:, 2], torch.zeros(2))
 
 
-@pytest.mark.parametrize("rank", [(), ("train.averaged_recovery_rank_temperature=.25",)])
-def test_averaged_recovery_margin_keeps_pre_anchor_training_identical(packed, tmp_path, rank):
+@pytest.mark.parametrize(("rank", "from_start"), [
+    ((), False), (("train.averaged_recovery_rank_temperature=.25",), False),
+    (("train.averaged_recovery_rank_temperature=.25", "train.averaged_recovery_rank_from_start=true"), True),
+])
+def test_averaged_recovery_margin_respects_its_frozen_start_and_resume(packed, tmp_path, rank, from_start):
     options = [
         *OVERRIDES, f"data.root={packed}", "aug.smoothing=0", "aug.mixup=0", "aug.cutmix=0",
         "prune.bounded_pack=calibration.pt", "prune.bounded_method=curvature", "prune.fresh_window=true",
@@ -462,8 +465,11 @@ def test_averaged_recovery_margin_keeps_pre_anchor_training_identical(packed, tm
     margin = "train.averaged_recovery_margin_weight=.10"
     _, baseline = run()
     _, augmented = run(margin, *rank)
-    for step in range(1, 7):
-        assert torch.equal(baseline[step].view(torch.uint8), augmented[step].view(torch.uint8))
+    if from_start:
+        assert not torch.equal(baseline[1], augmented[1])
+    else:
+        for step in range(1, 7):
+            assert torch.equal(baseline[step].view(torch.uint8), augmented[step].view(torch.uint8))
     assert not torch.equal(baseline[7], augmented[7])
     partial, _ = run(margin, *rank, steps=7)
     _, resumed = run(margin, *rank, resume=checkpoint.save(partial, tmp_path))
@@ -475,6 +481,7 @@ def test_averaged_recovery_margin_keeps_pre_anchor_training_identical(packed, tm
     "train.averaged_recovery_margin_weight=0", "train.recovery_weight_average_every=null", "aug.smoothing=.10",
     "aug.mixup=.2", "aug.cutmix=.2", "train.label_smoothing_switch={step: 1, value: 0}",
     "train.averaged_recovery_rank_temperature=0", "train.averaged_recovery_rank_temperature=.inf",
+    "train.averaged_recovery_rank_from_start=true",
 ])
 def test_averaged_recovery_margin_rejects_invalid_training_inputs(packed, override):
     cfg = load(ROOT / "configs/base.yaml", [
@@ -484,7 +491,7 @@ def test_averaged_recovery_margin_rejects_invalid_training_inputs(packed, overri
         "train.eval_every=2", "train.eval_relative=true", "train.recovery_weight_average_every=2",
         "train.averaged_recovery_margin_weight=.10", override,
     ])
-    with pytest.raises(ValueError, match="Averaged recovery (margin|rank temperature)"):
+    with pytest.raises(ValueError, match="Averaged recovery (margin|rank temperature)|Rank training from the first update"):
         build_state(cfg, model=TinyNet(), num_classes=2)
 
 

@@ -5082,6 +5082,63 @@ def test_rank_recovery_reuses_full_resolution_opening_after_the_incumbent_platea
     assert not week.verified_rank_pack_stop(tmp_path, state, stop, deadline)
 
 
+def test_full_rank_recovery_shortfall_offers_rank_training_during_the_cuts(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_383"
+    run = "fast_c383_deadline_bounded_margin_window"
+    arm_path = work / "bounded_margin_window/arm.json"
+    arm_path.parent.mkdir(parents=True)
+    dose = {"target": 131000, "budget": .05, "risk_cap": .000032}
+    prior = {"active": "curvature", "recovery_profile": "early", "cut_cadence": 15, "budget_carry": True, "dose": dose}
+    state = {"cycle": 383, "checkpoint": "accepted", "previous_checkpoint": "parent", "live_weights": 123325395, "deadline_policy": prior}
+    pack = work / "frozen.pt"
+    pack.touch()
+    tier = {"pack": str(pack), "sha256": "digest", "risk_cap": dose["risk_cap"]}
+    trial = {"source": "parent", "dose": dose, "cut_cadence": 31, "same_dose_cadence": True, "gross_fraction": .98,
+             "bounded_train_img_size": 224, "averaged_recovery_lr": 1e-5, "minimum_net": 2785846, "comparison_seconds": 4700,
+             "averaged_recovery_margin_weight": .15, "averaged_recovery_rank_temperature": .25, "minimum_arm_rate": 4847144.,
+             "pool_tier": tier, "calibration_seconds": 137.46}
+    policy.record(work / policy.MARGIN_WINDOW_PLAN, trial)
+    policy.record(work / policy.MARGIN_WINDOW_RESULT, {"source": "parent", "reason": "full-count recovery or throughput"})
+    now = time.time()
+    arm = {"source": "parent", "run": run, "checkpoint": None, "reason": "integrated_trend_stop", "cut_cadence": 31,
+           "defrost_ratio": .3, "step": 1015750, "cuts": [{"pos_n": 131000}] * 31, "defrosts": [{"restored": 39300}] * 31,
+           "recovery": {"outcome": {"top1_fails": True, "loss_fails": False}}, "finished_at": now,
+           "bounded_cut": {"sha256": "digest"}}
+    policy.record(arm_path, arm)
+    history = {s: {"top1": t, "loss": .641} for s, t in zip((1015250, 1015500, 1015750), (.8312, .8313, .8325), strict=True)}
+    monkeypatch.setattr(policy, "holdout", lambda *a: history)
+    settings = {"min_top1": .835, "max_loss": .69, "prunable_weights": 295889472}
+    selected, planned = policy.margin_recovery_proposal(tmp_path, state, settings, 6.2e6)
+    assert selected == dose and planned["averaged_recovery_rank_from_start"] is True
+    assert planned["defrost_ratio"] == .3 and planned["minimum_arm_rate"] == 4.96e6
+
+    same = {**state, "cycle": 382, "checkpoint": "parent"}
+    deadline = now + 65000
+    assert policy.moving_rank_window_plan(tmp_path, work, same, settings, deadline) is None
+    policy.record(work / policy.INCUMBENT_RECOVERY_PATH, {"source": "parent"})
+    assert policy.moving_rank_window_plan(tmp_path, work, same, settings, deadline) is None
+    narrow = work / "bounded_incumbent_curvature/arm.json"
+    narrow.parent.mkdir()
+    policy.record(narrow, {"source": "parent", "run": "fast_c383_deadline_bounded_incumbent_curvature", "checkpoint": None})
+    assert policy.moving_rank_window_plan(tmp_path, work, same, settings, deadline)["averaged_recovery_rank_from_start"]
+    fallback = work / "bounded_defrost_baseline_curvature/arm.json"
+    fallback.parent.mkdir()
+    policy.record(fallback, {"source": "parent", "run": "fast_c383_deadline_bounded_defrost_baseline_curvature", "checkpoint": None})
+    reused = policy.moving_rank_window_plan(tmp_path, work, same, settings, deadline)
+    assert reused["averaged_recovery_rank_from_start"] and reused["pool_tier"] == tier and reused["calibration_seconds"] == 137.46
+    fallback_run = "fast_c383_deadline_bounded_defrost_baseline_curvature"
+    policy.record(fallback, {"source": "parent", "run": fallback_run, "checkpoint": "absolute_only"})
+    assert policy.moving_rank_window_plan(tmp_path, work, same, settings, deadline) is None
+    pair = work / f"{fallback_run}_pair.json"
+    policy.record(work / "bounded_blocker.json", {"source": "parent"})
+    policy.record(pair, {"source": "parent", "checkpoint": "absolute_only", "passed": True})
+    assert policy.moving_rank_window_plan(tmp_path, work, same, settings, deadline) is None
+    policy.record(pair, {"source": "parent", "checkpoint": "absolute_only", "passed": False})
+    assert policy.moving_rank_window_plan(tmp_path, work, same, settings, deadline) == reused
+    policy.record(work / policy.MOVING_RANK_WINDOW_RESULT, {"source": "parent", "reason": "quality"})
+    assert policy.moving_rank_window_plan(tmp_path, work, same, settings, deadline) is None
+
+
 def test_margin_uses_unused_frozen_routine_without_replacing_its_plan(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_383"

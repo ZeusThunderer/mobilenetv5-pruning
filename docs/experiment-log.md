@@ -1139,6 +1139,15 @@ the default pruning config and the replay required an explicit path.
 The corrected launcher verifies that same default-config pack, retains
 the startup failure in campaign timing, and starts the comparison clock
 at the verified retry.
+The saved-pack rank comparison then filled all 31 cuts with 30% returns.
+Its last three checks reached 83.12%, 83.13% and 83.25% top-1 with CE
+0.642165, 0.641803 and 0.640090. Since the late penalty did not recover
+accuracy, the next guarded comparison can enable the ranking term from
+the first update. The opening still uses the frozen CE-derived selection.
+Subsequent cut windows collect fresh FP32 gradients from the labelled CE
+and rank objective. They retain the same signed and risk limits and must
+deliver the scheduled dose, rate and original absolute and paired quality.
+The baseline continues until a verified checkpoint boundary.
 
 C383 spent 295.66 seconds in its 30 live pruning hooks, of which
 19.43 seconds went to selection. Successive C380 trials put median

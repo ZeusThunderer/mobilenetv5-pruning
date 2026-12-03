@@ -130,6 +130,7 @@ def configure_training(state):
         raise ValueError("Averaged recovery LR must switch at the first bounded weight-averaging anchor")
     margin_weight = getattr(train_cfg, "averaged_recovery_margin_weight", None)
     rank_temperature = getattr(train_cfg, "averaged_recovery_rank_temperature", None)
+    rank_from_start = getattr(train_cfg, "averaged_recovery_rank_from_start", False)
     if margin_weight is not None and (
         type(margin_weight) not in (int, float) or not 0 < margin_weight <= 1
         or activation_step is None or state.cfg.aug.smoothing != 0
@@ -141,6 +142,8 @@ def configure_training(state):
     if rank_temperature is not None and (margin_weight is None or type(rank_temperature) not in (int, float)
                                           or not math.isfinite(rank_temperature) or rank_temperature <= 0):
         raise ValueError("Averaged recovery rank temperature requires a margin weight and a finite positive temperature")
+    if type(rank_from_start) is not bool or rank_from_start and rank_temperature is None:
+        raise ValueError("Rank training from the first update requires the bounded ranking penalty")
     state.recovery_average = (
         RecoveryWeightAverage(state.model.parameters(), average_every, activation_step=activation_step)
         if average_every else None
@@ -213,6 +216,8 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
     margin_weight = getattr(cfg.train, "averaged_recovery_margin_weight", None)
     rank_temperature = getattr(cfg.train, "averaged_recovery_rank_temperature", None)
     margin_start = average.activation_step if margin_weight is not None else None
+    if getattr(cfg.train, "averaged_recovery_rank_from_start", False):
+        margin_start = 0
 
     old = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
 

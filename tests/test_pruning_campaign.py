@@ -378,6 +378,7 @@ def test_moving_average_launch_preserves_the_full_cut_and_return_schedule(
         assert temperature_overrides == ([] if temperature is None else [f"train.averaged_recovery_rank_temperature={temperature}"])
         if temperature is not None:
             assert "prune.bounded_carry_ceiling=0.075" in args and "prune.budget_pos=0.05" in args
+            assert "train.averaged_recovery_rank_from_start=True" in args
         raise InterruptedError("verified moving recovery averaging")
 
     monkeypatch.setattr(runner, "run_script", launch)
@@ -386,7 +387,8 @@ def test_moving_average_launch_preserves_the_full_cut_and_return_schedule(
                                gate=RecoveryGate(2750, .69, .835), moving_cadence=cadence, moving_budget=.002 if temperature is None else .05,
                                adaptive_cut_target=40, moving_defrost_ratio=.30, recovery_weight_average_every=250,
                                lr=1.5e-5, step_lr=(171250, 7.5e-6), averaged_recovery_lr=1e-5,
-                               averaged_recovery_margin_weight=.1, averaged_recovery_rank_temperature=temperature, label_smoothing=0.,
+                               averaged_recovery_margin_weight=.1, averaged_recovery_rank_temperature=temperature,
+                               averaged_recovery_rank_from_start=temperature is not None, label_smoothing=0.,
                                bounded_cut=cut)
 
 

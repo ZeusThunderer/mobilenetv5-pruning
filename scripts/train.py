@@ -355,6 +355,8 @@ def main() -> None:
             raise ValueError("Averaged recovery margin weight changed on resume")
         if previous_train.get("averaged_recovery_rank_temperature") != getattr(cfg.train, "averaged_recovery_rank_temperature", None):
             raise ValueError("Averaged recovery rank temperature changed on resume")
+        if previous_train.get("averaged_recovery_rank_from_start", False) != getattr(cfg.train, "averaged_recovery_rank_from_start", False):
+            raise ValueError("Rank-loss start changed on resume")
         if previous_config.get("collector", {}).get("enabled", True) != cfg.collector.enabled:
             raise ValueError("Gradient collection changed on resume")
         if previous_train.get("label_smoothing_switch") != to_dict(getattr(cfg.train, "label_smoothing_switch", None)):
