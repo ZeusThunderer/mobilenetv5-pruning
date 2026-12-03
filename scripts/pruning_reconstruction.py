@@ -363,6 +363,9 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
         train_cfg.recovery_affine = False
     if getattr(train_cfg, "recovery_weight_average_every", None) is not None:
         train_cfg.recovery_weight_average_every = None
+    optimizer = getattr(cfg, "optim", None)
+    if getattr(optimizer, "averaged_recovery_lr", None) is not None:
+        optimizer.averaged_recovery_lr = optimizer.averaged_recovery_switch_step = None
     state = build_state(cfg)
     load_training_checkpoint(state, parent, branch=True, fresh_gradients=True, adam_second_moments_only=True)
     restored = time.monotonic()

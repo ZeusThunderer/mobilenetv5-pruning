@@ -15,7 +15,7 @@ from sparsify.train.config import load, to_dict
 from sparsify.train.hooks import standard_hooks
 from sparsify.train.log import Logger
 from sparsify.train.loop import Hook, train
-from sparsify.train.state import aug_cfg, build_state
+from sparsify.train.state import apply_hparams, aug_cfg, build_state
 
 ROOT = Path(__file__).resolve().parents[1]
 OVERRIDES = ["device=cpu", "model.compile=false", "data.workers=0", "data.batch_size=4", "aug.img_size=32",
@@ -313,13 +313,18 @@ def test_fixed_mask_weight_average_resumes_mid_interval(packed, tmp_path):
 
 
 @pytest.mark.parametrize("resume_step", [5, 6, 7, 8])
-def test_bounded_weight_average_starts_after_final_return_and_resumes(packed, tmp_path, resume_step):
+@pytest.mark.parametrize("raised_lr", [None, .0075])
+def test_bounded_weight_average_starts_after_final_return_and_resumes(packed, tmp_path, resume_step, raised_lr):
     start = 13
+    lr_options = ([f"optim.averaged_recovery_lr={raised_lr}", f"optim.averaged_recovery_switch_step={start + 6}"]
+                  if raised_lr is not None else [])
     cfg = load(ROOT / "configs/base.yaml", [
         *OVERRIDES, f"data.root={packed}", "prune.bounded_pack=calibration.pt", "prune.bounded_method=curvature",
         "prune.fresh_window=true", "prune.budget_neg=0", "prune.until_offset=3", "defrost.until_offset=4",
         f"train.collect_until_step={start + 4}", "train.eval_every=2", "train.eval_relative=true",
         "train.recovery_weight_average_every=2",
+        "optim.schedule=step_recovery", f"optim.recovery_switch_step={start + 2}", "optim.recovery_lr=.005",
+        *lr_options,
     ])
     original = TinyNet().state_dict()
 
@@ -327,8 +332,16 @@ def test_bounded_weight_average_starts_after_final_return_and_resumes(packed, tm
         state = build_state(cfg, model=TinyNet(), num_classes=2)
         state.model.load_state_dict(original)
         state.step = start
+        state.scheduler.last_epoch = start
+        apply_hparams(state)
         loader, sampler = train_loader(packed, aug_cfg(cfg), 4, cfg.seed, workers=0)
         observed = []
+        rates = []
+
+        def watch_lr(_optimizer, _args, _kwargs):
+            rates.append(state.optimizer.param_groups[0]["lr"])
+
+        state.optimizer.register_step_pre_hook(watch_lr)
 
         def watch(state):
             observed.append((state.step, state.recovery_average.anchor_step))
@@ -336,20 +349,22 @@ def test_bounded_weight_average_starts_after_final_return_and_resumes(packed, tm
         hooks = [Hook(3, lambda _state: None, offset=start, name="prune", after=start, until=start + 3),
                  Hook(3, lambda _state: None, offset=start + 1, name="defrost", after=start, until=start + 4),
                  Hook(2, watch, offset=start, name="eval")]
-        return state, loader, sampler, hooks, observed
+        return state, loader, sampler, hooks, observed, rates
 
-    whole, loader, sampler, hooks, observed = replay()
+    whole, loader, sampler, hooks, observed, rates = replay()
     train(whole, loader, sampler, start + 10, hooks)
     assert observed == [(15, None), (17, None), (19, 19), (21, 21), (23, 23)]
-    partial, loader, sampler, hooks, _ = replay()
+    assert rates == [0.01] * 2 + [.005] * 4 + [raised_lr or .005] * 4
+    partial, loader, sampler, hooks, _, _ = replay()
     train(partial, loader, sampler, start + resume_step, hooks)
     assert (partial.recovery_average.anchors is None) == (resume_step < 6)
     stored = checkpoint.save(partial, tmp_path)
     saved = torch.load(stored / "recovery_average.pt", weights_only=True)
     assert (saved["anchors"] is not None) == (resume_step == 7)
-    resumed, loader, sampler, hooks, _ = replay()
+    resumed, loader, sampler, hooks, _, resumed_rates = replay()
     checkpoint.load(resumed, stored)
     train(resumed, loader, sampler, start + 10, hooks)
+    assert resumed_rates == rates[resume_step:]
     for wanted, actual in zip(whole.model.parameters(), resumed.model.parameters(), strict=True):
         assert torch.equal(actual, wanted)
 
@@ -359,6 +374,27 @@ def test_weight_average_rejects_moving_mask_without_a_finite_return(packed):
         *OVERRIDES, f"data.root={packed}", "train.eval_every=2", "train.recovery_weight_average_every=2",
     ])
     with pytest.raises(ValueError, match="fixed-mask|bounded"):
+        build_state(cfg, model=TinyNet(), num_classes=2)
+
+
+@pytest.mark.parametrize(("override", "error"), [
+    ("optim.averaged_recovery_switch_step=7", "first bounded weight-averaging anchor"),
+    ("optim.averaged_recovery_lr=.005", "must rise"),
+    ("optim.averaged_recovery_lr=.011", "at or below the initial LR"),
+    ("optim.averaged_recovery_lr=.inf", "at or below the initial LR"),
+    ("optim.schedule=cosine", "scheduled lower recovery LR"),
+    ("train.recovery_weight_average_every=null", "first bounded weight-averaging anchor"),
+])
+def test_averaged_recovery_rejects_an_invalid_lr_or_anchor(packed, override, error):
+    cfg = load(ROOT / "configs/base.yaml", [
+        *OVERRIDES, f"data.root={packed}", "prune.bounded_pack=calibration.pt", "prune.bounded_method=curvature",
+        "prune.fresh_window=true", "prune.budget_neg=0", "prune.until_offset=3", "defrost.until_offset=4",
+        "train.collect_until_step=4", "train.eval_every=2", "train.eval_relative=true",
+        "train.recovery_weight_average_every=2", "optim.schedule=step_recovery", "optim.recovery_switch_step=2",
+        "optim.recovery_lr=.005", "optim.averaged_recovery_switch_step=6", "optim.averaged_recovery_lr=.0075",
+        override,
+    ])
+    with pytest.raises(ValueError, match=error):
         build_state(cfg, model=TinyNet(), num_classes=2)
 
 

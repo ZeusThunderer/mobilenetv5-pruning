@@ -240,6 +240,8 @@ AVERAGED_WINDOW_PLAN = "bounded_averaged_window.json"
 AVERAGED_WINDOW_RESULT = "bounded_averaged_window_result.json"
 AVERAGED_WINDOW_TAIL_PLAN = "bounded_averaged_window_tail.json"
 AVERAGED_WINDOW_TAIL_RESULT = "bounded_averaged_window_tail_result.json"
+AVERAGED_WINDOW_SETTLE_PLAN = "bounded_averaged_window_settle.json"
+AVERAGED_WINDOW_SETTLE_RESULT = "bounded_averaged_window_settle_result.json"
 LONG_WINDOW_RATE_OR_PAIR_MISS = "Saved longer-window recovery failed the rate or matched holdout gate"
 TRAINING_CROP_CARRY_COUNT_MISS = "Training crop carry trial failed: Bounded cut cannot reach its frozen net minimum"
 TRAINING_CROP_COUNT_MISS = "Static training crop trial failed: Bounded cut cannot reach its frozen net minimum"
@@ -483,6 +485,7 @@ def routine_cycles(rows, state):
             and r["deadline_policy"].get("recovery_full_resolution_offset") == policy.get("recovery_full_resolution_offset")
             and r["deadline_policy"].get("recovery_smoothing_switch") == policy.get("recovery_smoothing_switch")
             and r["deadline_policy"].get("recovery_weight_average_every") == policy.get("recovery_weight_average_every")
+            and r["deadline_policy"].get("averaged_recovery_lr") == policy.get("averaged_recovery_lr")
             and r["deadline_policy"].get("row_cut_fraction") == policy.get("row_cut_fraction")
             and r["deadline_policy"].get("row_cut_fraction_max") == policy.get("row_cut_fraction_max")
             and r["deadline_policy"].get("carry_multiplier") == policy.get("carry_multiplier")
@@ -614,6 +617,29 @@ def measured_larger_dose(steady, policy, requested, limit):
                 or not 0 < measured.get("maximum_larger_cut_minimum_spend", math.inf) <= .95 * budget - margin):
             return None
     return {"target": target, "budget": budget, "risk_cap": incumbent["risk_cap"]}
+
+
+def integrated_average_recovery_proposal(state, settings):
+    """Transfer an accepted higher-rate fixed recovery to a fresh paired moving arm."""
+    prior = state["deadline_policy"]
+    split = prior.get("post_stop_split", {})
+    lr = split.get("fixed_tail_lr")
+    rate = split.get("candidate_rate", 0.)
+    if (prior.get("cut_cadence") != AVERAGED_WINDOW_CADENCE or not prior.get("comparison_complete")
+            or prior.get("active") != "curvature" or prior.get("recovery_profile") != "early"
+            or prior.get("recovery_weight_average_every") != RECOVERY_INTERVAL or prior.get("averaged_recovery_lr")
+            or not prior.get("budget_carry") or split.get("saved_reference") is not True
+            or type(lr) not in (int, float) or not settings["extension_lr"] < lr <= settings["training_lr"]
+            or not 0 < rate < math.inf or not split.get("cut_run", "").endswith("_bounded_averaged_window")):
+        return None
+    dose, cadence = prior["dose"], prior["cut_cadence"]
+    target, ratio = dose["target"], prior.get("defrost_ratio", DEFROST)
+    net = cadence * (target - round(ratio * target))
+    measured = prior.get("measured") or {}
+    if (measured.get("cuts"), measured.get("min_count"), state["net_removed"]) != (cadence, target, net):
+        return None
+    return dose, {"averaged_recovery_lr": lr, "minimum_net": math.ceil(.98 * net),
+                  "minimum_arm_rate": rate * 1.02, "reference_cycles": [state["cycle"]], "comparison_seconds": 4700}
 
 
 def pace_challenger(root, state, pace, failures, method="block", *, early_profile=False):
@@ -1298,7 +1324,7 @@ def qualified_dose_retry(state, policy, chosen, plan):
               "recovery_profile": "baseline", "gradient_cap": None, "bounded_drop_rate": None,
               "bounded_label_smoothing": None, "bounded_train_img_size": None,
               "recovery_smoothing_switch": None, "recovery_full_resolution_offset": None, "recovery_weight_average_every": None,
-              "row_cut_fraction": None,
+              "averaged_recovery_lr": None, "row_cut_fraction": None,
               "row_cut_fraction_max": None, "carry_multiplier": None, "emphasize_signed_strength": False,
               "refresh_reconstruction": False, "limit_compensation": False, "project_compensation": False,
               "repair_recent_defrost": False, "localize_compensation": False, "minimize_signed_spend": False,
@@ -1378,13 +1404,17 @@ def cycle_plan(root, work, state, settings, compute):
                     and retry["dose"]["target"] > dose["target"]
                     and compute.deadline - now >= EARLY_MIN_TRIAL_SECONDS + EARLY_RESERVE_SECONDS + CHECKPOINT_GRACE_SECONDS):
                 dose_retry = retry
-            proposal = None if dose_retry else pace_challenger(
-                root, state, pace, failures, method, early_profile=bool(settings.get("pace_early_profile_recovery")),
-            )
+            proposal = None
+            if not dose_retry:
+                proposal = integrated_average_recovery_proposal(state, settings)
+                if proposal is None:
+                    proposal = pace_challenger(root, state, pace, failures, method,
+                                               early_profile=bool(settings.get("pace_early_profile_recovery")))
             if proposal:
                 challenger, minimum = proposal
                 split = "cut_cadence" in minimum
-                guarded = split or "recovery_profile" in minimum or minimum.get("budget_carry") or "defrost_ratio" in minimum
+                guarded = (split or "recovery_profile" in minimum or minimum.get("budget_carry") or "defrost_ratio" in minimum
+                           or "averaged_recovery_lr" in minimum)
                 seconds = minimum.get("comparison_seconds", PACE_TRIAL_SECONDS)
                 if not guarded or compute.deadline - now >= seconds + EARLY_RESERVE_SECONDS:
                     incumbent = {"dose": dose, "method": previous["active"]}
@@ -1398,7 +1428,8 @@ def cycle_plan(root, work, state, settings, compute):
                     cadence = minimum.get("cut_cadence", cadence)
                     carry_budget = minimum.get("budget_carry", carry_budget)
                     defrost_ratio = minimum.get("defrost_ratio", defrost_ratio)
-                    dose, compare, candidates = challenger, True, [method]
+                    trial_method = previous["active"] if "averaged_recovery_lr" in minimum else method
+                    dose, compare, candidates = challenger, True, [trial_method]
         elif previous["wins"] >= 2 and not pace["on_pace"]:
             realized = realized_limits({"dose": dose, "measured": measured})
             larger = {"target": min(830640, math.ceil(realized["target"] * 1.25)),
@@ -1953,7 +1984,9 @@ def continue_saved_split(root, state, recipe, compute, trial, end, minimum_net, 
     history = holdout(source.parents[1])
     prefix = {"start": state["step"], "holdout": [history[step] for step in sorted(history)]}
     updates = end - state["step"]
-    gate = RecoveryGate(updates, recipe["max_loss"], recipe["min_top1"], 1000, trend_offset=updates - 1000)
+    minimum_end = trial.get("minimum_end", end)
+    gate = RecoveryGate(minimum_end - state["step"], recipe["max_loss"], recipe["min_top1"], 1000,
+                        trend_offset=updates - 1000, stop_infeasible=minimum_end < end)
     options = {"gate": gate, "step_lr": step_lr, "recovery_prefix": prefix, "timeout": time_left,
                **recovery_smoothing_switch(recipe, state["step"]), **recovery_resolution_switch(recipe, state["step"])}
     for key, option in (("bounded_grad_clip", "grad_clip"), ("bounded_drop_rate", "model_drop_rate"),
@@ -1965,17 +1998,18 @@ def continue_saved_split(root, state, recipe, compute, trial, end, minimum_net, 
     cp = train(f"{trial['run']}_tail_{end}", root, source, None, start, end - start, lr=lr,
                before_launch=lambda: check_launch(root, compute, 0), training_options=options)
     run = cp.parents[1]
-    if cp != complete_checkpoint(run, end).resolve() or not same_checkpoint_masks(source, cp):
+    step = int(cp.name.removeprefix("step_")) if minimum_end < end else end
+    if not start < step <= end or cp != complete_checkpoint(run, step).resolve() or not same_checkpoint_masks(source, cp):
         raise ValueError("Saved split continuation changed the checkpoint step or mask")
-    net = state["live_weights"] - round(recipe["prunable_weights"] / compression(run, end))
+    net = state["live_weights"] - round(recipe["prunable_weights"] / compression(run, step))
     if net < minimum_net:
         raise QualityStop("Saved split continuation lost its removal advantage")
-    outcome = terminal_recovery(run, end)
-    if outcome["status"] != "passed" or not acceptable(run, end, recipe["max_loss"], recipe["min_top1"]):
+    outcome = terminal_recovery(run, step)
+    if step < minimum_end or outcome["status"] != "passed" or not acceptable(run, step, recipe["max_loss"], recipe["min_top1"]):
         raise QualityStop("Saved split continuation failed the absolute holdout gate")
-    recovery = {**trial["recovery"], "step": end, "steps": outcome["offset"], "status": outcome["status"],
+    recovery = {**trial["recovery"], "step": step, "steps": outcome["offset"], "status": outcome["status"],
                 "run": run.name, "checkpoint": str(cp), "outcome": outcome}
-    return {**trial, "checkpoint": str(cp), "step": end, "run": run.name, "net": net,
+    return {**trial, "checkpoint": str(cp), "step": step, "run": run.name, "net": net,
             "reason": "extension_accepted", "recovery": recovery}
 
 
@@ -5578,10 +5612,45 @@ def averaged_window_tail_plan(root, work, state, settings, deadline):
             "averaged_window_tail": True, "fixed_tail_lr": 1e-5}
 
 
+def averaged_window_settle_plan(root, work, state, settings, deadline):
+    """Let a markedly improved fixed mask finish its first passing rolling window."""
+    failure = work / AVERAGED_WINDOW_TAIL_RESULT
+    if not failure.is_file() or (work / "accepted.json").is_file():
+        return None
+    receipt, original = read(failure), read(work / AVERAGED_WINDOW_TAIL_PLAN)
+    if ((receipt["source"], receipt["reason"]) != (state["checkpoint"], TRAINING_CROP_STAGED_TAIL_MISS)
+            or original != averaged_window_tail_plan(root, work, state, settings, deadline)):
+        return None
+    step = original["tail_end"]
+    run = root / f"{original['cut_run']}_tail_{step}"
+    checkpoint = complete_checkpoint(run, step).resolve()
+    history = holdout(run)
+    points = list(range(step - 2 * RECOVERY_INTERVAL, step + 1, RECOVERY_INTERVAL))
+    top1 = [history[point]["top1"] for point in points]
+    failed = [point for point, value in zip(points, top1, strict=True) if value < settings["min_top1"]]
+    previous_loss = holdout(Path(original["endpoint"]).parents[1])[original["tail_start"]]["loss"]
+    if (len(failed) != 1 or failed[0] == step or min(top1) < settings["min_top1"] - .001
+            or not 0 < history[step]["loss"] <= previous_loss - .003
+            or not same_checkpoint_masks(Path(original["endpoint"]), checkpoint)):
+        return None
+    net = state["live_weights"] - round(settings["prunable_weights"] / compression(run, step))
+    clock = read(work / "bounded_averaged_window/averaging_clock.json")
+    spent = (checkpoint / "meta.json").stat().st_mtime - clock["wall_start"]
+    elapsed = original["candidate_seconds"] + spent
+    if (net < original["minimum_net"] or not 0 < spent < math.inf
+            or 3600 * net / original["minimum_arm_rate"] - elapsed < 350):
+        return None
+    return {**original, "endpoint": str(checkpoint), "tail_start": step, "tail_end": step + 4 * RECOVERY_INTERVAL,
+            "minimum_end": failed[0] + 3 * RECOVERY_INTERVAL, "candidate_seconds": elapsed, "settle_run": run.name}
+
+
 def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, request, *, averaging=False,
                              saved_average=False):
     averaged_tail = request.get("averaged_window_tail", False)
-    if averaged_tail:
+    settle = request.get("settle_run")
+    if settle:
+        planner, result, phase = averaged_window_settle_plan, AVERAGED_WINDOW_SETTLE_RESULT, work / "bounded_averaged_window"
+    elif averaged_tail:
         planner, result, phase = averaged_window_tail_plan, AVERAGED_WINDOW_TAIL_RESULT, work / "bounded_averaged_window"
     else:
         planner = long_window_average_plan if averaging else long_window_recovery_plan
@@ -5590,7 +5659,7 @@ def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, 
         phase = work / "bounded_long_window"
     if request != planner(root, work, state, settings, compute.deadline):
         raise QualityStop("Saved longer-window recovery no longer matches the original mask")
-    clock = phase / ("averaging_clock.json" if averaging else "recovery_clock.json")
+    clock = phase / ("settle_clock.json" if settle else "averaging_clock.json" if averaging else "recovery_clock.json")
     if not clock.is_file():
         record(clock, {**meter_stamp(compute, compute.checkpoint()), "wall_start": time.time()})
     started = read(clock)
@@ -5613,6 +5682,8 @@ def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, 
     if averaged_tail:
         recipe["skip_fixed_mask_collection"] = True
         recipe["fixed_tail_lr"] = request["fixed_tail_lr"]
+    if settle:
+        trial.update(run=settle, minimum_end=request["minimum_end"])
     try:
         arm = continue_saved_split(root, state, recipe, compute, trial, request["tail_end"], request["minimum_net"], time_left)
         elapsed = (Path(arm["checkpoint"]) / "meta.json").stat().st_mtime - started["wall_start"] + request["candidate_seconds"]
@@ -5662,8 +5733,12 @@ def retry_long_window(root, work, state, settings, compute, cycle_clock):
                 if (work / result).is_file():
                     filename, result = AVERAGED_WINDOW_TAIL_PLAN, AVERAGED_WINDOW_TAIL_RESULT
                     if (work / result).is_file():
-                        return None
-                    request = averaged_window_tail_plan(root, work, state, settings, compute.deadline)
+                        filename, result = AVERAGED_WINDOW_SETTLE_PLAN, AVERAGED_WINDOW_SETTLE_RESULT
+                        if (work / result).is_file():
+                            return None
+                        request = averaged_window_settle_plan(root, work, state, settings, compute.deadline)
+                    else:
+                        request = averaged_window_tail_plan(root, work, state, settings, compute.deadline)
                     averaging = True
                 else:
                     request = averaged_window_plan(root, work, state, settings, compute.deadline)
@@ -6185,7 +6260,7 @@ def run_cycle(root, work, state, settings, compute):
         settings = {**settings, "bounded_label_smoothing": state["deadline_policy"]["bounded_label_smoothing"]}
     if "recovery_smoothing_switch" in state.get("deadline_policy", {}):
         settings = {**settings, "recovery_smoothing_switch": state["deadline_policy"]["recovery_smoothing_switch"]}
-    for key in ("bounded_train_img_size", "recovery_full_resolution_offset", "recovery_weight_average_every",
+    for key in ("bounded_train_img_size", "recovery_full_resolution_offset", "recovery_weight_average_every", "averaged_recovery_lr",
                 "row_cut_fraction", "row_cut_fraction_max",
                 "carry_multiplier", "emphasize_signed_strength",
                 "refresh_reconstruction", "limit_compensation", "project_compensation", "repair_recent_defrost",
@@ -6268,7 +6343,8 @@ def run_cycle(root, work, state, settings, compute):
     profile_trial = trial.get("recovery_profile") if trial else None
     carry_trial = bool(trial and trial.get("budget_carry"))
     defrost_trial = bool(trial and "defrost_ratio" in trial)
-    shared_trial_pack = profile_trial is not None or carry_trial or defrost_trial or same_dose_cadence_trial
+    averaged_lr_trial = trial.get("averaged_recovery_lr") if trial else None
+    shared_trial_pack = profile_trial is not None or carry_trial or defrost_trial or same_dose_cadence_trial or averaged_lr_trial is not None
     guarded_trial = split_trial or shared_trial_pack
     previous = state.get("deadline_policy", {})
     failures, winners = list(plan["failures"]), []
@@ -6309,6 +6385,10 @@ def run_cycle(root, work, state, settings, compute):
             recipe.update(live_activation_residual=False, first_cut_only_spend_margin=True)
         if recovery_profile is not None:
             recipe["recovery_profile"] = recovery_profile
+        if promoting and averaged_lr_trial is not None:
+            recipe["averaged_recovery_lr"] = averaged_lr_trial
+        if recipe["recovery_profile"] != "early":
+            recipe.pop("averaged_recovery_lr", None)
         if promoting and "recovery_smoothing_switch" in trial:
             recipe["recovery_smoothing_switch"] = trial["recovery_smoothing_switch"]
         if promoting and trial.get("minimum_net"):
@@ -6396,7 +6476,8 @@ def run_cycle(root, work, state, settings, compute):
                     pair_dir = directory / "pair" if legacy_block else directory
                     pair_dir.mkdir(exist_ok=True)
                     shared = prepare_pack(root, pair_dir, state["checkpoint"], dose, compute, time_left, **pack_options)
-                if promoting and (split_trial or carry_trial or defrost_trial or trial.get("observed_capacity_growth")):
+                if promoting and (split_trial or carry_trial or defrost_trial or averaged_lr_trial is not None
+                                  or trial.get("observed_capacity_growth")):
                     initial = read(Path(shared["pack"]).with_suffix(".json"))["initial_cut"]
                     if initial["pos_n"] != dose["target"]:
                         raise QualityStop("The pace trial could not fill its first signed-budget cut")
@@ -6447,11 +6528,13 @@ def run_cycle(root, work, state, settings, compute):
                     full &= retains_cut_dose(arm["cuts"], dose["target"], cadence, trial.get("gross_fraction", 1.))
                 else:
                     full &= len(arm["cuts"]) == cadence and all(minimum_cut <= row["pos_n"] <= dose["target"] for row in arm["cuts"])
-            if promoting and same_dose_cadence_trial:
+            if promoting and (same_dose_cadence_trial or averaged_lr_trial is not None):
                 returns = arm.get("defrosts", [])
                 full &= len(returns) == len(arm["cuts"]) == cadence and all(
                     row["restored"] == round(cut_row["pos_n"] * defrost_ratio)
                     for row, cut_row in zip(returns, arm["cuts"], strict=True))
+            if promoting and averaged_lr_trial is not None:
+                full &= retains_cut_dose(arm["cuts"], dose["target"], cadence, .98)
             if promoting and shared_trial_pack:
                 full &= len(arm["cuts"]) == cadence and all(cut["pos_n"] > 0 for cut in arm["cuts"])
             first_row_admitted = bool(cut.get("first_row_cut_fraction_max") is not None and arm["cuts"]
@@ -6899,6 +6982,8 @@ def run_cycle(root, work, state, settings, compute):
                 identity["budget_carry"] = True
             if defrost_trial:
                 identity["defrost_ratio"] = defrost_ratio
+            if averaged_lr_trial is not None:
+                identity["averaged_recovery_lr"] = averaged_lr_trial
             if "recovery_smoothing_switch" in trial:
                 identity["recovery_smoothing_switch"] = trial["recovery_smoothing_switch"]
             if trial_rejection.is_file():
@@ -6921,6 +7006,8 @@ def run_cycle(root, work, state, settings, compute):
                         label = "pace_lower_defrost"
                     if same_dose_cadence_trial:
                         label = "pace_longer_cadence"
+                    if averaged_lr_trial is not None:
+                        label = "pace_averaged_recovery"
                     run_round(label, "base", True, promoting=True, recovery_profile=profile_trial)
                 except (TrialTimeLimit, QualityStop) as exc:
                     trial_error = str(exc)
@@ -7013,6 +7100,8 @@ def run_cycle(root, work, state, settings, compute):
         policy["recovery_smoothing_switch"] = smoothing_switch
     if chosen.get("recovery_weight_average_every") is not None:
         policy["recovery_weight_average_every"] = chosen["recovery_weight_average_every"]
+    if chosen.get("averaged_recovery_lr") is not None:
+        policy["averaged_recovery_lr"] = chosen["averaged_recovery_lr"]
     if chosen.get("used_saved_early"):
         policy["used_saved_early"] = chosen["run"]
     if chosen["loaded_calibration"] and loaded_trial:

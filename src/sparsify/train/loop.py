@@ -105,6 +105,11 @@ def configure_training(state):
         # Evaluations are relative to the branch start. Even a return exactly
         # on an evaluation boundary must finish before the first anchor.
         activation_step = collect_until + average_every - last_return % average_every
+    averaged_switch = getattr(state.cfg.optim, "averaged_recovery_switch_step", None)
+    if getattr(state.cfg.optim, "averaged_recovery_lr", None) is not None and (
+        activation_step is None or averaged_switch != activation_step
+    ):
+        raise ValueError("Averaged recovery LR must switch at the first bounded weight-averaging anchor")
     state.recovery_average = (
         RecoveryWeightAverage(state.model.parameters(), average_every, activation_step=activation_step)
         if average_every else None

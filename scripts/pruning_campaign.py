@@ -469,6 +469,7 @@ def ensure_training(
     train_img_size: int | None = None,
     full_resolution_after: int | None = None,
     recovery_weight_average_every: int | None = None,
+    averaged_recovery_lr: float | None = None,
     skip_fixed_mask_collection: bool = False,
     head_only: bool = False,
     head_only_after: tuple[int, float] | None = None,
@@ -592,6 +593,13 @@ def ensure_training(
             "optim.schedule": "step_recovery", "optim.recovery_switch_step": step_lr[0],
             "optim.recovery_lr": step_lr[1],
         })
+    if averaged_recovery_lr is not None and (
+        moving_budget is None or bounded_cut is None or recovery_weight_average_every is None
+        or step_lr is None or type(lr) not in (int, float)
+        or type(step_lr[1]) not in (int, float) or type(averaged_recovery_lr) not in (int, float)
+        or not 0 < step_lr[1] < averaged_recovery_lr <= lr < math.inf
+    ):
+        raise ValueError("Averaged recovery LR requires bounded moving-mask averaging and a scheduled lower LR")
     if fixed_mask_lr_rise is not None:
         switch, raised_lr = fixed_mask_lr_rise
         if (selection is not None or moving_budget is not None or attenuation or head_only or head_only_after is not None
@@ -677,10 +685,16 @@ def ensure_training(
         interval, return_offset, protect_ticks = BOUNDED_SCHEDULE[moving_cadence]
         last_cut = interval * (moving_cadence - 1)
         last_return = last_cut + return_offset
-        if recovery_weight_average_every is not None and steps < (
-            last_return // recovery_weight_average_every + 2
-        ) * recovery_weight_average_every:
-            raise ValueError("Bounded recovery ends before its first weight interpolation")
+        if recovery_weight_average_every is not None:
+            average_offset = (last_return // recovery_weight_average_every + 1) * recovery_weight_average_every
+            if steps < average_offset + recovery_weight_average_every:
+                raise ValueError("Bounded recovery ends before its first weight interpolation")
+            if averaged_recovery_lr is not None:
+                average_step = anchor + average_offset
+                if type(step_lr[0]) is not int or not anchor <= step_lr[0] < average_step:
+                    raise ValueError("The scheduled lower LR must precede the bounded weight-averaging anchor")
+                options.update({"optim.averaged_recovery_switch_step": average_step,
+                                "optim.averaged_recovery_lr": averaged_recovery_lr})
         local_calibration = bounded_cut.get("loaded_calibration")
         row_cut_fraction = bounded_cut.get("row_cut_fraction")
         row_cut_fraction_max = bounded_cut.get("row_cut_fraction_max")
@@ -830,6 +844,8 @@ def ensure_training(
                 "init.selection_offsets": None,
                 "train.recovery": None,
                 "train.recovery_weight_average_every": None,
+                "optim.averaged_recovery_switch_step": None,
+                "optim.averaged_recovery_lr": None,
                 "train.label_smoothing_switch": None,
                 "train.head_only": None,
                 "train.head_only_after": None,

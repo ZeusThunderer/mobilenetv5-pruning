@@ -354,9 +354,14 @@ def main() -> None:
             raise ValueError("Affine recovery changed on resume")
         if previous_train.get("bounded_minimum_net") != getattr(cfg.train, "bounded_minimum_net", None):
             raise ValueError("Bounded minimum net removals changed on resume")
-        for field in ("recovery_switch_step", "recovery_lr", "classifier_start_step", "classifier_lr"):
+        for field in ("recovery_switch_step", "recovery_lr", "averaged_recovery_switch_step", "averaged_recovery_lr",
+                      "classifier_start_step", "classifier_lr"):
             if previous_config["optim"].get(field) != getattr(cfg.optim, field, None):
                 raise ValueError("Recovery LR phase changed on resume")
+        if getattr(cfg.optim, "averaged_recovery_lr", None) is not None and any(
+            previous_config["optim"].get(field) != getattr(cfg.optim, field) for field in ("lr", "schedule")
+        ):
+            raise ValueError("Averaged recovery base LR or schedule changed on resume")
         clipped_collection = getattr(cfg.optim, "clip_grad_before_collect", False)
         if (previous_config["optim"].get("clip_grad_before_collect", False) != clipped_collection
                 or clipped_collection and previous_config["optim"].get("clip_grad") != cfg.optim.clip_grad):

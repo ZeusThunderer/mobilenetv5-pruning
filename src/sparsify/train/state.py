@@ -20,6 +20,10 @@ def aug_cfg(cfg) -> AugCfg:
 
 
 def lr_lambda(o):
+    averaged_lr = getattr(o, "averaged_recovery_lr", None)
+    averaged_switch = getattr(o, "averaged_recovery_switch_step", None)
+    if (averaged_lr is not None or averaged_switch is not None) and o.schedule != "step_recovery":
+        raise ValueError("Averaged recovery LR requires the scheduled lower recovery LR")
     if o.schedule == "classifier_recovery":
         switch = getattr(o, "classifier_start_step", None)
         head_lr = getattr(o, "classifier_lr", None)
@@ -33,6 +37,17 @@ def lr_lambda(o):
         low = o.recovery_lr
         if type(switch) is not int or switch < 0 or not 0 < low <= o.lr:
             raise ValueError("Recovery switch requires a nonnegative step and a positive lower LR")
+        if averaged_lr is not None or averaged_switch is not None:
+            if (type(averaged_switch) is not int or averaged_switch <= switch
+                    or type(averaged_lr) not in (int, float) or not low < averaged_lr <= o.lr < math.inf):
+                raise ValueError("Averaged recovery LR must rise after the lower LR and stay at or below the initial LR")
+
+            def averaged_recovery(step):
+                if step >= averaged_switch:
+                    return averaged_lr / o.lr
+                return low / o.lr if step >= switch else 1.0
+
+            return averaged_recovery
         return lambda step: low / o.lr if step >= switch else 1.0
 
     if o.schedule == "fixed_mask_recovery":

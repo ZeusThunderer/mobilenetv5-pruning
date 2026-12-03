@@ -2002,7 +2002,8 @@ def test_averaged_window_tail_only_replaces_the_failing_holdouts(policy, tmp_pat
     assert policy.averaged_window_tail_plan(root, work, state, settings, 99999) is None
 
 
-def test_averaged_saved_tail_uses_candidate_lr_and_keeps_reference_schedule(policy, tmp_path, monkeypatch):
+@pytest.mark.parametrize("rolling", [False, True])
+def test_averaged_saved_tail_uses_candidate_lr_and_keeps_reference_schedule(policy, tmp_path, monkeypatch, rolling):
     state = {"step": 1010750, "live_weights": 124674930}
     start, end = 1013750, 1014500
     checkpoint = tmp_path / "saved" / f"ckpt/step_{start:08d}"
@@ -2012,9 +2013,10 @@ def test_averaged_saved_tail_uses_candidate_lr_and_keeps_reference_schedule(poli
               "recovery_weight_average_every": 250, "fixed_tail_lr": 1e-5, "skip_fixed_mask_collection": True}
 
     def train(name, root, source, selection, step, steps, *, lr, training_options, **kwargs):
-        assert (source, selection, step, steps, lr) == (checkpoint, None, start, 750, 1e-5)
+        assert (source, selection, step, steps, lr) == (checkpoint, None, start, 1000 if rolling else 750, 1e-5)
         assert training_options["step_lr"] is None and training_options["recovery_weight_average_every"] == 250
         assert training_options["skip_fixed_mask_collection"] is True
+        assert training_options["gate"].stop_infeasible == rolling
         return endpoint
 
     monkeypatch.setattr(policy, "train", train)
@@ -2025,10 +2027,43 @@ def test_averaged_saved_tail_uses_candidate_lr_and_keeps_reference_schedule(poli
     monkeypatch.setattr(policy, "terminal_recovery", lambda *a: {"status": "passed", "offset": 1000})
     monkeypatch.setattr(policy, "acceptable", lambda *a: True)
     trial = {"checkpoint": str(checkpoint), "step": start, "run": "original", "recovery": {}}
-    arm = policy.continue_saved_split(tmp_path, state, recipe, None, trial, end, 2785846, lambda: 1000.)
-    assert arm["net"] == 2842700
+    if rolling:
+        trial["minimum_end"] = end
+    arm = policy.continue_saved_split(tmp_path, state, recipe, None, trial, end + 250 if rolling else end, 2785846, lambda: 1000.)
+    assert arm["net"] == 2842700 and arm["step"] == end
     schedule, _ = policy.control_schedule(recipe, state["step"])
     assert schedule["control_schedule"]["switch"][1] == 7.5e-6
+
+
+def test_averaged_tail_allows_one_rolling_window_for_materially_improved_checkpoint(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_382"
+    phase = work / "bounded_averaged_window"
+    phase.mkdir(parents=True)
+    start, step = 1013750, 1014500
+    run = root / f"first_tail_{step}"
+    checkpoint = run / f"ckpt/step_{step:08d}"
+    checkpoint.mkdir(parents=True)
+    meta = checkpoint / "meta.json"
+    meta.touch()
+    original = {"cut_run": "first", "tail_start": start, "tail_end": step, "endpoint": str(root / "original/ckpt/start"),
+                "candidate_seconds": 1897., "minimum_net": 2785846, "minimum_arm_rate": 3.2e6}
+    policy.record(work / policy.AVERAGED_WINDOW_TAIL_PLAN, original)
+    policy.record(work / policy.AVERAGED_WINDOW_TAIL_RESULT, {"source": "accepted", "reason": policy.TRAINING_CROP_STAGED_TAIL_MISS})
+    policy.record(phase / "averaging_clock.json", {"wall_start": meta.stat().st_mtime - 550})
+    metrics = {step - 500: {"top1": .8354, "loss": .6275}, step - 250: {"top1": .8347, "loss": .6271},
+               step: {"top1": .8364, "loss": .62517}}
+    state = {"checkpoint": "accepted", "live_weights": 124674930}
+    settings = {"min_top1": .835, "prunable_weights": 295889472}
+    monkeypatch.setattr(policy, "averaged_window_tail_plan", lambda *a: original)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda *a: checkpoint)
+    monkeypatch.setattr(policy, "holdout", lambda path: metrics if path == run else {start: {"loss": .63065}})
+    monkeypatch.setattr(policy, "same_checkpoint_masks", lambda *a: True)
+    monkeypatch.setattr(policy, "compression", lambda *a: 295889472 / 121832230)
+    plan = policy.averaged_window_settle_plan(root, work, state, settings, 99999)
+    assert plan["minimum_end"] == step + 500 and plan["tail_end"] == step + 1000 and plan["candidate_seconds"] == pytest.approx(2447.)
+    metrics[step]["loss"] = .629
+    assert policy.averaged_window_settle_plan(root, work, state, settings, 99999) is None
 
 
 def test_staged_crop_reuses_a_verified_opening_after_the_ceiling_arm_stops(policy, tmp_path, monkeypatch):
@@ -4741,6 +4776,30 @@ def test_qualified_averaged_window_can_test_lower_returns_in_next_cycle(policy):
     calibration = 3600 * net / 5.0e6 - 3600 * net / 5.5e6
     _, restored = policy.matched_split_lower_defrost(state, 5.5e6, calibration_seconds=calibration)
     assert restored == trial
+
+
+def test_qualified_fixed_recovery_offers_same_dose_integrated_lr_comparison(policy, tmp_path, monkeypatch):
+    now = time.time()
+    dose, cadence = {"target": 131000, "budget": .05, "risk_cap": .000032}, 31
+    split = {"candidate_rate": 4.1e6, "saved_reference": True, "fixed_tail_lr": 1e-5,
+             "cut_run": "fast_c382_deadline_bounded_averaged_window"}
+    prior = {"bounded": True, "active": "curvature", "last_comparison": now, "dose": dose, "failures": [],
+             "cut_cadence": cadence, "budget_carry": True, "defrost_ratio": .3, "recovery_profile": "early",
+             "comparison_complete": True, "recovery_weight_average_every": 250,
+             "post_stop_split": split, "measured": {"cuts": cadence, "min_count": 131000}}
+    state = {"cycle": 382, "checkpoint": "accepted", "accepted_at": now, "net_removed": 2842700,
+             "live_weights": 121832230, "deadline_policy": prior}
+    settings = {"training_lr": 1.5e-5, "extension_lr": 7.5e-6, "recovery_profile": "early",
+                "pace_driven_pruning": True, "prunable_weights": 295889472}
+    monkeypatch.setattr(policy, "hour_at", lambda *a: {"on_pace": False, "stalled": False, "required": 5.5e6})
+    plan = policy.cycle_plan(tmp_path, tmp_path, state, settings, SimpleNamespace(deadline=now + 72000))
+    trial = plan["pace_trial"]
+    assert plan["compare"] and plan["methods"] == ["curvature"] and plan["dose"] == dose
+    assert plan["cut_cadence"] == cadence and plan["defrost_ratio"] == .3
+    assert trial["averaged_recovery_lr"] == 1e-5 and trial["minimum_net"] == 2785846
+    assert trial["minimum_arm_rate"] == pytest.approx(4.182e6)
+    assert policy.integrated_average_recovery_proposal({**state, "net_removed": 1375500}, settings) is None
+    assert policy.integrated_average_recovery_proposal({**state, "deadline_policy": {**prior, "comparison_complete": False}}, settings) is None
 
 
 def test_frozen_first_mask_rate_uses_measured_calibration_for_the_next_cycle(policy, tmp_path):

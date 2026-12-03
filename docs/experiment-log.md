@@ -1070,6 +1070,16 @@ existing no-cut comparison are reused. The continuation has the original
 removal and rate floors and must pass all three quality checks. It trains
 the fixed mask at 1e-5. The no-cut reference keeps its original schedule.
 
+At 1e-5, the three new holdouts reached 83.54%, 83.47% and 83.64%. The
+last CE was 0.625170, down from 0.630650 at the preceding checkpoint. The
+middle check missed by three images. When a saved averaged tail improves
+CE by at least 0.003 and misses only one of three checks by at most ten
+images, the controller can use a single rolling continuation. It stops at
+the first valid three-check window, within 1,000 additional updates and
+the same measured rate floor. If the higher-rate fixed mask qualifies,
+the next same-dose trial starts that rate at the first in-process averaging
+anchor and requires its own paired comparison before routine use.
+
 Each live signed-cost selection now also measures the minimum spend for a
 20% larger window on the same eligible weights. When two comparable
 accepted cycles show enough headroom at the same risk cap, the controller

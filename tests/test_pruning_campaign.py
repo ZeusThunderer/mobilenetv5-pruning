@@ -352,9 +352,10 @@ def test_split_bounded_training_launches_with_the_exact_staggered_offsets(tmp_pa
                                bounded_cut={"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt"})
 
 
-@pytest.mark.parametrize(("cadence", "last_cut", "last_return"), [(31, 1920, 1953), (35, 2176, 2209)])
+@pytest.mark.parametrize(("cadence", "last_cut", "last_return", "average_switch"),
+                         [(31, 1920, 1953, 172000), (35, 2176, 2209, 172250)])
 def test_moving_average_launch_preserves_the_full_cut_and_return_schedule(
-    tmp_path, monkeypatch, runner, cadence, last_cut, last_return,
+    tmp_path, monkeypatch, runner, cadence, last_cut, last_return, average_switch,
 ):
     from sparsify.train.recovery import RecoveryGate
 
@@ -364,6 +365,8 @@ def test_moving_average_launch_preserves_the_full_cut_and_return_schedule(
             "train.recovery_weight_average_every=250", "prune.every=64", f"prune.until_offset={last_cut}",
             "defrost.offset=33", f"defrost.until_offset={last_return}",
             f"train.collect_until_step={170000 + last_return}", "defrost.protect_ticks=17",
+            "optim.schedule=step_recovery", "optim.recovery_switch_step=171250", "optim.recovery_lr=7.5e-06",
+            f"optim.averaged_recovery_switch_step={average_switch}", "optim.averaged_recovery_lr=1e-05",
         } <= set(args)
         raise InterruptedError("verified moving recovery averaging")
 
@@ -372,6 +375,7 @@ def test_moving_average_launch_preserves_the_full_cut_and_return_schedule(
         runner.ensure_training("split", tmp_path / "parent", None, 173000, 3000,
                                gate=RecoveryGate(2750, .69, .835), moving_cadence=cadence, moving_budget=.002,
                                adaptive_cut_target=40, moving_defrost_ratio=.30, recovery_weight_average_every=250,
+                               lr=1.5e-5, step_lr=(171250, 7.5e-6), averaged_recovery_lr=1e-5,
                                bounded_cut={"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt"})
 
 
