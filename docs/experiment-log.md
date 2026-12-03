@@ -1150,6 +1150,19 @@ realized 98.1% of its requested count. A subsequent recovery can test
 111,350 at the same signed and risk limits if such a run misses quality.
 The retreat still must prove its removal count and pass both holdout gates.
 
+At the unchanged .05 signed and Adam risk limits, 22 of C383's 30 live
+windows had enough measured positive score capacity for 157,200 cuts.
+Using the original 131,000 opening and conservatively bounding each
+intermediate signed prefix, the frozen pools supported 3,288,496 net at
+30% returns while reserving the ranking margin. The wider arm itself
+failed quality. Two eligible same-recipe routine acceptances must confirm
+this kind of capacity before the controller offers a wider cut ceiling.
+The comparison charges a control interval, verifies a fresh opening,
+and requires every scheduled cut and return plus a frozen aggregate net
+floor. A qualified recipe carries that floor into routine cycles and
+the incumbent recovery. The absolute and matched holdout gates still
+decide whether the wider arm is accepted.
+
 Each live signed-cost selection now also measures the minimum spend for a
 20% larger window on the same eligible weights. When two comparable
 accepted cycles show enough headroom at the same risk cap, the controller

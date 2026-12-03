@@ -262,6 +262,17 @@ TRAINING_CROP_CEILING_MISSES = frozenset(f"Training crop ceiling trial failed: {
 SAME_DOSE_MIN_FRACTION = .95
 
 
+def larger_count_floor(target, larger, current_cost, larger_cost, ceiling):
+    # The sorted signed marginal costs give a convex prefix cost. The
+    # straight line between two measured prefixes bounds the intermediate cost.
+    if larger_cost <= ceiling:
+        return larger
+    if ceiling <= current_cost:
+        return target
+    affordable = (ceiling - current_cost) / (larger_cost - current_cost)
+    return target + math.floor((larger - target) * affordable)
+
+
 def cut_measurements(events, dose, *, cadence=CADENCE):
     observed = [r for r in events if r["pos_n"] > 0 and 0 < r["pos_sum"] < math.inf]
     if not observed:
@@ -293,6 +304,17 @@ def cut_measurements(events, dose, *, cadence=CADENCE):
         probes = [row.get("pos_larger_minimum_spend") for row in events[1:] if row.get("pos_larger_target") == larger]
         if probes and len(probes) == cadence - 1 and all(type(value) in (float, int) and 0 < value < math.inf for value in probes):
             result.update(observed_larger_target=larger, maximum_larger_cut_minimum_spend=max(probes))
+            same_risk = all(row.get("risk_cap", dose["risk_cap"]) == dose["risk_cap"] for row in events)
+            if (dose["budget"] == .05 and all(count == dose["target"] for count in counts) and len(counts) == cadence
+                    and same_risk and all(type(base) in (int, float) and 0 < base <= upper
+                                          for base, upper in zip(minimums[1:], probes, strict=True))):
+                # The opening must be verified again from the next parent. Retain
+                # only its current count when projecting the wider nominal dose.
+                floors = [counts[0]]
+                for row, base, upper in zip(events[1:], minimums[1:], probes, strict=True):
+                    ceiling = dose["budget"] - row.get("signed_spend_margin", 0.)
+                    floors.append(larger_count_floor(dose["target"], larger, base, upper, ceiling))
+                result["larger_count_floors"] = floors
     return result
 
 
@@ -502,6 +524,7 @@ def routine_cycles(rows, state):
             and r["deadline_policy"].get("averaged_recovery_lr") == policy.get("averaged_recovery_lr")
             and r["deadline_policy"].get("averaged_recovery_margin_weight") == policy.get("averaged_recovery_margin_weight")
             and r["deadline_policy"].get("averaged_recovery_rank_temperature") == policy.get("averaged_recovery_rank_temperature")
+            and r["deadline_policy"].get("aggregate_net_floor") == policy.get("aggregate_net_floor")
             and r["deadline_policy"].get("row_cut_fraction") == policy.get("row_cut_fraction")
             and r["deadline_policy"].get("row_cut_fraction_max") == policy.get("row_cut_fraction_max")
             and r["deadline_policy"].get("carry_multiplier") == policy.get("carry_multiplier")
@@ -633,6 +656,51 @@ def measured_larger_dose(steady, policy, requested, limit):
                 or not 0 < measured.get("maximum_larger_cut_minimum_spend", math.inf) <= .95 * budget - margin):
             return None
     return {"target": target, "budget": budget, "risk_cap": incumbent["risk_cap"]}
+
+
+def aggregate_larger_dose(steady, policy, pace, limit):
+    """Size a wider nominal cut from two accepted runs' conservative per-slot prefixes."""
+    incumbent = policy["dose"]
+    cadence, ratio = policy.get("cut_cadence", CADENCE), policy.get("defrost_ratio", DEFROST)
+    target = (6 * incumbent["target"] + 4) // 5
+    remaining = pace.get("remaining_seconds", 0.)
+    if (len(steady) < 2 or cadence < AVERAGED_WINDOW_CADENCE or not policy.get("budget_carry")
+            or incumbent["budget"] != .05 or target > 830640 or limit is not None and target >= limit):
+        return None
+    projections, times, previous_rates = [], [], []
+    for row in steady:
+        measured = row["deadline_policy"].get("measured") or {}
+        counts = measured.get("larger_count_floors", [])
+        elapsed = row["accepted_at"] - row["wall_start"]
+        if (measured.get("observed_larger_target") != target or len(counts) != cadence
+                or not all(type(count) is int and incumbent["target"] <= count <= target for count in counts)
+                or counts[0] != incumbent["target"] or not 0 < elapsed < math.inf):
+            return None
+        projections.append(sum(count - round(ratio * count) for count in counts))
+        times.append(elapsed)
+        previous_rates.append(3600 * row["net_removed"] / elapsed)
+    # Charge a full routine interval for the new control, and allow for extra
+    # reconstruction time at the widened count inside the candidate arm.
+    control_seconds = max(times)
+    if remaining <= control_seconds:
+        return None
+    minimum = math.ceil(.98 * min(projections))
+    nominal = math.ceil(.98 * cadence * (target - round(ratio * target)))
+    minimum_rate = max(1.02 * max(previous_rates), pace["required"] * remaining / (remaining - control_seconds))
+    if (not 1.02 * max(row["net_removed"] for row in steady) <= minimum < nominal
+            or minimum * 3600 / (control_seconds + cadence) < minimum_rate):
+        return None
+    return {**incumbent, "target": target}, {"minimum_net": minimum, "minimum_arm_rate": minimum_rate,
+                                              "aggregate_opening_floor": incumbent["target"],
+                                              "comparison_seconds": 4700,
+                                              "reference_cycles": [row["cycle"] for row in steady]}
+
+
+def qualified_aggregate_net(policy, dose, method, cadence, ratio):
+    qualified = (policy.get("dose"), policy.get("active"), policy.get("cut_cadence", CADENCE), policy.get("defrost_ratio", DEFROST))
+    if (dose, method, cadence, ratio) == qualified:
+        return policy.get("aggregate_net_floor", 0)
+    return 0
 
 
 def integrated_average_recovery_proposal(state, settings):
@@ -1027,6 +1095,9 @@ def pace_challenger(root, state, pace, failures, method="block", *, early_profil
             net = cadence * (measured["target"] - round(defrost_ratio * measured["target"]))
             return measured, {"minimum_net": math.ceil(.98 * net), "minimum_arm_rate": pace["required"],
                               "observed_capacity_growth": True, "reference_cycles": [row["cycle"] for row in steady]}
+        aggregate = aggregate_larger_dose(steady, previous, pace, limit)
+        if aggregate is not None:
+            return aggregate
     if limit is not None and count >= limit:
         count = math.isqrt(incumbent["target"] * limit)
     if count < incumbent["target"] * 1.15:
@@ -1618,7 +1689,10 @@ def qualified_dose_retry(state, policy, chosen, plan):
               "live_panel_floor": None, "risk_backfill_caps": None}
     if any(previous.get(key, default) != policy.get(key, default) for key, default in fields.items()):
         return None
-    return {"dose": prior, "method": previous["active"], "fallback_seconds": chosen["seconds"]}
+    retry = {"dose": prior, "method": previous["active"], "fallback_seconds": chosen["seconds"]}
+    if previous.get("aggregate_net_floor"):
+        retry["aggregate_net_floor"] = previous["aggregate_net_floor"]
+    return retry
 
 
 def cutting_settings_from_fixed_recovery(state, settings):
@@ -1701,7 +1775,7 @@ def cycle_plan(root, work, state, settings, compute):
                 challenger, minimum = proposal
                 split = "cut_cadence" in minimum
                 guarded = (split or "recovery_profile" in minimum or minimum.get("budget_carry") or "defrost_ratio" in minimum
-                           or "averaged_recovery_lr" in minimum)
+                           or "averaged_recovery_lr" in minimum or "aggregate_opening_floor" in minimum)
                 seconds = minimum.get("comparison_seconds", PACE_TRIAL_SECONDS)
                 if not guarded or compute.deadline - now >= seconds + EARLY_RESERVE_SECONDS:
                     incumbent = {"dose": dose, "method": previous["active"]}
@@ -6755,9 +6829,10 @@ def run_cycle(root, work, state, settings, compute):
     averaged_lr_trial = trial.get("averaged_recovery_lr") if trial else None
     margin_trial = trial.get("averaged_recovery_margin_weight") if trial else None
     rank_trial = trial.get("averaged_recovery_rank_temperature") if trial else None
+    aggregate_trial = trial.get("aggregate_opening_floor") if trial else None
     shared_trial_pack = margin_trial is None and (profile_trial is not None or carry_trial or defrost_trial
                                                    or same_dose_cadence_trial or averaged_lr_trial is not None)
-    guarded_trial = split_trial or shared_trial_pack
+    guarded_trial = split_trial or shared_trial_pack or aggregate_trial is not None
     previous = state.get("deadline_policy", {})
     failures, winners = list(plan["failures"]), []
     reason = "no candidate passed absolute and matched holdout quality"
@@ -6789,7 +6864,7 @@ def run_cycle(root, work, state, settings, compute):
 
     def run_round(label, pack_label, paired, *, monitor=False, promoting=False, retaining=False, minimum_net=0,
                   minimum_rate=0., recovery_profile=None, gradient_cap=None, frozen_cut=None,
-                  loaded_calibration=False, retained_fraction=1., minimum_live_spend=False):
+                  loaded_calibration=False, retained_fraction=1., minimum_live_spend=False, saved_aggregate_floor=0):
         if not methods:
             return []
         recipe = {**settings, "cut_cadence": cadence, "defrost_ratio": defrost_ratio}
@@ -6829,6 +6904,8 @@ def run_cycle(root, work, state, settings, compute):
         if "bounded_train_img_size" in recipe:
             pack_options["train_img_size"] = recipe["bounded_train_img_size"]
         for method in methods:
+            aggregate_floor = (trial["minimum_net"] if promoting and aggregate_trial is not None
+                               else saved_aggregate_floor or qualified_aggregate_net(previous, dose, method, cadence, defrost_ratio))
             if monitor and check_alarm():
                 raise PaceInterrupt("Hourly pace alarm at training boundary")
             token = PACE_INTERRUPT.set(check_alarm if monitor else None)
@@ -6898,9 +6975,10 @@ def run_cycle(root, work, state, settings, compute):
                     pair_dir.mkdir(exist_ok=True)
                     shared = prepare_pack(root, pair_dir, state["checkpoint"], dose, compute, time_left, **pack_options)
                 if promoting and (split_trial or carry_trial or defrost_trial or averaged_lr_trial is not None
-                                  or trial.get("observed_capacity_growth")):
+                                  or trial.get("observed_capacity_growth") or aggregate_trial is not None):
                     initial = read(Path(shared["pack"]).with_suffix(".json"))["initial_cut"]
-                    if initial["pos_n"] != dose["target"]:
+                    opening_floor = aggregate_trial if aggregate_trial is not None else dose["target"]
+                    if not opening_floor <= initial["pos_n"] <= dose["target"]:
                         raise QualityStop("The pace trial could not fill its first signed-budget cut")
                 cached = work / f"bounded_regular_{method}/arm.json"
                 arm_label = "regular" if label == "alarm" and cached.is_file() else label
@@ -6946,7 +7024,9 @@ def run_cycle(root, work, state, settings, compute):
                 arm["net"] >= trial.get("minimum_net", 0)
                 and rate >= trial.get("minimum_arm_rate", 0)))
             full = not retaining or retains_cut_dose(arm["cuts"], dose["target"], cadence, retained_fraction)
-            if cut.get("minimize_signed_spend"):
+            if aggregate_floor:
+                full = arm["net"] >= aggregate_floor and retains_cut_dose(arm["cuts"], dose["target"], cadence, 0.)
+            elif cut.get("minimize_signed_spend"):
                 scheduled_net = cadence * (dose["target"] - round(defrost_ratio * dose["target"]))
                 full &= arm["net"] >= math.ceil(.98 * scheduled_net)
             if promoting and split_trial:
@@ -6955,7 +7035,7 @@ def run_cycle(root, work, state, settings, compute):
                     full &= retains_cut_dose(arm["cuts"], dose["target"], cadence, trial.get("gross_fraction", 1.))
                 else:
                     full &= len(arm["cuts"]) == cadence and all(minimum_cut <= row["pos_n"] <= dose["target"] for row in arm["cuts"])
-            if promoting and (same_dose_cadence_trial or averaged_lr_trial is not None):
+            if aggregate_floor or promoting and (same_dose_cadence_trial or averaged_lr_trial is not None):
                 returns = arm.get("defrosts", [])
                 full &= len(returns) == len(arm["cuts"]) == cadence and all(
                     row["restored"] == round(cut_row["pos_n"] * defrost_ratio)
@@ -6976,7 +7056,8 @@ def run_cycle(root, work, state, settings, compute):
                                 "gradient_cap": recipe.get("bounded_grad_clip"),
                                 "recovery_smoothing_switch": recipe.get("recovery_smoothing_switch"),
                                 "loaded_calibration": loaded_calibration, "budget_carry": cut.get("budget_carry", False),
-                                "defrost_ratio": defrost_ratio, "first_row_limit_compared": needs_first_row_pair})
+                                "defrost_ratio": defrost_ratio, "first_row_limit_compared": needs_first_row_pair,
+                                **({"aggregate_net_floor": aggregate_floor} if aggregate_floor else {})})
             else:
                 reason = "holdout"
                 if arm["checkpoint"]:
@@ -7318,6 +7399,8 @@ def run_cycle(root, work, state, settings, compute):
     if not winners and not compare and not transition.exists() and plan.get("dose_retry"):
         retry = plan["dose_retry"]
         identity = {"source": state["checkpoint"], "dose": retry["dose"], "method": retry["method"]}
+        if retry.get("aggregate_net_floor"):
+            identity["aggregate_net_floor"] = retry["aggregate_net_floor"]
         clock_path, outcome = work / "bounded_dose_retry_clock.json", work / "bounded_dose_retry_result.json"
         reserve = max(EARLY_RESERVE_SECONDS, retry["fallback_seconds"] + CHECKPOINT_GRACE_SECONDS)
         if outcome.is_file():
@@ -7339,7 +7422,7 @@ def run_cycle(root, work, state, settings, compute):
                 dose, limit_seconds, calendar_reserve_seconds = retry["dose"], frozen["limit_seconds"], reserve
                 try:
                     run_round("dose_retry", "dose_retry", False, retaining=True, retained_fraction=SAME_DOSE_MIN_FRACTION,
-                              minimum_net=state["net_removed"] + 1)
+                              minimum_net=state["net_removed"] + 1, saved_aggregate_floor=retry.get("aggregate_net_floor", 0))
                 except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
                     if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
                         raise
@@ -7415,6 +7498,8 @@ def run_cycle(root, work, state, settings, compute):
                 identity["averaged_recovery_margin_weight"] = margin_trial
             if rank_trial is not None:
                 identity["averaged_recovery_rank_temperature"] = rank_trial
+            if aggregate_trial is not None:
+                identity.update(aggregate_opening_floor=aggregate_trial, minimum_net=trial["minimum_net"])
             if "recovery_smoothing_switch" in trial:
                 identity["recovery_smoothing_switch"] = trial["recovery_smoothing_switch"]
             if trial_rejection.is_file():
@@ -7441,6 +7526,8 @@ def run_cycle(root, work, state, settings, compute):
                         label = "pace_averaged_recovery"
                     if margin_trial is not None:
                         label = "pace_margin_recovery"
+                    if aggregate_trial is not None:
+                        label = "pace_aggregate_capacity"
                     run_round(label, "margin" if margin_trial is not None else "base", True, promoting=True,
                               recovery_profile=profile_trial)
                 except (TrialTimeLimit, QualityStop) as exc:
@@ -7518,7 +7605,8 @@ def run_cycle(root, work, state, settings, compute):
             raise ValueError("The recovery after comparison belongs to a different qualified recipe")
         stamp, limit_seconds = fallback["clock"], INCUMBENT_RECOVERY_SECONDS
         reserve_seconds = calendar_reserve_seconds = 0
-        minimum_net = math.ceil(.98 * cadence * (dose["target"] - round(defrost_ratio * dose["target"])))
+        minimum_net = (qualified_aggregate_net(previous, dose, methods[0], cadence, defrost_ratio)
+                       or math.ceil(.98 * cadence * (dose["target"] - round(defrost_ratio * dose["target"]))))
         try:
             run_round("incumbent_after_comparison", "incumbent", False, retaining=True, minimum_net=minimum_net,
                       retained_fraction=.98)
@@ -7550,6 +7638,8 @@ def run_cycle(root, work, state, settings, compute):
               "comparison_complete": compare and not incomplete, "needs_comparison": incomplete,
               "risk_limited": any(c["pos_n"] < dose["target"] and c["pos_sum"] < .99 * dose["budget"] for c in chosen["cuts"]),
               "comparison_rates_including_shared_cost": rates}
+    if chosen.get("aggregate_net_floor"):
+        policy["aggregate_net_floor"] = chosen["aggregate_net_floor"]
     if "recovery_profile" in plan:
         policy["recovery_profile"] = chosen["recovery_profile"]
     if "bounded_drop_rate" in settings:
