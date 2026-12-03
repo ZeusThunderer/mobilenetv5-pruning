@@ -8,8 +8,10 @@ from datetime import datetime
 from pathlib import Path
 
 from fast_pruning import compression, record, run_campaign, unattended_recovery_enabled
-from pruning_compute import ComputeBudget
+from pruning_compute import CHECKPOINT_GRACE_SECONDS, ComputeBudget
 from pruning_pilot import complete_checkpoint, holdout
+
+from sparsify.pruning.reconstruction import BLOCK_METHODS
 
 PRUNABLE_WEIGHTS = 295_889_472
 WEEK_SECONDS = 168 * 3600
@@ -130,11 +132,14 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         ALLOCATION_RISK_RESULT,
         ALLOCATION_TAIL_PLAN,
         ALLOCATION_TAIL_RESULT,
+        BOUNDED_COMPARISON_TIMEOUT,
         CE_SPLIT_TAIL_PLAN,
+        COMPARE_SECONDS,
         CONTINUOUS_CE_PLAN,
         CONTINUOUS_CE_RESULT,
         DROPOUT_TRIAL_PLAN,
         EARLY_CE_SPLIT_PLAN,
+        INCUMBENT_RECOVERY_PATH,
         INTERMEDIATE_CE_SPLIT_PLAN,
         LATE_PLAIN_TAIL_PLAN,
         LATE_PLAIN_TAIL_RESULT,
@@ -265,6 +270,15 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
     try:
         cycle = cursor["cycle"] + 1
         work = root / f"cycle_{cycle:03d}"
+        blocker_path = work / "bounded_blocker.json"
+        if reason == f"Bounded pruning has no qualified branch: {BOUNDED_COMPARISON_TIMEOUT}. See {blocker_path}":
+            blocker = json.loads(blocker_path.read_text())
+            prior = cursor.get("deadline_policy", {})
+            return (deadline is not None and deadline - time.time() > CHECKPOINT_GRACE_SECONDS + 25
+                    and prior.get("bounded") is True and prior.get("active") in BLOCK_METHODS
+                    and not (work / INCUMBENT_RECOVERY_PATH).is_file()
+                    and (blocker["source"], blocker["reason"]) == (cursor["checkpoint"], BOUNDED_COMPARISON_TIMEOUT)
+                    and blocker.get("occupied_seconds", 0.) >= COMPARE_SECONDS - 20)
         if reason == TRAINING_CROP_AVERAGE_PAIRED_MISS:
             settings = json.loads((work / "bounded_settings.json").read_text())
             ready = training_crop_numeric_plan(root, work, cursor, settings, deadline)

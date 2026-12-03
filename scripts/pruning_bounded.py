@@ -67,6 +67,9 @@ from sparsify.train.recovery import (
 
 METHODS = ("direct", "compensated")
 COMPARE_SECONDS = 7200
+INCUMBENT_RECOVERY_SECONDS = 3600
+INCUMBENT_RECOVERY_PATH = "bounded_incumbent_after_comparison.json"
+BOUNDED_COMPARISON_TIMEOUT = "Bounded comparison reached its GPU time or calendar limit"
 PACE_TRIAL_SECONDS = 3000
 MATCHED_SPLIT_DEFROST_SECONDS = 3600
 SPLIT_CADENCE = 16
@@ -6320,7 +6323,7 @@ def run_cycle(root, work, state, settings, compute):
         remaining = min(remaining, compute.remaining_seconds - CHECKPOINT_GRACE_SECONDS - calendar_reserve_seconds)
         remaining -= reserve_seconds
         if remaining <= 20:
-            raise TrialTimeLimit("Bounded comparison reached its GPU time or calendar limit")
+            raise TrialTimeLimit(BOUNDED_COMPARISON_TIMEOUT)
         return remaining
 
     plan = cycle_plan(root, work, state, settings, compute)
@@ -7064,11 +7067,38 @@ def run_cycle(root, work, state, settings, compute):
                 run_round("smaller", "smaller", True)
     except TrialTimeLimit as exc:
         reason = str(exc)
+    if (not winners and reason == BOUNDED_COMPARISON_TIMEOUT and previous.get("bounded")
+            and previous.get("active") in BLOCK_METHODS and compute.remaining_seconds > CHECKPOINT_GRACE_SECONDS + 25):
+        # A spent experimental allowance must not prevent the qualified recipe from running.
+        fallback_path = work / INCUMBENT_RECOVERY_PATH
+        dose, methods = previous["dose"], [previous["active"]]
+        cadence, defrost_ratio = previous.get("cut_cadence", CADENCE), previous.get("defrost_ratio", DEFROST)
+        carry_budget, compare = previous.get("budget_carry", False), False
+        identity = {"source": state["checkpoint"], "dose": dose, "method": methods[0], "cut_cadence": cadence,
+                    "budget_carry": carry_budget, "defrost_ratio": defrost_ratio}
+        if not fallback_path.is_file():
+            record(fallback_path, {**identity, "clock": meter_stamp(compute, compute.checkpoint())})
+        fallback = read(fallback_path)
+        if any(fallback.get(key) != value for key, value in identity.items()):
+            raise ValueError("The recovery after comparison belongs to a different qualified recipe")
+        stamp, limit_seconds = fallback["clock"], INCUMBENT_RECOVERY_SECONDS
+        reserve_seconds = calendar_reserve_seconds = 0
+        minimum_net = math.ceil(.98 * cadence * (dose["target"] - round(defrost_ratio * dose["target"])))
+        try:
+            run_round("incumbent_after_comparison", "incumbent", False, retaining=True, minimum_net=minimum_net,
+                      retained_fraction=.98)
+        except (TrialTimeLimit, QualityStop, TrainingInputsError, subprocess.CalledProcessError) as exc:
+            if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+                raise
+            reason = str(exc)
+        else:
+            if not winners:
+                reason = "The previously qualified recipe missed its recovery or removal gate"
     if not winners:
         if compute.remaining_seconds <= CHECKPOINT_GRACE_SECONDS + 25:
             raise ComputeStop("The final checkpoint window has arrived with no further qualified pruning branch")
         record(work / "bounded_blocker.json", {"source": state["checkpoint"], "reason": reason, "failures": failures,
-                                              "occupied_seconds": charged_since(compute, stamp, compute.checkpoint())})
+                                              "occupied_seconds": charged_since(compute, read(clock), compute.checkpoint())})
         raise QualityStop(f"Bounded pruning has no qualified branch: {reason}. See {work}/bounded_blocker.json")
     cycle_seconds = charged_since(compute, read(clock), compute.checkpoint())
     shared_seconds = max(0., cycle_seconds - sum(costs.values()))

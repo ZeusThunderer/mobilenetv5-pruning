@@ -426,6 +426,60 @@ def test_risk_ineligible_lower_cost_member_can_still_be_a_survivor():
     assert stats["pos_n"] == 1 and edits["0.weight"]["index"].tolist() == [1]
 
 
+def test_exhausted_comparison_keeps_a_fresh_window_for_the_qualified_recipe(policy, tmp_path, monkeypatch):
+    meter = importlib.import_module("pruning_compute")
+    now = time.time()
+    dose = {"target": 100, "budget": .003, "risk_cap": .001}
+    prior = {"bounded": True, "active": "curvature", "wins": 2, "dose": dose, "last_comparison": now, "cut_cadence": 15,
+             "defrost_ratio": .3, "budget_carry": True}
+    state = {"cycle": 7, "checkpoint": "parent", "live_weights": 100000, "deadline_policy": prior}
+    work = tmp_path / "cycle_008"
+    work.mkdir()
+    settings = {"mode": "moving", "recovery_profile": "early", "prunable_weights": 200000}
+    plan = {"dose": dose, "methods": ["curvature"], "compare": True, "failures": [], "cut_cadence": 15, "defrost_ratio": .3}
+    policy.record(work / "bounded_clock.json", {"occupied_seconds": 0.})
+    monkeypatch.setattr(policy, "pin_rollout", lambda *a: None)
+    monkeypatch.setattr(policy, "cycle_plan", lambda *a: plan)
+    monkeypatch.setattr(policy, "publish", lambda *a: a[-1])
+    launches = []
+
+    def pack(root, directory, source, tier, compute, left, **options):
+        assert 0 < left() <= policy.INCUMBENT_RECOVERY_SECONDS
+        return {"pack": str(directory), "sha256": "exact", "risk_cap": tier["risk_cap"]}
+
+    def arm(root, work, state, settings, compute, label, method, budget, target, *, bounded_cut, timeout):
+        launches.append((label, target, budget, settings["defrost_ratio"]))
+        assert timeout() > 0 and bounded_cut["budget_carry"]
+        cuts = [{"pos_n": target, "pos_sum": budget, "pos_rms_ceiling": .001}] * 15
+        return {"run": label, "checkpoint": "accepted", "mode": method, "seconds": 1200., "net": 1050, "cuts": cuts}
+
+    monkeypatch.setattr(policy, "prepare_pack", pack)
+    monkeypatch.setattr(policy, "cut_arm", arm)
+    with meter.ComputeBudget(tmp_path / "meter.json", 20000, initial_charge_seconds=7500, deadline=now+20000) as compute:
+        result = policy.run_cycle(tmp_path, work, state, settings, compute)
+    assert launches == [("bounded_incumbent_after_comparison_curvature", 100, .003, .3)]
+    assert result["dose"] == dose and result["cut_cadence"] == 15 and not result["comparison_complete"]
+    saved = policy.read(work / policy.INCUMBENT_RECOVERY_PATH)
+    assert saved["source"] == "parent" and saved["clock"]["occupied_seconds"] >= 7500
+
+
+def test_exhausted_comparison_stop_can_resume_once_for_the_same_qualified_parent(policy, tmp_path):
+    week = importlib.import_module("pruning_week")
+    work = tmp_path / "cycle_008"
+    work.mkdir()
+    path = work / "bounded_blocker.json"
+    blocker = {"source": "parent", "reason": policy.BOUNDED_COMPARISON_TIMEOUT, "occupied_seconds": 7500.}
+    policy.record(path, blocker)
+    reason = f"Bounded pruning has no qualified branch: {policy.BOUNDED_COMPARISON_TIMEOUT}. See {path}"
+    state = {"cycle": 7, "checkpoint": "parent", "deadline_policy": {"bounded": True, "active": "curvature"}}
+    deadline = time.time() + 7200
+    assert week.request_post_stop_split(tmp_path, {}, state, reason, deadline)
+    assert not week.request_post_stop_split(tmp_path, {}, {**state, "checkpoint": "different"}, reason, deadline)
+    assert not week.request_post_stop_split(tmp_path, {}, state, reason, time.time() + 60)
+    policy.record(work / policy.INCUMBENT_RECOVERY_PATH, {})
+    assert not week.request_post_stop_split(tmp_path, {}, state, reason, deadline)
+
+
 @pytest.mark.parametrize("passes", [True, False])
 def test_failed_promotion_halves_actual_dose_and_restores_qualified_risk(policy, tmp_path, monkeypatch, passes):
     meter = importlib.import_module("pruning_compute")

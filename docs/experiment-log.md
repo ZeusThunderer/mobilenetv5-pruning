@@ -1080,6 +1080,14 @@ the same measured rate floor. If the higher-rate fixed mask qualifies,
 the next same-dose trial starts that rate at the first in-process averaging
 anchor and requires its own paired comparison before routine use.
 
+C382's experimental clock had charged 7,532 seconds when it reached the
+incumbent. The shared two-hour allowance stopped the service before the
+incumbent could start. A verified time-limit stop now admits the saved
+recovery path and gives the previously qualified recipe one separate
+metered attempt if needed. The controller charges all of that time to the
+same cycle and retains the campaign deadline, checkpoint grace, quality
+limits and removal floor.
+
 Each live signed-cost selection now also measures the minimum spend for a
 20% larger window on the same eligible weights. When two comparable
 accepted cycles show enough headroom at the same risk cap, the controller
