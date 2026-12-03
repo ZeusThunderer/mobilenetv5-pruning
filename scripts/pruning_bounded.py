@@ -71,6 +71,7 @@ SPLIT_CADENCE = 16
 TRIMMED_SPLIT_CADENCE = 15
 LONG_PLAIN_CE_CADENCE = 20
 COMPACT_PLAIN_CE_CADENCES = (30, 32, 34, 36, 37)
+LONG_WINDOW_CADENCE = 35
 TRIMMED_DEFROST = .30
 LOWER_DEFROST = {DEFROST: .25, TRIMMED_DEFROST: .25, .25: .15}
 SPLIT_EXTRA_HOOK_SECONDS = 48
@@ -221,6 +222,8 @@ TRAINING_CROP_STAGED_TAIL_RESULT = "bounded_training_crop_staged_tail_result.jso
 TRAINING_CROP_AVERAGE_PLAN = "bounded_training_crop_average.json"
 TRAINING_CROP_AVERAGE_RESULT = "bounded_training_crop_average_result.json"
 TRAINING_CROP_NUMERIC_PLAN = "bounded_training_crop_numeric.json"
+LONG_WINDOW_PLAN = "bounded_long_window.json"
+LONG_WINDOW_RESULT = "bounded_long_window_result.json"
 TRAINING_CROP_CARRY_COUNT_MISS = "Training crop carry trial failed: Bounded cut cannot reach its frozen net minimum"
 TRAINING_CROP_COUNT_MISS = "Static training crop trial failed: Bounded cut cannot reach its frozen net minimum"
 TRAINING_CROP_STAGED_RECOVERY_MISS = "Staged training crop trial failed: full-count recovery or throughput"
@@ -733,7 +736,7 @@ def staged_defrost_rate(state, ratio, required, observed_rate, projected_rate):
     """Make room for 25% returns if 15% could subsequently reach the deadline."""
     policy = state["deadline_policy"]
     following = LOWER_DEFROST.get(ratio)
-    schedules = (TRIMMED_SPLIT_CADENCE, LONG_PLAIN_CE_CADENCE, *COMPACT_PLAIN_CE_CADENCES)
+    schedules = (TRIMMED_SPLIT_CADENCE, LONG_PLAIN_CE_CADENCE, LONG_WINDOW_CADENCE, *COMPACT_PLAIN_CE_CADENCES)
     if (policy.get("defrost_ratio") != TRIMMED_DEFROST or policy.get("cut_cadence") not in schedules
             or following is None or recently_rejected_defrost(state, following)):
         return None
@@ -5243,6 +5246,72 @@ def publish_training_crop_numeric(root, work, state, settings, compute, cycle_cl
                                    arm, net * 3600 / seconds, saved_reference=True)
 
 
+def long_window_plan(root, work, state, settings, deadline):
+    """Keep the wider dose when early compact windows exhaust the signed allowance."""
+    stopped = work / "bounded_pace_trial.json"
+    if (deadline is None or deadline - time.time() <= CONTINUOUS_CE_SECONDS + CHECKPOINT_GRACE_SECONDS
+            or not stopped.is_file() or (work / "accepted.json").is_file() or "pruning_calibration_config" not in settings):
+        return None
+    failure, original = read(stopped), read(work / "bounded_plan.json")
+    trial, policy = original.get("pace_trial"), state["deadline_policy"]
+    source, anchor, dose = state["checkpoint"], state["step"], policy["dose"]
+    cadence = original.get("cut_cadence")
+    if (not trial or not trial.get("same_dose_cadence") or cadence not in COMPACT_PLAIN_CE_CADENCES
+            or (failure.get("source"), failure.get("dose"), failure.get("cut_cadence"), failure.get("reason"))
+            != (source, dose, cadence, "Bounded cut cannot reach its frozen net minimum")
+            or failure.get("passed") is not False or failure.get("failures")
+            or original["source"] != source or original["dose"] != dose or dose["budget"] != .05
+            or not policy.get("comparison_complete") or not policy.get("repair_recent_defrost")
+            or policy.get("bounded_train_img_size") != 160 or policy.get("defrost_ratio") != TRIMMED_DEFROST):
+        return None
+    run = root / f"fast_c{state['cycle']+1:03d}_deadline_bounded_pace_longer_cadence_curvature"
+    config = read(run / "config.json")
+    if (config["init"]["ckpt"] != source or config["aug"]["train_img_size"] != 160
+            or config["aug"]["img_size"] != 224 or config["prune"]["budget_pos"] != dose["budget"]):
+        return None
+    events = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes())]
+    cuts = [row for row in events if row["kind"] == "prune"]
+    stops = [row for row in events if row["kind"] == "bounded_net_shortfall"]
+    interval = BOUNDED_SCHEDULE[cadence][0]
+    target, ratio = dose["target"], policy["defrost_ratio"]
+    if (not 3 <= len(cuts) < cadence or len(stops) != 1
+            or [row["step"] for row in cuts] != [anchor + i * interval for i in range(len(cuts))]
+            or not cuts[-1]["step"] < config["train"]["full_resolution_after"]
+            or (cuts[0].get("first_mask_sha256"), cuts[0]["pos_n"]) != (config["prune"]["bounded_digest"], target)
+            or any(not 0 < row["pos_n"] <= target or row["risk_cap"] != dose["risk_cap"] for row in cuts)
+            or sum(row["pos_n"] < target and row["budget_pos"] == .05
+                   and .05 < (row["pos_min_target_spend"] or 0.) < math.inf for row in cuts[1:]) < 2):
+        return None
+    net_per_window = target - round(ratio * target)
+    bound = sum(row["pos_n"] - round(ratio * row["pos_n"]) for row in cuts) + (cadence - len(cuts)) * net_per_window
+    if ((stops[0]["step"], stops[0]["maximum_net"], stops[0]["minimum_net"])
+            != (cuts[-1]["step"], bound, trial["minimum_net"]) or bound >= trial["minimum_net"]):
+        return None
+    return {"source": source, "dose": dose, "cut_cadence": LONG_WINDOW_CADENCE, "defrost_ratio": ratio,
+            "minimum_net": math.ceil(.98 * LONG_WINDOW_CADENCE * net_per_window), "risk_backfill_caps": [],
+            "train_img_size": 224, "observed_compact_cuts": len(cuts),
+            "minimum_arm_rate": max(trial["minimum_arm_rate"], .75 * original["pace_before"]["required"])}
+
+
+def retry_long_window(root, work, state, settings, compute, cycle_clock):
+    path = work / LONG_WINDOW_PLAN
+    if (work / LONG_WINDOW_RESULT).is_file():
+        return None
+    request = long_window_plan(root, work, state, settings, compute.deadline)
+    if request is None:
+        return None
+    if path.is_file() and read(path) != request:
+        raise ValueError("Frozen longer gradient windows changed")
+    if not path.is_file():
+        record(path, request)
+    try:
+        return run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, request, variant="long_window")
+    except QualityStop:
+        if not (work / LONG_WINDOW_RESULT).is_file():
+            raise
+        return None
+
+
 def row_live_activation_plan(root, work, state, deadline, reason, *, now=None, allow_completed=False):
     now = time.time() if now is None else now
     result = work / ROW_ACTIVATION_SPLIT_RESULT
@@ -5570,11 +5639,12 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         "crop_ceiling": (TRAINING_CROP_CEILING_RESULT, "bounded_training_crop_ceiling", training_crop_ceiling_plan, None),
         "crop_staged": (TRAINING_CROP_STAGED_RESULT, "bounded_training_crop_staged", training_crop_staged_plan, None),
         "crop_staged_saved": (TRAINING_CROP_STAGED_ENDPOINT_RESULT, "bounded_training_crop_staged", training_crop_staged_endpoint_plan, None),
+        "long_window": (LONG_WINDOW_RESULT, "bounded_long_window", long_window_plan, None),
     }[variant]
     smoothed = variant in {"smoothed", "energy"}
     staged = variant in {"crop_staged", "crop_staged_saved"}
-    crop = staged or variant in {"crop", "crop_static", "crop_carry", "crop_ceiling"}
-    fresh_crop = variant in {"crop_carry", "crop_ceiling"}
+    crop = staged or variant in {"crop", "crop_static", "crop_carry", "crop_ceiling", "long_window"}
+    fresh_crop = variant in {"crop_carry", "crop_ceiling", "long_window"}
     allocation_risk = smoothed or crop or variant in {"risk", "saved"}
     result = work / result_name
     if result.is_file():
@@ -5608,6 +5678,8 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         recipe["bounded_train_img_size"] = request["train_img_size"]
     if staged:
         recipe["recovery_full_resolution_offset"] = request["recovery_full_resolution_offset"]
+    if variant == "long_window":
+        recipe.pop("recovery_full_resolution_offset", None)
     dose = request["dose"]
     pack_options = {"block": True, "curvature": True, "label_smoothing": recipe["bounded_label_smoothing"],
                     "pruning_config": Path(recipe.get("pruning_calibration_config", Path(state["checkpoint"]).parents[1] / "config.json")),
@@ -5672,6 +5744,7 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         elapsed = arm["finished_at"] - start["wall_start"] + request.get("calibration_seconds", 0.)
         rate = arm["net"] * 3600 / elapsed if elapsed > 0 else 0.
         prior_rate = state["deadline_policy"].get("post_stop_split", {}).get("candidate_rate", 0.)
+        prior_rate = max(prior_rate, request.get("minimum_arm_rate", 0.))
         if variant in {"saved", "crop_staged_saved"}:
             prior_rate = 0.
             if (arm["checkpoint"], rate) != (request["saved_endpoint"], request["saved_candidate_rate"]):
@@ -5690,7 +5763,8 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         descriptions = {"smoothed": "Smoothed allocation trial", "energy": "Smoothed energy trial",
                         "crop": "Training crop trial", "crop_static": "Static training crop trial",
                         "crop_carry": "Training crop carry trial", "crop_ceiling": "Training crop ceiling trial",
-                        "crop_staged": "Staged training crop trial", "crop_staged_saved": "Staged training crop endpoint"}
+                        "crop_staged": "Staged training crop trial", "crop_staged_saved": "Staged training crop endpoint",
+                        "long_window": "Longer gradient-window trial"}
         description = descriptions.get(variant, "Continuous CE trial")
         message = f"{description} failed: {exc}"
         record(result, {"source": state["checkpoint"], "reason": message, "dose": dose})
@@ -5726,6 +5800,9 @@ def run_cycle(root, work, state, settings, compute):
     clock = work / "bounded_clock.json"
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
+    retimed = retry_long_window(root, work, state, settings, compute, clock)
+    if retimed is not None:
+        return retimed
     numeric = work / TRAINING_CROP_NUMERIC_PLAN
     if numeric.is_file():
         return publish_training_crop_numeric(root, work, state, settings, compute, clock, read(numeric))
@@ -6467,6 +6544,10 @@ def run_cycle(root, work, state, settings, compute):
                     record(trial_rejection, {**identity, "failures": failures, "arm_seconds": costs,
                                              "reason": why})
             if not winners:
+                if same_dose_cadence_trial:
+                    retimed = retry_long_window(root, work, state, settings, compute, clock)
+                    if retimed is not None:
+                        return retimed
                 incumbent = trial["incumbent"]
                 dose, methods = incumbent["dose"], [incumbent["method"]]
                 cadence = incumbent.get("cut_cadence", CADENCE)

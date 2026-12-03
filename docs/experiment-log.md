@@ -1000,6 +1000,15 @@ checkpoint came from fixed-mask averaging or recovery. The mismatched
 pack and both initialization records were preserved without altering
 the 36-cut plan.
 
+After recalibration at the correct floor, the 36-cut arm applied the full
+opening cut. Its next three windows selected 96,619, 94,973 and 102,242
+weights at the 0.050 signed ceiling. Full selections would have required
+0.098341, 0.101439 and 0.084905 on those gradients. The exact early count
+bound stopped the arm. The contingent comparison uses 35 windows of
+64 updates, full-resolution training, the same 131,000 target and 30%
+returns. Its nominal net is 3,209,500 and the rate and quality gates still
+apply. The same parent checkpoint remains available throughout.
+
 The staged return policy now accepts matching history from the longer
 supported schedules. If 25% returns can put a later 15% trial within
 deadline pace, the controller can test 25% at the same cut dose and cadence.

@@ -1763,6 +1763,43 @@ def test_training_crop_can_use_the_full_signed_ceiling_when_the_replay_fits_the_
     assert policy.training_crop_ceiling_plan(tmp_path, work, state, {}, deadline) is None
 
 
+def test_early_signed_shortfalls_retime_the_larger_schedule_at_full_resolution(policy, tmp_path):
+    root = tmp_path
+    work = root / "cycle_382"
+    run = root / "fast_c382_deadline_bounded_pace_longer_cadence_curvature"
+    work.mkdir()
+    run.mkdir()
+    dose = {"target": 131000, "budget": .05, "risk_cap": .000032}
+    anchor, parent = 1010750, "accepted"
+    state = {"cycle": 381, "step": anchor, "checkpoint": parent,
+             "deadline_policy": {"dose": dose, "comparison_complete": True, "repair_recent_defrost": True,
+                                 "bounded_train_img_size": 160, "defrost_ratio": .30}}
+    trial = {"minimum_net": 3235176, "minimum_arm_rate": 2.2e6, "same_dose_cadence": True}
+    policy.record(work / "bounded_plan.json", {"source": parent, "dose": dose, "pace_trial": trial, "cut_cadence": 36,
+                                              "pace_before": {"required": 5.0e6}})
+    policy.record(work / "bounded_pace_trial.json", {"source": parent, "dose": dose, "cut_cadence": 36, "passed": False,
+                                                     "reason": "Bounded cut cannot reach its frozen net minimum"})
+    policy.record(run / "config.json", {"init": {"ckpt": parent}, "aug": {"train_img_size": 160, "img_size": 224},
+                                      "prune": {"budget_pos": .05, "bounded_digest": "opening"},
+                                      "train": {"full_resolution_after": anchor + 250}})
+    observed = [(131000, .028), (96619, .098), (94973, .101), (102242, .085)]
+    cuts = [{"kind": "prune", "step": anchor + i * 40, "pos_n": n, "risk_cap": dose["risk_cap"], "budget_pos": .05,
+             "pos_min_target_spend": minimum} for i, (n, minimum) in enumerate(observed)]
+    cuts[0]["first_mask_sha256"] = "opening"
+    bad = {"kind": "bounded_net_shortfall", "step": anchor + 120, "maximum_net": 3231783, "minimum_net": 3235176}
+    metrics = run / "metrics.jsonl"
+    metrics.write_text("".join(json.dumps(row) + "\n" for row in [*cuts, bad]))
+    settings = {"pruning_calibration_config": "moving config"}
+    deadline = time.time() + 36000
+    retimed = policy.long_window_plan(root, work, state, settings, deadline)
+    assert retimed["dose"] == dose and retimed["cut_cadence"] == 35
+    assert retimed["minimum_net"] == 3145310 and retimed["minimum_arm_rate"] == 3.75e6
+    assert retimed["train_img_size"] == 224 and policy.BOUNDED_SCHEDULE[35][:2] == (64, 33)
+    bad["maximum_net"] += 1
+    metrics.write_text("".join(json.dumps(row) + "\n" for row in [*cuts, bad]))
+    assert policy.long_window_plan(root, work, state, settings, deadline) is None
+
+
 def test_staged_crop_reuses_a_verified_opening_after_the_ceiling_arm_stops(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_381"
