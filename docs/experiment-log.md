@@ -344,6 +344,38 @@ the activation proxy decreased by 3.9% to 7.6% at the same dose and signed
 ceiling. Fewer than 0.7% of the selected coordinates changed. The result
 did not establish a quality benefit and no GPU comparison was started.
 
+The saved no-cut checkpoint at step 1021250 measured 84.20% top-1 and
+0.609227 CE. A tensor scan verified the same 123,325,395 nonzeros and
+inherited mask as accepted C382, with zero at all halted positions. A run
+from this source repeated the last accepted 15-cut dose. It used the
+original 160-to-224 training switch, held the 224-pixel evaluation split,
+and completed 1,931,148 gross cuts and 579,345 exact returns. Its 1,351,803
+net removals remained provisional. The run was stopped during fixed-mask
+recovery after successive checks at 82.95% and 82.85% with CE 0.673103
+and 0.674533. It saved step 1023637 and did not run a matched control.
+[Recovered run](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_recovered_incumbent_result.json)
+
+A stage sensitivity screen evaluated three 50,000-weight signed cuts
+from the same source, with the same risk cap and localized survivor fit.
+It used 8,000 labelled training images for calibration and two disjoint
+2,000-image augmented train panels for evaluation. All-layer CE changes
+were +0.000657 and −0.000948. Stage 2 changed CE by +0.006063 and
++0.000364. Stage 3 changed it by +0.003291 and −0.001240. No stage-only cut
+beat the all-layer cut by the prespecified margin on both panels. The
+first two stages and the aggregation/classifier group could not supply
+50,000 eligible positions under the same signed and risk limits.
+[Stage sensitivity](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_stage_cut_sensitivity_result.json)
+
+A same-parent no-cut replay isolated the early training effect. Its top-1
+fell from 84.13% to 83.20% in the first 250 updates at 160 px. At the same
+check the pruned run reached 82.89%. The matched CE gap was +0.004549 at
+that check, +0.013264 at update 500, +0.042179 at update 750, and +0.025368
+at update 1,000. The replay kept the exact inherited mask and saved step
+1022250 for later comparisons on the same schedule. The follow-up starts
+at 224 px with the same 15-cut dose, return ratio, source, optimizer and
+quality limits.
+[Matched early checks](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_recovered_crop_causal_control.json)
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero
