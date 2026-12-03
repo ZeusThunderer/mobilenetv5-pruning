@@ -1213,6 +1213,16 @@ learning rates and augmentations. Both three-check holdout gates and
 the removal floor govern acceptance. The measured candidate rate also
 governs promotion to subsequent routine cycles.
 
+The integrated tail reached 519–521 images/s when warm, against about
+165 at the last full-model step. The wide mask completed all 31 cuts and
+returns. Its final window measured 83.42%, 83.56% and 83.58% top-1.
+The first result missed the floor by eight images. The controller can
+carry the two passing results forward and train one more 250-update
+interval from the exact averaging checkpoint with the same loss,
+trainable layers and LR. If the new window passes, it runs the original
+same-parent control through the new endpoint. The original signed
+removal floor and matched holdout limits apply.
+
 The switch to this comparison exposed a service shutdown failure. A
 control-group restart terminated a data loader worker during a cut,
 before the outgoing exploratory trainer could save its provisional

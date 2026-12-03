@@ -266,6 +266,8 @@ INTEGRATED_FEATURE_PLAN = "bounded_integrated_feature.json"
 INTEGRATED_FEATURE_RESULT = "bounded_integrated_feature_result.json"
 INTEGRATED_FEATURE_SECONDS = 4500
 INTEGRATED_FEATURE_PHASE = "bounded_integrated_feature_curvature"
+INTEGRATED_FEATURE_EXTENSION = "bounded_integrated_feature_extension.json"
+INTEGRATED_FEATURE_EXTENSION_RESULT = "bounded_integrated_feature_extension_result.json"
 MARGIN_STARTUP_PLAN = "bounded_margin_startup.json"
 MARGIN_SAVED_RESULT = "bounded_margin_saved_result.json"
 LONG_WINDOW_RATE_OR_PAIR_MISS = "Saved longer-window recovery failed the rate or matched holdout gate"
@@ -2539,7 +2541,7 @@ def continue_saved_split(root, state, recipe, compute, trial, end, minimum_net, 
             options[option] = recipe[key]
     if "fixed_recovery_average_start" in recipe:
         for key in ("fixed_recovery_average_start", "averaged_recovery_margin_weight", "averaged_recovery_rank_temperature",
-                    "averaged_recovery_rank_from_start"):
+                    "averaged_recovery_rank_from_start", "averaged_fixed_tail_blocks"):
             if key in recipe:
                 options[key] = recipe[key]
     cp = train(f"{trial['run']}_tail_{end}", root, source, None, start, end - start, lr=lr,
@@ -6973,6 +6975,128 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
                                    {**request, "pool_tier": tier, "in_process_averaging": True, "control_end": arm["step"]}, arm, rate)
 
 
+def integrated_feature_extension_plan(root, work, state, settings, deadline, *, now=None):
+    """Keep a wide mask one more interval when its two latest checks already pass."""
+    now = time.time() if now is None else now
+    phase = work / INTEGRATED_FEATURE_PHASE
+    paths = (work / INTEGRATED_FEATURE_PLAN, work / INTEGRATED_FEATURE_RESULT, phase / "arm.json")
+    if (deadline is None or any((work / name).is_file() for name in ("accepted.json", INTEGRATED_FEATURE_EXTENSION_RESULT))
+            or not all(path.is_file() for path in paths)):
+        return None
+    plan, failure, arm = (read(path) for path in paths)
+    source, step = state["checkpoint"], arm["step"]
+    run = root / f"fast_c{state['cycle'] + 1:03d}_deadline_{INTEGRATED_FEATURE_PHASE}"
+    if ((plan["source"], failure["source"], arm["source"], arm["run"]) != (source, source, source, run.name)
+            or failure["reason"] != "Integrated feature recovery missed its removal or absolute holdout gate"
+            or arm["checkpoint"] is not None or arm["reason"] not in {"integrated_trend_stop", "integrated_ceiling", "integrated_plateau"}):
+        return None
+    cadence, dose, ratio = plan["cut_cadence"], plan["dose"], plan["defrost_ratio"]
+    cuts, returns = arm["cuts"], arm["defrosts"]
+    if (not retains_cut_dose(cuts, dose["target"], cadence, .98) or len(returns) != cadence
+            or any(row["restored"] != round(ratio * cut["pos_n"]) for row, cut in zip(returns, cuts, strict=True))):
+        return None
+    checkpoint = complete_checkpoint(run, step).resolve()
+    steps = list(range(step - 2 * RECOVERY_INTERVAL, step + 1, RECOVERY_INTERVAL))
+    scores = holdout(run)
+    window = [scores.get(point, {}) for point in steps]
+    saved = arm["recovery"]
+    net = state["live_weights"] - round(settings["prunable_weights"] / compression(run, step))
+    config = read(run / "config.json")
+    optim = config["optim"]
+    floor = settings["min_top1"]
+    if (str(checkpoint) != saved["checkpoint"] or net < plan["minimum_net"]
+            or not all(0 < row.get("loss", 0.) <= settings["max_loss"] and math.isfinite(row.get("top1", math.nan)) for row in window)
+            or not floor - .001 <= window[0]["top1"] < floor or any(row["top1"] < floor for row in window[1:])
+            or not observed_feature_recovery(run, optim["averaged_recovery_switch_step"], plan["last_blocks"], steps)):
+        return None
+    averages = checkpoint / "recovery_average.pt"
+    if not averages.is_file():
+        return None
+    import torch
+
+    weights = torch.load(averages, map_location="cpu", weights_only=True, mmap=True)
+    if (weights["step"], weights["anchor_step"], weights["anchors"], weights["interval"]) != (step, step, None, RECOVERY_INTERVAL):
+        return None
+    elapsed = (checkpoint / "meta.json").stat().st_mtime - plan["wall_start"] + plan["calibration_seconds"]
+    allowance = INTEGRATED_FEATURE_SECONDS - elapsed
+    phase_exists = (work / INTEGRATED_FEATURE_EXTENSION).is_file()
+    if not 0 < elapsed < math.inf or allowance < 1800 or deadline - now < CHECKPOINT_GRACE_SECONDS + (25 if phase_exists else allowance):
+        return None
+    return {"source": source, "run": run.name, "checkpoint": str(checkpoint), "step": step, "end": step + RECOVERY_INTERVAL,
+            "dose": dose, "cut_cadence": cadence, "last_blocks": plan["last_blocks"], "minimum_net": plan["minimum_net"],
+            "candidate_seconds": elapsed, "allowance": allowance, "learning_rate": optim["averaged_recovery_lr"],
+            "prefix_averaging_start": optim["averaged_recovery_switch_step"], "prefix_initial_lr": optim["lr"],
+            "prefix_switch": [optim["recovery_switch_step"], optim["recovery_lr"]],
+            "drop_rate": config["model"]["drop_rate"], "grad_clip": optim.get("clip_grad")}
+
+
+def run_integrated_feature_extension(root, work, state, settings, compute, cycle_clock, request):
+    path = work / INTEGRATED_FEATURE_EXTENSION
+    if not path.is_file():
+        record(path, {**request, "clock": meter_stamp(compute, compute.checkpoint()), "wall_start": time.time()})
+    saved = read(path)
+    if any(saved.get(key) != value for key, value in request.items()):
+        raise ValueError("Saved feature extension belongs to a different checkpoint")
+
+    def time_left():
+        remaining = compute.checkpoint()
+        available = min(request["allowance"] - charged_since(compute, saved["clock"], remaining),
+                        remaining - CHECKPOINT_GRACE_SECONDS)
+        if available <= 20:
+            raise TrialTimeLimit("Saved feature recovery reached its comparison allowance")
+        return available
+
+    def tail_time_left():
+        available = min(time_left(), 480. - (time.time() - saved["wall_start"]))
+        if available <= 20:
+            raise TrialTimeLimit("Saved feature recovery reached its candidate allowance")
+        return available
+
+    step, end = request["step"], request["end"]
+    original = read(work / INTEGRATED_FEATURE_PHASE / "arm.json")
+    trial = {**original, "checkpoint": request["checkpoint"]}
+    recipe = {**settings, "bounded_train_img_size": 224, "bounded_label_smoothing": 0., "bounded_drop_rate": request["drop_rate"],
+              "fixed_tail_lr": request["learning_rate"], "skip_fixed_mask_collection": True,
+              "averaged_fixed_tail_blocks": request["last_blocks"], "recovery_weight_average_every": RECOVERY_INTERVAL,
+              "fixed_recovery_average_start": step}
+    for key in ("recovery_full_resolution_offset", "recovery_smoothing_switch", "bounded_grad_clip"):
+        recipe.pop(key, None)
+    shared = {"eval_relative": True, "skip_fixed_mask_collection": True, "label_smoothing": 0., "train_img_size": 224,
+              "model_drop_rate": request["drop_rate"], "recovery_weight_average_every": RECOVERY_INTERVAL,
+              "averaged_fixed_tail_blocks": request["last_blocks"], "timeout": time_left}
+    if request["grad_clip"] is not None:
+        recipe["bounded_grad_clip"] = shared["grad_clip"] = request["grad_clip"]
+    try:
+        candidate = continue_saved_split(root, state, recipe, compute, trial, end, request["minimum_net"], tail_time_left)
+        parent, start = Path(state["checkpoint"]), state["step"]
+        options = {**shared, "step_lr": tuple(request["prefix_switch"]), "averaged_recovery_lr": request["learning_rate"],
+                   "fixed_recovery_average_start": request["prefix_averaging_start"]}
+        name = f"fast_c{state['cycle'] + 1:03d}_control_feature_extension_{end}"
+        reference = train(name, root, parent, None, start, end - start, lr=request["prefix_initial_lr"],
+                          before_launch=lambda: check_launch(root, compute, 0), training_options=options)
+        steps = list(range(end - 2 * RECOVERY_INTERVAL, end + 1, RECOVERY_INTERVAL))
+        if (not same_checkpoint_masks(parent, reference)
+                or not observed_feature_recovery(reference.parents[1], request["prefix_averaging_start"], request["last_blocks"], steps)):
+            raise QualityStop("Saved feature control changed its mask or recovery phase")
+        passed, window = matched_window(holdout(Path(candidate["checkpoint"]).parents[1]), holdout(reference.parents[1]), end)
+        pair = {"source": str(parent), "checkpoint": candidate["checkpoint"], "control": str(reference),
+                "schedule": request, "passed": passed, "window": window}
+        record(work / f"{candidate['run']}_pair.json", pair)
+        if not passed:
+            raise QualityStop("Saved feature recovery missed matched holdout")
+    except (RuntimeError, subprocess.CalledProcessError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+            raise
+        if (isinstance(exc, RuntimeError) and not isinstance(exc, (TrialTimeLimit, QualityStop, TrainingInputsError))
+                and "safety stop recorded" not in str(exc)):
+            raise
+        record(work / INTEGRATED_FEATURE_EXTENSION_RESULT, {"source": state["checkpoint"], "reason": str(exc)})
+        return None
+    elapsed = (Path(candidate["checkpoint"]) / "meta.json").stat().st_mtime - saved["wall_start"] + request["candidate_seconds"]
+    return publish_saved_wide(root, work, state, recipe, compute, cycle_clock, request, candidate,
+                              "integrated_feature_extension", candidate["net"] * 3600 / elapsed)
+
+
 def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, request, *, averaging=False,
                              saved_average=False):
     averaged_tail = request.get("averaged_window_tail", False)
@@ -8327,6 +8451,10 @@ def run_cycle(root, work, state, settings, compute):
         recovered_features = run_integrated_feature_comparison(root, work, state, settings, compute, clock, integrated)
         if recovered_features is not None:
             return recovered_features
+    if not winners and (extension := integrated_feature_extension_plan(root, work, state, settings, compute.deadline)) is not None:
+        recovered_extension = run_integrated_feature_extension(root, work, state, settings, compute, clock, extension)
+        if recovered_extension is not None:
+            return recovered_extension
 
     loaded_trial = plan.get("loaded_trial")
     loaded_request = loaded_trial or plan.get("loaded_calibration")

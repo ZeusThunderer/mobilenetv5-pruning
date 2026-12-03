@@ -258,6 +258,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         early_ce_split_plan,
         fixed_feature_tail_plan,
         historical_curvature_plan,
+        integrated_feature_extension_plan,
         integrated_feature_plan,
         intermediate_ce_split_plan,
         margin_window_plan,
@@ -349,7 +350,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
                         or fixed_feature_tail_plan(root, work, cursor, settings, deadline) is not None
                         or partial_defrost_resume_plan(root, work, cursor, settings, deadline) is not None
                         or historical_curvature_plan(root, work, cursor, settings, deadline) is not None
-                        or integrated_feature_plan(root, work, cursor, settings, deadline) is not None):
+                        or integrated_feature_plan(root, work, cursor, settings, deadline) is not None
+                        or integrated_feature_extension_plan(root, work, cursor, settings, deadline) is not None):
                     return True
         if reason == f"Bounded pruning has no qualified branch: {BOUNDED_COMPARISON_TIMEOUT}. See {blocker_path}":
             blocker = json.loads(blocker_path.read_text())

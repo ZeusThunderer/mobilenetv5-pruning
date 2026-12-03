@@ -5558,6 +5558,76 @@ def test_integrated_feature_winner_keeps_its_tested_return_ratio(policy, tmp_pat
     assert comparison["in_process_averaging"] and chosen["defrost_ratio"] == .35
 
 
+def test_saved_integrated_mask_uses_one_more_check_and_matches_the_original_control(policy, tmp_path, monkeypatch):
+    meter = importlib.import_module("pruning_compute")
+    now = time.time()
+    work = tmp_path / "cycle_383"
+    phase = work / policy.INTEGRATED_FEATURE_PHASE
+    phase.mkdir(parents=True)
+    run = tmp_path / f"fast_c383_deadline_{phase.name}"
+    checkpoint = run / "ckpt/step_01016500"
+    checkpoint.mkdir(parents=True)
+    policy.record(checkpoint / "meta.json", {"step": 1016500})
+    os.utime(checkpoint / "meta.json", (now, now))
+    torch.save({"step": 1016500, "anchor_step": 1016500, "anchors": None, "interval": 250}, checkpoint / "recovery_average.pt")
+    dose = {"target": 131000, "budget": .05, "risk_cap": .000032}
+    live, net, total = 123325395, 2639650, 295889472
+    state = {"cycle": 382, "step": 1012750, "checkpoint": "parent", "live_weights": live, "accepted_at": now - 9000.,
+             "deadline_policy": {"cut_cadence": 15, "defrost_ratio": .30}}
+    settings = {"prunable_weights": total, "min_top1": .835, "max_loss": .69, "bounded_train_img_size": 160}
+    policy.record(work / policy.INTEGRATED_FEATURE_PLAN,
+                  {"source": "parent", "cut_cadence": 31, "dose": dose, "defrost_ratio": .35, "minimum_net": 2586857,
+                   "last_blocks": 2, "wall_start": now - 1900., "calibration_seconds": 137.})
+    policy.record(work / policy.INTEGRATED_FEATURE_RESULT,
+                  {"source": "parent", "reason": "Integrated feature recovery missed its removal or absolute holdout gate"})
+    policy.record(phase / "arm.json",
+                  {"source": "parent", "step": 1016500, "run": run.name, "checkpoint": None, "reason": "integrated_ceiling",
+                   "cuts": [{"pos_n": 131000, "pos_sum": .03, "pos_rms_ceiling": .000029}] * 31,
+                   "defrosts": [{"restored": 45850}] * 31, "recovery": {"checkpoint": str(checkpoint)}})
+    policy.record(run / "config.json",
+                  {"optim": {"averaged_recovery_switch_step": 1014750, "averaged_recovery_lr": 1e-5,
+                             "lr": 1.5e-5, "recovery_switch_step": 1014000, "recovery_lr": 7.5e-6},
+                   "model": {"drop_rate": .2}})
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda *a: checkpoint)
+    monkeypatch.setattr(policy, "compression", lambda *a: total / (live - net))
+    rows = {step: {"step": step, "top1": top1, "loss": .637}
+            for step, top1 in ((1016000, .8342), (1016250, .8356), (1016500, .8348))}
+    monkeypatch.setattr(policy, "holdout", lambda *a: rows)
+    monkeypatch.setattr(policy, "observed_feature_recovery", lambda *a: True)
+    assert policy.integrated_feature_extension_plan(tmp_path, work, state, settings, now + 20000, now=now) is None
+    rows[1016500]["top1"] = .8358
+    request = policy.integrated_feature_extension_plan(tmp_path, work, state, settings, now + 20000, now=now)
+    assert request["end"] == 1016750 and math.isclose(request["allowance"], 2463.)
+    candidate = tmp_path / "tail/ckpt/step_01016750"
+    candidate.mkdir(parents=True)
+    policy.record(candidate / "meta.json", {"step": 1016750})
+    rows[1016750] = {"step": 1016750, "top1": .8359, "loss": .637}
+    launches = []
+
+    def continuation(root, source, recipe, compute, trial, end, minimum, left):
+        assert trial["checkpoint"] == str(checkpoint) and end == 1016750 and minimum == 2586857
+        assert recipe["averaged_fixed_tail_blocks"] == 2 and recipe["fixed_recovery_average_start"] == 1016500
+        assert recipe["bounded_train_img_size"] == 224 and recipe["fixed_tail_lr"] == 1e-5 and left() <= 480.
+        launches.append("one more check")
+        return {**trial, "checkpoint": str(candidate), "net": net, "run": "tail"}
+
+    def control(name, root, source, selection, start, steps, *, lr, before_launch, training_options):
+        assert (source, selection, start, steps) == (Path("parent"), None, 1012750, 4000)
+        assert training_options["fixed_recovery_average_start"] == 1014750
+        assert training_options["averaged_fixed_tail_blocks"] == 2 and training_options["averaged_recovery_lr"] == 1e-5
+        launches.append("control")
+        return root / name / "ckpt/step_01016750"
+
+    monkeypatch.setattr(policy, "continue_saved_split", continuation)
+    monkeypatch.setattr(policy, "train", control)
+    monkeypatch.setattr(policy, "same_checkpoint_masks", lambda *a: True)
+    monkeypatch.setattr(policy, "publish", lambda *a: a[-1])
+    with meter.ComputeBudget(tmp_path / "meter.json", 25000, deadline=now+20000) as compute:
+        result = policy.run_integrated_feature_extension(tmp_path, work, state, settings, compute, None, request)
+    assert launches == ["one more check", "control"]
+    assert result["cut_cadence"] == 15 and policy.read(work / "tail_pair.json")["passed"]
+
+
 def test_margin_uses_unused_frozen_routine_without_replacing_its_plan(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_383"
