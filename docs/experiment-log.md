@@ -584,6 +584,15 @@ dose and complete regular checkpoint agree. A read-only check of the C385
 receipts and a local copy of its resume state verified that the trainer selects
 `--resume latest` at step 1027750. The original calendar allocation had ended.
 
+A CPU audit of the saved C385 model found 121,246,395 nonzero Conv/Linear
+weights across 283 tensors, or 2.440398× compression before qualification.
+It verified 693,000 new halted positions, zero inherited positions reopened,
+and zero nonzero halted weights. A temporary copy of the campaign receipts
+passed the weekly resume dispatch and the trainer's frozen configuration checks
+through selection of step 1027750 for loading. The earliest passing recovery
+window would require three passing holdouts at steps 1028000, 1028250 and
+1028500. The accepted checkpoint remains C384.
+
 After a quality stop, the weekly launcher now checks for a completed
 acceptance at the next cycle before applying the previous stop reason.
 It uses the same checkpoint and holdout verifier as the campaign's
