@@ -3,11 +3,13 @@
 import argparse
 import json
 import math
+import signal
 import time
 from datetime import datetime
 from pathlib import Path
 
 from fast_pruning import compression, record, run_campaign, unattended_recovery_enabled
+from pruning_campaign import ServiceStop, stop_campaign
 from pruning_compute import CHECKPOINT_GRACE_SECONDS, ComputeBudget
 from pruning_pilot import complete_checkpoint, holdout
 
@@ -893,4 +895,8 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    signal.signal(signal.SIGTERM, stop_campaign)
+    try:
+        raise SystemExit(main())
+    except ServiceStop:
+        raise SystemExit(128 + signal.SIGTERM) from None

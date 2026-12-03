@@ -12,7 +12,8 @@ Restart=on-failure
 RestartPreventExitStatus=20 21
 RestartSec=2min
 TimeoutStopSec=5min
-KillMode=control-group
+# Ask the launcher first. It waits while the controller shuts down its trainer.
+KillMode=mixed
 
 [Install]
 WantedBy=default.target

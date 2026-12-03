@@ -88,6 +88,30 @@ class PaceInterrupt(RuntimeError):
     """A regular branch yielded its GPU to a persisted pace comparison."""
 
 
+class ServiceStop(KeyboardInterrupt):
+    """The launcher requested a checkpoint before shutting down."""
+
+
+def stop_campaign(_signum, _frame):
+    raise ServiceStop
+
+
+def stop_worker(process, grace, *, training):
+    try:
+        if training:
+            # Keep the loader workers alive while the trainer finishes its update.
+            process.terminate()
+        else:
+            os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        process.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+
 def wait_training(process, seconds, check_alarm):
     until = time.monotonic() + seconds
     while True:
@@ -98,13 +122,7 @@ def wait_training(process, seconds, check_alarm):
             if remaining <= 60:
                 raise
             if check_alarm():
-                # The actual trainer handles TERM by finishing the step and saving. Leave loader workers alive.
-                process.terminate()
-                try:
-                    process.wait(timeout=min(90., max(0., until - time.monotonic())))
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
+                stop_worker(process, min(90., max(0., until - time.monotonic())), training=True)
                 raise PaceInterrupt("Yielded the ordinary training branch to the hourly comparison")
 
 
@@ -120,29 +138,27 @@ def run_script(path: str, *args: object, timeout: float | None = None) -> None:
         if timeout is None or left <= timeout:
             timeout, calendar_limited = left, True
     try:
-        if timeout is None:
+        if timeout is None and signal.getsignal(signal.SIGTERM) is not stop_campaign:
             subprocess.run(command, check=True)
         else:
             with subprocess.Popen(command, start_new_session=True) as process:
                 try:
-                    grace = min(timeout, CHECKPOINT_GRACE_SECONDS if calendar_limited or training else 20)
+                    grace = CHECKPOINT_GRACE_SECONDS if calendar_limited or training else 20
+                    if timeout is not None:
+                        grace = min(timeout, grace)
                     check_alarm = PACE_INTERRUPT.get() if training else None
-                    if check_alarm:
+                    if check_alarm and timeout is not None:
                         code = wait_training(process, max(0, timeout - grace), check_alarm)
                     else:
-                        code = process.wait(timeout=max(0, timeout - grace))
+                        code = process.wait(timeout=max(0, timeout - grace) if timeout is not None else None)
                 except subprocess.TimeoutExpired as exc:
-                    if training:
-                        process.terminate()
-                    else:
-                        os.killpg(process.pid, signal.SIGTERM)
-                    try:
-                        process.wait(timeout=grace)
-                    except subprocess.TimeoutExpired:
-                        os.killpg(process.pid, signal.SIGKILL)
+                    stop_worker(process, grace, training=training)
                     if calendar_limited:
                         raise DeadlineReached("Stopped the last branch at the campaign deadline") from exc
                     raise TrialTimeLimit("Comparison time allowance exhausted") from exc
+                except ServiceStop:
+                    stop_worker(process, CHECKPOINT_GRACE_SECONDS if training else 20., training=training)
+                    raise
                 if code:
                     raise subprocess.CalledProcessError(code, command)
     except subprocess.CalledProcessError as exc:

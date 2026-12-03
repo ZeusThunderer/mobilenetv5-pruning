@@ -1213,6 +1213,16 @@ learning rates and augmentations. Both three-check holdout gates and
 the removal floor govern acceptance. The measured candidate rate also
 governs promotion to subsequent routine cycles.
 
+The switch to this comparison exposed a service shutdown failure. A
+control-group restart terminated a data loader worker during a cut,
+before the outgoing exploratory trainer could save its provisional
+progress. The accepted C382 checkpoint remained intact. The updated
+launcher waits for the controller, which asks the trainer to finish
+its update and save while its data workers remain alive. The service
+unit first signals only the launcher and still has its existing hard
+stop timeout. The updated unit is staged for the next checkpoint
+boundary.
+
 C383 spent 295.66 seconds in its 30 live pruning hooks, of which
 19.43 seconds went to selection. Successive C380 trials put median
 cut time at 5.52 seconds with a signed limiter and 10.03 seconds

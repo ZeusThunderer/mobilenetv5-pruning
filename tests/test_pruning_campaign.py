@@ -392,7 +392,8 @@ def test_moving_average_launch_preserves_the_full_cut_and_return_schedule(
                                bounded_cut=cut)
 
 
-def test_training_timeout_leaves_loader_workers_alive_for_the_checkpoint(monkeypatch, runner):
+@pytest.mark.parametrize("service_stop", [False, True])
+def test_training_timeout_or_service_stop_leaves_loader_workers_alive(monkeypatch, runner, service_stop):
     calls = []
 
     class Process:
@@ -407,6 +408,8 @@ def test_training_timeout_leaves_loader_workers_alive_for_the_checkpoint(monkeyp
         def wait(self, timeout):
             calls.append(("wait", timeout))
             if len(calls) == 1:
+                if service_stop:
+                    runner.stop_campaign(15, None)
                 raise subprocess.TimeoutExpired("trainer", timeout)
             return 0
 
@@ -415,7 +418,7 @@ def test_training_timeout_leaves_loader_workers_alive_for_the_checkpoint(monkeyp
 
     monkeypatch.setattr(runner.subprocess, "Popen", lambda *a, **k: Process())
     monkeypatch.setattr(runner.os, "killpg", lambda *a: pytest.fail("The checkpoint would lose its loader workers"))
-    with pytest.raises(runner.TrialTimeLimit, match="allowance exhausted"):
+    with pytest.raises(runner.ServiceStop if service_stop else runner.TrialTimeLimit):
         runner.run_script("scripts/train.py", timeout=300)
     grace = runner.CHECKPOINT_GRACE_SECONDS
     assert calls == [("wait", 300 - grace), ("terminate trainer", 123), ("wait", grace)]

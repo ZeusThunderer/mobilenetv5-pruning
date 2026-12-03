@@ -13,6 +13,7 @@ import json
 import math
 import os
 import resource
+import signal
 import sys
 import time
 from dataclasses import replace
@@ -580,7 +581,12 @@ def main() -> None:
         if ((trained_cleanly or save_after_error)
                 and cfg.train.save_final
                 and state.step > start and checkpoint.exists(run_dir, state.step) is None):
-            checkpoint.save(state, run_dir, keep_last=cfg.train.keep_last)
+            # The loop has already finished, so let its last consistent state commit.
+            stop_signal = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            try:
+                checkpoint.save(state, run_dir, keep_last=cfg.train.keep_last)
+            finally:
+                signal.signal(signal.SIGTERM, stop_signal)
         logger.close()
         me = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
         kids = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 2**20
