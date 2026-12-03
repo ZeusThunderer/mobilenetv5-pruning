@@ -228,6 +228,8 @@ LONG_WINDOW_PLAN = "bounded_long_window.json"
 LONG_WINDOW_RESULT = "bounded_long_window_result.json"
 LONG_WINDOW_ENDPOINT_PLAN = "bounded_long_window_endpoint.json"
 LONG_WINDOW_ENDPOINT_RESULT = "bounded_long_window_endpoint_result.json"
+LONG_WINDOW_RECOVERY_PLAN = "bounded_long_window_recovery.json"
+LONG_WINDOW_RECOVERY_RESULT = "bounded_long_window_recovery_result.json"
 TRAINING_CROP_CARRY_COUNT_MISS = "Training crop carry trial failed: Bounded cut cannot reach its frozen net minimum"
 TRAINING_CROP_COUNT_MISS = "Static training crop trial failed: Bounded cut cannot reach its frozen net minimum"
 TRAINING_CROP_STAGED_RECOVERY_MISS = "Staged training crop trial failed: full-count recovery or throughput"
@@ -5328,6 +5330,90 @@ def long_window_endpoint_plan(root, work, state, settings, deadline):
     return {**original, "saved_endpoint": arm["checkpoint"], "saved_candidate_rate": rate}
 
 
+def long_window_recovery_plan(root, work, state, settings, deadline):
+    """Keep the wider mask for a short fixed-mask recovery after a close absolute miss."""
+    stopped = work / LONG_WINDOW_RESULT
+    phase = work / "bounded_long_window"
+    if not stopped.is_file() or not (phase / "arm.json").is_file() or (work / "accepted.json").is_file():
+        return None
+    failure, original, arm = read(stopped), read(work / LONG_WINDOW_PLAN), read(phase / "arm.json")
+    if ((failure["source"], failure["dose"], failure["reason"]) != (
+            state["checkpoint"], original["dose"], "Longer gradient-window trial failed: full-count recovery or throughput")
+            or original != long_window_plan(root, work, state, settings, deadline)
+            or arm["checkpoint"] is not None or arm["reason"] not in {"integrated_trend_stop", "integrated_plateau", "integrated_ceiling"}):
+        return None
+    run = root / f"fast_c{state['cycle']+1:03d}_deadline_bounded_long_window"
+    step, cadence, dose, ratio = arm["step"], original["cut_cadence"], original["dose"], original["defrost_ratio"]
+    cuts, returns = arm["cuts"], arm["defrosts"]
+    if ((arm["source"], arm["run"]) != (state["checkpoint"], run.name)
+            or step - state["step"] < bounded_recovery_minimum(cadence)
+            or not retains_cut_dose(cuts, dose["target"], cadence, .98) or len(returns) != cadence
+            or any(row["restored"] != round(ratio * cut["pos_n"]) for row, cut in zip(returns, cuts, strict=True))):
+        return None
+    checkpoint = complete_checkpoint(run, step).resolve()
+    net = state["live_weights"] - round(settings["prunable_weights"] / compression(run, step))
+    bounds = range(step - 2 * RECOVERY_INTERVAL, step + 1, RECOVERY_INTERVAL)
+    history = holdout(run)
+    recent_rows = [history[point] for point in bounds]
+    top1 = [row["top1"] for row in recent_rows]
+    if (net < original["minimum_net"] or top1[-1] < settings["min_top1"] - .003
+            or max(top1) < settings["min_top1"] - .0015
+            or any(not 0 < row["loss"] <= settings["max_loss"] for row in recent_rows)
+            or all(value >= settings["min_top1"] for value in top1)):
+        return None
+    scheduled = sum(cut["pos_n"] - restored["restored"] for cut, restored in zip(cuts, returns, strict=True))
+    if scheduled != net and not saved_mask_removals_match(Path(state["checkpoint"]), checkpoint,
+                                                          settings["prunable_weights"], state["live_weights"],
+                                                          state["live_weights"] - net, scheduled):
+        return None
+    updates = RECOVERY_INTERVAL * (1 + max(index for index, value in enumerate(top1) if value < settings["min_top1"]))
+    elapsed = (checkpoint / "meta.json").stat().st_mtime - read(phase / "phase_clock.json")["wall_start"]
+    if not 0 < elapsed < math.inf:
+        return None
+    return {**original, "endpoint": str(checkpoint), "tail_start": step, "tail_end": step + updates,
+            "candidate_seconds": elapsed, "cut_run": run.name}
+
+
+def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, request):
+    if request != long_window_recovery_plan(root, work, state, settings, compute.deadline):
+        raise QualityStop("Saved longer-window recovery no longer matches the original mask")
+    phase = work / "bounded_long_window"
+    clock = phase / "recovery_clock.json"
+    if not clock.is_file():
+        record(clock, {**meter_stamp(compute, compute.checkpoint()), "wall_start": time.time()})
+    started = read(clock)
+
+    def time_left():
+        remaining = compute.checkpoint()
+        available = min(CONTINUOUS_CE_SECONDS - charged_since(compute, started, remaining),
+                        remaining - CHECKPOINT_GRACE_SECONDS)
+        if available <= 20:
+            raise TrialTimeLimit("Saved longer-window recovery reached its time allowance")
+        return available
+
+    recipe = {**allocation_tail_recipe(settings, request, False), "bounded_train_img_size": request["train_img_size"]}
+    recipe.pop("recovery_full_resolution_offset", None)
+    trial = {**read(phase / "arm.json"), "checkpoint": request["endpoint"]}
+    try:
+        arm = continue_saved_split(root, state, recipe, compute, trial, request["tail_end"], request["minimum_net"], time_left)
+        elapsed = (Path(arm["checkpoint"]) / "meta.json").stat().st_mtime - started["wall_start"] + request["candidate_seconds"]
+        rate = arm["net"] * 3600 / elapsed if elapsed > 0 else 0.
+        if not request["minimum_arm_rate"] <= rate < math.inf or not qualify(root, work, state, recipe, compute, arm, time_left):
+            raise QualityStop("Saved longer-window recovery failed the rate or matched holdout gate")
+    except (subprocess.CalledProcessError, RuntimeError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+            raise
+        if (isinstance(exc, RuntimeError) and not isinstance(exc, (TrialTimeLimit, TrainingInputsError, QualityStop))
+                and "safety stop recorded" not in str(exc)):
+            raise
+        record(work / LONG_WINDOW_RECOVERY_RESULT, {"source": state["checkpoint"], "reason": str(exc)})
+        raise QualityStop(str(exc)) from exc
+    tier = {key: arm["bounded_cut"][key] for key in ("sha256", "risk_cap")}
+    return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock,
+                                   {**request, "pool_tier": tier, "control_end": arm["step"]},
+                                   arm, rate, saved_reference=True)
+
+
 def retry_long_window(root, work, state, settings, compute, cycle_clock):
     saved = (work / LONG_WINDOW_RESULT).is_file()
     filename = LONG_WINDOW_ENDPOINT_PLAN if saved else LONG_WINDOW_PLAN
@@ -5336,6 +5422,10 @@ def retry_long_window(root, work, state, settings, compute, cycle_clock):
         return None
     planner = long_window_endpoint_plan if saved else long_window_plan
     request = planner(root, work, state, settings, compute.deadline)
+    recover = saved and request is None and not (work / LONG_WINDOW_RECOVERY_RESULT).is_file()
+    if recover:
+        request = long_window_recovery_plan(root, work, state, settings, compute.deadline)
+        filename, result = LONG_WINDOW_RECOVERY_PLAN, LONG_WINDOW_RECOVERY_RESULT
     if request is None:
         return None
     path = work / filename
@@ -5344,6 +5434,8 @@ def retry_long_window(root, work, state, settings, compute, cycle_clock):
     if not path.is_file():
         record(path, request)
     try:
+        if recover:
+            return run_long_window_recovery(root, work, state, settings, compute, cycle_clock, request)
         return run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, request,
                                        variant="long_window_saved" if saved else "long_window")
     except QualityStop:
@@ -5581,6 +5673,8 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
         policy["post_stop_split"].update(extension_from=extension_from, control_end=arm["step"])
     if request.get("staged_crop"):
         policy["post_stop_split"]["cut_run"] = request["source_run"]
+    elif request.get("cut_run"):
+        policy["post_stop_split"]["cut_run"] = request["cut_run"]
     if request.get("qualified_pair"):
         policy["post_stop_split"]["qualified_pair"] = request["qualified_pair"]
     if saved_reference:

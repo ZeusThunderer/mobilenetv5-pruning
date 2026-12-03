@@ -1017,6 +1017,13 @@ An interrupted training comparison now gives the trainer the existing
 checkpoint grace period and leaves its data workers alive until the trainer
 exits or that grace period expires.
 
+The wider branch delivered all 35 cuts and returns, leaving 3,209,500
+provisional net removals. At its first eligible recovery point it stopped
+with 83.23% top-1 and CE 0.642348. The continuation can reuse a complete
+saved mask after this kind of close absolute miss, using fresh fixed-mask
+training to replace the failed holdout checks. The saved cut dose, rate
+floor and matched holdout criteria remain in force.
+
 The staged return policy now accepts matching history from the longer
 supported schedules. If 25% returns can put a later 15% trial within
 deadline pace, the controller can test 25% at the same cut dose and cadence.

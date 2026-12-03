@@ -1828,6 +1828,44 @@ def test_long_window_saves_completed_mask_when_qualification_runs_out_of_time(po
     assert policy.long_window_endpoint_plan(root, work, state, settings, deadline) is None
 
 
+def test_long_window_reuses_all_cuts_after_a_close_absolute_miss(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    work = root / "cycle_382"
+    phase = work / "bounded_long_window"
+    phase.mkdir(parents=True)
+    state = {"cycle": 381, "checkpoint": "accepted", "step": 1010750, "live_weights": 124674930}
+    dose = {"target": 131000, "budget": .05, "risk_cap": .000032}
+    original = {"dose": dose, "minimum_net": 3145310, "cut_cadence": 35, "minimum_arm_rate": 3.8e6, "defrost_ratio": .30}
+    run = "fast_c382_deadline_bounded_long_window"
+    step = state["step"] + 3250
+    checkpoint = root / run / "ckpt" / f"step_{step:08d}"
+    checkpoint.mkdir(parents=True)
+    meta = checkpoint / "meta.json"
+    meta.touch()
+    arm = {"source": "accepted", "run": run, "checkpoint": None, "step": step, "reason": "integrated_plateau",
+           "cuts": [{"pos_n": 131000}] * 35, "defrosts": [{"restored": 39300}] * 35}
+    policy.record(work / policy.LONG_WINDOW_PLAN, original)
+    policy.record(phase / "arm.json", arm)
+    policy.record(phase / "phase_clock.json", {"wall_start": meta.stat().st_mtime - 2200})
+    policy.record(work / policy.LONG_WINDOW_RESULT, {"source": "accepted", "dose": dose,
+                  "reason": "Longer gradient-window trial failed: full-count recovery or throughput"})
+    monkeypatch.setattr(policy, "long_window_plan", lambda *a: original)
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda *a: checkpoint)
+    total = 295889472
+    monkeypatch.setattr(policy, "compression", lambda *a: total / (state["live_weights"] - 3209500))
+    metrics = {point: {"top1": rate, "loss": .637}
+               for point, rate in ((step - 500, .834), (step - 250, .8338), (step, .8345))}
+    monkeypatch.setattr(policy, "holdout", lambda *a: metrics)
+    settings = {"max_loss": .69, "min_top1": .835, "prunable_weights": total}
+    deadline = time.time() + 36000
+    plan = policy.long_window_recovery_plan(root, work, state, settings, deadline)
+    assert plan["endpoint"] == str(checkpoint) and plan["tail_end"] == step + 750
+    assert plan["candidate_seconds"] == pytest.approx(2200.)
+    arm["defrosts"].pop()
+    policy.record(phase / "arm.json", arm)
+    assert policy.long_window_recovery_plan(root, work, state, settings, deadline) is None
+
+
 def test_staged_crop_reuses_a_verified_opening_after_the_ceiling_arm_stops(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_381"
