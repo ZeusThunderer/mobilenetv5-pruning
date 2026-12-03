@@ -5330,6 +5330,65 @@ def test_fixed_feature_recovery_pairs_the_identical_tail_only_after_absolute_pas
     assert result[1]["cut_cadence"] == 15 and result[1]["fixed_feature_recovery"]["cut_cadence"] == 31
 
 
+def test_passing_wide_rank_checkpoint_can_pair_after_rate_only_miss(policy, tmp_path, monkeypatch):
+    meter = importlib.import_module("pruning_compute")
+    now = time.time()
+    work = tmp_path / "cycle_383"
+    phase = work / "bounded_moving_rank_window"
+    phase.mkdir(parents=True)
+    run = tmp_path / "fast_c383_deadline_bounded_moving_rank_window"
+    run.mkdir()
+    checkpoint = run / "ckpt/step_01016500"
+    dose = {"target": 131000, "budget": .05, "risk_cap": .000032}
+    original = {"source": "parent", "dose": dose, "cut_cadence": 31, "defrost_ratio": .3, "minimum_net": 2785846,
+                "minimum_arm_rate": 5e6, "comparison_seconds": 4700., "calibration_seconds": 137.,
+                "pool_tier": {"sha256": "frozen"}, "averaged_recovery_rank_from_start": True,
+                "averaged_recovery_margin_weight": .15, "averaged_recovery_rank_temperature": .25}
+    policy.record(work / policy.MOVING_RANK_WINDOW_PLAN, original)
+    policy.record(work / policy.MOVING_RANK_WINDOW_RESULT,
+                  {"source": "parent", "dose": dose, "reason": "Rank training during wide cuts failed: full-count recovery or throughput"})
+    policy.record(phase / "rank_clock.json", {"wall_start": now - 2250.})
+    net, live = 2842700, 123325395
+    arm = {"source": "parent", "run": run.name, "checkpoint": str(checkpoint), "step": 1016500, "net": net,
+           "finished_at": now, "bounded_cut": {"sha256": "frozen"},
+           "cuts": [{"pos_n": 131000, "pos_sum": .03, "pos_rms_ceiling": .000028}] * 31, "defrosts": [{"restored": 39300}] * 31}
+    policy.record(phase / "arm.json", arm)
+    policy.record(run / "config.json",
+                  {"train": {"averaged_recovery_rank_from_start": True, "averaged_recovery_margin_weight": .15,
+                             "averaged_recovery_rank_temperature": .25, "recovery_weight_average_every": 250},
+                   "aug": {"train_img_size": 224, "smoothing": 0.},
+                   "optim": {"averaged_recovery_switch_step": 1014750, "averaged_recovery_lr": 1e-5,
+                             "lr": 1.5e-5, "recovery_switch_step": 1014000, "recovery_lr": 7.5e-6}})
+    total = 295889472
+    settings = {"max_loss": .69, "min_top1": .835, "prunable_weights": total}
+    state = {"cycle": 382, "step": 1012750, "checkpoint": "parent", "accepted_at": now - 9000., "live_weights": live,
+             "deadline_policy": {"cut_cadence": 15, "dose": dose}}
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda *a: checkpoint)
+    monkeypatch.setattr(policy, "compression", lambda *a: total / (live - net))
+    monkeypatch.setattr(policy, "acceptable", lambda *a: False)
+    assert policy.saved_moving_rank_plan(tmp_path, work, state, settings, now + 20000, now=now) is None
+    monkeypatch.setattr(policy, "acceptable", lambda *a: True)
+    request = policy.saved_moving_rank_plan(tmp_path, work, state, settings, now + 20000, now=now)
+    assert request["allowance"] == 2313. and request["averaging_start"] == 1014750
+    rows = {step: {"step": step, "top1": .836, "loss": .637} for step in (1016000, 1016250, 1016500)}
+    monkeypatch.setattr(policy, "holdout", lambda *a: rows)
+    monkeypatch.setattr(policy, "same_checkpoint_masks", lambda *a: True)
+    monkeypatch.setattr(policy, "publish", lambda *a: a[-1])
+
+    def control(name, root, source, selection, start, steps, *, lr, before_launch, training_options):
+        assert (source, selection, start, steps, lr) == (Path("parent"), None, 1012750, 3750, 1.5e-5)
+        assert training_options["fixed_recovery_average_start"] == 1014750
+        assert training_options["averaged_recovery_rank_from_start"] and training_options["averaged_recovery_rank_temperature"] == .25
+        return root / name / "ckpt/step_01016500"
+
+    monkeypatch.setattr(policy, "train", control)
+    with meter.ComputeBudget(tmp_path / "meter.json", 25000, deadline=now+20000) as compute:
+        result = policy.qualify_saved_moving_rank(tmp_path, work, state, settings, compute, None, request)
+    assert result["cut_cadence"] == 15 and result["saved_moving_rank"]["cut_cadence"] == 31
+    pair = policy.read(work / f"{run.name}_saved_pair.json")
+    assert pair["passed"] and pair["rate_missed"] and len(pair["window"]) == 3
+
+
 def test_margin_uses_unused_frozen_routine_without_replacing_its_plan(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_383"

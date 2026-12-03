@@ -286,6 +286,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         row_spend_margin_plan,
         row_strength_split_plan,
         row_training_panel_plan,
+        saved_moving_rank_plan,
         saved_split_count_miss,
         score_panel_plan,
         score_pool_plan,
@@ -340,7 +341,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
             if blocked["source"] == cursor["checkpoint"] and reason == expected:
                 settings = json.loads((work / "bounded_settings.json").read_text())
                 settings = cutting_settings_from_fixed_recovery(cursor, settings)
-                if (fixed_feature_tail_plan(root, work, cursor, settings, deadline) is not None
+                if (saved_moving_rank_plan(root, work, cursor, settings, deadline) is not None
+                        or fixed_feature_tail_plan(root, work, cursor, settings, deadline) is not None
                         or partial_defrost_resume_plan(root, work, cursor, settings, deadline) is not None):
                     return True
         if reason == f"Bounded pruning has no qualified branch: {BOUNDED_COMPARISON_TIMEOUT}. See {blocker_path}":

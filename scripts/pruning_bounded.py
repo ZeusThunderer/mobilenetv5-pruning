@@ -251,6 +251,8 @@ MARGIN_WINDOW_PLAN = "bounded_margin_window.json"
 MARGIN_WINDOW_RESULT = "bounded_margin_window_result.json"
 MOVING_RANK_WINDOW_PLAN = "bounded_moving_rank_window.json"
 MOVING_RANK_WINDOW_RESULT = "bounded_moving_rank_window_result.json"
+SAVED_MOVING_RANK_CONTROL = "bounded_saved_moving_rank_control.json"
+SAVED_MOVING_RANK_RESULT = "bounded_saved_moving_rank_result.json"
 FIXED_FEATURE_TAIL_PLAN = "bounded_fixed_feature_tail.json"
 FIXED_FEATURE_TAIL_RESULT = "bounded_fixed_feature_tail_result.json"
 FIXED_FEATURE_TAIL_SECONDS = 3000
@@ -6341,6 +6343,119 @@ def partial_defrost_resume_plan(root, work, state, settings, deadline, *, now=No
     return {**identity, "checkpoint": str(checkpoint), "step": step, "net": net}
 
 
+def saved_moving_rank_plan(root, work, state, settings, deadline, *, now=None):
+    """Keep a fully recovered large mask eligible when only its training rate missed."""
+    now = time.time() if now is None else now
+    phase = work / "bounded_moving_rank_window"
+    paths = (work / MOVING_RANK_WINDOW_PLAN, work / MOVING_RANK_WINDOW_RESULT, phase / "rank_clock.json", phase / "arm.json")
+    if (deadline is None or any((work / name).is_file() for name in ("accepted.json", SAVED_MOVING_RANK_RESULT))
+            or not all(path.is_file() for path in paths)):
+        return None
+    original, failure, clock, arm = (read(path) for path in paths)
+    source, start, step = state["checkpoint"], state["step"], arm["step"]
+    dose, cadence = original["dose"], original["cut_cadence"]
+    run = root / f"fast_c{state['cycle'] + 1:03d}_deadline_{phase.name}"
+    if ((original["source"], failure["source"], failure["dose"], failure["reason"], arm["source"], arm["run"]) != (
+            source, source, dose, "Rank training during wide cuts failed: full-count recovery or throughput", source, run.name)
+            or not arm["checkpoint"] or not original.get("averaged_recovery_rank_from_start")
+            or (work / f"{run.name}_pair.json").is_file()
+            or arm["net"] < original["minimum_net"] or not retains_cut_dose(arm["cuts"], dose["target"], cadence, .98)
+            or len(arm.get("defrosts", [])) != cadence):
+        return None
+    ratio = original["defrost_ratio"]
+    if not all(row["restored"] == round(cut["pos_n"] * ratio) for row, cut in zip(arm["defrosts"], arm["cuts"], strict=True)):
+        return None
+    checkpoint = complete_checkpoint(run, step).resolve()
+    if (str(checkpoint) != arm["checkpoint"] or not acceptable(run, step, settings["max_loss"], settings["min_top1"])
+            or arm["bounded_cut"]["sha256"] != original["pool_tier"]["sha256"]
+            or state["live_weights"] - round(settings["prunable_weights"] / compression(run, step)) != arm["net"]):
+        return None
+    elapsed = arm["finished_at"] - clock["wall_start"] + original.get("calibration_seconds", 0.)
+    if not 0 < elapsed < math.inf or not 0 < arm["net"] * 3600 / elapsed < original["minimum_arm_rate"]:
+        return None
+    allowance = original["comparison_seconds"] - elapsed
+    frozen = work / SAVED_MOVING_RANK_CONTROL
+    if (allowance < 1200 or deadline - now < CHECKPOINT_GRACE_SECONDS + (25 if frozen.is_file() else allowance)):
+        return None
+    cfg = read(run / "config.json")
+    train_cfg, optim = cfg["train"], cfg["optim"]
+    averaging_start = optim.get("averaged_recovery_switch_step")
+    if (not train_cfg.get("averaged_recovery_rank_from_start")
+            or (train_cfg.get("averaged_recovery_margin_weight"), train_cfg.get("averaged_recovery_rank_temperature"),
+                train_cfg.get("recovery_weight_average_every"), cfg["aug"].get("train_img_size"), cfg["aug"]["smoothing"]) != (
+                original["averaged_recovery_margin_weight"], original["averaged_recovery_rank_temperature"], RECOVERY_INTERVAL, 224, 0.)
+            or type(averaging_start) is not int or not start < averaging_start < step
+            or (averaging_start - start) % RECOVERY_INTERVAL):
+        return None
+    return {"source": source, "run": run.name, "checkpoint": str(checkpoint), "step": step, "dose": dose, "cut_cadence": cadence,
+            "candidate_seconds": elapsed, "allowance": allowance, "train_img_size": 224, "averaging_start": averaging_start,
+            "initial_lr": optim["lr"], "switch": [optim["recovery_switch_step"], optim["recovery_lr"]],
+            "averaged_lr": optim["averaged_recovery_lr"], "margin_weight": train_cfg["averaged_recovery_margin_weight"],
+            "rank_temperature": train_cfg["averaged_recovery_rank_temperature"]}
+
+
+def publish_saved_wide(root, work, state, settings, compute, cycle_clock, request, arm, receipt, rate):
+    cycle = state["cycle"] + 1
+    policy = {**state["deadline_policy"], "wins": 0, "comparison_complete": True, "needs_comparison": False,
+              "last_comparison": time.time(),
+              "measured": cut_measurements(arm["cuts"], request["dose"], cadence=request["cut_cadence"]),
+              receipt: {"run": arm["run"], "cut_cadence": request["cut_cadence"], "candidate_rate": rate}}
+    if "last_blocks" in request:
+        policy[receipt]["last_blocks"] = request["last_blocks"]
+    entire_cycle = work / "compute_start.json"
+    return publish(root, work, state, settings, compute, entire_cycle if entire_cycle.exists() else cycle_clock,
+                   recent(root, state["cycle"]), {"cycle": cycle, "wall_start": state["accepted_at"]}, arm, policy)
+
+
+def qualify_saved_moving_rank(root, work, state, settings, compute, cycle_clock, request):
+    frozen = work / SAVED_MOVING_RANK_CONTROL
+    if not frozen.is_file():
+        record(frozen, {**request, "clock": meter_stamp(compute, compute.checkpoint())})
+    plan = read(frozen)
+    if any(plan.get(key) != value for key, value in request.items()):
+        raise ValueError("Saved rank control does not match the passing wide checkpoint")
+
+    def time_left():
+        remaining = compute.checkpoint()
+        available = min(request["allowance"] - charged_since(compute, plan["clock"], remaining),
+                        remaining - CHECKPOINT_GRACE_SECONDS)
+        if available <= 20:
+            raise TrialTimeLimit("Saved wide rank control reached its comparison allowance")
+        return available
+
+    parent, start, end = Path(state["checkpoint"]), state["step"], request["step"]
+    options = {"eval_relative": True, "timeout": time_left, "skip_fixed_mask_collection": True, "label_smoothing": 0.,
+               "train_img_size": request["train_img_size"], "step_lr": tuple(request["switch"]),
+               "recovery_weight_average_every": RECOVERY_INTERVAL, "fixed_recovery_average_start": request["averaging_start"],
+               "averaged_recovery_lr": request["averaged_lr"], "averaged_recovery_margin_weight": request["margin_weight"],
+               "averaged_recovery_rank_temperature": request["rank_temperature"], "averaged_recovery_rank_from_start": True}
+    for key, field in (("bounded_grad_clip", "grad_clip"), ("bounded_drop_rate", "model_drop_rate")):
+        if key in settings:
+            options[field] = settings[key]
+    arm = read(work / "bounded_moving_rank_window/arm.json")
+    try:
+        control = train(f"fast_c{state['cycle'] + 1:03d}_control_saved_moving_rank_{end}", root, parent, None, start, end - start,
+                        lr=request["initial_lr"], before_launch=lambda: check_launch(root, compute, 0), training_options=options)
+        if not same_checkpoint_masks(parent, control):
+            raise QualityStop("Saved rank control changed the parent mask")
+        passed, window = matched_window(holdout(root / request["run"]), holdout(control.parents[1]), end)
+        pair = {"source": str(parent), "checkpoint": arm["checkpoint"], "control": str(control), "passed": passed,
+                "window": window, "rate_missed": True}
+        record(work / f"{request['run']}_saved_pair.json", pair)
+        if not passed:
+            raise QualityStop("Saved wide rank recovery missed matched holdout")
+    except (RuntimeError, subprocess.CalledProcessError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+            raise
+        if (isinstance(exc, RuntimeError) and not isinstance(exc, (TrialTimeLimit, QualityStop, TrainingInputsError))
+                and "safety stop recorded" not in str(exc)):
+            raise
+        record(work / SAVED_MOVING_RANK_RESULT, {"source": state["checkpoint"], "reason": str(exc)})
+        return None
+    rate = arm["net"] * 3600 / request["candidate_seconds"]
+    return publish_saved_wide(root, work, state, settings, compute, cycle_clock, request, arm, "saved_moving_rank", rate)
+
+
 def fixed_feature_tail_plan(root, work, state, settings, deadline, *, now=None):
     """Spend one short partial-backbone trial on a saved, near-passing full wide mask."""
     now = time.time() if now is None else now
@@ -6492,15 +6607,7 @@ def run_fixed_feature_tail(root, work, state, settings, compute, cycle_clock, re
             raise
         record(work / FIXED_FEATURE_TAIL_RESULT, {"source": state["checkpoint"], "reason": str(exc)})
         return None
-    cycle = state["cycle"] + 1
-    prior = state["deadline_policy"]
-    policy = {**prior, "wins": 0, "comparison_complete": True, "needs_comparison": False, "last_comparison": time.time(),
-              "measured": cut_measurements(candidate["cuts"], request["dose"], cadence=request["cut_cadence"]),
-              "fixed_feature_recovery": {"run": candidate["run"], "last_blocks": request["last_blocks"],
-                                         "cut_cadence": request["cut_cadence"], "candidate_rate": rate}}
-    entire_cycle = work / "compute_start.json"
-    return publish(root, work, state, recipe, compute, entire_cycle if entire_cycle.exists() else cycle_clock,
-                   recent(root, state["cycle"]), {"cycle": cycle, "wall_start": state["accepted_at"]}, candidate, policy)
+    return publish_saved_wide(root, work, state, recipe, compute, cycle_clock, request, candidate, "fixed_feature_recovery", rate)
 
 
 def run_long_window_recovery(root, work, state, settings, compute, cycle_clock, request, *, averaging=False,
@@ -7183,6 +7290,11 @@ def run_cycle(root, work, state, settings, compute):
             except QualityStop:
                 if not (work / MOVING_RANK_WINDOW_RESULT).is_file():
                     raise
+    saved_rank = saved_moving_rank_plan(root, work, state, settings, compute.deadline)
+    if saved_rank is not None:
+        matched_rank = qualify_saved_moving_rank(root, work, state, settings, compute, clock, saved_rank)
+        if matched_rank is not None:
+            return matched_rank
     feature_tail = fixed_feature_tail_plan(root, work, state, settings, compute.deadline)
     if feature_tail is not None:
         recovered_tail = run_fixed_feature_tail(root, work, state, settings, compute, clock, feature_tail)

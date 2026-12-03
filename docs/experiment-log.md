@@ -1173,6 +1173,14 @@ controller keeps the qualified routine dose after this comparison. The
 regular 35% return recovery remains available if the comparison fails.
 This continuation has not yet been measured on the GPU.
 
+A wide rank arm that passes absolute quality and realizes its full dose
+can also enter a matched comparison if its only miss was the candidate
+rate. The same-parent control reproduces the ranking objective and both
+learning-rate changes. It uses only the time left in the original
+comparison allowance. A passing pair advances the accepted checkpoint
+while the prior qualified routine stays in place. The measured rate
+remains in the acceptance record.
+
 C383 spent 295.66 seconds in its 30 live pruning hooks, of which
 19.43 seconds went to selection. Successive C380 trials put median
 cut time at 5.52 seconds with a signed limiter and 10.03 seconds
