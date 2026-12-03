@@ -1433,15 +1433,24 @@ def test_saved_allocation_rechecks_a_speed_miss_only_with_the_complete_frozen_en
     assert policy.allocation_endpoint_plan(tmp_path, work, state, settings, time.time() + 36000) is None
 
 
-@pytest.mark.parametrize("smoothed", [False, True])
-def test_saved_allocation_tail_requires_a_close_reproduced_pair_and_same_parent(policy, tmp_path, monkeypatch, smoothed):
+@pytest.mark.parametrize("variant", ["plain", "smoothed", "staged"])
+def test_saved_allocation_tail_requires_a_close_reproduced_pair_and_same_parent(policy, tmp_path, monkeypatch, variant):
+    smoothed, staged = variant == "smoothed", variant == "staged"
     work = tmp_path / "cycle_381"
-    phase = work / ("bounded_smoothed_allocation" if smoothed else "bounded_continuous_ce_allocation_risk")
+    phase = work / {"plain": "bounded_continuous_ce_allocation_risk", "smoothed": "bounded_smoothed_allocation",
+                    "staged": "bounded_training_crop_staged"}[variant]
     phase.mkdir(parents=True)
     dose = {"target": 100, "budget": .03, "risk_cap": .001}
     plan = {"dose": dose, "cut_cadence": 15, "allocation_cuts": 4, "minimum_net": 1029}
     schedule = {"profile": "early", "initial_lr": 1.5e-5, "switch": [1250, 7.5e-6], "label_smoothing": float(smoothed) * .1}
-    if smoothed:
+    if staged:
+        plan.update(recovery_full_resolution_offset=250, train_img_size=160, saved_candidate_rate=2000000.)
+        schedule.update(full_resolution_after=250, train_img_size=160)
+        policy.record(work / policy.TRAINING_CROP_STAGED_ENDPOINT_PLAN, plan)
+        policy.record(work / policy.TRAINING_CROP_STAGED_ENDPOINT_RESULT,
+                      {"source": "parent", "dose": dose, "reason": "Staged training crop endpoint failed: matched holdout"})
+        monkeypatch.setattr(policy, "training_crop_staged_endpoint_plan", lambda *a: plan)
+    elif smoothed:
         plan.update(smoothing=.1, smoothing_switch={"offset": 1000, "value": 0.})
         schedule["label_smoothing_switch"] = {"step": 1000, "value": 0.}
         policy.record(work / policy.SMOOTHED_ALLOCATION_PLAN, plan)
@@ -1473,21 +1482,27 @@ def test_saved_allocation_tail_requires_a_close_reproduced_pair_and_same_parent(
     state = {"checkpoint": "parent", "step": 0, "cycle": 380}
     settings = {"max_loss": .69, "min_top1": .835, "recovery_profile": "early", "training_lr": 1.5e-5, "extension_lr": 7.5e-6}
     deadline = time.time() + 36000
-    options = {"smoothed": True} if smoothed else {}
+    options = {"staged": True} if staged else {"smoothed": True} if smoothed else {}
     qual = policy.allocation_tail_plan(tmp_path, work, state, settings, deadline, **options)
     assert (qual["tail_start"], qual["tail_end"], qual["endpoint"]) == (3250, 3500, checkpoint)
     weekly = importlib.import_module("pruning_week")
     policy.record(work / "bounded_settings.json", settings)
-    reason = "Smoothed allocation trial failed: matched holdout" if smoothed else "Continuous CE trial failed: matched holdout"
-    output = policy.SMOOTHED_ALLOCATION_TAIL_PLAN if smoothed else policy.ALLOCATION_TAIL_PLAN
+    reason = {"plain": "Continuous CE trial failed: matched holdout", "smoothed": "Smoothed allocation trial failed: matched holdout",
+              "staged": "Staged training crop endpoint failed: matched holdout"}[variant]
+    output = {"plain": policy.ALLOCATION_TAIL_PLAN, "smoothed": policy.SMOOTHED_ALLOCATION_TAIL_PLAN,
+              "staged": policy.TRAINING_CROP_STAGED_TAIL_PLAN}[variant]
     assert weekly.request_post_stop_split(tmp_path, settings, state, reason, deadline)
     assert policy.read(work / output) == qual
+    if staged:
+        window[-1].update(ce_gap=.006, passed=False)
+        policy.record(work / "cut_pair.json", pair)
+        assert policy.allocation_tail_plan(tmp_path, work, state, settings, deadline, **options)["tail_end"] == 4000
     policy.record(work / "cut_pair.json", {**pair, "control_schedule": {**schedule, "label_smoothing": .2}})
     assert policy.allocation_tail_plan(tmp_path, work, state, settings, deadline, **options) is None
     window[0]["ce_gap"] = .008
     policy.record(work / "cut_pair.json", pair)
     assert policy.allocation_tail_plan(tmp_path, work, state, settings, deadline, **options) is None
-    if not smoothed:
+    if variant == "plain":
         energy = {"dose": {**dose, "risk_cap": .00125}, "cut_cadence": 15, "defrost_ratio": .3,
                   "pool_tier": {"sha256": "full energy arm"}}
         energy_reason = "Smoothed energy trial failed: matched holdout"

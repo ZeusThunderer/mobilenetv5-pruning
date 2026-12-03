@@ -216,9 +216,12 @@ TRAINING_CROP_STAGED_PLAN = "bounded_training_crop_staged.json"
 TRAINING_CROP_STAGED_RESULT = "bounded_training_crop_staged_result.json"
 TRAINING_CROP_STAGED_ENDPOINT_PLAN = "bounded_training_crop_staged_endpoint.json"
 TRAINING_CROP_STAGED_ENDPOINT_RESULT = "bounded_training_crop_staged_endpoint_result.json"
+TRAINING_CROP_STAGED_TAIL_PLAN = "bounded_training_crop_staged_tail.json"
+TRAINING_CROP_STAGED_TAIL_RESULT = "bounded_training_crop_staged_tail_result.json"
 TRAINING_CROP_CARRY_COUNT_MISS = "Training crop carry trial failed: Bounded cut cannot reach its frozen net minimum"
 TRAINING_CROP_COUNT_MISS = "Static training crop trial failed: Bounded cut cannot reach its frozen net minimum"
 TRAINING_CROP_STAGED_RECOVERY_MISS = "Staged training crop trial failed: full-count recovery or throughput"
+TRAINING_CROP_STAGED_PAIRED_MISS = "Staged training crop endpoint failed: matched holdout"
 TRAINING_CROP_CEILING_MISSES = frozenset(f"Training crop ceiling trial failed: {reason}" for reason in (
     "Bounded cut cannot reach its frozen net minimum", "full-count recovery or throughput", "matched holdout",
 ))
@@ -768,8 +771,11 @@ def longer_matched_cadence(root, state, required, *, remaining_seconds=0.):
         return None
     previous_path = root / f"cycle_{cycle-1:03d}/accepted.json"
     pair_path = root / f"cycle_{cycle:03d}/{run}_pair.json"
-    metrics = root / run / "metrics.jsonl"
-    if not all(path.is_file() for path in (previous_path, pair_path, metrics)):
+    cut_run = split.get("cut_run", run)
+    if not cut_run.startswith(f"fast_c{cycle:03d}_deadline_") or Path(cut_run).name != cut_run:
+        return None
+    metrics = root / cut_run / "metrics.jsonl"
+    if not all(path.is_file() for path in (previous_path, pair_path, metrics, root / run / "metrics.jsonl")):
         return None
     previous, pair = read(previous_path), read(pair_path)
     anchor = previous["step"]
@@ -803,7 +809,7 @@ def longer_matched_cadence(root, state, required, *, remaining_seconds=0.):
             or cuts[0]["pos_n"] != target or min(row["pos_n"] for row in cuts) != measured.get("min_count")
             or any(not 0 < row.get("sec", 0.) < math.inf for row in cuts[1:])):
         return None
-    holdouts = {row["step"]: row for row in events if row["kind"] == "holdout"}
+    holdouts = holdout(root / run)
     if not recovery_window_passes(holdouts, end, .685, .835 if compact else .836):
         return None
     intervals = [holdouts[b]["t"] - holdouts[a]["t"] for a, b in pairwise(steps)]
@@ -4537,16 +4543,19 @@ def allocation_endpoint_plan(root, work, state, settings, deadline):
     return {**prior, "saved_endpoint": arm["checkpoint"], "saved_candidate_rate": rate}
 
 
-def allocation_tail_recipe(settings, prior, smoothed):
+def allocation_tail_recipe(settings, prior, smoothed, *, staged=False):
     recipe = {**settings, "bounded_label_smoothing": prior["smoothing"] if smoothed else 0.}
     if smoothed:
         recipe["recovery_smoothing_switch"] = prior["smoothing_switch"]
     else:
         recipe.pop("recovery_smoothing_switch", None)
+    if staged:
+        recipe.update(bounded_train_img_size=prior["train_img_size"],
+                      recovery_full_resolution_offset=prior["recovery_full_resolution_offset"])
     return recipe
 
 
-def allocation_tail_plan(root, work, state, settings, deadline, *, smoothed=False, after_energy=False):
+def allocation_tail_plan(root, work, state, settings, deadline, *, smoothed=False, after_energy=False, staged=False):
     """Use one fixed-mask continuation for a close paired miss on a completed allocation arm."""
     allowance = SAVED_PLAIN_TAIL_SECONDS if after_energy else SPLIT_EXTENSION_SECONDS
     if deadline is None or deadline - time.time() <= allowance + CHECKPOINT_GRACE_SECONDS:
@@ -4566,7 +4575,10 @@ def allocation_tail_plan(root, work, state, settings, deadline, *, smoothed=Fals
                 "integrated_safety_stop", "integrated_plateau", "integrated_trend_stop", "integrated_ceiling",
             } or not verified_smoothed_dose(state, energy, stopped, "bounded_smoothed_energy")):
                 return None
-    if smoothed:
+    if staged:
+        result, frozen = work / TRAINING_CROP_STAGED_ENDPOINT_RESULT, work / TRAINING_CROP_STAGED_ENDPOINT_PLAN
+        directory, reason = work / "bounded_training_crop_staged", TRAINING_CROP_STAGED_PAIRED_MISS
+    elif smoothed:
         result, frozen = work / SMOOTHED_ALLOCATION_RESULT, work / SMOOTHED_ALLOCATION_PLAN
         directory, reason = work / "bounded_smoothed_allocation", "Smoothed allocation trial failed: matched holdout"
     else:
@@ -4579,13 +4591,17 @@ def allocation_tail_plan(root, work, state, settings, deadline, *, smoothed=Fals
     failure, prior = read(result), read(frozen)
     if (failure["reason"], failure["source"], failure["dose"]) != (reason, state["checkpoint"], prior["dose"]):
         return None
-    expected = (smoothed_allocation_plan(root, work, state, settings, deadline) if smoothed else
-                allocation_risk_plan(root, work, state, settings, deadline, observed_cuts=prior["allocation_cuts"]))
+    if staged:
+        expected = training_crop_staged_endpoint_plan(root, work, state, settings, deadline)
+    elif smoothed:
+        expected = smoothed_allocation_plan(root, work, state, settings, deadline)
+    else:
+        expected = allocation_risk_plan(root, work, state, settings, deadline, observed_cuts=prior["allocation_cuts"])
     if prior != expected:
         return None
     arm, phase = read(directory / "arm.json"), read(directory / "phase_clock.json")
     pair = read(work / f"{arm['run']}_pair.json")
-    recipe = allocation_tail_recipe(settings, prior, smoothed)
+    recipe = allocation_tail_recipe(settings, prior, smoothed, staged=staged)
     schedule, _ = control_schedule(recipe, state["step"])
     if ((pair["source"], pair["checkpoint"], pair["passed"], pair.get("control_schedule"))
             != (state["checkpoint"], arm["checkpoint"], False, schedule["control_schedule"])
@@ -4603,7 +4619,9 @@ def allocation_tail_plan(root, work, state, settings, deadline, *, smoothed=Fals
     gaps = [row["ce_gap"] for row in window]
     if any(not math.isfinite(row["ce_gap"]) or not math.isfinite(row["top1_gap"]) or row["top1_gap"] < -.005 for row in window):
         return None
-    if after_energy:
+    if staged:
+        close = max(gaps) <= .0065 and any(row["passed"] for row in window)
+    elif after_energy:
         close = max(gaps) <= .010 and gaps[-1] <= min(.00675, .80 * min(gaps[:-1]))
     else:
         close = max(gaps) <= .0075 and (window[-1]["passed"] or all(right < left for left, right in pairwise(gaps)))
@@ -4614,7 +4632,8 @@ def allocation_tail_plan(root, work, state, settings, deadline, *, smoothed=Fals
     elapsed = arm["finished_at"] - phase["wall_start"] + prior.get("calibration_seconds", 0.)
     if estimate is None or 2 * estimate > allowance or not 0 < elapsed < math.inf:
         return None
-    variant = {"smoothed": True} if smoothed else {"after_energy": True} if after_energy else {}
+    variant = ({"staged_crop": True} if staged else {"smoothed": True} if smoothed else
+               {"after_energy": True} if after_energy else {})
     return {**prior, **variant,
             "tail_start": start, "tail_end": start + updates, "endpoint": arm["checkpoint"],
             "source_run": arm["run"], "control_endpoint": pair["controls"][-1]["checkpoint"], "candidate_seconds": elapsed}
@@ -4623,13 +4642,17 @@ def allocation_tail_plan(root, work, state, settings, deadline, *, smoothed=Fals
 def run_allocation_tail(root, work, state, settings, compute, cycle_clock, request):
     smoothed = request.get("smoothed", False)
     after_energy = request.get("after_energy", False)
-    result_name = SMOOTHED_ALLOCATION_TAIL_RESULT if smoothed else LATE_PLAIN_TAIL_RESULT if after_energy else ALLOCATION_TAIL_RESULT
+    staged = request.get("staged_crop", False)
+    result_name = (TRAINING_CROP_STAGED_TAIL_RESULT if staged else SMOOTHED_ALLOCATION_TAIL_RESULT if smoothed else
+                   LATE_PLAIN_TAIL_RESULT if after_energy else ALLOCATION_TAIL_RESULT)
     result = work / result_name
     if result.is_file():
         raise QualityStop(read(result)["reason"])
-    if request != allocation_tail_plan(root, work, state, settings, compute.deadline, smoothed=smoothed, after_energy=after_energy):
+    if request != allocation_tail_plan(root, work, state, settings, compute.deadline, smoothed=smoothed, after_energy=after_energy,
+                                       staged=staged):
         raise QualityStop("Saved allocation tail no longer matches its frozen paired comparison")
-    name = "bounded_smoothed_allocation" if smoothed else "bounded_continuous_ce_allocation_risk"
+    name = ("bounded_training_crop_staged" if staged else "bounded_smoothed_allocation" if smoothed else
+            "bounded_continuous_ce_allocation_risk")
     clock = work / f"{result.name.removesuffix('_result.json')}_clock.json"
     if not clock.is_file():
         record(clock, {**meter_stamp(compute, compute.checkpoint()), "wall_start": time.time()})
@@ -4644,7 +4667,7 @@ def run_allocation_tail(root, work, state, settings, compute, cycle_clock, reque
         return available
 
     trial = read(work / name / "arm.json")
-    recipe = allocation_tail_recipe(settings, request, smoothed)
+    recipe = allocation_tail_recipe(settings, request, smoothed, staged=staged)
     try:
         arm = continue_saved_split(root, state, recipe, compute, trial, request["tail_end"], request["minimum_net"], time_left)
         elapsed = Path(arm["checkpoint"], "meta.json").stat().st_mtime - started["wall_start"] + request["candidate_seconds"]
@@ -4662,6 +4685,8 @@ def run_allocation_tail(root, work, state, settings, compute, cycle_clock, reque
         record(result, {"source": state["checkpoint"], "reason": message})
         raise QualityStop(message) from exc
     rate = arm["net"] * 3600 / elapsed
+    if staged:
+        request = {**request, "pool_tier": {key: arm["bounded_cut"][key] for key in ("sha256", "risk_cap")}}
     return publish_post_stop_split(root, work, state, recipe, compute, cycle_clock,
                                    {**request, "control_end": arm["step"]}, arm, rate,
                                    extension_from=request["tail_start"], saved_reference=True)
@@ -5254,6 +5279,8 @@ def publish_post_stop_split(root, work, state, settings, compute, cycle_clock, r
         policy["post_stop_split"]["accepted_after_count_miss"] = True
     if extension_from is not None:
         policy["post_stop_split"].update(extension_from=extension_from, control_end=arm["step"])
+        if request.get("staged_crop"):
+            policy["post_stop_split"]["cut_run"] = request["source_run"]
     if saved_reference:
         policy["post_stop_split"]["saved_reference"] = True
     if "post_stop_recovery_smoothing" in settings:
@@ -5506,6 +5533,9 @@ def run_cycle(root, work, state, settings, compute):
     clock = work / "bounded_clock.json"
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
+    staged_tail = work / TRAINING_CROP_STAGED_TAIL_PLAN
+    if staged_tail.is_file():
+        return run_allocation_tail(root, work, state, settings, compute, clock, read(staged_tail))
     for filename, variant in ((TRAINING_CROP_STAGED_ENDPOINT_PLAN, "crop_staged_saved"),
                               (TRAINING_CROP_STAGED_PLAN, "crop_staged"), (TRAINING_CROP_CEILING_PLAN, "crop_ceiling"),
                               (TRAINING_CROP_CARRY_PLAN, "crop_carry"),

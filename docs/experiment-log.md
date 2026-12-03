@@ -961,6 +961,12 @@ paired comparison of that same checkpoint. Its calibration and training time
 still count toward the comparison allowance. The controller must pass the
 same matched holdout checks before accepting it.
 
+A staged pair with a passing check and no CE gap above 0.0065 can receive
+one continuation of both saved checkpoints. The continuation preserves the
+masks, uses the same absolute and matched holdout limits, and extends the
+rolling window until the failed checks expire. Any accepted extension keeps
+the original cut log for sizing the next cycle.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

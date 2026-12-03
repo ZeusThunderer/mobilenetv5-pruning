@@ -189,9 +189,12 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         TRAINING_CROP_RETRY_RESULT,
         TRAINING_CROP_STAGED_ENDPOINT_PLAN,
         TRAINING_CROP_STAGED_ENDPOINT_RESULT,
+        TRAINING_CROP_STAGED_PAIRED_MISS,
         TRAINING_CROP_STAGED_PLAN,
         TRAINING_CROP_STAGED_RECOVERY_MISS,
         TRAINING_CROP_STAGED_RESULT,
+        TRAINING_CROP_STAGED_TAIL_PLAN,
+        TRAINING_CROP_STAGED_TAIL_RESULT,
         TRIMMED_CE_SPLIT_PLAN,
         TRIMMED_EARLY_HEAD_PLAN,
         TRIMMED_HEAD_PLAN,
@@ -256,6 +259,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         cycle = cursor["cycle"] + 1
         work = root / f"cycle_{cycle:03d}"
         for blockers, filename, result, planner in (
+            ({TRAINING_CROP_STAGED_PAIRED_MISS}, TRAINING_CROP_STAGED_TAIL_PLAN, TRAINING_CROP_STAGED_TAIL_RESULT,
+             lambda *args: allocation_tail_plan(*args, staged=True)),
             ({TRAINING_CROP_STAGED_RECOVERY_MISS}, TRAINING_CROP_STAGED_ENDPOINT_PLAN, TRAINING_CROP_STAGED_ENDPOINT_RESULT,
              training_crop_staged_endpoint_plan),
             (TRAINING_CROP_CEILING_MISSES, TRAINING_CROP_STAGED_PLAN, TRAINING_CROP_STAGED_RESULT, training_crop_staged_plan),
