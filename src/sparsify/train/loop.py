@@ -109,11 +109,36 @@ def feature_tail_modules(model, last_blocks):
     return suffix, aggregation, head
 
 
-def freeze_backbone_prefix(model, last_blocks):
-    """Train the multiscale aggregation, classifier and a suffix of the final stage."""
-    trainable = {id(parameter) for module in feature_tail_modules(model, last_blocks) for parameter in module.parameters()}
+def named_backbone_modules(model, coordinates):
+    stages = getattr(model, "blocks", None)
+    aggregation, head = getattr(model, "msfa", None), getattr(model, "classifier", None)
+    if (not isinstance(stages, torch.nn.Sequential) or not len(stages)
+            or not all(isinstance(module, torch.nn.Module) for module in (aggregation, head))):
+        raise ValueError("Named backbone recovery requires staged blocks, multiscale aggregation and a classifier")
+    if type(coordinates) is not list:
+        raise ValueError("Named backbone recovery requires a list of [stage, block] pairs")
+    blocks = {}
+    for pair in coordinates:
+        if type(pair) is not list or len(pair) != 2 or any(type(index) is not int or index < 0 for index in pair):
+            raise ValueError("Named backbone recovery coordinates must be nonnegative integer pairs")
+        stage, block = pair
+        if (stage >= len(stages) or not isinstance(stages[stage], torch.nn.Sequential) or block >= len(stages[stage])):
+            raise ValueError("Named backbone recovery coordinate lies outside the model")
+        if (stage, block) in blocks:
+            raise ValueError("Named backbone recovery coordinates must be unique")
+        blocks[stage, block] = stages[stage][block]
+    return (*blocks.values(), aggregation, head)
+
+
+def _set_trainable_modules(model, modules):
+    trainable = {id(parameter) for module in modules for parameter in module.parameters()}
     for parameter in model.parameters():
         parameter.requires_grad_(id(parameter) in trainable)
+
+
+def freeze_backbone_prefix(model, last_blocks):
+    """Train the multiscale aggregation, classifier and a suffix of the final stage."""
+    _set_trainable_modules(model, feature_tail_modules(model, last_blocks))
     # Frozen layers need no saved activations. The trainable late blocks run at
     # low spatial resolution and can keep their activations instead of recomputing them.
     model.set_grad_checkpointing(False)
@@ -163,6 +188,12 @@ def configure_training(state):
                 or getattr(state, "training_forward", None) is not None):
             raise ValueError("Late feature recovery requires an exclusive fixed-mask averaging anchor")
         feature_tail_modules(state.model, feature_tail)
+    backbone_blocks = getattr(train_cfg, "averaged_fixed_backbone_blocks", None)
+    if backbone_blocks is not None:
+        if (getattr(train_cfg, "fixed_recovery_average_start", None) is None or feature_tail is not None
+                or getattr(state, "training_forward", None) is not None):
+            raise ValueError("Named backbone recovery requires an exclusive explicit fixed-mask averaging anchor")
+        named_backbone_modules(state.model, backbone_blocks)
     margin_weight = getattr(train_cfg, "averaged_recovery_margin_weight", None)
     rank_temperature = getattr(train_cfg, "averaged_recovery_rank_temperature", None)
     rank_from_start = getattr(train_cfg, "averaged_recovery_rank_from_start", False)
@@ -255,6 +286,7 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
     if getattr(cfg.train, "averaged_recovery_rank_from_start", False):
         margin_start = 0
     feature_tail = getattr(cfg.train, "averaged_fixed_tail_blocks", None)
+    backbone_blocks = getattr(cfg.train, "averaged_fixed_backbone_blocks", None)
 
     old = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
 
@@ -297,14 +329,20 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                     if logger is not None:
                         logger.log(state.step, "classifier_recovery", configured_step=classifier_step)
                     classifier_step = None
-                if feature_tail is not None and state.step >= average.activation_step:
-                    freeze_backbone_prefix(state.model, feature_tail)
+                if (feature_tail is not None or backbone_blocks is not None) and state.step >= average.activation_step:
+                    if backbone_blocks is None:
+                        freeze_backbone_prefix(state.model, feature_tail)
+                        scope = {"last_blocks": feature_tail}
+                    else:
+                        _set_trainable_modules(state.model, named_backbone_modules(state.model, backbone_blocks))
+                        scope = {"backbone_blocks": backbone_blocks, "trainable_parameters": sum(
+                            parameter.numel() for parameter in state.model.parameters() if parameter.requires_grad
+                        )}
                     if getattr(cfg.model, "compile", False):
                         state.fwd = compile_forward(state.model, cfg)
                     if logger is not None:
-                        logger.log(state.step, "fixed_feature_recovery", configured_step=average.activation_step,
-                                   last_blocks=feature_tail)
-                    feature_tail = None
+                        logger.log(state.step, "fixed_feature_recovery", configured_step=average.activation_step, **scope)
+                    feature_tail = backbone_blocks = None
                 if smoothing_switch is not None and state.step >= smoothing_switch[0]:
                     switch_step, smoothing = smoothing_switch
                     mixup = getattr(state.gpu_train, "mix", None)

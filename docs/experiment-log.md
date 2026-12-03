@@ -113,6 +113,18 @@ stops before editing if either screen fails or the full-count activation
 penalty exceeds the existing bound. The frozen opening, signed score floor,
 Adam risk limit, and absolute and paired quality gates govern the new trial.
 
+An audit of the earlier C383 absolute-pass checkpoint found that the last
+two backbone blocks, MSFA and classifier covered only 99,552 of the
+2,639,650 newly halted positions. Stage 2 block 17 lost 22,060 of its
+322,801 previously unhalted weights, 6.81%. That is within 0.05 percentage
+points of the largest relative loss, and starting backward there skips 11
+blocks. Stage 3 block 4 lost 69,114 positions, the largest absolute count.
+If the staged comparisons miss, one continuation can train those two
+blocks, MSFA, and the classifier for 750 updates from the exact earlier
+candidate and control checkpoints. Both branches use the same selected
+blocks, averaging schedule, and CE and top-1 gates. Its GPU time and
+quality remain unmeasured.
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero

@@ -285,6 +285,8 @@ INTEGRATED_FEATURE_EXTENSION_RESULT = "bounded_integrated_feature_extension_resu
 WIDER_FEATURE_TAIL_PLAN = "bounded_wider_feature_tail.json"
 WIDER_FEATURE_TAIL_RESULT = "bounded_wider_feature_tail_result.json"
 WIDER_FEATURE_TAIL_SECONDS = 2100
+TARGETED_FEATURE_TAIL_PLAN = "bounded_targeted_feature_tail.json"
+TARGETED_FEATURE_TAIL_RESULT = "bounded_targeted_feature_tail_result.json"
 SIGNED_MASK_REPAIR_PLAN = "bounded_signed_mask_repair.json"
 SIGNED_MASK_REPAIR_RESULT = "bounded_signed_mask_repair_result.json"
 SCALED_MASK_REPAIR_PLAN = "bounded_scaled_mask_repair.json"
@@ -2215,12 +2217,13 @@ def qualify(root, work, state, settings, compute, arm, time_left, *, existing_on
     return passed
 
 
-def observed_feature_recovery(run, stage, blocks, steps):
+def observed_feature_recovery(run, stage, blocks, steps, *, backbone_blocks=None):
     rows = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes())]
     transitions = [row for row in rows if row["kind"] == "fixed_feature_recovery"]
     averaged = {row["step"] for row in rows if row["kind"] == "recovery_weight_average"}
+    scope_key, scope = ("last_blocks", blocks) if backbone_blocks is None else ("backbone_blocks", backbone_blocks)
     return (bool(transitions) and transitions[0]["step"] == stage
-            and all(row["configured_step"] == stage and row["last_blocks"] == blocks for row in transitions)
+            and all(row["configured_step"] == stage and row.get(scope_key) == scope for row in transitions)
             and set(steps) <= averaged)
 
 
@@ -2563,7 +2566,7 @@ def continue_saved_split(root, state, recipe, compute, trial, end, minimum_net, 
             options[option] = recipe[key]
     if "fixed_recovery_average_start" in recipe:
         for key in ("fixed_recovery_average_start", "averaged_recovery_margin_weight", "averaged_recovery_rank_temperature",
-                    "averaged_recovery_rank_from_start", "averaged_fixed_tail_blocks"):
+                    "averaged_recovery_rank_from_start", "averaged_fixed_tail_blocks", "averaged_fixed_backbone_blocks"):
             if key in recipe:
                 options[key] = recipe[key]
     cp = train(f"{trial['run']}_tail_{end}", root, source, None, start, end - start, lr=lr,
@@ -6646,6 +6649,8 @@ def publish_saved_wide(root, work, state, settings, compute, cycle_clock, reques
               receipt: {"run": arm["run"], "cut_cadence": request["cut_cadence"], "candidate_rate": rate}}
     if "last_blocks" in request:
         policy[receipt]["last_blocks"] = request["last_blocks"]
+    if "backbone_blocks" in request:
+        policy[receipt]["backbone_blocks"] = request["backbone_blocks"]
     if "returned" in request:
         policy[receipt]["returned"] = request["returned"]
     if "anchor_checkpoint" in request:
@@ -7495,12 +7500,12 @@ def run_integrated_feature_extension(root, work, state, settings, compute, cycle
                               "integrated_feature_extension", candidate["net"] * 3600 / elapsed)
 
 
-def wider_feature_tail_plan(root, work, state, settings, deadline, *, now=None):
+def wider_feature_tail_plan(root, work, state, settings, deadline, *, now=None, allow_completed=False):
     """Use both complete saved branches when the fast two-block tail leaves a matched quality gap."""
     now = time.time() if now is None else now
     path = work / WIDER_FEATURE_TAIL_PLAN
     if (deadline is None or deadline - now < CHECKPOINT_GRACE_SECONDS + (25 if path.is_file() else WIDER_FEATURE_TAIL_SECONDS)
-            or any((work / name).is_file() for name in ("accepted.json", WIDER_FEATURE_TAIL_RESULT))):
+            or (work / "accepted.json").is_file() or ((not allow_completed) and (work / WIDER_FEATURE_TAIL_RESULT).is_file())):
         return None
     extension, failure = (work / name for name in (INTEGRATED_FEATURE_EXTENSION, INTEGRATED_FEATURE_EXTENSION_RESULT))
     if not extension.is_file() or not failure.is_file():
@@ -7534,8 +7539,31 @@ def wider_feature_tail_plan(root, work, state, settings, deadline, *, now=None):
             "candidate_seconds": (candidate / "meta.json").stat().st_mtime - trial["wall_start"] + trial["candidate_seconds"]}
 
 
+def targeted_feature_tail_plan(root, work, state, settings, deadline, *, now=None):
+    """Use the measured concentrated mask changes in the saved C383 pair."""
+    now = time.time() if now is None else now
+    path = work / TARGETED_FEATURE_TAIL_PLAN
+    wide_result, stage_result = (work / name for name in (WIDER_FEATURE_TAIL_RESULT, ATTENUATED_FEATURE_RESULT))
+    if (state["cycle"] != 382 or deadline is None
+            or deadline - now < CHECKPOINT_GRACE_SECONDS + (25 if path.is_file() else WIDER_FEATURE_TAIL_SECONDS)
+            or (work / TARGETED_FEATURE_TAIL_RESULT).is_file() or not all(item.is_file() for item in (wide_result, stage_result))):
+        return None
+    failed_wider, failed_staged = read(wide_result), read(stage_result)
+    if (failed_wider != {"source": state["checkpoint"], "reason": "Saved split continuation failed the absolute holdout gate"}
+            or failed_staged.get("source") != state["checkpoint"]):
+        return None
+    prior = wider_feature_tail_plan(root, work, state, settings, deadline, now=now, allow_completed=True)
+    if prior is None or prior["step"] != 1016750:
+        return None
+    # Stage 2 block 17 is within 0.05 percentage points of the worst relative
+    # loss and saves backward through 11 blocks. Stage 3 block 4 lost the most weights.
+    return {key: value for key, value in prior.items() if key != "last_blocks"} | {"backbone_blocks": [[2, 17], [3, 4]]}
+
+
 def run_wider_feature_tail(root, work, state, settings, compute, cycle_clock, request):
-    path = work / WIDER_FEATURE_TAIL_PLAN
+    backbone_blocks = request.get("backbone_blocks")
+    targeted = backbone_blocks is not None
+    path = work / (TARGETED_FEATURE_TAIL_PLAN if targeted else WIDER_FEATURE_TAIL_PLAN)
     if not path.is_file():
         record(path, {**request, "clock": meter_stamp(compute, compute.checkpoint()), "wall_start": time.time()})
     frozen = read(path)
@@ -7551,10 +7579,14 @@ def run_wider_feature_tail(root, work, state, settings, compute, cycle_clock, re
         return available
 
     step, end = request["step"], request["end"]
+    scope = ({"averaged_fixed_backbone_blocks": backbone_blocks} if targeted
+             else {"averaged_fixed_tail_blocks": request["last_blocks"]})
+    suffix = "_selected_backbone" if targeted else ""
     recipe = {**settings, "bounded_train_img_size": 224, "bounded_label_smoothing": 0., "bounded_drop_rate": request["drop_rate"],
               "fixed_tail_lr": request["learning_rate"], "skip_fixed_mask_collection": True,
-              "averaged_fixed_tail_blocks": request["last_blocks"], "recovery_weight_average_every": RECOVERY_INTERVAL,
-              "fixed_recovery_average_start": step}
+              "recovery_weight_average_every": RECOVERY_INTERVAL, "fixed_recovery_average_start": step, **scope}
+    if targeted:
+        recipe.pop("averaged_fixed_tail_blocks", None)
     for key in ("recovery_full_resolution_offset", "recovery_smoothing_switch", "bounded_grad_clip"):
         recipe.pop(key, None)
     if request["grad_clip"] is not None:
@@ -7563,20 +7595,23 @@ def run_wider_feature_tail(root, work, state, settings, compute, cycle_clock, re
     candidate, control = (Path(request[key]) for key in ("candidate", "control"))
     try:
         chosen = continue_saved_split(root, state, recipe, compute,
-                                     {**original, "checkpoint": str(candidate), "step": step, "run": candidate.parents[1].name},
+                                     {**original, "checkpoint": str(candidate), "step": step,
+                                      "run": candidate.parents[1].name + suffix},
                                      end, request["minimum_net"], time_left)
         candidate_seconds = (Path(chosen["checkpoint"]) / "meta.json").stat().st_mtime - frozen["wall_start"] + request["candidate_seconds"]
         options = {"eval_relative": True, "skip_fixed_mask_collection": True, "label_smoothing": 0., "train_img_size": 224,
                    "model_drop_rate": request["drop_rate"], "recovery_weight_average_every": RECOVERY_INTERVAL,
-                   "fixed_recovery_average_start": step, "averaged_fixed_tail_blocks": request["last_blocks"], "timeout": time_left}
+                   "fixed_recovery_average_start": step, "timeout": time_left, **scope}
         if request["grad_clip"] is not None:
             options["grad_clip"] = request["grad_clip"]
-        reference = train(f"{control.parents[1].name}_tail_{end}", root, control, None, step, end - step, lr=request["learning_rate"],
+        reference = train(f"{control.parents[1].name}{suffix}_tail_{end}", root, control, None, step, end - step, lr=request["learning_rate"],
                           before_launch=lambda: check_launch(root, compute, 0), training_options=options)
         chosen_run, reference_run = Path(chosen["checkpoint"]).parents[1], reference.parents[1]
         steps = list(range(end - 2 * RECOVERY_INTERVAL, end + 1, RECOVERY_INTERVAL))
         if (not same_checkpoint_masks(control, reference)
-                or not all(observed_feature_recovery(run, step, request["last_blocks"], steps) for run in (chosen_run, reference_run))):
+                or not all(observed_feature_recovery(run, step, request.get("last_blocks"), steps,
+                                                    **({"backbone_blocks": backbone_blocks} if targeted else {}))
+                           for run in (chosen_run, reference_run))):
             raise QualityStop("Wider feature recovery changed its control mask or matched scope")
         passed, window = matched_window(holdout(chosen_run), holdout(reference_run), end)
         record(work / f"{chosen['run']}_pair.json", {"source": state["checkpoint"], "checkpoint": chosen["checkpoint"],
@@ -7589,10 +7624,11 @@ def run_wider_feature_tail(root, work, state, settings, compute, cycle_clock, re
         if (isinstance(exc, RuntimeError) and not isinstance(exc, (TrialTimeLimit, QualityStop, TrainingInputsError))
                 and "safety stop recorded" not in str(exc)):
             raise
-        record(work / WIDER_FEATURE_TAIL_RESULT, {"source": state["checkpoint"], "reason": str(exc)})
+        result = TARGETED_FEATURE_TAIL_RESULT if targeted else WIDER_FEATURE_TAIL_RESULT
+        record(work / result, {"source": state["checkpoint"], "reason": str(exc)})
         return None
     return publish_saved_wide(root, work, state, recipe, compute, cycle_clock, request, chosen,
-                              "wider_feature_tail", chosen["net"] * 3600 / candidate_seconds)
+                              "targeted_feature_tail" if targeted else "wider_feature_tail", chosen["net"] * 3600 / candidate_seconds)
 
 
 def signed_mask_repair_plan(root, work, state, settings, deadline, *, now=None):
@@ -8401,6 +8437,11 @@ def run_cycle(root, work, state, settings, compute):
     wider_tail = wider_feature_tail_plan(root, work, state, settings, compute.deadline)
     if wider_tail is not None:
         recovered_tail = run_wider_feature_tail(root, work, state, settings, compute, clock, wider_tail)
+        if recovered_tail is not None:
+            return recovered_tail
+    targeted_tail = targeted_feature_tail_plan(root, work, state, settings, compute.deadline)
+    if targeted_tail is not None:
+        recovered_tail = run_wider_feature_tail(root, work, state, settings, compute, clock, targeted_tail)
         if recovered_tail is not None:
             return recovered_tail
     capacity = integrated_feature_capacity_plan(root, work, state, settings, compute.deadline)

@@ -5754,7 +5754,8 @@ def test_saved_integrated_mask_uses_one_more_check_and_matches_the_original_cont
 
 
 @pytest.mark.parametrize("passed", [False, True])
-def test_wider_tail_preserves_the_saved_pair_and_requires_a_new_match(policy, tmp_path, monkeypatch, passed):
+@pytest.mark.parametrize("targeted", [False, True])
+def test_wider_tail_preserves_the_saved_pair_and_requires_a_new_match(policy, tmp_path, monkeypatch, passed, targeted):
     meter = importlib.import_module("pruning_compute")
     now = time.time()
     work = tmp_path / "cycle_383"
@@ -5786,6 +5787,16 @@ def test_wider_tail_preserves_the_saved_pair_and_requires_a_new_match(policy, tm
     policy.record(receipt, pair)
     request = policy.wider_feature_tail_plan(tmp_path, work, state, settings, now + 20000, now=now)
     assert request["candidate"] == str(candidate) and request["control"] == str(control)
+    scope = {"averaged_fixed_tail_blocks": 8}
+    if targeted:
+        policy.record(work / policy.WIDER_FEATURE_TAIL_PLAN, request)
+        policy.record(work / policy.WIDER_FEATURE_TAIL_RESULT,
+                      {"source": "accepted", "reason": "Saved split continuation failed the absolute holdout gate"})
+        assert policy.targeted_feature_tail_plan(tmp_path, work, state, settings, now + 20000, now=now) is None
+        policy.record(work / policy.ATTENUATED_FEATURE_RESULT,
+                      {"source": "accepted", "reason": "Integrated feature recovery missed its removal or absolute holdout gate"})
+        request = policy.targeted_feature_tail_plan(tmp_path, work, state, settings, now + 20000, now=now)
+        scope = {"averaged_fixed_backbone_blocks": [[2, 17], [3, 4]]}
     policy.record(phase / "arm.json", {"recovery": {}})
     end = request["end"]
     final = tmp_path / "candidate_wider" / f"ckpt/step_{end:08d}"
@@ -5794,23 +5805,30 @@ def test_wider_tail_preserves_the_saved_pair_and_requires_a_new_match(policy, tm
 
     def continue_trial(root, state, recipe, compute, trial, until, minimum, left):
         assert trial["checkpoint"] == str(candidate) and until - step == 750 and minimum == 2586857
-        assert recipe["fixed_recovery_average_start"] == step and recipe["averaged_fixed_tail_blocks"] == 8
+        assert recipe["fixed_recovery_average_start"] == step and all(recipe.get(k) == v for k, v in scope.items())
+        assert trial["run"].endswith("_selected_backbone") is targeted
         return {"checkpoint": str(final), "run": "candidate_wider", "net": 2639650}
 
     def train_control(name, root, source, selection, start, steps, *, lr, before_launch, training_options):
         assert (source, selection, start, steps, lr) == (control, None, step, 750, 1e-5)
-        assert training_options["fixed_recovery_average_start"] == step and training_options["averaged_fixed_tail_blocks"] == 8
+        assert training_options["fixed_recovery_average_start"] == step
+        assert all(training_options.get(k) == v for k, v in scope.items())
+        assert ("_selected_backbone_" in name) is targeted
         return root / name / f"ckpt/step_{end:08d}"
 
     monkeypatch.setattr(policy, "continue_saved_split", continue_trial)
     monkeypatch.setattr(policy, "train", train_control)
     monkeypatch.setattr(policy, "same_checkpoint_masks", lambda *a: True)
-    monkeypatch.setattr(policy, "observed_feature_recovery", lambda run, at, blocks, steps: at == step and blocks == 8)
+    def observed(run, at, blocks, steps, *, backbone_blocks=None):
+        return at == step and (backbone_blocks == scope["averaged_fixed_backbone_blocks"] if targeted else blocks == 8)
+
+    monkeypatch.setattr(policy, "observed_feature_recovery", observed)
     monkeypatch.setattr(policy, "holdout", lambda *a: {})
     monkeypatch.setattr(policy, "matched_window", lambda *a: (passed, []))
 
     def publish(*args):
-        assert passed and args[-3]["checkpoint"] == str(final) and args[-2] == "wider_feature_tail"
+        label = "targeted_feature_tail" if targeted else "wider_feature_tail"
+        assert passed and args[-3]["checkpoint"] == str(final) and args[-2] == label
         return "published"
 
     monkeypatch.setattr(policy, "publish_saved_wide", publish)
@@ -5818,7 +5836,8 @@ def test_wider_tail_preserves_the_saved_pair_and_requires_a_new_match(policy, tm
         result = policy.run_wider_feature_tail(tmp_path, work, state, settings, compute, None, request)
     assert result == ("published" if passed else None)
     if not passed:
-        assert policy.wider_feature_tail_plan(tmp_path, work, state, settings, now + 20000, now=now) is None
+        planner = policy.targeted_feature_tail_plan if targeted else policy.wider_feature_tail_plan
+        assert planner(tmp_path, work, state, settings, now + 20000, now=now) is None
 
 
 @pytest.mark.parametrize("paired", [False, True])
