@@ -990,6 +990,16 @@ for the candidate and 83.89% and CE 0.616380 for the control. The CE
 gap was 0.003705. The controller preserves the original BF16 comparison
 alongside the precise evaluation and the three-check qualification record.
 
+C381 was accepted at 2.373288×. C382 froze 36 cuts on 40-update windows
+with a target of 131,000 and 30% returns. The first calibration inherited
+the fixed-mask checkpoint's zero signed-score floor. Both the proposed
+and incumbent trainers stopped at initialization because their moving
+recipe requires 1e-8. Neither performed a cut. The controller now reads
+the verified original moving recipe for calibration when an accepted
+checkpoint came from fixed-mask averaging or recovery. The mismatched
+pack and both initialization records were preserved without altering
+the 36-cut plan.
+
 ## 2026-12-01 — Why the deadline controller stalled at 2.012×
 
 Cycles 203–282 accepted 53,993,502 net removals over 29.214 calendar hours. Every acceptance from cycle 283

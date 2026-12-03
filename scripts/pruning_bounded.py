@@ -1230,11 +1230,24 @@ def qualified_dose_retry(state, policy, chosen, plan):
 
 
 def cutting_settings_from_fixed_recovery(state, settings):
-    tail_from = state.get("deadline_policy", {}).get("post_stop_split", {}).get("extension_from")
-    if tail_from is None:
+    split = state.get("deadline_policy", {}).get("post_stop_split", {})
+    tail_from, cut_run = split.get("extension_from"), split.get("cut_run")
+    if tail_from is None and cut_run is None:
         return settings
     checkpoint = Path(state["checkpoint"])
     fixed = read(checkpoint.parents[1] / "config.json")
+    if cut_run is not None:
+        if (not cut_run.startswith(f"fast_c{state['cycle']:03d}_deadline_") or Path(cut_run).name != cut_run
+                or fixed["prune"]["enabled"] or fixed["defrost"]["enabled"]):
+            raise ValueError("Fixed-mask acceptance has no verified preceding moving recipe")
+        config_path = checkpoint.parents[2] / cut_run / "config.json"
+        cutting = read(config_path)
+        if (not cutting["prune"]["enabled"] or not cutting["defrost"]["enabled"]
+                or cutting["init"]["ckpt"] != state["previous_checkpoint"]
+                or cutting["aug"].get("train_img_size") != fixed["aug"].get("train_img_size")):
+            raise ValueError("Fixed-mask acceptance has no verified preceding moving recipe")
+        return {**settings, "pruning_calibration_config": str(config_path.resolve()),
+                "bounded_label_smoothing": cutting["aug"]["smoothing"]}
     cutting_parent = Path(fixed["init"]["ckpt"])
     config_path = cutting_parent.parents[1] / "config.json"
     cutting = read(config_path)
@@ -5595,7 +5608,7 @@ def run_continuous_ce_trial(root, work, state, settings, compute, cycle_clock, r
         recipe["recovery_full_resolution_offset"] = request["recovery_full_resolution_offset"]
     dose = request["dose"]
     pack_options = {"block": True, "curvature": True, "label_smoothing": recipe["bounded_label_smoothing"],
-                    "pruning_config": Path(state["checkpoint"]).parents[1] / "config.json",
+                    "pruning_config": Path(recipe.get("pruning_calibration_config", Path(state["checkpoint"]).parents[1] / "config.json")),
                     "row_cut_fraction": settings["row_cut_fraction"],
                     "first_row_cut_fraction_max": settings["row_cut_fraction_max"], "activation_residual": True,
                     "emphasize_signed_strength": settings.get("emphasize_signed_strength", False),

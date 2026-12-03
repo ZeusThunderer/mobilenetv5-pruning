@@ -4483,6 +4483,29 @@ def test_fixed_mask_acceptance_uses_preceding_cut_rules_and_initial_label_object
         policy.cutting_settings_from_fixed_recovery(state, settings)
 
 
+def test_averaged_acceptance_calibrates_with_the_verified_moving_score_floor(policy, tmp_path):
+    source = "/campaign/accepted"
+    moving = tmp_path / "fast_c381_deadline_bounded_staged"
+    fixed = tmp_path / "fast_c381_deadline_bounded_staged_average_1010750"
+    for path in (moving, fixed):
+        path.mkdir()
+    policy.record(fixed / "config.json", {"init": {"ckpt": "derived average"}, "prune": {"enabled": False, "noise_floor": 0.},
+                                         "defrost": {"enabled": False}, "aug": {"smoothing": 0., "train_img_size": 160}})
+    cutting = {"init": {"ckpt": source}, "prune": {"enabled": True, "noise_floor": 1e-8, "exclude_groups": ["stem"]},
+               "defrost": {"enabled": True}, "aug": {"smoothing": 0., "train_img_size": 160}}
+    policy.record(moving / "config.json", cutting)
+    state = {"cycle": 381, "previous_checkpoint": source, "checkpoint": str(fixed / "ckpt/step_01010750"),
+             "deadline_policy": {"post_stop_split": {"cut_run": moving.name}}}
+    settings = {"bounded_train_img_size": 160, "bounded_label_smoothing": 0.}
+    assert policy.cutting_settings_from_fixed_recovery(state, settings) == {
+        **settings, "pruning_calibration_config": str(moving / "config.json"),
+    }
+    cutting["init"]["ckpt"] = "/campaign/unrelated"
+    policy.record(moving / "config.json", cutting)
+    with pytest.raises(ValueError, match="preceding moving recipe"):
+        policy.cutting_settings_from_fixed_recovery(state, settings)
+
+
 def test_sixteen_cut_low_dropout_can_qualify_fewer_returns_at_the_same_dose(policy, tmp_path, monkeypatch):
     dose = {"target": 131000, "budget": .0084835303347286, "risk_cap": .0000256}
     recipe = {"bounded": True, "active": "curvature", "dose": dose, "comparison_complete": False,
