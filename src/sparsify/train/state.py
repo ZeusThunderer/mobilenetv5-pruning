@@ -135,6 +135,8 @@ def build_state(cfg, model: torch.nn.Module | None = None, num_classes: int = 10
                                   eps=o.eps, fused=dev.type == "cuda")
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda(o))
     p, d = cfg.prune, cfg.defrost
+    if (p.enabled or d.enabled) and not cfg.collector.enabled:
+        raise ValueError("Moving masks require gradient collection")
     head_only = getattr(cfg.train, "head_only", False)
     recovery_affine = getattr(cfg.train, "recovery_affine", False)
     if type(head_only) is not bool:

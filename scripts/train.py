@@ -339,6 +339,8 @@ def main() -> None:
             raise ValueError("Training resolution switch changed on resume")
         if previous_train.get("recovery_weight_average_every") != getattr(cfg.train, "recovery_weight_average_every", None):
             raise ValueError("Recovery weight averaging changed on resume")
+        if previous_config.get("collector", {}).get("enabled", True) != cfg.collector.enabled:
+            raise ValueError("Gradient collection changed on resume")
         if previous_train.get("label_smoothing_switch") != to_dict(getattr(cfg.train, "label_smoothing_switch", None)):
             raise ValueError("Label smoothing switch changed on resume")
         if previous_train.get("head_only", False) != getattr(cfg.train, "head_only", False):

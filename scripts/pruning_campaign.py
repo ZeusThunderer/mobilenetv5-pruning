@@ -468,6 +468,7 @@ def ensure_training(
     train_img_size: int | None = None,
     full_resolution_after: int | None = None,
     recovery_weight_average_every: int | None = None,
+    skip_fixed_mask_collection: bool = False,
     head_only: bool = False,
     head_only_after: tuple[int, float] | None = None,
     recovery_affine: bool = False,
@@ -511,6 +512,10 @@ def ensure_training(
                 or moving_budget is not None or selection is not None or attenuation):
             raise ValueError("Recovery weight averaging requires the fixed-mask evaluation cadence")
         options["train.recovery_weight_average_every"] = recovery_weight_average_every
+    if skip_fixed_mask_collection:
+        if moving_budget is not None or selection is not None or attenuation:
+            raise ValueError("Only unchanged-mask training may skip gradient collection")
+        options["collector.enabled"] = False
     if label_smoothing_switch is not None:
         if not isinstance(label_smoothing_switch, dict) or label_smoothing_switch.keys() != {"step", "value"}:
             raise ValueError("Invalid training label smoothing switch")
@@ -818,6 +823,7 @@ def ensure_training(
                 "init.damage": None,
                 "init.selection_offsets": None,
                 "train.recovery": None,
+                "train.recovery_weight_average_every": None,
                 "train.label_smoothing_switch": None,
                 "train.head_only": None,
                 "train.head_only_after": None,

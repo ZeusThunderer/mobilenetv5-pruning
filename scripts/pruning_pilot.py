@@ -44,10 +44,13 @@ def complete_checkpoint(run, step, *, tag=None):
     name = f"step_{step:08d}" + (f"_{tag}" if tag else "")
     path = run / "ckpt" / name
     meta = json.loads((path / "meta.json").read_text())
-    if meta["step"] != step or any(
-        not (path / f"{name}.pt").is_file()
-        for name in ("model", "optimizer", "scheduler", "collector", "halt")
-    ):
+    config = run / "config.json"
+    required = ("model", "optimizer", "scheduler", "collector", "halt")
+    if not (path / "collector.pt").is_file() and config.is_file():
+        recipe = json.loads(config.read_text())
+        if all(recipe.get(group, {}).get("enabled") is False for group in ("collector", "prune", "defrost")):
+            required = ("model", "optimizer", "scheduler", "halt")
+    if meta["step"] != step or any(not (path / f"{component}.pt").is_file() for component in required):
         raise RuntimeError(f"Incomplete checkpoint: {path}")
     return path
 

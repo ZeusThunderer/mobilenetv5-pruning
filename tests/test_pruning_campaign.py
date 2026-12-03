@@ -404,6 +404,24 @@ def test_proven_net_shortfall_is_a_terminal_quality_decision(tmp_path, monkeypat
     assert json.loads(metrics.read_text()) == proof
 
 
+def test_control_checkpoint_without_collector_requires_explicit_fixed_mask_recipe(tmp_path, runner):
+    saved = tmp_path / "ckpt" / "step_00003000"
+    saved.mkdir(parents=True)
+    (saved / "meta.json").write_text(json.dumps({"step": 3000}))
+    for component in ("model", "scheduler", "optimizer", "halt"):
+        (saved / f"{component}.pt").touch()
+    config = tmp_path / "config.json"
+    recipe = {group: {"enabled": False} for group in ("collector", "prune", "defrost")}
+    with pytest.raises(RuntimeError, match="Incomplete checkpoint"):
+        runner.complete_checkpoint(tmp_path, 3000)
+    config.write_text(json.dumps(recipe))
+    assert runner.complete_checkpoint(tmp_path, 3000) == saved
+    recipe["prune"]["enabled"] = True
+    config.write_text(json.dumps(recipe))
+    with pytest.raises(RuntimeError, match="Incomplete checkpoint"):
+        runner.complete_checkpoint(tmp_path, 3000)
+
+
 @pytest.mark.parametrize(("cadence", "interval", "last_cut", "last_return", "protect"),
                          [(8, 132, 924, 993, 8), (16, 64, 960, 993, 17), (20, 64, 1216, 1249, 21),
                           (34, 40, 1320, 1341, 36)])

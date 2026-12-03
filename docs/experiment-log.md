@@ -1035,6 +1035,14 @@ charges the original cuts and both recovery attempts. Its exploratory
 rate floor is 95% of the original wider trial's floor and at least 15%
 above the previous accepted candidate's rate.
 
+New no-cut comparisons skip the pruning gradient collector. A previous
+fixed-mask checkpoint spent part of its save and restore on a 1.18 GB
+collector even though that branch had no cut or return hooks. The model,
+optimizer, scheduler and exact mask still checkpoint and resume. A CPU
+replay with an existing sparse mask reached identical weights with and
+without the unused collection. Previously launched controls keep their
+original checkpoint recipe when they resume.
+
 The staged return policy now accepts matching history from the longer
 supported schedules. If 25% returns can put a later 15% trial within
 deadline pace, the controller can test 25% at the same cut dose and cadence.

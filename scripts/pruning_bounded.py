@@ -1586,7 +1586,11 @@ def qualify(root, work, state, settings, compute, arm, time_left, *, existing_on
     if end > start:
         lr, switch = profile_lr(settings, state["step"])
         try:
+            name = f"fast_c{state['cycle']+1:03d}_bounded_control{suffix}_{start}_{end}"
+            config = root / name / "config.json"
+            skip_collection = not config.is_file() or read(config).get("collector", {}).get("enabled") is False
             options = {"step_lr": switch, "timeout": time_left, "eval_relative": True,
+                       "skip_fixed_mask_collection": skip_collection,
                        **recovery_smoothing_switch(settings, state["step"]),
                        **recovery_resolution_switch(settings, state["step"])}
             if cap is not None:
@@ -1597,7 +1601,7 @@ def qualify(root, work, state, settings, compute, arm, time_left, *, existing_on
                 options["label_smoothing"] = settings["bounded_label_smoothing"]
             if "bounded_train_img_size" in settings:
                 options["train_img_size"] = settings["bounded_train_img_size"]
-            checkpoint = train(f"fast_c{state['cycle']+1:03d}_bounded_control{suffix}_{start}_{end}", root, source, None,
+            checkpoint = train(name, root, source, None,
                                start, end-start, lr=lr, before_launch=lambda: check_launch(root, compute, 0),
                                training_options=options)
         except RuntimeError as exc:

@@ -312,6 +312,30 @@ def test_fixed_mask_weight_average_resumes_mid_interval(packed, tmp_path):
     assert resumed.recovery_average.state_dict()["anchors"] is None
 
 
+def test_fixed_mask_training_without_collection_keeps_weights_and_resume(packed, tmp_path):
+    options = [*OVERRIDES, f"data.root={packed}", "prune.enabled=false", "defrost.enabled=false"]
+    with_collection = load(ROOT / "configs/base.yaml", options)
+    without_collection = load(ROOT / "configs/base.yaml", [*options, "collector.enabled=false"])
+    original = TinyNet().state_dict()
+    loader, sampler = train_loader(packed, aug_cfg(with_collection), 4, with_collection.seed, workers=0)
+    parent = build_state(with_collection, model=TinyNet(), num_classes=2)
+    parent.model.load_state_dict(original)
+    parent.halt.masks[0][0, 0, 0, 0] = True
+    parent.halt.apply()
+    saved_parent = checkpoint.save(parent, tmp_path / "parent")
+    optimized = build_state(without_collection, model=TinyNet(), num_classes=2)
+    checkpoint.load(optimized, saved_parent, branch=True)
+    train(parent, loader, sampler, 4, [])
+    train(optimized, loader, sampler, 2, [])
+    saved = checkpoint.save(optimized, tmp_path / "control")
+    assert not (saved / "collector.pt").exists()
+    restored = build_state(without_collection, model=TinyNet(), num_classes=2)
+    checkpoint.load(restored, saved)
+    train(restored, loader, sampler, 4, [])
+    for wanted, actual in zip(parent.model.parameters(), restored.model.parameters(), strict=True):
+        assert torch.equal(actual, wanted)
+
+
 def test_masked_weights_are_zero_and_logged(packed, tmp_path):
     s, l, sa, h, lg = _make(packed, tmp_path)
     train(s, l, sa, 12, h, lg, 5)
