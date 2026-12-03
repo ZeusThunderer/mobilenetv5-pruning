@@ -873,6 +873,10 @@ def ensure_training(
                         "defrost.until_offset": last_return, "train.collect_until_step": end - steps + last_return})
         if local_calibration:
             options["prune.loaded_calibration"] = True
+            if (opening_floor := bounded_cut.get("opening_floor")) is not None:
+                if type(opening_floor) is not int or not 0 < opening_floor <= adaptive_cut_target:
+                    raise ValueError("Invalid signed opening floor for loaded-state calibration")
+                options["prune.loaded_opening_floor"] = opening_floor
             if activation_residual:
                 options["prune.activation_residual"] = True
             if pruning_config := bounded_cut.get("pruning_config"):
@@ -947,6 +951,7 @@ def ensure_training(
                 "prune.bounded_risk_cap": None,
                 "prune.bounded_risk_backfill_caps": None,
                 "prune.loaded_calibration": None,
+                "prune.loaded_opening_floor": None,
                 "prune.loaded_pruning_config": None,
                 "prune.bounded_budget_carry": None,
                 "prune.bounded_budget_carry_multiplier": None,

@@ -5850,6 +5850,64 @@ def test_signed_repair_runs_exact_saved_branches_and_checks_net_and_pair(policy,
     assert result == (2639650 - returned if paired else None)
 
 
+def test_reanchored_feature_uses_better_same_mask_control_and_retains_cursor_lineage(policy, tmp_path, monkeypatch):
+    meter = importlib.import_module("pruning_compute")
+    work = tmp_path / "cycle_383"
+    phase = work / policy.INTEGRATED_FEATURE_PHASE
+    phase.mkdir(parents=True)
+    now = time.time()
+    parent, step = "accepted", 1016750
+    run = tmp_path / f"fast_c383_control_feature_extension_{step}"
+    anchor = run / f"ckpt/step_{step:08d}"
+    anchor.mkdir(parents=True)
+    state = {"cycle": 382, "checkpoint": parent, "step": 1012750, "holdout": {"loss": .627}}
+    cfg = {"aug": {"train_img_size": 224, "smoothing": 0.}, "model": {"drop_rate": .2},
+           "data": {"batch_size": 64}, "prune": {"enabled": False}, "defrost": {"enabled": False}}
+    policy.record(run / "config.json", cfg)
+    settings = {"max_loss": .69, "min_top1": .835}
+    dose = {"target": 131000, "budget": .05, "risk_cap": .000032}
+    curvature = {"row_cut_fraction": .005, "row_cut_fraction_max": .02, "carry_multiplier": 2.,
+                 "refresh_reconstruction": True, "limit_compensation": True, "project_compensation": True,
+                 "repair_recent_defrost": True, "localize_compensation": True, "live_activation_residual": True,
+                 "emphasize_signed_strength": True, "signed_spend_margin": .004}
+    policy.record(work / policy.INTEGRATED_FEATURE_PLAN,
+                  {"source": parent, "dose": dose, "cut_cadence": 31, "defrost_ratio": .35, "last_blocks": 2,
+                   "minimum_net": 2586857, "averaged_recovery_lr": 1e-5, "reference_train_images_per_second": 500.,
+                   "curvature": curvature})
+    policy.record(work / policy.INTEGRATED_FEATURE_EXTENSION, {"end": step})
+    policy.record(work / policy.SCALED_MASK_REPAIR_RESULT, {"source": parent})
+    cut = {"pos_n": 131000, "pos_sum": .023, "pos_rms_ceiling": .00003, "pos_min_target_spend": .02,
+           "pos_larger_target": 157200, "pos_larger_minimum_spend": .04, "signed_spend_margin": .004}
+    policy.record(phase / "arm.json", {"source": parent, "cuts": [cut] * 31})
+    monkeypatch.setattr(policy, "complete_checkpoint", lambda run, at: run / f"ckpt/step_{at:08d}")
+    monkeypatch.setattr(policy, "acceptable", lambda *a: True)
+    monkeypatch.setattr(policy, "holdout", lambda *a: {step: {"loss": .618}})
+    monkeypatch.setattr(policy, "same_checkpoint_masks", lambda *a: False)
+    assert policy.reanchored_feature_plan(tmp_path, work, state, settings, now + 20000, now=now) is None
+    monkeypatch.setattr(policy, "same_checkpoint_masks", lambda *a: a == (Path(parent), anchor))
+    request = policy.reanchored_feature_plan(tmp_path, work, state, settings, now + 20000, now=now)
+    assert request["anchor_checkpoint"] == str(anchor) and request["dose"] == {**dose, "target": 157200}
+    assert request["anchor_opening_floor"] == 131000 and request["minimum_net"] > 3e6
+
+    def candidate(root, work, state, recipe, compute, label, method, budget, target, *, bounded_cut, timeout):
+        assert state["checkpoint"] == str(anchor) and state["step"] == step and label == policy.REANCHORED_FEATURE_PHASE
+        assert bounded_cut["loaded_calibration"] and bounded_cut["opening_floor"] == 131000
+        assert (recipe["bounded_train_img_size"], recipe["bounded_label_smoothing"], recipe["bounded_drop_rate"]) == (224, 0., .2)
+        return {"checkpoint": "candidate", "run": label, "step": step + 3500, "net": 3100000,
+                "cuts": [{"pos_n": 131000}] + [{"pos_n": 155000}] * 30, "finished_at": now + 1800}
+
+    def qualify(root, work, source, recipe, compute, arm, left):
+        assert source["checkpoint"] == str(anchor) and source["step"] == step
+        return True
+
+    monkeypatch.setattr(policy, "cut_arm", candidate)
+    monkeypatch.setattr(policy, "qualify", qualify)
+    monkeypatch.setattr(policy, "publish_saved_wide", lambda *args: (args[2], args[-3]["net"]))
+    with meter.ComputeBudget(tmp_path / "meter.json", 25000, deadline=now+20000) as compute:
+        result = policy.run_integrated_feature_comparison(tmp_path, work, state, settings, compute, None, request)
+    assert result == (state, 3100000)
+
+
 def test_margin_uses_unused_frozen_routine_without_replacing_its_plan(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_383"

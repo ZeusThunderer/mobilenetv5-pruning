@@ -116,6 +116,8 @@ def loaded_calibration_digest(state, source, path, *, resume):
                                   train_img_size=getattr(cfg.aug, "train_img_size", None))
     if receipt["initial_cut"]["pos_n"] <= 0 or receipt["initial_cut"]["pos_sum"] <= 0:
         raise QualityStop("Loaded-state calibration has no eligible positive signed victim")
+    if receipt["initial_cut"]["pos_n"] < getattr(prune, "loaded_opening_floor", 1):
+        raise QualityStop("Loaded-state calibration cannot reach the signed opening floor")
     return receipt["sha256"]
 
 
@@ -239,6 +241,10 @@ def main() -> None:
         raise ValueError("Loaded-state calibration requires a frozen output path")
     if getattr(cfg.prune, "loaded_pruning_config", None) is not None and not loaded_calibration:
         raise ValueError("A loaded calibration pruning config requires loaded-state calibration")
+    if (opening_floor := getattr(cfg.prune, "loaded_opening_floor", None)) is not None and (
+            not loaded_calibration or type(opening_floor) is not int
+            or not 0 < opening_floor <= getattr(cfg.prune, "adaptive_cut_target", 0)):
+        raise ValueError("A signed opening floor requires a bounded loaded-state calibration")
     if type(carries_budget) is not bool or carries_budget and (
             not pack_path or cfg.prune.bounded_method != "curvature" or cfg.prune.every not in (132, 64, 40)):
         raise ValueError("Signed budget carry requires a supported bounded curvature cadence")
@@ -307,7 +313,7 @@ def main() -> None:
     if a.resume and config_path.exists():
         previous_config = json.loads(config_path.read_text())
         previous_train = previous_config["train"]
-        for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap", "loaded_calibration",
+        for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap", "loaded_calibration", "loaded_opening_floor",
                     "bounded_risk_backfill_caps",
                     "bounded_budget_carry", "bounded_budget_carry_multiplier", "bounded_carry_ceiling", "row_cut_fraction", "row_cut_fraction_max",
                     "emphasize_signed_strength", "refresh_reconstruction", "limit_compensation", "project_compensation",

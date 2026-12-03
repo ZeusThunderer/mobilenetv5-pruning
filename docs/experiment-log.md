@@ -60,6 +60,21 @@ from 1/32 to 1/4 of the parent values qualify for a new trial only if both
 panels reduce CE and pooled training top-1 holds. The repaired branch also
 checks the emergency limits at its opening evaluation.
 
+The train panels selected one-sixteenth amplitude. That arm opened at 83.57%
+and 0.63517 CE. Its three subsequent top-1 checks were 83.47%, 83.54% and
+83.45%, so it did not advance the accepted cursor and no new control was run.
+The original completed no-cut control retained the accepted C382 mask and
+improved terminal CE from the accepted 0.62697 to 0.61766. Its last three
+holdouts were 83.75%, 83.82% and 83.77% top-1.
+
+The next branch uses that recovered no-cut model as its training source and
+keeps C382 as the published rollback. Replaying earlier signed prefixes at
+the existing ceiling supported up to 157,200 per cut and projected 3,146,132
+net. The new comparison requires at least 131,000 signed victims in the
+opening and 3,020,287 net across all cuts. It calibrates after loading the
+trainer once. The new matched control must start from the same recovered
+source. Capacity and holdout quality from that source still need live proof.
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero

@@ -269,6 +269,7 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
         plain_ce_reference_evidence,
         plain_ce_trial_plan,
         post_stop_split_plan,
+        reanchored_feature_plan,
         recovered_anchor_plan,
         recovered_anchor_reference_evidence,
         recovered_anchor_repair,
@@ -355,7 +356,8 @@ def request_post_stop_split(root, config, cursor, reason, deadline):
                         or integrated_feature_plan(root, work, cursor, settings, deadline) is not None
                         or integrated_feature_extension_plan(root, work, cursor, settings, deadline) is not None
                         or wider_feature_tail_plan(root, work, cursor, settings, deadline) is not None
-                        or signed_mask_repair_plan(root, work, cursor, settings, deadline) is not None):
+                        or signed_mask_repair_plan(root, work, cursor, settings, deadline) is not None
+                        or reanchored_feature_plan(root, work, cursor, settings, deadline) is not None):
                     return True
         if reason == f"Bounded pruning has no qualified branch: {BOUNDED_COMPARISON_TIMEOUT}. See {blocker_path}":
             blocker = json.loads(blocker_path.read_text())

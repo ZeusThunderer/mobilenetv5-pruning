@@ -270,6 +270,9 @@ INTEGRATED_FEATURE_PHASE = "bounded_integrated_feature_curvature"
 INTEGRATED_FEATURE_CAPACITY_PLAN = "bounded_integrated_feature_capacity.json"
 INTEGRATED_FEATURE_CAPACITY_RESULT = "bounded_integrated_feature_capacity_result.json"
 INTEGRATED_FEATURE_CAPACITY_PHASE = "bounded_integrated_feature_capacity_curvature"
+REANCHORED_FEATURE_PLAN = "bounded_reanchored_feature.json"
+REANCHORED_FEATURE_RESULT = "bounded_reanchored_feature_result.json"
+REANCHORED_FEATURE_PHASE = "bounded_reanchored_feature_curvature"
 INTEGRATED_FEATURE_EXTENSION = "bounded_integrated_feature_extension.json"
 INTEGRATED_FEATURE_EXTENSION_RESULT = "bounded_integrated_feature_extension_result.json"
 WIDER_FEATURE_TAIL_PLAN = "bounded_wider_feature_tail.json"
@@ -6638,6 +6641,8 @@ def publish_saved_wide(root, work, state, settings, compute, cycle_clock, reques
         policy[receipt]["last_blocks"] = request["last_blocks"]
     if "returned" in request:
         policy[receipt]["returned"] = request["returned"]
+    if "anchor_checkpoint" in request:
+        policy[receipt]["anchor_checkpoint"] = request["anchor_checkpoint"]
     entire_cycle = work / "compute_start.json"
     return publish(root, work, state, settings, compute, entire_cycle if entire_cycle.exists() else cycle_clock,
                    recent(root, state["cycle"]), {"cycle": cycle, "wall_start": state["accepted_at"]}, arm, policy)
@@ -6867,24 +6872,27 @@ def run_fixed_feature_tail(root, work, state, settings, compute, cycle_clock, re
 
 def qualified_integrated_feature_history(root, state):
     policy = state.get("deadline_policy", {})
-    for label in ("integrated_feature_capacity", "integrated_feature_extension", "integrated_feature_recovery", "post_stop_split"):
+    phases = {"integrated_feature_capacity": (INTEGRATED_FEATURE_CAPACITY_PHASE, INTEGRATED_FEATURE_CAPACITY_PLAN),
+              "reanchored_feature": (REANCHORED_FEATURE_PHASE, REANCHORED_FEATURE_PLAN)}
+    for label in ("integrated_feature_capacity", "reanchored_feature", "integrated_feature_extension",
+                  "integrated_feature_recovery", "post_stop_split"):
         evidence = policy.get(label, {})
         run = evidence.get("run")
         if not run:
             continue
-        capacity = label == "integrated_feature_capacity"
-        phase = INTEGRATED_FEATURE_CAPACITY_PHASE if capacity else INTEGRATED_FEATURE_PHASE
+        phase, plan_name = phases.get(label, (INTEGRATED_FEATURE_PHASE, INTEGRATED_FEATURE_PLAN))
         prefix = f"fast_c{state['cycle']:03d}_deadline_{phase}"
         if run != prefix and (not run.startswith(f"{prefix}_tail_") or run != f"{prefix}_tail_{state['step']}"):
             continue
         reference = root / f"cycle_{state['cycle']:03d}"
         receipt = reference / f"{run}_pair.json"
-        plan = reference / (INTEGRATED_FEATURE_CAPACITY_PLAN if capacity else INTEGRATED_FEATURE_PLAN)
+        plan = reference / plan_name
         if not receipt.is_file() or not plan.is_file():
             continue
         pair, earlier = read(receipt), read(plan)
         steps = list(range(state["step"] - 2 * RECOVERY_INTERVAL, state["step"] + 1, RECOVERY_INTERVAL))
-        if (pair.get("passed") is True and pair.get("source") == earlier.get("source") == state.get("previous_checkpoint")
+        if (pair.get("passed") is True and earlier.get("source") == state.get("previous_checkpoint")
+                and pair.get("source") == earlier.get("anchor_checkpoint", earlier["source"])
                 and pair.get("checkpoint") == state["checkpoint"]
                 and [row.get("step") for row in pair.get("window", ())] == steps
                 and all(row.get("passed") is True for row in pair["window"])
@@ -7041,9 +7049,81 @@ def integrated_feature_plan(root, work, state, settings, deadline, *, now=None, 
             "calibration_seconds": rank["calibration_seconds"] if source == reference_source else 0.}
 
 
+def reanchored_feature_plan(root, work, state, settings, deadline, *, now=None):
+    """Use a recovered no-cut control as the next training source while preserving the original accepted cursor."""
+    now = time.time() if now is None else now
+    path = work / REANCHORED_FEATURE_PLAN
+    if (deadline is None or deadline - now < CHECKPOINT_GRACE_SECONDS + (25 if path.is_file() else INTEGRATED_FEATURE_SECONDS)
+            or any((work / name).is_file() for name in ("accepted.json", REANCHORED_FEATURE_RESULT))):
+        return None
+    scaled_failure, wide_plan, wide_arm = (work / name for name in (SCALED_MASK_REPAIR_RESULT, INTEGRATED_FEATURE_PLAN,
+                                                                  f"{INTEGRATED_FEATURE_PHASE}/arm.json"))
+    if not all(item.is_file() for item in (scaled_failure, wide_plan, wide_arm)):
+        return None
+    parent = state["checkpoint"]
+    failure, original, arm = (read(item) for item in (scaled_failure, wide_plan, wide_arm))
+    if any(item.get("source") != parent for item in (failure, original, arm)):
+        return None
+    cycle = state["cycle"] + 1
+    extension = work / INTEGRATED_FEATURE_EXTENSION
+    if not extension.is_file():
+        return None
+    step = read(extension)["end"]
+    anchor_run = root / f"fast_c{cycle:03d}_control_feature_extension_{step}"
+    if path.is_file():
+        frozen = read(path)
+        if frozen["source"] != parent:
+            raise ValueError("The reanchored feature branch belongs to another accepted checkpoint")
+        anchor, step = Path(frozen["anchor_checkpoint"]), frozen["anchor_step"]
+        anchor_run = anchor.parents[1]
+    else:
+        extended_step = step + 3 * RECOVERY_INTERVAL
+        pair = work / f"fast_c{cycle:03d}_deadline_scaled_mask_repair_{extended_step}_pair.json"
+        if pair.is_file() and read(pair).get("source") == parent:
+            later = root / f"fast_c{cycle:03d}_control_signed_mask_repair_{extended_step}"
+            if (read(pair).get("control") == str(complete_checkpoint(later, extended_step).resolve())
+                    and acceptable(later, extended_step, settings["max_loss"], settings["min_top1"])):
+                anchor_run, step = later, extended_step
+        anchor = complete_checkpoint(anchor_run, step).resolve()
+    if (complete_checkpoint(anchor_run, step).resolve() != anchor
+            or not acceptable(anchor_run, step, settings["max_loss"], settings["min_top1"])
+            or holdout(anchor_run)[step]["loss"] > state["holdout"]["loss"] - .005
+            or not same_checkpoint_masks(Path(parent), anchor)):
+        return None
+    config = read(anchor_run / "config.json")
+    if ((config["aug"].get("train_img_size"), config["aug"]["smoothing"], config["data"]["batch_size"]) != (224, 0., 64)
+            or config["prune"]["enabled"] or config["defrost"]["enabled"]):
+        return None
+    if path.is_file():
+        return {key: value for key, value in frozen.items() if key not in ("clock", "wall_start")}
+    dose, cadence, ratio = original["dose"], original["cut_cadence"], original["defrost_ratio"]
+    measured = cut_measurements(arm["cuts"], dose, cadence=cadence)
+    counts = measured.get("larger_count_floors", ()) if measured else ()
+    opening = dose["target"]
+    nominal = cadence * (opening - round(ratio * opening))
+    target, minimum = opening, original["minimum_net"]
+    if len(counts) == cadence and counts[0] == opening:
+        proposed = math.ceil(.96 * sum(count - round(ratio * count) for count in counts))
+        if proposed >= 1.10 * nominal:
+            target, minimum = measured["observed_larger_target"], proposed
+    return {key: original[key] for key in ("source", "cut_cadence", "defrost_ratio", "last_blocks", "averaged_recovery_lr",
+                                           "reference_train_images_per_second", "curvature")} | {
+        "dose": {**dose, "target": target}, "anchor_checkpoint": str(anchor), "anchor_step": step, "anchor_opening_floor": opening,
+        "minimum_net": minimum, "frozen_pack": None, "calibration_seconds": 0., "late_feature_final_check": True,
+        **({"incumbent_dose": dose} if target > opening else {}),
+    }
+
+
 def run_integrated_feature_comparison(root, work, state, settings, compute, cycle_clock, request):
     capacity = "opening_floor" in request
-    if capacity:
+    reanchored = "anchor_checkpoint" in request
+    origin = state
+    if reanchored:
+        plan = work / REANCHORED_FEATURE_PLAN
+        result = work / REANCHORED_FEATURE_RESULT
+        phase_name = REANCHORED_FEATURE_PHASE
+        state = {**state, "checkpoint": request["anchor_checkpoint"], "step": request["anchor_step"]}
+    elif capacity:
         plan = work / INTEGRATED_FEATURE_CAPACITY_PLAN
         result = work / INTEGRATED_FEATURE_CAPACITY_RESULT
         phase_name = INTEGRATED_FEATURE_CAPACITY_PHASE
@@ -7075,6 +7155,8 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
     for key in ("recovery_full_resolution_offset", "recovery_smoothing_switch", "averaged_recovery_margin_weight",
                 "averaged_recovery_rank_temperature", "averaged_recovery_rank_from_start", "carry_ceiling", "risk_backfill_caps"):
         recipe.pop(key, None)
+    if reanchored:
+        recipe["bounded_drop_rate"] = read(Path(state["checkpoint"]).parents[1] / "config.json")["model"]["drop_rate"]
     requested_pack = request["frozen_pack"]
     phase = work / phase_name
     phase.mkdir(exist_ok=True)
@@ -7083,7 +7165,14 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
     if capacity:
         options["also"] = work / INTEGRATED_FEATURE_PHASE, request["incumbent_dose"]
     try:
-        if requested_pack is None:
+        if reanchored:
+            pack = {"pack": str(phase / "calibration.pt"), "risk_cap": dose["risk_cap"], "loaded_calibration": True,
+                    "row_cut_fraction": scope["row_cut_fraction"], "first_row_cut_fraction_max": scope["row_cut_fraction_max"],
+                    "emphasize_signed_strength": scope["emphasize_signed_strength"], "minimize_signed_spend": True,
+                    "signed_spend_margin": scope["signed_spend_margin"], "activation_residual": True,
+                    "pruning_config": str(Path("configs/prune_moving.yaml").resolve()),
+                    "opening_floor": request["anchor_opening_floor"]}
+        elif requested_pack is None:
             pack = prepare_pack(root, phase, state["checkpoint"], dose, compute, time_left, **options)
             if capacity:
                 opening = read(Path(pack["pack"]).with_suffix(".json"))["initial_cut"]["pos_n"]
@@ -7103,18 +7192,29 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
         elapsed = arm["finished_at"] - frozen["wall_start"] + request["calibration_seconds"]
         rate = arm["net"] * 3600 / elapsed if elapsed > 0 else 0.
         if (not arm["checkpoint"] or arm["net"] < request["minimum_net"] or not 0 < rate < math.inf
-                or not retains_cut_dose(arm["cuts"], dose["target"], request["cut_cadence"], 0. if capacity else .98)):
+                or not retains_cut_dose(arm["cuts"], dose["target"], request["cut_cadence"], 0. if capacity or reanchored else .98)
+                or reanchored and arm["cuts"][0]["pos_n"] < request["anchor_opening_floor"]):
             raise QualityStop("Integrated feature recovery missed its removal or absolute holdout gate")
         if not qualify(root, work, state, recipe, compute, arm, time_left):
             raise QualityStop("Integrated feature recovery missed matched holdout")
-    except (RuntimeError, subprocess.CalledProcessError) as exc:
+    except (RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
         if isinstance(exc, subprocess.CalledProcessError) and exc.returncode in (-15, 143):
+            raise
+        if isinstance(exc, ValueError) and (not reanchored or str(exc) != "The trainer rejected its frozen calibration inputs"):
             raise
         if (isinstance(exc, RuntimeError) and not isinstance(exc, (TrialTimeLimit, QualityStop, TrainingInputsError))
                 and "safety stop recorded" not in str(exc)):
             raise
-        record(result, {"source": state["checkpoint"], "reason": str(exc)})
+        reason = str(exc)
+        opening = phase / "calibration.json"
+        if reanchored and isinstance(exc, QualityStop) and opening.is_file():
+            count = read(opening)["initial_cut"]["pos_n"]
+            if count < request["anchor_opening_floor"]:
+                reason = f"The recovered anchor supplied {count} of {request['anchor_opening_floor']} required opening weights"
+        record(result, {"source": origin["checkpoint"], "reason": reason})
         return None
+    if reanchored:
+        return publish_saved_wide(root, work, origin, recipe, compute, cycle_clock, request, arm, "reanchored_feature", rate)
     if capacity:
         return publish_saved_wide(root, work, state, recipe, compute, cycle_clock, request, arm, "integrated_feature_capacity", rate)
     if rate < request["minimum_rate"]:
@@ -8131,6 +8231,11 @@ def run_cycle(root, work, state, settings, compute):
     clock = work / "bounded_clock.json"
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
+    reanchored = reanchored_feature_plan(root, work, state, settings, compute.deadline)
+    if reanchored is not None:
+        recovered_anchor = run_integrated_feature_comparison(root, work, state, settings, compute, clock, reanchored)
+        if recovered_anchor is not None:
+            return recovered_anchor
     repair = signed_mask_repair_plan(root, work, state, settings, compute.deadline)
     if repair is not None:
         recovered_repair = run_signed_mask_repair(root, work, state, settings, compute, clock, repair)

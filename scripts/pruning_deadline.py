@@ -174,7 +174,7 @@ def cycle_plan(root, work, state, settings, compute, rows):
     return plan
 
 
-def resolved_bounded_cut(cut, source, budget, target):
+def resolved_bounded_cut(cut, source, budget, target, *, train_img_size=None):
     if not cut.get("loaded_calibration"):
         return cut
     from pruning_reconstruction import calibration_receipt
@@ -187,7 +187,7 @@ def resolved_bounded_cut(cut, source, budget, target):
                                   prefer_agreeing_panels=cut.get("prefer_agreeing_panels", False),
                                   maximize_agreeing_panels=cut.get("maximize_agreeing_panels", False),
                                   pruning_config=cut.get("pruning_config"), activation_residual=cut.get("activation_residual", False),
-                                  first_row_cut_fraction_max=cut.get("first_row_cut_fraction_max"))
+                                  first_row_cut_fraction_max=cut.get("first_row_cut_fraction_max"), train_img_size=train_img_size)
     return {**cut, "sha256": receipt["sha256"]}
 
 
@@ -327,7 +327,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         identity["stop_infeasible_recovery"] = True
     if receipt.is_file():
         if bounded_cut:
-            identity["bounded_cut"] = resolved_bounded_cut(bounded_cut, state["checkpoint"], budget, target)
+            identity["bounded_cut"] = resolved_bounded_cut(bounded_cut, state["checkpoint"], budget, target,
+                                                           train_img_size=settings.get("bounded_train_img_size"))
         result = read(receipt)
         if (result.get("cut_cadence", CADENCE) != cadence or result.get("defrost_ratio", DEFROST) != defrost_ratio
                 or result.get("recovery_profile", settings.get("recovery_profile")) != settings.get("recovery_profile")
@@ -369,7 +370,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
     events = [r for _, r in complete_metric_lines((run / "metrics.jsonl").read_bytes())]
     cuts = [r for r in events if r["kind"] == "prune"]
     if bounded_cut:
-        identity["bounded_cut"] = resolved_bounded_cut(bounded_cut, state["checkpoint"], budget, target)
+        identity["bounded_cut"] = resolved_bounded_cut(bounded_cut, state["checkpoint"], budget, target,
+                                                       train_img_size=settings.get("bounded_train_img_size"))
     result = {**identity, "checkpoint": str(chosen) if passed else None, "run": run.name, "step": step, "reason": reason,
               "net": net, "seconds": elapsed, "rate": net * 3600 / elapsed if passed and elapsed > 0 else 0,
               "recovery": recovery_summary(horizon, run, step, reason),
