@@ -2462,6 +2462,11 @@ def continue_saved_split(root, state, recipe, compute, trial, end, minimum_net, 
                         ("skip_fixed_mask_collection", "skip_fixed_mask_collection")):
         if key in recipe:
             options[option] = recipe[key]
+    if "fixed_recovery_average_start" in recipe:
+        for key in ("fixed_recovery_average_start", "averaged_recovery_margin_weight", "averaged_recovery_rank_temperature",
+                    "averaged_recovery_rank_from_start"):
+            if key in recipe:
+                options[key] = recipe[key]
     cp = train(f"{trial['run']}_tail_{end}", root, source, None, start, end - start, lr=lr,
                before_launch=lambda: check_launch(root, compute, 0), training_options=options)
     run = cp.parents[1]
@@ -6344,7 +6349,7 @@ def partial_defrost_resume_plan(root, work, state, settings, deadline, *, now=No
 
 
 def saved_moving_rank_plan(root, work, state, settings, deadline, *, now=None):
-    """Keep a fully recovered large mask eligible when only its training rate missed."""
+    """Keep a recovered wide mask, or one that needs just one more passing check."""
     now = time.time() if now is None else now
     phase = work / "bounded_moving_rank_window"
     paths = (work / MOVING_RANK_WINDOW_PLAN, work / MOVING_RANK_WINDOW_RESULT, phase / "rank_clock.json", phase / "arm.json")
@@ -6357,21 +6362,40 @@ def saved_moving_rank_plan(root, work, state, settings, deadline, *, now=None):
     run = root / f"fast_c{state['cycle'] + 1:03d}_deadline_{phase.name}"
     if ((original["source"], failure["source"], failure["dose"], failure["reason"], arm["source"], arm["run"]) != (
             source, source, dose, "Rank training during wide cuts failed: full-count recovery or throughput", source, run.name)
-            or not arm["checkpoint"] or not original.get("averaged_recovery_rank_from_start")
+            or not original.get("averaged_recovery_rank_from_start")
             or (work / f"{run.name}_pair.json").is_file()
-            or arm["net"] < original["minimum_net"] or not retains_cut_dose(arm["cuts"], dose["target"], cadence, .98)
+            or not retains_cut_dose(arm["cuts"], dose["target"], cadence, .98)
             or len(arm.get("defrosts", [])) != cadence):
         return None
     ratio = original["defrost_ratio"]
     if not all(row["restored"] == round(cut["pos_n"] * ratio) for row, cut in zip(arm["defrosts"], arm["cuts"], strict=True)):
         return None
     checkpoint = complete_checkpoint(run, step).resolve()
-    if (str(checkpoint) != arm["checkpoint"] or not acceptable(run, step, settings["max_loss"], settings["min_top1"])
-            or arm["bounded_cut"]["sha256"] != original["pool_tier"]["sha256"]
-            or state["live_weights"] - round(settings["prunable_weights"] / compression(run, step)) != arm["net"]):
+    net = state["live_weights"] - round(settings["prunable_weights"] / compression(run, step))
+    if arm["bounded_cut"]["sha256"] != original["pool_tier"]["sha256"] or net < original["minimum_net"]:
         return None
-    elapsed = arm["finished_at"] - clock["wall_start"] + original.get("calibration_seconds", 0.)
-    if not 0 < elapsed < math.inf or not 0 < arm["net"] * 3600 / elapsed < original["minimum_arm_rate"]:
+    elapsed = (checkpoint / "meta.json").stat().st_mtime - clock["wall_start"] + original.get("calibration_seconds", 0.)
+    if not 0 < elapsed < math.inf or not 0 < net * 3600 / elapsed < original["minimum_arm_rate"]:
+        return None
+    settle = arm["checkpoint"] is None
+    if settle:
+        history = holdout(run)
+        steps = list(range(step - 2 * RECOVERY_INTERVAL, step + 1, RECOVERY_INTERVAL))
+        window = [history.get(point, {}) for point in steps]
+        if (str(checkpoint) != arm["recovery"].get("checkpoint")
+                or arm["reason"] not in {"integrated_trend_stop", "integrated_ceiling", "integrated_plateau"}
+                or not all(0 < row.get("loss", 0.) <= settings["max_loss"] and math.isfinite(row.get("top1", math.nan)) for row in window)
+                or not settings["min_top1"] - .0005 <= window[0]["top1"] < settings["min_top1"]
+                or any(row["top1"] < settings["min_top1"] for row in window[1:])
+                or not (checkpoint / "recovery_average.pt").is_file()):
+            return None
+        import torch
+
+        anchors = torch.load(checkpoint / "recovery_average.pt", map_location="cpu", weights_only=True, mmap=True)
+        if (anchors["step"], anchors["anchor_step"], anchors["anchors"], anchors["interval"]) != (step, step, None, RECOVERY_INTERVAL):
+            return None
+    elif (str(checkpoint) != arm["checkpoint"] or net != arm["net"]
+          or not acceptable(run, step, settings["max_loss"], settings["min_top1"])):
         return None
     allowance = original["comparison_seconds"] - elapsed
     frozen = work / SAVED_MOVING_RANK_CONTROL
@@ -6389,6 +6413,7 @@ def saved_moving_rank_plan(root, work, state, settings, deadline, *, now=None):
         return None
     return {"source": source, "run": run.name, "checkpoint": str(checkpoint), "step": step, "dose": dose, "cut_cadence": cadence,
             "candidate_seconds": elapsed, "allowance": allowance, "train_img_size": 224, "averaging_start": averaging_start,
+            "end": step + RECOVERY_INTERVAL if settle else step, "minimum_net": original["minimum_net"],
             "initial_lr": optim["lr"], "switch": [optim["recovery_switch_step"], optim["recovery_lr"]],
             "averaged_lr": optim["averaged_recovery_lr"], "margin_weight": train_cfg["averaged_recovery_margin_weight"],
             "rank_temperature": train_cfg["averaged_recovery_rank_temperature"]}
@@ -6410,7 +6435,7 @@ def publish_saved_wide(root, work, state, settings, compute, cycle_clock, reques
 def qualify_saved_moving_rank(root, work, state, settings, compute, cycle_clock, request):
     frozen = work / SAVED_MOVING_RANK_CONTROL
     if not frozen.is_file():
-        record(frozen, {**request, "clock": meter_stamp(compute, compute.checkpoint())})
+        record(frozen, {**request, "clock": meter_stamp(compute, compute.checkpoint()), "wall_start": time.time()})
     plan = read(frozen)
     if any(plan.get(key) != value for key, value in request.items()):
         raise ValueError("Saved rank control does not match the passing wide checkpoint")
@@ -6423,7 +6448,7 @@ def qualify_saved_moving_rank(root, work, state, settings, compute, cycle_clock,
             raise TrialTimeLimit("Saved wide rank control reached its comparison allowance")
         return available
 
-    parent, start, end = Path(state["checkpoint"]), state["step"], request["step"]
+    parent, start, end = Path(state["checkpoint"]), state["step"], request["end"]
     options = {"eval_relative": True, "timeout": time_left, "skip_fixed_mask_collection": True, "label_smoothing": 0.,
                "train_img_size": request["train_img_size"], "step_lr": tuple(request["switch"]),
                "recovery_weight_average_every": RECOVERY_INTERVAL, "fixed_recovery_average_start": request["averaging_start"],
@@ -6433,12 +6458,31 @@ def qualify_saved_moving_rank(root, work, state, settings, compute, cycle_clock,
         if key in settings:
             options[field] = settings[key]
     arm = read(work / "bounded_moving_rank_window/arm.json")
+    elapsed = request["candidate_seconds"]
     try:
+        if end > request["step"]:
+            recipe = {**settings, "bounded_train_img_size": 224, "bounded_label_smoothing": 0.,
+                      "fixed_tail_lr": request["averaged_lr"], "skip_fixed_mask_collection": True,
+                      "fixed_recovery_average_start": request["step"], "recovery_weight_average_every": RECOVERY_INTERVAL,
+                      "averaged_recovery_margin_weight": request["margin_weight"],
+                      "averaged_recovery_rank_temperature": request["rank_temperature"], "averaged_recovery_rank_from_start": True}
+            recipe.pop("recovery_full_resolution_offset", None)
+            recipe.pop("recovery_smoothing_switch", None)
+
+            def settle_time_left():
+                remaining = min(time_left(), 450. - (time.time() - plan["wall_start"]))
+                if remaining <= 20:
+                    raise TrialTimeLimit("Saved wide rank recovery reached its final-check allowance")
+                return remaining
+
+            arm = continue_saved_split(root, state, recipe, compute, {**arm, "checkpoint": request["checkpoint"]},
+                                       end, request["minimum_net"], settle_time_left)
+            elapsed += (Path(arm["checkpoint"]) / "meta.json").stat().st_mtime - plan["wall_start"]
         control = train(f"fast_c{state['cycle'] + 1:03d}_control_saved_moving_rank_{end}", root, parent, None, start, end - start,
                         lr=request["initial_lr"], before_launch=lambda: check_launch(root, compute, 0), training_options=options)
         if not same_checkpoint_masks(parent, control):
             raise QualityStop("Saved rank control changed the parent mask")
-        passed, window = matched_window(holdout(root / request["run"]), holdout(control.parents[1]), end)
+        passed, window = matched_window(holdout(Path(arm["checkpoint"]).parents[1]), holdout(control.parents[1]), end)
         pair = {"source": str(parent), "checkpoint": arm["checkpoint"], "control": str(control), "passed": passed,
                 "window": window, "rate_missed": True}
         record(work / f"{request['run']}_saved_pair.json", pair)
@@ -6452,7 +6496,7 @@ def qualify_saved_moving_rank(root, work, state, settings, compute, cycle_clock,
             raise
         record(work / SAVED_MOVING_RANK_RESULT, {"source": state["checkpoint"], "reason": str(exc)})
         return None
-    rate = arm["net"] * 3600 / request["candidate_seconds"]
+    rate = arm["net"] * 3600 / elapsed
     return publish_saved_wide(root, work, state, settings, compute, cycle_clock, request, arm, "saved_moving_rank", rate)
 
 

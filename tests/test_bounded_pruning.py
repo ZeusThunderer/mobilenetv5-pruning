@@ -5330,7 +5330,8 @@ def test_fixed_feature_recovery_pairs_the_identical_tail_only_after_absolute_pas
     assert result[1]["cut_cadence"] == 15 and result[1]["fixed_feature_recovery"]["cut_cadence"] == 31
 
 
-def test_passing_wide_rank_checkpoint_can_pair_after_rate_only_miss(policy, tmp_path, monkeypatch):
+@pytest.mark.parametrize("final_check", [False, True])
+def test_saved_wide_rank_pairs_an_absolute_pass_or_one_more_check(policy, tmp_path, monkeypatch, final_check):
     meter = importlib.import_module("pruning_compute")
     now = time.time()
     work = tmp_path / "cycle_383"
@@ -5339,6 +5340,9 @@ def test_passing_wide_rank_checkpoint_can_pair_after_rate_only_miss(policy, tmp_
     run = tmp_path / "fast_c383_deadline_bounded_moving_rank_window"
     run.mkdir()
     checkpoint = run / "ckpt/step_01016500"
+    checkpoint.mkdir(parents=True)
+    policy.record(checkpoint / "meta.json", {"step": 1016500})
+    os.utime(checkpoint / "meta.json", (now, now))
     dose = {"target": 131000, "budget": .05, "risk_cap": .000032}
     original = {"source": "parent", "dose": dose, "cut_cadence": 31, "defrost_ratio": .3, "minimum_net": 2785846,
                 "minimum_arm_rate": 5e6, "comparison_seconds": 4700., "calibration_seconds": 137.,
@@ -5352,6 +5356,10 @@ def test_passing_wide_rank_checkpoint_can_pair_after_rate_only_miss(policy, tmp_
     arm = {"source": "parent", "run": run.name, "checkpoint": str(checkpoint), "step": 1016500, "net": net,
            "finished_at": now, "bounded_cut": {"sha256": "frozen"},
            "cuts": [{"pos_n": 131000, "pos_sum": .03, "pos_rms_ceiling": .000028}] * 31, "defrosts": [{"restored": 39300}] * 31}
+    if final_check:
+        arm.update(checkpoint=None, net=0, reason="integrated_ceiling", recovery={"checkpoint": str(checkpoint)})
+        torch.save({"step": 1016500, "anchor_step": 1016500, "anchors": None, "interval": 250},
+                   checkpoint / "recovery_average.pt")
     policy.record(phase / "arm.json", arm)
     policy.record(run / "config.json",
                   {"train": {"averaged_recovery_rank_from_start": True, "averaged_recovery_margin_weight": .15,
@@ -5366,22 +5374,36 @@ def test_passing_wide_rank_checkpoint_can_pair_after_rate_only_miss(policy, tmp_
     monkeypatch.setattr(policy, "complete_checkpoint", lambda *a: checkpoint)
     monkeypatch.setattr(policy, "compression", lambda *a: total / (live - net))
     monkeypatch.setattr(policy, "acceptable", lambda *a: False)
+    window = {step: {"step": step, "top1": .836, "loss": .637} for step in (1016000, 1016250, 1016500)}
+    monkeypatch.setattr(policy, "holdout", lambda *a: window)
     assert policy.saved_moving_rank_plan(tmp_path, work, state, settings, now + 20000, now=now) is None
     monkeypatch.setattr(policy, "acceptable", lambda *a: True)
+    if final_check:
+        window[1016000]["top1"] = .8348
     request = policy.saved_moving_rank_plan(tmp_path, work, state, settings, now + 20000, now=now)
-    assert request["allowance"] == 2313. and request["averaging_start"] == 1014750
-    rows = {step: {"step": step, "top1": .836, "loss": .637} for step in (1016000, 1016250, 1016500)}
+    assert math.isclose(request["allowance"], 2313.) and request["averaging_start"] == 1014750
+    end = 1016500 + 250 * final_check
+    assert request["end"] == end
+    rows = {step: {"step": step, "top1": .836, "loss": .637} for step in range(end - 500, end + 1, 250)}
     monkeypatch.setattr(policy, "holdout", lambda *a: rows)
     monkeypatch.setattr(policy, "same_checkpoint_masks", lambda *a: True)
     monkeypatch.setattr(policy, "publish", lambda *a: a[-1])
 
     def control(name, root, source, selection, start, steps, *, lr, before_launch, training_options):
-        assert (source, selection, start, steps, lr) == (Path("parent"), None, 1012750, 3750, 1.5e-5)
+        assert (source, selection, start, steps, lr) == (Path("parent"), None, 1012750, end - 1012750, 1.5e-5)
         assert training_options["fixed_recovery_average_start"] == 1014750
         assert training_options["averaged_recovery_rank_from_start"] and training_options["averaged_recovery_rank_temperature"] == .25
-        return root / name / "ckpt/step_01016500"
+        return root / name / "ckpt" / f"step_{end:08d}"
+
+    def continue_once(root, state, recipe, compute, trial, stop, minimum_net, time_left):
+        assert final_check and stop == end and trial["checkpoint"] == str(checkpoint)
+        assert recipe["fixed_recovery_average_start"] == 1016500 and recipe["fixed_tail_lr"] == 1e-5
+        assert recipe["averaged_recovery_rank_from_start"] and recipe["averaged_recovery_rank_temperature"] == .25
+        assert time_left() <= 450.
+        return {**trial, "step": end, "net": net}
 
     monkeypatch.setattr(policy, "train", control)
+    monkeypatch.setattr(policy, "continue_saved_split", continue_once)
     with meter.ComputeBudget(tmp_path / "meter.json", 25000, deadline=now+20000) as compute:
         result = policy.qualify_saved_moving_rank(tmp_path, work, state, settings, compute, None, request)
     assert result["cut_cadence"] == 15 and result["saved_moving_rank"]["cut_cadence"] == 31

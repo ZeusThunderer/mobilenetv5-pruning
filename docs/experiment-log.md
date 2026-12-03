@@ -1180,6 +1180,10 @@ learning-rate changes. It uses only the time left in the original
 comparison allowance. A passing pair advances the accepted checkpoint
 while the prior qualified routine stays in place. The measured rate
 remains in the acceptance record.
+An exact saved averaging boundary can buy one more 250-update check when
+the latest two holdouts already cleared the floor and the only remaining
+miss was at most five images. The same signed removal floor and three
+absolute and paired checks apply to the continued mask.
 
 C383 spent 295.66 seconds in its 30 live pruning hooks, of which
 19.43 seconds went to selection. Successive C380 trials put median
