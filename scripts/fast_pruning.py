@@ -300,6 +300,8 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
         recipe["bounded_minimum_net"] = values["bounded_minimum_net"]
     if "recovery_weight_average_every" in values:
         recipe["recovery_weight_average_every"] = values["recovery_weight_average_every"]
+    if "moving_recovery_average_offset" in values:
+        recipe["moving_recovery_average_offset"] = values["moving_recovery_average_offset"]
     if "averaged_fixed_tail_blocks" in values:
         recipe["averaged_fixed_tail_blocks"] = values["averaged_fixed_tail_blocks"]
     if "averaged_recovery_lr" in values:
@@ -631,6 +633,12 @@ def recover_in_process(
     minimum = 1750
     if prefix is None and values.get("bounded_cut") and cadence in BOUNDED_SCHEDULE:
         minimum = bounded_recovery_minimum(cadence)
+    delayed_average = values.get("moving_recovery_average_offset")
+    if delayed_average is not None:
+        if (type(delayed_average) is not int or not values.get("bounded_cut") or prefix is not None
+                or values.get("recovery_weight_average_every") != RECOVERY_INTERVAL):
+            raise ValueError("Delayed confirmation requires an averaged bounded moving cut")
+        minimum = max(minimum, delayed_average + 3 * RECOVERY_INTERVAL)
     grace_policy = horizon.get("recipe", {}).get("grace_policy", RECOVERY_GRACE_V1)
     grace_limit = RECOVERY_GRACE_LIMIT
     if grace_policy == RECOVERY_GRACE_LATE_FEATURE:
@@ -678,6 +686,8 @@ def recover_in_process(
                 options["bounded_minimum_net"] = values["bounded_minimum_net"]
             if "recovery_weight_average_every" in values:
                 options["recovery_weight_average_every"] = values["recovery_weight_average_every"]
+            if delayed_average is not None:
+                options["moving_recovery_average_offset"] = delayed_average
             if "averaged_recovery_lr" in values:
                 averaged_lr = values["averaged_recovery_lr"]
                 already_scheduled = values.get("continuous_stage_balanced_recovery") and step_lr is not None and averaged_lr == step_lr[1]

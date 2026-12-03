@@ -49,6 +49,57 @@ def test_new_calibration_directory_exists_before_the_gpu_child_starts(policy, tm
     assert result == {"pack": str(directory / "calibration.pt"), "sha256": "digest", "risk_cap": .000032}
 
 
+def test_full_averaging_comparison_replays_the_candidate_boundary_from_a_verified_prefix(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_383"
+    work.mkdir()
+    start, boundary, end = 1021250, 1022250, 1023000
+
+    def endpoint(name, step):
+        path = tmp_path / name / "ckpt" / f"step_{step:08d}"
+        path.mkdir(parents=True)
+        policy.record(path / "meta.json", {"step": step})
+        for component in ("model", "optimizer", "scheduler", "collector", "halt"):
+            (path / f"{component}.pt").touch()
+        return path
+
+    def observed(path, loss):
+        rows = [row for step in (end - 500, end - 250, end) for row in (
+            {"step": step, "kind": "recovery_weight_average"}, {"step": step, "kind": "holdout", "loss": loss, "top1": .839},
+        )]
+        (path.parents[1] / "metrics.jsonl").write_text("\n".join(map(json.dumps, rows)))
+
+    parent = endpoint("parent", start)
+    prefix = endpoint("prefix", start + 750)
+    candidate = endpoint("candidate", end)
+    state = {"checkpoint": str(parent), "step": start, "cycle": 382}
+    recipe = {"recovery_profile": "low", "training_lr": 1.5e-5, "extension_lr": 7.5e-6,
+              "bounded_train_img_size": 224, "bounded_label_smoothing": 0., "bounded_drop_rate": .2,
+              "recovery_weight_average_every": 250, "match_full_weight_averaging": True}
+    policy.record(candidate.parents[1] / "config.json", {"train": {"collect_until_step": start + 929,
+                                                                 "recovery_weight_average_every": 250},
+                                                       "defrost": {"until_offset": 929}})
+    observed(candidate, .624)
+    schedule, suffix = policy.control_schedule(recipe, start)
+    policy.record(work / f"bounded_controls{suffix}.json", [{"source": str(parent), "checkpoint": str(prefix),
+                                                           "end": start + 750, "mask_positions_verified": True, **schedule}])
+    monkeypatch.setattr(policy, "same_checkpoint_masks", lambda parent, control: True)
+    launches = []
+
+    def train(name, root, source, selection, step, steps, *, lr, before_launch, training_options):
+        launches.append((source, step, steps, lr, training_options["fixed_recovery_average_start"]))
+        control = endpoint(name, end)
+        policy.record(control.parents[1] / "config.json", {"train": {"fixed_recovery_average_start": boundary}})
+        observed(control, .621)
+        return control
+
+    monkeypatch.setattr(policy, "train", train)
+    arm = {"run": "candidate", "step": end, "checkpoint": str(candidate), "recovery_weight_average_every": 250}
+    assert policy.qualify(tmp_path, work, state, recipe, None, arm, lambda: 900)
+    assert launches == [(prefix, start + 750, 1000, 7.5e-6, boundary)]
+    assert policy.qualify(tmp_path, work, state, recipe, None, arm, lambda: 900, existing_only=True)
+    assert len(launches) == 1
+
+
 def test_tiny_acceptance_and_no_new_acceptance_leave_rolling_hour_stalled(policy):
     rows = [{"accepted_at": t, "live_weights": n} for t, n in [(0, 100000), (3500, 99999)]]
     snapshot = policy.hourly_pace(rows, 3601, 200000, 7201)

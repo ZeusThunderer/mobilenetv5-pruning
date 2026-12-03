@@ -387,10 +387,11 @@ def test_postmask_return_launch_freezes_the_long_ramp_and_resumes_legacy_runs(tm
         pruning_campaign.validate_training_inputs(tmp_path, {"defrost.recent_postmask_gradients": True})
 
 
-@pytest.mark.parametrize(("cadence", "last_cut", "last_return", "average_switch", "temperature"),
-                         [(31, 1920, 1953, 172000, .25), (35, 2176, 2209, 172250, None)])
+@pytest.mark.parametrize(("cadence", "last_cut", "last_return", "average_switch", "temperature", "delay"),
+                         [(31, 1920, 1953, 172000, .25, None), (35, 2176, 2209, 172250, None, None),
+                          (15, 896, 929, 172500, None, 2500)])
 def test_moving_average_launch_preserves_the_full_cut_and_return_schedule(
-    tmp_path, monkeypatch, runner, cadence, last_cut, last_return, average_switch, temperature,
+    tmp_path, monkeypatch, runner, cadence, last_cut, last_return, average_switch, temperature, delay,
 ):
     from sparsify.train.recovery import RecoveryGate
 
@@ -411,6 +412,8 @@ def test_moving_average_launch_preserves_the_full_cut_and_return_schedule(
         } <= set(args)
         temperature_overrides = [arg for arg in args if str(arg).startswith("train.averaged_recovery_rank_temperature=")]
         assert temperature_overrides == ([] if temperature is None else [f"train.averaged_recovery_rank_temperature={temperature}"])
+        delayed = [arg for arg in args if str(arg).startswith("train.moving_recovery_average_start=")]
+        assert delayed == ([] if delay is None else [f"train.moving_recovery_average_start={average_switch}"])
         if temperature is not None:
             assert "prune.bounded_carry_ceiling=0.075" in args and "prune.budget_pos=0.05" in args
             assert "train.averaged_recovery_rank_from_start=True" in args
@@ -424,7 +427,7 @@ def test_moving_average_launch_preserves_the_full_cut_and_return_schedule(
                                lr=1.5e-5, step_lr=(171250, 7.5e-6), averaged_recovery_lr=1e-5,
                                averaged_recovery_margin_weight=.1, averaged_recovery_rank_temperature=temperature,
                                averaged_recovery_rank_from_start=temperature is not None, label_smoothing=0.,
-                               bounded_cut=cut)
+                               bounded_cut=cut, moving_recovery_average_offset=delay)
 
 
 @pytest.mark.parametrize("service_stop", [False, True])

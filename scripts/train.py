@@ -433,6 +433,8 @@ def main() -> None:
             raise ValueError("Recovery weight averaging changed on resume")
         if previous_train.get("fixed_recovery_average_start") != getattr(cfg.train, "fixed_recovery_average_start", None):
             raise ValueError("Fixed recovery averaging anchor changed on resume")
+        if previous_train.get("moving_recovery_average_start") != getattr(cfg.train, "moving_recovery_average_start", None):
+            raise ValueError("Moving recovery averaging anchor changed on resume")
         if previous_train.get("averaged_recovery_margin_weight") != getattr(cfg.train, "averaged_recovery_margin_weight", None):
             raise ValueError("Averaged recovery margin weight changed on resume")
         if previous_train.get("averaged_recovery_rank_temperature") != getattr(cfg.train, "averaged_recovery_rank_temperature", None):

@@ -597,6 +597,8 @@ def routine_cycles(rows, state):
             and r["deadline_policy"].get("recovery_full_resolution_offset") == policy.get("recovery_full_resolution_offset")
             and r["deadline_policy"].get("recovery_smoothing_switch") == policy.get("recovery_smoothing_switch")
             and r["deadline_policy"].get("recovery_weight_average_every") == policy.get("recovery_weight_average_every")
+            and r["deadline_policy"].get("moving_recovery_average_offset") == policy.get("moving_recovery_average_offset")
+            and r["deadline_policy"].get("match_full_weight_averaging", False) == policy.get("match_full_weight_averaging", False)
             and r["deadline_policy"].get("averaged_recovery_lr") == policy.get("averaged_recovery_lr")
             and r["deadline_policy"].get("averaged_fixed_tail_blocks") == policy.get("averaged_fixed_tail_blocks")
             and r["deadline_policy"].get("averaged_recovery_margin_weight") == policy.get("averaged_recovery_margin_weight")
@@ -1843,6 +1845,7 @@ def qualified_dose_retry(state, policy, chosen, plan):
               "recovery_profile": "baseline", "gradient_cap": None, "bounded_drop_rate": None,
               "bounded_label_smoothing": None, "bounded_train_img_size": None,
               "recovery_smoothing_switch": None, "recovery_full_resolution_offset": None, "recovery_weight_average_every": None,
+              "match_full_weight_averaging": False, "moving_recovery_average_offset": None,
               "averaged_recovery_lr": None, "averaged_recovery_margin_weight": None,
               "averaged_recovery_rank_temperature": None, "averaged_recovery_rank_from_start": False,
               "averaged_fixed_tail_blocks": None, "row_cut_fraction": None,
@@ -2178,6 +2181,8 @@ def control_schedule(settings, start):
 def qualify(root, work, state, settings, compute, arm, time_left, *, existing_only=False):
     if "averaged_fixed_tail_blocks" in settings:
         return qualify_integrated_features(root, work, state, settings, compute, arm, time_left, existing_only=existing_only)
+    if settings.get("match_full_weight_averaging") and arm.get("recovery_weight_average_every") is not None:
+        return qualify_full_weight_averaging(root, work, state, settings, compute, arm, time_left, existing_only=existing_only)
     path = work / f"{arm['run']}_pair.json"
     schedule, suffix = control_schedule(settings, state["step"])
     cap = settings.get("bounded_grad_clip")
@@ -2268,10 +2273,83 @@ def observed_full_recovery(run, stage, steps, *, moving=False):
             and set(steps) <= averaged)
 
 
+def qualify_full_weight_averaging(root, work, state, settings, compute, arm, time_left, *, existing_only):
+    start, end, every = state["step"], arm["step"], settings["recovery_weight_average_every"]
+    run = root / arm["run"]
+    config = read(run / "config.json")
+    training = config["train"]
+    if every != RECOVERY_INTERVAL or training.get("recovery_weight_average_every") != every:
+        raise QualityStop("The moving candidate did not use the requested averaging cadence")
+    earliest = training["collect_until_step"] + every - config["defrost"]["until_offset"] % every
+    boundary = training.get("moving_recovery_average_start", earliest)
+    steps = list(range(end - 2 * every, end + 1, every))
+    if (not start < earliest <= boundary < steps[0] or (boundary - start) % every
+            or any(settings.get(key) is not None for key in ("averaged_recovery_lr", "averaged_recovery_margin_weight",
+                                                             "averaged_fixed_backbone_blocks"))):
+        raise QualityStop("A matched full-model comparison requires three checks after the averaging boundary")
+    if not observed_full_recovery(run, boundary, steps, moving=True):
+        raise QualityStop("The moving candidate did not record its three averaged holdouts")
+    schedule, suffix = control_schedule(settings, start)
+    receipt = work / f"{arm['run']}_pair.json"
+    identity = {"source": state["checkpoint"], "checkpoint": arm["checkpoint"], "averaging_start": boundary, **schedule}
+    if receipt.is_file():
+        pair = read(receipt)
+        if any(pair.get(key) != value for key, value in identity.items()):
+            raise ValueError("Saved averaged comparison belongs to a different candidate or schedule")
+        if not pair.get("control"):
+            return False
+        control = Path(pair["control"])
+        if (complete_checkpoint(control.parents[1], end).resolve() != control.resolve()
+                or not same_checkpoint_masks(Path(state["checkpoint"]), control)
+                or not observed_full_recovery(control.parents[1], boundary, steps)
+                or matched_window(holdout(run), holdout(control.parents[1]), end) != (pair["passed"], pair["window"])):
+            raise ValueError("Saved averaged control no longer matches its recorded holdouts")
+        return pair["passed"]
+    if existing_only:
+        return False
+
+    parent, prefix, prefix_step = Path(state["checkpoint"]), Path(state["checkpoint"]), start
+    prefix_file = work / f"bounded_controls{suffix}.json"
+    lr, switch = profile_lr(settings, start)
+    smoothing = recovery_smoothing_switch(settings, start)
+    resolution = recovery_resolution_switch(settings, start)
+    # Keep configured transitions in the new worker so its resumed schedule stays identical.
+    first_transition = min(boundary, switch[0] if switch else boundary,
+                           smoothing.get("label_smoothing_switch", {}).get("step", boundary),
+                           resolution.get("full_resolution_after", boundary))
+    segments = [segment for segment in read(prefix_file) if segment["end"] < first_transition] if prefix_file.is_file() else []
+    if segments:
+        prefix_step = verified_control_end(segments, state, schedule)
+        prefix = Path(segments[-1]["checkpoint"])
+        if prefix_step is None or not same_checkpoint_masks(parent, prefix):
+            raise ValueError("The averaged control prefix changed its checkpoint chain or parent mask")
+    name = f"fast_c{state['cycle']+1:03d}_bounded_control{suffix}_{prefix_step}_average_{boundary}_{end}"
+    options = {"fixed_recovery_average_start": boundary, "recovery_weight_average_every": every,
+               "skip_fixed_mask_collection": True, "eval_relative": True, "timeout": time_left,
+               "step_lr": switch, **smoothing, **resolution}
+    for key, field in (("bounded_grad_clip", "grad_clip"), ("bounded_drop_rate", "model_drop_rate"),
+                       ("bounded_label_smoothing", "label_smoothing"), ("bounded_train_img_size", "train_img_size")):
+        if key in settings:
+            options[field] = settings[key]
+    try:
+        control = train(name, root, prefix, None, prefix_step, end - prefix_step, lr=lr,
+                        before_launch=lambda: check_launch(root, compute, 0), training_options=options)
+    except RuntimeError as exc:
+        if "safety stop recorded" not in str(exc):
+            raise
+        record(receipt, {**identity, "passed": False, "reason": "control_safety_stop"})
+        return False
+    if not same_checkpoint_masks(parent, control) or not observed_full_recovery(control.parents[1], boundary, steps):
+        raise QualityStop("The averaged control changed its parent mask or missed its three averaged holdouts")
+    passed, window = matched_window(holdout(run), holdout(control.parents[1]), end)
+    record(receipt, {**identity, "control_prefix": str(prefix), "control": str(control), "passed": passed, "window": window})
+    return passed
+
+
 def integrated_feature_schedule(config, start, end, expected_blocks):
     training, optim = config["train"], config["optim"]
     blocks, every = training.get("averaged_fixed_tail_blocks"), training["recovery_weight_average_every"]
-    stage = start + ((training["collect_until_step"] - start) // every + 1) * every
+    stage = training.get("moving_recovery_average_start", start + ((training["collect_until_step"] - start) // every + 1) * every)
     if (blocks != expected_blocks or every != RECOVERY_INTERVAL
             or not start < stage < end or optim.get("averaged_recovery_switch_step", stage) != stage
             or any(training.get(key) is not None for key in ("full_resolution_after", "label_smoothing_switch"))):
@@ -9053,6 +9131,7 @@ def run_cycle(root, work, state, settings, compute):
     if "recovery_smoothing_switch" in state.get("deadline_policy", {}):
         settings = {**settings, "recovery_smoothing_switch": state["deadline_policy"]["recovery_smoothing_switch"]}
     for key in ("bounded_train_img_size", "recovery_full_resolution_offset", "recovery_weight_average_every", "averaged_recovery_lr",
+                "match_full_weight_averaging", "moving_recovery_average_offset",
                 "averaged_recovery_margin_weight", "averaged_recovery_rank_temperature", "averaged_recovery_rank_from_start",
                 "averaged_fixed_tail_blocks", "row_cut_fraction", "row_cut_fraction_max",
                 "carry_multiplier", "carry_ceiling", "emphasize_signed_strength",
@@ -10152,6 +10231,10 @@ def run_cycle(root, work, state, settings, compute):
         policy["recovery_smoothing_switch"] = smoothing_switch
     if chosen.get("recovery_weight_average_every") is not None:
         policy["recovery_weight_average_every"] = chosen["recovery_weight_average_every"]
+        if settings.get("match_full_weight_averaging"):
+            policy["match_full_weight_averaging"] = True
+        if chosen.get("moving_recovery_average_offset") is not None:
+            policy["moving_recovery_average_offset"] = chosen["moving_recovery_average_offset"]
     if chosen.get("averaged_recovery_lr") is not None:
         policy["averaged_recovery_lr"] = chosen["averaged_recovery_lr"]
     if chosen.get("averaged_recovery_margin_weight") is not None:

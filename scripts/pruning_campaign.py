@@ -495,6 +495,7 @@ def ensure_training(
     full_resolution_after: int | None = None,
     recovery_weight_average_every: int | None = None,
     fixed_recovery_average_start: int | None = None,
+    moving_recovery_average_offset: int | None = None,
     averaged_recovery_lr: float | None = None,
     averaged_recovery_margin_weight: float | None = None,
     averaged_recovery_rank_temperature: float | None = None,
@@ -556,6 +557,8 @@ def ensure_training(
                 or moving_budget is not None and (bounded_cut is None or gate is None)):
             raise ValueError("Recovery weight averaging requires the fixed-mask cadence or bounded moving recovery")
         options["train.recovery_weight_average_every"] = recovery_weight_average_every
+    if moving_recovery_average_offset is not None and (recovery_weight_average_every is None or bounded_cut is None):
+        raise ValueError("A delayed moving average requires bounded cuts and weight averaging")
     if fixed_recovery_average_start is not None:
         if (type(fixed_recovery_average_start) is not int or not end - steps <= fixed_recovery_average_start < end
                 or not skip_fixed_mask_collection or moving_budget is not None or recovery_weight_average_every is None
@@ -784,6 +787,12 @@ def ensure_training(
         last_return = last_cut + return_offset
         if recovery_weight_average_every is not None:
             average_offset = (last_return // recovery_weight_average_every + 1) * recovery_weight_average_every
+            if moving_recovery_average_offset is not None:
+                if (type(moving_recovery_average_offset) is not int or moving_recovery_average_offset < average_offset
+                        or moving_recovery_average_offset % recovery_weight_average_every):
+                    raise ValueError("The delayed weight average must align with an evaluation after the final return")
+                average_offset = moving_recovery_average_offset
+                options["train.moving_recovery_average_start"] = anchor + average_offset
             if steps < average_offset + recovery_weight_average_every:
                 raise ValueError("Bounded recovery ends before its first weight interpolation")
             if averaged_recovery_lr is not None:
@@ -999,6 +1008,7 @@ def ensure_training(
                 "train.recovery": None,
                 "train.recovery_weight_average_every": None,
                 "train.fixed_recovery_average_start": None,
+                "train.moving_recovery_average_start": None,
                 "train.averaged_recovery_margin_weight": None,
                 "train.averaged_recovery_rank_temperature": None,
                 "train.averaged_recovery_rank_from_start": None,

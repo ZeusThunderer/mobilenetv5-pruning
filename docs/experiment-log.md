@@ -463,6 +463,37 @@ matched the parent exactly. The pruning comparison reuses the original
 750-update lower-rate control prefix.
 [Same-mask optimizer screen](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_recovered_full_resolution_low_lr_screen.json)
 
+The constant 7.5e-6 pruning replay reused the exact original opening
+selection and retained 1,375,500 provisional removals. Its opening cut
+phase took 668.8 seconds and spent 0.329024 signed WDW. Top-1 improved
+in the early windows, then the final three checks were 83.72%, 83.59%
+and 83.48%. The last check missed the absolute floor by two images.
+[Constant-LR trial](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_constant_low_lr_result.json)
+
+Averaging the retained mask gave three absolute passes at 83.56%,
+83.77% and 83.80%. The matched control kept the parent mask, used the
+same constant LR and began averaging on the same step. The three top-1
+deltas passed. Paired CE gaps of +0.006295, +0.006366 and +0.006893
+exceeded +0.005, leaving C382 as the accepted checkpoint. The next
+comparison moves averaging to the first evaluation boundary after the
+final return, while keeping the same opening, LR, dose and quality gates.
+[Averaged lower-LR pair](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_constant_low_lr_averaged_fixed_recovery_result.json)
+
+The checkpoint drive fell below the 24 GiB launch minimum. Six optimizer
+and gradient-collector files from three rejected attempts were moved to
+local Q: storage. The move verified each SHA-256 digest and kept links at
+the original paths, recovering 9.93 GiB before the next comparison.
+
+Starting averaging immediately after the final return reached the first
+eligible absolute window at 1,750 updates, 2,250 updates earlier than the
+late-average replay. The model retained 1,375,500 provisional removals and
+reported 83.70%, 83.67% and 83.78% top-1. The matched top-1 differences
+stayed within 0.31 percentage points. The pruning candidate's CE was
+higher by 0.010849, 0.011025 and 0.010358 at those checks. The wider
+dose remained unaccepted. The recovered parent and exact no-cut reference
+can be reused when comparing a smaller dose at the same averaging boundary.
+[Early-averaging comparison](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/fast_c383_deadline_bounded_constant_low_lr_integrated_average_curvature_pair.json)
+
 After a quality stop, the weekly launcher now checks for a completed
 acceptance at the next cycle before applying the previous stop reason.
 It uses the same checkpoint and holdout verifier as the campaign's

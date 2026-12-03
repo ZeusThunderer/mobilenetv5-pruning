@@ -369,17 +369,20 @@ def test_fixed_mask_weight_average_resumes_mid_interval(packed, tmp_path):
 
 @pytest.mark.parametrize("resume_step", [5, 6, 7, 8])
 @pytest.mark.parametrize("raised_lr", [None, .0075])
-def test_bounded_weight_average_starts_after_final_return_and_resumes(packed, tmp_path, resume_step, raised_lr):
+@pytest.mark.parametrize("delay", [0, 2])
+def test_bounded_weight_average_starts_after_final_return_and_resumes(packed, tmp_path, resume_step, raised_lr, delay):
     start = 13
-    lr_options = ([f"optim.averaged_recovery_lr={raised_lr}", f"optim.averaged_recovery_switch_step={start + 6}"]
+    average_offset = 6 + delay
+    lr_options = ([f"optim.averaged_recovery_lr={raised_lr}", f"optim.averaged_recovery_switch_step={start + average_offset}"]
                   if raised_lr is not None else [])
+    average_options = [f"train.moving_recovery_average_start={start + average_offset}"] if delay else []
     cfg = load(ROOT / "configs/base.yaml", [
         *OVERRIDES, f"data.root={packed}", "prune.bounded_pack=calibration.pt", "prune.bounded_method=curvature",
         "prune.fresh_window=true", "prune.budget_neg=0", "prune.until_offset=3", "defrost.until_offset=4",
         f"train.collect_until_step={start + 4}", "train.eval_every=2", "train.eval_relative=true",
         "train.recovery_weight_average_every=2",
         "optim.schedule=step_recovery", f"optim.recovery_switch_step={start + 2}", "optim.recovery_lr=.005",
-        *lr_options,
+        *lr_options, *average_options,
     ])
     original = TinyNet().state_dict()
 
@@ -408,14 +411,14 @@ def test_bounded_weight_average_starts_after_final_return_and_resumes(packed, tm
 
     whole, loader, sampler, hooks, observed, rates = replay()
     train(whole, loader, sampler, start + 10, hooks)
-    assert observed == [(15, None), (17, None), (19, 19), (21, 21), (23, 23)]
-    assert rates == [0.01] * 2 + [.005] * 4 + [raised_lr or .005] * 4
+    assert observed == [(start + offset, start + offset if offset >= average_offset else None) for offset in range(2, 11, 2)]
+    assert rates == [0.01] * 2 + [.005] * (average_offset - 2) + [raised_lr or .005] * (10 - average_offset)
     partial, loader, sampler, hooks, _, _ = replay()
     train(partial, loader, sampler, start + resume_step, hooks)
-    assert (partial.recovery_average.anchors is None) == (resume_step < 6)
+    assert (partial.recovery_average.anchors is None) == (resume_step < average_offset)
     stored = checkpoint.save(partial, tmp_path)
     saved = torch.load(stored / "recovery_average.pt", weights_only=True)
-    assert (saved["anchors"] is not None) == (resume_step == 7)
+    assert (saved["anchors"] is not None) == (resume_step == average_offset + 1)
     resumed, loader, sampler, hooks, _, resumed_rates = replay()
     checkpoint.load(resumed, stored)
     train(resumed, loader, sampler, start + 10, hooks)

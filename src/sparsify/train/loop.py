@@ -148,6 +148,9 @@ def configure_training(state):
     train_cfg = state.cfg.train
     average_every = getattr(train_cfg, "recovery_weight_average_every", None)
     activation_step = getattr(train_cfg, "fixed_recovery_average_start", None)
+    moving_start = getattr(train_cfg, "moving_recovery_average_start", None)
+    if moving_start is not None and (average_every is None or state.pruner is None or state.defroster is None):
+        raise ValueError("A delayed moving average requires bounded mask updates and weight averaging")
     if activation_step is not None and (
         type(activation_step) is not int or activation_step < 0 or average_every is None
         or state.pruner is not None or state.defroster is not None or state.collector is not None
@@ -177,6 +180,10 @@ def configure_training(state):
         # Evaluations are relative to the branch start. Even a return exactly
         # on an evaluation boundary must finish before the first anchor.
         activation_step = collect_until + average_every - last_return % average_every
+        if moving_start is not None:
+            if type(moving_start) is not int or moving_start < activation_step or (moving_start - activation_step) % average_every:
+                raise ValueError("The delayed weight average must align with an evaluation after the final return")
+            activation_step = moving_start
     averaged_switch = getattr(state.cfg.optim, "averaged_recovery_switch_step", None)
     if getattr(state.cfg.optim, "averaged_recovery_lr", None) is not None and (
         activation_step is None or averaged_switch != activation_step

@@ -410,7 +410,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         settings = {key: value for key, value in settings.items()
                     if key not in ("recovery_weight_average_every", "averaged_recovery_lr", "averaged_recovery_margin_weight",
                                    "averaged_recovery_rank_temperature", "averaged_recovery_rank_from_start",
-                                   "averaged_fixed_tail_blocks")}
+                                   "averaged_fixed_tail_blocks", "moving_recovery_average_offset")}
     recovery_plan = directory / "recovery_plan.json"
     if ("bounded_minimum_net" in settings and recovery_plan.is_file()
             and "bounded_minimum_net" not in read(recovery_plan)["recipe"]):
@@ -456,6 +456,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         identity["recovery_ceiling_updates"] = settings["recovery_ceiling_updates"]
     if "paired_holdout" in settings:
         identity["paired_holdout"] = settings["paired_holdout"]
+    if "moving_recovery_average_offset" in settings:
+        identity["moving_recovery_average_offset"] = settings["moving_recovery_average_offset"]
     if settings.get("stop_infeasible_recovery"):
         identity["stop_infeasible_recovery"] = True
     if receipt.is_file():
