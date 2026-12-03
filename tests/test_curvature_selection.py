@@ -570,3 +570,72 @@ def test_live_risk_backfill_uses_the_first_finite_tier_that_fills_the_cut():
     assert state.halt.masks[0].tolist() == [[True, True, False, False]]
     assert rows[0]["risk_cap"] == 1.10 and rows[0]["risk_backfill_base_shortfall"] == 1
     assert rows[0]["pos_sum"] <= .1
+
+
+@pytest.mark.parametrize(("step", "reason"), [
+    (64, None), (128, None), (192, None), (64, "activation_energy"), (192, "activation_energy"),
+    (64, "agreement_gain"), (128, "incomplete_panels"),
+])
+def test_live_consensus_checks_first_two_windows_and_keeps_the_activation_energy_bound(step, reason):
+    consensus_weight = 3. if reason == "activation_energy" else 1.
+    p = torch.nn.Parameter(torch.tensor([[2., .5, consensus_weight, 100.]]))
+    gradient = torch.tensor([[.01, .012, .014, 0.]]) / p.detach()
+    collector = GradientsCollector([p], 0.)
+    collector.configure_panels([0], 64)
+    panels = [torch.tensor([[-.5, -.5, 1., 1.]]), torch.tensor([[2.5, 2.5, 1., 1.]])]
+    if reason == "agreement_gain":
+        panels = [torch.ones_like(gradient)] * 2
+    for update in range(63 if reason == "incomplete_panels" else 64):
+        if step == 128 and update == 47:
+            resumed = GradientsCollector([p], 0.)
+            resumed.load_state_dict(collector.state_dict())
+            resumed.configure_panels([0], 64)
+            collector = resumed
+        p.grad = gradient * panels[update // 32]
+        collector.collect()
+    optimizer = torch.optim.AdamW([p])
+    optimizer.state[p].update(step=torch.tensor(1.), exp_avg_sq=torch.full_like(p, 1.e-8))
+    pruner = SignedPruner(.05, noise_floor=1.e-8)
+    pruner.history.extend({"step": previous, "pos_sum": .01} for previous in range(0, step, 64))
+    state = SimpleNamespace(
+        cfg=SimpleNamespace(prune=SimpleNamespace(
+            bounded_method="curvature", bounded_risk_cap=1., adaptive_cut_target=1, fresh_window=True,
+            every=64, live_panel_consensus=True, bounded_budget_carry=True, minimize_signed_spend=True,
+            signed_spend_margin=.008, live_activation_residual=True, row_cut_fraction=.75,
+        )),
+        tracker={}, stop=False, optimizer=optimizer, collector=collector, halt=HaltWeights([p]), pruner=pruner,
+        channel_pairs={"head": reconstruction.block_gram(torch.eye(4))},
+        prunables=[SimpleNamespace(name="head", group="head", param=p)],
+        step=step, removed_since_defrost=0,
+    )
+    events = []
+    logger = SimpleNamespace(log=lambda step, kind, **stats: events.append({"kind": kind, "step": step, **stats}))
+
+    prune_hook(logger)(state)
+
+    allowed = reason is None
+    if step <= 128:
+        screen = events.pop(0)
+        assert screen["kind"] == "panel_consensus_screen"
+        if reason == "incomplete_panels":
+            assert (screen["baseline_count"], screen["consensus_count"]) == (0, 0)
+        else:
+            assert (screen["baseline_count"], screen["consensus_count"]) == (1, 1)
+            assert (screen["baseline_agreeing"], screen["consensus_agreeing"]) == (int(reason == "agreement_gain"), 1)
+        assert screen["passed"] is allowed
+        assert screen.get("reason") == reason
+    assert state.stop is not allowed
+    assert state.halt.masks[0].tolist() == [[False, False, allowed, False]]
+    if allowed:
+        assert len(events) == 1
+        cut = events[0]
+        assert cut["kind"] == "prune"
+        assert cut["live_panel_consensus"] is True
+        assert (cut["panel_half_updates"], cut["panel_agreement_selected"], cut["panel_agreement_available"]) == (32, 1, 1)
+        assert cut["pos_sum"] == pytest.approx(.014)
+        assert cut["pos_minimum_energy_penalty"] > cut["pos_selection_energy_penalty"]
+        assert state.pruner.history[-1]["step"] == step
+    else:
+        assert [(row["kind"], row["reason"]) for row in events] == ([("panel_consensus_stop", reason)] if step > 128 else [])
+        assert state.pruner.history[-1]["step"] == step - 64
+        assert state.tracker["panel_consensus_stop"] == step

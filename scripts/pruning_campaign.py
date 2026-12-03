@@ -324,7 +324,7 @@ def validate_training_inputs(run: Path, inputs: dict) -> None:
         raise TrainingInputsError(f"Training inputs are unavailable at {path}") from exc
     for key, expected in inputs.items():
         scope, _, field = key.partition(".")
-        default = False if key == "optim.clip_grad_before_collect" else None
+        default = False if key in {"optim.clip_grad_before_collect", "prune.live_panel_consensus"} else None
         actual = config.get(scope, {}).get(field, default) if field else config.get(scope)
         if key in {"init.ckpt", "init.selection"} and actual and expected:
             actual, expected = Path(actual).resolve(), Path(expected).resolve()
@@ -385,12 +385,18 @@ def prepare_training(
 ) -> tuple[Path | None, tuple[str | Path, ...]]:
     """Return a terminal checkpoint or prepare to resume an interrupted run."""
     metrics = run / "metrics.jsonl"
-    if metrics.is_file() and any(
-        row["kind"] == "bounded_net_shortfall" for _, row in complete_metric_lines(metrics.read_bytes())
-    ):
-        from fast_pruning import QualityStop
+    if metrics.is_file():
+        for _, row in complete_metric_lines(metrics.read_bytes()):
+            if row["kind"] == "bounded_net_shortfall":
+                reason = f"Bounded cut cannot reach its frozen net minimum at {run}"
+            elif row["kind"] == "panel_consensus_stop" or (
+                    row["kind"] == "panel_consensus_screen" and row.get("passed") is False):
+                reason = f"Live training-panel consensus stopped at {run}, step {row['step']}"
+            else:
+                continue
+            from fast_pruning import QualityStop
 
-        raise QualityStop(f"Bounded cut cannot reach its frozen net minimum at {run}")
+            raise QualityStop(reason)
     checkpoint_dir = run / "ckpt"
     latest = checkpoint_dir / "latest"
     saved = sorted(
@@ -867,6 +873,13 @@ def ensure_training(
                     or bounded_cut["method"] != "curvature" or not bounded_cut.get("budget_carry")):
                 raise ValueError("Live panel backfill requires signed-budget curvature with 64-update windows")
             options["prune.live_panel_floor"] = panel_floor
+        consensus = bounded_cut.get("live_panel_consensus", False)
+        if type(consensus) is not bool or consensus and (
+                not compensated_attenuation or not live_activation or not margin
+                or panel_floor is not None or risk_caps is not None):
+            raise ValueError("Live training-panel consensus requires staged activation ranking at the original score and risk limits")
+        if consensus:
+            options["prune.live_panel_consensus"] = True
         repair_recent_defrost = bounded_cut.get("repair_recent_defrost", False)
         if type(repair_recent_defrost) is not bool or repair_recent_defrost and bounded_cut["method"] != "curvature":
             raise ValueError("Recent-victim defrost requires bounded curvature")
@@ -980,6 +993,7 @@ def ensure_training(
                 "prune.activation_residual": None,
                 "prune.live_activation_residual": None,
                 "prune.live_panel_floor": None,
+                "prune.live_panel_consensus": False,
                 "defrost.repair_recent": None,
                 "optim.clip_grad_before_collect": False,
                 **options,

@@ -29,6 +29,7 @@ from sparsify.pruning.saved_mask_repair import apply_saved_repair, digest_file
 from sparsify.train import checkpoint
 from sparsify.train.config import load, to_dict
 from sparsify.train.hooks import (
+    PANEL_CONSENSUS_STOP,
     BoundedNetShortfall,
     stage_bounded_defrost,
     standard_hooks,
@@ -251,6 +252,24 @@ def main() -> None:
     repairs_recent = getattr(cfg.defrost, "repair_recent", False)
     last_cut_offset = getattr(cfg.prune, "until_offset", None)
     panel_floor = getattr(cfg.prune, "live_panel_floor", None)
+    live_consensus = getattr(cfg.prune, "live_panel_consensus", False)
+    if type(live_consensus) is not bool:
+        raise ValueError("Live panel consensus must be boolean")
+    if live_consensus:
+        margin = getattr(cfg.prune, "signed_spend_margin", None)
+        risk = getattr(cfg.prune, "bounded_risk_cap", None)
+        if (not pack_path or not cfg.prune.enabled or not getattr(cfg.prune, "fresh_window", False)
+                or not carries_budget or cfg.prune.bounded_method != "curvature" or cfg.prune.every != 64
+                or type(last_cut_offset) is not int or last_cut_offset < 128 or last_cut_offset % 64
+                or not cfg.collector.enabled or cfg.collector.beta != 0.
+                or not getattr(cfg.prune, "live_activation_residual", False)
+                or not getattr(cfg.prune, "minimize_signed_spend", False)
+                or type(margin) not in (int, float) or not 0 < margin < math.inf
+                or type(risk) not in (int, float) or not 0 < risk < math.inf
+                or getattr(cfg.prune, "first_cut_only_spend_margin", False)
+                or panel_floor is not None or getattr(cfg.prune, "bounded_risk_backfill_caps", None) is not None
+                or getattr(cfg.prune, "rms_backfill_cap", None) is not None):
+            raise ValueError("Live panel consensus requires fresh carried activation curvature without score or risk backfill")
     if panel_floor is not None and (
         type(panel_floor) not in (int, float) or not 0 < panel_floor < cfg.prune.noise_floor
         or not pack_path or not carries_budget or cfg.prune.every != 64 or not cfg.collector.enabled
@@ -313,6 +332,11 @@ def main() -> None:
     if a.resume and config_path.exists():
         previous_config = json.loads(config_path.read_text())
         previous_train = previous_config["train"]
+        previous_prune = previous_config.get("prune", {})
+        if previous_prune.get("live_panel_consensus", False) != live_consensus or (
+            live_consensus and previous_prune.get("noise_floor") != cfg.prune.noise_floor
+        ):
+            raise ValueError("Live panel consensus settings changed on resume")
         for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap", "loaded_calibration", "loaded_opening_floor",
                     "bounded_risk_backfill_caps",
                     "bounded_budget_carry", "bounded_budget_carry_multiplier", "bounded_carry_ceiling", "row_cut_fraction", "row_cut_fraction_max",
@@ -445,6 +469,8 @@ def main() -> None:
     if a.resume:
         resume_path = checkpoint.resolve(run_dir, a.resume)
         load_training_checkpoint(state, resume_path)
+        if live_consensus and state.tracker.get(PANEL_CONSENSUS_STOP) == state.step:
+            state.stop = True
         if state.tracker.get("saved_mask_repair", {}).get("sha256") != repair_digest:
             raise ValueError("Resumed checkpoint differs from the saved mask repair plan")
     elif init:
@@ -499,7 +525,7 @@ def main() -> None:
         state.channel_pairs = pack["layout"]
         apply_initial(state, state.channel_pairs, pack["edits"], pack["stats"], cfg.prune.bounded_method, digest,
                       resume=bool(a.resume))
-        if panel_floor is not None:
+        if panel_floor is not None or live_consensus:
             state.collector.configure_panels([i for i, item in enumerate(state.prunables)
                                              if item.name in state.channel_pairs and i not in state.pruner.exclude],
                                             cfg.prune.every)

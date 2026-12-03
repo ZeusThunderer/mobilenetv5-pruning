@@ -18,6 +18,8 @@ from .evaluate import autotune_headroom, evaluate
 from .loop import Hook
 from .recovery import COMPLETE_STEP, RECOVERY_DECISION, RECOVERY_INTERVAL, RecoveryGate
 
+PANEL_CONSENSUS_STOP = "panel_consensus_stop"
+
 
 class BoundedNetShortfall(RuntimeError):
     """The remaining scheduled cuts cannot reach the branch's net removal floor."""
@@ -28,6 +30,37 @@ def stage_bounded_defrost(state, edits):
         victims = {i: (edits[item.name]["index"], edits[item.name]["value"])
                    for i, item in enumerate(state.prunables) if item.name in edits}
         state.defroster.stage_recent_victims(state.step, victims)
+
+
+def check_panel_consensus(state, logger, stats, *, screen):
+    baseline_count = stats.pop("baseline_count", 0)
+    baseline_agreeing = stats.pop("baseline_agreeing", 0)
+    count = stats.get("pos_n", 0)
+    agreeing = stats.get("panel_agreement_selected", 0)
+    minimum = stats.get("pos_minimum_energy_penalty")
+    selected = stats.get("pos_selection_energy_penalty")
+    reason = None
+    if not stats:
+        reason = "incomplete_panels"
+    elif count == stats["cut_target"] and (
+        any(type(value) not in (int, float) or not 0 <= value < math.inf for value in (minimum, selected))
+        or selected > minimum + 1e-12 * max(1., minimum)
+    ):
+        reason = "activation_energy"
+    elif screen and (baseline_count != count or count <= 0 or 100 * (agreeing - baseline_agreeing) < count):
+        reason = "agreement_gain"
+    evidence = {"pos_minimum_energy_penalty": minimum, "pos_selection_energy_penalty": selected}
+    if reason is not None:
+        evidence["reason"] = reason
+        state.tracker[PANEL_CONSENSUS_STOP] = state.step
+        state.stop = True
+    if screen:
+        logger.log(state.step, "panel_consensus_screen", baseline_count=baseline_count, consensus_count=count,
+                   baseline_agreeing=baseline_agreeing, consensus_agreeing=agreeing, passed=reason is None, **evidence)
+    elif reason is not None:
+        logger.log(state.step, PANEL_CONSENSUS_STOP, passed=False, consensus_count=count,
+                   consensus_agreeing=agreeing, **evidence)
+    return reason is None
 
 
 def prune_hook(logger, *, start=0, attenuation=False):
@@ -55,6 +88,11 @@ def prune_hook(logger, *, start=0, attenuation=False):
                 widen_row_cuts,
             )
 
+            consensus = getattr(state.cfg.prune, "live_panel_consensus", False)
+            compare_consensus = consensus and state.step - start in (64, 128)
+            if consensus and (not state.collector.panels_ready or state.collector.panel_half != 32):
+                check_panel_consensus(state, logger, {}, screen=compare_consensus)
+                return
             if state.collector.steps <= 0:
                 raise ValueError("Bounded pruning requires fresh training gradients")
             window = None
@@ -73,6 +111,8 @@ def prune_hook(logger, *, start=0, attenuation=False):
                 ranking["signed_spend_margin"] = margin
             if getattr(state.cfg.prune, "live_activation_residual", False):
                 ranking["activation_residual"] = True
+            if consensus:
+                ranking.update(live_panel_consensus=True, compare_panel_consensus=compare_consensus)
             if (carry_ceiling := getattr(state.cfg.prune, "bounded_carry_ceiling", None)) is not None:
                 ranking["carry_ceiling"] = carry_ceiling
             edits, st = select_edits(state, state.channel_pairs, state.cfg.prune.adaptive_cut_target,
@@ -98,7 +138,7 @@ def prune_hook(logger, *, start=0, attenuation=False):
                         edits, st = wider, {**stats, "row_cut_base_shortfall": shortfall,
                                            "pos_carry_multiplier": carry_multiplier}
             backfill = {}
-            panel_floor = getattr(state.cfg.prune, "live_panel_floor", None)
+            panel_floor = None if consensus else getattr(state.cfg.prune, "live_panel_floor", None)
             if panel_floor is not None and st["pos_n"] < st["cut_target"] and state.collector.panels_ready:
                 panel_row = {"row_cut_fraction": row_maximum} if row_maximum is not None else row_options
                 carry = {"carry_multiplier": carry_multiplier} if carry_multiplier is not None else {}
@@ -114,7 +154,7 @@ def prune_hook(logger, *, start=0, attenuation=False):
                         st["row_cut_base_shortfall"] = shortfall
                     if carry_multiplier is not None:
                         st["pos_carry_multiplier"] = carry_multiplier
-            caps = getattr(state.cfg.prune, "bounded_risk_backfill_caps", ())
+            caps = () if consensus else getattr(state.cfg.prune, "bounded_risk_backfill_caps", ())
             if caps and st["pos_n"] < st["cut_target"]:
                 original_shortfall = st["cut_target"] - st["pos_n"]
                 risk_row = {"row_cut_fraction": row_maximum} if row_maximum is not None else row_options
@@ -133,6 +173,8 @@ def prune_hook(logger, *, start=0, attenuation=False):
                             st["pos_carry_multiplier"] = carry_multiplier
                     if st["pos_n"] == st["cut_target"]:
                         break
+            if consensus and not check_panel_consensus(state, logger, st, screen=compare_consensus):
+                return
             layout = state.channel_pairs
             if ranking.get("activation_residual"):
                 st["selection_sec"] = time.time() - t0

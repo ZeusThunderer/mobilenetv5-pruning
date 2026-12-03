@@ -215,7 +215,10 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
         curvature_seed = _smallest(cost, count, curvature).sort().values
         if float(cost[curvature_seed].sum()) <= budget:
             cheapest = curvature_seed
-        return _most_agreement(cost, curvature, count, budget, cheapest, maximize_agreement)
+        best = _most_agreement(cost, curvature, count, budget, cheapest, maximize_agreement)
+        if use_carried_slack:
+            _record_energy_penalty(stats, curvature, cheapest, best)
+        return best
 
     if minimize_signed_spend:
         cheapest = _smallest(cost, count, curvature)
@@ -252,8 +255,12 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
                     break
                 rejected_spend, rejected_curvature = spend, total_curvature
     if use_carried_slack:
-        minimum_penalty, selected_penalty = torch.stack(
-            (curvature[cheapest].sum(dtype=torch.float64), curvature[best].sum(dtype=torch.float64)),
-        ).tolist()
-        stats.update(pos_minimum_energy_penalty=minimum_penalty, pos_selection_energy_penalty=selected_penalty)
+        _record_energy_penalty(stats, curvature, cheapest, best)
     return best
+
+
+def _record_energy_penalty(stats, curvature, cheapest, selected):
+    minimum_penalty, selected_penalty = torch.stack(
+        (curvature[cheapest].sum(dtype=torch.float64), curvature[selected].sum(dtype=torch.float64)),
+    ).tolist()
+    stats.update(pos_minimum_energy_penalty=minimum_penalty, pos_selection_energy_penalty=selected_penalty)

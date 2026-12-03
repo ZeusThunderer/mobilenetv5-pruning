@@ -307,6 +307,41 @@ def verified_attenuated_cuts(events, cuts, anchor, *, complete=False):
     return output
 
 
+def verified_live_panel_consensus(events, cuts, anchor, *, complete=False):
+    """Check both prescreens against the physical ramp receipts they authorize."""
+    screens = [row for row in events if row["kind"] == "panel_consensus_screen"]
+    steps = (anchor + 64, anchor + 128)
+    if [row["step"] for row in screens] != list(steps[:len(screens)]) or complete and len(screens) != len(steps):
+        raise ValueError("Live training-panel consensus requires two measured windows")
+    for row in screens:
+        base_n, n, base_agree, agree = (row.get(key) for key in (
+            "baseline_count", "consensus_count", "baseline_agreeing", "consensus_agreeing"))
+        if (any(type(value) is not int for value in (base_n, n, base_agree, agree))
+                or not 0 <= base_agree <= base_n or not 0 <= agree <= n):
+            raise ValueError("Live training-panel consensus has invalid sign counts")
+        reason = row.get("reason")
+        improvement = 0 < n == base_n and (agree - base_agree) * 100 >= n
+        passed = improvement and reason is None
+        if row.get("passed") is not passed or complete and not passed:
+            raise ValueError("Live training-panel consensus recorded the wrong outcome")
+    screens_by_step = {row["step"]: row for row in screens}
+    for row in cuts:
+        step = row["step"]
+        if step == anchor:
+            if row.get("live_panel_consensus", False):
+                raise ValueError("Live training-panel consensus changed the frozen opening")
+            continue
+        n, agree, available = (row.get(key) for key in ("pos_n", "panel_agreement_selected", "panel_agreement_available"))
+        if (row.get("live_panel_consensus") is not True or row.get("panel_half_updates") != 32
+                or any(type(value) is not int for value in (n, agree, available)) or not 0 <= agree <= min(n, available)):
+            raise ValueError("Live training-panel consensus lacks a complete two-panel receipt")
+        if step in steps:
+            screen = screens_by_step.get(step, {})
+            if screen.get("passed") is not True or (screen.get("consensus_count"), screen.get("consensus_agreeing")) != (n, agree):
+                raise ValueError("Live training-panel consensus differs from the staged selection")
+    return screens
+
+
 def cut_arm(root, work, state, settings, compute, label, mode, budget, target, ratio=0., *, bounded_cut=None, timeout=None):
     directory = work / label
     directory.mkdir(exist_ok=True)
@@ -414,6 +449,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         if passed and ((chosen / "compensated_attenuation.pt").exists()
                        or read(chosen / "meta.json").get("compensated_attenuation") is not None):
             raise ValueError("An attenuated candidate cannot qualify with pending edits")
+    consensus_screens = (verified_live_panel_consensus(events, cuts, anchor, complete=passed)
+                         if bounded_cut and bounded_cut.get("live_panel_consensus") else None)
     if bounded_cut:
         identity["bounded_cut"] = resolved_bounded_cut(bounded_cut, state["checkpoint"], budget, target,
                                                        train_img_size=settings.get("bounded_train_img_size"))
@@ -429,7 +466,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                   "collector_steps", "neg_n", "pos_carry_min_spend", "pos_carry_multiplier", "pos_carry_ceiling", "row_cut_fraction",
                   "row_cut_base_shortfall", "emphasize_signed_strength", "minimize_signed_spend", "signed_spend_margin",
                   "prefer_agreeing_panels", "maximize_agreeing_panels", "panel_agreement_selected", "panel_agreement_available",
-                  "live_panel_floor", "panel_backfill_n", "panel_half_updates", "noise_floor", "risk_cap",
+                  "live_panel_consensus", "live_panel_floor", "panel_backfill_n", "panel_half_updates", "noise_floor", "risk_cap",
                   "risk_backfill_base_shortfall",
                   "activation_residual", "activation_energy",
                   "pos_selection_cap", "pos_minimum_energy_penalty", "pos_selection_energy_penalty", "selection_sec",
@@ -439,6 +476,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                   "compensation_local_survivors", "applied_step", "attenuation_digest")
         result["cuts"] = [{key: row[key] for key in ("step", "pos_n", "pos_sum", "pos_rms_ceiling")}
                           | {key: row[key] for key in fields if key in row} for row in cuts]
+        if consensus_screens is not None:
+            result["panel_consensus_screens"] = consensus_screens
         if passed and len(cuts) != cadence:
             raise ValueError("Bounded candidate did not exercise the frozen cut count")
         if not row_cut_limits_match(cuts, bounded_cut):

@@ -142,7 +142,8 @@ def agreeing_positive_panels(value, first, second):
 def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=None, row_cut_fraction=None, carry_multiplier=1.5,
                            emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.,
                            panel_agreement=None, prefer_agreeing_panels=False, maximize_agreeing_panels=False,
-                           activation_residual=False, live_panel_floor=None, carry_ceiling=.05):
+                           activation_residual=False, live_panel_floor=None, carry_ceiling=.05,
+                           live_panel_consensus=False, compare_panel_consensus=False):
     from .curvature_selection import (
         budget_with_carry,
         live_reconstruction_spend_cap,
@@ -151,7 +152,7 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
 
     pruner, halt = state.pruner, state.halt
     use_carried_slack = activation_residual and budget_window is not None
-    panels = state.collector.panel_history if live_panel_floor is not None else None
+    panels = state.collector.panel_history if live_panel_floor is not None or live_panel_consensus else None
     betas = {id(p): g["betas"][1] for g in state.optimizer.param_groups for p in g["params"]}
     candidates = []
     for i, item in enumerate(state.prunables):
@@ -165,9 +166,13 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
         risk = w.abs() * (matrix(adam["exp_avg_sq"]) / correction).sqrt()
         scores = w * matrix(state.collector.grads[i])
         eligible_score = scores > pruner.noise_floor
+        agrees = None
         if panels and i in panels["first"]:
             agrees = agreeing_positive_panels(w, matrix(panels["first"][i]), matrix(panels["second"][i]))
-            eligible_score |= (scores > live_panel_floor) & agrees
+            if live_panel_floor is not None:
+                eligible_score |= (scores > live_panel_floor) & agrees
+        if live_panel_consensus and agrees is None:
+            raise ValueError(f"Missing live training gradient panels for {item.name}")
         allowed &= torch.isfinite(scores) & eligible_score & (risk <= risk_cap)
         if row_cut_fraction is not None:
             allowed = cap_row_cuts(scores, ~matrix(halt.masks[i]) & (w != 0), allowed, row_cut_fraction)
@@ -195,6 +200,8 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
             agreement = matrix(panel)[row, col]
             if prefer_agreeing_panels and not maximize_agreeing_panels:
                 penalty = torch.where(agreement, penalty, 4 * penalty)
+        if live_panel_consensus:
+            agreement = agrees[row, col]
         candidates.append((item.name, w, index, signed, rms, penalty, agreement))
 
     count = min(target, pruner.max_count) if pruner.max_count is not None else target
@@ -217,9 +224,13 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
         stats["maximize_agreeing_panels"] = True
     if activation_residual:
         stats["activation_residual"] = True
-    if panel_agreement is not None:
+    if panel_agreement is not None or live_panel_consensus:
         stats["panel_agreement_selected"] = 0
         stats["panel_agreement_available"] = int(torch.stack([part[6].sum() for part in candidates]).sum()) if candidates else 0
+    if live_panel_consensus:
+        stats.update(live_panel_consensus=True, panel_half_updates=state.collector.panel_half)
+    if compare_panel_consensus:
+        stats.update(baseline_count=0, baseline_agreeing=0)
     if not candidates:
         if budget_window is not None:
             slot, spent = budget_window
@@ -236,11 +247,15 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
         return {}, stats
     score = torch.cat([c[3] for c in candidates])
     penalty = torch.cat([c[5] for c in candidates])
-    maximize = torch.cat([c[6] for c in candidates]) if maximize_agreeing_panels else None
+    maximize = torch.cat([c[6] for c in candidates]) if maximize_agreeing_panels or live_panel_consensus else None
+    ranking = {"budget_window": budget_window, "carry_multiplier": carry_multiplier,
+               "minimize_signed_spend": minimize_signed_spend, "signed_spend_margin": signed_spend_margin,
+               "use_carried_slack": use_carried_slack, "carry_ceiling": carry_ceiling}
+    if compare_panel_consensus:
+        baseline = ranked_signed_prefix(score, penalty, count, pruner.budget_pos, stats={}, **ranking)
+        stats.update(baseline_count=baseline.numel(), baseline_agreeing=int(maximize[baseline].sum()))
     chosen = ranked_signed_prefix(score, penalty, count, pruner.budget_pos, stats=stats,
-                                  budget_window=budget_window, carry_multiplier=carry_multiplier,
-                                  minimize_signed_spend=minimize_signed_spend, signed_spend_margin=signed_spend_margin,
-                                  maximize_agreement=maximize, use_carried_slack=use_carried_slack, carry_ceiling=carry_ceiling).sort().values
+                                  maximize_agreement=maximize, **ranking).sort().values
     if not chosen.numel():
         return {}, {**stats, "pos_limit": "budget"}
     offsets = torch.as_tensor(sizes, device=score.device).cumsum(0)
@@ -269,7 +284,8 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
 def select_edits(state, layout, target, risk_cap, *, block=False, curvature=False, budget_window=None,
                  row_cut_fraction=None, carry_multiplier=1.5, emphasize_signed_strength=False, minimize_signed_spend=False,
                  signed_spend_margin=0., panel_agreement=None, prefer_agreeing_panels=False, maximize_agreeing_panels=False,
-                 activation_residual=False, live_panel_floor=None, carry_ceiling=.05):
+                 activation_residual=False, live_panel_floor=None, carry_ceiling=.05, live_panel_consensus=False,
+                 compare_panel_consensus=False):
     pruner, halt = state.pruner, state.halt
     if live_panel_floor is not None and (
         not curvature or type(live_panel_floor) not in (int, float) or not 0 < live_panel_floor < pruner.noise_floor
@@ -304,6 +320,14 @@ def select_edits(state, layout, target, risk_cap, *, block=False, curvature=Fals
         or (budget_window is None and not signed_spend_margin)
     ):
         raise ValueError("Activation ranking requires minimum-spend curvature with a frozen margin or carried budget")
+    if live_panel_consensus and (
+        not activation_residual or not minimize_signed_spend or not signed_spend_margin or budget_window is None
+        or live_panel_floor is not None or panel_agreement is not None
+        or not state.collector.panels_ready or state.collector.panel_half != 32
+    ):
+        raise ValueError("Live consensus requires two complete FP32 panels and minimum-spend carried activation ranking")
+    if compare_panel_consensus and not live_panel_consensus:
+        raise ValueError("A live panel comparison requires the consensus ranking")
     if curvature:
         if not block:
             raise ValueError("Curvature ranking requires block activation statistics")
@@ -313,7 +337,8 @@ def select_edits(state, layout, target, risk_cap, *, block=False, curvature=Fals
                                       minimize_signed_spend=minimize_signed_spend, signed_spend_margin=signed_spend_margin,
                                       panel_agreement=panel_agreement, prefer_agreeing_panels=prefer_agreeing_panels,
                                       maximize_agreeing_panels=maximize_agreeing_panels, activation_residual=activation_residual,
-                                      live_panel_floor=live_panel_floor, carry_ceiling=carry_ceiling)
+                                      live_panel_floor=live_panel_floor, carry_ceiling=carry_ceiling,
+                                      live_panel_consensus=live_panel_consensus, compare_panel_consensus=compare_panel_consensus)
     if budget_window is not None:
         raise ValueError("Signed budget carry requires curvature ranking")
     allowed = {}

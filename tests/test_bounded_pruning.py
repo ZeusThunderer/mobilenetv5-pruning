@@ -5959,6 +5959,70 @@ def test_attenuation_checks_physical_mask_timing_before_normalizing_the_signed_s
         deadline.verified_attenuated_cuts([opening, reservation, *fractions[:-1], physical], cuts, 1000)
 
 
+def test_live_panel_screen_requires_two_verified_equal_count_improvements(policy, tmp_path):
+    deadline = importlib.import_module("pruning_deadline")
+    campaign = importlib.import_module("pruning_campaign")
+    anchor = 1000
+    cuts = [{"step": anchor}] + [{"step": step, "pos_n": 100, "live_panel_consensus": True,
+                                 "panel_half_updates": 32, "panel_agreement_selected": 71,
+                                 "panel_agreement_available": 800} for step in (1064, 1128)]
+    rows = [{"kind": "panel_consensus_screen", "step": step, "baseline_count": 100, "consensus_count": 100,
+             "baseline_agreeing": 70, "consensus_agreeing": 71, "passed": True} for step in (1064, 1128)]
+    assert deadline.verified_live_panel_consensus(rows, cuts, anchor, complete=True) == rows
+    with pytest.raises(ValueError, match="two measured windows"):
+        deadline.verified_live_panel_consensus(rows[:1], cuts, anchor, complete=True)
+    forged = [{**rows[0], "consensus_agreeing": 70}, rows[1]]
+    with pytest.raises(ValueError, match="wrong outcome"):
+        deadline.verified_live_panel_consensus(forged, cuts, anchor, complete=True)
+    mismatched_cut = [cuts[0], {**cuts[1], "panel_agreement_selected": 72}, cuts[2]]
+    with pytest.raises(ValueError, match="differs from the staged selection"):
+        deadline.verified_live_panel_consensus(rows, mismatched_cut, anchor, complete=True)
+    failed = {**rows[0], "consensus_agreeing": 70, "passed": False, "reason": "insufficient_gain"}
+    (tmp_path / "metrics.jsonl").write_text(json.dumps(failed) + "\n")
+    with pytest.raises(policy.QualityStop, match="Live training-panel consensus stopped"):
+        campaign.prepare_training(tmp_path, anchor, 2500)
+
+
+def test_live_panel_trial_uses_only_complete_near_quality_staged_evidence(policy, tmp_path, monkeypatch):
+    work = tmp_path / "cycle_383"
+    phase = work / policy.ATTENUATED_FEATURE_PHASE
+    phase.mkdir(parents=True)
+    now = time.time()
+    end = 1019750
+    state = {"cycle": 382, "checkpoint": "accepted"}
+    settings = {"min_top1": .835, "max_loss": .69}
+    original = {"source": "accepted", "anchor_checkpoint": "recovered", "anchor_opening_floor": 131000,
+                "dose": {"target": 157200}, "cut_cadence": 31, "compensated_attenuation": True}
+    miss = {"source": "accepted", "reason": "Integrated feature recovery missed its removal or absolute holdout gate"}
+    arm = {"source": "recovered", "run": "staged", "step": end, "checkpoint": None,
+           "cuts": [{"pos_n": 157200}] * 31, "defrosts": [{}] * 31}
+    policy.record(work / policy.ATTENUATED_FEATURE_PLAN, original | {"wall_start": now, "clock": {}})
+    policy.record(work / policy.ATTENUATED_FEATURE_RESULT, miss)
+    policy.record(phase / "arm.json", arm)
+    (work / policy.REANCHORED_FEATURE_PHASE).mkdir()
+    (work / policy.REANCHORED_FEATURE_PHASE / "calibration.pt").touch()
+    prior = {step: {"top1": .834, "loss": .631} for step in (end - 500, end - 250, end)}
+    monkeypatch.setattr(policy, "holdout", lambda *a: prior)
+    assert policy.live_consensus_feature_plan(tmp_path, work, state, settings, now + 20000, now=now) == (
+        original | {"live_panel_consensus": True})
+    prior[end - 250]["top1"] = .8319
+    assert policy.live_consensus_feature_plan(tmp_path, work, state, settings, now + 20000, now=now) is None
+    prior[end - 250]["top1"] = .834
+    policy.record(phase / "arm.json", {**arm, "defrosts": arm["defrosts"][:-1]})
+    assert policy.live_consensus_feature_plan(tmp_path, work, state, settings, now + 20000, now=now) is None
+    miss["reason"] = "Integrated feature recovery missed matched holdout"
+    policy.record(work / policy.ATTENUATED_FEATURE_RESULT, miss)
+    policy.record(phase / "arm.json", {**arm, "checkpoint": "candidate"})
+    assert policy.live_consensus_feature_plan(tmp_path, work, state, settings, now + 20000, now=now) is None
+    pair = {"source": "recovered", "checkpoint": "candidate", "passed": False,
+            "window": [{"step": step, "ce_gap": .012} for step in (end - 500, end - 250, end)]}
+    policy.record(work / "staged_pair.json", pair)
+    monkeypatch.setattr(policy, "acceptable", lambda run, at, loss, top1: (run, at, loss, top1) == (
+        tmp_path / "staged", end, .69, .835))
+    assert policy.live_consensus_feature_plan(tmp_path, work, state, settings, now + 20000, now=now) == (
+        original | {"live_panel_consensus": True})
+
+
 def test_margin_uses_unused_frozen_routine_without_replacing_its_plan(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_383"

@@ -90,6 +90,29 @@ signed-cost prefixes to try a further count increase. If that challenger
 fails, its fallback retains the latest qualified dose and realized net floor.
 The recorded dose remains eligible even when a wider candidate is rejected.
 
+The reanchored arm completed 31 cuts and 31 returns. It removed 4,843,594
+weights and retained 3,148,336 provisional net removals. At step 1019750,
+83.40% top-1 and 0.638070 CE triggered the absolute top-1 trend stop. The
+arm took 1,729 seconds before any matched comparison. C382 remained
+accepted with 123,325,395 independently verified nonzeros (2.399258×).
+
+The staged arm restarted from the same recovered source. It reused the
+157,200-weight opening cut and measured 83.72% top-1 and 0.618935 CE.
+The first live cut staged at step 1016814 and applied four increments
+under one verified digest. The final increment masked 157,200 weights at
+1016838, and the scheduled return restored 55,020 at 1016847. Candidate
+quality and the full comparison rate remain unverified.
+
+After a full staged dose narrowly misses the absolute holdout, or misses
+matched CE on at least two checks, the controller can test a different
+live selection. It collects two FP32 gradient panels per 64-update window
+and prioritizes weights whose scores agree in both panels. The first two
+live selections must retain the ordinary count and increase agreement by
+at least one percentage point on the same candidate pool. The trainer
+stops before editing if either screen fails or the full-count activation
+penalty exceeds the existing bound. The frozen opening, signed score floor,
+Adam risk limit, and absolute and paired quality gates govern the new trial.
+
 ## 2026-12-02 — Test cuts sized for the 48-hour target
 
 The new deadline is December 4 at 01:35:45 Moscow time. Cycle 366 left 141,304,641 nonzero

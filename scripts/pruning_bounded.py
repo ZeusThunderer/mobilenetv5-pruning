@@ -277,6 +277,9 @@ ATTENUATED_FEATURE_PLAN = "bounded_attenuated_feature.json"
 ATTENUATED_FEATURE_RESULT = "bounded_attenuated_feature_result.json"
 ATTENUATED_FEATURE_PHASE = "bounded_attenuated_feature_curvature"
 ATTENUATED_FEATURE_SECONDS = 5400
+LIVE_CONSENSUS_FEATURE_PLAN = "bounded_live_consensus_feature.json"
+LIVE_CONSENSUS_FEATURE_RESULT = "bounded_live_consensus_feature_result.json"
+LIVE_CONSENSUS_FEATURE_PHASE = "bounded_live_consensus_feature_curvature"
 INTEGRATED_FEATURE_EXTENSION = "bounded_integrated_feature_extension.json"
 INTEGRATED_FEATURE_EXTENSION_RESULT = "bounded_integrated_feature_extension_result.json"
 WIDER_FEATURE_TAIL_PLAN = "bounded_wider_feature_tail.json"
@@ -6878,8 +6881,10 @@ def qualified_integrated_feature_history(root, state):
     policy = state.get("deadline_policy", {})
     phases = {"integrated_feature_capacity": (INTEGRATED_FEATURE_CAPACITY_PHASE, INTEGRATED_FEATURE_CAPACITY_PLAN),
               "reanchored_feature": (REANCHORED_FEATURE_PHASE, REANCHORED_FEATURE_PLAN),
-              "attenuated_feature": (ATTENUATED_FEATURE_PHASE, ATTENUATED_FEATURE_PLAN)}
-    for label in ("integrated_feature_capacity", "reanchored_feature", "attenuated_feature", "integrated_feature_extension",
+              "attenuated_feature": (ATTENUATED_FEATURE_PHASE, ATTENUATED_FEATURE_PLAN),
+              "live_consensus_feature": (LIVE_CONSENSUS_FEATURE_PHASE, LIVE_CONSENSUS_FEATURE_PLAN)}
+    for label in ("integrated_feature_capacity", "reanchored_feature", "attenuated_feature", "live_consensus_feature",
+                  "integrated_feature_extension",
                   "integrated_feature_recovery", "post_stop_split"):
         evidence = policy.get(label, {})
         run = evidence.get("run")
@@ -6916,7 +6921,8 @@ def repeated_feature_capacity(root, state, qualified):
     if previous.get("checkpoint") != state.get("previous_checkpoint"):
         return None
     earlier = qualified_integrated_feature_history(root, previous)
-    keys = ("dose", "cut_cadence", "defrost_ratio", "last_blocks", "averaged_recovery_lr", "curvature", "compensated_attenuation")
+    keys = ("dose", "cut_cadence", "defrost_ratio", "last_blocks", "averaged_recovery_lr", "curvature",
+            "compensated_attenuation", "live_panel_consensus")
     if earlier is None or any(earlier.get(key) != qualified.get(key) for key in keys):
         return None
     dose, cadence, ratio = qualified["dose"], qualified["cut_cadence"], qualified["defrost_ratio"]
@@ -6994,7 +7000,7 @@ def integrated_feature_capacity_plan(root, work, state, settings, deadline, *, n
         "source": state["checkpoint"], "dose": {**incumbent, "target": wider}, "incumbent_dose": incumbent,
         "opening_floor": opening, "minimum_net": minimum, "minimum_rate": .75 * needed * 3600 / (deadline - now),
         "frozen_pack": None, "calibration_seconds": 0., "late_feature_final_check": True,
-        **({"compensated_attenuation": True} if qualified.get("compensated_attenuation") else {}),
+        **{key: True for key in ("compensated_attenuation", "live_panel_consensus") if qualified.get(key)},
     }
 
 
@@ -7050,7 +7056,7 @@ def integrated_feature_plan(root, work, state, settings, deadline, *, now=None, 
                                                 "reference_train_images_per_second", "curvature")} | {
             "source": source, "dose": dose, "minimum_net": minimum, "minimum_rate": minimum_rate,
             "frozen_pack": None, "calibration_seconds": 0., "late_feature_final_check": True,
-            **({"compensated_attenuation": True} if qualified.get("compensated_attenuation") else {}),
+            **{key: True for key in ("compensated_attenuation", "live_panel_consensus") if qualified.get(key)},
             **({"retained_qualified_dose": True} if retained else {}),
         }
     if qualified_only:
@@ -7170,16 +7176,9 @@ def reanchored_feature_plan(root, work, state, settings, deadline, *, now=None):
     }
 
 
-def attenuated_feature_plan(root, work, state, settings, deadline, *, now=None):
-    """Change the way a fully exercised reanchored cut reaches its mask after a recovery failure."""
-    now = time.time() if now is None else now
-    path = work / ATTENUATED_FEATURE_PLAN
-    if (deadline is None or deadline - now < CHECKPOINT_GRACE_SECONDS + (25 if path.is_file() else ATTENUATED_FEATURE_SECONDS)
-            or any((work / name).is_file() for name in ("accepted.json", ATTENUATED_FEATURE_RESULT))):
-        return None
-    phase = work / REANCHORED_FEATURE_PHASE
-    files = (work / REANCHORED_FEATURE_PLAN, work / REANCHORED_FEATURE_RESULT, phase / "arm.json")
-    if not all(item.is_file() for item in files) or not (phase / "calibration.pt").is_file():
+def near_quality_reanchored_dose(root, work, state, settings, plan, result, phase, top1_gap):
+    files = (work / plan, work / result, work / phase / "arm.json")
+    if not all(item.is_file() for item in files) or not (work / REANCHORED_FEATURE_PHASE / "calibration.pt").is_file():
         return None
     original, miss, arm = (read(item) for item in files)
     if (original["source"] != state["checkpoint"] or miss["source"] != state["checkpoint"]
@@ -7192,21 +7191,70 @@ def attenuated_feature_plan(root, work, state, settings, deadline, *, now=None):
     if (not retains_cut_dose(rows, target, cadence, .96) or len(arm.get("defrosts", ())) != cadence
             or rows[0]["pos_n"] < original["anchor_opening_floor"]):
         return None
-    limit = settings["min_top1"] - .006
+    limit = settings["min_top1"] - top1_gap
     scores = holdout(root / arm["run"])
     window = [scores.get(arm["step"] - index * RECOVERY_INTERVAL, {}) for index in (2, 1, 0)]
     if not all(row.get("top1", 0.) >= limit and 0 < row.get("loss", 0.) <= settings["max_loss"] for row in window):
         return None
-    return {key: value for key, value in original.items() if key not in ("clock", "wall_start")} | {"compensated_attenuation": True}
+    return original, miss, arm
+
+
+def attenuated_feature_plan(root, work, state, settings, deadline, *, now=None):
+    """Change the way a fully exercised reanchored cut reaches its mask after a recovery failure."""
+    now = time.time() if now is None else now
+    path = work / ATTENUATED_FEATURE_PLAN
+    if (deadline is None or deadline - now < CHECKPOINT_GRACE_SECONDS + (25 if path.is_file() else ATTENUATED_FEATURE_SECONDS)
+            or any((work / name).is_file() for name in ("accepted.json", ATTENUATED_FEATURE_RESULT))):
+        return None
+    evidence = near_quality_reanchored_dose(root, work, state, settings, REANCHORED_FEATURE_PLAN,
+                                         REANCHORED_FEATURE_RESULT, REANCHORED_FEATURE_PHASE, .006)
+    if evidence is None:
+        return None
+    return {key: value for key, value in evidence[0].items() if key not in ("clock", "wall_start")} | {"compensated_attenuation": True}
+
+
+def live_consensus_feature_plan(root, work, state, settings, deadline, *, now=None):
+    """Prescreen live sign agreement after a full staged dose narrowly misses quality."""
+    now = time.time() if now is None else now
+    path = work / LIVE_CONSENSUS_FEATURE_PLAN
+    if (deadline is None or deadline - now < CHECKPOINT_GRACE_SECONDS + (25 if path.is_file() else ATTENUATED_FEATURE_SECONDS)
+            or any((work / name).is_file() for name in ("accepted.json", LIVE_CONSENSUS_FEATURE_RESULT))):
+        return None
+    evidence = near_quality_reanchored_dose(root, work, state, settings, ATTENUATED_FEATURE_PLAN,
+                                         ATTENUATED_FEATURE_RESULT, ATTENUATED_FEATURE_PHASE, .003)
+    if evidence is None:
+        return None
+    original, miss, arm = evidence
+    if original.get("compensated_attenuation") is not True:
+        return None
+    if miss["reason"] == "Integrated feature recovery missed matched holdout":
+        pair_path = work / f"{arm['run']}_pair.json"
+        if not pair_path.is_file():
+            return None
+        pair = read(pair_path)
+        samples = pair.get("window", ())
+        steps = list(range(arm["step"] - 2 * RECOVERY_INTERVAL, arm["step"] + 1, RECOVERY_INTERVAL))
+        if (not arm["checkpoint"] or pair.get("source") != original["anchor_checkpoint"]
+                or pair.get("checkpoint") != arm["checkpoint"] or pair.get("passed") is not False
+                or [sample.get("step") for sample in samples] != steps
+                or sum(sample.get("ce_gap", 0.) > .005 for sample in samples) < 2
+                or not acceptable(root / arm["run"], arm["step"], settings["max_loss"], settings["min_top1"])):
+            return None
+    return {key: value for key, value in original.items() if key not in ("clock", "wall_start")} | {"live_panel_consensus": True}
 
 
 def run_integrated_feature_comparison(root, work, state, settings, compute, cycle_clock, request):
     capacity = "opening_floor" in request
     reanchored = "anchor_checkpoint" in request
     attenuated = request.get("compensated_attenuation", False)
+    live_consensus = request.get("live_panel_consensus", False)
     origin = state
     if reanchored:
-        if attenuated:
+        if live_consensus:
+            plan = work / LIVE_CONSENSUS_FEATURE_PLAN
+            result = work / LIVE_CONSENSUS_FEATURE_RESULT
+            phase_name = LIVE_CONSENSUS_FEATURE_PHASE
+        elif attenuated:
             plan = work / ATTENUATED_FEATURE_PLAN
             result = work / ATTENUATED_FEATURE_RESULT
             phase_name = ATTENUATED_FEATURE_PHASE
@@ -7279,6 +7327,8 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
         cut = {**pack, "method": "curvature", "budget_carry": True}
         if attenuated:
             cut["compensated_attenuation"] = True
+        if live_consensus:
+            cut["live_panel_consensus"] = True
         for key in ("row_cut_fraction_max", "carry_multiplier", "refresh_reconstruction", "limit_compensation",
                     "project_compensation", "repair_recent_defrost", "localize_compensation", "live_activation_residual"):
             cut[key] = scope[key]
@@ -7310,7 +7360,7 @@ def run_integrated_feature_comparison(root, work, state, settings, compute, cycl
         record(result, {"source": origin["checkpoint"], "reason": reason})
         return None
     if reanchored:
-        receipt = "attenuated_feature" if attenuated else "reanchored_feature"
+        receipt = "live_consensus_feature" if live_consensus else "attenuated_feature" if attenuated else "reanchored_feature"
         return publish_saved_wide(root, work, origin, recipe, compute, cycle_clock, request, arm, receipt, rate)
     if capacity:
         return publish_saved_wide(root, work, state, recipe, compute, cycle_clock, request, arm, "integrated_feature_capacity", rate)
@@ -8328,6 +8378,11 @@ def run_cycle(root, work, state, settings, compute):
     clock = work / "bounded_clock.json"
     if not clock.exists():
         record(clock, meter_stamp(compute, compute.checkpoint()))
+    live_consensus = live_consensus_feature_plan(root, work, state, settings, compute.deadline)
+    if live_consensus is not None:
+        recovered_consensus = run_integrated_feature_comparison(root, work, state, settings, compute, clock, live_consensus)
+        if recovered_consensus is not None:
+            return recovered_consensus
     attenuated = attenuated_feature_plan(root, work, state, settings, compute.deadline)
     if attenuated is not None:
         recovered_attenuation = run_integrated_feature_comparison(root, work, state, settings, compute, clock, attenuated)
