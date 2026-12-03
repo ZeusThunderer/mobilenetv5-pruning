@@ -527,6 +527,25 @@ the exact 66,000-weight opening, uses the earlier 1.5e-5 to 7.5e-6
 learning-rate schedule, and checks its saved same-schedule no-cut run.
 [Projected-dose receipt](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_projected_count_early_average_result.json)
 
+The higher-initial-rate trial used the exact 66,000-weight opening.
+It reached the first eligible window at update 1,750 with 83.53%,
+83.61%, and 83.60% top-1. The matched CE gaps were +0.003328,
++0.001505, and +0.004055. All three top-1 gaps were within 0.05
+percentage points. The candidate occupied 1,140.56 seconds, giving
+2.187M net removals per candidate GPU hour. The whole C383 interval,
+including the failed arms and idle time, averaged 38,176 accepted
+removals per calendar hour.
+
+Cycle 383 accepted 693,000 net removals at 83.60% top-1 and CE 0.632402.
+The independent tensor scan found 122,632,395 nonzero Conv/Linear
+weights and 173,253,240 halted weights across 283 tensors. Every
+halted weight was zero, and no inherited halt was reopened. The
+physical compression was 2.412817×. The service resumed from the
+accepted endpoint and froze cycle 384 at the same dose and LR schedule.
+[Matched receipt](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/fast_c383_deadline_bounded_projected_count_high_lr_curvature_pair.json)
+· [Physical audit](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/bounded_projected_count_high_lr_physical_audit.json)
+· [Cycle 383 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/accepted.json)
+
 After a quality stop, the weekly launcher now checks for a completed
 acceptance at the next cycle before applying the previous stop reason.
 It uses the same checkpoint and holdout verifier as the campaign's
