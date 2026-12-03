@@ -421,7 +421,7 @@ def recovery_summary(plan: dict, run: Path, step: int, reason: str) -> dict:
             summary.update(steps=max(0, step - plan["step"] - 2000), status="safety_stop")
         else:
             outcome = terminal_recovery(run, step)
-            if "recovery_ceiling_updates" in plan["recipe"]:
+            if any(key in plan["recipe"] for key in ("recovery_ceiling_updates", "moving_recovery_average_offset")):
                 outcome = {**outcome, "offset": step - plan["step"] - 2000}
             summary.update(status=outcome["status"], steps=max(0, outcome["offset"]),
                            censored=outcome["censored"], outcome=outcome)
@@ -639,6 +639,8 @@ def recover_in_process(
                 or values.get("recovery_weight_average_every") != RECOVERY_INTERVAL):
             raise ValueError("Delayed confirmation requires an averaged bounded moving cut")
         minimum = max(minimum, delayed_average + 3 * RECOVERY_INTERVAL)
+        if ceiling is None:
+            ceiling = 2000 + RECOVERY_GRACE_LIMIT
     grace_policy = horizon.get("recipe", {}).get("grace_policy", RECOVERY_GRACE_V1)
     grace_limit = RECOVERY_GRACE_LIMIT
     if grace_policy == RECOVERY_GRACE_LATE_FEATURE:
@@ -647,19 +649,25 @@ def recover_in_process(
                 or values.get("recovery_weight_average_every") != RECOVERY_INTERVAL):
             raise ValueError("The final feature holdout requires an integrated bounded cut and averaged recovery")
         grace_limit = LATE_FEATURE_GRACE_LIMIT
-    gate = RecoveryGate(
-        minimum, values["max_loss"], values["min_top1"], horizon["planned_steps"], trend_offset=2000,
-        grace_policy=grace_policy, grace_max_steps=grace_limit,
-    )
     if ceiling is None:
+        gate = RecoveryGate(
+            minimum, values["max_loss"], values["min_top1"], horizon["planned_steps"], trend_offset=2000,
+            grace_policy=grace_policy, grace_max_steps=grace_limit,
+        )
         ceiling = 2000 + grace_limit
     else:
-        if type(ceiling) is not int or not 2000 <= ceiling <= 2000 + RECOVERY_GRACE_LIMIT or ceiling % RECOVERY_INTERVAL:
+        paired = values.get("paired_holdout")
+        earliest = max(2000, minimum)
+        limit = 2000 + RECOVERY_GRACE_LIMIT
+        if delayed_average is not None and paired:
+            earliest = minimum
+            limit += RECOVERY_INTERVAL
+        if type(ceiling) is not int or not earliest <= ceiling <= limit or ceiling % RECOVERY_INTERVAL:
             raise ValueError("Fixed-control coverage must end at a scheduled recovery evaluation")
         gate = RecoveryGate(minimum, values["max_loss"], values["min_top1"], RECOVERY_LOOKAHEAD,
                             trend_offset=ceiling - RECOVERY_LOOKAHEAD,
                             stop_infeasible=values.get("stop_infeasible_recovery", False),
-                            paired_holdout=values.get("paired_holdout"))
+                            paired_holdout=paired)
     lr, step_lr = profile_lr(values, anchor)
     options = {
         "gate": gate, "step_lr": step_lr, "recovery_prefix": prefix, "checkpoint_offset": checkpoint_offset,

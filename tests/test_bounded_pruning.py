@@ -3748,6 +3748,42 @@ def test_control_coverage_caps_the_real_training_recipe_without_relaxing_quality
     assert fast.recovery_summary(horizon, run, step, reason)["outcome"]["offset"] == 500
 
 
+@pytest.mark.parametrize(("delay", "ceiling"), [(1000, 1750), (3000, 4000)])
+def test_saved_average_control_bounds_all_confirmation_steps(policy, tmp_path, monkeypatch, delay, ceiling):
+    fast = importlib.import_module("fast_pruning")
+    start = 1021250
+    steps = [start + offset for offset in range(delay + 250, ceiling + 1, 250)]
+    reference = [{"step": step, "loss": .617, "top1": .839} for step in steps]
+    settings = {"max_loss": .69, "min_top1": .835, "training_lr": 1.5e-5, "extension_lr": 7.5e-6,
+                "recovery_profile": "low", "cut_cadence": 15, "recovery_ceiling_updates": ceiling,
+                "bounded_cut": {"method": "curvature"}, "bounded_budget_per_cut": .05,
+                "adaptive_cut_target": 100000, "negative_budget": 0., "moving_recovery_average_offset": delay,
+                "recovery_weight_average_every": 250, "paired_holdout": reference, "stop_infeasible_recovery": True}
+
+    def train(name, root, source, selection, step, count, **kwargs):
+        options = kwargs["training_options"]
+        gate = options["gate"]
+        assert count == ceiling and options["moving_recovery_average_offset"] == delay
+        assert gate.min_steps == delay + 750 and gate.max_loss == .69 and gate.min_top1 == .835
+        history = {s: {"loss": .620, "top1": .837} for s in steps}
+        history[steps[0]]["loss"] = .624
+        if len(steps) == 3:
+            assert gate.decision(history, start, steps[0], 250)["status"] == "trend_stop"
+            history[steps[0]]["loss"] = .620
+        else:
+            assert gate.decision(history, start, steps[-2], 250)["status"] == "continue"
+        assert gate.decision(history, start, steps[-1], 250)["status"] == "passed"
+        return root / f"step_{step+count:08d}"
+
+    monkeypatch.setattr(fast, "train", train)
+    monkeypatch.setattr(fast, "terminal_recovery", lambda *args: {"status": "passed"})
+    monkeypatch.setattr(fast, "acceptable", lambda *args: True)
+    parent, horizon = tmp_path / f"step_{start:08d}", {"planned_steps": 1250}
+    assert fast.recover_in_process("test", tmp_path, parent, start, settings, .05, horizon)[1] == start + ceiling
+    with pytest.raises(ValueError, match="Fixed-control coverage"):
+        fast.recover_in_process("test", tmp_path, parent, start, {**settings, "paired_holdout": None}, .05, horizon)
+
+
 def test_saved_split_count_miss_requires_actual_pace_and_all_three_quality_checks(policy, tmp_path, monkeypatch):
     root = tmp_path
     work = root / "cycle_380"
