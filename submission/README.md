@@ -31,4 +31,6 @@ uv run python submission/build.py
 The Markdown sources carry the narrative and the build fills the result fields from the CSV.
 To update the tables from the original run artifacts, pass their local directories to
 `submission/export_measurements.py --campaign … --runs … --diagnostics …`, then build with
-`--date` set to the date of the accepted snapshot.
+`--date` set to the date of the accepted snapshot. Use `--through-cycle N` to reproduce an
+earlier accepted endpoint. The December 18 edition also includes `data/defense_window.json`
+with the two accepted endpoints, elapsed calendar hours and net removals over the allocation.
