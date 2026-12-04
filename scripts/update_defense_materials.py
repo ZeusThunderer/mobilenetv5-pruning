@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -18,7 +19,8 @@ from zoneinfo import ZoneInfo
 from pruning_bounded import accepted_by
 
 ROOT = Path(__file__).resolve().parents[1]
-REMOTE = "https://github.com/ZeusThunderer/mobilenetv5-pruning.git"
+PROJECT_URL = "https://github.com/ZeusThunderer/mobilenetv5-pruning"
+REMOTE = PROJECT_URL + ".git"
 DEADLINE = datetime.fromisoformat("2026-12-18T18:00:00+03:00").timestamp()
 RESULTS = ("data/trajectory.csv", "data/defense_window.json", "figures/accuracy.png", "figures/pace.png",
            "report.pdf", "slides.pdf", "slides.pptx")
@@ -52,12 +54,16 @@ def check_documents(folder, window):
     if (int(last["cycle"]), int(last["live"])) != (window["last_cycle"], window["live_weights"]):
         raise ValueError("Export included a different accepted endpoint")
     documents = {}
+    author = re.search(r"(?m)^Author:\s*([^\n]+)", run("pdfinfo", folder / "report.pdf"))[1].strip()
     for name in ("report.pdf", "slides.pdf"):
         pdf = folder / name
         info, body = run("pdfinfo", pdf), run("pdftotext", "-layout", pdf, "-")
         documents[name] = int(re.search(r"(?m)^Pages:\s+(\d+)$", info)[1])
         body = " ".join(body.split())
+        link_page = "1" if name == "report.pdf" else str(documents[name])
+        first_page = " ".join(run("pdftotext", "-f", "1", "-l", "1", pdf, "-").split())
         if (documents[name] < 1
+                or author not in first_page or PROJECT_URL not in run("pdfinfo", "-f", link_page, "-l", link_page, "-url", pdf)
                 or any(word not in body for word in ("MobileNetV5", "К концу прогона", f"{100 * float(last['top1']):.2f}".replace(".", ","),
                                                      f"{float(last['compression']):.2f}".replace(".", ",")))
                 or "{{" in body):
@@ -65,6 +71,15 @@ def check_documents(folder, window):
     with zipfile.ZipFile(folder / "slides.pptx") as deck:
         if deck.testzip() or len([name for name in deck.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", name)]) != documents["slides.pdf"]:
             raise ValueError("The editable slide deck is incomplete")
+        last_slide = f"slide{documents['slides.pdf']}.xml"
+        rels = ET.fromstring(deck.read(f"ppt/slides/_rels/{last_slide}.rels"))
+        links = {r.get("Id") for r in rels if r.get("Target") == PROJECT_URL and r.get("TargetMode") == "External"}
+        slide = ET.fromstring(deck.read(f"ppt/slides/{last_slide}"))
+        rid = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
+        cover = " ".join(ET.fromstring(deck.read("ppt/slides/slide1.xml")).itertext())
+        if (author not in cover or author not in " ".join(slide.itertext())
+                or not any(link.get(rid) in links for link in slide.findall(".//{*}hlinkClick"))):
+            raise ValueError("The editable deck lost its cover author or final repository link")
 
 
 def rebuild(campaign, cutoff, preview):
