@@ -21,9 +21,13 @@ def table(path, rows):
         writer.writerows(rows)
 
 
-def export(campaign, runs, diagnostics, output):
+def export(campaign, runs, diagnostics, output, through_cycle=None):
     output.mkdir(exist_ok=True, parents=True)
     state = read(campaign / "accepted.json")
+    if through_cycle is not None:
+        if not 0 < through_cycle <= state["cycle"]:
+            raise ValueError("The requested cycle is outside the accepted series")
+        state = read(campaign / f"cycle_{through_cycle:03}/accepted.json")
     total = read(campaign / "settings.json")["prunable_weights"]
     dense = metrics(runs / "ft_long", "holdout")
     start = dense[150000]
@@ -66,5 +70,6 @@ if __name__ == "__main__":
     parser.add_argument("--runs", required=True, type=Path)
     parser.add_argument("--diagnostics", required=True, type=Path)
     parser.add_argument("--out", type=Path, default=Path(__file__).parent / "data")
+    parser.add_argument("--through-cycle", type=int)
     args = parser.parse_args()
-    export(args.campaign, args.runs, args.diagnostics, args.out)
+    export(args.campaign, args.runs, args.diagnostics, args.out, args.through_cycle)

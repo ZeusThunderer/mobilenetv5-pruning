@@ -31,7 +31,7 @@ def chart():
 
 def note(ax, x, y, label, offset, color=INK):
     ax.annotate(label, (x, y), xytext=offset, textcoords="offset points", color=color, fontsize=11,
-                ha="right" if offset[0] < 0 else "left", va="center", fontweight="semibold",
+                ha="right" if offset[0] < 0 else "left", va="center", fontweight="bold",
                 bbox={"facecolor": "white", "edgecolor": "none", "alpha": .88, "pad": 2})
 
 
@@ -68,6 +68,10 @@ def pace(points):
     window = json.loads((DATA / "december_window.json").read_text())
     start, end = [pd.to_datetime(window[key], unit="s", utc=True).tz_convert(MSK) for key in ("start", "end")]
     stop = max(end, t.iloc[-1])
+    final = DATA / "defense_window.json"
+    if final.exists():
+        cutoff = pd.to_datetime(json.loads(final.read_bytes())["end"], unit="s", utc=True).tz_convert(MSK)
+        stop = max(stop, cutoff)
     fig, (ax, zoom) = plt.subplots(2, 1, figsize=(8, 6), height_ratios=(1.65, 1), layout="constrained")
     ax.step([*t, stop], [*(rows.live / 1e6), rows.live.iloc[-1] / 1e6], where="post", lw=2.2, color=BLUE)
     ax.axvspan(t[315], t[327], color=ORANGE, alpha=.16)

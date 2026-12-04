@@ -1,5 +1,6 @@
 """Build the report, slides and editable PowerPoint from the same public tables."""
 import argparse
+import json
 import re
 import shutil
 import subprocess
@@ -20,6 +21,17 @@ def build(date, author):
               "dense": ru(100 * dense.top1, 2), "top1": ru(100 * last.top1, 2),
               "difference": ru(100 * (dense.top1 - last.top1), 2), "zeros": ru(100 * (1 - 1 / last.compression), 2),
               "live": f"{int(last.live):,}".replace(",", " "), "live_millions": ru(last.live / 1e6, 2)}
+    fields["closing"] = ("В следующем прогоне сравниваю срез и контроль от одной модели. Смотрю на три замера "
+                         "качества подряд и на число принятых весов за календарный час по нескольким циклам.")
+    final_window = DATA / "defense_window.json"
+    if final_window.exists():
+        window = json.loads(final_window.read_bytes())
+        if int(last.cycle) != window["last_cycle"] or int(last.live) != window["live_weights"]:
+            raise ValueError("The final measurement belongs to a different checkpoint")
+        count = f"{window['net_removed']:,}".replace(",", " ")
+        fields["closing"] = (f"К концу прогона принял ещё {count} новых нулей за {ru(window['hours'], 1)} ч. "
+                             f"Средний темп за это время — {ru(window['per_hour']/1e6, 3)} млн весов в час. "
+                             f"В итоговую таблицу вошёл цикл {window['last_cycle']}.")
     with tempfile.TemporaryDirectory() as temporary:
         work = Path(temporary)
         for name in ("report", "slides"):
@@ -39,7 +51,12 @@ def build(date, author):
             else:
                 options += ["-t", "beamer", "--slide-level=2", "-V", "aspectratio=169",
                             "--include-in-header", str(BASE / "slides-header.tex")]
+                # The PowerPoint writer puts a paragraph after a picture on a new slide.
+                # Native figure captions keep the explanation editable next to its plot.
+                captions = re.sub(r"^!\[\]\(([^)]+)\)(\{[^}]+\})\n\n([^\n]+)", r"![\3](\1)\2", source, flags=re.MULTILINE)
+                path.write_text(captions)
                 subprocess.run([*common, "--slide-level=2", "-o", str(work / "slides.pptx")], check=True)
+                path.write_text(source)
             subprocess.run([*common, *options, "-o", str(work / f"{name}.pdf")], check=True)
         for name in ("report.pdf", "slides.pdf", "slides.pptx"):
             shutil.copyfile(work / name, BASE / name)

@@ -1,0 +1,10 @@
+[Unit]
+Description=Close the pruning allocation before the December 19 defense
+
+[Timer]
+OnCalendar=2026-12-18 18:00:00 Europe/Moscow
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
