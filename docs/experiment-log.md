@@ -1,5 +1,31 @@
 # Experiment log
 
+## 2026-12-04 — Defense snapshot and paired continuation
+
+The December 4 cutoff accepted cycle 384 with 121,939,395 of 295,889,472 prunable
+weights live, 2.42653× compression, 83.59% holdout top-1 and 0.62671 CE. The dense
+reference scored 84.30% on the same 10,000 images. The 48-hour net removal rate
+was 403,443 weights per calendar hour. The archived interval from C315 to C327
+removed only 4,012 weights in 24,540 seconds, or 589 per hour. This interval
+fails the new calendar gate when replayed with the defense allocation.
+
+The new registration started from C384 at 14:54 Moscow on December 4, with a
+hard cutoff of December 18 at 18:00. At registration 315,971 net removals per
+hour were needed for 20× (rounded). Compare the unfinished 66,000-per-cut arm
+and a 76,000-per-cut challenger from C384 with identical optimizer and holdout
+checks, 15 cuts, 30% returns, and the same fixed-mask training control. Require
+at least 98% of the registered net dose and a 5% rate advantage to replace a
+passing incumbent. Comparison costs include calibration and the shared control.
+
+Production eligibility follows four complete subsequent paired cycles. The
+sliding window counts calendar time including failed arms and downtime. One
+underperforming window triggers a new paired comparison. Four more cycles
+below the required rate put the campaign on hold. Each accepted checkpoint,
+arm receipt and pace decision is durable across restarts. Qualification and
+the public final result still depend on the observed run.
+
+[December report and figures](../submission/README.md)
+
 ## 2026-12-03 — Keep a viable wide mask until its final holdout
 
 Cycle 383 removed 131,000 weights at each of 31 scheduled cuts and restored 45,850

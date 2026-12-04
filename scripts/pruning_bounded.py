@@ -1925,7 +1925,9 @@ def cycle_plan(root, work, state, settings, compute):
         measured = measured_history(root, state, failures)
         checked = previous["last_comparison"]
         compare = previous.get("needs_comparison", False) or (pace["stalled"] or alarm > checked) and now - checked >= 3600
-        if settings.get("pace_driven_pruning"):
+        if settings.get("sustained_window"):
+            compare, candidates = False, [previous["active"]]
+        elif settings.get("pace_driven_pruning"):
             compare, candidates = False, [previous["active"]]
             qualified_method = previous["active"] if previous["active"] in BLOCK_METHODS else "block"
             method = settings.get("pace_challenger_method", qualified_method)
@@ -1998,7 +2000,8 @@ def cycle_plan(root, work, state, settings, compute):
             plan["gradient_cap"] = previous["gradient_cap"]
         requested = settings.get("pace_loaded_calibration_trial")
         armed = type(requested) is int and previous.get("loaded_trial_cycle", 0) < requested <= plan["cycle"]
-        if (not compare and not dose_retry and loaded_calibration_uses_same_training_inputs(state, settings)
+        if (not settings.get("sustained_window") and not compare and not dose_retry
+                and loaded_calibration_uses_same_training_inputs(state, settings)
                 and candidates[0] in BLOCK_METHODS):
             loaded = loaded_calibration_trial(root, state, settings, pace) if armed else None
             qualified = previous.get("loaded_calibration_qualified")
@@ -9191,34 +9194,7 @@ def legacy_regular_calendar_pause(root, work, state, plan, cycle_stamp, transiti
         return False
 
 
-def run_cycle(root, work, state, settings, compute):
-    effective = work / "bounded_settings.json"
-    if effective.exists():
-        settings = read(effective)
-    if "bounded_drop_rate" in state.get("deadline_policy", {}):
-        settings = {**settings, "bounded_drop_rate": state["deadline_policy"]["bounded_drop_rate"]}
-    if "bounded_label_smoothing" in state.get("deadline_policy", {}):
-        settings = {**settings, "bounded_label_smoothing": state["deadline_policy"]["bounded_label_smoothing"]}
-    if "recovery_smoothing_switch" in state.get("deadline_policy", {}):
-        settings = {**settings, "recovery_smoothing_switch": state["deadline_policy"]["recovery_smoothing_switch"]}
-    for key in ("bounded_train_img_size", "recovery_full_resolution_offset", "recovery_weight_average_every", "averaged_recovery_lr",
-                "match_full_weight_averaging", "moving_recovery_average_offset",
-                "averaged_recovery_margin_weight", "averaged_recovery_rank_temperature", "averaged_recovery_rank_from_start",
-                "averaged_fixed_tail_blocks", "row_cut_fraction", "row_cut_fraction_max",
-                "carry_multiplier", "carry_ceiling", "emphasize_signed_strength",
-                "refresh_reconstruction", "limit_compensation", "project_compensation", "repair_recent_defrost",
-                "localize_compensation", "minimize_signed_spend", "signed_spend_margin", "prefer_agreeing_panels",
-                "first_cut_only_spend_margin", "maximize_agreeing_panels", "activation_residual", "live_activation_residual",
-                "live_panel_floor", "risk_backfill_caps"):
-        if key in state.get("deadline_policy", {}):
-            settings = {**settings, key: state["deadline_policy"][key]}
-    settings = cutting_settings_from_fixed_recovery(state, settings)
-    if compute is None or compute.deadline is None or settings.get("mode") != "moving" or not settings.get("recovery_profile"):
-        raise ValueError("Bounded pruning needs metered moving-mask recovery with a calendar deadline")
-    pin_rollout(root, state, "bounded_pruning")
-    clock = work / "bounded_clock.json"
-    if not clock.exists():
-        record(clock, meter_stamp(compute, compute.checkpoint()))
+def resume_specialized_cycle(root, work, state, settings, compute, clock):
     live_consensus = live_consensus_feature_plan(root, work, state, settings, compute.deadline)
     if live_consensus is not None:
         recovered_consensus = run_integrated_feature_comparison(root, work, state, settings, compute, clock, live_consensus)
@@ -9375,6 +9351,44 @@ def run_cycle(root, work, state, settings, compute):
     post_stop = work / POST_STOP_SPLIT_PLAN
     if post_stop.is_file():
         return run_post_stop_split(root, work, state, settings, compute, clock, read(post_stop))
+    return None
+
+
+def run_cycle(root, work, state, settings, compute):
+    sustained = settings.get("sustained_window")
+    effective = work / "bounded_settings.json"
+    if effective.exists():
+        settings = read(effective)
+        if sustained:
+            settings = {**settings, "sustained_window": sustained}
+    if "bounded_drop_rate" in state.get("deadline_policy", {}):
+        settings = {**settings, "bounded_drop_rate": state["deadline_policy"]["bounded_drop_rate"]}
+    if "bounded_label_smoothing" in state.get("deadline_policy", {}):
+        settings = {**settings, "bounded_label_smoothing": state["deadline_policy"]["bounded_label_smoothing"]}
+    if "recovery_smoothing_switch" in state.get("deadline_policy", {}):
+        settings = {**settings, "recovery_smoothing_switch": state["deadline_policy"]["recovery_smoothing_switch"]}
+    for key in ("bounded_train_img_size", "recovery_full_resolution_offset", "recovery_weight_average_every", "averaged_recovery_lr",
+                "match_full_weight_averaging", "moving_recovery_average_offset",
+                "averaged_recovery_margin_weight", "averaged_recovery_rank_temperature", "averaged_recovery_rank_from_start",
+                "averaged_fixed_tail_blocks", "row_cut_fraction", "row_cut_fraction_max",
+                "carry_multiplier", "carry_ceiling", "emphasize_signed_strength",
+                "refresh_reconstruction", "limit_compensation", "project_compensation", "repair_recent_defrost",
+                "localize_compensation", "minimize_signed_spend", "signed_spend_margin", "prefer_agreeing_panels",
+                "first_cut_only_spend_margin", "maximize_agreeing_panels", "activation_residual", "live_activation_residual",
+                "live_panel_floor", "risk_backfill_caps"):
+        if key in state.get("deadline_policy", {}):
+            settings = {**settings, key: state["deadline_policy"][key]}
+    settings = cutting_settings_from_fixed_recovery(state, settings)
+    if compute is None or compute.deadline is None or settings.get("mode") != "moving" or not settings.get("recovery_profile"):
+        raise ValueError("Bounded pruning needs metered moving-mask recovery with a calendar deadline")
+    pin_rollout(root, state, "bounded_pruning")
+    clock = work / "bounded_clock.json"
+    if not clock.exists():
+        record(clock, meter_stamp(compute, compute.checkpoint()))
+    if not sustained:
+        intervention = resume_specialized_cycle(root, work, state, settings, compute, clock)
+        if intervention is not None:
+            return intervention
     stamp = read(clock)
     limit_seconds = COMPARE_SECONDS
     reserve_seconds = 0
@@ -9399,7 +9413,7 @@ def run_cycle(root, work, state, settings, compute):
         return remaining
 
     frozen_plan = cycle_plan(root, work, state, settings, compute)
-    plan = margin_startup_plan(root, work, state, settings, frozen_plan, compute)
+    plan = frozen_plan if sustained else margin_startup_plan(root, work, state, settings, frozen_plan, compute)
     if "recovery_profile" in plan:
         settings = {**settings, "recovery_profile": plan["recovery_profile"]}
     if "gradient_cap" in plan:
@@ -9967,7 +9981,72 @@ def run_cycle(root, work, state, settings, compute):
         finally:
             reserve_seconds = 0
 
-    resumed = partial_defrost_resume_plan(root, work, state, settings, compute.deadline)
+    sustained_result = None
+    if sustained:
+        from pruning_sustained import run_window
+
+        if compute.remaining_seconds <= CHECKPOINT_GRACE_SECONDS + 25:
+            raise ComputeStop("The final checkpoint window has arrived")
+        if compare or trial or plan.get("dose_retry") or methods != [previous["active"]]:
+            raise ValueError("Sustained pruning requires a regular accepted parent recipe")
+        if transition.exists() and legacy_regular_calendar_pause(root, work, state, plan, stamp, transition, compute.deadline):
+            archived = work / "bounded_calendar_pause.json"
+            if archived.exists():
+                raise ValueError("An earlier regular calendar pause was already archived")
+            transition.replace(archived)
+        if transition.exists():
+            raise ValueError("A different recovery decision was already frozen for this parent")
+
+        def measured_arm(target, baseline):
+            nonlocal dose, stamp
+            if compute.remaining_seconds <= CHECKPOINT_GRACE_SECONDS + 25:
+                if baseline:
+                    raise ComputeStop("The final checkpoint window has arrived")
+                return None, "incomplete", 0.
+            label = "regular" if baseline else f"sustained_{target}"
+            pack = "base" if baseline else label
+            dose = {**previous["dose"], "target": target}
+            timing = work / f"sustained_{target}_clock.json"
+            if not timing.is_file():
+                record(timing, read(clock) if baseline else meter_stamp(compute, compute.checkpoint()))
+            stamp = read(timing)
+            charge_path = work / f"sustained_{target}_cost.json"
+            prior_cost = read(charge_path) if charge_path.is_file() else None
+            if prior_cost and prior_cost["incomplete"]:
+                return None, "incomplete", prior_cost["control_seconds"]
+            minimum = math.ceil(.98 * cadence * (target - round(defrost_ratio * target)))
+            try:
+                run_round(label, pack, True, retaining=True, retained_fraction=.98, minimum_net=minimum)
+            except (ComputeStop, DeadlineReached):
+                if baseline or compute.remaining_seconds <= 0:
+                    raise
+                return None, "incomplete", 0.
+            except (QualityStop, TrialTimeLimit, TrainingInputsError, subprocess.CalledProcessError) as error:
+                if isinstance(error, subprocess.CalledProcessError) and error.returncode in (-15, 143):
+                    raise
+                record(charge_path, {"incomplete": True, "reason": str(error), "control_seconds": 0.})
+                return None, "incomplete", 0.
+            if prior_cost is None:
+                stage = work / f"bounded_{label}_{methods[0]}"
+                arm_start, arm = read(stage / "clock.json"), read(stage / "arm.json")
+                calibration = arm_start["occupied_seconds"] - stamp["occupied_seconds"]
+                total = charged_since(compute, stamp, compute.checkpoint())
+                prior_cost = {"incomplete": False, "calibration_seconds": max(0., calibration),
+                              "control_seconds": max(0., total - calibration - arm["seconds"])}
+                record(charge_path, prior_cost)
+            if not winners:
+                return None, failures[-1]["reason"] if failures else "quality or dose", prior_cost["control_seconds"]
+            return {**winners.pop(), "calibration_seconds": prior_cost["calibration_seconds"]}, "matched holdout", prior_cost["control_seconds"]
+
+        chosen, sustained_result = run_window(root, work, state, sustained, settings["prunable_weights"],
+                                             time.time(), compute.deadline, measured_arm)
+        if compute.remaining_seconds <= 0:
+            raise ComputeStop("The calendar deadline arrived before publication")
+        dose = {**previous["dose"], "target": chosen["target"]}
+        winners.append(chosen)
+        compare = True
+
+    resumed = None if sustained else partial_defrost_resume_plan(root, work, state, settings, compute.deadline)
     if resumed is not None:
         resume_path = work / PARTIAL_DEFROST_RESUME_PLAN
         if not resume_path.is_file():
@@ -10444,7 +10523,11 @@ def run_cycle(root, work, state, settings, compute):
                         else previous.get("pace_trial_failed_cycle"))
         if failed_cycle is not None:
             policy["pace_trial_failed_cycle"] = failed_cycle
-    dose_retry = qualified_dose_retry(state, policy, chosen, plan)
+    if sustained_result is not None:
+        policy["sustained"] = {key: sustained_result[key] for key in
+                               ("source", "phase", "pace", "paired", "winner", "last_trial_cycle", "repair_cycle",
+                                "comparison_qualified", "incomplete_trials")}
+    dose_retry = None if sustained else qualified_dose_retry(state, policy, chosen, plan)
     if dose_retry is not None:
         policy["dose_retry"] = dose_retry
     entire_cycle = work / "compute_start.json"

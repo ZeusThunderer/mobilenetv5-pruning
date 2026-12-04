@@ -197,6 +197,8 @@ def verified_unused_continuous_recovery_stop(root, cursor, stop, deadline):
 
 
 def request_post_stop_split(root, config, cursor, reason, deadline):
+    if config.get("sustained_window"):
+        return False
     from pruning_bounded import (
         ALLOCATION_ENDPOINT_PLAN,
         ALLOCATION_ENDPOINT_RESULT,
