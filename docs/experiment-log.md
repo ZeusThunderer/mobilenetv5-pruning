@@ -24,6 +24,12 @@ below the required rate put the campaign on hold. Each accepted checkpoint,
 arm receipt and pace decision is durable across restarts. Qualification and
 the public final result still depend on the observed run.
 
+On the RTX 5070 Ti the first arm resumed at step 1,027,750. Its original 15 cuts
+were preserved. Top-1 reached 83.53% at 1,029,000 and fell to 83.37% at 1,029,250.
+The three-check recovery gate rejected the arm. The challenger started from the
+same accepted C384 checkpoint and physically cut 76,000 weights at step 1,026,000
+with signed spend 0.01070368. C384 was still the accepted result at this point.
+
 [December report and figures](../submission/README.md)
 
 ## 2026-12-03 — Keep a viable wide mask until its final holdout
