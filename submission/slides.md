@@ -47,3 +47,5 @@ Top-1 на отложенных данных — **{{top1}}%**. У плотно�
 {{closing}}
 
 **Текущий результат — {{compression}}×, {{top1}}% top-1.** Цель эксперимента — 20×.
+
+{{author}} · [github.com/ZeusThunderer/mobilenetv5-pruning](https://github.com/ZeusThunderer/mobilenetv5-pruning)

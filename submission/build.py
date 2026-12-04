@@ -47,9 +47,8 @@ def build(date, author):
             if name == "report":
                 options += ["-V", "papersize=a4", "-V", "geometry:margin=22mm", "-V", "fontsize=11pt",
                             "-V", "linestretch=1.09", "--include-in-header", str(BASE / "report-header.tex")]
-                path.write_text(f"**{author} · ИТМО · Эффективные нейросети**\n\n" + source)
             else:
-                options += ["-t", "beamer", "--slide-level=2", "-V", "aspectratio=169",
+                options += ["-t", "beamer", "--slide-level=2", "-V", "aspectratio=169", "-V", "classoption=usepdftitle=false",
                             "--include-in-header", str(BASE / "slides-header.tex")]
                 # The PowerPoint writer puts a paragraph after a picture on a new slide.
                 # Native figure captions keep the explanation editable next to its plot.
@@ -65,6 +64,6 @@ def build(date, author):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--date", default="4 декабря 2026 года")
-    parser.add_argument("--author", default="ZeusThunderer")
+    parser.add_argument("--author", default="Закиров Тимур")
     args = parser.parse_args()
     build(args.date, args.author)
