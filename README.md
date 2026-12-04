@@ -1,9 +1,15 @@
-# Extreme unstructured pruning of MobileNet on ImageNet
+# Unstructured pruning of MobileNetV5-300M on ImageNet
 
-Course project for ITMO "Efficient Deep Learning Models" (Efficient NN), 2026.
-Topic (supervisor: V. Goloshchapov): *"Unstructured pruning: zero out as much of MobileNet as possible."*
-Reproduce a fine-tuning pipeline, study the generalization effects of different regularizers, build
-diagnostics that show what happens inside the network, and carefully push sparsity further.
+ITMO course project, 2026. I fine-tuned the Gemma 3n vision encoder on ImageNet and tested how many
+Conv/Linear weights could be set to zero while retaining accuracy. The report compares the accepted
+pruning trajectory with the dense reference, measures the error of signed gradient predictions and
+shows how much training time went into recovery. The holdout contains 10 images per class, drawn
+from the training split and excluded from optimization.
+
+**Материалы для защиты** · [Отчёт (PDF)](submission/report.pdf) · [Презентация (PDF)](submission/slides.pdf) · [Редактируемые слайды (PPTX)](submission/slides.pptx)
+
+The [figures and aggregate measurements](submission/README.md) can be rebuilt without ImageNet, a
+checkpoint or a GPU. The same report and slide paths will carry the final results.
 
 ## Layout
 
@@ -16,12 +22,10 @@ src/sparsify/
   train/         training loop with processor hooks, checkpointing, state save/restore
 configs/         experiment configs (YAML)
 scripts/         entry points: dataset prep, baseline eval, pruning runs
-notebooks/       exploration and figures
-docs/            research brief, open questions, experiment log
-tests/           unit tests (pruner math, masking invariants)
+submission/      report, slides, four figures, their data and editable sources
+tests/           pruning, training, recovery and controller regression tests
 data/            local datasets (gitignored)
-runs/            checkpoints, logs, figures (gitignored)
-starters/        course materials: lectures, transcripts, slides (gitignored)
+runs/            local checkpoints and training logs (gitignored)
 ```
 
 ## Setup
@@ -35,4 +39,5 @@ uv run python scripts/predecode.py --split holdout
 uv run python scripts/check_env.py --model    # sanity check
 ```
 
-Plan and method: `docs/work-plan.md`, `docs/research-brief.md`.
+Training expects the packed local ImageNet files and access to the base model. The two GPUs used for
+the experiments were an RTX 5070 Ti for the main run and an RTX 2070 for selected diagnostics.
