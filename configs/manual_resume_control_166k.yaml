@@ -1,0 +1,11 @@
+# Resume the interrupted historical comparison with --resume latest.
+base: restart_control.yaml
+device: cuda:0
+run: campaign03_recovery_control
+init:
+  ckpt: runs/campaign03_probe_control_01/ckpt/step_00166000
+train:
+  steps: 1000
+  keep_last: 1
+  max_holdout_loss: 0.70
+  min_holdout_top1: 0.82

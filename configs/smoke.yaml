@@ -1,0 +1,17 @@
+# Step 1.5: real-data smoke with full pruning state.
+base: base.yaml
+run: smoke
+train:
+  max_steps: 300
+  log_every: 10
+  eval_every: 150
+  ckpt_every: 300
+prune:
+  enabled: true
+  every: 50
+  budget_pos: 1.0e-6
+  budget_neg: 1.0e-8
+defrost:
+  enabled: true
+  every: 50
+  offset: 25

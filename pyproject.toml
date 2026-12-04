@@ -1,0 +1,37 @@
+[project]
+name = "sparsify"
+version = "0.1.0"
+description = "Extreme unstructured pruning of MobileNet on ImageNet (ITMO Efficient NN course project)"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.7",          # RTX 5070 Ti (Blackwell, sm_120) needs a CUDA 12.8+ build
+    "torchvision>=0.22",
+    "timm>=1.0",
+    "numpy",
+    "scipy",               # rank correlations / stats in diagnostics
+    "pandas",
+    "matplotlib",
+    "seaborn",
+    "tqdm",
+    "pyyaml",
+    "tensorboard",         # live curves for multi-day pruning runs
+]
+
+[dependency-groups]
+dev = ["pytest", "ruff", "ipykernel"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+torchvision = { index = "pytorch-cu128" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sparsify"]

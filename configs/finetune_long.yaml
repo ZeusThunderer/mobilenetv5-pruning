@@ -1,0 +1,12 @@
+# Continue the dense fine-tune and evaluate the loss on a logarithmic scale.
+#   uv run python scripts/train.py --config configs/finetune_long.yaml --init runs/ft_weak/ckpt/step_00080000
+#   second batch: same command + --resume latest --set train.steps=80000
+base: finetune_weak.yaml
+run: ft_long
+train:
+  steps: 40000                 # from the init step (80000)
+  eval_at_start: false         # ft_weak already evaluated step 80000
+  patience: 0                  # no early stop: the length is fixed; stop by hand only on overfitting onset
+  save_best: true
+  track: loss                  # new pruning start = best holdout loss (top-1 SE ≈ 0.4 pp on 10k)
+  min_delta: 0.0

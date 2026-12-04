@@ -1,0 +1,90 @@
+# Base config. Experiments override via `base: base.yaml` + their own keys, or `--set key=value`.
+run: base
+seed: 0
+device: cuda
+
+data:
+  root: data/imagenet
+  batch_size: 64
+  workers: 10
+  eval_batch_size: 128
+  eval_splits: [holdout, train10pc]  # memmaps (predecode.py) evaluated every train.eval_every; first = primary
+
+aug:                           # MNV4-hybrid-large timm recipe, softened for fine-tuning (work-plan §3)
+  img_size: 224
+  scale: [0.08, 1.0]
+  auto_augment: rand-m6-inc1-mstd1.0
+  interpolation: random
+  re_prob: 0.25
+  re_mode: pixel
+  mixup: 0.2
+  cutmix: 0.0
+  smoothing: 0.1
+  eval_crop_pct: 1.0           # eval transform (memmaps, eval loaders); chosen in step 2.1
+
+model:
+  pretrained: true
+  drop_rate: 0.2
+  drop_path_rate: 0.0           # Gemma MNV5 was trained without stochastic depth: 0.1 takes loss 0.84 → 5.97 (2026-11-10)
+  grad_checkpointing: true
+  compile: true
+  head: null                   # linear-probe classifier init (runs/probe/head.pt)
+
+optim:
+  lr: 1.0e-4
+  weight_decay: 0.05
+  betas: [0.9, 0.98]
+  eps: 1.0e-8
+  warmup_steps: 500
+  schedule: constant           # constant | cosine
+  total_steps: null            # for cosine
+  min_lr_ratio: 0.01
+  clip_grad: null
+  layer_decay: 1.0             # lr × layer_decay^(depth from top): stem, blocks.0-3, msfa, classifier
+
+train:
+  max_steps: 1000
+  steps: null                  # if set: run this many steps from the init checkpoint's step (overrides max_steps)
+  log_every: 20
+  eval_every: 2000             # holdout eval (memmap)
+  ckpt_every: 2000
+  keep_last: 3
+  eval_at_start: false         # one eval before the first step (branches, damage test); not tracked
+  save_best: false             # hard-link the best-holdout-top-1 checkpoint as step_X_best
+  patience: 0                  # early stop after this many evals without ≥ min_delta top-1 gain (0 = off)
+  min_delta: 0.001
+  track: top1                  # holdout metric for save_best/patience: top1 (higher better) | loss (lower better)
+  save_final: true             # checkpoint on exit (end, early stop, SIGINT) if this step has none
+  max_holdout_loss: null       # optional plain-CE safety stop (also checked at initial eval)
+  min_holdout_top1: null       # optional holdout top-1 safety stop, expressed as a fraction
+
+init:                          # start of a new run from another run's checkpoint (ignored on --resume)
+  ckpt: null                   # checkpoint dir; the run keeps its step (same data stream as the parent)
+  damage: null                 # "magnitude:0.4" = per-tensor smallest-|w| 40% into the mask (step 2.5 b)
+  selection: null              # audited named-weight JSON; apply once on init, never again on resume
+  saved_mask_repair: null      # sparse train-only restoration plan for a fixed-mask continuation
+  saved_mask_repair_sha256: null
+
+collector:
+  enabled: true
+  beta: 0.001
+
+prune:
+  enabled: false
+  every: 100                   # steps between prune ticks ("more often, weaker")
+  budget_pos: 1.0e-5           # Σwdw removed per tick, wdw > 0 side
+  budget_neg: 0.0              # Σ|wdw| removed per tick, wdw < 0 side
+  noise_floor: 0.0
+  max_count: null
+  target_compression: null     # rate controller: rescale both budgets each tick to reach this compression ...
+  target_step: null            # ... by this step on a geometric path (pruner.retarget); null = fixed budgets
+  exclude_groups: []           # prunable groups never pruned (models/params.py: stem, conv, dw, pw, attn, msfa, classifier)
+
+defrost:
+  enabled: false
+  every: 100
+  offset: 50                   # never in the same tick as pruning
+  ratio: 0.5                   # restore ≈ ratio × removed since last defrost (0.5 → 0.75 → 0.9)
+  protect_ticks: 4
+  recent_postmask_gradients: false
+  recent_compensated_returns: false

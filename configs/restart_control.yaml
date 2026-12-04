@@ -1,0 +1,28 @@
+# Post-audit trial base; fast campaign branches also use this recovery recipe.
+base: finetune_long.yaml
+run: restart_control
+data:
+  eval_splits: [holdout]  # frequent quality gate; train10pc can be checked separately
+init:
+  ckpt: runs/ft_long/ckpt/step_00150000_prune_start
+  damage: null
+  selection: null
+optim:
+  lr: 3.0e-5
+prune:
+  enabled: false
+  budget_neg: 0.0
+  target_compression: null
+defrost:
+  enabled: false
+train:
+  steps: 2000
+  eval_at_start: true
+  guard_at_start: false  # measure post-cut damage; allow recovery before applying quality limits
+  eval_every: 250
+  ckpt_every: 1000
+  keep_last: 3
+  save_best: false
+  patience: 0
+  max_holdout_loss: 0.6755
+  min_holdout_top1: 0.833

@@ -1,0 +1,9 @@
+# Foreground recovery reference for the proposed 164k single-cut comparison.
+base: restart_control.yaml
+device: cuda:0
+run: runs/experiments/manual_164k/control
+init:
+  ckpt: runs/scale03_recovery_cut/ckpt/step_00164000
+train:
+  max_holdout_loss: 0.70
+  min_holdout_top1: 0.82

@@ -1,0 +1,41 @@
+# Step 4.2: main pruning run from the step-3 start (weak aug, label smoothing 0.1 kept, lr 3e-5 constant).
+# Settings approved by the user 2026-11-13 (step-3 measurements, docs/experiment-log.md):
+#   uv run python scripts/train.py --config configs/prune.yaml --init runs/ft_long/ckpt/step_00150000_prune_start
+#   resume / re-tune: same command + --resume latest [--set prune.budget_pos=... prune.budget_neg=...]
+#   (every load re-applies the config's β / budgets / defrost settings: state.apply_hparams)
+base: finetune_long.yaml
+run: prune1b                   # prune1 until 420000; prune1b from runs/rec420/ckpt/step_00424000 (no-prune recovery,
+                               # same mask, pruner/defroster state copied from prune1 @ 420000):
+                               #   ... --init runs/rec420/ckpt/step_00424000 [--resume latest]
+optim:
+  lr: 3.0e-5                   # 1e-4 tried @ 420000 (11-16): worse even without pruning (rec420_lr1e-4: holdout
+                               # 0.97–1.03 over 6k steps vs 0.88 at 3e-5) → back to 3e-5
+collector:
+  enabled: true
+  beta: 6.0e-4                 # EMA over ≈ 2·64/β ≈ 210k images: sign agreement ~0.9 at |wdw| 1e-7…1e-6.
+                               # The start's collector is warm (ft_long collected with β 1e-3), so no warm-up.
+prune:
+  enabled: true
+  every: 400                   # K ≈ 1/(4β): each tick sees ~25 % new gradient; ~160 s per tick
+  budget_pos: 3.0e-4           # Σwdw per tick, wdw > 0. 3e-3 → 1.5e-3 @ 238196 (loss > 0.80) → 3e-4 @ ~380k:
+                               # re-measure @ 324k: this side now costs 1.3–1.9 × Σ (experiment log 11-15)
+  budget_neg: 3.0e-3           # Σ|wdw| per tick, wdw < 0. 1e-3 → 5e-4 @ 238196 → 3e-3 @ ~380k (costs 0.07–0.56 × Σ)
+  target_compression: 8        # Interim target used for this early experiment.
+  target_step: 1050000         # each tick (×0.5…×2, B+:B− kept) to follow a geometric path to it (pruner.retarget);
+                               # ≈ 90 h of running from 384693 at ~7400 steps/h. On resume the saved budgets win.
+  noise_floor: 1.0e-8          # sign agreement across aug seeds < 0.6 below
+  exclude_groups: [stem]       # 1728 weights; single-weight Δ up to +0.18, sign flips
+defrost:
+  enabled: true
+  every: 400
+  offset: 200                  # halfway between prune ticks
+  ratio: 0.5
+  protect_ticks: 4
+train:
+  steps: 1000000               # ≈ 4.7 days at 2.45 steps/s; stopped by hand
+  eval_every: 2000             # = 5 prune ticks
+  ckpt_every: 4000
+  keep_last: 3
+  save_best: false             # "best" means nothing while the net shrinks; milestones are tagged by hand
+  patience: 0
+  track: loss

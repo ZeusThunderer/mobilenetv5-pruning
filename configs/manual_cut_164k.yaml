@@ -1,0 +1,5 @@
+# Same source, data stream and recovery recipe as the manual control.
+base: manual_control_164k.yaml
+run: runs/experiments/manual_164k/cut_0316
+init:
+  selection: runs/experiments/20261119/scale0316/selection.json

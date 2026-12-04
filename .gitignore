@@ -1,0 +1,31 @@
+# Course materials (lectures, transcripts, slides) — local only
+starters/
+
+# Local project memory and handoffs
+/memory/
+
+# Datasets and experiment outputs
+data/*
+!data/.gitkeep
+runs/*
+!runs/.gitkeep
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.npy
+*.memmap
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Notebooks / tooling
+.ipynb_checkpoints/
+wandb/
+.vscode/
+.idea/
