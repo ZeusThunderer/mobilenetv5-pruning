@@ -4,6 +4,12 @@ Window: 2026-11-08 → ~2026-11-22. Revised 2026-11-09 after the supervisor's an
 `starters/supervisor-answers-2026-11-09.md`; questions we sent: `starters/supervisor-questions.md`).
 Lecture method summary: `research-brief.md`. Checklists: `plans/roadmap.md`, `plans/step1-infrastructure.md`.
 
+**December 8 defense plan.** The public C386 checkpoint is the accepted parent at 2.45161×. The
+December 8 replay reproduced a controller hold after two successful reserve arms. The current plan
+covers restart-safe qualification, the supervisor's defrost and gradient measurements, and a
+December 18 model freeze at 15:00 Moscow time for delivery by 18:00.
+[Implementation plan, compute budget and acceptance criteria](plans/step4-december-defense-pruning.md)
+
 **December 1 production decision.** Retire the depleted legacy fallback and qualify deletion with activation-based
 weight compensation against ordinary deletion from a common accepted parent. Use realized count and signed spend
 for retries, a shared no-cut control for qualification and hourly feedback throughout the allocation.
