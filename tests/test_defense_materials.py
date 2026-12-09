@@ -1,4 +1,5 @@
 import importlib
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -52,6 +53,39 @@ def test_defense_publishes_only_complete_diagnostic_stages(publisher, tmp_path):
     publisher.record(tmp_path / "event-linearity_complete.json", {"seconds": 500.})
     with pytest.raises(ValueError, match="event-linearity"):
         publisher.completed_diagnostics(tmp_path)
+
+
+@pytest.mark.parametrize("final", [False, True])
+def test_desktop_archive_labels_snapshots_and_preserves_a_final_archive(publisher, tmp_path, final):
+    folder, desktop = tmp_path / "build", tmp_path / "desktop"
+    (folder / "data").mkdir(parents=True)
+    desktop.mkdir()
+    existing = desktop / publisher.DESKTOP_NAME
+    existing.write_bytes(b"previous final archive")
+    cutoff = {"cycle": 392, "as_of": publisher.DEADLINE - (0 if final else 3600),
+              "step": 1051250, "compression": 2.51456, "holdout": {"top1": .8369}}
+    for name in publisher.DOCUMENTS:
+        (folder / name).write_bytes(b"verified document")
+    window = {"last_cycle": 392}
+    if final:
+        window["official_validation"] = {"split": "val", "precision": "bf16", "n": 50000, "step": cutoff["step"],
+                                         "compression": cutoff["compression"], "top1": .8123, "top5": .9601, "loss": .7123}
+    publisher.record(folder / "data/defense_window.json", window)
+
+    path = publisher.make_desktop_archive(folder, cutoff, desktop)
+    with zipfile.ZipFile(path) as archive:
+        assert archive.testzip() is None
+        message = archive.read("message.txt").decode()
+        assert set(publisher.DOCUMENTS) <= set(archive.namelist())
+    if final:
+        assert path == existing
+        assert "К защите закончил прогон" in message and "81,23% top-1" in message
+    else:
+        assert path.name == "Закиров Тимур - Прунинг MobileNetV5 - C392 черновик.zip"
+        assert existing.read_bytes() == b"previous final archive"
+        assert "Сейчас принят C392" in message and "Прунинг ещё идёт" in message
+        assert "К защите закончил прогон" not in message and "официальной выборке" not in message
+    assert publisher.PROJECT_URL in message and "Закиров Тимур" in message
 
 
 @pytest.mark.parametrize("final", [False, True])

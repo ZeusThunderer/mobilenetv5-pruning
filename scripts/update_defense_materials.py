@@ -133,25 +133,35 @@ def check_documents(folder, window):
 
 
 def make_desktop_archive(folder, cutoff, desktop):
-    target = desktop / DESKTOP_NAME
     paths = [folder / name for name in DOCUMENTS]
     paths.extend(sorted(p for p in (folder / "figures").glob("*.png") if p.is_file()))
     paths.extend(sorted(p for p in (folder / "data").glob("*.csv") if p.is_file()))
     validation = folder / "data/defense_window.json"
+    official = None
     if validation.is_file():
         paths.append(validation)
+        official = read(validation).get("official_validation")
+    cycle = cutoff["cycle"]
+    if official is None:
+        target = desktop / f"Закиров Тимур - Прунинг MobileNetV5 - C{cycle} черновик.zip"
+        opening = f"Сейчас принят C{cycle}. "
+        status = "Прунинг ещё идёт. К защите обновлю отчёт и презентацию по последнему принятому результату.\n\n"
+    else:
+        if cutoff["as_of"] != DEADLINE:
+            raise ValueError("The final archive needs the registered December 18 cutoff")
+        check_official(official, cutoff)
+        target = desktop / DESKTOP_NAME
+        opening = f"К защите закончил прогон. В итоговый отчёт вошёл цикл {cycle}. "
+        score = f"{100 * official['top1']:.2f}".replace(".", ",")
+        status = f"На официальной выборке ImageNet получилось {score}% top-1.\n\n"
     compression = f"{cutoff['compression']:.2f}".replace(".", ",")
     top1 = f"{100 * cutoff['holdout']['top1']:.2f}".replace(".", ",")
     message = (
-        "Влад, добрый день!\n\n"
-        f"К защите закончил прогон. В итоговый отчёт вошёл цикл {cutoff['cycle']}. "
+        f"Влад, добрый день!\n\n{opening}"
         f"Сжатие по числу весов — {compression}×, top-1 на holdout — {top1}%.\n\n"
+        f"{status}Отчёт, презентация и графики в архиве. Ссылка на репозиторий\n{PROJECT_URL}\n\n"
+        f"Чекпоинт C386, от которого продолжил работу\n{CHECKPOINT_RELEASE}\n\nЗакиров Тимур\n"
     )
-    if validation.is_file() and (official := read(validation).get("official_validation")):
-        score = f"{100 * official['top1']:.2f}".replace(".", ",")
-        message += f"На официальной выборке ImageNet получилось {score}% top-1.\n\n"
-    message += (f"Отчёт, презентация и графики в архиве. Ссылка на репозиторий\n{PROJECT_URL}\n\n"
-                f"Чекпоинт C386, от которого продолжил работу\n{CHECKPOINT_RELEASE}\n\nЗакиров Тимур\n")
     with tempfile.TemporaryDirectory(dir=desktop) as temp:
         stage = Path(temp) / target.name
         names = {path.relative_to(folder).as_posix() for path in paths}

@@ -610,6 +610,12 @@ measured four-cycle point spans four consecutive acceptances. The plot keeps
 large finite near-deadline rates readable on a logarithmic scale above one
 million per hour. The accuracy plot marks the public C386 reference.
 
+A full C392 preview rehearsal rebuilt both PDFs and the editable slides. The
+23 ZIP entries passed the CRC check. The document and figure bytes matched the
+preview, and the three historical CSVs matched the publication sources. The
+archive name and instructor draft identify C392 as interim. The final filename
+requires the December 18 cutoff and its official validation measurement.
+
 The installed Windows keepalive now passes the submission deadline to WSL
 when the campaign status carries the registered December 18 cutoff. It keeps
 the user timer available through 18:00 after a terminal pruning result as well
