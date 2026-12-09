@@ -18,6 +18,7 @@ from fast_pruning import (
     bounded_recovery_minimum,
     check_launch,
     compression,
+    pending_dynamic_acceptance,
     profile_lr,
     record,
     recovery_resolution_switch,
@@ -59,6 +60,7 @@ from pruning_deadline import (
 )
 from pruning_pilot import complete_checkpoint, holdout, recovered
 from pruning_profile_study import matched_window
+from pruning_progress import ACTIVE_ARM, WorkerStalled, process_stamp
 
 from sparsify.pruning.curvature_selection import (
     budget_with_carry,
@@ -472,11 +474,12 @@ def accepted_by(root, state, at):
     return state
 
 
-def campaign_status(root, now):
+def campaign_status(root, now, deadline=None):
     """Include every calendar second after the last acceptance, even if a trial or the service stopped."""
     status = read(root / "status.json")
     settings = read(root / "settings.json")
-    deadline = settings.get("sustained_window", {}).get("deadline", status["deadline"])
+    if deadline is None:
+        deadline = settings.get("sustained_window", {}).get("deadline", status["deadline"])
     total = settings["prunable_weights"]
     at = min(now, deadline)
     state = accepted_by(root, read(root / "accepted.json"), at)
@@ -489,6 +492,12 @@ def campaign_status(root, now):
             "remaining_net_removals": needed, "remaining_hours": remaining,
             "required_per_hour": needed / remaining if remaining else None, "last_hour_net": hour["net"],
             "rollout": rollout_progress(root, state, at)}
+    activity = root / f"cycle_{state['cycle']+1:03d}" / "sustained_activity.json"
+    if now < deadline and status["state"] == "running" and activity.is_file():
+        worker = read(activity)
+        if (worker["parent"] == state["checkpoint"] and worker["state"] == "running" and worker.get("pid_start")
+                and process_stamp(worker["pid"]) == worker["pid_start"]):
+            result["active_worker"] = worker
     started = settings.get("goal_started_at")
     if started is not None and started <= at:
         parent = accepted_by(root, state, started)
@@ -499,10 +508,18 @@ def campaign_status(root, now):
     return result
 
 
-def save_cutoff_report(root, now):
-    status = campaign_status(root, now)
+def save_cutoff_report(root, now, deadline=None):
+    status = campaign_status(root, now, deadline)
     if status["remaining_hours"] > 0:
         raise ValueError("The campaign cutoff has not arrived")
+    cursor = root / "accepted.json"
+    current = read(cursor)
+    work = root / f"cycle_{current['cycle']+1:03d}"
+    pending = work / "accepted.json"
+    if (pending.is_file() and read(pending)["accepted_at"] <= status["as_of"]
+            and (verified := pending_dynamic_acceptance(work, current)) is not None):
+        record(cursor, verified)
+        status = campaign_status(root, now, deadline)
     path = root / "bounded_pruning/deadline_report.json"
     with tempfile.TemporaryDirectory(dir=path.parent) as directory:
         staged = Path(directory) / path.name
@@ -9999,6 +10016,10 @@ def run_cycle(root, work, state, settings, compute):
 
         if compute.remaining_seconds <= CHECKPOINT_GRACE_SECONDS + 25:
             raise ComputeStop("The final checkpoint window has arrived")
+        if registered and not (work / "sustained_plan.json").is_file():
+            durations = [row["cycle_compute_seconds"] for row in recent(root, state["cycle"], 4)]
+            if durations and compute.remaining_seconds <= median(durations) + CHECKPOINT_GRACE_SECONDS:
+                raise ComputeStop("The remaining time cannot fit a measured pruning cycle and final save")
         if compare or trial or plan.get("dose_retry") or methods != [previous["active"]]:
             raise ValueError("Sustained pruning requires a regular accepted parent recipe")
         if transition.exists() and legacy_regular_calendar_pause(root, work, state, plan, stamp, transition, compute.deadline):
@@ -10027,6 +10048,8 @@ def run_cycle(root, work, state, settings, compute):
             if prior_cost and prior_cost["incomplete"]:
                 return None, "incomplete", prior_cost["control_seconds"]
             minimum = math.ceil(.98 * cadence * (target - round(defrost_ratio * target)))
+            active = (work / "sustained_activity.json", state["checkpoint"], label) if registered else None
+            activity = ACTIVE_ARM.set(active)
             try:
                 run_round(label, pack, True, retaining=True, retained_fraction=.98, minimum_net=minimum,
                           registered_recipe=registered_recipe)
@@ -10034,18 +10057,19 @@ def run_cycle(root, work, state, settings, compute):
                 if registered or baseline or compute.remaining_seconds <= 0:
                     raise
                 return None, "incomplete", 0.
-            except (QualityStop, TrialTimeLimit, TrainingInputsError, subprocess.CalledProcessError) as error:
+            except (QualityStop, TrialTimeLimit, TrainingInputsError, subprocess.CalledProcessError, WorkerStalled) as error:
                 if registered:
                     if isinstance(error, TrainingInputsError):
                         raise ValueError(f"{label}: {error}") from error
-                    if isinstance(error, subprocess.CalledProcessError):
-                        if error.returncode not in (-15, 143):
+                    if isinstance(error, (subprocess.CalledProcessError, WorkerStalled)):
+                        code = "stalled" if isinstance(error, WorkerStalled) else error.returncode
+                        if code not in (-15, 143):
                             retries = work / f"{label}_failures.json"
                             codes = read(retries) if retries.is_file() else []
-                            codes.append(error.returncode)
+                            codes.append(code)
                             record(retries, codes)
                             if len(codes) >= 3:
-                                raise ValueError(f"{label}: repeated trainer exit {error.returncode}") from error
+                                raise ValueError(f"{label}: repeated worker failure {code}") from error
                         raise
                     if compute.remaining_seconds <= CHECKPOINT_GRACE_SECONDS + 25:
                         raise DeadlineReached("The final checkpoint window has arrived") from error
@@ -10056,6 +10080,8 @@ def run_cycle(root, work, state, settings, compute):
                     raise
                 record(charge_path, {"incomplete": True, "reason": str(error), "control_seconds": 0.})
                 return None, "incomplete", 0.
+            finally:
+                ACTIVE_ARM.reset(activity)
             if prior_cost is None:
                 stage = work / f"bounded_{label}_{methods[0]}"
                 arm_start, arm = read(stage / "clock.json"), read(stage / "arm.json")
@@ -10588,8 +10614,11 @@ if __name__ == "__main__":
     output = parser.add_mutually_exclusive_group(required=True)
     output.add_argument("--status", metavar="CAMPAIGN_ROOT", type=Path)
     output.add_argument("--save-cutoff", metavar="CAMPAIGN_ROOT", type=Path)
+    parser.add_argument("--cutoff-at", type=float, help="Freeze at this Unix timestamp")
     args = parser.parse_args()
     if args.save_cutoff is not None:
-        print(save_cutoff_report(args.save_cutoff, time.time()))
+        if args.cutoff_at is not None and not math.isfinite(args.cutoff_at):
+            parser.error("--cutoff-at requires a finite Unix timestamp")
+        print(save_cutoff_report(args.save_cutoff, time.time(), args.cutoff_at))
     else:
         print(json.dumps(campaign_status(args.status, time.time()), indent=2))

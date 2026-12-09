@@ -23,6 +23,7 @@ from uuid import uuid4
 
 from pruning_compute import ACTIVE_DEADLINE, CHECKPOINT_GRACE_SECONDS, DeadlineReached
 from pruning_pilot import GPU, check_recovery, complete_checkpoint, holdout
+from pruning_progress import ACTIVE_ARM, WorkerProgress, WorkerStalled
 
 from sparsify.train.config import load
 from sparsify.train.recovery import (
@@ -127,7 +128,8 @@ def wait_training(process, seconds, check_alarm):
 
 
 def run_script(path: str, *args: object, timeout: float | None = None) -> None:
-    command = [sys.executable, "-u", path, *map(str, args)]
+    arguments = list(map(str, args))
+    command = [sys.executable, "-u", path, *arguments]
     training = path == "scripts/train.py"
     deadline = ACTIVE_DEADLINE.get()
     calendar_limited = False
@@ -142,13 +144,20 @@ def run_script(path: str, *args: object, timeout: float | None = None) -> None:
             subprocess.run(command, check=True)
         else:
             with subprocess.Popen(command, start_new_session=True) as process:
+                activity = ACTIVE_ARM.get()
+                progress = WorkerProgress(*activity, path, arguments, process.pid) if activity is not None else None
                 try:
                     grace = CHECKPOINT_GRACE_SECONDS if calendar_limited or training else 20
                     if timeout is not None:
                         grace = min(timeout, grace)
                     check_alarm = PACE_INTERRUPT.get() if training else None
-                    if check_alarm and timeout is not None:
-                        code = wait_training(process, max(0, timeout - grace), check_alarm)
+                    if (check_alarm or progress) and timeout is not None:
+                        def check():
+                            if progress is not None:
+                                progress.check()
+                            return bool(check_alarm and check_alarm())
+
+                        code = wait_training(process, max(0, timeout - grace), check)
                     else:
                         code = process.wait(timeout=max(0, timeout - grace) if timeout is not None else None)
                 except subprocess.TimeoutExpired as exc:
@@ -159,6 +168,11 @@ def run_script(path: str, *args: object, timeout: float | None = None) -> None:
                 except ServiceStop:
                     stop_worker(process, CHECKPOINT_GRACE_SECONDS if training else 20., training=training)
                     raise
+                except WorkerStalled:
+                    stop_worker(process, grace, training=training)
+                    raise
+                if progress is not None:
+                    progress.finished(code)
                 if code:
                     raise subprocess.CalledProcessError(code, command)
     except subprocess.CalledProcessError as exc:
