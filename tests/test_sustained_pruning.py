@@ -191,6 +191,46 @@ def test_equal_doses_resume_only_the_unfinished_recipe(policy, tmp_path):
     assert len(seen) == 3
 
 
+def test_early_average_has_its_own_registered_journal_and_pilot_anchor(policy, tmp_path):
+    state, option = registered_fixture()
+    work = tmp_path / "cycle_387"
+    work.mkdir()
+    old_plan = {"old": "completed non-averaged comparison"}
+    policy.record(work / "sustained_plan.json", old_plan)
+    parent = {"control": {}, "method": "curvature", "cut_cadence": 15, "defrost_ratio": .30,
+              "averaging": {"start": state["step"] + 1000, "end": state["step"] + 2250, "interval": 250},
+              "common_control_seconds": 1200}
+    doses = []
+
+    def evaluate(recipe, label):
+        doses.append(recipe["target"])
+        arm = recorded_arm(policy, work, state, recipe, label)
+        raw = work / f"bounded_{label}_curvature/arm.json"
+        values = {"recovery_weight_average_every": 250, "moving_recovery_average_offset": 1000,
+                  "recovery_ceiling_updates": 2250}
+        step = state["step"] + 1750
+        checkpoint = str(Path(arm["checkpoint"]).with_name(f"step_{step:08d}"))
+        arm.update(values, step=step, checkpoint=checkpoint)
+        policy.record(raw, {key: value for key, value in arm.items() if key != "calibration_seconds"})
+        pairs = [{"step": at, "ce_gap": .003, "top1_gap": 0., "passed": True}
+                 for at in range(step - 500, step + 1, 250)]
+        policy.record(work / f"{arm['run']}_pair.json", {"source": state["checkpoint"], "checkpoint": checkpoint,
+                      "passed": True, "window": pairs, "averaging_start": parent["averaging"]["start"],
+                      "control_coverage_end": parent["averaging"]["end"], "control_prefix": state["checkpoint"],
+                      "control": "averaged_reference"})
+        return arm, "matched holdout", 0
+
+    chosen, result = policy.run_window(tmp_path, work, state, option, 295889472, 1100, 360000, evaluate,
+                                       identity=parent)
+    assert doses == [66000]
+    assert result["comparison_qualified"] and result["pilot_anchor"] == 387
+    assert result["qualification"] == "early_average_passed" and result["common_control_seconds"] == 1200
+    assert policy.read_receipt(work / "sustained_plan.json") == old_plan
+    assert policy.registered_winner(work, state, result)[1] == chosen
+    assert policy.run_window(tmp_path, work, state, option, 295889472, 1120, 360000, evaluate, identity=parent) == (chosen, result)
+    assert doses == [66000]
+
+
 def test_cutoff_accepts_only_the_observed_commit_of_a_registered_receipt(policy, tmp_path, monkeypatch):
     acceptance = {"accepted_at": 95, "checkpoint": "candidate"}
     monkeypatch.setattr(policy.time, "time", lambda: 101)

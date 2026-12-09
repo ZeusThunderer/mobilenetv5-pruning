@@ -809,10 +809,11 @@ def run_cycle(root, work, state, settings, compute):
 def verify_registered_acceptance(work, state, sustained, checkpoint, step, total, live, net):
     from pruning_bounded import (
         control_reference,
+        observed_full_recovery,
         same_checkpoint_masks,
         saved_mask_removals_match,
     )
-    from pruning_sustained import registered_winner
+    from pruning_sustained import registered_pair_receipt, registered_winner
 
     plan, arm = registered_winner(work, state, sustained)
     physical = sum(row["pos_n"] for row in arm["cuts"]) - sum(row["restored"] for row in arm["defrosts"])
@@ -821,7 +822,18 @@ def verify_registered_acceptance(work, state, sustained, checkpoint, step, total
             or not saved_mask_removals_match(Path(state["checkpoint"]), checkpoint, total,
                                               state["live_weights"], live, physical)):
         raise ValueError("Acceptance differs from the physical mask of the registered pruning winner")
-    pair = read(work / f"{arm['run']}_pair.json")
+    average = plan.get("identity", {}).get("averaging")
+    pair = (registered_pair_receipt(work, state, plan, arm) if average is not None
+            else read(work / f"{arm['run']}_pair.json"))
+    if average is not None:
+        reference = Path(pair["control"])
+        boundary, every = average["start"], average["interval"]
+        steps = range(step - 2 * every, step + 1, every)
+        if (complete_checkpoint(reference.parents[1], average["end"]).resolve() != reference
+                or not same_checkpoint_masks(Path(state["checkpoint"]), reference)
+                or not observed_full_recovery(reference.parents[1], boundary, steps)
+                or not observed_full_recovery(checkpoint.parents[1], boundary, steps, moving=True)):
+            raise ValueError("Acceptance differs from the original averaged holdouts or reference mask")
     passed, window = matched_window(holdout(checkpoint.parents[1]), control_reference(pair["controls"]), step)
     if not passed or window != pair["window"]:
         raise ValueError("Acceptance differs from the matched holdout of the registered pruning winner")

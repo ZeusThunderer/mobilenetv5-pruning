@@ -20,6 +20,7 @@ MILESTONES = (3, 5, 10, 20)
 LEGACY_HOLD = "The sustained trial missed its comparison or four-cycle calendar gate"
 CONTINUATION = "sustained_continuation"
 REGISTERED_QUALITY_STOP = "No registered pruning recipe passed the quality and removal gates"
+AVERAGED_QUALITY_STOP = "No registered early-averaging recipe passed the quality and removal gates"
 TAIL_PLAN = "sustained_tail_plan.json"
 TAIL_RESULT = "sustained_tail_result.json"
 ROLLING_PLAN = "sustained_rolling_plan.json"
@@ -134,6 +135,10 @@ def registered_cut_receipt(work, state, plan, recipe):
                 "cut_cadence": cadence, "defrost_ratio": returns,
                 "defrost_restore_fraction": recipe["restore_fraction"],
                 "defrost_return_step_divisor": recipe["return_step_divisor"]}
+    if average := identity.get("averaging"):
+        expected.update(recovery_weight_average_every=average["interval"],
+                        moving_recovery_average_offset=average["start"] - state["step"],
+                        recovery_ceiling_updates=average["end"] - state["step"])
     counts = [cut["pos_n"] for cut in receipt["cuts"]]
     restored = [event["restored"] for event in receipt["defrosts"]]
     minimum = math.ceil(.98 * cadence * (target - round(returns * target)))
@@ -169,6 +174,14 @@ def matched_tail_end(window, end):
 def registered_pair_receipt(work, state, plan, arm):
     pair = read_receipt(work / f"{arm['run']}_pair.json")
     schedule = plan["identity"]["control"].get("control_schedule")
+    if average := plan["identity"].get("averaging"):
+        if (pair["averaging_start"] != average["start"] or pair["control_prefix"] != state["checkpoint"]
+                or pair["control_coverage_end"] != average["end"]
+                or not average["start"] + 3 * average["interval"] <= arm["step"] <= average["end"]):
+            raise ValueError("The averaged control differs from the registered pruning arm")
+        pair = {**pair, "first_control_per_step": True, "controls": [
+            {"source": pair["control_prefix"], "checkpoint": pair["control"], "end": pair["control_coverage_end"],
+             "control_schedule": pair.get("control_schedule"), "mask_positions_verified": True}]}
     window, controls = pair["window"], pair["controls"]
     if ((pair["source"], pair["checkpoint"]) != (state["checkpoint"], arm["checkpoint"])
             or pair.get("control_schedule") != schedule or pair.get("first_control_per_step") is not True
@@ -290,17 +303,19 @@ def tail_result(work, state, plan, entries, *, previous=None):
 
 
 def registered_winner(work, state, policy):
-    plan = read_receipt(work / "sustained_plan.json")
-    journal = read_receipt(work / "sustained_arms.json")
-    result = read_receipt(work / "sustained_result.json")
+    prefix = "sustained_average" if policy.get("averaging") else "sustained"
+    plan = read_receipt(work / f"{prefix}_plan.json")
+    journal = read_receipt(work / f"{prefix}_arms.json")
+    result = read_receipt(work / f"{prefix}_result.json")
     if (plan["parent"] != state["checkpoint"] or recipe_digest(plan) != journal["plan_sha256"]
             or recipe_digest(plan["registration"]) != plan["registration_sha256"]
             or policy["registration_sha256"] != plan["registration_sha256"]
+            or policy.get("averaging") != plan["identity"].get("averaging")
             or result["winner_recipe"] != policy["winner_recipe"] or result["arms"] != journal["arms"]
             or result.get("tail") != policy.get("tail") or result.get("rolling") != policy.get("rolling")):
         raise ValueError("Acceptance differs from its registered pruning decision")
     eligible = [row for row in journal["arms"] if row["passed"]]
-    common = sum(row["control_seconds"] for row in journal["arms"])
+    common = plan["identity"].get("common_control_seconds", 0.) + sum(row["control_seconds"] for row in journal["arms"])
     if "tail" in result:
         entry, tail = tail_result(work, state, plan, journal["arms"])
         if result["tail"] != tail:
@@ -405,7 +420,7 @@ def continuation_authorized(root, state, option, stop, now, deadline):
         return False
     if stop.get("reason") == REGISTERED_QUALITY_STOP:
         work = root / f"cycle_{state['cycle']+1:03d}"
-        if (work / ROLLING_RESULT).is_file() or (work / "accepted.json").is_file():
+        if (work / "accepted.json").is_file():
             return False
         try:
             plan = read_receipt(work / "sustained_plan.json")
@@ -416,6 +431,8 @@ def continuation_authorized(root, state, option, stop, now, deadline):
                     or plan["deadline"] != deadline or journal["plan_sha256"] != recipe_digest(plan)
                     or [row["recipe"] for row in entries] != recipes or any(row["passed"] for row in entries)):
                 return False
+            if (work / ROLLING_RESULT).is_file():
+                return averaged_restart_ready(work, state, deadline)
             if (work / TAIL_RESULT).is_file():
                 _, tail = tail_result(work, state, plan, entries)
                 return rolling_tail_request(work, tail) is not None
@@ -434,6 +451,17 @@ def continuation_authorized(root, state, option, stop, now, deadline):
                 and identity["parent_sha256"] == checkpoint_digest(state["checkpoint"]))
     except (OSError, KeyError, ValueError):
         return False
+
+
+def averaged_restart_ready(work, state, deadline):
+    path = work / "sustained_average_precontrol_result.json"
+    if not path.is_file() or not (work / ROLLING_RESULT).is_file():
+        return False
+    rolling = read_receipt(work / ROLLING_RESULT)
+    control = read_receipt(path)
+    return (rolling["candidate"] is None and rolling["reason"] == TAIL_ABSOLUTE_FAILURE
+            and rolling["request"]["parent"] == state["checkpoint"]
+            and (control["source"], control["start"], control["deadline"]) == (state["checkpoint"], state["step"], deadline))
 
 
 def registered_plan(root, state, option, total, now, deadline):
@@ -504,9 +532,14 @@ def registered_plan(root, state, option, total, now, deadline):
 
 
 def run_registered_window(root, work, state, option, total, now, deadline, evaluate, identity, recover, recover_rolling):
-    path = work / "sustained_plan.json"
+    averaging = identity.get("averaging")
+    prefix = "sustained_average" if averaging else "sustained"
+    path = work / f"{prefix}_plan.json"
     plan = {**registered_plan(root, state, option, total, now, deadline),
             "deadline": deadline, "identity": identity, "registration": option}
+    adoption = averaging is not None and not state["deadline_policy"].get("sustained", {}).get("averaging")
+    if adoption:
+        plan.update(recipes=plan["recipes"][:1], reserve=None)
     if path.is_file():
         existing = json.loads(path.read_bytes())
         if any(existing.get(key) != plan[key] for key in ("registration", "parent", "deadline", "identity")):
@@ -516,7 +549,7 @@ def run_registered_window(root, work, state, option, total, now, deadline, evalu
     else:
         record(path, plan)
 
-    journal = work / "sustained_arms.json"
+    journal = work / f"{prefix}_arms.json"
     owner = recipe_digest(plan)
     saved = json.loads(journal.read_bytes()) if journal.is_file() else {"plan_sha256": owner, "arms": []}
     if saved["plan_sha256"] != owner:
@@ -605,7 +638,7 @@ def run_registered_window(root, work, state, option, total, now, deadline, evalu
     reserve_started = reserve is not None and (len(entries) > len(recipes)
                                                or (work / f"{registered_arm_label(plan, reserve)}_clock.json").is_file())
     tail_entry, tail, rolling = (None, None, None)
-    if not eligible and (tail_path.is_file() or not reserve_started):
+    if not averaging and not eligible and (tail_path.is_file() or not reserve_started):
         tail_entry, tail = try_tail()
     if not eligible and tail is not None and (not reserve_started or (work / ROLLING_RESULT).is_file()):
         rolling = try_rolling(tail_entry, tail)
@@ -614,17 +647,17 @@ def run_registered_window(root, work, state, option, total, now, deadline, evalu
         arm = try_recipe(reserve)
         if arm is not None:
             eligible.append((reserve, arm))
-        elif tail is None:
+        elif not averaging and tail is None:
             tail_entry, tail = try_tail()
     if not eligible and rolling is None:
         rolling = try_rolling(tail_entry, tail)
     if (candidate := (rolling or tail or {}).get("candidate")) is not None:
         eligible.append((tail_entry["recipe"], candidate))
-    comparison = len(recipes) == 2
+    comparison = len(recipes) == 2 or adoption
     if not eligible:
-        raise QualityStop(REGISTERED_QUALITY_STOP)
-    common = sum(row["control_seconds"] for row in entries) + sum(result["control_seconds"] for result in (tail, rolling)
-                                                               if result is not None)
+        raise QualityStop(AVERAGED_QUALITY_STOP if averaging else REGISTERED_QUALITY_STOP)
+    common = identity.get("common_control_seconds", 0.) + sum(row["control_seconds"] for row in entries) + sum(
+        result["control_seconds"] for result in (tail, rolling) if result is not None)
     chosen = choose_arm([arm for _, arm in eligible], state["checkpoint"], common)
     winner = next(recipe for recipe, arm in eligible if arm is chosen)
     fallback = winner == reserve
@@ -634,6 +667,8 @@ def run_registered_window(root, work, state, option, total, now, deadline, evalu
         qualification = "matched_tail_passed"
     if rolling and rolling["candidate"] is chosen:
         qualification = "rolling_paired_passed"
+    if adoption:
+        qualification = "early_average_passed"
     decision = {**plan, "paired": True, "winner": winner["target"], "winner_recipe": winner, "arms": entries,
                 "targets": [r["target"] for r in recipes], "common_control_seconds": common, "incomplete_trials": 0,
                 "comparison_completed": comparison,
@@ -643,11 +678,13 @@ def run_registered_window(root, work, state, option, total, now, deadline, evalu
         decision["tail"] = tail
     if rolling:
         decision["rolling"] = rolling
+    if averaging:
+        decision["averaging"] = averaging
     if qualified:
         decision.update(pilot_anchor=state["cycle"] + 1, qualified_windows=0, last_window_cycle=None)
     elif fallback:
         decision.update(pilot_anchor=None, qualified_windows=0, last_window_cycle=None)
-    record(work / "sustained_result.json", decision)
+    record(work / f"{prefix}_result.json", decision)
     return chosen, decision
 
 

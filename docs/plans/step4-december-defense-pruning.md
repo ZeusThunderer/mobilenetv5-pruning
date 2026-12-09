@@ -165,6 +165,22 @@ cannot pass. For C387 the first possible endpoint is step 1,035,250 and the
 ceiling is 1,035,500. The shared no-cut reference resumed on the RTX 5070 Ti at
 09:13. The controller checks the reference against the accepted parent mask
 and the recovery against the saved cut mask.
+The paired control finished through step 1,035,500. In the rolling recovery,
+the candidate preserved 2.46577×. At steps 1,034,750 and 1,035,000, its CE gaps
+were +0.00485 and +0.00384 and its top-1 exceeded the no-cut control by 0.18
+and 0.13 percentage points. The candidate itself scored 83.47% and 83.45%.
+The absolute threshold made the remaining window infeasible.
+
+Test early weight averaging as a distinct registered recipe from C386. The
+C383 66,000-weight trial using this treatment and the early learning-rate
+schedule passed its paired and absolute gates at 1,750 updates. For C387,
+start averaging at update 1,000 after the final scheduled return. Record the
+weights and holdout every 250 updates through the first qualifying window or
+the 2,250-update ceiling. Use a matched no-cut reference with the same
+averaging boundary. Retain the completed ordinary, fixed-tail and rolling
+receipts. If the averaged recipe passes, use that schedule for the next
+four-cycle qualification window and derive throughput from accepted calendar
+time. [Measured C383 comparison](../experiment-log.md)
 For newly opened registered arms, the trainer receives the same 98% floor used
 at acceptance. Its existing mask-count guard stops an arm once the remaining
 scheduled cuts cannot meet that floor. A resumed arm keeps its frozen inputs.

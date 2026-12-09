@@ -2406,6 +2406,72 @@ def train_full_weight_control(root, work, state, settings, compute, boundary, en
     return control, prefix
 
 
+def registered_average_control(root, work, state, settings, compute, cadence):
+    interval, return_offset, _ = BOUNDED_SCHEDULE[cadence]
+    every = RECOVERY_INTERVAL
+    start = state["step"]
+    offset = ((cadence - 1) * interval + return_offset) // every * every + every
+    boundary = start + offset
+    first = start + max(bounded_recovery_minimum(cadence), offset + 3 * every)
+    end = first + 2 * every
+    recipe = {**settings, "recovery_weight_average_every": every, "match_full_weight_averaging": True,
+              "moving_recovery_average_offset": offset, "recovery_ceiling_updates": end - start,
+              "stop_infeasible_recovery": True}
+    schedule, suffix = control_schedule(recipe, start)
+    identity = {"source": state["checkpoint"], "start": start, "average_from": boundary, "end": end,
+                "deadline": compute.deadline, "interval": every}
+    receipt = work / "sustained_average_precontrol_result.json"
+    if not receipt.is_file():
+        clock = work / "sustained_average_precontrol_clock.json"
+        if not clock.is_file():
+            record(clock, {**identity, "clock": meter_stamp(compute, compute.checkpoint())})
+        measured = read(clock)
+        if any(measured[key] != value for key, value in identity.items()):
+            raise ValueError("The averaged reference has a different registered schedule")
+
+        def time_left():
+            remaining = compute.checkpoint()
+            if remaining <= CHECKPOINT_GRACE_SECONDS + 25:
+                raise DeadlineReached("The final checkpoint window has arrived")
+            room = min(1620 - charged_since(compute, measured["clock"], remaining), remaining - CHECKPOINT_GRACE_SECONDS)
+            if room <= 20:
+                raise QualityStop("The registered early-averaging reference reached its time allowance")
+            return room
+
+        activity = ACTIVE_ARM.set((work / "sustained_activity.json", state["checkpoint"], "sustained_average_control"))
+        try:
+            control, prefix = train_full_weight_control(root, work, state, recipe, compute, boundary, end, time_left)
+        finally:
+            ACTIVE_ARM.reset(activity)
+        if str(prefix) != state["checkpoint"] or not same_checkpoint_masks(prefix, control):
+            raise ValueError("The registered averaged reference changed its parent mask")
+        segment = {"source": str(prefix), "checkpoint": str(control), "end": end,
+                   "mask_positions_verified": True, "compression": compression(control.parents[1], end), **schedule}
+        record(receipt, {**identity, "controls": [segment], "seconds": charged_since(compute, measured["clock"],
+                                                                                    compute.checkpoint())})
+    saved = read(receipt)
+    controls, seconds = saved["controls"], saved["seconds"]
+    if (any(saved[key] != value for key, value in identity.items()) or not math.isfinite(seconds) or seconds <= 0
+            or len(controls) != 1 or verified_control_end(controls, state, schedule) != end):
+        raise ValueError("The saved averaged reference differs from its registered parent or schedule")
+    control = Path(controls[0]["checkpoint"])
+    if not observed_full_recovery(control.parents[1], boundary, range(first - 2 * every, end + 1, every)):
+        raise ValueError("The saved reference lacks its scheduled averaged holdouts")
+    shared = work / f"bounded_averaged_controls{suffix}_{boundary}.json"
+    endpoint = {"control": str(control), "control_prefix": state["checkpoint"], "control_coverage_end": end}
+    expected = {"source": state["checkpoint"], "averaging_start": boundary, **schedule}
+    if shared.is_file():
+        current = read(shared)
+        if any(current[key] != value for key, value in expected.items()) or endpoint not in current["endpoints"]:
+            raise ValueError("The registered averaged control disagrees with the shared reference")
+    else:
+        record(shared, {**expected, "endpoints": [endpoint]})
+    reference = holdout(control.parents[1])
+    recipe["paired_holdout"] = [{"step": step, "loss": reference[step]["loss"], "top1": reference[step]["top1"]}
+                                for step in range(first - 2 * every, end + 1, every)]
+    return recipe, {"start": boundary, "end": end, "interval": every}, seconds
+
+
 def integrated_feature_schedule(config, start, end, expected_blocks):
     training, optim = config["train"], config["optim"]
     blocks, every = training.get("averaged_fixed_tail_blocks"), training["recovery_weight_average_every"]
@@ -10121,16 +10187,21 @@ def run_cycle(root, work, state, settings, compute):
         from pruning_sustained import (
             REGISTRATION_VERSION,
             TAIL_RESULT,
+            averaged_restart_ready,
             checkpoint_digest,
             recipe_digest,
+            registered_arm_label,
             run_window,
         )
 
         registered = sustained.get("version") == REGISTRATION_VERSION
+        adopting_average = registered and averaged_restart_ready(work, state, compute.deadline)
+        use_average = registered and (adopting_average or previous.get("sustained", {}).get("averaging"))
+        saved_plan = "sustained_average_plan.json" if use_average else "sustained_plan.json"
 
         if compute.remaining_seconds <= CHECKPOINT_GRACE_SECONDS + 25:
             raise ComputeStop("The final checkpoint window has arrived")
-        if registered and not (work / "sustained_plan.json").is_file():
+        if registered and not (work / saved_plan).is_file():
             durations = [row["cycle_compute_seconds"] for row in recent(root, state["cycle"], 4)]
             if durations and compute.remaining_seconds <= median(durations) + CHECKPOINT_GRACE_SECONDS:
                 raise ComputeStop("The remaining time cannot fit a measured pruning cycle and final save")
@@ -10143,6 +10214,8 @@ def run_cycle(root, work, state, settings, compute):
             transition.replace(archived)
         if transition.exists():
             raise ValueError("A different recovery decision was already frozen for this parent")
+        if use_average:
+            settings, average, control_seconds = registered_average_control(root, work, state, settings, compute, cadence)
 
         def measure_sustained(target, label, pack, timing_name, baseline, registered_recipe=None):
             nonlocal dose, stamp
@@ -10213,7 +10286,13 @@ def run_cycle(root, work, state, settings, compute):
             return measure_sustained(target, "regular" if baseline else name, "base" if baseline else name, name, baseline)
 
         def registered_arm(recipe, label):
-            return measure_sustained(recipe["target"], label, label, label, False, recipe)
+            pack = label
+            if adopting_average:
+                original = read(work / "sustained_plan.json")
+                old_label = registered_arm_label(original, recipe)
+                if (work / f"bounded_{old_label}/{methods[0]}/calibration.json").is_file():
+                    pack = old_label
+            return measure_sustained(recipe["target"], label, pack, label, False, recipe)
 
         def registered_tail(request, _entry):
             return recover_registered_tail(root, work, state, settings, compute, methods[0], request)
@@ -10231,6 +10310,8 @@ def run_cycle(root, work, state, settings, compute):
                         "seed": 0, "split": "holdout", "precision": "bf16",
                         "method": methods[0], "cut_cadence": cadence, "defrost_ratio": defrost_ratio,
                         "control": control_schedule(settings, state["step"])[0]}
+            if use_average:
+                identity.update(averaging=average, common_control_seconds=control_seconds)
         chosen, sustained_result = run_window(root, work, state, sustained, settings["prunable_weights"],
                                              time.time(), compute.deadline, registered_arm if registered else measured_arm,
                                              identity=identity, recover=registered_tail if registered else None,
