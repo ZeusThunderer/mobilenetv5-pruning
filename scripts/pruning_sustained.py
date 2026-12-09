@@ -44,7 +44,8 @@ def published_sustained_policy(decision):
               "comparison_qualified", "incomplete_trials", "comparison_completed", "qualification",
               "registration_sha256", "winner_recipe", "calendar_anchor", "pilot_anchor", "repair_rate", "feasible_milestone",
               "qualified_windows", "last_window_cycle", "pace_trial_dose_bracket", "averaging", "cut_run",
-              "tail", "rolling", "recovered_midpoint_sha256", "low_lr_recovery_sha256", "reanchored_comparison_sha256")
+              "tail", "rolling", "recovered_midpoint_sha256", "low_lr_recovery_sha256", "reanchored_comparison_sha256",
+              "reanchored_recipe")
     return {key: decision[key] for key in fields if key in decision}
 
 

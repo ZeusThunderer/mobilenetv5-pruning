@@ -471,7 +471,8 @@ def pending_dynamic_acceptance(work: Path, state: dict, *, cutoff=None) -> dict 
     if not path.is_file():
         return None
     pending = json.loads(path.read_text())
-    sustained = pending.get("deadline_policy", {}).get("sustained", {})
+    policy = pending.get("deadline_policy", {})
+    sustained = policy.get("sustained", {})
     registered = "registration_sha256" in sustained
     if not registered:
         for name in ("sustained_average_plan.json", "sustained_plan.json"):
@@ -498,6 +499,10 @@ def pending_dynamic_acceptance(work: Path, state: dict, *, cutoff=None) -> dict 
         from pruning_deadline import verify_registered_acceptance
         from pruning_sustained import committed_before
 
+        if "reanchored_comparison_sha256" in sustained:
+            recipe = sustained.get("reanchored_recipe", {})
+            if any(key not in recipe or policy.get(key) != recipe[key] for key in ("dose", "cut_cadence", "defrost_ratio", "recovery_profile")):
+                raise InvalidPendingAcceptance(f"Pending acceptance changed the verified reanchored recipe at {path}")
         total = json.loads((work / "bounded_settings.json").read_text())["prunable_weights"]
         live, net = pending["live_weights"], pending["net_removed"]
         if live != round(total / pending["compression"]):

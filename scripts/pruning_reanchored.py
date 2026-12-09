@@ -23,6 +23,7 @@ from pruning_bounded import (
 from pruning_campaign import BOUNDED_SCHEDULE, complete_metric_lines
 from pruning_compute import ComputeBudget
 from pruning_deadline import (
+    CADENCE,
     bounded_cut_fits_limits,
     carried_cuts_fit_budget,
     publish,
@@ -105,6 +106,29 @@ def comparison_plan(work, state):
             "ceiling": step + 3750, "averaging_start": step + 2250, "max_loss": settings["max_loss"], "min_top1": settings["min_top1"],
             "maximum_occupied_seconds": MAXIMUM_SECONDS, "failed_plan_sha256": recipe_digest(original)}
     return plan, original, settings
+
+
+def longer_window_plan(work, state):
+    base, original, settings = comparison_plan(work, state)
+    initial = work.parent / f"c{base['cycle']:03d}_reanchored_comparison"
+    previous = read(initial / "result.json")
+    arm = previous["arm"]
+    ratio = base["defrost_ratio"]
+    prior_target, prior_cadence = base["dose"]["target"], base["cut_cadence"]
+    if (read(initial / "plan.json") != base or previous["plan_sha256"] != recipe_digest(base)
+            or previous["dose_passed"] is not False or previous["paired_passed"] is not False
+            or arm["checkpoint"] is not None or arm["source"] != base["anchor"] or arm["target"] != prior_target
+            or arm["recovery"]["status"] not in ("trend_stop", "ceiling")
+            or not retains_cut_dose(arm["cuts"], prior_target, prior_cadence, .98) or len(arm["defrosts"]) != prior_cadence
+            or sum(row["pos_n"] for row in arm["cuts"]) - sum(row["restored"] for row in arm["defrosts"]) < base["minimum_net"]):
+        raise ValueError("The shorter gradient windows must first deliver the dose and miss the absolute holdout gate")
+    target = prior_target * prior_cadence // CADENCE
+    nominal = CADENCE * (target - round(ratio * target))
+    interval, offset, _ = BOUNDED_SCHEDULE[CADENCE]
+    plan = {**base, "dose": {**base["dose"], "target": target}, "cut_cadence": CADENCE,
+            "minimum_net": math.ceil(.98 * nominal), "nominal_net": nominal, "interval": interval,
+            "return_offset": offset, "previous_result_sha256": recipe_digest(previous)}
+    return plan, original, {**settings, "cut_cadence": CADENCE}
 
 
 def verified_opening(trial, plan, settings, arm, cfg):
@@ -203,10 +227,12 @@ def verify_pair(work, trial, plan, settings, arm):
     return pair
 
 
-def replay_comparison(work, state):
+def replay_comparison(work, state, *, longer_windows=False):
     cycle = state["cycle"] + 1
-    trial = work.parent / f"c{cycle:03d}_reanchored_comparison"
-    plan, original, settings = comparison_plan(work, state)
+    directory = "longer_gradient_comparison" if longer_windows else "reanchored_comparison"
+    trial = work.parent / f"c{cycle:03d}_{directory}"
+    planner = longer_window_plan if longer_windows else comparison_plan
+    plan, original, settings = planner(work, state)
     digest = recipe_digest(plan)
     result = read(trial / "result.json")
     clock = read(trial / "clock.json")
@@ -217,36 +243,41 @@ def replay_comparison(work, state):
             or not state["accepted_at"] < finished < plan["deadline"] or finished > time.time()):
         raise ValueError("There is no passing reanchored comparison within the registered deadline and allowance")
     target = plan["dose"]["target"]
-    label = f"reanchored_{target}_signed_floor_curvature"
+    ranking = "long_window" if longer_windows else "signed_floor"
+    label = f"reanchored_{target}_{ranking}_curvature"
     arm = read(trial / label / "arm.json")
     if (arm != result["arm"] or not arm["checkpoint"] or not 0 < arm["seconds"] <= seconds
             or (arm["run"], arm["source"], arm["mode"], arm["target"], arm["budget_per_cut"], arm["negative_ratio"],
-                arm["cut_cadence"], arm["defrost_ratio"])
+                arm.get("cut_cadence", CADENCE), arm["defrost_ratio"])
             != (f"fast_c{cycle:03d}_deadline_{label}", plan["anchor"], "curvature", target, plan["dose"]["budget"], 0.,
                 plan["cut_cadence"], plan["defrost_ratio"])):
         raise ValueError("The reanchored result differs from the registered moving arm")
     pair = verify_pair(work, trial, plan, settings, arm)
     proof = {"plan_sha256": digest, "result_sha256": recipe_digest(result), "pair_sha256": recipe_digest(pair),
              "clock_sha256": recipe_digest(clock)}
+    if longer_windows:
+        proof["longer_windows"] = True
     average = {"start": plan["averaging_start"], "end": plan["ceiling"], "interval": RECOVERY_INTERVAL, "timing": "late"}
+    recipe = {key: plan[key] for key in ("dose", "cut_cadence", "defrost_ratio", "recovery_profile")}
     decision = {**original, "phase": "pilot", "paired": True, "winner": target,
                 "winner_recipe": {**original["recipes"][0], "target": target}, "comparison_completed": True,
                 "comparison_qualified": True, "qualification": "reanchored_comparison_passed", "last_trial_cycle": cycle,
                 "pilot_anchor": cycle, "calendar_anchor": cycle, "qualified_windows": 0, "last_window_cycle": None,
                 "repair_rate": None, "feasible_milestone": None, "incomplete_trials": 0, "pace": None,
-                "pace_trial_dose_bracket": None, "averaging": average, "reanchored_comparison_sha256": recipe_digest(proof)}
+                "pace_trial_dose_bracket": None, "averaging": average, "reanchored_comparison_sha256": recipe_digest(proof),
+                "reanchored_recipe": recipe}
     return arm, decision, proof
 
 
 def registered_reanchored_decision(work, state):
     receipt = read(work / RECEIPT)
-    arm, decision, proof = replay_comparison(work, state)
+    arm, decision, proof = replay_comparison(work, state, longer_windows=receipt.get("longer_windows") is True)
     if proof != receipt:
         raise ValueError("The staged reanchored comparison evidence has changed")
     return arm, decision
 
 
-def stage_reanchored_acceptance(root, compute):
+def stage_reanchored_acceptance(root, compute, *, longer_windows=False):
     state, stop, settings = (read(root / name) for name in ("accepted.json", "status.json", "settings.json"))
     cycle = state["cycle"] + 1
     work = root / f"cycle_{cycle:03d}"
@@ -255,12 +286,13 @@ def stage_reanchored_acceptance(root, compute):
     bounded = read(work / "bounded_plan.json")
     if (bounded["cycle"], bounded["source"], bounded["deadline"]) != (cycle, state["checkpoint"], compute.deadline):
         raise ValueError("The original cycle plan has a different parent or deadline")
-    arm, decision, proof = replay_comparison(work, state)
+    arm, decision, proof = replay_comparison(work, state, longer_windows=longer_windows)
     if decision["registration"] != settings["sustained_window"] or decision["deadline"] != compute.deadline:
         raise ValueError("The reanchored comparison has a different campaign registration or deadline")
     policy = state["deadline_policy"]
-    policy = {**policy, "dose": {**policy["dose"], "target": arm["target"]}, "recovery_profile": "low",
-              "sustained": published_sustained_policy(decision)}
+    policy = {**policy, **decision["reanchored_recipe"], "sustained": published_sustained_policy(decision)}
+    if longer_windows:
+        policy["cut_cadence_changed_cycle"] = cycle
     if (work / "accepted.json").is_file():
         pending = pending_dynamic_acceptance(work, state)
         if pending and pending["deadline_policy"] == policy and pending["checkpoint"] == arm["checkpoint"]:
@@ -280,13 +312,14 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
+    parser.add_argument("--longer-windows", action="store_true", help="Verify the eight-cut comparison with 132-update gradient windows")
     args = parser.parse_args()
     root = args.root.resolve()
     deadline = datetime.fromisoformat(read(root / "settings.json")["run_until"]).timestamp()
     with Path("runs/cadence189_inputs/gpu0.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with ComputeBudget(root / "compute.json", WEEK_SECONDS, deadline=deadline) as compute:
-            stage_reanchored_acceptance(root, compute)
+            stage_reanchored_acceptance(root, compute, longer_windows=args.longer_windows)
 
 
 if __name__ == "__main__":

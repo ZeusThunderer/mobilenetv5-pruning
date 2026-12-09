@@ -12,18 +12,21 @@ import torch
 
 
 @pytest.fixture
-def comparison(tmp_path, monkeypatch):
+def comparison(tmp_path, monkeypatch, request):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     recovery = importlib.import_module("pruning_reanchored")
     sustained = importlib.import_module("pruning_sustained")
     record, digest = recovery.record, sustained.recipe_digest
     root = tmp_path
     work = root / "cycle_395"
-    trial = root / "c395_reanchored_comparison"
+    longer = getattr(request, "param", False)
+    trial = root / ("c395_longer_gradient_comparison" if longer else "c395_reanchored_comparison")
     work.mkdir()
     trial.mkdir()
     deadline = time.time() + 7200
-    total, before, net = 1000, 800, 45
+    target, cadence, interval, return_offset = (8, 8, 132, 69) if longer else (4, 15, 64, 33)
+    returned = round(.3 * target)
+    total, before, net = 1000, 800, (target - returned) * cadence
     start, boundary, end = 5000, 7250, 8000
     outcome = {"status": "passed", "offset": 3000, "censored": False}
 
@@ -38,11 +41,11 @@ def comparison(tmp_path, monkeypatch):
 
     parent = checkpoint("parent", 1000, before)
     anchor = checkpoint("anchor", start, before)
-    label = "reanchored_4_signed_floor_curvature"
+    label = f"reanchored_{target}_{'long_window' if longer else 'signed_floor'}_curvature"
     run = f"fast_c395_deadline_{label}"
     moving = checkpoint(run, end, before - net, outcome)
     control = checkpoint("control", end, before)
-    dose = {"target": 4, "budget": .05, "risk_cap": .001}
+    dose = {"target": target, "budget": .05, "risk_cap": .001}
     registration = {"version": 2, "deadline": deadline, "start_cycle": 394, "source": parent,
                     "incumbent": {"target": 3, "restore_fraction": .5, "return_step_divisor": 1},
                     "challenger": {"target": 5, "restore_fraction": .5, "return_step_divisor": 1}}
@@ -61,11 +64,12 @@ def comparison(tmp_path, monkeypatch):
     previous = {"registration": registration, "registration_sha256": digest(registration), "deadline": deadline,
                 "recipes": [{"target": 3, "restore_fraction": .5, "return_step_divisor": 1}]}
     plan = {"cycle": 395, "accepted": parent, "anchor": anchor, "anchor_step": start, "deadline": deadline,
-            "cut_cadence": 15, "defrost_ratio": .3, "min_top1": .835, "max_loss": .690, "minimum_net": net,
+            "cut_cadence": cadence, "defrost_ratio": .3, "min_top1": .835, "max_loss": .690, "minimum_net": net,
             "averaging_start": boundary, "first_possible_end": end, "ceiling": start + 3750, "dose": dose,
             "lr": 7.5e-6, "recovery_profile": "low", "maximum_occupied_seconds": 4450,
             "opening_and_live_options": {"method": "curvature"}}
-    monkeypatch.setattr(recovery, "comparison_plan", lambda *_: (plan, previous, settings))
+    planner = "longer_window_plan" if longer else "comparison_plan"
+    monkeypatch.setattr(recovery, planner, lambda *_: (plan, previous, settings))
     record(trial / "plan.json", plan)
     record(trial / "clock.json", {"plan_sha256": digest(plan), "start_occupied": 1400.})
     pruning = {"enabled": True, "noise_floor": 1e-8, "exclude_groups": ["stem"]}
@@ -89,15 +93,17 @@ def comparison(tmp_path, monkeypatch):
                             "steps": 3750, "recovery": {"min_steps": 3000, "max_loss": .69, "min_top1": .835}}}
     control_cfg = {**fixed, "prune": {"enabled": False}, "defrost": {"enabled": False}, "collector": {"enabled": False},
                    "train": {**common, "fixed_recovery_average_start": boundary, "steps": end - start}}
-    cuts = [{"step": start + i * 64, "method": "curvature", "pos_n": 4, "pos_sum": .001,
-             "pos_rms_ceiling": .001, "neg_n": 0, "noise_floor": 1e-8} for i in range(15)]
-    returns = [{"step": row["step"] + 33, "restored": 1} for row in cuts]
-    arm = {"run": run, "source": anchor, "target": 4, "mode": "curvature", "checkpoint": moving, "step": end,
-           "budget_per_cut": .05, "cut_cadence": 15, "defrost_ratio": .3, "negative_ratio": 0.,
+    cuts = [{"step": start + i * interval, "method": "curvature", "pos_n": target, "pos_sum": .001,
+             "pos_rms_ceiling": .001, "neg_n": 0, "noise_floor": 1e-8} for i in range(cadence)]
+    returns = [{"step": row["step"] + return_offset, "restored": returned} for row in cuts]
+    arm = {"run": run, "source": anchor, "target": target, "mode": "curvature", "checkpoint": moving, "step": end,
+           "budget_per_cut": .05, "defrost_ratio": .3, "negative_ratio": 0.,
            "bounded_cut": opening, "net": net, "seconds": 1600., "reason": "recovered",
            "recovery": {"attempt": 0, "checkpoint": moving, "status": "passed", "outcome": outcome,
                         "recipe": {"min_top1": .835, "max_loss": .690}},
            "cuts": cuts, "defrosts": returns}
+    if not longer:
+        arm["cut_cadence"] = cadence
     (trial / label).mkdir()
     record(trial / label / "arm.json", arm)
     cut_rows = [{**row, "kind": "prune"} for row in cuts]
@@ -125,17 +131,21 @@ def comparison(tmp_path, monkeypatch):
     return recovery, root, work, trial, state, result, pair, compute
 
 
+@pytest.mark.parametrize("comparison", [False, True], indirect=True)
 def test_passing_reanchored_pair_can_publish_and_resume_once(comparison, monkeypatch):
     recovery, root, work, _, state, result, _, compute = comparison
     campaign = importlib.import_module("fast_pruning")
-    receipt = recovery.stage_reanchored_acceptance(root, compute)
+    longer = "long_window" in result["arm"]["run"]
+    receipt = recovery.stage_reanchored_acceptance(root, compute, longer_windows=longer)
     assert receipt["checkpoint"] == result["arm"]["checkpoint"]
     assert receipt["previous_checkpoint"] == state["checkpoint"]
-    assert receipt["net_removed"] == 45 and receipt["cycle_compute_seconds"] == 4000
-    assert receipt["deadline_policy"]["dose"]["target"] == 4
+    assert receipt["net_removed"] == result["arm"]["net"] and receipt["cycle_compute_seconds"] == 4000
+    new_policy = receipt["deadline_policy"]
+    assert new_policy["dose"]["target"] == result["arm"]["target"]
+    assert not longer or new_policy["cut_cadence"] == 8
     assert campaign.pending_dynamic_acceptance(work, state) == receipt
     assert campaign.pending_dynamic_acceptance(work, state, cutoff=receipt["accepted_at"] - 1) is None
-    assert recovery.stage_reanchored_acceptance(root, compute) == receipt
+    assert recovery.stage_reanchored_acceptance(root, compute, longer_windows=longer) == receipt
     assert json.loads((root / "accepted.json").read_text()) == state
 
     week = importlib.import_module("pruning_week")
@@ -157,7 +167,7 @@ def test_passing_reanchored_pair_can_publish_and_resume_once(comparison, monkeyp
         assert recovery.read(root / "accepted.json") == receipt
     registration = recovery.read(root / "settings.json")["sustained_window"]
     next_cycle = sustained.registered_plan(root, receipt, registration, 1000, time.time(), compute.deadline)
-    assert next_cycle["recipes"] == [{**registration["incumbent"], "target": 4}]
+    assert next_cycle["recipes"] == [{**registration["incumbent"], "target": result["arm"]["target"]}]
     assert next_cycle["calendar_anchor"] == receipt["cycle"] and next_cycle["qualified_windows"] == 0
 
 
@@ -168,6 +178,17 @@ def test_restart_rejects_replaced_reanchored_evidence(comparison):
     result["occupied_seconds"] += 1
     recovery.record(trial / "result.json", result)
     with pytest.raises(ValueError, match="reanchored comparison evidence has changed"):
+        campaign.pending_dynamic_acceptance(work, state)
+
+
+@pytest.mark.parametrize("comparison", [True], indirect=True)
+def test_restart_rejects_reusing_the_old_cadence_with_a_larger_cut(comparison):
+    recovery, root, work, _, state, _, _, compute = comparison
+    campaign = importlib.import_module("fast_pruning")
+    receipt = recovery.stage_reanchored_acceptance(root, compute, longer_windows=True)
+    receipt["deadline_policy"]["cut_cadence"] = 15
+    recovery.record(work / "accepted.json", receipt)
+    with pytest.raises(campaign.InvalidPendingAcceptance, match="changed the verified reanchored recipe"):
         campaign.pending_dynamic_acceptance(work, state)
 
 

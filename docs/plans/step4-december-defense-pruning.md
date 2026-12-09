@@ -946,6 +946,43 @@ next plan at the new dose and reject changed evidence, a failed pair, a
 changed mask or learning rate, and a result at the cutoff. The production
 registration replay reproduced the saved reanchored planning inputs.
 
+A read of six pairs of frozen opening selections measured how much of the
+smaller selection was also in the larger one. C388, C390 and C391 shared
+31.34%, 47.20% and 33.99% respectively. Each pair had one passing arm.
+C392 shared 98.66% and both passed. C393 and C395 shared 95.05% and 99.68%
+and both arms missed quality. The effect of later edits remains unmeasured.
+A follow-up can keep the dose and control fixed and measure a reserve with
+a distinct selection. The reanchored C395 opening shared 2,009 of 42,240
+positions with the original incumbent opening. Stage 2 received 12,651 of
+50,688 removals in the new opening and 7,826 of 42,240 in the incumbent.
+
+The reanchored arm finished all 15 cuts and returns. Its saved mask retained
+532,230 removals, leaving 116,251,245 nonzero weights (2.54526×). Its three
+terminal averaged holdouts were 83.42%, 83.40% and 83.34% top-1, with CE
+0.632947, 0.632806 and 0.629599. The absolute gate closed the last possible
+three-point window at +3,250, before the matched phase. The arm charged
+2,027.2 seconds including its initial rejected calibration. Replaying the
+measured rejection left C394 as the accepted checkpoint.
+
+A deterministic eager replay evaluated both saved models on all 10,000
+holdout images. Within each model and precision, two passes produced
+identical prediction and per-image CE vectors. C394 scored 83.51% in BF16
+and 83.61% in FP32. The C395 endpoint scored 83.31% and 83.43% respectively.
+Switching to FP32 changed 165 C395 predictions and added 12 net correct
+classifications. Its FP32 result was seven images below the absolute
+floor. The FP32 endpoint finished on a second invocation after the original
+540-second allowance expired. The second invocation reused the three
+completed measurement pairs and charged another 149.4 seconds.
+
+The next comparison uses the same fixed-mask training source and eight
+cuts of up to 95,040. A live gradient window now collects 132 updates
+instead of 64. The planned net dose is 532,224, with the final return at
++993 updates. Matched runs use LR 7.5e-6, BF16 holdout evaluation and the
+registered absolute and paired gates. The opening pack must establish that
+both 98% count floors are reachable before a moving worker starts. The
+controller's `--longer-windows` acceptance verifies the new cadence and
+per-cut dose together and checks both again on replay before resuming.
+
 The opening holdout measured 83.72% top-1 and CE 0.63024. The worker
 restored 15,206 weights at step 1,062,533, logged an optimizer update
 at 1,062,550 at LR 7.5e-6 and completed the next 50,688-weight cut
