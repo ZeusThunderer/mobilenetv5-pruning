@@ -324,6 +324,22 @@ keeps the accepted parent and calendar deadline, and reuses the original
 first-cut pack. The regular launcher runs and verifies the capped pair. If
 the pair passes, its endpoint supplies a new pilot anchor for the same cap.
 
+C390's 52,800-weight reserve passed at +3,000 updates. It removed 554,400
+weights after 15 cuts and 15 returns, leaving 118,557,555 nonzero weights
+(2.49575×). The three averaged paired CE gaps were +0.00020, +0.00119 and
++0.00148. The endpoint scored 83.56% top-1 and 0.62719 CE. The reserve's
+largest logged gradient norm was 24.09. The controller saved and witnessed
+step 1,045,000 before promoting it. Including the rejected first arm, C390
+took 96.1 calendar minutes and removed 346,079 weights per hour. The 20×
+target needed 480,802 per hour at acceptance.
+
+The paired reserve acceptance kept the clipping trial dormant. C391 opened
+the 4,000-update paired control from C390 and logged training through step
+1,045,150. The new pilot window starts at C390 for the 52,800-weight dose.
+The C390 preview was rendered and the 23-entry Windows archive was checked
+against the local copy. It includes the report, slides, teacher draft and
+the recovery comparison with its paired metrics and sampled gradients.
+
 The saved second moment is a measurement after several spikes. A spike-focused replay
 would sample the stem bias's squared gradient, prior second moment and actual AdamW
 displacement on each affected update. These measurements would test whether the
