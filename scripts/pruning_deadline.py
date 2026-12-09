@@ -839,7 +839,14 @@ def verify_registered_acceptance(work, state, sustained, checkpoint, step, total
     )
 
     midpoint = "recovered_midpoint_sha256" in sustained
-    if midpoint:
+    low_lr = "low_lr_recovery_sha256" in sustained
+    if low_lr:
+        from pruning_low_lr_recovery import registered_low_lr_decision
+
+        arm, plan = registered_low_lr_decision(work, state)
+        if published_sustained_policy(plan) != sustained:
+            raise ValueError("Acceptance differs from the low-LR recovery registration")
+    elif midpoint:
         from pruning_recovered_average import registered_midpoint_decision
 
         arm, plan, pair = registered_midpoint_decision(work, state)
@@ -854,6 +861,8 @@ def verify_registered_acceptance(work, state, sustained, checkpoint, step, total
             or not saved_mask_removals_match(Path(state["checkpoint"]), checkpoint, total,
                                               state["live_weights"], live, physical)):
         raise ValueError("Acceptance differs from the physical mask of the registered pruning winner")
+    if low_lr:
+        return plan["deadline"]
     average = plan.get("identity", {}).get("averaging")
     if not midpoint:
         pair = (registered_pair_receipt(work, state, plan, arm) if average is not None

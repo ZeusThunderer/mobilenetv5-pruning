@@ -641,6 +641,24 @@ time and the actual gate decision. The low-LR candidate applied 42,240
 removals at step 1,051,250, returned 12,672 weights at 1,051,283 and
 reported an optimizer update at 1,051,300 with LR 7.5e-6.
 
+At +3,000, +3,250 and +3,500 updates the low-LR candidate scored 83.57%,
+83.59% and 83.69% top-1, with CE 0.633987, 0.631354 and 0.632229. The
+15 cuts and returns recorded 633,600 removals and 190,080 returns. The
+saved mask verified 443,520 net removals and 2.52407× compression.
+The original 42,240-weight branch reached 83.42% at +3,500. Both used the
+same opening selection. The new candidate passed the absolute gate and
+the matched control loaded the same C392 checkpoint at 20:53 with the
+constant lower rate.
+
+The paired CE gaps were +0.004816, +0.002306 and +0.004245. Top-1 was
+0.22, 0.19 and 0.21 percentage points higher than the same-step controls.
+The comparison used 3,625 charged seconds. The production launcher
+promoted the verified C393 receipt at 21:22 and opened a new pilot with
+LR 7.5e-6 from the first update. C393 achieved 150,408 net removals per
+calendar hour including the failed arms and diagnostics. Reaching 20×
+from C393 by the freeze required 488,635 per hour at acceptance. The pilot
+starts with zero qualified four-cycle windows.
+
 Both C393 arms loaded the identical parent. The first restore took 16.94
 seconds with warmed pages and the reserve took 50.30 seconds. After the
 reserve restore, the model, optimizer and halt files had no resident pages
