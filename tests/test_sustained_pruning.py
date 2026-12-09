@@ -1130,6 +1130,98 @@ def test_averaged_registered_cycle_calibrates_primary_and_reserve_in_one_pass(po
     assert calibrations == [[52800, 42240]]
 
 
+@pytest.mark.parametrize("interruption", [None, "both packs", "second pack only"])
+def test_averaged_comparison_shares_calibration_and_charges_both_recipes(policy, tmp_path, monkeypatch, interruption):
+    bounded = importlib.import_module("pruning_bounded")
+    meter = importlib.import_module("pruning_compute")
+    state, option = registered_fixture()
+    option.update(incumbent={"target": 52800}, challenger={"target": 66000}, reserve={"target": 42240})
+    dose = {"target": 52800, "budget": .05, "risk_cap": .001}
+    state.update(cycle=390, step=1045000, checkpoint="c390", deadline_policy={
+        "dose": dose, "active": "curvature", "sustained": {"registration_sha256": policy.recipe_digest(option),
+        "winner_recipe": option["incumbent"], "comparison_qualified": False, "averaging": {"timing": "late"}},
+    })
+    work = tmp_path / "cycle_391"
+    work.mkdir()
+    settings = {"sustained_window": option, "prunable_weights": 295889472, "mode": "moving",
+                "recovery_profile": "early", "training_lr": 1.5e-5, "extension_lr": 7.5e-6}
+    plan = {"cycle": 391, "dose": dose, "methods": ["curvature"], "compare": False,
+            "failures": [], "cut_cadence": 15, "defrost_ratio": .3}
+    occupied = 0.
+    monkeypatch.setattr(policy.time, "time", lambda: 1300)
+    monkeypatch.setattr(meter, "time", lambda: 1300)
+    monkeypatch.setattr(meter, "monotonic", lambda: occupied)
+    monkeypatch.setattr(bounded, "pin_rollout", lambda *args: None)
+    monkeypatch.setattr(bounded, "cycle_plan", lambda *args: plan)
+    monkeypatch.setattr(policy, "checkpoint_digest", lambda *args, **kwargs: "a" * 64)
+    monkeypatch.setattr(policy, "registered_arm_evidence", lambda *args: "fixture evidence")
+    monkeypatch.setattr(bounded, "check_launch", lambda *args: None)
+    monkeypatch.setattr(bounded, "qualify", lambda *args, **kwargs: True)
+    monkeypatch.setattr(bounded, "publish", lambda *args: args[-2:])
+    monkeypatch.setattr(bounded, "registered_average_control", lambda root, work, state, values, *a, **k:
+                        (values, {"start": 1047250, "end": 1049000, "interval": 250}, 1800))
+    calibrations, cuts = [], []
+
+    def calibrate(script, *args, timeout):
+        nonlocal occupied
+        assert script == "scripts/pruning_reconstruction.py" and timeout > 0
+        assert args[args.index("--checkpoint") + 1] == state["checkpoint"]
+        origin = args[args.index("--output") + 1]
+        outputs = [(origin, args[args.index("--budget") + 1], args[args.index("--target") + 1],
+                    args[args.index("--risk-cap") + 1])]
+        if "--also" in args:
+            outputs.insert(0, args[args.index("--also") + 1:])
+        calibrations.append([target for _, _, target, _ in outputs])
+        occupied += 120
+        for path, budget, target, risk in outputs:
+            if interruption == "second pack only" and len(calibrations) == 1 and path == origin:
+                break
+            path.write_bytes(str(target).encode())
+            receipt = {"source": state["checkpoint"], "target": target, "budget": budget, "risk_cap": risk,
+                       "block": True, "curvature": True, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                       "initial_cut": {"pos_n": target, "pos_sum": budget}}
+            if path != origin:
+                receipt["shared_calibration_origin"] = str(origin.resolve())
+            bounded.record(path.with_suffix(".json"), receipt)
+        if interruption and len(calibrations) == 1:
+            raise InterruptedError("calibration interrupted")
+
+    def cut(root, work, parent, recipe, compute, label, method, budget, target, *, bounded_cut, timeout):
+        nonlocal occupied
+        cuts.append(target)
+        assert parent == state and method == "curvature" and budget == dose["budget"]
+        pack = Path(bounded_cut["pack"])
+        assert pack.read_text() == str(target)
+        assert bounded_cut["sha256"] == hashlib.sha256(pack.read_bytes()).hexdigest()
+        folder = work / label
+        folder.mkdir(exist_ok=True)
+        bounded.record(folder / "clock.json", bounded.meter_stamp(compute, compute.checkpoint()))
+        seconds = 1800 if target == 52800 else 2560
+        occupied += seconds
+        return recorded_arm(policy, work, state, policy.pruning_recipe({"target": target}),
+                            label.removeprefix("bounded_").removesuffix("_curvature"), seconds=seconds)
+
+    monkeypatch.setattr(bounded, "run_script", calibrate)
+    monkeypatch.setattr(bounded, "cut_arm", cut)
+    ledger = tmp_path / "compute.json"
+    if interruption:
+        with (meter.ComputeBudget(ledger, 7200, deadline=option["deadline"]) as compute,
+              pytest.raises(InterruptedError, match="calibration interrupted")):
+            bounded.run_cycle(tmp_path, work, state, settings, compute)
+    expected_calibration = 240 if interruption == "second pack only" else 120
+    with meter.ComputeBudget(ledger, 7200, deadline=option["deadline"]) as compute:
+        chosen, _ = bounded.run_cycle(tmp_path, work, state, settings, compute)
+        assert bounded.run_cycle(tmp_path, work, state, settings, compute)[0] == chosen
+        assert compute.occupied_seconds == 1800 + 2560 + expected_calibration
+    expect_retry = interruption == "second pack only"
+    assert calibrations == ([[66000, 52800], [52800]] if expect_retry else [[66000, 52800]])
+    assert cuts == [52800, 66000]
+    saved = policy.read_receipt(work / "sustained_average_result.json")
+    assert saved["common_control_seconds"] == 1800
+    assert [entry["candidate"]["calibration_seconds"] for entry in saved["arms"]] == [expected_calibration] * 2
+    assert chosen["target"] == 52800
+
+
 @pytest.mark.parametrize("outcome", ["pass", "failure", "signal", "capacity", "cutoff"])
 @pytest.mark.parametrize("version", [1, 2])
 def test_sustained_cycle_keeps_the_qualified_parent_and_resource_semantics(policy, tmp_path, monkeypatch, outcome, version):

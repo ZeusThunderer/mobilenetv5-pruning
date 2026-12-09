@@ -2108,11 +2108,11 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
         if baseline_output is not None:
             options += ("--baseline-output", baseline_output)
         if also:
-            reserve_dir, reserve = also
-            reserve_path = reserve_dir / "calibration.pt"
-            if not reserve_path.with_suffix(".json").exists():
-                reserve_dir.mkdir(parents=True, exist_ok=True)
-                options += ("--also", reserve_path, reserve["budget"], reserve["target"], reserve["risk_cap"])
+            other_dir, other_dose = also
+            other_path = other_dir / "calibration.pt"
+            if not other_path.with_suffix(".json").exists():
+                other_dir.mkdir(parents=True, exist_ok=True)
+                options += ("--also", other_path, other_dose["budget"], other_dose["target"], other_dose["risk_cap"])
         run_script("scripts/pruning_reconstruction.py", "--checkpoint", source, "--output", path, "--budget",
                    dose["budget"], "--target", dose["target"], "--risk-cap", dose["risk_cap"], *options, timeout=time_left())
     data = read(receipt)
@@ -2152,6 +2152,22 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
     if activation_residual:
         cut["activation_residual"] = True
     return cut
+
+
+def reused_registered_calibration_seconds(work, origin, label, method):
+    """Use the measured setup for each arm's rate when it consumed the same pass."""
+    pack = work / f"bounded_{origin}/{method}/calibration.pt"
+    other = work / f"bounded_{label}/{method}/calibration.json"
+    if not other.is_file() or read(other).get("shared_calibration_origin") != str(pack.resolve()):
+        return 0.
+    arm_start = work / f"bounded_{origin}_{method}/clock.json"
+    if arm_start.is_file():
+        seconds = read(arm_start)["occupied_seconds"] - read(work / f"{origin}_clock.json")["occupied_seconds"]
+    else:
+        seconds = read(work / f"{origin}_cost.json")["occupied_seconds"]
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError("Invalid shared reconstruction calibration charge")
+    return seconds
 
 
 def control_reference(segments):
@@ -9710,7 +9726,7 @@ def run_cycle(root, work, state, settings, compute):
     def run_round(label, pack_label, paired, *, monitor=False, promoting=False, retaining=False, minimum_net=0,
                   minimum_rate=0., recovery_profile=None, gradient_cap=None, frozen_cut=None,
                   loaded_calibration=False, retained_fraction=1., minimum_live_spend=False, saved_aggregate_floor=0,
-                  registered_recipe=None, reserve_calibration=None):
+                  registered_recipe=None, also_calibrate=None):
         if not methods:
             return []
         phase_time_left = regular_time_left if label == "regular" else time_left
@@ -9790,9 +9806,9 @@ def run_cycle(root, work, state, settings, compute):
                         first_row_max = read(receipt).get("first_row_cut_fraction_max")
                     if promoting and not shared_trial_pack and margin_trial is None and trial["incumbent"]["method"] == method:
                         options["also"] = (work / "bounded_incumbent" / method, trial["incumbent"]["dose"])
-                    elif reserve_calibration is not None:
-                        reserve_dir, reserve_dose = reserve_calibration
-                        options["also"] = (reserve_dir / method, reserve_dose)
+                    elif also_calibrate is not None:
+                        other_dir, other_dose = also_calibrate
+                        options["also"] = (other_dir / method, other_dose)
                     if loaded_calibration:
                         shared = {"pack": str(block_dir / "calibration.pt"), "risk_cap": dose["risk_cap"],
                                   "loaded_calibration": True}
@@ -10271,7 +10287,7 @@ def run_cycle(root, work, state, settings, compute):
                                                                             timing=inherited_average.get("timing"))
 
         def measure_sustained(target, label, pack, timing_name, baseline, registered_recipe=None, *, frozen_cut=None,
-                              reserve_calibration=None):
+                              also_calibrate=None, shared_calibration_seconds=0.):
             nonlocal dose, stamp
             if compute.remaining_seconds <= CHECKPOINT_GRACE_SECONDS + 25:
                 if baseline or registered:
@@ -10293,7 +10309,7 @@ def run_cycle(root, work, state, settings, compute):
             activity = ACTIVE_ARM.set(active)
             try:
                 run_round(label, pack, True, retaining=True, retained_fraction=.98, minimum_net=minimum,
-                          registered_recipe=registered_recipe, frozen_cut=frozen_cut, reserve_calibration=reserve_calibration)
+                          registered_recipe=registered_recipe, frozen_cut=frozen_cut, also_calibrate=also_calibrate)
             except (ComputeStop, DeadlineReached):
                 if registered or baseline or compute.remaining_seconds <= 0:
                     raise
@@ -10328,8 +10344,10 @@ def run_cycle(root, work, state, settings, compute):
                 arm_start, arm = read(stage / "clock.json"), read(stage / "arm.json")
                 calibration = arm_start["occupied_seconds"] - stamp["occupied_seconds"]
                 total = charged_since(compute, stamp, compute.checkpoint())
-                prior_cost = {"incomplete": False, "calibration_seconds": max(0., calibration),
+                prior_cost = {"incomplete": False, "calibration_seconds": max(0., calibration) + shared_calibration_seconds,
                               "control_seconds": max(0., total - calibration - arm["seconds"])}
+                if shared_calibration_seconds:
+                    prior_cost["shared_calibration_seconds"] = shared_calibration_seconds
                 record(charge_path, prior_cost)
             if not winners:
                 return None, failures[-1]["reason"] if failures else "quality or dose", prior_cost["control_seconds"]
@@ -10342,7 +10360,8 @@ def run_cycle(root, work, state, settings, compute):
         def registered_arm(recipe, label):
             pack = label
             frozen_cut = None
-            reserve_calibration = None
+            also_calibrate = None
+            shared_seconds = 0.
             if treatment and state["cycle"] == sustained["start_cycle"]:
                 from pruning_outlier_recovery import frozen_outlier_cut
 
@@ -10352,14 +10371,19 @@ def run_cycle(root, work, state, settings, compute):
                 old_label = registered_arm_label(original, recipe)
                 if (work / f"bounded_{old_label}/{methods[0]}/calibration.json").is_file():
                     pack = old_label
-            elif use_average and frozen_cut is None:
+            elif use_average and frozen_cut is None and methods[0] in BLOCK_METHODS:
                 opening = read(work / saved_plan)
-                reserve = opening["reserve"]
-                if opening["recipes"] == [recipe] and reserve is not None and reserve["target"] != recipe["target"]:
-                    reserve_dir = work / f"bounded_{registered_arm_label(opening, reserve)}"
-                    reserve_calibration = reserve_dir, {**previous["dose"], "target": reserve["target"]}
+                first, *challengers = opening["recipes"]
+                other = challengers[0] if challengers else opening["reserve"]
+                if other is not None and first["target"] != other["target"]:
+                    if recipe == first:
+                        other_dir = work / f"bounded_{registered_arm_label(opening, other)}"
+                        also_calibrate = other_dir, {**previous["dose"], "target": other["target"]}
+                    elif recipe == other:
+                        origin = registered_arm_label(opening, first)
+                        shared_seconds = reused_registered_calibration_seconds(work, origin, label, methods[0])
             return measure_sustained(recipe["target"], label, pack, label, False, recipe, frozen_cut=frozen_cut,
-                                    reserve_calibration=reserve_calibration)
+                                    also_calibrate=also_calibrate, shared_calibration_seconds=shared_seconds)
 
         def registered_tail(request, _entry):
             return recover_registered_tail(root, work, state, settings, compute, methods[0], request)

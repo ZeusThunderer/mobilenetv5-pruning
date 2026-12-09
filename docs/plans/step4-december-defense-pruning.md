@@ -449,6 +449,15 @@ The C391 preview was rebuilt from the acceptance receipt. Its Windows archive
 contains the verified report, both slide formats and the paired recovery plot
 with the underlying holdout values.
 
+The two mandatory doses in a registered averaged comparison now use one
+training-gradient pass. The second pack keeps its own target and checksum and
+records which calibration produced it. Both arm rates include the measured
+setup charge. The campaign meter measures the actual elapsed work once.
+The controller regression reopens the compute ledger after interruption with
+both packs saved and after interruption with only the second pack saved.
+The selection test reproduced the second pack's edits, Gram matrix and
+signed statistics from a separate calibration on identical inputs.
+
 The saved second moment is a measurement after several spikes. A spike-focused replay
 would sample the stem bias's squared gradient, prior second moment and actual AdamW
 displacement on each affected update. These measurements would test whether the

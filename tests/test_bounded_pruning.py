@@ -4301,6 +4301,45 @@ def test_same_calibration_state_freezes_independent_signed_doses(policy, tmp_pat
     assert torch.equal(state.halt.params[0], before) and state.halt.n_pruned() == 0
 
 
+def test_joint_calibration_records_the_origin_without_changing_the_selection(policy, tmp_path, monkeypatch):
+    calibration = importlib.import_module("pruning_reconstruction")
+    state = tiny_state()
+    state.cfg = SimpleNamespace(device="cpu", aug=SimpleNamespace(smoothing=0.),
+                                data=SimpleNamespace(root=tmp_path, batch_size=8))
+    state.gpu_train = lambda x, y: (x, y)
+    state.fwd = state.model
+    images = torch.ones(8, 4), torch.zeros(8, dtype=torch.long)
+    monkeypatch.setattr(calibration, "autotune_headroom", lambda *a: None)
+    monkeypatch.setattr(calibration, "PackedImageNet", lambda *a: SimpleNamespace(labels=images[1]))
+    monkeypatch.setattr(calibration, "aug_cfg", lambda *a: None)
+    monkeypatch.setattr(calibration.grads, "shuffled_subset", lambda *a: range(8))
+    monkeypatch.setattr(calibration.grads, "list_loader", lambda *a: [images])
+    collections = []
+
+    def collect(model, forward, parameters, loader, loss, *, dropout_seed):
+        x, y = next(iter(loader))
+        forward(x)
+        for weight in parameters:
+            weight.grad = torch.full_like(weight, .01 * len(y))
+        collections.append(dropout_seed)
+        return len(y)
+
+    monkeypatch.setattr(calibration.grads, "grad_sums", collect)
+    parent, first, second, standalone = (tmp_path / name for name in ("parent", "first.pt", "second.pt", "standalone.pt"))
+    calibration.collect_and_freeze(state, parent, first, .003, 1, 1., block=True, curvature=True,
+                                   also=(second, .02, 2, 1.))
+    assert collections == [42]
+    calibration.collect_and_freeze(state, parent, standalone, .02, 2, 1., block=True, curvature=True)
+    receipt = policy.read(second.with_suffix(".json"))
+    assert receipt["shared_calibration_origin"] == str(first.resolve())
+    assert "shared_calibration_origin" not in policy.read(standalone.with_suffix(".json"))
+    a, b = [torch.load(path, weights_only=True) for path in (second, standalone)]
+    assert a["stats"] == b["stats"] and a["stats"]["pos_n"] == 2
+    assert torch.equal(a["layout"]["0.weight"], b["layout"]["0.weight"])
+    for key, value in a["edits"]["0.weight"].items():
+        assert torch.equal(value, b["edits"]["0.weight"][key])
+
+
 def test_fresh_calibration_unfreezes_an_accepted_classifier_recovery(policy, tmp_path, monkeypatch):
     calibration = importlib.import_module("pruning_reconstruction")
     trainer = importlib.import_module("train")

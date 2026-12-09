@@ -62,7 +62,7 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
                 emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.,
                 prefer_agreeing_panels=False, panel_agreement=None, maximize_agreeing_panels=False,
                 activation_residual=False, measure_activation_energy=False, first_row_cut_fraction_max=None,
-                train_img_size=None):
+                train_img_size=None, shared_calibration_origin=None):
     ranking = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
                                maximize_agreeing_panels, activation_residual)
     if prefer_agreeing_panels and panel_agreement is None:
@@ -121,8 +121,11 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
     with tmp.open("rb") as f:
         digest = hashlib.file_digest(f, "sha256").hexdigest()
     os.replace(tmp, output)
-    record(output.with_suffix(".json"), {**identity, "sha256": digest, "training_images": images, "layers": len(layout),
-                                         "unobserved": unobserved, "initial_cut": stats})
+    receipt = {**identity, "sha256": digest, "training_images": images, "layers": len(layout),
+               "unobserved": unobserved, "initial_cut": stats}
+    if shared_calibration_origin is not None:
+        receipt["shared_calibration_origin"] = str(shared_calibration_origin.resolve())
+    record(output.with_suffix(".json"), receipt)
 
 
 def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvature, row_cut_fraction=None,
@@ -263,9 +266,9 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
         options["emphasize_signed_strength"] = True
     if activation_residual:
         options["measure_activation_energy"] = True
-    # Publish the fallback first. A completed primary receipt means both packs were written.
+    # Publish the other dose first, with its origin in the same atomic receipt.
     if also is not None:
-        freeze_pack(state, layout, parent, *also, **options)
+        freeze_pack(state, layout, parent, *also, shared_calibration_origin=output, **options)
     if baseline_output is not None:
         if activation_residual:
             comparison_options = ("activation_residual",)
