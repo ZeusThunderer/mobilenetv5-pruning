@@ -36,6 +36,12 @@ One fell after the trainer saved its endpoint. The other fell after the controll
 saved its receipt. Two restarts from each case used the same checkpoint and
 holdouts, with one trainer launch and one recorded charge. [Control restart regression](../../tests/test_bounded_pruning.py)
 
+A CPU run through `scripts/train.py` was interrupted twice after the first cut
+and before any checkpoint. Each restart archived the prior metrics and reapplied
+the frozen cut from the same parent. Two further resumes from saved steps kept
+one opening cut and one recent-victim return in the active run. The final masks
+and weights matched the uninterrupted run bit for bit. [Trainer restart regression](../../tests/test_pruning_profiles.py)
+
 Two isolated repetitions used the saved C390 reserve calibration. Both returned the
 same SHA-256 and 52,800 signed victims without a worker launch. A changed parent
 was rejected before launch. The rehearsal checked the original pack bytes and
@@ -384,6 +390,15 @@ the calendar rate over complete cycles.
 
 C391 applied its first 52,800-weight cut at 1,045,000 and returned 15,840
 weights at 1,045,033. It recorded the next training metric at 1,045,050.
+It then completed all 15 cuts and returns, leaving 554,400 provisional net
+removals. The 14 timed moving cuts used 84.1 seconds in total.
+
+Replaying the C388–C390 decisions with the paired reference available only
+through each evaluated step reproduced the recorded results. The latest
+decision across both arms was at +3,000 in C388 and +3,500 in C390. Their
+references spent a further 216 seconds training in each cycle. C389 used its
+whole reference. This measures the opportunity for extending a reference on
+demand while retaining the registered ceiling and all quality gates.
 
 The saved second moment is a measurement after several spikes. A spike-focused replay
 would sample the stem bias's squared gradient, prior second moment and actual AdamW
