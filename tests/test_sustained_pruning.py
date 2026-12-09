@@ -4,6 +4,7 @@ import time
 from pathlib import Path
 
 import pytest
+import torch
 
 
 @pytest.fixture
@@ -110,14 +111,14 @@ def registered_fixture():
 
 
 def recorded_arm(policy, work, state, recipe, label, *, seconds=1500, method="curvature", cadence=15,
-                 ratio=.30, schedule=None, budget=.05):
+                 ratio=.30, schedule=None, budget=.05, live_offset=0):
     directory = work / f"bounded_{label}_{method}"
     directory.mkdir(exist_ok=True)
     step = state["step"] + 1250
     run = f"fast_c{state['cycle']+1:03d}_deadline_{directory.name}"
     target = recipe["target"]
     restored = round(ratio * target)
-    net = cadence * (target - restored)
+    net = cadence * (target - restored) - live_offset
     arm = {"source": state["checkpoint"], "target": target, "net": net, "seconds": seconds,
            "run": run, "checkpoint": str(work.parent / run / "ckpt" / f"step_{step:08d}"), "step": step,
            "mode": method, "cut_cadence": cadence, "defrost_ratio": ratio,
@@ -125,7 +126,7 @@ def recorded_arm(policy, work, state, recipe, label, *, seconds=1500, method="cu
            "defrost_return_step_divisor": recipe["return_step_divisor"],
            "cuts": [{"pos_n": target, "pos_sum": budget, "pos_rms_ceiling": .001}] * cadence,
            "defrosts": [{"restored": restored}] * cadence}
-    pairs = [{"step": pos, "ce_gap": .004, "top1_gap": -.004, "passed": True}
+    pairs = [{"step": pos, "ce_gap": .635 - .63, "top1_gap": .835 - .84, "passed": True}
              for pos in range(step - 500, step + 1, 250)]
     pair = {"source": arm["source"], "checkpoint": arm["checkpoint"], "passed": True, "window": pairs,
             "first_control_per_step": True,
@@ -150,7 +151,7 @@ def test_equal_doses_resume_only_the_unfinished_recipe(policy, tmp_path):
         if recipe["return_step_divisor"] == 2 and len(seen) == 2:
             raise InterruptedError
         arm = recorded_arm(policy, tmp_path, state, recipe, label, seconds=1500 if len(seen) == 1 else 1200,
-                           schedule={"profile": "early"})
+                           schedule={"profile": "early"}, live_offset=20)
         return arm, "matched holdout", 1400 if len(seen) == 1 else 0
 
     def run(identity=parent, now=1100):
@@ -202,6 +203,32 @@ def test_cutoff_accepts_only_the_observed_commit_of_a_registered_receipt(policy,
     assert policy.committed_before(tmp_path, acceptance, 100, cutoff=100)
     with pytest.raises(ValueError, match="witness"):
         policy.committed_before(tmp_path, {**acceptance, "checkpoint": "different"}, 100, cutoff=100)
+
+
+def test_acceptance_checks_physical_dose_with_trainable_zeros(policy, tmp_path, monkeypatch):
+    deadline = importlib.import_module("pruning_deadline")
+    bounded = importlib.import_module("pruning_bounded")
+    parent, candidate = [tmp_path / label / "ckpt" / "step_01000000" for label in ("parent", "candidate")]
+    for path, mask in ((parent, [True, False, False, False, False, False]),
+                       (candidate, [True, True, True, False, False, False])):
+        path.mkdir(parents=True)
+        torch.save({"masks": [torch.tensor(mask)]}, path / "halt.pt")
+    steps = (999500, 999750, 1000000)
+    observed = {step: {"loss": .635, "top1": .835} for step in steps}
+    reference = {step: {"loss": .63, "top1": .84} for step in steps}
+    passed, window = deadline.matched_window(observed, reference, steps[-1])
+    assert passed
+    arm = {"checkpoint": str(candidate), "step": steps[-1], "net": 1, "run": "candidate",
+           "cuts": [{"pos_n": 3}], "defrosts": [{"restored": 1}]}
+    policy.record(tmp_path / "candidate_pair.json", {"controls": [], "window": window})
+    monkeypatch.setattr(policy, "registered_winner", lambda *_: ({"deadline": 100}, arm))
+    monkeypatch.setattr(deadline, "holdout", lambda _: observed)
+    monkeypatch.setattr(bounded, "control_reference", lambda _: reference)
+    state = {"checkpoint": str(parent), "live_weights": 4}
+    assert deadline.verify_registered_acceptance(tmp_path, state, {}, candidate, steps[-1], 6, 3, 1) == 100
+    arm["cuts"][0]["pos_n"] = 2
+    with pytest.raises(ValueError, match="physical mask"):
+        deadline.verify_registered_acceptance(tmp_path, state, {}, candidate, steps[-1], 6, 3, 1)
 
 
 def test_registered_rejections_are_durable_and_a_reserve_has_its_own_result(policy, tmp_path):

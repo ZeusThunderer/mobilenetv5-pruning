@@ -133,6 +133,7 @@ def registered_arm_evidence(work, state, plan, recipe, arm):
                 "defrost_return_step_divisor": recipe["return_step_divisor"]}
     counts = [cut["pos_n"] for cut in receipt["cuts"]]
     restored = [event["restored"] for event in receipt["defrosts"]]
+    minimum = math.ceil(.98 * cadence * (target - round(returns * target)))
     window, controls = pair["window"], pair["controls"]
     if (any(arm.get(key) != value for key, value in receipt.items())
             or any(receipt.get(key) != value for key, value in expected.items())
@@ -141,13 +142,12 @@ def registered_arm_evidence(work, state, plan, recipe, arm):
             or sum(counts) < math.ceil(.98 * target * cadence)
             or len(restored) != cadence or not all(0 <= n <= round(returns * cut)
                                                    for n, cut in zip(restored, counts, strict=True))
-            or arm["net"] != sum(counts) - sum(restored)
-            or arm["net"] < math.ceil(.98 * cadence * (target - round(returns * target)))
+            or min(arm["net"], sum(counts) - sum(restored)) < minimum
             or (pair["source"], pair["checkpoint"]) != (state["checkpoint"], arm["checkpoint"])
             or pair.get("control_schedule") != schedule or not pair.get("first_control_per_step")
             or pair["passed"] is not True or [row["step"] for row in window] != [end - 500, end - 250, end]
-            or not all(row["passed"] is True and math.isfinite(row["ce_gap"]) and row["ce_gap"] <= .005
-                       and math.isfinite(row["top1_gap"]) and row["top1_gap"] >= -.005 for row in window)
+            or not all(row["passed"] is True and math.isfinite(row["ce_gap"]) and row["ce_gap"] <= .005 + 1e-12
+                       and math.isfinite(row["top1_gap"]) and row["top1_gap"] >= -.005 - 1e-12 for row in window)
             or not controls or controls[-1]["end"] < end):
         raise ValueError(f"Evidence differs from the registered pruning arm {label}")
     source, step = state["checkpoint"], state["step"]

@@ -811,9 +811,11 @@ def verify_registered_acceptance(work, state, sustained, checkpoint, step, total
     from pruning_sustained import registered_winner
 
     plan, arm = registered_winner(work, state, sustained)
+    physical = sum(row["pos_n"] for row in arm["cuts"]) - sum(row["restored"] for row in arm["defrosts"])
     if ((arm["checkpoint"], arm["step"], arm["net"]) != (str(checkpoint), step, net)
             or state["live_weights"] - live != net
-            or not saved_mask_removals_match(Path(state["checkpoint"]), checkpoint, total, state["live_weights"], live, net)):
+            or not saved_mask_removals_match(Path(state["checkpoint"]), checkpoint, total,
+                                              state["live_weights"], live, physical)):
         raise ValueError("Acceptance differs from the physical mask of the registered pruning winner")
     pair = read(work / f"{arm['run']}_pair.json")
     passed, window = matched_window(holdout(checkpoint.parents[1]), control_reference(pair["controls"]), step)

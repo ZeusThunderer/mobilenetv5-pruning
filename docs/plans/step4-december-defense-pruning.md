@@ -14,7 +14,7 @@ A CPU replay on December 8 fed the recorded arm outcomes through the current `ru
 | 386 | 52,800 and 76,000 | Both failed holdout | 66,000 | 693,000 | 2 |
 | 387 | No arm started | Controller entered hold | — | — | Four-cycle pace absent |
 
-The unattended service reported `MainPID=0` and exit 20 on December 8. Its installed defense timer still starts the publication sequence at 18:00 on December 18. The restart and earlier freeze below are planned changes.
+The unattended service reported `MainPID=0` and exit 20 on December 8. At that point its defense timer was set for 18:00 on December 18.
 
 C386 consumed 6,777 occupied seconds including failed work and achieved **367,962 net removals per calendar hour**. Its successful arm, calibration and shared control account for about 3,116 seconds. Keeping only those costs would give about 801,000/hour. At a 693,000-weight yield and a 498,000/hour target, the **entire cycle** gets about 84 minutes. C386 took about 113 minutes. [Controller](../../scripts/pruning_sustained.py) · [Existing campaign and slow-window evidence](../experiment-log.md)
 
@@ -108,6 +108,9 @@ reference resumes from a durable boundary and archives metrics and probes beyond
 The optimizer multiplier uses the actual remaining protection, including after the last
 scheduled prune tick. Registered acceptance checks the saved arm, physical mask and all
 three paired observations. Cutoff recovery requires a commit witness recorded before the freeze.
+The C386 files contain 120,691,995 nonzero weights and 120,695,832 unmasked positions.
+The controller checks each count against its respective source and preserves the same minimum
+dose for the scheduled mask change and the observed reduction in nonzero weights.
 
 The defense timer is installed for December 18 at 15:00 Moscow. A preview from the actual C386 receipt
 produced the four-page report, seven-slide PDF and PPTX, and a 14-member ZIP. A separate local template
