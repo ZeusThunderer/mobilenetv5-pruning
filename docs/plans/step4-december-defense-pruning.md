@@ -586,6 +586,15 @@ once and still timed out when progress stopped. A hard filesystem error during
 observer startup now signals the trainer and gives it the existing checkpoint
 grace period before leaving the subprocess context.
 
+The same Windows mount error could stop the unattended launcher permanently
+while it verified a pending acceptance on startup. A replay raised `ENODATA`
+while opening the candidate's checkpoint metadata. The launcher now receives
+its temporary failure code and follows the existing retry interval. Two
+failed reads preserved the accepted cursor, the pending receipt and the
+original stop record. When the metadata became readable, startup verified the
+candidate again. A receipt for the wrong parent still returned the input
+error code. [Restart regression](../../tests/test_pruning_cadence.py)
+
 C393's 42,240 arm completed all 15 cuts and returns. Its first five averaged
 holdouts met the paired limits. At +3,500, top-1 was 83.42% against 83.46% for
 the fixed-mask reference. The absolute 83.50% floor made the remaining

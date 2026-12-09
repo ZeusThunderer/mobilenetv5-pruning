@@ -1,8 +1,10 @@
 """Start the weekly campaign only from a passing current-parent comparison."""
 
 import argparse
+import errno
 import json
 import math
+import os
 import signal
 import time
 from datetime import datetime
@@ -845,6 +847,9 @@ def main():
             try:
                 authorized = pending_dynamic_acceptance(work, existing) is not None
             except (LookupError, OSError, TypeError, ValueError, RuntimeError, StopIteration) as error:
+                if isinstance(error, OSError) and error.errno == errno.ENODATA:
+                    print(f"Checkpoint drive temporarily unavailable while verifying {work}: {error}", flush=True)
+                    return os.EX_TEMPFAIL
                 print(f"Cannot verify pending acceptance at {work}: {error}", flush=True)
                 return 21
         if (status == "quality_stop" and not authorized and config.get("bounded_pruning")
