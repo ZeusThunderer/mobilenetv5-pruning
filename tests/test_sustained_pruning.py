@@ -678,6 +678,60 @@ def test_sustained_rate_requires_two_nonoverlapping_windows(policy, tmp_path):
         status.update({key: decision[key] for key in ("qualified_windows", "last_window_cycle")})
 
 
+@pytest.mark.parametrize(("repair_rate", "expected_phase"), [(None, "requalify"), (900000, "production_below_target")])
+def test_slow_overlapping_window_does_not_change_the_pruning_recipe(policy, tmp_path, repair_rate, expected_phase):
+    state, option = registered_fixture()
+    sustained = {"registration_sha256": policy.recipe_digest(option), "winner_recipe": option["incumbent"],
+                 "comparison_qualified": True, "pilot_anchor": 387, "repair_rate": repair_rate}
+    removed = 0
+    for cycle in range(387, 396):
+        if cycle > 387:
+            removed += 1300000 if cycle <= 391 else 100000
+        accepted = {**state, "cycle": cycle, "checkpoint": f"c{cycle}", "accepted_at": 1500 + (cycle-387)*3600,
+                    "live_weights": state["live_weights"] - removed,
+                    "deadline_policy": {**state["deadline_policy"], "sustained": sustained}}
+        folder = tmp_path / f"cycle_{cycle:03d}"
+        folder.mkdir()
+        policy.record(folder / "accepted.json", accepted)
+        if cycle < 391:
+            continue
+        plan = policy.registered_plan(tmp_path, accepted, option, 295889472, accepted["accepted_at"], 360000)
+        if cycle == 391:
+            assert plan["pace"]["on_pace"] and plan["qualified_windows"] == 1
+            sustained.update(phase="production", qualified_windows=1, last_window_cycle=391)
+        elif cycle < 395:
+            assert not plan["pace"]["on_pace"]
+            assert plan["phase"] == "production" and len(plan["recipes"]) == 1
+            assert plan["repair_rate"] == repair_rate and plan["qualified_windows"] == 1
+        else:
+            assert not plan["pace"]["on_pace"]
+            assert plan["phase"] == expected_phase
+
+
+def test_registered_window_counts_time_through_acceptance_before_next_control(policy, tmp_path):
+    state, option = registered_fixture()
+    total = 295889472
+    anchor = {**state, "cycle": 387, "accepted_at": 1000}
+    base = tmp_path / "cycle_387"
+    base.mkdir()
+    policy.record(base / "accepted.json", anchor)
+    active = {**state, "cycle": 391, "checkpoint": "c391", "accepted_at": 15400,
+              "live_weights": anchor["live_weights"] - 4480000,
+              "deadline_policy": {**state["deadline_policy"], "sustained": {
+                  "registration_sha256": policy.recipe_digest(option), "winner_recipe": option["incumbent"],
+                  "comparison_qualified": True, "pilot_anchor": 387,
+              }}}
+    now = active["accepted_at"] + 1800
+
+    decision = policy.registered_plan(tmp_path, active, option, total, now, option["deadline"])
+
+    assert decision["pace"]["seconds"] == 14400
+    assert decision["pace"]["per_hour"] == 1120000
+    required = (active["live_weights"] - total // 20) * 3600 / (option["deadline"] - now)
+    assert decision["pace"]["required"] == pytest.approx(required)
+    assert decision["phase"] == "production" and len(decision["recipes"]) == 1
+
+
 @pytest.mark.parametrize("outcome", ["pass", "failure", "signal", "capacity", "cutoff"])
 @pytest.mark.parametrize("version", [1, 2])
 def test_sustained_cycle_keeps_the_qualified_parent_and_resource_semantics(policy, tmp_path, monkeypatch, outcome, version):

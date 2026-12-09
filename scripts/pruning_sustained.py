@@ -39,9 +39,10 @@ def published_sustained_policy(decision):
     return {key: decision[key] for key in fields if key in decision}
 
 
-def window_pace(before, after, now, total, deadline):
-    elapsed = now - before["accepted_at"]
-    if elapsed <= 0 or deadline <= now:
+def window_pace(before, after, now, total, deadline, *, complete_cycles=False):
+    end = after["accepted_at"] if complete_cycles else now
+    elapsed = end - before["accepted_at"]
+    if elapsed <= 0 or end > now or deadline <= now:
         raise ValueError("A pace window needs positive elapsed and remaining calendar time")
     net = before["live_weights"] - after["live_weights"]
     rate = net * 3600 / elapsed
@@ -518,23 +519,28 @@ def registered_plan(root, state, option, total, now, deadline):
     feasible = previous.get("feasible_milestone")
     below_target = previous.get("phase") == "production_below_target"
     pace = None
-    phase = "production_below_target" if below_target else "pilot" if compared else "comparison"
+    phase = "comparison"
+    if below_target:
+        phase = "production_below_target"
+    elif compared:
+        phase = "production" if windows else "pilot"
     if compared and anchor is not None and cycle - anchor >= WINDOW:
         before = json.loads((root / f"cycle_{cycle-WINDOW:03d}/accepted.json").read_bytes())
-        pace = window_pace(before, state, now, total, deadline)
-        if not below_target and pace["on_pace"]:
-            phase = "production"
-            if last_window is None or cycle - last_window >= WINDOW:
+        pace = window_pace(before, state, now, total, deadline, complete_cycles=True)
+        # Report overlapping windows without spending the comparison on reused cycles.
+        if not below_target and (last_window is None or cycle - last_window >= WINDOW):
+            if pace["on_pace"]:
+                phase = "production"
                 windows += 1
                 last_window = cycle
-        elif not below_target and repair_rate is None:
-            phase, repair_rate, windows = "requalify", pace["per_hour"], 0
-        elif not below_target:
-            rate = min(repair_rate, pace["per_hour"])
-            feasible = max((m for m in MILESTONES if
-                            max(0, state["live_weights"] - total // m) <= rate * (deadline - now) / 3600),
-                           default=None)
-            phase, windows = "production_below_target", 0
+            elif repair_rate is None:
+                phase, repair_rate, windows = "requalify", pace["per_hour"], 0
+            else:
+                rate = min(repair_rate, pace["per_hour"])
+                feasible = max((m for m in MILESTONES if
+                                max(0, state["live_weights"] - total // m) <= rate * (deadline - now) / 3600),
+                               default=None)
+                phase, windows = "production_below_target", 0
 
     recipes = [active]
     dose_bracket = None

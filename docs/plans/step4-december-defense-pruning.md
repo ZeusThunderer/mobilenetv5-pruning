@@ -68,6 +68,12 @@ Use the accepted parent plus snapshots from one disposable 15-cut reference bran
 
 **Calendar policy.** Report physical net removals after returns, divided by elapsed wall time including failed arms, calibration, controls, checkpointing and downtime. Keep the cost of each shared control once. After a successful comparison, take its endpoint as the pilot anchor and collect four complete subsequent cycles. One below-target window permits one new registered comparison using the measured limiting cause. If the next full window is still slow, retire that speed claim and carry the best quality-passing recipe towards the highest feasible milestone among 3×, 5×, 10× and 20× using the slower of the two measured window rates. Keep 20× visible as the original target. Bound a failed comparison to one distinct reserve. Repeated terminal failures of the same recipe on the same parent cannot consume more GPU time. If all options fail the quality gates, close the trial with the last accepted checkpoint and the measured reason.
 
+Use the rolling four-cycle rate for monitoring after each acceptance. A trial or
+target change requires a complete window with four cycles beyond the last
+qualified window. This also applies after a pace repair. Measure elapsed time
+between the two accepted endpoints and compute the required deadline rate
+from the current clock.
+
 **Unattended evidence.** Persist active parent, actual child PID, phase, last advancing metric or checkpoint, rejected reason, net/hour and next action. Check a stalled phase against twice its recent same-phase duration with a 15-minute minimum and a 30-minute cold-compile allowance. Verify the child, GPU and checkpoint writer before a graceful retry. A resource retry must preserve its cursor. A quality stop must preserve its evidence. Rehearse the freeze with a candidate accepted before 15:00 and an in-flight one after it. Align `run_until`, the metered deadline, the timer, the service's epoch guard and the publisher's deadline check. Preserve the original calendar start in the final report. Keep the final test and the development holdout labelled separately in the report. [Cutoff service](../../scripts/systemd/efficient-nn-defense-cutoff.service) · [Publisher](../../scripts/update_defense_materials.py)
 
 **Outputs for the supervisor.** Export the accepted accuracy versus compression curve with its dense and C386 references, the calendar net/hour curve with the required rate, predicted versus measured CE for each cut and return amplitude, and gradient sign changes versus sample count. Include the number of cases, uncertainty, training images and GPU minutes per diagnostic. Keep the underlying CSV with the plotted values. Update the report PDF, slides PDF/PPTX and message in the Windows desktop ZIP. Use Закиров Тимур on the report and slides, with the public repository link near the start of the report and on the closing slide. Open the public files and check the ZIP contents against the verified exports. [Current submission files and formats](../../submission/README.md)
@@ -268,6 +274,14 @@ including the failed calibration and automatic retry. The required rate to
 reach 20× was 479,809/hour. The 42,240-weight recipe has completed the first
 of its four pilot cycles from C388. C390 opened its new 4,000-step paired
 reference from the accepted C389 checkpoint.
+
+A replay of the saved 42,240-weight arms used the production absolute and
+paired gates. C388's first eligible match was at +3,000 updates, 216 seconds
+before the end of its full reference. C389 needed +3,500 updates. Its control
+took 1,708 seconds, its accepted branch 1,807 seconds and its calibration
+131 seconds. The 20× pace allowed 3,328 seconds for the whole cycle. Faster
+control coverage or a larger passing dose is needed to close this gap. Any
+successor must pass the same absolute and paired gates.
 
 The full-pass, reference and diagnostic services released the RTX 5070 Ti lock after finishing their
 receipts. The unattended campaign acquired it for C387. Runtime inputs and commands are in the ignored
