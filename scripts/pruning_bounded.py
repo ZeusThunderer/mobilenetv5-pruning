@@ -9710,7 +9710,7 @@ def run_cycle(root, work, state, settings, compute):
     def run_round(label, pack_label, paired, *, monitor=False, promoting=False, retaining=False, minimum_net=0,
                   minimum_rate=0., recovery_profile=None, gradient_cap=None, frozen_cut=None,
                   loaded_calibration=False, retained_fraction=1., minimum_live_spend=False, saved_aggregate_floor=0,
-                  registered_recipe=None):
+                  registered_recipe=None, reserve_calibration=None):
         if not methods:
             return []
         phase_time_left = regular_time_left if label == "regular" else time_left
@@ -9790,6 +9790,9 @@ def run_cycle(root, work, state, settings, compute):
                         first_row_max = read(receipt).get("first_row_cut_fraction_max")
                     if promoting and not shared_trial_pack and margin_trial is None and trial["incumbent"]["method"] == method:
                         options["also"] = (work / "bounded_incumbent" / method, trial["incumbent"]["dose"])
+                    elif reserve_calibration is not None:
+                        reserve_dir, reserve_dose = reserve_calibration
+                        options["also"] = (reserve_dir / method, reserve_dose)
                     if loaded_calibration:
                         shared = {"pack": str(block_dir / "calibration.pt"), "risk_cap": dose["risk_cap"],
                                   "loaded_calibration": True}
@@ -10267,7 +10270,8 @@ def run_cycle(root, work, state, settings, compute):
             settings, average, control_seconds = registered_average_control(root, work, state, settings, compute, cadence,
                                                                             timing=inherited_average.get("timing"))
 
-        def measure_sustained(target, label, pack, timing_name, baseline, registered_recipe=None, *, frozen_cut=None):
+        def measure_sustained(target, label, pack, timing_name, baseline, registered_recipe=None, *, frozen_cut=None,
+                              reserve_calibration=None):
             nonlocal dose, stamp
             if compute.remaining_seconds <= CHECKPOINT_GRACE_SECONDS + 25:
                 if baseline or registered:
@@ -10289,7 +10293,7 @@ def run_cycle(root, work, state, settings, compute):
             activity = ACTIVE_ARM.set(active)
             try:
                 run_round(label, pack, True, retaining=True, retained_fraction=.98, minimum_net=minimum,
-                          registered_recipe=registered_recipe, frozen_cut=frozen_cut)
+                          registered_recipe=registered_recipe, frozen_cut=frozen_cut, reserve_calibration=reserve_calibration)
             except (ComputeStop, DeadlineReached):
                 if registered or baseline or compute.remaining_seconds <= 0:
                     raise
@@ -10338,6 +10342,7 @@ def run_cycle(root, work, state, settings, compute):
         def registered_arm(recipe, label):
             pack = label
             frozen_cut = None
+            reserve_calibration = None
             if treatment and state["cycle"] == sustained["start_cycle"]:
                 from pruning_outlier_recovery import frozen_outlier_cut
 
@@ -10347,7 +10352,14 @@ def run_cycle(root, work, state, settings, compute):
                 old_label = registered_arm_label(original, recipe)
                 if (work / f"bounded_{old_label}/{methods[0]}/calibration.json").is_file():
                     pack = old_label
-            return measure_sustained(recipe["target"], label, pack, label, False, recipe, frozen_cut=frozen_cut)
+            elif use_average and frozen_cut is None:
+                opening = read(work / saved_plan)
+                reserve = opening["reserve"]
+                if opening["recipes"] == [recipe] and reserve is not None and reserve["target"] != recipe["target"]:
+                    reserve_dir = work / f"bounded_{registered_arm_label(opening, reserve)}"
+                    reserve_calibration = reserve_dir, {**previous["dose"], "target": reserve["target"]}
+            return measure_sustained(recipe["target"], label, pack, label, False, recipe, frozen_cut=frozen_cut,
+                                    reserve_calibration=reserve_calibration)
 
         def registered_tail(request, _entry):
             return recover_registered_tail(root, work, state, settings, compute, methods[0], request)

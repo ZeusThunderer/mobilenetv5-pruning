@@ -975,6 +975,78 @@ def test_bounded_cycle_uses_the_capped_control_and_the_original_pack(policy, rej
         bounded.run_cycle(root, work, state, settings, compute)
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_averaged_registered_cycle_calibrates_primary_and_reserve_in_one_pass(policy, tmp_path, monkeypatch, interrupted):
+    bounded = importlib.import_module("pruning_bounded")
+    meter = importlib.import_module("pruning_compute")
+    state, option = registered_fixture()
+    option.update(incumbent={"target": 52800}, challenger={"target": 66000}, reserve={"target": 42240})
+    dose = {"target": 52800, "budget": .05, "risk_cap": .001}
+    adopted = {"registration_sha256": policy.recipe_digest(option), "winner_recipe": option["incumbent"],
+               "comparison_qualified": True, "pilot_anchor": 390, "averaging": {"timing": "late"}}
+    state.update(cycle=390, step=1045000, checkpoint="c390",
+                 deadline_policy={"dose": dose, "active": "curvature", "sustained": adopted})
+    work = tmp_path / "cycle_391"
+    work.mkdir()
+    settings = {"sustained_window": option, "prunable_weights": 295889472, "mode": "moving",
+                "recovery_profile": "early", "training_lr": 1.5e-5, "extension_lr": 7.5e-6}
+    plan = {"cycle": 391, "dose": dose, "methods": ["curvature"], "compare": False,
+            "failures": [], "cut_cadence": 15, "defrost_ratio": .3}
+    monkeypatch.setattr(policy.time, "time", lambda: 1300)
+    monkeypatch.setattr(meter, "time", lambda: 1300)
+    monkeypatch.setattr(bounded, "pin_rollout", lambda *args: None)
+    monkeypatch.setattr(bounded, "cycle_plan", lambda *args: plan)
+    monkeypatch.setattr(policy, "checkpoint_digest", lambda *args, **kwargs: "a" * 64)
+    monkeypatch.setattr(bounded, "check_launch", lambda *args: None)
+    monkeypatch.setattr(bounded, "registered_average_control", lambda root, work, state, values, *a, **k:
+                        (values, {"start": 1047250, "end": 1049000, "interval": 250}, 1800))
+
+    calibrations, cuts = [], []
+
+    def calibrate(script, *args, timeout):
+        assert script == "scripts/pruning_reconstruction.py" and timeout > 0
+        assert args[args.index("--checkpoint") + 1] == state["checkpoint"]
+        outputs = [(args[args.index("--output") + 1], args[args.index("--budget") + 1],
+                    args[args.index("--target") + 1], args[args.index("--risk-cap") + 1])]
+        if "--also" in args:
+            outputs.append(args[args.index("--also") + 1:])
+        calibrations.append([target for _, _, target, _ in outputs])
+        for path, budget, target, risk in outputs:
+            path.write_bytes(str(target).encode())
+            bounded.record(path.with_suffix(".json"), {
+                "source": state["checkpoint"], "target": target, "budget": budget, "risk_cap": risk,
+                "block": True, "curvature": True, "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "initial_cut": {"pos_n": target, "pos_sum": budget},
+            })
+
+    class ReserveReady(RuntimeError):
+        pass
+
+    def cut(root, work, parent, recipe, compute, label, method, budget, target, *, bounded_cut, timeout):
+        cuts.append(target)
+        assert parent == state and method == "curvature" and budget == dose["budget"]
+        pack = Path(bounded_cut["pack"])
+        assert pack.read_text() == str(target)
+        assert bounded_cut["sha256"] == hashlib.sha256(pack.read_bytes()).hexdigest()
+        if target == 52800:
+            if interrupted and len(cuts) == 1:
+                raise InterruptedError("after calibration")
+            raise policy.QualityStop("fixture holdout rejection")
+        assert target == 42240
+        raise ReserveReady
+
+    monkeypatch.setattr(bounded, "run_script", calibrate)
+    monkeypatch.setattr(bounded, "cut_arm", cut)
+    with meter.ComputeBudget(tmp_path / "compute.json", 7200, deadline=option["deadline"]) as compute:
+        if interrupted:
+            with pytest.raises(InterruptedError, match="after calibration"):
+                bounded.run_cycle(tmp_path, work, state, settings, compute)
+        with pytest.raises(ReserveReady):
+            bounded.run_cycle(tmp_path, work, state, settings, compute)
+    assert cuts == ([52800, 52800, 42240] if interrupted else [52800, 42240])
+    assert calibrations == [[52800, 42240]]
+
+
 @pytest.mark.parametrize("outcome", ["pass", "failure", "signal", "capacity", "cutoff"])
 @pytest.mark.parametrize("version", [1, 2])
 def test_sustained_cycle_keeps_the_qualified_parent_and_resource_semantics(policy, tmp_path, monkeypatch, outcome, version):

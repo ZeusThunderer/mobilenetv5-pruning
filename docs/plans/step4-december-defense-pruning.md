@@ -393,12 +393,36 @@ weights at 1,045,033. It recorded the next training metric at 1,045,050.
 It then completed all 15 cuts and returns, leaving 554,400 provisional net
 removals. The 14 timed moving cuts used 84.1 seconds in total.
 
+C391's first arm reached 83.53% and 83.50% on two consecutive averaged
+holdouts. It reached 83.36% at +3,500, the first point in its last possible
+three-sample window, and received the infeasible-window stop. Its five
+averaged CE gaps ranged from +0.00191 to +0.00363. The largest logged norm
+after the returns was 52.10. The binding gate for this arm was absolute top-1.
+
+The registered C391 reserve used 42,240 weights per cut and the same completed
+control. Its separate calibration spent 56.3 seconds building and restoring,
+78.9 collecting gradients and 1.5 writing the selection. It applied its first
+cut at 1,045,000 and returned 12,672 weights at 1,045,033. For a registered
+averaged cycle with one opening arm and a distinct reserve dose, the controller
+now prepares both packs in the opening calibration. Each pack keeps its own
+signed dose and checksum. The controller-entry regression exercises the reserve
+after a rejection and after interruption immediately following calibration.
+Both cases used a single calibration launch.
+
 Replaying the C388–C390 decisions with the paired reference available only
 through each evaluated step reproduced the recorded results. The latest
 decision across both arms was at +3,000 in C388 and +3,500 in C390. Their
 references spent a further 216 seconds training in each cycle. C389 used its
 whole reference. This measures the opportunity for extending a reference on
 demand while retaining the registered ceiling and all quality gates.
+
+The first C391 selection touched 52,027 of 1,037,474 row blocks across its
+edited rows. A single-thread CPU replay packed active rows within each shared
+Gram block on three sampled layers with synthetic projection gradients. It
+preserved the fitted weights and projection direction bit for bit and took
+4.4–6.2 times less time on those layers. The CUDA comparison must check the
+actual fitted weights and signed compensation before admitting this change to
+a registered trial.
 
 The saved second moment is a measurement after several spikes. A spike-focused replay
 would sample the stem bias's squared gradient, prior second moment and actual AdamW
