@@ -11,12 +11,16 @@ from pathlib import Path
 from fast_pruning import ComputeStop, QualityStop, record
 
 from sparsify.oscache import drop_page_cache
+from sparsify.train.recovery import RECOVERY_INTERVAL
 
 WINDOW = 4
 REGISTRATION_VERSION = 2
 MILESTONES = (3, 5, 10, 20)
 LEGACY_HOLD = "The sustained trial missed its comparison or four-cycle calendar gate"
 CONTINUATION = "sustained_continuation"
+REGISTERED_QUALITY_STOP = "No registered pruning recipe passed the quality and removal gates"
+TAIL_PLAN = "sustained_tail_plan.json"
+TAIL_RESULT = "sustained_tail_result.json"
 
 
 def window_pace(before, after, now, total, deadline):
@@ -93,10 +97,20 @@ def recipe_digest(value):
 def checkpoint_digest(path):
     """Hash the accepted training files in stable order, streaming one file at a time."""
     path = Path(path)
-    names = ("model.pt", "halt.pt", "optimizer.pt", "scheduler.pt", "collector.pt", "pruner.pt",
-             "defroster.pt", "meta.json")
+    optional = {"collector.pt": "collector", "pruner.pt": "prune", "defroster.pt": "defrost"}
+    names = ("model.pt", "halt.pt", "optimizer.pt", "scheduler.pt", "meta.json", *optional)
     components = {}
+    config = path.parents[1] / "config.json"
+    disabled = [name for name in optional if not (path / name).is_file()]
+    if disabled:
+        raw = config.read_bytes()
+        settings = json.loads(raw)
+        if any(settings.get(optional[name], {}).get("enabled") is not False for name in disabled):
+            raise ValueError(f"Checkpoint lacks an enabled training component: {path}")
+        components["config.json"] = hashlib.sha256(raw).hexdigest()
     for name in names:
+        if name in disabled:
+            continue
         component = path / name
         with component.open("rb") as f:
             components[name] = hashlib.file_digest(f, "sha256").hexdigest()
@@ -118,15 +132,13 @@ def registered_arm_label(plan, recipe):
     return f"sustained_{recipe['target']}_{recipe_digest([recipe_digest(plan), recipe])[:12]}"
 
 
-def registered_arm_evidence(work, state, plan, recipe, arm):
+def registered_cut_receipt(work, state, plan, recipe):
     identity = plan["identity"]
     method, cadence, returns = (identity[key] for key in ("method", "cut_cadence", "defrost_ratio"))
     label = f"bounded_{registered_arm_label(plan, recipe)}_{method}"
     run = f"fast_c{state['cycle']+1:03d}_deadline_{label}"
     receipt = read_receipt(work / label / "arm.json")
-    pair = read_receipt(work / f"{run}_pair.json")
-    target, end = recipe["target"], arm["step"]
-    schedule = identity["control"].get("control_schedule")
+    target = recipe["target"]
     expected = {"run": run, "mode": method, "source": state["checkpoint"], "target": target,
                 "cut_cadence": cadence, "defrost_ratio": returns,
                 "defrost_restore_fraction": recipe["restore_fraction"],
@@ -134,29 +146,111 @@ def registered_arm_evidence(work, state, plan, recipe, arm):
     counts = [cut["pos_n"] for cut in receipt["cuts"]]
     restored = [event["restored"] for event in receipt["defrosts"]]
     minimum = math.ceil(.98 * cadence * (target - round(returns * target)))
-    window, controls = pair["window"], pair["controls"]
-    if (any(arm.get(key) != value for key, value in receipt.items())
-            or any(receipt.get(key) != value for key, value in expected.items())
-            or not arm["checkpoint"] or Path(arm["checkpoint"]).parents[1].name != run
+    if (any(receipt.get(key) != value for key, value in expected.items())
+            or not receipt["checkpoint"] or Path(receipt["checkpoint"]).parents[1].name != run
+            or receipt["step"] <= state["step"]
+            or not math.isfinite(receipt["seconds"]) or receipt["seconds"] <= 0
             or len(counts) != cadence or not all(0 < n <= target for n in counts)
             or sum(counts) < math.ceil(.98 * target * cadence)
             or len(restored) != cadence or not all(0 <= n <= round(returns * cut)
                                                    for n, cut in zip(restored, counts, strict=True))
-            or min(arm["net"], sum(counts) - sum(restored)) < minimum
-            or (pair["source"], pair["checkpoint"]) != (state["checkpoint"], arm["checkpoint"])
-            or pair.get("control_schedule") != schedule or not pair.get("first_control_per_step")
-            or pair["passed"] is not True or [row["step"] for row in window] != [end - 500, end - 250, end]
-            or not all(row["passed"] is True and math.isfinite(row["ce_gap"]) and row["ce_gap"] <= .005 + 1e-12
-                       and math.isfinite(row["top1_gap"]) and row["top1_gap"] >= -.005 - 1e-12 for row in window)
-            or not controls or controls[-1]["end"] < end):
+            or min(receipt["net"], sum(counts) - sum(restored)) < minimum):
         raise ValueError(f"Evidence differs from the registered pruning arm {label}")
+    return receipt, minimum
+
+
+def valid_pair_window(window, end):
+    return ([row["step"] for row in window] == list(range(end - 2 * RECOVERY_INTERVAL, end + 1, RECOVERY_INTERVAL))
+            and all(type(row["passed"]) is bool and math.isfinite(row["ce_gap"]) and math.isfinite(row["top1_gap"])
+                    for row in window))
+
+
+def matched_tail_end(window, end):
+    """Keep the passing suffix and replace at most two near-miss observations."""
+    if (not valid_pair_window(window, end) or not window[-1]["passed"]
+            or any(row["ce_gap"] > .0075 or row["top1_gap"] < -.005 - 1e-12
+                   or row["passed"] != (row["ce_gap"] <= .005 + 1e-12) for row in window)):
+        return None
+    failed = max((i + 1 for i, row in enumerate(window) if not row["passed"]), default=0)
+    return end + failed * RECOVERY_INTERVAL if failed else None
+
+
+def registered_pair_receipt(work, state, plan, arm):
+    pair = read_receipt(work / f"{arm['run']}_pair.json")
+    schedule = plan["identity"]["control"].get("control_schedule")
+    window, controls = pair["window"], pair["controls"]
+    if ((pair["source"], pair["checkpoint"]) != (state["checkpoint"], arm["checkpoint"])
+            or pair.get("control_schedule") != schedule or pair.get("first_control_per_step") is not True
+            or not valid_pair_window(window, arm["step"]) or not controls or controls[-1]["end"] < arm["step"]
+            or pair["passed"] is not all(row["passed"] for row in window)
+            or any(row["passed"] and (row["ce_gap"] > .005 + 1e-12 or row["top1_gap"] < -.005 - 1e-12)
+                   for row in window)):
+        raise ValueError(f"Matched control differs from the registered pruning arm {arm['run']}")
     source, step = state["checkpoint"], state["step"]
     for control in controls:
         if (control["source"] != source or control["end"] <= step
                 or control.get("mask_positions_verified") is not True or control.get("control_schedule") != schedule):
-            raise ValueError(f"Matched control differs from the registered pruning arm {label}")
+            raise ValueError(f"Matched control differs from the registered pruning arm {arm['run']}")
         source, step = control["checkpoint"], control["end"]
+    return pair
+
+
+def registered_arm_evidence(work, state, plan, recipe, arm):
+    receipt, _ = registered_cut_receipt(work, state, plan, recipe)
+    pair = registered_pair_receipt(work, state, plan, receipt)
+    if not pair["passed"] or any(arm.get(key) != value for key, value in receipt.items()):
+        raise ValueError(f"Evidence differs from the registered pruning arm {receipt['run']}")
     return recipe_digest({"arm": receipt, "pair": pair})
+
+
+def registered_tail_request(work, state, plan, entry):
+    recipe = entry["recipe"]
+    label = registered_arm_label(plan, recipe)
+    if entry["passed"] or entry["reason"] != "holdout" or entry["label"] != label:
+        return None
+    directory = f"bounded_{label}_{plan['identity'].get('method', '')}"
+    run = f"fast_c{state['cycle']+1:03d}_deadline_{directory}"
+    path = work / f"{run}_pair.json"
+    if not path.is_file() or not read_receipt(path).get("window"):
+        return None
+    arm, minimum = registered_cut_receipt(work, state, plan, recipe)
+    pair = registered_pair_receipt(work, state, plan, arm)
+    end = matched_tail_end(pair["window"], arm["step"])
+    if end is None:
+        return None
+    return {"label": label, "step": arm["step"], "end": end, "checkpoint": arm["checkpoint"],
+            "parent": state["checkpoint"], "minimum_net": minimum, "net": arm["net"],
+            "arm_seconds": arm["seconds"], "proof_sha256": recipe_digest({"arm": arm, "pair": pair})}
+
+
+def registered_tail_evidence(work, state, plan, entry, request, arm):
+    if registered_tail_request(work, state, plan, entry) != request:
+        raise ValueError("The registered pruning tail lost its original matched evidence")
+    receipt, _ = registered_cut_receipt(work, state, plan, entry["recipe"])
+    final_pair = registered_pair_receipt(work, state, plan, arm)
+    original = registered_pair_receipt(work, state, plan, receipt)
+    run = f"{receipt['run']}_tail_{request['end']}"
+    mutable = {"checkpoint", "step", "run", "net", "seconds", "reason", "recovery", "rate", "finished_at"}
+    if ((arm["run"], arm["step"]) != (run, request["end"])
+            or Path(arm["checkpoint"]).parents[1].name != run or not final_pair["passed"]
+            or final_pair["controls"][:len(original["controls"])] != original["controls"]
+            or arm["net"] < request["minimum_net"] or not arm["seconds"] >= request["arm_seconds"]
+            or any(arm.get(key) != val for key, val in receipt.items() if key not in mutable)):
+        raise ValueError("The registered pruning tail differs from the cut or its matching control")
+    return recipe_digest({"request": request, "arm": arm, "pair": final_pair})
+
+
+def tail_result(work, state, plan, entries):
+    result = read_receipt(work / TAIL_RESULT)
+    request = read_receipt(work / TAIL_PLAN)
+    entry, = (row for row in entries if row["label"] == request["label"])
+    arm, seconds = result["candidate"], result["control_seconds"]
+    if (result["request"] != request or not math.isfinite(seconds) or seconds < 0
+            or registered_tail_request(work, state, plan, entry) != request
+            or arm is not None and (registered_tail_evidence(work, state, plan, entry, request, arm)
+                                    != result["evidence_sha256"])):
+        raise ValueError("The registered pruning tail evidence has changed")
+    return entry, result
 
 
 def registered_winner(work, state, policy):
@@ -166,18 +260,27 @@ def registered_winner(work, state, policy):
     if (plan["parent"] != state["checkpoint"] or recipe_digest(plan) != journal["plan_sha256"]
             or recipe_digest(plan["registration"]) != plan["registration_sha256"]
             or policy["registration_sha256"] != plan["registration_sha256"]
-            or result["winner_recipe"] != policy["winner_recipe"] or result["arms"] != journal["arms"]):
+            or result["winner_recipe"] != policy["winner_recipe"] or result["arms"] != journal["arms"]
+            or result.get("tail") != policy.get("tail")):
         raise ValueError("Acceptance differs from its registered pruning decision")
-    won = [row for row in journal["arms"] if row["passed"] and row["recipe"] == policy["winner_recipe"]]
+    eligible = [row for row in journal["arms"] if row["passed"]]
+    common = sum(row["control_seconds"] for row in journal["arms"])
+    if "tail" in result:
+        entry, tail = tail_result(work, state, plan, journal["arms"])
+        if result["tail"] != tail:
+            raise ValueError("Acceptance differs from its registered pruning tail")
+        common += tail["control_seconds"]
+        if tail["candidate"] is not None:
+            eligible.append({**entry, "candidate": tail["candidate"]})
+    won = [row for row in eligible if row["recipe"] == policy["winner_recipe"]]
     if len(won) != 1:
         raise ValueError("Acceptance has no unique registered pruning winner")
     entry, = won
     arm = entry["candidate"]
-    common = sum(row["control_seconds"] for row in journal["arms"])
-    candidates = [row["candidate"] for row in journal["arms"] if row["passed"]]
+    candidates = [row["candidate"] for row in eligible]
     if choose_arm(candidates, state["checkpoint"], common) is not arm or common != result["common_control_seconds"]:
         raise ValueError("Acceptance differs from the ranked registered pruning arms")
-    if registered_arm_evidence(work, state, plan, entry["recipe"], arm) != entry["evidence_sha256"]:
+    if entry["passed"] and registered_arm_evidence(work, state, plan, entry["recipe"], arm) != entry["evidence_sha256"]:
         raise ValueError("Acceptance evidence changed for the registered pruning winner")
     return plan, arm
 
@@ -255,8 +358,25 @@ def register_continuation(root, challenger, reserve, pace_challenger, run_until,
 
 def continuation_authorized(root, state, option, stop, now, deadline):
     if (not option or option.get("version") != REGISTRATION_VERSION or deadline is None
-            or not now < deadline == option.get("deadline") or state["cycle"] != option.get("start_cycle")
-            or state["checkpoint"] != option.get("source") or stop.get("reason") != LEGACY_HOLD):
+            or not now < deadline == option.get("deadline")):
+        return False
+    if stop.get("reason") == REGISTERED_QUALITY_STOP:
+        work = root / f"cycle_{state['cycle']+1:03d}"
+        if (work / TAIL_RESULT).is_file() or (work / "accepted.json").is_file():
+            return False
+        try:
+            plan = read_receipt(work / "sustained_plan.json")
+            journal = read_receipt(work / "sustained_arms.json")
+            recipes = plan["recipes"] + ([plan["reserve"]] if plan["reserve"] is not None else [])
+            return (plan["parent"] == state["checkpoint"] and plan["registration"] == option
+                    and plan["deadline"] == deadline and journal["plan_sha256"] == recipe_digest(plan)
+                    and [row["recipe"] for row in journal["arms"]] == recipes
+                    and not any(row["passed"] for row in journal["arms"])
+                    and any(registered_tail_request(work, state, plan, row) for row in journal["arms"]))
+        except (OSError, KeyError, ValueError):
+            return False
+    if (state["cycle"] != option.get("start_cycle") or state["checkpoint"] != option.get("source")
+            or stop.get("reason") != LEGACY_HOLD):
         return False
     archive = root / CONTINUATION
     try:
@@ -336,7 +456,7 @@ def registered_plan(root, state, option, total, now, deadline):
             "last_trial_cycle": cycle + 1 if len(recipes) > 1 else previous.get("last_trial_cycle")}
 
 
-def run_registered_window(root, work, state, option, total, now, deadline, evaluate, identity):
+def run_registered_window(root, work, state, option, total, now, deadline, evaluate, identity, recover):
     path = work / "sustained_plan.json"
     plan = {**registered_plan(root, state, option, total, now, deadline),
             "deadline": deadline, "identity": identity, "registration": option}
@@ -387,22 +507,68 @@ def run_registered_window(root, work, state, option, total, now, deadline, evalu
             raise ValueError("Evidence changed for a saved registered pruning arm")
         return arm
 
+    tail_path = work / TAIL_RESULT
+
+    def try_tail():
+        if tail_path.is_file():
+            return tail_result(work, state, plan, entries)
+        if recover is None:
+            return None, None
+        path = work / TAIL_PLAN
+        requests = [(row, request) for row in entries if (request := registered_tail_request(work, state, plan, row))]
+        if path.is_file():
+            frozen = read_receipt(path)
+            requests = [(row, request) for row, request in requests if request == frozen]
+            if len(requests) != 1:
+                raise ValueError("The registered pruning tail plan has changed")
+        if not requests:
+            return None, None
+        common = sum(row["control_seconds"] for row in entries)
+        entry, request = max(requests, key=lambda pair: pair[1]["net"] / (pair[1]["arm_seconds"] + common))
+        if not path.is_file():
+            record(path, request)
+        arm, reason, seconds = recover(request, entry)
+        if not math.isfinite(seconds) or seconds < 0:
+            raise ValueError("Invalid registered pruning tail duration")
+        result = {"request": request, "candidate": arm, "reason": reason, "control_seconds": seconds}
+        if arm is not None:
+            result["evidence_sha256"] = registered_tail_evidence(work, state, plan, entry, request, arm)
+        record(tail_path, result)
+        return entry, result
+
     eligible = [(recipe, arm) for recipe in recipes if (arm := try_recipe(recipe)) is not None]
+    reserve = plan["reserve"]
+    reserve_started = reserve is not None and (len(entries) > len(recipes)
+                                               or (work / f"{registered_arm_label(plan, reserve)}_clock.json").is_file())
+    tail_entry, tail = (None, None)
+    if not eligible and (tail_path.is_file() or not reserve_started):
+        tail_entry, tail = try_tail()
+    if not eligible and reserve is not None and (tail is None or tail["candidate"] is None):
+        arm = try_recipe(reserve)
+        if arm is not None:
+            eligible.append((reserve, arm))
+        elif tail is None:
+            tail_entry, tail = try_tail()
+    if tail is not None and tail["candidate"] is not None:
+        eligible.append((tail_entry["recipe"], tail["candidate"]))
     comparison = len(recipes) == 2
-    qualified = comparison and bool(eligible)
-    fallback = not eligible and plan["reserve"] is not None
-    if fallback and (arm := try_recipe(plan["reserve"])) is not None:
-        eligible.append((plan["reserve"], arm))
     if not eligible:
-        raise QualityStop("No registered pruning recipe passed the quality and removal gates")
-    common = sum(row["control_seconds"] for row in entries)
+        raise QualityStop(REGISTERED_QUALITY_STOP)
+    common = sum(row["control_seconds"] for row in entries) + (tail["control_seconds"] if tail else 0)
     chosen = choose_arm([arm for _, arm in eligible], state["checkpoint"], common)
     winner = next(recipe for recipe, arm in eligible if arm is chosen)
+    fallback = winner == reserve
+    qualified = comparison and not fallback
+    qualification = "registered_passed" if qualified else "reserve_passed" if fallback else "incumbent_passed"
+    if tail and tail["candidate"] is chosen:
+        qualification = "matched_tail_passed"
     decision = {**plan, "paired": True, "winner": winner["target"], "winner_recipe": winner, "arms": entries,
                 "targets": [r["target"] for r in recipes], "common_control_seconds": common, "incomplete_trials": 0,
                 "comparison_completed": comparison,
-                "qualification": "registered_passed" if qualified else "reserve_passed" if fallback else "incumbent_passed",
+                "qualification": qualification,
                 "comparison_qualified": qualified or (plan["comparison_qualified"] and not fallback)}
+    if tail:
+        decision["tail"] = tail
     if qualified:
         decision.update(pilot_anchor=state["cycle"] + 1, qualified_windows=0, last_window_cycle=None)
     elif fallback:
@@ -425,11 +591,11 @@ if __name__ == "__main__":
                                                args.pace_challenger, args.run_until, time.time()), indent=2))
 
 
-def run_window(root, work, state, option, total, now, deadline, evaluate, *, identity=None):
+def run_window(root, work, state, option, total, now, deadline, evaluate, *, identity=None, recover=None):
     if option.get("version") == REGISTRATION_VERSION:
         if identity is None:
             raise ValueError("A registered comparison needs a parent and training identity")
-        return run_registered_window(root, work, state, option, total, now, deadline, evaluate, identity)
+        return run_registered_window(root, work, state, option, total, now, deadline, evaluate, identity, recover)
     path = work / "sustained_plan.json"
     plan = {**plan_window(root, state, option, total, now, deadline), "registration": option, "deadline": deadline}
     if path.is_file():

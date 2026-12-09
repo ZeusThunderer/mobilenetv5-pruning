@@ -231,6 +231,36 @@ def test_acceptance_checks_physical_dose_with_trainable_zeros(policy, tmp_path, 
         deadline.verify_registered_acceptance(tmp_path, state, {}, candidate, steps[-1], 6, 3, 1)
 
 
+def test_tail_acceptance_requires_the_same_positions_as_the_completed_cut(policy, tmp_path, monkeypatch):
+    deadline = importlib.import_module("pruning_deadline")
+    bounded = importlib.import_module("pruning_bounded")
+    step = 1000000
+    parent, cut, tail = [tmp_path / label / "ckpt" / f"step_{at:08d}"
+                         for label, at in (("parent", step - 1250), ("cut", step - 250), ("tail", step))]
+    original_mask = [True, True, True, False, False, False]
+    for path, mask in ((parent, [True, False, False, False, False, False]), (cut, original_mask), (tail, original_mask)):
+        path.mkdir(parents=True)
+        torch.save({"masks": [torch.tensor(mask)]}, path / "halt.pt")
+    policy.record(tail.parents[1] / "config.json", {"init": {"ckpt": str(cut)}})
+    reference = {at: {"loss": .63, "top1": .84} for at in range(step - 750, step + 1, 250)}
+    observed = {at: {"loss": .634, "top1": .84} for at in reference}
+    observed[step - 750]["loss"] = .636
+    for name, at in (("cut", step - 250), ("tail", step)):
+        _, window = deadline.matched_window(observed, reference, at)
+        policy.record(tmp_path / f"{name}_pair.json", {"controls": [], "window": window})
+    arm = {"checkpoint": str(tail), "step": step, "net": 2, "run": "tail",
+           "cuts": [{"pos_n": 3}], "defrosts": [{"restored": 1}]}
+    monkeypatch.setattr(policy, "registered_winner", lambda *_: ({"deadline": 100}, arm))
+    monkeypatch.setattr(deadline, "holdout", lambda _: observed)
+    monkeypatch.setattr(bounded, "control_reference", lambda _: reference)
+    state = {"checkpoint": str(parent), "live_weights": 5}
+    winner = {"tail": {"candidate": arm, "request": {"checkpoint": str(cut), "step": step - 250}}}
+    assert deadline.verify_registered_acceptance(tmp_path, state, winner, tail, step, 6, 3, 2) == 100
+    torch.save({"masks": [torch.tensor([True, True, False, True, False, False])]}, tail / "halt.pt")
+    with pytest.raises(ValueError, match="original mask"):
+        deadline.verify_registered_acceptance(tmp_path, state, winner, tail, step, 6, 3, 2)
+
+
 def test_registered_rejections_are_durable_and_a_reserve_has_its_own_result(policy, tmp_path):
     state, option = registered_fixture()
     seen = []
@@ -246,6 +276,115 @@ def test_registered_rejections_are_durable_and_a_reserve_has_its_own_result(poli
         with pytest.raises(policy.QualityStop, match="quality"):
             run()
     assert len(set(seen)) == len(seen) == 3
+
+
+@pytest.mark.parametrize("reserve_started", [False, True])
+def test_matched_tail_reuses_the_cut_and_resumes_around_a_reserve(policy, tmp_path, reserve_started):
+    state, option = registered_fixture()
+    option["challenger"] = {"target": 52800}
+    option["reserve"] = {"target": 42240}
+    identity = {"control": {}, "method": "curvature", "cut_cadence": 15, "defrost_ratio": .30}
+    work = tmp_path / "cycle_387"
+    work.mkdir()
+    evaluations, tails = [], []
+
+    def reject(recipe, label):
+        evaluations.append(recipe["target"])
+        if recipe["target"] == 42240:
+            return None, "underfill", 0
+        if recipe["target"] == 52800 and reserve_started:
+            plan = policy.read_receipt(work / "sustained_plan.json")
+            reserve_label = policy.registered_arm_label(plan, plan["reserve"])
+            policy.record(work / f"{reserve_label}_clock.json", {})
+        original = recorded_arm(policy, work, state, recipe, label)
+        path = work / f"{original['run']}_pair.json"
+        pair = policy.read_receipt(path)
+        pair["passed"] = False
+        pair["window"][0].update(ce_gap=.00688, passed=False)
+        pair["window"][1].update(ce_gap=.00672, passed=False)
+        pair["window"][2].update(ce_gap=.00454)
+        policy.record(path, pair)
+        return None, "holdout", 1193 if recipe["target"] == 66000 else 0
+
+    def recover(request, entry):
+        tails.append(request)
+        assert entry["target"] == 66000
+        assert request["end"] - request["step"] == 500
+        if len(tails) == 1:
+            raise InterruptedError
+        source = request["checkpoint"]
+        run = f"{Path(source).parents[1].name}_tail_{request['end']}"
+        arm = policy.read_receipt(work / f"bounded_{entry['label']}_curvature/arm.json")
+        end = request["end"]
+        checkpoint = str(tmp_path / run / "ckpt" / f"step_{end:08d}")
+        pair = policy.read_receipt(work / f"{arm['run']}_pair.json")
+        previous = pair["controls"][-1]
+        pair["controls"].append({"source": previous["checkpoint"], "checkpoint": "control2", "end": end,
+                                 "mask_positions_verified": True})
+        pair.update(checkpoint=checkpoint, passed=True,
+                    window=[{"step": step, "ce_gap": .00454, "top1_gap": 0., "passed": True}
+                            for step in (end - 500, end - 250, end)])
+        policy.record(work / f"{run}_pair.json", pair)
+        return {**arm, "run": run, "step": end, "checkpoint": checkpoint, "seconds": 1700,
+                "calibration_seconds": 120, "reason": "extension_accepted"}, "matched holdout", 220
+
+    def run():
+        return policy.run_window(tmp_path, work, state, option, 295889472, 1100, 360000, reject,
+                                 identity=identity, recover=recover)
+
+    with pytest.raises(InterruptedError):
+        run()
+    stop = {"reason": policy.REGISTERED_QUALITY_STOP}
+    assert policy.continuation_authorized(tmp_path, state, option, stop, 1101, 360000) is reserve_started
+    chosen, result = run()
+    assert evaluations == ([66000, 52800, 42240] if reserve_started else [66000, 52800])
+    assert tails[0] == tails[1]
+    assert chosen["step"] == state["step"] + 1750 and chosen["net"] == 693000
+    assert not any(row["passed"] for row in result["arms"])
+    assert result["comparison_qualified"] and result["qualification"] == "matched_tail_passed"
+    assert result["common_control_seconds"] == 1413
+    assert policy.registered_winner(work, state, result)[1] == chosen
+    assert not policy.continuation_authorized(tmp_path, state, option, stop, 1101, 360000)
+    assert run() == (chosen, result) and len(tails) == 2
+    old_pair = work / f"{Path(tails[0]['checkpoint']).parents[1].name}_pair.json"
+    original = policy.read_receipt(old_pair)
+    original["window"][0]["ce_gap"] = .008
+    policy.record(old_pair, original)
+    with pytest.raises(ValueError, match="tail"):
+        policy.registered_winner(work, state, result)
+
+
+def test_matched_tail_excludes_bad_final_match_and_unstable_quality(policy):
+    end = 1034000
+    window = [{"step": step, "ce_gap": gap, "top1_gap": .0002, "passed": gap <= .005}
+              for step, gap in zip(range(end - 500, end + 1, 250), [.00688, .00672, .00454], strict=True)]
+    assert policy.matched_tail_end(window, end) == end + 500
+    window[1].update(ce_gap=.005, passed=True)
+    assert policy.matched_tail_end(window, end) == end + 250
+    window[-1].update(ce_gap=.0051, passed=False)
+    assert policy.matched_tail_end(window, end) is None
+    window[-1].update(ce_gap=.00454, passed=True)
+    window[0]["top1_gap"] = -.0051
+    assert policy.matched_tail_end(window, end) is None
+    window[0].update(top1_gap=0, ce_gap=.00751)
+    assert policy.matched_tail_end(window, end) is None
+
+
+def test_fixed_tail_parent_binds_disabled_components_to_its_config(policy, tmp_path):
+    run = tmp_path / "fixed"
+    checkpoint = run / "ckpt" / "step_01000000"
+    checkpoint.mkdir(parents=True)
+    for name in ("model.pt", "halt.pt", "optimizer.pt", "scheduler.pt", "meta.json"):
+        (checkpoint / name).write_bytes(b"valid saved component")
+    config = run / "config.json"
+    fixed = {name: {"enabled": False} for name in ("prune", "defrost", "collector")}
+    policy.record(config, fixed)
+    digest = policy.checkpoint_digest(checkpoint)
+    policy.record(config, {**fixed, "train": {"seed": 1}})
+    assert digest != policy.checkpoint_digest(checkpoint)
+    policy.record(config, {**fixed, "collector": {"enabled": True}})
+    with pytest.raises(ValueError, match="enabled training component"):
+        policy.checkpoint_digest(checkpoint)
 
 
 def test_registration_resumes_the_recorded_hold_without_rewriting_history(policy, tmp_path, monkeypatch):

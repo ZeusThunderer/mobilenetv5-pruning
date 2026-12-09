@@ -807,7 +807,11 @@ def run_cycle(root, work, state, settings, compute):
 
 
 def verify_registered_acceptance(work, state, sustained, checkpoint, step, total, live, net):
-    from pruning_bounded import control_reference, saved_mask_removals_match
+    from pruning_bounded import (
+        control_reference,
+        same_checkpoint_masks,
+        saved_mask_removals_match,
+    )
     from pruning_sustained import registered_winner
 
     plan, arm = registered_winner(work, state, sustained)
@@ -821,6 +825,15 @@ def verify_registered_acceptance(work, state, sustained, checkpoint, step, total
     passed, window = matched_window(holdout(checkpoint.parents[1]), control_reference(pair["controls"]), step)
     if not passed or window != pair["window"]:
         raise ValueError("Acceptance differs from the matched holdout of the registered pruning winner")
+    tail = sustained.get("tail")
+    if tail and tail["candidate"] == arm:
+        source = Path(tail["request"]["checkpoint"])
+        config = read(checkpoint.parents[1] / "config.json")
+        original_pair = read(work / f"{source.parents[1].name}_pair.json")
+        if (config["init"]["ckpt"] != str(source) or not same_checkpoint_masks(source, checkpoint)
+                or matched_window(holdout(source.parents[1]), control_reference(original_pair["controls"]),
+                                  tail["request"]["step"]) != (False, original_pair["window"])):
+            raise ValueError("Acceptance differs from the original mask or quality measurements of the registered tail")
     return plan["deadline"]
 
 

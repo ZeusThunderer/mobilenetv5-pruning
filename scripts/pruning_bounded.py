@@ -2837,6 +2837,78 @@ def continue_saved_split(root, state, recipe, compute, trial, end, minimum_net, 
             "reason": "extension_accepted", "recovery": recovery}
 
 
+def recover_registered_tail(root, work, state, settings, compute, method, request):
+    """Spend one bounded fixed-mask continuation on an observed near match."""
+    from pruning_sustained import recipe_digest
+
+    label = request["label"]
+    trial = read(work / f"bounded_{label}_{method}" / "arm.json")
+    pair = read(work / f"{trial['run']}_pair.json")
+    source, start, end = Path(request["checkpoint"]), request["step"], request["end"]
+    schedule, _ = control_schedule(settings, state["step"])
+    net = request["minimum_net"]
+    if (complete_checkpoint(source.parents[1], start).resolve() != source
+            or not acceptable(source.parents[1], start, settings["max_loss"], settings["min_top1"])
+            or verified_control_end(pair["controls"], state, schedule) is None
+            or matched_window(holdout(source.parents[1]), control_reference(pair["controls"]), start)
+                != (False, pair["window"])):
+        raise ValueError("The registered pruning tail lacks a verified saved endpoint and control")
+    calibration = read(work / f"{label}_cost.json")["calibration_seconds"]
+    clock = work / "sustained_tail_clock.json"
+    if not clock.is_file():
+        record(clock, {"request": recipe_digest(request), "start": meter_stamp(compute, compute.checkpoint())})
+    timing = read(clock)
+    if timing["request"] != recipe_digest(request):
+        raise ValueError("The registered pruning tail has a different occupied-time ledger")
+
+    def time_left():
+        remaining = compute.checkpoint()
+        if remaining <= CHECKPOINT_GRACE_SECONDS + 25:
+            raise DeadlineReached("The final checkpoint window has arrived")
+        room = min(SPLIT_EXTENSION_SECONDS - charged_since(compute, timing["start"], remaining),
+                   remaining - CHECKPOINT_GRACE_SECONDS)
+        if room <= 20:
+            raise TrialTimeLimit("The registered pruning tail used its time allowance")
+        return room
+
+    activity = ACTIVE_ARM.set((work / "sustained_activity.json", state["checkpoint"], f"{label}_tail"))
+    try:
+        # A resumed, already committed candidate is returned without running updates again.
+        arm = continue_saved_split(root, state, {**settings, "skip_fixed_mask_collection": True},
+                                   compute, trial, end, net, time_left)
+        if "candidate" not in timing:
+            timing["candidate"] = meter_stamp(compute, compute.checkpoint())
+            record(clock, timing)
+        if not qualify(root, work, state, settings, compute, arm, time_left):
+            raise QualityStop("The registered pruning tail missed its matched holdout")
+        remaining = compute.checkpoint()
+        if charged_since(compute, timing["start"], remaining) > SPLIT_EXTENSION_SECONDS:
+            raise TrialTimeLimit("The registered pruning tail exceeded its time allowance")
+    except (TrialTimeLimit, QualityStop) as error:
+        return None, str(error), charged_since(compute, timing["start"], compute.checkpoint())
+    except (subprocess.CalledProcessError, WorkerStalled) as error:
+        code = "stalled" if isinstance(error, WorkerStalled) else error.returncode
+        if code not in (-15, 143):
+            timing["worker_failures"] = [*timing.get("worker_failures", []), code]
+            record(clock, timing)
+            if len(timing["worker_failures"]) >= 3:
+                return None, f"The registered pruning tail had repeated worker failures: {code}", charged_since(
+                    compute, timing["start"], compute.checkpoint())
+        raise
+    except RuntimeError as error:
+        if "safety stop recorded" not in str(error):
+            raise
+        return None, str(error), charged_since(compute, timing["start"], compute.checkpoint())
+    finally:
+        ACTIVE_ARM.reset(activity)
+
+    seconds = trial["seconds"] + timing["candidate"]["occupied_seconds"] - timing["start"]["occupied_seconds"]
+    candidate = {**arm, "seconds": seconds, "calibration_seconds": calibration, "rate": arm["net"] * 3600 / seconds,
+                 "gradient_cap": settings.get("bounded_grad_clip"), "loaded_calibration": False,
+                 "budget_carry": trial["bounded_cut"].get("budget_carry", False)}
+    return candidate, "matched holdout", charged_since(compute, timing["candidate"], remaining)
+
+
 def extend_post_stop_split(root, work, state, settings, compute, cycle_clock, request, plan):
     path = work / SPLIT_EXTENSION_PLAN
     if not path.is_file():
@@ -10105,6 +10177,9 @@ def run_cycle(root, work, state, settings, compute):
         def registered_arm(recipe, label):
             return measure_sustained(recipe["target"], label, label, label, False, recipe)
 
+        def registered_tail(request, _entry):
+            return recover_registered_tail(root, work, state, settings, compute, methods[0], request)
+
         identity = None
         if registered:
             parent = checkpoint_digest(state["checkpoint"])
@@ -10116,7 +10191,7 @@ def run_cycle(root, work, state, settings, compute):
                         "control": control_schedule(settings, state["step"])[0]}
         chosen, sustained_result = run_window(root, work, state, sustained, settings["prunable_weights"],
                                              time.time(), compute.deadline, registered_arm if registered else measured_arm,
-                                             identity=identity)
+                                             identity=identity, recover=registered_tail if registered else None)
         if compute.remaining_seconds <= 0:
             raise ComputeStop("The calendar deadline arrived before publication")
         dose = {**previous["dose"], "target": chosen["target"]}
