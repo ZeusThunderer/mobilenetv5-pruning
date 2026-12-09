@@ -1,15 +1,13 @@
 """Full-state checkpoints: one file per component, written to a temp dir and renamed atomically.
 
 Data position and augmentation seeds are derived from the run's batch configuration, seed and step.
-torch.save copies CUDA storages to host one at a time. With sufficient host headroom, one completed file
-can flush while the next file is serialized. All files are flushed before publication.
+torch.save copies CUDA storages to host one at a time, so host RAM peak ≈ the largest single component file
+being pickled, not the whole checkpoint.
 """
 import json
 import os
 import shutil
 import time
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -87,39 +85,6 @@ def enough_memory_for_parent_pages() -> bool:
         return False
 
 
-def _flush_component(path, keep_cached):
-    if keep_cached:
-        with path.open("rb") as handle:
-            os.fsync(handle.fileno())
-    else:
-        drop_page_cache(path, sync=True)
-
-
-def _save_components(components, directory, reusable, *, overlap):
-    """Keep at most one preceding writeback outstanding during serialization."""
-    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="checkpoint-flush") if overlap else nullcontext()
-    overlapped = False
-    with executor as pool:
-        pending = None
-        for name, obj in components:
-            path = directory / f"{name}.pt"
-            torch.save(obj.state_dict(), path)
-            if pending is not None:
-                pending.result()
-                pending = None
-                overlapped = True
-            if pool is not None:
-                try:
-                    pending = pool.submit(_flush_component, path, name in reusable)
-                except RuntimeError:
-                    pool = None  # Continue synchronously if the background worker cannot start.
-            if pool is None:
-                _flush_component(path, name in reusable)
-        if pending is not None:
-            pending.result()
-    return overlapped
-
-
 def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, cache_for_next_branch=False) -> Path:
     attenuation = _obj(state, ATTENUATION_COMPONENT)
     reservation = pending_reservation(getattr(_obj(state, "pruner"), "history", ()))
@@ -142,13 +107,17 @@ def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, ca
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir()
     t0 = time.time()
-    cuda = getattr(_obj(state, "device"), "type", None) == "cuda"
-    room = (cache_for_next_branch or cuda) and enough_memory_for_parent_pages()
-    reusable = NEXT_BRANCH_COMPONENTS if cache_for_next_branch and room else ()
-    components = [(name, obj) for name in COMPONENTS if (obj := _obj(state, name)) is not None]
-    if attenuation is not None:
-        components.append((ATTENUATION_COMPONENT, attenuation))
-    overlapped = _save_components(components, tmp, reusable, overlap=cuda and room and len(components) > 1)
+    reusable = NEXT_BRANCH_COMPONENTS if cache_for_next_branch and enough_memory_for_parent_pages() else ()
+    for c in COMPONENTS:
+        obj = _obj(state, c)
+        if obj is not None:
+            file = tmp / f"{c}.pt"
+            torch.save(obj.state_dict(), file)
+            if c in reusable:
+                with file.open("rb") as handle:
+                    os.fsync(handle.fileno())
+            else:
+                drop_page_cache(file, sync=True)
     meta = {"step": state.step, "removed_since_defrost": state.removed_since_defrost, "tag": tag,
             "tracker": getattr(state, "tracker", None), "time": time.strftime("%Y-%m-%d %H:%M:%S")}
     if postmask is not None:
@@ -158,6 +127,9 @@ def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, ca
         if offsets != OFFSETS:
             meta[ATTENUATION_OFFSETS] = list(offsets)
     if attenuation is not None:
+        file = tmp / f"{ATTENUATION_COMPONENT}.pt"
+        torch.save(attenuation.state_dict(), file)
+        drop_page_cache(file, sync=True)
         meta[ATTENUATION_COMPONENT] = attenuation.receipt
     (tmp / "meta.json").write_text(json.dumps(meta, indent=2))
     shutil.rmtree(final, ignore_errors=True)
@@ -165,9 +137,8 @@ def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, ca
     (ck / "latest").write_text(name)
     stage = getattr(getattr(cfg, "train", None), "staged_endpoint", None)
     _rotate(ck, keep_last, retain_step=stage)
-    mode = " [background flush]" if overlapped else ""
     print(f"checkpoint {final} ({sum(f.stat().st_size for f in final.iterdir()) / 2**30:.2f} GiB, "
-          f"{time.time() - t0:.1f} s){mode}", flush=True)
+          f"{time.time() - t0:.1f} s)", flush=True)
     return final
 
 

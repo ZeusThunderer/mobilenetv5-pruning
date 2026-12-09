@@ -571,12 +571,12 @@ seconds. The moving worker removed 42,240 weights at step 1,051,250, returned
 A CPU-only probe wrote 216 MiB in four files on the same Windows volume.
 Across two trials in each order, median time was 2.687 seconds for sequential
 serialization and flushes and 2.229 seconds with the preceding file flushing
-during serialization. The CUDA checkpoint writer now enables this overlap
-with at least 6 GiB of available host memory. It still serializes one tensor
-storage at a time and completes every flush before publishing the directory
-and updating `latest`. The regression verifies that a failed flush leaves the
-previous checkpoint usable and the same step can be saved on retry. Measure
-the change on a full live checkpoint before attributing any campaign savings.
+during serialization. The C393 GPU run then saved two 4.96 GiB reserve
+checkpoints with background flushes. They took 59.7 and 51.7 seconds, against
+56.2 and 54.6 seconds with sequential flushes at the same steps in the
+incumbent. The two means were 55.7 and 55.4 seconds. The production writer
+uses the simpler sequential path again. A failed component flush leaves the
+previous checkpoint usable and a retry can save the same step.
 
 The unattended worker observer now retries a transient Windows mount read or
 activity-file rename returning `ENODATA` on its next sample. Injected failures
@@ -594,6 +594,16 @@ both 4.96 GiB and took 56.2 and 54.6 seconds with the sequential writer. The
 controller started the 52,800 reserve from the same C392 checkpoint and the
 already written pack. It removed 52,800, returned 15,840 and logged its next
 optimizer update at step 1,051,300. C392 remained the accepted model.
+
+The reserve's first observation in the final possible window reached 83.43%
+at +3,500. The controller saved that checkpoint and exited with its recorded
+quality stop. The short fixed-mask diagnostic uses the smaller C393 arm,
+whose five averaged pairs passed the relative checks. That arm ended 0.08
+percentage points below the absolute floor. Both its checkpoint and the
+no-cut reference contain the model at an averaging boundary with the same
+optimizer schedule. The diagnostic reuses those endpoints and tries 1,250
+more candidate updates at most. It measures the matched no-cut tail only
+after a three-point absolute pass.
 
 Both C393 arms loaded the identical parent. The first restore took 16.94
 seconds with warmed pages and the reserve took 50.30 seconds. After the
