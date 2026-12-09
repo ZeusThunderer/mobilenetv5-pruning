@@ -7105,7 +7105,7 @@ def test_late_averaged_reference_can_age_out_its_first_candidate_window(policy):
 
 
 @pytest.mark.parametrize("interruption", ["checkpoint", "control_receipt"])
-@pytest.mark.parametrize("mode", ["full", "staged", "tail_safety"])
+@pytest.mark.parametrize("mode", ["full", "staged", "adaptive", "tail_safety"])
 def test_completed_average_control_is_used_after_two_restarts(policy, tmp_path, monkeypatch, interruption, mode):
     from sparsify.train.config import load, to_dict
 
@@ -7127,7 +7127,9 @@ def test_completed_average_control_is_used_after_two_restarts(policy, tmp_path, 
                 "bounded_train_img_size": 224, "bounded_label_smoothing": 0., "bounded_drop_rate": .2}
     boundary, first, end = policy.averaged_reference_bounds(state, 15, "late")
     staged = mode != "full"
-    coverage = end - 500 if staged else end
+    coverage = end - (1000 if mode == "adaptive" else 500) if staged else end
+    if mode == "adaptive":
+        consecutive_routine_history(policy, root, state)
     compute = SimpleNamespace(deadline=10000., occupied_seconds=200., checkpoint=lambda: 8000.)
     launches = []
     verified_steps = []
@@ -7211,9 +7213,60 @@ def test_completed_average_control_is_used_after_two_restarts(policy, tmp_path, 
             rows, seconds = policy.extend_registered_reference(root, work, state, result, compute, owner)
             assert seconds == expected_seconds
             assert rows == result["paired_holdout"] + [
-                {"step": step, "loss": .626, "top1": .836} for step in (coverage + 250, end)]
+                {"step": step, "loss": .626, "top1": .836} for step in range(coverage + 250, end + 1, 250)]
         assert len(launches) == 2 and launches[0].parents[1] == launches[1].parents[1]
         assert launches[0].is_dir() and launches[1].is_dir()
+
+
+def consecutive_routine_history(policy, root, state, *, offsets=(3000, 3000, 3000, 3000), latest_review=True):
+    span = len(offsets)
+    latest = state["cycle"]
+    starts = [state["step"] - sum(offsets)]
+    for offset in offsets:
+        starts.append(starts[-1] + offset)
+    rows = []
+    for i, step in enumerate(starts):
+        cycle = latest - span + i
+        sustained = {"registration_sha256": "proof", "winner_recipe": {"target": 42240},
+                     "phase": "pilot", "paired": True, "comparison_qualified": True,
+                     "comparison_completed": False, "qualification": "incumbent_passed",
+                     "calendar_anchor": latest - span, "last_window_cycle": latest if latest_review else None}
+        if i:
+            sustained["averaging"] = {"timing": "late", "start": starts[i-1] + 2250, "end": starts[i-1] + 4000, "interval": 250}
+        path = root / f"cycle_{cycle:03d}"
+        path.mkdir(exist_ok=True)
+        row = {"checkpoint": f"checkpoint_{cycle}" if cycle < latest else state["checkpoint"],
+               "step": step, "cycle": cycle, "cycle_compute_seconds": 3600,
+               "accepted_at": cycle * 3600, "net_removed": 443520, "live_weights": 295889472 - cycle * 443520,
+               "previous_checkpoint": f"checkpoint_{cycle-1}",
+               "deadline_policy": {"active": "curvature", "cut_cadence": 15, "defrost_ratio": .3,
+                                   "dose": {"target": 42240}, "recovery_profile": "early", "sustained": sustained}}
+        rows.append(row)
+        policy.record(path / "accepted.json", row)
+    state.update(rows[-1])
+    return rows
+
+
+@pytest.mark.parametrize(("offsets", "latest_review", "change", "stage"), [
+    ((3000, 3000, 3000, 3000), True, None, 3000),
+    ((3000, 3250, 3000, 3000), True, None, 3250),
+    ((3500, 3000, 3000, 3000), True, None, None),
+    ((3000, 3000, 3000, 3000), False, None, None),
+    ((3000, 3000, 3000, 3000), True, "reserve", None),
+    ((3000, 3000, 3000, 3000), True, "ratio", None),
+    ((3000, 3000, 3000, 3000), True, "gap", None),
+])
+def test_early_reference_stage_requires_a_complete_same_recipe_routine_window(policy, tmp_path, offsets, latest_review, change, stage):
+    choice = importlib.import_module("pruning_sustained").routine_reference_stage_updates
+    state = {"cycle": 392, "step": 1051250, "checkpoint": "current"}
+    rows = consecutive_routine_history(policy, tmp_path, state, offsets=offsets, latest_review=latest_review)
+    if change == "reserve":
+        rows[1]["deadline_policy"]["sustained"]["qualification"] = "reserve_passed"
+    elif change == "ratio":
+        rows[1]["deadline_policy"]["defrost_ratio"] = .25
+    elif change == "gap":
+        rows.pop(1)
+    assert choice(rows, state, average_from=2250, first=3000, end=4000) == stage
 
 
 def test_sixteen_cut_low_dropout_can_qualify_fewer_returns_at_the_same_dose(policy, tmp_path, monkeypatch):

@@ -79,6 +79,7 @@ from sparsify.train.recovery import (
     averaged_top1_in_grace_band,
     late_feature_window_one_check_away,
     recovery_window_passes,
+    valid_reference_stage,
 )
 
 METHODS = ("direct", "compensated")
@@ -2482,6 +2483,17 @@ def registered_average_control(root, work, state, settings, compute, cadence, *,
         end = covered
     elif stage_reference and timing == "late" and end == first + 4 * every:
         stage = end - 2 * every
+        if "deadline_policy" in state:
+            from pruning_sustained import WINDOW, routine_reference_stage_updates
+
+            try:
+                history = recent(root, state["cycle"], WINDOW + 1)
+                preferred = routine_reference_stage_updates(history, state, average_from=boundary - start,
+                                                            first=first - start, end=end - start)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                preferred = None  # An unreadable past receipt cannot justify shorter coverage.
+            if preferred is not None:
+                stage = start + preferred
     offset = boundary - start
     recipe = {**settings, "recovery_weight_average_every": every, "match_full_weight_averaging": True,
               "moving_recovery_average_offset": offset, "recovery_ceiling_updates": end - start,
@@ -2492,7 +2504,7 @@ def registered_average_control(root, work, state, settings, compute, cadence, *,
     identity = {"source": state["checkpoint"], "start": start, "average_from": boundary, "end": end,
                 "deadline": compute.deadline, "interval": every}
     if stage is not None:
-        if timing != "late" or type(stage) is not int or not first + 2 * every <= stage == end - 2 * every:
+        if timing != "late" or not valid_reference_stage(stage, end) or stage < first:
             raise ValueError("The saved averaged reference has a different staged endpoint")
         identity["staged_endpoint"] = stage
         recipe["registered_recovery_stage"] = stage
@@ -2565,7 +2577,7 @@ def reference_holdouts(run, steps):
 
 
 def extend_registered_reference(root, work, state, settings, compute, owner):
-    """Append the two remaining observations once, resuming the same fixed-mask trainer."""
+    """Append the remaining observations once, resuming the same fixed-mask trainer."""
     start, every = state["step"], RECOVERY_INTERVAL
     stage = settings["registered_recovery_stage"]
     boundary = start + settings["moving_recovery_average_offset"]
@@ -2577,7 +2589,7 @@ def extend_registered_reference(root, work, state, settings, compute, owner):
     prefix_receipt = read(work / "sustained_average_precontrol_result.json")
     identity = {"source": state["checkpoint"], "start": start, "average_from": boundary, "end": end,
                 "deadline": compute.deadline, "interval": every, "staged_endpoint": stage}
-    if (stage != end - 2 * every or any(prefix_receipt.get(key) != value for key, value in identity.items())
+    if (not valid_reference_stage(stage, end) or any(prefix_receipt.get(key) != value for key, value in identity.items())
             or verified_control_end(prefix_receipt["controls"], state, schedule) != stage):
         raise ValueError("The reference tail differs from the original staged control")
     prefix = Path(prefix_receipt["controls"][0]["checkpoint"])
@@ -2626,7 +2638,8 @@ def extend_registered_reference(root, work, state, settings, compute, owner):
     original_rows = settings["paired_holdout"]
     steps = range(original_rows[0]["step"], end + 1, every)
     rows = reference_holdouts(control.parents[1], steps)
-    if rows[:-2] != original_rows or not observed_full_recovery(control.parents[1], boundary, steps):
+    if ([row for row in rows if row["step"] <= stage] != original_rows
+            or not observed_full_recovery(control.parents[1], boundary, steps)):
         raise ValueError("The reference tail changed the original paired holdouts")
     endpoints = read(shared)
     expected = {"source": state["checkpoint"], "averaging_start": boundary, **schedule}

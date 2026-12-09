@@ -51,6 +51,7 @@ from sparsify.train.recovery import (
     RecoveryGate,
     paired_recovery_extension,
     require_paired_coverage,
+    valid_reference_stage,
 )
 from sparsify.train.state import aug_cfg, build_state
 
@@ -352,7 +353,8 @@ def main() -> None:
         start = json.loads((init / "meta.json").read_text())["step"]
         end = start + cfg.train.steps
         limit = staged_endpoint if a.stop_at_stage else end
-        if (not cfg.train.save_final or not start < staged_endpoint == end - 2 * every or (staged_endpoint - start) % every
+        if (not cfg.train.save_final or not valid_reference_stage(staged_endpoint, end)
+                or not start < staged_endpoint or (staged_endpoint - start) % every
                 or (cfg.train.eval_every, getattr(cfg.train, "recovery_weight_average_every", None)) != (every, every)
                 or (recovery is None and not getattr(cfg.train, "eval_relative", False)) or recovery_prefix is not None
                 or cfg.train.keep_last < 2):
@@ -461,7 +463,9 @@ def main() -> None:
         if previous_train.get("staged_endpoint") != staged_endpoint:
             raise ValueError("Training stage changed on resume")
         if previous_train.get("recovery") != to_dict(recovery) and not (
-            not a.stop_at_stage and paired_recovery_extension(previous_train.get("recovery"), to_dict(recovery), staged_endpoint)
+            staged_endpoint is not None and not a.stop_at_stage and paired_recovery_extension(
+                previous_train.get("recovery"), to_dict(recovery), staged_endpoint, start + cfg.train.steps,
+            )
         ):
             raise ValueError("Holdout recovery gate changed on resume")
         if previous_config["train"].get("recovery_prefix") != to_dict(recovery_prefix):

@@ -499,18 +499,33 @@ A newly registered late-averaging comparison with a +4,000 ceiling can save
 its matched reference at +3,500. A candidate still eligible after +3,500
 triggers one continuation of the same reference for both arms. The trainer
 resumes the candidate from its committed checkpoint with the same schedule,
-optimizer, mask and data position. Its paired table can append only the two
-new holdouts. If the continuation crosses a safety limit, earlier committed
-reference rows remain available to candidates that already passed. The journal
-charges the reference continuation once across the comparison. Previously
-registered cycles keep their original coverage.
+optimizer, mask and data position. Its paired table can append only the
+scheduled holdouts through the original ceiling. If the continuation crosses
+a safety limit, earlier committed reference rows remain available to candidates
+that already passed. The journal charges the reference continuation once across
+the comparison. Previously registered cycles keep their original coverage.
 
 Replaying the complete C390 and C391 arm traces reproduced every decision
 through +3,500. Their unused reference tails took 216.2 and 216.4 seconds.
 The CPU training test reproduced identical model weights, AdamW state, LR
 schedule and holdout measurements across the split. Compare occupied time on
 the RTX 5070 Ti across completed cycles, including any extra checkpoint,
-load and compile time when an arm uses the last two holdouts.
+load and compile time when an arm uses the remaining holdouts.
+
+A replay enumerated every pass or fail combination for each unobserved paired
+row at each decision in C388–C392. C390 needed its reference only through
++3,000 and C391 through +3,250. That would have avoided a further 216.1 and
+108.1 seconds compared with stopping at +3,500. An observation-by-observation
+schedule would have needed three reference launches in C389 and two in C392.
+
+For new routine cycles, the controller can use +3,000 or +3,250 when four
+consecutive comparable incumbent acceptances ended by that step. It takes the
+latest of the four observed endpoints. A pending calendar review, a changed
+dose or recovery recipe, a reserve, missing coverage or a later endpoint puts
+the initial reference at +3,500. Training can still continue to +4,000 with
+one shared extension. At C392's incumbent yield, removing 432 seconds from
+the measured comparable cost would allow about 484,000 removals per hour.
+That projection assumes an early pass and excludes the second comparison arm.
 
 C392 qualified both doses. The 42,240 and 47,520 arms measured 428,021 and
 449,197 net removals per hour when each included the shared control and its

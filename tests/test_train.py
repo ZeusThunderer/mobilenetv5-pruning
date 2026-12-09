@@ -392,7 +392,8 @@ def test_fixed_mask_weight_average_resumes_mid_interval(packed, tmp_path):
     assert resumed.recovery_average.state_dict()["anchors"] is None
 
 
-def test_staged_control_resumes_with_the_same_weights_optimizer_and_holdouts(packed, tmp_path, monkeypatch):
+@pytest.mark.parametrize("tail_updates", [500, 1000])
+def test_staged_control_resumes_with_the_same_weights_optimizer_and_holdouts(packed, tmp_path, monkeypatch, tail_updates):
     subprocess.run([sys.executable, str(ROOT / "scripts/predecode.py"), "--root", str(packed),
                     "--split", "holdout", "--size", "32", "--workers", "0"], check=True, capture_output=True)
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
@@ -400,9 +401,10 @@ def test_staged_control_resumes_with_the_same_weights_optimizer_and_holdouts(pac
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(entry, "build_state", lambda cfg: build_state(cfg, model=TinyNet(), num_classes=2))
     cfg = ROOT / "configs/base.yaml"
-    start, stage, end = 13, 263, 763
+    start, stage = 13, 263
+    end = stage + tail_updates
     options = [*OVERRIDES, f"data.root={packed}", "data.eval_splits=[holdout]", "collector.enabled=false",
-               "prune.enabled=false", "defrost.enabled=false", "train.steps=750", "train.keep_last=2",
+               "prune.enabled=false", "defrost.enabled=false", f"train.steps={end - start}", "train.keep_last=2",
                "train.eval_every=250", "train.eval_relative=true", "train.recovery_weight_average_every=250",
                f"train.fixed_recovery_average_start={start}", "train.log_every=250"]
     parent = build_state(load(cfg, options), model=TinyNet(), num_classes=2)
@@ -419,7 +421,7 @@ def test_staged_control_resumes_with_the_same_weights_optimizer_and_holdouts(pac
     stage_options = [f"train.staged_endpoint={stage}"]
     staged_run = run("staged", ["--stop-at-stage"], stage_options)
     assert checkpoint.resolve(staged_run, "latest").name == f"step_{stage:08d}"
-    assert json.loads((staged_run / "config.json").read_text())["train"]["steps"] == 750
+    assert json.loads((staged_run / "config.json").read_text())["train"]["steps"] == end - start
     run("staged", ["--resume", "latest"], stage_options)
     assert checkpoint.exists(staged_run, stage) is not None
     assert checkpoint.resolve(staged_run, "latest").name == f"step_{end:08d}"
@@ -437,7 +439,7 @@ def test_staged_control_resumes_with_the_same_weights_optimizer_and_holdouts(pac
         metrics = map(json.loads, (run_dir / "metrics.jsonl").read_text().splitlines())
         return [(row["step"], row["loss"], row["top1"]) for row in metrics if row["kind"] == "holdout"]
 
-    assert [row[0] for row in holdouts(staged_run)] == [263, 513, 763]
+    assert [row[0] for row in holdouts(staged_run)] == list(range(stage, end + 1, 250))
     assert holdouts(staged_run) == holdouts(whole_run)
     # A resumed reference can take more than one checkpoint before the tail completes.
     resumed.cfg.train.staged_endpoint = stage

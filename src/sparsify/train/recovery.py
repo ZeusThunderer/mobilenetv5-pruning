@@ -20,16 +20,22 @@ def paired_holdout_passes(candidate, reference):
     return candidate["loss"] <= reference["loss"] + .005 and candidate["top1"] >= reference["top1"] - .005
 
 
-def paired_recovery_extension(previous, current, stage):
-    """Permit only the two previously unobserved, scheduled rows after a committed stage."""
-    if type(stage) is not int or not isinstance(previous, dict) or not isinstance(current, dict):
+def valid_reference_stage(stage, end):
+    every = RECOVERY_INTERVAL
+    return type(stage) is int and type(end) is int and end - stage in (2 * every, 3 * every, 4 * every)
+
+
+def paired_recovery_extension(previous, current, stage, end):
+    """Permit only the scheduled rows from a committed stage to the original ceiling."""
+    if not valid_reference_stage(stage, end) or not isinstance(previous, dict) or not isinstance(current, dict):
         return False
     key = "paired_holdout"
     old, new = previous.get(key), current.get(key)
+    steps = range(stage, end + 1, RECOVERY_INTERVAL)
     return (isinstance(old, list) and bool(old) and isinstance(new, list)
-            and len(new) == len(old) + 2 and new[:-2] == old
+            and len(new) == len(old) + len(steps) - 1 and new[:len(old)] == old
             and all(isinstance(row, dict) and row.get("step") == step
-                    for row, step in zip(new[-3:], range(stage, stage + 3 * RECOVERY_INTERVAL, RECOVERY_INTERVAL), strict=True))
+                    for row, step in zip(new[len(old)-1:], steps, strict=True))
             and {k: v for k, v in previous.items() if k != key} == {k: v for k, v in current.items() if k != key})
 
 

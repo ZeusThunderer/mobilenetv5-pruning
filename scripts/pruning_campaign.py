@@ -33,6 +33,7 @@ from sparsify.train.recovery import (
     RecoveryGate,
     paired_recovery_extension,
     require_paired_coverage,
+    valid_reference_stage,
 )
 
 RUNS = Path("runs")
@@ -326,7 +327,7 @@ def ensure_selection(
     return selection
 
 
-def validate_training_inputs(run: Path, inputs: dict, *, extend_stage: bool = False) -> None:
+def validate_training_inputs(run: Path, inputs: dict, *, staged_end: int | None = None) -> None:
     path = run / "config.json"
     staged = path.with_suffix(".tmp")
     if not path.exists() and staged.is_file() and not staged.is_symlink() and set(run.iterdir()) == {staged}:
@@ -348,8 +349,8 @@ def validate_training_inputs(run: Path, inputs: dict, *, extend_stage: bool = Fa
             actual, expected = Path(actual).resolve(), Path(expected).resolve()
         if actual != expected:
             stage = inputs.get("train.staged_endpoint")
-            if (extend_stage and key == "train.recovery" and stage == config["train"].get("staged_endpoint")
-                    and paired_recovery_extension(actual, expected, stage)):
+            if (staged_end is not None and key == "train.recovery" and stage == config["train"].get("staged_endpoint")
+                    and paired_recovery_extension(actual, expected, stage, staged_end)):
                 continue
             raise TrainingInputsError(f"Training inputs differ for {key} at {path}")
 
@@ -705,14 +706,14 @@ def ensure_training(
         raise ValueError("Training endpoint must match recovery ceiling")
     if stop_at_stage or staged_endpoint is not None:
         every = RECOVERY_INTERVAL
-        if (type(staged_endpoint) is not int or type(stop_at_stage) is not bool
-                or not anchor < staged_endpoint == end - 2 * every or (staged_endpoint - anchor) % every
+        if (not valid_reference_stage(staged_endpoint, end) or type(stop_at_stage) is not bool
+                or not anchor < staged_endpoint or (staged_endpoint - anchor) % every
                 or recovery_weight_average_every != every or recovery_prefix is not None
                 or (recovery is None and not eval_relative)
                 or (recovery is None and (fixed_recovery_average_start is None or not skip_fixed_mask_collection))
                 or (recovery is not None and (bounded_cut is None or recovery.paired_holdout is None
                                              or recovery.min_steps > staged_endpoint - anchor))):
-            raise ValueError("Staged training requires the original averaged schedule and a two-holdout tail")
+            raise ValueError("Staged training requires the original averaged schedule and a bounded holdout tail")
         options.update({"train.staged_endpoint": staged_endpoint, "train.keep_last": 2})
     launch_end = staged_endpoint if stop_at_stage else end
     require_paired_coverage(recovery, anchor, launch_end)
@@ -1114,7 +1115,7 @@ def ensure_training(
                 "optim.clip_grad_before_collect": False,
                 **options,
             },
-            **({"extend_stage": True} if staged_endpoint is not None and not stop_at_stage else {}),
+            **({"staged_end": end} if staged_endpoint is not None and not stop_at_stage else {}),
         )
     kwargs = {"recovery_start": anchor} if recovery_prefix is not None else {}
     if stop_at_stage:

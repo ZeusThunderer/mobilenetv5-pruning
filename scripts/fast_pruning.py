@@ -51,6 +51,7 @@ from sparsify.train.recovery import (
     RECOVERY_LOOKAHEAD,
     RecoveryGate,
     recovery_window_passes,
+    require_paired_coverage,
 )
 
 MAX_BUDGET = 0.1
@@ -770,7 +771,7 @@ def recover_in_process(
             if original is None or original[-1]["step"] != stage:
                 raise ValueError("Staged training lacks the registered paired holdout prefix")
             # The config is atomically updated before the tail worker loads the saved stage.
-            # After an interruption revalidate its two new rows against the shared reference.
+            # After an interruption revalidate the appended rows against the shared reference.
             resuming_tail = len((saved_gate or {}).get("paired_holdout") or ()) > len(original)
             if not resuming_tail:
                 checkpoint = train_phase(staged_endpoint=stage, stop_at_stage=True)
@@ -779,10 +780,11 @@ def recover_in_process(
                     resuming_tail = RECOVERY_DECISION not in tracker
             if resuming_tail:
                 paired = extend_reference()
-                if len(paired) != len(original) + 2 or paired[:-2] != original:
+                if paired[:len(original)] != original:
                     raise ValueError("Reference continuation changed the candidate's original paired holdouts")
-                checkpoint = train_phase(staged_endpoint=stage, stop_at_stage=False,
-                                         gate=replace(gate, paired_holdout=paired))
+                continued = replace(gate, paired_holdout=paired)
+                require_paired_coverage(continued, anchor, anchor + ceiling)
+                checkpoint = train_phase(staged_endpoint=stage, stop_at_stage=False, gate=continued)
     except RuntimeError as exc:
         if "safety stop recorded" not in str(exc):
             raise

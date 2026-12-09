@@ -275,10 +275,11 @@ def test_acceptance_checks_physical_dose_with_trainable_zeros(policy, tmp_path, 
 
 
 @pytest.mark.parametrize("tail", [False, True])
-def test_staged_acceptance_rechecks_the_exact_committed_reference(policy, tmp_path, monkeypatch, tail):
+@pytest.mark.parametrize("stage", [173000, 173500])
+def test_staged_acceptance_rechecks_the_exact_committed_reference(policy, tmp_path, monkeypatch, tail, stage):
     deadline = importlib.import_module("pruning_deadline")
-    start, boundary, stage, end = 170000, 172250, 173500, 174000
-    step = end if tail else stage - 500
+    start, boundary, end = 170000, 172250, 174000
+    step = end if tail else boundary + 750
     coverage = end if tail else stage
     parent, control, candidate = [tmp_path / label / "ckpt" / f"step_{at:08d}" for label, at in
                                   (("parent", start), ("control", coverage), ("candidate", step))]

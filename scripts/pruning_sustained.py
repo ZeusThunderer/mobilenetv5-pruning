@@ -9,6 +9,7 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from itertools import pairwise
 from pathlib import Path
 from threading import Event
 
@@ -16,7 +17,11 @@ from fast_pruning import ComputeStop, QualityStop, record, terminal_recovery
 from pruning_pilot import complete_checkpoint, holdout, saved_training_files
 
 from sparsify.oscache import drop_page_cache
-from sparsify.train.recovery import RAW_LOSS_LIMIT, RECOVERY_INTERVAL
+from sparsify.train.recovery import (
+    RAW_LOSS_LIMIT,
+    RECOVERY_INTERVAL,
+    valid_reference_stage,
+)
 
 WINDOW = 4
 REGISTRATION_VERSION = 2
@@ -281,7 +286,7 @@ def registered_pair_receipt(work, state, plan, arm):
     schedule = plan["identity"]["control"].get("control_schedule")
     if average := plan["identity"].get("averaging"):
         stage, end = average.get("staged_endpoint"), average["end"]
-        if stage is not None and (type(stage) is not int or stage != end - 2 * average["interval"]):
+        if stage is not None and (average["interval"] != RECOVERY_INTERVAL or not valid_reference_stage(stage, end)):
             raise ValueError("The averaged plan has a different staged reference ceiling")
         coverage = stage if stage is not None and arm["step"] <= stage else end
         if (pair["averaging_start"] != average["start"] or pair["control_prefix"] != state["checkpoint"]
@@ -617,6 +622,42 @@ def registered_calendar_state(root, state, first, registration, pilot_anchor):
         ):
             return cycle, last_window
     return pilot_anchor, last_window
+
+
+def routine_reference_stage_updates(rows, state, *, average_from, first, end):
+    """Use the slowest accepted endpoint in the latest comparable routine window."""
+    if len(rows) != WINDOW + 1 or (rows[-1]["cycle"], rows[-1]["checkpoint"]) != (state["cycle"], state["checkpoint"]):
+        return None
+    active = state.get("deadline_policy", {})
+    policy = active.get("sustained", {})
+    calendar, reviewed = policy.get("calendar_anchor"), policy.get("last_window_cycle")
+    if (type(calendar) is not int or (policy.get("phase") != "production_below_target"
+            and state["cycle"] - calendar >= WINDOW and (reviewed is None or state["cycle"] - reviewed >= WINDOW))):
+        return None  # The coming cycle may need a distinct challenger.
+    keys = ("active", "dose", "cut_cadence", "defrost_ratio", "recovery_profile", "gradient_cap",
+            "bounded_train_img_size", "bounded_drop_rate", "bounded_label_smoothing", "recovery_smoothing_switch",
+            "recovery_full_resolution_offset", "recovery_weight_average_every")
+    offsets = []
+    for parent, endpoint in pairwise(rows):
+        details = endpoint.get("deadline_policy", {})
+        registered = details.get("sustained", {})
+        reference = registered.get("averaging", {})
+        offset = endpoint["step"] - parent["step"]
+        if (endpoint["cycle"] != parent["cycle"] + 1 or endpoint.get("previous_checkpoint") != parent["checkpoint"]
+                or endpoint.get("net_removed", 0) <= 0 or parent["accepted_at"] >= endpoint["accepted_at"]
+                or any(details.get(key) != active.get(key) for key in keys)
+                or not policy.get("registration_sha256") or not policy.get("winner_recipe")
+                or any(registered.get(key) != policy[key] for key in ("registration_sha256", "winner_recipe"))
+                or registered.get("paired") is not True or registered.get("comparison_qualified") is not True
+                or registered.get("comparison_completed") is not False or registered.get("qualification") != "incumbent_passed"
+                or reference.get("timing") != "late" or reference.get("interval") != RECOVERY_INTERVAL
+                or reference.get("start") != parent["step"] + average_from
+                or reference.get("end") != parent["step"] + end
+                or offset < first or offset % RECOVERY_INTERVAL):
+            return None
+        offsets.append(offset)
+    stage = max(offsets)
+    return stage if valid_reference_stage(stage, end) and end - stage > 2 * RECOVERY_INTERVAL else None
 
 
 def registered_plan(root, state, option, total, now, deadline):
