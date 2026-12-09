@@ -208,6 +208,16 @@ when committing the campaign cursor at 11:03. Cycle 387 accumulated
 The longer calendar interval includes the historical hold. At acceptance
 the required rate to reach 20× was 478,329 removals per hour. C387 is the
 anchor for measuring the four complete cycles after the recovery change.
+
+C388 started automatically from the accepted C387 checkpoint at step 1,035,500.
+Its no-cut reference applied late averaging from step 1,037,750 and reached
+1,039,000 in 1,714 occupied seconds. The trainer calibrated on the new parent,
+removed 66,000 weights at step 1,035,500, returned 19,800 at 1,035,533 and
+removed the next 66,000 at 1,035,564. The C388 physical cuts are provisional
+until the complete paired recovery window qualifies. The C387 rehearsal build
+verified the six-page report, nine-slide PDF and editable deck. The interim
+desktop ZIP contains those documents, the figures, source data and the draft
+message. The timed cutoff job prepares the separately named final archive.
 For newly opened registered arms, the trainer receives the same 98% floor used
 at acceptance. Its existing mask-count guard stops an arm once the remaining
 scheduled cuts cannot meet that floor. A resumed arm keeps its frozen inputs.
