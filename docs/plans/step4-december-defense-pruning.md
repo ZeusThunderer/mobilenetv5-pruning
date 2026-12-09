@@ -218,6 +218,16 @@ until the complete paired recovery window qualifies. The C387 rehearsal build
 verified the six-page report, nine-slide PDF and editable deck. The interim
 desktop ZIP contains those documents, the figures, source data and the draft
 message. The timed cutoff job prepares the separately named final archive.
+
+C388's incumbent completed the full dose. Its averaged checks at steps
+1,038,250 and 1,038,500 reached 83.77% and 83.67% top-1 with CE gaps of
++0.0049993 and +0.006154. The latter was in every remaining window through
+step 1,039,000, so the trainer saved the endpoint and the controller moved
+to the single registered reserve. New late-averaging plans can train to
+4,000 updates with a matching reference and a saved checkpoint before the
+first eligible window. A near miss in the first eligible window can age out
+inside the original candidate. A frozen comparison retains its original
+ceiling and paths on restart.
 For newly opened registered arms, the trainer receives the same 98% floor used
 at acceptance. Its existing mask-count guard stops an arm once the remaining
 scheduled cuts cannot meet that floor. A resumed arm keeps its frozen inputs.

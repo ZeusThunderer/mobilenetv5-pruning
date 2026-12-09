@@ -71,6 +71,7 @@ from sparsify.pruning.curvature_selection import (
 from sparsify.pruning.reconstruction import BLOCK_METHODS
 from sparsify.train.recovery import (
     RECOVERY_DECISION,
+    RECOVERY_GRACE_LIMIT,
     RECOVERY_INTERVAL,
     RECOVERY_LOOKAHEAD,
     averaged_top1_in_grace_band,
@@ -2408,7 +2409,7 @@ def train_full_weight_control(root, work, state, settings, compute, boundary, en
     return control, prefix
 
 
-def registered_average_control(root, work, state, settings, compute, cadence, *, timing=None):
+def averaged_reference_bounds(state, cadence, timing):
     interval, return_offset, _ = BOUNDED_SCHEDULE[cadence]
     every = RECOVERY_INTERVAL
     start = state["step"]
@@ -2417,16 +2418,33 @@ def registered_average_control(root, work, state, settings, compute, cadence, *,
         offset = max(offset, 2250)
     boundary = start + offset
     first = start + max(bounded_recovery_minimum(cadence), offset + 3 * every)
-    end = first + 2 * every
+    # A marginal first three-point window can age out in the same trained mask.
+    end = (min(first + 4 * every, start + 2000 + RECOVERY_GRACE_LIMIT + every)
+           if timing == "late" else first + 2 * every)
+    return boundary, first, end
+
+
+def registered_average_control(root, work, state, settings, compute, cadence, *, timing=None):
+    start, every = state["step"], RECOVERY_INTERVAL
+    boundary, first, end = averaged_reference_bounds(state, cadence, timing)
+    receipt = work / "sustained_average_precontrol_result.json"
+    clock = work / "sustained_average_precontrol_clock.json"
+    saved_inputs = receipt if receipt.is_file() else clock
+    if saved_inputs.is_file():
+        covered = read(saved_inputs)["end"]
+        if not first + 2 * every <= covered <= end:
+            raise ValueError("The saved averaged reference has a different recovery ceiling")
+        end = covered
+    offset = boundary - start
     recipe = {**settings, "recovery_weight_average_every": every, "match_full_weight_averaging": True,
               "moving_recovery_average_offset": offset, "recovery_ceiling_updates": end - start,
               "stop_infeasible_recovery": True}
+    if timing == "late" and end > first + 2 * every:
+        recipe["registered_recovery_checkpoint"] = first - start - every
     schedule, suffix = control_schedule(recipe, start)
     identity = {"source": state["checkpoint"], "start": start, "average_from": boundary, "end": end,
                 "deadline": compute.deadline, "interval": every}
-    receipt = work / "sustained_average_precontrol_result.json"
     if not receipt.is_file():
-        clock = work / "sustained_average_precontrol_clock.json"
         if not clock.is_file():
             record(clock, {**identity, "clock": meter_stamp(compute, compute.checkpoint())})
         measured = read(clock)

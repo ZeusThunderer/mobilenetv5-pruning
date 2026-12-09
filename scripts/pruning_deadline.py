@@ -458,6 +458,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
             identity[key] = settings[key]
     if "recovery_ceiling_updates" in settings:
         identity["recovery_ceiling_updates"] = settings["recovery_ceiling_updates"]
+    if "registered_recovery_checkpoint" in settings:
+        identity["registered_recovery_checkpoint"] = settings["registered_recovery_checkpoint"]
     if "paired_holdout" in settings:
         identity["paired_holdout"] = settings["paired_holdout"]
     if "moving_recovery_average_offset" in settings:
@@ -502,6 +504,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
     launch = {"before_launch": lambda: check_launch(root, compute, 0)}
     if timeout is not None:
         launch["timeout"] = timeout
+    if "registered_recovery_checkpoint" in settings:
+        launch["checkpoint_offset"] = settings["registered_recovery_checkpoint"]
     chosen, step, run, reason = recover_in_process(name, root, parent, anchor, recipe, four, horizon, **launch)
     elapsed = charged_since(compute, read(clock), compute.checkpoint())
     net = state["live_weights"] - round(settings["prunable_weights"] / compression(run, step)) if chosen else 0

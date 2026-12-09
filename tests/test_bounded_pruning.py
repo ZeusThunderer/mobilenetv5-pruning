@@ -6968,6 +6968,12 @@ def test_averaged_acceptance_calibrates_with_the_verified_moving_score_floor(pol
         policy.cutting_settings_from_fixed_recovery(state, settings)
 
 
+def test_late_averaged_reference_can_age_out_its_first_candidate_window(policy):
+    state = {"step": 1035500}
+    assert policy.averaged_reference_bounds(state, 15, "late") == (1037750, 1038500, 1039500)
+    assert policy.averaged_reference_bounds(state, 15, None) == (1036500, 1037250, 1037750)
+
+
 def test_sixteen_cut_low_dropout_can_qualify_fewer_returns_at_the_same_dose(policy, tmp_path, monkeypatch):
     dose = {"target": 131000, "budget": .0084835303347286, "risk_cap": .0000256}
     recipe = {"bounded": True, "active": "curvature", "dose": dose, "comparison_complete": False,
