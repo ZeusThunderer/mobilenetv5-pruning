@@ -135,7 +135,8 @@ def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, ca
     shutil.rmtree(final, ignore_errors=True)
     tmp.rename(final)
     (ck / "latest").write_text(name)
-    _rotate(ck, keep_last)
+    stage = getattr(getattr(cfg, "train", None), "staged_endpoint", None)
+    _rotate(ck, keep_last, retain_step=stage)
     print(f"checkpoint {final} ({sum(f.stat().st_size for f in final.iterdir()) / 2**30:.2f} GiB, "
           f"{time.time() - t0:.1f} s)", flush=True)
     return final
@@ -167,10 +168,12 @@ def exists(run_dir: Path, step: int) -> Path | None:
     return p if p.exists() else None
 
 
-def _rotate(ck: Path, keep_last: int) -> None:
+def _rotate(ck: Path, keep_last: int, *, retain_step: int | None = None) -> None:
     plain = sorted(p for p in ck.glob("step_*") if p.is_dir() and p.name.count("_") == 1)
+    retained = f"step_{retain_step:08d}" if retain_step is not None else None
     for p in plain[:-keep_last] if keep_last > 0 else []:
-        shutil.rmtree(p)
+        if p.name != retained:
+            shutil.rmtree(p)
 
 
 def resolve(run_dir: Path, which: str = "latest") -> Path:

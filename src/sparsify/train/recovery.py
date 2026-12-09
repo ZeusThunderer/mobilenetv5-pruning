@@ -20,6 +20,27 @@ def paired_holdout_passes(candidate, reference):
     return candidate["loss"] <= reference["loss"] + .005 and candidate["top1"] >= reference["top1"] - .005
 
 
+def paired_recovery_extension(previous, current, stage):
+    """Permit only the two previously unobserved, scheduled rows after a committed stage."""
+    if type(stage) is not int or not isinstance(previous, dict) or not isinstance(current, dict):
+        return False
+    key = "paired_holdout"
+    old, new = previous.get(key), current.get(key)
+    return (isinstance(old, list) and bool(old) and isinstance(new, list)
+            and len(new) == len(old) + 2 and new[:-2] == old
+            and all(isinstance(row, dict) and row.get("step") == step
+                    for row, step in zip(new[-3:], range(stage, stage + 3 * RECOVERY_INTERVAL, RECOVERY_INTERVAL), strict=True))
+            and {k: v for k, v in previous.items() if k != key} == {k: v for k, v in current.items() if k != key})
+
+
+def require_paired_coverage(gate, start, end):
+    if gate is not None and gate.paired_holdout is not None:
+        every = RECOVERY_INTERVAL
+        first = start + max(0, math.ceil(gate.min_steps / every) - 2) * every
+        if [row["step"] for row in gate.paired_holdout] != list(range(first, end + 1, every)):
+            raise ValueError("Saved control must cover every possible three-point recovery window")
+
+
 def averaged_top1_in_grace_band(top1s, minimum):
     best = max(top1s)
     return (minimum > min(top1s) >= minimum - .0025

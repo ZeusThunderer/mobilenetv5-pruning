@@ -18,6 +18,59 @@ from sparsify.train.recovery import COMPLETE_STEP, RECOVERY_DECISION, RecoveryGa
 from sparsify.train.state import build_state, lr_lambda
 
 
+@pytest.mark.parametrize("mode", ["early", "extend", "resume_tail"])
+def test_staged_moving_recovery_only_extends_when_the_window_is_open(tmp_path, monkeypatch, mode):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    fast = importlib.import_module("fast_pruning")
+    monkeypatch.setattr(fast, "RUNS", tmp_path)
+    start, stage, end = 170000, 173500, 174000
+    run = tmp_path / "cut"
+    run.mkdir()
+    parent = tmp_path / "parent" / f"step_{start:08d}"
+    rows = [{"step": step, "loss": .63, "top1": .839} for step in range(172500, end + 1, 250)]
+    values = {"max_loss": .69, "min_top1": .835, "recovery_profile": "early", "training_lr": 1.5e-5,
+              "extension_lr": 7.5e-6, "cut_cadence": 15, "adaptive_cut_target": 42240, "negative_budget": 0.,
+              "bounded_cut": {"method": "curvature"}, "recovery_weight_average_every": 250,
+              "moving_recovery_average_offset": 2250, "registered_recovery_stage": stage,
+              "recovery_ceiling_updates": 4000, "stop_infeasible_recovery": True, "paired_holdout": rows[:-2]}
+    calls = []
+
+    def complete(step):
+        path = run / "ckpt" / f"step_{step:08d}"
+        path.mkdir(parents=True, exist_ok=True)
+        tracker = {RECOVERY_DECISION: {"status": "passed"}} if step != stage else {}
+        fast.record(path / "meta.json", {"step": step, "tracker": tracker})
+        observations = [{"kind": "holdout", "step": s, "loss": .631, "top1": .837} for s in range(step - 500, step + 1, 250)]
+        (run / "metrics.jsonl").write_text("\n".join(map(json.dumps, observations)) + "\n")
+        return path
+
+    def training(name, root, source, selection, step, steps, *, training_options, **_):
+        assert (name, root, source, selection, step, steps) == ("cut", tmp_path, parent, None, start, 4000)
+        gate = training_options["gate"]
+        assert gate.min_steps == 3000 and gate.trend_offset + gate.max_steps == 4000
+        assert training_options["staged_endpoint"] == stage
+        initial = training_options["stop_at_stage"]
+        assert gate.paired_holdout == (rows[:-2] if initial else rows)
+        calls.append("initial" if initial else "tail")
+        return complete(start + 3000 if mode == "early" else stage if initial else end)
+
+    def extend_reference():
+        calls.append("extend")
+        return rows
+
+    if mode == "resume_tail":
+        complete(stage)
+        fast.record(run / "config.json", {"train": {"staged_endpoint": stage, "recovery": {"paired_holdout": rows}}})
+    monkeypatch.setattr(fast, "train", training)
+
+    selected, step, output, reason = fast.recover_in_process("cut", tmp_path, parent, start, values, .002,
+                                                           {}, extend_reference=extend_reference)
+    assert step == (start + 3000 if mode == "early" else end)
+    assert (selected, output, reason) == (run / "ckpt" / f"step_{step:08d}", run, "extension_accepted")
+    assert calls == {"early": ["initial"], "extend": ["initial", "extend", "tail"],
+                     "resume_tail": ["extend", "tail"]}[mode]
+
+
 @pytest.mark.parametrize(
     ("challenger_factor", "challenger_loss", "control_loss", "winner"),
     [(1.30, 0.684, 0.681, True), (1.30, 0.688, 0.681, False),

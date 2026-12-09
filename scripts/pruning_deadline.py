@@ -404,7 +404,8 @@ def verified_stage2_allocation(events, cuts, anchor, target, fraction, *, comple
     return screens
 
 
-def cut_arm(root, work, state, settings, compute, label, mode, budget, target, ratio=0., *, bounded_cut=None, timeout=None):
+def cut_arm(root, work, state, settings, compute, label, mode, budget, target, ratio=0., *, bounded_cut=None, timeout=None,
+            extend_reference=None):
     directory = work / label
     directory.mkdir(exist_ok=True)
     if bounded_cut is None and "recovery_weight_average_every" in settings:
@@ -460,6 +461,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         identity["recovery_ceiling_updates"] = settings["recovery_ceiling_updates"]
     if "registered_recovery_checkpoint" in settings:
         identity["registered_recovery_checkpoint"] = settings["registered_recovery_checkpoint"]
+    if "registered_recovery_stage" in settings:
+        identity["registered_recovery_stage"] = settings["registered_recovery_stage"]
     if "paired_holdout" in settings:
         identity["paired_holdout"] = settings["paired_holdout"]
     if "moving_recovery_average_offset" in settings:
@@ -506,8 +509,18 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         launch["timeout"] = timeout
     if "registered_recovery_checkpoint" in settings:
         launch["checkpoint_offset"] = settings["registered_recovery_checkpoint"]
+    reference_tail_seconds = 0.
+    if extend_reference is not None:
+        def append_reference():
+            nonlocal reference_tail_seconds
+            rows, reference_tail_seconds = extend_reference(label)
+            return rows
+
+        launch["extend_reference"] = append_reference
     chosen, step, run, reason = recover_in_process(name, root, parent, anchor, recipe, four, horizon, **launch)
-    elapsed = charged_since(compute, read(clock), compute.checkpoint())
+    elapsed = charged_since(compute, read(clock), compute.checkpoint()) - reference_tail_seconds
+    if reference_tail_seconds and elapsed <= 0:
+        raise ValueError("The matched control tail was charged outside its owning arm")
     net = state["live_weights"] - round(settings["prunable_weights"] / compression(run, step)) if chosen else 0
     passed = chosen is not None and net > 0 and acceptable(run, step, recipe["max_loss"], recipe["min_top1"])
     events = [r for _, r in complete_metric_lines((run / "metrics.jsonl").read_bytes())]
@@ -540,6 +553,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
               "net": net, "seconds": elapsed, "rate": net * 3600 / elapsed if passed and elapsed > 0 else 0,
               "recovery": recovery_summary(horizon, run, step, reason),
               "next_budget": next_budget(budget, cuts) if passed and mode != "legacy" else budget}
+    if "registered_recovery_stage" in settings:
+        result["reference_tail_seconds"] = reference_tail_seconds
     if bounded_cut:
         carry = bounded_cut.get("budget_carry", False)
         repair_recent = bounded_cut.get("repair_recent_defrost", False)
@@ -843,16 +858,30 @@ def verify_registered_acceptance(work, state, sustained, checkpoint, step, total
     if not midpoint:
         pair = (registered_pair_receipt(work, state, plan, arm) if average is not None
                 else read(work / f"{arm['run']}_pair.json"))
+    reference_history = None
     if average is not None:
         reference = Path(pair["control"])
         boundary, every = average["start"], average["interval"]
+        stage = average.get("staged_endpoint")
+        coverage = pair["control_coverage_end"] if stage is not None else average["end"]
         steps = range(step - 2 * every, step + 1, every)
-        if (complete_checkpoint(reference.parents[1], average["end"]).resolve() != reference
+        if (complete_checkpoint(reference.parents[1], coverage).resolve() != reference
                 or not same_checkpoint_masks(Path(state["checkpoint"]), reference)
                 or not observed_full_recovery(reference.parents[1], boundary, steps)
                 or not observed_full_recovery(checkpoint.parents[1], boundary, steps, moving=True)):
             raise ValueError("Acceptance differs from the original averaged holdouts or reference mask")
-    passed, window = matched_window(holdout(checkpoint.parents[1]), control_reference(pair["controls"]), step)
+        if stage is not None:
+            config = read(checkpoint.parents[1] / "config.json")["train"]
+            reference_history = holdout(reference.parents[1], through_step=coverage)
+            registered = arm["paired_holdout"]
+            covered = range(registered[0]["step"], coverage + 1, every)
+            actual = [{"step": s, "loss": reference_history[s]["loss"], "top1": reference_history[s]["top1"]} for s in covered]
+            if (config.get("staged_endpoint") != stage or config["recovery"]["paired_holdout"] != actual
+                    or [row for row in actual if row["step"] <= stage] != registered):
+                raise ValueError("Acceptance changed the staged candidate's registered reference coverage")
+    if reference_history is None:
+        reference_history = control_reference(pair["controls"])
+    passed, window = matched_window(holdout(checkpoint.parents[1]), reference_history, step)
     if not passed or window != pair["window"]:
         raise ValueError("Acceptance differs from the matched holdout of the registered pruning winner")
     tail = sustained.get("tail")

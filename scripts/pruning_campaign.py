@@ -31,6 +31,8 @@ from sparsify.train.recovery import (
     RECOVERY_DECISION,
     RECOVERY_INTERVAL,
     RecoveryGate,
+    paired_recovery_extension,
+    require_paired_coverage,
 )
 
 RUNS = Path("runs")
@@ -324,7 +326,7 @@ def ensure_selection(
     return selection
 
 
-def validate_training_inputs(run: Path, inputs: dict) -> None:
+def validate_training_inputs(run: Path, inputs: dict, *, extend_stage: bool = False) -> None:
     path = run / "config.json"
     staged = path.with_suffix(".tmp")
     if not path.exists() and staged.is_file() and not staged.is_symlink() and set(run.iterdir()) == {staged}:
@@ -345,6 +347,10 @@ def validate_training_inputs(run: Path, inputs: dict) -> None:
         if key in {"init.ckpt", "init.selection"} and actual and expected:
             actual, expected = Path(actual).resolve(), Path(expected).resolve()
         if actual != expected:
+            stage = inputs.get("train.staged_endpoint")
+            if (extend_stage and key == "train.recovery" and stage == config["train"].get("staged_endpoint")
+                    and paired_recovery_extension(actual, expected, stage)):
+                continue
             raise TrainingInputsError(f"Training inputs differ for {key} at {path}")
 
 
@@ -397,7 +403,7 @@ def trim_metrics(run: Path, step: int) -> None:
 
 def prepare_training(
     run: Path, start: int, end: int, recovery: RecoveryGate | None = None, *,
-    recovery_start: int | None = None,
+    recovery_start: int | None = None, stop_at_stage: bool = False,
 ) -> tuple[Path | None, tuple[str | Path, ...]]:
     """Return a terminal checkpoint or prepare to resume an interrupted run."""
     metrics = run / "metrics.jsonl"
@@ -431,6 +437,8 @@ def prepare_training(
             raise TrainingInputsError(str(exc)) from exc
         trim_metrics(run, step)
         results = holdout(run)  # Safety evidence through the committed checkpoint still applies.
+        if stop_at_stage and step == end and step not in results:
+            raise TrainingInputsError(f"Staged endpoint lacks a committed holdout at {checkpoint}")
         anchor = start if recovery_start is None else recovery_start
         if recovery is not None and recovery.max_steps is not None:
             meta = json.loads((checkpoint / "meta.json").read_text())
@@ -445,6 +453,14 @@ def prepare_training(
                     raise TrainingInputsError(f"Dynamic recovery decision differs at {checkpoint}")
                 return checkpoint, ()
             if step == end:
+                if stop_at_stage:
+                    observed = [{"step": s, "loss": results[s]["loss"], "top1": results[s]["top1"]}
+                                for s in range(step - 4 * RECOVERY_INTERVAL, step + 1, RECOVERY_INTERVAL) if s in results]
+                    decision = recovery.decision(results, anchor, step, every=RECOVERY_INTERVAL)
+                    if len(observed) != 5 or tracker.get("recovery_holdout") != observed:
+                        raise TrainingInputsError(f"Staged endpoint lacks its committed holdout history at {checkpoint}")
+                    if (decision is None or decision["status"] == "continue") and COMPLETE_STEP not in tracker:
+                        return checkpoint, ()
                 raise TrainingInputsError(f"Dynamic recovery endpoint lacks a decision at {checkpoint}")
         elif step == end:
             return checkpoint, ()
@@ -527,6 +543,8 @@ def ensure_training(
     bounded_minimum_net: int | None = None,
     saved_mask_repair: tuple[str, str] | None = None,
     guard_at_start: bool = False,
+    staged_endpoint: int | None = None,
+    stop_at_stage: bool = False,
     timeout: Callable[[], float] | None = None,
     before_launch: Callable[[], None] | None = None,
 ) -> Path:
@@ -685,11 +703,19 @@ def ensure_training(
         end - anchor != gate.trend_offset + (gate.grace_max_steps or gate.max_steps)
     ):
         raise ValueError("Training endpoint must match recovery ceiling")
-    if recovery is not None and recovery.paired_holdout is not None:
+    if stop_at_stage or staged_endpoint is not None:
         every = RECOVERY_INTERVAL
-        first = anchor + max(0, math.ceil(recovery.min_steps / every) - 2) * every
-        if [row["step"] for row in recovery.paired_holdout] != list(range(first, end + 1, every)):
-            raise ValueError("Saved control must cover every possible three-point recovery window")
+        if (type(staged_endpoint) is not int or type(stop_at_stage) is not bool
+                or not anchor < staged_endpoint == end - 2 * every or (staged_endpoint - anchor) % every
+                or recovery_weight_average_every != every or recovery_prefix is not None
+                or (recovery is None and not eval_relative)
+                or (recovery is None and (fixed_recovery_average_start is None or not skip_fixed_mask_collection))
+                or (recovery is not None and (bounded_cut is None or recovery.paired_holdout is None
+                                             or recovery.min_steps > staged_endpoint - anchor))):
+            raise ValueError("Staged training requires the original averaged schedule and a two-holdout tail")
+        options.update({"train.staged_endpoint": staged_endpoint, "train.keep_last": 2})
+    launch_end = staged_endpoint if stop_at_stage else end
+    require_paired_coverage(recovery, anchor, launch_end)
     if recovery_prefix is not None:
         if gate is None or moving_budget is not None or attenuation or selection is not None:
             raise ValueError("Recovery prefix requires an unchanged mask and an explicit gate")
@@ -1028,6 +1054,7 @@ def ensure_training(
                 "init.saved_mask_repair": None,
                 "init.saved_mask_repair_sha256": None,
                 "train.recovery": None,
+                "train.staged_endpoint": None,
                 "train.recovery_weight_average_every": None,
                 "train.fixed_recovery_average_start": None,
                 "train.moving_recovery_average_start": None,
@@ -1087,11 +1114,16 @@ def ensure_training(
                 "optim.clip_grad_before_collect": False,
                 **options,
             },
+            **({"extend_stage": True} if staged_endpoint is not None and not stop_at_stage else {}),
         )
     kwargs = {"recovery_start": anchor} if recovery_prefix is not None else {}
-    finished, resume = prepare_training(run, end - steps, end, recovery, **kwargs)
+    if stop_at_stage:
+        kwargs["stop_at_stage"] = True
+    finished, resume = prepare_training(run, end - steps, launch_end, recovery, **kwargs)
     if finished is not None:
         return finished
+    if staged_endpoint is not None and not stop_at_stage and not resume:
+        raise TrainingInputsError(f"The staged training tail requires a committed checkpoint at {run}")
     if before_launch is not None:
         before_launch()
     launch_options = {"timeout": timeout()} if timeout is not None else {}
@@ -1102,6 +1134,7 @@ def ensure_training(
         "--init",
         source,
         *resume,
+        *(["--stop-at-stage"] if stop_at_stage else []),
         "--set",
         *(
             f"{key}={value if value is not None else 'null'}"
@@ -1110,10 +1143,10 @@ def ensure_training(
         **launch_options,
     )
     holdout(run)
-    if recovery is not None:
-        finished, _ = prepare_training(run, end - steps, end, recovery, **kwargs)
+    if recovery is not None or stop_at_stage:
+        finished, _ = prepare_training(run, end - steps, launch_end, recovery, **kwargs)
         if finished is None:
-            raise TrainingInputsError(f"Training exited before a recovery checkpoint or step {end} at {run}")
+            raise TrainingInputsError(f"Training exited before a recovery checkpoint or step {launch_end} at {run}")
         return finished
     return complete_checkpoint(run, end)
 

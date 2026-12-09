@@ -45,7 +45,13 @@ from sparsify.train.hooks import (
 )
 from sparsify.train.log import Logger
 from sparsify.train.loop import Hook, train
-from sparsify.train.recovery import RECOVERY_INTERVAL
+from sparsify.train.recovery import (
+    RECOVERY_DECISION,
+    RECOVERY_INTERVAL,
+    RecoveryGate,
+    paired_recovery_extension,
+    require_paired_coverage,
+)
 from sparsify.train.state import aug_cfg, build_state
 
 
@@ -241,6 +247,7 @@ def main() -> None:
     ap.add_argument("--config", required=True)
     ap.add_argument("--resume", default=None, help="latest | checkpoint dir of this run")
     ap.add_argument("--init", default=None, help="checkpoint dir of another run (= --set init.ckpt=...)")
+    ap.add_argument("--stop-at-stage", action="store_true", help="save and stop at the registered intermediate endpoint")
     ap.add_argument("--set", nargs="*", default=[])
     a = ap.parse_args()
     cfg = load(a.config, a.set + ([f"init.ckpt={a.init}"] if a.init else []))
@@ -334,6 +341,39 @@ def main() -> None:
     config_path = run_dir / "config.json"
     recovery = getattr(cfg.train, "recovery", None)
     recovery_prefix = getattr(cfg.train, "recovery_prefix", None)
+    init = Path(cfg.init.ckpt) if cfg.init.ckpt else None
+    start = None
+    staged_endpoint = getattr(cfg.train, "staged_endpoint", None)
+    resume_path = None
+    if a.stop_at_stage or staged_endpoint is not None:
+        every = RECOVERY_INTERVAL
+        if type(staged_endpoint) is not int or not init or not cfg.train.steps:
+            raise ValueError("Invalid averaged-training stage or original endpoint")
+        start = json.loads((init / "meta.json").read_text())["step"]
+        end = start + cfg.train.steps
+        limit = staged_endpoint if a.stop_at_stage else end
+        if (not cfg.train.save_final or not start < staged_endpoint == end - 2 * every or (staged_endpoint - start) % every
+                or (cfg.train.eval_every, getattr(cfg.train, "recovery_weight_average_every", None)) != (every, every)
+                or (recovery is None and not getattr(cfg.train, "eval_relative", False)) or recovery_prefix is not None
+                or cfg.train.keep_last < 2):
+            raise ValueError("Invalid averaged-training stage or original endpoint")
+        if not a.stop_at_stage and not a.resume:
+            raise ValueError("The staged training tail requires a committed checkpoint")
+        if recovery is not None:
+            gate = RecoveryGate(**to_dict(recovery))
+            if (gate.paired_holdout is None or gate.grace_max_steps is not None
+                    or gate.trend_offset + gate.max_steps != cfg.train.steps or start + gate.min_steps > staged_endpoint):
+                raise ValueError("The staged candidate requires its original paired recovery ceiling")
+            require_paired_coverage(gate, start, limit)
+        if a.resume:
+            if not config_path.is_file():
+                raise ValueError("The original staged training config is missing")
+            resume_path = checkpoint.resolve(run_dir, a.resume)
+            meta = json.loads((resume_path / "meta.json").read_text())
+            if not (start <= meta["step"] <= limit and (a.stop_at_stage or meta["step"] >= staged_endpoint)):
+                raise ValueError("Resume checkpoint is outside the registered training stage")
+            if not a.stop_at_stage and (meta.get("tracker") or {}).get(RECOVERY_DECISION) is not None:
+                raise ValueError("The staged candidate already has a terminal recovery decision")
     offsets = getattr(cfg.init, "selection_offsets", None)
     reserve = getattr(cfg.init, "exchange_reserve", None)
     exchange_offset = getattr(cfg.init, "exchange_offset", None)
@@ -418,7 +458,11 @@ def main() -> None:
             batch = cfg.data.batch_size * getattr(cfg.train, "grad_accum_steps", 1)
             if (previous_batch, previous_config["seed"]) != (batch, cfg.seed):
                 raise ValueError("Effective training batch or seed changed on FP16 resume")
-        if previous_config["train"].get("recovery") != to_dict(recovery):
+        if previous_train.get("staged_endpoint") != staged_endpoint:
+            raise ValueError("Training stage changed on resume")
+        if previous_train.get("recovery") != to_dict(recovery) and not (
+            not a.stop_at_stage and paired_recovery_extension(previous_train.get("recovery"), to_dict(recovery), staged_endpoint)
+        ):
             raise ValueError("Holdout recovery gate changed on resume")
         if previous_config["train"].get("recovery_prefix") != to_dict(recovery_prefix):
             raise ValueError("Recovery history changed on resume")
@@ -496,8 +540,14 @@ def main() -> None:
     cfg.init.selection_sha256 = schedule_id
     if exchange_id is not None:
         cfg.init.exchange_sha256 = exchange_id
+    serialized = to_dict(cfg)
+    if staged_endpoint is not None and a.resume:
+        immutable = {**serialized, "train": {key: value for key, value in serialized["train"].items() if key != "recovery"}}
+        prior = {**previous_config, "train": {key: value for key, value in previous_train.items() if key != "recovery"}}
+        if prior != immutable:
+            raise ValueError("A staged resume changed the original training recipe")
     staged_config = config_path.with_suffix(".tmp")
-    staged_config.write_text(json.dumps(to_dict(cfg), indent=2))
+    staged_config.write_text(json.dumps(serialized, indent=2))
     staged_config.replace(config_path)
     if a.resume or cfg.init.ckpt:
         # every weight comes from the checkpoint: skip the Gemma download/load (a second 1.2 GB CPU model copy
@@ -508,15 +558,14 @@ def main() -> None:
         configure_cuda_training()
 
     state = build_state(cfg)
-    init = Path(cfg.init.ckpt) if cfg.init.ckpt else None
-    start = json.loads((init / "meta.json").read_text())["step"] if init else 0
+    if start is None:
+        start = json.loads((init / "meta.json").read_text())["step"] if init else 0
     repair_stats = None
-    resume_path = None
     fresh_window = not a.resume and getattr(cfg.prune, "fresh_window", False)
     if fresh_window and (state.pruner is None or state.collector is None):
         raise ValueError("Fresh pruning windows require a pruner and gradient collector")
     if a.resume:
-        resume_path = checkpoint.resolve(run_dir, a.resume)
+        resume_path = resume_path if resume_path is not None else checkpoint.resolve(run_dir, a.resume)
         load_training_checkpoint(state, resume_path)
         if live_consensus and state.tracker.get(PANEL_CONSENSUS_STOP) == state.step:
             state.stop = True
@@ -625,7 +674,8 @@ def main() -> None:
         print(f"selection: {st}", flush=True)
         logger.log(state.step, "damage", **st)
     max_steps = start + cfg.train.steps if cfg.train.steps else cfg.train.max_steps
-
+    if a.stop_at_stage:
+        max_steps = staged_endpoint
     augmentation = aug_cfg(cfg)
     staged_resolution = getattr(cfg.train, "full_resolution_after", None) is not None
     loader_options = {"persistent_workers": False} if staged_resolution else {}

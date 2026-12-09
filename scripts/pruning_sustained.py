@@ -240,6 +240,8 @@ def registered_cut_receipt(work, state, plan, recipe):
         expected.update(recovery_weight_average_every=average["interval"],
                         moving_recovery_average_offset=average["start"] - state["step"],
                         recovery_ceiling_updates=average["end"] - state["step"])
+        if "staged_endpoint" in average:
+            expected["registered_recovery_stage"] = average["staged_endpoint"]
     if plan.get("outlier_recovery") and receipt["bounded_cut"]["sha256"] != plan["registration"]["outlier_recovery"]["pack_sha256"]:
         raise ValueError("Clipped recovery changed the frozen first selection")
     counts = [cut["pos_n"] for cut in receipt["cuts"]]
@@ -278,8 +280,12 @@ def registered_pair_receipt(work, state, plan, arm):
     pair = read_receipt(work / f"{arm['run']}_pair.json")
     schedule = plan["identity"]["control"].get("control_schedule")
     if average := plan["identity"].get("averaging"):
+        stage, end = average.get("staged_endpoint"), average["end"]
+        if stage is not None and (type(stage) is not int or stage != end - 2 * average["interval"]):
+            raise ValueError("The averaged plan has a different staged reference ceiling")
+        coverage = stage if stage is not None and arm["step"] <= stage else end
         if (pair["averaging_start"] != average["start"] or pair["control_prefix"] != state["checkpoint"]
-                or pair["control_coverage_end"] != average["end"]
+                or pair["control_coverage_end"] != coverage
                 or not average["start"] + 3 * average["interval"] <= arm["step"] <= average["end"]):
             raise ValueError("The averaged control differs from the registered pruning arm")
         pair = {**pair, "first_control_per_step": True, "controls": [

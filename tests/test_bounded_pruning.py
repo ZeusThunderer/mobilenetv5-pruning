@@ -4839,10 +4839,11 @@ def test_failed_loaded_arm_can_only_record_cuts_from_its_resolved_digest(policy,
     assert deadline.cut_arm(*args, bounded_cut=cut) == failed
 
 
-@pytest.mark.parametrize("fault", [None, "cut_step", "collection", "return_step", "signed_budget", "risk", "failed_prefix"])
+@pytest.mark.parametrize("fault", [None, "cut_step", "collection", "return_step", "signed_budget", "risk", "failed_prefix", "stage_charge"])
 @pytest.mark.parametrize(("cadence", "ratio"), [(16, .35), (8, .25), (16, .25)])
 def test_cut_arm_requires_the_complete_frozen_cadence(policy, tmp_path, monkeypatch, fault, cadence, ratio):
     deadline = importlib.import_module("pruning_deadline")
+    staged = fault == "stage_charge"
     state = {"cycle": 1, "step": 1500, "checkpoint": str(tmp_path / "parent"), "live_weights": 100000}
     compute = SimpleNamespace(checkpoint=lambda: 100.)
     run = tmp_path / "training"
@@ -4884,9 +4885,21 @@ def test_cut_arm_requires_the_complete_frozen_cadence(policy, tmp_path, monkeypa
         assert budget == .002 * cadence / 4
         if fault == "failed_prefix":
             return None, step + 250, run, "integrated_safety_stop"
+        if staged:
+            assert kwargs["extend_reference"]() == [{"step": step + 4000}]
+            return endpoint, step + 4000, run, "extension_accepted"
         return endpoint, step + 1750, run, "base_accepted"
 
     settings = {"cut_cadence": cadence, "defrost_ratio": ratio, "prunable_weights": 200000, "max_loss": .69, "min_top1": .835}
+    extra = {"bounded_cut": cut}
+    if staged:
+        settings["registered_recovery_stage"] = state["step"] + 3500
+
+        def append_reference(owner):
+            assert owner == "cut_trial"
+            return [{"step": state["step"] + 4000}], .25
+
+        extra["extend_reference"] = append_reference
     monkeypatch.setattr(deadline, "meter_stamp", lambda *args: {})
     monkeypatch.setattr(deadline, "charged_since", lambda *args: 1.)
     monkeypatch.setattr(deadline, "recovery_horizon", lambda *args: {})
@@ -4895,20 +4908,23 @@ def test_cut_arm_requires_the_complete_frozen_cadence(policy, tmp_path, monkeypa
     monkeypatch.setattr(deadline, "compression", lambda *args: 2.01)
     monkeypatch.setattr(deadline, "acceptable", lambda *args: True)
     args = (tmp_path, tmp_path, state, settings, compute, "cut_trial", "curvature", .002, 40)
-    if fault:
+    if fault and not staged:
         with pytest.raises(ValueError, match="frozen lower defrost" if lower_defrost else "frozen split cadence"):
-            deadline.cut_arm(*args, bounded_cut=cut)
+            deadline.cut_arm(*args, **extra)
         return
-    receipt = deadline.cut_arm(*args, bounded_cut=cut)
+    receipt = deadline.cut_arm(*args, **extra)
     assert receipt["checkpoint"] and len(receipt["cuts"]) == cadence
     assert receipt.get("cut_cadence", 8) == cadence and receipt.get("defrost_ratio", .35) == ratio
     assert receipt["finished_at"] == 1234567890
-    assert deadline.cut_arm(*args, bounded_cut=cut) == receipt
+    assert receipt["seconds"] == (.75 if staged else 1.)
+    if staged:
+        assert receipt["reference_tail_seconds"] == .25
+    assert deadline.cut_arm(*args, **extra) == receipt
     (tmp_path / "cut_trial/arm.json").unlink()
-    assert deadline.cut_arm(*args, bounded_cut=cut) == receipt
+    assert deadline.cut_arm(*args, **extra) == receipt
     changed = {"defrost_ratio": .35} if lower_defrost else {"cut_cadence": 8}
     with pytest.raises(ValueError, match="arm differs"):
-        deadline.cut_arm(*args[:3], {**settings, **changed}, *args[4:], bounded_cut=cut)
+        deadline.cut_arm(*args[:3], {**settings, **changed}, *args[4:], **extra)
 
 
 @pytest.mark.parametrize(("seconds_per_cycle", "needs_challenger"), [(1350, False), (1750, True)])
@@ -7089,7 +7105,8 @@ def test_late_averaged_reference_can_age_out_its_first_candidate_window(policy):
 
 
 @pytest.mark.parametrize("interruption", ["checkpoint", "control_receipt"])
-def test_completed_average_control_is_used_after_two_restarts(policy, tmp_path, monkeypatch, interruption):
+@pytest.mark.parametrize("mode", ["full", "staged", "tail_safety"])
+def test_completed_average_control_is_used_after_two_restarts(policy, tmp_path, monkeypatch, interruption, mode):
     from sparsify.train.config import load, to_dict
 
     campaign = importlib.import_module("pruning_campaign")
@@ -7109,34 +7126,47 @@ def test_completed_average_control_is_used_after_two_restarts(policy, tmp_path, 
     settings = {"recovery_profile": "early", "training_lr": 1.5e-5, "extension_lr": 7.5e-6,
                 "bounded_train_img_size": 224, "bounded_label_smoothing": 0., "bounded_drop_rate": .2}
     boundary, first, end = policy.averaged_reference_bounds(state, 15, "late")
+    staged = mode != "full"
+    coverage = end - 500 if staged else end
     compute = SimpleNamespace(deadline=10000., occupied_seconds=200., checkpoint=lambda: 8000.)
     launches = []
     verified_steps = []
     verification = SimpleNamespace(observe=lambda metric, minimum_step: verified_steps.append((metric["step"], minimum_step)))
 
     def finish_trainer(script, *args, timeout):
-        assert script == "scripts/train.py" and "--resume" not in args and timeout > 0
+        assert script == "scripts/train.py" and timeout > 0
         active = campaign.ACTIVE_ARM.get()
-        assert active.parent == str(source) and active.label == "sustained_average_control"
-        active.on_metric({"kind": "train", "step": end - 750})
+        tail = "--resume" in args
+        assert active.parent == str(source)
+        if tail:
+            assert active.label == "sustained_average_control_tail" and "--stop-at-stage" not in args
+            assert Path(args[args.index("--resume") + 1]).resolve() == launches[0].resolve()
+        else:
+            assert active.label == "sustained_average_control" and ("--stop-at-stage" in args) == staged
+            active.on_metric({"kind": "train", "step": coverage - 750})
         config = to_dict(load(args[args.index("--config") + 1], [*args[args.index("--set") + 1:],
                                                                f"init.ckpt={source}"]))
+        endpoint = end if tail else coverage
         run = root / config["run"]
-        checkpoint = run / "ckpt" / f"step_{end:08d}"
+        assert config["train"]["steps"] == end - start
+        checkpoint = run / "ckpt" / f"step_{endpoint:08d}"
         checkpoint.mkdir(parents=True)
         policy.record(run / "config.json", config)
-        policy.record(checkpoint / "meta.json", {"step": end})
+        policy.record(checkpoint / "meta.json", {"step": endpoint})
         for component in ("model", "optimizer", "scheduler"):
             (checkpoint / f"{component}.pt").write_bytes(b"complete fixture")
         torch.save(masks, checkpoint / "halt.pt")
-        rows = [row for step in range(boundary + 250, end + 1, 250) for row in (
+        rows = [row for step in range((coverage if tail else boundary) + 250, endpoint + 1, 250) for row in (
             {"step": step, "kind": "recovery_weight_average"}, {"step": step, "kind": "holdout", "loss": .626, "top1": .836},
         )]
-        rows.append({"step": end, "kind": "sparsity", "compression": 2.})
-        (run / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        rows.append({"step": endpoint, "kind": "sparsity", "compression": 2.})
+        if tail and mode == "tail_safety":
+            rows.append({"step": endpoint, "kind": "safety_stop"})
+        with (run / "metrics.jsonl").open("a") as metrics:
+            metrics.write("".join(json.dumps(row) + "\n" for row in rows))
         launches.append(checkpoint)
-        compute.occupied_seconds += 600.
-        if interruption == "checkpoint":
+        compute.occupied_seconds += 230. if tail else 600.
+        if tail or interruption == "checkpoint":
             raise InterruptedError("after control checkpoint")
 
     monkeypatch.setattr(campaign, "run_script", finish_trainer)
@@ -7152,17 +7182,38 @@ def test_completed_average_control_is_used_after_two_restarts(policy, tmp_path, 
             interrupted.setattr(policy, "record", stop_after_receipt)
         with pytest.raises(InterruptedError, match="after control"):
             policy.registered_average_control(root, work, state, settings, compute, 15, timing="late",
-                                              parent_verification=verification)
+                                              parent_verification=verification, stage_reference=staged)
 
     for _ in range(2):
         result, averaging, seconds = policy.registered_average_control(root, work, state, settings, compute, 15, timing="late",
                                                                        parent_verification=verification)
-        assert averaging == {"start": boundary, "end": end, "interval": 250, "timing": "late"}
-        assert [row["step"] for row in result["paired_holdout"]] == list(range(first - 500, end + 1, 250))
+        assert averaging == {"start": boundary, "end": end, "interval": 250, "timing": "late",
+                             **({"staged_endpoint": coverage} if staged else {})}
+        assert [row["step"] for row in result["paired_holdout"]] == list(range(first - 500, coverage + 1, 250))
         assert seconds == 600. and len(launches) == 1
         assert policy.read(work / "sustained_average_precontrol_result.json")["controls"][0]["checkpoint"] == str(launches[0])
         compute.occupied_seconds += 20.
-    assert verified_steps == [(end - 750, end - 1000)]
+    assert verified_steps == [(coverage - 750, coverage - 1000)]
+
+    if staged:
+        with pytest.raises(InterruptedError, match="after control checkpoint"):
+            policy.extend_registered_reference(root, work, state, result, compute, "first")
+        if mode == "tail_safety":
+            for owner in ("first", "second"):
+                with pytest.raises(policy.QualityStop, match="reference tail crossed its safety limits"):
+                    policy.extend_registered_reference(root, work, state, result, compute, owner)
+            assert policy.registered_average_control(root, work, state, settings, compute, 15, timing="late") == (
+                result, averaging, 600.,
+            )
+            assert len(launches) == 2
+            return
+        for owner, expected_seconds in (("first", 230.), ("second", 0.), ("first", 230.)):
+            rows, seconds = policy.extend_registered_reference(root, work, state, result, compute, owner)
+            assert seconds == expected_seconds
+            assert rows == result["paired_holdout"] + [
+                {"step": step, "loss": .626, "top1": .836} for step in (coverage + 250, end)]
+        assert len(launches) == 2 and launches[0].parents[1] == launches[1].parents[1]
+        assert launches[0].is_dir() and launches[1].is_dir()
 
 
 def test_sixteen_cut_low_dropout_can_qualify_fewer_returns_at_the_same_dose(policy, tmp_path, monkeypatch):

@@ -494,8 +494,23 @@ The saved C391 gate decisions also matched when the controller saw only the
 reference through each decision step. The final reference observation used by
 either arm was at +3,500. The following 500 updates and their holdouts took
 216.4 seconds. Across C388–C391, three cycles had 500 such unused updates.
-A live comparison of staged coverage must include the cost of resuming a
-control under the original ceiling.
+
+A newly registered late-averaging comparison with a +4,000 ceiling can save
+its matched reference at +3,500. A candidate still eligible after +3,500
+triggers one continuation of the same reference for both arms. The trainer
+resumes the candidate from its committed checkpoint with the same schedule,
+optimizer, mask and data position. Its paired table can append only the two
+new holdouts. If the continuation crosses a safety limit, earlier committed
+reference rows remain available to candidates that already passed. The journal
+charges the reference continuation once across the comparison. Previously
+registered cycles keep their original coverage.
+
+Replaying the complete C390 and C391 arm traces reproduced every decision
+through +3,500. Their unused reference tails took 216.2 and 216.4 seconds.
+The CPU training test reproduced identical model weights, AdamW state, LR
+schedule and holdout measurements across the split. Compare occupied time on
+the RTX 5070 Ti across completed cycles, including any extra checkpoint,
+load and compile time when an arm uses the last two holdouts.
 
 The installed Windows keepalive now passes the submission deadline to WSL
 when the campaign status carries the registered December 18 cutoff. It keeps

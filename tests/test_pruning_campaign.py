@@ -547,6 +547,46 @@ def test_training_launch_carries_the_exact_saved_control_window(tmp_path, monkey
         runner.ensure_training("paired", tmp_path / "parent", None, 172250, 2250, gate=gate, moving_budget=.002)
 
 
+def test_staged_candidate_can_extend_its_committed_nonterminal_window(tmp_path, runner):
+    from sparsify.train.recovery import RecoveryGate
+
+    start, stage, end = 170000, 173500, 174000
+    rows = [{"step": step, "loss": .63, "top1": .839} for step in range(172500, end + 1, 250)]
+    gate = RecoveryGate(3000, .69, .835, 1000, trend_offset=3000, stop_infeasible=True, paired_holdout=rows[:-2])
+    run = tmp_path / "cut"
+    endpoint = save_checkpoint(run, stage)
+    observed = [{"step": step, "loss": .63, "top1": .834 if step == 173250 else .838}
+                for step in range(172500, stage + 1, 250)]
+    (run / "metrics.jsonl").write_text("".join(json.dumps({**row, "kind": "holdout"}) + "\n" for row in observed))
+    (endpoint / "meta.json").write_text(json.dumps({"step": stage, "tracker": {"recovery_holdout": observed}}))
+
+    assert runner.prepare_training(run, start, stage, gate, stop_at_stage=True) == (endpoint, ())
+    full_gate = RecoveryGate(3000, .69, .835, 1000, trend_offset=3000, stop_infeasible=True, paired_holdout=rows)
+    assert runner.prepare_training(run, start, end, full_gate) == (None, ("--resume", endpoint))
+
+    (endpoint / "meta.json").write_text(json.dumps({"step": stage, "tracker": {"recovery_holdout": observed[:-1]}}))
+    with pytest.raises(runner.TrainingInputsError, match="committed holdout"):
+        runner.prepare_training(run, start, stage, gate, stop_at_stage=True)
+
+
+def test_resume_validation_only_allows_appending_the_two_paired_holdouts(tmp_path, runner):
+    stage = 173500
+    rows = [{"step": step, "loss": .63, "top1": .839} for step in range(172500, 174001, 250)]
+    gate = {"min_steps": 3000, "max_loss": .69, "min_top1": .835, "paired_holdout": rows}
+    config = {"train": {"staged_endpoint": stage, "recovery": {**gate, "paired_holdout": rows[:-2]}}}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    expected = {"train.staged_endpoint": stage, "train.recovery": gate}
+
+    runner.validate_training_inputs(tmp_path, expected, extend_stage=True)
+    with pytest.raises(runner.TrainingInputsError):
+        runner.validate_training_inputs(tmp_path, expected)
+    changed = [{**rows[0], "loss": .64}, *rows[1:]]
+    for bad_gate in ({**gate, "paired_holdout": changed}, {**gate, "max_loss": .70},
+                     {**gate, "paired_holdout": [*rows[:-1], {**rows[-1], "step": 174250}]}):
+        with pytest.raises(runner.TrainingInputsError):
+            runner.validate_training_inputs(tmp_path, {**expected, "train.recovery": bad_gate}, extend_stage=True)
+
+
 def test_split_schedule_preserves_the_earliest_recut_age(runner):
     from sparsify.pruning.halt import HaltWeights
 

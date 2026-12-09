@@ -16,6 +16,7 @@ import shutil
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 
 from pruning_campaign import (
@@ -321,6 +322,8 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
         recipe["carry_ceiling"] = bounded_cut["carry_ceiling"]
     if "recovery_ceiling_updates" in values:
         recipe["recovery_ceiling_updates"] = values["recovery_ceiling_updates"]
+    if "registered_recovery_stage" in values:
+        recipe["registered_recovery_stage"] = values["registered_recovery_stage"]
     if "paired_holdout" in values:
         recipe["paired_holdout"] = values["paired_holdout"]
     if values.get("stop_infeasible_recovery"):
@@ -656,7 +659,7 @@ def bounded_recovery_minimum(cadence: int) -> int:
 
 def recover_in_process(
     name, root, parent, anchor, values, budget, horizon, *, before_launch=None,
-    checkpoint_offset=None, prefix=None, timeout=None,
+    checkpoint_offset=None, prefix=None, timeout=None, extend_reference=None,
 ):
     """Train through mask updates and the LR switch in one child with a continuous holdout history."""
     run = RUNS / name
@@ -746,12 +749,40 @@ def recover_in_process(
         options["max_rms_wdw"] = values["max_rms_wdw"]
         if "rms_backfill_cap" in values:
             options["rms_backfill_cap"] = values["rms_backfill_cap"]
-    try:
-        checkpoint = train(
+
+    def train_phase(**stage_options):
+        return train(
             name, root, parent, None, step, anchor + ceiling - step,
             moving_budget=None if prefix else values.get("bounded_budget_per_cut", budget * 4 / cadence), lr=lr,
-            before_launch=before_launch, training_options=options,
+            before_launch=before_launch, training_options={**options, **stage_options},
         )
+
+    stage = values.get("registered_recovery_stage")
+    if (stage is None) != (extend_reference is None):
+        raise ValueError("A staged candidate requires its registered reference continuation")
+    try:
+        if stage is None:
+            checkpoint = train_phase()
+        else:
+            config = run / "config.json"
+            saved_gate = json.loads(config.read_text())["train"].get("recovery") if config.is_file() else None
+            original = gate.paired_holdout
+            if original is None or original[-1]["step"] != stage:
+                raise ValueError("Staged training lacks the registered paired holdout prefix")
+            # The config is atomically updated before the tail worker loads the saved stage.
+            # After an interruption revalidate its two new rows against the shared reference.
+            resuming_tail = len((saved_gate or {}).get("paired_holdout") or ()) > len(original)
+            if not resuming_tail:
+                checkpoint = train_phase(staged_endpoint=stage, stop_at_stage=True)
+                if checkpoint.name == f"step_{stage:08d}":
+                    tracker = json.loads((checkpoint / "meta.json").read_text()).get("tracker") or {}
+                    resuming_tail = RECOVERY_DECISION not in tracker
+            if resuming_tail:
+                paired = extend_reference()
+                if len(paired) != len(original) + 2 or paired[:-2] != original:
+                    raise ValueError("Reference continuation changed the candidate's original paired holdouts")
+                checkpoint = train_phase(staged_endpoint=stage, stop_at_stage=False,
+                                         gate=replace(gate, paired_holdout=paired))
     except RuntimeError as exc:
         if "safety stop recorded" not in str(exc):
             raise

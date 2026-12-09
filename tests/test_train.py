@@ -1,6 +1,9 @@
 """End-to-end loop on a tiny CNN + fake packed data (CPU, deterministic): pruning, defrost, checkpoint/resume."""
+import importlib
 import json
 import math
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -387,6 +390,60 @@ def test_fixed_mask_weight_average_resumes_mid_interval(packed, tmp_path):
     for wanted, actual in zip(whole.model.parameters(), resumed.model.parameters(), strict=True):
         assert torch.equal(actual, wanted)
     assert resumed.recovery_average.state_dict()["anchors"] is None
+
+
+def test_staged_control_resumes_with_the_same_weights_optimizer_and_holdouts(packed, tmp_path, monkeypatch):
+    subprocess.run([sys.executable, str(ROOT / "scripts/predecode.py"), "--root", str(packed),
+                    "--split", "holdout", "--size", "32", "--workers", "0"], check=True, capture_output=True)
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    entry = importlib.import_module("train")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(entry, "build_state", lambda cfg: build_state(cfg, model=TinyNet(), num_classes=2))
+    cfg = ROOT / "configs/base.yaml"
+    start, stage, end = 13, 263, 763
+    options = [*OVERRIDES, f"data.root={packed}", "data.eval_splits=[holdout]", "collector.enabled=false",
+               "prune.enabled=false", "defrost.enabled=false", "train.steps=750", "train.keep_last=2",
+               "train.eval_every=250", "train.eval_relative=true", "train.recovery_weight_average_every=250",
+               f"train.fixed_recovery_average_start={start}", "train.log_every=250"]
+    parent = build_state(load(cfg, options), model=TinyNet(), num_classes=2)
+    parent.step = start
+    parent_path = checkpoint.save(parent, tmp_path / "parent")
+
+    def run(name, flags=(), overrides=()):
+        monkeypatch.setattr(sys, "argv", ["train.py", "--config", str(cfg), "--init", str(parent_path), *flags,
+                                       "--set", *options, f"run={name}", *overrides])
+        entry.main()
+        return tmp_path / "runs" / name
+
+    whole_run = run("whole")
+    stage_options = [f"train.staged_endpoint={stage}"]
+    staged_run = run("staged", ["--stop-at-stage"], stage_options)
+    assert checkpoint.resolve(staged_run, "latest").name == f"step_{stage:08d}"
+    assert json.loads((staged_run / "config.json").read_text())["train"]["steps"] == 750
+    run("staged", ["--resume", "latest"], stage_options)
+    assert checkpoint.exists(staged_run, stage) is not None
+    assert checkpoint.resolve(staged_run, "latest").name == f"step_{end:08d}"
+
+    whole, resumed = (build_state(load(cfg, options), model=TinyNet(), num_classes=2) for _ in range(2))
+    checkpoint.load(whole, checkpoint.resolve(whole_run, "latest"))
+    checkpoint.load(resumed, checkpoint.resolve(staged_run, "latest"))
+    for wanted, actual in zip(whole.model.parameters(), resumed.model.parameters(), strict=True):
+        assert torch.equal(actual, wanted)
+        for key in ("step", "exp_avg", "exp_avg_sq"):
+            assert torch.equal(resumed.optimizer.state[actual][key], whole.optimizer.state[wanted][key])
+    assert resumed.scheduler.state_dict() == whole.scheduler.state_dict()
+
+    def holdouts(run_dir):
+        metrics = map(json.loads, (run_dir / "metrics.jsonl").read_text().splitlines())
+        return [(row["step"], row["loss"], row["top1"]) for row in metrics if row["kind"] == "holdout"]
+
+    assert [row[0] for row in holdouts(staged_run)] == [263, 513, 763]
+    assert holdouts(staged_run) == holdouts(whole_run)
+    # A resumed reference can take more than one checkpoint before the tail completes.
+    resumed.cfg.train.staged_endpoint = stage
+    resumed.step = end + 1
+    checkpoint.save(resumed, staged_run, keep_last=2)
+    assert checkpoint.exists(staged_run, stage) is not None
 
 
 @pytest.mark.parametrize("resume_step", [5, 6, 7, 8])

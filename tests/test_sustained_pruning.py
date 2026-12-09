@@ -274,6 +274,57 @@ def test_acceptance_checks_physical_dose_with_trainable_zeros(policy, tmp_path, 
         deadline.verify_registered_acceptance(tmp_path, state, {}, candidate, steps[-1], 6, 3, 1)
 
 
+@pytest.mark.parametrize("tail", [False, True])
+def test_staged_acceptance_rechecks_the_exact_committed_reference(policy, tmp_path, monkeypatch, tail):
+    deadline = importlib.import_module("pruning_deadline")
+    start, boundary, stage, end = 170000, 172250, 173500, 174000
+    step = end if tail else stage - 500
+    coverage = end if tail else stage
+    parent, control, candidate = [tmp_path / label / "ckpt" / f"step_{at:08d}" for label, at in
+                                  (("parent", start), ("control", coverage), ("candidate", step))]
+    for path, mask in ((parent, [True, False, False]), (control, [True, False, False]), (candidate, [True, True, False])):
+        path.mkdir(parents=True)
+        torch.save({"masks": [torch.tensor(mask)]}, path / "halt.pt")
+    for component in ("model", "optimizer", "collector", "scheduler"):
+        (control / f"{component}.pt").touch()
+    policy.record(control / "meta.json", {"step": coverage})
+    prefix = [{"step": at, "loss": .63, "top1": .839} for at in range(boundary + 250, stage + 1, 250)]
+    rows = prefix + [{"step": at, "loss": .631, "top1": .840} for at in range(stage + 250, coverage + 1, 250)]
+    evaluation = [{"step": at, "loss": .634, "top1": .838} for at in range(step - 500, step + 1, 250)]
+    config = candidate.parents[1] / "config.json"
+    policy.record(config, {"train": {"staged_endpoint": stage, "recovery": {"paired_holdout": rows}}})
+    policy.record(control.parents[1] / "config.json", {"train": {"fixed_recovery_average_start": boundary}})
+    for run, observations in ((control.parents[1], rows), (candidate.parents[1], evaluation)):
+        events = [event for row in observations for event in ({"step": row["step"], "kind": "recovery_weight_average"},
+                                                              {**row, "kind": "holdout"})]
+        if not tail and run == control.parents[1]:
+            events.append({"step": stage + 250, "kind": "safety_stop"})
+        (run / "metrics.jsonl").write_text("\n".join(map(json.dumps, events)) + "\n")
+    passed, window = deadline.matched_window({r["step"]: r for r in evaluation}, {r["step"]: r for r in rows}, step)
+    assert passed
+    pair = {"source": str(parent), "averaging_start": boundary, "control_prefix": str(parent),
+            "control_coverage_end": coverage, "control": str(control), "checkpoint": str(candidate),
+            "passed": True, "window": window}
+    policy.record(tmp_path / "candidate_pair.json", pair)
+    arm = {"checkpoint": str(candidate), "step": step, "net": 1, "run": "candidate", "paired_holdout": prefix,
+           "cuts": [{"pos_n": 1}], "defrosts": []}
+    plan = {"deadline": 100, "registration": {}, "identity": {"control": {},
+            "averaging": {"start": boundary, "end": end, "staged_endpoint": stage, "interval": 250}}}
+    monkeypatch.setattr(policy, "registered_winner", lambda *_: (plan, arm))
+    state = {"checkpoint": str(parent), "live_weights": 2, "step": start}
+    args = (tmp_path, state, {}, candidate, step, 3, 1, 1)
+    assert deadline.verify_registered_acceptance(*args) == 100
+
+    policy.record(config, {"train": {"staged_endpoint": stage,
+                  "recovery": {"paired_holdout": [{**rows[0], "loss": .632}, *rows[1:]]}}})
+    with pytest.raises(ValueError, match="registered reference coverage"):
+        deadline.verify_registered_acceptance(*args)
+
+    policy.record(tmp_path / "candidate_pair.json", {**pair, "control_coverage_end": stage if tail else end})
+    with pytest.raises(ValueError, match="registered pruning arm"):
+        deadline.verify_registered_acceptance(*args)
+
+
 def test_tail_acceptance_requires_the_same_positions_as_the_completed_cut(policy, tmp_path, monkeypatch):
     deadline = importlib.import_module("pruning_deadline")
     bounded = importlib.import_module("pruning_bounded")

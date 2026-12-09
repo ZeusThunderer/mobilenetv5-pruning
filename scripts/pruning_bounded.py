@@ -2362,16 +2362,22 @@ def qualify_full_weight_averaging(root, work, state, settings, compute, arm, tim
     identity = {**reference, "checkpoint": arm["checkpoint"]}
     parent = Path(state["checkpoint"])
 
+    def control_holdouts(endpoint):
+        run = Path(endpoint["control"]).parents[1]
+        if "registered_recovery_stage" in settings:
+            return holdout(run, through_step=endpoint["control_coverage_end"])
+        return holdout(run)
+
     def verified(endpoint):
         control = Path(endpoint["control"])
         coverage = endpoint.get("control_coverage_end", end)
         control_run = control.parents[1]
         return (coverage >= end and complete_checkpoint(control_run, coverage).resolve() == control.resolve()
                 and same_checkpoint_masks(parent, control) and observed_full_recovery(control_run, boundary, steps)
-                and set(steps) <= holdout(control_run).keys())
+                and set(steps) <= control_holdouts(endpoint).keys())
 
     def compare(endpoint):
-        return matched_window(holdout(run), holdout(Path(endpoint["control"]).parents[1]), end)
+        return matched_window(holdout(run), control_holdouts(endpoint), end)
 
     if receipt.is_file():
         pair = read(receipt)
@@ -2389,6 +2395,8 @@ def qualify_full_weight_averaging(root, work, state, settings, compute, arm, tim
     ordered = sorted(controls["endpoints"], key=lambda endpoint: endpoint["control_coverage_end"])
     endpoint = next((candidate for candidate in ordered if verified(candidate)), None)
     if endpoint is None:
+        if "registered_recovery_stage" in settings:
+            raise ValueError("The staged moving candidate lacks its registered reference endpoint")
         if existing_only:
             return False
         try:
@@ -2408,7 +2416,7 @@ def qualify_full_weight_averaging(root, work, state, settings, compute, arm, tim
     return passed
 
 
-def train_full_weight_control(root, work, state, settings, compute, boundary, end, time_left):
+def train_full_weight_control(root, work, state, settings, compute, boundary, end, time_left, *, stop_at_stage=False):
     parent, start = Path(state["checkpoint"]), state["step"]
     prefix, prefix_step = parent, start
     schedule, suffix = control_schedule(settings, start)
@@ -2430,6 +2438,10 @@ def train_full_weight_control(root, work, state, settings, compute, boundary, en
     options = {"fixed_recovery_average_start": boundary, "recovery_weight_average_every": settings["recovery_weight_average_every"],
                "skip_fixed_mask_collection": True, "eval_relative": True, "timeout": time_left,
                "step_lr": switch, **smoothing, **resolution}
+    if (stage := settings.get("registered_recovery_stage")) is not None:
+        if prefix_step != start:
+            raise ValueError("A staged reference must train directly from the registered parent")
+        options.update(staged_endpoint=stage, stop_at_stage=stop_at_stage)
     for key, field in (("bounded_grad_clip", "grad_clip"), ("bounded_drop_rate", "model_drop_rate"),
                        ("bounded_label_smoothing", "label_smoothing"), ("bounded_train_img_size", "train_img_size")):
         if key in settings:
@@ -2454,17 +2466,22 @@ def averaged_reference_bounds(state, cadence, timing):
     return boundary, first, end
 
 
-def registered_average_control(root, work, state, settings, compute, cadence, *, timing=None, parent_verification=None):
+def registered_average_control(root, work, state, settings, compute, cadence, *, timing=None, parent_verification=None,
+                               stage_reference=False):
     start, every = state["step"], RECOVERY_INTERVAL
     boundary, first, end = averaged_reference_bounds(state, cadence, timing)
     receipt = work / "sustained_average_precontrol_result.json"
     clock = work / "sustained_average_precontrol_clock.json"
     saved_inputs = receipt if receipt.is_file() else clock
+    stage = None
     if saved_inputs.is_file():
-        covered = read(saved_inputs)["end"]
+        saved = read(saved_inputs)
+        covered, stage = saved["end"], saved.get("staged_endpoint")
         if not first + 2 * every <= covered <= end:
             raise ValueError("The saved averaged reference has a different recovery ceiling")
         end = covered
+    elif stage_reference and timing == "late" and end == first + 4 * every:
+        stage = end - 2 * every
     offset = boundary - start
     recipe = {**settings, "recovery_weight_average_every": every, "match_full_weight_averaging": True,
               "moving_recovery_average_offset": offset, "recovery_ceiling_updates": end - start,
@@ -2474,6 +2491,12 @@ def registered_average_control(root, work, state, settings, compute, cadence, *,
     schedule, suffix = control_schedule(recipe, start)
     identity = {"source": state["checkpoint"], "start": start, "average_from": boundary, "end": end,
                 "deadline": compute.deadline, "interval": every}
+    if stage is not None:
+        if timing != "late" or type(stage) is not int or not first + 2 * every <= stage == end - 2 * every:
+            raise ValueError("The saved averaged reference has a different staged endpoint")
+        identity["staged_endpoint"] = stage
+        recipe["registered_recovery_stage"] = stage
+    coverage = end if stage is None else stage
     if not receipt.is_file():
         if not clock.is_file():
             record(clock, {**identity, "clock": meter_stamp(compute, compute.checkpoint())})
@@ -2494,29 +2517,30 @@ def registered_average_control(root, work, state, settings, compute, cadence, *,
 
         on_metric = None
         if parent_verification is not None:
-            on_metric = partial(parent_verification.observe, minimum_step=end - 4 * every)
+            on_metric = partial(parent_verification.observe, minimum_step=coverage - 4 * every)
         activity = ACTIVE_ARM.set(ActiveArm(work / "sustained_activity.json", state["checkpoint"],
                                             "sustained_average_control", on_metric))
         try:
-            control, prefix = train_full_weight_control(root, work, state, recipe, compute, boundary, end, time_left)
+            options = {"stop_at_stage": True} if stage is not None else {}
+            control, prefix = train_full_weight_control(root, work, state, recipe, compute, boundary, end, time_left, **options)
         finally:
             ACTIVE_ARM.reset(activity)
         if str(prefix) != state["checkpoint"] or not same_checkpoint_masks(prefix, control):
             raise ValueError("The registered averaged reference changed its parent mask")
-        segment = {"source": str(prefix), "checkpoint": str(control), "end": end,
-                   "mask_positions_verified": True, "compression": compression(control.parents[1], end), **schedule}
+        segment = {"source": str(prefix), "checkpoint": str(control), "end": coverage,
+                   "mask_positions_verified": True, "compression": compression(control.parents[1], coverage), **schedule}
         record(receipt, {**identity, "controls": [segment], "seconds": charged_since(compute, measured["clock"],
                                                                                     compute.checkpoint())})
     saved = read(receipt)
     controls, seconds = saved["controls"], saved["seconds"]
     if (any(saved[key] != value for key, value in identity.items()) or not math.isfinite(seconds) or seconds <= 0
-            or len(controls) != 1 or verified_control_end(controls, state, schedule) != end):
+            or len(controls) != 1 or verified_control_end(controls, state, schedule) != coverage):
         raise ValueError("The saved averaged reference differs from its registered parent or schedule")
     control = Path(controls[0]["checkpoint"])
-    if not observed_full_recovery(control.parents[1], boundary, range(first - 2 * every, end + 1, every)):
+    if not observed_full_recovery(control.parents[1], boundary, range(first - 2 * every, coverage + 1, every)):
         raise ValueError("The saved reference lacks its scheduled averaged holdouts")
     shared = work / f"bounded_averaged_controls{suffix}_{boundary}.json"
-    endpoint = {"control": str(control), "control_prefix": state["checkpoint"], "control_coverage_end": end}
+    endpoint = {"control": str(control), "control_prefix": state["checkpoint"], "control_coverage_end": coverage}
     expected = {"source": state["checkpoint"], "averaging_start": boundary, **schedule}
     if shared.is_file():
         current = read(shared)
@@ -2524,13 +2548,96 @@ def registered_average_control(root, work, state, settings, compute, cadence, *,
             raise ValueError("The registered averaged control disagrees with the shared reference")
     else:
         record(shared, {**expected, "endpoints": [endpoint]})
-    reference = holdout(control.parents[1])
-    recipe["paired_holdout"] = [{"step": step, "loss": reference[step]["loss"], "top1": reference[step]["top1"]}
-                                for step in range(first - 2 * every, end + 1, every)]
+    recipe["paired_holdout"] = reference_holdouts(control.parents[1], range(first - 2 * every, coverage + 1, every))
     average = {"start": boundary, "end": end, "interval": every}
+    if stage is not None:
+        average["staged_endpoint"] = stage
     if timing is not None:
         average["timing"] = timing
     return recipe, average, seconds
+
+
+def reference_holdouts(run, steps):
+    reference = holdout(run, through_step=steps[-1])
+    if not set(steps) <= reference.keys():
+        raise ValueError("The saved reference lacks its scheduled holdout coverage")
+    return [{"step": step, "loss": reference[step]["loss"], "top1": reference[step]["top1"]} for step in steps]
+
+
+def extend_registered_reference(root, work, state, settings, compute, owner):
+    """Append the two remaining observations once, resuming the same fixed-mask trainer."""
+    start, every = state["step"], RECOVERY_INTERVAL
+    stage = settings["registered_recovery_stage"]
+    boundary = start + settings["moving_recovery_average_offset"]
+    end = start + settings["recovery_ceiling_updates"]
+    schedule, suffix = control_schedule(settings, start)
+    shared = work / f"bounded_averaged_controls{suffix}_{boundary}.json"
+    result = work / "sustained_average_control_tail_result.json"
+    clock = work / "sustained_average_control_tail_clock.json"
+    prefix_receipt = read(work / "sustained_average_precontrol_result.json")
+    identity = {"source": state["checkpoint"], "start": start, "average_from": boundary, "end": end,
+                "deadline": compute.deadline, "interval": every, "staged_endpoint": stage}
+    if (stage != end - 2 * every or any(prefix_receipt.get(key) != value for key, value in identity.items())
+            or verified_control_end(prefix_receipt["controls"], state, schedule) != stage):
+        raise ValueError("The reference tail differs from the original staged control")
+    prefix = Path(prefix_receipt["controls"][0]["checkpoint"])
+    if not clock.is_file():
+        record(clock, {**identity, "owner": owner, "clock": meter_stamp(compute, compute.checkpoint())})
+    measured = read(clock)
+    if any(measured.get(key) != value for key, value in identity.items()):
+        raise ValueError("The reference tail was registered against a different staged control")
+    if not result.is_file():
+        if measured["owner"] != owner:
+            raise ValueError("The interrupted reference tail must be resumed by its original arm")
+
+        def time_left():
+            room = compute.checkpoint() - CHECKPOINT_GRACE_SECONDS
+            if room <= 25:
+                raise DeadlineReached("The final checkpoint window has arrived")
+            return room
+
+        activity = ACTIVE_ARM.set(ActiveArm(work / "sustained_activity.json", state["checkpoint"], "sustained_average_control_tail"))
+        try:
+            control, source = train_full_weight_control(root, work, state, settings, compute, boundary, end, time_left)
+        except RuntimeError as exc:
+            if "safety stop recorded" not in str(exc):
+                raise
+            endpoint = {"rejected": "The registered averaged reference tail crossed its safety limits"}
+        else:
+            if str(source) != state["checkpoint"] or control.parents[1] != prefix.parents[1]:
+                raise ValueError("The reference tail was not resumed in the original control run")
+            endpoint = {"control": str(control)}
+        finally:
+            ACTIVE_ARM.reset(activity)
+        record(result, {**identity, "owner": owner, **endpoint,
+                        "seconds": charged_since(compute, measured["clock"], compute.checkpoint())})
+    saved = read(result)
+    seconds = saved["seconds"]
+    if (any(saved.get(key) != value for key, value in identity.items()) or saved["owner"] != measured["owner"]
+            or not math.isfinite(seconds) or seconds <= 0):
+        raise ValueError("The completed reference tail differs from its original registration")
+    if "rejected" in saved:
+        raise QualityStop(saved["rejected"])
+    control = Path(saved["control"])
+    if (control.parents[1] != prefix.parents[1]
+            or complete_checkpoint(control.parents[1], end).resolve() != control
+            or not same_checkpoint_masks(Path(state["checkpoint"]), control)):
+        raise ValueError("The completed reference tail differs from its original registration")
+    original_rows = settings["paired_holdout"]
+    steps = range(original_rows[0]["step"], end + 1, every)
+    rows = reference_holdouts(control.parents[1], steps)
+    if rows[:-2] != original_rows or not observed_full_recovery(control.parents[1], boundary, steps):
+        raise ValueError("The reference tail changed the original paired holdouts")
+    endpoints = read(shared)
+    expected = {"source": state["checkpoint"], "averaging_start": boundary, **schedule}
+    base = {"control": str(prefix), "control_prefix": state["checkpoint"], "control_coverage_end": stage}
+    endpoint = {"control": str(control), "control_prefix": state["checkpoint"], "control_coverage_end": end}
+    if (any(endpoints.get(key) != value for key, value in expected.items())
+            or endpoints["endpoints"] not in ([base], [base, endpoint])):
+        raise ValueError("The shared control disagrees with the completed reference tail")
+    if endpoint not in endpoints["endpoints"]:
+        record(shared, {**endpoints, "endpoints": [base, endpoint]})
+    return rows, seconds if owner == measured["owner"] else 0.
 
 
 def integrated_feature_schedule(config, start, end, expected_blocks):
@@ -9893,8 +10000,11 @@ def run_cycle(root, work, state, settings, compute):
                     cut["budget_carry"] = True
                     if carry_ceiling is not None:
                         cut["carry_ceiling"] = carry_ceiling
+                extra = {}
+                if "registered_recovery_stage" in recipe:
+                    extra["extend_reference"] = partial(extend_registered_reference, root, work, state, recipe, compute)
                 arm = cut_arm(root, work, state, recipe, compute, f"bounded_{arm_label}_{method}", method,
-                              dose["budget"], dose["target"], bounded_cut=cut, timeout=phase_time_left)
+                              dose["budget"], dose["target"], bounded_cut=cut, timeout=phase_time_left, **extra)
             finally:
                 PACE_INTERRUPT.reset(token)
             costs[arm["run"]] = arm["seconds"]
@@ -10290,10 +10400,13 @@ def run_cycle(root, work, state, settings, compute):
             raise ValueError("A different recovery decision was already frozen for this parent")
         parent_sha256 = None
         if use_average and not use_midpoint:
+            stage_options = {}
+            if not (treatment or adopting_average or (work / saved_plan).is_file()):
+                stage_options["stage_reference"] = True
             with ParentCheckpointVerification(state["checkpoint"]) as verification:
                 settings, average, control_seconds = registered_average_control(
                     root, work, state, settings, compute, cadence, timing=inherited_average.get("timing"),
-                    parent_verification=verification,
+                    parent_verification=verification, **stage_options,
                 )
                 parent_sha256 = verification.finish()
 
@@ -10341,9 +10454,14 @@ def run_cycle(root, work, state, settings, compute):
                         raise
                     if compute.remaining_seconds <= CHECKPOINT_GRACE_SECONDS + 25:
                         raise DeadlineReached("The final checkpoint window has arrived") from error
-                    record(charge_path, {"rejected": str(error), "control_seconds": 0.,
+                    tail = work / "sustained_average_control_tail_result.json"
+                    saved_tail = read(tail) if tail.is_file() else {}
+                    tail_seconds = saved_tail["seconds"] if (
+                        saved_tail.get("owner") == f"bounded_{label}_{methods[0]}" and "rejected" in saved_tail
+                    ) else 0.
+                    record(charge_path, {"rejected": str(error), "control_seconds": tail_seconds,
                                          "occupied_seconds": charged_since(compute, stamp, compute.checkpoint())})
-                    return None, str(error), 0.
+                    return None, str(error), tail_seconds
                 if isinstance(error, subprocess.CalledProcessError) and error.returncode in (-15, 143):
                     raise
                 record(charge_path, {"incomplete": True, "reason": str(error), "control_seconds": 0.})
