@@ -458,6 +458,18 @@ both packs saved and after interruption with only the second pack saved.
 The selection test reproduced the second pack's edits, Gram matrix and
 signed statistics from a separate calibration on identical inputs.
 
+C392 saved its common control at step 1,052,250 in 1,935.94 charged seconds.
+The service reloaded at 17:22 Moscow with the accepted C391 and control
+receipt intact. Its persisted plan measured 326,540 removals/hour over the
+four completed cycles against 483,684/hour required at the new start.
+The production calibration prepared both 42,240 and 47,520 positions from one
+8,000-image pass. Build and restore took 16.2 seconds, gradient collection
+78.7 seconds and both selections and writes 2.8 seconds. Both files passed
+checksum and dose verification. The second pack identifies the opening
+calibration and resolves to its 101.54-second setup charge. The first trainer
+applied the saved 42,240-weight selection at step 1,048,250, returned 12,672
+weights at step 1,048,283 and recorded training at step 1,048,300.
+
 The saved C391 gate decisions also matched when the controller saw only the
 reference through each decision step. The final reference observation used by
 either arm was at +3,500. The following 500 updates and their holdouts took
