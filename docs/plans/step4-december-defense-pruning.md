@@ -549,6 +549,24 @@ reload watch at the preceding checkpoint. The next watch retries incomplete
 reads and waits for the committed C393 reference before reloading at an idle
 boundary. Its current reference keeps the original registered length.
 
+C393 saved that reference at 18:57:43 Moscow after 1,947.86 charged seconds.
+The 3.86 GiB checkpoint took 44.1 seconds to write. The service reloaded at
+18:57:47, verified the parent in 61.7 seconds and reused the completed control.
+One calibration prepared the 42,240 and 52,800 packs. Build and restore took
+16.4 seconds, gradient collection 78.5 seconds and selection and writing 2.9
+seconds. The moving worker removed 42,240 weights at step 1,051,250, returned
+12,672 at step 1,051,283 and advanced to step 1,051,300.
+
+A CPU-only probe wrote 216 MiB in four files on the same Windows volume.
+Across two trials in each order, median time was 2.687 seconds for sequential
+serialization and flushes and 2.229 seconds with the preceding file flushing
+during serialization. The CUDA checkpoint writer now enables this overlap
+with at least 6 GiB of available host memory. It still serializes one tensor
+storage at a time and completes every flush before publishing the directory
+and updating `latest`. The regression verifies that a failed flush leaves the
+previous checkpoint usable and the same step can be saved on retry. Measure
+the change on a full live checkpoint before attributing any campaign savings.
+
 The C392 preview now distinguishes its sample date from the December 18
 deadline. The required-rate plot uses 15:00 Moscow on December 18, and every
 measured four-cycle point spans four consecutive acceptances. The plot keeps

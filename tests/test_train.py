@@ -5,6 +5,7 @@ import math
 import subprocess
 import sys
 from pathlib import Path
+from threading import Event
 
 import pytest
 import torch
@@ -882,6 +883,60 @@ def test_checkpoint_rotation(packed, tmp_path):
     names = sorted(p.name for p in (tmp_path / "ckpt").iterdir() if p.is_dir())
     assert names == ["step_00000003", "step_00000004", "step_00000004_baseline"]
     assert checkpoint.resolve(tmp_path).name == "step_00000004_baseline"
+
+
+@pytest.mark.parametrize("flush_fails", [False, True])
+def test_checkpoint_overlaps_a_flush_and_waits_for_it_before_commit(tmp_path, monkeypatch, flush_fails):
+    cfg = load(ROOT / "configs/base.yaml", OVERRIDES)
+    state = build_state(cfg, model=TinyNet(), num_classes=2)
+    previous = checkpoint.save(state, tmp_path, keep_last=1)
+    with torch.no_grad():
+        state.model.c1.weight.add_(1)
+    state.step = 1
+    state.device = torch.device("cuda:0")  # Select the write path using real CPU tensors.
+    flushing = Event()
+    optimizer_written = Event()
+    completed = set()
+    save_tensor, flush_file = torch.save, checkpoint.drop_page_cache
+
+    def save(data, path):
+        if path.name == "optimizer.pt":
+            assert flushing.wait(3), "expected the preceding component to be flushing"
+        save_tensor(data, path)
+        if path.name == "optimizer.pt":
+            optimizer_written.set()
+
+    def flush(path, sync):
+        assert sync and checkpoint.resolve(tmp_path) == previous
+        if path.name == "model.pt":
+            flushing.set()
+            assert optimizer_written.wait(3), "expected optimizer serialization during the model flush"
+            if flush_fails:
+                raise OSError("checkpoint flush failed")
+        flush_file(path, sync=True)
+        completed.add(path.name)
+
+    with monkeypatch.context() as changes:
+        changes.setattr(torch, "save", save)
+        changes.setattr(checkpoint, "drop_page_cache", flush)
+        changes.setattr(checkpoint, "enough_memory_for_parent_pages", lambda: True)
+        if flush_fails:
+            with pytest.raises(OSError, match="checkpoint flush failed"):
+                checkpoint.save(state, tmp_path, keep_last=1)
+            assert checkpoint.resolve(tmp_path) == previous and previous.is_dir()
+            assert checkpoint.exists(tmp_path, 1) is None
+        else:
+            current = checkpoint.save(state, tmp_path, keep_last=1)
+            assert checkpoint.resolve(tmp_path) == current and not previous.exists()
+            assert completed == {path.name for path in current.glob("*.pt")}
+
+    # A retry starts from the committed state, including after a partially written attempt.
+    if flush_fails:
+        state.device = torch.device("cpu")
+        current = checkpoint.save(state, tmp_path, keep_last=1)
+    restored = build_state(cfg, model=TinyNet(), num_classes=2)
+    checkpoint.load(restored, current)
+    assert restored.step == 1 and torch.equal(restored.model.c1.weight, state.model.c1.weight)
 
 
 def test_sigint_stops_cleanly_after_current_step(packed, tmp_path):
