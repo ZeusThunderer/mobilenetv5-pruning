@@ -512,6 +512,22 @@ schedule and holdout measurements across the split. Compare occupied time on
 the RTX 5070 Ti across completed cycles, including any extra checkpoint,
 load and compile time when an arm uses the last two holdouts.
 
+C392 qualified both doses. The 42,240 and 47,520 arms measured 428,021 and
+449,197 net removals per hour when each included the shared control and its
+calibration charge. The challenger improved that rate by 4.95%. Promotion
+requires 5%, so the controller accepted the 42,240 arm at step 1,051,250.
+It retained 117,670,515 nonzero weights for 2.51456× compression after
+443,520 removals. Its final averaged holdout scored 83.69% top-1 and 0.62928 CE.
+The three paired CE gaps were +0.00450, +0.00476 and +0.00472. The complete
+comparison ran at 279,046 removals per hour, against 483,943 per hour required
+at acceptance to reach 20× by the freeze.
+
+C393 opened its 4,000-step reference from the accepted C392 checkpoint at
+18:25 Moscow. A transient read from the Windows-mounted drive interrupted the
+reload watch at the preceding checkpoint. The next watch retries incomplete
+reads and waits for the committed C393 reference before reloading at an idle
+boundary. Its current reference keeps the original registered length.
+
 The installed Windows keepalive now passes the submission deadline to WSL
 when the campaign status carries the registered December 18 cutoff. It keeps
 the user timer available through 18:00 after a terminal pruning result as well
