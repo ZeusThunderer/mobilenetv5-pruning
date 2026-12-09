@@ -94,6 +94,9 @@ remain pending. Files are in `/mnt/d/efficient-nn-runs/december_defense_20261209
 
 The audit saved the 635,583-image prefix at 05:01 Moscow. All three saved prefixes had
 283 FP32 tensors covering 295,889,472 coordinates, with their registered sample counts.
+The first quarter and half differed in sign at 20,053,939 of 118,957,874 eligible coordinates
+above the floor (16.86%). The disjoint quarters differed at 34,380,582 of 119,021,404
+(28.89%). These calculations use the same fixed weights and the same eligible positions.
 
 The user service `efficient-nn-c386-gradient-audit.service` owns the 5070 Ti lock. The already queued
 `efficient-nn-c386-reference.service` requires the full-pass receipt before collecting the reference

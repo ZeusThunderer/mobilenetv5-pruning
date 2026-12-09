@@ -317,6 +317,8 @@ def registered_plan(root, state, option, total, now, deadline):
     recipes = [active]
     dose_bracket = None
     if phase in ("comparison", "requalify"):
+        if repair is not None and sum(repair[k] != active[k] for k in active) != 1:
+            repair = None
         if phase == "requalify" and repair is None:
             targets = {r["target"] for r in (incumbent, challenger, reserve) if r is not None}
             other = min(targets - {active["target"]}, key=lambda t: (abs(t - active["target"]), t), default=None)

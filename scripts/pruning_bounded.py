@@ -492,6 +492,10 @@ def campaign_status(root, now, deadline=None):
             "remaining_net_removals": needed, "remaining_hours": remaining,
             "required_per_hour": needed / remaining if remaining else None, "last_hour_net": hour["net"],
             "rollout": rollout_progress(root, state, at)}
+    sustained = state.get("deadline_policy", {}).get("sustained", {})
+    if "registration_sha256" in sustained:
+        result["sustained"] = {key: sustained[key] for key in
+                               ("phase", "winner_recipe", "pilot_anchor", "qualified_windows", "feasible_milestone")}
     activity = root / f"cycle_{state['cycle']+1:03d}" / "sustained_activity.json"
     if now < deadline and status["state"] == "running" and activity.is_file():
         worker = read(activity)

@@ -857,7 +857,9 @@ def publish(root, work, state, values, compute, clock, rows, plan, chosen, polic
     result["calendar_weights_per_hour"] = net * 3600 / max(1., now - plan["wall_start"])
     result["pace"] = pace([*rows, result], total, compute.deadline)
     if policy.get("bounded"):
-        result["pace"]["last_two_windows_on_pace"] = result["pace"].pop("sustained")
+        previous_windows = result["pace"].pop("sustained")
+        result["pace"]["last_two_windows_on_pace"] = (
+            sustained["qualified_windows"] >= 2 if "registration_sha256" in sustained else previous_windows)
         result["rollout"] = rollout_progress(root, result, now, start=start)
         result["deadline_outlook"] = ("target_reached" if live <= total // 20 else "deadline_reached" if remaining <= 0
                                       else "on_pace_so_far" if (sustained.get("phase") != "production_below_target"

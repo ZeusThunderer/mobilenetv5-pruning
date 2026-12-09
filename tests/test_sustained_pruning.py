@@ -303,6 +303,9 @@ def test_a_second_slow_window_keeps_quality_qualified_production_running(policy,
     same_recipe = policy.registered_plan(tmp_path, cursor, bracket, 295889472, 36000, 360000)
     assert same_recipe["pace_trial_dose_bracket"] == [52800, 66000]
     assert same_recipe["recipes"][1] == policy.pruning_recipe({"target": 59400})
+    two_changes = {**bracket, "pace_challenger": {"target": 66000, "restore_fraction": .25, "return_step_divisor": 2}}
+    cursor["deadline_policy"]["sustained"]["registration_sha256"] = policy.recipe_digest(two_changes)
+    assert policy.registered_plan(tmp_path, cursor, two_changes, 295889472, 36000, 360000)["recipes"] == same_recipe["recipes"]
     status = {**status, "pilot_anchor": 392, "repair_rate": plan["repair_rate"]}
     cursor.update(cycle=396, checkpoint="c396", accepted_at=76000, live_weights=114691995)
     cursor["deadline_policy"]["sustained"] = status
