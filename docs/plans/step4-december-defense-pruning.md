@@ -842,15 +842,54 @@ interval. The running C395 reserve already has the original staged config.
 Measure the change on the next fresh arm that inherits a completed reference.
 
 A separate replay asked when the moving branch could require a reference if
-it ran the absolute gate first. In C388–C394, 11 of 12 completed arms had the
+it ran the absolute gate first. In C388–C395, 13 of 14 completed arms had the
 same first decision and step. C388's 66,000 arm stopped on its paired window
-before the recorded absolute-only trajectory could decide. Both rejected
-C393 arms reached their absolute stop before needing a reference. Deferring
-that control could have avoided 1,948 charged seconds in the archived
-comparison. Earlier passing endpoints also allowed shorter reference coverage
-in four recorded cycles. A prospective trial needs a durable continuation
+before the recorded absolute-only trajectory could decide. Both arms in C393
+and both arms in C395 reached their absolute stop without requiring the
+reference. Deferring those controls would have removed 1,948 and 2,146
+charged seconds from the respective archived comparisons. Earlier passing
+endpoints also allowed shorter reference coverage in four recorded cycles.
+A prospective trial needs a durable continuation
 for an absolute pass that fails the paired gate, as well as a shared control
 for the reserve.
+
+C395's reserve completed 792,000 removals and 237,600 returns. Its final
+holdout at +3,500 was 83.18% top-1 and CE 0.63418, with a paired CE gap of
++0.00569. The absolute top-1 gate made the remaining window infeasible.
+Its terminal checkpoint took 39.7 seconds and shared the original 1.18 GB
+collector inode with its +2,750 checkpoint. The controller saved both
+rejections and exited with its quality stop at 00:27 Moscow. The accepted
+cursor stayed at C394. Previous four complete cycles, C391–C394, advanced
+1,774,080 weights in 7.47 calendar hours (237,336 per hour).
+
+A CPU screen averaged the 42,240 arm's two saved checkpoints at +3,500
+and +3,750. Both checkpoints and their midpoint had the same mask and
+116,339,955 nonzero weights. On 128 independent training images, CE changes
+versus the two endpoints were +0.00203 and −0.00256. Both paired 95%
+intervals included zero. The CSV and figure for the C395
+holdouts are in `runs/december_defense_20261209/` and in the verified
+27-entry Windows Desktop draft.
+
+The starting holdouts of the eight C388–C395 no-cut references used the
+checkpoint named in the previous acceptance. The difference from the
+previous acceptance ranged from −10 to +14 correct classifications out
+of 10,000. The largest absolute CE difference was 0.001384. C395's
+reference scored 83.50% on the accepted C394 weights, nine images below
+the acceptance measurement. A frozen-checkpoint repeatability study
+compares the current BF16 evaluator with deterministic kernel settings.
+It uses both first and warmed measurements in separate processes, keeps the
+same image order and batch size, and checks the per-image CE checksum.
+
+The smaller C395 arm had scored 83.52% with a +0.00200 paired CE gap at
++3,500. Both branches saved complete checkpoints exactly at this step.
+A bounded fixed-mask trial starts there and trains the last two backbone
+blocks, the multiscale aggregation and the classifier. It uses 224-pixel
+augmentation, LR 7.5e-6 and averaging every 250 updates. The verified
+candidate starts with 443,520 removals. Up to 1,000 candidate updates can
+supply three absolute passing holdouts. If they pass, the original
+same-step no-cut checkpoint provides a control with the same scope and
+schedule. The comparison verifies the original dose, both saved masks and
+three paired observations in at most 1,150 occupied seconds.
 
 The October 2026 ARC study motivates testing zeros when a weight returns to
 training. The return replay can compare zero with half the original value
@@ -862,6 +901,13 @@ labelled training panel after 64 updates and records the holdout separately.
 It supplies evidence for a matched production comparison if at least two
 training intervals improve beyond paired uncertainty and none regress.
 [Nittala et al., NeurIPS 2026](https://arxiv.org/abs/2610.27758)
+
+The zero-return replay completed all six branches in 728.7 occupied
+seconds. Every branch returned the same 19,800 coordinates. The zero
+arms took nonzero AdamW updates from their first step on the sampled
+returned weights. Their paired training-panel CE changes after 64 updates
+were +0.00018, −0.00056 and +0.00080. All three 95% intervals included
+zero, so the variant failed the training screen.
 
 Both C393 arms loaded the identical parent. The first restore took 16.94
 seconds with warmed pages and the reserve took 50.30 seconds. After the
