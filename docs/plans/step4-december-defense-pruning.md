@@ -98,6 +98,21 @@ The first quarter and half differed in sign at 20,053,939 of 118,957,874 eligibl
 above the floor (16.86%). The disjoint quarters differed at 34,380,582 of 119,021,404
 (28.89%). These calculations use the same fixed weights and the same eligible positions.
 
+At 06:04 Moscow the audit completed the 1,271,167-image pass in 7,664 seconds. The final
+receipt and its 283 FP32 tensors passed the inventory check. The reference trainer started
+on the released GPU at 06:04 from the pinned C386.
+Its opening cut removed 66,000 weights. The first return restored 19,800 at step 1,031,783.
+For the actual opening victims above the floor in both estimates, opposite signs versus the
+full pass were 17,743 of 63,913 after the first eighth (27.76%), 14,612 of 63,739 after the first
+quarter (22.92%) and 10,398 of 63,865 after half (16.28%).
+The reference saved a graceful stop at step 1,032,006 immediately after a cut. Its
+checkpoint retained all 66,000 pending victims. The new trainer loaded that
+checkpoint at 06:15, performed the expected return of 19,800 weights at step
+1,032,039 and advanced to step 1,032,050.
+At 06:31 the reference finished at step 1,032,750 with all 15 cuts and 15 returns
+once each. Its final holdout result was 83.16% top-1 at 0.64936 CE after 1,000 updates.
+The accepted production parent remains C386. The return ablation started at 06:31.
+
 The user service `efficient-nn-c386-gradient-audit.service` owns the 5070 Ti lock. The already queued
 `efficient-nn-c386-reference.service` requires the full-pass receipt before collecting the reference
 snapshots. `efficient-nn-c386-diagnostics.service` waits for the reference restart receipt before
