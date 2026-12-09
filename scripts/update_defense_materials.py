@@ -29,8 +29,10 @@ RESULTS = ("data/trajectory.csv", "data/defense_window.json", "figures/accuracy.
 OFFICIAL = Path("bounded_pruning/official_validation.json")
 CHECKPOINT_RELEASE = PROJECT_URL + "/releases/tag/checkpoint-c386-step1031750"
 DESKTOP_NAME = "Закиров Тимур - Прунинг MobileNetV5 - 18 декабря.zip"
-DIAGNOSTIC_TABLES = ("gradient-signs.csv", "gradient-cut-overlap.csv", "event-linearity.csv",
-                     "return-moments.csv", "return-ablation.csv", "live-gradient-window.csv")
+DOCUMENTS = ("report.pdf", "slides.pdf", "slides.pptx")
+DIAGNOSTIC_STAGES = {"gradient-comparison": ("gradient-signs.csv", "gradient-cut-overlap.csv"),
+                     "event-linearity": ("event-linearity.csv", "live-gradient-window.csv"),
+                     "return-ablation": ("return-moments.csv", "return-ablation.csv")}
 
 
 def read(path):
@@ -127,8 +129,7 @@ def check_documents(folder, window):
 
 def make_desktop_archive(folder, cutoff, desktop):
     target = desktop / DESKTOP_NAME
-    files = ("report.pdf", "slides.pdf", "slides.pptx")
-    paths = [folder / name for name in files]
+    paths = [folder / name for name in DOCUMENTS]
     paths.extend(sorted(p for p in (folder / "figures").glob("*.png") if p.is_file()))
     paths.extend(sorted(p for p in (folder / "data").glob("*.csv") if p.is_file()))
     validation = folder / "data/defense_window.json"
@@ -160,8 +161,34 @@ def make_desktop_archive(folder, cutoff, desktop):
     return target
 
 
+def completed_diagnostics(directory):
+    results = {}
+    if directory is not None:
+        for stage, names in DIAGNOSTIC_STAGES.items():
+            path = directory / f"{stage}_complete.json"
+            if not path.is_file():
+                continue
+            seconds = read(path)["seconds"]
+            if not math.isfinite(seconds) or seconds <= 0 or any(not (directory / name).is_file() for name in names):
+                raise ValueError(f"Incomplete diagnostic receipt for {stage}")
+            results[stage] = {"seconds": seconds,
+                              "files": {name: hashlib.sha256((directory / name).read_bytes()).hexdigest() for name in names}}
+    return results
+
+
+def verify_anonymous_documents(folder, revision):
+    for name in DOCUMENTS:
+        url = f"https://raw.githubusercontent.com/ZeusThunderer/mobilenetv5-pruning/{revision}/submission/{name}"
+        data = subprocess.check_output(["curl", "-q", "--fail", "--silent", "--show-error",
+                                        "--retry", "2", "--max-time", "90", url])
+        if data != (folder / name).read_bytes():
+            raise RuntimeError(f"Anonymous download differs from the verified build: {name}")
+
+
 def rebuild(campaign, cutoff, preview, *, diagnostics=None, desktop=None):
     window = measurement(campaign, cutoff)
+    if stages := completed_diagnostics(diagnostics):
+        window["diagnostics"] = stages
     if preview is None:
         registration = read(campaign / "settings.json")["sustained_window"]
         if time.time() < DEADLINE or cutoff["as_of"] != DEADLINE or registration["started_at"] != window["start"]:
@@ -181,18 +208,25 @@ def rebuild(campaign, cutoff, preview, *, diagnostics=None, desktop=None):
             check_documents(public, window)
             if desktop is not None:
                 make_desktop_archive(public, cutoff, desktop)
-            return run("git", "rev-parse", "HEAD", cwd=checkout).strip()
+            revision = run("git", "rev-parse", "HEAD", cwd=checkout).strip()
+            verify_anonymous_documents(public, revision)
+            return revision
         shutil.copytree(public, work)
+        diagnostic_files = []
+        for stage, names in DIAGNOSTIC_STAGES.items():
+            for name in names:
+                target = work / "data" / name
+                if stage in stages:
+                    shutil.copyfile(diagnostics / name, target)
+                    diagnostic_files.append(f"data/{name}")
+                else:
+                    target.unlink(missing_ok=True)
         sources = ("build.py", "figures.py", "report.md", "slides.md")
         for name in sources:
             shutil.copyfile(ROOT / "submission" / name, work / name)
         run(sys.executable, ROOT / "submission/export_measurements.py", "--campaign", campaign, "--runs", ROOT / "runs",
             "--diagnostics", campaign.parent, "--through-cycle", str(window["last_cycle"]), "--out", work / "data")
         (work / "data/defense_window.json").write_text(json.dumps(window, indent=2) + "\n")
-        if diagnostics is not None:
-            for name in DIAGNOSTIC_TABLES:
-                if (diagnostics / name).is_file():
-                    shutil.copyfile(diagnostics / name, work / "data" / name)
         stamp = datetime.fromtimestamp(window["end"], ZoneInfo("Europe/Moscow"))
         if stamp.month != 12:
             raise ValueError("Expected the December reporting interval")
@@ -205,19 +239,18 @@ def rebuild(campaign, cutoff, preview, *, diagnostics=None, desktop=None):
         run(sys.executable, work / "build.py", "--date", f"{stamp.day} декабря {stamp.year} года",
             "--author", author, env=build_env)
         check_documents(work, window)
+        if desktop is not None:
+            make_desktop_archive(work, cutoff, desktop)
         if preview is not None:
             preview.mkdir(parents=True, exist_ok=True)
         figures = sorted(p.relative_to(work).as_posix() for p in (work / "figures").glob("*.png"))
-        diagnostics_files = [f"data/{name}" for name in DIAGNOSTIC_TABLES if (work / "data" / name).is_file()]
-        outputs = list(dict.fromkeys((*RESULTS, *figures, *diagnostics_files)))
+        outputs = list(dict.fromkeys((*RESULTS, *figures, *diagnostic_files)))
         files = outputs if preview is not None else [*outputs, *sources]
         for name in files:
             target = (preview if preview is not None else public) / name
             target.parent.mkdir(exist_ok=True, parents=True)
             shutil.copyfile(work / name, target)
         if preview is not None:
-            if desktop is not None:
-                make_desktop_archive(work, cutoff, desktop)
             return str(preview)
         run("git", "add", "--", *(f"submission/{name}" for name in files), cwd=checkout)
         run("git", "diff", "--cached", "--check", cwd=checkout)
@@ -232,14 +265,7 @@ def rebuild(campaign, cutoff, preview, *, diagnostics=None, desktop=None):
             data = subprocess.check_output(["git", "show", f"origin/main:submission/{name}"], cwd=checkout)
             if hashlib.sha256(data).digest() != hashlib.sha256((work / name).read_bytes()).digest():
                 raise RuntimeError(f"Published file differs from the verified build: {name}")
-            if name in ("report.pdf", "slides.pdf", "slides.pptx"):
-                url = f"https://raw.githubusercontent.com/ZeusThunderer/mobilenetv5-pruning/{revision}/submission/{name}"
-                public_bytes = subprocess.check_output(["curl", "-q", "--fail", "--silent", "--show-error",
-                                                        "--retry", "2", "--max-time", "90", url])
-                if public_bytes != data:
-                    raise RuntimeError(f"Anonymous download differs from the verified build: {name}")
-        if desktop is not None:
-            make_desktop_archive(work, cutoff, desktop)
+        verify_anonymous_documents(work, revision)
         return revision
 
 

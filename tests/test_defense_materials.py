@@ -37,3 +37,18 @@ def test_official_eval_is_frozen_and_reused_on_publisher_retry(publisher, tmp_pa
     (cycle / "model.pt").write_bytes(b"different model")
     with pytest.raises(ValueError, match="different checkpoint"):
         publisher.evaluate_frozen(tmp_path, cutoff)
+
+
+def test_defense_publishes_only_complete_diagnostic_stages(publisher, tmp_path):
+    (tmp_path / "event-linearity.csv").write_text("partial")
+    gradient = ("gradient-signs.csv", "gradient-cut-overlap.csv")
+    for name in gradient:
+        (tmp_path / name).write_text("verified")
+    publisher.record(tmp_path / "gradient-comparison_complete.json", {"seconds": 900.})
+    stages = publisher.completed_diagnostics(tmp_path)
+    assert set(stages) == {"gradient-comparison"}
+    assert stages["gradient-comparison"]["seconds"] == 900.
+    assert set(stages["gradient-comparison"]["files"]) == set(gradient)
+    publisher.record(tmp_path / "event-linearity_complete.json", {"seconds": 500.})
+    with pytest.raises(ValueError, match="event-linearity"):
+        publisher.completed_diagnostics(tmp_path)

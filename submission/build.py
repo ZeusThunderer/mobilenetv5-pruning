@@ -24,6 +24,7 @@ def build(date, author):
     fields["closing"] = ("В следующем прогоне сравниваю срез и контроль от одной модели. Смотрю на три замера "
                          "качества подряд и на число принятых весов за календарный час по нескольким циклам.")
     fields.update(validation="", validation_slide="", diagnostic_report="", diagnostic_slides="")
+    window, report, slides = {}, [], []
     final_window = DATA / "defense_window.json"
     if final_window.exists():
         window = json.loads(final_window.read_bytes())
@@ -38,7 +39,7 @@ def build(date, author):
             fields["validation"] = (f"Последнюю принятую модель отдельно проверил на официальных 50 000 "
                                     f"изображений ImageNet. Top-1 составил **{top1}%**, top-5 — **{top5}%**.")
             fields["validation_slide"] = f"ImageNet validation, 50 000 изображений · **{top1}% top-1**."
-    if (DATA / "gradient-signs.csv").is_file() and (DATA / "event-linearity.csv").is_file():
+    if (DATA / "gradient-signs.csv").is_file():
         sign = pd.read_csv(DATA / "gradient-signs.csv")
         sign = sign[(sign.decade == "all") & (sign.cohort == "opening_victims")].copy()
         sign["reference"] = pd.to_numeric(sign.reference, errors="coerce")
@@ -51,21 +52,52 @@ def build(date, author):
                      f"с проходом по всем {n} обучающим изображениям.")
         if resolved := prefix.resolved.sum():
             rate = ru(100 * prefix.resolved_opposite.sum() / resolved, 2)
-            sign_text += (f" Среди весов первого среза и значений выше порога знак после ⅛ разошёлся "
-                          f"в **{rate}%** случаев.")
-        event_text = ("На трёх шагах сравнил прогноз с изменением CE при обнулении, компенсации и возврате весов. "
-                      "Шаг AdamW проверил отдельно, фиксируя обновление уже активных весов.")
-        rate = ""
-        if (DATA / "return-ablation.csv").is_file():
-            rate = "\n\n![](figures/return-ablation.png){width=84%}\n\nСравнил обычный возврат, меньший начальный вес и два делителя шага на одних и тех же 64 обновлениях."
-        fields["diagnostic_report"] = (f"\n\\newpage\n\n# Что проверил после C386\n\n{sign_text}\n\n"
-                                       f"![](figures/gradient-signs.png){{width=84%}}\n\n{event_text}\n\n"
-                                       f"![](figures/event-linearity.png){{width=84%}}{rate}")
-        fields["diagnostic_slides"] = (f"## Когда меняется знак\n\n![](figures/gradient-signs.png){{width=64%}}\n\n"
-                                      f"Сравнил доли прохода с градиентом по всем {n} обучающим изображениям.\n\n"
-                                      "## Что происходит сразу после возврата\n\n"
-                                      "![](figures/event-linearity.png){width=67%}\n\n"
-                                      "Сравнил фактическую CE и прогноз для возврата веса и первого шага AdamW.")
+            sign_text += f" Среди весов первого среза с $|wdw|$ выше порога знак после ⅛ разошёлся в **{rate}%** случаев."
+        overlap = pd.read_csv(DATA / "gradient-cut-overlap.csv").sort_values("images")
+        first = overlap.iloc[0]
+        if first.reference_selected:
+            rate = ru(100 * first.overlap / first.reference_selected, 1)
+            sign_text += f" При тех же ограничениях на срез после ⅛ совпало {rate}% весов из отбора по полному проходу."
+        report.extend([sign_text, "![](figures/gradient-signs.png){width=80%}"])
+        slides.append(f"## Когда меняется знак\n\n![](figures/gradient-signs.png){{width=64%}}\n\n"
+                      f"Сравнил доли прохода с градиентом по всем {n} обучающим изображениям.")
+    if (DATA / "event-linearity.csv").is_file():
+        events = pd.read_csv(DATA / "event-linearity.csv")
+        n = len(events[["step", "event", "panel"]].drop_duplicates())
+        holdout = events[(events.panel == "holdout_panel") & (events.alpha == 1)]
+        error = ru((holdout.actual - holdout.predicted).abs().median(), 6)
+        floor = ru(events.repeat_abs_max.max(), 6)
+        event_text = (f"На трёх шагах получил {n} кривых для обнуления, компенсации, возврата весов и первого шага AdamW. "
+                      "Интервалы на графике показывают 1,96 парной стандартной ошибки. "
+                      f"При полной амплитуде медианная абсолютная ошибка прогноза на holdout составила {error} CE. "
+                      f"На повторе без изменения весов максимальное отклонение на одном изображении составило {floor} CE.")
+        report.extend([event_text, "![](figures/event-linearity.png){width=80%}"])
+        slides.append("## Что происходит сразу после возврата\n\n![](figures/event-linearity.png){width=67%}\n\n"
+                      "Сравнил фактическую CE и прогноз для возврата веса и первого шага AdamW.")
+    if (DATA / "return-ablation.csv").is_file():
+        returns = pd.read_csv(DATA / "return-ablation.csv")
+        n = returns.groupby(["return_step", "restore_fraction", "step_divisor"]).ngroups
+        if report:
+            report.append("\\newpage\n\n## Возврат весов и шаг AdamW")
+        if (DATA / "live-gradient-window.csv").is_file():
+            live = pd.read_csv(DATA / "live-gradient-window.csv").groupby("step")[["resolved", "resolved_opposite"]].sum()
+            disagreement = (100 * live.resolved_opposite / live.resolved).dropna()
+            rates = " и ".join(ru(value, 1) + "%" for value in disagreement)
+            if rates:
+                report.append(f"В середине и конце пересчитал градиент на фиксированных весах по тем же 64 батчам. "
+                              f"Знак разошёлся с градиентом дообучаемой модели у {rates} весов выше порога.")
+        report.extend([(f"Проверил {n} комбинаций шага возврата и режима. Обычный возврат, меньший начальный вес "
+                        "и два делителя шага сравнил после одних и тех же 64 обновлений."),
+                       "![](figures/return-ablation.png){width=84%}"])
+    if report:
+        labels = {"gradient-comparison": "сравнение градиентов", "event-linearity": "проверка линейности",
+                  "return-ablation": "сравнение режимов возврата"}
+        durations = [f"{labels[name]} — {ru(data['seconds'] / 60, 1)} мин" for name, data in
+                     window.get("diagnostics", {}).items()]
+        if durations:
+            report.append("На 5070 Ti " + ", ".join(durations) + ".")
+        fields["diagnostic_report"] = "\n\\newpage\n\n# Что проверил после C386\n\n" + "\n\n".join(report)
+        fields["diagnostic_slides"] = "\n\n".join(slides)
     with tempfile.TemporaryDirectory() as temporary:
         work = Path(temporary)
         for name in ("report", "slides"):

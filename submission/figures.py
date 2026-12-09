@@ -174,7 +174,8 @@ def december_results(points):
                 limit = max(rows.predicted.abs().max(), rows.actual.abs().max(), 1e-8)
                 ax.plot([-limit, limit], [-limit, limit], "--", color=GREY, lw=1)
                 for step, group in rows.groupby("step"):
-                    ax.scatter(group.predicted, group.actual, s=22, label=f"{int(step):,}".replace(",", " "))
+                    ax.errorbar(group.predicted, group.actual, yerr=1.96 * group.paired_se, fmt="o",
+                                ms=4, capsize=2, label=f"{int(step):,}".replace(",", " "))
                 ax.legend(fontsize=8, loc="best")
             ax.set_title(name)
         fig.supxlabel("Прогноз изменения CE")

@@ -92,6 +92,9 @@ quarter changed the signed direction above the floor on 21,207,224 of 119,020,86
 comparisons use the same fixed C386 weights. The full-pass and actual victim-selection measurements
 remain pending. Files are in `/mnt/d/efficient-nn-runs/december_defense_20261209/gradient_c386`.
 
+The audit saved the 635,583-image prefix at 05:01 Moscow. All three saved prefixes had
+283 FP32 tensors covering 295,889,472 coordinates, with their registered sample counts.
+
 The user service `efficient-nn-c386-gradient-audit.service` owns the 5070 Ti lock. The already queued
 `efficient-nn-c386-reference.service` requires the full-pass receipt before collecting the reference
 snapshots. `efficient-nn-c386-diagnostics.service` waits for the reference restart receipt before
@@ -108,5 +111,7 @@ three paired observations. Cutoff recovery requires a commit witness recorded be
 
 The defense timer is installed for December 18 at 15:00 Moscow. A preview from the actual C386 receipt
 produced the four-page report, seven-slide PDF and PPTX, and a 14-member ZIP. A separate local template
-fixture exercised the optional official validation text and both diagnostic plots. The official
-evaluation waits for the cutoff.
+fixture exercised the optional official validation text. The publisher builds diagnostic
+sections from complete stage receipts, puts the verified ZIP on the desktop before contacting
+GitHub for publication, and verifies anonymous document downloads on retry as well as first
+publication. The official evaluation waits for the cutoff.
