@@ -55,6 +55,20 @@ def complete_checkpoint(run, step, *, tag=None):
     return path
 
 
+def saved_training_files(checkpoint):
+    """List the saved training components and a config when it explains omitted state."""
+    required = ("model.pt", "halt.pt", "optimizer.pt", "scheduler.pt", "meta.json")
+    optional = {"collector.pt": "collector", "pruner.pt": "prune", "defroster.pt": "defrost"}
+    disabled = [name for name in optional if not (checkpoint / name).is_file()]
+    config = None
+    if disabled:
+        config = checkpoint.parents[1] / "config.json"
+        settings = json.loads(config.read_bytes())
+        if any(settings.get(optional[name], {}).get("enabled") is not False for name in disabled):
+            raise ValueError(f"Checkpoint lacks an enabled training component: {checkpoint}")
+    return tuple(checkpoint / name for name in (*required, *optional) if name not in disabled), config
+
+
 def require_resources():
     mib = subprocess.check_output(
         [

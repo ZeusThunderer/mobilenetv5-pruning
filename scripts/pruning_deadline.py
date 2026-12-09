@@ -29,7 +29,7 @@ from pruning_campaign import (
     run_script,
 )
 from pruning_compute import DeadlineReached, charged_since, meter_stamp
-from pruning_pilot import complete_checkpoint, holdout
+from pruning_pilot import complete_checkpoint, holdout, saved_training_files
 from pruning_profile_study import matched_window
 
 from sparsify.pruning.curvature_selection import (
@@ -122,13 +122,13 @@ def pin_rollout(root, state, campaign="deadline_adaptive"):
     cp = Path(state["checkpoint"])
     if complete_checkpoint(cp.parents[1], state["step"]).resolve() != cp:
         raise ValueError("Adaptive rollout needs the complete accepted checkpoint")
+    files, _ = saved_training_files(cp)
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         staging = Path(tmp) / "rollback"
         output = staging / "ckpt" / cp.name
         output.mkdir(parents=True)
-        for name in ("model.pt", "optimizer.pt", "scheduler.pt", "halt.pt", "pruner.pt",
-                     "collector.pt", "defroster.pt", "meta.json"):
-            os.link(cp / name, output / name)
+        for component in files:
+            os.link(component, output / component.name)
         config = cp.parents[1] / "config.json"
         if config.is_file():
             os.link(config, staging / "config.json")

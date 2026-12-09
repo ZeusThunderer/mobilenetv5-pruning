@@ -371,15 +371,23 @@ def test_matched_tail_excludes_bad_final_match_and_unstable_quality(policy):
 
 
 def test_fixed_tail_parent_binds_disabled_components_to_its_config(policy, tmp_path):
+    deadline = importlib.import_module("pruning_deadline")
     run = tmp_path / "fixed"
     checkpoint = run / "ckpt" / "step_01000000"
     checkpoint.mkdir(parents=True)
-    for name in ("model.pt", "halt.pt", "optimizer.pt", "scheduler.pt", "meta.json"):
+    for name in ("model.pt", "halt.pt", "optimizer.pt", "scheduler.pt"):
         (checkpoint / name).write_bytes(b"valid saved component")
+    policy.record(checkpoint / "meta.json", {"step": 1000000})
     config = run / "config.json"
     fixed = {name: {"enabled": False} for name in ("prune", "defrost", "collector")}
     policy.record(config, fixed)
     digest = policy.checkpoint_digest(checkpoint)
+    state = {"checkpoint": str(checkpoint), "step": 1000000}
+    deadline.pin_rollout(tmp_path, state)
+    deadline.pin_rollout(tmp_path, state)
+    pinned = tmp_path / "deadline_adaptive/rollback/ckpt" / checkpoint.name
+    assert policy.checkpoint_digest(pinned) == digest
+    assert (pinned / "model.pt").samefile(checkpoint / "model.pt")
     policy.record(config, {**fixed, "train": {"seed": 1}})
     assert digest != policy.checkpoint_digest(checkpoint)
     policy.record(config, {**fixed, "collector": {"enabled": True}})

@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from fast_pruning import ComputeStop, QualityStop, record
+from pruning_pilot import saved_training_files
 
 from sparsify.oscache import drop_page_cache
 from sparsify.train.recovery import RECOVERY_INTERVAL
@@ -96,24 +97,11 @@ def recipe_digest(value):
 
 def checkpoint_digest(path):
     """Hash the accepted training files in stable order, streaming one file at a time."""
-    path = Path(path)
-    optional = {"collector.pt": "collector", "pruner.pt": "prune", "defroster.pt": "defrost"}
-    names = ("model.pt", "halt.pt", "optimizer.pt", "scheduler.pt", "meta.json", *optional)
+    files, config = saved_training_files(Path(path))
     components = {}
-    config = path.parents[1] / "config.json"
-    disabled = [name for name in optional if not (path / name).is_file()]
-    if disabled:
-        raw = config.read_bytes()
-        settings = json.loads(raw)
-        if any(settings.get(optional[name], {}).get("enabled") is not False for name in disabled):
-            raise ValueError(f"Checkpoint lacks an enabled training component: {path}")
-        components["config.json"] = hashlib.sha256(raw).hexdigest()
-    for name in names:
-        if name in disabled:
-            continue
-        component = path / name
+    for component in (*files, config) if config is not None else files:
         with component.open("rb") as f:
-            components[name] = hashlib.file_digest(f, "sha256").hexdigest()
+            components[component.name] = hashlib.file_digest(f, "sha256").hexdigest()
         drop_page_cache(component)
     return recipe_digest(components)
 
