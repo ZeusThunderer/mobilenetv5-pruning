@@ -227,7 +227,11 @@ to the single registered reserve. New late-averaging plans can train to
 4,000 updates with a matching reference and a saved checkpoint before the
 first eligible window. A near miss in the first eligible window can age out
 inside the original candidate. A frozen comparison retains its original
-ceiling and paths on restart.
+ceiling and paths on restart. When a single-arm averaged pilot advances with
+its paired reserve, that dose starts a fresh four-cycle pace window under the
+qualified recovery schedule. The next cycle can measure the new incumbent
+directly. A failed initial or pace comparison still requires its own
+qualification.
 For newly opened registered arms, the trainer receives the same 98% floor used
 at acceptance. Its existing mask-count guard stops an arm once the remaining
 scheduled cuts cannot meet that floor. A resumed arm keeps its frozen inputs.

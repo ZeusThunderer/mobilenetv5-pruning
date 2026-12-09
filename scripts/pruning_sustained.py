@@ -505,8 +505,13 @@ def registered_plan(root, state, option, total, now, deadline):
     if state["deadline_policy"]["dose"]["target"] != active["target"]:
         raise ValueError("The accepted dose differs from the sustained recipe")
 
-    compared = previous.get("comparison_qualified", False)
-    anchor = previous.get("pilot_anchor")
+    # A qualified averaging schedule can continue at its paired reserve dose.
+    # Start a new pace window for that dose without repeating the old comparison.
+    reserve_pilot = (previous.get("paired") is True and previous.get("averaging") is not None
+                     and previous.get("phase") in ("pilot", "production", "production_below_target")
+                     and previous.get("comparison_completed") is False and previous.get("qualification") == "reserve_passed")
+    compared = previous.get("comparison_qualified", False) or reserve_pilot
+    anchor = cycle if reserve_pilot else previous.get("pilot_anchor")
     last_window = previous.get("last_window_cycle")
     windows = previous.get("qualified_windows", 0)
     repair_rate = previous.get("repair_rate")

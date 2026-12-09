@@ -629,6 +629,21 @@ def test_a_second_slow_window_keeps_quality_qualified_production_running(policy,
     assert rebound["feasible_milestone"] == 3 and rebound["qualified_windows"] == 0
 
 
+def test_qualified_averaging_keeps_one_arm_after_a_paired_reserve(policy, tmp_path):
+    state, option = registered_fixture()
+    prior = {"source": "c386", "paired": True, "registration_sha256": policy.recipe_digest(option),
+             "phase": "pilot", "comparison_completed": False, "qualification": "reserve_passed",
+             "comparison_qualified": False, "winner_recipe": policy.pruning_recipe(option["reserve"]),
+             "pilot_anchor": None, "averaging": {"timing": "late"}}
+    state.update(cycle=388, checkpoint="c388", deadline_policy={"dose": {"target": 52800}, "sustained": prior})
+    new = policy.registered_plan(tmp_path, state, option, 295889472, 1200, 360000)
+    assert new["phase"] == "pilot" and new["pilot_anchor"] == 388
+    assert new["recipes"] == [prior["winner_recipe"]] and new["comparison_qualified"]
+    prior.update(phase="comparison", comparison_completed=True)
+    new = policy.registered_plan(tmp_path, state, option, 295889472, 1200, 360000)
+    assert new["phase"] == "comparison" and len(new["recipes"]) == 2
+
+
 def test_sustained_rate_requires_two_nonoverlapping_windows(policy, tmp_path):
     state, option = registered_fixture()
     status = {"registration_sha256": policy.recipe_digest(option), "winner_recipe": option["incumbent"],
