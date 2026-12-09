@@ -587,6 +587,19 @@ def test_resume_validation_only_allows_appending_the_two_paired_holdouts(tmp_pat
             runner.validate_training_inputs(tmp_path, {**expected, "train.recovery": bad_gate}, extend_stage=True)
 
 
+def test_committed_holdout_coverage_survives_a_partial_tail_metric(tmp_path, runner):
+    row = {"kind": "holdout", "step": 173500, "loss": .63, "top1": .839}
+    metrics = tmp_path / "metrics.jsonl"
+    partial_tail = '{"kind": "train", "step": 17355'
+    metrics.write_text(json.dumps(row) + "\n" + partial_tail)
+
+    assert runner.holdout(tmp_path, through_step=173500) == {173500: row}
+    with pytest.raises(json.JSONDecodeError):
+        runner.holdout(tmp_path)
+    with pytest.raises(json.JSONDecodeError):
+        runner.holdout(tmp_path, through_step=174000)
+
+
 def test_split_schedule_preserves_the_earliest_recut_age(runner):
     from sparsify.pruning.halt import HaltWeights
 

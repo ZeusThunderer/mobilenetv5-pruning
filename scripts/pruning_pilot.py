@@ -21,11 +21,20 @@ GPU = "GPU-2517c6d1-5f5f-8406-5f85-b290e239c548"
 
 
 def holdout(run, allow_past_stop=False, *, through_step=None):
-    rows = [
-        json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()
-    ]
-    if through_step is not None:
-        rows = [row for row in rows if row["step"] <= through_step]
+    rows = []
+    with (run / "metrics.jsonl").open() as metrics:
+        for line in metrics:
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                # A killed tail worker may leave one partial final write.
+                if through_step is None or line.endswith("\n") or not any(
+                    row["kind"] == "holdout" and row["step"] == through_step for row in rows
+                ):
+                    raise
+                break
+            if through_step is None or row["step"] <= through_step:
+                rows.append(row)
     if not allow_past_stop and any(row["kind"] == "safety_stop" for row in rows):
         raise RuntimeError(f"{run}: safety stop recorded")
     config_path = run / "config.json"
