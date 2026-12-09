@@ -797,6 +797,36 @@ resuming and saving the collector alongside updated model and optimizer state.
 A separate test on the Windows checkpoint volume reused a 33.6 MB payload across
 three checkpoint saves. The initial C395 worker loaded before this writer change.
 
+The two frozen C395 opening packs shared 42,106 of the 42,240 incumbent
+positions. The reserve increased the diagonal activation-energy proxy from
+1.440M to 8.473M. Eight expansion convolutions in the last backbone stage
+accounted for 69.4% of the energy of the reserve-only positions. This proxy
+precedes survivor compensation. A CPU check applied both complete opening
+edits from the same C394 weights. On 64 training images outside the
+calibration set, reserve minus incumbent CE was +0.00032, with a paired
+bootstrap interval of [−0.00149, +0.00222]. The result measures the immediate
+edit. The production gates still measure the full pruning and recovery cycle.
+
+A separate CPU screen found that the RMSNorm dead-pixel hooks add work to
+evaluation, where gradients are disabled. Four C394 inputs gave identical
+FP32 logits in both modes. The median for a four-image CPU batch was 3.46
+seconds with the hooks and 3.12 without them. The CPU Inductor layer checks
+also gave identical outputs. A matched GPU timing and holdout comparison
+would be needed before applying this change to a registered run.
+
+C395's fixed-mask extension finished in 423.6 charged seconds. The
+incumbent passed the single +3,500 check at 83.52% and missed +3,750 at
+83.38%. At +3,750 the matched CE gap was +0.00088 and the top-1 drop was
+0.21 percentage points. The absolute top-1 miss made the remaining window
+infeasible. The trainer saved step 1,062,250 and stopped that arm. Its
+collector and the +3,500 collector pointed to the same 1,183,642,827-byte
+file. The terminal checkpoint took 42.2 seconds to write, compared with
+56.5 seconds at +3,500. The controller started the distinct registered
+52,800 reserve from C394 using its saved calibration. The reserve applied
+all 52,800 positions at step 1,058,500. Its opening holdout measured 83.59%
+top-1 and CE 0.62852. It returned 15,840 weights at step 1,058,533 and
+recorded the update at 1,058,550 at LR 7.5e-6. C394 remains the accepted model.
+
 Both C393 arms loaded the identical parent. The first restore took 16.94
 seconds with warmed pages and the reserve took 50.30 seconds. After the
 reserve restore, the model, optimizer and halt files had no resident pages
