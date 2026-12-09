@@ -69,8 +69,133 @@ def test_unfinished_comparison_cannot_release_the_long_run(policy, tmp_path):
     assert policy.plan_window(tmp_path, state, option, 20000, 1200, 360000)["targets"] == [66, 76]
 
 
+def test_replay_c385_c386_does_not_count_completed_rejections_as_incomplete(policy, tmp_path):
+    option = {"start_cycle": 384, "source": "c384", "incumbent": 66000, "challenger": 76000,
+              "started_at": 1000, "deadline": 360000}
+    total = 295889472
+    state = {"cycle": 384, "checkpoint": "c384", "accepted_at": 1000, "live_weights": 121939395,
+             "deadline_policy": {"dose": {"target": 66000}}}
+    for cycle, reserve, net in ((385, 52800, 554400), (386, 66000, 693000)):
+        seen = []
+
+        def evaluate(target, baseline, seen=seen, reserve=reserve, state=state, net=net, cycle=cycle):
+            seen.append(target)
+            if target != reserve:
+                return None, "holdout", 0
+            return {"source": state["checkpoint"], "target": target, "net": net, "seconds": 1500,
+                    "run": f"c{cycle}", "step": cycle * 250, "calibration_seconds": 120}, "matched holdout", 1400
+
+        work = tmp_path / f"cycle_{cycle}"
+        work.mkdir()
+        arm, result = policy.run_window(tmp_path, work, state, option, total, state["accepted_at"], 360000, evaluate)
+        assert seen == [state["deadline_policy"]["dose"]["target"], 76000, reserve]
+        assert arm["target"] == reserve and result["incomplete_trials"] == 0
+        assert result["comparison_completed"] and not result["comparison_qualified"]
+        assert result["qualification"] == "reserve_passed"
+        state = {**state, "cycle": cycle, "checkpoint": f"c{cycle}", "accepted_at": state["accepted_at"] + 3400,
+                 "live_weights": state["live_weights"] - net,
+                 "deadline_policy": {"dose": {"target": reserve}, "sustained": result}}
+    assert state["live_weights"] == 120691995
+    next_plan = policy.plan_window(tmp_path, state, option, total, state["accepted_at"], 360000)
+    assert next_plan["phase"] == "comparison" and next_plan["pace"] is None
+
+
+def registered_fixture():
+    state = {"cycle": 386, "checkpoint": "c386", "step": 1031750, "accepted_at": 900,
+             "live_weights": 120691995, "deadline_policy": {"dose": {"target": 66000}}}
+    option = {"version": 2, "start_cycle": 386, "source": "c386", "started_at": 1000, "deadline": 360000,
+              "incumbent": {"target": 66000}, "challenger": {"target": 66000, "return_step_divisor": 2},
+              "reserve": {"target": 52800}}
+    return state, option
+
+
+def test_equal_doses_resume_only_the_unfinished_recipe(policy, tmp_path):
+    state, option = registered_fixture()
+    parent = {"checkpoint_sha256": "a" * 64, "seed": 0, "split": "holdout", "precision": "bf16",
+              "control": {"profile": "early"}}
+    seen = []
+
+    def evaluate(recipe, label):
+        seen.append((recipe["target"], recipe["return_step_divisor"], label))
+        if recipe["return_step_divisor"] == 2 and len(seen) == 2:
+            raise InterruptedError
+        return {"source": "c386", "target": 66000, "net": 693000, "seconds": 1500 if len(seen) == 1 else 1200,
+                "run": label, "step": 1034500, "calibration_seconds": 120}, "matched holdout", 1400 if len(seen) == 1 else 0
+
+    def run(identity=parent, now=1100):
+        return policy.run_window(tmp_path, tmp_path, state, option, 295889472, now, 360000, evaluate,
+                                 identity=identity)
+
+    with pytest.raises(InterruptedError):
+        run()
+    with pytest.raises(ValueError, match="identity"):
+        run({**parent, "checkpoint_sha256": "b" * 64})
+    chosen, result = run(now=1150)
+    assert [row[:2] for row in seen] == [(66000, 1), (66000, 2), (66000, 2)]
+    assert seen[0][2] != seen[1][2] == seen[2][2]
+    assert chosen["run"] == seen[1][2]
+    assert result["comparison_qualified"] and result["pilot_anchor"] == 387
+    assert result["common_control_seconds"] == 1400
+    assert result["winner_recipe"]["return_step_divisor"] == 2
+    assert run(now=1300) == (chosen, result)
+    assert len(seen) == 3
+
+
+def test_registered_rejections_are_durable_and_a_reserve_has_its_own_result(policy, tmp_path):
+    state, option = registered_fixture()
+    seen = []
+
+    def reject(recipe, label):
+        seen.append(label)
+        return None, "holdout", 0
+
+    def run():
+        return policy.run_window(tmp_path, tmp_path, state, option, 295889472, 1100, 360000, reject, identity={})
+
+    for _ in range(3):
+        with pytest.raises(policy.QualityStop, match="quality"):
+            run()
+    assert len(set(seen)) == len(seen) == 3
+
+
+def test_registration_resumes_the_recorded_hold_without_rewriting_history(policy, tmp_path, monkeypatch):
+    root = tmp_path
+    state, option = registered_fixture()
+    old = {"start_cycle": 384, "source": "c384", "incumbent": 66000, "challenger": 76000,
+           "started_at": 600, "deadline": 370000}
+    old_plan = {"parent": "c386", "registration": old, "phase": "hold", "pace": None, "incomplete_trials": 2}
+    settings = {"sustained_window": old, "goal_started_at": 600, "run_until": "legacy", "prunable_weights": 295889472}
+    stop = {"state": "quality_stop", "deadline": 370000,
+            "reason": "The sustained trial missed its comparison or four-cycle calendar gate"}
+    work = root / "cycle_387"
+    work.mkdir()
+    policy.record(work / "sustained_plan.json", old_plan)
+    policy.record(root / "settings.json", settings)
+    policy.record(root / "accepted.json", state)
+    policy.record(root / "status.json", stop)
+    monkeypatch.setattr(policy, "checkpoint_digest", lambda path: "c" * 64)
+
+    def register():
+        return policy.register_continuation(root, option["challenger"], option["reserve"], None,
+                                            "1970-01-05T04:00:00+00:00", 1100)
+
+    registered = register()
+    assert register() == registered
+    assert not work.exists()
+    backup = root / "sustained_continuation" / "cycle_387" / "sustained_plan.json"
+    assert policy.read_receipt(backup) == old_plan
+    assert policy.read_receipt(root / "accepted.json") == state
+    assert policy.read_receipt(root / "status.json") == stop
+    assert registered["started_at"] == old["started_at"]
+    assert policy.continuation_authorized(root, state, registered, stop, 1200, 360000)
+    assert not policy.continuation_authorized(root, state, registered, {**stop, "reason": "actual loss"}, 1200, 360000)
+    changed = {**registered, "challenger": {"target": 76000}}
+    assert not policy.continuation_authorized(root, state, changed, stop, 1200, 360000)
+
+
 @pytest.mark.parametrize("outcome", ["pass", "failure", "signal", "capacity", "cutoff"])
-def test_sustained_cycle_keeps_the_qualified_parent_and_resource_semantics(policy, tmp_path, monkeypatch, outcome):
+@pytest.mark.parametrize("version", [1, 2])
+def test_sustained_cycle_keeps_the_qualified_parent_and_resource_semantics(policy, tmp_path, monkeypatch, outcome, version):
     bounded = importlib.import_module("pruning_bounded")
     meter = importlib.import_module("pruning_compute")
     campaign = importlib.import_module("pruning_campaign")
@@ -82,6 +207,9 @@ def test_sustained_cycle_keeps_the_qualified_parent_and_resource_semantics(polic
              "live_weights": 100000, "deadline_policy": previous}
     window = {"start_cycle": 10, "source": "parent", "incumbent": 100, "challenger": 120,
               "started_at": now, "deadline": deadline}
+    if version == 2:
+        window.update(version=2, incumbent={"target": 100}, challenger={"target": 100, "return_step_divisor": 2})
+        monkeypatch.setattr(policy, "checkpoint_digest", lambda path: "c" * 64, raising=False)
     settings = {"mode": "moving", "prunable_weights": 200000, "recovery_profile": "baseline", "sustained_window": window}
     plan = {"dose": dose, "methods": ["direct"], "compare": False, "failures": [], "pace_driven": True, "cut_cadence": 8}
     work = tmp_path / "cycle_011"
@@ -97,7 +225,8 @@ def test_sustained_cycle_keeps_the_qualified_parent_and_resource_semantics(polic
     monkeypatch.setattr(bounded, "qualify", qualify)
 
     def cut(root, work, state, recipe, compute, label, method, budget, target, **kw):
-        if target == 120:
+        challenger = (target == 120 or recipe.get("defrost_return_step_divisor") == 2)
+        if challenger:
             if outcome in {"failure", "signal"}:
                 raise subprocess.CalledProcessError(1 if outcome == "failure" else -15, "trainer")
             if outcome == "capacity":
@@ -108,20 +237,26 @@ def test_sustained_cycle_keeps_the_qualified_parent_and_resource_semantics(polic
         folder.mkdir(exist_ok=True)
         bounded.record(folder / "clock.json", bounded.meter_stamp(compute, compute.checkpoint()))
         arm = {"source": state["checkpoint"], "target": target, "run": label, "checkpoint": label, "step": 2000,
-               "mode": method, "seconds": 50, "net": 8 * (target - round(.35 * target)),
+               "mode": method, "seconds": 40 if challenger and version == 2 else 50,
+               "net": 8 * (target - round(.35 * target)),
                "cuts": [{"pos_n": target, "pos_sum": budget, "pos_rms_ceiling": .001}] * 8}
         bounded.record(folder / "arm.json", arm)
         return arm
 
     monkeypatch.setattr(bounded, "cut_arm", cut)
     with meter.ComputeBudget(tmp_path / "ledger.json", 7200, deadline=deadline) as compute:
-        if outcome in {"signal", "capacity"}:
-            expected = campaign.ResourceUnavailable if outcome == "capacity" else subprocess.CalledProcessError
+        if outcome in {"signal", "capacity"} or version == 2 and outcome != "pass":
+            expected = {"capacity": campaign.ResourceUnavailable, "cutoff": meter.DeadlineReached}.get(
+                outcome, subprocess.CalledProcessError)
             with pytest.raises(expected):
                 bounded.run_cycle(tmp_path, work, state, settings, compute)
             assert not (work / "sustained_result.json").exists()
             return
         accepted = bounded.run_cycle(tmp_path, work, state, settings, compute)
+    if version == 2:
+        assert accepted["sustained"]["winner_recipe"]["return_step_divisor"] == 2
+        assert matched == [("parent", 100), ("parent", 100)]
+        return
     assert accepted["dose"]["target"] == (120 if outcome == "pass" else 100)
     assert accepted["sustained"]["comparison_qualified"] == (outcome == "pass")
     assert matched == ([("parent", 100), ("parent", 120)] if outcome == "pass" else [("parent", 100)])

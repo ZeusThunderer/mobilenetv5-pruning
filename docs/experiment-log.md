@@ -1,5 +1,22 @@
 # Experiment log
 
+## 2026-12-09 — C386 continuation and frozen-gradient audit
+
+The original C385 and C386 receipts recorded two completed holdout rejections
+each. Their qualified reserves retained 554,400 and 693,000 weights. Replaying
+the receipts with the old cursor gives a C387 hold with no pace measurement.
+The corrected replay records both fallback acceptances, zero incomplete trials
+and a new comparison from C386. The versioned controller identifies recipes
+by their effective settings and parent digest. It resumes the same unfinished
+recipe after interruption and retains the original rejection and cost records.
+
+The C386 rollback is pinned on the Windows D drive. The frozen audit started
+on the RTX 5070 Ti at 03:56 Moscow on December 9. It stores exact prefixes
+of 158,895, 317,791, 635,583 and 1,271,167 training examples and keeps their
+original augmentation and dropout seeds on resume. The first 76,800 examples
+completed. The final gradient and new accepted pruning results remain pending.
+[Work plan](plans/step4-december-defense-pruning.md)
+
 ## 2026-12-04 — Defense snapshot and paired continuation
 
 The December 4 cutoff accepted cycle 384 with 121,939,395 of 295,889,472 prunable

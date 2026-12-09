@@ -430,6 +430,9 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         identity["cut_cadence"] = cadence
     if lower_defrost:
         identity["defrost_ratio"] = defrost_ratio
+    for key in ("defrost_restore_fraction", "defrost_return_step_divisor"):
+        if key in settings:
+            identity[key] = settings[key]
     if "bounded_grad_clip" in settings:
         identity["gradient_cap"] = settings["bounded_grad_clip"]
     if "bounded_drop_rate" in settings:
@@ -809,6 +812,8 @@ def publish(root, work, state, values, compute, clock, rows, plan, chosen, polic
             or compression(run, end) <= state["compression"]):
         raise ValueError("Deadline candidate differs from its passing endpoint")
     now = time.time()
+    if compute.deadline is not None and now >= compute.deadline:
+        raise ComputeStop("The calendar deadline arrived before checkpoint acceptance")
     total = values["prunable_weights"]
     live = round(total / compression(run, end))
     net = state["live_weights"] - live

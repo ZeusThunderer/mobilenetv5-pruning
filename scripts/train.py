@@ -35,6 +35,7 @@ from sparsify.pruning.reconstruction import INITIAL_LAYOUT_SAMPLES
 from sparsify.pruning.saved_mask_repair import apply_saved_repair, digest_file
 from sparsify.train import checkpoint
 from sparsify.train.config import load, to_dict
+from sparsify.train.event_probe import event_probe_hooks
 from sparsify.train.hooks import (
     PANEL_CONSENSUS_STOP,
     STAGE2_ALLOCATION_STOP,
@@ -263,6 +264,10 @@ def main() -> None:
             or not getattr(cfg.prune, "refresh_reconstruction", False) or not getattr(cfg.prune, "live_activation_residual", False)):
         raise ValueError("Refreshed ranking requires a denser live activation sample and compensation")
     repairs_recent = getattr(cfg.defrost, "repair_recent", False)
+    restore_fraction = getattr(cfg.defrost, "restore_fraction", .5)
+    return_step_divisor = getattr(cfg.defrost, "return_step_divisor", 1)
+    if (restore_fraction != .5 or return_step_divisor != 1) and not repairs_recent:
+        raise ValueError("A different return policy requires recent-victim defrost")
     recent_postmask = recent_postmask_enabled(cfg)
     compensate_returns = recent_compensated_returns_enabled(cfg)
     long_ramp = attenuation_offsets(cfg) != OFFSETS
@@ -388,6 +393,9 @@ def main() -> None:
                     raise ValueError(f"Bounded training {section} schedule changed on resume")
         if previous_config.get("defrost", {}).get("repair_recent", False) != repairs_recent:
             raise ValueError("Recent-victim defrost changed on resume")
+        if (previous_config.get("defrost", {}).get("restore_fraction", .5) != restore_fraction
+                or previous_config.get("defrost", {}).get("return_step_divisor", 1) != return_step_divisor):
+            raise ValueError("Newly restored weight update policy changed on resume")
         if previous_config.get("defrost", {}).get("recent_postmask_gradients", False) != recent_postmask:
             raise ValueError("Post-mask gradient mode changed on resume")
         if previous_config.get("defrost", {}).get("recent_compensated_returns", False) != compensate_returns:
@@ -637,6 +645,8 @@ def main() -> None:
         mm = MemmapImages(cfg.data.root, split, cfg.aug.img_size, cfg.aug.eval_crop_pct, drop_cache=not frequent_holdout)
         evals[split] = lambda mm=mm: mm.batches(cfg.data.eval_batch_size, str(state.device))
     hooks = standard_hooks(state, logger, run_dir, evals, start=start)
+    if (probe_offsets := getattr(cfg.train, "event_probe_offsets", None)) is not None:
+        hooks = event_probe_hooks(state, hooks, run_dir, start, probe_offsets, first_cut_applied=bool(pack_path))
     before_step = schedule.apply_due if schedule is not None else None
     after_backward = None
     if exchange is not None:

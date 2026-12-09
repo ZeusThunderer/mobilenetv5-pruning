@@ -281,6 +281,8 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
         state.compensated_attenuation = attenuation
     if hasattr(state, "cfg"):
         apply_hparams(state)
+    if branch and _obj(state, "defroster") is not None:
+        state.defroster.clear_returned_updates()
     if postmask and not branch and _postmask_receipt(
         state, attenuation, compensate_returns=compensate_returns,
     ) != saved_postmask:

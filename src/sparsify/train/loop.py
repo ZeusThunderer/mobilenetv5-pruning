@@ -418,12 +418,16 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                     elif log_now:  # pre-clip global grad norm, only on log steps (one extra pass over grads)
                         gnorm = torch.linalg.vector_norm(torch.stack(torch._foreach_norm(
                             [p.grad for p in state.model.parameters() if p.grad is not None])))
+                defroster = getattr(state, "defroster", None)
+                restored = defroster.before_optimizer(state.halt, state.step) if defroster is not None else ()
                 if scaler is None:
                     state.optimizer.step()
                 else:
                     scaler.step(state.optimizer)
                     scaler.update()
                     state.optimizer.zero_grad(set_to_none=True)  # leave room for holdout evaluation
+                if restored:
+                    defroster.scale_optimizer_update(restored)
                 state.halt.apply()
                 state.scheduler.step()
                 state.step += 1

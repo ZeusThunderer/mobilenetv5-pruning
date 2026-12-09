@@ -476,7 +476,8 @@ def campaign_status(root, now):
     """Include every calendar second after the last acceptance, even if a trial or the service stopped."""
     status = read(root / "status.json")
     settings = read(root / "settings.json")
-    deadline, total = status["deadline"], settings["prunable_weights"]
+    deadline = settings.get("sustained_window", {}).get("deadline", status["deadline"])
+    total = settings["prunable_weights"]
     at = min(now, deadline)
     state = accepted_by(root, read(root / "accepted.json"), at)
     remaining = max(0., deadline - at) / 3600
@@ -9472,11 +9473,15 @@ def run_cycle(root, work, state, settings, compute):
 
     def run_round(label, pack_label, paired, *, monitor=False, promoting=False, retaining=False, minimum_net=0,
                   minimum_rate=0., recovery_profile=None, gradient_cap=None, frozen_cut=None,
-                  loaded_calibration=False, retained_fraction=1., minimum_live_spend=False, saved_aggregate_floor=0):
+                  loaded_calibration=False, retained_fraction=1., minimum_live_spend=False, saved_aggregate_floor=0,
+                  registered_recipe=None):
         if not methods:
             return []
         phase_time_left = regular_time_left if label == "regular" else time_left
         recipe = {**settings, "cut_cadence": cadence, "defrost_ratio": defrost_ratio}
+        if registered_recipe is not None:
+            recipe.update(defrost_restore_fraction=registered_recipe["restore_fraction"],
+                          defrost_return_step_divisor=registered_recipe["return_step_divisor"])
         if minimum_live_spend:
             recipe.update(live_activation_residual=False, first_cut_only_spend_margin=True)
         if recovery_profile is not None:
@@ -9983,7 +9988,14 @@ def run_cycle(root, work, state, settings, compute):
 
     sustained_result = None
     if sustained:
-        from pruning_sustained import run_window
+        from pruning_sustained import (
+            REGISTRATION_VERSION,
+            checkpoint_digest,
+            recipe_digest,
+            run_window,
+        )
+
+        registered = sustained.get("version") == REGISTRATION_VERSION
 
         if compute.remaining_seconds <= CHECKPOINT_GRACE_SECONDS + 25:
             raise ComputeStop("The final checkpoint window has arrived")
@@ -9997,31 +10009,49 @@ def run_cycle(root, work, state, settings, compute):
         if transition.exists():
             raise ValueError("A different recovery decision was already frozen for this parent")
 
-        def measured_arm(target, baseline):
+        def measure_sustained(target, label, pack, timing_name, baseline, registered_recipe=None):
             nonlocal dose, stamp
             if compute.remaining_seconds <= CHECKPOINT_GRACE_SECONDS + 25:
-                if baseline:
+                if baseline or registered:
                     raise ComputeStop("The final checkpoint window has arrived")
                 return None, "incomplete", 0.
-            label = "regular" if baseline else f"sustained_{target}"
-            pack = "base" if baseline else label
             dose = {**previous["dose"], "target": target}
-            timing = work / f"sustained_{target}_clock.json"
+            timing = work / f"{timing_name}_clock.json"
             if not timing.is_file():
                 record(timing, read(clock) if baseline else meter_stamp(compute, compute.checkpoint()))
             stamp = read(timing)
-            charge_path = work / f"sustained_{target}_cost.json"
+            charge_path = work / f"{timing_name}_cost.json"
             prior_cost = read(charge_path) if charge_path.is_file() else None
+            if prior_cost and "rejected" in prior_cost:
+                return None, prior_cost["rejected"], prior_cost["control_seconds"]
             if prior_cost and prior_cost["incomplete"]:
                 return None, "incomplete", prior_cost["control_seconds"]
             minimum = math.ceil(.98 * cadence * (target - round(defrost_ratio * target)))
             try:
-                run_round(label, pack, True, retaining=True, retained_fraction=.98, minimum_net=minimum)
+                run_round(label, pack, True, retaining=True, retained_fraction=.98, minimum_net=minimum,
+                          registered_recipe=registered_recipe)
             except (ComputeStop, DeadlineReached):
-                if baseline or compute.remaining_seconds <= 0:
+                if registered or baseline or compute.remaining_seconds <= 0:
                     raise
                 return None, "incomplete", 0.
             except (QualityStop, TrialTimeLimit, TrainingInputsError, subprocess.CalledProcessError) as error:
+                if registered:
+                    if isinstance(error, TrainingInputsError):
+                        raise ValueError(f"{label}: {error}") from error
+                    if isinstance(error, subprocess.CalledProcessError):
+                        if error.returncode not in (-15, 143):
+                            retries = work / f"{label}_failures.json"
+                            codes = read(retries) if retries.is_file() else []
+                            codes.append(error.returncode)
+                            record(retries, codes)
+                            if len(codes) >= 3:
+                                raise ValueError(f"{label}: repeated trainer exit {error.returncode}") from error
+                        raise
+                    if compute.remaining_seconds <= CHECKPOINT_GRACE_SECONDS + 25:
+                        raise DeadlineReached("The final checkpoint window has arrived") from error
+                    record(charge_path, {"rejected": str(error), "control_seconds": 0.,
+                                         "occupied_seconds": charged_since(compute, stamp, compute.checkpoint())})
+                    return None, str(error), 0.
                 if isinstance(error, subprocess.CalledProcessError) and error.returncode in (-15, 143):
                     raise
                 record(charge_path, {"incomplete": True, "reason": str(error), "control_seconds": 0.})
@@ -10038,8 +10068,24 @@ def run_cycle(root, work, state, settings, compute):
                 return None, failures[-1]["reason"] if failures else "quality or dose", prior_cost["control_seconds"]
             return {**winners.pop(), "calibration_seconds": prior_cost["calibration_seconds"]}, "matched holdout", prior_cost["control_seconds"]
 
+        def measured_arm(target, baseline):
+            name = f"sustained_{target}"
+            return measure_sustained(target, "regular" if baseline else name, "base" if baseline else name, name, baseline)
+
+        def registered_arm(recipe, label):
+            return measure_sustained(recipe["target"], label, label, label, False, recipe)
+
+        identity = None
+        if registered:
+            parent = checkpoint_digest(state["checkpoint"])
+            fixed = {key: value for key, value in settings.items() if key not in ("bounded_plan", "sustained_window")}
+            fixed.update(cut_cadence=cadence, defrost_ratio=defrost_ratio, method=methods[0], dose=previous["dose"])
+            identity = {"checkpoint_sha256": parent, "settings_sha256": recipe_digest(fixed),
+                        "seed": 0, "split": "holdout", "precision": "bf16",
+                        "control": control_schedule(settings, state["step"])[0]}
         chosen, sustained_result = run_window(root, work, state, sustained, settings["prunable_weights"],
-                                             time.time(), compute.deadline, measured_arm)
+                                             time.time(), compute.deadline, registered_arm if registered else measured_arm,
+                                             identity=identity)
         if compute.remaining_seconds <= 0:
             raise ComputeStop("The calendar deadline arrived before publication")
         dose = {**previous["dose"], "target": chosen["target"]}
@@ -10524,9 +10570,11 @@ def run_cycle(root, work, state, settings, compute):
         if failed_cycle is not None:
             policy["pace_trial_failed_cycle"] = failed_cycle
     if sustained_result is not None:
-        policy["sustained"] = {key: sustained_result[key] for key in
-                               ("source", "phase", "pace", "paired", "winner", "last_trial_cycle", "repair_cycle",
-                                "comparison_qualified", "incomplete_trials")}
+        fields = ("source", "phase", "pace", "paired", "winner", "last_trial_cycle", "repair_cycle",
+                  "comparison_qualified", "incomplete_trials", "comparison_completed", "qualification",
+                  "registration_sha256", "winner_recipe", "pilot_anchor", "repair_rate", "feasible_milestone",
+                  "qualified_windows", "last_window_cycle")
+        policy["sustained"] = {key: sustained_result[key] for key in fields if key in sustained_result}
     dose_retry = None if sustained else qualified_dose_retry(state, policy, chosen, plan)
     if dose_retry is not None:
         policy["dose_retry"] = dose_retry

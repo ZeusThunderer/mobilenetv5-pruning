@@ -12,6 +12,7 @@ from sparsify.data.loaders import train_loader
 from sparsify.data.seeding import EpochSampler, SeededDataset
 from sparsify.train import checkpoint
 from sparsify.train.config import load, to_dict
+from sparsify.train.event_probe import event_probe_hooks
 from sparsify.train.hooks import standard_hooks
 from sparsify.train.log import Logger
 from sparsify.train.loop import Hook, train
@@ -60,6 +61,27 @@ def _make(packed, run_dir):
     logger = Logger(run_dir, tensorboard=False)
     hooks = standard_hooks(state, logger, run_dir)
     return state, loader, sampler, hooks, logger
+
+
+def test_event_probe_captures_the_values_on_both_sides_of_the_edit(tmp_path):
+    state = build_state(load(ROOT / "configs/base.yaml", OVERRIDES), model=TinyNet(), num_classes=2)
+    state.step = 3
+    before = state.prunables[0].param.detach().clone()
+    (tmp_path / "config.json").write_text(json.dumps(to_dict(state.cfg)))
+
+    def prune(state):
+        state.halt.prune([torch.ones_like(before, dtype=torch.bool), *[None] * (len(state.prunables) - 1)])
+
+    hooks = [Hook(3, prune, name="prune")]
+    hooks = event_probe_hooks(state, hooks, tmp_path, 0, [3], first_cut_applied=False)
+    for hook in hooks:
+        if hook.due(state.step):
+            hook.fn(state)
+    event = tmp_path / "event_probe/step_00000003"
+    saved = torch.load(event / "before/ckpt/step_00000003_probe/model.pt", weights_only=True)
+    after = torch.load(event / "model-after.pt", weights_only=True)
+    name = state.prunables[0].name
+    assert torch.equal(saved[name], before) and after[name].count_nonzero() == 0
 
 
 def test_generated_json_recipe_preserves_optimizer_numbers(tmp_path):

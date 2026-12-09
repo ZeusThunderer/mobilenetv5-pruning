@@ -43,6 +43,63 @@ class Defroster:
     pending_recent: tuple[int, RecentVictims] | None = field(default=None, repr=False)
     recent_gradient_prefix: tuple[int, int, dict[int, torch.Tensor]] | None = field(default=None, repr=False)
     recent_compensation: tuple[int, str, ReturnCompensation] | None = field(default=None, repr=False)
+    restore_fraction: float = .5
+    return_step_divisor: int = 1
+    return_interval: int = 1
+    return_offset: int = 0
+    returned_updates: list = field(default_factory=list, repr=False)
+    _update_cache: tuple | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self):
+        if (type(self.restore_fraction) not in (int, float) or not 0 < self.restore_fraction <= .5
+                or type(self.return_step_divisor) is not int or self.return_step_divisor not in (1, 2, 4)
+                or self.return_step_divisor > 1 and not (
+                    0 < self.protect_ticks <= 255 and 0 <= self.return_offset < self.return_interval)):
+            raise ValueError("Invalid newly restored weight update policy")
+
+    def _track_updates(self, masks, step):
+        if self.return_step_divisor == 1:
+            return
+        expiry = step - self.return_offset + self.protect_ticks * self.return_interval
+        indices = {slot: torch.nonzero(mask.flatten()).flatten()
+                   for slot, mask in enumerate(masks) if mask is not None}
+        if indices:
+            self.returned_updates.append((expiry, indices))
+            self._update_cache = None
+
+    def clear_returned_updates(self):
+        self.returned_updates = []
+        self._update_cache = None
+
+    @torch.no_grad()
+    def before_optimizer(self, halt, step):
+        if self.return_step_divisor == 1 or not self.returned_updates:
+            return ()
+        if self._update_cache is None or step >= self._update_cache[0]:
+            interval = self.return_interval
+            self.returned_updates = [(expiry, indices) for expiry, indices in self.returned_updates if expiry > step]
+            grouped = {}
+            next_tick = step + interval
+            for expiry, indices in self.returned_updates:
+                ticks = (expiry - step + interval - 1) // interval
+                next_tick = min(next_tick, expiry - (ticks - 1) * interval)
+                multiplier = 1 / (1 + (self.return_step_divisor - 1) * ticks / self.protect_ticks)
+                for slot, ids in indices.items():
+                    if ids.numel():
+                        grouped.setdefault(slot, []).append((ids, torch.full_like(ids, multiplier, dtype=torch.float32)))
+            targets = []
+            for slot, entries in grouped.items():
+                ids, multipliers = zip(*entries, strict=True)
+                p = halt.params[slot]
+                targets.append((p, torch.unravel_index(torch.cat(ids), p.shape), torch.cat(multipliers)))
+            self._update_cache = next_tick, targets
+        return [(p, coords, multiplier, p[coords]) for p, coords, multiplier in self._update_cache[1]]
+
+    @staticmethod
+    @torch.no_grad()
+    def scale_optimizer_update(snapshots):
+        for p, coords, multiplier, before in snapshots:
+            p[coords] = before + multiplier * (p[coords] - before)
 
     def _last_recent_cut(self):
         return next((row["recent_cut_step"] for row in reversed(self.history) if "recent_cut_step" in row), -1)
@@ -117,6 +174,7 @@ class Defroster:
         gains = self.gain_fns(halt, collector, optimizer)
         masks, info = select_budget(gains, halt.masks, max_count=n_target, floor=0.0, largest=True)
         n = halt.restore(masks, self.protect_ticks)
+        self._track_updates(masks, step)
         stats = {"step": step, "restored": n, "target": n_target, "gain_sum": info["sum"]}
         self.history.append(stats)
         return stats
@@ -158,7 +216,7 @@ class Defroster:
             if not torch.all(_matrix(halt.masks[slot])[row, col] & (_matrix(param)[row, col] == 0)):
                 raise ValueError("Recent defrost victims must still be halted at zero")
 
-            restart = (originals * .5).to(param.dtype)
+            restart = (originals * self.restore_fraction).to(param.dtype)
             gradient = _matrix(grad)[row, col]
             if prefix_steps:
                 # Subtract the live part of the unweighted mean without touching the full collector.
@@ -196,6 +254,7 @@ class Defroster:
             _matrix(masks[slot])[row, col] = True
 
         restored = halt.restore(masks, self.protect_ticks)
+        self._track_updates(masks, step)
         for slot, (row, col, value, _) in recent.items():
             _matrix(halt.params[slot])[row, col] = value
         for slot, (indices, value) in correction.items():
@@ -210,6 +269,10 @@ class Defroster:
         if compensated:
             stats.update(recent_compensated_returns=corrected, recent_compensation_cost=correction_cost,
                          recent_compensation_benefit=correction_benefit)
+        if self.restore_fraction != .5:
+            stats["restore_fraction"] = self.restore_fraction
+        if self.return_step_divisor != 1:
+            stats["return_step_divisor"] = self.return_step_divisor
         self.history.append(stats)
         self.pending_recent = None
         self.recent_gradient_prefix = None
@@ -253,6 +316,8 @@ class Defroster:
             result["recent_gradient_prefix"] = self.recent_gradient_prefix
         if self.recent_compensation is not None:
             result["recent_compensation"] = self.recent_compensation
+        if self.returned_updates:
+            result["returned_updates"] = self.returned_updates
         return result
 
     def load_state_dict(self, d: dict) -> None:
@@ -262,3 +327,5 @@ class Defroster:
         self.pending_recent = d.get("pending_recent")
         self.recent_gradient_prefix = d.get("recent_gradient_prefix")
         self.recent_compensation = d.get("recent_compensation")
+        self.returned_updates = d.get("returned_updates", [])
+        self._update_cache = None

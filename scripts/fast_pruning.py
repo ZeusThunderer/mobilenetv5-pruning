@@ -286,6 +286,9 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
                       grace_policy=grace)
     if "defrost_ratio" in values:
         recipe["defrost_ratio"] = values["defrost_ratio"]
+    for key in ("defrost_restore_fraction", "defrost_return_step_divisor"):
+        if key in values:
+            recipe[key] = values[key]
     if "max_rms_wdw" in values:
         recipe["max_rms_wdw"] = values["max_rms_wdw"]
     if "rms_backfill_cap" in values:
@@ -698,6 +701,10 @@ def recover_in_process(
         options["train_img_size"] = values["bounded_train_img_size"]
     if prefix is None and "defrost_ratio" in values:
         options["moving_defrost_ratio"] = values["defrost_ratio"]
+    if prefix is None:
+        for key in ("defrost_restore_fraction", "defrost_return_step_divisor"):
+            if key in values:
+                options[key] = values[key]
     if prefix is None and "adaptive_cut_target" in values:
         options.update(adaptive_cut_target=values["adaptive_cut_target"], moving_negative_budget=values["negative_budget"])
         if "bounded_cut" in values:

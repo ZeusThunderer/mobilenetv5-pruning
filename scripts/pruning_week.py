@@ -836,6 +836,10 @@ def main():
         authorized = status == "quality_stop" and (
             requested_control_extension(root, stop, existing) or recoverable_quality_stop(root, stop.get("reason"), existing)
         )
+        if status == "quality_stop" and not authorized and config.get("sustained_window") and isinstance(existing, dict):
+            from pruning_sustained import continuation_authorized
+
+            authorized = continuation_authorized(root, existing, config["sustained_window"], stop, time.time(), deadline)
         if status == "quality_stop" and not authorized and isinstance(existing, dict) and type(existing.get("cycle")) is int:
             work = root / f"cycle_{existing['cycle'] + 1:03d}"
             try:

@@ -481,6 +481,8 @@ def ensure_training(
     checkpoint_offset: int | None = None,
     moving_cadence: int = 4,
     moving_defrost_ratio: float | None = None,
+    defrost_restore_fraction: float = .5,
+    defrost_return_step_divisor: int = 1,
     max_rms_wdw: float | None = None,
     rms_backfill_cap: float | None = None,
     adaptive_cut_target: int | None = None,
@@ -749,6 +751,11 @@ def ensure_training(
         ):
             raise ValueError("Defrost ratio requires a moving cut and must be in (0, 1]")
         options["defrost.ratio"] = moving_defrost_ratio
+    if defrost_restore_fraction != .5 or defrost_return_step_divisor != 1:
+        if moving_budget is None or bounded_cut is None or not bounded_cut.get("repair_recent_defrost"):
+            raise ValueError("A different return policy requires a bounded recent-victim return")
+        options.update({"defrost.restore_fraction": defrost_restore_fraction,
+                        "defrost.return_step_divisor": defrost_return_step_divisor})
     if moving_budget is not None:
         if selection is not None or (steps != 2000 and gate is None) or attenuation:
             raise ValueError(

@@ -41,6 +41,34 @@ def test_recent_defrost_restores_most_helpful_victim_within_existing_count():
     assert halt.protect[1].flatten().tolist() == [3, 0]
 
 
+def test_new_return_damps_actual_adamw_step_and_survives_reload():
+    halt, collector, optimizer = _case()
+    defroster = Defroster(ratio=.25, protect_ticks=3, restore_fraction=.25,
+                         return_step_divisor=4, return_interval=8, return_offset=2)
+    defroster.stage_recent_victims(100, {
+        0: (torch.tensor([0, 1]), torch.tensor([1., 2.])),
+        1: (torch.tensor([0, 1]), torch.tensor([-4., -2.])),
+    })
+    defroster(halt, collector, optimizer, 4, step=102, recent_cut_step=100)
+    p = halt.params[1]
+    assert p.flatten()[0].item() == -1.
+    before = p.detach().clone()
+    initial = defroster.before_optimizer(halt, 102)
+    optimizer.step()
+    applied = p.detach().clone()
+    defroster.scale_optimizer_update(initial)
+    torch.testing.assert_close(p.flatten(), before.flatten() + (applied - before).flatten() * torch.tensor([.25, 1.]))
+    assert len(defroster.state_dict()["returned_updates"]) == 1
+
+    resumed = Defroster(ratio=.25, protect_ticks=3, restore_fraction=.25,
+                       return_step_divisor=4, return_interval=8, return_offset=2)
+    resumed.load_state_dict(defroster.state_dict())
+    for step, multiplier in ((107, .25), (108, 1/3), (116, .5)):
+        snapshot, = resumed.before_optimizer(halt, step)
+        assert snapshot[2].item() == pytest.approx(multiplier)
+    assert not resumed.before_optimizer(halt, 124)
+
+
 def test_recent_defrost_fills_remaining_adam_gain_and_matches_ordinary_count():
     halt, collector, optimizer = _case()
     original_halt, original_collector, original_optimizer = _case()
