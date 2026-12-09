@@ -112,6 +112,11 @@ checkpoint at 06:15, performed the expected return of 19,800 weights at step
 At 06:31 the reference finished at step 1,032,750 with all 15 cuts and 15 returns
 once each. Its final holdout result was 83.16% top-1 at 0.64936 CE after 1,000 updates.
 The accepted production parent remains C386. The return ablation started at 06:31.
+All 12 return trials finished by 06:47 (about 15.6 minutes). With divisor 2, the mean
+first applied update on 739 sampled returned coordinates was 50.7% of the reference
+at the opening return. Every train-panel CE interval for the three alternatives
+included zero across the three return checkpoints. The registered comparison therefore uses
+66,000 and 52,800 requested removals per cut with the same return policy.
 
 The user service `efficient-nn-c386-gradient-audit.service` owns the 5070 Ti lock. The already queued
 `efficient-nn-c386-reference.service` requires the full-pass receipt before collecting the reference

@@ -91,9 +91,12 @@ def build(date, author):
             if rates:
                 report.append(f"В середине и конце пересчитал градиент на фиксированных весах по тем же 64 батчам. "
                               f"Знак разошёлся с градиентом дообучаемой модели у {rates} весов выше порога.")
-        report.extend([(f"Проверил {n} комбинаций шага возврата и режима. Обычный возврат, меньший начальный вес "
-                        "и два делителя шага сравнил после одних и тех же 64 обновлений."),
-                       "![](figures/return-ablation.png){width=84%}"])
+        return_text = (f"Проверил {n} комбинаций шага возврата и режима. Обычный возврат, меньший начальный вес "
+                       "и два делителя шага сравнил после одних и тех же 64 обновлений.")
+        training = returns[(returns.panel == "train_panel") & ((returns.restore_fraction != .5) | (returns.step_divisor != 1))]
+        if not training.empty and (training.delta_vs_baseline.abs() <= 1.96 * training.paired_se).all():
+            return_text += " На обучающих панелях все интервалы изменения CE включали ноль."
+        report.extend([return_text, "![](figures/return-ablation.png){width=84%}"])
     if report:
         labels = {"gradient-comparison": "сравнение градиентов", "event-linearity": "проверка линейности",
                   "return-ablation": "сравнение режимов возврата"}
