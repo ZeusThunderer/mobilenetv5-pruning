@@ -880,6 +880,15 @@ compares the current BF16 evaluator with deterministic kernel settings.
 It uses both first and warmed measurements in separate processes, keeps the
 same image order and batch size, and checks the per-image CE checksum.
 
+On the frozen C394 model, four standard BF16 evaluations in two independent
+processes scored 83.50% to 83.61%. Each produced a different per-image CE
+checksum. Four evaluations with PyTorch's deterministic algorithms
+enabled scored 83.38% to 83.60%, also with four distinct checksums.
+A static-shape compiled process scored 83.49% and 83.55% on consecutive
+passes. The first warmed-versus-cold difference appeared without any
+optimizer updates. The next controlled comparison can isolate eager
+execution and FP32 on the same saved weights.
+
 The smaller C395 arm had scored 83.52% with a +0.00200 paired CE gap at
 +3,500. Both branches saved complete checkpoints exactly at this step.
 A bounded fixed-mask trial starts there and trains the last two backbone
@@ -890,6 +899,48 @@ supply three absolute passing holdouts. If they pass, the original
 same-step no-cut checkpoint provides a control with the same scope and
 schedule. The comparison verifies the original dose, both saved masks and
 three paired observations in at most 1,150 occupied seconds.
+
+The feature-tail trial loaded the original +3,500 checkpoint and measured
+83.41% top-1 at the start, eleven fewer correct classifications than the
+original measurement from that checkpoint. The first launch was rejected
+before training because it combined the plain fixed-tail setting with
+averaging. The supported averaged feature-tail mode then recorded optimizer
+updates and reached 515.6 images/s on a steady 50-update interval. Holdouts
+at +250 and +500 after the restart scored 83.48% and 83.43%. The second
+result made the remaining window infeasible. The saved model retained
+exactly 443,520 removals. The trial used 312.5 occupied seconds, including
+the first launch.
+
+The completed C395 no-cut control at step 1,062,500 has the same mask and
+nonzero count as C394 and recorded 83.74% top-1 and CE 0.62899. A new
+comparison can use this verified training source with fresh calibration
+and 50,688 requested removals per cut. That dose fit the measured signed
+spend ceiling on all 14 later slots of the smaller C395 branch. The
+new comparison keeps 15 cuts, 30% returns, the existing risk cap, LR 7.5e-6
+and the original quality limits. It allows up to 3,750 moving updates and
+measures the matched no-cut reference if the moving arm clears the absolute
+gate. The minimum net dose is 521,586. Advancement needs the physical mask,
+all three paired measurements and a verified acceptance receipt.
+
+The first calibration inherited the no-cut control's zero score floor.
+The moving trainer rejected that pack before its first cut. The retry
+loads the signed floor of `1e-8` and the stem exclusion from the accepted
+pruning configuration, records the source separately and keeps the first
+attempt in the same compute charge.
+
+The corrected calibration spent 15.8 seconds building and restoring,
+79.1 collecting training gradients and 1.8 selecting and saving. The
+moving worker restored the no-cut source in 17.6 seconds with a fresh
+gradient window. Its first cut removed all 50,688 weights at step
+1,062,500 and verified the signed floor and selection checksum. It
+spent 0.00906487 signed WDW below the 0.00906510 cap.
+
+The opening holdout measured 83.72% top-1 and CE 0.63024. The worker
+restored 15,206 weights at step 1,062,533, logged an optimizer update
+at 1,062,550 at LR 7.5e-6 and completed the next 50,688-weight cut
+at 1,062,564. The comparison continues under its original cumulative
+allowance. At 01:04 Moscow, the live C394 cursor still needed about
+495,248 accepted removals per calendar hour to reach 20×.
 
 The October 2026 ARC study motivates testing zeros when a weight returns to
 training. The return replay can compare zero with half the original value
