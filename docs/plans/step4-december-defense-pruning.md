@@ -240,6 +240,8 @@ removals per calendar hour including its incumbent trial. The required rate
 to reach 20× was 479,480/hour. The service reloaded at the accepted boundary.
 The C389 planning check selected one 42,240-weight incumbent with C388 as
 its pace anchor. C389 preserved its already opened 3,500-update control ceiling.
+When a registered reserve becomes the incumbent, use the closest remaining
+registered dose for its single fallback. From 42,240, that selects 52,800.
 For newly opened registered arms, the trainer receives the same 98% floor used
 at acceptance. Its existing mask-count guard stops an arm once the remaining
 scheduled cuts cannot meet that floor. A resumed arm keeps its frozen inputs.

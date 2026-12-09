@@ -549,7 +549,11 @@ def registered_plan(root, state, option, total, now, deadline):
                 repair = {**active, "target": sum(dose_bracket) // 2}
         alternatives = (repair, challenger, incumbent, reserve) if phase == "requalify" else (challenger, incumbent, reserve)
         recipes.extend([next(recipe for recipe in alternatives if recipe is not None and recipe != active)])
-    fallback = next((r for r in (reserve, incumbent, challenger) if r is not None and r not in recipes), None)
+    fallbacks = [r for r in (reserve, incumbent, challenger) if r is not None and r not in recipes]
+    if active == reserve:
+        # A promoted reserve needs the closest remaining dose if its own trial fails.
+        fallbacks.sort(key=lambda r: (abs(r["target"] - active["target"]), r["target"]))
+    fallback = next(iter(fallbacks), None)
     return {"registration_sha256": registered, "source": source, "parent": state["checkpoint"], "phase": phase,
             "recipes": recipes, "reserve": fallback, "pace": pace, "repair_rate": repair_rate,
             "feasible_milestone": feasible, "qualified_windows": windows, "last_window_cycle": last_window,

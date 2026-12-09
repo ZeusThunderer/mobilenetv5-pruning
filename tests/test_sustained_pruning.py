@@ -644,6 +644,24 @@ def test_qualified_averaging_keeps_one_arm_after_a_paired_reserve(policy, tmp_pa
     assert new["phase"] == "comparison" and len(new["recipes"]) == 2
 
 
+@pytest.mark.parametrize("cycle,qualification", [(388, "reserve_passed"), (389, "incumbent_passed")])
+def test_promoted_reserve_keeps_the_nearest_registered_backup(policy, tmp_path, cycle, qualification):
+    state, option = registered_fixture()
+    option.update(challenger={"target": 52800}, reserve={"target": 42240})
+    winner = policy.pruning_recipe(option["reserve"])
+    state.update(cycle=cycle, checkpoint=f"c{cycle}", deadline_policy={"dose": {"target": 42240}, "sustained": {
+        "registration_sha256": policy.recipe_digest(option), "winner_recipe": winner,
+        "phase": "pilot", "paired": True, "averaging": {"timing": "late"},
+        "comparison_completed": False, "comparison_qualified": qualification == "incumbent_passed",
+        "qualification": qualification, "pilot_anchor": 388,
+    }})
+
+    plan = policy.registered_plan(tmp_path, state, option, 295889472, 1200, 360000)
+
+    assert plan["recipes"] == [winner]
+    assert plan["reserve"] == policy.pruning_recipe(option["challenger"])
+
+
 def test_sustained_rate_requires_two_nonoverlapping_windows(policy, tmp_path):
     state, option = registered_fixture()
     status = {"registration_sha256": policy.recipe_digest(option), "winner_recipe": option["incumbent"],
