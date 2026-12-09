@@ -31,6 +31,11 @@ Two launcher processes contended for the actual `flock` in an isolated run direc
 follower reported the held lock, then entered the test controller only after the leader
 finished. Both returned the controller's terminal code 20. [Launcher regression](../../tests/test_pruning_week_service.py)
 
+The registered averaged control recovered after two tested interruption points.
+One fell after the trainer saved its endpoint. The other fell after the controller
+saved its receipt. Two restarts from each case used the same checkpoint and
+holdouts, with one trainer launch and one recorded charge. [Control restart regression](../../tests/test_bounded_pruning.py)
+
 A rehearsal ran the cutoff command on a copy of the real C390 ledger with a wrong-parent
 C391 receipt, then with malformed JSON. Both cases originally blocked the cutoff report.
 Two retries of each now freeze C390 and retain the invalid entry and its reason. The

@@ -7049,6 +7049,75 @@ def test_late_averaged_reference_can_age_out_its_first_candidate_window(policy):
     assert policy.averaged_reference_bounds(state, 15, None) == (1036500, 1037250, 1037750)
 
 
+@pytest.mark.parametrize("interruption", ["checkpoint", "control_receipt"])
+def test_completed_average_control_is_used_after_two_restarts(policy, tmp_path, monkeypatch, interruption):
+    from sparsify.train.config import load, to_dict
+
+    campaign = importlib.import_module("pruning_campaign")
+    root = tmp_path / "campaign"
+    work = root / "cycle_391"
+    work.mkdir(parents=True)
+    run_links = tmp_path / "trainer"
+    run_links.mkdir()
+    monkeypatch.setattr(campaign, "RUNS", run_links)
+    monkeypatch.setattr(policy, "check_launch", lambda *_: None)
+    start = 1045000
+    source = root / "parent/ckpt" / f"step_{start:08d}"
+    source.mkdir(parents=True)
+    masks = {"masks": [torch.tensor([True, False])]}
+    torch.save(masks, source / "halt.pt")
+    state = {"cycle": 390, "step": start, "checkpoint": str(source)}
+    settings = {"recovery_profile": "early", "training_lr": 1.5e-5, "extension_lr": 7.5e-6,
+                "bounded_train_img_size": 224, "bounded_label_smoothing": 0., "bounded_drop_rate": .2}
+    boundary, first, end = policy.averaged_reference_bounds(state, 15, "late")
+    compute = SimpleNamespace(deadline=10000., occupied_seconds=200., checkpoint=lambda: 8000.)
+    launches = []
+
+    def finish_trainer(script, *args, timeout):
+        assert script == "scripts/train.py" and "--resume" not in args and timeout > 0
+        config = to_dict(load(args[args.index("--config") + 1], [*args[args.index("--set") + 1:],
+                                                               f"init.ckpt={source}"]))
+        run = root / config["run"]
+        checkpoint = run / "ckpt" / f"step_{end:08d}"
+        checkpoint.mkdir(parents=True)
+        policy.record(run / "config.json", config)
+        policy.record(checkpoint / "meta.json", {"step": end})
+        for component in ("model", "optimizer", "scheduler"):
+            (checkpoint / f"{component}.pt").write_bytes(b"complete fixture")
+        torch.save(masks, checkpoint / "halt.pt")
+        rows = [row for step in range(boundary + 250, end + 1, 250) for row in (
+            {"step": step, "kind": "recovery_weight_average"}, {"step": step, "kind": "holdout", "loss": .626, "top1": .836},
+        )]
+        rows.append({"step": end, "kind": "sparsity", "compression": 2.})
+        (run / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        launches.append(checkpoint)
+        compute.occupied_seconds += 600.
+        if interruption == "checkpoint":
+            raise InterruptedError("after control checkpoint")
+
+    monkeypatch.setattr(campaign, "run_script", finish_trainer)
+    record = policy.record
+
+    def stop_after_receipt(path, value):
+        if path.name.startswith("bounded_averaged_controls"):
+            raise InterruptedError("after control receipt")
+        record(path, value)
+
+    with monkeypatch.context() as interrupted:
+        if interruption == "control_receipt":
+            interrupted.setattr(policy, "record", stop_after_receipt)
+        with pytest.raises(InterruptedError, match="after control"):
+            policy.registered_average_control(root, work, state, settings, compute, 15, timing="late")
+
+    for _ in range(2):
+        result, averaging, seconds = policy.registered_average_control(root, work, state, settings, compute, 15, timing="late")
+        assert averaging == {"start": boundary, "end": end, "interval": 250, "timing": "late"}
+        assert [row["step"] for row in result["paired_holdout"]] == list(range(first - 500, end + 1, 250))
+        assert seconds == 600. and len(launches) == 1
+        assert policy.read(work / "sustained_average_precontrol_result.json")["controls"][0]["checkpoint"] == str(launches[0])
+        compute.occupied_seconds += 20.
+
+
 def test_sixteen_cut_low_dropout_can_qualify_fewer_returns_at_the_same_dose(policy, tmp_path, monkeypatch):
     dose = {"target": 131000, "budget": .0084835303347286, "risk_cap": .0000256}
     recipe = {"bounded": True, "active": "curvature", "dose": dose, "comparison_complete": False,
