@@ -1,4 +1,4 @@
-"""Replay each reference return under four single-change AdamW and initialization policies."""
+"""Replay reference returns with matched AdamW and weight initialization policies."""
 
 import argparse
 import json
@@ -108,13 +108,23 @@ def tick_protection(state):
     state.halt.tick()
 
 
+@torch.no_grad()
+def zero_newly_restored(halt, previous_masks):
+    """Keep the original signed selection and change only the restored values."""
+    for parameter, old_mask, mask in zip(halt.params, previous_masks, halt.masks, strict=True):
+        parameter.masked_fill_(old_mask & ~mask, 0)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--zero-restore-probe", action="store_true",
+                        help="Measure the same returns starting at zero, with the half-value baseline")
     args = parser.parse_args()
+    variants = ((.5, 1), (0., 1)) if args.zero_restore_probe else VARIANTS
     args.out.mkdir(parents=True, exist_ok=True)
     source = args.reference / "config.json"
     raw = json.loads(source.read_text())
@@ -128,18 +138,19 @@ def main():
     probe_steps = (start + 33, start + 7 * 64 + 33, start + 14 * 64 + 33)
     loader, sampler = train_loader(cfg.data.root, aug_cfg(cfg), cfg.data.batch_size, cfg.seed, args.workers)
     losses, moments = [], []
-    decisions = {variant: [] for variant in VARIANTS[1:]}
-    durations = {variant: [] for variant in VARIANTS}
+    decisions = {variant: [] for variant in variants[1:]}
+    durations = {variant: [] for variant in variants}
 
     for step in probe_steps:
         before = args.reference / "event_probe" / f"step_{step:08d}" / "before" / "ckpt" / f"step_{step:08d}_probe"
         origin = torch.load(before / "model.pt", map_location="cpu", mmap=True, weights_only=True)
         base_final, base_masks = {}, None
-        for fraction, divisor in VARIANTS:
+        for fraction, divisor in variants:
             begin = time.monotonic()
             checkpoint.load(state, before)
             state.stop = False
-            state.defroster.restore_fraction = fraction
+            # Compute the same signed benefits and return mask as the baseline.
+            state.defroster.restore_fraction = .5 if fraction == 0. else fraction
             state.defroster.return_step_divisor = divisor
             state.defroster.clear_returned_updates()
             cut_step, pending = state.defroster.pending_recent
@@ -153,6 +164,8 @@ def main():
                 base_masks = [m.clone() for m in state.halt.masks]
             if any(not torch.equal(a, b) for a, b in zip(base_masks, state.halt.masks, strict=True)):
                 raise ValueError("The ablation changed the return cohort")
+            if fraction == 0.:
+                zero_newly_restored(state.halt, old_masks)
             trace = Trace(state, old_masks, pending, origin)
             del old_masks, pending
             trace.record(state)
@@ -186,8 +199,11 @@ def main():
                        key=lambda v: (sum(mean for mean, _ in decisions[v]), sum(durations[v]), v[1]))
     candidates = [{"target": cfg.prune.adaptive_cut_target, "restore_fraction": fraction, "return_step_divisor": divisor}
                   for fraction, divisor in qualified]
-    outcome = {"return_steps": list(probe_steps), "comparison_updates": HORIZONS[-1],
-               "challenger": candidates[0] if candidates else None, "qualified_candidates": candidates}
+    outcome = {"return_steps": list(probe_steps), "comparison_updates": HORIZONS[-1]}
+    if args.zero_restore_probe:
+        outcome.update(restore_fraction=0., passes_paired_train_screen=bool(candidates))
+    else:
+        outcome.update(challenger=candidates[0] if candidates else None, qualified_candidates=candidates)
     (args.out / "ablation_decision.json").write_text(json.dumps(outcome, indent=2) + "\n")
 
 

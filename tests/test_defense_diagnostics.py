@@ -45,3 +45,31 @@ def test_make_panels_accepts_tensor_labels_from_memmap(diagnostics, monkeypatch)
     panels = diagnostics.make_panels("root", {"aug": {}}, 0)
     x, y = panels["holdout_panel"][0]
     assert x.shape == encoded.shape and y.sort().values.tolist() == [0, 1]
+
+
+def test_zero_restore_probe_keeps_the_signed_return_cohort(diagnostics):
+    from sparsify.pruning.collector import GradientsCollector
+    from sparsify.pruning.defroster import Defroster
+    from sparsify.pruning.halt import HaltWeights
+
+    ablation = importlib.import_module("defense_return_ablation")
+    weights = torch.nn.Parameter(torch.tensor([[0., 0., 4.]]))
+    halt = HaltWeights([weights])
+    halt.masks[0][0, :2] = True
+    previous_masks = [halt.masks[0].clone()]
+    optimizer = torch.optim.AdamW([weights], lr=.1)
+    weights.grad = torch.tensor([[-2., 1., 3.]])
+    collector = GradientsCollector([weights], 0.)
+    collector.collect()
+    defroster = Defroster(ratio=.5, protect_ticks=3)
+    defroster.stage_recent_victims(100, {0: (torch.tensor([0, 1]), torch.tensor([2., 2.]))})
+    stats = defroster(halt, collector, optimizer, 2, step=102, recent_cut_step=100)
+    assert stats["restored"] == 1 and weights[0, 0].item() == 1.
+
+    ablation.zero_newly_restored(halt, previous_masks)
+    assert halt.masks[0].tolist() == [[False, True, False]]
+    assert halt.protect[0].tolist() == [[3, 0, 0]]
+    assert weights.detach().tolist() == [[0., 0., 4.]]
+    optimizer.step()
+    halt.apply()
+    assert weights[0, 0].item() > 0 and weights[0, 1].item() == 0.

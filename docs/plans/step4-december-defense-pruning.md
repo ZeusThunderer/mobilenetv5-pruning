@@ -850,7 +850,18 @@ that control could have avoided 1,948 charged seconds in the archived
 comparison. Earlier passing endpoints also allowed shorter reference coverage
 in four recorded cycles. A prospective trial needs a durable continuation
 for an absolute pass that fails the paired gate, as well as a shared control
-for the reserve. The replay does not change the live qualification protocol.
+for the reserve.
+
+The October 2026 ARC study motivates testing zeros when a weight returns to
+training. The return replay can compare zero with half the original value
+on the three saved C386 snapshots. It first runs the existing signed
+selection, then sets the newly returned coordinates to zero before the next
+optimizer update. Both arms restore the same positions and keep their AdamW
+state, protection counters and augmented batch order. The screen uses the
+labelled training panel after 64 updates and records the holdout separately.
+It supplies evidence for a matched production comparison if at least two
+training intervals improve beyond paired uncertainty and none regress.
+[Nittala et al., NeurIPS 2026](https://arxiv.org/abs/2610.27758)
 
 Both C393 arms loaded the identical parent. The first restore took 16.94
 seconds with warmed pages and the reserve took 50.30 seconds. After the
