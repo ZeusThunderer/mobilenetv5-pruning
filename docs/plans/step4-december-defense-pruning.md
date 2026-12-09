@@ -1037,6 +1037,12 @@ make a fresh three-check screen feasible. This continuation has an
 matching the original no-cut source through both fixed-mask segments before
 the controller can accept the pruning result.
 
+The continuation reopened the CE endpoint with the same model, data,
+augmentation and seed. Its starting BF16 check measured 83.46% top-1 and
+0.628428 CE, 17 fewer correct images than the saved endpoint's evaluation.
+The trainer logged its first optimizer update interval at step 1,066,550.
+The continuation's decision uses its three newly recorded averaged checks.
+
 The SparseOpt screen used the two disjoint archived C386 training halves
 (635,583 and 635,584 images) and 16 pointwise convolutions in stages 2 and 3.
 Within each layer, it compared sampled rows by active input fraction and
