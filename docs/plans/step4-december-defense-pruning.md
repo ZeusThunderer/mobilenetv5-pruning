@@ -1023,6 +1023,20 @@ the paired limits against the CE screen and at least two top-1 improvements
 of 0.15 percentage points over CE. The screen charges at most 1,500 GPU
 seconds. It is run by `efficient-nn-c395-rank-recovery.service`.
 
+The CE-only screen gave 83.44%, 83.37% and 83.63%. The rank-penalty arm
+gave 83.45%, 83.49% and 83.52%. Its paired CE differences were +0.00055,
+−0.00241 and −0.00239. Each arm produced one check above the absolute
+floor. The rank arm fell short of both its absolute window and the
+registered accuracy improvement. The complete comparison charged 1,109.0
+seconds and both terminal checkpoints preserved the same mask.
+
+The CE-only terminal model supplies one 750-update fixed-mask continuation
+under `efficient-nn-c395-ce-tail.service`. Its 83.63% top-1 and CE 0.628989
+make a fresh three-check screen feasible. This continuation has an
+850-second allowance. A passing absolute window would still require
+matching the original no-cut source through both fixed-mask segments before
+the controller can accept the pruning result.
+
 The SparseOpt screen used the two disjoint archived C386 training halves
 (635,583 and 635,584 images) and 16 pointwise convolutions in stages 2 and 3.
 Within each layer, it compared sampled rows by active input fraction and
