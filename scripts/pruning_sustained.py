@@ -111,14 +111,23 @@ def recipe_digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
-def checkpoint_digest(path):
+def checkpoint_digest(path, *, cache_for_next_branch=False):
     """Hash the accepted training files in stable order, streaming one file at a time."""
     files, config = saved_training_files(Path(path))
+    reusable = ()
+    if cache_for_next_branch:
+        from sparsify.train.checkpoint import (
+            NEXT_BRANCH_COMPONENTS,
+            enough_memory_for_parent_pages,
+        )
+
+        reusable = NEXT_BRANCH_COMPONENTS if enough_memory_for_parent_pages() else ()
     components = {}
     for component in (*files, config) if config is not None else files:
         with component.open("rb") as f:
             components[component.name] = hashlib.file_digest(f, "sha256").hexdigest()
-        drop_page_cache(component)
+        if component.stem not in reusable:
+            drop_page_cache(component)
     return recipe_digest(components)
 
 

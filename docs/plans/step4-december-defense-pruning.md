@@ -283,6 +283,13 @@ took 1,708 seconds, its accepted branch 1,807 seconds and its calibration
 control coverage or a larger passing dose is needed to close this gap. Any
 successor must pass the same absolute and paired gates.
 
+The registered parent's SHA-256 pass now leaves the model, optimizer and halt
+pages available to the calibration and training restores when the existing
+memory check permits it. The digest still covers every required file. A
+96 MiB optimizer sample from the C390 control took 1.49 and 0.45 seconds
+on the first reads after eviction and 0.45 seconds on both immediate rereads.
+All sampled hashes agreed. Measure the effect on a complete cycle.
+
 The full-pass, reference and diagnostic services released the RTX 5070 Ti lock after finishing their
 receipts. The unattended campaign acquired it for C387. Runtime inputs and commands are in the ignored
 `runs/december_defense_20261209/` directory. The diagnostic CSV outputs are under `results/` in the

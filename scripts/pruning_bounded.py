@@ -10337,7 +10337,7 @@ def run_cycle(root, work, state, settings, compute):
 
         identity = None
         if registered and not use_midpoint:
-            parent = checkpoint_digest(state["checkpoint"])
+            parent = checkpoint_digest(state["checkpoint"], cache_for_next_branch=True)
             fixed = {key: value for key, value in settings.items() if key not in ("bounded_plan", "sustained_window")}
             fixed.update(cut_cadence=cadence, defrost_ratio=defrost_ratio, method=methods[0], dose=previous["dose"])
             identity = {"checkpoint_sha256": parent, "settings_sha256": recipe_digest(fixed),

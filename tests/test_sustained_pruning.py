@@ -525,6 +525,28 @@ def test_fixed_tail_parent_binds_disabled_components_to_its_config(policy, tmp_p
         policy.checkpoint_digest(checkpoint)
 
 
+@pytest.mark.parametrize("headroom", [True, False])
+def test_parent_digest_keeps_only_reusable_pages_with_memory_headroom(policy, tmp_path, monkeypatch, headroom):
+    from sparsify.train import checkpoint as storage
+
+    parent = tmp_path / "run" / "ckpt" / "step_00001000"
+    parent.mkdir(parents=True)
+    names = {"model.pt", "halt.pt", "optimizer.pt", "scheduler.pt", "meta.json", "collector.pt", "pruner.pt", "defroster.pt"}
+    for name in names:
+        (parent / name).write_bytes(name.encode())
+    dropped = set()
+    monkeypatch.setattr(policy, "drop_page_cache", lambda path: dropped.add(path.name))
+    monkeypatch.setattr(storage, "enough_memory_for_parent_pages", lambda: headroom)
+
+    digest = policy.checkpoint_digest(parent)
+    assert dropped == names
+    dropped.clear()
+
+    assert policy.checkpoint_digest(parent, cache_for_next_branch=True) == digest
+    reusable = {"model.pt", "optimizer.pt", "halt.pt"} if headroom else set()
+    assert dropped == names - reusable
+
+
 def test_recovered_midpoint_preserves_inputs_and_the_later_optimizer(policy, tmp_path):
     midpoint = importlib.import_module("pruning_recovered_average").checkpoint_midpoint
     snapshots = []
@@ -748,7 +770,12 @@ def test_sustained_cycle_keeps_the_qualified_parent_and_resource_semantics(polic
               "started_at": now, "deadline": deadline}
     if version == 2:
         window.update(version=2, incumbent={"target": 100}, challenger={"target": 100, "return_step_divisor": 2})
-        monkeypatch.setattr(policy, "checkpoint_digest", lambda path: "c" * 64, raising=False)
+
+        def digest(path, *, cache_for_next_branch):
+            assert path == state["checkpoint"] and cache_for_next_branch
+            return "c" * 64
+
+        monkeypatch.setattr(policy, "checkpoint_digest", digest)
     settings = {"mode": "moving", "prunable_weights": 200000, "recovery_profile": "baseline", "sustained_window": window}
     plan = {"dose": dose, "methods": ["direct"], "compare": False, "failures": [], "pace_driven": True, "cut_cadence": 8}
     work = tmp_path / "cycle_011"
