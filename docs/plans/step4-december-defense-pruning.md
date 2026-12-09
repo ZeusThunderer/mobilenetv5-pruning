@@ -36,6 +36,11 @@ One fell after the trainer saved its endpoint. The other fell after the controll
 saved its receipt. Two restarts from each case used the same checkpoint and
 holdouts, with one trainer launch and one recorded charge. [Control restart regression](../../tests/test_bounded_pruning.py)
 
+Two isolated repetitions used the saved C390 reserve calibration. Both returned the
+same SHA-256 and 52,800 signed victims without a worker launch. A changed parent
+was rejected before launch. The rehearsal checked the original pack bytes and
+preserved its receipt.
+
 A rehearsal ran the cutoff command on a copy of the real C390 ledger with a wrong-parent
 C391 receipt, then with malformed JSON. Both cases originally blocked the cutoff report.
 Two retries of each now freeze C390 and retain the invalid entry and its reason. The
@@ -362,6 +367,23 @@ the 4,000-update paired control from C390 and logged training through step
 The C390 preview was rendered and the 23-entry Windows archive was checked
 against the local copy. It includes the report, slides, teacher draft and
 the recovery comparison with its paired metrics and sampled gradients.
+
+C391's control saved step 1,049,000 after 1,932.60 charged seconds. An
+isolated replay used those weights and seven averaged holdouts. It recovered
+twice from the saved checkpoint and twice from the saved control receipt.
+Each replay preserved the holdouts and charge with no trainer launch.
+
+The service reloaded the checkpoint-cache change after the C391 control receipt
+was complete. The C390 cursor and the C391 control receipt had identical contents
+across the reload. The new controller went directly to calibration for the
+52,800-weight arm. Build and restore took 16.3 seconds in C391's calibration
+compared with 46.2 seconds in C390's reserve calibration. The moving trainer
+loaded its parent in 16.84 seconds compared with 30.08 seconds in C390's reserve.
+These observations used consecutive accepted parents. Measure the effect on
+the calendar rate over complete cycles.
+
+C391 applied its first 52,800-weight cut at 1,045,000 and returned 15,840
+weights at 1,045,033. It recorded the next training metric at 1,045,050.
 
 The saved second moment is a measurement after several spikes. A spike-focused replay
 would sample the stem bias's squared gradient, prior second moment and actual AdamW
