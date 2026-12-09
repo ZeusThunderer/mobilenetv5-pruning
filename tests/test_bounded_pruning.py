@@ -164,6 +164,50 @@ def test_cutoff_report_uses_the_checkpoint_accepted_by_midnight(policy, tmp_path
     assert policy.read(report) == saved
 
 
+@pytest.mark.parametrize("corruption", ["wrong_parent", "malformed"])
+def test_cutoff_keeps_the_accepted_checkpoint_when_a_pending_receipt_is_invalid(policy, tmp_path, corruption):
+    step = 1750
+    checkpoint = tmp_path / "accepted" / "ckpt" / f"step_{step:08d}"
+    checkpoint.mkdir(parents=True)
+    policy.record(checkpoint / "meta.json", {"step": step})
+    for component in ("model", "optimizer", "scheduler", "collector", "halt"):
+        (checkpoint / f"{component}.pt").write_bytes(b"complete fixture")
+    parent = {"cycle": 1, "step": step, "accepted_at": 2000, "live_weights": 170000,
+              "compression": 2., "holdout": {"top1": .842, "loss": .68},
+              "initial": "initial", "checkpoint": str(checkpoint)}
+    rollback = tmp_path / "bounded_pruning/rollback"
+    rollback.mkdir(parents=True)
+    policy.record(rollback / "accepted.json", {**parent, "cycle": 0, "accepted_at": 1000})
+    cursor = tmp_path / "accepted.json"
+    policy.record(cursor, parent)
+    policy.record(tmp_path / "status.json", {"state": "compute_limit", "deadline": 8000})
+    policy.record(tmp_path / "settings.json", {"prunable_weights": 340000})
+    pending = tmp_path / "cycle_002/accepted.json"
+    pending.parent.mkdir()
+    if corruption == "wrong_parent":
+        policy.record(pending, {**parent, "cycle": 2, "step": 2000, "accepted_at": 7900,
+                               "previous_checkpoint": "different-parent", "recovery_horizon": {}})
+        error = "differs from its checkpoint or current parent"
+    else:
+        pending.write_text('{"accepted_at":')
+        error = "Expecting value"
+    original = pending.read_bytes()
+
+    for now in (8100, 8300):
+        report = policy.save_cutoff_report(tmp_path, now)
+        frozen = policy.read(report)
+        assert frozen["cycle"] == 1 and frozen["checkpoint"] == str(checkpoint)
+        assert frozen["as_of"] == 8000 and error in frozen["pending_acceptance_error"]
+        assert policy.read(cursor) == parent
+        assert pending.read_bytes() == original
+
+    report.unlink()
+    (checkpoint / "model.pt").unlink()
+    with pytest.raises(RuntimeError, match="Incomplete checkpoint"):
+        policy.save_cutoff_report(tmp_path, 8500)
+    assert not report.exists()
+
+
 def tiny_state():
     model = nn.Sequential(nn.Linear(4, 2, bias=False))
     with torch.no_grad():

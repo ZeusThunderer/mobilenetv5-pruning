@@ -31,6 +31,18 @@ Two launcher processes contended for the actual `flock` in an isolated run direc
 follower reported the held lock, then entered the test controller only after the leader
 finished. Both returned the controller's terminal code 20. [Launcher regression](../../tests/test_pruning_week_service.py)
 
+A rehearsal ran the cutoff command on a copy of the real C390 ledger with a wrong-parent
+C391 receipt, then with malformed JSON. Both cases originally blocked the cutoff report.
+Two retries of each now freeze C390 and retain the invalid entry and its reason. The
+recovery checks the already accepted checkpoint on disk before writing the report.
+[Cutoff regression](../../tests/test_bounded_pruning.py)
+
+A controller replay kept the archived C315–C327 counts and timestamps. With adoption
+simulated at C315, the first four cycles achieved 318 removals/hour and requested one
+new comparison. With a passing comparison simulated at C320, C320–C324 achieved
+982/hour and kept the quality-qualified recipe below the target pace. The whole
+archived interval removed 4,012 weights at 589/hour.
+
 **Release condition for the fix.** The old replay must reproduce the stop. The same replay with the fix must advance to one bounded comparison from C386 with the 66,000 incumbent and no false pace result. Require the targeted suites, full pytest and Ruff, then one real cut, return, optimizer update, holdout and verified restart in a disposable pilot. Four fully observed post-comparison cycles qualify the method provisionally. A second nonoverlapping four-cycle window is required to report sustained performance.
 
 Run the controller regression through the existing test entry points. Add the paired experiment and finalization cases to the corresponding suites.

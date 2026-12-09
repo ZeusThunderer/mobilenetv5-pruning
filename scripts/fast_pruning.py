@@ -77,6 +77,10 @@ class ComputeStop(RuntimeError):
     """The remaining allocation cannot cover another attempt."""
 
 
+class InvalidPendingAcceptance(RuntimeError):
+    """A staged acceptance disagrees with its checkpoint or campaign."""
+
+
 def record(path: Path, value: dict) -> None:
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(value, indent=2))
@@ -476,7 +480,7 @@ def pending_dynamic_acceptance(work: Path, state: dict, *, cutoff=None) -> dict 
         or not acceptable(run, step, horizon["recipe"]["max_loss"], horizon["recipe"]["min_top1"])
         or (horizon["status"] == "passed" and not matches_reported_recovery(horizon, run, step))
     ):
-        raise RuntimeError(f"Pending acceptance differs from its checkpoint or current parent at {path}")
+        raise InvalidPendingAcceptance(f"Pending acceptance differs from its checkpoint or current parent at {path}")
     registered_plan = work / "sustained_plan.json"
     sustained = pending.get("deadline_policy", {}).get("sustained", {})
     if ("registration_sha256" in sustained or registered_plan.is_file()
@@ -487,7 +491,7 @@ def pending_dynamic_acceptance(work: Path, state: dict, *, cutoff=None) -> dict 
         total = json.loads((work / "bounded_settings.json").read_text())["prunable_weights"]
         live, net = pending["live_weights"], pending["net_removed"]
         if live != round(total / pending["compression"]):
-            raise RuntimeError(f"Pending acceptance has a different registered net count at {path}")
+            raise InvalidPendingAcceptance(f"Pending acceptance has a different registered net count at {path}")
         deadline = verify_registered_acceptance(work, state, sustained, chosen, step, total, live, net)
         if not committed_before(work, pending, deadline, cutoff=cutoff):
             return None

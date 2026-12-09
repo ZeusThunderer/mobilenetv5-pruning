@@ -13,6 +13,7 @@ from statistics import median
 from fast_pruning import (
     PROFILE_OFFSETS,
     ComputeStop,
+    InvalidPendingAcceptance,
     QualityStop,
     acceptable,
     bounded_recovery_minimum,
@@ -521,8 +522,20 @@ def save_cutoff_report(root, now, deadline=None):
     current = read(cursor)
     work = root / f"cycle_{current['cycle']+1:03d}"
     pending = work / "accepted.json"
-    if (pending.is_file() and read(pending)["accepted_at"] <= status["as_of"]
-            and (verified := pending_dynamic_acceptance(work, current, cutoff=status["as_of"])) is not None):
+    verified = None
+    if pending.is_file():
+        try:
+            accepted_at = read(pending)["accepted_at"]
+            if not math.isfinite(accepted_at):
+                raise ValueError(f"Pending acceptance has an invalid timestamp at {pending}")
+            if accepted_at <= status["as_of"]:
+                verified = pending_dynamic_acceptance(work, current, cutoff=status["as_of"])
+        except (InvalidPendingAcceptance, ValueError, KeyError, TypeError, FileNotFoundError) as error:
+            checkpoint = Path(status["checkpoint"]).resolve()
+            if complete_checkpoint(checkpoint.parents[1], status["step"]).resolve() != checkpoint:
+                raise ValueError(f"The accepted checkpoint differs from the cutoff cursor: {checkpoint}") from error
+            status["pending_acceptance_error"] = str(error)
+    if verified is not None:
         record(cursor, verified)
         status = campaign_status(root, now, deadline)
     path = root / "bounded_pruning/deadline_report.json"
