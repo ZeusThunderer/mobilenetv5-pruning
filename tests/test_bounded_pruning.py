@@ -164,7 +164,7 @@ def test_cutoff_report_uses_the_checkpoint_accepted_by_midnight(policy, tmp_path
     assert policy.read(report) == saved
 
 
-@pytest.mark.parametrize("corruption", ["wrong_parent", "malformed"])
+@pytest.mark.parametrize("corruption", ["wrong_parent", "malformed", "incomplete_checkpoint"])
 def test_cutoff_keeps_the_accepted_checkpoint_when_a_pending_receipt_is_invalid(policy, tmp_path, corruption):
     step = 1750
     checkpoint = tmp_path / "accepted" / "ckpt" / f"step_{step:08d}"
@@ -188,9 +188,18 @@ def test_cutoff_keeps_the_accepted_checkpoint_when_a_pending_receipt_is_invalid(
         policy.record(pending, {**parent, "cycle": 2, "step": 2000, "accepted_at": 7900,
                                "previous_checkpoint": "different-parent", "recovery_horizon": {}})
         error = "differs from its checkpoint or current parent"
-    else:
+    elif corruption == "malformed":
         pending.write_text('{"accepted_at":')
         error = "Expecting value"
+    else:
+        candidate = tmp_path / "candidate" / "ckpt" / "step_00002000"
+        candidate.mkdir(parents=True)
+        policy.record(candidate / "meta.json", {"step": 2000})
+        for component in ("model", "scheduler", "collector", "halt"):
+            (candidate / f"{component}.pt").write_bytes(b"complete fixture")
+        policy.record(pending, {**parent, "cycle": 2, "step": 2000, "accepted_at": 7900,
+                               "previous_checkpoint": str(checkpoint), "checkpoint": str(candidate), "recovery_horizon": {}})
+        error = f"Incomplete checkpoint: {candidate}"
     original = pending.read_bytes()
 
     for now in (8100, 8300):

@@ -60,7 +60,7 @@ from pruning_deadline import (
     verified_attenuated_cuts,
     verified_stage2_allocation,
 )
-from pruning_pilot import complete_checkpoint, holdout, recovered
+from pruning_pilot import IncompleteCheckpoint, complete_checkpoint, holdout, recovered
 from pruning_profile_study import matched_window
 from pruning_progress import ACTIVE_ARM, ActiveArm, WorkerStalled, process_stamp
 
@@ -532,7 +532,7 @@ def save_cutoff_report(root, now, deadline=None):
                 raise ValueError(f"Pending acceptance has an invalid timestamp at {pending}")
             if accepted_at <= status["as_of"]:
                 verified = pending_dynamic_acceptance(work, current, cutoff=status["as_of"])
-        except (InvalidPendingAcceptance, ValueError, KeyError, TypeError, FileNotFoundError) as error:
+        except (IncompleteCheckpoint, InvalidPendingAcceptance, ValueError, KeyError, TypeError, FileNotFoundError) as error:
             checkpoint = Path(status["checkpoint"]).resolve()
             if complete_checkpoint(checkpoint.parents[1], status["step"]).resolve() != checkpoint:
                 raise ValueError(f"The accepted checkpoint differs from the cutoff cursor: {checkpoint}") from error

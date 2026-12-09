@@ -20,6 +20,10 @@ CYCLES = 5
 GPU = "GPU-2517c6d1-5f5f-8406-5f85-b290e239c548"
 
 
+class IncompleteCheckpoint(RuntimeError):
+    """The numbered checkpoint is missing required saved state."""
+
+
 def holdout(run, allow_past_stop=False, *, through_step=None):
     rows = []
     with (run / "metrics.jsonl").open() as metrics:
@@ -63,7 +67,7 @@ def complete_checkpoint(run, step, *, tag=None):
         if all(recipe.get(group, {}).get("enabled") is False for group in ("collector", "prune", "defrost")):
             required = ("model", "optimizer", "scheduler", "halt")
     if meta["step"] != step or any(not (path / f"{component}.pt").is_file() for component in required):
-        raise RuntimeError(f"Incomplete checkpoint: {path}")
+        raise IncompleteCheckpoint(f"Incomplete checkpoint: {path}")
     return path
 
 

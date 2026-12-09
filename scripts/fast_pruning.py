@@ -840,24 +840,35 @@ def review_progress(root: Path, compute: ComputeBudget, remaining: float) -> dic
     live = round(total / cursor["compression"])
     path = root / "throughput_review.json"
     occupied = occupied_at(compute, remaining)
+    deadline = getattr(compute, "deadline", None)
+    calendar = deadline is not None
+    clock = "sampled_at" if calendar else "occupied_seconds"
+    sampled = deadline - remaining if calendar else occupied
     required = max(0, live - total // 20) * 3600 / remaining if remaining else None
     previous = json.loads(path.read_text()) if path.is_file() else None
-    if previous is not None and occupied - previous["occupied_seconds"] < 7200:
-        return {**previous, "required_per_hour": required}
-    rate = (
-        (previous["live_weights"] - live) * 3600 / (occupied - previous["occupied_seconds"])
-        if previous is not None else None
-    )
+    if previous is not None and ("sampled_at" in previous) != calendar:
+        # A legacy occupied-time sample has no timestamp for a calendar interval.
+        previous = None
+    rate = None
+    if previous is not None:
+        elapsed = sampled - previous[clock]
+        if elapsed < 7200:
+            return {**previous, "required_per_hour": required}
+        rate = (previous["live_weights"] - live) * 3600 / elapsed
     result = {
         "occupied_seconds": occupied, "live_weights": live, "cycle": cursor["cycle"],
         "net_per_hour": rate, "required_per_hour": required,
     }
+    if calendar:
+        result[clock] = sampled
     journal = root / "throughput_reviews"
     journal.mkdir(exist_ok=True)
-    record(journal / f"{int(occupied):09d}.json", result)
+    name = f"calendar-{int(sampled)}.json" if calendar else f"{int(occupied):09d}.json"
+    record(journal / name, result)
     record(path, result)
     if rate is not None and result["required_per_hour"] is not None:
-        print(f"Throughput review: {rate:,.0f} accepted weights/h from cycle {previous['cycle']} "
+        hour = "calendar hour" if calendar else "occupied hour"
+        print(f"Throughput review: {rate:,.0f} accepted weights per {hour} from cycle {previous['cycle']} "
               f"to {cursor['cycle']}; 20x requires {result['required_per_hour']:,.0f}/h", flush=True)
     return result
 

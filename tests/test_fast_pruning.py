@@ -3,6 +3,7 @@
 import importlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -71,6 +72,52 @@ def test_fast_campaign_reuses_gradient_and_accepts_smaller_cut(campaign_files):
     assert budgets == [(0.0316228, 400000), (0.0316228 / 2, 400000)]
     assert Path(accepted["checkpoint"]).exists()
     assert not (root / "fast_c001_a0/ckpt").exists()
+
+
+@pytest.mark.parametrize("deadline", [None, 20_000])
+def test_throughput_review_uses_the_same_clock_for_progress_and_target(campaign_files, deadline):
+    fast, _, root, *_ = campaign_files
+    root.mkdir()
+    fast.record(root / "settings.json", {"recovery_profile": "low", "prunable_weights": 1000})
+    fast.record(root / "accepted.json", {"cycle": 1, "compression": 1000 / 800})
+    compute = SimpleNamespace(deadline=deadline, occupied_seconds=100.)
+    initial_remaining = 19_000. if deadline else 19_900.
+    assert fast.review_progress(root, compute, initial_remaining)["net_per_hour"] is None
+
+    fast.record(root / "accepted.json", {"cycle": 2, "compression": 1000 / 700})
+    compute.occupied_seconds = 500. if deadline else 7300.
+    remaining = 10_000. if deadline else 12_700.
+    review = fast.review_progress(root, compute, remaining)
+    assert review["cycle"] == 2
+    assert review["net_per_hour"] == pytest.approx(40. if deadline else 50.)
+    assert review["required_per_hour"] == pytest.approx(650 * 3600 / remaining)
+    assert review["occupied_seconds"] == compute.occupied_seconds
+
+    if deadline:
+        # A pause spends calendar allocation while the occupied clock and the mask stay put.
+        stalled = fast.review_progress(root, compute, 2800.)
+        assert stalled["sampled_at"] == 17_200.
+        assert stalled["net_per_hour"] == 0
+        assert len(list((root / "throughput_reviews").glob("*.json"))) == 3
+
+
+def test_calendar_review_opens_a_baseline_without_reusing_a_legacy_gpu_rate(campaign_files):
+    fast, _, root, *_ = campaign_files
+    root.mkdir()
+    fast.record(root / "settings.json", {"recovery_profile": "low", "prunable_weights": 1000})
+    fast.record(root / "accepted.json", {"cycle": 8, "compression": 1000 / 700})
+    legacy = {"cycle": 7, "live_weights": 800, "occupied_seconds": 900., "net_per_hour": 120.}
+    fast.record(root / "throughput_review.json", legacy)
+    journal = root / "throughput_reviews"
+    journal.mkdir()
+    fast.record(journal / "000000900.json", legacy)
+
+    compute = SimpleNamespace(deadline=20_000, occupied_seconds=1000.)
+    review = fast.review_progress(root, compute, 10_000.)
+    assert review["cycle"] == 8 and review["sampled_at"] == 10_000.
+    assert review["net_per_hour"] is None
+    assert json.loads((journal / "000000900.json").read_bytes()) == legacy
+    assert len(list(journal.glob("*.json"))) == 2
 
 
 def save_settings(path, budget, images=400000):

@@ -53,6 +53,13 @@ Two retries of each now freeze C390 and retain the invalid entry and its reason.
 recovery checks the already accepted checkpoint on disk before writing the report.
 [Cutoff regression](../../tests/test_bounded_pruning.py)
 
+A separate rehearsal copied the accepted C393 ledger and added a C394 receipt
+whose numbered checkpoint had metadata and a model but lacked optimizer state.
+That incomplete checkpoint originally stopped the cutoff command. The cutoff
+now records the incomplete state and checks the accepted C393 checkpoint before
+writing the report. Two finalizations produced identical reports and preserved
+the C394 receipt. The rehearsal also exercised the official-evaluation time guard.
+
 A copy of C392's acceptance with its registration marker removed previously
 advanced the root cursor without a commit witness. The pending-acceptance
 reader now recognizes the averaged plan and rejects the missing registered
@@ -676,6 +683,22 @@ hour at that duration. The minimum signed spend for 50,688 fit below the
 observed selection cap on all 14 measured live cuts after the opening.
 The wider dose still needs a fresh opening, a paired holdout and real
 calendar timing on the next qualified parent.
+
+The throughput journal used occupied GPU seconds for its measured rate and
+the calendar allocation for the required rate. Replaying the saved C385 and
+C386 samples at their archived timestamps gives 6,256 accepted removals per
+calendar hour over 110.78 hours. The old journal displayed 345,811 per occupied
+hour for the same net removals. Deadline reviews now sample both rates on the
+calendar clock. Quota-only runs use the occupied clock. The first deadline
+review after upgrading opens a timestamped interval and keeps the legacy history.
+
+C394 kept LR 7.5e-6 from the first update. The fixed-mask reference saved
+step 1,058,250 after 1,752 charged seconds and retained the C393 mask.
+Parent verification took 159 seconds in parallel with that reference.
+One calibration produced both 42,240 and 52,800 opening selections.
+The 42,240 branch logged 633,600 removals and 190,080 returns over all
+15 slots. Its 443,520 net removals are provisional until the holdout
+windows pass.
 
 Both C393 arms loaded the identical parent. The first restore took 16.94
 seconds with warmed pages and the reserve took 50.30 seconds. After the
