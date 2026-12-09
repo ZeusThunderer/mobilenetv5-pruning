@@ -1,0 +1,33 @@
+import importlib
+from pathlib import Path
+
+import pytest
+import torch
+
+
+@pytest.fixture
+def diagnostics(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    return importlib.import_module("defense_diagnostics")
+
+
+def test_sign_counts_distinguish_zero_floor_and_reversed(diagnostics):
+    reference = torch.tensor([2., -2., 2., 0., 1e-10, 2.])
+    other = torch.tensor([-1., -1., 0., -1., -1., 2.])
+    assert diagnostics.sign_counts(reference, other, 1e-8) == {
+        "weights": 6, "opposite": 2, "sign_changed": 4, "reference_zero": 1,
+        "other_zero": 1, "resolved": 3, "resolved_opposite": 1,
+    }
+
+
+def test_empirical_curve_restores_every_coordinate(diagnostics):
+    p = torch.nn.Parameter(torch.tensor([2., 3.]))
+    p.square().sum().backward()
+    dirs = [(p, (torch.tensor([0]),), torch.tensor([-2.]))]
+    samples = lambda: torch.stack([p.square().sum(), p.square().sum()])
+    rows = diagnostics.direction_curve(dirs, samples)
+    assert rows[-1]["predicted"] == -8.0
+    assert rows[-1]["actual"] == -4.0
+    assert rows[-1]["paired_se"] == 0
+    assert rows[-1]["restored_max"] == 0
+    torch.testing.assert_close(p, torch.tensor([2., 3.]))

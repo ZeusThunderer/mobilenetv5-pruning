@@ -44,7 +44,7 @@ def load_model(ckpt: Path, device: str, *, train: bool, compile_: bool = True):
     cfg = run_cfg(ckpt)
     model = build_model(pretrained=False, drop_rate=cfg["model"]["drop_rate"], grad_checkpointing=train)
     f = ckpt / "model.pt"
-    model.load_state_dict(torch.load(f, map_location="cpu", weights_only=True))
+    model.load_state_dict(torch.load(f, map_location="cpu", weights_only=True, mmap=True))
     drop_page_cache(f)
     model = model.to(device).to(memory_format=torch.channels_last)
     items = prunable(model)
