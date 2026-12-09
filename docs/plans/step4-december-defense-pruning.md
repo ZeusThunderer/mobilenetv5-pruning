@@ -290,6 +290,28 @@ memory check permits it. The digest still covers every required file. A
 on the first reads after eviction and 0.45 seconds on both immediate rereads.
 All sampled hashes agreed. Measure the effect on a complete cycle.
 
+C390's 42,240-weight arm completed all 15 cuts and returns. The paired gate
+rejected it at +3,500 updates. Its five averaged CE gaps ranged from
++0.01943 to +0.02595, and the final top-1 was 83.41%. The controller released
+that arm and started the frozen 52,800-weight reserve from C389.
+
+Between relative updates +1,000 and +2,750, the first arm logged 11 of 36
+gradient norms above 2,048 and a peak of 121,111,096. C390's same-parent no-cut
+control peaked at 530.63 across all 80 logged norms. The accepted 42,240 arms
+in C388 and C389 peaked below 17 over the matched +1,000 to +2,750 interval.
+The saved C390 optimizer at +2,750 puts 94.2% of the sum of AdamW second
+moments in the 64 coordinates of `conv_stem.conv.bias`. Their sum was
+1.5931e15, compared with 57.83 at the accepted parent and 137.90 at the end
+of the same-parent no-cut control. [Moment audit](../../runs/december_defense_20261209/c390_warm_moment_audit.json)
+
+If the frozen comparison is exhausted, test one same-parent 42,240-weight
+arm with a post-collection optimizer clip of 1,024 and a no-cut trajectory
+with the same cap, seeds, batch order and recovery schedule. The cap is above
+the observed no-cut peak. Keep signed collection in FP32 and verify the
+physical dose and the existing paired and absolute gates. The C340 clipping
+comparison failed to reproduce its original spike, so it leaves the C390
+treatment unqualified.
+
 The full-pass, reference and diagnostic services released the RTX 5070 Ti lock after finishing their
 receipts. The unattended campaign acquired it for C387. Runtime inputs and commands are in the ignored
 `runs/december_defense_20261209/` directory. The diagnostic CSV outputs are under `results/` in the
