@@ -7209,12 +7209,15 @@ def test_completed_average_control_is_used_after_two_restarts(policy, tmp_path, 
     assert verified_steps == [(coverage - 750, coverage - 1000)]
 
     if staged:
+        assert policy.extend_registered_reference(root, work, state, result, compute, "second", existing_only=True) is None
+        assert not (work / "sustained_average_control_tail_clock.json").exists()
         with pytest.raises(InterruptedError, match="after control checkpoint"):
             policy.extend_registered_reference(root, work, state, result, compute, "first")
         if mode == "tail_safety":
             for owner in ("first", "second"):
                 with pytest.raises(policy.QualityStop, match="reference tail crossed its safety limits"):
                     policy.extend_registered_reference(root, work, state, result, compute, owner)
+            assert policy.extend_registered_reference(root, work, state, result, compute, "second", existing_only=True) is None
             assert policy.registered_average_control(root, work, state, settings, compute, 15, timing="late") == (
                 result, averaging, 600.,
             )
@@ -7225,6 +7228,8 @@ def test_completed_average_control_is_used_after_two_restarts(policy, tmp_path, 
             assert seconds == expected_seconds
             assert rows == result["paired_holdout"] + [
                 {"step": step, "loss": .626, "top1": .836} for step in range(coverage + 250, end + 1, 250)]
+        assert policy.extend_registered_reference(root, work, state, result, compute, "first", existing_only=True) is None
+        assert policy.extend_registered_reference(root, work, state, result, compute, "second", existing_only=True) == (rows, 0.)
         assert len(launches) == 2 and launches[0].parents[1] == launches[1].parents[1]
         assert launches[0].is_dir() and launches[1].is_dir()
 

@@ -2362,6 +2362,7 @@ def qualify_full_weight_averaging(root, work, state, settings, compute, arm, tim
     reference = {"source": state["checkpoint"], "averaging_start": boundary, **schedule}
     identity = {**reference, "checkpoint": arm["checkpoint"]}
     parent = Path(state["checkpoint"])
+    minimum_coverage = start + settings["recovery_ceiling_updates"] if arm.get("full_reference_at_launch") else end
 
     def control_holdouts(endpoint):
         run = Path(endpoint["control"]).parents[1]
@@ -2373,7 +2374,7 @@ def qualify_full_weight_averaging(root, work, state, settings, compute, arm, tim
         control = Path(endpoint["control"])
         coverage = endpoint.get("control_coverage_end", end)
         control_run = control.parents[1]
-        return (coverage >= end and complete_checkpoint(control_run, coverage).resolve() == control.resolve()
+        return (coverage >= minimum_coverage and complete_checkpoint(control_run, coverage).resolve() == control.resolve()
                 and same_checkpoint_masks(parent, control) and observed_full_recovery(control_run, boundary, steps)
                 and set(steps) <= control_holdouts(endpoint).keys())
 
@@ -2576,8 +2577,8 @@ def reference_holdouts(run, steps):
     return [{"step": step, "loss": reference[step]["loss"], "top1": reference[step]["top1"]} for step in steps]
 
 
-def extend_registered_reference(root, work, state, settings, compute, owner):
-    """Append the remaining observations once, resuming the same fixed-mask trainer."""
+def extend_registered_reference(root, work, state, settings, compute, owner, *, existing_only=False):
+    """Append the fixed-mask tail once, or reuse a distinct arm's committed tail."""
     start, every = state["step"], RECOVERY_INTERVAL
     stage = settings["registered_recovery_stage"]
     boundary = start + settings["moving_recovery_average_offset"]
@@ -2586,6 +2587,8 @@ def extend_registered_reference(root, work, state, settings, compute, owner):
     shared = work / f"bounded_averaged_controls{suffix}_{boundary}.json"
     result = work / "sustained_average_control_tail_result.json"
     clock = work / "sustained_average_control_tail_clock.json"
+    if existing_only and not result.is_file():
+        return None
     prefix_receipt = read(work / "sustained_average_precontrol_result.json")
     identity = {"source": state["checkpoint"], "start": start, "average_from": boundary, "end": end,
                 "deadline": compute.deadline, "interval": every, "staged_endpoint": stage}
@@ -2594,11 +2597,15 @@ def extend_registered_reference(root, work, state, settings, compute, owner):
         raise ValueError("The reference tail differs from the original staged control")
     prefix = Path(prefix_receipt["controls"][0]["checkpoint"])
     if not clock.is_file():
+        if existing_only:
+            raise ValueError("The completed reference tail lacks its registered clock")
         record(clock, {**identity, "owner": owner, "clock": meter_stamp(compute, compute.checkpoint())})
     measured = read(clock)
     if any(measured.get(key) != value for key, value in identity.items()):
         raise ValueError("The reference tail was registered against a different staged control")
     if not result.is_file():
+        if existing_only:
+            return None
         if measured["owner"] != owner:
             raise ValueError("The interrupted reference tail must be resumed by its original arm")
 
@@ -2628,6 +2635,8 @@ def extend_registered_reference(root, work, state, settings, compute, owner):
     if (any(saved.get(key) != value for key, value in identity.items()) or saved["owner"] != measured["owner"]
             or not math.isfinite(seconds) or seconds <= 0):
         raise ValueError("The completed reference tail differs from its original registration")
+    if existing_only and (saved["owner"] == owner or "rejected" in saved):
+        return None
     if "rejected" in saved:
         raise QualityStop(saved["rejected"])
     control = Path(saved["control"])

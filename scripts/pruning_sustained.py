@@ -288,7 +288,10 @@ def registered_pair_receipt(work, state, plan, arm):
         stage, end = average.get("staged_endpoint"), average["end"]
         if stage is not None and (average["interval"] != RECOVERY_INTERVAL or not valid_reference_stage(stage, end)):
             raise ValueError("The averaged plan has a different staged reference ceiling")
-        coverage = stage if stage is not None and arm["step"] <= stage else end
+        full_reference = arm.get("full_reference_at_launch", False)
+        if type(full_reference) is not bool or full_reference and stage is None:
+            raise ValueError("The pruning arm has an invalid staged reference")
+        coverage = stage if stage is not None and arm["step"] <= stage and not full_reference else end
         if (pair["averaging_start"] != average["start"] or pair["control_prefix"] != state["checkpoint"]
                 or pair["control_coverage_end"] != coverage
                 or not average["start"] + 3 * average["interval"] <= arm["step"] <= average["end"]):

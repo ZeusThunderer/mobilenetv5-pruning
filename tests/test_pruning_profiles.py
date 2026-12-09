@@ -18,7 +18,7 @@ from sparsify.train.recovery import COMPLETE_STEP, RECOVERY_DECISION, RecoveryGa
 from sparsify.train.state import build_state, lr_lambda
 
 
-@pytest.mark.parametrize("mode", ["early", "extend", "resume_tail"])
+@pytest.mark.parametrize("mode", ["early", "extend", "resume_tail", "ready_early", "ready_late", "ready_resume"])
 @pytest.mark.parametrize("stage", [173000, 173500])
 def test_staged_moving_recovery_only_extends_when_the_window_is_open(tmp_path, monkeypatch, mode, stage):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -50,6 +50,11 @@ def test_staged_moving_recovery_only_extends_when_the_window_is_open(tmp_path, m
         assert (name, root, source, selection, step, steps) == ("cut", tmp_path, parent, None, start, 4000)
         gate = training_options["gate"]
         assert gate.min_steps == 3000 and gate.trend_offset + gate.max_steps == 4000
+        if mode.startswith("ready_"):
+            assert "staged_endpoint" not in training_options and "stop_at_stage" not in training_options
+            assert gate.paired_holdout == rows
+            calls.append("continuous")
+            return complete(start + 3000 if mode == "ready_early" else end, passed=True)
         assert training_options["staged_endpoint"] == stage
         initial = training_options["stop_at_stage"]
         assert gate.paired_holdout == (initial_rows if initial else rows)
@@ -57,21 +62,30 @@ def test_staged_moving_recovery_only_extends_when_the_window_is_open(tmp_path, m
         step = start + 3000 if mode == "early" else stage if initial else end
         return complete(step, passed=mode == "early" or not initial)
 
-    def extend_reference():
+    def extend_reference(*, existing_only=False):
+        if existing_only:
+            calls.append("lookup")
+            return rows if mode.startswith("ready_") else None
         calls.append("extend")
         return rows
 
     if mode == "resume_tail":
         complete(stage, passed=False)
         fast.record(run / "config.json", {"train": {"staged_endpoint": stage, "recovery": {"paired_holdout": rows}}})
+    if mode == "ready_resume":
+        complete(stage - 250, passed=False)
+        fast.record(run / "config.json", {"train": {"recovery": {"paired_holdout": rows}}})
     monkeypatch.setattr(fast, "train", training)
 
     selected, step, output, reason = fast.recover_in_process("cut", tmp_path, parent, start, values, .002,
                                                            {}, extend_reference=extend_reference)
-    assert step == (start + 3000 if mode == "early" else end)
+    assert step == (start + 3000 if mode in ("early", "ready_early") else end)
     assert (selected, output, reason) == (run / "ckpt" / f"step_{step:08d}", run, "extension_accepted")
-    assert calls == {"early": ["initial"], "extend": ["initial", "extend", "tail"],
-                     "resume_tail": ["extend", "tail"]}[mode]
+    assert calls == {
+        "early": ["lookup", "initial"], "extend": ["lookup", "initial", "extend", "tail"],
+        "resume_tail": ["extend", "tail"], "ready_early": ["lookup", "continuous"],
+        "ready_late": ["lookup", "continuous"], "ready_resume": ["lookup", "continuous"],
+    }[mode]
 
 
 @pytest.mark.parametrize(

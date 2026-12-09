@@ -388,13 +388,14 @@ def test_acceptance_checks_physical_dose_with_trainable_zeros(policy, tmp_path, 
         deadline.verify_registered_acceptance(tmp_path, state, {}, candidate, steps[-1], 6, 3, 1)
 
 
-@pytest.mark.parametrize("tail", [False, True])
+@pytest.mark.parametrize("mode", ["prefix", "tail", "ready_early", "ready_late"])
 @pytest.mark.parametrize("stage", [173000, 173500])
-def test_staged_acceptance_rechecks_the_exact_committed_reference(policy, tmp_path, monkeypatch, tail, stage):
+def test_staged_acceptance_rechecks_the_exact_committed_reference(policy, tmp_path, monkeypatch, mode, stage):
     deadline = importlib.import_module("pruning_deadline")
     start, boundary, end = 170000, 172250, 174000
-    step = end if tail else boundary + 750
-    coverage = end if tail else stage
+    ready = mode.startswith("ready_")
+    step = end if mode in ("tail", "ready_late") else boundary + 750
+    coverage = stage if mode == "prefix" else end
     parent, control, candidate = [tmp_path / label / "ckpt" / f"step_{at:08d}" for label, at in
                                   (("parent", start), ("control", coverage), ("candidate", step))]
     for path, mask in ((parent, [True, False, False]), (control, [True, False, False]), (candidate, [True, True, False])):
@@ -407,12 +408,13 @@ def test_staged_acceptance_rechecks_the_exact_committed_reference(policy, tmp_pa
     rows = prefix + [{"step": at, "loss": .631, "top1": .840} for at in range(stage + 250, coverage + 1, 250)]
     evaluation = [{"step": at, "loss": .634, "top1": .838} for at in range(step - 500, step + 1, 250)]
     config = candidate.parents[1] / "config.json"
-    policy.record(config, {"train": {"staged_endpoint": stage, "recovery": {"paired_holdout": rows}}})
+    candidate_training = {"recovery": {"paired_holdout": rows}, **({} if ready else {"staged_endpoint": stage})}
+    policy.record(config, {"train": candidate_training})
     policy.record(control.parents[1] / "config.json", {"train": {"fixed_recovery_average_start": boundary}})
     for run, observations in ((control.parents[1], rows), (candidate.parents[1], evaluation)):
         events = [event for row in observations for event in ({"step": row["step"], "kind": "recovery_weight_average"},
                                                               {**row, "kind": "holdout"})]
-        if not tail and run == control.parents[1]:
+        if mode == "prefix" and run == control.parents[1]:
             events.append({"step": stage + 250, "kind": "safety_stop"})
         (run / "metrics.jsonl").write_text("\n".join(map(json.dumps, events)) + "\n")
     passed, window = deadline.matched_window({r["step"]: r for r in evaluation}, {r["step"]: r for r in rows}, step)
@@ -423,6 +425,8 @@ def test_staged_acceptance_rechecks_the_exact_committed_reference(policy, tmp_pa
     policy.record(tmp_path / "candidate_pair.json", pair)
     arm = {"checkpoint": str(candidate), "step": step, "net": 1, "run": "candidate", "paired_holdout": prefix,
            "cuts": [{"pos_n": 1}], "defrosts": []}
+    if ready:
+        arm["full_reference_at_launch"] = True
     plan = {"deadline": 100, "registration": {}, "identity": {"control": {},
             "averaging": {"start": boundary, "end": end, "staged_endpoint": stage, "interval": 250}}}
     monkeypatch.setattr(policy, "registered_winner", lambda *_: (plan, arm))
@@ -430,12 +434,12 @@ def test_staged_acceptance_rechecks_the_exact_committed_reference(policy, tmp_pa
     args = (tmp_path, state, {}, candidate, step, 3, 1, 1)
     assert deadline.verify_registered_acceptance(*args) == 100
 
-    policy.record(config, {"train": {"staged_endpoint": stage,
+    policy.record(config, {"train": {**candidate_training,
                   "recovery": {"paired_holdout": [{**rows[0], "loss": .632}, *rows[1:]]}}})
     with pytest.raises(ValueError, match="registered reference coverage"):
         deadline.verify_registered_acceptance(*args)
 
-    policy.record(tmp_path / "candidate_pair.json", {**pair, "control_coverage_end": stage if tail else end})
+    policy.record(tmp_path / "candidate_pair.json", {**pair, "control_coverage_end": end if mode == "prefix" else stage})
     with pytest.raises(ValueError, match="registered pruning arm"):
         deadline.verify_registered_acceptance(*args)
 

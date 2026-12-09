@@ -772,25 +772,35 @@ def recover_in_process(
             checkpoint = train_phase()
         else:
             config = run / "config.json"
-            saved_gate = json.loads(config.read_text())["train"].get("recovery") if config.is_file() else None
+            saved_training = json.loads(config.read_text())["train"] if config.is_file() else None
             original = gate.paired_holdout
             if original is None or original[-1]["step"] != stage:
                 raise ValueError("Staged training lacks the registered paired holdout prefix")
-            # The config is atomically updated before the tail worker loads the saved stage.
-            # After an interruption revalidate the appended rows against the shared reference.
-            resuming_tail = len((saved_gate or {}).get("paired_holdout") or ()) > len(original)
-            if not resuming_tail:
-                checkpoint = train_phase(staged_endpoint=stage, stop_at_stage=True)
-                if checkpoint.name == f"step_{stage:08d}":
-                    tracker = json.loads((checkpoint / "meta.json").read_text()).get("tracker") or {}
-                    resuming_tail = RECOVERY_DECISION not in tracker
-            if resuming_tail:
-                paired = extend_reference()
+
+            def full_gate(paired):
                 if paired[:len(original)] != original:
                     raise ValueError("Reference continuation changed the candidate's original paired holdouts")
                 continued = replace(gate, paired_holdout=paired)
                 require_paired_coverage(continued, anchor, anchor + ceiling)
-                checkpoint = train_phase(staged_endpoint=stage, stop_at_stage=False, gate=continued)
+                return continued
+
+            saved_gate = (saved_training or {}).get("recovery") or {}
+            continuous = saved_training is not None and saved_training.get("staged_endpoint") is None
+            paired = extend_reference(existing_only=True) if saved_training is None or continuous else None
+            if continuous and (paired is None or saved_gate.get("paired_holdout") != paired):
+                raise ValueError("The continuous candidate's completed reference changed on resume")
+            if paired is not None:
+                checkpoint = train_phase(gate=full_gate(paired))
+            else:
+                # The config is updated before the tail worker loads the saved stage.
+                resuming_tail = len(saved_gate.get("paired_holdout") or ()) > len(original)
+                if not resuming_tail:
+                    checkpoint = train_phase(staged_endpoint=stage, stop_at_stage=True)
+                    if checkpoint.name == f"step_{stage:08d}":
+                        tracker = json.loads((checkpoint / "meta.json").read_text()).get("tracker") or {}
+                        resuming_tail = RECOVERY_DECISION not in tracker
+                if resuming_tail:
+                    checkpoint = train_phase(staged_endpoint=stage, stop_at_stage=False, gate=full_gate(extend_reference()))
     except RuntimeError as exc:
         if "safety stop recorded" not in str(exc):
             raise

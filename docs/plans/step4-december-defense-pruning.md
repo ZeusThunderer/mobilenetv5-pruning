@@ -827,6 +827,31 @@ all 52,800 positions at step 1,058,500. Its opening holdout measured 83.59%
 top-1 and CE 0.62852. It returned 15,840 weights at step 1,058,533 and
 recorded the update at 1,058,550 at LR 7.5e-6. C394 remains the accepted model.
 
+When a first arm has finished the staged reference, a new arm can load the
+complete verified reference before training. It uses the original ceiling
+and starts one continuous worker with the same three-observation gate. An
+already staged arm resumes on its original path. Acceptance rechecks the
+full reference against the trainer configuration and the original prefix.
+A replay with the real C395 reference verified five prefix observations,
+seven complete observations, the parent mask and zero additional reference
+charge for the reserve. The simulated launch from that receipt used one
+worker with the registered ceiling. C395's actual incumbent
+spent an estimated 214 seconds on the moving-worker pause and restart,
+after subtracting 423.6 charged control seconds and one normal training
+interval. The running C395 reserve already has the original staged config.
+Measure the change on the next fresh arm that inherits a completed reference.
+
+A separate replay asked when the moving branch could require a reference if
+it ran the absolute gate first. In C388–C394, 11 of 12 completed arms had the
+same first decision and step. C388's 66,000 arm stopped on its paired window
+before the recorded absolute-only trajectory could decide. Both rejected
+C393 arms reached their absolute stop before needing a reference. Deferring
+that control could have avoided 1,948 charged seconds in the archived
+comparison. Earlier passing endpoints also allowed shorter reference coverage
+in four recorded cycles. A prospective trial needs a durable continuation
+for an absolute pass that fails the paired gate, as well as a shared control
+for the reserve. The replay does not change the live qualification protocol.
+
 Both C393 arms loaded the identical parent. The first restore took 16.94
 seconds with warmed pages and the reserve took 50.30 seconds. After the
 reserve restore, the model, optimizer and halt files had no resident pages

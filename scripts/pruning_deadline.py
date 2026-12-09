@@ -510,10 +510,15 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
     if "registered_recovery_checkpoint" in settings:
         launch["checkpoint_offset"] = settings["registered_recovery_checkpoint"]
     reference_tail_seconds = 0.
+    full_reference_at_launch = False
     if extend_reference is not None:
-        def append_reference():
-            nonlocal reference_tail_seconds
-            rows, reference_tail_seconds = extend_reference(label)
+        def append_reference(*, existing_only=False):
+            nonlocal reference_tail_seconds, full_reference_at_launch
+            reference = extend_reference(label, existing_only=True) if existing_only else extend_reference(label)
+            if reference is None:
+                return None
+            rows, reference_tail_seconds = reference
+            full_reference_at_launch = existing_only
             return rows
 
         launch["extend_reference"] = append_reference
@@ -555,6 +560,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
               "next_budget": next_budget(budget, cuts) if passed and mode != "legacy" else budget}
     if "registered_recovery_stage" in settings:
         result["reference_tail_seconds"] = reference_tail_seconds
+        if full_reference_at_launch:
+            result["full_reference_at_launch"] = True
     if bounded_cut:
         carry = bounded_cut.get("budget_carry", False)
         repair_recent = bounded_cut.get("repair_recent_defrost", False)
@@ -881,11 +888,12 @@ def verify_registered_acceptance(work, state, sustained, checkpoint, step, total
             raise ValueError("Acceptance differs from the original averaged holdouts or reference mask")
         if stage is not None:
             config = read(checkpoint.parents[1] / "config.json")["train"]
+            configured_stage = None if arm.get("full_reference_at_launch") else stage
             reference_history = holdout(reference.parents[1], through_step=coverage)
             registered = arm["paired_holdout"]
             covered = range(registered[0]["step"], coverage + 1, every)
             actual = [{"step": s, "loss": reference_history[s]["loss"], "top1": reference_history[s]["top1"]} for s in covered]
-            if (config.get("staged_endpoint") != stage or config["recovery"]["paired_holdout"] != actual
+            if (config.get("staged_endpoint") != configured_stage or config["recovery"]["paired_holdout"] != actual
                     or [row for row in actual if row["step"] <= stage] != registered):
                 raise ValueError("Acceptance changed the staged candidate's registered reference coverage")
     if reference_history is None:
