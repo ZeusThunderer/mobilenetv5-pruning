@@ -1000,6 +1000,29 @@ step 1,063,493. The +1,000 holdout measured 83.23% top-1 and CE 0.638100.
 That measurement precedes the averaging boundary and the first eligible
 three-point window.
 
+At +3,250 the eight-cut arm reached 83.21% top-1 and 0.628803 CE and
+closed the last possible absolute window. Its preceding averaged checks
+were 83.33% at +2,750 and 83.43% at +3,000. The terminal checkpoint
+contained the verified 532,224 removals. The arm charged 1,902.0 seconds.
+The longer gradient windows delivered the dose at the same final training
+step as the fifteen-cut arm. Top-1 remained the eligibility constraint in
+both comparisons. The accepted checkpoint is C394.
+
+The teacher archive on the Windows desktop retains the C394 exports and
+includes the graph and CSV for both gradient window lengths. All 29 archive
+entries passed the integrity check.
+
+The next recovery screen uses the fifteen-cut endpoint, whose final top-1
+was 0.13 percentage points higher. It compares 750 full-model updates on
+the same saved mask, with CE in one arm and CE plus a sigmoid penalty on
+the strongest competing class in the other. The penalty weight is 0.1 and
+its temperature is 0.5. Both arms use the archived 224-pixel augmentation,
+labels, BF16 holdout checks every 250 updates and LR 7.5e-6. Advancement to
+a new matched pruning comparison requires three passing absolute checks,
+the paired limits against the CE screen and at least two top-1 improvements
+of 0.15 percentage points over CE. The screen charges at most 1,500 GPU
+seconds. It is run by `efficient-nn-c395-rank-recovery.service`.
+
 The SparseOpt screen used the two disjoint archived C386 training halves
 (635,583 and 635,584 images) and 16 pointwise convolutions in stages 2 and 3.
 Within each layer, it compared sampled rows by active input fraction and
