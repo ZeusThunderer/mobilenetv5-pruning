@@ -815,7 +815,15 @@ def verify_registered_acceptance(work, state, sustained, checkpoint, step, total
     )
     from pruning_sustained import registered_pair_receipt, registered_winner
 
-    plan, arm = registered_winner(work, state, sustained)
+    midpoint = "recovered_midpoint_sha256" in sustained
+    if midpoint:
+        from pruning_recovered_average import registered_midpoint_decision
+
+        arm, plan, pair = registered_midpoint_decision(work, state)
+        if plan != sustained or not same_checkpoint_masks(Path(state["checkpoint"]), Path(pair["controls"][0]["checkpoint"])):
+            raise ValueError("Acceptance differs from the recovered midpoint registration or reference mask")
+    else:
+        plan, arm = registered_winner(work, state, sustained)
     physical = sum(row["pos_n"] for row in arm["cuts"]) - sum(row["restored"] for row in arm["defrosts"])
     if ((arm["checkpoint"], arm["step"], arm["net"]) != (str(checkpoint), step, net)
             or state["live_weights"] - live != net
@@ -823,8 +831,9 @@ def verify_registered_acceptance(work, state, sustained, checkpoint, step, total
                                               state["live_weights"], live, physical)):
         raise ValueError("Acceptance differs from the physical mask of the registered pruning winner")
     average = plan.get("identity", {}).get("averaging")
-    pair = (registered_pair_receipt(work, state, plan, arm) if average is not None
-            else read(work / f"{arm['run']}_pair.json"))
+    if not midpoint:
+        pair = (registered_pair_receipt(work, state, plan, arm) if average is not None
+                else read(work / f"{arm['run']}_pair.json"))
     if average is not None:
         reference = Path(pair["control"])
         boundary, every = average["start"], average["interval"]

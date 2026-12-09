@@ -6944,7 +6944,8 @@ def test_fixed_mask_acceptance_uses_preceding_cut_rules_and_initial_label_object
         policy.cutting_settings_from_fixed_recovery(state, settings)
 
 
-def test_averaged_acceptance_calibrates_with_the_verified_moving_score_floor(policy, tmp_path):
+@pytest.mark.parametrize("policy_name", ["post_stop_split", "sustained"])
+def test_averaged_acceptance_calibrates_with_the_verified_moving_score_floor(policy, tmp_path, policy_name):
     source = "/campaign/accepted"
     moving = tmp_path / "fast_c381_deadline_bounded_staged"
     fixed = tmp_path / "fast_c381_deadline_bounded_staged_average_1010750"
@@ -6956,7 +6957,7 @@ def test_averaged_acceptance_calibrates_with_the_verified_moving_score_floor(pol
                "defrost": {"enabled": True}, "aug": {"smoothing": 0., "train_img_size": 160}}
     policy.record(moving / "config.json", cutting)
     state = {"cycle": 381, "previous_checkpoint": source, "checkpoint": str(fixed / "ckpt/step_01010750"),
-             "deadline_policy": {"post_stop_split": {"cut_run": moving.name}}}
+             "deadline_policy": {policy_name: {"cut_run": moving.name}}}
     settings = {"bounded_train_img_size": 160, "bounded_label_smoothing": 0.}
     assert policy.cutting_settings_from_fixed_recovery(state, settings) == {
         **settings, "pruning_calibration_config": str(moving / "config.json"),

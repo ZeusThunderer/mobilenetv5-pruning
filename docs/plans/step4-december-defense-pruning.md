@@ -181,6 +181,22 @@ averaging boundary. Retain the completed ordinary, fixed-tail and rolling
 receipts. If the averaged recipe passes, use that schedule for the next
 four-cycle qualification window and derive throughput from accepted calendar
 time. [Measured C383 comparison](../experiment-log.md)
+
+C387 early averaging repeated 15 full cuts and returns. Its first eligible
+endpoint reached 83.50% top-1 and CE 0.63416. The reference reached 83.58%
+and CE 0.62693 at the same step. The +0.00723 CE gap made the remaining
+window infeasible. A midpoint of the two already recovered 66,000-arm
+checkpoints at steps 1,034,000 and 1,035,000 preserved the mask and measured
+83.61% top-1 with CE 0.63011 on the 10,000-image holdout. Under the same
+evaluator, the earlier endpoint measured 83.68% and 0.63560, and the later
+endpoint measured 83.43% and 0.63404. This is a fixed-mask diagnostic. The
+registered comparison forms the same midpoint on the no-cut trajectory,
+keeps each later checkpoint's optimizer and checks both trajectories in one
+paired recovery window. Replaying the no-cut segment to step 1,035,000
+recorded 83.51% and CE 0.63151, compared with 83.32% and CE 0.63054 at that
+step in the longer run. The midpoint comparison uses the actual replayed
+checkpoint. A pass starts the next cycle with averaging delayed until
+recovery from the initial cuts.
 For newly opened registered arms, the trainer receives the same 98% floor used
 at acceptance. Its existing mask-count guard stops an arm once the remaining
 scheduled cuts cannot meet that floor. A resumed arm keeps its frozen inputs.

@@ -1891,8 +1891,10 @@ def qualified_dose_retry(state, policy, chosen, plan):
 
 
 def cutting_settings_from_fixed_recovery(state, settings):
-    split = state.get("deadline_policy", {}).get("post_stop_split", {})
+    policy = state.get("deadline_policy", {})
+    split = policy.get("post_stop_split", {})
     tail_from, cut_run = split.get("extension_from"), split.get("cut_run")
+    cut_run = cut_run or policy.get("sustained", {}).get("cut_run")
     if tail_from is None and cut_run is None:
         return settings
     checkpoint = Path(state["checkpoint"])
@@ -2406,11 +2408,13 @@ def train_full_weight_control(root, work, state, settings, compute, boundary, en
     return control, prefix
 
 
-def registered_average_control(root, work, state, settings, compute, cadence):
+def registered_average_control(root, work, state, settings, compute, cadence, *, timing=None):
     interval, return_offset, _ = BOUNDED_SCHEDULE[cadence]
     every = RECOVERY_INTERVAL
     start = state["step"]
     offset = ((cadence - 1) * interval + return_offset) // every * every + every
+    if timing == "late":
+        offset = max(offset, 2250)
     boundary = start + offset
     first = start + max(bounded_recovery_minimum(cadence), offset + 3 * every)
     end = first + 2 * every
@@ -2433,7 +2437,9 @@ def registered_average_control(root, work, state, settings, compute, cadence):
             remaining = compute.checkpoint()
             if remaining <= CHECKPOINT_GRACE_SECONDS + 25:
                 raise DeadlineReached("The final checkpoint window has arrived")
-            room = min(1620 - charged_since(compute, measured["clock"], remaining), remaining - CHECKPOINT_GRACE_SECONDS)
+            allowance = max(1620, 420 + .60 * (end - start))
+            room = min(allowance - charged_since(compute, measured["clock"], remaining),
+                       remaining - CHECKPOINT_GRACE_SECONDS)
             if room <= 20:
                 raise QualityStop("The registered early-averaging reference reached its time allowance")
             return room
@@ -2469,7 +2475,10 @@ def registered_average_control(root, work, state, settings, compute, cadence):
     reference = holdout(control.parents[1])
     recipe["paired_holdout"] = [{"step": step, "loss": reference[step]["loss"], "top1": reference[step]["top1"]}
                                 for step in range(first - 2 * every, end + 1, every)]
-    return recipe, {"start": boundary, "end": end, "interval": every}, seconds
+    average = {"start": boundary, "end": end, "interval": every}
+    if timing is not None:
+        average["timing"] = timing
+    return recipe, average, seconds
 
 
 def integrated_feature_schedule(config, start, end, expected_blocks):
@@ -10184,6 +10193,10 @@ def run_cycle(root, work, state, settings, compute):
 
     sustained_result = None
     if sustained:
+        from pruning_recovered_average import (
+            midpoint_ready,
+            registered_midpoint_decision,
+        )
         from pruning_sustained import (
             REGISTRATION_VERSION,
             TAIL_RESULT,
@@ -10195,8 +10208,10 @@ def run_cycle(root, work, state, settings, compute):
         )
 
         registered = sustained.get("version") == REGISTRATION_VERSION
+        use_midpoint = registered and midpoint_ready(work, state, compute.deadline)
         adopting_average = registered and averaged_restart_ready(work, state, compute.deadline)
-        use_average = registered and (adopting_average or previous.get("sustained", {}).get("averaging"))
+        inherited_average = previous.get("sustained", {}).get("averaging", {})
+        use_average = registered and (adopting_average or inherited_average)
         saved_plan = "sustained_average_plan.json" if use_average else "sustained_plan.json"
 
         if compute.remaining_seconds <= CHECKPOINT_GRACE_SECONDS + 25:
@@ -10214,8 +10229,9 @@ def run_cycle(root, work, state, settings, compute):
             transition.replace(archived)
         if transition.exists():
             raise ValueError("A different recovery decision was already frozen for this parent")
-        if use_average:
-            settings, average, control_seconds = registered_average_control(root, work, state, settings, compute, cadence)
+        if use_average and not use_midpoint:
+            settings, average, control_seconds = registered_average_control(root, work, state, settings, compute, cadence,
+                                                                            timing=inherited_average.get("timing"))
 
         def measure_sustained(target, label, pack, timing_name, baseline, registered_recipe=None):
             nonlocal dose, stamp
@@ -10302,7 +10318,7 @@ def run_cycle(root, work, state, settings, compute):
                                            previous=read(work / TAIL_RESULT))
 
         identity = None
-        if registered:
+        if registered and not use_midpoint:
             parent = checkpoint_digest(state["checkpoint"])
             fixed = {key: value for key, value in settings.items() if key not in ("bounded_plan", "sustained_window")}
             fixed.update(cut_cadence=cadence, defrost_ratio=defrost_ratio, method=methods[0], dose=previous["dose"])
@@ -10312,10 +10328,14 @@ def run_cycle(root, work, state, settings, compute):
                         "control": control_schedule(settings, state["step"])[0]}
             if use_average:
                 identity.update(averaging=average, common_control_seconds=control_seconds)
-        chosen, sustained_result = run_window(root, work, state, sustained, settings["prunable_weights"],
-                                             time.time(), compute.deadline, registered_arm if registered else measured_arm,
-                                             identity=identity, recover=registered_tail if registered else None,
-                                             recover_rolling=registered_rolling if registered else None)
+        if use_midpoint:
+            chosen, sustained_result, _ = registered_midpoint_decision(work, state)
+            settings = {**settings, "match_full_weight_averaging": True}
+        else:
+            chosen, sustained_result = run_window(root, work, state, sustained, settings["prunable_weights"],
+                                                 time.time(), compute.deadline, registered_arm if registered else measured_arm,
+                                                 identity=identity, recover=registered_tail if registered else None,
+                                                 recover_rolling=registered_rolling if registered else None)
         if compute.remaining_seconds <= 0:
             raise ComputeStop("The calendar deadline arrived before publication")
         dose = {**previous["dose"], "target": chosen["target"]}

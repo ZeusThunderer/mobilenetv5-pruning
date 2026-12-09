@@ -301,6 +301,35 @@ def test_tail_acceptance_requires_the_same_positions_as_the_completed_cut(policy
         deadline.verify_registered_acceptance(tmp_path, state, winner, tail, step, 6, 3, 2)
 
 
+def test_midpoint_promotion_rechecks_the_reference_mask_and_matched_rows(policy, tmp_path, monkeypatch):
+    deadline = importlib.import_module("pruning_deadline")
+    bounded = importlib.import_module("pruning_bounded")
+    midpoint = importlib.import_module("pruning_recovered_average")
+    parent, control, candidate = [tmp_path / label / "ckpt" / "step_01000000"
+                                  for label in ("parent", "control", "candidate")]
+    for path, mask in ((parent, [True, False, False]), (control, [True, False, False]), (candidate, [True, True, False])):
+        path.mkdir(parents=True)
+        torch.save({"masks": [torch.tensor(mask)]}, path / "halt.pt")
+    step = 1000000
+    observed = {at: {"loss": .634, "top1": .84} for at in range(step - 500, step + 1, 250)}
+    reference = {at: {"loss": .63, "top1": .84} for at in observed}
+    _, window = deadline.matched_window(observed, reference, step)
+    decision = {"deadline": 100, "recovered_midpoint_sha256": "proof"}
+    arm = {"checkpoint": str(candidate), "step": step, "net": 1, "cuts": [{"pos_n": 1}], "defrosts": []}
+    pair = {"controls": [{"checkpoint": str(control), "end": step}], "window": window}
+    monkeypatch.setattr(midpoint, "registered_midpoint_decision", lambda *_: (arm, decision, pair))
+    monkeypatch.setattr(deadline, "holdout", lambda _: observed)
+    monkeypatch.setattr(bounded, "control_reference", lambda _: reference)
+    state = {"checkpoint": str(parent), "live_weights": 2}
+    assert deadline.verify_registered_acceptance(tmp_path, state, decision, candidate, step, 3, 1, 1) == 100
+    reference[step]["loss"] = .626
+    with pytest.raises(ValueError, match="matched holdout"):
+        deadline.verify_registered_acceptance(tmp_path, state, decision, candidate, step, 3, 1, 1)
+    torch.save({"masks": [torch.tensor([False, True, False])]}, control / "halt.pt")
+    with pytest.raises(ValueError, match="reference mask"):
+        deadline.verify_registered_acceptance(tmp_path, state, decision, candidate, step, 3, 1, 1)
+
+
 def test_registered_rejections_are_durable_and_a_reserve_has_its_own_result(policy, tmp_path):
     state, option = registered_fixture()
     seen = []
@@ -472,6 +501,33 @@ def test_fixed_tail_parent_binds_disabled_components_to_its_config(policy, tmp_p
     policy.record(config, {**fixed, "collector": {"enabled": True}})
     with pytest.raises(ValueError, match="enabled training component"):
         policy.checkpoint_digest(checkpoint)
+
+
+def test_recovered_midpoint_preserves_inputs_and_the_later_optimizer(policy, tmp_path):
+    midpoint = importlib.import_module("pruning_recovered_average").checkpoint_midpoint
+    snapshots = []
+    for label, step, weight, iteration in (("early", 1000, 2., 4), ("late", 2000, 6., 8)):
+        run = tmp_path / label
+        checkpoint = run / "ckpt" / f"step_{step:08d}"
+        checkpoint.mkdir(parents=True)
+        torch.save({"weight": torch.tensor([0., weight]), "counter": torch.tensor(iteration)}, checkpoint / "model.pt")
+        torch.save({"masks": [torch.tensor([True, False])]}, checkpoint / "halt.pt")
+        for component in ("optimizer.pt", "scheduler.pt"):
+            (checkpoint / component).write_bytes(bytes([iteration]))
+        policy.record(checkpoint / "meta.json", {"step": step})
+        policy.record(run / "config.json", {key: {"enabled": False} for key in ("collector", "prune", "defrost")})
+        snapshots.append(checkpoint)
+
+    original = [(checkpoint / "model.pt").read_bytes() for checkpoint in snapshots]
+    output = midpoint(*snapshots, tmp_path / "midpoint")
+    data = torch.load(output / "model.pt", weights_only=True)
+    assert data["weight"].tolist() == [0., 4.] and data["counter"].item() == 8
+    assert (output / "optimizer.pt").samefile(snapshots[-1] / "optimizer.pt")
+    assert [(checkpoint / "model.pt").read_bytes() for checkpoint in snapshots] == original
+    assert midpoint(*snapshots, tmp_path / "midpoint") == output
+    torch.save({"masks": [torch.tensor([False, True])]}, snapshots[0] / "halt.pt")
+    with pytest.raises(ValueError, match="mask"):
+        midpoint(*snapshots, tmp_path / "different")
 
 
 def test_registration_resumes_the_recorded_hold_without_rewriting_history(policy, tmp_path, monkeypatch):

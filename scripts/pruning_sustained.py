@@ -312,6 +312,7 @@ def registered_winner(work, state, policy):
             or policy["registration_sha256"] != plan["registration_sha256"]
             or policy.get("averaging") != plan["identity"].get("averaging")
             or result["winner_recipe"] != policy["winner_recipe"] or result["arms"] != journal["arms"]
+            or result.get("cut_run") != policy.get("cut_run")
             or result.get("tail") != policy.get("tail") or result.get("rolling") != policy.get("rolling")):
         raise ValueError("Acceptance differs from its registered pruning decision")
     eligible = [row for row in journal["arms"] if row["passed"]]
@@ -418,6 +419,10 @@ def continuation_authorized(root, state, option, stop, now, deadline):
     if (not option or option.get("version") != REGISTRATION_VERSION or deadline is None
             or not now < deadline == option.get("deadline")):
         return False
+    if stop.get("reason") == AVERAGED_QUALITY_STOP:
+        from pruning_recovered_average import midpoint_ready
+
+        return midpoint_ready(root / f"cycle_{state['cycle']+1:03d}", state, deadline)
     if stop.get("reason") == REGISTERED_QUALITY_STOP:
         work = root / f"cycle_{state['cycle']+1:03d}"
         if (work / "accepted.json").is_file():
@@ -678,6 +683,8 @@ def run_registered_window(root, work, state, option, total, now, deadline, evalu
         decision["tail"] = tail
     if rolling:
         decision["rolling"] = rolling
+    if qualification in ("matched_tail_passed", "rolling_paired_passed"):
+        decision["cut_run"] = Path(tail["request"]["checkpoint"]).parents[1].name
     if averaging:
         decision["averaging"] = averaging
     if qualified:
