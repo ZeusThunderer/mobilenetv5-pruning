@@ -280,3 +280,11 @@ fixture exercised the optional official validation text. The publisher builds di
 sections from complete stage receipts, puts the verified ZIP on the desktop before contacting
 GitHub for publication, and verifies anonymous document downloads on retry as well as first
 publication. The official evaluation waits for the cutoff.
+
+A CPU preflight on December 9 loaded the accepted C388 weights through the
+final evaluator's model and confirmed the exact ratio of 2.4749136080969945×
+from 119,555,475 nonzero weights. The packed validation loader indexed all
+50,000 entries across 1,000 classes, and its indexed ranges cover the
+6,706,296,736-byte payload. The preflight checked the weights and index only.
+The train, holdout and validation manifests had disjoint image names and
+matched their packed counts of 1,271,167, 10,000 and 50,000 respectively.
