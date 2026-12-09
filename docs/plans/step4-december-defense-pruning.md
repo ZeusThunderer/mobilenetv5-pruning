@@ -259,6 +259,16 @@ Calibration completed at 13:04. The first cut applied 42,240 removals at
 These are physical changes in the trial. Cycle acceptance still requires its
 matched three-point recovery window.
 
+C389 passed from the first registered arm at step 1,042,000 and was accepted
+at 13:35. Its last three top-1 measurements were 83.58%, 83.76% and 83.79%.
+Their paired CE gaps were +0.00369, +0.00226 and +0.00248. The endpoint kept
+119,111,955 nonzero weights for 2.48413× compression after 443,520 accepted
+removals. The whole cycle achieved 412,853 removals per calendar hour,
+including the failed calibration and automatic retry. The required rate to
+reach 20× was 479,809/hour. The 42,240-weight recipe has completed the first
+of its four pilot cycles from C388. C390 opened its new 4,000-step paired
+reference from the accepted C389 checkpoint.
+
 The full-pass, reference and diagnostic services released the RTX 5070 Ti lock after finishing their
 receipts. The unattended campaign acquired it for C387. Runtime inputs and commands are in the ignored
 `runs/december_defense_20261209/` directory. The diagnostic CSV outputs are under `results/` in the
