@@ -575,6 +575,24 @@ once and still timed out when progress stopped. A hard filesystem error during
 observer startup now signals the trainer and gives it the existing checkpoint
 grace period before leaving the subprocess context.
 
+C393's 42,240 arm completed all 15 cuts and returns. Its first five averaged
+holdouts met the paired limits. At +3,500, top-1 was 83.42% against 83.46% for
+the fixed-mask reference. The absolute 83.50% floor made the remaining
+three-point window infeasible. The midpoint and terminal checkpoints were
+both 4.96 GiB and took 56.2 and 54.6 seconds with the sequential writer. The
+controller started the 52,800 reserve from the same C392 checkpoint and the
+already written pack. It removed 52,800, returned 15,840 and logged its next
+optimizer update at step 1,051,300. C392 remained the accepted model.
+
+Both C393 arms loaded the identical parent. The first restore took 16.94
+seconds with warmed pages and the reserve took 50.30 seconds. After the
+reserve restore, the model, optimizer and halt files had no resident pages
+according to the kernel. A fresh CUDA branch with a bounded pack and a paired
+holdout now leaves these three parent files in reclaimable cache when the
+existing headroom check passes. The regression checks the cache policy and
+verifies that restored weights and Adam moments agree. Measure the next
+same-parent restore on the running campaign.
+
 The C392 preview now distinguishes its sample date from the December 18
 deadline. The required-rate plot uses 15:00 Moscow on December 18, and every
 measured four-cycle point spans four consecutive acceptances. The plot keeps

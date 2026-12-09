@@ -265,9 +265,12 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
         raise ValueError(f"FP16 resume requires saved scaler state: {path}")
     # Transfer from mapped CPU storages so the smaller FP16 device doesn't hold duplicate component copies.
     device = "cpu" if fp16 else state.device
-    # Standalone calibration and its trainer both read this parent. The full training restore
-    # releases these pages, and the OS can reclaim them under memory pressure in the meantime.
-    reusable = NEXT_BRANCH_COMPONENTS if adam_second_moments_only and enough_memory_for_parent_pages() else ()
+    # Calibration and paired pruning arms can each reuse the same immutable
+    # parent. Keep its file-backed pages reclaimable under memory pressure.
+    recovery = _obj(_obj(cfg, "train"), "recovery")
+    paired_parent = (branch and fresh_gradients and _obj(state.device, "type") == "cuda"
+                     and _obj(_obj(cfg, "prune"), "bounded_pack") and _obj(recovery, "paired_holdout"))
+    reusable = NEXT_BRANCH_COMPONENTS if (adam_second_moments_only or paired_parent) and enough_memory_for_parent_pages() else ()
     for c in COMPONENTS:
         obj, f = _obj(state, c), path / f"{c}.pt"
         if c == "recovery_average":

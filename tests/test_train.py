@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -937,6 +938,37 @@ def test_checkpoint_overlaps_a_flush_and_waits_for_it_before_commit(tmp_path, mo
     restored = build_state(cfg, model=TinyNet(), num_classes=2)
     checkpoint.load(restored, current)
     assert restored.step == 1 and torch.equal(restored.model.c1.weight, state.model.c1.weight)
+
+
+@pytest.mark.parametrize(("paired", "headroom"), [(True, True), (True, False), (False, True)])
+def test_paired_cuda_branch_keeps_reusable_parent_pages(tmp_path, monkeypatch, paired, headroom):
+    cfg = load(ROOT / "configs/base.yaml", OVERRIDES)
+    state = build_state(cfg, model=TinyNet(), num_classes=2)
+    state.model(torch.ones(1, 3, 32, 32)).sum().backward()
+    state.optimizer.step()
+    state.scheduler.step()
+    state.step = 1
+    parent = checkpoint.save(state, tmp_path)
+    cfg.prune.bounded_pack = "pack.pt"
+    cfg.train.recovery = SimpleNamespace(paired_holdout=[{"step": 750, "top1": .84, "loss": .62}] if paired else None)
+    restored = build_state(cfg, model=TinyNet(), num_classes=2)
+    restored.device = torch.device("cuda:0")  # Exercise the CUDA path with CPU model and checkpoint tensors.
+    dropped = set()
+    load_tensor = torch.load
+
+    def restore_tensor(path, *, map_location, **options):
+        assert map_location == restored.device
+        return load_tensor(path, map_location="cpu", **options)
+
+    monkeypatch.setattr(checkpoint, "enough_memory_for_parent_pages", lambda: headroom)
+    monkeypatch.setattr(checkpoint, "drop_page_cache", lambda path: dropped.add(path.stem))
+    monkeypatch.setattr(torch, "load", restore_tensor)
+    checkpoint.load(restored, parent, branch=True, fresh_gradients=True)
+    loaded = {path.stem for path in parent.glob("*.pt")} - {"collector"}
+    assert dropped == loaded - (checkpoint.NEXT_BRANCH_COMPONENTS if paired and headroom else set())
+    assert restored.step == 1 and torch.equal(restored.model.c1.weight, state.model.c1.weight)
+    assert torch.equal(restored.optimizer.state[restored.model.c1.weight]["exp_avg"],
+                       state.optimizer.state[state.model.c1.weight]["exp_avg"])
 
 
 def test_sigint_stops_cleanly_after_current_step(packed, tmp_path):
