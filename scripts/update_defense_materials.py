@@ -32,7 +32,8 @@ DESKTOP_NAME = "Закиров Тимур - Прунинг MobileNetV5 - 18 де
 DOCUMENTS = ("report.pdf", "slides.pdf", "slides.pptx")
 DIAGNOSTIC_STAGES = {"gradient-comparison": ("gradient-signs.csv", "gradient-cut-overlap.csv"),
                      "event-linearity": ("event-linearity.csv", "live-gradient-window.csv"),
-                     "return-ablation": ("return-moments.csv", "return-ablation.csv")}
+                     "return-ablation": ("return-moments.csv", "return-ablation.csv"),
+                     "low-lr-recovery": ("c393_lr_comparison.csv",)}
 
 
 def read(path):
@@ -176,18 +177,23 @@ def make_desktop_archive(folder, cutoff, desktop):
     return target
 
 
-def completed_diagnostics(directory):
+def completed_diagnostics(directory, *, through_cycle=None):
     results = {}
     if directory is not None:
         for stage, names in DIAGNOSTIC_STAGES.items():
+            if stage == "low-lr-recovery" and through_cycle is not None and through_cycle < 393:
+                continue
             path = directory / f"{stage}_complete.json"
             if not path.is_file():
                 continue
-            seconds = read(path)["seconds"]
+            receipt = read(path)
+            seconds = receipt["seconds"]
             if not math.isfinite(seconds) or seconds <= 0 or any(not (directory / name).is_file() for name in names):
                 raise ValueError(f"Incomplete diagnostic receipt for {stage}")
-            results[stage] = {"seconds": seconds,
-                              "files": {name: hashlib.sha256((directory / name).read_bytes()).hexdigest() for name in names}}
+            files = {name: hashlib.sha256((directory / name).read_bytes()).hexdigest() for name in names}
+            if receipt.get("files", files) != files:
+                raise ValueError(f"Diagnostic files differ from their receipt for {stage}")
+            results[stage] = {"seconds": seconds, "files": files}
     return results
 
 
@@ -202,7 +208,7 @@ def verify_anonymous_documents(folder, revision):
 
 def rebuild(campaign, cutoff, preview, *, diagnostics=None, desktop=None):
     window = measurement(campaign, cutoff)
-    if stages := completed_diagnostics(diagnostics):
+    if stages := completed_diagnostics(diagnostics, through_cycle=window["last_cycle"]):
         window["diagnostics"] = stages
     if preview is None:
         registration = read(campaign / "settings.json")["sustained_window"]
@@ -236,6 +242,8 @@ def rebuild(campaign, cutoff, preview, *, diagnostics=None, desktop=None):
                     diagnostic_files.append(f"data/{name}")
                 else:
                     target.unlink(missing_ok=True)
+        if "low-lr-recovery" not in stages:
+            (work / "figures/c393_lr_comparison.png").unlink(missing_ok=True)
         sources = ("build.py", "figures.py", "report.md", "slides.md")
         for name in sources:
             shutil.copyfile(ROOT / "submission" / name, work / name)

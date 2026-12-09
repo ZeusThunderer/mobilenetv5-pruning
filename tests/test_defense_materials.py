@@ -1,3 +1,4 @@
+import hashlib
 import importlib
 import zipfile
 from pathlib import Path
@@ -53,6 +54,21 @@ def test_defense_publishes_only_complete_diagnostic_stages(publisher, tmp_path):
     publisher.record(tmp_path / "event-linearity_complete.json", {"seconds": 500.})
     with pytest.raises(ValueError, match="event-linearity"):
         publisher.completed_diagnostics(tmp_path)
+
+
+def test_defense_includes_the_sealed_c393_comparison_from_its_accepted_cycle(publisher, tmp_path):
+    snapshot = tmp_path / "c393_lr_comparison.csv"
+    snapshot.write_text("series,offset,top1,cross_entropy\nmoving_low,3500,0.8369,0.632229\n")
+    digest = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+    publisher.record(tmp_path / "low-lr-recovery_complete.json", {"seconds": 3625.4, "files": {snapshot.name: digest}})
+
+    assert publisher.completed_diagnostics(tmp_path, through_cycle=392) == {}
+    assert publisher.completed_diagnostics(tmp_path, through_cycle=393) == {
+        "low-lr-recovery": {"seconds": 3625.4, "files": {snapshot.name: digest}},
+    }
+    snapshot.write_text("a different measurement\n")
+    with pytest.raises(ValueError, match="low-lr-recovery"):
+        publisher.completed_diagnostics(tmp_path, through_cycle=394)
 
 
 @pytest.mark.parametrize("final", [False, True])

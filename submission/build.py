@@ -97,9 +97,30 @@ def build(date, author):
         if not training.empty and (training.delta_vs_baseline.abs() <= 1.96 * training.paired_se).all():
             return_text += " На обучающих панелях все интервалы изменения CE включали ноль."
         report.extend([return_text, "![](figures/return-ablation.png){width=84%}"])
+    if (DATA / "c393_lr_comparison.csv").is_file():
+        runs = pd.read_csv(DATA / "c393_lr_comparison.csv").set_index("offset")
+        steps = [3000, 3250, 3500]
+        candidate = runs[runs.series == "moving_low"].loc[steps]
+        reference = runs[runs.series == "control_low"].loc[steps]
+        original_top1 = ru(100 * runs[runs.series == "moving_early"].loc[3500, "top1"], 2)
+        scores = ", ".join(ru(100 * value, 2) + "%" for value in candidate.top1)
+        gaps = ", ".join(f"{gap:+.5f}".replace(".", ",") for gap in candidate.cross_entropy - reference.cross_entropy)
+        if report:
+            report.append("\\newpage")
+        report.extend(["## Что изменилось при меньшем LR",
+                       ("От C392 повторил 15 срезов с тем же лимитом 42 240 весов за срез. "
+                        "Скорость 7,5 × 10⁻⁶ включил с первого шага. "
+                        f"К шагу +3 500 исходный режим дал {original_top1}% top-1. "
+                        f"Ветка с меньшим LR дала **{scores}** на трёх последних замерах."),
+                       (f"Разница CE с контролем на тех же шагах — **{gaps}**. "
+                        "В контрольной ветке использовал такой же LR и сохранял исходную маску. "
+                        "После возвратов в C393 осталось 443 520 новых нулей."),
+                       "![](figures/c393_lr_comparison.png){width=92%}"])
+        slides.append("## Как прошёл C393\n\n![](figures/c393_lr_comparison.png){width=80%}\n\n"
+                      f"С меньшим LR top-1 на трёх последних замерах составил {scores}. После возвратов убрал 443 520 весов.")
     if report:
         labels = {"gradient-comparison": "сравнение градиентов", "event-linearity": "проверка линейности",
-                  "return-ablation": "сравнение режимов возврата"}
+                  "return-ablation": "сравнение режимов возврата", "low-lr-recovery": "сравнение скоростей в C393"}
         durations = [f"{labels[name]} — {ru(data['seconds'] / 60, 1)} мин" for name, data in
                      window.get("diagnostics", {}).items()]
         if durations:

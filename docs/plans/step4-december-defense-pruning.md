@@ -659,6 +659,24 @@ calendar hour including the failed arms and diagnostics. Reaching 20×
 from C393 by the freeze required 488,635 per hour at acceptance. The pilot
 starts with zero qualified four-cycle windows.
 
+The defense build includes the C393 recovery figure and its 77 holdout
+observations from the accepted cycle onward. The comparison table was checked
+against the acceptance witness, the original same-parent runs and the three
+matched comparisons. Its checksum is in the diagnostic receipt. The report
+and slides use the same table as the Desktop archive.
+
+At 21:36 the required pace was about 489,200 removals per hour. The passing
+C393 comparison alone measured 440,411 per occupied hour. With the same
+443,520 removals, a complete cycle would have to fit in about 3,264 seconds.
+At the observed 3,625 seconds, 15 cuts with 30% returns would instead need
+about 46,900 gross removals per cut. A replay seeded with the real C393
+receipt and four simulated cycles at that time and dose asked the controller
+for the 47,520 comparison. Its nominal net is 498,960, or about 495,500 per
+hour at that duration. The minimum signed spend for 50,688 fit below the
+observed selection cap on all 14 measured live cuts after the opening.
+The wider dose still needs a fresh opening, a paired holdout and real
+calendar timing on the next qualified parent.
+
 Both C393 arms loaded the identical parent. The first restore took 16.94
 seconds with warmed pages and the reserve took 50.30 seconds. After the
 reserve restore, the model, optimizer and halt files had no resident pages

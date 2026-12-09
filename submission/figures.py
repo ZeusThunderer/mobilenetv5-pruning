@@ -1,4 +1,4 @@
-"""Rebuild the four figures from the aggregate tables included with the report."""
+"""Rebuild the figures from the aggregate tables included with the report."""
 import json
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -126,6 +126,27 @@ def recovery():
     save(fig, "single-cut")
 
 
+def c393_recovery(data):
+    fig, (accuracy_ax, loss_ax) = plt.subplots(2, 1, figsize=(9.4, 4.95), sharex=True, layout="constrained")
+    for key, label, color in (("control_early", "Контроль, исходный LR", GREY),
+                              ("moving_early", "42 240, исходный LR", ORANGE),
+                              ("moving_reserve", "52 800, исходный LR", "#965369"),
+                              ("moving_low", "42 240, меньший LR", "#007869"),
+                              ("control_low", "Контроль, меньший LR", BLUE)):
+        rows = data[data.series == key].sort_values("offset")
+        for ax, values in ((accuracy_ax, 100 * rows.top1), (loss_ax, rows.cross_entropy)):
+            ax.plot(rows.offset, values, "o-", color=color, label=label, ms=3, lw=1.5)
+    loss_ax.legend(ncol=2, loc="upper right", fontsize=10)
+    for ax in (accuracy_ax, loss_ax):
+        ax.axvspan(2250, data.offset.max(), color=GREY, alpha=.10, label="Усреднение весов")
+    accuracy_ax.axhline(83.50, color=INK, ls="--", lw=1, label="Порог 83,50%")
+    accuracy_ax.legend(handles=accuracy_ax.get_legend_handles_labels()[0][-2:], loc="lower right", fontsize=9)
+    accuracy_ax.set(title="Как C393 восстановил точность", ylabel="Top-1 на holdout, %")
+    loss_ax.set(xlabel="Шаги относительно C392", ylabel="Кросс-энтропия")
+    fig.align_ylabels((accuracy_ax, loss_ax))
+    save(fig, "c393_lr_comparison")
+
+
 def december_results(points):
     final = DATA / "defense_window.json"
     if final.exists():
@@ -206,6 +227,10 @@ def december_results(points):
         ax.set(title="Сравнение возвратов после 64 обновлений", ylabel="Разница CE с обычным возвратом", xlabel="Шаг возврата")
         ax.legend(fontsize=9)
         save(fig, "return-ablation")
+
+    lr_comparison = DATA / "c393_lr_comparison.csv"
+    if lr_comparison.is_file():
+        c393_recovery(pd.read_csv(lr_comparison))
 
 
 def main():
