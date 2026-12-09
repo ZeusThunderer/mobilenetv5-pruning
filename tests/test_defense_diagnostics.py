@@ -31,3 +31,17 @@ def test_empirical_curve_restores_every_coordinate(diagnostics):
     assert rows[-1]["paired_se"] == 0
     assert rows[-1]["restored_max"] == 0
     torch.testing.assert_close(p, torch.tensor([2., 3.]))
+
+
+def test_make_panels_accepts_tensor_labels_from_memmap(diagnostics, monkeypatch):
+    import numpy as np
+
+    labels = torch.tensor([0, 1])
+    encoded = torch.ones(2, 3, 224, 224, dtype=torch.uint8)
+    monkeypatch.setattr(diagnostics, "PackedImageNet", lambda root, split: type("Dataset", (), {"labels": labels})())
+    monkeypatch.setattr(diagnostics, "MemmapImages", lambda *args: type(
+        "Memmap", (), {"labels": labels, "images": np.zeros((2, 224, 224, 3), dtype=np.uint8)})())
+    monkeypatch.setattr(diagnostics.grads, "list_loader", lambda *args: [(encoded, labels)])
+    panels = diagnostics.make_panels("root", {"aug": {}}, 0)
+    x, y = panels["holdout_panel"][0]
+    assert x.shape == encoded.shape and y.sort().values.tolist() == [0, 1]

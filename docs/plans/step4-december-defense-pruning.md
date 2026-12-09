@@ -99,6 +99,13 @@ running the return, gradient and linearity analyses. Runtime inputs and commands
 `runs/december_defense_20261209/` directory. The diagnostic CSV outputs are under `results/` in the
 same December directory on the Windows D drive.
 
+The diagnostic stage now has a six-hour allowance after the reference finishes. An overrun
+releases the GPU for the registered comparison using the available verified evidence. The
+reference resumes from a durable boundary and archives metrics and probes beyond that step.
+The optimizer multiplier uses the actual remaining protection, including after the last
+scheduled prune tick. Registered acceptance checks the saved arm, physical mask and all
+three paired observations. Cutoff recovery requires a commit witness recorded before the freeze.
+
 The defense timer is installed for December 18 at 15:00 Moscow. A preview from the actual C386 receipt
 produced the four-page report, seven-slide PDF and PPTX, and a 14-member ZIP. A separate local template
 fixture exercised the optional official validation text and both diagnostic plots. The official

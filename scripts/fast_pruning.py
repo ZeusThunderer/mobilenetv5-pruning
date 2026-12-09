@@ -457,7 +457,7 @@ def matches_reported_recovery(horizon: dict, run: Path, step: int) -> bool:
     return anchor.isdecimal() and reported_recovery_outcome(horizon["recipe"], outcome, int(anchor), step) == horizon["outcome"]
 
 
-def pending_dynamic_acceptance(work: Path, state: dict) -> dict | None:
+def pending_dynamic_acceptance(work: Path, state: dict, *, cutoff=None) -> dict | None:
     """Finish publishing a dynamic acceptance saved just before a launcher died."""
     path = work / "accepted.json"
     if not path.is_file():
@@ -477,6 +477,20 @@ def pending_dynamic_acceptance(work: Path, state: dict) -> dict | None:
         or (horizon["status"] == "passed" and not matches_reported_recovery(horizon, run, step))
     ):
         raise RuntimeError(f"Pending acceptance differs from its checkpoint or current parent at {path}")
+    registered_plan = work / "sustained_plan.json"
+    sustained = pending.get("deadline_policy", {}).get("sustained", {})
+    if ("registration_sha256" in sustained or registered_plan.is_file()
+            and json.loads(registered_plan.read_text()).get("registration", {}).get("version") == 2):
+        from pruning_deadline import verify_registered_acceptance
+        from pruning_sustained import committed_before
+
+        total = json.loads((work / "bounded_settings.json").read_text())["prunable_weights"]
+        live, net = pending["live_weights"], pending["net_removed"]
+        if live != round(total / pending["compression"]):
+            raise RuntimeError(f"Pending acceptance has a different registered net count at {path}")
+        deadline = verify_registered_acceptance(work, state, sustained, chosen, step, total, live, net)
+        if not committed_before(work, pending, deadline, cutoff=cutoff):
+            return None
     return pending
 
 

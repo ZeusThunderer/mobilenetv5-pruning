@@ -109,18 +109,49 @@ def registered_fixture():
     return state, option
 
 
+def recorded_arm(policy, work, state, recipe, label, *, seconds=1500, method="curvature", cadence=15,
+                 ratio=.30, schedule=None, budget=.05):
+    directory = work / f"bounded_{label}_{method}"
+    directory.mkdir(exist_ok=True)
+    step = state["step"] + 1250
+    run = f"fast_c{state['cycle']+1:03d}_deadline_{directory.name}"
+    target = recipe["target"]
+    restored = round(ratio * target)
+    net = cadence * (target - restored)
+    arm = {"source": state["checkpoint"], "target": target, "net": net, "seconds": seconds,
+           "run": run, "checkpoint": str(work.parent / run / "ckpt" / f"step_{step:08d}"), "step": step,
+           "mode": method, "cut_cadence": cadence, "defrost_ratio": ratio,
+           "defrost_restore_fraction": recipe["restore_fraction"],
+           "defrost_return_step_divisor": recipe["return_step_divisor"],
+           "cuts": [{"pos_n": target, "pos_sum": budget, "pos_rms_ceiling": .001}] * cadence,
+           "defrosts": [{"restored": restored}] * cadence}
+    pairs = [{"step": pos, "ce_gap": .004, "top1_gap": -.004, "passed": True}
+             for pos in range(step - 500, step + 1, 250)]
+    pair = {"source": arm["source"], "checkpoint": arm["checkpoint"], "passed": True, "window": pairs,
+            "first_control_per_step": True,
+            "controls": [{"source": arm["source"], "checkpoint": "control", "end": step,
+                          "mask_positions_verified": True}]}
+    if schedule is not None:
+        pair["controls"][0]["control_schedule"] = pair["control_schedule"] = schedule
+    policy.record(directory / "arm.json", arm)
+    policy.record(work / f"{run}_pair.json", pair)
+    return {**arm, "calibration_seconds": 120}
+
+
 def test_equal_doses_resume_only_the_unfinished_recipe(policy, tmp_path):
     state, option = registered_fixture()
     parent = {"checkpoint_sha256": "a" * 64, "seed": 0, "split": "holdout", "precision": "bf16",
-              "control": {"profile": "early"}}
+              "control": {"control_schedule": {"profile": "early"}}, "method": "curvature",
+              "cut_cadence": 15, "defrost_ratio": .30}
     seen = []
 
     def evaluate(recipe, label):
         seen.append((recipe["target"], recipe["return_step_divisor"], label))
         if recipe["return_step_divisor"] == 2 and len(seen) == 2:
             raise InterruptedError
-        return {"source": "c386", "target": 66000, "net": 693000, "seconds": 1500 if len(seen) == 1 else 1200,
-                "run": label, "step": 1034500, "calibration_seconds": 120}, "matched holdout", 1400 if len(seen) == 1 else 0
+        arm = recorded_arm(policy, tmp_path, state, recipe, label, seconds=1500 if len(seen) == 1 else 1200,
+                           schedule={"profile": "early"})
+        return arm, "matched holdout", 1400 if len(seen) == 1 else 0
 
     def run(identity=parent, now=1100):
         return policy.run_window(tmp_path, tmp_path, state, option, 295889472, now, 360000, evaluate,
@@ -133,12 +164,44 @@ def test_equal_doses_resume_only_the_unfinished_recipe(policy, tmp_path):
     chosen, result = run(now=1150)
     assert [row[:2] for row in seen] == [(66000, 1), (66000, 2), (66000, 2)]
     assert seen[0][2] != seen[1][2] == seen[2][2]
-    assert chosen["run"] == seen[1][2]
+    assert chosen["run"].endswith(seen[1][2] + "_curvature")
     assert result["comparison_qualified"] and result["pilot_anchor"] == 387
     assert result["common_control_seconds"] == 1400
     assert result["winner_recipe"]["return_step_divisor"] == 2
+    _, accepted = policy.registered_winner(tmp_path, state, result)
+    assert accepted == chosen
     assert run(now=1300) == (chosen, result)
     assert len(seen) == 3
+    journal = tmp_path / "sustained_arms.json"
+    saved = policy.read_receipt(journal)
+    original = saved["arms"][0]["candidate"]
+    saved["arms"][0]["candidate"] = saved["arms"][1]["candidate"]
+    policy.record(journal, saved)
+    with pytest.raises(ValueError, match="registered pruning"):
+        run()
+    saved["arms"][0]["candidate"] = original
+    policy.record(journal, saved)
+    pair = tmp_path / f"{chosen['run']}_pair.json"
+    proof = policy.read_receipt(pair)
+    proof["window"][0]["ce_gap"] = .006
+    policy.record(pair, proof)
+    with pytest.raises(ValueError, match="registered pruning"):
+        run()
+    assert len(seen) == 3
+
+
+def test_cutoff_accepts_only_the_observed_commit_of_a_registered_receipt(policy, tmp_path, monkeypatch):
+    acceptance = {"accepted_at": 95, "checkpoint": "candidate"}
+    monkeypatch.setattr(policy.time, "time", lambda: 101)
+    assert not policy.committed_before(tmp_path, acceptance, 100)
+    assert not (tmp_path / "sustained_acceptance_commit.json").exists()
+    monkeypatch.setattr(policy.time, "time", lambda: 96)
+    assert not policy.committed_before(tmp_path, acceptance, 100, cutoff=100)
+    assert policy.committed_before(tmp_path, acceptance, 100)
+    assert not policy.committed_before(tmp_path, acceptance, 100, cutoff=95)
+    assert policy.committed_before(tmp_path, acceptance, 100, cutoff=100)
+    with pytest.raises(ValueError, match="witness"):
+        policy.committed_before(tmp_path, {**acceptance, "checkpoint": "different"}, 100, cutoff=100)
 
 
 def test_registered_rejections_are_durable_and_a_reserve_has_its_own_result(policy, tmp_path):
@@ -208,6 +271,11 @@ def test_a_second_slow_window_keeps_quality_qualified_production_running(policy,
     plan = policy.registered_plan(tmp_path, cursor, option, 295889472, 36000, 360000)
     assert plan["phase"] == "requalify" and plan["recipes"][1]["target"] == 70000
     assert plan["pace"]["on_pace"] is False
+    bracket = {k: v for k, v in option.items() if k != "pace_challenger"}
+    cursor["deadline_policy"]["sustained"] = {**status, "registration_sha256": policy.recipe_digest(bracket)}
+    same_recipe = policy.registered_plan(tmp_path, cursor, bracket, 295889472, 36000, 360000)
+    assert same_recipe["pace_trial_dose_bracket"] == [52800, 66000]
+    assert same_recipe["recipes"][1] == policy.pruning_recipe({"target": 59400})
     status = {**status, "pilot_anchor": 392, "repair_rate": plan["repair_rate"]}
     cursor.update(cycle=396, checkpoint="c396", accepted_at=76000, live_weights=114691995)
     cursor["deadline_policy"]["sustained"] = status
@@ -215,6 +283,16 @@ def test_a_second_slow_window_keeps_quality_qualified_production_running(policy,
     assert later["phase"] == "production_below_target"
     assert later["feasible_milestone"] == 3
     assert later["recipes"] == [policy.pruning_recipe(option["incumbent"])]
+    status.update({key: later[key] for key in ("phase", "feasible_milestone", "qualified_windows")})
+    folder = tmp_path / "cycle_393"
+    folder.mkdir()
+    policy.record(folder / "accepted.json", {**cursor, "cycle": 393, "accepted_at": 74000,
+                                             "live_weights": 116691995})
+    cursor.update(cycle=397, accepted_at=76000, live_weights=114691995)
+    rebound = policy.registered_plan(tmp_path, cursor, option, 295889472, 76000, 360000)
+    assert rebound["pace"]["on_pace"]
+    assert rebound["phase"] == "production_below_target"
+    assert rebound["feasible_milestone"] == 3 and rebound["qualified_windows"] == 0
 
 
 def test_sustained_rate_requires_two_nonoverlapping_windows(policy, tmp_path):
@@ -276,6 +354,14 @@ def test_sustained_cycle_keeps_the_qualified_parent_and_resource_semantics(polic
         folder = work / label
         folder.mkdir(exist_ok=True)
         bounded.record(folder / "clock.json", bounded.meter_stamp(compute, compute.checkpoint()))
+        if version == 2:
+            short = label.removeprefix("bounded_").removesuffix(f"_{method}")
+            arm = recorded_arm(policy, work, state, {
+                "target": target, "restore_fraction": recipe["defrost_restore_fraction"],
+                "return_step_divisor": recipe["defrost_return_step_divisor"]},
+                short, method=method, cadence=8, ratio=.35, budget=budget, seconds=40 if challenger else 50)
+            arm.pop("calibration_seconds")
+            return arm
         arm = {"source": state["checkpoint"], "target": target, "run": label, "checkpoint": label, "step": 2000,
                "mode": method, "seconds": 40 if challenger and version == 2 else 50,
                "net": 8 * (target - round(.35 * target)),
@@ -293,9 +379,13 @@ def test_sustained_cycle_keeps_the_qualified_parent_and_resource_semantics(polic
             assert not (work / "sustained_result.json").exists()
             return
         accepted = bounded.run_cycle(tmp_path, work, state, settings, compute)
+        if version == 2:
+            replayed = bounded.run_cycle(tmp_path, work, state, settings, compute)
     if version == 2:
         assert accepted["sustained"]["winner_recipe"]["return_step_divisor"] == 2
         assert matched == [("parent", 100), ("parent", 100)]
+        assert replayed["wins"] == accepted["wins"] > 0
+        assert replayed["comparison_complete"] is True and not replayed["needs_comparison"]
         return
     assert accepted["dose"]["target"] == (120 if outcome == "pass" else 100)
     assert accepted["sustained"]["comparison_qualified"] == (outcome == "pass")

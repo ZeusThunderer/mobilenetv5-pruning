@@ -197,8 +197,7 @@ def build_state(cfg, model: torch.nn.Module | None = None, num_classes: int = 10
                             exclude=tuple(i for i, it in enumerate(items)
                                           if it.group in (getattr(p, "exclude_groups", None) or ()))) if p.enabled else None,
         defroster=Defroster(d.ratio, d.protect_ticks, restore_fraction=getattr(d, "restore_fraction", .5),
-                            return_step_divisor=getattr(d, "return_step_divisor", 1),
-                            return_interval=d.every, return_offset=d.offset) if d.enabled else None,
+                            return_step_divisor=getattr(d, "return_step_divisor", 1)) if d.enabled else None,
         gpu_train=GpuBatch(aug_cfg(cfg), num_classes, device=str(dev)),
         step=0, removed_since_defrost=0, stop=False,
         tracker={"best": None, "best_step": None, "bad": 0},  # holdout top-1 for `best` checkpoints + early stop

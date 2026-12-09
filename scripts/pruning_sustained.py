@@ -74,7 +74,9 @@ def plan_window(root, state, option, total, now, deadline):
 def choose_arm(arms, parent, common_control_seconds=0.):
     if not arms:
         raise QualityStop("No arm passed the sustained pruning quality and removal gates")
-    if any(a["source"] != parent or not math.isfinite(a["seconds"]) or a["seconds"] <= 0 or a["net"] <= 0 for a in arms):
+    if (not math.isfinite(common_control_seconds) or common_control_seconds < 0
+            or any(a["source"] != parent or not math.isfinite(a["seconds"]) or a["seconds"] <= 0 or a["net"] <= 0
+                   or not math.isfinite(a["calibration_seconds"]) or a["calibration_seconds"] < 0 for a in arms)):
         raise ValueError("Invalid parent, count or duration in sustained arm comparison")
     def rate(arm):
         return arm["net"] / (arm["seconds"] + arm["calibration_seconds"] + common_control_seconds)
@@ -110,6 +112,90 @@ def pruning_recipe(value):
             or type(result["return_step_divisor"]) is not int or result["return_step_divisor"] not in (1, 2, 4)):
         raise ValueError("Invalid sustained recipe")
     return result
+
+
+def registered_arm_label(plan, recipe):
+    return f"sustained_{recipe['target']}_{recipe_digest([recipe_digest(plan), recipe])[:12]}"
+
+
+def registered_arm_evidence(work, state, plan, recipe, arm):
+    identity = plan["identity"]
+    method, cadence, returns = (identity[key] for key in ("method", "cut_cadence", "defrost_ratio"))
+    label = f"bounded_{registered_arm_label(plan, recipe)}_{method}"
+    run = f"fast_c{state['cycle']+1:03d}_deadline_{label}"
+    receipt = read_receipt(work / label / "arm.json")
+    pair = read_receipt(work / f"{run}_pair.json")
+    target, end = recipe["target"], arm["step"]
+    schedule = identity["control"].get("control_schedule")
+    expected = {"run": run, "mode": method, "source": state["checkpoint"], "target": target,
+                "cut_cadence": cadence, "defrost_ratio": returns,
+                "defrost_restore_fraction": recipe["restore_fraction"],
+                "defrost_return_step_divisor": recipe["return_step_divisor"]}
+    counts = [cut["pos_n"] for cut in receipt["cuts"]]
+    restored = [event["restored"] for event in receipt["defrosts"]]
+    window, controls = pair["window"], pair["controls"]
+    if (any(arm.get(key) != value for key, value in receipt.items())
+            or any(receipt.get(key) != value for key, value in expected.items())
+            or not arm["checkpoint"] or Path(arm["checkpoint"]).parents[1].name != run
+            or len(counts) != cadence or not all(0 < n <= target for n in counts)
+            or sum(counts) < math.ceil(.98 * target * cadence)
+            or len(restored) != cadence or not all(0 <= n <= round(returns * cut)
+                                                   for n, cut in zip(restored, counts, strict=True))
+            or arm["net"] != sum(counts) - sum(restored)
+            or arm["net"] < math.ceil(.98 * cadence * (target - round(returns * target)))
+            or (pair["source"], pair["checkpoint"]) != (state["checkpoint"], arm["checkpoint"])
+            or pair.get("control_schedule") != schedule or not pair.get("first_control_per_step")
+            or pair["passed"] is not True or [row["step"] for row in window] != [end - 500, end - 250, end]
+            or not all(row["passed"] is True and math.isfinite(row["ce_gap"]) and row["ce_gap"] <= .005
+                       and math.isfinite(row["top1_gap"]) and row["top1_gap"] >= -.005 for row in window)
+            or not controls or controls[-1]["end"] < end):
+        raise ValueError(f"Evidence differs from the registered pruning arm {label}")
+    source, step = state["checkpoint"], state["step"]
+    for control in controls:
+        if (control["source"] != source or control["end"] <= step
+                or control.get("mask_positions_verified") is not True or control.get("control_schedule") != schedule):
+            raise ValueError(f"Matched control differs from the registered pruning arm {label}")
+        source, step = control["checkpoint"], control["end"]
+    return recipe_digest({"arm": receipt, "pair": pair})
+
+
+def registered_winner(work, state, policy):
+    plan = read_receipt(work / "sustained_plan.json")
+    journal = read_receipt(work / "sustained_arms.json")
+    result = read_receipt(work / "sustained_result.json")
+    if (plan["parent"] != state["checkpoint"] or recipe_digest(plan) != journal["plan_sha256"]
+            or recipe_digest(plan["registration"]) != plan["registration_sha256"]
+            or policy["registration_sha256"] != plan["registration_sha256"]
+            or result["winner_recipe"] != policy["winner_recipe"] or result["arms"] != journal["arms"]):
+        raise ValueError("Acceptance differs from its registered pruning decision")
+    won = [row for row in journal["arms"] if row["passed"] and row["recipe"] == policy["winner_recipe"]]
+    if len(won) != 1:
+        raise ValueError("Acceptance has no unique registered pruning winner")
+    entry, = won
+    arm = entry["candidate"]
+    common = sum(row["control_seconds"] for row in journal["arms"])
+    candidates = [row["candidate"] for row in journal["arms"] if row["passed"]]
+    if choose_arm(candidates, state["checkpoint"], common) is not arm or common != result["common_control_seconds"]:
+        raise ValueError("Acceptance differs from the ranked registered pruning arms")
+    if registered_arm_evidence(work, state, plan, entry["recipe"], arm) != entry["evidence_sha256"]:
+        raise ValueError("Acceptance evidence changed for the registered pruning winner")
+    return plan, arm
+
+
+def committed_before(work, accepted, deadline, *, cutoff=None):
+    """Witness the completed atomic receipt before allowing a cursor promotion."""
+    path = work / "sustained_acceptance_commit.json"
+    proof = recipe_digest(accepted)
+    if path.is_file():
+        witness = read_receipt(path)
+        if witness["receipt_sha256"] != proof or not accepted["accepted_at"] <= witness["at"] < deadline:
+            raise ValueError("The registered pruning acceptance has an invalid commit witness")
+        return cutoff is None or witness["at"] <= cutoff
+    at = time.time()
+    if cutoff is not None or not accepted["accepted_at"] <= at < deadline:
+        return False
+    record(path, {"receipt_sha256": proof, "at": at})
+    return True
 
 
 def read_receipt(path):
@@ -208,19 +294,20 @@ def registered_plan(root, state, option, total, now, deadline):
     windows = previous.get("qualified_windows", 0)
     repair_rate = previous.get("repair_rate")
     feasible = previous.get("feasible_milestone")
+    below_target = previous.get("phase") == "production_below_target"
     pace = None
-    phase = "pilot" if compared else "comparison"
+    phase = "production_below_target" if below_target else "pilot" if compared else "comparison"
     if compared and anchor is not None and cycle - anchor >= WINDOW:
         before = json.loads((root / f"cycle_{cycle-WINDOW:03d}/accepted.json").read_bytes())
         pace = window_pace(before, state, now, total, deadline)
-        if pace["on_pace"]:
+        if not below_target and pace["on_pace"]:
             phase = "production"
             if last_window is None or cycle - last_window >= WINDOW:
                 windows += 1
                 last_window = cycle
-        elif repair_rate is None:
+        elif not below_target and repair_rate is None:
             phase, repair_rate, windows = "requalify", pace["per_hour"], 0
-        else:
+        elif not below_target:
             rate = min(repair_rate, pace["per_hour"])
             feasible = max((m for m in MILESTONES if
                             max(0, state["live_weights"] - total // m) <= rate * (deadline - now) / 3600),
@@ -228,7 +315,14 @@ def registered_plan(root, state, option, total, now, deadline):
             phase, windows = "production_below_target", 0
 
     recipes = [active]
+    dose_bracket = None
     if phase in ("comparison", "requalify"):
+        if phase == "requalify" and repair is None:
+            targets = {r["target"] for r in (incumbent, challenger, reserve) if r is not None}
+            other = min(targets - {active["target"]}, key=lambda t: (abs(t - active["target"]), t), default=None)
+            if other is not None and abs(other - active["target"]) > 1:
+                dose_bracket = sorted((active["target"], other))
+                repair = {**active, "target": sum(dose_bracket) // 2}
         alternatives = (repair, challenger, incumbent, reserve) if phase == "requalify" else (challenger, incumbent, reserve)
         recipes.extend([next(recipe for recipe in alternatives if recipe is not None and recipe != active)])
     fallback = next((r for r in (reserve, incumbent, challenger) if r is not None and r not in recipes), None)
@@ -236,6 +330,7 @@ def registered_plan(root, state, option, total, now, deadline):
             "recipes": recipes, "reserve": fallback, "pace": pace, "repair_rate": repair_rate,
             "feasible_milestone": feasible, "qualified_windows": windows, "last_window_cycle": last_window,
             "pilot_anchor": anchor, "comparison_qualified": compared,
+            "pace_trial_dose_bracket": dose_bracket,
             "last_trial_cycle": cycle + 1 if len(recipes) > 1 else previous.get("last_trial_cycle")}
 
 
@@ -265,7 +360,7 @@ def run_registered_window(root, work, state, option, total, now, deadline, evalu
 
     def try_recipe(recipe):
         i = possible.index(recipe)
-        label = f"sustained_{recipe['target']}_{recipe_digest([owner, recipe])[:12]}"
+        label = registered_arm_label(plan, recipe)
         if i < len(entries):
             entry = entries[i]
             if entry["label"] != label:
@@ -276,13 +371,18 @@ def run_registered_window(root, work, state, option, total, now, deadline, evalu
                 raise RuntimeError(f"Unfinished pruning arm {label} must resume before a decision")
             entry = {"recipe": recipe, "label": label, "target": recipe["target"], "candidate": arm,
                      "passed": arm is not None, "reason": reason, "control_seconds": control_seconds}
-            entries.append(entry)
-            record(journal, saved)
+            if arm is not None:
+                entry["evidence_sha256"] = registered_arm_evidence(work, state, plan, recipe, arm)
         arm, control_seconds = entry["candidate"], entry["control_seconds"]
         if ((arm is not None) != entry["passed"] or not math.isfinite(control_seconds) or control_seconds < 0
                 or arm is not None and (arm["source"] != plan["parent"] or arm["target"] != recipe["target"]
                                         or arm["step"] <= state["step"])):
             raise ValueError("Saved pruning arm differs from its parent or recipe")
+        if i >= len(entries):
+            entries.append(entry)
+            record(journal, saved)
+        elif arm is not None and registered_arm_evidence(work, state, plan, recipe, arm) != entry["evidence_sha256"]:
+            raise ValueError("Evidence changed for a saved registered pruning arm")
         return arm
 
     eligible = [(recipe, arm) for recipe in recipes if (arm := try_recipe(recipe)) is not None]

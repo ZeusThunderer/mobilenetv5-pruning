@@ -194,7 +194,7 @@ def make_panels(root, cfg, workers):
     for start in range(0, len(holdout), 16):
         indices = holdout[start:start+16]
         x = torch.from_numpy(mm.images[indices].copy()).permute(0, 3, 1, 2)
-        heldout.append((x, torch.from_numpy(mm.labels[indices].copy()).long()))
+        heldout.append((x, mm.labels[indices].long()))
     return {"train_panel": training, "holdout_panel": heldout}
 
 

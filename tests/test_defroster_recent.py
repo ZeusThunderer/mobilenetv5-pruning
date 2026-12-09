@@ -41,10 +41,11 @@ def test_recent_defrost_restores_most_helpful_victim_within_existing_count():
     assert halt.protect[1].flatten().tolist() == [3, 0]
 
 
-def test_new_return_damps_actual_adamw_step_and_survives_reload():
+@pytest.mark.parametrize("old_layout", [False, True])
+def test_new_return_damps_actual_adamw_step_and_survives_reload(old_layout):
     halt, collector, optimizer = _case()
     defroster = Defroster(ratio=.25, protect_ticks=3, restore_fraction=.25,
-                         return_step_divisor=4, return_interval=8, return_offset=2)
+                         return_step_divisor=4)
     defroster.stage_recent_victims(100, {
         0: (torch.tensor([0, 1]), torch.tensor([1., 2.])),
         1: (torch.tensor([0, 1]), torch.tensor([-4., -2.])),
@@ -53,7 +54,7 @@ def test_new_return_damps_actual_adamw_step_and_survives_reload():
     p = halt.params[1]
     assert p.flatten()[0].item() == -1.
     before = p.detach().clone()
-    initial = defroster.before_optimizer(halt, 102)
+    initial = defroster.before_optimizer(halt)
     optimizer.step()
     applied = p.detach().clone()
     defroster.scale_optimizer_update(initial)
@@ -61,12 +62,19 @@ def test_new_return_damps_actual_adamw_step_and_survives_reload():
     assert len(defroster.state_dict()["returned_updates"]) == 1
 
     resumed = Defroster(ratio=.25, protect_ticks=3, restore_fraction=.25,
-                       return_step_divisor=4, return_interval=8, return_offset=2)
-    resumed.load_state_dict(defroster.state_dict())
-    for step, multiplier in ((107, .25), (108, 1/3), (116, .5)):
-        snapshot, = resumed.before_optimizer(halt, step)
+                       return_step_divisor=4)
+    saved = defroster.state_dict()
+    if old_layout:
+        saved["returned_updates"] = [(105, saved["returned_updates"])]
+    resumed.load_state_dict(saved)
+    held, = resumed.before_optimizer(halt)
+    assert held[2].item() == pytest.approx(.25)
+    for multiplier in (1/3, .5):
+        halt.tick()
+        snapshot, = resumed.before_optimizer(halt)
         assert snapshot[2].item() == pytest.approx(multiplier)
-    assert not resumed.before_optimizer(halt, 124)
+    halt.tick()
+    assert not resumed.before_optimizer(halt)
 
 
 def test_recent_defrost_fills_remaining_adam_gain_and_matches_ordinary_count():

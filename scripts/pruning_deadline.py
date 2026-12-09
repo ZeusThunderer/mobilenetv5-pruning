@@ -49,8 +49,9 @@ def read(path):
     return json.loads(path.read_text())
 
 
-def rollout_progress(root, state, now):
-    start = read(root / "bounded_pruning/rollback/accepted.json")
+def rollout_progress(root, state, now, *, start=None):
+    if start is None:
+        start = read(root / "bounded_pruning/rollback/accepted.json")
     net = start["live_weights"] - state["live_weights"]
     seconds = max(0., now - start["accepted_at"])
     return {"first_parent_cycle": start["cycle"], "net": net, "calendar_seconds": seconds,
@@ -638,7 +639,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
             or any(row.get("method") != mode for row in cuts)
         ):
             raise ValueError("Bounded candidate cuts differ from the frozen calibration")
-        if cadence != CADENCE or carry or lower_defrost or repair_recent:
+        if cadence != CADENCE or carry or lower_defrost or repair_recent or "defrost_return_step_divisor" in settings:
             interval, return_offset, _ = BOUNDED_SCHEDULE[cadence]
             if long_ramp:
                 from sparsify.pruning.compensated_attenuation import LONG_RETURN_OFFSET
@@ -805,36 +806,76 @@ def run_cycle(root, work, state, settings, compute):
     return publish(root, work, state, values, compute, clock, rows, plan, chosen, policy)
 
 
+def verify_registered_acceptance(work, state, sustained, checkpoint, step, total, live, net):
+    from pruning_bounded import control_reference, saved_mask_removals_match
+    from pruning_sustained import registered_winner
+
+    plan, arm = registered_winner(work, state, sustained)
+    if ((arm["checkpoint"], arm["step"], arm["net"]) != (str(checkpoint), step, net)
+            or state["live_weights"] - live != net
+            or not saved_mask_removals_match(Path(state["checkpoint"]), checkpoint, total, state["live_weights"], live, net)):
+        raise ValueError("Acceptance differs from the physical mask of the registered pruning winner")
+    pair = read(work / f"{arm['run']}_pair.json")
+    passed, window = matched_window(holdout(checkpoint.parents[1]), control_reference(pair["controls"]), step)
+    if not passed or window != pair["window"]:
+        raise ValueError("Acceptance differs from the matched holdout of the registered pruning winner")
+    return plan["deadline"]
+
+
 def publish(root, work, state, values, compute, clock, rows, plan, chosen, policy):
     cp = Path(chosen["checkpoint"])
     run, end = cp.parents[1], chosen["step"]
     if (complete_checkpoint(run, end).resolve() != cp or not acceptable(run, end, values["max_loss"], values["min_top1"])
             or compression(run, end) <= state["compression"]):
         raise ValueError("Deadline candidate differs from its passing endpoint")
-    now = time.time()
-    if compute.deadline is not None and now >= compute.deadline:
-        raise ComputeStop("The calendar deadline arrived before checkpoint acceptance")
     total = values["prunable_weights"]
-    live = round(total / compression(run, end))
+    ratio = compression(run, end)
+    live = round(total / ratio)
     net = state["live_weights"] - live
+    sustained = policy.get("sustained", {})
+    if "registration_sha256" in sustained and (
+        verify_registered_acceptance(work, state, sustained, cp, end, total, live, net) != compute.deadline
+    ):
+        raise ValueError("Acceptance has a different registered deadline")
     remaining = compute.checkpoint()
     cost = charged_since(compute, read(clock), remaining)
     result = {"initial": state["initial"], "cycle": plan["cycle"], "step": end, "checkpoint": str(cp),
               "previous_checkpoint": state["checkpoint"], "budget": chosen["budget_per_cut"] * chosen.get("cut_cadence", CADENCE) / 4,
-              "attempt": chosen["recovery"]["attempt"], "reason": chosen["reason"], "compression": compression(run, end),
+              "attempt": chosen["recovery"]["attempt"], "reason": chosen["reason"], "compression": ratio,
               "holdout": holdout(run)[end], "recovery_horizon": chosen["recovery"], "live_weights": live, "net_removed": net,
               "cycle_compute_seconds": cost, "accepted_weights_per_hour": net * 3600 / cost if cost > 0 else None,
               "required_weights_per_hour": max(0, live - total // 20) * 3600 / remaining if remaining > 0 else None,
-              "wall_start": plan["wall_start"], "accepted_at": now, "deadline_policy": policy}
+              "wall_start": plan["wall_start"], "deadline_policy": policy}
+    if policy.get("bounded"):
+        start = read(root / "bounded_pruning/rollback/accepted.json")
+    now = time.time()
+    if compute.deadline is not None and now >= compute.deadline:
+        raise ComputeStop("The calendar deadline arrived before checkpoint acceptance")
+    result["accepted_at"] = now
     result["calendar_weights_per_hour"] = net * 3600 / max(1., now - plan["wall_start"])
     result["pace"] = pace([*rows, result], total, compute.deadline)
     if policy.get("bounded"):
         result["pace"]["last_two_windows_on_pace"] = result["pace"].pop("sustained")
-        result["rollout"] = rollout_progress(root, result, now)
+        result["rollout"] = rollout_progress(root, result, now, start=start)
         result["deadline_outlook"] = ("target_reached" if live <= total // 20 else "deadline_reached" if remaining <= 0
-                                      else "on_pace_so_far" if result["calendar_weights_per_hour"] >= result["required_weights_per_hour"]
+                                      else "on_pace_so_far" if (sustained.get("phase") != "production_below_target"
+                                                               and result["calendar_weights_per_hour"] >= result["required_weights_per_hour"])
                                       else "below_required_rate")
-    record(work / "accepted.json", result)
+    acceptance = work / "accepted.json"
+    if compute.deadline is None:
+        record(acceptance, result)
+    else:
+        staged = acceptance.with_suffix(".tmp")
+        staged.write_text(json.dumps(result, indent=2))
+        if time.time() >= compute.deadline:
+            staged.replace(work / "acceptance_after_deadline.json")
+            raise ComputeStop("The calendar deadline arrived while saving checkpoint acceptance")
+        staged.replace(acceptance)
+        if "registration_sha256" in sustained:
+            from pruning_sustained import committed_before
+
+            if not committed_before(work, result, compute.deadline):
+                raise ComputeStop("The registered acceptance was committed after the calendar deadline")
     print(f"Accepted deadline cycle {plan['cycle']} ({policy['active']}): {net:,} net, {result['compression']:.5f}x, "
           f"top-1 {result['holdout']['top1']:.2%}, pace {result['pace']}", flush=True)
     return result

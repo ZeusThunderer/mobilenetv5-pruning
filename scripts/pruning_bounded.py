@@ -517,7 +517,7 @@ def save_cutoff_report(root, now, deadline=None):
     work = root / f"cycle_{current['cycle']+1:03d}"
     pending = work / "accepted.json"
     if (pending.is_file() and read(pending)["accepted_at"] <= status["as_of"]
-            and (verified := pending_dynamic_acceptance(work, current)) is not None):
+            and (verified := pending_dynamic_acceptance(work, current, cutoff=status["as_of"])) is not None):
         record(cursor, verified)
         status = campaign_status(root, now, deadline)
     path = root / "bounded_pruning/deadline_report.json"
@@ -10108,6 +10108,7 @@ def run_cycle(root, work, state, settings, compute):
             fixed.update(cut_cadence=cadence, defrost_ratio=defrost_ratio, method=methods[0], dose=previous["dose"])
             identity = {"checkpoint_sha256": parent, "settings_sha256": recipe_digest(fixed),
                         "seed": 0, "split": "holdout", "precision": "bf16",
+                        "method": methods[0], "cut_cadence": cadence, "defrost_ratio": defrost_ratio,
                         "control": control_schedule(settings, state["step"])[0]}
         chosen, sustained_result = run_window(root, work, state, sustained, settings["prunable_weights"],
                                              time.time(), compute.deadline, registered_arm if registered else measured_arm,
@@ -10116,7 +10117,7 @@ def run_cycle(root, work, state, settings, compute):
             raise ComputeStop("The calendar deadline arrived before publication")
         dose = {**previous["dose"], "target": chosen["target"]}
         winners.append(chosen)
-        compare = True
+        compare = sustained_result["comparison_completed"] if registered else True
 
     resumed = None if sustained else partial_defrost_resume_plan(root, work, state, settings, compute.deadline)
     if resumed is not None:
@@ -10440,11 +10441,20 @@ def run_cycle(root, work, state, settings, compute):
     cycle_seconds = charged_since(compute, read(clock), compute.checkpoint())
     shared_seconds = max(0., cycle_seconds - sum(costs.values()))
     rates = {a["mode"]: a["net"] * 3600 / max(.001, a["seconds"] + shared_seconds) for a in winners}
+    ranked_registration = sustained_result and "registration_sha256" in sustained_result
+    if ranked_registration:
+        rates = {a["mode"]: a["net"] * 3600 / (a["seconds"] + a["calibration_seconds"]
+                                             + sustained_result["common_control_seconds"]) for a in winners}
     chosen = max(winners, key=lambda a: rates[a["mode"]])
     compare |= chosen.get("first_row_limit_compared", False)
-    incomplete = compare and not all((method, dose) in completed for method in methods)
+    if ranked_registration:
+        incomplete = sustained_result["incomplete_trials"] > 0
+    else:
+        incomplete = compare and not all((method, dose) in completed for method in methods)
     wins = 1
-    if previous.get("active") == chosen["mode"] and previous.get("dose") == dose:
+    same_recipe = (not ranked_registration or previous.get("sustained", {}).get("winner_recipe")
+                   == sustained_result["winner_recipe"])
+    if previous.get("active") == chosen["mode"] and previous.get("dose") == dose and same_recipe:
         wins += previous["wins"]
     policy = {"bounded": True, "active": chosen["mode"], "dose": dose, "failures": failures, "wins": 0 if incomplete else wins,
               "measured": cut_measurements(chosen["cuts"], dose, cadence=cadence),
@@ -10599,7 +10609,7 @@ def run_cycle(root, work, state, settings, compute):
         fields = ("source", "phase", "pace", "paired", "winner", "last_trial_cycle", "repair_cycle",
                   "comparison_qualified", "incomplete_trials", "comparison_completed", "qualification",
                   "registration_sha256", "winner_recipe", "pilot_anchor", "repair_rate", "feasible_milestone",
-                  "qualified_windows", "last_window_cycle")
+                  "qualified_windows", "last_window_cycle", "pace_trial_dose_bracket")
         policy["sustained"] = {key: sustained_result[key] for key in fields if key in sustained_result}
     dose_retry = None if sustained else qualified_dose_retry(state, policy, chosen, plan)
     if dose_retry is not None:

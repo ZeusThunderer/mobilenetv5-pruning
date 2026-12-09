@@ -104,6 +104,10 @@ def score_variant(deltas):
     return improved >= 2 and not regression
 
 
+def tick_protection(state):
+    state.halt.tick()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--reference", type=Path, required=True)
@@ -153,6 +157,8 @@ def main():
             del old_masks, pending
             trace.record(state)
             hooks = [Hook(1, trace.record, name="trace", after=step + n - 1, until=step + n) for n in HORIZONS]
+            hooks.append(Hook(cfg.prune.every, tick_protection, start, "protection_tick", after=step,
+                              until=start+cfg.prune.until_offset))
             train(state, loader, sampler, step + HORIZONS[-1], hooks, after_backward=trace.backward)
             if state.step != step + HORIZONS[-1]:
                 raise RuntimeError("The return ablation stopped before 64 updates")
@@ -176,10 +182,12 @@ def main():
             write_rows(args.out / "return-ablation.csv", losses)
             print(f"Return {step}, fraction {fraction}, divisor {divisor}, 64 updates in {elapsed:.0f}s", flush=True)
 
-    qualified = [variant for variant, deltas in decisions.items() if score_variant(deltas)]
-    best = min(qualified, key=lambda v: (sum(mean for mean, _ in decisions[v]), sum(durations[v]), v[1])) if qualified else None
-    outcome = {"return_steps": list(probe_steps), "comparison_updates": HORIZONS[-1], "challenger": None if best is None
-               else {"target": cfg.prune.adaptive_cut_target, "restore_fraction": best[0], "return_step_divisor": best[1]}}
+    qualified = sorted((variant for variant, deltas in decisions.items() if score_variant(deltas)),
+                       key=lambda v: (sum(mean for mean, _ in decisions[v]), sum(durations[v]), v[1]))
+    candidates = [{"target": cfg.prune.adaptive_cut_target, "restore_fraction": fraction, "return_step_divisor": divisor}
+                  for fraction, divisor in qualified]
+    outcome = {"return_steps": list(probe_steps), "comparison_updates": HORIZONS[-1],
+               "challenger": candidates[0] if candidates else None, "qualified_candidates": candidates}
     (args.out / "ablation_decision.json").write_text(json.dumps(outcome, indent=2) + "\n")
 
 
