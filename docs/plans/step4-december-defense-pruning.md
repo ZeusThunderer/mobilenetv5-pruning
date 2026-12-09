@@ -145,7 +145,26 @@ the last paired result passed, all previous CE gaps were at most +0.0075 and
 top-1 was within its paired limit. The saved cut and first matched control form
 the input to the continuation. Acceptance requires the original mask, the same
 minimum net dose and a passing window against the extended control. An already
-started reserve finishes first. Each cycle has one durable continuation attempt.
+started reserve finishes first.
+
+The C387 reserve stopped at step 1,034,750 after recording 83.16% and 83.34%
+top-1 in its last two observations. The new controller resumed at 09:02 and
+trained the saved 693,000-removal mask through step 1,034,500. Its last three
+top-1 results were 83.66%, 83.61% and 83.47%. The last result missed the
+absolute floor by three of 10,000 images. Its CE was 0.63303 and the saved
+compression was 2.46577×. C386 remained the accepted model at that point.
+
+When a saved continuation misses the absolute window at exactly one top-1
+observation within five images of the floor, the scheduler may run one rolling
+recovery from that saved checkpoint. It first measures the matching no-cut
+reference to a fixed ceiling. The recovery gate reads that reference during
+training and accepts the first three consecutive observations that meet both
+the absolute and paired gates. The rolling phase gives the borderline
+observation time to leave the window and can stop once the remaining checks
+cannot pass. For C387 the first possible endpoint is step 1,035,250 and the
+ceiling is 1,035,500. The shared no-cut reference resumed on the RTX 5070 Ti at
+09:13. The controller checks the reference against the accepted parent mask
+and the recovery against the saved cut mask.
 For newly opened registered arms, the trainer receives the same 98% floor used
 at acceptance. Its existing mask-count guard stops an arm once the remaining
 scheduled cuts cannot meet that floor. A resumed arm keeps its frozen inputs.

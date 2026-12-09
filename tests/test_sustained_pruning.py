@@ -278,15 +278,15 @@ def test_registered_rejections_are_durable_and_a_reserve_has_its_own_result(poli
     assert len(set(seen)) == len(seen) == 3
 
 
-@pytest.mark.parametrize("reserve_started", [False, True])
-def test_matched_tail_reuses_the_cut_and_resumes_around_a_reserve(policy, tmp_path, reserve_started):
+@pytest.mark.parametrize(("reserve_started", "rolling"), [(False, False), (True, False), (False, True), (True, True)])
+def test_matched_tail_reuses_the_cut_and_resumes_around_a_reserve(policy, tmp_path, monkeypatch, reserve_started, rolling):
     state, option = registered_fixture()
     option["challenger"] = {"target": 52800}
     option["reserve"] = {"target": 42240}
     identity = {"control": {}, "method": "curvature", "cut_cadence": 15, "defrost_ratio": .30}
     work = tmp_path / "cycle_387"
     work.mkdir()
-    evaluations, tails = [], []
+    evaluations, tails, rolls = [], [], []
 
     def reject(recipe, label):
         evaluations.append(recipe["target"])
@@ -306,16 +306,11 @@ def test_matched_tail_reuses_the_cut_and_resumes_around_a_reserve(policy, tmp_pa
         policy.record(path, pair)
         return None, "holdout", 1193 if recipe["target"] == 66000 else 0
 
-    def recover(request, entry):
-        tails.append(request)
-        assert entry["target"] == 66000
-        assert request["end"] - request["step"] == 500
-        if len(tails) == 1:
-            raise InterruptedError
+    def evidence(request, entry):
         source = request["checkpoint"]
         run = f"{Path(source).parents[1].name}_tail_{request['end']}"
         arm = policy.read_receipt(work / f"bounded_{entry['label']}_curvature/arm.json")
-        end = request["end"]
+        end = request.get("minimum_end", request["end"])
         checkpoint = str(tmp_path / run / "ckpt" / f"step_{end:08d}")
         pair = policy.read_receipt(work / f"{arm['run']}_pair.json")
         previous = pair["controls"][-1]
@@ -328,9 +323,36 @@ def test_matched_tail_reuses_the_cut_and_resumes_around_a_reserve(policy, tmp_pa
         return {**arm, "run": run, "step": end, "checkpoint": checkpoint, "seconds": 1700,
                 "calibration_seconds": 120, "reason": "extension_accepted"}, "matched holdout", 220
 
+    def recover(request, entry):
+        tails.append(request)
+        assert entry["target"] == 66000
+        assert request["end"] - request["step"] == 500
+        if rolling:
+            return None, policy.TAIL_ABSOLUTE_FAILURE, 150
+        if len(tails) == 1:
+            raise InterruptedError
+        return evidence(request, entry)
+
+    def rolling_request(_work, tail):
+        original = tail["request"]
+        start = original["end"]
+        run = f"{Path(original['checkpoint']).parents[1].name}_tail_{start}"
+        return {**original, "step": start, "minimum_end": start + 750, "end": start + 1000,
+                "checkpoint": str(tmp_path / run / "ckpt" / f"step_{start:08d}")}
+
+    def recover_rolling(request, entry):
+        rolls.append(request)
+        assert policy.read_receipt(work / policy.TAIL_RESULT)["reason"] == policy.TAIL_ABSOLUTE_FAILURE
+        if len(rolls) == 1:
+            raise InterruptedError
+        return evidence(request, entry)
+
+    if rolling:
+        monkeypatch.setattr(policy, "rolling_tail_request", rolling_request)
+
     def run():
         return policy.run_window(tmp_path, work, state, option, 295889472, 1100, 360000, reject,
-                                 identity=identity, recover=recover)
+                                 identity=identity, recover=recover, recover_rolling=recover_rolling if rolling else None)
 
     with pytest.raises(InterruptedError):
         run()
@@ -338,14 +360,16 @@ def test_matched_tail_reuses_the_cut_and_resumes_around_a_reserve(policy, tmp_pa
     assert policy.continuation_authorized(tmp_path, state, option, stop, 1101, 360000) is reserve_started
     chosen, result = run()
     assert evaluations == ([66000, 52800, 42240] if reserve_started else [66000, 52800])
-    assert tails[0] == tails[1]
-    assert chosen["step"] == state["step"] + 1750 and chosen["net"] == 693000
+    attempts = rolls if rolling else tails
+    assert attempts[0] == attempts[1]
+    assert chosen["step"] == state["step"] + (2500 if rolling else 1750) and chosen["net"] == 693000
     assert not any(row["passed"] for row in result["arms"])
-    assert result["comparison_qualified"] and result["qualification"] == "matched_tail_passed"
-    assert result["common_control_seconds"] == 1413
+    assert result["comparison_qualified"]
+    assert result["qualification"] == ("rolling_paired_passed" if rolling else "matched_tail_passed")
+    assert result["common_control_seconds"] == 1413 + (150 if rolling else 0)
     assert policy.registered_winner(work, state, result)[1] == chosen
     assert not policy.continuation_authorized(tmp_path, state, option, stop, 1101, 360000)
-    assert run() == (chosen, result) and len(tails) == 2
+    assert run() == (chosen, result) and len(attempts) == 2
     old_pair = work / f"{Path(tails[0]['checkpoint']).parents[1].name}_pair.json"
     original = policy.read_receipt(old_pair)
     original["window"][0]["ce_gap"] = .008
@@ -368,6 +392,21 @@ def test_matched_tail_excludes_bad_final_match_and_unstable_quality(policy):
     assert policy.matched_tail_end(window, end) is None
     window[0].update(top1_gap=0, ce_gap=.00751)
     assert policy.matched_tail_end(window, end) is None
+
+
+def test_rolling_recovery_ages_out_one_borderline_top1_sample(policy):
+    step = 1034500
+    observed = {1034000: {"loss": .635744, "top1": .8366}, 1034250: {"loss": .634763, "top1": .8361},
+                step: {"loss": .633030, "top1": .8347}}
+    assert policy.rolling_tail_bounds(observed, step, .69, .835) == (1035250, 1035500)
+    observed[step - 250]["top1"] = .8348
+    assert policy.rolling_tail_bounds(observed, step, .69, .835) is None
+    observed[step - 250]["top1"] = .8361
+    observed[step]["top1"] = .8344
+    assert policy.rolling_tail_bounds(observed, step, .69, .835) is None
+    observed[step]["top1"] = .8347
+    observed[step - 500]["loss"] = .701
+    assert policy.rolling_tail_bounds(observed, step, .69, .835) is None
 
 
 def test_fixed_tail_parent_binds_disabled_components_to_its_config(policy, tmp_path):

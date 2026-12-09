@@ -826,11 +826,14 @@ def verify_registered_acceptance(work, state, sustained, checkpoint, step, total
     if not passed or window != pair["window"]:
         raise ValueError("Acceptance differs from the matched holdout of the registered pruning winner")
     tail = sustained.get("tail")
-    if tail and tail["candidate"] == arm:
+    continuation = sustained.get("rolling", tail)
+    if continuation and continuation["candidate"] == arm:
         source = Path(tail["request"]["checkpoint"])
+        resumed = Path(continuation["request"]["checkpoint"])
         config = read(checkpoint.parents[1] / "config.json")
         original_pair = read(work / f"{source.parents[1].name}_pair.json")
-        if (config["init"]["ckpt"] != str(source) or not same_checkpoint_masks(source, checkpoint)
+        if (config["init"]["ckpt"] != str(resumed) or not same_checkpoint_masks(source, checkpoint)
+                or resumed != source and not same_checkpoint_masks(source, resumed)
                 or matched_window(holdout(source.parents[1]), control_reference(original_pair["controls"]),
                                   tail["request"]["step"]) != (False, original_pair["window"])):
             raise ValueError("Acceptance differs from the original mask or quality measurements of the registered tail")

@@ -2214,8 +2214,7 @@ def qualify(root, work, state, settings, compute, arm, time_left, *, existing_on
     if settings.get("match_full_weight_averaging") and arm.get("recovery_weight_average_every") is not None:
         return qualify_full_weight_averaging(root, work, state, settings, compute, arm, time_left, existing_only=existing_only)
     path = work / f"{arm['run']}_pair.json"
-    schedule, suffix = control_schedule(settings, state["step"])
-    cap = settings.get("bounded_grad_clip")
+    schedule, _ = control_schedule(settings, state["step"])
     cached = read(path) if path.is_file() else {}
     if cached:
         if (cached["source"], cached["checkpoint"]) != (state["checkpoint"], arm["checkpoint"]):
@@ -2224,52 +2223,18 @@ def qualify(root, work, state, settings, compute, arm, time_left, *, existing_on
             raise ValueError("Saved comparison has a different learning-rate schedule")
         if cached.get("first_control_per_step") or len(cached.get("controls", [])) <= 1:
             return cached["passed"]
-    controls = work / f"bounded_controls{suffix}.json"
-    segments = cached["controls"] if cached else (read(controls) if controls.is_file() else [])
-    source, start = Path(state["checkpoint"]), state["step"]
-    for segment in segments:
-        if segment["source"] != str(source):
-            raise ValueError("Broken shared-control checkpoint chain")
-        if segment.get("control_schedule") != schedule.get("control_schedule"):
-            raise ValueError("Shared control has a different learning-rate schedule")
-        if existing_only and segment.get("mask_positions_verified") is not True:
-            return False
-        source, start = Path(segment["checkpoint"]), segment["end"]
     end = arm["step"]
-    if existing_only and end > start:
+    try:
+        segments = ensure_shared_control(root, work, state, settings, compute, end, time_left,
+                                         existing_only=existing_only, segments=cached.get("controls"))
+    except RuntimeError as exc:
+        if "safety stop recorded" not in str(exc):
+            raise
+        record(path, {"source": state["checkpoint"], "checkpoint": arm["checkpoint"],
+                      "passed": False, "reason": "control_safety_stop", **schedule})
         return False
-    if end > start:
-        lr, switch = profile_lr(settings, state["step"])
-        try:
-            name = f"fast_c{state['cycle']+1:03d}_bounded_control{suffix}_{start}_{end}"
-            config = root / name / "config.json"
-            skip_collection = not config.is_file() or read(config).get("collector", {}).get("enabled") is False
-            options = {"step_lr": switch, "timeout": time_left, "eval_relative": True,
-                       "skip_fixed_mask_collection": skip_collection,
-                       **recovery_smoothing_switch(settings, state["step"]),
-                       **recovery_resolution_switch(settings, state["step"])}
-            if cap is not None:
-                options["grad_clip"] = cap
-            if "bounded_drop_rate" in settings:
-                options["model_drop_rate"] = settings["bounded_drop_rate"]
-            if "bounded_label_smoothing" in settings:
-                options["label_smoothing"] = settings["bounded_label_smoothing"]
-            if "bounded_train_img_size" in settings:
-                options["train_img_size"] = settings["bounded_train_img_size"]
-            checkpoint = train(name, root, source, None,
-                               start, end-start, lr=lr, before_launch=lambda: check_launch(root, compute, 0),
-                               training_options=options)
-        except RuntimeError as exc:
-            if "safety stop recorded" not in str(exc):
-                raise
-            record(path, {"source": state["checkpoint"], "checkpoint": arm["checkpoint"],
-                          "passed": False, "reason": "control_safety_stop", **schedule})
-            return False
-        if not same_checkpoint_masks(Path(state["checkpoint"]), checkpoint):
-            raise ValueError("Shared control changed pruning-mask positions")
-        segments.append({"source": str(source), "checkpoint": str(checkpoint), "end": end,
-                         "mask_positions_verified": True, "compression": compression(checkpoint.parents[1], end), **schedule})
-        record(controls, segments)
+    if segments is None:
+        return False
     passed, window = matched_window(holdout(Path(arm["checkpoint"]).parents[1]), control_reference(segments), end)
     result = {"source": state["checkpoint"], "checkpoint": arm["checkpoint"], "controls": segments,
               "first_control_per_step": True, "window": window, "passed": passed, **schedule}
@@ -2277,6 +2242,45 @@ def qualify(root, work, state, settings, compute, arm, time_left, *, existing_on
         result["previous_comparison"] = {"window": cached["window"], "passed": cached["passed"]}
     record(path, result)
     return passed
+
+
+def ensure_shared_control(root, work, state, settings, compute, end, time_left, *, existing_only=False, segments=None):
+    schedule, suffix = control_schedule(settings, state["step"])
+    controls = work / f"bounded_controls{suffix}.json"
+    if segments is None:
+        segments = read(controls) if controls.is_file() else []
+    source, start = Path(state["checkpoint"]), state["step"]
+    for segment in segments:
+        if segment["source"] != str(source):
+            raise ValueError("Broken shared-control checkpoint chain")
+        if segment.get("control_schedule") != schedule.get("control_schedule"):
+            raise ValueError("Shared control has a different learning-rate schedule")
+        if existing_only and segment.get("mask_positions_verified") is not True:
+            return None
+        source, start = Path(segment["checkpoint"]), segment["end"]
+    if existing_only and end > start:
+        return None
+    if end > start:
+        lr, switch = profile_lr(settings, state["step"])
+        name = f"fast_c{state['cycle']+1:03d}_bounded_control{suffix}_{start}_{end}"
+        config = root / name / "config.json"
+        skip_collection = not config.is_file() or read(config).get("collector", {}).get("enabled") is False
+        options = {"step_lr": switch, "timeout": time_left, "eval_relative": True,
+                   "skip_fixed_mask_collection": skip_collection,
+                   **recovery_smoothing_switch(settings, state["step"]),
+                   **recovery_resolution_switch(settings, state["step"])}
+        for key, option in (("bounded_grad_clip", "grad_clip"), ("bounded_drop_rate", "model_drop_rate"),
+                            ("bounded_label_smoothing", "label_smoothing"), ("bounded_train_img_size", "train_img_size")):
+            if key in settings and settings[key] is not None:
+                options[option] = settings[key]
+        checkpoint = train(name, root, source, None, start, end - start, lr=lr,
+                           before_launch=lambda: check_launch(root, compute, 0), training_options=options)
+        if not same_checkpoint_masks(Path(state["checkpoint"]), checkpoint):
+            raise ValueError("Shared control changed pruning-mask positions")
+        segments.append({"source": str(source), "checkpoint": str(checkpoint), "end": end,
+                         "mask_positions_verified": True, "compression": compression(checkpoint.parents[1], end), **schedule})
+        record(controls, segments)
+    return segments
 
 
 def observed_feature_recovery(run, stage, blocks, steps, *, backbone_blocks=None):
@@ -2794,7 +2798,7 @@ def split_extension_plan(root, work, state, deadline, reason, *, now=None):
             "net": net, "initial_seconds": duration, "deadline": deadline, **schedule}
 
 
-def continue_saved_split(root, state, recipe, compute, trial, end, minimum_net, time_left):
+def continue_saved_split(root, state, recipe, compute, trial, end, minimum_net, time_left, *, paired_holdout=None):
     source, start = Path(trial["checkpoint"]), trial["step"]
     lr, step_lr = profile_lr(recipe, state["step"])
     if "fixed_tail_lr" in recipe:
@@ -2804,7 +2808,7 @@ def continue_saved_split(root, state, recipe, compute, trial, end, minimum_net, 
     updates = end - state["step"]
     minimum_end = trial.get("minimum_end", end)
     gate = RecoveryGate(minimum_end - state["step"], recipe["max_loss"], recipe["min_top1"], 1000,
-                        trend_offset=updates - 1000, stop_infeasible=minimum_end < end)
+                        trend_offset=updates - 1000, stop_infeasible=minimum_end < end, paired_holdout=paired_holdout)
     options = {"gate": gate, "step_lr": step_lr, "recovery_prefix": prefix, "timeout": time_left,
                **recovery_smoothing_switch(recipe, state["step"]), **recovery_resolution_switch(recipe, state["step"])}
     for key, option in (("bounded_grad_clip", "grad_clip"), ("bounded_drop_rate", "model_drop_rate"),
@@ -2837,24 +2841,36 @@ def continue_saved_split(root, state, recipe, compute, trial, end, minimum_net, 
             "reason": "extension_accepted", "recovery": recovery}
 
 
-def recover_registered_tail(root, work, state, settings, compute, method, request):
+def recover_registered_tail(root, work, state, settings, compute, method, request, *, previous=None):
     """Spend one bounded fixed-mask continuation on an observed near match."""
     from pruning_sustained import recipe_digest
 
     label = request["label"]
     trial = read(work / f"bounded_{label}_{method}" / "arm.json")
     pair = read(work / f"{trial['run']}_pair.json")
+    original = Path(trial["checkpoint"])
     source, start, end = Path(request["checkpoint"]), request["step"], request["end"]
     schedule, _ = control_schedule(settings, state["step"])
     net = request["minimum_net"]
     if (complete_checkpoint(source.parents[1], start).resolve() != source
-            or not acceptable(source.parents[1], start, settings["max_loss"], settings["min_top1"])
+            or not acceptable(original.parents[1], trial["step"], settings["max_loss"], settings["min_top1"])
             or verified_control_end(pair["controls"], state, schedule) is None
-            or matched_window(holdout(source.parents[1]), control_reference(pair["controls"]), start)
+            or matched_window(holdout(original.parents[1]), control_reference(pair["controls"]), trial["step"])
                 != (False, pair["window"])):
         raise ValueError("The registered pruning tail lacks a verified saved endpoint and control")
+    rolling = previous is not None
+    if rolling and (not same_checkpoint_masks(original, source)
+                    or state["live_weights"] - round(settings["prunable_weights"] / compression(source.parents[1], start)) < net):
+        raise ValueError("The registered rolling tail lost its original cut mask or minimum dose")
     calibration = read(work / f"{label}_cost.json")["calibration_seconds"]
-    clock = work / "sustained_tail_clock.json"
+    clock = work / ("sustained_rolling_clock.json" if rolling else "sustained_tail_clock.json")
+    precontrol = work / "sustained_rolling_precontrol_result.json"
+    ready = read(precontrol) if rolling and precontrol.is_file() else None
+    if ready and (ready["source"], ready["start"], ready["end"], ready["deadline"]) != (
+            state["checkpoint"], start, end, compute.deadline):
+        raise ValueError("The precomputed control belongs to a different rolling recovery")
+    precontrol_seconds = ready["seconds"] if ready else 0.
+    limit = 1800 if rolling else SPLIT_EXTENSION_SECONDS
     if not clock.is_file():
         record(clock, {"request": recipe_digest(request), "start": meter_stamp(compute, compute.checkpoint())})
     timing = read(clock)
@@ -2865,48 +2881,69 @@ def recover_registered_tail(root, work, state, settings, compute, method, reques
         remaining = compute.checkpoint()
         if remaining <= CHECKPOINT_GRACE_SECONDS + 25:
             raise DeadlineReached("The final checkpoint window has arrived")
-        room = min(SPLIT_EXTENSION_SECONDS - charged_since(compute, timing["start"], remaining),
+        room = min(limit - precontrol_seconds - charged_since(compute, timing["start"], remaining),
                    remaining - CHECKPOINT_GRACE_SECONDS)
         if room <= 20:
             raise TrialTimeLimit("The registered pruning tail used its time allowance")
         return room
 
-    activity = ACTIVE_ARM.set((work / "sustained_activity.json", state["checkpoint"], f"{label}_tail"))
+    def failed(error):
+        return None, str(error), precontrol_seconds + charged_since(compute, timing["start"], compute.checkpoint())
+
+    phase = "rolling" if rolling else "tail"
+    activity = ACTIVE_ARM.set((work / "sustained_activity.json", state["checkpoint"], f"{label}_{phase}"))
     try:
+        extra = {}
+        if rolling:
+            controls = ensure_shared_control(root, work, state, settings, compute, end, time_left)
+            covered = verified_control_end(controls, state, schedule)
+            if (covered is None or covered < end or controls[:len(pair["controls"])] != pair["controls"]
+                    or ready and controls[:len(ready["controls"])] != ready["controls"]):
+                raise ValueError("The registered rolling recovery lost its matched reference")
+            reference = control_reference(controls)
+            first = request["minimum_end"] - 2 * RECOVERY_INTERVAL
+            extra["paired_holdout"] = [{"step": step, "loss": reference[step]["loss"], "top1": reference[step]["top1"]}
+                                       for step in range(first, end + 1, RECOVERY_INTERVAL)]
+            trial = {**trial, "checkpoint": str(source), "run": source.parents[1].name, "step": start,
+                     "minimum_end": request["minimum_end"]}
+        if "candidate_start" not in timing:
+            timing["candidate_start"] = meter_stamp(compute, compute.checkpoint()) if rolling else timing["start"]
+            record(clock, timing)
         # A resumed, already committed candidate is returned without running updates again.
         arm = continue_saved_split(root, state, {**settings, "skip_fixed_mask_collection": True},
-                                   compute, trial, end, net, time_left)
+                                   compute, trial, end, net, time_left, **extra)
         if "candidate" not in timing:
             timing["candidate"] = meter_stamp(compute, compute.checkpoint())
             record(clock, timing)
-        if not qualify(root, work, state, settings, compute, arm, time_left):
+        if not qualify(root, work, state, settings, compute, arm, time_left, existing_only=rolling):
             raise QualityStop("The registered pruning tail missed its matched holdout")
         remaining = compute.checkpoint()
-        if charged_since(compute, timing["start"], remaining) > SPLIT_EXTENSION_SECONDS:
+        total = precontrol_seconds + charged_since(compute, timing["start"], remaining)
+        if total > limit:
             raise TrialTimeLimit("The registered pruning tail exceeded its time allowance")
     except (TrialTimeLimit, QualityStop) as error:
-        return None, str(error), charged_since(compute, timing["start"], compute.checkpoint())
+        return failed(error)
     except (subprocess.CalledProcessError, WorkerStalled) as error:
         code = "stalled" if isinstance(error, WorkerStalled) else error.returncode
         if code not in (-15, 143):
             timing["worker_failures"] = [*timing.get("worker_failures", []), code]
             record(clock, timing)
             if len(timing["worker_failures"]) >= 3:
-                return None, f"The registered pruning tail had repeated worker failures: {code}", charged_since(
-                    compute, timing["start"], compute.checkpoint())
+                return failed(f"The registered pruning tail had repeated worker failures: {code}")
         raise
     except RuntimeError as error:
         if "safety stop recorded" not in str(error):
             raise
-        return None, str(error), charged_since(compute, timing["start"], compute.checkpoint())
+        return failed(error)
     finally:
         ACTIVE_ARM.reset(activity)
 
-    seconds = trial["seconds"] + timing["candidate"]["occupied_seconds"] - timing["start"]["occupied_seconds"]
+    training = timing["candidate"]["occupied_seconds"] - timing["candidate_start"]["occupied_seconds"]
+    seconds = trial["seconds"] + training
     candidate = {**arm, "seconds": seconds, "calibration_seconds": calibration, "rate": arm["net"] * 3600 / seconds,
                  "gradient_cap": settings.get("bounded_grad_clip"), "loaded_calibration": False,
                  "budget_carry": trial["bounded_cut"].get("budget_carry", False)}
-    return candidate, "matched holdout", charged_since(compute, timing["candidate"], remaining)
+    return candidate, "matched holdout", max(0., total - training)
 
 
 def extend_post_stop_split(root, work, state, settings, compute, cycle_clock, request, plan):
@@ -10083,6 +10120,7 @@ def run_cycle(root, work, state, settings, compute):
     if sustained:
         from pruning_sustained import (
             REGISTRATION_VERSION,
+            TAIL_RESULT,
             checkpoint_digest,
             recipe_digest,
             run_window,
@@ -10180,6 +10218,10 @@ def run_cycle(root, work, state, settings, compute):
         def registered_tail(request, _entry):
             return recover_registered_tail(root, work, state, settings, compute, methods[0], request)
 
+        def registered_rolling(request, _entry):
+            return recover_registered_tail(root, work, state, settings, compute, methods[0], request,
+                                           previous=read(work / TAIL_RESULT))
+
         identity = None
         if registered:
             parent = checkpoint_digest(state["checkpoint"])
@@ -10191,7 +10233,8 @@ def run_cycle(root, work, state, settings, compute):
                         "control": control_schedule(settings, state["step"])[0]}
         chosen, sustained_result = run_window(root, work, state, sustained, settings["prunable_weights"],
                                              time.time(), compute.deadline, registered_arm if registered else measured_arm,
-                                             identity=identity, recover=registered_tail if registered else None)
+                                             identity=identity, recover=registered_tail if registered else None,
+                                             recover_rolling=registered_rolling if registered else None)
         if compute.remaining_seconds <= 0:
             raise ComputeStop("The calendar deadline arrived before publication")
         dose = {**previous["dose"], "target": chosen["target"]}
