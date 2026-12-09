@@ -1,6 +1,8 @@
 """Observe one metered worker and its actual training or checkpoint progress."""
 
+import errno
 import json
+import os
 import time
 from collections.abc import Callable
 from contextvars import ContextVar
@@ -35,7 +37,8 @@ class WorkerProgress:
         self.path = path
         self.on_metric = on_metric
         self.result = {"parent": parent, "arm": label, "pid": pid, "started_at": time.time(),
-                       "pid_start": process_stamp(pid)}
+                       "pid_start": process_stamp(pid), "state": "running",
+                       "next_action": "wait for a new metric or checkpoint"}
         self.start = self.last = time.monotonic()
         self.intervals = []
         self.signature = ()
@@ -48,8 +51,7 @@ class WorkerProgress:
             if "--output" in args:
                 self.output = Path(args[args.index("--output") + 1])
             self.result["phase"] = "calibration"
-        self.signature = self.files()
-        self.record_metric(state="running", next_action="wait for a new metric or checkpoint")
+        self.record_metric()
 
     def files(self):
         if self.run is not None:
@@ -69,45 +71,60 @@ class WorkerProgress:
         return tuple(sorted(values))
 
     def last_metric(self):
-        if self.metrics is not None and self.metrics.is_file():
-            with self.metrics.open("rb") as f:
-                f.seek(max(0, self.metrics.stat().st_size - 65536))
-                rows = f.read().splitlines(keepends=True)
-            for line in reversed(rows):
-                if line.endswith(b"\n"):
-                    try:
-                        row = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    return {k: row[k] for k in ("kind", "step", "t", "loss", "top1") if k in row}
+        if self.metrics is None:
+            return None
+        try:
+            with self.metrics.open("rb") as stream:
+                stream.seek(max(0, os.fstat(stream.fileno()).st_size - 65536))
+                rows = stream.read().splitlines(keepends=True)
+        except FileNotFoundError:
+            return None
+        for line in reversed(rows):
+            if line.endswith(b"\n"):
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                return {k: row[k] for k in ("kind", "step", "t", "loss", "top1") if k in row}
         return None
 
     def save(self, **values):
-        self.result.update(values)
+        result = {**self.result, **values}
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.result, indent=2))
+        tmp.write_text(json.dumps(result, indent=2))
         tmp.replace(self.path)
+        self.result = result
 
-    def record_metric(self, **values):
+    def record_metric(self, *, changed_only=False, **values):
         previous = self.result.get("last_metric")
-        metric = self.last_metric()
-        self.save(last_metric=metric, **values)
-        if self.on_metric is not None and metric is not None and metric != previous:
+        try:
+            signature = self.files()
+            if changed_only and signature == self.signature:
+                return False
+            metric = self.last_metric() or previous
+            self.save(last_metric=metric, **values)
+        except OSError as error:
+            if error.errno != errno.ENODATA:
+                raise
+            # DrvFS can briefly return ENODATA while a live file is changing.
+            # Retry at the next observation without moving the progress clock.
+            return False
+        self.signature = signature
+        if self.on_metric is not None and self.result["state"] == "running" and metric is not None and metric != previous:
             self.on_metric(metric)
+        return True
 
     def check(self):
         now = time.monotonic()
-        signature = self.files()
-        if signature != self.signature:
-            self.signature = signature
+        if self.record_metric(changed_only=True, last_progress_at=time.time()):
             self.intervals.append(now - self.last)
             self.last = now
-            self.record_metric(last_progress_at=time.time())
         limit = max(900., 2 * median(self.intervals[-10:])) if self.intervals else 1800.
         if now - self.last > limit:
-            self.save(state="stalled", idle_seconds=now-self.last, next_action="stop child and resume from its checkpoint")
+            self.record_metric(state="stalled", idle_seconds=now-self.last,
+                               next_action="stop child and resume from its checkpoint")
             raise WorkerStalled(f"{self.result['phase']} worker {self.result['pid']} stalled for {now-self.last:.0f}s")
 
     def finished(self, returncode):
-        self.save(state="finished", returncode=returncode, last_metric=self.last_metric(),
-                  finished_at=time.time(), next_action="read the completed branch receipt")
+        self.record_metric(state="finished", returncode=returncode, finished_at=time.time(),
+                           next_action="read the completed branch receipt")

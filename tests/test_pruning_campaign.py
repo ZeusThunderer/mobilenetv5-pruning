@@ -462,6 +462,40 @@ def test_training_timeout_or_service_stop_leaves_loader_workers_alive(monkeypatc
     assert calls == [("wait", 300 - grace), ("terminate trainer", 123), ("wait", grace)]
 
 
+def test_observation_error_stops_trainer_before_leaving_the_process_context(monkeypatch, runner, tmp_path):
+    calls = []
+
+    class Process:
+        pid = 123
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            calls.append("exited")
+
+        def terminate(self):
+            calls.append("terminated")
+
+        def wait(self, timeout):
+            calls.append(timeout)
+            return 0
+
+    def unreadable(*args, **kwargs):
+        raise OSError(errno.EIO, "Unreadable activity log")
+
+    monkeypatch.setattr(runner.subprocess, "Popen", lambda *args, **kwargs: Process())
+    monkeypatch.setattr(runner, "WorkerProgress", unreadable)
+    context = runner.ACTIVE_ARM.set(SimpleNamespace(path=tmp_path / "activity.json", parent="parent",
+                                                    label="control", on_metric=None))
+    try:
+        with pytest.raises(OSError, match="Unreadable activity log"):
+            runner.run_script("scripts/train.py", timeout=300)
+    finally:
+        runner.ACTIVE_ARM.reset(context)
+    assert calls == ["terminated", runner.CHECKPOINT_GRACE_SECONDS, "exited"]
+
+
 def test_proven_net_shortfall_is_a_terminal_quality_decision(tmp_path, monkeypatch, runner):
     import os
     import subprocess

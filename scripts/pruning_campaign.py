@@ -147,13 +147,13 @@ def run_script(path: str, *args: object, timeout: float | None = None) -> None:
             subprocess.run(command, check=True)
         else:
             with subprocess.Popen(command, start_new_session=True) as process:
-                activity = ACTIVE_ARM.get()
-                progress = (WorkerProgress(activity.path, activity.parent, activity.label, path, arguments, process.pid,
-                                           on_metric=activity.on_metric) if activity is not None else None)
                 try:
                     grace = CHECKPOINT_GRACE_SECONDS if calendar_limited or training else 20
                     if timeout is not None:
                         grace = min(timeout, grace)
+                    activity = ACTIVE_ARM.get()
+                    progress = (WorkerProgress(activity.path, activity.parent, activity.label, path, arguments, process.pid,
+                                               on_metric=activity.on_metric) if activity is not None else None)
                     check_alarm = PACE_INTERRUPT.get() if training else None
                     if (check_alarm or progress) and timeout is not None:
                         def check():
@@ -172,7 +172,7 @@ def run_script(path: str, *args: object, timeout: float | None = None) -> None:
                 except ServiceStop:
                     stop_worker(process, CHECKPOINT_GRACE_SECONDS if training else 20., training=training)
                     raise
-                except WorkerStalled:
+                except (WorkerStalled, OSError):
                     stop_worker(process, grace, training=training)
                     raise
                 if progress is not None:

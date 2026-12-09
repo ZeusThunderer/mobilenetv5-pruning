@@ -1,3 +1,4 @@
+import errno
 import importlib
 from pathlib import Path
 from types import SimpleNamespace
@@ -52,6 +53,50 @@ def test_control_metric_callback_receives_the_saved_step_and_only_new_complete_r
     watched.check()
     watched.check()
     assert steps == [2000, 2050]
+
+
+@pytest.mark.parametrize("operation", ["stat", "read", "publish"])
+def test_incomplete_windows_sample_is_retried_without_advancing_the_watchdog(tmp_path, monkeypatch, operation):
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    progress = importlib.import_module("pruning_progress")
+    clock = [0.]
+    monkeypatch.setattr(progress, "time", SimpleNamespace(monotonic=lambda: clock[0], time=lambda: clock[0] + 100))
+    monkeypatch.chdir(tmp_path)
+    run = Path("runs/test_control")
+    run.mkdir(parents=True)
+    metrics = run / "metrics.jsonl"
+    status = tmp_path / "activity.json"
+    metrics.write_text('{"kind":"train","step":2000}\n')
+    seen = []
+    watched = progress.WorkerProgress(status, "parent", "control", "scripts/train.py",
+                                     ["run=test_control"], 42, on_metric=lambda row: seen.append(row["step"]))
+    previous = status.read_bytes()
+    with metrics.open("a") as stream:
+        stream.write('{"kind":"train","step":2050}\n')
+    name, path = {"stat": ("stat", metrics), "read": ("open", metrics),
+                  "publish": ("replace", status.with_suffix(".tmp"))}[operation]
+    original = getattr(Path, name)
+
+    def incomplete(candidate, *args, **kwargs):
+        if candidate == path:
+            raise OSError(errno.ENODATA, "No data available", candidate)
+        return original(candidate, *args, **kwargs)
+
+    clock[0] = 60.
+    with monkeypatch.context() as changes:
+        changes.setattr(Path, name, incomplete)
+        watched.check()
+    assert watched.last == 0. and seen == [2000] and status.read_bytes() == previous
+    clock[0] = 120.
+    watched.check()
+    assert watched.last == 120. and seen == [2000, 2050]
+    clock[0] = 1021.
+    with monkeypatch.context() as changes:
+        changes.setattr(Path, name, incomplete)
+        with pytest.raises(progress.WorkerStalled, match="worker 42"):
+            watched.check()
+    assert seen == [2000, 2050]
 
 
 def test_control_metric_reaches_the_registered_worker_callback(tmp_path, monkeypatch):

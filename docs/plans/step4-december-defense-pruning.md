@@ -567,6 +567,14 @@ and updating `latest`. The regression verifies that a failed flush leaves the
 previous checkpoint usable and the same step can be saved on retry. Measure
 the change on a full live checkpoint before attributing any campaign savings.
 
+The unattended worker observer now retries a transient Windows mount read or
+activity-file rename returning `ENODATA` on its next sample. Injected failures
+in the metadata read, metric read and rename retained the previous metric and
+did not advance the stall clock. The observer recognized the next valid sample
+once and still timed out when progress stopped. A hard filesystem error during
+observer startup now signals the trainer and gives it the existing checkpoint
+grace period before leaving the subprocess context.
+
 The C392 preview now distinguishes its sample date from the December 18
 deadline. The required-rate plot uses 15:00 Moscow on December 18, and every
 measured four-cycle point spans four consecutive acceptances. The plot keeps
