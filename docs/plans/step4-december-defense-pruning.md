@@ -345,6 +345,12 @@ step 1,045,000 before promoting it. Including the rejected first arm, C390
 took 96.1 calendar minutes and removed 346,079 weights per hour. The 20×
 target needed 480,802 per hour at acceptance.
 
+The paired control, reserve calibration and passing reserve accounted for
+1,946, 130 and 1,667 charged seconds respectively. Together they consumed
+3,744 seconds. At the C390 target rate, a 554,400-weight cycle can spend
+4,151 calendar seconds. With the observed timings, a successful first
+attempt would leave 407 seconds for other cycle costs.
+
 The paired reserve acceptance kept the clipping trial dormant. C391 opened
 the 4,000-update paired control from C390 and logged training through step
 1,045,150. The new pilot window starts at C390 for the 52,800-weight dose.
@@ -379,6 +385,10 @@ fixture exercised the optional official validation text. The publisher builds di
 sections from complete stage receipts, puts the verified ZIP on the desktop before contacting
 GitHub for publication, and verifies anonymous document downloads on retry as well as first
 publication. The official evaluation waits for the cutoff.
+
+The installed cutoff service and timer matched the tracked definitions on December 9.
+The user's systemd environment reached the public repository with `git push --dry-run`
+and reported that `main` was current. The timer was active and persistent for 15:00 Moscow.
 
 A CPU preflight on December 9 loaded the accepted C388 weights through the
 final evaluator's model and confirmed the exact ratio of 2.4749136080969945×
