@@ -22,7 +22,7 @@ At **18:15 on December 8**, the freeze was 236.75 hours away. The 20× target al
 
 ## 1. Repair the controller before live promotion
 
-- [ ] **Reproduce and split the outcomes.** Add a compact C385–C387 regression using the recorded values above to `tests/test_sustained_pruning.py`, including the normal `pruning_bounded.run_cycle` entry point. In `pruning_sustained` and the bounded evaluator, distinguish a completed quality rejection, a passed registered arm, a passed reserve, a resumable interruption, invalid inputs and the absolute cutoff. A completed rejection consumes the attempt and its time. A passed reserve may advance the accepted checkpoint, then becomes the incumbent in a newly registered comparison. It cannot certify the failed comparison. A true interruption resumes its exact durable arm. Invalid input surfaces its cause. Exhausting all quality-qualified options preserves the rollback and ends that experiment. [Bounded evaluator](../../scripts/pruning_bounded.py) · [Existing test coverage](../../tests/test_sustained_pruning.py)
+- [x] **Reproduce and split the outcomes.** Add a compact C385–C387 regression using the recorded values above to `tests/test_sustained_pruning.py`, including the normal `pruning_bounded.run_cycle` entry point. In `pruning_sustained` and the bounded evaluator, distinguish a completed quality rejection, a passed registered arm, a passed reserve, a resumable interruption, invalid inputs and the absolute cutoff. A completed rejection consumes the attempt and its time. A passed reserve may advance the accepted checkpoint, then becomes the incumbent in a newly registered comparison. It cannot certify the failed comparison. A true interruption resumes its exact durable arm. Invalid input surfaces its cause. Exhausting all quality-qualified options preserves the rollback and ends that experiment. [Bounded evaluator](../../scripts/pruning_bounded.py) · [Existing test coverage](../../tests/test_sustained_pruning.py)
 - [ ] **Give each experiment an identity.** The current comparison requires different integer targets and several paths use only the target. Register parent checkpoint digest, effective recipe, seed, split, precision and control schedule. Use the recipe identity for candidate directories, clocks, calibration and decisions. Two 66,000-weight arms with different restore amplitudes or update multipliers must produce distinct results. Reuse an identical fixed-mask control once on the same parent and schedule. Charge changed schedules and parents separately. Test the first-cut activation setting against the effective recipe and calibration receipt, including `activation_residual=true` for the C386 variant.
 - [ ] **Restart the existing campaign safely.** Support reading the original receipt format. Preserve the December 4 start and both accepted rows. Under the existing single-writer GPU lock, record a versioned continuation from C386 alongside the frozen C387 hold. Register the new comparison before running either arm. Use the current atomic JSON replacement and checkpoint publication paths. Recover a completed arm or acceptance after a crash between file writes. Checkpoint, mask and measured net must advance together exactly once. Preserve C386 as a rollback and pin each trial parent until its results are committed.
 - [ ] **Test the whole failure path.** Inject interruption before and after the cut, after calibration, after a matched control, between candidate acceptance and root cursor publication, and across the freeze. Restart twice at each boundary. Also exercise two workers racing for the lock, unavailable disk/GPU, a corrupt or wrong-parent receipt, both arms rejected, a real cutoff and the historical C315–C327 case that achieved only 589/hour. Check for duplicate cuts, duplicate charges, false promotion and unexplained idle time. Resource shortages retain the existing retry path. A deliberate quality hold keeps its reason and last usable checkpoint. Verify this through the unattended launcher and its exit codes. [Launcher](../../scripts/pruning_week_unattended.sh) · [Service](../../scripts/systemd/efficient-nn-week-unattended.service)
@@ -77,3 +77,29 @@ Use the accepted parent plus snapshots from one disposable 15-cut reference bran
 - **Nittala et al., 2026, AC/DC on a Budget.** On ResNet-50/ImageNet the authors studied 95% sparsity using a 100-epoch schedule. Reintroduced parameters could receive large gradients, and zero initialization plus limited rewiring was competitive. This motivates measuring the initial displacement and including a zero-return control. Their theoretical FLOP results do not set a rate for this GPU campaign. [Primary paper and experiment](https://arxiv.org/html/2610.27758v1)
 - **LAGA, Neural Networks, 2026.** The authors used pruning-status-dependent learning-rate adjustments and temporal sensitivity smoothing on vision transformers. Test their local-rate principle as an isolated update multiplier. Its direction and size on MobileNetV5 are empirical questions. [Primary publication](https://doi.org/10.1016/j.neunet.2026.108799)
 - **RigL, ICML 2020, and SNOWS, ICLR 2025.** RigL studied gradient-driven regrowth on ImageNet, including MobileNets. SNOWS showed that errors in deeper nonlinear representations can guide repair of a fixed mask. Use layerwise diagnostics and the existing compensated edit as a comparison when signed predictions fail. Keep the project's signed criterion, label-only fine-tuning, augmentation and exclusions for RMSNorm, LayerScale and biases. [RigL](https://proceedings.mlr.press/v119/evci20a.html) · [SNOWS](https://arxiv.org/abs/2411.18376)
+
+## Execution record
+
+December 9, 04:32. The C386 rollback is pinned at `week_moving_production/december18_c386/rollback` on
+the Windows D drive. The CPU replay of the archived results now advances to a C387 comparison with no
+four-cycle pace result. The ordinary bounded entry point also prepared fixture arms at 66,000 and 52,800
+from the real C386 settings with activation-residual calibration enabled in both. The active campaign
+cursor is C386. The legacy hold is still stored in `cycle_387` pending the production registration.
+
+The gradient audit has saved the first two exact prefixes. Comparing the first eighth with the first
+quarter changed the signed direction above the floor on 21,207,224 of 119,020,861 eligible coordinates
+(17.82%). Comparing disjoint eighths changed 40,546,158 of 119,105,785 (34.04%). These preliminary
+comparisons use the same fixed C386 weights. The full-pass and actual victim-selection measurements
+remain pending. Files are in `/mnt/d/efficient-nn-runs/december_defense_20261209/gradient_c386`.
+
+The user service `efficient-nn-c386-gradient-audit.service` owns the 5070 Ti lock. The already queued
+`efficient-nn-c386-reference.service` requires the full-pass receipt before collecting the reference
+snapshots. `efficient-nn-c386-diagnostics.service` waits for the reference restart receipt before
+running the return, gradient and linearity analyses. Runtime inputs and commands are in the ignored
+`runs/december_defense_20261209/` directory. The diagnostic CSV outputs are under `results/` in the
+same December directory on the Windows D drive.
+
+The defense timer is installed for December 18 at 15:00 Moscow. A preview from the actual C386 receipt
+produced the four-page report, seven-slide PDF and PPTX, and a 14-member ZIP. A separate local template
+fixture exercised the optional official validation text and both diagnostic plots. The official
+evaluation waits for the cutoff.

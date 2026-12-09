@@ -23,6 +23,7 @@ def build(date, author):
               "live": f"{int(last.live):,}".replace(",", " "), "live_millions": ru(last.live / 1e6, 2)}
     fields["closing"] = ("В следующем прогоне сравниваю срез и контроль от одной модели. Смотрю на три замера "
                          "качества подряд и на число принятых весов за календарный час по нескольким циклам.")
+    fields.update(validation="", validation_slide="", diagnostic_report="", diagnostic_slides="")
     final_window = DATA / "defense_window.json"
     if final_window.exists():
         window = json.loads(final_window.read_bytes())
@@ -32,6 +33,39 @@ def build(date, author):
         fields["closing"] = (f"К концу прогона принял ещё {count} новых нулей за {ru(window['hours'], 1)} ч. "
                              f"Средний темп за это время — {ru(window['per_hour']/1e6, 3)} млн весов в час. "
                              f"В итоговую таблицу вошёл цикл {window['last_cycle']}.")
+        if official := window.get("official_validation"):
+            top1, top5 = ru(100 * official["top1"], 2), ru(100 * official["top5"], 2)
+            fields["validation"] = (f"Последнюю принятую модель отдельно проверил на официальных 50 000 "
+                                    f"изображений ImageNet. Top-1 составил **{top1}%**, top-5 — **{top5}%**.")
+            fields["validation_slide"] = f"ImageNet validation, 50 000 изображений · **{top1}% top-1**."
+    if (DATA / "gradient-signs.csv").is_file() and (DATA / "event-linearity.csv").is_file():
+        sign = pd.read_csv(DATA / "gradient-signs.csv")
+        sign = sign[(sign.decade == "all") & (sign.cohort == "opening_victims")].copy()
+        sign["reference"] = pd.to_numeric(sign.reference, errors="coerce")
+        sign["other"] = pd.to_numeric(sign.other, errors="coerce")
+        sign = sign.dropna(subset=["reference", "other"])
+        sign = sign[sign.reference == sign.reference.max()]
+        prefix = sign[sign.other == sign.other.min()]
+        n = f"{int(sign.reference.iloc[0]):,}".replace(",", " ")
+        sign_text = (f"На фиксированном C386 сравнил знак градиентного критерия после ⅛, ¼ и ½ прохода "
+                     f"с проходом по всем {n} обучающим изображениям.")
+        if resolved := prefix.resolved.sum():
+            rate = ru(100 * prefix.resolved_opposite.sum() / resolved, 2)
+            sign_text += (f" Среди весов первого среза и значений выше порога знак после ⅛ разошёлся "
+                          f"в **{rate}%** случаев.")
+        event_text = ("На трёх шагах сравнил прогноз с изменением CE при обнулении, компенсации и возврате весов. "
+                      "Шаг AdamW проверил отдельно, фиксируя обновление уже активных весов.")
+        rate = ""
+        if (DATA / "return-ablation.csv").is_file():
+            rate = "\n\n![](figures/return-ablation.png){width=84%}\n\nСравнил обычный возврат, меньший начальный вес и два делителя шага на одних и тех же 64 обновлениях."
+        fields["diagnostic_report"] = (f"\n\\newpage\n\n# Что проверил после C386\n\n{sign_text}\n\n"
+                                       f"![](figures/gradient-signs.png){{width=84%}}\n\n{event_text}\n\n"
+                                       f"![](figures/event-linearity.png){{width=84%}}{rate}")
+        fields["diagnostic_slides"] = (f"## Когда меняется знак\n\n![](figures/gradient-signs.png){{width=64%}}\n\n"
+                                      f"Сравнил доли прохода с градиентом по всем {n} обучающим изображениям.\n\n"
+                                      "## Что происходит сразу после возврата\n\n"
+                                      "![](figures/event-linearity.png){width=67%}\n\n"
+                                      "Сравнил фактическую CE и прогноз для возврата веса и первого шага AdamW.")
     with tempfile.TemporaryDirectory() as temporary:
         work = Path(temporary)
         for name in ("report", "slides"):

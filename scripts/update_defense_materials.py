@@ -3,6 +3,7 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -16,22 +17,28 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from fast_pruning import record
 from pruning_bounded import accepted_by
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT_URL = "https://github.com/ZeusThunderer/mobilenetv5-pruning"
 REMOTE = PROJECT_URL + ".git"
-DEADLINE = datetime.fromisoformat("2026-12-18T18:00:00+03:00").timestamp()
+DEADLINE = datetime.fromisoformat("2026-12-18T15:00:00+03:00").timestamp()
 RESULTS = ("data/trajectory.csv", "data/defense_window.json", "figures/accuracy.png", "figures/pace.png",
            "report.pdf", "slides.pdf", "slides.pptx")
+OFFICIAL = Path("bounded_pruning/official_validation.json")
+CHECKPOINT_RELEASE = PROJECT_URL + "/releases/tag/checkpoint-c386-step1031750"
+DESKTOP_NAME = "Закиров Тимур - Прунинг MobileNetV5 - 18 декабря.zip"
+DIAGNOSTIC_TABLES = ("gradient-signs.csv", "gradient-cut-overlap.csv", "event-linearity.csv",
+                     "return-moments.csv", "return-ablation.csv", "live-gradient-window.csv")
 
 
 def read(path):
     return json.loads(path.read_bytes())
 
 
-def run(*args, cwd=None):
-    return subprocess.check_output(args, cwd=cwd, text=True)
+def run(*args, cwd=None, env=None):
+    return subprocess.check_output(args, cwd=cwd, env=env, text=True)
 
 
 def measurement(campaign, cutoff):
@@ -48,6 +55,40 @@ def measurement(campaign, cutoff):
             "per_hour": w["net"] * 3600 / w["calendar_seconds"]}
 
 
+def check_official(result, cutoff):
+    if (result["split"] != "val" or result["precision"] != "bf16" or result["n"] != 50000
+            or result["step"] != cutoff["step"] or result["compression"] != cutoff["compression"]
+            or not 0 <= result["top1"] <= result["top5"] <= 1
+            or not math.isfinite(result["loss"]) or result["loss"] <= 0):
+        raise ValueError("Invalid official validation measurement")
+
+
+def evaluate_frozen(campaign, cutoff):
+    if cutoff["as_of"] != DEADLINE or time.time() < DEADLINE:
+        raise ValueError("The cutoff must pass before official ImageNet evaluation")
+    measurement(campaign, cutoff)
+    checkpoint = Path(cutoff["checkpoint"])
+    with (checkpoint / "model.pt").open("rb") as file:
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    path = campaign / OFFICIAL
+    identity = {"model_sha256": digest, "cutoff": cutoff["as_of"]}
+    if path.is_file():
+        result = read(path)
+        if any(result.get(key) != value for key, value in identity.items()):
+            raise ValueError("Official validation belongs to a different checkpoint")
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+            output = Path(temp) / "evaluation.json"
+            run(sys.executable, ROOT / "scripts/eval_ckpt.py", "--ckpt", checkpoint, "--split", "val", "--device",
+                "cuda:0", "--precision", "bf16", "--output", output)
+            result = {**read(output), **identity}
+            check_official(result, cutoff)
+            record(path, result)
+    check_official(result, cutoff)
+    return result
+
+
 def check_documents(folder, window):
     with (folder / "data/trajectory.csv").open() as stream:
         last = list(csv.DictReader(stream))[-1]
@@ -62,10 +103,12 @@ def check_documents(folder, window):
         body = " ".join(body.split())
         link_page = "1" if name == "report.pdf" else str(documents[name])
         first_page = " ".join(run("pdftotext", "-f", "1", "-l", "1", pdf, "-").split())
+        official = window.get("official_validation")
         if (documents[name] < 1
                 or author not in first_page or PROJECT_URL not in run("pdfinfo", "-f", link_page, "-l", link_page, "-url", pdf)
                 or any(word not in body for word in ("MobileNetV5", "К концу прогона", f"{100 * float(last['top1']):.2f}".replace(".", ","),
                                                      f"{float(last['compression']):.2f}".replace(".", ",")))
+                or official and f"{100 * official['top1']:.2f}".replace(".", ",") not in body
                 or "{{" in body):
             raise ValueError(f"Unexpected pages or missing final measurements in {name}")
     with zipfile.ZipFile(folder / "slides.pptx") as deck:
@@ -82,12 +125,50 @@ def check_documents(folder, window):
             raise ValueError("The editable deck lost its cover author or final repository link")
 
 
-def rebuild(campaign, cutoff, preview):
+def make_desktop_archive(folder, cutoff, desktop):
+    target = desktop / DESKTOP_NAME
+    files = ("report.pdf", "slides.pdf", "slides.pptx")
+    paths = [folder / name for name in files]
+    paths.extend(sorted(p for p in (folder / "figures").glob("*.png") if p.is_file()))
+    paths.extend(sorted(p for p in (folder / "data").glob("*.csv") if p.is_file()))
+    validation = folder / "data/defense_window.json"
+    if validation.is_file():
+        paths.append(validation)
+    compression = f"{cutoff['compression']:.2f}".replace(".", ",")
+    top1 = f"{100 * cutoff['holdout']['top1']:.2f}".replace(".", ",")
+    message = (
+        "Влад, добрый день!\n\n"
+        f"К защите закончил прогон. В итоговый отчёт вошёл цикл {cutoff['cycle']}. "
+        f"Сжатие по числу весов — {compression}×, top-1 на holdout — {top1}%.\n\n"
+    )
+    if validation.is_file() and (official := read(validation).get("official_validation")):
+        score = f"{100 * official['top1']:.2f}".replace(".", ",")
+        message += f"На официальной выборке ImageNet получилось {score}% top-1.\n\n"
+    message += (f"Отчёт, презентация и графики в архиве. Ссылка на репозиторий\n{PROJECT_URL}\n\n"
+                f"Чекпоинт C386, от которого продолжил работу\n{CHECKPOINT_RELEASE}\n\nЗакиров Тимур\n")
+    with tempfile.TemporaryDirectory(dir=desktop) as temp:
+        stage = Path(temp) / target.name
+        names = {path.relative_to(folder).as_posix() for path in paths}
+        with zipfile.ZipFile(stage, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("message.txt", message)
+            for path in paths:
+                archive.write(path, path.relative_to(folder))
+        with zipfile.ZipFile(stage) as archive:
+            if archive.testzip() is not None or set(archive.namelist()) != names | {"message.txt"}:
+                raise ValueError("Invalid Windows submission archive")
+        stage.replace(target)
+    return target
+
+
+def rebuild(campaign, cutoff, preview, *, diagnostics=None, desktop=None):
     window = measurement(campaign, cutoff)
     if preview is None:
         registration = read(campaign / "settings.json")["sustained_window"]
-        if time.time() < DEADLINE or cutoff["as_of"] != DEADLINE or registration["deadline"] != DEADLINE or registration["started_at"] != window["start"]:
+        if time.time() < DEADLINE or cutoff["as_of"] != DEADLINE or registration["started_at"] != window["start"]:
             raise ValueError("Publication requires the registered December 18 cutoff")
+        official = read(campaign / OFFICIAL)
+        check_official(official, cutoff)
+        window["official_validation"] = official
     with tempfile.TemporaryDirectory() as tmp:
         checkout, work = Path(tmp) / "public", Path(tmp) / "submission"
         public = checkout / "submission"
@@ -98,29 +179,47 @@ def rebuild(campaign, cutoff, preview):
         previous = public / "data/defense_window.json"
         if preview is None and previous.is_file() and read(previous) == window:
             check_documents(public, window)
+            if desktop is not None:
+                make_desktop_archive(public, cutoff, desktop)
             return run("git", "rev-parse", "HEAD", cwd=checkout).strip()
-        # Preserve the public student's manuscript; execute the reviewed local builder.
         shutil.copytree(public, work)
-        for name in ("build.py", "figures.py"):
+        sources = ("build.py", "figures.py", "report.md", "slides.md")
+        for name in sources:
             shutil.copyfile(ROOT / "submission" / name, work / name)
         run(sys.executable, ROOT / "submission/export_measurements.py", "--campaign", campaign, "--runs", ROOT / "runs",
             "--diagnostics", campaign.parent, "--through-cycle", str(window["last_cycle"]), "--out", work / "data")
         (work / "data/defense_window.json").write_text(json.dumps(window, indent=2) + "\n")
+        if diagnostics is not None:
+            for name in DIAGNOSTIC_TABLES:
+                if (diagnostics / name).is_file():
+                    shutil.copyfile(diagnostics / name, work / "data" / name)
         stamp = datetime.fromtimestamp(window["end"], ZoneInfo("Europe/Moscow"))
         if stamp.month != 12:
             raise ValueError("Expected the December reporting interval")
         author = re.search(r"(?m)^Author:\s*([^\n]+)", run("pdfinfo", public / "report.pdf"))[1].strip()
-        run(sys.executable, work / "build.py", "--date", f"{stamp.day} декабря {stamp.year} года", "--author", author)
+        tex = Path(tmp) / "tex"
+        tex.mkdir()
+        mpl = Path(tmp) / "matplotlib"
+        mpl.mkdir()
+        build_env = {**os.environ, "TEXMFCACHE": str(tex), "TEXMFVAR": str(tex), "MPLCONFIGDIR": str(mpl)}
+        run(sys.executable, work / "build.py", "--date", f"{stamp.day} декабря {stamp.year} года",
+            "--author", author, env=build_env)
         check_documents(work, window)
         if preview is not None:
             preview.mkdir(parents=True, exist_ok=True)
-        for name in RESULTS:
+        figures = sorted(p.relative_to(work).as_posix() for p in (work / "figures").glob("*.png"))
+        diagnostics_files = [f"data/{name}" for name in DIAGNOSTIC_TABLES if (work / "data" / name).is_file()]
+        outputs = list(dict.fromkeys((*RESULTS, *figures, *diagnostics_files)))
+        files = outputs if preview is not None else [*outputs, *sources]
+        for name in files:
             target = (preview if preview is not None else public) / name
             target.parent.mkdir(exist_ok=True, parents=True)
             shutil.copyfile(work / name, target)
         if preview is not None:
+            if desktop is not None:
+                make_desktop_archive(work, cutoff, desktop)
             return str(preview)
-        run("git", "add", "--", *(f"submission/{name}" for name in RESULTS), cwd=checkout)
+        run("git", "add", "--", *(f"submission/{name}" for name in files), cwd=checkout)
         run("git", "diff", "--cached", "--check", cwd=checkout)
         run("git", "-c", "user.name=ZeusThunderer", "-c", "user.email=71260558+ZeusThunderer@users.noreply.github.com",
             "commit", "-qm", "Update the defense materials with the accepted December 18 measurements", cwd=checkout)
@@ -129,10 +228,18 @@ def rebuild(campaign, cutoff, preview):
         run("git", "fetch", "--quiet", "origin", "main", cwd=checkout)
         if run("git", "rev-parse", "origin/main", cwd=checkout).strip() != revision:
             raise RuntimeError("The published revision changed during verification")
-        for name in RESULTS:
+        for name in files:
             data = subprocess.check_output(["git", "show", f"origin/main:submission/{name}"], cwd=checkout)
             if hashlib.sha256(data).digest() != hashlib.sha256((work / name).read_bytes()).digest():
                 raise RuntimeError(f"Published file differs from the verified build: {name}")
+            if name in ("report.pdf", "slides.pdf", "slides.pptx"):
+                url = f"https://raw.githubusercontent.com/ZeusThunderer/mobilenetv5-pruning/{revision}/submission/{name}"
+                public_bytes = subprocess.check_output(["curl", "-q", "--fail", "--silent", "--show-error",
+                                                        "--retry", "2", "--max-time", "90", url])
+                if public_bytes != data:
+                    raise RuntimeError(f"Anonymous download differs from the verified build: {name}")
+        if desktop is not None:
+            make_desktop_archive(work, cutoff, desktop)
         return revision
 
 
@@ -141,6 +248,14 @@ if __name__ == "__main__":
     parser.add_argument("--campaign", required=True, type=Path)
     parser.add_argument("--cutoff", required=True, type=Path)
     parser.add_argument("--preview", type=Path, help="Build and check locally, without publication")
+    parser.add_argument("--evaluate", action="store_true", help="Evaluate only the frozen official validation split")
+    parser.add_argument("--diagnostics", type=Path, help="Directory with the verified December diagnostic CSVs")
+    parser.add_argument("--desktop", type=Path, help="Write the verified submission ZIP in this directory")
     args = parser.parse_args()
-    os.environ["CUDA_VISIBLE_DEVICES"] = ""
-    print(rebuild(args.campaign, read(args.cutoff), args.preview))
+    if args.evaluate:
+        if args.preview is not None:
+            parser.error("--evaluate cannot run in preview")
+        print(evaluate_frozen(args.campaign, read(args.cutoff)))
+    else:
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        print(rebuild(args.campaign, read(args.cutoff), args.preview, diagnostics=args.diagnostics, desktop=args.desktop))

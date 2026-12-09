@@ -122,6 +122,82 @@ def recovery():
     save(fig, "single-cut")
 
 
+def december_results(points):
+    final = DATA / "defense_window.json"
+    if final.exists():
+        window = json.loads(final.read_bytes())
+        rows = points[(points.series == "accepted") & (points.cycle >= window["first_cycle"])].copy()
+        rows = rows.dropna(subset=["accepted_at"]).sort_values("accepted_at")
+        t = pd.to_datetime(rows.accepted_at, unit="s", utc=True).dt.tz_convert(MSK)
+        if len(rows) >= 2:
+            fig, ax = chart()
+            pace = (rows.live.shift(4) - rows.live) * 3600 / (rows.accepted_at - rows.accepted_at.shift(4))
+            needed = (rows.live - 14_794_473).clip(lower=0) * 3600 / (window["end"] - rows.accepted_at)
+            if pace.notna().any():
+                ax.plot(t, pace / 1e6, color=BLUE, lw=2, marker=".", label="Принятые удаления за 4 цикла")
+            ax.plot(t, needed.where(rows.accepted_at < window["end"]) / 1e6, color=ORANGE, lw=1.6,
+                    label="Требуемый темп для 20×")
+            ax.xaxis.set_major_formatter(mdates.DateFormatter("%d.%m", tz=MSK))
+            ax.set(title="Темп чистых удалений", ylabel="Млн весов за календарный час", xlabel="Дата, МСК")
+            ax.legend()
+            save(fig, "calendar-rate")
+
+    signs = DATA / "gradient-signs.csv"
+    if signs.exists():
+        data = pd.read_csv(signs)
+        data = data[data.decade == "all"].copy()
+        data["reference"] = pd.to_numeric(data.reference, errors="coerce")
+        data["images"] = pd.to_numeric(data.other, errors="coerce")
+        data = data.dropna(subset=["reference", "images"])
+        data = data[data.reference == data.reference.max()].copy()
+        grouped = data.groupby(["cohort", "images"])[["resolved", "resolved_opposite"]].sum()
+        fig, ax = chart()
+        for key, label, color in (("live", "Доступные веса", BLUE), ("opening_victims", "Выбранные для первого среза", ORANGE)):
+            if key in grouped.index:
+                row = grouped.loc[key].sort_index()
+                ax.plot(row.index / 1e3, 100 * row.resolved_opposite / row.resolved, "o-", color=color, label=label)
+        ax.set(title="Как стабилизируется знак w·g", xlabel="Тысяч обучающих изображений в оценке",
+               ylabel="Противоположный знак к полному проходу, %")
+        ax.legend()
+        save(fig, "gradient-signs")
+
+    linearity_path = DATA / "event-linearity.csv"
+    if linearity_path.exists():
+        frames = pd.read_csv(linearity_path)
+        frames = frames[(frames.panel == "holdout_panel") & (frames.alpha != 0)]
+        fig, axes = plt.subplots(2, 2, figsize=(9, 6), layout="constrained")
+        names = {"deletion": "Только обнуление", "compensated": "Срез с компенсацией",
+                 "return": "Возврат весов", "first_adam": "Первый шаг AdamW"}
+        for (event, name), ax in zip(names.items(), axes.flat, strict=True):
+            rows = frames[frames.event == event]
+            if not rows.empty:
+                limit = max(rows.predicted.abs().max(), rows.actual.abs().max(), 1e-8)
+                ax.plot([-limit, limit], [-limit, limit], "--", color=GREY, lw=1)
+                for step, group in rows.groupby("step"):
+                    ax.scatter(group.predicted, group.actual, s=22, label=f"{int(step):,}".replace(",", " "))
+                ax.legend(fontsize=8, loc="best")
+            ax.set_title(name)
+        fig.supxlabel("Прогноз изменения CE")
+        fig.supylabel("Измеренное изменение CE")
+        save(fig, "event-linearity")
+
+    ablation = DATA / "return-ablation.csv"
+    if ablation.exists():
+        rows = pd.read_csv(ablation)
+        rows = rows[rows.panel == "holdout_panel"]
+        fig, ax = chart()
+        for (fraction, divisor), samples in rows.groupby(["restore_fraction", "step_divisor"]):
+            label = f"{ru(fraction, 2)} прежнего веса, делитель {int(divisor)}"
+            ax.errorbar(samples.return_step, samples.delta_vs_baseline, yerr=1.96 * samples.paired_se,
+                        marker="o", lw=1.1, capsize=3, label=label)
+        ax.axhline(0, color=GREY, lw=1)
+        ax.xaxis.set_major_locator(MaxNLocator(integer=True, nbins=5))
+        ax.ticklabel_format(style="plain", axis="x", useOffset=False)
+        ax.set(title="Сравнение возвратов после 64 обновлений", ylabel="Разница CE с обычным возвратом", xlabel="Шаг возврата")
+        ax.legend(fontsize=9)
+        save(fig, "return-ablation")
+
+
 def main():
     OUT.mkdir(exist_ok=True)
     plt.rcParams.update({"font.family": "DejaVu Sans", "font.size": 11, "axes.titlesize": 15,
@@ -135,6 +211,7 @@ def main():
     pace(points)
     linearity()
     recovery()
+    december_results(points)
 
 
 if __name__ == "__main__":

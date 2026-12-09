@@ -6,9 +6,10 @@ StartLimitIntervalSec=0
 Type=oneshot
 WorkingDirectory=%h/efficient-nn
 Environment=CUDA_VISIBLE_DEVICES=
-ExecCondition=/bin/bash -c 'test "$(date +%%s)" -ge 1797606000'
+ExecCondition=/bin/bash -c 'test "$(date +%%s)" -ge 1797595200'
 ExecStart=/usr/bin/systemctl --user stop efficient-nn-week-unattended.service
-ExecStart=/bin/bash -c 'source scripts/env.sh && exec .venv/bin/python scripts/pruning_bounded.py --save-cutoff /mnt/d/efficient-nn-runs/week_moving_production'
-ExecStart=/bin/bash -c 'source scripts/env.sh && exec .venv/bin/python scripts/update_defense_materials.py --campaign /mnt/d/efficient-nn-runs/week_moving_production --cutoff /mnt/d/efficient-nn-runs/week_moving_production/bounded_pruning/deadline_report.json'
+ExecStart=/usr/bin/flock -w 120 -F runs/cadence189_inputs/gpu0.lock /bin/bash -c 'source scripts/env.sh && exec .venv/bin/python scripts/pruning_bounded.py --save-cutoff /mnt/d/efficient-nn-runs/week_moving_production --cutoff-at 1797595200'
+ExecStart=/usr/bin/flock -w 120 -F runs/cadence189_inputs/gpu0.lock /bin/bash -c 'source scripts/env.sh && export CUDA_VISIBLE_DEVICES=GPU-2517c6d1-5f5f-8406-5f85-b290e239c548 && exec .venv/bin/python scripts/update_defense_materials.py --campaign /mnt/d/efficient-nn-runs/week_moving_production --cutoff /mnt/d/efficient-nn-runs/week_moving_production/bounded_pruning/deadline_report.json --evaluate'
+ExecStart=/bin/bash -c 'source scripts/env.sh && exec .venv/bin/python scripts/update_defense_materials.py --campaign /mnt/d/efficient-nn-runs/week_moving_production --cutoff /mnt/d/efficient-nn-runs/week_moving_production/bounded_pruning/deadline_report.json --diagnostics /mnt/d/efficient-nn-runs/december_defense_20261209/results --desktop /mnt/c/Users/temik/Desktop'
 Restart=on-failure
 RestartSec=10min
