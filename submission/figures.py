@@ -53,6 +53,10 @@ def accuracy(points):
     ax.scatter(last.compression, last.top1 * 100, s=80, color=BLUE, edgecolor="white", zorder=5)
     note(ax, dense.compression, dense.top1 * 100, f"Плотная · {ru(dense.top1*100, 2)}%", (4, 17))
     note(ax, last.compression, last.top1 * 100, f"{ru(last.compression, 2)}× · {ru(last.top1*100, 2)}%", (-4, -26), BLUE)
+    if not (checkpoint := accepted[accepted.cycle == 386]).empty and last.cycle != 386:
+        reference = checkpoint.iloc[0]
+        ax.scatter(reference.compression, reference.top1 * 100, s=66, marker="D", color=GREY, edgecolor="white", zorder=5)
+        note(ax, reference.compression, reference.top1 * 100, f"C386 · {ru(reference.compression, 2)}×", (-10, 22), GREY)
     ax.set(title="Точность по мере сжатия MobileNetV5", xlabel="Сжатие весов свёрток и линейных слоёв, ×",
            ylabel="Top-1 на holdout, %")
     ax.set_ylim(min(early.top1.min(), accepted.top1.min()) * 100 - 1.15,
@@ -131,14 +135,19 @@ def december_results(points):
         t = pd.to_datetime(rows.accepted_at, unit="s", utc=True).dt.tz_convert(MSK)
         if len(rows) >= 2:
             fig, ax = chart()
-            pace = (rows.live.shift(4) - rows.live) * 3600 / (rows.accepted_at - rows.accepted_at.shift(4))
-            needed = (rows.live - 14_794_473).clip(lower=0) * 3600 / (window["end"] - rows.accepted_at)
+            elapsed = rows.accepted_at.diff(4)
+            pace = (rows.live.shift(4) - rows.live) * 3600 / elapsed.where(rows.cycle.diff(4).eq(4) & (elapsed > 0))
+            remaining = window.get("deadline", window["end"]) - rows.accepted_at
+            needed = (rows.live - 14_794_473).clip(lower=0) * 3600 / remaining.where(remaining > 0)
             if pace.notna().any():
-                ax.plot(t, pace / 1e6, color=BLUE, lw=2, marker=".", label="Принятые удаления за 4 цикла")
-            ax.plot(t, needed.where(rows.accepted_at < window["end"]) / 1e6, color=ORANGE, lw=1.6,
-                    label="Требуемый темп для 20×")
+                ax.plot(t, pace / 1e6, color=BLUE, lw=2, marker=".", label="Темп за последние 4 цикла")
+            ax.plot(t, needed / 1e6, color=ORANGE, lw=1.6, label="Требуемый темп для 20×")
+            ylabel = "Млн весов за календарный час"
+            if needed.max() > 5e6:
+                ax.set_yscale("symlog", linthresh=1., linscale=2.5)
+                ylabel += "\nЛогарифмическая шкала выше 1 млн"
             ax.xaxis.set_major_formatter(mdates.DateFormatter("%d.%m", tz=MSK))
-            ax.set(title="Темп чистых удалений", ylabel="Млн весов за календарный час", xlabel="Дата, МСК")
+            ax.set(title="Темп чистых удалений", ylabel=ylabel, xlabel="Дата, МСК")
             ax.legend()
             save(fig, "calendar-rate")
 

@@ -52,7 +52,8 @@ def measurement(campaign, cutoff):
             or before["live_weights"] - state["live_weights"] != w["net"] or before["cycle"] != w["first_parent_cycle"]
             or w["calendar_seconds"] != cutoff["as_of"] - w["started_at"] or w["calendar_seconds"] <= 0):
         raise ValueError("The cutoff receipt and accepted checkpoint history disagree")
-    window = {"start": w["started_at"], "end": cutoff["as_of"], "first_cycle": before["cycle"], "last_cycle": state["cycle"],
+    window = {"start": w["started_at"], "end": cutoff["as_of"], "deadline": DEADLINE,
+              "first_cycle": before["cycle"], "last_cycle": state["cycle"],
               "live_weights": state["live_weights"], "net_removed": w["net"], "hours": w["calendar_seconds"] / 3600,
               "per_hour": w["net"] * 3600 / w["calendar_seconds"]}
     sustained = state.get("deadline_policy", {}).get("sustained", {})

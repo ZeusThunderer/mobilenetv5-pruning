@@ -52,3 +52,41 @@ def test_defense_publishes_only_complete_diagnostic_stages(publisher, tmp_path):
     publisher.record(tmp_path / "event-linearity_complete.json", {"seconds": 500.})
     with pytest.raises(ValueError, match="event-linearity"):
         publisher.completed_diagnostics(tmp_path)
+
+
+@pytest.mark.parametrize("final", [False, True])
+def test_defense_calendar_plot_uses_the_registered_deadline(publisher, tmp_path, monkeypatch, final):
+    import pandas as pd
+
+    first = publisher.DEADLINE - 210 * 3600
+    last = publisher.DEADLINE if final else first + 5 * 3600
+    before = {"cycle": 391, "accepted_at": first, "live_weights": 118114035}
+    accepted = {"cycle": 392, "accepted_at": last - 1, "live_weights": 117670515,
+                "checkpoint": "candidate", "holdout": {"top1": .8369}}
+    cutoff = {**accepted, "as_of": last, "goal_window": {"started_at": first, "first_parent_cycle": 391,
+              "net": 443520, "calendar_seconds": last - first}}
+    folder = tmp_path / "cycle_391"
+    folder.mkdir()
+    publisher.record(folder / "accepted.json", before)
+    publisher.record(tmp_path / "accepted.json", accepted)
+    window = publisher.measurement(tmp_path, cutoff)
+    assert window["deadline"] == publisher.DEADLINE
+    publisher.record(tmp_path / "defense_window.json", window)
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "submission"))
+    figures = importlib.import_module("figures")
+    monkeypatch.setattr(figures, "DATA", tmp_path)
+    saved = {}
+
+    def capture(figure, name):
+        axes, = figure.axes
+        saved[name] = (axes.lines[-1].get_ydata().tolist(), axes.get_yscale())
+        figures.plt.close(figure)
+
+    monkeypatch.setattr(figures, "save", capture)
+    points = pd.DataFrame([{**row, "series": "accepted", "live": row["live_weights"]} for row in (before, accepted)])
+    figures.december_results(points)
+    rates, scale = saved["calendar-rate"]
+    assert rates[0] == pytest.approx((118114035 - 14794473) / 210e6)
+    assert rates[1] == pytest.approx((117670515 - 14794473) * 3600 / ((publisher.DEADLINE - last + 1) * 1e6))
+    assert scale == ("symlog" if final else "linear")

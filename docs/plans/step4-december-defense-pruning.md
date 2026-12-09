@@ -549,6 +549,12 @@ reload watch at the preceding checkpoint. The next watch retries incomplete
 reads and waits for the committed C393 reference before reloading at an idle
 boundary. Its current reference keeps the original registered length.
 
+The C392 preview now distinguishes its sample date from the December 18
+deadline. The required-rate plot uses 15:00 Moscow on December 18, and every
+measured four-cycle point spans four consecutive acceptances. The plot keeps
+large finite near-deadline rates readable on a logarithmic scale above one
+million per hour. The accuracy plot marks the public C386 reference.
+
 The installed Windows keepalive now passes the submission deadline to WSL
 when the campaign status carries the registered December 18 cutoff. It keeps
 the user timer available through 18:00 after a terminal pruning result as well
