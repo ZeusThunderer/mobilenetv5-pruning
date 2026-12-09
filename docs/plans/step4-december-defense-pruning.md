@@ -749,6 +749,35 @@ deck. The Windows Desktop ZIP passed its CRC check, and its 25 members
 matched the verified documents and data. Its draft message gives 83.59% top-1
 and identifies the accepted cycle.
 
+A separate CPU check loaded all 283 saved Conv/Linear tensors and both
+accepted mask sets. C394 had 179,102,160 masked positions, all physically
+zero, and 3,837 additional trainable zeros. The mask and nonzero count each
+changed by 443,520 from C393. The raw C393 and C394 holdouts before the first
+averaging update had no three-check window that met both gates.
+
+The pilot review can first use four complete cycles after C393 once C397
+is accepted under the current recipe. A replay held C394's actual time and
+simulated the next three cycles at the same dose. At 3,625 seconds each, the
+window reached 411,288 removals per hour. At 4,182 seconds it reached 371,330,
+and at 4,653 seconds it reached 343,140. Each slow forecast requests the
+registered C398 comparison at 42,240 and 47,520. At the middle duration,
+reaching 20× would take about 54,400 weights per cut with 30% returns.
+Use completed timings and paired quality to judge the comparison.
+
+C395 saved its +3,500 control at 23:08 after 1,722 charged seconds.
+The parent digest overlapped that reference. A single calibration produced
+both requested doses from C394 in 50.4 seconds of build and restore,
+78.7 seconds of gradient collection and 2.8 seconds of selection and writing.
+The controller reloaded at 23:10 after both pack receipts were complete and
+before the first moving cut. The accepted cursor, the C395 plan and its
+control receipt matched byte for byte after the reload. Rechecking the parent
+digest took 47 seconds. The new launcher reused the saved calibration. It
+opened a calendar journal interval from C394 and retained the old review files.
+The C395 trainer restored C394 in 15.7 seconds, removed 42,240 weights from
+the incumbent pack at step 1,058,500, returned 12,672 at step 1,058,533 and
+recorded an optimizer update at 1,058,550 at LR 7.5e-6. The second pack is
+available for the registered reserve.
+
 Both C393 arms loaded the identical parent. The first restore took 16.94
 seconds with warmed pages and the reserve took 50.30 seconds. After the
 reserve restore, the model, optimizer and halt files had no resident pages
