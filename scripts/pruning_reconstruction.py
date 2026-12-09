@@ -355,26 +355,16 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
     cfg.model.pretrained, cfg.model.head, cfg.device = False, None, "cuda:0"
     cfg.prune.enabled = cfg.collector.enabled = True
     train_cfg = getattr(cfg, "train", None)
-    if getattr(train_cfg, "head_only", False):
-        train_cfg.head_only = False
-    if getattr(train_cfg, "head_only_after", None) is not None:
-        train_cfg.head_only_after = None
-    if getattr(train_cfg, "recovery_affine", False):
-        train_cfg.recovery_affine = False
-    if getattr(train_cfg, "fixed_tail_blocks", None) is not None:
-        train_cfg.fixed_tail_blocks = None
-    if getattr(train_cfg, "averaged_fixed_tail_blocks", None) is not None:
-        train_cfg.averaged_fixed_tail_blocks = None
-    if getattr(train_cfg, "recovery_weight_average_every", None) is not None:
-        train_cfg.recovery_weight_average_every = None
-    if getattr(train_cfg, "fixed_recovery_average_start", None) is not None:
-        train_cfg.fixed_recovery_average_start = None
-    if getattr(train_cfg, "averaged_recovery_margin_weight", None) is not None:
-        train_cfg.averaged_recovery_margin_weight = None
-    if getattr(train_cfg, "averaged_recovery_rank_temperature", None) is not None:
-        train_cfg.averaged_recovery_rank_temperature = None
-    if getattr(train_cfg, "averaged_recovery_rank_from_start", False):
-        train_cfg.averaged_recovery_rank_from_start = False
+    # Calibration collects full-model gradients at the accepted weights.
+    # Discard the parent recovery settings together before building the collector.
+    for key in ("head_only", "recovery_affine", "averaged_recovery_rank_from_start"):
+        if getattr(train_cfg, key, False):
+            setattr(train_cfg, key, False)
+    for key in ("head_only_after", "fixed_tail_blocks", "recovery_weight_average_every", "fixed_recovery_average_start",
+                "moving_recovery_average_start", "averaged_fixed_tail_blocks", "averaged_fixed_backbone_blocks",
+                "averaged_recovery_margin_weight", "averaged_recovery_rank_temperature"):
+        if getattr(train_cfg, key, None) is not None:
+            setattr(train_cfg, key, None)
     optimizer = getattr(cfg, "optim", None)
     if getattr(optimizer, "averaged_recovery_lr", None) is not None:
         optimizer.averaged_recovery_lr = optimizer.averaged_recovery_switch_step = None

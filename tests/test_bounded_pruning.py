@@ -4275,6 +4275,37 @@ def test_fresh_calibration_unfreezes_an_accepted_classifier_recovery(policy, tmp
     calibration.prepare(tmp_path / "fixed/ckpt/step_00000250", tmp_path / "pack.pt", .01, 1, 1., block=True, curvature=True)
 
 
+@pytest.mark.parametrize("recovery", ["moving", "fixed_backbone"])
+def test_fresh_calibration_loads_an_accepted_averaged_parent(policy, tmp_path, monkeypatch, recovery):
+    from sparsify.train.loop import configure_training
+
+    calibration = importlib.import_module("pruning_reconstruction")
+    trainer = importlib.import_module("train")
+    settings = {"moving_recovery_average_start": 1037750} if recovery == "moving" else {
+        "fixed_recovery_average_start": 1037750, "averaged_fixed_backbone_blocks": [[3, 0]],
+    }
+    cfg = SimpleNamespace(model=SimpleNamespace(), prune=SimpleNamespace(enabled=False),
+                          collector=SimpleNamespace(enabled=False), optim=SimpleNamespace(),
+                          train=SimpleNamespace(recovery_weight_average_every=250, **settings))
+    monkeypatch.setattr(calibration, "load", lambda path: cfg)
+
+    def build(config):
+        state = tiny_state()
+        state.cfg, state.device = config, torch.device("cpu")
+        state.defroster = object() if recovery == "moving" else None
+        return configure_training(state)
+
+    def collect(state, *args, **kwargs):
+        assert state.recovery_average is None
+        assert state.cfg.prune.enabled and state.cfg.collector.enabled
+        return 0., 0.
+
+    monkeypatch.setattr(calibration, "build_state", build)
+    monkeypatch.setattr(trainer, "load_training_checkpoint", lambda *a, **k: None)
+    monkeypatch.setattr(calibration, "collect_and_freeze", collect)
+    calibration.prepare(tmp_path / "parent/ckpt/step_01038500", tmp_path / "pack.pt", .01, 1, 1., block=True, curvature=True)
+
+
 def test_calibration_only_loads_adam_fields_needed_for_exact_signed_selection(policy, tmp_path):
     from sparsify.train import checkpoint
 

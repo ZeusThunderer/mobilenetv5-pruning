@@ -246,6 +246,19 @@ For newly opened registered arms, the trainer receives the same 98% floor used
 at acceptance. Its existing mask-count guard stops an arm once the remaining
 scheduled cuts cannot meet that floor. A resumed arm keeps its frozen inputs.
 
+C389's no-cut reference completed its 3,500 updates at 1,042,000 and scored
+83.80% top-1 with CE 0.61809. The service reloaded at the completed reference
+checkpoint, and the frozen C389 plan recorded the 42,240 incumbent and 52,800
+fallback. The first calibration failed because the accepted C388 config
+carried a delayed averaging anchor into a fresh gradient collector. The
+calibration setup now clears inherited recovery settings together. Branch
+training still uses the recovery schedule in the registered plan. The automatic
+retry reused the complete C389 control and the original accepted C388 weights.
+Calibration completed at 13:04. The first cut applied 42,240 removals at
+1,038,500, restored 12,672 weights at 1,038,533 and logged training at 1,038,550.
+These are physical changes in the trial. Cycle acceptance still requires its
+matched three-point recovery window.
+
 The full-pass, reference and diagnostic services released the RTX 5070 Ti lock after finishing their
 receipts. The unattended campaign acquired it for C387. Runtime inputs and commands are in the ignored
 `runs/december_defense_20261209/` directory. The diagnostic CSV outputs are under `results/` in the
