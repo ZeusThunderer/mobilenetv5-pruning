@@ -232,6 +232,14 @@ its paired reserve, that dose starts a fresh four-cycle pace window under the
 qualified recovery schedule. The next cycle can measure the new incumbent
 directly. A failed initial or pace comparison still requires its own
 qualification.
+
+C388's reserve passed at step 1,038,500 with 443,520 accepted removals,
+2.47491× compression, 83.74% top-1 and CE 0.62138. The three matched CE gaps
+were +0.00213, −0.00095 and +0.00089. The cycle achieved 305,245 accepted
+removals per calendar hour including its incumbent trial. The required rate
+to reach 20× was 479,480/hour. The service reloaded at the accepted boundary.
+The C389 planning check selected one 42,240-weight incumbent with C388 as
+its pace anchor. C389 preserved its already opened 3,500-update control ceiling.
 For newly opened registered arms, the trainer receives the same 98% floor used
 at acceptance. Its existing mask-count guard stops an arm once the remaining
 scheduled cuts cannot meet that floor. A resumed arm keeps its frozen inputs.
