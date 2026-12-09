@@ -935,6 +935,17 @@ gradient window. Its first cut removed all 50,688 weights at step
 1,062,500 and verified the signed floor and selection checksum. It
 spent 0.00906487 signed WDW below the 0.00906510 cap.
 
+`scripts/pruning_reanchored.py --root <campaign>` lets the regular launcher
+resume after a passing comparison from that fixed-mask reference. It
+rebuilds the prior registration, checks the opening selection and complete
+cut and return schedule, and replays the absolute and paired holdouts.
+It uses the original cycle's clock and predecessor when it writes the
+witnessed acceptance. The ordinary launcher verifies the physical mask
+and publishes the accepted cursor once. The restart tests exercise the
+next plan at the new dose and reject changed evidence, a failed pair, a
+changed mask or learning rate, and a result at the cutoff. The production
+registration replay reproduced the saved reanchored planning inputs.
+
 The opening holdout measured 83.72% top-1 and CE 0.63024. The worker
 restored 15,206 weights at step 1,062,533, logged an optimizer update
 at 1,062,550 at LR 7.5e-6 and completed the next 50,688-weight cut
