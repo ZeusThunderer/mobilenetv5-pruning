@@ -296,7 +296,8 @@ rejected it at +3,500 updates. Its five averaged CE gaps ranged from
 that arm and started the frozen 52,800-weight reserve from C389.
 
 Between relative updates +1,000 and +2,750, the first arm logged 11 of 36
-gradient norms above 2,048 and a peak of 121,111,096. C390's same-parent no-cut
+gradient norms above 2,048 and a peak of 121,111,096. Its full run reached
+683,808,896 at +2,850. C390's same-parent no-cut
 control peaked at 530.63 across all 80 logged norms. The accepted 42,240 arms
 in C388 and C389 peaked below 17 over the matched +1,000 to +2,750 interval.
 The saved C390 optimizer at +2,750 puts 94.2% of the sum of AdamW second
@@ -311,6 +312,13 @@ the observed no-cut peak. Keep signed collection in FP32 and verify the
 physical dose and the existing paired and absolute gates. The C340 clipping
 comparison failed to reproduce its original spike, so it leaves the C390
 treatment unqualified.
+
+`scripts/pruning_outlier_recovery.py --root <campaign>` registers this one
+trial under the campaign's GPU lock. It requires the terminal paired
+rejection and both original arms on disk. It archives the original cycle,
+keeps the accepted parent and calendar deadline, and reuses the original
+first-cut pack. The regular launcher runs and verifies the capped pair. If
+the pair passes, its endpoint supplies a new pilot anchor for the same cap.
 
 The full-pass, reference and diagnostic services released the RTX 5070 Ti lock after finishing their
 receipts. The unattended campaign acquired it for C387. Runtime inputs and commands are in the ignored

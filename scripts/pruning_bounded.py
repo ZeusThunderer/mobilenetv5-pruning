@@ -10231,6 +10231,9 @@ def run_cycle(root, work, state, settings, compute):
         inherited_average = previous.get("sustained", {}).get("averaging", {})
         use_average = registered and (adopting_average or inherited_average)
         saved_plan = "sustained_average_plan.json" if use_average else "sustained_plan.json"
+        treatment = sustained.get("outlier_recovery") if registered else None
+        if treatment and (not use_average or settings.get("bounded_grad_clip") != treatment["gradient_cap"]):
+            raise ValueError("Clipped recovery lost its averaged schedule or optimizer cap")
 
         if compute.remaining_seconds <= CHECKPOINT_GRACE_SECONDS + 25:
             raise ComputeStop("The final checkpoint window has arrived")
@@ -10251,7 +10254,7 @@ def run_cycle(root, work, state, settings, compute):
             settings, average, control_seconds = registered_average_control(root, work, state, settings, compute, cadence,
                                                                             timing=inherited_average.get("timing"))
 
-        def measure_sustained(target, label, pack, timing_name, baseline, registered_recipe=None):
+        def measure_sustained(target, label, pack, timing_name, baseline, registered_recipe=None, *, frozen_cut=None):
             nonlocal dose, stamp
             if compute.remaining_seconds <= CHECKPOINT_GRACE_SECONDS + 25:
                 if baseline or registered:
@@ -10273,7 +10276,7 @@ def run_cycle(root, work, state, settings, compute):
             activity = ACTIVE_ARM.set(active)
             try:
                 run_round(label, pack, True, retaining=True, retained_fraction=.98, minimum_net=minimum,
-                          registered_recipe=registered_recipe)
+                          registered_recipe=registered_recipe, frozen_cut=frozen_cut)
             except (ComputeStop, DeadlineReached):
                 if registered or baseline or compute.remaining_seconds <= 0:
                     raise
@@ -10321,12 +10324,17 @@ def run_cycle(root, work, state, settings, compute):
 
         def registered_arm(recipe, label):
             pack = label
+            frozen_cut = None
+            if treatment and state["cycle"] == sustained["start_cycle"]:
+                from pruning_outlier_recovery import frozen_outlier_cut
+
+                frozen_cut = frozen_outlier_cut(root, state, sustained)
             if adopting_average:
                 original = read(work / "sustained_plan.json")
                 old_label = registered_arm_label(original, recipe)
                 if (work / f"bounded_{old_label}/{methods[0]}/calibration.json").is_file():
                     pack = old_label
-            return measure_sustained(recipe["target"], label, pack, label, False, recipe)
+            return measure_sustained(recipe["target"], label, pack, label, False, recipe, frozen_cut=frozen_cut)
 
         def registered_tail(request, _entry):
             return recover_registered_tail(root, work, state, settings, compute, methods[0], request)

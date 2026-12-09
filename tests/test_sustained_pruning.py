@@ -1,4 +1,6 @@
+import hashlib
 import importlib
+import json
 import subprocess
 import time
 from pathlib import Path
@@ -752,6 +754,225 @@ def test_registered_window_counts_time_through_acceptance_before_next_control(po
     required = (active["live_weights"] - total // 20) * 3600 / (option["deadline"] - now)
     assert decision["pace"]["required"] == pytest.approx(required)
     assert decision["phase"] == "production" and len(decision["recipes"]) == 1
+
+
+def test_outlier_registration_starts_one_same_dose_arm(policy, tmp_path):
+    state, option = registered_fixture()
+    option["outlier_recovery"] = {"gradient_cap": 1024, "parent_sha256": "a" * 64}
+    plan = policy.registered_plan(tmp_path, state, option, 295889472, 1200, option["deadline"])
+    assert plan["recipes"] == [policy.pruning_recipe(option["incumbent"])]
+    assert plan["reserve"] is None and plan["outlier_recovery"]
+
+
+@pytest.fixture
+def rejected_outlier_pair(policy, tmp_path):
+    state, option = registered_fixture()
+    root = tmp_path
+    work = root / "cycle_390"
+    work.mkdir()
+    recipe = policy.pruning_recipe({"target": 42240})
+    reserve = policy.pruning_recipe({"target": 52800})
+    state.update(cycle=389, step=1042000, checkpoint=str(root / "accepted/ckpt/step_01042000"),
+                 deadline_policy={"dose": {"target": 42240, "budget": .05, "risk_cap": .001},
+                                  "active": "curvature", "sustained": {"averaging": {"timing": "late"},
+                                                                       "registration_sha256": policy.recipe_digest(option)}})
+    settings = {"sustained_window": option, "run_until": "1970-01-05T04:00:00+00:00", "prunable_weights": 295889472}
+    stop = {"state": "quality_stop", "reason": policy.AVERAGED_QUALITY_STOP, "deadline": option["deadline"], "started": 1100}
+    policy.record(root / "settings.json", settings)
+    policy.record(root / "status.json", stop)
+    policy.record(root / "accepted.json", state)
+    plan = {"registration": option, "registration_sha256": policy.recipe_digest(option), "parent": state["checkpoint"],
+            "deadline": option["deadline"], "recipes": [recipe], "reserve": reserve,
+            "identity": {"method": "curvature", "cut_cadence": 15, "defrost_ratio": .3, "checkpoint_sha256": "a" * 64,
+                         "averaging": {"start": 1044250, "end": 1046000, "interval": 250, "timing": "late"},
+                         "control": {"control_schedule": {"profile": "early"}}}}
+    policy.record(work / "sustained_average_plan.json", plan)
+    arms = [{"recipe": candidate, "label": policy.registered_arm_label(plan, candidate), "target": candidate["target"],
+             "candidate": None, "passed": False, "reason": "holdout"} for candidate in (recipe, reserve)]
+    policy.record(work / "sustained_average_arms.json", {"plan_sha256": policy.recipe_digest(plan), "arms": arms})
+    label = arms[0]["label"]
+    cut_dir = work / f"bounded_{label}"
+    pack = cut_dir / "curvature" / "calibration.pt"
+    pack.parent.mkdir(parents=True)
+    pack.write_bytes(b"first mask and curvature data")
+    digest = hashlib.sha256(b"frozen mask").hexdigest()
+    policy.record(pack.with_suffix(".json"), {"sha256": digest, "source": state["checkpoint"], "target": 42240})
+    run = root / f"fast_c390_deadline_bounded_{label}_curvature"
+    run.mkdir()
+    metrics = run / "metrics.jsonl"
+    rows = [{"kind": "prune", "step": 1042000, "first_mask_sha256": digest, "method": "curvature"},
+            {"kind": "train", "step": 1044600, "grad_norm": 121111096.0}]
+    metrics.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    arm_dir = cut_dir.with_name(f"{cut_dir.name}_curvature")
+    arm_dir.mkdir()
+    policy.record(arm_dir / "arm.json", {
+        "source": state["checkpoint"], "run": run.name, "mode": "curvature", "target": 42240,
+        "step": 1045500, "cuts": [{"pos_n": 42240}] * 15, "defrosts": [{"step": 1042929, "restored": 12672}] * 15,
+        "bounded_cut": {"pack": str(pack), "sha256": digest, "method": "curvature", "risk_cap": .001},
+    })
+    reference = root / "reference"
+    reference.mkdir()
+    (reference / "metrics.jsonl").write_text(json.dumps({"kind": "train", "step": 1043950, "grad_norm": 530.63}) + "\n")
+    policy.record(work / "sustained_average_precontrol_result.json", {
+        "source": state["checkpoint"], "start": 1042000, "end": 1046000, "deadline": option["deadline"],
+        "controls": [{"source": state["checkpoint"], "checkpoint": str(reference / "ckpt" / "step_01046000"),
+                      "end": 1046000, "mask_positions_verified": True}],
+    })
+    return root, work, state, settings, stop, metrics, pack
+
+
+def test_outlier_continuation_archives_frozen_arms_and_reuses_the_pack(policy, rejected_outlier_pair):
+    recovery = importlib.import_module("pruning_outlier_recovery")
+    root, work, state, settings, stop, _, pack = rejected_outlier_pair
+
+    option = recovery.register_outlier_recovery(root, now=1200)
+
+    archived = root / recovery.OUTLIER_ARCHIVE / work.name
+    assert not work.exists() and archived.is_dir()
+    assert policy.read_receipt(root / "status.json") == stop
+    assert policy.read_receipt(root / "accepted.json") == state
+    active = policy.read_receipt(root / "settings.json")
+    assert active["run_until"] == settings["run_until"] and active["bounded_grad_clip"] == 1024
+    assert active["sustained_window"] == option and option["started_at"] == settings["sustained_window"]["started_at"]
+    assert policy.continuation_authorized(root, state, option, stop, 1200, option["deadline"])
+    assert not policy.continuation_authorized(root, state, option, {**stop, "started": 1200}, 1200, option["deadline"])
+    assert recovery.register_outlier_recovery(root, now=1200) == option
+    frozen = recovery.frozen_outlier_cut(root, state, option)
+    assert Path(frozen["pack"]) == archived / pack.relative_to(work)
+    Path(frozen["pack"]).write_bytes(b"changed curvature data")
+    with pytest.raises(ValueError, match="calibration"):
+        recovery.frozen_outlier_cut(root, state, option)
+    assert not policy.continuation_authorized(root, state, option, stop, 1200, option["deadline"])
+
+
+def test_outlier_registration_can_finish_after_the_archive_move(policy, rejected_outlier_pair, monkeypatch):
+    recovery = importlib.import_module("pruning_outlier_recovery")
+    root, work, state, original, stop, _, _ = rejected_outlier_pair
+
+    def interrupt_settings(path, value):
+        if path == root / "settings.json":
+            raise OSError("read-only storage during publication")
+        policy.record(path, value)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(recovery, "record", interrupt_settings)
+        with pytest.raises(OSError, match="publication"):
+            recovery.register_outlier_recovery(root, now=1200)
+    assert not work.exists()
+    assert policy.read_receipt(root / "settings.json") == original
+
+    option = recovery.register_outlier_recovery(root, now=1200)
+    assert policy.continuation_authorized(root, state, option, stop, 1200, option["deadline"])
+
+
+def test_outlier_continuation_waits_for_terminal_evidence(policy, rejected_outlier_pair):
+    recovery = importlib.import_module("pruning_outlier_recovery")
+    root, work, _, settings, stop, metrics, _ = rejected_outlier_pair
+    policy.record(root / "status.json", {**stop, "state": "running"})
+    with pytest.raises(ValueError, match="quality stop"):
+        recovery.register_outlier_recovery(root, now=1200)
+    policy.record(root / "status.json", stop)
+    journal_path = work / "sustained_average_arms.json"
+    journal = policy.read_receipt(journal_path)
+    policy.record(journal_path, {**journal, "arms": journal["arms"][:1]})
+    with pytest.raises(ValueError, match="exhausted registered"):
+        recovery.register_outlier_recovery(root, now=1200)
+    policy.record(journal_path, journal)
+    metrics.write_text(metrics.read_text().replace("121111096.0", "25.0"))
+    with pytest.raises(ValueError, match="gradient outlier"):
+        recovery.register_outlier_recovery(root, now=1200)
+    assert work.is_dir() and policy.read_receipt(root / "settings.json") == settings
+
+
+def test_clipped_arm_starts_the_pilot_only_after_matching_optimizer_caps(policy, tmp_path):
+    state, option = registered_fixture()
+    state["deadline_policy"]["sustained"] = {"averaging": {"timing": "late"}}
+    option["outlier_recovery"] = {"gradient_cap": 1024, "parent_sha256": "a" * 64, "pack_sha256": "b" * 64}
+    work = tmp_path / "cycle_387"
+    work.mkdir()
+    schedule = {"profile": "early", "gradient_cap": 1024}
+    parent = {"checkpoint_sha256": "a" * 64, "control": {"control_schedule": schedule}, "method": "curvature",
+              "cut_cadence": 15, "defrost_ratio": .30, "common_control_seconds": 1200,
+              "averaging": {"start": state["step"] + 1000, "end": state["step"] + 2250, "interval": 250}}
+    reference = tmp_path / "clipped_reference"
+    reference.mkdir()
+    reference_cfg = reference / "config.json"
+    observed = []
+
+    def evaluate(recipe, label):
+        observed.append(recipe["target"])
+        arm = recorded_arm(policy, work, state, recipe, label)
+        raw = work / f"bounded_{label}_curvature/arm.json"
+        step = state["step"] + 1750
+        checkpoint = Path(arm["checkpoint"]).with_name(f"step_{step:08d}")
+        arm.update(recovery_weight_average_every=250, moving_recovery_average_offset=1000,
+                   recovery_ceiling_updates=2250, step=step, checkpoint=str(checkpoint),
+                   bounded_cut={"sha256": "b" * 64})
+        policy.record(raw, {key: value for key, value in arm.items() if key != "calibration_seconds"})
+        checkpoint.parents[1].mkdir(exist_ok=True)
+        policy.record(checkpoint.parents[1] / "config.json", {"optim": {"clip_grad": 1024, "clip_grad_before_collect": False}})
+        pairs = [{"step": at, "ce_gap": .003, "top1_gap": 0., "passed": True}
+                 for at in range(step - 500, step + 1, 250)]
+        policy.record(work / f"{arm['run']}_pair.json", {"source": state["checkpoint"], "checkpoint": str(checkpoint),
+                      "passed": True, "window": pairs, "averaging_start": parent["averaging"]["start"],
+                      "control_coverage_end": parent["averaging"]["end"], "control_prefix": state["checkpoint"],
+                      "control_schedule": schedule, "control": str(reference / "ckpt" / "step_01034000")})
+        return arm, "matched holdout", 0
+
+    def run():
+        return policy.run_window(tmp_path, work, state, option, 295889472, 1200, 360000, evaluate, identity=parent)
+
+    policy.record(reference_cfg, {"optim": {"clip_grad": 512}})
+    with pytest.raises(ValueError, match="cap in both arms"):
+        run()
+    policy.record(reference_cfg, {"optim": {"clip_grad": 1024, "clip_grad_before_collect": True}})
+    with pytest.raises(ValueError, match="post-collection"):
+        run()
+    policy.record(reference_cfg, {"optim": {"clip_grad": 1024}})
+    chosen, result = run()
+    assert policy.registered_winner(work, state, result)[1] == chosen
+    assert result["comparison_qualified"] and not result["comparison_completed"]
+    assert result["qualification"] == "outlier_recovery_passed" and result["pilot_anchor"] == 387
+    assert observed == [66000, 66000, 66000]
+    assert run() == (chosen, result)
+    assert observed == [66000, 66000, 66000]
+
+
+def test_bounded_cycle_uses_the_capped_control_and_the_original_pack(policy, rejected_outlier_pair, monkeypatch):
+    bounded = importlib.import_module("pruning_bounded")
+    meter = importlib.import_module("pruning_compute")
+    recovery = importlib.import_module("pruning_outlier_recovery")
+    root, work, state, _, _, _, pack = rejected_outlier_pair
+    option = recovery.register_outlier_recovery(root, now=1200)
+    settings = {**policy.read_receipt(root / "settings.json"), "mode": "moving", "recovery_profile": "early",
+                "training_lr": 1.5e-5, "extension_lr": 7.5e-6}
+    bounded_plan = {"cycle": 390, "dose": state["deadline_policy"]["dose"], "methods": ["curvature"],
+                    "compare": False, "failures": [], "cut_cadence": 15, "defrost_ratio": .3}
+    work.mkdir()
+    monkeypatch.setattr(policy.time, "time", lambda: 1300)
+    monkeypatch.setattr(meter, "time", lambda: 1300)
+    monkeypatch.setattr(bounded, "pin_rollout", lambda *args: None)
+    monkeypatch.setattr(bounded, "cycle_plan", lambda *args: bounded_plan)
+    monkeypatch.setattr(policy, "checkpoint_digest", lambda *args, **kwargs: "a" * 64)
+    monkeypatch.setattr(bounded, "prepare_pack", lambda *args, **kwargs: pytest.fail("must reuse the first selection"))
+
+    def control(root, work, parent, values, compute, cadence, *, timing):
+        assert parent == state and values["bounded_grad_clip"] == 1024 and timing == "late" and cadence == 15
+        return values, {"start": 1044250, "end": 1046000, "interval": 250}, 1800
+
+    class ClippedArmReady(RuntimeError):
+        pass
+
+    def cut(root, work, parent, recipe, compute, label, method, budget, target, *, bounded_cut, timeout):
+        assert parent == state and target == 42240 and method == "curvature"
+        assert recipe["bounded_grad_clip"] == 1024 and recipe["bounded_minimum_net"] == 434650
+        assert Path(bounded_cut["pack"]) == root / recovery.OUTLIER_ARCHIVE / work.name / pack.relative_to(work)
+        raise ClippedArmReady
+
+    monkeypatch.setattr(bounded, "registered_average_control", control)
+    monkeypatch.setattr(bounded, "cut_arm", cut)
+    with meter.ComputeBudget(root / "compute.json", 7200, deadline=option["deadline"]) as compute, pytest.raises(ClippedArmReady):
+        bounded.run_cycle(root, work, state, settings, compute)
 
 
 @pytest.mark.parametrize("outcome", ["pass", "failure", "signal", "capacity", "cutoff"])

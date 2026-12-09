@@ -160,6 +160,8 @@ def registered_cut_receipt(work, state, plan, recipe):
         expected.update(recovery_weight_average_every=average["interval"],
                         moving_recovery_average_offset=average["start"] - state["step"],
                         recovery_ceiling_updates=average["end"] - state["step"])
+    if plan.get("outlier_recovery") and receipt["bounded_cut"]["sha256"] != plan["registration"]["outlier_recovery"]["pack_sha256"]:
+        raise ValueError("Clipped recovery changed the frozen first selection")
     counts = [cut["pos_n"] for cut in receipt["cuts"]]
     restored = [event["restored"] for event in receipt["defrosts"]]
     minimum = math.ceil(.98 * cadence * (target - round(returns * target)))
@@ -203,6 +205,11 @@ def registered_pair_receipt(work, state, plan, arm):
         pair = {**pair, "first_control_per_step": True, "controls": [
             {"source": pair["control_prefix"], "checkpoint": pair["control"], "end": pair["control_coverage_end"],
              "control_schedule": pair.get("control_schedule"), "mask_positions_verified": True}]}
+    if treatment := plan["registration"].get("outlier_recovery"):
+        for checkpoint in (arm["checkpoint"], pair["control"]):
+            optim = read_receipt(Path(checkpoint).parents[1] / "config.json")["optim"]
+            if optim.get("clip_grad") != treatment["gradient_cap"] or optim.get("clip_grad_before_collect"):
+                raise ValueError("Clipped recovery requires the registered post-collection cap in both arms")
     window, controls = pair["window"], pair["controls"]
     if ((pair["source"], pair["checkpoint"]) != (state["checkpoint"], arm["checkpoint"])
             or pair.get("control_schedule") != schedule or pair.get("first_control_per_step") is not True
@@ -440,6 +447,10 @@ def continuation_authorized(root, state, option, stop, now, deadline):
     if (not option or option.get("version") != REGISTRATION_VERSION or deadline is None
             or not now < deadline == option.get("deadline")):
         return False
+    if option.get("outlier_recovery") and state["cycle"] == option["start_cycle"]:
+        from pruning_outlier_recovery import authorized_outlier_recovery
+
+        return authorized_outlier_recovery(root, state, option, stop)
     if stop.get("reason") == AVERAGED_QUALITY_STOP or stop.get("state") == "input_error":
         from pruning_recovered_average import midpoint_ready
 
@@ -553,7 +564,8 @@ def registered_plan(root, state, option, total, now, deadline):
 
     recipes = [active]
     dose_bracket = None
-    if phase in ("comparison", "requalify"):
+    outlier_recovery = cycle == first and option.get("outlier_recovery") is not None
+    if phase in ("comparison", "requalify") and not outlier_recovery:
         if repair is not None and sum(repair[k] != active[k] for k in active) != 1:
             repair = None
         if phase == "requalify" and repair is None:
@@ -568,13 +580,14 @@ def registered_plan(root, state, option, total, now, deadline):
     if active == reserve:
         # A promoted reserve needs the closest remaining dose if its own trial fails.
         fallbacks.sort(key=lambda r: (abs(r["target"] - active["target"]), r["target"]))
-    fallback = next(iter(fallbacks), None)
+    fallback = None if outlier_recovery else next(iter(fallbacks), None)
     return {"registration_sha256": registered, "source": source, "parent": state["checkpoint"], "phase": phase,
             "recipes": recipes, "reserve": fallback, "pace": pace, "repair_rate": repair_rate,
             "feasible_milestone": feasible, "qualified_windows": windows, "last_window_cycle": last_window,
             "pilot_anchor": anchor, "comparison_qualified": compared,
             "pace_trial_dose_bracket": dose_bracket,
-            "last_trial_cycle": cycle + 1 if len(recipes) > 1 else previous.get("last_trial_cycle")}
+            "last_trial_cycle": cycle + 1 if len(recipes) > 1 or outlier_recovery else previous.get("last_trial_cycle"),
+            **({"outlier_recovery": True} if outlier_recovery else {})}
 
 
 def run_registered_window(root, work, state, option, total, now, deadline, evaluate, identity, recover, recover_rolling):
@@ -583,6 +596,9 @@ def run_registered_window(root, work, state, option, total, now, deadline, evalu
     path = work / f"{prefix}_plan.json"
     plan = {**registered_plan(root, state, option, total, now, deadline),
             "deadline": deadline, "identity": identity, "registration": option}
+    outlier_recovery = plan.get("outlier_recovery")
+    if outlier_recovery and (averaging is None or identity["checkpoint_sha256"] != option["outlier_recovery"]["parent_sha256"]):
+        raise ValueError("Clipped recovery requires the original parent bytes and an averaged control")
     adoption = averaging is not None and not state["deadline_policy"].get("sustained", {}).get("averaging")
     if adoption:
         plan.update(recipes=plan["recipes"][:1], reserve=None)
@@ -707,7 +723,7 @@ def run_registered_window(root, work, state, option, total, now, deadline, evalu
     chosen = choose_arm([arm for _, arm in eligible], state["checkpoint"], common)
     winner = next(recipe for recipe, arm in eligible if arm is chosen)
     fallback = winner == reserve
-    qualified = comparison and not fallback
+    qualified = (comparison or outlier_recovery) and not fallback
     qualification = "registered_passed" if qualified else "reserve_passed" if fallback else "incumbent_passed"
     if tail and tail["candidate"] is chosen:
         qualification = "matched_tail_passed"
@@ -715,6 +731,8 @@ def run_registered_window(root, work, state, option, total, now, deadline, evalu
         qualification = "rolling_paired_passed"
     if adoption:
         qualification = "early_average_passed"
+    if outlier_recovery:
+        qualification = "outlier_recovery_passed"
     decision = {**plan, "paired": True, "winner": winner["target"], "winner_recipe": winner, "arms": entries,
                 "targets": [r["target"] for r in recipes], "common_control_seconds": common, "incomplete_trials": 0,
                 "comparison_completed": comparison,
