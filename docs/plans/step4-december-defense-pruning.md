@@ -605,6 +605,33 @@ optimizer schedule. The diagnostic reuses those endpoints and tries 1,250
 more candidate updates at most. It measures the matched no-cut tail only
 after a three-point absolute pass.
 
+The saved-mask diagnostic reached 83.56% and 83.54% after 500 and 750 new
+updates. The +1,000 check reached 83.45% and closed its last eligible window.
+It used 667 charged seconds.
+On that saved mask, a single 25% interpolation toward the accepted C392
+weights changed CE from 0.63343 to 0.62871. The paired per-image CE change
+was -0.00473 with a standard error of 0.00147. Both evaluations scored
+83.44% top-1 with 117,226,995 nonzero weights. The test used the idea of
+weight interpolation with the final sparse positions held fixed.
+[WiSE-FT](https://arxiv.org/abs/2109.01903) · [Sparse Model Soups](https://arxiv.org/abs/2306.16788)
+
+The first five averaged measurements of the original no-cut reference
+scored 83.23% to 83.46% top-1. From +1,000 through +3,500 the largest logged
+norm was 22.44 in that reference and 73.37 in the smaller moving arm. The
+archived outlier rule requires a peak of at least 2,048 to justify clipping
+at 1,024.
+
+The next comparison freezes C392, the original 42,240 opening selection
+and the 15-cut schedule. It uses 7.5e-6 from the first optimizer update in
+both trajectories. The previous recipe used 1.5e-5 for its first 1,250
+updates. The no-cut trajectory starts only if the moving trajectory clears
+the same three-observation absolute gate. It then supplies the paired
+observations at the same steps. Both workers keep the +2,250 averaging
+anchor and an upper limit of +4,000. The comparison records the occupied
+time and the actual gate decision. The low-LR candidate applied 42,240
+removals at step 1,051,250, returned 12,672 weights at 1,051,283 and
+reported an optimizer update at 1,051,300 with LR 7.5e-6.
+
 Both C393 arms loaded the identical parent. The first restore took 16.94
 seconds with warmed pages and the reserve took 50.30 seconds. After the
 reserve restore, the model, optimizer and halt files had no resident pages
