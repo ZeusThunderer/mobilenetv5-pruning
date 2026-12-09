@@ -913,6 +913,89 @@ def test_failed_checkpoint_flush_leaves_the_previous_step_available_for_retry(tm
     assert restored.step == 1 and torch.equal(restored.model.c1.weight, state.model.c1.weight)
 
 
+def paired_collector_state():
+    cfg = load(ROOT / "configs/base.yaml", [
+        *OVERRIDES, "prune.bounded_pack=frozen.pt", "prune.bounded_method=curvature",
+        "prune.fresh_window=true", "prune.budget_neg=0", "train.collect_until_step=4",
+    ])
+    cfg.train.recovery = SimpleNamespace(paired_holdout=[{"step": 5, "loss": .63, "top1": .836}])
+    state = build_state(cfg, model=TinyNet(), num_classes=2)
+    state.model(torch.ones(1, 3, 32, 32)).sum().backward()
+    state.collector.collect()
+    return state
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_frozen_collector_reuses_saved_bytes_after_collection(tmp_path, resume):
+    state = paired_collector_state()
+    state.optimizer.step()
+    state.step = 3
+    before_last_return = checkpoint.save(state, tmp_path, keep_last=1)
+    original_inode = (before_last_return / "collector.pt").stat().st_ino
+    state.step = 5
+    first = checkpoint.save(state, tmp_path, keep_last=1)
+    payload = first / "collector.pt"
+    expected_bytes = payload.read_bytes()
+    shared_inode = payload.stat().st_ino
+    assert shared_inode != original_inode
+    if resume:
+        state = paired_collector_state()
+        checkpoint.load(state, first)
+    state.optimizer.zero_grad(set_to_none=True)
+    state.model(torch.ones(1, 3, 32, 32)).sum().backward()
+    state.optimizer.step()
+    state.step = 6
+    second = checkpoint.save(state, tmp_path, keep_last=1)
+    assert not first.exists()
+    assert (second / "collector.pt").stat().st_ino == shared_inode
+    assert (second / "collector.pt").read_bytes() == expected_bytes
+    restored = paired_collector_state()
+    checkpoint.load(restored, second)
+    assert restored.step == 6 and restored.collector.steps == state.collector.steps
+    expected_weight, restored_weight = state.model.c1.weight, restored.model.c1.weight
+    assert torch.equal(restored_weight, expected_weight)
+    assert torch.equal(restored.optimizer.state[restored_weight]["exp_avg"], state.optimizer.state[expected_weight]["exp_avg"])
+    assert all(torch.equal(a, b) for a, b in zip(restored.collector.grads, state.collector.grads, strict=True))
+
+
+@pytest.mark.parametrize("change", ["collect", "beta", "replace", "link_failure"])
+def test_frozen_collector_serializes_when_previous_file_cannot_be_reused(tmp_path, monkeypatch, change):
+    state = paired_collector_state()
+    state.step = 5
+    first = checkpoint.save(state, tmp_path)
+    payload = first / "collector.pt"
+    original = payload.read_bytes()
+    attempts = []
+    if change == "collect":
+        state.model.c1.weight.grad.mul_(2)
+        state.collector.collect()
+    elif change == "beta":
+        state.collector.beta = .4
+    elif change == "replace":
+        updated = payload.with_suffix(".tmp")
+        updated.write_bytes(b"unexpected content")
+        updated.replace(payload)
+    else:
+        import errno
+
+        def link(source, target):
+            attempts.append((source, target))
+            raise OSError(errno.EXDEV, "Cannot link across filesystems")
+
+        monkeypatch.setattr(checkpoint.os, "link", link)
+    state.step = 6
+    second = checkpoint.save(state, tmp_path)
+    current = second / "collector.pt"
+    assert not current.samefile(payload)
+    if change == "link_failure":
+        assert len(attempts) == 1
+    if change in ("replace", "link_failure"):
+        assert current.read_bytes() == original
+    result = torch.load(current, weights_only=True)
+    assert (result["steps"], result["beta"]) == (state.collector.steps, state.collector.beta)
+    assert all(torch.equal(a, b) for a, b in zip(result["grads"], state.collector.grads, strict=True))
+
+
 @pytest.mark.parametrize(("paired", "headroom"), [(True, True), (True, False), (False, True)])
 def test_paired_cuda_branch_keeps_reusable_parent_pages(tmp_path, monkeypatch, paired, headroom):
     cfg = load(ROOT / "configs/base.yaml", OVERRIDES)

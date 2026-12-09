@@ -778,6 +778,25 @@ the incumbent pack at step 1,058,500, returned 12,672 at step 1,058,533 and
 recorded an optimizer update at 1,058,550 at LR 7.5e-6. The second pack is
 available for the registered reserve.
 
+C395 completed all 15 cuts and returns. Its 443,520 removals are provisional
+until the averaged holdouts qualify. The logged signed minimum spend for a
+50,688-weight cut fit the selection cap in all 14 measured slots after the
+opening. The 59,136-weight probe fit in 13 of 14. These probes measure signed
+budget and give no quality evidence at the larger doses. At the current
+deadline rate, 47,520 per slot with 30% returns needs a complete cycle in about
+61 minutes. The equivalent allowances for 50,688 and 52,800 are 65 and
+68 minutes.
+
+The two final C394 recovery checkpoints contained identical 1,183,642,827-byte
+collector files. Each write took about 7.5 seconds by the component timestamps.
+After collection ends in a bounded paired run, a later save now hard-links the
+verified collector file from the same run if the in-memory collector is unchanged.
+This keeps the component readable through checkpoint rotation and load. A change
+to the collector or an unavailable link uses the normal writer. Tests verified
+resuming and saving the collector alongside updated model and optimizer state.
+A separate test on the Windows checkpoint volume reused a 33.6 MB payload across
+three checkpoint saves. The initial C395 worker loaded before this writer change.
+
 Both C393 arms loaded the identical parent. The first restore took 16.94
 seconds with warmed pages and the reserve took 50.30 seconds. After the
 reserve restore, the model, optimizer and halt files had no resident pages

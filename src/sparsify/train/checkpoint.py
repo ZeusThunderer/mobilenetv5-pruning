@@ -85,6 +85,46 @@ def enough_memory_for_parent_pages() -> bool:
         return False
 
 
+def _finished_collector(state, step):
+    """Identify a collector after a bounded paired run has finished collecting."""
+    cfg = _obj(state, "cfg")
+    training = _obj(cfg, "train")
+    until = _obj(training, "collect_until_step")
+    collector = _obj(state, "collector")
+    if (collector is not None and type(until) is int and step > until
+            and _obj(_obj(cfg, "prune"), "bounded_pack")
+            and _obj(_obj(training, "recovery"), "paired_holdout")):
+        return collector, collector.revision, collector.beta, collector.steps
+    return None
+
+
+def _file_identity(path):
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _link_collector(destination, previous, collector):
+    # The source has already been flushed. Rotation can unlink either directory independently.
+    if previous is None or collector != previous[0]:
+        return False
+    _, source, identity = previous
+    if source.parent.parent.resolve() != destination.parent.parent.resolve() or _file_identity(source) != identity:
+        return False
+    try:
+        os.link(source, destination)
+    except FileExistsError:
+        raise
+    except OSError:
+        return False
+    if _file_identity(destination) == identity:
+        return True
+    destination.unlink()
+    return False
+
+
 def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, cache_for_next_branch=False) -> Path:
     attenuation = _obj(state, ATTENUATION_COMPONENT)
     reservation = pending_reservation(getattr(_obj(state, "pruner"), "history", ()))
@@ -107,11 +147,14 @@ def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, ca
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir()
     t0 = time.time()
+    collector = _finished_collector(state, state.step)
     reusable = NEXT_BRANCH_COMPONENTS if cache_for_next_branch and enough_memory_for_parent_pages() else ()
     for c in COMPONENTS:
         obj = _obj(state, c)
         if obj is not None:
             file = tmp / f"{c}.pt"
+            if c == "collector" and collector is not None and _link_collector(file, _obj(state, "_saved_collector"), collector):
+                continue
             torch.save(obj.state_dict(), file)
             if c in reusable:
                 with file.open("rb") as handle:
@@ -137,6 +180,9 @@ def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, ca
     (ck / "latest").write_text(name)
     stage = getattr(getattr(cfg, "train", None), "staged_endpoint", None)
     _rotate(ck, keep_last, retain_step=stage)
+    source = final / "collector.pt"
+    if collector is not None and (identity := _file_identity(source)) is not None:
+        state._saved_collector = collector, source, identity
     print(f"checkpoint {final} ({sum(f.stat().st_size for f in final.iterdir()) / 2**30:.2f} GiB, "
           f"{time.time() - t0:.1f} s)", flush=True)
     return final
@@ -242,6 +288,8 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
     paired_parent = (branch and fresh_gradients and _obj(state.device, "type") == "cuda"
                      and _obj(_obj(cfg, "prune"), "bounded_pack") and _obj(recovery, "paired_holdout"))
     reusable = NEXT_BRANCH_COMPONENTS if (adam_second_moments_only or paired_parent) and enough_memory_for_parent_pages() else ()
+    if hasattr(state, "_saved_collector"):
+        del state._saved_collector
     for c in COMPONENTS:
         obj, f = _obj(state, c), path / f"{c}.pt"
         if c == "recovery_average":
@@ -254,6 +302,8 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
             continue
         if obj is None or not f.exists():
             continue
+        identity = (_file_identity(f) if c == "collector" and not branch
+                    and _finished_collector(state, meta["step"]) is not None else None)
         if c == "optimizer" and adam_second_moments_only:
             data = torch.load(f, map_location="cpu", weights_only=True, mmap=True)
             # Keep the original groups and bias-correction step. Adam's first
@@ -263,6 +313,8 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
             obj.load_state_dict(data)
         else:
             obj.load_state_dict(torch.load(f, map_location=device, weights_only=False, mmap=fp16))
+        if identity is not None and _file_identity(f) == identity:
+            state._saved_collector = _finished_collector(state, meta["step"]), f, identity
         if c not in reusable:
             drop_page_cache(f)
     state.step = meta["step"]
