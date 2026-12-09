@@ -140,6 +140,7 @@ from the current clock.
 - **LAGA, Neural Networks, 2026.** The authors used pruning-status-dependent learning-rate adjustments and temporal sensitivity smoothing on vision transformers. Test their local-rate principle as an isolated update multiplier. Its direction and size on MobileNetV5 are empirical questions. [Primary publication](https://doi.org/10.1016/j.neunet.2026.108799)
 - **REFLOW, Saikumar and Varghese, December 7 revision.** The authors measured activation variance across the depth of one-shot pruned vision models, including MobileNet. Their repair recalibrates stored BatchNorm statistics or fits LayerNorm affine parameters. On this RMSNorm model, first measure depth-wise variance on frozen, step-matched checkpoints with the original normalization. A convincing repeated drop would motivate a separately qualified repair. [Primary preprint, §§ IV–VI](https://arxiv.org/html/2502.15790v2)
 - **RigL, ICML 2020, and SNOWS, ICLR 2025.** RigL studied gradient-driven regrowth on ImageNet, including MobileNets. SNOWS showed that errors in deeper nonlinear representations can guide repair of a fixed mask. Use layerwise diagnostics and the existing compensated edit as a comparison when signed predictions fail. Keep the project's signed criterion, label-only fine-tuning, augmentation and exclusions for RMSNorm, LayerScale and biases. [RigL](https://proceedings.mlr.press/v119/evci20a.html) · [SNOWS](https://arxiv.org/abs/2411.18376)
+- **SparseOpt, Adnan et al., 2026.** The BatchNorm analysis predicts larger gradients at lower active fan-in. The authors report faster sparse-training convergence on ResNet and test using the original gradients for mask exploration. For MobileNetV5, measure how gradient and AdamW update sizes vary with fan-in before testing a density-dependent optimizer correction. [Primary preprint, §§ 3–5](https://arxiv.org/html/2605.27541v1)
 
 ## Execution record
 
@@ -982,6 +983,36 @@ registered absolute and paired gates. The opening pack must establish that
 both 98% count floors are reachable before a moving worker starts. The
 controller's `--longer-windows` acceptance verifies the new cadence and
 per-cut dose together and checks both again on replay before resuming.
+
+Calibration for the eight-cut comparison used 8,000 labelled training images
+and selected all 95,040 positions. The worker applied that opening at step
+1,062,500 with signed spend 0.020364, a score floor of `1e-8` and the original
+risk cap. The opening holdout measured 83.61% top-1 and CE 0.629275. The
+trainer logged its first optimizer updates at LR 7.5e-6 and restored 28,512
+weights at step 1,062,569. At step 1,062,632 it removed another 95,040 using
+132 fresh gradient updates. The local service is
+`efficient-nn-c395-long-gradient.service`.
+
+At 01:56 Moscow the ledger showed eight full cuts, eight exact returns
+and 532,224 net removals. All seven live cuts recorded 132 collection
+updates and the signed schedule replay passed. The last return ran at
+step 1,063,493. The +1,000 holdout measured 83.23% top-1 and CE 0.638100.
+That measurement precedes the averaging boundary and the first eligible
+three-point window.
+
+The SparseOpt screen used the two disjoint archived C386 training halves
+(635,583 and 635,584 images) and 16 pointwise convolutions in stages 2 and 3.
+Within each layer, it compared sampled rows by active input fraction and
+the RMS of their averaged gradients over active weights. All 16 rank
+correlations were positive in each half. The median correlations were
+0.38 and 0.26. The low-fan-in quartile had 0.50 and 0.41 times the gradient
+RMS of the high-fan-in quartile, by the median layer ratio. Using the
+saved AdamW denominator, including bias correction and epsilon, brought
+those ratios to 0.95 and 0.91 and the median rank correlations to −0.02 and
+0.06. The screen measures preconditioned archived gradients. Actual
+optimizer displacements also depend on the first moment and the training
+gradient on each step. The live comparison uses the existing AdamW update
+rule. [SparseOpt's BatchNorm derivation](https://arxiv.org/html/2605.27541v1#S3.SS2)
 
 The opening holdout measured 83.72% top-1 and CE 0.63024. The worker
 restored 15,206 weights at step 1,062,533, logged an optimizer update
