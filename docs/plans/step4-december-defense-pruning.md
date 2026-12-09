@@ -27,6 +27,10 @@ At **18:15 on December 8**, the freeze was 236.75 hours away. The 20× target al
 - [x] **Restart the existing campaign safely.** Preserve the December 4 start and both accepted rows. Under the single-writer GPU lock, record a versioned continuation from C386 alongside the frozen C387 hold. Register the new comparison before running either arm. Use atomic receipt and checkpoint publication. Recover completed arms or acceptance after a crash between file writes. Checkpoint, mask and measured net advance together exactly once. The durable C386 rollback is available independently of trial cleanup.
 - [ ] **Test the whole failure path.** Inject interruption before and after the cut, after calibration, after a matched control, between candidate acceptance and root cursor publication, and across the freeze. Restart twice at each boundary. Also exercise two workers racing for the lock, unavailable disk/GPU, a corrupt or wrong-parent receipt, both arms rejected, a real cutoff and the historical C315–C327 case that achieved only 589/hour. Check for duplicate cuts, duplicate charges, false promotion and unexplained idle time. Resource shortages retain the existing retry path. A deliberate quality hold keeps its reason and last usable checkpoint. Verify this through the unattended launcher and its exit codes. [Launcher](../../scripts/pruning_week_unattended.sh) · [Service](../../scripts/systemd/efficient-nn-week-unattended.service)
 
+Two launcher processes contended for the actual `flock` in an isolated run directory. The
+follower reported the held lock, then entered the test controller only after the leader
+finished. Both returned the controller's terminal code 20. [Launcher regression](../../tests/test_pruning_week_service.py)
+
 **Release condition for the fix.** The old replay must reproduce the stop. The same replay with the fix must advance to one bounded comparison from C386 with the 66,000 incumbent and no false pace result. Require the targeted suites, full pytest and Ruff, then one real cut, return, optimizer update, holdout and verified restart in a disposable pilot. Four fully observed post-comparison cycles qualify the method provisionally. A second nonoverlapping four-cycle window is required to report sustained performance.
 
 Run the controller regression through the existing test entry points. Add the paired experiment and finalization cases to the corresponding suites.
@@ -319,6 +323,12 @@ rejection and both original arms on disk. It archives the original cycle,
 keeps the accepted parent and calendar deadline, and reuses the original
 first-cut pack. The regular launcher runs and verifies the capped pair. If
 the pair passes, its endpoint supplies a new pilot anchor for the same cap.
+
+The saved second moment is a measurement after several spikes. A spike-focused replay
+would sample the stem bias's squared gradient, prior second moment and actual AdamW
+displacement on each affected update. These measurements would test whether the
+denominator lag described in other training settings occurred here.
+[Bai et al., ICML 2026](https://proceedings.mlr.press/v306/bai26o.html) · [Wortsman et al., NeurIPS 2023](https://arxiv.org/abs/2304.13013)
 
 The full-pass, reference and diagnostic services released the RTX 5070 Ti lock after finishing their
 receipts. The unattended campaign acquired it for C387. Runtime inputs and commands are in the ignored

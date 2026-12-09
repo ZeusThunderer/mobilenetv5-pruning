@@ -2,6 +2,9 @@
 
 import os
 import selectors
+import shlex
+import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -67,3 +70,68 @@ def test_launcher_waits_for_controller_checkpoint_on_stop(tmp_path):
         finally:
             if proc.poll() is None:
                 proc.kill()
+
+
+def test_second_launcher_waits_for_first_controller_to_release_the_gpu(tmp_path):
+    launcher = Path(__file__).resolve().parents[1] / "scripts/pruning_week_unattended.sh"
+    for directory in ("scripts", "runs/cadence189_inputs", ".venv/bin", "bin"):
+        (tmp_path / directory).mkdir(parents=True)
+    (tmp_path / "scripts/env.sh").touch()
+    real_flock = shlex.quote(shutil.which("flock"))
+    commands = {
+        "bin/mountpoint": "#!/bin/sh\nexit 0\n",
+        "bin/flock": (
+            "#!/bin/sh\n"
+            'if [ "$PRUNING_TEST_WORKER" = follower ] && [ "$*" = 9 ]; then\n'
+            f"    if {real_flock} -n 9; then exit 96; fi\n"
+            "    echo lock-contended\n"
+            "fi\n"
+            f'exec {real_flock} "$@"\n'
+        ),
+        ".venv/bin/python": (
+            f"#!{sys.executable}\n"
+            "import os, signal\n"
+            "from pathlib import Path\n"
+            "completed = Path('leader-completed')\n"
+            "if os.environ['PRUNING_TEST_WORKER'] == 'leader':\n"
+            "    release = {signal.SIGUSR1}\n"
+            "    signal.pthread_sigmask(signal.SIG_BLOCK, release)\n"
+            "    print(os.getpid(), flush=True)\n"
+            "    signal.sigwait(release)\n"
+            "    completed.touch()\n"
+            "elif not completed.is_file():\n"
+            "    raise SystemExit(97)\n"
+            "raise SystemExit(20)\n"
+        ),
+    }
+    for name, script in commands.items():
+        path = tmp_path / name
+        path.write_text(script)
+        path.chmod(0o755)
+
+    env = {**os.environ, "PATH": f"{tmp_path}/bin:{os.environ['PATH']}"}
+    workers = []
+    try:
+        with selectors.DefaultSelector() as selector:
+            for role in ("leader", "follower"):
+                worker = subprocess.Popen(
+                    ["bash", launcher], cwd=tmp_path,
+                    env={**env, "PRUNING_TEST_WORKER": role}, stdout=subprocess.PIPE,
+                )
+                workers.append(worker)
+                selector.register(worker.stdout, selectors.EVENT_READ)
+                assert selector.select(5), role
+                message = worker.stdout.readline()
+                selector.unregister(worker.stdout)
+                if role == "leader":
+                    controller_pid = int(message)
+                else:
+                    assert message == b"lock-contended\n"
+            os.kill(controller_pid, signal.SIGUSR1)
+            assert [worker.wait(timeout=5) for worker in workers] == [20, 20]
+    finally:
+        for worker in workers:
+            if worker.poll() is None:
+                worker.terminate()
+                worker.wait(timeout=5)
+            worker.stdout.close()
