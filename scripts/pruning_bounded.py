@@ -2484,16 +2484,16 @@ def registered_average_control(root, work, state, settings, compute, cadence, *,
     elif stage_reference and timing == "late" and end == first + 4 * every:
         stage = end - 2 * every
         if "deadline_policy" in state:
-            from pruning_sustained import WINDOW, routine_reference_stage_updates
+            from pruning_sustained import WINDOW, routine_reference_coverage_updates
 
             try:
                 history = recent(root, state["cycle"], WINDOW + 1)
-                preferred = routine_reference_stage_updates(history, state, average_from=boundary - start,
-                                                            first=first - start, end=end - start)
+                preferred = routine_reference_coverage_updates(history, state, average_from=boundary - start,
+                                                               first=first - start, end=end - start)
             except (OSError, ValueError, TypeError, KeyError, AttributeError):
-                preferred = None  # An unreadable past receipt cannot justify shorter coverage.
+                preferred = None  # Keep the default stage if the history cannot be checked.
             if preferred is not None:
-                stage = start + preferred
+                stage = None if start + preferred == end else start + preferred
     offset = boundary - start
     recipe = {**settings, "recovery_weight_average_every": every, "match_full_weight_averaging": True,
               "moving_recovery_average_offset": offset, "recovery_ceiling_updates": end - start,

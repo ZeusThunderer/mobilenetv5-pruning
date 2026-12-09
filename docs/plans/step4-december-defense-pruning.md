@@ -31,6 +31,12 @@ Two launcher processes contended for the actual `flock` in an isolated run direc
 follower reported the held lock, then entered the test controller only after the leader
 finished. Both returned the controller's terminal code 20. [Launcher regression](../../tests/test_pruning_week_service.py)
 
+An isolated launch used the real unattended shell and weekly controller with a copy of
+the C393 ledger. An injected 8 GiB of free GPU memory and then 8 GiB of free checkpoint
+space each returned the temporary resource status. The shell released the GPU lock before
+its retry delay in both cases. The next invocation saw an expired test allocation, returned
+code 0 and left the accepted cursor byte-for-byte identical. The rehearsal used no GPU.
+
 The registered averaged control recovered after two tested interruption points.
 One fell after the trainer saved its endpoint. The other fell after the controller
 saved its receipt. Two restarts from each case used the same checkpoint and
@@ -132,6 +138,7 @@ from the current clock.
 
 - **Nittala et al., 2026, AC/DC on a Budget.** On ResNet-50/ImageNet the authors studied 95% sparsity using a 100-epoch schedule. Reintroduced parameters could receive large gradients, and zero initialization plus limited rewiring was competitive. This motivates measuring the initial displacement and including a zero-return control. Their theoretical FLOP results do not set a rate for this GPU campaign. [Primary paper and experiment](https://arxiv.org/html/2610.27758v1)
 - **LAGA, Neural Networks, 2026.** The authors used pruning-status-dependent learning-rate adjustments and temporal sensitivity smoothing on vision transformers. Test their local-rate principle as an isolated update multiplier. Its direction and size on MobileNetV5 are empirical questions. [Primary publication](https://doi.org/10.1016/j.neunet.2026.108799)
+- **REFLOW, Saikumar and Varghese, December 7 revision.** The authors measured activation variance across the depth of one-shot pruned vision models, including MobileNet. Their repair recalibrates stored BatchNorm statistics or fits LayerNorm affine parameters. On this RMSNorm model, first measure depth-wise variance on frozen, step-matched checkpoints with the original normalization. A convincing repeated drop would motivate a separately qualified repair. [Primary preprint, §§ IV–VI](https://arxiv.org/html/2502.15790v2)
 - **RigL, ICML 2020, and SNOWS, ICLR 2025.** RigL studied gradient-driven regrowth on ImageNet, including MobileNets. SNOWS showed that errors in deeper nonlinear representations can guide repair of a fixed mask. Use layerwise diagnostics and the existing compensated edit as a comparison when signed predictions fail. Keep the project's signed criterion, label-only fine-tuning, augmentation and exclusions for RMSNorm, LayerScale and biases. [RigL](https://proceedings.mlr.press/v119/evci20a.html) · [SNOWS](https://arxiv.org/abs/2411.18376)
 
 ## Execution record
@@ -699,6 +706,48 @@ One calibration produced both 42,240 and 52,800 opening selections.
 The 42,240 branch logged 633,600 removals and 190,080 returns over all
 15 slots. Its 443,520 net removals are provisional until the holdout
 windows pass.
+
+The C394 reference resumed at +3,500 and saved through +4,000. Its tail
+cost 440.3 charged seconds. Six steady intervals before the split had a
+median of 108.0 seconds per 250 updates and holdout. That gives a
+216.0-second estimate for the same 500 updates without a split. The first
+50 updates after the resume ran at 43.5 images/s, compared with about 164
+at steady state. The first holdout took 52.5 seconds and the next took 12.8.
+
+A CPU screen compared the moving and fixed-mask C394 checkpoints at
+step 1,058,250 on two disjoint panels of 32 training images at 224 pixels.
+It measured variance across images at each activation coordinate and averaged
+over coordinates. Moving-to-control variance ratios at the 184 RMSNorm outputs
+had medians 0.9935 and 0.9955 and minima 0.9335 and 0.9385. The final backbone
+stage gave 1.0062 and 1.0026. Signal variance did not decay to the final stage
+in these panels. The comparison measures this cut at 60.5% weight sparsity
+against its equal-step reference. A separate dense baseline and evidence at
+higher sparsities would be needed to judge absolute signal loss. The panel
+indices, measurements and probe are in `runs/december_defense_20261209/c394_signal_probe/`.
+
+C394 was accepted at 22:39 Moscow with 116,783,475 live weights, or 2.53366×.
+Its three final top-1 measurements were 83.61%, 83.60% and 83.59% with paired
+CE gaps of +0.00052, +0.00170 and +0.00049. The acceptance witness matched the
+campaign's accepted cursor. The complete cycle achieved 343,112 accepted removals
+per calendar hour. The freeze target still required 489,537 per hour for 20×.
+
+C394 took 705.9 seconds between its staged holdout and its next training
+metric. After subtracting the 440.3-second reference tail and a normal
+19-second training interval, the moving restart added about 247 seconds.
+The estimated extra cost of splitting both arms was about 471 seconds. A full
+reference can spend about 216 extra seconds when the candidate would have
+ended by +3,500. New unregistered cycles use the full +4,000 reference if the
+last four comparable routine acceptances, or the available consecutive
+subset, have a late acceptance and at most two early acceptances per late one.
+The rule discards evidence across a recipe or mask-chain change. Earlier
+stages still require a complete comparable window and the holdout gates stay
+fixed. A replay of the actual C394 acceptance selected +4,000. C395 already
+registered its +3,500 stage and trains from the accepted C394 checkpoint.
+
+The C394 preview rebuilt the seven-page report, ten-slide PDF and editable
+deck. The Windows Desktop ZIP passed its CRC check, and its 25 members
+matched the verified documents and data. Its draft message gives 83.59% top-1
+and identifies the accepted cycle.
 
 Both C393 arms loaded the identical parent. The first restore took 16.94
 seconds with warmed pages and the reserve took 50.30 seconds. After the

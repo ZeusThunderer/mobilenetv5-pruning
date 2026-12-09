@@ -624,21 +624,20 @@ def registered_calendar_state(root, state, first, registration, pilot_anchor):
     return pilot_anchor, last_window
 
 
-def routine_reference_stage_updates(rows, state, *, average_from, first, end):
-    """Use the slowest accepted endpoint in the latest comparable routine window."""
-    if len(rows) != WINDOW + 1 or (rows[-1]["cycle"], rows[-1]["checkpoint"]) != (state["cycle"], state["checkpoint"]):
+def routine_reference_coverage_updates(rows, state, *, average_from, first, end):
+    """Choose initial reference coverage from recent consecutive comparable acceptances."""
+    if not rows or (rows[-1]["cycle"], rows[-1]["checkpoint"]) != (state["cycle"], state["checkpoint"]):
         return None
     active = state.get("deadline_policy", {})
     policy = active.get("sustained", {})
     calendar, reviewed = policy.get("calendar_anchor"), policy.get("last_window_cycle")
-    if (type(calendar) is not int or (policy.get("phase") != "production_below_target"
-            and state["cycle"] - calendar >= WINDOW and (reviewed is None or state["cycle"] - reviewed >= WINDOW))):
-        return None  # The coming cycle may need a distinct challenger.
+    if type(calendar) is not int or not policy.get("registration_sha256") or not policy.get("winner_recipe"):
+        return None
     keys = ("active", "dose", "cut_cadence", "defrost_ratio", "recovery_profile", "gradient_cap",
             "bounded_train_img_size", "bounded_drop_rate", "bounded_label_smoothing", "recovery_smoothing_switch",
             "recovery_full_resolution_offset", "recovery_weight_average_every")
     offsets = []
-    for parent, endpoint in pairwise(rows):
+    for parent, endpoint in reversed(list(pairwise(rows[-(WINDOW + 1):]))):
         details = endpoint.get("deadline_policy", {})
         registered = details.get("sustained", {})
         reference = registered.get("averaging", {})
@@ -646,16 +645,22 @@ def routine_reference_stage_updates(rows, state, *, average_from, first, end):
         if (endpoint["cycle"] != parent["cycle"] + 1 or endpoint.get("previous_checkpoint") != parent["checkpoint"]
                 or endpoint.get("net_removed", 0) <= 0 or parent["accepted_at"] >= endpoint["accepted_at"]
                 or any(details.get(key) != active.get(key) for key in keys)
-                or not policy.get("registration_sha256") or not policy.get("winner_recipe")
                 or any(registered.get(key) != policy[key] for key in ("registration_sha256", "winner_recipe"))
                 or registered.get("paired") is not True or registered.get("comparison_qualified") is not True
                 or registered.get("comparison_completed") is not False or registered.get("qualification") != "incumbent_passed"
                 or reference.get("timing") != "late" or reference.get("interval") != RECOVERY_INTERVAL
                 or reference.get("start") != parent["step"] + average_from
                 or reference.get("end") != parent["step"] + end
-                or offset < first or offset % RECOVERY_INTERVAL):
-            return None
+                or not first <= offset <= end or offset % RECOVERY_INTERVAL):
+            break
         offsets.append(offset)
+    late = sum(offset > end - 2 * RECOVERY_INTERVAL for offset in offsets)
+    # C394's estimated split overhead exceeded two unused 500-update tails.
+    if late and len(offsets) - late <= 2 * late:
+        return end
+    if len(offsets) != WINDOW or (policy.get("phase") != "production_below_target"
+            and state["cycle"] - calendar >= WINDOW and (reviewed is None or state["cycle"] - reviewed >= WINDOW)):
+        return None  # Require a full routine window before moving the stage earlier.
     stage = max(offsets)
     return stage if valid_reference_stage(stage, end) and end - stage > 2 * RECOVERY_INTERVAL else None
 

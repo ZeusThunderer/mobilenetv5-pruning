@@ -7114,7 +7114,7 @@ def test_late_averaged_reference_can_age_out_its_first_candidate_window(policy):
 
 
 @pytest.mark.parametrize("interruption", ["checkpoint", "control_receipt"])
-@pytest.mark.parametrize("mode", ["full", "staged", "adaptive", "tail_safety"])
+@pytest.mark.parametrize("mode", ["full", "staged", "adaptive", "tail_safety", "late"])
 def test_completed_average_control_is_used_after_two_restarts(policy, tmp_path, monkeypatch, interruption, mode):
     from sparsify.train.config import load, to_dict
 
@@ -7135,10 +7135,12 @@ def test_completed_average_control_is_used_after_two_restarts(policy, tmp_path, 
     settings = {"recovery_profile": "early", "training_lr": 1.5e-5, "extension_lr": 7.5e-6,
                 "bounded_train_img_size": 224, "bounded_label_smoothing": 0., "bounded_drop_rate": .2}
     boundary, first, end = policy.averaged_reference_bounds(state, 15, "late")
-    staged = mode != "full"
+    staged = mode not in ("full", "late")
     coverage = end - (1000 if mode == "adaptive" else 500) if staged else end
     if mode == "adaptive":
         consecutive_routine_history(policy, root, state)
+    if mode == "late":
+        consecutive_routine_history(policy, root, state, offsets=(3750,))
     compute = SimpleNamespace(deadline=10000., occupied_seconds=200., checkpoint=lambda: 8000.)
     launches = []
     verified_steps = []
@@ -7193,7 +7195,7 @@ def test_completed_average_control_is_used_after_two_restarts(policy, tmp_path, 
             interrupted.setattr(policy, "record", stop_after_receipt)
         with pytest.raises(InterruptedError, match="after control"):
             policy.registered_average_control(root, work, state, settings, compute, 15, timing="late",
-                                              parent_verification=verification, stage_reference=staged)
+                                              parent_verification=verification, stage_reference=mode != "full")
 
     for _ in range(2):
         result, averaging, seconds = policy.registered_average_control(root, work, state, settings, compute, 15, timing="late",
@@ -7264,9 +7266,14 @@ def consecutive_routine_history(policy, root, state, *, offsets=(3000, 3000, 300
     ((3000, 3000, 3000, 3000), True, "reserve", None),
     ((3000, 3000, 3000, 3000), True, "ratio", None),
     ((3000, 3000, 3000, 3000), True, "gap", None),
+    ((3750,), True, None, 4000),
+    ((3750, 3000, 3500), True, None, 4000),
+    ((3750, 3000, 3000, 3000), True, None, None),
+    ((3750, 3000, 3750, 3000), True, None, 4000),
+    ((3750, 3000), True, "reserve", None),
 ])
-def test_early_reference_stage_requires_a_complete_same_recipe_routine_window(policy, tmp_path, offsets, latest_review, change, stage):
-    choice = importlib.import_module("pruning_sustained").routine_reference_stage_updates
+def test_reference_schedule_uses_comparable_routine_endpoints(policy, tmp_path, offsets, latest_review, change, stage):
+    choice = importlib.import_module("pruning_sustained").routine_reference_coverage_updates
     state = {"cycle": 392, "step": 1051250, "checkpoint": "current"}
     rows = consecutive_routine_history(policy, tmp_path, state, offsets=offsets, latest_review=latest_review)
     if change == "reserve":
