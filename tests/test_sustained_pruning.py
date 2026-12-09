@@ -900,6 +900,37 @@ def test_sustained_rate_requires_two_nonoverlapping_windows(policy, tmp_path):
         status.update({key: decision[key] for key in ("qualified_windows", "last_window_cycle")})
 
 
+def test_registered_recipe_can_requalify_on_new_windows_after_a_slow_rollout(policy, tmp_path):
+    state, option = registered_fixture()
+    incumbent = policy.pruning_recipe(option["incumbent"])
+    sustained = {"registration_sha256": policy.recipe_digest(option), "winner_recipe": incumbent,
+                 "comparison_qualified": True, "pilot_anchor": 387, "calendar_anchor": 387,
+                 "phase": "production_below_target", "last_window_cycle": 391, "qualified_windows": 0,
+                 "repair_rate": 500000., "feasible_milestone": 5}
+    live = state["live_weights"]
+    for cycle in range(387, 404):
+        if cycle > 387:
+            live -= 2500000 if 391 < cycle <= 399 else 150000
+        accepted = {**state, "cycle": cycle, "checkpoint": f"c{cycle}", "accepted_at": 1500 + (cycle-387)*3600,
+                    "live_weights": live, "deadline_policy": {**state["deadline_policy"], "sustained": sustained}}
+        folder = tmp_path / f"cycle_{cycle:03d}"
+        folder.mkdir()
+        policy.record(folder / "accepted.json", accepted)
+        if cycle < 391:
+            continue
+        decision = policy.registered_plan(tmp_path, accepted, option, 295889472, accepted["accepted_at"], option["deadline"])
+        assert decision["recipes"] == [incumbent] and decision["repair_rate"] == 500000.
+        if 395 <= cycle <= 402:
+            assert decision["phase"] == "production" and decision["feasible_milestone"] is None
+            assert decision["qualified_windows"] == (1 if cycle < 399 else 2)
+            assert decision["last_window_cycle"] == (395 if cycle < 399 else 399)
+        else:
+            assert decision["phase"] == "production_below_target" and decision["qualified_windows"] == 0
+        sustained = {**sustained, **{key: decision[key] for key in (
+            "phase", "qualified_windows", "last_window_cycle", "feasible_milestone",
+        )}}
+
+
 @pytest.mark.parametrize(("repair_rate", "expected_phase"), [(None, "requalify"), (900000, "production_below_target")])
 def test_slow_overlapping_window_does_not_change_the_pruning_recipe(policy, tmp_path, repair_rate, expected_phase):
     state, option = registered_fixture()

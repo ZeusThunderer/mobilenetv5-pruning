@@ -527,6 +527,12 @@ one shared extension. At C392's incumbent yield, removing 432 seconds from
 the measured comparable cost would allow about 484,000 removals per hour.
 That projection assumes an early pass and excludes the second comparison arm.
 
+A below-target rollout can qualify again through actual accepted cycles after
+an execution change. One new nonoverlapping four-cycle window at the required
+pace restores provisional qualification. A second such window confirms it.
+The recorded comparison allowance stays spent. A new complete slow window
+returns the rollout to its measured below-target status.
+
 C392 qualified both doses. The 42,240 and 47,520 arms measured 428,021 and
 449,197 net removals per hour when each included the shared control and its
 calibration charge. The challenger improved that rate by 4.95%. Promotion

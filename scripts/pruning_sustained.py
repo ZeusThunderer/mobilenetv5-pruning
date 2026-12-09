@@ -693,6 +693,9 @@ def registered_plan(root, state, option, total, now, deadline):
     repair_rate = previous.get("repair_rate")
     feasible = previous.get("feasible_milestone")
     below_target = previous.get("phase") == "production_below_target"
+    if below_target and last_window is None:
+        # A legacy below-target receipt can lack the end of its evaluated window.
+        last_window = cycle
     pace = None
     phase = "comparison"
     if below_target:
@@ -703,13 +706,14 @@ def registered_plan(root, state, option, total, now, deadline):
         before = json.loads((root / f"cycle_{cycle-WINDOW:03d}/accepted.json").read_bytes())
         pace = window_pace(before, state, now, total, deadline, complete_cycles=True)
         # Report overlapping windows without spending the comparison on reused cycles.
-        if not below_target and (last_window is None or cycle - last_window >= WINDOW):
+        if last_window is None or cycle - last_window >= WINDOW:
             if pace["on_pace"]:
                 if anchor is not None and cycle - anchor >= WINDOW:
                     phase = "production"
                     windows += 1
                     last_window = cycle
-            else:
+                    feasible = None
+            elif not below_target:
                 last_window = cycle
                 if repair_rate is None:
                     phase, repair_rate, windows = "requalify", pace["per_hour"], 0
