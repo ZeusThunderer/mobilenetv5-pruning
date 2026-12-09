@@ -266,10 +266,9 @@ to the single registered reserve. New late-averaging plans can train to
 first eligible window. A near miss in the first eligible window can age out
 inside the original candidate. A frozen comparison retains its original
 ceiling and paths on restart. When a single-arm averaged pilot advances with
-its paired reserve, that dose starts a fresh four-cycle pace window under the
-qualified recovery schedule. The next cycle can measure the new incumbent
-directly. A failed initial or pace comparison still requires its own
-qualification.
+its paired reserve, the new dose starts its own qualification window under the
+qualified recovery schedule. The calendar review retains completed cycles
+across reserve promotions.
 
 C388's reserve passed at step 1,038,500 with 443,520 accepted removals,
 2.47491× compression, 83.74% top-1 and CE 0.62138. The three matched CE gaps
@@ -431,6 +430,24 @@ C391 reserve acceptance at 16:50, the planner now reviews the whole 326,399/hour
 window against 482,426/hour required and registers one 42,240 versus 47,520 comparison.
 The regression also tests fast windows with mixed doses and the next nonoverlapping
 window after a pace comparison finishes on its reserve.
+
+C391's reserve passed at step 1,048,250. Its final averaged holdouts were
+83.51%, 83.52% and 83.67% top-1, with paired CE gaps of +0.00089, +0.00193
+and +0.00041. The witnessed acceptance retained 118,114,035 nonzero weights
+for 2.50512× compression and 443,520 net removals. The two arms, control and
+checkpointing took 98.6 calendar minutes for 269,895 removals/hour.
+
+After the acceptances following C387, the real four-cycle window measured
+1,884,960 removals in 5.77 hours, or 326,540/hour against 482,420/hour required.
+The planner selected a single 42,240 versus 47,520 pace comparison on the
+accepted C391 parent. The service reloaded after verifying the C391 commit
+witness and before the next worker started. The new service loaded step
+1,048,250 and opened the shared C392 reference with the same quality gates.
+The worker recorded its first training metric at step 1,048,300. The paired
+comparison plan is written after the reference finishes.
+The C391 preview was rebuilt from the acceptance receipt. Its Windows archive
+contains the verified report, both slide formats and the paired recovery plot
+with the underlying holdout values.
 
 The saved second moment is a measurement after several spikes. A spike-focused replay
 would sample the stem bias's squared gradient, prior second moment and actual AdamW
