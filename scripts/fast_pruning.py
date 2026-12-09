@@ -471,7 +471,16 @@ def pending_dynamic_acceptance(work: Path, state: dict, *, cutoff=None) -> dict 
     if not path.is_file():
         return None
     pending = json.loads(path.read_text())
+    sustained = pending.get("deadline_policy", {}).get("sustained", {})
+    registered = "registration_sha256" in sustained
+    if not registered:
+        for name in ("sustained_average_plan.json", "sustained_plan.json"):
+            plan = work / name
+            if plan.is_file() and json.loads(plan.read_bytes()).get("registration", {}).get("version") == 2:
+                raise InvalidPendingAcceptance(f"Pending acceptance is missing its registered pruning policy at {path}")
     if "recovery_horizon" not in pending or "previous_checkpoint" not in pending:
+        if registered:
+            raise InvalidPendingAcceptance(f"Pending registered acceptance is missing recovery evidence at {path}")
         return None
     chosen = Path(pending["checkpoint"]).resolve()
     run, step = chosen.parents[1], pending["step"]
@@ -485,10 +494,7 @@ def pending_dynamic_acceptance(work: Path, state: dict, *, cutoff=None) -> dict 
         or (horizon["status"] == "passed" and not matches_reported_recovery(horizon, run, step))
     ):
         raise InvalidPendingAcceptance(f"Pending acceptance differs from its checkpoint or current parent at {path}")
-    registered_plan = work / "sustained_plan.json"
-    sustained = pending.get("deadline_policy", {}).get("sustained", {})
-    if ("registration_sha256" in sustained or registered_plan.is_file()
-            and json.loads(registered_plan.read_text()).get("registration", {}).get("version") == 2):
+    if registered:
         from pruning_deadline import verify_registered_acceptance
         from pruning_sustained import committed_before
 
@@ -1739,7 +1745,7 @@ def run_campaign(
             record(status, {**identity, "state": "resource_wait", "reason": str(exc)})
             print(exc, flush=True)
             return os.EX_TEMPFAIL
-        except (ValueError, FileNotFoundError) as exc:
+        except (InvalidPendingAcceptance, ValueError, FileNotFoundError) as exc:
             record(status, {**identity, "state": "input_error", "reason": str(exc)})
             return 21
         except Exception as exc:

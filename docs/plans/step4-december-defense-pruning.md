@@ -53,6 +53,17 @@ Two retries of each now freeze C390 and retain the invalid entry and its reason.
 recovery checks the already accepted checkpoint on disk before writing the report.
 [Cutoff regression](../../tests/test_bounded_pruning.py)
 
+A copy of C392's acceptance with its registration marker removed previously
+advanced the root cursor without a commit witness. The pending-acceptance
+reader now recognizes the averaged plan and rejects the missing registered
+policy as invalid input. The cutoff keeps the previously accepted checkpoint
+and records the reason. A regression uses the registered comparison,
+serialized masks and three matched holdouts. It runs two finalizations after
+the cutoff for a witnessed receipt, an unwitnessed receipt and incomplete
+registered receipts. It also checks that two live resumes promote a verified
+candidate once with its original recorded duration.
+[Acceptance regression](../../tests/test_sustained_pruning.py)
+
 A controller replay kept the archived C315–C327 counts and timestamps. With adoption
 simulated at C315, the first four cycles achieved 318 removals/hour and requested one
 new comparison. With a passing comparison simulated at C320, C320–C324 achieved

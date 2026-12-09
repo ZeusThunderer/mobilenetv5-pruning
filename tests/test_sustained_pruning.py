@@ -248,6 +248,120 @@ def test_cutoff_accepts_only_the_observed_commit_of_a_registered_receipt(policy,
         policy.committed_before(tmp_path, {**acceptance, "checkpoint": "different"}, 100, cutoff=100)
 
 
+@pytest.mark.parametrize("event", ["missing_policy", "missing_recovery", "unwitnessed", "witnessed", "resumed"])
+def test_averaged_acceptance_recovers_at_the_root_cursor_and_cutoff(policy, tmp_path, monkeypatch, event):
+    fast = importlib.import_module("fast_pruning")
+    bounded = importlib.import_module("pruning_bounded")
+    monkeypatch.setattr(fast, "RUNS", tmp_path / "locks")
+    monkeypatch.setattr(bounded, "run_cycle", lambda *args: pytest.fail("the saved arm must not run again"))
+    clock = [7900]
+    monkeypatch.setattr(policy.time, "time", lambda: clock[0])
+    total, halted, deadline = 1000, 200, 8000
+    state, option = registered_fixture()
+    start = state["step"]
+    boundary, finish, coverage = start + 500, start + 1250, start + 1750
+    outcome = {"status": "passed", "offset": 750, "censored": False}
+
+    def snapshot(checkpoint, step, masked, tracker=None):
+        checkpoint.mkdir(parents=True)
+        mask = torch.arange(total) < masked
+        torch.save({"masks": [mask]}, checkpoint / "halt.pt")
+        for component in ("model", "optimizer", "scheduler", "collector"):
+            (checkpoint / f"{component}.pt").touch()
+        policy.record(checkpoint / "meta.json", {"step": step, "tracker": tracker})
+
+    def metrics(run, score, loss, coverage, *, extra=()):
+        observations = {step: {"kind": "holdout", "step": step, "top1": score, "loss": loss}
+                        for step in range(boundary + 250, coverage + 1, 250)}
+        lines = [row for step, holdout in observations.items()
+                 for row in ({"kind": "recovery_weight_average", "step": step}, holdout)]
+        (run / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in (*lines, *extra)))
+        return observations
+
+    parent = tmp_path / "parent" / "ckpt" / f"step_{start:08d}"
+    control = tmp_path / "control" / "ckpt" / f"step_{coverage:08d}"
+    snapshot(parent, start, halted)
+    snapshot(control, coverage, halted)
+    state.update(checkpoint=str(parent), initial=str(parent), live_weights=total-halted,
+                 compression=total/(total-halted), holdout={"top1": .84, "loss": .63},
+                 deadline_policy={"dose": {"target": 4}})
+    option.update(source=str(parent), deadline=deadline, incumbent={"target": 4},
+                  challenger={"target": 4, "return_step_divisor": 2}, reserve={"target": 3})
+    policy.record(control.parents[1] / "config.json", {"train": {"fixed_recovery_average_start": boundary}})
+    metrics(control.parents[1], .84, .63, coverage)
+    work = tmp_path / f"cycle_{state['cycle']+1:03d}"
+    work.mkdir()
+    identity = {"control": {}, "method": "curvature", "cut_cadence": 15, "defrost_ratio": .30,
+                "averaging": {"start": boundary, "end": coverage, "interval": 250}, "common_control_seconds": 1200}
+
+    def evaluate(recipe, label):
+        arm = recorded_arm(policy, work, state, recipe, label)
+        arm.update(recovery_weight_average_every=250, moving_recovery_average_offset=boundary-start,
+                   recovery_ceiling_updates=coverage-start)
+        directory = work / f"bounded_{label}_curvature"
+        policy.record(directory / "arm.json", {key: value for key, value in arm.items() if key != "calibration_seconds"})
+        pair_path = work / f"{arm['run']}_pair.json"
+        pair = policy.read_receipt(pair_path)
+        pair.update(averaging_start=boundary, control_prefix=str(parent), control_coverage_end=coverage, control=str(control))
+        policy.record(pair_path, pair)
+        return arm, "matched holdout", 0
+
+    chosen, decision = policy.run_window(tmp_path, work, state, option, total, 1100, deadline, evaluate, identity=identity)
+    live = state["live_weights"] - chosen["net"]
+    ratio = total / live
+    candidate = Path(chosen["checkpoint"])
+    snapshot(candidate, finish, total-live, {fast.RECOVERY_DECISION: outcome})
+    policy.record(candidate.parents[1] / "config.json", {"train": {}})
+    observed = metrics(candidate.parents[1], .835, .635, finish,
+                       extra=({"kind": "sparsity", "step": finish, "compression": ratio},))
+    accepted = {**state, "cycle": state["cycle"] + 1, "step": finish, "checkpoint": str(candidate),
+                "previous_checkpoint": str(parent), "accepted_at": 7800, "live_weights": live,
+                "net_removed": chosen["net"], "compression": ratio, "holdout": observed[finish],
+                "cycle_compute_seconds": 3100.,
+                "recovery_horizon": {"status": "passed", "checkpoint": str(candidate), "outcome": outcome,
+                                     "recipe": {"min_top1": .835, "max_loss": .690}},
+                "deadline_policy": {"sustained": policy.published_sustained_policy(decision)}}
+    rejected = {"missing_policy": "missing its registered pruning policy", "missing_recovery": "missing recovery evidence"}
+    if event == "missing_policy":
+        accepted["deadline_policy"]["sustained"].pop("registration_sha256")
+    elif event == "missing_recovery":
+        accepted.pop("recovery_horizon")
+    settings = {"bounded_pruning": True, "prunable_weights": total}
+    rollback = tmp_path / "bounded_pruning" / "rollback"
+    rollback.mkdir(parents=True)
+    cursor, receipt = tmp_path / "accepted.json", work / "accepted.json"
+    receipts = {cursor: state, receipt: accepted, rollback / "accepted.json": state,
+                work / "bounded_settings.json": settings, tmp_path / "settings.json": settings,
+                tmp_path / "status.json": {"state": "running", "deadline": deadline}}
+    for path, data in receipts.items():
+        policy.record(path, data)
+    witness = work / "sustained_acceptance_commit.json"
+    if event == "witnessed":
+        assert policy.committed_before(work, accepted, deadline)
+    elif event in rejected or event == "resumed":
+        expected = 21 if event in rejected else 0
+        for _ in range(2):
+            assert fast.run_campaign(parent, tmp_path, accepted["cycle"]) == expected
+
+    promoted = event in ("resumed", "witnessed")
+    before_witness = witness.read_bytes() if promoted else None
+    expected_state = accepted if promoted else state
+    for now in (8100, 8300):
+        clock[0] = now
+        report = bounded.save_cutoff_report(tmp_path, now, deadline)
+        frozen = policy.read_receipt(report)
+        assert frozen["cycle"] == expected_state["cycle"] and frozen["checkpoint"] == expected_state["checkpoint"]
+        assert policy.read_receipt(cursor) == expected_state
+        assert frozen["rollout"]["net"] == (chosen["net"] if promoted else 0)
+        if event in rejected:
+            assert rejected[event] in frozen["pending_acceptance_error"]
+    assert policy.read_receipt(receipt) == accepted
+    if promoted:
+        assert witness.read_bytes() == before_witness
+    else:
+        assert not witness.exists()
+
+
 def test_acceptance_checks_physical_dose_with_trainable_zeros(policy, tmp_path, monkeypatch):
     deadline = importlib.import_module("pruning_deadline")
     bounded = importlib.import_module("pruning_bounded")
