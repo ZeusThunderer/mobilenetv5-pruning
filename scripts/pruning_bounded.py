@@ -9524,7 +9524,7 @@ def run_cycle(root, work, state, settings, compute):
             recipe["recovery_smoothing_switch"] = trial["recovery_smoothing_switch"]
         if promoting and trial.get("minimum_net"):
             recipe["bounded_minimum_net"] = trial["minimum_net"]
-        if label == "incumbent_after_comparison" and minimum_net:
+        if minimum_net and (registered_recipe is not None or label == "incumbent_after_comparison"):
             recipe["bounded_minimum_net"] = minimum_net
         if gradient_cap is not None:
             recipe = {**recipe, "bounded_grad_clip": gradient_cap}

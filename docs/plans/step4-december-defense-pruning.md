@@ -117,6 +117,22 @@ first applied update on 739 sampled returned coordinates was 50.7% of the refere
 at the opening return. Every train-panel CE interval for the three alternatives
 included zero across the three return checkpoints. The registered comparison therefore uses
 66,000 and 52,800 requested removals per cut with the same return policy.
+The frozen reconstruction comparison filled all 66,000 positions at each sample size.
+The first eighth, quarter and half shared 13,726, 18,433 and 27,071 positions with
+the full-gradient cut (20.80%, 27.93% and 41.02%). Across disjoint halves, 27.47% of
+resolved opening victims had opposite signs. The event-linearity stage started at 06:49.
+It finished in 35.0 minutes with 96 measurements on panels of 1,000 images.
+Repeating the forward calculation and undoing the perturbations reproduced the
+unperturbed losses exactly. On the same 64 training batches, the fixed and moving
+estimates disagreed in sign on 25.25% and 25.26% of resolved weights at the middle
+and final cut. The C387 registration was saved at 07:26 with a single 42,240 reserve
+and a December 18, 15:00 Moscow cutoff.
+The first production trainer on the RTX 5070 Ti removed 66,000 weights at
+step 1,031,750, returned 19,800 at step 1,031,783 and advanced to the next cut.
+The startup service saved its observation at 07:32.
+For newly opened registered arms, the trainer receives the same 98% floor used
+at acceptance. Its existing mask-count guard stops an arm once the remaining
+scheduled cuts cannot meet that floor. A resumed arm keeps its frozen inputs.
 
 The user service `efficient-nn-c386-gradient-audit.service` owns the 5070 Ti lock. The already queued
 `efficient-nn-c386-reference.service` requires the full-pass receipt before collecting the reference

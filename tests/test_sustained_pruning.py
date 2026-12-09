@@ -374,6 +374,8 @@ def test_sustained_cycle_keeps_the_qualified_parent_and_resource_semantics(polic
 
     def cut(root, work, state, recipe, compute, label, method, budget, target, **kw):
         challenger = (target == 120 or recipe.get("defrost_return_step_divisor") == 2)
+        if version == 2:
+            assert recipe["bounded_minimum_net"] == 510
         if challenger:
             if outcome in {"failure", "signal"}:
                 raise subprocess.CalledProcessError(1 if outcome == "failure" else -15, "trainer")
