@@ -1,5 +1,6 @@
 """Frozen healthy-baseline audit. Explicit launch only; never runs an optimizer or persistent pruning."""
 import argparse
+import hashlib
 import json
 import time
 from pathlib import Path
@@ -8,6 +9,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from diag import load_model, precision, run_cfg
+from fast_pruning import record
 
 from sparsify.data.memmap import MemmapImages
 from sparsify.data.packed import PackedImageNet
@@ -28,6 +30,50 @@ def prediction(weights, gradient, alpha=1.0):
     return -alpha * float((weights.double() * gradient.double()).sum())
 
 
+def measure_training_prefixes(a, out, ck):
+    cfg = run_cfg(ck)
+    aug = AugCfg(**cfg["aug"])
+    if aug.mixup or aug.cutmix or aug.re_prob:
+        raise ValueError("Fixed training prefixes require independent labelled examples")
+    dataset = PackedImageNet(a.root, "train")
+    n = len(dataset.labels)
+    stops = [n // 8, n // 4, n // 2, n]
+    batch_size = cfg["data"]["batch_size"]
+    seed = 386
+    order = np.random.default_rng(seed).permutation(n)
+    with (ck / "model.pt").open("rb") as f:
+        model_digest = hashlib.file_digest(f, "sha256").hexdigest()
+    with (Path(a.root) / "train.npz").open("rb") as f:
+        data_digest = hashlib.file_digest(f, "sha256").hexdigest()
+    manifest = {
+        "schema": 1, "model_sha256": model_digest, "train_index_sha256": data_digest,
+        "train_bytes": (Path(a.root) / "train.bin").stat().st_size,
+        "order_seed": seed, "augmentation_seed": seed, "dropout_seed": seed, "prefixes": stops,
+        "batch_size": batch_size, "aug": cfg["aug"], "model": cfg["model"],
+        "precision": "bf16" if a.device.startswith("cuda") else "fp32",
+        "compile": not a.no_compile, "torch": str(torch.__version__),
+    }
+    path = out / "prefix_manifest.json"
+    if path.exists() and json.loads(path.read_text()) != manifest:
+        raise ValueError("Training prefix manifest does not match the saved experiment")
+    record(path, manifest)
+    model, fwd, items, _ = load_model(ck, a.device, train=True, compile_=not a.no_compile)
+    if not a.no_compile:
+        autotune_headroom(3.0, a.device)
+    gpu = GpuBatch(aug, device=a.device)
+
+    def batches(start, end):
+        loader = grads.list_loader(a.root, order[start:end].tolist(), aug, seed, batch_size, a.workers)
+        return (gpu(x, y) for x, y in loader)
+
+    count = grads.training_prefixes(
+        model, fwd, [item.param for item in items], batches,
+        lambda logits, y: F.cross_entropy(logits.float(), y, label_smoothing=aug.smoothing),
+        stops, batch_size, out, seed=seed,
+    )
+    record(out / "prefix_complete.json", {"images": count})
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--out', required=True)
@@ -39,9 +85,14 @@ def main():
     p.add_argument('--beta', type=float, default=6e-4)
     p.add_argument('--floor', type=float, default=1e-8)
     p.add_argument('--no-compile', action='store_true')
+    p.add_argument('--training-prefixes', action='store_true', help='collect exact nested train gradients only')
     a = p.parse_args()
     out, ck = Path(a.out), Path(a.ckpt)
     out.mkdir(parents=True, exist_ok=True)
+    if a.training_prefixes:
+        precision(fp32=False)
+        measure_training_prefixes(a, out, ck)
+        return
     manifest = vars(a) | {'model_size': (ck / 'model.pt').stat().st_size,
                           'model_mtime_ns': (ck / 'model.pt').stat().st_mtime_ns,
                           'config': run_cfg(ck), 'schema': 1,
