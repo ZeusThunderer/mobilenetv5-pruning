@@ -145,7 +145,8 @@ def run_script(path: str, *args: object, timeout: float | None = None) -> None:
         else:
             with subprocess.Popen(command, start_new_session=True) as process:
                 activity = ACTIVE_ARM.get()
-                progress = WorkerProgress(*activity, path, arguments, process.pid) if activity is not None else None
+                progress = (WorkerProgress(activity.path, activity.parent, activity.label, path, arguments, process.pid,
+                                           on_metric=activity.on_metric) if activity is not None else None)
                 try:
                     grace = CHECKPOINT_GRACE_SECONDS if calendar_limited or training else 20
                     if timeout is not None:

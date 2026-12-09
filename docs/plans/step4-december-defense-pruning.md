@@ -470,6 +470,26 @@ calibration and resolves to its 101.54-second setup charge. The first trainer
 applied the saved 42,240-weight selection at step 1,048,250, returned 12,672
 weights at step 1,048,283 and recorded training at step 1,048,300.
 
+After the C392 reference reload, the controller read 5.35 GB before it
+opened calibration, 76 seconds after it announced the resumed parent.
+The registered averaged path now starts the full parent SHA-256 during
+the last 1,000 control updates. It checks the file identities again before
+using the digest and retains the foreground verification on restarts with
+completed controls or after a file changes.
+
+A read of all 5,330,413,766 C391 bytes reproduced the digest in C392's
+frozen plan. At the 32 MiB/s background rate it finished in 160.03 seconds
+alongside the running C392 masked recovery. The median for four steady
+training intervals just before the probe was 167.99 images/s. The median
+for six during the probe was 167.89 images/s. Timing on a live paired
+reference and across a complete cycle remains to be measured.
+
+At the required C392 rate, the entire cycle can spend 3,301.1 seconds for
+443,520 removals or 3,713.7 seconds for 498,960. The measured control and
+shared calibration leave 1,263.6 and 1,676.2 seconds respectively for all
+remaining work. C391's qualifying 42,240 path used 3,863.9 charged seconds
+including the control, setup and passing arm.
+
 The saved C391 gate decisions also matched when the controller saw only the
 reference through each decision step. The final reference observation used by
 either arm was at +3,500. The following 500 updates and their holdouts took

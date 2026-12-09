@@ -2,11 +2,21 @@
 
 import json
 import time
+from collections.abc import Callable
 from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
 
 ACTIVE_ARM = ContextVar("bounded_pruning_active_arm", default=None)
+
+
+@dataclass(frozen=True)
+class ActiveArm:
+    path: Path
+    parent: str
+    label: str
+    on_metric: Callable[[dict], None] | None = None
 
 
 class WorkerStalled(RuntimeError):
@@ -21,8 +31,9 @@ def process_stamp(pid):
 
 
 class WorkerProgress:
-    def __init__(self, path, parent, label, script, args, pid):
+    def __init__(self, path, parent, label, script, args, pid, *, on_metric=None):
         self.path = path
+        self.on_metric = on_metric
         self.result = {"parent": parent, "arm": label, "pid": pid, "started_at": time.time(),
                        "pid_start": process_stamp(pid)}
         self.start = self.last = time.monotonic()
@@ -38,8 +49,7 @@ class WorkerProgress:
                 self.output = Path(args[args.index("--output") + 1])
             self.result["phase"] = "calibration"
         self.signature = self.files()
-        self.result["last_metric"] = self.last_metric()
-        self.save(state="running", next_action="wait for a new metric or checkpoint")
+        self.record_metric(state="running", next_action="wait for a new metric or checkpoint")
 
     def files(self):
         if self.run is not None:
@@ -78,6 +88,13 @@ class WorkerProgress:
         tmp.write_text(json.dumps(self.result, indent=2))
         tmp.replace(self.path)
 
+    def record_metric(self, **values):
+        previous = self.result.get("last_metric")
+        metric = self.last_metric()
+        self.save(last_metric=metric, **values)
+        if self.on_metric is not None and metric is not None and metric != previous:
+            self.on_metric(metric)
+
     def check(self):
         now = time.monotonic()
         signature = self.files()
@@ -85,7 +102,7 @@ class WorkerProgress:
             self.signature = signature
             self.intervals.append(now - self.last)
             self.last = now
-            self.save(last_progress_at=time.time(), last_metric=self.last_metric())
+            self.record_metric(last_progress_at=time.time())
         limit = max(900., 2 * median(self.intervals[-10:])) if self.intervals else 1800.
         if now - self.last > limit:
             self.save(state="stalled", idle_seconds=now-self.last, next_action="stop child and resume from its checkpoint")

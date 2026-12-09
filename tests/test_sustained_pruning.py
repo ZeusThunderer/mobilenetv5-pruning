@@ -4,6 +4,7 @@ import json
 import subprocess
 import time
 from pathlib import Path
+from threading import Event
 
 import pytest
 import torch
@@ -549,6 +550,68 @@ def test_parent_digest_keeps_only_reusable_pages_with_memory_headroom(policy, tm
     assert dropped == names - reusable
 
 
+def digest_fixture(path):
+    path.mkdir(parents=True)
+    for name in ("model", "halt", "optimizer", "scheduler", "collector", "pruner", "defroster"):
+        (path / f"{name}.pt").write_bytes(name.encode())
+    (path / "meta.json").write_text('{"step":1000}')
+    return path
+
+
+@pytest.mark.parametrize("replace_component", [False, True])
+def test_parent_verification_reuses_only_an_unchanged_complete_hash(policy, tmp_path, monkeypatch, replace_component):
+    path = digest_fixture(tmp_path / "run/ckpt/step_00001000")
+    full_digest = policy.checkpoint_digest
+    original = full_digest(path)
+    reads = []
+
+    def digest(*args, **kwargs):
+        reads.append("digest_file" in kwargs)
+        return full_digest(*args, **kwargs)
+
+    monkeypatch.setattr(policy, "checkpoint_digest", digest)
+    with policy.ParentCheckpointVerification(path) as verification:
+        verification.observe({"step": 3999}, 4000)
+        assert verification.future is None
+        verification.observe({"step": 4000}, 4000)
+        verification.future.result(timeout=5)
+        verification.observe({"step": 4050}, 4000)
+        if replace_component:
+            replacement = path / "new.pt"
+            replacement.write_bytes(b"new selected weights")
+            replacement.replace(path / "model.pt")
+        chosen = verification.finish()
+
+    assert reads == ([True, False] if replace_component else [True])
+    assert chosen == full_digest(path) and (chosen != original) == replace_component
+
+
+def test_parent_verification_without_late_control_progress_hashes_in_the_controller(policy, tmp_path):
+    path = digest_fixture(tmp_path / "run/ckpt/step_00001000")
+    with policy.ParentCheckpointVerification(path) as verification:
+        verification.observe({"step": 3800}, 4000)
+        assert verification.future is None
+        assert verification.finish() == policy.checkpoint_digest(path)
+
+
+def test_parent_verification_stops_its_read_when_the_control_is_interrupted(policy, tmp_path, monkeypatch):
+    path = digest_fixture(tmp_path / "run/ckpt/step_00001000")
+    started = Event()
+
+    def digest(*args, **kwargs):
+        started.set()
+        assert verification.cancel.wait(5)
+        raise InterruptedError("parent verification cancelled")
+
+    monkeypatch.setattr(policy, "checkpoint_digest", digest)
+    with pytest.raises(RuntimeError, match="control interrupted"), policy.ParentCheckpointVerification(path) as verification:
+        verification.observe({"step": 4000}, 4000)
+        assert started.wait(5)
+        raise RuntimeError("control interrupted")
+    assert verification.future.done()
+    assert isinstance(verification.future.exception(), InterruptedError)
+
+
 def test_recovered_midpoint_preserves_inputs_and_the_later_optimizer(policy, tmp_path):
     midpoint = importlib.import_module("pruning_recovered_average").checkpoint_midpoint
     snapshots = []
@@ -1039,8 +1102,9 @@ def test_bounded_cycle_uses_the_capped_control_and_the_original_pack(policy, rej
     monkeypatch.setattr(policy, "checkpoint_digest", lambda *args, **kwargs: "a" * 64)
     monkeypatch.setattr(bounded, "prepare_pack", lambda *args, **kwargs: pytest.fail("must reuse the first selection"))
 
-    def control(root, work, parent, values, compute, cadence, *, timing):
+    def control(root, work, parent, values, compute, cadence, *, timing, parent_verification):
         assert parent == state and values["bounded_grad_clip"] == 1024 and timing == "late" and cadence == 15
+        assert parent_verification.path == Path(state["checkpoint"])
         return values, {"start": 1044250, "end": 1046000, "interval": 250}, 1800
 
     class ClippedArmReady(RuntimeError):

@@ -30,3 +30,56 @@ def test_observer_tracks_the_worker_and_grants_checkpoint_writes_time(tmp_path, 
     with pytest.raises(progress.WorkerStalled, match="worker 42"):
         watched.check()
     assert watched.result["state"] == "stalled"
+
+
+def test_control_metric_callback_receives_the_saved_step_and_only_new_complete_rows(tmp_path, monkeypatch):
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    progress = importlib.import_module("pruning_progress")
+    monkeypatch.chdir(tmp_path)
+    run = tmp_path / "runs" / "test_control"
+    run.mkdir(parents=True)
+    metrics = run / "metrics.jsonl"
+    metrics.write_text('{"kind":"train","step":2000}\n')
+    steps = []
+    watched = progress.WorkerProgress(tmp_path / "activity.json", "parent", "control", "scripts/train.py",
+                                     ["run=test_control"], 42, on_metric=lambda row: steps.append(row["step"]))
+    with metrics.open("a") as stream:
+        stream.write('{"kind":"train",')
+    watched.check()
+    with metrics.open("a") as stream:
+        stream.write('"step":2050}\n')
+    watched.check()
+    watched.check()
+    assert steps == [2000, 2050]
+
+
+def test_control_metric_reaches_the_registered_worker_callback(tmp_path, monkeypatch):
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    campaign = importlib.import_module("pruning_campaign")
+    progress = importlib.import_module("pruning_progress")
+    monkeypatch.chdir(tmp_path)
+    trainer = tmp_path / "scripts" / "train.py"
+    trainer.parent.mkdir()
+    trainer.write_text(
+        'from pathlib import Path\n'
+        'run = Path("runs/test_control")\n'
+        'run.mkdir(parents=True)\n'
+        '(run / "metrics.jsonl").write_text(\'{"kind":"train","step":4000}\\n\')\n'
+    )
+    steps = []
+
+    def wait(process, _seconds, check):
+        code = process.wait(timeout=5)
+        assert not check()
+        return code
+
+    monkeypatch.setattr(campaign, "wait_training", wait)
+    context = progress.ACTIVE_ARM.set(progress.ActiveArm(tmp_path / "status.json", "parent", "control",
+                                                        lambda row: steps.append(row["step"])))
+    try:
+        campaign.run_script("scripts/train.py", "run=test_control", timeout=180.)
+    finally:
+        progress.ACTIVE_ARM.reset(context)
+    assert steps == [4000]

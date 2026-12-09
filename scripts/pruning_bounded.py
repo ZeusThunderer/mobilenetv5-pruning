@@ -6,6 +6,7 @@ import math
 import subprocess
 import tempfile
 import time
+from functools import partial
 from itertools import pairwise
 from pathlib import Path
 from statistics import median
@@ -61,7 +62,7 @@ from pruning_deadline import (
 )
 from pruning_pilot import complete_checkpoint, holdout, recovered
 from pruning_profile_study import matched_window
-from pruning_progress import ACTIVE_ARM, WorkerStalled, process_stamp
+from pruning_progress import ACTIVE_ARM, ActiveArm, WorkerStalled, process_stamp
 
 from sparsify.pruning.curvature_selection import (
     budget_with_carry,
@@ -2453,7 +2454,7 @@ def averaged_reference_bounds(state, cadence, timing):
     return boundary, first, end
 
 
-def registered_average_control(root, work, state, settings, compute, cadence, *, timing=None):
+def registered_average_control(root, work, state, settings, compute, cadence, *, timing=None, parent_verification=None):
     start, every = state["step"], RECOVERY_INTERVAL
     boundary, first, end = averaged_reference_bounds(state, cadence, timing)
     receipt = work / "sustained_average_precontrol_result.json"
@@ -2491,7 +2492,11 @@ def registered_average_control(root, work, state, settings, compute, cadence, *,
                 raise QualityStop("The registered early-averaging reference reached its time allowance")
             return room
 
-        activity = ACTIVE_ARM.set((work / "sustained_activity.json", state["checkpoint"], "sustained_average_control"))
+        on_metric = None
+        if parent_verification is not None:
+            on_metric = partial(parent_verification.observe, minimum_step=end - 4 * every)
+        activity = ACTIVE_ARM.set(ActiveArm(work / "sustained_activity.json", state["checkpoint"],
+                                            "sustained_average_control", on_metric))
         try:
             control, prefix = train_full_weight_control(root, work, state, recipe, compute, boundary, end, time_left)
         finally:
@@ -3013,7 +3018,7 @@ def recover_registered_tail(root, work, state, settings, compute, method, reques
         return None, str(error), precontrol_seconds + charged_since(compute, timing["start"], compute.checkpoint())
 
     phase = "rolling" if rolling else "tail"
-    activity = ACTIVE_ARM.set((work / "sustained_activity.json", state["checkpoint"], f"{label}_{phase}"))
+    activity = ACTIVE_ARM.set(ActiveArm(work / "sustained_activity.json", state["checkpoint"], f"{label}_{phase}"))
     try:
         extra = {}
         if rolling:
@@ -10250,6 +10255,7 @@ def run_cycle(root, work, state, settings, compute):
         from pruning_sustained import (
             REGISTRATION_VERSION,
             TAIL_RESULT,
+            ParentCheckpointVerification,
             averaged_restart_ready,
             checkpoint_digest,
             recipe_digest,
@@ -10282,9 +10288,14 @@ def run_cycle(root, work, state, settings, compute):
             transition.replace(archived)
         if transition.exists():
             raise ValueError("A different recovery decision was already frozen for this parent")
+        parent_sha256 = None
         if use_average and not use_midpoint:
-            settings, average, control_seconds = registered_average_control(root, work, state, settings, compute, cadence,
-                                                                            timing=inherited_average.get("timing"))
+            with ParentCheckpointVerification(state["checkpoint"]) as verification:
+                settings, average, control_seconds = registered_average_control(
+                    root, work, state, settings, compute, cadence, timing=inherited_average.get("timing"),
+                    parent_verification=verification,
+                )
+                parent_sha256 = verification.finish()
 
         def measure_sustained(target, label, pack, timing_name, baseline, registered_recipe=None, *, frozen_cut=None,
                               also_calibrate=None, shared_calibration_seconds=0.):
@@ -10305,7 +10316,7 @@ def run_cycle(root, work, state, settings, compute):
             if prior_cost and prior_cost["incomplete"]:
                 return None, "incomplete", prior_cost["control_seconds"]
             minimum = math.ceil(.98 * cadence * (target - round(defrost_ratio * target)))
-            active = (work / "sustained_activity.json", state["checkpoint"], label) if registered else None
+            active = ActiveArm(work / "sustained_activity.json", state["checkpoint"], label) if registered else None
             activity = ACTIVE_ARM.set(active)
             try:
                 run_round(label, pack, True, retaining=True, retained_fraction=.98, minimum_net=minimum,
@@ -10394,10 +10405,11 @@ def run_cycle(root, work, state, settings, compute):
 
         identity = None
         if registered and not use_midpoint:
-            parent = checkpoint_digest(state["checkpoint"], cache_for_next_branch=True)
+            if parent_sha256 is None:
+                parent_sha256 = checkpoint_digest(state["checkpoint"], cache_for_next_branch=True)
             fixed = {key: value for key, value in settings.items() if key not in ("bounded_plan", "sustained_window")}
             fixed.update(cut_cadence=cadence, defrost_ratio=defrost_ratio, method=methods[0], dose=previous["dose"])
-            identity = {"checkpoint_sha256": parent, "settings_sha256": recipe_digest(fixed),
+            identity = {"checkpoint_sha256": parent_sha256, "settings_sha256": recipe_digest(fixed),
                         "seed": 0, "split": "holdout", "precision": "bf16",
                         "method": methods[0], "cut_cadence": cadence, "defrost_ratio": defrost_ratio,
                         "control": control_schedule(settings, state["step"])[0]}

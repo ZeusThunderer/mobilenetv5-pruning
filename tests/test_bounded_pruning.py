@@ -7111,9 +7111,14 @@ def test_completed_average_control_is_used_after_two_restarts(policy, tmp_path, 
     boundary, first, end = policy.averaged_reference_bounds(state, 15, "late")
     compute = SimpleNamespace(deadline=10000., occupied_seconds=200., checkpoint=lambda: 8000.)
     launches = []
+    verified_steps = []
+    verification = SimpleNamespace(observe=lambda metric, minimum_step: verified_steps.append((metric["step"], minimum_step)))
 
     def finish_trainer(script, *args, timeout):
         assert script == "scripts/train.py" and "--resume" not in args and timeout > 0
+        active = campaign.ACTIVE_ARM.get()
+        assert active.parent == str(source) and active.label == "sustained_average_control"
+        active.on_metric({"kind": "train", "step": end - 750})
         config = to_dict(load(args[args.index("--config") + 1], [*args[args.index("--set") + 1:],
                                                                f"init.ckpt={source}"]))
         run = root / config["run"]
@@ -7146,15 +7151,18 @@ def test_completed_average_control_is_used_after_two_restarts(policy, tmp_path, 
         if interruption == "control_receipt":
             interrupted.setattr(policy, "record", stop_after_receipt)
         with pytest.raises(InterruptedError, match="after control"):
-            policy.registered_average_control(root, work, state, settings, compute, 15, timing="late")
+            policy.registered_average_control(root, work, state, settings, compute, 15, timing="late",
+                                              parent_verification=verification)
 
     for _ in range(2):
-        result, averaging, seconds = policy.registered_average_control(root, work, state, settings, compute, 15, timing="late")
+        result, averaging, seconds = policy.registered_average_control(root, work, state, settings, compute, 15, timing="late",
+                                                                       parent_verification=verification)
         assert averaging == {"start": boundary, "end": end, "interval": 250, "timing": "late"}
         assert [row["step"] for row in result["paired_holdout"]] == list(range(first - 500, end + 1, 250))
         assert seconds == 600. and len(launches) == 1
         assert policy.read(work / "sustained_average_precontrol_result.json")["controls"][0]["checkpoint"] == str(launches[0])
         compute.occupied_seconds += 20.
+    assert verified_steps == [(end - 750, end - 1000)]
 
 
 def test_sixteen_cut_low_dropout_can_qualify_fewer_returns_at_the_same_dose(policy, tmp_path, monkeypatch):

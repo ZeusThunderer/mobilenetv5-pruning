@@ -7,8 +7,10 @@ import json
 import math
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+from threading import Event
 
 from fast_pruning import ComputeStop, QualityStop, record, terminal_recovery
 from pruning_pilot import complete_checkpoint, holdout, saved_training_files
@@ -28,6 +30,8 @@ TAIL_RESULT = "sustained_tail_result.json"
 ROLLING_PLAN = "sustained_rolling_plan.json"
 ROLLING_RESULT = "sustained_rolling_result.json"
 TAIL_ABSOLUTE_FAILURE = "Saved split continuation failed the absolute holdout gate"
+PARENT_HASH_READ_BYTES = 8 * 2**20
+PARENT_HASH_BYTES_PER_SECOND = 32 * 2**20
 
 
 def published_sustained_policy(decision):
@@ -111,9 +115,13 @@ def recipe_digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
-def checkpoint_digest(path, *, cache_for_next_branch=False):
-    """Hash the accepted training files in stable order, streaming one file at a time."""
+def checkpoint_digest_files(path):
     files, config = saved_training_files(Path(path))
+    return (*files, config) if config is not None else files
+
+
+def checkpoint_digest(path, *, cache_for_next_branch=False, digest_file=hashlib.file_digest):
+    """Hash the accepted training files in stable order, streaming one file at a time."""
     reusable = ()
     if cache_for_next_branch:
         from sparsify.train.checkpoint import (
@@ -123,12 +131,84 @@ def checkpoint_digest(path, *, cache_for_next_branch=False):
 
         reusable = NEXT_BRANCH_COMPONENTS if enough_memory_for_parent_pages() else ()
     components = {}
-    for component in (*files, config) if config is not None else files:
+    for component in checkpoint_digest_files(path):
         with component.open("rb") as f:
-            components[component.name] = hashlib.file_digest(f, "sha256").hexdigest()
+            components[component.name] = digest_file(f, "sha256").hexdigest()
         if component.stem not in reusable:
             drop_page_cache(component)
     return recipe_digest(components)
+
+
+def checkpoint_signature(path):
+    result = []
+    for component in checkpoint_digest_files(path):
+        stat = component.stat()
+        result.append((component, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    return tuple(result)
+
+
+class ParentCheckpointVerification:
+    """Read the full parent alongside late control updates and recheck it before use."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.executor = self.future = None
+        self.cancel = Event()
+        self.foreground = Event()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        if self.executor is not None:
+            self.cancel.set()
+            self.executor.shutdown(wait=True, cancel_futures=True)
+
+    def observe(self, metric, minimum_step):
+        step = metric.get("step")
+        if self.executor is None and type(step) is int and step >= minimum_step:
+            self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="parent-checkpoint")
+            try:
+                self.future = self.executor.submit(self._read)
+            except (OSError, RuntimeError):
+                # The foreground verification remains available if a thread cannot start.
+                pass
+
+    def _paced_digest(self, stream, algorithm):
+        digest = hashlib.new(algorithm)
+        buffer = bytearray(PARENT_HASH_READ_BYTES)
+        view = memoryview(buffer)
+        while not self.cancel.is_set():
+            started = time.monotonic()
+            size = stream.readinto(buffer)
+            if not size:
+                return digest
+            digest.update(view[:size])
+            if not self.foreground.is_set():
+                self.cancel.wait(max(0., size / PARENT_HASH_BYTES_PER_SECOND - (time.monotonic() - started)))
+        raise InterruptedError("Parent checkpoint verification cancelled")
+
+    def _read(self):
+        started = time.monotonic()
+        signature = checkpoint_signature(self.path)
+        digest = checkpoint_digest(self.path, cache_for_next_branch=True, digest_file=self._paced_digest)
+        return signature, digest, time.monotonic() - started
+
+    def finish(self):
+        started = time.monotonic()
+        self.foreground.set()
+        if self.future is not None:
+            try:
+                signature, digest, elapsed = self.future.result()
+                if signature == checkpoint_signature(self.path):
+                    print(f"Parent checkpoint SHA-256 took {elapsed:.1f}s, "
+                          f"with {time.monotonic() - started:.1f}s after the control", flush=True)
+                    return digest
+            except (OSError, ValueError):
+                pass
+        digest = checkpoint_digest(self.path, cache_for_next_branch=True)
+        print(f"Verified parent checkpoint SHA-256 after the control in {time.monotonic() - started:.1f}s", flush=True)
+        return digest
 
 
 def pruning_recipe(value):
