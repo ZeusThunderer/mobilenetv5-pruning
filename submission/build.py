@@ -34,6 +34,11 @@ def build(date, author):
         fields["closing"] = (f"К концу прогона принял ещё {count} новых нулей за {ru(window['hours'], 1)} ч. "
                              f"Средний темп за это время — {ru(window['per_hour']/1e6, 3)} млн весов в час. "
                              f"В итоговую таблицу вошёл цикл {window['last_cycle']}.")
+        if sustained := window.get("sustained"):
+            if sustained["qualified_windows"] >= 2:
+                fields["closing"] += " Темп для цели 20× выдержался в двух непересекающихся окнах по четыре цикла."
+            elif sustained["phase"] == "production_below_target" and (milestone := sustained["feasible_milestone"]):
+                fields["closing"] += f" После двух медленных окон расчётный ориентир на оставшееся время составил {milestone}×."
         if official := window.get("official_validation"):
             top1, top5 = ru(100 * official["top1"], 2), ru(100 * official["top5"], 2)
             fields["validation"] = (f"Последнюю принятую модель отдельно проверил на официальных 50 000 "
