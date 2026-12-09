@@ -314,20 +314,42 @@ def test_midpoint_promotion_rechecks_the_reference_mask_and_matched_rows(policy,
     observed = {at: {"loss": .634, "top1": .84} for at in range(step - 500, step + 1, 250)}
     reference = {at: {"loss": .63, "top1": .84} for at in observed}
     _, window = deadline.matched_window(observed, reference, step)
-    decision = {"deadline": 100, "recovered_midpoint_sha256": "proof"}
+    decision = {"deadline": 100, "recovered_midpoint_sha256": "proof", "cut_run": "original_cut",
+                "averaging": {"timing": "late"}, "identity": {"control": {}}, "arms": []}
     arm = {"checkpoint": str(candidate), "step": step, "net": 1, "cuts": [{"pos_n": 1}], "defrosts": []}
     pair = {"controls": [{"checkpoint": str(control), "end": step}], "window": window}
     monkeypatch.setattr(midpoint, "registered_midpoint_decision", lambda *_: (arm, decision, pair))
     monkeypatch.setattr(deadline, "holdout", lambda _: observed)
     monkeypatch.setattr(bounded, "control_reference", lambda _: reference)
     state = {"checkpoint": str(parent), "live_weights": 2}
-    assert deadline.verify_registered_acceptance(tmp_path, state, decision, candidate, step, 3, 1, 1) == 100
+    projected = policy.published_sustained_policy(decision)
+    assert projected == {key: decision[key] for key in ("recovered_midpoint_sha256", "cut_run", "averaging")}
+    assert deadline.verify_registered_acceptance(tmp_path, state, projected, candidate, step, 3, 1, 1) == 100
+    with pytest.raises(ValueError, match="registration"):
+        altered = {**projected, "cut_run": "different"}
+        deadline.verify_registered_acceptance(tmp_path, state, altered, candidate, step, 3, 1, 1)
     reference[step]["loss"] = .626
     with pytest.raises(ValueError, match="matched holdout"):
-        deadline.verify_registered_acceptance(tmp_path, state, decision, candidate, step, 3, 1, 1)
+        deadline.verify_registered_acceptance(tmp_path, state, projected, candidate, step, 3, 1, 1)
     torch.save({"masks": [torch.tensor([False, True, False])]}, control / "halt.pt")
     with pytest.raises(ValueError, match="reference mask"):
-        deadline.verify_registered_acceptance(tmp_path, state, decision, candidate, step, 3, 1, 1)
+        deadline.verify_registered_acceptance(tmp_path, state, projected, candidate, step, 3, 1, 1)
+
+
+def test_only_the_midpoint_publication_error_retries_from_the_saved_result(policy, tmp_path):
+    state, option = registered_fixture()
+    work = tmp_path / "cycle_387"
+    stage = work / "recovered_average"
+    stage.mkdir(parents=True)
+    policy.record(work / "sustained_plan.json", {"registration": option})
+    result = {"source": state["checkpoint"], "deadline": option["deadline"], "passed": True}
+    policy.record(stage / "midpoint_comparison.json", result)
+    missing = work / "sustained_result.json"
+    stop = {"state": "input_error", "reason": str(FileNotFoundError(2, "No such file or directory", str(missing)))}
+    assert policy.continuation_authorized(tmp_path, state, option, stop, 1100, 360000)
+    assert not policy.continuation_authorized(tmp_path, state, option, {**stop, "reason": "Different error"}, 1100, 360000)
+    policy.record(stage / "midpoint_comparison.json", {**result, "passed": False})
+    assert not policy.continuation_authorized(tmp_path, state, option, stop, 1100, 360000)
 
 
 def test_registered_rejections_are_durable_and_a_reserve_has_its_own_result(policy, tmp_path):

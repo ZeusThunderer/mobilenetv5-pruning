@@ -10829,11 +10829,9 @@ def run_cycle(root, work, state, settings, compute):
         if failed_cycle is not None:
             policy["pace_trial_failed_cycle"] = failed_cycle
     if sustained_result is not None:
-        fields = ("source", "phase", "pace", "paired", "winner", "last_trial_cycle", "repair_cycle",
-                  "comparison_qualified", "incomplete_trials", "comparison_completed", "qualification",
-                  "registration_sha256", "winner_recipe", "pilot_anchor", "repair_rate", "feasible_milestone",
-                  "qualified_windows", "last_window_cycle", "pace_trial_dose_bracket")
-        policy["sustained"] = {key: sustained_result[key] for key in fields if key in sustained_result}
+        from pruning_sustained import published_sustained_policy
+
+        policy["sustained"] = published_sustained_policy(sustained_result)
     dose_retry = None if sustained else qualified_dose_retry(state, policy, chosen, plan)
     if dose_retry is not None:
         policy["dose_retry"] = dose_retry

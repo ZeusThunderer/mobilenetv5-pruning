@@ -1,9 +1,11 @@
 """Qualify pruning recipes against the accepted calendar progress."""
 import argparse
+import errno
 import fcntl
 import hashlib
 import json
 import math
+import os
 import time
 from datetime import datetime
 from pathlib import Path
@@ -26,6 +28,15 @@ TAIL_RESULT = "sustained_tail_result.json"
 ROLLING_PLAN = "sustained_rolling_plan.json"
 ROLLING_RESULT = "sustained_rolling_result.json"
 TAIL_ABSOLUTE_FAILURE = "Saved split continuation failed the absolute holdout gate"
+
+
+def published_sustained_policy(decision):
+    fields = ("source", "phase", "pace", "paired", "winner", "last_trial_cycle", "repair_cycle",
+              "comparison_qualified", "incomplete_trials", "comparison_completed", "qualification",
+              "registration_sha256", "winner_recipe", "pilot_anchor", "repair_rate", "feasible_milestone",
+              "qualified_windows", "last_window_cycle", "pace_trial_dose_bracket", "averaging", "cut_run",
+              "tail", "rolling", "recovered_midpoint_sha256")
+    return {key: decision[key] for key in fields if key in decision}
 
 
 def window_pace(before, after, now, total, deadline):
@@ -419,10 +430,16 @@ def continuation_authorized(root, state, option, stop, now, deadline):
     if (not option or option.get("version") != REGISTRATION_VERSION or deadline is None
             or not now < deadline == option.get("deadline")):
         return False
-    if stop.get("reason") == AVERAGED_QUALITY_STOP:
+    if stop.get("reason") == AVERAGED_QUALITY_STOP or stop.get("state") == "input_error":
         from pruning_recovered_average import midpoint_ready
 
-        return midpoint_ready(root / f"cycle_{state['cycle']+1:03d}", state, deadline)
+        work = root / f"cycle_{state['cycle']+1:03d}"
+        if stop.get("state") == "input_error":
+            missing = work / "sustained_result.json"
+            projection_error = str(FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(missing)))
+            if stop.get("reason") != projection_error or missing.exists() or (work / "accepted.json").exists():
+                return False
+        return midpoint_ready(work, state, deadline) and read_receipt(work / "sustained_plan.json")["registration"] == option
     if stop.get("reason") == REGISTERED_QUALITY_STOP:
         work = root / f"cycle_{state['cycle']+1:03d}"
         if (work / "accepted.json").is_file():

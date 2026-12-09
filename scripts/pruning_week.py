@@ -836,7 +836,7 @@ def main():
         authorized = status == "quality_stop" and (
             requested_control_extension(root, stop, existing) or recoverable_quality_stop(root, stop.get("reason"), existing)
         )
-        if status == "quality_stop" and not authorized and config.get("sustained_window") and isinstance(existing, dict):
+        if status in ("quality_stop", "input_error") and not authorized and config.get("sustained_window") and isinstance(existing, dict):
             from pruning_sustained import continuation_authorized
 
             authorized = continuation_authorized(root, existing, config["sustained_window"], stop, time.time(), deadline)
@@ -850,7 +850,7 @@ def main():
         if (status == "quality_stop" and not authorized and config.get("bounded_pruning")
                 and config.get("mode") == args.mode == "moving"):
             authorized = request_post_stop_split(root, config, existing, stop.get("reason"), deadline)
-        if status == "input_error" and config.get("bounded_pruning"):
+        if status == "input_error" and not authorized and config.get("bounded_pruning"):
             if stop.get("reason") == "Shared control changed the parent mask":
                 authorized = verified_legacy_control_stop(root, existing)
             else:

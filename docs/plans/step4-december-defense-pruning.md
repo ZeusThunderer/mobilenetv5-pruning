@@ -197,6 +197,17 @@ recorded 83.51% and CE 0.63151, compared with 83.32% and CE 0.63054 at that
 step in the longer run. The midpoint comparison uses the actual replayed
 checkpoint. A pass starts the next cycle with averaging delayed until
 recovery from the initial cuts.
+
+C387 passed at step 1,035,500. Its three top-1 measurements were 83.66%,
+83.73% and 83.74%, with CE of 0.62922, 0.62812 and 0.62850. The matched CE
+gaps were +0.00175, +0.00387 and +0.00436. The last checkpoint had
+119,998,995 nonzero weights, or 2.46577× compression, and retained 693,000
+net removals. The controller preserved the selected recovery's evidence
+when committing the campaign cursor at 11:03. Cycle 387 accumulated
+204,751 accepted removals per occupied hour across its different attempts.
+The longer calendar interval includes the historical hold. At acceptance
+the required rate to reach 20× was 478,329 removals per hour. C387 is the
+anchor for measuring the four complete cycles after the recovery change.
 For newly opened registered arms, the trainer receives the same 98% floor used
 at acceptance. Its existing mask-count guard stops an arm once the remaining
 scheduled cuts cannot meet that floor. A resumed arm keeps its frozen inputs.

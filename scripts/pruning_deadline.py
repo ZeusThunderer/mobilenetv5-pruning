@@ -813,14 +813,19 @@ def verify_registered_acceptance(work, state, sustained, checkpoint, step, total
         same_checkpoint_masks,
         saved_mask_removals_match,
     )
-    from pruning_sustained import registered_pair_receipt, registered_winner
+    from pruning_sustained import (
+        published_sustained_policy,
+        registered_pair_receipt,
+        registered_winner,
+    )
 
     midpoint = "recovered_midpoint_sha256" in sustained
     if midpoint:
         from pruning_recovered_average import registered_midpoint_decision
 
         arm, plan, pair = registered_midpoint_decision(work, state)
-        if plan != sustained or not same_checkpoint_masks(Path(state["checkpoint"]), Path(pair["controls"][0]["checkpoint"])):
+        if (published_sustained_policy(plan) != sustained
+                or not same_checkpoint_masks(Path(state["checkpoint"]), Path(pair["controls"][0]["checkpoint"]))):
             raise ValueError("Acceptance differs from the recovered midpoint registration or reference mask")
     else:
         plan, arm = registered_winner(work, state, sustained)
