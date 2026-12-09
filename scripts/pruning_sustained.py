@@ -33,7 +33,7 @@ TAIL_ABSOLUTE_FAILURE = "Saved split continuation failed the absolute holdout ga
 def published_sustained_policy(decision):
     fields = ("source", "phase", "pace", "paired", "winner", "last_trial_cycle", "repair_cycle",
               "comparison_qualified", "incomplete_trials", "comparison_completed", "qualification",
-              "registration_sha256", "winner_recipe", "pilot_anchor", "repair_rate", "feasible_milestone",
+              "registration_sha256", "winner_recipe", "calendar_anchor", "pilot_anchor", "repair_rate", "feasible_milestone",
               "qualified_windows", "last_window_cycle", "pace_trial_dose_bracket", "averaging", "cut_run",
               "tail", "rolling", "recovered_midpoint_sha256")
     return {key: decision[key] for key in fields if key in decision}
@@ -507,6 +507,32 @@ def averaged_restart_ready(work, state, deadline):
             and (control["source"], control["start"], control["deadline"]) == (state["checkpoint"], state["step"], deadline))
 
 
+def registered_calendar_state(root, state, first, registration, pilot_anchor):
+    """Recover the calendar window from older accepted receipts when needed."""
+    previous = state["deadline_policy"].get("sustained", {})
+    last_window = previous.get("last_window_cycle")
+    if "calendar_anchor" in previous or not previous.get("averaging"):
+        return previous.get("calendar_anchor", pilot_anchor), last_window
+    for cycle in range(state["cycle"], first, -1):
+        if cycle != state["cycle"]:
+            path = root / f"cycle_{cycle:03d}/accepted.json"
+            if not path.is_file():
+                break
+            previous = read_receipt(path).get("deadline_policy", {}).get("sustained", {})
+        if previous.get("registration_sha256") != registration:
+            break
+        if last_window is None:
+            last_window = previous.get("last_window_cycle")
+        if "calendar_anchor" in previous:
+            return previous["calendar_anchor"], last_window
+        if previous.get("comparison_completed") and (
+            previous.get("comparison_qualified") and previous.get("pilot_anchor") == cycle
+            or previous.get("phase") == "requalify" and previous.get("qualification") == "reserve_passed"
+        ):
+            return cycle, last_window
+    return pilot_anchor, last_window
+
+
 def registered_plan(root, state, option, total, now, deadline):
     registered = recipe_digest(option)
     if now >= deadline:
@@ -526,14 +552,16 @@ def registered_plan(root, state, option, total, now, deadline):
     if state["deadline_policy"]["dose"]["target"] != active["target"]:
         raise ValueError("The accepted dose differs from the sustained recipe")
 
-    # A qualified averaging schedule can continue at its paired reserve dose.
-    # Start a new pace window for that dose without repeating the old comparison.
+    # A passing reserve restarts qualification for its dose. The calendar review
+    # retains the time and removals from the completed cycles.
+    repair_reserve = previous.get("phase") == "requalify" and previous.get("repair_rate") is not None
     reserve_pilot = (previous.get("paired") is True and previous.get("averaging") is not None
-                     and previous.get("phase") in ("pilot", "production", "production_below_target")
-                     and previous.get("comparison_completed") is False and previous.get("qualification") == "reserve_passed")
+                     and previous.get("qualification") == "reserve_passed"
+                     and (repair_reserve or (previous.get("phase") in ("pilot", "production", "production_below_target")
+                                             and previous.get("comparison_completed") is False)))
     compared = previous.get("comparison_qualified", False) or reserve_pilot
     anchor = cycle if reserve_pilot else previous.get("pilot_anchor")
-    last_window = previous.get("last_window_cycle")
+    calendar_anchor, last_window = registered_calendar_state(root, state, first, registered, anchor)
     windows = previous.get("qualified_windows", 0)
     repair_rate = previous.get("repair_rate")
     feasible = previous.get("feasible_milestone")
@@ -544,23 +572,26 @@ def registered_plan(root, state, option, total, now, deadline):
         phase = "production_below_target"
     elif compared:
         phase = "production" if windows else "pilot"
-    if compared and anchor is not None and cycle - anchor >= WINDOW:
+    if compared and calendar_anchor is not None and cycle - calendar_anchor >= WINDOW:
         before = json.loads((root / f"cycle_{cycle-WINDOW:03d}/accepted.json").read_bytes())
         pace = window_pace(before, state, now, total, deadline, complete_cycles=True)
         # Report overlapping windows without spending the comparison on reused cycles.
         if not below_target and (last_window is None or cycle - last_window >= WINDOW):
             if pace["on_pace"]:
-                phase = "production"
-                windows += 1
-                last_window = cycle
-            elif repair_rate is None:
-                phase, repair_rate, windows = "requalify", pace["per_hour"], 0
+                if anchor is not None and cycle - anchor >= WINDOW:
+                    phase = "production"
+                    windows += 1
+                    last_window = cycle
             else:
-                rate = min(repair_rate, pace["per_hour"])
-                feasible = max((m for m in MILESTONES if
-                                max(0, state["live_weights"] - total // m) <= rate * (deadline - now) / 3600),
-                               default=None)
-                phase, windows = "production_below_target", 0
+                last_window = cycle
+                if repair_rate is None:
+                    phase, repair_rate, windows = "requalify", pace["per_hour"], 0
+                else:
+                    rate = min(repair_rate, pace["per_hour"])
+                    feasible = max((m for m in MILESTONES if
+                                    max(0, state["live_weights"] - total // m) <= rate * (deadline - now) / 3600),
+                                   default=None)
+                    phase, windows = "production_below_target", 0
 
     recipes = [active]
     dose_bracket = None
@@ -584,7 +615,7 @@ def registered_plan(root, state, option, total, now, deadline):
     return {"registration_sha256": registered, "source": source, "parent": state["checkpoint"], "phase": phase,
             "recipes": recipes, "reserve": fallback, "pace": pace, "repair_rate": repair_rate,
             "feasible_milestone": feasible, "qualified_windows": windows, "last_window_cycle": last_window,
-            "pilot_anchor": anchor, "comparison_qualified": compared,
+            "calendar_anchor": calendar_anchor, "pilot_anchor": anchor, "comparison_qualified": compared,
             "pace_trial_dose_bracket": dose_bracket,
             "last_trial_cycle": cycle + 1 if len(recipes) > 1 or outlier_recovery else previous.get("last_trial_cycle"),
             **({"outlier_recovery": True} if outlier_recovery else {})}
@@ -747,9 +778,12 @@ def run_registered_window(root, work, state, option, total, now, deadline, evalu
     if averaging:
         decision["averaging"] = averaging
     if qualified:
-        decision.update(pilot_anchor=state["cycle"] + 1, qualified_windows=0, last_window_cycle=None)
+        next_cycle = state["cycle"] + 1
+        decision.update(calendar_anchor=next_cycle, pilot_anchor=next_cycle, qualified_windows=0, last_window_cycle=None)
     elif fallback:
-        decision.update(pilot_anchor=None, qualified_windows=0, last_window_cycle=None)
+        decision.update(pilot_anchor=None, qualified_windows=0)
+        if plan["phase"] == "requalify":
+            decision["calendar_anchor"] = state["cycle"] + 1
     record(work / f"{prefix}_result.json", decision)
     return chosen, decision
 

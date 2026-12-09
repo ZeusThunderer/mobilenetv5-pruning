@@ -686,6 +686,89 @@ def test_promoted_reserve_keeps_the_nearest_registered_backup(policy, tmp_path, 
     assert plan["reserve"] == policy.pruning_recipe(option["challenger"])
 
 
+def legacy_reserve_history(policy, root, interval):
+    state, option = registered_fixture()
+    option.update(challenger={"target": 52800}, reserve={"target": 42240})
+    registration = policy.recipe_digest(option)
+    live = state["live_weights"]
+    for cycle, target, qualification, anchor in (
+        (387, 66000, "recovered_midpoint_passed", 387),
+        (388, 42240, "reserve_passed", None),
+        (389, 42240, "incumbent_passed", 388),
+        (390, 52800, "reserve_passed", None),
+        (391, 42240, "reserve_passed", None),
+    ):
+        if cycle > 387:
+            live -= 15 * (target - round(.30 * target))
+        state = {**state, "cycle": cycle, "checkpoint": f"c{cycle}", "live_weights": live,
+                 "accepted_at": 1500 + (cycle-387) * interval, "deadline_policy": {
+                     "dose": {"target": target}, "sustained": {"registration_sha256": registration,
+                         "winner_recipe": policy.pruning_recipe({"target": target}), "pilot_anchor": anchor,
+                         "phase": "comparison" if cycle == 387 else "pilot", "paired": True,
+                         "comparison_completed": cycle == 387, "qualification": qualification,
+                         "comparison_qualified": qualification != "reserve_passed", "averaging": {"timing": "late"},
+                         "qualified_windows": 0, "last_window_cycle": None},
+                 }}
+        folder = root / f"cycle_{cycle:03d}"
+        folder.mkdir()
+        policy.record(folder / "accepted.json", state)
+    return state, option
+
+
+@pytest.mark.parametrize(("interval", "phase"), [(5400, "requalify"), (1000, "pilot")])
+def test_legacy_reserves_cannot_hide_a_complete_calendar_window(policy, tmp_path, interval, phase):
+    state, option = legacy_reserve_history(policy, tmp_path, interval)
+
+    plan = policy.registered_plan(tmp_path, state, option, 295889472, state["accepted_at"], option["deadline"])
+
+    assert plan["pace"] is not None and plan["pace"]["seconds"] == 4 * interval
+    assert plan["calendar_anchor"] == 387 and plan["pilot_anchor"] == 391
+    assert plan["pace"]["removed"] == 1884960
+    assert plan["phase"] == phase and plan["qualified_windows"] == 0
+    if phase == "requalify":
+        assert plan["last_window_cycle"] == 391
+        assert [recipe["target"] for recipe in plan["recipes"]] == [42240, 47520]
+
+
+def test_reserve_after_pace_repair_starts_one_new_nonoverlapping_window(policy, tmp_path, monkeypatch):
+    state, option = legacy_reserve_history(policy, tmp_path, 5400)
+    work = tmp_path / "cycle_392"
+    work.mkdir()
+    monkeypatch.setattr(policy, "registered_arm_evidence", lambda *args: "verified")
+    tried = []
+
+    def evaluate(recipe, label):
+        target = recipe["target"]
+        tried.append(target)
+        if target != 52800:
+            return None, "holdout", 0.
+        return {"source": state["checkpoint"], "target": target, "net": 554400, "seconds": 1700., "calibration_seconds": 120.,
+                "checkpoint": "c392", "step": state["step"] + 3000}, "matched holdout", 0.
+
+    chosen, decision = policy.run_window(tmp_path, work, state, option, 295889472, state["accepted_at"],
+                                         option["deadline"], evaluate, identity={"averaging": {"timing": "late"}})
+    assert tried == [42240, 47520, 52800]
+    assert decision["qualification"] == "reserve_passed" and decision["comparison_completed"]
+    assert decision["calendar_anchor"] == 392 and decision["last_window_cycle"] == 391
+    accepted = {**state, "cycle": 392, "checkpoint": chosen["checkpoint"], "accepted_at": state["accepted_at"] + 6000,
+                "live_weights": state["live_weights"] - chosen["net"], "deadline_policy": {
+                    "dose": {"target": chosen["target"]}, "sustained": policy.published_sustained_policy(decision),
+                }}
+    policy.record(work / "accepted.json", accepted)
+    first = policy.registered_plan(tmp_path, accepted, option, 295889472, accepted["accepted_at"], option["deadline"])
+    assert first["phase"] == "pilot" and len(first["recipes"]) == 1 and first["pilot_anchor"] == 392
+
+    outcome = {**accepted["deadline_policy"]["sustained"], "comparison_qualified": True, "phase": "pilot",
+               "comparison_completed": False, "qualification": "incumbent_passed", "pilot_anchor": 392}
+    for cycle, phase in ((395, "pilot"), (396, "production_below_target")):
+        cursor = {**accepted, "cycle": cycle, "checkpoint": f"c{cycle}", "accepted_at": accepted["accepted_at"] + (cycle-392)*6000,
+                  "live_weights": accepted["live_weights"] - (cycle-392)*554400,
+                  "deadline_policy": {**accepted["deadline_policy"], "sustained": outcome}}
+        plan = policy.registered_plan(tmp_path, cursor, option, 295889472, cursor["accepted_at"], option["deadline"])
+        assert plan["phase"] == phase and len(plan["recipes"]) == 1
+        assert plan["repair_rate"] == decision["repair_rate"]
+
+
 def test_sustained_rate_requires_two_nonoverlapping_windows(policy, tmp_path):
     state, option = registered_fixture()
     status = {"registration_sha256": policy.recipe_digest(option), "winner_recipe": option["incumbent"],

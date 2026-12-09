@@ -424,6 +424,14 @@ preserved the fitted weights and projection direction bit for bit and took
 actual fitted weights and signed compensation before admitting this change to
 a registered trial.
 
+The calendar review previously restarted after a successful reserve changed the dose.
+It now retains completed cycles across that change while starting the new dose's
+qualification at its own endpoint. On the real C387–C390 history with a hypothetical
+C391 reserve acceptance at 16:50, the planner now reviews the whole 326,399/hour
+window against 482,426/hour required and registers one 42,240 versus 47,520 comparison.
+The regression also tests fast windows with mixed doses and the next nonoverlapping
+window after a pace comparison finishes on its reserve.
+
 The saved second moment is a measurement after several spikes. A spike-focused replay
 would sample the stem bias's squared gradient, prior second moment and actual AdamW
 displacement on each affected update. These measurements would test whether the
