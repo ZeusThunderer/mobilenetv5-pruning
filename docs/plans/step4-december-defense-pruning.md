@@ -458,6 +458,21 @@ both packs saved and after interruption with only the second pack saved.
 The selection test reproduced the second pack's edits, Gram matrix and
 signed statistics from a separate calibration on identical inputs.
 
+The saved C391 gate decisions also matched when the controller saw only the
+reference through each decision step. The final reference observation used by
+either arm was at +3,500. The following 500 updates and their holdouts took
+216.4 seconds. Across C388–C391, three cycles had 500 such unused updates.
+A live comparison of staged coverage must include the cost of resuming a
+control under the original ceiling.
+
+The installed Windows keepalive now passes the submission deadline to WSL
+when the campaign status carries the registered December 18 cutoff. It keeps
+the user timer available through 18:00 after a terminal pruning result as well
+as during training. The existing task runs its next check within five minutes.
+The Windows runner and Linux foreground client were exercised with a quality
+stop before the cutoff, a terminal result during finalization and the 18:00
+boundary. [Microsoft's WSL systemd lifecycle](https://devblogs.microsoft.com/commandline/systemd-support-is-now-available-in-wsl/)
+
 The saved second moment is a measurement after several spikes. A spike-focused replay
 would sample the stem bias's squared gradient, prior second moment and actual AdamW
 displacement on each affected update. These measurements would test whether the

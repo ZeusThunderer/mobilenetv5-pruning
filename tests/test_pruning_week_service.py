@@ -9,6 +9,32 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
+
+@pytest.mark.parametrize(("state", "now", "submission_until", "expected"), [
+    ("quality_stop", 1797595199, 1797606000, 92),
+    ("quality_stop", 1797605999, 1797606000, 92),
+    ("compute_limit", 1797606000, 1797606000, 0),
+    ("running", 1797606000, 1797606000, 0),
+    ("quality_stop", 1797595199, 0, 0),
+    ("running", 1797606000, 0, 92),
+])
+def test_keepalive_runs_through_the_defense_submission_window(tmp_path, state, now, submission_until, expected):
+    main = Path(__file__).resolve().parents[1] / "scripts/pruning_week_keepalive.sh"
+    status = tmp_path / "status.json"
+    status.write_text(f'{{"state":"{state}"}}')
+    script = tmp_path / "foreground.sh"
+    script.write_text(main.read_text().replace("/mnt/d/efficient-nn-runs/week_moving_production/status.json",
+                                               shlex.quote(str(status))))
+    for name, body in (("date", f"printf '%s\\n' {now}"), ("sleep", "test \"$1\" = 60 && exit 92")):
+        command = tmp_path / name
+        command.write_text(f"#!/bin/sh\n{body}\n")
+        command.chmod(0o755)
+    result = subprocess.run(["bash", script, str(submission_until)], check=False, timeout=5,
+                            env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"})
+    assert result.returncode == expected
+
 
 def test_resource_wait_releases_gpu_lock_and_terminal_result_exits(tmp_path):
     launcher = (
