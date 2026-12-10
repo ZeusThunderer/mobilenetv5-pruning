@@ -1119,6 +1119,17 @@ optimizer updates followed the return of 15,206 weights. At steps
 1,062,564 and 1,062,628, the live selector filled the full 50,688 target
 with exactly 9,123 victims in stage 2. Both allocation screens passed.
 
+The cap held on every subsequent live selection. The final return at
+step 1,063,429 left 532,230 net removals. At step 1,065,750 the saved
+checkpoint verified that mask reduction and recorded 2.54526× provisional
+compression. The four deterministic averaged top-1 checks were
+83.48%, 83.37%, 83.49% and 83.42%. The last three CE values were
+0.631022, 0.631570 and 0.628692. The absolute gate closed at the first
+infeasible window. The comparison charged 1,907.7 seconds, and C394
+remained the accepted checkpoint. The no-cut diagnostic resumes from the
+same original warm checkpoint and ends at step 1,065,750. Its launch
+inputs were checked against the actual allocation trainer configuration.
+
 The rejected equal-dose comparisons spent 10.12 and 10.05 minutes from
 the opening cut to the last return. They spent another 17.86 and 17.54
 minutes before their final holdouts. Those times are wall-clock spans
