@@ -1352,6 +1352,10 @@ def campaign(
         if global_settings.get("progressive_pruning"):
             from pruning_progressive import cleanup_progressive, run_cycle
 
+            if ("progressive" in state.get("deadline_policy", {})
+                    and not (work / "progressive/progressive_plan.json").exists()):
+                # Resume rotation if the launcher stopped just after publishing the last cursor.
+                cleanup_progressive(root, state, milestone)
             state = run_cycle(root, work, state, global_settings, compute)
             record(cursor, state)
             if milestone is None:

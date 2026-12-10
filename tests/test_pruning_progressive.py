@@ -3,6 +3,7 @@
 import importlib
 import json
 import sys
+import time
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
@@ -114,7 +115,7 @@ def test_exhausted_stage_stops_after_the_single_addressed_retry(progressive, tmp
 
     def rejected(root, work, plan, state, recipe, compute, attempt, *, control_first=False):
         attempts.append((attempt, recipe, control_first))
-        return {"passed": False, "control": {"passed": control_passed}}
+        return {"passed": False, "candidate": {"passed": False}, "control": {"passed": control_passed}}
 
     monkeypatch.setattr(progressive, "run_attempt", rejected)
     with pytest.raises(progressive.QualityStop, match="exhausted its registered attempts"):
@@ -145,39 +146,114 @@ def test_four_stage_windows_use_elapsed_calendar_time(progressive, tmp_path):
 
 def test_cutoff_recovers_only_a_witnessed_progressive_acceptance(progressive, tmp_path, monkeypatch):
     fast = importlib.import_module("fast_pruning")
-    parent = {"initial": "dense", "checkpoint": "C394", "step": 1058500, "cycle": 394, "live_weights": 116783475}
     stage = progressive.Stage(start=1062500, cuts=15, target=50688)
-    run = tmp_path / "candidate"
-    cp = run / "ckpt" / f"step_{stage.end:08d}"
-    cp.mkdir(parents=True)
-    progressive.record(cp / "meta.json", {"step": stage.end})
-    for name in ("model", "optimizer", "scheduler", "collector", "halt"):
-        (cp / f"{name}.pt").touch()
-    rows = [{"kind": "holdout", "step": step, "loss": .63, "top1": .836} for step in stage.window]
+    source = tmp_path / "parent/ckpt" / f"step_{stage.start:08d}"
+    source.mkdir(parents=True)
+    torch.save({"masks": [torch.tensor([True, False])]}, source / "halt.pt")
+    parent = {"initial": "dense", "checkpoint": str(source), "step": stage.start, "cycle": 394, "live_weights": 116783475}
+    deadline = time.time() + 60.
+    cutoff = {"cutoff": deadline}
+    rows = [{"kind": "holdout", "step": step, "loss": .63, "top1": .836, "evaluator": "deterministic_eager"}
+            for step in stage.window]
     compression = 295889472 / (parent["live_weights"] - stage.nominal_net)
-    (run / "metrics.jsonl").write_text("\n".join(json.dumps(row) for row in [
-        *rows, {"kind": "sparsity", "step": stage.end, "compression": compression}]) + "\n")
+
+    def save_arm(name, moving):
+        run = tmp_path / name
+        cp = run / "ckpt" / f"step_{stage.end:08d}"
+        cp.mkdir(parents=True)
+        progressive.record(cp / "meta.json", {"step": stage.end})
+        for component in ("model", "optimizer", "scheduler", "collector"):
+            (cp / f"{component}.pt").touch()
+        torch.save({"masks": [torch.tensor([True, False])]}, cp / "halt.pt")
+        progressive.record(run / "config.json", {
+            "init": {"ckpt": str(source)}, "prune": {"enabled": moving}, "defrost": {"enabled": moving},
+            "seed": 0, "data": {"eval_splits": ["holdout"]}, "aug": {}, "model": {},
+            "optim": {"lr": stage.lr, "schedule": "linear_tail_recovery", "recovery_start_step": stage.fixed,
+                      "recovery_decay_steps": stage.end - stage.fixed, "min_lr_ratio": stage.floor_lr / stage.lr},
+            "train": {"steps": stage.end - stage.start, "eval_every": 250, "recovery_weight_average_every": 250,
+                      "deterministic_recovery_holdout": True,
+                      "moving_recovery_average_start" if moving else "fixed_recovery_average_start": stage.average_from},
+        })
+        (run / "metrics.jsonl").write_text("\n".join(json.dumps(row) for row in [
+            *rows, *({"kind": "recovery_weight_average", "step": step} for step in stage.window),
+            {"kind": "sparsity", "step": stage.end, "compression": compression}]) + "\n")
+        return {"run": name, "checkpoint": str(cp), "window": rows, "passed": True}
+
+    candidate, control = save_arm("candidate", True), save_arm("control", False)
     work = tmp_path / "cycle_395"
     (work / "progressive").mkdir(parents=True)
     progressive.record(work / "sustained_average_plan.json", {"registration": {"version": 2}})
-    plan = {"parent": parent["checkpoint"], "deadline": 2000., "registration_sha256": "request"}
-    result = {"plan_sha256": progressive.recipe_digest(plan), "stage": asdict(stage), "passed": True,
-              "net": stage.nominal_net, "candidate": {"checkpoint": str(cp)}}
+    plan = {"parent": str(source), "source": str(source), "deadline": deadline, "registration_sha256": "request",
+            "stage": asdict(stage), "max_loss": .690, "min_top1": .835}
+    monkeypatch.setattr(progressive, "verify_dose", lambda *args: (stage.nominal_net, stage.nominal_net))
+    result = progressive.verify_decision(tmp_path, plan, parent, stage, candidate, control)
+    assert result["passed"]
     progressive.record(work / "progressive/progressive_plan.json", plan)
     progressive.record(work / "progressive/progressive_attempt_0.json", result)
+    progressive.record(work / "progressive/progressive_candidate_0.json", candidate)
+    progressive.record(work / "progressive" / f"progressive_control_{stage.control_key}.json", control)
     proof = {"stage": asdict(stage), "attempt": 0, "registration_sha256": "request",
              "decision_sha256": progressive.recipe_digest(result)}
-    accepted = {"initial": "dense", "cycle": 395, "checkpoint": str(cp), "step": stage.end, "compression": compression,
-                "previous_checkpoint": parent["checkpoint"], "accepted_at": 1998., "holdout": rows[-1],
+    accepted = {"initial": "dense", "cycle": 395, "checkpoint": candidate["checkpoint"], "step": stage.end, "compression": compression,
+                "previous_checkpoint": parent["checkpoint"], "accepted_at": time.time(), "holdout": rows[-1],
                 "live_weights": parent["live_weights"] - result["net"], "net_removed": result["net"],
                 "deadline_policy": {"progressive": proof},
-                "recovery_horizon": {"checkpoint": str(cp), "status": "progressive_verified",
+                "recovery_horizon": {"checkpoint": candidate["checkpoint"], "status": "progressive_verified",
                                      "recipe": {"max_loss": .69, "min_top1": .835}}}
     progressive.record(work / "accepted.json", accepted)
-    assert fast.pending_dynamic_acceptance(work, parent, cutoff=2000.) is None
-    monkeypatch.setattr(progressive.time, "time", lambda: 1999.)
+    assert fast.pending_dynamic_acceptance(work, parent, **cutoff) is None
     assert fast.pending_dynamic_acceptance(work, parent) == accepted
-    assert fast.pending_dynamic_acceptance(work, parent, cutoff=2000.) == accepted
+    assert fast.pending_dynamic_acceptance(work, parent, **cutoff) == accepted
+    control_log = tmp_path / "control/metrics.jsonl"
+    measurements = control_log.read_text()
+    control_log.write_text(measurements.replace("deterministic_eager", "compiled"))
+    with pytest.raises(ValueError, match="deterministic holdout window"):
+        fast.pending_dynamic_acceptance(work, parent, **cutoff)
+    control_log.write_text(measurements)
     progressive.record(work / "progressive/progressive_attempt_0.json", {**result, "net": 50})
     with pytest.raises(ValueError, match="disagrees with its paired decision"):
-        fast.pending_dynamic_acceptance(work, parent, cutoff=2000.)
+        fast.pending_dynamic_acceptance(work, parent, **cutoff)
+
+
+def test_rename_after_cutoff_cannot_publish_the_witness(progressive, tmp_path):
+    deadline = time.time() - 3.
+    accepted = {"accepted_at": deadline - 2}
+    written = {"receipt_sha256": progressive.recipe_digest(accepted), "at": deadline - 1}
+    progressive.record(tmp_path / progressive.COMMIT, written)
+    assert not progressive.committed_before(tmp_path, accepted, deadline, cutoff=deadline, filename=progressive.COMMIT,
+                                            check_rename_time=True)
+
+
+def test_rejected_candidate_rotation_is_replayable_at_low_disk(progressive, tmp_path, monkeypatch):
+    stage = progressive.Stage(start=1062500, cuts=15, target=50688)
+    plan = {"cycle": 395}
+    work = tmp_path / "cycle_395/progressive"
+    work.mkdir(parents=True)
+    candidate = tmp_path / "fast_c395_progressive_candidate_0/ckpt/step_01065750"
+    candidate.mkdir(parents=True)
+    accepted = tmp_path / "accepted/ckpt/step_01058500"
+    accepted.mkdir(parents=True)
+    result = {"passed": False, "control": {"passed": False}, "candidate": {"checkpoint": str(candidate)},
+              "plan_sha256": progressive.recipe_digest(plan)}
+    progressive.record(work / "progressive_attempt_0.json", result)
+
+    def measure(*args):
+        assert candidate.exists(), "Replaying the reserve must not launch the discarded arm"
+        return result
+
+    monkeypatch.setattr(progressive, "run_attempt", measure)
+    monkeypatch.setattr(progressive.shutil, "disk_usage", lambda root: SimpleNamespace(free=12 * 2**30))
+    for _ in range(2):
+        assert progressive.primary_attempt(tmp_path, work, plan, {"checkpoint": str(accepted)}, stage, None) == result
+        assert not candidate.exists() and accepted.exists()
+
+
+def test_saved_nonzeros_checks_the_physical_mask(progressive, tmp_path):
+    weights = {"linear.weight": torch.tensor([[0., .5, 0.]]), "norm.weight": torch.tensor([1.])}
+    torch.save(weights, tmp_path / "model.pt")
+    torch.save({"masks": [torch.tensor([[True, False, False]])]}, tmp_path / "halt.pt")
+    assert progressive.physical_nonzeros(tmp_path, 3) == 1
+    weights["linear.weight"][0, 0] = 1.
+    torch.save(weights, tmp_path / "model.pt")
+    with pytest.raises(ValueError, match="nonzeros at frozen positions"):
+        progressive.physical_nonzeros(tmp_path, 3)

@@ -468,7 +468,7 @@ def registered_winner(work, state, policy):
     return plan, arm
 
 
-def committed_before(work, accepted, deadline, *, cutoff=None, filename="sustained_acceptance_commit.json"):
+def committed_before(work, accepted, deadline, *, cutoff=None, filename="sustained_acceptance_commit.json", check_rename_time=False):
     """Witness the completed atomic receipt before allowing a cursor promotion."""
     path = work / filename
     proof = recipe_digest(accepted)
@@ -476,12 +476,13 @@ def committed_before(work, accepted, deadline, *, cutoff=None, filename="sustain
         witness = read_receipt(path)
         if witness["receipt_sha256"] != proof or not accepted["accepted_at"] <= witness["at"] < deadline:
             raise ValueError("The registered pruning acceptance has an invalid commit witness")
-        return cutoff is None or witness["at"] <= cutoff
+        written = max(witness["at"], path.stat().st_ctime_ns / 1e9) if check_rename_time else witness["at"]
+        return written < deadline and (cutoff is None or written <= cutoff)
     at = time.time()
     if cutoff is not None or not accepted["accepted_at"] <= at < deadline:
         return False
     record(path, {"receipt_sha256": proof, "at": at})
-    return True
+    return not check_rename_time or path.stat().st_ctime_ns / 1e9 < deadline
 
 
 def read_receipt(path):

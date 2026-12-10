@@ -160,6 +160,15 @@ are at +2,750, +3,000 and +3,250. Every 1,000 updates the worker saves a
 resume checkpoint. The unchanged mask and the real sparsity are checked
 separately. The existing absolute, paired and 98% dose gates apply.
 
+Before publishing or recovering a pending acceptance, reopen the recorded
+training and reference checkpoints. Verify their effective schedules,
+deterministic holdout rows, paired gates, signed edits, mask counts and
+the physical nonzero count in the saved weights. The pending commit witness
+must also have an actual rename timestamp before the cutoff. When storage
+would prevent a reserve launch, save the verified rejection and rotate
+its model files. Keep the current accepted checkpoint, the original C394
+anchor and any 20× milestone available.
+
 The layer calibration uses 8,000 labelled training images and measures
 the residual energy after fitting surviving inputs on sampled rows.
 One 1,024-image disjoint training panel measures CE for both proposed

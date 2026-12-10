@@ -7,14 +7,19 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from fast_pruning import QualityStop, compression, record, train, verify_control_anchor
-from pruning_campaign import TrialTimeLimit, check_resources, complete_metric_lines
+from pruning_campaign import (
+    TrialTimeLimit,
+    check_resources,
+    complete_metric_lines,
+    validate_training_inputs,
+)
 from pruning_compute import (
     CHECKPOINT_GRACE_SECONDS,
     DeadlineReached,
     charged_since,
     meter_stamp,
 )
-from pruning_pilot import complete_checkpoint, holdout
+from pruning_pilot import checkpoint_masks, complete_checkpoint, holdout
 from pruning_progress import ACTIVE_ARM, ActiveArm
 from pruning_sustained import AVERAGED_QUALITY_STOP, committed_before, recipe_digest
 from pruning_sustained import read_receipt as read
@@ -196,8 +201,6 @@ def calibration(root, work, plan, stage, compute, label):
 
 
 def measure_arm(root, work, plan, stage, compute, label, *, cut=None):
-    from pruning_bounded import observed_full_recovery
-
     name = f"fast_c{plan['cycle']:03d}_progressive_{label}"
     allowance = .65 * (stage.end - stage.start) + 360
     remaining = timed_phase(work, compute, label, allowance)
@@ -212,13 +215,37 @@ def measure_arm(root, work, plan, stage, compute, label, *, cut=None):
         if "safety stop recorded" not in str(error):
             raise
         return {"run": name, "reason": str(error), "passed": False}
-    if tip.name != f"step_{stage.end:08d}" or not observed_full_recovery(
-        tip.parents[1], stage.average_from, stage.window, moving=cut is not None, deterministic_holdout=True
-    ):
+    if tip.name != f"step_{stage.end:08d}":
         raise ValueError("The progressive arm missed its registered deterministic recovery window")
     metrics = holdout(tip.parents[1])
     return {"run": name, "checkpoint": str(tip), "window": [metrics[step] for step in stage.window],
             "passed": recovery_window_passes(metrics, stage.end, plan["max_loss"], plan["min_top1"])}
+
+
+def physical_nonzeros(checkpoint, total):
+    """Count the actual Conv/Linear values and check that all stored mask bits remain zero."""
+    import torch
+
+    from sparsify.oscache import drop_page_cache
+
+    model_path, mask_path = checkpoint / "model.pt", checkpoint / "halt.pt"
+    weights = torch.load(model_path, weights_only=True, map_location="cpu", mmap=True)
+    # MobileNetV5's 2D and 4D weight tensors are precisely its Linear and Conv2d inventory.
+    values = [value for name, value in weights.items() if name.endswith(".weight") and value.ndim in (2, 4)]
+    masks = checkpoint_masks(checkpoint)
+    if len(values) != len(masks) or sum(value.numel() for value in values) != total:
+        raise ValueError("The saved weights disagree with the expected prunable inventory")
+    count = 0
+    for value, mask in zip(values, masks, strict=True):
+        if mask.dtype != torch.bool or value.shape != mask.shape:
+            raise ValueError("The saved weights disagree with their mask shapes")
+        nonzero = value != 0
+        if torch.any(nonzero & mask):
+            raise ValueError("The saved checkpoint has nonzeros at frozen positions")
+        count += int(torch.count_nonzero(nonzero))
+    drop_page_cache(model_path)
+    drop_page_cache(mask_path)
+    return count
 
 
 def verify_dose(plan, state, stage, path):
@@ -234,10 +261,59 @@ def verify_dose(plan, state, stage, path):
             or any(cut["neg_n"] or cut["noise_floor"] != 1e-8 or sum(cut["layer_removed"].values()) != cut["pos_n"] for cut in cuts)):
         raise ValueError("The progressive checkpoint disagrees with its signed cuts, returns or layer accounting")
     mask_net = sum(cut["pos_n"] for cut in cuts) - sum(row["restored"] for row in returns)
-    live = round(plan["total"] / compression(run, stage.end))
+    live = physical_nonzeros(path, plan["total"])
+    if not live or compression(run, stage.end) != plan["total"] / live:
+        raise ValueError("The sparsity measurement disagrees with the saved model weights")
     if not saved_mask_removals_match(Path(plan["parent"]), path, plan["total"], state["live_weights"], live, mask_net):
         raise ValueError("The progressive mask dose disagrees with the saved checkpoint")
     return mask_net, state["live_weights"] - live
+
+
+def verify_arm(root, plan, stage, receipt, *, moving):
+    from pruning_bounded import observed_full_recovery
+
+    if not receipt.get("checkpoint"):
+        if receipt["passed"]:
+            raise ValueError("A passing progressive arm requires a saved checkpoint")
+        return {}, None
+    run = root / receipt["run"]
+    tip = complete_checkpoint(run, stage.end).resolve()
+    if str(tip) != receipt["checkpoint"] or tip.parents[2] != root:
+        raise ValueError("The progressive arm differs from its saved checkpoint")
+    validate_training_inputs(run, {
+        "init.ckpt": plan["source"], "init.damage": None, "init.selection": None,
+        "prune.enabled": moving, "defrost.enabled": moving, "data.eval_splits": ["holdout"],
+        "optim.lr": stage.lr, "optim.schedule": "linear_tail_recovery", "optim.recovery_start_step": stage.fixed,
+        "optim.recovery_decay_steps": stage.end - stage.fixed, "optim.min_lr_ratio": stage.floor_lr / stage.lr,
+        "train.recovery_weight_average_every": RECOVERY_INTERVAL, "train.eval_every": RECOVERY_INTERVAL,
+        "train.steps": stage.end - stage.start,
+        "train.moving_recovery_average_start": stage.average_from if moving else None,
+        "train.fixed_recovery_average_start": None if moving else stage.average_from,
+    })
+    metrics = holdout(run)
+    if (not observed_full_recovery(run, stage.average_from, stage.window, moving=moving, deterministic_holdout=True)
+            or [metrics.get(step) for step in stage.window] != receipt["window"]
+            or recovery_window_passes(metrics, stage.end, plan["max_loss"], plan["min_top1"]) != receipt["passed"]):
+        raise ValueError("The progressive arm disagrees with its deterministic holdout window")
+    return metrics, read(run / "config.json")
+
+
+def verify_decision(root, plan, state, stage, moved, control):
+    from pruning_profile_study import matched_window
+
+    candidate_metrics, candidate_config = verify_arm(root, plan, stage, moved, moving=True)
+    control_metrics, control_config = verify_arm(root, plan, stage, control, moving=False)
+    if control_config is not None and verify_control_anchor(root, state, Path(control["checkpoint"])) != stage.end:
+        raise ValueError("The progressive control differs from the accepted mask or pre-registered endpoint")
+    if candidate_config is not None and control_config is not None and any(
+        candidate_config[key] != control_config[key] for key in ("seed", "data", "aug", "model", "optim")
+    ):
+        raise ValueError("The progressive pair used different training settings")
+    paired, window = matched_window(candidate_metrics, control_metrics, stage.end)
+    mask_net, net = verify_dose(plan, state, stage, Path(moved["checkpoint"])) if moved.get("checkpoint") else (0, 0)
+    return {"plan_sha256": recipe_digest(plan), "stage": asdict(stage), "candidate": moved, "control": control,
+            "paired": window, "mask_net": mask_net, "net": net,
+            "passed": moved["passed"] and paired and min(mask_net, net) >= stage.minimum_net}
 
 
 def arm_receipt(path, measure, plan, stage, moving):
@@ -246,12 +322,6 @@ def arm_receipt(path, measure, plan, stage, moving):
         receipt = read(path)
         if any(receipt.get(key) != value for key, value in identity.items()):
             raise ValueError("The progressive arm receipt belongs to a different plan")
-        if receipt.get("checkpoint"):
-            tip = Path(receipt["checkpoint"])
-            metrics = holdout(tip.parents[1])
-            if (complete_checkpoint(tip.parents[1], stage.end).resolve() != tip
-                    or [metrics.get(step) for step in stage.window] != receipt["window"]):
-                raise ValueError("The progressive arm receipt no longer matches its checkpoint")
         return receipt
     receipt = {**identity, **measure()}
     record(path, receipt)
@@ -259,8 +329,6 @@ def arm_receipt(path, measure, plan, stage, moving):
 
 
 def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_first=False):
-    from pruning_profile_study import matched_window
-
     label = f"candidate_{attempt}"
 
     def candidate():
@@ -272,31 +340,54 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
 
     def reference():
         name = f"control_{stage.control_key}"
-        measured = arm_receipt(work / f"progressive_{name}.json",
-                               lambda: measure_arm(root, work, plan, stage, compute, name), plan, stage, False)
-        if measured.get("checkpoint") and verify_control_anchor(root, state, Path(measured["checkpoint"])) != stage.end:
-            raise ValueError("The progressive control differs from the accepted mask or pre-registered endpoint")
-        return measured
+        return arm_receipt(work / f"progressive_{name}.json",
+                           lambda: measure_arm(root, work, plan, stage, compute, name), plan, stage, False)
 
     def cut_arm():
         return arm_receipt(work / f"progressive_{label}.json", candidate, plan, stage, True)
 
     if control_first:
         control = reference()
+        if control["passed"]:
+            verify_arm(root, plan, stage, control, moving=False)
+            if verify_control_anchor(root, state, Path(control["checkpoint"])) != stage.end:
+                raise ValueError("The half-LR control differs from the accepted mask or registered endpoint")
         moved = cut_arm() if control["passed"] else {"passed": False, "reason": "The half-LR control missed absolute quality"}
     else:
         moved, control = cut_arm(), reference()
-    paired, window = matched_window({row["step"]: row for row in moved.get("window", ())},
-                                    {row["step"]: row for row in control.get("window", ())}, stage.end)
-    mask_net, net = verify_dose(plan, state, stage, Path(moved["checkpoint"])) if moved.get("checkpoint") else (0, 0)
-    result = {"plan_sha256": recipe_digest(plan), "stage": asdict(stage), "candidate": moved, "control": control,
-              "paired": window, "mask_net": mask_net, "net": net,
-              "passed": moved["passed"] and paired and min(mask_net, net) >= stage.minimum_net}
+    result = verify_decision(root, plan, state, stage, moved, control)
     path = work / f"progressive_attempt_{attempt}.json"
     if path.is_file() and read(path) != result:
         raise ValueError("The progressive paired decision changed on replay")
     if not path.is_file():
         record(path, result)
+    return result
+
+
+def primary_attempt(root, work, plan, state, stage, compute):
+    """Keep the verified rejection and release its checkpoint only when needed for the reserve."""
+    rotation = work / "progressive_rejected_rotation.json"
+    if rotation.is_file():
+        witness = read(rotation)
+        result = read(work / "progressive_attempt_0.json")
+        if (result["passed"] or result["plan_sha256"] != recipe_digest(plan)
+                or witness != {"result_sha256": recipe_digest(result), "checkpoint": result["candidate"]["checkpoint"]}):
+            raise ValueError("The rotated candidate no longer matches its frozen rejection")
+    else:
+        result = run_attempt(root, work, plan, state, stage, compute, 0)
+        if result["passed"] or not result["candidate"].get("checkpoint"):
+            return result
+        reserve = MIN_FREE + (0 if result["control"]["passed"] else 4 * 2**30)
+        if shutil.disk_usage(root).free >= reserve:
+            return result
+        record(rotation, {"result_sha256": recipe_digest(result), "checkpoint": result["candidate"]["checkpoint"]})
+    retired = Path(result["candidate"]["checkpoint"]).parent
+    expected = root / f"fast_c{plan['cycle']:03d}_progressive_candidate_0/ckpt"
+    if retired != expected or retired.resolve() != expected or Path(state["checkpoint"]).parent == retired:
+        raise ValueError("Refusing to rotate a checkpoint outside the rejected progressive arm")
+    if retired.exists():
+        shutil.rmtree(retired)
+        print(f"Rotated the rejected candidate checkpoint to make space for the registered reserve at {work}", flush=True)
     return result
 
 
@@ -327,7 +418,7 @@ def run_cycle(root, cycle_work, state, settings, compute):
     work = cycle_work / "progressive"
     work.mkdir(exist_ok=True)
     plan, stage = registered_plan(root, work, state, settings, compute)
-    result = run_attempt(root, work, plan, state, stage, compute, 0)
+    result = primary_attempt(root, work, plan, state, stage, compute)
     attempt = 0
     if not result["passed"]:
         control_passed = result["control"]["passed"]
@@ -353,26 +444,40 @@ def run_cycle(root, cycle_work, state, settings, compute):
         record(clock, plan["clock"])
     accepted = publish(root, cycle_work, state, settings, compute, clock, recent(root, state["cycle"]), plan, picked,
                        {"active": "progressive", "bounded": True, "progressive": proof})
-    if not committed_before(cycle_work, accepted, plan["deadline"], filename=COMMIT):
+    if not committed_before(cycle_work, accepted, plan["deadline"], filename=COMMIT, check_rename_time=True):
         raise DeadlineReached("The progressive acceptance missed the cutoff witness")
     return accepted
 
 
 def verify_pending(work, state, pending, cutoff):
     proof = pending["deadline_policy"]["progressive"]
-    plan = read(work / "progressive/progressive_plan.json")
-    result = read(work / "progressive" / f"progressive_attempt_{proof['attempt']}.json")
+    stage_work = work / "progressive"
+    plan = read(stage_work / "progressive_plan.json")
+    stage = Stage(**plan["stage"])
+    if proof["attempt"] not in (0, 1):
+        raise ValueError("Pending progressive checkpoint uses an unregistered attempt")
+    if proof["attempt"] == 1:
+        initial = read(stage_work / "progressive_attempt_0.json")
+        if initial["passed"] or initial["plan_sha256"] != recipe_digest(plan):
+            raise ValueError("Pending progressive retry does not follow a registered rejection")
+        stage = retry_stage(stage, initial["control"]["passed"])
+    result = read(stage_work / f"progressive_attempt_{proof['attempt']}.json")
     if (not result["passed"] or result["plan_sha256"] != recipe_digest(plan) or recipe_digest(result) != proof["decision_sha256"]
             or proof["registration_sha256"] != plan["registration_sha256"] or plan["parent"] != state["checkpoint"]
             or result["candidate"]["checkpoint"] != pending["checkpoint"] or result["stage"] != proof["stage"]
+            or asdict(stage) != proof["stage"] or stage.end != pending["step"]
             or result["net"] != pending["net_removed"] or state["live_weights"] - pending["live_weights"] != result["net"]):
         raise ValueError("Pending progressive checkpoint disagrees with its paired decision")
-    return committed_before(work, pending, plan["deadline"], cutoff=cutoff, filename=COMMIT)
+    candidate = read(stage_work / f"progressive_candidate_{proof['attempt']}.json")
+    control = read(stage_work / f"progressive_control_{stage.control_key}.json")
+    if verify_decision(work.parent, plan, state, stage, candidate, control) != result:
+        raise ValueError("Pending progressive checkpoint disagrees with the verified training and control evidence")
+    return committed_before(work, pending, plan["deadline"], cutoff=cutoff, filename=COMMIT, check_rename_time=True)
 
 
 def cleanup_progressive(root, state, milestone):
     """Rotate only checkpoints created by this recipe after verified publication."""
-    keep = {Path(state[key]).parent for key in ("checkpoint", "previous_checkpoint")}
+    keep = {Path(state["checkpoint"]).parent}
     if milestone is not None:
         keep.add(milestone.parent)
     for path in root.glob("fast_c*_progressive_*/ckpt"):
