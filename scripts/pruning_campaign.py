@@ -979,17 +979,18 @@ def ensure_training(
             if not consensus or type(consensus_cap) not in (int, float) or not 1 <= consensus_cap < math.inf:
                 raise ValueError("An ordinary activation energy cap requires live training-panel consensus")
             options["prune.live_panel_consensus_energy_cap"] = consensus_cap
-        stage2_fraction = bounded_cut.get("live_stage2_cut_fraction")
-        if stage2_fraction is not None:
-            if (interval != 64 or not live_activation or consensus or panel_floor is not None or risk_caps is not None
-                    or type(stage2_fraction) not in (int, float) or not 0 < stage2_fraction < 1):
-                raise ValueError("Stage 2 allocation requires 64-update live activation ranking at the original score and risk limits")
-            options["prune.live_stage2_cut_fraction"] = stage2_fraction
         repair_recent_defrost = bounded_cut.get("repair_recent_defrost", False)
         if type(repair_recent_defrost) is not bool or repair_recent_defrost and bounded_cut["method"] != "curvature":
             raise ValueError("Recent-victim defrost requires bounded curvature")
         if repair_recent_defrost:
             options["defrost.repair_recent"] = True
+        stage2_fraction = bounded_cut.get("live_stage2_cut_fraction")
+        if stage2_fraction is not None:
+            if (interval != 64 or not live_activation or consensus or panel_floor is not None or risk_caps is not None
+                    or not repair_recent_defrost or type(stage2_fraction) not in (int, float) or not 0 < stage2_fraction < 1):
+                raise ValueError("Stage 2 allocation requires 64-update live activation ranking with recent returns "
+                                 "at the original score and risk limits")
+            options["prune.live_stage2_cut_fraction"] = stage2_fraction
         postmask = bounded_cut.get("recent_postmask_gradients", False)
         if type(postmask) is not bool or postmask and not (long_ramp and repair_recent_defrost):
             raise ValueError("Post-mask return gradients require recent-victim defrost and the long ramp")

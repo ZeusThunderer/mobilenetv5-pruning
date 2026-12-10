@@ -1224,7 +1224,7 @@ def test_deterministic_holdout_restores_training_settings_on_error(monkeypatch):
     model = nn.Linear(1, 1)
     original = (torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled(),
                 torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.benchmark,
-                torch.backends.cudnn.deterministic, inductor_config.deterministic)
+                torch.backends.cudnn.deterministic, getattr(inductor_config, "deterministic", None))
 
     def fail(model, _):
         assert torch.are_deterministic_algorithms_enabled()
@@ -1241,7 +1241,7 @@ def test_deterministic_holdout_restores_training_settings_on_error(monkeypatch):
     assert model.training
     assert (torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled(),
             torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.benchmark,
-            torch.backends.cudnn.deterministic, inductor_config.deterministic) == original
+            torch.backends.cudnn.deterministic, getattr(inductor_config, "deterministic", None)) == original
 
 
 def test_load_head(tmp_path):

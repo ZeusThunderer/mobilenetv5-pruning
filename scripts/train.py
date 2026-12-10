@@ -295,9 +295,9 @@ def main() -> None:
         raise ValueError("Live panel consensus energy cap requires consensus and a finite factor at least one")
     if stage2_fraction is not None and (
         type(stage2_fraction) not in (int, float) or not 0 < stage2_fraction < 1
-        or getattr(cfg.prune, "compensated_attenuation", False) is not True or not repairs_recent or live_consensus
+        or repairs_recent is not True or live_consensus
     ):
-        raise ValueError("A live stage 2 quota requires compensated attenuation and recent returns without panel consensus")
+        raise ValueError("A live stage 2 quota requires recent returns without panel consensus")
     if live_consensus or stage2_fraction is not None:
         margin = getattr(cfg.prune, "signed_spend_margin", None)
         risk = getattr(cfg.prune, "bounded_risk_cap", None)

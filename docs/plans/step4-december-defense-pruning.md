@@ -1087,9 +1087,15 @@ from the fixed-mask training source. Its 14 live cuts use a stage-2 limit
 of 9,123 weights per cut (18%). The main trainer now supports that quota
 for direct signed edits with 64-update activation windows. The first two
 live selections must meet the full count and actual quota before editing.
-The tests cover the direct worker launch, a retained selection, a rejected
-selection, a checkpoint reload and an unsupported interval. The experiment
-shares the saved opening calibration and aims for 532,230 net removals.
+The first launch stopped before model load because the training CLI still
+required attenuation. The runner and the CLI now both permit the quota on
+a 64-update direct curvature schedule with recent returns. The regression
+passes the runner's actual arguments through the normal training CLI until
+model construction. Further tests cover a retained selection, a rejected
+selection, a checkpoint reload and an unsupported interval.
+The experiment shares the saved opening calibration and aims for 532,230
+net removals. The retry loaded the fixed-mask parent and recorded all
+50,688 opening removals at step 1,062,500.
 
 The SparseOpt screen used the two disjoint archived C386 training halves
 (635,583 and 635,584 images) and 16 pointwise convolutions in stages 2 and 3.

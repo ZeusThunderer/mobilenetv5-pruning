@@ -355,15 +355,28 @@ def test_split_bounded_training_launches_with_the_exact_staggered_offsets(tmp_pa
 def test_abrupt_training_passes_the_live_stage2_quota_to_the_worker(tmp_path, monkeypatch, runner):
     from sparsify.train.recovery import RecoveryGate
 
+    root = Path(__file__).resolve().parents[1]
+    trainer = importlib.import_module("train")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(trainer, "configure_cuda_training", lambda: None)
     cut = {"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt", "budget_carry": True,
            "minimize_signed_spend": True, "signed_spend_margin": .004, "activation_residual": True,
-           "live_activation_residual": True, "live_stage2_cut_fraction": .18}
+           "live_activation_residual": True, "live_stage2_cut_fraction": .18, "repair_recent_defrost": True}
+
+    def model_ready(cfg, *args, **kwargs):
+        assert cfg.prune.live_stage2_cut_fraction == .18 and cfg.prune.every == 64
+        assert not getattr(cfg.prune, "compensated_attenuation", False)
+        assert cfg.defrost.repair_recent
+        raise InterruptedError("verified direct-cut allocation")
+
+    monkeypatch.setattr(trainer, "build_state", model_ready)
 
     def launch(script, flag, config, *args):
         assert (script, flag, config) == ("scripts/train.py", "--config", "configs/prune_moving.yaml")
         assert {"prune.live_stage2_cut_fraction=0.18", "prune.every=64", "prune.budget_pos=0.05"} <= set(args)
         assert "prune.compensated_attenuation=True" not in args
-        raise InterruptedError("verified direct-cut allocation")
+        monkeypatch.setattr(sys, "argv", ["train", flag, str(root / config), *map(str, args)])
+        trainer.main()
 
     monkeypatch.setattr(runner, "run_script", launch)
     common = {"gate": RecoveryGate(1750, .69, .835), "moving_budget": .05, "adaptive_cut_target": 40, "bounded_cut": cut}
@@ -371,6 +384,9 @@ def test_abrupt_training_passes_the_live_stage2_quota_to_the_worker(tmp_path, mo
         runner.ensure_training("stage2", tmp_path / "parent", None, 172000, 2000, moving_cadence=15, **common)
     with pytest.raises(ValueError, match="64-update"):
         runner.ensure_training("stage2", tmp_path / "parent", None, 172000, 2000, moving_cadence=8, **common)
+    with pytest.raises(ValueError, match="recent returns"):
+        runner.ensure_training("stage2", tmp_path / "parent", None, 172000, 2000, moving_cadence=15,
+                               **{**common, "bounded_cut": {**cut, "repair_recent_defrost": False}})
 
 
 def test_postmask_return_launch_freezes_the_long_ramp_and_resumes_legacy_runs(tmp_path, monkeypatch, runner):
