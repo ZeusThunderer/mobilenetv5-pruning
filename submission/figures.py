@@ -147,6 +147,30 @@ def c393_recovery(data):
     save(fig, "c393_lr_comparison")
 
 
+def holdout_repeatability(data):
+    protocols = (
+        ("Компилированный BF16", "Компиляция\nBF16"),
+        ("BF16 без компиляции", "Без компиляции\nBF16"),
+        ("BF16 с классификатором FP32", "Без компиляции\nклассификатор FP32"),
+        ("Компилированный BF16, все батчи по 128", "Компиляция\nбатчи по 128"),
+    )
+    fig, axes = plt.subplots(1, 2, figsize=(10.8, 4.35), sharey=True, layout="constrained")
+    for ax, checkpoint, label, color in zip(axes, ("parent", "candidate"), ("C394 · принятый", "C395 · экспериментальный"),
+                                            (BLUE, ORANGE), strict=True):
+        samples = data[data.checkpoint == checkpoint]
+        for index, (protocol, _) in enumerate(protocols):
+            scores = samples.loc[samples.protocol == protocol, "correct_of_10000"].to_numpy() / 100
+            slots = [index + .10 * (attempt - (len(scores) - 1) / 2) for attempt in range(len(scores))]
+            ax.scatter(slots, scores, s=32, color=color)
+        ax.axhline(83.50, lw=1.1, dashes=(4, 3), color=INK)
+        ax.set_title(label, fontsize=11)
+        ax.set_xticks(range(len(protocols)), [label for _, label in protocols], fontsize=8.5)
+        ax.set_xlim(-.48, len(protocols) - .52)
+    axes[0].set_ylabel("Top-1 на ImageNet holdout, %")
+    fig.supxlabel("Точка — повтор на тех же весах и 10 000 изображениях. Пунктир — порог 83,50%.", fontsize=9)
+    save(fig, "holdout-repeatability")
+
+
 def december_results(points):
     final = DATA / "defense_window.json"
     if final.exists():
@@ -231,6 +255,9 @@ def december_results(points):
     lr_comparison = DATA / "c393_lr_comparison.csv"
     if lr_comparison.is_file():
         c393_recovery(pd.read_csv(lr_comparison))
+    repeatability = DATA / "holdout-repeatability.csv"
+    if repeatability.is_file():
+        holdout_repeatability(pd.read_csv(repeatability))
 
 
 def main():

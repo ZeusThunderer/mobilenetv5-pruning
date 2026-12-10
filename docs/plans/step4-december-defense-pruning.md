@@ -141,6 +141,7 @@ from the current clock.
 - **REFLOW, Saikumar and Varghese, December 7 revision.** The authors measured activation variance across the depth of one-shot pruned vision models, including MobileNet. Their repair recalibrates stored BatchNorm statistics or fits LayerNorm affine parameters. On this RMSNorm model, first measure depth-wise variance on frozen, step-matched checkpoints with the original normalization. A convincing repeated drop would motivate a separately qualified repair. [Primary preprint, §§ IV–VI](https://arxiv.org/html/2502.15790v2)
 - **RigL, ICML 2020, and SNOWS, ICLR 2025.** RigL studied gradient-driven regrowth on ImageNet, including MobileNets. SNOWS showed that errors in deeper nonlinear representations can guide repair of a fixed mask. Use layerwise diagnostics and the existing compensated edit as a comparison when signed predictions fail. Keep the project's signed criterion, label-only fine-tuning, augmentation and exclusions for RMSNorm, LayerScale and biases. [RigL](https://proceedings.mlr.press/v119/evci20a.html) · [SNOWS](https://arxiv.org/abs/2411.18376)
 - **SparseOpt, Adnan et al., 2026.** The BatchNorm analysis predicts larger gradients at lower active fan-in. The authors report faster sparse-training convergence on ResNet and test using the original gradients for mask exploration. For MobileNetV5, measure how gradient and AdamW update sizes vary with fan-in before testing a density-dependent optimizer correction. [Primary preprint, §§ 3–5](https://arxiv.org/html/2605.27541v1)
+- **Zhan, Hu and He, 2026.** Layerwise sparsity allocation changed how much accuracy the authors could recover with the same repair at high sparsity. Their comparison used magnitude masks and label-free repair on ResNets and DenseNet. The C395 experiment tests the same allocation question at its current density under signed selection and labelled fine-tuning. [Primary preprint](https://arxiv.org/abs/2605.21972)
 
 ## Execution record
 
@@ -1096,6 +1097,26 @@ selection, a checkpoint reload and an unsupported interval.
 The experiment shares the saved opening calibration and aims for 532,230
 net removals. The retry loaded the fixed-mask parent and recorded all
 50,688 opening removals at step 1,062,500.
+
+The opening holdout measured 83.58% top-1 and CE 0.630252. The recorded
+optimizer updates followed the return of 15,206 weights. At steps
+1,062,564 and 1,062,628, the live selector filled the full 50,688 target
+with exactly 9,123 victims in stage 2. Both allocation screens passed.
+
+The rejected equal-dose comparisons spent 10.12 and 10.05 minutes from
+the opening cut to the last return. They spent another 17.86 and 17.54
+minutes before their final holdouts. Those times are wall-clock spans
+from complete metric rows. The last three checks missed the accuracy
+criterion in both arms. The tested jump from 64 to 132 updates per fresh
+gradient window preserved the removal dose and left recovery as the
+largest part of the measured candidate timeline.
+
+The C394 preview for the defense now includes the repeatability figure and
+its 18 scored observations. A local rebuild produced an eight-page report
+and ten-slide PDF and PPTX, and checked the author and repository links.
+The diagnostic CSV and checksum are in the cutoff publisher's results
+directory. The updated Windows desktop archive passed a 31-file integrity
+check.
 
 The SparseOpt screen used the two disjoint archived C386 training halves
 (635,583 and 635,584 images) and 16 pointwise convolutions in stages 2 and 3.

@@ -33,7 +33,9 @@ DOCUMENTS = ("report.pdf", "slides.pdf", "slides.pptx")
 DIAGNOSTIC_STAGES = {"gradient-comparison": ("gradient-signs.csv", "gradient-cut-overlap.csv"),
                      "event-linearity": ("event-linearity.csv", "live-gradient-window.csv"),
                      "return-ablation": ("return-moments.csv", "return-ablation.csv"),
-                     "low-lr-recovery": ("c393_lr_comparison.csv",)}
+                     "low-lr-recovery": ("c393_lr_comparison.csv",),
+                     "holdout-repeatability": ("holdout-repeatability.csv",)}
+DIAGNOSTIC_SOURCE_CYCLES = {"low-lr-recovery": 393, "holdout-repeatability": 394}
 
 
 def read(path):
@@ -181,7 +183,7 @@ def completed_diagnostics(directory, *, through_cycle=None):
     results = {}
     if directory is not None:
         for stage, names in DIAGNOSTIC_STAGES.items():
-            if stage == "low-lr-recovery" and through_cycle is not None and through_cycle < 393:
+            if through_cycle is not None and through_cycle < DIAGNOSTIC_SOURCE_CYCLES.get(stage, 0):
                 continue
             path = directory / f"{stage}_complete.json"
             if not path.is_file():
@@ -242,8 +244,9 @@ def rebuild(campaign, cutoff, preview, *, diagnostics=None, desktop=None):
                     diagnostic_files.append(f"data/{name}")
                 else:
                     target.unlink(missing_ok=True)
-        if "low-lr-recovery" not in stages:
-            (work / "figures/c393_lr_comparison.png").unlink(missing_ok=True)
+        for stage, figure in (("low-lr-recovery", "c393_lr_comparison"), ("holdout-repeatability", "holdout-repeatability")):
+            if stage not in stages:
+                (work / "figures" / f"{figure}.png").unlink(missing_ok=True)
         sources = ("build.py", "figures.py", "report.md", "slides.md")
         for name in sources:
             shutil.copyfile(ROOT / "submission" / name, work / name)

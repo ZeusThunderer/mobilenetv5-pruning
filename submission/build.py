@@ -118,9 +118,24 @@ def build(date, author):
                        "![](figures/c393_lr_comparison.png){width=92%}"])
         slides.append("## Как прошёл C393\n\n![](figures/c393_lr_comparison.png){width=80%}\n\n"
                       f"С меньшим LR top-1 на трёх последних замерах составил {scores}. После возвратов убрал 443 520 весов.")
+    if (DATA / "holdout-repeatability.csv").is_file():
+        repeats = pd.read_csv(DATA / "holdout-repeatability.csv")
+        candidate = repeats[repeats.checkpoint == "candidate"]
+        compiled = candidate[candidate.protocol == "Компилированный BF16"]
+        eager = candidate[candidate.protocol == "BF16 без компиляции"]
+        compiled_scores = " и ".join(ru(value / 100, 2) + "%" for value in compiled.correct_of_10000)
+        eager_score = ru(eager.correct_of_10000.iloc[0] / 100, 2)
+        if report:
+            report.append("\\newpage")
+        report.extend(["## Почему перепроверил holdout",
+                       (f"Дважды оценил один сохранённый C395 на тех же 10 000 изображениях. С компиляцией "
+                        f"получил {compiled_scores} top-1. Без компиляции оба раза вышло {eager_score}%, и логиты совпали. "
+                        "Для новых зачётных замеров настроил BF16 без компиляции на обеих ветках."),
+                       "![](figures/holdout-repeatability.png){width=96%}"])
     if report:
         labels = {"gradient-comparison": "сравнение градиентов", "event-linearity": "проверка линейности",
-                  "return-ablation": "сравнение режимов возврата", "low-lr-recovery": "сравнение скоростей в C393"}
+                  "return-ablation": "сравнение режимов возврата", "low-lr-recovery": "сравнение скоростей в C393",
+                  "holdout-repeatability": "повторные замеры holdout"}
         durations = [f"{labels[name]} — {ru(data['seconds'] / 60, 1)} мин" for name, data in
                      window.get("diagnostics", {}).items()]
         if durations:
