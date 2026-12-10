@@ -49,7 +49,9 @@ def test_new_calibration_directory_exists_before_the_gpu_child_starts(policy, tm
     assert result == {"pack": str(directory / "calibration.pt"), "sha256": "digest", "risk_cap": .000032}
 
 
-def test_full_averaging_comparison_replays_the_candidate_boundary_from_a_verified_prefix(policy, tmp_path, monkeypatch):
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_full_averaging_comparison_replays_the_candidate_boundary_from_a_verified_prefix(policy, tmp_path, monkeypatch,
+                                                                                         deterministic):
     work = tmp_path / "cycle_383"
     work.mkdir()
     start, boundary, end = 1021250, 1022250, 1023250
@@ -63,8 +65,10 @@ def test_full_averaging_comparison_replays_the_candidate_boundary_from_a_verifie
         return path
 
     def observed(path, loss, coverage):
+        evaluator = {"evaluator": "deterministic_eager"} if deterministic else {}
         rows = [row for step in range(boundary + 250, coverage + 1, 250) for row in (
-            {"step": step, "kind": "recovery_weight_average"}, {"step": step, "kind": "holdout", "loss": loss, "top1": .839},
+            {"step": step, "kind": "recovery_weight_average"},
+            {"step": step, "kind": "holdout", "loss": loss, "top1": .839, **evaluator},
         )]
         (path.parents[1] / "metrics.jsonl").write_text("\n".join(map(json.dumps, rows)))
 
@@ -77,6 +81,9 @@ def test_full_averaging_comparison_replays_the_candidate_boundary_from_a_verifie
               "recovery_weight_average_every": 250, "match_full_weight_averaging": True}
     moving = {"train": {"collect_until_step": start + 929, "recovery_weight_average_every": 250},
               "defrost": {"until_offset": 929}}
+    if deterministic:
+        recipe["deterministic_recovery_holdout"] = True
+        moving["train"]["deterministic_recovery_holdout"] = True
     policy.record(candidate.parents[1] / "config.json", moving)
     observed(candidate, .627, end)
     schedule, suffix = policy.control_schedule(recipe, start)
@@ -86,9 +93,11 @@ def test_full_averaging_comparison_replays_the_candidate_boundary_from_a_verifie
     launches = []
 
     def train(name, root, source, selection, step, steps, *, lr, before_launch, training_options):
+        assert training_options.get("deterministic_recovery_holdout", False) is deterministic
         launches.append((source, step, steps, lr, training_options["fixed_recovery_average_start"]))
         control = endpoint(name, end)
-        policy.record(control.parents[1] / "config.json", {"train": {"fixed_recovery_average_start": boundary}})
+        training = {"fixed_recovery_average_start": boundary, "deterministic_recovery_holdout": deterministic}
+        policy.record(control.parents[1] / "config.json", {"train": training})
         observed(control, .621, end)
         return control
 
@@ -105,6 +114,13 @@ def test_full_averaging_comparison_replays_the_candidate_boundary_from_a_verifie
     assert policy.qualify(tmp_path, work, state, recipe, None, shortened, lambda: 900, existing_only=True)
     assert policy.read(work / "earlier_pair.json")["control_coverage_end"] == end
     assert len(launches) == 1
+    if deterministic:
+        metrics = earlier.parents[1] / "metrics.jsonl"
+        verified = metrics.read_text()
+        metrics.write_text(verified.replace('"evaluator": "deterministic_eager"', '"evaluator": "compiled"'))
+        with pytest.raises(policy.QualityStop, match="three averaged holdouts"):
+            policy.qualify(tmp_path, work, state, recipe, None, shortened, lambda: 900, existing_only=True)
+        metrics.write_text(verified)
     monkeypatch.setattr(policy, "same_checkpoint_masks", lambda parent, control: False)
     with pytest.raises(ValueError, match="no longer matches"):
         policy.qualify(tmp_path, work, state, recipe, None, shortened, lambda: 900, existing_only=True)

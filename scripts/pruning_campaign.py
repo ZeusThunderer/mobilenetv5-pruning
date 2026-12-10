@@ -343,7 +343,7 @@ def validate_training_inputs(run: Path, inputs: dict, *, staged_end: int | None 
     for key, expected in inputs.items():
         scope, _, field = key.partition(".")
         default = False if key in {"optim.clip_grad_before_collect", "prune.live_panel_consensus", "defrost.recent_postmask_gradients",
-                                   "defrost.recent_compensated_returns"} else None
+                                   "defrost.recent_compensated_returns", "train.deterministic_recovery_holdout"} else None
         actual = config.get(scope, {}).get(field, default) if field else config.get(scope)
         if key in {"init.ckpt", "init.selection"} and actual and expected:
             actual, expected = Path(actual).resolve(), Path(expected).resolve()
@@ -530,6 +530,7 @@ def ensure_training(
     recovery_weight_average_every: int | None = None,
     fixed_recovery_average_start: int | None = None,
     moving_recovery_average_offset: int | None = None,
+    deterministic_recovery_holdout: bool = False,
     averaged_recovery_lr: float | None = None,
     averaged_recovery_margin_weight: float | None = None,
     averaged_recovery_rank_temperature: float | None = None,
@@ -595,6 +596,12 @@ def ensure_training(
         options["train.recovery_weight_average_every"] = recovery_weight_average_every
     if moving_recovery_average_offset is not None and (recovery_weight_average_every is None or bounded_cut is None):
         raise ValueError("A delayed moving average requires bounded cuts and weight averaging")
+    if type(deterministic_recovery_holdout) is not bool:
+        raise ValueError("deterministic_recovery_holdout must be a boolean")
+    if deterministic_recovery_holdout:
+        if fixed_recovery_average_start is None and moving_recovery_average_offset is None:
+            raise ValueError("Deterministic recovery holdout requires an explicit averaging anchor")
+        options["train.deterministic_recovery_holdout"] = True
     if fixed_recovery_average_start is not None:
         if (type(fixed_recovery_average_start) is not int or not end - steps <= fixed_recovery_average_start < end
                 or not skip_fixed_mask_collection or moving_budget is not None or recovery_weight_average_every is None
@@ -1059,6 +1066,7 @@ def ensure_training(
                 "train.recovery_weight_average_every": None,
                 "train.fixed_recovery_average_start": None,
                 "train.moving_recovery_average_start": None,
+                "train.deterministic_recovery_holdout": False,
                 "train.averaged_recovery_margin_weight": None,
                 "train.averaged_recovery_rank_temperature": None,
                 "train.averaged_recovery_rank_from_start": None,

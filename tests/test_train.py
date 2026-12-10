@@ -1179,6 +1179,71 @@ def test_periodic_compiled_eval_prepares_headroom_once_without_initial_holdout(p
     assert calls == [(3., str(state.device)), "holdout", "holdout"]
 
 
+@pytest.mark.parametrize("anchor_key", ["fixed_recovery_average_start", "moving_recovery_average_start"])
+def test_deterministic_recovery_holdout_starts_after_average_anchor(packed, tmp_path, monkeypatch, anchor_key):
+    from sparsify.train import hooks
+
+    state, *_, logger = _make(packed, tmp_path)
+    state.cfg.train.eval_every = 250
+    state.cfg.train.recovery_weight_average_every = 250
+    state.cfg.train.deterministic_recovery_holdout = True
+    setattr(state.cfg.train, anchor_key, 1500)
+    state.fwd = object()
+    calls = []
+
+    def compiled(model, _):
+        assert model is state.fwd
+        calls.append("compiled")
+        return {"top1": .9, "top5": 1., "loss": .1}
+
+    def deterministic(model, _):
+        assert model is state.model
+        calls.append("eager")
+        return {"top1": .9, "top5": 1., "loss": .1}
+
+    monkeypatch.setattr(hooks, "evaluate", compiled)
+    monkeypatch.setattr(hooks, "evaluate_deterministic_holdout", deterministic, raising=False)
+    evaluation = next(h for h in hooks.standard_hooks(state, logger, tmp_path, {"holdout": list, "train10pc": list})
+                      if h.name == "eval")
+    try:
+        for state.step in (1500, 1750):
+            evaluation.fn(state)
+    finally:
+        logger.close()
+    assert calls == ["compiled", "compiled", "eager", "compiled"]
+    rows = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
+    assert [(row["step"], row["kind"], row["evaluator"]) for row in rows if "evaluator" in row] == [
+        (1750, "holdout", "deterministic_eager")
+    ]
+
+
+def test_deterministic_holdout_restores_training_settings_on_error(monkeypatch):
+    from torch._inductor import config as inductor_config
+
+    evaluation = importlib.import_module("sparsify.train.evaluate")
+    model = nn.Linear(1, 1)
+    original = (torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled(),
+                torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.benchmark,
+                torch.backends.cudnn.deterministic, inductor_config.deterministic)
+
+    def fail(model, _):
+        assert torch.are_deterministic_algorithms_enabled()
+        assert not torch.is_deterministic_algorithms_warn_only_enabled()
+        assert not torch.backends.cuda.matmul.allow_tf32
+        assert not torch.backends.cudnn.benchmark
+        assert torch.backends.cudnn.deterministic
+        model.eval()
+        raise RuntimeError("evaluation failed")
+
+    monkeypatch.setattr(evaluation, "evaluate", fail)
+    with pytest.raises(RuntimeError, match="evaluation failed"):
+        evaluation.evaluate_deterministic_holdout(model, [])
+    assert model.training
+    assert (torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled(),
+            torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.benchmark,
+            torch.backends.cudnn.deterministic, inductor_config.deterministic) == original
+
+
 def test_load_head(tmp_path):
     from sparsify.train.state import load_head
 

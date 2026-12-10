@@ -252,6 +252,9 @@ def main() -> None:
     ap.add_argument("--set", nargs="*", default=[])
     a = ap.parse_args()
     cfg = load(a.config, a.set + ([f"init.ckpt={a.init}"] if a.init else []))
+    deterministic_holdout = getattr(cfg.train, "deterministic_recovery_holdout", False)
+    if deterministic_holdout:
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     loaded_calibration = getattr(cfg.prune, "loaded_calibration", False)
     pack_path = getattr(cfg.prune, "bounded_pack", None)
     carries_budget = getattr(cfg.prune, "bounded_budget_carry", False)
@@ -491,6 +494,8 @@ def main() -> None:
             raise ValueError("Fixed recovery averaging anchor changed on resume")
         if previous_train.get("moving_recovery_average_start") != getattr(cfg.train, "moving_recovery_average_start", None):
             raise ValueError("Moving recovery averaging anchor changed on resume")
+        if previous_train.get("deterministic_recovery_holdout", False) != deterministic_holdout:
+            raise ValueError("Deterministic recovery holdout changed on resume")
         if previous_train.get("averaged_recovery_margin_weight") != getattr(cfg.train, "averaged_recovery_margin_weight", None):
             raise ValueError("Averaged recovery margin weight changed on resume")
         if previous_train.get("averaged_recovery_rank_temperature") != getattr(cfg.train, "averaged_recovery_rank_temperature", None):

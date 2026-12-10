@@ -412,7 +412,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         settings = {key: value for key, value in settings.items()
                     if key not in ("recovery_weight_average_every", "averaged_recovery_lr", "averaged_recovery_margin_weight",
                                    "averaged_recovery_rank_temperature", "averaged_recovery_rank_from_start",
-                                   "averaged_fixed_tail_blocks", "moving_recovery_average_offset")}
+                                   "averaged_fixed_tail_blocks", "moving_recovery_average_offset", "deterministic_recovery_holdout")}
     recovery_plan = directory / "recovery_plan.json"
     if ("bounded_minimum_net" in settings and recovery_plan.is_file()
             and "bounded_minimum_net" not in read(recovery_plan)["recipe"]):
@@ -467,6 +467,8 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
         identity["paired_holdout"] = settings["paired_holdout"]
     if "moving_recovery_average_offset" in settings:
         identity["moving_recovery_average_offset"] = settings["moving_recovery_average_offset"]
+    if settings.get("deterministic_recovery_holdout"):
+        identity["deterministic_recovery_holdout"] = True
     if settings.get("stop_infeasible_recovery"):
         identity["stop_infeasible_recovery"] = True
     if receipt.is_file():
@@ -480,6 +482,7 @@ def cut_arm(root, work, state, settings, compute, label, mode, budget, target, r
                 or result.get("recovery_full_resolution_offset") != settings.get("recovery_full_resolution_offset")
                 or result.get("bounded_minimum_net") != settings.get("bounded_minimum_net")
                 or result.get("recovery_weight_average_every") != settings.get("recovery_weight_average_every")
+                or result.get("deterministic_recovery_holdout", False) != settings.get("deterministic_recovery_holdout", False)
                 or result.get("averaged_recovery_lr") != settings.get("averaged_recovery_lr")
                 or result.get("averaged_recovery_margin_weight") != settings.get("averaged_recovery_margin_weight")
                 or result.get("averaged_recovery_rank_temperature") != settings.get("averaged_recovery_rank_temperature")

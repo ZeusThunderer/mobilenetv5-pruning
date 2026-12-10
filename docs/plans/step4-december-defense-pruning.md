@@ -1059,7 +1059,28 @@ on those BF16 features gave 83.59% with identical logits across passes
 and no tied maxima. Before selecting an evaluation protocol, the shape
 probe exercises the registered 128-image batch before and after the
 16-image final batch. Two independent workers test padding the last batch
-while scoring exactly the original 10,000 images. [PyTorch reproducibility notes](https://docs.pytorch.org/docs/main/notes/randomness.html)
+while scoring exactly the original 10,000 images.
+
+The compiled worker changed all 128 logit rows and one top prediction on an
+immediate replay of the same full batch, before the short batch entered the
+graph. Its largest logit change was 1.5. Padding alone left 99 and 95 changed
+top predictions in two C395 workers. With padding and PyTorch's deterministic
+settings, two compiled workers still changed 129 and 122 predictions.
+The C394 checkpoint also changed 157 top predictions between its two normal
+compiled passes. The eager BF16 process measured 83.51% on C394 and produced
+identical logits on its two passes. The C395 eager BF16 logits matched across
+three separate workers. Holding the autocast cache or disabling gradient
+checkpointing during evaluation saved less than one second per run. A pass
+took about 51–59 seconds in the frozen-model audit.
+[PyTorch reproducibility notes](https://docs.pytorch.org/docs/main/notes/randomness.html)
+
+The C395 allocation comparison now registers deterministic eager BF16
+holdout from the first averaged checkpoint on both arms. Early safety
+evaluations use the usual compiled path. The three observations in any
+accepted window must each record the registered evaluator. The reference
+cache and restarts retain the protocol. Top-1 calculation, averaging, data
+and quality gates retain their previous definitions. C394 remains the
+accepted checkpoint and the archived audit scores remain diagnostic.
 
 The next allocation experiment keeps the verified 50,688-weight opening
 from the fixed-mask training source. Its 14 live cuts use a stage-2 limit

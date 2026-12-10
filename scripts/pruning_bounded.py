@@ -71,6 +71,7 @@ from sparsify.pruning.curvature_selection import (
     risk_backfill_valid,
 )
 from sparsify.pruning.reconstruction import BLOCK_METHODS
+from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
 from sparsify.train.recovery import (
     RECOVERY_DECISION,
     RECOVERY_GRACE_LIMIT,
@@ -2221,9 +2222,10 @@ def control_schedule(settings, start):
     train_img_size = settings.get("bounded_train_img_size")
     switch_smoothing = recovery_smoothing_switch(settings, start)
     switch_resolution = recovery_resolution_switch(settings, start)
+    deterministic_holdout = settings.get("deterministic_recovery_holdout", False)
     schedule, suffix = {}, ""
     if (profile != "baseline" or cap is not None or drop_rate is not None or smoothing is not None
-            or train_img_size is not None or switch_smoothing or switch_resolution):
+            or train_img_size is not None or switch_smoothing or switch_resolution or deterministic_holdout):
         lr, switch = profile_lr(settings, start)
         schedule = {"control_schedule": {"profile": profile, "initial_lr": lr,
                                          "switch": list(switch) if switch else None}}
@@ -2237,6 +2239,8 @@ def control_schedule(settings, start):
             schedule["control_schedule"]["train_img_size"] = train_img_size
         schedule["control_schedule"].update(switch_smoothing)
         schedule["control_schedule"].update(switch_resolution)
+        if deterministic_holdout:
+            schedule["control_schedule"]["deterministic_recovery_holdout"] = True
         digest = hashlib.sha256(json.dumps(schedule, sort_keys=True).encode()).hexdigest()[:12]
         suffix = f"_{profile}_{digest}"
     return schedule, suffix
@@ -2327,12 +2331,15 @@ def observed_feature_recovery(run, stage, blocks, steps, *, backbone_blocks=None
             and set(steps) <= averaged)
 
 
-def observed_full_recovery(run, stage, steps, *, moving=False):
+def observed_full_recovery(run, stage, steps, *, moving=False, deterministic_holdout=False):
     training = read(run / "config.json")["train"]
     rows = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes())]
     averaged = {row["step"] for row in rows if row["kind"] == "recovery_weight_average"}
     anchor = training.get("fixed_recovery_average_start")
+    evaluators = {row["step"]: row.get("evaluator") for row in rows if row["kind"] == "holdout"}
     return ((anchor is None if moving else anchor == stage)
+            and training.get("deterministic_recovery_holdout", False) is deterministic_holdout
+            and (not deterministic_holdout or all(evaluators.get(step) == DETERMINISTIC_HOLDOUT for step in steps))
             and all(training.get(key) is None for key in ("head_only_after", "fixed_tail_blocks", "averaged_fixed_tail_blocks",
                                                           "averaged_fixed_backbone_blocks"))
             and not training.get("head_only", False)
@@ -2355,7 +2362,8 @@ def qualify_full_weight_averaging(root, work, state, settings, compute, arm, tim
             or any(settings.get(key) is not None for key in ("averaged_recovery_lr", "averaged_recovery_margin_weight",
                                                              "averaged_fixed_backbone_blocks"))):
         raise QualityStop("A matched full-model comparison requires three checks after the averaging boundary")
-    if not observed_full_recovery(run, boundary, steps, moving=True):
+    deterministic_holdout = settings.get("deterministic_recovery_holdout", False)
+    if not observed_full_recovery(run, boundary, steps, moving=True, deterministic_holdout=deterministic_holdout):
         raise QualityStop("The moving candidate did not record its three averaged holdouts")
     schedule, suffix = control_schedule(settings, start)
     receipt = work / f"{arm['run']}_pair.json"
@@ -2375,7 +2383,8 @@ def qualify_full_weight_averaging(root, work, state, settings, compute, arm, tim
         coverage = endpoint.get("control_coverage_end", end)
         control_run = control.parents[1]
         return (coverage >= minimum_coverage and complete_checkpoint(control_run, coverage).resolve() == control.resolve()
-                and same_checkpoint_masks(parent, control) and observed_full_recovery(control_run, boundary, steps)
+                and same_checkpoint_masks(parent, control)
+                and observed_full_recovery(control_run, boundary, steps, deterministic_holdout=deterministic_holdout)
                 and set(steps) <= control_holdouts(endpoint).keys())
 
     def compare(endpoint):
@@ -2440,6 +2449,8 @@ def train_full_weight_control(root, work, state, settings, compute, boundary, en
     options = {"fixed_recovery_average_start": boundary, "recovery_weight_average_every": settings["recovery_weight_average_every"],
                "skip_fixed_mask_collection": True, "eval_relative": True, "timeout": time_left,
                "step_lr": switch, **smoothing, **resolution}
+    if "deterministic_recovery_holdout" in settings:
+        options["deterministic_recovery_holdout"] = settings["deterministic_recovery_holdout"]
     if (stage := settings.get("registered_recovery_stage")) is not None:
         if prefix_step != start:
             raise ValueError("A staged reference must train directly from the registered parent")

@@ -311,6 +311,8 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
         recipe["recovery_weight_average_every"] = values["recovery_weight_average_every"]
     if "moving_recovery_average_offset" in values:
         recipe["moving_recovery_average_offset"] = values["moving_recovery_average_offset"]
+    if values.get("deterministic_recovery_holdout"):
+        recipe["deterministic_recovery_holdout"] = True
     if "averaged_fixed_tail_blocks" in values:
         recipe["averaged_fixed_tail_blocks"] = values["averaged_fixed_tail_blocks"]
     if "averaged_recovery_lr" in values:
@@ -748,6 +750,8 @@ def recover_in_process(
                 options["recovery_weight_average_every"] = values["recovery_weight_average_every"]
             if delayed_average is not None:
                 options["moving_recovery_average_offset"] = delayed_average
+            if "deterministic_recovery_holdout" in values:
+                options["deterministic_recovery_holdout"] = values["deterministic_recovery_holdout"]
             if "averaged_recovery_lr" in values:
                 averaged_lr = values["averaged_recovery_lr"]
                 already_scheduled = values.get("continuous_stage_balanced_recovery") and step_lr is not None and averaged_lr == step_lr[1]

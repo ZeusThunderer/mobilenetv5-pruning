@@ -3,6 +3,8 @@ import math
 import torch
 import torch.nn.functional as F
 
+DETERMINISTIC_HOLDOUT = "deterministic_eager"
+
 
 def autotune_headroom(gb: float = 4.0, device: str = "cuda") -> None:
     """Raise the CUDA allocator's high-water mark before the first `torch.compile` call in a fresh process.
@@ -47,3 +49,27 @@ def evaluate(model: torch.nn.Module, batches, *, amp: bool = True, per_sample: b
         out["losses"] = torch.cat(losses)
         out["ce"] = torch.cat(ces)  # plain per-sample CE (= losses when smoothing is 0)
     return out
+
+
+def evaluate_deterministic_holdout(model: torch.nn.Module, batches, **options) -> dict:
+    """Run the eager model for a recovery decision with repeatable CUDA kernels."""
+    from torch._inductor import config as inductor_config
+
+    deterministic = torch.are_deterministic_algorithms_enabled()
+    warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    inductor_deterministic = inductor_config.deterministic
+    matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+    was_training = model.training
+    try:
+        torch.use_deterministic_algorithms(True)
+        torch.backends.cuda.matmul.allow_tf32 = False
+        with torch.backends.cudnn.flags(enabled=torch.backends.cudnn.enabled, benchmark=False, benchmark_limit=None,
+                                       deterministic=True, allow_tf32=torch.backends.cudnn.allow_tf32, fp32_precision=None):
+            return evaluate(model, batches, **options)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = matmul_tf32
+        torch.use_deterministic_algorithms(deterministic, warn_only=warn_only)
+        # PyTorch's setter also changes the compiler setting, which training can configure independently.
+        inductor_config.deterministic = inductor_deterministic
+        if model.training != was_training:
+            model.train(was_training)
