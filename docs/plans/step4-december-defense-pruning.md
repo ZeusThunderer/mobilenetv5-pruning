@@ -142,6 +142,37 @@ endpoint can supply a stronger starting point if all three checks reach
 83.70% and the final CE is at most 0.631. Persist the original acceptance
 until a new cut passes the registered gates.
 
+The December 10 deterministic control gave 83.42%, 83.57% and 83.48%.
+The allocation candidate gave 83.37%, 83.49% and 83.42% at the same steps.
+The control's last checkpoint matched all 283 stored masks. Thirteen
+trainable weights moved away from exact zero, causing the verifier's
+compression equality check to reject the completed control. The verifier
+now compares the mask bits. The completed checkpoints were replayed on
+CPU to recover the receipt. The largest paired CE increase was 0.005026.
+
+**December 10 progressive pilot.** The active controller starts from that
+same C394 warm checkpoint at step 1,062,500 and keeps a single optimizer
+trajectory. It registers 15 positive cuts of 50,688 weights every 132
+updates and returns 30% at offset 69. The 1,250-update fixed-mask tail
+starts at +2,000 and decays LR linearly from 7.5e-6 to 1.9e-6. Both arms
+use the same input order and evaluator. The final three holdout checks
+are at +2,750, +3,000 and +3,250. Every 1,000 updates the worker saves a
+resume checkpoint. The unchanged mask and the real sparsity are checked
+separately. The existing absolute, paired and 98% dose gates apply.
+
+The layer calibration uses 8,000 labelled training images and measures
+the residual energy after fitting surviving inputs on sampled rows.
+One 1,024-image disjoint training panel measures CE for both proposed
+opening selections on the same images. The selected calibration supplies
+the allocation costs for live signed cuts. Calibration has a ten-minute
+limit per candidate. There is one fallback per stage. A passing control
+is reused for a half-dose candidate. A failing control gets a half-LR
+reference first and can qualify a single matched candidate at that LR.
+The next accepted stage uses 30 cuts with one common recovery tail.
+Track speed over two non-overlapping four-stage windows after the pilot.
+This registration supersedes the earlier C395 recovery screens.
+[Progressive controller](../../scripts/pruning_progressive.py)
+
 **Unattended evidence.** Persist active parent, actual child PID, phase, last advancing metric or checkpoint, rejected reason, net/hour and next action. Check a stalled phase against twice its recent same-phase duration with a 15-minute minimum and a 30-minute cold-compile allowance. Verify the child, GPU and checkpoint writer before a graceful retry. A resource retry must preserve its cursor. A quality stop must preserve its evidence. Rehearse the freeze with a candidate accepted before 15:00 and an in-flight one after it. Align `run_until`, the metered deadline, the timer, the service's epoch guard and the publisher's deadline check. Preserve the original calendar start in the final report. Keep the final test and the development holdout labelled separately in the report. [Cutoff service](../../scripts/systemd/efficient-nn-defense-cutoff.service) · [Publisher](../../scripts/update_defense_materials.py)
 
 **Outputs for the supervisor.** Export the accepted accuracy versus compression curve with its dense and C386 references, the calendar net/hour curve with the required rate, predicted versus measured CE for each cut and return amplitude, and gradient sign changes versus sample count. Include the number of cases, uncertainty, training images and GPU minutes per diagnostic. Keep the underlying CSV with the plotted values. Update the report PDF, slides PDF/PPTX and message in the Windows desktop ZIP. Use Закиров Тимур on the report and slides, with the public repository link near the start of the report and on the closing slide. Open the public files and check the ZIP contents against the verified exports. [Current submission files and formats](../../submission/README.md)

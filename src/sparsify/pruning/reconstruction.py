@@ -158,7 +158,7 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
                            panel_agreement=None, prefer_agreeing_panels=False, maximize_agreeing_panels=False,
                            activation_residual=False, live_panel_floor=None, carry_ceiling=.05,
                            live_panel_consensus=False, compare_panel_consensus=False,
-                           live_panel_consensus_energy_cap=None, live_stage2_cut_fraction=None):
+                           live_panel_consensus_energy_cap=None, live_stage2_cut_fraction=None, layer_costs=None):
     from .curvature_selection import (
         budget_with_carry,
         live_reconstruction_spend_cap,
@@ -207,6 +207,8 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
         energy = w[row, col].square() * diagonal[block, local] if activation_residual else None
         penalty = curvature_penalty(signed, rms, discount, emphasize_signed_strength=emphasize_signed_strength,
                                     activation_energy=energy)
+        if layer_costs is not None:
+            penalty = penalty * layer_costs[item.name]
         agreement = None
         if panel_agreement is not None:
             panel = panel_agreement.get(item.name)
@@ -227,6 +229,8 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
     sizes = [c[2].numel() for c in candidates]
     stats.update(pos_n=0, pos_sum=0., pos_thr=None, pos_rms_ceiling=None, pos_available=sum(sizes), pos_limit="pool",
                  pos_min_target_spend=None, pos_min_half_spend=None)
+    if layer_costs is not None:
+        stats["layer_removed"] = {}
     if row_cut_fraction is not None:
         stats["row_cut_fraction"] = row_cut_fraction
     if emphasize_signed_strength:
@@ -308,6 +312,8 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
         stats["panel_agreement_selected"] = int(torch.stack(agreed).sum())
     if quota is not None:
         stats["stage2_count"] = int(members[chosen].sum())
+    if layer_costs is not None:
+        stats["layer_removed"] = {name: edit["index"].numel() for name, edit in edits.items()}
     return edits, stats
 
 
@@ -316,7 +322,8 @@ def select_edits(state, layout, target, risk_cap, *, block=False, curvature=Fals
                  row_cut_fraction=None, carry_multiplier=1.5, emphasize_signed_strength=False, minimize_signed_spend=False,
                  signed_spend_margin=0., panel_agreement=None, prefer_agreeing_panels=False, maximize_agreeing_panels=False,
                  activation_residual=False, live_panel_floor=None, carry_ceiling=.05, live_panel_consensus=False,
-                 compare_panel_consensus=False, live_panel_consensus_energy_cap=None, live_stage2_cut_fraction=None):
+                 compare_panel_consensus=False, live_panel_consensus_energy_cap=None, live_stage2_cut_fraction=None,
+                 layer_costs=None):
     pruner, halt = state.pruner, state.halt
     if live_panel_floor is not None and (
         not curvature or type(live_panel_floor) not in (int, float) or not 0 < live_panel_floor < pruner.noise_floor
@@ -369,6 +376,8 @@ def select_edits(state, layout, target, risk_cap, *, block=False, curvature=Fals
         or not activation_residual or budget_window is None or live_panel_floor is not None or live_panel_consensus
     ):
         raise ValueError("A live stage 2 quota requires carried activation ranking without panel selection or backfill")
+    if layer_costs is not None and not activation_residual:
+        raise ValueError("Calibrated layer costs require activation-residual ranking")
     if curvature:
         if not block:
             raise ValueError("Curvature ranking requires block activation statistics")
@@ -381,7 +390,7 @@ def select_edits(state, layout, target, risk_cap, *, block=False, curvature=Fals
                                       live_panel_floor=live_panel_floor, carry_ceiling=carry_ceiling,
                                       live_panel_consensus=live_panel_consensus, compare_panel_consensus=compare_panel_consensus,
                                       live_panel_consensus_energy_cap=live_panel_consensus_energy_cap,
-                                      live_stage2_cut_fraction=live_stage2_cut_fraction)
+                                      live_stage2_cut_fraction=live_stage2_cut_fraction, layer_costs=layer_costs)
     if budget_window is not None:
         raise ValueError("Signed budget carry requires curvature ranking")
     allowed = {}

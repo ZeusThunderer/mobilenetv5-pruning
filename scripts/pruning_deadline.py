@@ -964,6 +964,10 @@ def publish(root, work, state, values, compute, clock, rows, plan, chosen, polic
         previous_windows = result["pace"].pop("sustained")
         result["pace"]["last_two_windows_on_pace"] = (
             sustained["qualified_windows"] >= 2 if "registration_sha256" in sustained else previous_windows)
+        if "progressive" in policy:
+            windows = policy["progressive"]["windows"]
+            result["pace"]["four"] = windows
+            result["pace"]["last_two_windows_on_pace"] = len(windows) == 2 and all(row["on_pace"] for row in windows)
         result["rollout"] = rollout_progress(root, result, now, start=start)
         result["deadline_outlook"] = ("target_reached" if live <= total // 20 else "deadline_reached" if remaining <= 0
                                       else "on_pace_so_far" if (sustained.get("phase") != "production_below_target"

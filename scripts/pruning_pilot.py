@@ -71,6 +71,21 @@ def complete_checkpoint(run, step, *, tag=None):
     return path
 
 
+def checkpoint_masks(checkpoint):
+    import torch
+
+    return torch.load(checkpoint / "halt.pt", map_location="cpu", weights_only=True, mmap=True)["masks"]
+
+
+def same_checkpoint_masks(parent, control):
+    """Compare frozen positions. Trainable zeros can regrow under a fixed mask."""
+    import torch
+
+    before, after = checkpoint_masks(parent), checkpoint_masks(control)
+    return bool(before) and len(before) == len(after) and all(
+        a.dtype == b.dtype == torch.bool and torch.equal(a, b) for a, b in zip(before, after, strict=True))
+
+
 def saved_training_files(checkpoint):
     """List the saved training components and a config when it explains omitted state."""
     required = ("model.pt", "halt.pt", "optimizer.pt", "scheduler.pt", "meta.json")

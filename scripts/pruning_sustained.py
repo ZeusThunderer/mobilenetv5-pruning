@@ -468,9 +468,9 @@ def registered_winner(work, state, policy):
     return plan, arm
 
 
-def committed_before(work, accepted, deadline, *, cutoff=None):
+def committed_before(work, accepted, deadline, *, cutoff=None, filename="sustained_acceptance_commit.json"):
     """Witness the completed atomic receipt before allowing a cursor promotion."""
-    path = work / "sustained_acceptance_commit.json"
+    path = work / filename
     proof = recipe_digest(accepted)
     if path.is_file():
         witness = read_receipt(path)

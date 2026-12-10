@@ -194,6 +194,14 @@ def verified_bounded_pack(state, source, path, digest):
         not pack.get("activation_residual") or not getattr(prune, "bounded_budget_carry", False)
     ):
         raise ValueError("Live activation ranking requires the frozen first-cut method and carried budget")
+    costs = pack.get("layer_costs")
+    if (costs is not None) != getattr(prune, "calibrated_allocation", False) or costs is not None and (
+        not getattr(prune, "live_activation_residual", False) or not isinstance(costs, dict)
+        or costs.keys() != pack["layout"].keys()
+        or any(type(value) not in (int, float) or not .25 <= value <= 4 for value in costs.values())
+        or not pack.get("training_screen")
+    ):
+        raise ValueError("Invalid calibrated layer allocation in the frozen opening")
     risk_caps = getattr(prune, "bounded_risk_backfill_caps", None)
     if risk_caps is not None:
         from sparsify.pruning.curvature_selection import risk_backfill_valid
@@ -426,7 +434,7 @@ def main() -> None:
                     "emphasize_signed_strength", "refresh_reconstruction", "reconstruction_rank_samples", "limit_compensation", "project_compensation",
                     "localize_compensation", "compensated_attenuation", "minimize_signed_spend", "signed_spend_margin", "prefer_agreeing_panels",
                     "first_cut_only_spend_margin", "maximize_agreeing_panels", "activation_residual", "first_row_cut_fraction_max",
-                    "live_activation_residual", "live_panel_floor", "loaded_pruning_config"):
+                    "live_activation_residual", "live_panel_floor", "loaded_pruning_config", "calibrated_allocation"):
             if previous_config.get("prune", {}).get(key) != getattr(cfg.prune, key, None):
                 raise ValueError(f"Bounded pruning {key} changed on resume")
         if pack_path:
@@ -528,6 +536,11 @@ def main() -> None:
             previous_config["optim"].get(field) != getattr(cfg.optim, field) for field in ("lr", "schedule")
         ):
             raise ValueError("Averaged recovery base LR or schedule changed on resume")
+        if "linear_tail_recovery" in (cfg.optim.schedule, previous_config["optim"].get("schedule")) and any(
+            previous_config["optim"].get(field) != getattr(cfg.optim, field, None)
+            for field in ("lr", "schedule", "recovery_start_step", "recovery_decay_steps", "min_lr_ratio")
+        ):
+            raise ValueError("Linear recovery tail changed on resume")
         clipped_collection = getattr(cfg.optim, "clip_grad_before_collect", False)
         if (previous_config["optim"].get("clip_grad_before_collect", False) != clipped_collection
                 or clipped_collection and previous_config["optim"].get("clip_grad") != cfg.optim.clip_grad):
@@ -632,6 +645,8 @@ def main() -> None:
         from sparsify.pruning.reconstruction import apply_initial
 
         state.channel_pairs = pack["layout"]
+        if "layer_costs" in pack:
+            state.reconstruction_layer_costs = pack["layer_costs"]
         apply_initial(state, state.channel_pairs, pack["edits"], pack["stats"], cfg.prune.bounded_method, digest,
                       resume=bool(a.resume))
         if panel_floor is not None or live_consensus:

@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 
 @pytest.fixture
@@ -72,6 +73,36 @@ def test_fast_campaign_reuses_gradient_and_accepts_smaller_cut(campaign_files):
     assert budgets == [(0.0316228, 400000), (0.0316228 / 2, 400000)]
     assert Path(accepted["checkpoint"]).exists()
     assert not (root / "fast_c001_a0/ckpt").exists()
+
+
+def test_fixed_mask_lineage_accepts_natural_zero_regrowth_and_rejects_replaced_bits(campaign_files):
+    fast, _, root, *_ = campaign_files
+
+    def save(name, step, mask, weights, parent=None):
+        run = root / name
+        checkpoint = run / "ckpt" / f"step_{step:08d}"
+        checkpoint.mkdir(parents=True)
+        (checkpoint / "meta.json").write_text(json.dumps({"step": step}))
+        torch.save({"masks": [torch.tensor(mask)]}, checkpoint / "halt.pt")
+        torch.save({"weight": torch.tensor(weights)}, checkpoint / "model.pt")
+        for component in ("optimizer", "scheduler"):
+            (checkpoint / f"{component}.pt").touch()
+        recipe = {key: {"enabled": False} for key in ("collector", "prune", "defrost")}
+        recipe["init"] = {key: None for key in ("damage", "selection", "selection_offsets", "attenuation_steps", "exchange_reserve")}
+        recipe["init"]["ckpt"] = str(parent)
+        (run / "config.json").write_text(json.dumps(recipe))
+        compression = len(weights) / sum(w != 0 for w in weights)
+        (run / "metrics.jsonl").write_text(json.dumps({"kind": "sparsity", "step": step, "compression": compression}) + "\n")
+        return checkpoint
+
+    parent = save("accepted", 100, [True, False, False], [0., 0., 1.])
+    control = save("control", 350, [True, False, False], [0., .1, 1.], parent)
+    swapped = save("wrong_control", 350, [False, True, False], [0., 0., 1.], parent)
+    state = {"checkpoint": str(parent), "step": 100, "compression": 3.}
+
+    assert fast.verify_control_anchor(root, state, control) == 350
+    with pytest.raises(ValueError, match="changed the accepted mask"):
+        fast.verify_control_anchor(root, state, swapped)
 
 
 @pytest.mark.parametrize("deadline", [None, 20_000])

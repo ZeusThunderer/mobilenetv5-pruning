@@ -7,6 +7,7 @@ import os
 import random
 import time
 from pathlib import Path
+from statistics import median
 
 import numpy as np
 import torch
@@ -14,16 +15,19 @@ from fast_pruning import record
 
 from sparsify.data.packed import PackedImageNet
 from sparsify.diagnostics import grads
+from sparsify.pruning.block_reconstruction import fit_block_survivors
 from sparsify.pruning.reconstruction import (
     INITIAL_LAYOUT_BATCHES,
+    apply_edits,
     block_gram,
     channel_pairs,
+    matrix,
     sample_inputs,
     select_edits,
     widen_row_cuts,
 )
 from sparsify.train.config import load
-from sparsify.train.evaluate import autotune_headroom
+from sparsify.train.evaluate import autotune_headroom, evaluate
 from sparsify.train.loop import soft_ce
 from sparsify.train.state import aug_cfg, build_state
 
@@ -57,12 +61,88 @@ def _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, pref
     return options
 
 
+def compensated_residual(weights, index, available, gram):
+    """Fraction of diagonal deletion energy left after fitting the live input coefficients."""
+    victims = torch.zeros_like(available)
+    victims.view(-1)[index] = True
+    updated = fit_block_survivors(weights, victims, available & ~victims, gram)
+    width = gram.shape[-1]
+    delta = torch.nn.functional.pad(updated - weights, (0, -weights.shape[1] % width))
+    delta = delta.reshape(weights.shape[0], -1, width)
+    energy = torch.einsum("rbi,bij,rbj->", delta, gram, delta).clamp_min(0)
+    diagonal = gram.diagonal(dim1=-2, dim2=-1).flatten()[:weights.shape[1]]
+    raw = (weights.square() * victims * diagonal).sum()
+    return torch.where(raw > 0, energy / raw, 1.)
+
+
+@torch.no_grad()
+def measure_layer_costs(state, layout, edits):
+    residuals = {}
+    for i, item in enumerate(state.prunables):
+        if item.name not in edits:
+            continue
+        weight = matrix(item.param)
+        selected = edits[item.name]["index"]
+        victim_rows, columns = selected // weight.shape[1], selected % weight.shape[1]
+        rows = victim_rows.unique()
+        rows = rows[::math.ceil(rows.numel() / 16)][:16].contiguous()
+        local = torch.searchsorted(rows, victim_rows).clamp_max(rows.numel() - 1)
+        keep = rows[local] == victim_rows
+        index = local[keep] * weight.shape[1] + columns[keep]
+        weights = weight[rows]
+        allowed = matrix(state.halt.prunable(i))[rows] & (weights != 0)
+        residuals[item.name] = compensated_residual(weights, index, allowed, layout[item.name])
+    fractions = dict(zip(residuals, torch.stack(list(residuals.values())).tolist(), strict=True)) if residuals else {}
+    fractions = {name: max(.05, fraction) for name, fraction in fractions.items() if math.isfinite(fraction)}
+    reference = median(fractions.values()) if fractions else 1.
+    return {name: min(4., max(.25, fractions.get(name, reference) / reference)) for name in layout}
+
+
+@torch.no_grad()
+def compare_train_cut(state, layout, indices, seed, original, calibrated):
+    cfg = state.cfg
+    loader = grads.list_loader(cfg.data.root, indices, aug_cfg(cfg), seed, cfg.data.batch_size, 2, augment=False)
+    batches = [(x, y) for x, y in loader]
+
+    def score():
+        return evaluate(state.model, ((x.to(state.device), y.to(state.device)) for x, y in batches),
+                        smoothing=cfg.aug.smoothing)["loss"]
+
+    weights = {item.name: (matrix(item.param), matrix(mask))
+               for item, mask in zip(state.prunables, state.halt.masks, strict=True)}
+    baseline = score()
+    measurements = []
+    for edits, stats in (original, calibrated):
+        saved = {}
+        try:
+            for name, edit in edits.items():
+                weight, mask = weights[name]
+                rows = (edit["index"] // weight.shape[1]).unique()
+                saved[name] = (rows, weight[rows], mask[rows])
+            apply_edits(state, layout, edits, stats, "curvature")
+            measurements.append(score())
+        finally:
+            for name, (rows, values, masks) in saved.items():
+                weight, mask = weights[name]
+                weight[rows], mask[rows] = values, masks
+    if not all(map(math.isfinite, (baseline, *measurements))):
+        raise ValueError("Nonfinite classification loss in the independent training panel")
+    counts = [stats["pos_n"] for _, stats in (original, calibrated)]
+    minimum = math.ceil(.98 * original[1]["requested_cut_target"])
+    choose_calibrated = ((counts[1] >= minimum and (counts[0] < minimum or measurements[1] <= measurements[0]))
+                         or counts[0] < minimum and counts[1] > counts[0])
+    return {"images": len(indices), "indices_sha256": hashlib.sha256(json.dumps(indices).encode()).hexdigest(),
+            "baseline_ce": baseline, "ordinary_delta_ce": measurements[0] - baseline,
+            "calibrated_delta_ce": measurements[1] - baseline, "ordinary_count": counts[0],
+            "calibrated_count": counts[1], "calibrated_selected": choose_calibrated}
+
+
 def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, block, images, unobserved, curvature=False,
                 model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None,
                 emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.,
                 prefer_agreeing_panels=False, panel_agreement=None, maximize_agreeing_panels=False,
                 activation_residual=False, measure_activation_energy=False, first_row_cut_fraction_max=None,
-                train_img_size=None, shared_calibration_origin=None):
+                train_img_size=None, shared_calibration_origin=None, independent_panel=None):
     ranking = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
                                maximize_agreeing_panels, activation_residual)
     if prefer_agreeing_panels and panel_agreement is None:
@@ -81,13 +161,31 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
     if emphasize_signed_strength:
         options["emphasize_signed_strength"] = True
 
-    def select(fraction):
+    def select(fraction, **changes):
         return select_edits(state, layout, target, risk_cap, block=block, curvature=curvature,
-                            row_cut_fraction=fraction, **options)
+                            row_cut_fraction=fraction, **options, **changes)
 
     edits, stats = select(row_cut_fraction)
     if first_row_cut_fraction_max is not None:
         edits, stats = widen_row_cuts(edits, stats, row_cut_fraction, first_row_cut_fraction_max, select)
+    extra = {}
+    if independent_panel is not None:
+        indices, seed, calibration_hash = independent_panel
+        costs = measure_layer_costs(state, layout, edits)
+
+        def weighted(fraction):
+            return select(fraction, layer_costs=costs)
+
+        adjusted = weighted(row_cut_fraction)
+        if first_row_cut_fraction_max is not None:
+            adjusted = widen_row_cuts(*adjusted, row_cut_fraction, first_row_cut_fraction_max, weighted)
+        measured = compare_train_cut(state, layout, indices, seed, (edits, stats), adjusted)
+        if measured["calibrated_selected"]:
+            edits, stats = adjusted
+        else:
+            costs = dict.fromkeys(layout, 1.)
+            stats["layer_removed"] = {name: edit["index"].numel() for name, edit in edits.items()}
+        extra = {"layer_costs": costs, "training_screen": {**measured, "calibration_indices_sha256": calibration_hash}}
     if measure_activation_energy:
         widths = {item.name: item.param.shape[1] for item in state.prunables}
         energy = []
@@ -114,14 +212,14 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
     if emphasize_signed_strength:
         identity["emphasize_signed_strength"] = True
     identity.update(ranking)
-    payload = {**identity, "layout": {k: v.cpu() if block else tuple(x.cpu() for x in v) for k, v in layout.items()},
+    payload = {**identity, **extra, "layout": {k: v.cpu() if block else tuple(x.cpu() for x in v) for k, v in layout.items()},
                "edits": {k: {field: x.cpu() for field, x in v.items()} for k, v in edits.items()}, "stats": stats}
     tmp = output.with_suffix(".partial")
     torch.save(payload, tmp)
     with tmp.open("rb") as f:
         digest = hashlib.file_digest(f, "sha256").hexdigest()
     os.replace(tmp, output)
-    receipt = {**identity, "sha256": digest, "training_images": images, "layers": len(layout),
+    receipt = {**identity, **extra, "sha256": digest, "training_images": images, "layers": len(layout),
                "unobserved": unobserved, "initial_cut": stats}
     if shared_calibration_origin is not None:
         receipt["shared_calibration_origin"] = str(shared_calibration_origin.resolve())
@@ -170,7 +268,7 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
                        model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None,
                        emphasize_signed_strength=False, baseline_output=None, minimize_signed_spend=False,
                        signed_spend_margin=0., prefer_agreeing_panels=False, maximize_agreeing_panels=False,
-                       activation_residual=False, first_row_cut_fraction_max=None):
+                       activation_residual=False, first_row_cut_fraction_max=None, calibrated_allocation=False):
     ranking = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
                                maximize_agreeing_panels, activation_residual)
     cfg = state.cfg
@@ -178,7 +276,16 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
     autotune_headroom(3., cfg.device)
     labels = PackedImageNet(cfg.data.root, "train").labels
     seed = state.step
-    indices = grads.shuffled_subset(labels, 8, seed)
+    indices = grads.shuffled_subset(labels, 10 if calibrated_allocation else 8, seed)
+    if calibrated_allocation:
+        if not (block and curvature and activation_residual) or also is not None or baseline_output is not None:
+            raise ValueError("Layer allocation requires one calibrated positive activation cut")
+        indices, screen = indices[:8000], indices[8000:9024]
+        if len(screen) != 1024 or set(indices).intersection(screen):
+            raise ValueError("The two training panels must be disjoint and complete")
+        options_panel = {"independent_panel": (screen, seed, hashlib.sha256(json.dumps(indices).encode()).hexdigest())}
+    else:
+        options_panel = {}
     loader = grads.list_loader(cfg.data.root, indices, aug_cfg(cfg), seed, cfg.data.batch_size, 4)
     modules = dict(state.model.named_modules())
     grams, widths, handles = {}, {}, []
@@ -277,7 +384,7 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
                                   else ("emphasize_signed_strength",))
         baseline_options = {key: value for key, value in options.items() if key not in comparison_options}
         freeze_pack(state, layout, parent, baseline_output, budget, target, risk_cap, **baseline_options)
-    freeze_pack(state, layout, parent, output, budget, target, risk_cap, **options)
+    freeze_pack(state, layout, parent, output, budget, target, risk_cap, **options, **options_panel)
     return measured - restored, time.monotonic() - measured
 
 
@@ -319,7 +426,8 @@ def prepare_loaded(state, parent, output, budget, target, risk_cap, *, block, cu
 def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=False, also=None, model_drop_rate=None,
             pruning_config=None, label_smoothing=None, row_cut_fraction=None, emphasize_signed_strength=False,
             baseline_output=None, minimize_signed_spend=False, signed_spend_margin=0., prefer_agreeing_panels=False,
-            maximize_agreeing_panels=False, activation_residual=False, first_row_cut_fraction_max=None, train_img_size=None):
+            maximize_agreeing_panels=False, activation_residual=False, first_row_cut_fraction_max=None, train_img_size=None,
+            calibrated_allocation=False):
     options = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
                                maximize_agreeing_panels, activation_residual)
     from train import load_training_checkpoint
@@ -339,6 +447,8 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
         options["emphasize_signed_strength"] = True
     if baseline_output is not None:
         options["baseline_output"] = baseline_output
+    if calibrated_allocation:
+        options["calibrated_allocation"] = True
     started = time.monotonic()
     cfg = load(parent.parents[1] / "config.json")
     if pruning_config is not None:
@@ -388,6 +498,7 @@ if __name__ == "__main__":
     parser.add_argument("--budget", type=float, required=True)
     parser.add_argument("--target", type=int, required=True)
     parser.add_argument("--risk-cap", type=float, required=True)
+    parser.add_argument("--calibrated-allocation", action="store_true", help="Calibrate layer costs on disjoint training panels")
     parser.add_argument("--block", action="store_true", help="Fit all available survivors inside 64-input blocks")
     parser.add_argument("--curvature", action="store_true", help="Rank block candidates by discounted Adam curvature")
     parser.add_argument("--model-drop-rate", type=float, help="Use the trial's classifier dropout during gradient collection")
@@ -428,4 +539,4 @@ if __name__ == "__main__":
             pruning_config=args.pruning_config, label_smoothing=args.label_smoothing, row_cut_fraction=args.row_cut_fraction,
             emphasize_signed_strength=args.emphasize_signed_strength, baseline_output=args.baseline_output,
             first_row_cut_fraction_max=args.first_row_cut_fraction_max, train_img_size=args.train_img_size,
-            **ranking)
+            **({"calibrated_allocation": True} if args.calibrated_allocation else {}), **ranking)

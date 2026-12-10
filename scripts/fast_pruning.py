@@ -38,7 +38,7 @@ from pruning_compute import (
     meter_stamp,
     occupied_at,
 )
-from pruning_pilot import complete_checkpoint, holdout, recovered
+from pruning_pilot import complete_checkpoint, holdout, recovered, same_checkpoint_masks
 
 from sparsify.train.recovery import (
     LATE_FEATURE_GRACE_LIMIT,
@@ -476,13 +476,16 @@ def pending_dynamic_acceptance(work: Path, state: dict, *, cutoff=None) -> dict 
     policy = pending.get("deadline_policy", {})
     sustained = policy.get("sustained", {})
     registered = "registration_sha256" in sustained
-    if not registered:
+    progressive = "progressive" in policy
+    if not progressive and (work / "progressive/progressive_plan.json").is_file():
+        raise InvalidPendingAcceptance(f"Pending acceptance is missing its progressive pruning policy at {path}")
+    if not registered and not progressive:
         for name in ("sustained_average_plan.json", "sustained_plan.json"):
             plan = work / name
             if plan.is_file() and json.loads(plan.read_bytes()).get("registration", {}).get("version") == 2:
                 raise InvalidPendingAcceptance(f"Pending acceptance is missing its registered pruning policy at {path}")
     if "recovery_horizon" not in pending or "previous_checkpoint" not in pending:
-        if registered:
+        if registered or progressive:
             raise InvalidPendingAcceptance(f"Pending registered acceptance is missing recovery evidence at {path}")
         return None
     chosen = Path(pending["checkpoint"]).resolve()
@@ -511,6 +514,11 @@ def pending_dynamic_acceptance(work: Path, state: dict, *, cutoff=None) -> dict 
             raise InvalidPendingAcceptance(f"Pending acceptance has a different registered net count at {path}")
         deadline = verify_registered_acceptance(work, state, sustained, chosen, step, total, live, net)
         if not committed_before(work, pending, deadline, cutoff=cutoff):
+            return None
+    if progressive:
+        from pruning_progressive import verify_pending
+
+        if not verify_pending(work, state, pending, cutoff):
             return None
     return pending
 
@@ -1221,8 +1229,8 @@ def verify_control_anchor(root, state, checkpoint):
     step = int(tip.name.removeprefix("step_"))
     if step <= state["step"] or complete_checkpoint(tip.parents[1], step) != tip:
         raise ValueError(f"Invalid retry checkpoint at {tip}")
-    if compression(tip.parents[1], step) != state["compression"]:
-        raise ValueError(f"Retry control changed the accepted density at {tip}")
+    if not same_checkpoint_masks(accepted, tip):
+        raise ValueError(f"Retry control changed the accepted mask at {tip}")
     current, current_step = tip, step
     while current != accepted:
         run = current.parents[1]
@@ -1330,12 +1338,26 @@ def campaign(
             record(cursor, pending)
             if milestone is None:
                 milestone = twentyfold_checkpoint(root, pending)
-            cleanup_cycle(root, Path(pending["checkpoint"]), milestone)
+            if "progressive" in pending.get("deadline_policy", {}):
+                from pruning_progressive import cleanup_progressive
+
+                cleanup_progressive(root, pending, milestone)
+            else:
+                cleanup_cycle(root, Path(pending["checkpoint"]), milestone)
             state = pending
             continue
         effective = work / "settings.json"
         frozen = json.loads((effective if effective.exists() else settings).read_text())
         global_settings = json.loads(settings.read_text()) if effective.exists() else frozen
+        if global_settings.get("progressive_pruning"):
+            from pruning_progressive import cleanup_progressive, run_cycle
+
+            state = run_cycle(root, work, state, global_settings, compute)
+            record(cursor, state)
+            if milestone is None:
+                milestone = twentyfold_checkpoint(root, state)
+            cleanup_progressive(root, state, milestone)
+            continue
         bounded = ((work / "bounded_plan.json").is_file() or global_settings.get("bounded_pruning") is True
                    or (root / "bounded_pruning/rollback/accepted.json").is_file())
         if bounded or (work / "deadline_plan.json").is_file() or (not effective.exists() and frozen.get("deadline_adaptive") is True):
@@ -1751,7 +1773,8 @@ def run_campaign(
                 settings_file = root / "settings.json"
                 if deadline is not None and settings_file.exists():
                     config = json.loads(settings_file.read_text())
-                    if config.get("bounded_pruning") or (root / "bounded_pruning/rollback/accepted.json").is_file():
+                    if (config.get("bounded_pruning") or config.get("progressive_pruning")
+                            or (root / "bounded_pruning/rollback/accepted.json").is_file()):
                         from pruning_bounded import watch
 
                         compute.on_heartbeat = lambda: watch(root, config["prunable_weights"], deadline)

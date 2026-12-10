@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import pytest
+import torch
 
 
 @pytest.fixture
@@ -16,6 +17,7 @@ def reanchor_case(tmp_path, monkeypatch):
     work.mkdir(parents=True)
     source = tmp_path / "step_00309750"
     source.mkdir()
+    torch.save({"masks": [torch.tensor([True, False])]}, source / "halt.pt")
     state = {
         "initial": str(source),
         "checkpoint": str(source),
@@ -126,8 +128,10 @@ def simulate_training(case, monkeypatch, *, failure=None):
         launches.append(label)
         checkpoint.mkdir(parents=True)
         fast.record(checkpoint / "meta.json", {"step": end})
-        for component in ("model", "optimizer", "scheduler", "collector", "halt"):
+        for component in ("model", "optimizer", "scheduler", "collector"):
             (checkpoint / f"{component}.pt").touch()
+        changed_mask = failure == "paired_density" and label == name + "_paired"
+        torch.save({"masks": [torch.tensor([not changed_mask, changed_mask])]}, checkpoint / "halt.pt")
         fast.record(
             run / "config.json",
             {

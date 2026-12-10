@@ -62,7 +62,7 @@ def lr_lambda(o):
             raise ValueError("Fixed-mask recovery requires a nonnegative step and a higher finite LR")
         return lambda step: raised / o.lr if step >= switch else 1.0
 
-    if o.schedule == "linear_recovery":
+    if o.schedule in ("linear_recovery", "linear_tail_recovery"):
         anchor = getattr(o, "recovery_start_step", None)
         duration = getattr(o, "recovery_decay_steps", None)
         floor = o.min_lr_ratio
@@ -100,7 +100,7 @@ def apply_hparams(state) -> None:
     ld = getattr(o, "layer_decay", 1.0)
     depths = list(dict.fromkeys(g["name"].split("/", 1)[1] for g in opt.param_groups))
     f = lr_lambda(o)
-    if o.schedule in ("linear_recovery", "step_recovery", "classifier_recovery") and (
+    if o.schedule in ("linear_recovery", "linear_tail_recovery", "step_recovery", "classifier_recovery") and (
         sch.last_epoch != state.step
         or (o.schedule == "linear_recovery" and state.step < o.recovery_start_step)
     ):

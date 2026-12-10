@@ -60,7 +60,14 @@ from pruning_deadline import (
     verified_attenuated_cuts,
     verified_stage2_allocation,
 )
-from pruning_pilot import IncompleteCheckpoint, complete_checkpoint, holdout, recovered
+from pruning_pilot import (
+    IncompleteCheckpoint,
+    checkpoint_masks,
+    complete_checkpoint,
+    holdout,
+    recovered,
+    same_checkpoint_masks,
+)
 from pruning_profile_study import matched_window
 from pruning_progress import ACTIVE_ARM, ActiveArm, WorkerStalled, process_stamp
 
@@ -501,7 +508,13 @@ def campaign_status(root, now, deadline=None):
     if "registration_sha256" in sustained:
         result["sustained"] = {key: sustained[key] for key in
                                ("phase", "winner_recipe", "pilot_anchor", "qualified_windows", "feasible_milestone")}
-    activity = root / f"cycle_{state['cycle']+1:03d}" / "sustained_activity.json"
+    work = root / f"cycle_{state['cycle']+1:03d}"
+    activity = work / "sustained_activity.json"
+    if settings.get("progressive_pruning"):
+        activity = work / "progressive/progressive_activity.json"
+        if progressive := state.get("deadline_policy", {}).get("progressive"):
+            result["progressive"] = {key: progressive[key] for key in ("windows", "sustained_speedup", "feasible_milestone")
+                                     if key in progressive}
     if now < deadline and status["state"] == "running" and activity.is_file():
         worker = read(activity)
         if (worker["parent"] == state["checkpoint"] and worker["state"] == "running" and worker.get("pid_start")
@@ -2075,11 +2088,15 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
                  model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None,
                  emphasize_signed_strength=False, baseline_output=None, minimize_signed_spend=False, signed_spend_margin=0.,
                  prefer_agreeing_panels=False, maximize_agreeing_panels=False, filename="calibration.pt",
-                 activation_residual=False, first_row_cut_fraction_max=None, train_img_size=None):
+                 activation_residual=False, first_row_cut_fraction_max=None, train_img_size=None,
+                 calibrated_allocation=False, before_launch=None):
     path = directory / filename
     receipt = path.with_suffix(".json")
     if not receipt.exists():
-        check_launch(root, compute, 0)
+        if before_launch is None:
+            check_launch(root, compute, 0)
+        else:
+            before_launch()
         path.parent.mkdir(parents=True, exist_ok=True)
         options = ("--block",) if block else ()
         if curvature:
@@ -2108,6 +2125,8 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
             options += ("--maximize-agreeing-panels",)
         if activation_residual:
             options += ("--activation-residual",)
+        if calibrated_allocation:
+            options += ("--calibrated-allocation",)
         if baseline_output is not None:
             options += ("--baseline-output", baseline_output)
         if also:
@@ -2132,6 +2151,7 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
             or data.get("prefer_agreeing_panels", False) != prefer_agreeing_panels
             or data.get("maximize_agreeing_panels", False) != maximize_agreeing_panels
             or data.get("activation_residual", False) != activation_residual
+            or ("layer_costs" in data) != calibrated_allocation
             or data.get("pruning_config") != (str(pruning_config.resolve()) if pruning_config is not None else None)
             or any(data[k] != v for k, v in dose.items())):
         raise ValueError("Frozen reconstruction inputs do not match this branch")
@@ -2154,6 +2174,8 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
         cut["maximize_agreeing_panels"] = True
     if activation_residual:
         cut["activation_residual"] = True
+    if calibrated_allocation:
+        cut["calibrated_allocation"] = True
     return cut
 
 
@@ -2181,21 +2203,6 @@ def control_reference(segments):
             if step <= segment["end"]:
                 reference.setdefault(step, row)
     return reference
-
-
-def checkpoint_masks(checkpoint):
-    import torch
-
-    return torch.load(checkpoint / "halt.pt", map_location="cpu", weights_only=True, mmap=True)["masks"]
-
-
-def same_checkpoint_masks(parent, control):
-    """Compare frozen positions. Trainable zeros can regrow under a fixed mask."""
-    import torch
-
-    before, after = checkpoint_masks(parent), checkpoint_masks(control)
-    return bool(before) and len(before) == len(after) and all(
-        a.dtype == b.dtype == torch.bool and torch.equal(a, b) for a, b in zip(before, after, strict=True))
 
 
 def saved_mask_removals_match(parent, candidate, total, before_live, after_live, expected):

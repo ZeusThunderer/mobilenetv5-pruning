@@ -133,6 +133,8 @@ def prune_hook(logger, *, start=0, attenuation=False):
                 ranking["signed_spend_margin"] = margin
             if getattr(state.cfg.prune, "live_activation_residual", False):
                 ranking["activation_residual"] = True
+            if (costs := getattr(state, "reconstruction_layer_costs", None)) is not None:
+                ranking["layer_costs"] = costs
             if consensus:
                 ranking.update(live_panel_consensus=True, compare_panel_consensus=compare_consensus)
             if energy_cap is not None:

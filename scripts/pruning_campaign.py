@@ -66,7 +66,7 @@ class TrialTimeLimit(RuntimeError):
     """The elapsed allowance for an optional startup comparison was exhausted."""
 
 
-def check_resources(root: Path) -> None:
+def check_resources(root: Path, *, minimum_free=MIN_FREE) -> None:
     free = int(
         subprocess.check_output(
             [
@@ -81,8 +81,8 @@ def check_resources(root: Path) -> None:
     )
     if free < 12 * 1024:
         raise ResourceUnavailable("RTX 5070 Ti has less than 12 GiB free")
-    if shutil.disk_usage(root).free < MIN_FREE:
-        raise ResourceUnavailable(f"Less than 24 GiB free at {root}")
+    if shutil.disk_usage(root).free < minimum_free:
+        raise ResourceUnavailable(f"Less than {minimum_free / 2**30:g} GiB free at {root}")
 
 
 PACE_INTERRUPT = ContextVar("pruning_pace_interrupt", default=None)
@@ -509,9 +509,12 @@ def ensure_training(
     gate: RecoveryGate | None = None,
     recovery_prefix: dict | None = None,
     step_lr: tuple[int, float] | None = None,
+    linear_tail_lr: tuple[int, float] | None = None,
     fixed_mask_lr_rise: tuple[int, float] | None = None,
     checkpoint_offset: int | None = None,
+    checkpoint_every: int | None = None,
     moving_cadence: int = 4,
+    bounded_cadence: tuple[int, int, int] | None = None,
     moving_defrost_ratio: float | None = None,
     defrost_restore_fraction: float = .5,
     defrost_return_step_divisor: int = 1,
@@ -735,6 +738,15 @@ def ensure_training(
             "optim.schedule": "step_recovery", "optim.recovery_switch_step": step_lr[0],
             "optim.recovery_lr": step_lr[1],
         })
+    if linear_tail_lr is not None:
+        switch, floor = linear_tail_lr
+        if (selection is not None or attenuation or recovery_schedule is not None or step_lr is not None
+                or fixed_mask_lr_rise is not None or head_only or head_only_after is not None
+                or type(switch) is not int or not anchor < switch < end
+                or type(lr) not in (int, float) or type(floor) not in (int, float) or not 0 < floor < lr < math.inf):
+            raise ValueError("A linear recovery tail requires a fixed-mask boundary and two finite learning rates")
+        options.update({"optim.schedule": "linear_tail_recovery", "optim.recovery_start_step": switch,
+                        "optim.recovery_decay_steps": end - switch, "optim.min_lr_ratio": floor / lr})
     if averaged_recovery_lr is not None and (
         (fixed_recovery_average_start is None and (moving_budget is None or bounded_cut is None))
         or recovery_weight_average_every is None
@@ -830,7 +842,10 @@ def ensure_training(
         if (moving_cadence not in BOUNDED_SCHEDULE or adaptive_cut_target is None or moving_negative_budget
                 or bounded_cut["method"] not in ("direct", "compensated", *BLOCK_METHODS)):
             raise ValueError("Bounded pruning requires a supported schedule of fresh positive cuts")
-        interval, return_offset, protect_ticks = BOUNDED_SCHEDULE[moving_cadence]
+        interval, return_offset, protect_ticks = bounded_cadence or BOUNDED_SCHEDULE[moving_cadence]
+        if bounded_cadence is not None and (linear_tail_lr is None or any(type(n) is not int for n in bounded_cadence)
+                                             or not 0 < return_offset < interval or protect_ticks <= 0):
+            raise ValueError("An explicit cut cadence requires a bounded linear recovery tail")
         long_ramp = bounded_cut.get("compensated_attenuation_long_ramp", False)
         if type(long_ramp) is not bool or long_ramp and (interval != 64 or not bounded_cut.get("compensated_attenuation")):
             raise ValueError("The longer compensated ramp requires staged cuts every 64 updates")
@@ -841,6 +856,8 @@ def ensure_training(
             options["prune.compensated_attenuation_long_ramp"] = True
         last_cut = interval * (moving_cadence - 1)
         last_return = last_cut + return_offset
+        if linear_tail_lr is not None and anchor + last_return >= linear_tail_lr[0]:
+            raise ValueError("All cuts and returns must finish before the linear recovery tail")
         if recovery_weight_average_every is not None:
             average_offset = (last_return // recovery_weight_average_every + 1) * recovery_weight_average_every
             if moving_recovery_average_offset is not None:
@@ -1024,6 +1041,10 @@ def ensure_training(
             if bounded_cut["method"] != "curvature":
                 raise ValueError("Signed budget carry requires a bounded curvature branch")
             options["prune.bounded_budget_carry"] = True
+        if bounded_cut.get("calibrated_allocation"):
+            if not (bounded_cut.get("live_activation_residual") and bounded_cadence and not local_calibration):
+                raise ValueError("Calibrated allocation requires a frozen training-panel pack and live activation ranking")
+            options["prune.calibrated_allocation"] = True
         if (carry_ceiling := bounded_cut.get("carry_ceiling")) is not None:
             from sparsify.pruning.curvature_selection import wider_carry_ceiling_valid
 
@@ -1053,6 +1074,11 @@ def ensure_training(
         )
     if lr is not None:
         options["optim.lr"] = lr
+    if checkpoint_every is not None:
+        if (type(checkpoint_every) is not int or not 0 < checkpoint_every <= steps
+                or checkpoint_offset is not None or staged_endpoint is not None):
+            raise ValueError("Periodic checkpoints require a positive interval and one uninterrupted training schedule")
+        options["train.ckpt_every"] = checkpoint_every
     if run.is_dir() and any(run.iterdir()):
         validate_training_inputs(
             run,
@@ -1099,6 +1125,7 @@ def ensure_training(
                 "prune.row_cut_fraction": None,
                 "prune.row_cut_fraction_max": None,
                 "prune.first_row_cut_fraction_max": None,
+                "prune.calibrated_allocation": None,
                 "prune.emphasize_signed_strength": None,
                 "prune.minimize_signed_spend": None,
                 "prune.signed_spend_margin": None,
