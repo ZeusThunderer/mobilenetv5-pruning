@@ -403,10 +403,11 @@ def test_resume_keeps_configured_mode_and_source_even_before_first_live_cut(tmp_
             checkpoint.load(resumed, saved)
 
 
+@pytest.mark.parametrize("attenuation", [True, False])
 @pytest.mark.parametrize(("stage", "selection_step", "passes"), [(3, SELECT, True), (2, SELECT + 64, False)])
-def test_live_stage2_quota_screens_exact_count_and_preserves_receipt_on_resume(tmp_path, stage, selection_step, passes):
+def test_live_stage2_quota_screens_exact_count_and_preserves_receipt_on_resume(tmp_path, stage, selection_step, passes, attenuation):
     def setup():
-        state = make_state()
+        state = make_state(enabled=attenuation)
         p = state.model.weight
         name = f"blocks.{stage}.0.pw_proj"
         state.prunables[0].name = name
@@ -429,19 +430,28 @@ def test_live_stage2_quota_screens_exact_count_and_preserves_receipt_on_resume(t
         state.collector.collect()
     events = []
     logger = SimpleNamespace(log=lambda step, kind, **stats: events.append((step, kind, stats)))
-    hooks.prune_hook(logger, start=START, attenuation=True)(state)
+    hooks.prune_hook(logger, start=START, attenuation=attenuation)(state)
     assert events[0] == (selection_step, "stage2_allocation_screen", {
         "target_count": 2, "selected_count": 2 if passes else 1, "stage2_count": 0 if passes else 1,
         "stage2_limit": 1, "passed": passes,
     })
     assert state.stop is not passes
-    assert state.halt.n_pruned() == 0
+    assert state.halt.n_pruned() == (2 if passes and not attenuation else 0)
     if not passes:
         assert len(events) == 1 and state.pruner.history[-1]["step"] == selection_step - 64
         resumed = setup()
         checkpoint.load(resumed, checkpoint.save(state, tmp_path))
         assert resumed.tracker[hooks.STAGE2_ALLOCATION_STOP] == selection_step
         assert resumed.halt.n_pruned() == 0
+        return
+
+    if not attenuation:
+        resumed = setup()
+        checkpoint.load(resumed, checkpoint.save(state, tmp_path))
+        assert resumed.halt.n_pruned() == 2
+        step, kind, receipt = events[-1]
+        assert (step, kind, receipt["pos_n"], receipt["stage2_count"], receipt["stage2_limit"]) == (selection_step, "prune", 2, 0, 1)
+        assert resumed.pruner.history[-1]["live_stage2_cut_fraction"] == .5
         return
 
     advance = hooks.compensated_attenuation_hook(logger)

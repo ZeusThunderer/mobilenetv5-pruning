@@ -104,8 +104,8 @@ def prune_hook(logger, *, start=0, attenuation=False):
             consensus = getattr(state.cfg.prune, "live_panel_consensus", False)
             energy_cap = getattr(state.cfg.prune, "live_panel_consensus_energy_cap", None)
             stage2_fraction = getattr(state.cfg.prune, "live_stage2_cut_fraction", None)
-            if stage2_fraction is not None and not attenuation:
-                raise ValueError("A live stage 2 quota requires compensated attenuation")
+            if stage2_fraction is not None and state.cfg.prune.every != 64:
+                raise ValueError("A live stage 2 quota requires 64-update cut intervals")
             compare_consensus = consensus and state.step - start in (64, 128)
             if consensus and (not state.collector.panels_ready or state.collector.panel_half != 32):
                 check_panel_consensus(state, logger, {}, screen=compare_consensus, energy_cap=energy_cap)
@@ -207,8 +207,10 @@ def prune_hook(logger, *, start=0, attenuation=False):
             if stage2_fraction is not None:
                 target = state.cfg.prune.adaptive_cut_target
                 quota = math.floor(stage2_fraction * target)
+                allocated = sum(edit["index"].numel() for name, edit in edits.items() if name.startswith("blocks.2."))
                 within_quota = (st.get("live_stage2_cut_fraction") == stage2_fraction and st.get("stage2_limit") == quota
-                                and type(st.get("stage2_count")) is int and 0 <= st["stage2_count"] <= min(quota, st["pos_n"]))
+                                and type(st.get("stage2_count")) is int and st["stage2_count"] == allocated
+                                and allocated <= min(quota, st["pos_n"]))
                 if state.step - start in (64, 128):
                     passed = within_quota and st["pos_n"] == target
                     logger.log(state.step, "stage2_allocation_screen", target_count=target, selected_count=st["pos_n"],

@@ -1043,6 +1043,33 @@ augmentation and seed. Its starting BF16 check measured 83.46% top-1 and
 The trainer logged its first optimizer update interval at step 1,066,550.
 The continuation's decision uses its three newly recorded averaged checks.
 
+The CE continuation finished after 564.4 charged seconds. Its three top-1
+measurements were 83.48%, 83.53% and 83.56%. The first was two images below
+the floor. A single additional interval tested the saved mask at the same
+training settings and logged 83.39% top-1 and CE 0.627437. This left the
+window at 83.53%, 83.56% and 83.39%. The verification retained C394.
+
+The frozen CE endpoint at step 1,067,250 scored 83.54% and 83.47% in
+consecutive compiled BF16 passes. The top class changed for 147 images.
+Only five changes had a unique score maximum in both passes. Resolving
+ties by class index still left 136 changed predictions, and every image
+had a difference in at least one logit. The deterministic eager BF16
+passes both scored 83.51% with identical logits. Using an FP32 classifier
+on those BF16 features gave 83.59% with identical logits across passes
+and no tied maxima. Before selecting an evaluation protocol, the shape
+probe exercises the registered 128-image batch before and after the
+16-image final batch. Two independent workers test padding the last batch
+while scoring exactly the original 10,000 images. [PyTorch reproducibility notes](https://docs.pytorch.org/docs/main/notes/randomness.html)
+
+The next allocation experiment keeps the verified 50,688-weight opening
+from the fixed-mask training source. Its 14 live cuts use a stage-2 limit
+of 9,123 weights per cut (18%). The main trainer now supports that quota
+for direct signed edits with 64-update activation windows. The first two
+live selections must meet the full count and actual quota before editing.
+The tests cover the direct worker launch, a retained selection, a rejected
+selection, a checkpoint reload and an unsupported interval. The experiment
+shares the saved opening calibration and aims for 532,230 net removals.
+
 The SparseOpt screen used the two disjoint archived C386 training halves
 (635,583 and 635,584 images) and 16 pointwise convolutions in stages 2 and 3.
 Within each layer, it compared sampled rows by active input fraction and

@@ -974,9 +974,9 @@ def ensure_training(
             options["prune.live_panel_consensus_energy_cap"] = consensus_cap
         stage2_fraction = bounded_cut.get("live_stage2_cut_fraction")
         if stage2_fraction is not None:
-            if (not compensated_attenuation or not live_activation or consensus or panel_floor is not None or risk_caps is not None
+            if (interval != 64 or not live_activation or consensus or panel_floor is not None or risk_caps is not None
                     or type(stage2_fraction) not in (int, float) or not 0 < stage2_fraction < 1):
-                raise ValueError("Stage 2 allocation requires staged live activation ranking at the original score and risk limits")
+                raise ValueError("Stage 2 allocation requires 64-update live activation ranking at the original score and risk limits")
             options["prune.live_stage2_cut_fraction"] = stage2_fraction
         repair_recent_defrost = bounded_cut.get("repair_recent_defrost", False)
         if type(repair_recent_defrost) is not bool or repair_recent_defrost and bounded_cut["method"] != "curvature":
