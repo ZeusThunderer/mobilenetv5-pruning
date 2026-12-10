@@ -254,6 +254,7 @@ def registered_cut_receipt(work, state, plan, recipe):
     restored = [event["restored"] for event in receipt["defrosts"]]
     minimum = math.ceil(.98 * cadence * (target - round(returns * target)))
     if (any(receipt.get(key) != value for key, value in expected.items())
+            or receipt.get("deterministic_recovery_holdout", False) != (average or {}).get("deterministic_recovery_holdout", False)
             or not receipt["checkpoint"] or Path(receipt["checkpoint"]).parents[1].name != run
             or receipt["step"] <= state["step"]
             or not math.isfinite(receipt["seconds"]) or receipt["seconds"] <= 0
@@ -639,7 +640,7 @@ def routine_reference_coverage_updates(rows, state, *, average_from, first, end)
         return None
     keys = ("active", "dose", "cut_cadence", "defrost_ratio", "recovery_profile", "gradient_cap",
             "bounded_train_img_size", "bounded_drop_rate", "bounded_label_smoothing", "recovery_smoothing_switch",
-            "recovery_full_resolution_offset", "recovery_weight_average_every")
+            "recovery_full_resolution_offset", "recovery_weight_average_every", "deterministic_recovery_holdout")
     offsets = []
     for parent, endpoint in reversed(list(pairwise(rows[-(WINDOW + 1):]))):
         details = endpoint.get("deadline_policy", {})

@@ -130,6 +130,18 @@ qualified window. This also applies after a pace repair. Measure elapsed time
 between the two accepted endpoints and compute the required deadline rate
 from the current clock.
 
+**C395 decision.** Verify the delivered dose on disk and inspect the three
+deterministic averaged holdouts once the allocation trial ends. A passing
+absolute window launches its matched control and can advance the cursor
+only after paired verification. If the full dose finishes below the floor,
+run one no-cut diagnostic from the same warm checkpoint through the same
+endpoint. It uses the candidate's seed, training settings, averaging
+boundary and evaluator, with a 2,450-second allowance. That comparison
+measures the effect of pruning at the tight accuracy limit. A no-cut
+endpoint can supply a stronger starting point if all three checks reach
+83.70% and the final CE is at most 0.631. Persist the original acceptance
+until a new cut passes the registered gates.
+
 **Unattended evidence.** Persist active parent, actual child PID, phase, last advancing metric or checkpoint, rejected reason, net/hour and next action. Check a stalled phase against twice its recent same-phase duration with a 15-minute minimum and a 30-minute cold-compile allowance. Verify the child, GPU and checkpoint writer before a graceful retry. A resource retry must preserve its cursor. A quality stop must preserve its evidence. Rehearse the freeze with a candidate accepted before 15:00 and an in-flight one after it. Align `run_until`, the metered deadline, the timer, the service's epoch guard and the publisher's deadline check. Preserve the original calendar start in the final report. Keep the final test and the development holdout labelled separately in the report. [Cutoff service](../../scripts/systemd/efficient-nn-defense-cutoff.service) · [Publisher](../../scripts/update_defense_materials.py)
 
 **Outputs for the supervisor.** Export the accepted accuracy versus compression curve with its dense and C386 references, the calendar net/hour curve with the required rate, predicted versus measured CE for each cut and return amplitude, and gradient sign changes versus sample count. Include the number of cases, uncertainty, training images and GPU minutes per diagnostic. Keep the underlying CSV with the plotted values. Update the report PDF, slides PDF/PPTX and message in the Windows desktop ZIP. Use Закиров Тимур on the report and slides, with the public repository link near the start of the report and on the closing slide. Open the public files and check the ZIP contents against the verified exports. [Current submission files and formats](../../submission/README.md)
@@ -1082,6 +1094,10 @@ accepted window must each record the registered evaluator. The reference
 cache and restarts retain the protocol. Top-1 calculation, averaging, data
 and quality gates retain their previous definitions. C394 remains the
 accepted checkpoint and the archived audit scores remain diagnostic.
+The same opt-in protocol now follows the standard staged control and its
+tail through restart and cutoff verification. The tests interrupt before
+and after the reference receipt and reject a changed evaluator on either
+side of a pending acceptance.
 
 The next allocation experiment keeps the verified 50,688-weight opening
 from the fixed-mask training source. Its 14 live cuts use a stage-2 limit

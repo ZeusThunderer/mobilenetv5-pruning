@@ -2515,6 +2515,9 @@ def registered_average_control(root, work, state, settings, compute, cadence, *,
     schedule, suffix = control_schedule(recipe, start)
     identity = {"source": state["checkpoint"], "start": start, "average_from": boundary, "end": end,
                 "deadline": compute.deadline, "interval": every}
+    deterministic_holdout = recipe.get("deterministic_recovery_holdout", False)
+    if deterministic_holdout:
+        identity["deterministic_recovery_holdout"] = True
     if stage is not None:
         if timing != "late" or not valid_reference_stage(stage, end) or stage < first:
             raise ValueError("The saved averaged reference has a different staged endpoint")
@@ -2561,7 +2564,8 @@ def registered_average_control(root, work, state, settings, compute, cadence, *,
             or len(controls) != 1 or verified_control_end(controls, state, schedule) != coverage):
         raise ValueError("The saved averaged reference differs from its registered parent or schedule")
     control = Path(controls[0]["checkpoint"])
-    if not observed_full_recovery(control.parents[1], boundary, range(first - 2 * every, coverage + 1, every)):
+    if not observed_full_recovery(control.parents[1], boundary, range(first - 2 * every, coverage + 1, every),
+                                  deterministic_holdout=deterministic_holdout):
         raise ValueError("The saved reference lacks its scheduled averaged holdouts")
     shared = work / f"bounded_averaged_controls{suffix}_{boundary}.json"
     endpoint = {"control": str(control), "control_prefix": state["checkpoint"], "control_coverage_end": coverage}
@@ -2574,6 +2578,8 @@ def registered_average_control(root, work, state, settings, compute, cadence, *,
         record(shared, {**expected, "endpoints": [endpoint]})
     recipe["paired_holdout"] = reference_holdouts(control.parents[1], range(first - 2 * every, coverage + 1, every))
     average = {"start": boundary, "end": end, "interval": every}
+    if deterministic_holdout:
+        average["deterministic_recovery_holdout"] = True
     if stage is not None:
         average["staged_endpoint"] = stage
     if timing is not None:
@@ -2603,6 +2609,9 @@ def extend_registered_reference(root, work, state, settings, compute, owner, *, 
     prefix_receipt = read(work / "sustained_average_precontrol_result.json")
     identity = {"source": state["checkpoint"], "start": start, "average_from": boundary, "end": end,
                 "deadline": compute.deadline, "interval": every, "staged_endpoint": stage}
+    deterministic_holdout = settings.get("deterministic_recovery_holdout", False)
+    if deterministic_holdout:
+        identity["deterministic_recovery_holdout"] = True
     if (not valid_reference_stage(stage, end) or any(prefix_receipt.get(key) != value for key, value in identity.items())
             or verified_control_end(prefix_receipt["controls"], state, schedule) != stage):
         raise ValueError("The reference tail differs from the original staged control")
@@ -2659,7 +2668,7 @@ def extend_registered_reference(root, work, state, settings, compute, owner, *, 
     steps = range(original_rows[0]["step"], end + 1, every)
     rows = reference_holdouts(control.parents[1], steps)
     if ([row for row in rows if row["step"] <= stage] != original_rows
-            or not observed_full_recovery(control.parents[1], boundary, steps)):
+            or not observed_full_recovery(control.parents[1], boundary, steps, deterministic_holdout=deterministic_holdout)):
         raise ValueError("The reference tail changed the original paired holdouts")
     endpoints = read(shared)
     expected = {"source": state["checkpoint"], "averaging_start": boundary, **schedule}
@@ -9766,7 +9775,7 @@ def run_cycle(root, work, state, settings, compute):
     if "recovery_smoothing_switch" in state.get("deadline_policy", {}):
         settings = {**settings, "recovery_smoothing_switch": state["deadline_policy"]["recovery_smoothing_switch"]}
     for key in ("bounded_train_img_size", "recovery_full_resolution_offset", "recovery_weight_average_every", "averaged_recovery_lr",
-                "match_full_weight_averaging", "moving_recovery_average_offset",
+                "match_full_weight_averaging", "moving_recovery_average_offset", "deterministic_recovery_holdout",
                 "averaged_recovery_margin_weight", "averaged_recovery_rank_temperature", "averaged_recovery_rank_from_start",
                 "averaged_fixed_tail_blocks", "row_cut_fraction", "row_cut_fraction_max",
                 "carry_multiplier", "carry_ceiling", "emphasize_signed_strength",
@@ -10946,6 +10955,8 @@ def run_cycle(root, work, state, settings, compute):
             policy["match_full_weight_averaging"] = True
         if chosen.get("moving_recovery_average_offset") is not None:
             policy["moving_recovery_average_offset"] = chosen["moving_recovery_average_offset"]
+        if chosen.get("deterministic_recovery_holdout"):
+            policy["deterministic_recovery_holdout"] = True
     if chosen.get("averaged_recovery_lr") is not None:
         policy["averaged_recovery_lr"] = chosen["averaged_recovery_lr"]
     if chosen.get("averaged_recovery_margin_weight") is not None:

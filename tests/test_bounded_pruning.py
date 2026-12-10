@@ -7130,7 +7130,7 @@ def test_late_averaged_reference_can_age_out_its_first_candidate_window(policy):
 
 
 @pytest.mark.parametrize("interruption", ["checkpoint", "control_receipt"])
-@pytest.mark.parametrize("mode", ["full", "staged", "adaptive", "tail_safety", "late"])
+@pytest.mark.parametrize("mode", ["full", "staged", "adaptive", "tail_safety", "late", "deterministic"])
 def test_completed_average_control_is_used_after_two_restarts(policy, tmp_path, monkeypatch, interruption, mode):
     from sparsify.train.config import load, to_dict
 
@@ -7150,6 +7150,9 @@ def test_completed_average_control_is_used_after_two_restarts(policy, tmp_path, 
     state = {"cycle": 390, "step": start, "checkpoint": str(source)}
     settings = {"recovery_profile": "early", "training_lr": 1.5e-5, "extension_lr": 7.5e-6,
                 "bounded_train_img_size": 224, "bounded_label_smoothing": 0., "bounded_drop_rate": .2}
+    deterministic = mode == "deterministic"
+    protocol = {"deterministic_recovery_holdout": True} if deterministic else {}
+    settings.update(protocol)
     boundary, first, end = policy.averaged_reference_bounds(state, 15, "late")
     staged = mode not in ("full", "late")
     coverage = end - (1000 if mode == "adaptive" else 500) if staged else end
@@ -7178,6 +7181,7 @@ def test_completed_average_control_is_used_after_two_restarts(policy, tmp_path, 
         endpoint = end if tail else coverage
         run = root / config["run"]
         assert config["train"]["steps"] == end - start
+        assert config["train"].get("deterministic_recovery_holdout", False) is deterministic
         checkpoint = run / "ckpt" / f"step_{endpoint:08d}"
         checkpoint.mkdir(parents=True)
         policy.record(run / "config.json", config)
@@ -7185,8 +7189,10 @@ def test_completed_average_control_is_used_after_two_restarts(policy, tmp_path, 
         for component in ("model", "optimizer", "scheduler"):
             (checkpoint / f"{component}.pt").write_bytes(b"complete fixture")
         torch.save(masks, checkpoint / "halt.pt")
+        evaluator = {"evaluator": "deterministic_eager"} if deterministic else {}
         rows = [row for step in range((coverage if tail else boundary) + 250, endpoint + 1, 250) for row in (
-            {"step": step, "kind": "recovery_weight_average"}, {"step": step, "kind": "holdout", "loss": .626, "top1": .836},
+            {"step": step, "kind": "recovery_weight_average"},
+            {"step": step, "kind": "holdout", "loss": .626, "top1": .836, **evaluator},
         )]
         rows.append({"step": endpoint, "kind": "sparsity", "compression": 2.})
         if tail and mode == "tail_safety":
@@ -7217,12 +7223,20 @@ def test_completed_average_control_is_used_after_two_restarts(policy, tmp_path, 
         result, averaging, seconds = policy.registered_average_control(root, work, state, settings, compute, 15, timing="late",
                                                                        parent_verification=verification)
         assert averaging == {"start": boundary, "end": end, "interval": 250, "timing": "late",
-                             **({"staged_endpoint": coverage} if staged else {})}
+                             **({"staged_endpoint": coverage} if staged else {}), **protocol}
         assert [row["step"] for row in result["paired_holdout"]] == list(range(first - 500, coverage + 1, 250))
         assert seconds == 600. and len(launches) == 1
         assert policy.read(work / "sustained_average_precontrol_result.json")["controls"][0]["checkpoint"] == str(launches[0])
         compute.occupied_seconds += 20.
     assert verified_steps == [(coverage - 750, coverage - 1000)]
+
+    if deterministic:
+        path = launches[0].parents[1] / "metrics.jsonl"
+        verified = path.read_text()
+        path.write_text(verified.replace('"evaluator": "deterministic_eager"', '"evaluator": "compiled"'))
+        with pytest.raises(ValueError, match="scheduled averaged holdouts"):
+            policy.registered_average_control(root, work, state, settings, compute, 15, timing="late")
+        path.write_text(verified)
 
     if staged:
         assert policy.extend_registered_reference(root, work, state, result, compute, "second", existing_only=True) is None

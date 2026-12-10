@@ -891,10 +891,12 @@ def verify_registered_acceptance(work, state, sustained, checkpoint, step, total
         stage = average.get("staged_endpoint")
         coverage = pair["control_coverage_end"] if stage is not None else average["end"]
         steps = range(step - 2 * every, step + 1, every)
+        deterministic_holdout = average.get("deterministic_recovery_holdout", False)
         if (complete_checkpoint(reference.parents[1], coverage).resolve() != reference
                 or not same_checkpoint_masks(Path(state["checkpoint"]), reference)
-                or not observed_full_recovery(reference.parents[1], boundary, steps)
-                or not observed_full_recovery(checkpoint.parents[1], boundary, steps, moving=True)):
+                or not observed_full_recovery(reference.parents[1], boundary, steps, deterministic_holdout=deterministic_holdout)
+                or not observed_full_recovery(checkpoint.parents[1], boundary, steps, moving=True,
+                                              deterministic_holdout=deterministic_holdout)):
             raise ValueError("Acceptance differs from the original averaged holdouts or reference mask")
         if stage is not None:
             config = read(checkpoint.parents[1] / "config.json")["train"]
