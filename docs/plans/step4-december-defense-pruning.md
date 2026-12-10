@@ -182,6 +182,33 @@ Track speed over two non-overlapping four-stage windows after the pilot.
 This registration supersedes the earlier C395 recovery screens.
 [Progressive controller](../../scripts/pruning_progressive.py)
 
+The December 10 pilot collected 8,000 labelled images and scored the two
+openings on a disjoint 1,024-image training panel. The ordinary activation
+ranking reduced panel CE by 0.004779 and the calibrated layer costs reduced
+it by 0.002188 at the same 50,688-weight dose. The ordinary allocation was
+selected. Between the first cut and the last return the worker removed
+760,320 weights and returned 228,090 in 18.23 minutes. It restarted from
+step 1,064,511 after the acceptance verifier update. The saved model had
+116,251,245 physical nonzeros, and all frozen positions were zero. The
+resumed optimizer followed the planned linear learning-rate tail.
+
+The three qualifying-step top-1 measurements after pruning were 83.33%,
+83.42% and 83.49%. The matched control gave 83.64%, 83.46% and 83.59%.
+The paired CE increases were 0.005727, 0.005536 and 0.005181. The verifier
+read the actual endpoint weights and confirmed both 532,230 physical
+removals and 532,230 additional masked positions. The primary comparison
+was rejected. The half-LR reference was selected because its primary
+control missed the absolute floor at +3,000. C394 remains accepted.
+
+At 06:30 Moscow the reserve finished with 83.49%, 83.42% and 83.48% on
+the three deterministic checks. The fixed-mask checkpoint passed lineage
+verification. Its accuracy window rejected the reserve before any new
+cut. The controller saved both attempt receipts and ended with quality
+status 20. The complete pilot and reserve charged 106.36 occupied minutes
+and added zero accepted removals. The latest accepted checkpoint remains
+C394 at 2.53366× and 83.59% holdout top-1. The December 18 cutoff timer
+remains active for 15:00 Moscow.
+
 **Unattended evidence.** Persist active parent, actual child PID, phase, last advancing metric or checkpoint, rejected reason, net/hour and next action. Check a stalled phase against twice its recent same-phase duration with a 15-minute minimum and a 30-minute cold-compile allowance. Verify the child, GPU and checkpoint writer before a graceful retry. A resource retry must preserve its cursor. A quality stop must preserve its evidence. Rehearse the freeze with a candidate accepted before 15:00 and an in-flight one after it. Align `run_until`, the metered deadline, the timer, the service's epoch guard and the publisher's deadline check. Preserve the original calendar start in the final report. Keep the final test and the development holdout labelled separately in the report. [Cutoff service](../../scripts/systemd/efficient-nn-defense-cutoff.service) · [Publisher](../../scripts/update_defense_materials.py)
 
 **Outputs for the supervisor.** Export the accepted accuracy versus compression curve with its dense and C386 references, the calendar net/hour curve with the required rate, predicted versus measured CE for each cut and return amplitude, and gradient sign changes versus sample count. Include the number of cases, uncertainty, training images and GPU minutes per diagnostic. Keep the underlying CSV with the plotted values. Update the report PDF, slides PDF/PPTX and message in the Windows desktop ZIP. Use Закиров Тимур on the report and slides, with the public repository link near the start of the report and on the closing slide. Open the public files and check the ZIP contents against the verified exports. [Current submission files and formats](../../submission/README.md)
