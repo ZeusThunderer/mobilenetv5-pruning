@@ -717,6 +717,15 @@ minimum top-1 was below the growth margin, so the primary dose held.
 Both C403 calibration checksums matched their manifests. C403 applied
 its first 12,672-weight signed cut at 1,090,750 with spend 0.00473905
 and logged training at 1,090,800 on the updated controller.
+C403 completed its 15 cuts and returns in the registered order. It
+logged 190,080 removals and 57,030 returns, for 133,050 provisional net
+removals. The first-to-last cut span was 989.5 seconds, within 5.6
+seconds of C400–C402. `blocks.2` accounted for 20.17% of the cuts.
+The compiled holdout dipped to 83.46% at +1,500 and recovered to 83.57%
+at +2,000 (CE 0.62960, provisional compression 2.55880×). The complete
++2,000 checkpoint took 59.3 seconds to write, and the same worker logged
++2,050 and +2,100 after the save. The strict acceptance comparisons
+begin at +2,750.
 
 C400 used 190 occupied seconds before the moving arm, 1,852 seconds
 from moving-arm launch to control launch and 1,805 seconds from control
