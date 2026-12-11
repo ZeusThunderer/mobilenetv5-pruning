@@ -45,6 +45,11 @@ DIRECT_UPDATES = 5 * RECOVERY_INTERVAL
 DIRECT_ALLOWANCE = 1400
 
 
+def rejection_rotation(work, attempt):
+    name = "progressive_rejected_rotation.json" if attempt == 0 else "progressive_rejected_reserve_rotation.json"
+    return work / name
+
+
 def _rotated_rejection(run, registration, stage, receipt):
     validate_training_inputs(run, {"init.ckpt": registration["source"], "prune.enabled": True, "defrost.enabled": True,
                                    "optim.lr": stage.lr, "optim.schedule": "linear_tail_recovery",
@@ -81,10 +86,10 @@ def _rejections(root, work, registration, stage):
                 or receipt.get("run") != name or receipt.get("checkpoint") != str(tip) or tip.resolve() != tip):
             raise ValueError("Headroom probe requires both registered absolute rejections")
         digest = recipe_digest(result)
-        rotation = work / "progressive_rejected_rotation.json"
-        if attempt == 0 and rotation.is_file():
+        rotation = rejection_rotation(work, attempt)
+        if rotation.is_file():
             if read(rotation) != {"result_sha256": digest, "checkpoint": str(tip)}:
-                raise ValueError("The first rejected checkpoint differs from its rotation witness")
+                raise ValueError("The rejected checkpoint differs from its rotation witness")
             if not tip.exists():
                 _rotated_rejection(root / name, registration, recipe, receipt)
                 decisions.append(digest)

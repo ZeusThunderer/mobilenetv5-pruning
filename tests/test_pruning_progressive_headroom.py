@@ -96,15 +96,15 @@ def headroom(monkeypatch, tmp_path):
                            save=save, row=row)
 
 
-@pytest.mark.parametrize("rotated", [False, True])
+@pytest.mark.parametrize("rotated", [None, 0, 1])
 def test_headroom_replays_real_mask_and_holdout_records(headroom, rotated):
     proof = headroom
-    if rotated:
-        opening = proof.candidates[0]
-        proof.progressive.record(proof.work / "progressive_rejected_rotation.json", {
-            "result_sha256": proof.plan["rejections"][0], "checkpoint": str(opening),
+    if rotated is not None:
+        candidate = proof.candidates[rotated]
+        proof.progressive.record(proof.policy.rejection_rotation(proof.work, rotated), {
+            "result_sha256": proof.plan["rejections"][rotated], "checkpoint": str(candidate),
         })
-        shutil.rmtree(opening)
+        shutil.rmtree(candidate)
     expected = {"checkpoint": str(proof.tip), "receipt_sha256": proof.progressive.recipe_digest(proof.receipt)}
     assert proof.policy.verify_headroom(proof.root, proof.state, proof.deadline) == expected
     with pytest.raises(ValueError, match="parent and deadline"):

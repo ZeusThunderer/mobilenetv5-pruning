@@ -528,11 +528,13 @@ def campaign_status(root, now, deadline=None):
         if status["state"] == "quality_stop" and version in (1, 2):
             # A fixed-mask recovery probe can run while the production cursor stays stopped.
             status_active = True
-            probe = "progressive_v2/headroom" if version == 2 else "progressive/dec11_tail"
-            activity = work / probe / "progressive_activity.json"
-            reserve_tail = work / "progressive_v2/reserve_tail/progressive_activity.json"
-            if version == 2 and reserve_tail.is_file():
-                activity = reserve_tail
+            direct = work / directory / "parent_headroom"
+            if version != 2 or not (direct / "plan.json").is_file() or (direct / "result.json").is_file():
+                probe = "progressive_v2/headroom" if version == 2 else "progressive/dec11_tail"
+                activity = work / probe / "progressive_activity.json"
+                reserve_tail = work / "progressive_v2/reserve_tail/progressive_activity.json"
+                if version == 2 and reserve_tail.is_file():
+                    activity = reserve_tail
         if progressive := state.get("deadline_policy", {}).get("progressive"):
             result["progressive"] = {key: progressive[key] for key in ("windows", "sustained_speedup", "feasible_milestone")
                                      if key in progressive}

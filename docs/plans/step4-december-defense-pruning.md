@@ -527,6 +527,14 @@ The pair starts at the last accepted 12,672-weight dose and still verifies
 its physical removals, absolute metrics and matched reference. The probe
 itself does not change the accepted cursor.
 
+The handoff process waits for a passing receipt before acquiring the GPU
+lock or changing settings. The three verified C399 rejections can free
+13.79 GiB on D if the successor needs room. The handoff keeps byte-checked
+copies on Linux and records the witnesses before moving their originals.
+The accepted C398 checkpoint and the new warm source stay in place. The
+status reader checks the actual probe PID during the production quality
+stop.
+
 The C398 preview uses the accepted 116,234,640 live weights and 83.60%
 holdout top-1. The report and slides mark the run as ongoing. The Windows
 Desktop draft contains the eight-page report, ten slides in PDF and
