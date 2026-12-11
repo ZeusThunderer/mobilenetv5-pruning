@@ -444,6 +444,18 @@ cycle rate down to 82,381 removals per calendar hour. C399 registered
 15 cuts of 12,672 from C398 and retained 14,256 as the measured rejected
 dose ceiling.
 
+The two C398 calibration receipts identify the same checkpoint and the
+same 8,000 gradient examples and 1,024 held-out training examples. They
+selected different layer allocations. The reserve spent 60.9 seconds
+building and restoring the model, 78.8 collecting gradients and 21.1 on
+its own selection and screen. A newly registered comparison with a
+witnessed smaller dose now prepares both packs in one gradient pass.
+Each dose repeats its own screen and is frozen with its own checksum.
+The moving and no-cut training branches and their holdout gates keep
+their existing inputs. If interrupted after saving the reserve, replay
+keeps that file and finishes the opening pack. The old C398 and C399
+registrations still replay under their original policies.
+
 After C398 loaded C397, the WSL client still reported zero resident
 pages for the reusable checkpoint files. A separate read of a 2 MiB
 slice of the mask left zero resident bytes after ordinary I/O. It

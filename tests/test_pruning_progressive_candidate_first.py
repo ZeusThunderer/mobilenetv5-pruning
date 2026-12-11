@@ -239,6 +239,7 @@ def test_headroom_compares_one_larger_dose_and_freezes_the_proven_reserve(progre
     plan, stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
     reserve = progressive.reserve_stage(stage, plan, control_passed=False)
     assert (stage.target, reserve.target, plan["incumbent_target"]) == (14256, 12672, 12672)
+    assert plan["joint_reserve_calibration"] is True
     assert (stage.nominal_net, stage.minimum_net) == (149685, 146692)
     assert (stage.start, stage.end, stage.control_key) == (reserve.start, reserve.end, reserve.control_key)
     assert progressive.reserve_stage(stage, plan, control_passed=True) == reserve
@@ -249,7 +250,7 @@ def test_headroom_compares_one_larger_dose_and_freezes_the_proven_reserve(progre
 
     old_work = tmp_path / "old"
     old_work.mkdir()
-    old_plan = {key: value for key, value in plan.items() if key != "incumbent_target"}
+    old_plan = {key: value for key, value in plan.items() if key not in {"incumbent_target", "joint_reserve_calibration"}}
     old_plan["stage"] = asdict(reserve)
     progressive.record(old_work / "progressive_plan.json", old_plan)
     assert progressive.registered_plan(tmp_path, old_work, state, settings, compute) == (old_plan, reserve)
@@ -351,6 +352,56 @@ def test_same_dose_reserve_uses_the_frozen_calibration_pack(progressive, tmp_pat
         progressive.calibration(tmp_path, tmp_path, plan, incompatible, None, "calibration_1")
 
 
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_joint_progressive_calibration_reuses_the_independently_screened_reserve(progressive, tmp_path, monkeypatch, interrupt):
+    bounded = importlib.import_module("pruning_bounded")
+    stage = progressive.Stage(start=1073000, cuts=15, target=14256)
+    source = str(tmp_path / "accepted")
+    plan = {"work": "progressive_v2", "cycle": 398, "parent": source, "source": source, "stage": asdict(stage),
+            "candidate_first": True, "incumbent_target": 12672, "joint_reserve_calibration": True}
+    reserve = progressive.reserve_stage(stage, plan, control_passed=False)
+    monkeypatch.setattr(progressive, "timed_phase", lambda *a: lambda: 90)
+    monkeypatch.setattr(progressive, "check_resources", lambda *a, **k: None)
+    primary = tmp_path / "calibration_0/calibration.pt"
+    other = tmp_path / "calibration_1/calibration.pt"
+    launches = []
+
+    def save(path, target):
+        path.write_bytes(b"frozen selection")
+        progressive.record(path.with_suffix(".json"), {
+            "source": source, "target": target, "budget": progressive.SIGNED_BUDGET, "risk_cap": progressive.RISK_CAP,
+            "block": True, "curvature": True, "model_drop_rate": .2, "label_smoothing": 0., "train_img_size": 224,
+            "row_cut_fraction": .005, "first_row_cut_fraction_max": .02, "emphasize_signed_strength": True,
+            "minimize_signed_spend": True, "signed_spend_margin": progressive.SIGNED_MARGIN, "activation_residual": True,
+            "layer_costs": {}, "training_images": 8000, "training_screen": {"images": 1024},
+            "pruning_config": str(Path("configs/prune_moving.yaml").resolve()), "sha256": path.parent.name,
+            "initial_cut": {"pos_n": target, "pos_sum": .004},
+        })
+
+    def run_script(script, flag, parent, output_flag, path, *args, timeout):
+        assert path == primary and parent == source and "--calibrated-allocation" in args
+        launches.append(path)
+        if len(launches) == 1:
+            flag = args.index("--also")
+            assert args[flag + 1:] == (other, progressive.SIGNED_BUDGET, reserve.target, progressive.RISK_CAP)
+            save(other, reserve.target)
+            if interrupt:
+                raise progressive.TrialTimeLimit("interrupted after publishing the reserve")
+        else:
+            assert "--also" not in args
+        save(path, stage.target)
+
+    monkeypatch.setattr(bounded, "run_script", run_script)
+    if interrupt:
+        with pytest.raises(progressive.TrialTimeLimit, match="interrupted"):
+            progressive.calibration(tmp_path, tmp_path, plan, stage, None, "calibration_0")
+    first = progressive.calibration(tmp_path, tmp_path, plan, stage, None, "calibration_0")
+    second = progressive.calibration(tmp_path, tmp_path, plan, reserve, None, "calibration_1")
+    assert first["pack"] == str(primary) and second["pack"] == str(other)
+    assert first["sha256"] != second["sha256"]
+    assert launches == [primary] * (1 + interrupt)
+
+
 def test_short_stages_keep_the_recent_witnessed_reserve(progressive, tmp_path):
     request = {"version": 2, "candidate_first": True, "initial_cycle": 394}
     registration = progressive.recipe_digest(request)
@@ -399,7 +450,8 @@ def test_short_stages_keep_the_recent_witnessed_reserve(progressive, tmp_path):
     progressive.record(witness, {**progressive.read(witness), "receipt_sha256": "wrong"})
     with pytest.raises(ValueError, match="changed on resume"):
         progressive.registered_plan(tmp_path, work, state, settings, compute)
-    legacy = {key: value for key, value in plan.items() if key not in {"incumbent_target", "incumbent_from_cycle"}}
+    legacy = {key: value for key, value in plan.items()
+              if key not in {"incumbent_target", "incumbent_from_cycle", "joint_reserve_calibration"}}
     progressive.record(work / "progressive_plan.json", legacy)
     assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (legacy, stage)
     assert progressive.reserve_stage(stage, legacy, False).target == 7128

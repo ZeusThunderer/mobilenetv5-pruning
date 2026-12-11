@@ -307,6 +307,8 @@ def registered_plan(root, work, state, settings, compute):
         base["headroom_sha256"] = headroom["receipt_sha256"]
     if incumbent_target is not None:
         base["incumbent_target"] = incumbent_target
+        if existing is None or existing.get("joint_reserve_calibration") is True:
+            base["joint_reserve_calibration"] = True
     if incumbent_cuts is not None:
         base["incumbent_cuts"] = incumbent_cuts
         if existing is None or existing.get("shared_reserve_calibration") is True:
@@ -330,6 +332,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("checkpoint_every") != base.get("checkpoint_every")
                 or plan.get("decision_holdout_only", False) is not base.get("decision_holdout_only", False)
                 or plan.get("incumbent_target") != base.get("incumbent_target")
+                or plan.get("joint_reserve_calibration") is not base.get("joint_reserve_calibration")
                 or plan.get("incumbent_cuts") != base.get("incumbent_cuts")
                 or plan.get("shared_reserve_calibration") is not base.get("shared_reserve_calibration")
                 or plan.get("incumbent_from_cycle") != base.get("incumbent_from_cycle")
@@ -411,13 +414,17 @@ def calibration(root, work, plan, stage, compute, label):
     remaining = timed_phase(work, compute, label, CALIBRATION_SECONDS)
     name = arm_name(root, plan, label.replace("calibration_", "candidate_", 1), moving=True)
     directory = work / label
+    also = None
+    if label == "calibration_0" and plan.get("joint_reserve_calibration"):
+        reserve = reserve_stage(stage, plan, control_passed=False)
+        also = work / "calibration_1", {**dose, "target": reserve.target}
     if label == "calibration_1" and plan.get("shared_reserve_calibration"):
         if stage.cuts != plan.get("incumbent_cuts") or stage.target != plan["stage"]["target"]:
             raise ValueError("Shared calibration requires the registered reserve at the same dose")
         # Reconstruction depends on the parent and signed dose, with no input for cut count.
         directory = work / "calibration_0"
     pack = activity(work, plan, label, prepare_pack, root, directory, plan["source"], dose, compute, remaining,
-                    block=True, curvature=True, model_drop_rate=.2, train_img_size=224, label_smoothing=0.,
+                    block=True, curvature=True, also=also, model_drop_rate=.2, train_img_size=224, label_smoothing=0.,
                     pruning_config=Path("configs/prune_moving.yaml"), row_cut_fraction=.005,
                     first_row_cut_fraction_max=.02, emphasize_signed_strength=True, minimize_signed_spend=True,
                     signed_spend_margin=SIGNED_MARGIN, activation_residual=True, calibrated_allocation=True,

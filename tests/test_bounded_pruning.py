@@ -4362,9 +4362,12 @@ def test_same_calibration_state_freezes_independent_signed_doses(policy, tmp_pat
     assert torch.equal(state.halt.params[0], before) and state.halt.n_pruned() == 0
 
 
-def test_joint_calibration_records_the_origin_without_changing_the_selection(policy, tmp_path, monkeypatch):
+@pytest.mark.parametrize("allocation", [False, True])
+def test_joint_calibration_records_the_origin_without_changing_the_selection(policy, tmp_path, monkeypatch, allocation):
     calibration = importlib.import_module("pruning_reconstruction")
     state = tiny_state()
+    original = state.model[0].weight.detach().clone()
+    state.device = torch.device("cpu")
     state.cfg = SimpleNamespace(device="cpu", aug=SimpleNamespace(smoothing=0.),
                                 data=SimpleNamespace(root=tmp_path, batch_size=8))
     state.gpu_train = lambda x, y: (x, y)
@@ -4373,9 +4376,13 @@ def test_joint_calibration_records_the_origin_without_changing_the_selection(pol
     monkeypatch.setattr(calibration, "autotune_headroom", lambda *a: None)
     monkeypatch.setattr(calibration, "PackedImageNet", lambda *a: SimpleNamespace(labels=images[1]))
     monkeypatch.setattr(calibration, "aug_cfg", lambda *a: None)
-    monkeypatch.setattr(calibration.grads, "shuffled_subset", lambda *a: range(8))
-    monkeypatch.setattr(calibration.grads, "list_loader", lambda *a: [images])
+    monkeypatch.setattr(calibration.grads, "shuffled_subset", lambda *a: list(range(9024 if allocation else 8)))
+    panels = []
     collections = []
+
+    def loader(root, indices, *args, **kwargs):
+        panels.append(tuple(indices))
+        return [images]
 
     def collect(model, forward, parameters, loader, loss, *, dropout_seed):
         x, y = next(iter(loader))
@@ -4383,22 +4390,38 @@ def test_joint_calibration_records_the_origin_without_changing_the_selection(pol
         for weight in parameters:
             weight.grad = torch.full_like(weight, .01 * len(y))
         collections.append(dropout_seed)
-        return len(y)
+        return len(panels[-1])
 
+    def evaluate(model, batches, **kwargs):
+        x, y = next(iter(batches))
+        return {"loss": float(torch.nn.functional.cross_entropy(model(x), y))}
+
+    monkeypatch.setattr(calibration.grads, "list_loader", loader)
     monkeypatch.setattr(calibration.grads, "grad_sums", collect)
-    parent, first, second, standalone = (tmp_path / name for name in ("parent", "first.pt", "second.pt", "standalone.pt"))
-    calibration.collect_and_freeze(state, parent, first, .003, 1, 1., block=True, curvature=True,
-                                   also=(second, .02, 2, 1.))
+    monkeypatch.setattr(calibration, "evaluate", evaluate)
+    parent, first, second = (tmp_path / name for name in ("parent", "first.pt", "second.pt"))
+    options = {"block": True, "curvature": True, "calibrated_allocation": allocation,
+               "activation_residual": allocation, "minimize_signed_spend": allocation,
+               "signed_spend_margin": .001 if allocation else 0.}
+    calibration.collect_and_freeze(state, parent, first, .003, 1, 1., also=(second, .02, 2, 1.), **options)
     assert collections == [42]
-    calibration.collect_and_freeze(state, parent, standalone, .02, 2, 1., block=True, curvature=True)
+    if allocation:
+        assert panels == [tuple(range(8000)), tuple(range(8000, 9024)), tuple(range(8000, 9024))]
     receipt = policy.read(second.with_suffix(".json"))
     assert receipt["shared_calibration_origin"] == str(first.resolve())
-    assert "shared_calibration_origin" not in policy.read(standalone.with_suffix(".json"))
-    a, b = [torch.load(path, weights_only=True) for path in (second, standalone)]
-    assert a["stats"] == b["stats"] and a["stats"]["pos_n"] == 2
-    assert torch.equal(a["layout"]["0.weight"], b["layout"]["0.weight"])
-    for key, value in a["edits"]["0.weight"].items():
-        assert torch.equal(value, b["edits"]["0.weight"][key])
+    for shared, budget, target in ((first, .003, 1), (second, .02, 2)):
+        standalone = shared.with_stem(f"standalone_{shared.stem}")
+        calibration.collect_and_freeze(state, parent, standalone, budget, target, 1., **options)
+        assert "shared_calibration_origin" not in policy.read(standalone.with_suffix(".json"))
+        a, b = [torch.load(path, weights_only=True) for path in (shared, standalone)]
+        assert a["stats"] == b["stats"] and a["stats"]["pos_n"] == target
+        if allocation:
+            assert a["training_screen"] == b["training_screen"] and a["training_screen"]["images"] == 1024
+            assert a["layer_costs"] == b["layer_costs"]
+        assert torch.equal(a["layout"]["0.weight"], b["layout"]["0.weight"])
+        for key, value in a["edits"]["0.weight"].items():
+            assert torch.equal(value, b["edits"]["0.weight"][key])
+        assert torch.equal(original, state.model[0].weight) and state.halt.n_pruned() == 0
 
 
 def test_fresh_calibration_unfreezes_an_accepted_classifier_recovery(policy, tmp_path, monkeypatch):

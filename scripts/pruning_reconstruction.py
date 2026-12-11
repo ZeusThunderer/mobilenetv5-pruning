@@ -278,8 +278,8 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
     seed = state.step
     indices = grads.shuffled_subset(labels, 10 if calibrated_allocation else 8, seed)
     if calibrated_allocation:
-        if not (block and curvature and activation_residual) or also is not None or baseline_output is not None:
-            raise ValueError("Layer allocation requires one calibrated positive activation cut")
+        if not (block and curvature and activation_residual) or baseline_output is not None:
+            raise ValueError("Layer allocation requires calibrated positive activation cuts")
         indices, screen = indices[:8000], indices[8000:9024]
         if len(screen) != 1024 or set(indices).intersection(screen):
             raise ValueError("The two training panels must be disjoint and complete")
@@ -375,7 +375,7 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
         options["measure_activation_energy"] = True
     # Publish the other dose first, with its origin in the same atomic receipt.
     if also is not None:
-        freeze_pack(state, layout, parent, *also, shared_calibration_origin=output, **options)
+        freeze_pack(state, layout, parent, *also, shared_calibration_origin=output, **options, **options_panel)
     if baseline_output is not None:
         if activation_residual:
             comparison_options = ("activation_residual",)
