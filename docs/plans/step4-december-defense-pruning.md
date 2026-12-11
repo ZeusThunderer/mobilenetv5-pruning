@@ -535,6 +535,16 @@ The accepted C398 checkpoint and the new warm source stay in place. The
 status reader checks the actual probe PID during the production quality
 stop.
 
+The probe qualified at 83.78%, 83.80% and 83.73%, with endpoint CE
+0.623179. After verifying the checkpoint and mask, the handoff released
+13.79 GiB on D and retained the three rejected checkpoints in verified
+Linux archives. The new C399 pair registered from the warm step 1,077,500,
+while the accepted cursor remained C398. It uses 15 cuts of 12,672 and
+the 1,750-update checkpoint interval. The first cold calibration built
+and restored in 119.6 seconds. The candidate then reused the native copy
+in 2.62 seconds and completed its first 12,672-weight cut at signed spend
+0.004721. The new candidate and reference still require qualification.
+
 The C398 preview uses the accepted 116,234,640 live weights and 83.60%
 holdout top-1. The report and slides mark the run as ongoing. The Windows
 Desktop draft contains the eight-page report, ten slides in PDF and
