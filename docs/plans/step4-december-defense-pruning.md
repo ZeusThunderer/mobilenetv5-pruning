@@ -743,6 +743,17 @@ file identities before using its result. C402's first scheduled control
 holdout arrived 206.3 seconds after initialization, compared with
 205.3 in C401 and 228.3 in C400.
 
+A short paired CE extension writes one fixed checkpoint per arm. The
+opening extension now checks 13.336 GiB, which covers one saved candidate
+tail and the control writer's full headroom. It previously required 19.724
+GiB. C402 is projected to have about 14.6 GiB after its original control
+save, enough for the extension if the measured CE miss qualifies. A terminal failed
+extension releases only its own checkpoints after recording the result
+against the frozen plan. This keeps the original pair available for
+replay and returns space for the registered reserve. The comparison
+still requires the existing 250- or 500-update eligibility and the same
+deterministic quality checks.
+
 C399 and C400 each wrote about 140 MiB of binary calibration caches.
 With 23.2 GiB free on D: and about 14.5 GiB needed for a fresh moving
 arm and its control, this growth could block the campaign in about 69

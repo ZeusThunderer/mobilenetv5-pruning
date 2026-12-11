@@ -55,7 +55,8 @@ def save_checkpoint(run, step, record):
 
 @pytest.mark.parametrize("updates", [250, 500])
 @pytest.mark.parametrize("attempt", [0, 1])
-def test_paired_ce_reuses_the_saved_masks_and_replays_normal_cutoff(modules, tmp_path, monkeypatch, updates, attempt):
+@pytest.mark.parametrize("reject", [False, True])
+def test_paired_ce_reuses_masks_and_replays_or_rotates_terminal_outputs(modules, tmp_path, monkeypatch, updates, attempt, reject):
     progressive, ce, tail, study = modules
     opening = progressive.Stage(start=1066500, cuts=15, target=25344 if attempt else 12672)
     state = {"cycle": 395, "checkpoint": str(tmp_path / "accepted"), "live_weights": 116650425}
@@ -85,7 +86,7 @@ def test_paired_ce_reuses_the_saved_masks_and_replays_normal_cutoff(modules, tmp
         (work / "paired_ce").mkdir()
         progressive.record(work / "paired_ce/result.json", {"passed": False})
     monkeypatch.setattr(ce, "verify_decision", lambda *a: result)
-    available = 12 * 2**30 if attempt else 24 * 2**30
+    available = 12 * 2**30 if attempt else 14 * 2**30
     monkeypatch.setattr(ce.shutil, "disk_usage", lambda *a: SimpleNamespace(free=available))
     monkeypatch.setattr(tail, "physical_nonzeros", lambda *a: state["live_weights"] - stage.nominal_net)
     runs = []
@@ -112,7 +113,8 @@ def test_paired_ce_reuses_the_saved_masks_and_replays_normal_cutoff(modules, tmp
                   }}
         progressive.record(run / "config.json", config)
         current = range(start + 250, start + steps + 1, 250)
-        events = rows(current, [.624 if role == "candidate" else .62] * len(current))
+        candidate_loss = .627 if reject else .624
+        events = rows(current, [candidate_loss if role == "candidate" else .62] * len(current))
         events.extend({"kind": "recovery_weight_average", "step": step} for step in current)
         (run / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in events))
         return tip
@@ -128,7 +130,27 @@ def test_paired_ce_reuses_the_saved_masks_and_replays_normal_cutoff(modules, tmp
         assert not runs
         available = 14 * 2**30
         assert progressive.launch_authorized(state, settings, stop, plan["deadline"], root=tmp_path)
-    accepted_plan, accepted = ce.run_extension(tmp_path, work, state, plan, stage, result, compute, attempt=attempt)
+    continued = ce.run_extension(tmp_path, work, state, plan, stage, result, compute, attempt=attempt)
+    if reject:
+        assert continued is None and runs == ["candidate", "control"]
+        extension = ce.extension_directory(work, attempt)
+        frozen = progressive.read(extension / "plan.json")
+        rejected = progressive.read(extension / "result.json")
+        assert rejected["passed"] is False and rejected["plan_sha256"] == progressive.recipe_digest(frozen)
+        for role in ("candidate", "control"):
+            path = tmp_path / tail.tail_run(frozen, role)
+            assert not (path / "ckpt").exists() and (path / "metrics.jsonl").is_file() and (path / "config.json").is_file()
+            assert Path(result[role]["checkpoint"]).is_dir()
+        interrupted = save_checkpoint(tmp_path / tail.tail_run(frozen, "candidate"), frozen["end"], progressive.record)
+        progressive.record(extension / "result.json", {**rejected, "plan_sha256": "different"})
+        with pytest.raises(ValueError, match="registered comparison"):
+            ce.run_extension(tmp_path, work, state, plan, stage, result, compute, attempt=attempt)
+        assert interrupted.is_dir()
+        progressive.record(extension / "result.json", rejected)
+        assert ce.run_extension(tmp_path, work, state, plan, stage, result, compute, attempt=attempt) is None
+        assert not interrupted.exists() and runs == ["candidate", "control"]
+        return
+    accepted_plan, accepted = continued
     end = stage.end + updates
     assert accepted["passed"] and accepted_plan["end"] == end and accepted["net"] == stage.nominal_net
     assert [row["step"] for row in accepted["candidate"]["window"]] == list(range(end - 500, end + 1, 250))
@@ -234,3 +256,36 @@ def test_controller_uses_the_existing_reserve_if_ce_recovery_fails(modules, tmp_
     if reserve_absolute:
         expected.append(("paired CE", 1))
     assert events == expected
+
+
+def test_disk_pressure_preserves_an_eligible_primary_until_its_ce_tail_decides(modules, tmp_path, monkeypatch):
+    progressive, ce, _, study = modules
+    stage = progressive.Stage(start=1066500, cuts=15, target=12672)
+    cycle = 396
+    work = tmp_path / f"cycle_{cycle}/progressive_v3"
+    work.mkdir(parents=True)
+    plan = {"cycle": cycle, "work": "progressive_v3", "candidate_first": True, "incumbent_target": 6336,
+            "incumbent_lr": 2 * stage.lr}
+    parent = save_checkpoint(tmp_path / "accepted", stage.start, progressive.record)
+    candidate = save_checkpoint(tmp_path / progressive.arm_name(tmp_path, plan, "candidate_0", moving=True),
+                                stage.end, progressive.record)
+    control = save_checkpoint(tmp_path / "reference", stage.end, progressive.record)
+    left = rows(stage.window, [.626, .624, .624])
+    right = rows(stage.window, [.62] * 3)
+    _, paired = study.matched_window({r["step"]: r for r in left}, {r["step"]: r for r in right}, stage.end)
+    result = {"passed": False, "paired": paired, "net": stage.nominal_net, "mask_net": stage.nominal_net,
+              "candidate": {"passed": True, "checkpoint": str(candidate)},
+              "control": {"passed": True, "checkpoint": str(control)}, "plan_sha256": progressive.recipe_digest(plan)}
+    compute = SimpleNamespace(deadline=time.time() + 3600)
+    state = {"checkpoint": str(parent)}
+    monkeypatch.setattr(ce.shutil, "disk_usage", lambda *a: SimpleNamespace(free=14 * 2**30))
+    monkeypatch.setattr(progressive, "minimum_arm_free", lambda *a, **k: 15 * 2**30)
+    monkeypatch.setattr(progressive, "run_attempt", lambda *a: result)
+    assert progressive.primary_attempt(tmp_path, work, plan, state, stage, compute) == result
+    assert candidate.is_dir() and not (work / "progressive_rejected_rotation.json").exists()
+
+    (work / "paired_ce").mkdir()
+    progressive.record(work / "paired_ce/result.json", {"passed": False})
+    monkeypatch.setattr(progressive, "run_attempt", lambda *a: pytest.fail("The primary rejection is already verified"))
+    assert progressive.primary_attempt(tmp_path, work, plan, state, stage, compute, result) == result
+    assert not candidate.exists() and parent.is_dir() and control.is_dir()

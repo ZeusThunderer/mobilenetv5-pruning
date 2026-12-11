@@ -984,7 +984,7 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
     return result
 
 
-def primary_attempt(root, work, plan, state, stage, compute):
+def primary_attempt(root, work, plan, state, stage, compute, measured=None):
     """Keep the verified rejection and release its checkpoint only when needed for the reserve."""
     from pruning_progressive_rescue import DIRECTORY, PRIMARY_DIRECTORY
 
@@ -996,7 +996,7 @@ def primary_attempt(root, work, plan, state, stage, compute):
                 or witness != {"result_sha256": recipe_digest(result), "checkpoint": result["candidate"]["checkpoint"]}):
             raise ValueError("The rotated candidate no longer matches its frozen rejection")
     else:
-        result = run_attempt(root, work, plan, state, stage, compute, 0)
+        result = measured if measured is not None else run_attempt(root, work, plan, state, stage, compute, 0)
         if result["passed"] or not result["candidate"].get("checkpoint"):
             return result
         for directory in (PAIRED_CE_WORK, PRIMARY_DIRECTORY):
@@ -1014,6 +1014,11 @@ def primary_attempt(root, work, plan, state, stage, compute):
             return result
         control = result["control"]
         if plan.get("candidate_first"):
+            if measured is None and result["candidate"].get("passed") and not (work / PAIRED_CE_WORK / "result.json").is_file():
+                from pruning_progressive_ce import can_start_extension
+
+                if can_start_extension(root, work, stage, result, compute.deadline):
+                    return result
             retry = reserve_stage(stage, plan, control["passed"])
             name = arm_name(root, plan, "candidate_1", moving=True)
             reserve = minimum_arm_free(root, plan, retry, name, moving=True)
@@ -1080,6 +1085,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
     rescue = ce_extension = reanchor = None
     for attempt in (0, 1):
         if attempt == 1:
+            if result["candidate"].get("checkpoint"):
+                result = primary_attempt(root, work, plan, state, opening_stage, compute, result)
             control_passed = result["control"]["passed"]
             stage = reserve_stage(stage, plan, control_passed)
             result = run_attempt(root, work, plan, state, stage, compute, attempt,

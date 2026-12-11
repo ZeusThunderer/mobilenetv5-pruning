@@ -10,7 +10,6 @@ from pruning_compute import CHECKPOINT_GRACE_SECONDS
 from pruning_pilot import complete_checkpoint
 from pruning_progressive import (
     FIXED_CHECKPOINT_BYTES,
-    MIN_FREE,
     MIN_FREE_FIXED,
     PAIRED_CE_WORK,
     QualityStop,
@@ -43,10 +42,18 @@ def extension_directory(original_work, attempt):
     return original_work / (f"{PAIRED_CE_WORK}_reserve" if attempt == 1 else PAIRED_CE_WORK)
 
 
-def enough_for_extension(root, deadline, steps, attempt):
-    # A reserve tail ends this comparison. It needs one saved tail and room for the next writer.
-    free = MIN_FREE_FIXED + FIXED_CHECKPOINT_BYTES if attempt == 1 else MIN_FREE + 2 * FIXED_CHECKPOINT_BYTES
+def enough_for_extension(root, deadline, steps):
+    # The control writer needs its normal headroom with one saved candidate tail present.
+    free = MIN_FREE_FIXED + FIXED_CHECKPOINT_BYTES
     return deadline - time.time() > steps + 540 + CHECKPOINT_GRACE_SECONDS and shutil.disk_usage(root).free >= free
+
+
+def can_start_extension(root, work, stage, result, deadline, *, attempt=0):
+    if attempt == 0 and any((work / marker).exists() for marker in (
+            "calibration_1_clock.json", "progressive_attempt_1.json", "progressive_rejected_rotation.json")):
+        return False
+    steps = extension_steps(result, stage)
+    return bool(steps) and enough_for_extension(root, deadline, steps)
 
 
 def can_reopen_reserve(original_work, state, deadline):
@@ -65,7 +72,7 @@ def can_reopen_reserve(original_work, state, deadline):
     steps = extension_steps(result, stage)
     return (bool(steps) and result["stage"] == asdict(stage) and result["plan_sha256"] == recipe_digest(plan)
             and all((Path(result[role]["checkpoint"]) / "recovery_average.pt").is_file() for role in ("candidate", "control"))
-            and ((work / "plan.json").is_file() or enough_for_extension(original_work.parents[1], deadline, steps, 1)))
+            and ((work / "plan.json").is_file() or enough_for_extension(original_work.parents[1], deadline, steps)))
 
 
 def freeze(root, work, state, original, stage, result, *, attempt=0):
@@ -102,21 +109,48 @@ def freeze(root, work, state, original, stage, result, *, attempt=0):
     return plan
 
 
+def retire_rejected_tails(root, work, state, original, result, outcome, attempt):
+    """Free a terminal extension's output slots while retaining its paired evidence."""
+    frozen = work / "plan.json"
+    if (outcome.get("passed") is not False or "plan_sha256" not in outcome or not frozen.is_file()
+            or (work.parent.parent / "accepted.json").exists()):
+        return
+    plan = read(frozen)
+    sources = {role: result[role]["checkpoint"] for role in ("candidate", "control")}
+    if (outcome["plan_sha256"] != recipe_digest(plan) or plan.get("comparison_sha256") != recipe_digest(result)
+            or result["plan_sha256"] != recipe_digest(original) or plan.get("sources") != sources
+            or plan.get("variant") != PAIRED_CE_VARIANT or plan.get("attempt", 0) != attempt
+            or any(plan.get(key) != original[key] for key in ("cycle", "work", "parent", "deadline"))
+            or plan["cycle"] != state["cycle"] + 1 or plan["parent"] != state["checkpoint"] or work.resolve() != work):
+        raise ValueError("The rejected paired CE tails differ from their registered comparison")
+    protected = {Path(path).parent.resolve() for path in (*sources.values(), state["checkpoint"])}
+    for role, source in sources.items():
+        run = root / tail_run(plan, role)
+        directory = run / "ckpt"
+        if not directory.is_dir() or directory.resolve() != directory or directory in protected:
+            continue
+        config = read(run / "config.json")
+        if (config.get("init", {}).get("ckpt") != source or config.get("prune", {}).get("enabled") is not False
+                or config.get("defrost", {}).get("enabled") is not False):
+            raise ValueError("The rejected paired CE checkpoint is outside its registered fixed-mask tail")
+        shutil.rmtree(directory)
+        print(f"Rotated the rejected paired CE {role} checkpoint at {run}", flush=True)
+
+
 def run_extension(root, original_work, state, original, stage, result, compute, *, attempt=0):
     steps = extension_steps(result, stage)
     if not steps:
         return None
     work = extension_directory(original_work, attempt)
     if (work / "result.json").is_file():
-        if read(work / "result.json")["passed"]:
+        outcome = read(work / "result.json")
+        if outcome["passed"]:
             return replay(root, original_work, state, original, stage, result, attempt=attempt)
+        retire_rejected_tails(root, work, state, original, result, outcome, attempt)
         return None
-    if not (work / "plan.json").is_file():
-        if attempt == 0 and any((original_work / marker).exists() for marker in (
-                "calibration_1_clock.json", "progressive_attempt_1.json", "progressive_rejected_rotation.json")):
-            return None
-        if not enough_for_extension(root, compute.deadline, steps, attempt):
-            return None
+    if not (work / "plan.json").is_file() and not can_start_extension(root, original_work, stage, result, compute.deadline,
+                                                                      attempt=attempt):
+        return None
     plan = freeze(root, work, state, original, stage, result, attempt=attempt)
     try:
         candidate = arm(root, work, plan, compute, "candidate")
@@ -131,7 +165,11 @@ def run_extension(root, original_work, state, original, stage, result, compute, 
         if "safety stop recorded" not in str(error):
             raise
         outcome = {"passed": False, "reason": str(error)}
+    if not outcome["passed"]:
+        outcome = {**outcome, "plan_sha256": recipe_digest(plan)}
     record(work / "result.json", outcome)
+    if not outcome["passed"]:
+        retire_rejected_tails(root, work, state, original, result, outcome, attempt)
     return (plan, outcome) if outcome["passed"] else None
 
 
