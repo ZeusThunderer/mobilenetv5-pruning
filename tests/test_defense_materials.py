@@ -27,6 +27,7 @@ def test_defense_cutoff_agrees_across_timer_service_publisher_and_keepalive(publ
 
     assert publisher.DEADLINE == epoch
     assert f"OnCalendar={cutoff:%Y-%m-%d %H:%M:%S} {cutoff.tzinfo.key}" in timer
+    assert "OnStartupSec=2min" in timer and "Persistent=true" in timer
     condition = next(line for line in service if line.startswith("ExecCondition="))
     snapshot = next(line for line in service if "--save-cutoff" in line)
     final = next(line for line in service if "--desktop" in line)
@@ -115,7 +116,8 @@ def test_desktop_archive_labels_snapshots_and_preserves_a_final_archive(publishe
     window = {"last_cycle": 392}
     if final:
         window["official_validation"] = {"split": "val", "precision": "bf16", "n": 50000, "step": cutoff["step"],
-                                         "compression": cutoff["compression"], "top1": .8123, "top5": .9601, "loss": .7123}
+                                         "compression": cutoff["compression"], "top1": .8123, "top5": .9601, "loss": .7123,
+                                         "cutoff": cutoff["as_of"], "model_sha256": "a" * 64}
     publisher.record(folder / "data/defense_window.json", window)
 
     path = publisher.make_desktop_archive(folder, cutoff, desktop)
@@ -150,11 +152,15 @@ def test_final_desktop_archive_is_ready_with_no_network_access(publisher, tmp_pa
     campaign, desktop = tmp_path / "campaign", tmp_path / "desktop"
     campaign.mkdir()
     desktop.mkdir()
+    checkpoint = campaign / "frozen"
+    checkpoint.mkdir()
+    (checkpoint / "model.pt").write_bytes(b"frozen model")
     start = publisher.DEADLINE - 10 * 3600
     cutoff = {"cycle": 396, "as_of": publisher.DEADLINE, "step": 1069750,
-              "compression": 2.54, "holdout": {"top1": .8375}}
+              "checkpoint": str(checkpoint), "compression": 2.54, "holdout": {"top1": .8375}}
     official = {"split": "val", "precision": "bf16", "n": 50000, "step": cutoff["step"],
-                "compression": cutoff["compression"], "top1": .82, "top5": .96, "loss": .71}
+                "compression": cutoff["compression"], "top1": .82, "top5": .96, "loss": .71,
+                "cutoff": cutoff["as_of"], "model_sha256": hashlib.sha256(b"frozen model").hexdigest()}
     (campaign / publisher.OFFICIAL).parent.mkdir()
     publisher.record(campaign / publisher.OFFICIAL, official)
     publisher.record(campaign / "settings.json", {"sustained_window": {"started_at": start}})
@@ -183,6 +189,13 @@ def test_final_desktop_archive_is_ready_with_no_network_access(publisher, tmp_pa
         publisher.rebuild(campaign, {**cutoff, "as_of": publisher.DEADLINE - 1}, preview=None, desktop=desktop,
                           publish=publish)
     assert not archive_path.exists()
+    for changed in ({key: value for key, value in official.items() if key != "model_sha256"},
+                    {**official, "model_sha256": "a" * 64}, {**official, "cutoff": cutoff["as_of"] - 1}):
+        publisher.record(campaign / publisher.OFFICIAL, changed)
+        with pytest.raises(ValueError, match="different checkpoint or cutoff"):
+            publisher.rebuild(campaign, cutoff, preview=None, desktop=desktop, publish=publish)
+        assert not archive_path.exists()
+    publisher.record(campaign / publisher.OFFICIAL, official)
     if publish:
         with pytest.raises(subprocess.CalledProcessError):
             publisher.rebuild(campaign, cutoff, preview=None, desktop=desktop, publish=True)

@@ -676,6 +676,11 @@ is reserved for the registered cutoff.
 At the 20:00 Moscow cutoff on December 18, the installed service stops
 training, evaluates the last accepted checkpoint on official ImageNet
 validation and builds the verified final ZIP on the Windows desktop.
+The timer also runs after the user manager starts. The service's cutoff
+guard applies before any training stop or official evaluation. A restart
+after the deadline reuses a saved official result when its cutoff and
+model SHA-256 match. The local final build checks the same identity and
+reopens the ZIP at its Desktop destination after placing it there.
 GitHub publication requires the manual `--publish` command. The report,
 slides and message include the course repository link.
 

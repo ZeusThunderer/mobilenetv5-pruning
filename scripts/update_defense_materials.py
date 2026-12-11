@@ -65,7 +65,16 @@ def measurement(campaign, cutoff):
     return window
 
 
-def check_official(result, cutoff):
+def frozen_model_sha256(cutoff):
+    with (Path(cutoff["checkpoint"]) / "model.pt").open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def check_official(result, cutoff, *, model_sha256=None):
+    digest = result.get("model_sha256")
+    if (result.get("cutoff") != cutoff["as_of"] or not isinstance(digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", digest) is None or model_sha256 is not None and digest != model_sha256):
+        raise ValueError("Official validation belongs to a different checkpoint or cutoff")
     if (result["split"] != "val" or result["precision"] != "bf16" or result["n"] != 50000
             or result["step"] != cutoff["step"] or result["compression"] != cutoff["compression"]
             or not 0 <= result["top1"] <= result["top5"] <= 1
@@ -78,14 +87,11 @@ def evaluate_frozen(campaign, cutoff):
         raise ValueError("The cutoff must pass before official ImageNet evaluation")
     measurement(campaign, cutoff)
     checkpoint = Path(cutoff["checkpoint"])
-    with (checkpoint / "model.pt").open("rb") as file:
-        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    digest = frozen_model_sha256(cutoff)
     path = campaign / OFFICIAL
     identity = {"model_sha256": digest, "cutoff": cutoff["as_of"]}
     if path.is_file():
         result = read(path)
-        if any(result.get(key) != value for key, value in identity.items()):
-            raise ValueError("Official validation belongs to a different checkpoint")
     else:
         path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=path.parent) as temp:
@@ -93,9 +99,9 @@ def evaluate_frozen(campaign, cutoff):
             run(sys.executable, ROOT / "scripts/eval_ckpt.py", "--ckpt", checkpoint, "--split", "val", "--device",
                 "cuda:0", "--precision", "bf16", "--output", output)
             result = {**read(output), **identity}
-            check_official(result, cutoff)
+            check_official(result, cutoff, model_sha256=digest)
             record(path, result)
-    check_official(result, cutoff)
+    check_official(result, cutoff, model_sha256=digest)
     return result
 
 
@@ -166,17 +172,25 @@ def make_desktop_archive(folder, cutoff, desktop):
         f"{status}Отчёт, презентация и графики в архиве. Ссылка на репозиторий\n{PROJECT_URL}\n\n"
         f"Чекпоинт C386, от которого продолжил работу\n{CHECKPOINT_RELEASE}\n\nЗакиров Тимур\n"
     )
+    names = {path.relative_to(folder).as_posix() for path in paths} | {"message.txt"}
+
+    def verify_archive(path):
+        with zipfile.ZipFile(path) as archive:
+            members = archive.namelist()
+            if archive.testzip() is not None or len(members) != len(names) or set(members) != names:
+                raise ValueError("Invalid Windows submission archive")
+
     with tempfile.TemporaryDirectory(dir=desktop) as temp:
         stage = Path(temp) / target.name
-        names = {path.relative_to(folder).as_posix() for path in paths}
         with zipfile.ZipFile(stage, "w", compression=zipfile.ZIP_DEFLATED) as archive:
             archive.writestr("message.txt", message)
             for path in paths:
                 archive.write(path, path.relative_to(folder))
-        with zipfile.ZipFile(stage) as archive:
-            if archive.testzip() is not None or set(archive.namelist()) != names | {"message.txt"}:
-                raise ValueError("Invalid Windows submission archive")
+        verify_archive(stage)
+        with stage.open("rb+") as file:
+            os.fsync(file.fileno())
         stage.replace(target)
+        verify_archive(target)
     return target
 
 
@@ -222,7 +236,7 @@ def rebuild(campaign, cutoff, preview, *, diagnostics=None, desktop=None, publis
         if time.time() < DEADLINE or cutoff["as_of"] != DEADLINE or registration["started_at"] != window["start"]:
             raise ValueError("The final build requires the registered December 18 cutoff")
         official = read(campaign / OFFICIAL)
-        check_official(official, cutoff)
+        check_official(official, cutoff, model_sha256=frozen_model_sha256(cutoff))
         window["official_validation"] = official
     with tempfile.TemporaryDirectory() as tmp:
         checkout, work = Path(tmp) / "public", Path(tmp) / "submission"
