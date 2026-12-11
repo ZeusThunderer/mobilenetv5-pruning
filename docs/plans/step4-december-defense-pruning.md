@@ -1497,13 +1497,18 @@ preview, and the three historical CSVs matched the publication sources. The
 archive name and instructor draft identify C392 as interim. The final filename
 requires the December 18 cutoff and its official validation measurement.
 
-The installed Windows keepalive now passes the submission deadline to WSL
-when the campaign status carries the registered December 18 cutoff. It keeps
-the user timer available through 18:00 after a terminal pruning result as well
-as during training. The existing task runs its next check within five minutes.
-The Windows runner and Linux foreground client were exercised with a quality
-stop before the cutoff, a terminal result during finalization and the 18:00
-boundary. [Microsoft's WSL systemd lifecycle](https://devblogs.microsoft.com/commandline/systemd-support-is-now-available-in-wsl/)
+The Windows keepalive passes the submission deadline to WSL when the campaign
+status carries the registered December 18 cutoff. Earlier rehearsals exercised
+a quality stop during pruning, a terminal result during finalization and the
+18:00 boundary.
+
+On December 11 the installed script matched the repository, but its active
+Windows task was still running a foreground client set to exit at 18:00.
+A temporary client kept Debian available while restarting the Windows task.
+The new client is set to exit at **23:00 Moscow** and the
+registered pruning timer remained at **20:00**. The C397 trainer and its
+pruning service kept their original PIDs. The scheduler still triggers the
+task every five minutes. [Microsoft's WSL systemd lifecycle](https://devblogs.microsoft.com/commandline/systemd-support-is-now-available-in-wsl/)
 
 The saved second moment is a measurement after several spikes. A spike-focused replay
 would sample the stem bias's squared gradient, prior second moment and actual AdamW
