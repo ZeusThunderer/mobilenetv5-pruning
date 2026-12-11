@@ -397,6 +397,28 @@ policy to these registered moving arms as well. Keep the three reusable
 files in reclaimable cache when at least 6 GiB is available. The next
 same-parent reference will measure the effect on restore time.
 
+C397 completed all 15 signed cuts and 15 returns for 149,685 provisional
+removals. The saved candidate passed its three deterministic absolute
+checks at 83.69%, 83.81% and 83.95%. The exact C396-based no-cut reference
+started before acceptance.
+
+The first expansion from 15 to 30 cuts now registers the preceding
+15-cut geometry at the full accepted dose as its reserve. At 14,256
+weights per cut, it yields 149,685 nominal removals in 3,250 updates per
+arm. The previous 30-cut half-dose reserve required 5,250 updates per
+arm for 149,700. A rejected wide candidate that skips its control can
+save 4,000 fallback updates across the two arms. If the wide control is
+already complete, the short reserve requires its own reference because
+the decay and averaging boundaries differ.
+
+Reserve about 18.34 GiB before opening a fresh wide stage so its archived
+reference can coexist with the short pair after rotating a rejected
+candidate. If disk space or deadline time is too short, freeze the next
+stage at 15 cuts and reconsider width after it passes. Record a width
+ceiling when measured evidence rejects the expansion and the short
+reserve passes. A timeout without a usable result leaves the ceiling
+untouched. Previously registered stages keep their original fallback.
+
 After a qualifying headroom probe, register a fresh pair from its
 verified checkpoint while retaining the accepted C394 model and both
 earlier registrations. Use the same signed criterion and quality gates
