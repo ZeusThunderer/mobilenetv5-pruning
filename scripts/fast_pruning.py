@@ -1364,7 +1364,7 @@ def campaign(
 
             prog = global_settings["progressive_pruning"]
             directory = PROGRESSIVE_WORK[prog.get("version", 1)]
-            uses_warm_headroom = prog.get("version") == 3 and state["cycle"] == prog["initial_cycle"]
+            uses_warm_headroom = prog.get("version", 1) >= 3 and state["cycle"] == prog["initial_cycle"]
             if (not uses_warm_headroom and "progressive" in state.get("deadline_policy", {})
                     and not (work / directory / "progressive_plan.json").exists()):
                 # Resume rotation if the launcher stopped just after publishing the last cursor.

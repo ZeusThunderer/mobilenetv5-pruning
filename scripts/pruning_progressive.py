@@ -56,17 +56,31 @@ SKIPPED_CONTROL = {"passed": False, "skipped": True, "reason": "The moving arm d
 QUALITY_STOP_V1 = "Progressive pruning exhausted its registered attempts. The accepted checkpoint is retained."
 QUALITY_STOP_V2 = "Progressive pruning v2 exhausted its registered attempts. The accepted checkpoint is retained."
 QUALITY_STOP_V3 = "Progressive pruning after headroom recovery exhausted its registered attempts."
-PROGRESSIVE_WORK = {1: "progressive", 2: "progressive_v2", 3: "progressive_v3"}
+QUALITY_STOP_V4 = "Progressive pruning at the lower learning rate exhausted its registered attempts."
+PROGRESSIVE_WORK = {1: "progressive", 2: "progressive_v2", 3: "progressive_v3", 4: "progressive_v4"}
+PROGRESSIVE_STOPS = {1: QUALITY_STOP_V1, 2: QUALITY_STOP_V2, 3: QUALITY_STOP_V3, 4: QUALITY_STOP_V4}
 
 
 def verify_headroom_request(root, state, request, deadline):
-    from pruning_progressive_headroom import verify_headroom
+    from pruning_progressive_headroom import lower_lr_evidence, verify_headroom
 
     evidence = verify_headroom(root, state, deadline)
     if (request.get("warm_anchor"), request.get("headroom_sha256")) != (evidence["checkpoint"], evidence["receipt_sha256"]):
         raise ValueError("The progressive registration differs from the verified headroom checkpoint")
     if "initial_target" in evidence and request.get("initial_target", request.get("stage", {}).get("target")) != evidence["initial_target"]:
         raise ValueError("The progressive registration differs from the qualified headroom dose")
+    if request.get("version") == 4 or request.get("work") == PROGRESSIVE_WORK[4]:
+        retry = lower_lr_evidence(root, state, deadline, evidence)
+        stage = request.get("stage")
+        lr = request.get("initial_lr") if stage is None else stage.get("lr")
+        if (request.get("lower_lr_sha256"), lr) != (retry["sha256"], retry["lr"]):
+            raise ValueError("The lower learning rate differs from the verified failed warm pair")
+        if stage is not None:
+            expected = Stage(int(Path(evidence["checkpoint"]).name.removeprefix("step_")), 15,
+                             evidence.get("initial_target", 25344), lr=retry["lr"])
+            if stage != asdict(expected):
+                raise ValueError("The lower-rate stage differs from the verified warm source and dose")
+        evidence = {**evidence, "lower_lr_sha256": retry["sha256"], "initial_lr": retry["lr"]}
     return evidence
 
 
@@ -223,11 +237,11 @@ def launch_authorized(state, settings, stop, deadline, *, root=None):
     if not isinstance(request, dict) or type(request.get("version")) is not int or request["version"] not in PROGRESSIVE_WORK:
         return False
     version = request["version"]
-    previous_stop = {1: AVERAGED_QUALITY_STOP, 2: QUALITY_STOP_V1, 3: QUALITY_STOP_V2}[version]
+    previous_stop = AVERAGED_QUALITY_STOP if version == 1 else PROGRESSIVE_STOPS[version - 1]
     if (not isinstance(state, dict) or deadline is None or time.time() >= deadline
             or stop["state"] != "quality_stop"):
         return False
-    current_stop = {2: QUALITY_STOP_V2, 3: QUALITY_STOP_V3}.get(version)
+    current_stop = PROGRESSIVE_STOPS[version] if version != 1 else None
     if root is not None and current_stop is not None and stop["reason"] == current_stop:
         from pruning_progressive_ce import can_reopen_reserve
         from pruning_progressive_rescue import can_reopen
@@ -237,7 +251,7 @@ def launch_authorized(state, settings, stop, deadline, *, root=None):
     if (stop["reason"] != previous_stop
             or (request.get("initial_cycle"), request.get("initial_checkpoint")) != (state.get("cycle"), state.get("checkpoint"))):
         return False
-    if version == 3:
+    if version >= 3:
         if root is None:
             return False
         verify_headroom_request(root, state, request, deadline)
@@ -278,7 +292,7 @@ def registered_plan(root, work, state, settings, compute):
             or state["cycle"] < request["initial_cycle"]):
         raise ValueError("Progressive pruning needs its registered parent and calendar deadline")
     candidate_first = request.get("candidate_first", False)
-    if type(candidate_first) is not bool or version == 3 and not candidate_first:
+    if type(candidate_first) is not bool or version >= 3 and not candidate_first:
         raise ValueError("Progressive candidate-first scheduling requires a boolean")
     parent, start = Path(state["checkpoint"]), state["step"]
     path = work / "progressive_plan.json"
@@ -292,12 +306,14 @@ def registered_plan(root, work, state, settings, compute):
             raise ValueError("The progressive pilot lost its original accepted parent")
         source = Path(request["warm_anchor"])
         start = int(source.name.removeprefix("step_"))
-        if version == 3:
+        if version >= 3:
             headroom = verify_headroom_request(root, state, request, compute.deadline)
         target = 50688 if version == 1 else request.get("initial_target", 25344)
         if type(target) is not int or target < 2:
             raise ValueError("The progressive pilot requires a target of at least two weights per cut")
         stage = Stage(start, 15, target)
+        if version == 4:
+            stage = replace(stage, lr=headroom["initial_lr"])
     else:
         previous = state.get("deadline_policy", {}).get("progressive")
         if not previous or previous["registration_sha256"] != recipe_digest(request):
@@ -335,6 +351,8 @@ def registered_plan(root, work, state, settings, compute):
         base["interpolated_dose"] = True
     if headroom is not None:
         base["headroom_sha256"] = headroom["receipt_sha256"]
+        if version == 4:
+            base["lower_lr_sha256"] = headroom["lower_lr_sha256"]
     if incumbent_target is not None:
         base["incumbent_target"] = incumbent_target
         if existing is None or existing.get("joint_reserve_calibration") is True:
@@ -373,7 +391,8 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("shared_reserve_calibration") is not base.get("shared_reserve_calibration")
                 or plan.get("incumbent_from_cycle") != base.get("incumbent_from_cycle")
                 or plan.get("width_deferred") is not base.get("width_deferred")
-                or plan.get("headroom_sha256") != base.get("headroom_sha256")):
+                or plan.get("headroom_sha256") != base.get("headroom_sha256")
+                or plan.get("lower_lr_sha256") != base.get("lower_lr_sha256")):
             raise ValueError("The registered progressive stage changed on resume")
     else:
         if source != parent and headroom is None and verify_control_anchor(root, state, source) != start:
@@ -450,6 +469,11 @@ def calibration(root, work, plan, stage, compute, label):
     remaining = timed_phase(work, compute, label, CALIBRATION_SECONDS)
     name = arm_name(root, plan, label.replace("calibration_", "candidate_", 1), moving=True)
     directory = work / label
+    if plan.get("lower_lr_sha256"):
+        # The opening selection uses the same checkpoint and training examples at either learning rate.
+        warm_calibration = work.parent / PROGRESSIVE_WORK[3] / label
+        if (warm_calibration / "calibration.json").is_file():
+            directory = warm_calibration
     also = None
     if label == "calibration_0" and plan.get("joint_reserve_calibration"):
         reserve = reserve_stage(stage, plan, control_passed=False)
@@ -477,8 +501,8 @@ def calibration(root, work, plan, stage, compute, label):
 def arm_name(root, plan, label, *, moving):
     prefix = f"fast_c{plan['cycle']:03d}_progressive"
     legacy = f"{prefix}_{label}"
-    if plan.get("work") == PROGRESSIVE_WORK[3]:
-        return f"{prefix}_v3_{label}"
+    if plan.get("work") in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4]):
+        return f"fast_c{plan['cycle']:03d}_{plan['work']}_{label}"
     if plan.get("work") != "progressive_v2":
         return legacy
     current = f"{prefix}_v2_{label}"
@@ -787,7 +811,7 @@ def primary_attempt(root, work, plan, state, stage, compute):
 def pace_evidence(root, state, request, net, now, deadline, total):
     """Use complete non-overlapping four-stage windows after the pilot's acceptance."""
     previous = state.get("deadline_policy", {}).get("progressive", {})
-    reset = request.get("version") == 3 and previous.get("registration_sha256") != recipe_digest(request)
+    reset = request.get("version", 1) >= 3 and previous.get("registration_sha256") != recipe_digest(request)
     prior = [] if reset else previous.get("windows", [])
     current = state["cycle"] + 1
     completed = current - (request["initial_cycle"] + 1)
@@ -839,7 +863,7 @@ def run_cycle(root, cycle_work, state, settings, compute):
 
             rescue = run_rescue(root, work, state, plan, stage, result, compute)
         if rescue is None:
-            raise QualityStop({1: QUALITY_STOP_V1, 2: QUALITY_STOP_V2, 3: QUALITY_STOP_V3}[version])
+            raise QualityStop(PROGRESSIVE_STOPS[version])
     endpoint = stage.end
     if rescue is not None:
         rescue_plan, result = rescue
@@ -907,7 +931,9 @@ def verify_pending(work, state, pending, cutoff):
     plan = read(stage_work / "progressive_plan.json")
     if plan.get("work", "progressive") != namespace:
         raise ValueError("Pending progressive checkpoint disagrees with its registered work directory")
-    if namespace == PROGRESSIVE_WORK[3] and plan["source"] != plan["parent"]:
+    previous_work = state.get("deadline_policy", {}).get("progressive", {}).get("work")
+    if (namespace in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4]) and plan["source"] != plan["parent"]
+            or namespace == PROGRESSIVE_WORK[4] and previous_work != namespace):
         verify_headroom_request(work.parent, state, {**plan, "warm_anchor": plan["source"]}, plan["deadline"])
     stage = Stage(**plan["stage"])
     interpolated = plan.get("interpolated_dose") is True
@@ -1003,7 +1029,11 @@ def cleanup_progressive(root, state, milestone):
     if milestone is not None:
         keep.add(milestone.parent)
     policy = state.get("deadline_policy", {}).get("progressive", {})
-    pattern = "fast_c*_progressive_v3_*/ckpt" if policy.get("work") == PROGRESSIVE_WORK[3] else "fast_c*_progressive_*/ckpt"
+    namespace = policy.get("work")
+    if namespace in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4]):
+        pattern = f"fast_c*_{namespace}_*/ckpt"
+    else:
+        pattern = "fast_c*_progressive_*/ckpt"
     for path in root.glob(pattern):
         if path not in keep:
             shutil.rmtree(path)

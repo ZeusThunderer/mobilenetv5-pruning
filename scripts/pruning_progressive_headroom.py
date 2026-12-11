@@ -4,6 +4,7 @@ import argparse
 import fcntl
 import math
 import signal
+import time
 from dataclasses import asdict
 from pathlib import Path
 
@@ -20,7 +21,9 @@ from pruning_pilot import complete_checkpoint, holdout, same_checkpoint_masks
 from pruning_progressive import (
     COMMIT,
     MIN_FREE_FIXED,
+    PROGRESSIVE_WORK,
     QUALITY_STOP_V2,
+    QUALITY_STOP_V3,
     SKIPPED_CONTROL,
     Stage,
     activity,
@@ -33,6 +36,7 @@ from pruning_progressive import (
     stage_budget_seconds,
     timed_phase,
     verify_arm,
+    verify_headroom_request,
 )
 
 from sparsify.train.recovery import RECOVERY_INTERVAL, recovery_window_passes
@@ -175,6 +179,43 @@ def verify_headroom(root, state, deadline) -> dict:
     if not result["passed"]:
         raise ValueError("The headroom result does not match a qualifying deterministic window before the cutoff")
     return {key: result[key] for key in ("checkpoint", "receipt_sha256")}
+
+
+def lower_lr_evidence(root, state, deadline, headroom):
+    """Use a different training schedule only after both warm moving arms miss quality."""
+    cycle = state["cycle"] + 1
+    work = root / f"cycle_{cycle:03d}" / PROGRESSIVE_WORK[3]
+    plan = read(work / "progressive_plan.json")
+    stage = Stage(**plan["stage"])
+    if (plan.get("work") != PROGRESSIVE_WORK[3] or plan.get("candidate_first") is not True
+            or plan["cycle"] != cycle or plan["deadline"] != deadline or plan["parent"] != state["checkpoint"]
+            or plan["source"] != headroom["checkpoint"] or plan.get("headroom_sha256") != headroom["receipt_sha256"]
+            or stage != Stage(int(Path(headroom["checkpoint"]).name.removeprefix("step_")), 15,
+                              headroom.get("initial_target", 25344))):
+        raise ValueError("The lower learning rate requires the original warm pair and its qualified dose")
+    lr = stage.lr / 2
+    digest = recipe_digest({"plan_sha256": recipe_digest(plan), "lr": lr,
+                            "rejections": _rejections(root, work, plan, stage)})
+    return {"sha256": digest, "lr": lr, "prior_registration_sha256": plan["registration_sha256"]}
+
+
+def lower_lr_registration(root, state, settings, deadline):
+    """Register one lower-rate pair and keep the warm source and its accepted parent."""
+    request = settings["progressive_pruning"]
+    stop = read(root / "status.json")
+    cycle = root / f"cycle_{state['cycle'] + 1:03d}"
+    if (request.get("version") != 3 or stop["state"] != "quality_stop" or stop["reason"] != QUALITY_STOP_V3
+            or request.get("initial_cycle") != state["cycle"] or deadline <= time.time()
+            or read(root / "accepted.json") != state or any((cycle / name).exists() for name in ("accepted.json", COMMIT))):
+        raise ValueError("The lower-rate restart requires the terminal warm pair and no pending acceptance")
+    headroom = verify_headroom_request(root, state, request, deadline)
+    evidence = lower_lr_evidence(root, state, deadline, headroom)
+    if evidence["prior_registration_sha256"] != recipe_digest(request):
+        raise ValueError("The lower-rate restart differs from the active warm registration")
+    stage = Stage(int(Path(headroom["checkpoint"]).name.removeprefix("step_")), 15, request["initial_target"])
+    if deadline - time.time() <= stage_budget_seconds(stage):
+        raise ValueError("The lower-rate matched pair cannot finish before the cutoff")
+    return {**request, "version": 4, "lower_lr_sha256": evidence["sha256"], "initial_lr": evidence["lr"]}
 
 
 def direct_work(root, state):

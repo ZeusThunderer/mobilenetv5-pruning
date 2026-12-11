@@ -17,11 +17,11 @@ def headroom(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     policy = importlib.import_module("pruning_progressive_headroom")
     progressive = importlib.import_module("pruning_progressive")
-    deadline = time.time() + 300
+    deadline = time.time() + 6000
     stage = progressive.Stage(start=2500, cuts=15, target=25344)
 
     def row(step, top1=.838, loss=.63):
-        return {"kind": "holdout", "step": step, "t": deadline - 120, "top1": top1, "loss": loss,
+        return {"kind": "holdout", "step": step, "t": time.time() - 120, "top1": top1, "loss": loss,
                 "evaluator": "deterministic_eager"}
 
     def metrics(run, holdouts):
@@ -165,6 +165,74 @@ def test_direct_probe_reuses_the_accepted_mask_and_caps_the_new_dose(headroom, m
     torch.save({"masks": [torch.tensor([False, True])]}, launches[0] / "halt.pt")
     with pytest.raises(ValueError, match="changed the accepted mask"):
         h.policy.verify_headroom(h.root, state, h.deadline)
+
+
+def test_lower_rate_retry_reuses_verified_warm_input_and_both_rejections(headroom):
+    h = headroom
+    p = h.progressive
+    deadline = h.deadline
+    state = {**h.state, "accepted_at": time.time() - 300}
+    settings = {"mode": "moving", "prunable_weights": 2, "max_loss": .69, "min_top1": .835,
+                "progressive_pruning": {"version": 2, "baseline_calendar_rate": 100}}
+    p.record(h.root / "accepted.json", state)
+    p.record(h.root / "status.json", {"state": "quality_stop", "reason": p.QUALITY_STOP_V2})
+    warm = p.headroom_registration(h.root, state, settings, deadline)
+    settings["progressive_pruning"] = warm
+    previous = h.work.parent / p.PROGRESSIVE_WORK[3]
+    previous.mkdir()
+    compute = SimpleNamespace(deadline=deadline, remaining_seconds=6000, checkpoint=lambda: 6000)
+    original, primary = p.registered_plan(h.root, previous, state, settings, compute)
+    for attempt, stage in enumerate((primary, p.reserve_stage(primary, original, False))):
+        name = p.arm_name(h.root, original, f"candidate_{attempt}", moving=True)
+        run, tip = h.save(name, stage.end, h.tip, recipe=stage, moving=True)
+        config = p.read(run / "config.json")
+        config["train"].update(ckpt_every=p.CHECKPOINT_EVERY, deterministic_recovery_holdout_start=stage.window[0])
+        p.record(run / "config.json", config)
+        window = [h.row(step, top1=.8349) for step in stage.window]
+        h.metrics(run, window)
+        identity = {"plan_sha256": p.recipe_digest(original), "stage": asdict(stage)}
+        receipt = {**identity, "run": name, "checkpoint": str(tip), "window": window, "passed": False}
+        p.record(previous / f"progressive_candidate_{attempt}.json", receipt)
+        p.record(previous / f"progressive_attempt_{attempt}.json", {**identity, "candidate": receipt,
+                 "control": p.SKIPPED_CONTROL, "paired": [], "passed": False})
+    stop = {"state": "quality_stop", "reason": p.QUALITY_STOP_V3}
+    p.record(h.root / "status.json", stop)
+    retry = h.policy.lower_lr_registration(h.root, state, settings, deadline)
+    assert retry["warm_anchor"] == warm["warm_anchor"] and retry["initial_target"] == warm["initial_target"]
+    assert retry["version"] == 4 and retry["initial_lr"] == primary.lr / 2
+    settings["progressive_pruning"] = retry
+    assert p.launch_authorized(state, settings, stop, deadline, root=h.root)
+    work = h.work.parent / p.PROGRESSIVE_WORK[4]
+    work.mkdir()
+    plan, stage = p.registered_plan(h.root, work, state, settings, compute)
+    assert stage.target == primary.target and stage.floor_lr == primary.floor_lr and stage.window == primary.window
+    assert stage.lr == 3.75e-6 and plan["min_top1"] == original["min_top1"] and plan["max_loss"] == original["max_loss"]
+    assert plan["source"] == original["source"] and plan["lower_lr_sha256"] == retry["lower_lr_sha256"]
+    assert p.arm_name(h.root, plan, "candidate_0", moving=True) != p.arm_name(h.root, original, "candidate_0", moving=True)
+    assert p.registered_plan(h.root, work, state, settings, compute) == (plan, stage)
+    following = p.next_stage({"stage": asdict(stage), "attempt": 0, "quality_streak": 1}, stage.end,
+                             version=4, grow_dose=True)
+    assert following.lr == stage.lr and following.floor_lr == stage.floor_lr
+    pack = previous / "calibration_0/calibration.pt"
+    pack.parent.mkdir()
+    p.record(pack.with_suffix(".json"), {"source": str(h.tip), "block": True, "curvature": True, "model_drop_rate": .2,
+             "label_smoothing": 0., "train_img_size": 224, "row_cut_fraction": .005, "first_row_cut_fraction_max": .02,
+             "emphasize_signed_strength": True, "minimize_signed_spend": True, "signed_spend_margin": p.SIGNED_MARGIN,
+             "activation_residual": True, "layer_costs": [], "pruning_config": str(Path("configs/prune_moving.yaml").resolve()),
+             "budget": p.SIGNED_BUDGET, "target": stage.target, "risk_cap": p.RISK_CAP, "sha256": "calibrated",
+             "initial_cut": {"pos_n": stage.target, "pos_sum": .004}, "training_images": 8000,
+             "training_screen": {"images": 1024}})
+    pack.touch()
+    assert p.calibration(h.root, work, plan, stage, compute, "calibration_0")["pack"] == str(pack)
+    settings["progressive_pruning"] = {**retry, "initial_lr": primary.lr}
+    with pytest.raises(ValueError, match="lower learning rate differs"):
+        p.launch_authorized(state, settings, stop, deadline, root=h.root)
+    path = previous / "progressive_attempt_1.json"
+    p.record(path, {**p.read(path), "passed": True})
+    settings["progressive_pruning"] = retry
+    with pytest.raises(ValueError, match="both registered absolute rejections"):
+        p.launch_authorized(state, settings, stop, deadline, root=h.root)
+    assert p.read(h.root / "accepted.json") == state
 
 
 def test_headroom_rejects_unwitnessed_or_altered_primary_rotation(headroom):

@@ -545,6 +545,17 @@ and restored in 119.6 seconds. The candidate then reused the native copy
 in 2.62 seconds and completed its first 12,672-weight cut at signed spend
 0.004721. The new candidate and reference still require qualification.
 
+The accepted C398 pair lost top-1 during its high-rate phase on both
+masks. At +1,000 its fixed-mask reference scored 83.27%, and the moving
+arm scored 83.37%. The later fixed-mask headroom probe at 1.9e-6 reached
+83.73–83.80% from the accepted endpoint. The lower-rate fallback can run
+after two verified absolute rejections from the starting warm source.
+It restores the same warm checkpoint, uses 3.75e-6 in both arms and
+keeps the existing 1.9e-6 floor, cut dose and acceptance windows. It
+reuses the signed opening selection when the registered inputs match.
+The fallback requires a terminal stop, room before the cutoff and no
+pending acceptance. Its GPU quality and throughput remain unmeasured.
+
 The C398 preview uses the accepted 116,234,640 live weights and 83.60%
 holdout top-1. The report and slides mark the run as ongoing. The Windows
 Desktop draft contains the eight-page report, ten slides in PDF and
