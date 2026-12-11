@@ -11,11 +11,14 @@ from pruning_pilot import complete_checkpoint
 from pruning_progressive import (
     FIXED_CHECKPOINT_BYTES,
     MIN_FREE,
+    MIN_FREE_FIXED,
     PAIRED_CE_WORK,
     QualityStop,
+    Stage,
     read,
     recipe_digest,
     record,
+    reserve_stage,
     verify_decision,
 )
 from pruning_progressive_tail import (
@@ -36,12 +39,41 @@ def extension_steps(result, stage):
     return 0 if end is None else end - stage.end
 
 
-def freeze(root, work, state, original, stage, result):
+def extension_directory(original_work, attempt):
+    return original_work / (f"{PAIRED_CE_WORK}_reserve" if attempt == 1 else PAIRED_CE_WORK)
+
+
+def enough_for_extension(root, deadline, steps, attempt):
+    # A reserve tail ends this comparison. It needs one saved tail and room for the next writer.
+    free = MIN_FREE_FIXED + FIXED_CHECKPOINT_BYTES if attempt == 1 else MIN_FREE + 2 * FIXED_CHECKPOINT_BYTES
+    return deadline - time.time() > steps + 540 + CHECKPOINT_GRACE_SECONDS and shutil.disk_usage(root).free >= free
+
+
+def can_reopen_reserve(original_work, state, deadline):
+    work = extension_directory(original_work, 1)
+    if (work / "result.json").is_file() or not (original_work / "progressive_attempt_1.json").is_file():
+        return False
+    plan = read(original_work / "progressive_plan.json")
+    if (plan.get("candidate_first") is not True or plan["parent"] != state["checkpoint"]
+            or plan["cycle"] != state["cycle"] + 1 or plan["deadline"] != deadline):
+        return False
+    initial = read(original_work / "progressive_attempt_0.json")
+    if initial["passed"] or initial["plan_sha256"] != recipe_digest(plan):
+        return False
+    stage = reserve_stage(Stage(**plan["stage"]), plan, initial["control"]["passed"])
+    result = read(original_work / "progressive_attempt_1.json")
+    steps = extension_steps(result, stage)
+    return (bool(steps) and result["stage"] == asdict(stage) and result["plan_sha256"] == recipe_digest(plan)
+            and all((Path(result[role]["checkpoint"]) / "recovery_average.pt").is_file() for role in ("candidate", "control"))
+            and ((work / "plan.json").is_file() or enough_for_extension(original_work.parents[1], deadline, steps, 1)))
+
+
+def freeze(root, work, state, original, stage, result, *, attempt=0):
     steps = extension_steps(result, stage)
     if (not steps or result["plan_sha256"] != recipe_digest(original)
             or result["stage"] != asdict(stage) or original["parent"] != state["checkpoint"]):
-        raise ValueError("The paired CE continuation does not match the rejected primary comparison")
-    receipts = {"candidate": work.parent / "progressive_candidate_0.json",
+        raise ValueError("The paired CE continuation does not match the rejected comparison")
+    receipts = {"candidate": work.parent / f"progressive_candidate_{attempt}.json",
                 "control": work.parent / f"progressive_control_{stage.control_key}.json"}
     if (any(read(path) != result[role] for role, path in receipts.items())
             or verify_decision(root, original, state, stage, result["candidate"], result["control"]) != result):
@@ -58,6 +90,8 @@ def freeze(root, work, state, original, stage, result):
                 role: {"start": stage.window[0], "holdout": result[role]["window"]}
                 for role in sources
             }}
+    if attempt == 1:
+        plan["attempt"] = 1
     frozen = work / "plan.json"
     if frozen.is_file():
         if read(frozen) != plan:
@@ -68,22 +102,22 @@ def freeze(root, work, state, original, stage, result):
     return plan
 
 
-def run_extension(root, original_work, state, original, stage, result, compute):
+def run_extension(root, original_work, state, original, stage, result, compute, *, attempt=0):
     steps = extension_steps(result, stage)
     if not steps:
         return None
-    work = original_work / PAIRED_CE_WORK
+    work = extension_directory(original_work, attempt)
     if (work / "result.json").is_file():
         if read(work / "result.json")["passed"]:
-            return replay(root, original_work, state, original, stage, result)
+            return replay(root, original_work, state, original, stage, result, attempt=attempt)
         return None
-    if not (work / "plan.json").is_file() and ((original_work / "calibration_1_clock.json").exists()
-            or (original_work / "progressive_attempt_1.json").exists()
-            or (original_work / "progressive_rejected_rotation.json").exists()
-            or compute.deadline - time.time() <= steps + 540 + CHECKPOINT_GRACE_SECONDS
-            or shutil.disk_usage(root).free < MIN_FREE + 2 * FIXED_CHECKPOINT_BYTES):
-        return None
-    plan = freeze(root, work, state, original, stage, result)
+    if not (work / "plan.json").is_file():
+        if attempt == 0 and any((original_work / marker).exists() for marker in (
+                "calibration_1_clock.json", "progressive_attempt_1.json", "progressive_rejected_rotation.json")):
+            return None
+        if not enough_for_extension(root, compute.deadline, steps, attempt):
+            return None
+    plan = freeze(root, work, state, original, stage, result, attempt=attempt)
     try:
         candidate = arm(root, work, plan, compute, "candidate")
         if candidate["passed"]:
@@ -101,11 +135,11 @@ def run_extension(root, original_work, state, original, stage, result, compute):
     return (plan, outcome) if outcome["passed"] else None
 
 
-def replay(root, original_work, state, original, stage, result):
-    work = original_work / PAIRED_CE_WORK
+def replay(root, original_work, state, original, stage, result, *, attempt=0):
+    work = extension_directory(original_work, attempt)
     if not (work / "plan.json").is_file():
         raise ValueError("Paired CE acceptance lacks a frozen continuation")
-    plan = freeze(root, work, state, original, stage, result)
+    plan = freeze(root, work, state, original, stage, result, attempt=attempt)
     candidate, control = [verify_tail(complete_checkpoint(root / tail_run(plan, role), plan["end"]).resolve(), plan, role)
                           for role in ("candidate", "control")]
     outcome = pair_result(plan, state, candidate, control)

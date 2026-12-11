@@ -207,9 +207,11 @@ def launch_authorized(state, settings, stop, deadline, *, root=None):
         return False
     current_stop = {2: QUALITY_STOP_V2, 3: QUALITY_STOP_V3}.get(version)
     if root is not None and current_stop is not None and stop["reason"] == current_stop:
+        from pruning_progressive_ce import can_reopen_reserve
         from pruning_progressive_rescue import can_reopen
 
-        return can_reopen(root / f"cycle_{state['cycle'] + 1:03d}" / PROGRESSIVE_WORK[version], state, deadline)
+        work = root / f"cycle_{state['cycle'] + 1:03d}" / PROGRESSIVE_WORK[version]
+        return can_reopen(work, state, deadline) or can_reopen_reserve(work, state, deadline)
     if (stop["reason"] != previous_stop
             or (request.get("initial_cycle"), request.get("initial_checkpoint")) != (state.get("cycle"), state.get("checkpoint"))):
         return False
@@ -755,24 +757,26 @@ def run_cycle(root, cycle_work, state, settings, compute):
     work.mkdir(exist_ok=True)
     plan, stage = registered_plan(root, work, state, settings, compute)
     opening = result = primary_attempt(root, work, plan, state, stage, compute)
+    candidate_first = plan.get("candidate_first", False)
     ce_extension = None
-    if not result["passed"] and plan.get("candidate_first") and result["candidate"]["passed"]:
-        from pruning_progressive_ce import run_extension
+    for attempt in (0, 1):
+        if attempt == 1:
+            control_passed = result["control"]["passed"]
+            stage = reserve_stage(stage, plan, control_passed)
+            result = run_attempt(root, work, plan, state, stage, compute, attempt,
+                                 control_first=not control_passed and not candidate_first)
+        if result["passed"]:
+            break
+        if candidate_first and result["candidate"]["passed"]:
+            from pruning_progressive_ce import run_extension
 
-        ce_extension = run_extension(root, work, state, plan, stage, result, compute)
-        if ce_extension is not None:
-            ce_plan, result = ce_extension
-    attempt = 0
-    if not result["passed"]:
-        control_passed = result["control"]["passed"]
-        candidate_first = plan.get("candidate_first", False)
-        stage = reserve_stage(stage, plan, control_passed)
-        result = run_attempt(root, work, plan, state, stage, compute, 1,
-                             control_first=not control_passed and not candidate_first)
-        attempt = 1
+            ce_extension = run_extension(root, work, state, plan, stage, result, compute, attempt=attempt)
+            if ce_extension is not None:
+                ce_plan, result = ce_extension
+                break
     rescue = None
     if not result["passed"]:
-        if plan.get("candidate_first") and result["candidate"].get("checkpoint") and result["control"] == SKIPPED_CONTROL:
+        if candidate_first and result["candidate"].get("checkpoint") and result["control"] == SKIPPED_CONTROL:
             from pruning_progressive_rescue import run_rescue
 
             rescue = run_rescue(root, work, state, plan, stage, result, compute)
@@ -876,9 +880,9 @@ def verify_pending(work, state, pending, cutoff):
     if ce_extended:
         from pruning_progressive_ce import replay as replay_ce
 
-        if rescued or proof["attempt"] != 0 or not plan.get("candidate_first") or result["passed"]:
-            raise ValueError("The paired CE acceptance does not follow a rejected primary comparison")
-        ce_plan, result = replay_ce(work.parent, stage_work, state, plan, stage, result)
+        if rescued or not plan.get("candidate_first") or result["passed"]:
+            raise ValueError("The paired CE acceptance does not follow a rejected comparison")
+        ce_plan, result = replay_ce(work.parent, stage_work, state, plan, stage, result, attempt=proof["attempt"])
         if recipe_digest(ce_plan) != proof["paired_ce_sha256"] or result["live_weights"] != pending["live_weights"]:
             raise ValueError("Pending paired CE acceptance changed the verified fixed-mask pair")
         endpoint = ce_plan["end"]

@@ -109,7 +109,8 @@ def tail_run(plan, role):
     if plan.get("variant") == NEAR_MISS_TAIL_VARIANT:
         return f"fast_c{plan['cycle']:03d}_{plan['work']}_near_miss_{role}"
     if plan.get("variant") == PAIRED_CE_VARIANT:
-        return f"fast_c{plan['cycle']:03d}_{plan['work']}_paired_ce_{role}"
+        label = "paired_ce_reserve" if plan.get("attempt") == 1 else "paired_ce"
+        return f"fast_c{plan['cycle']:03d}_{plan['work']}_{label}_{role}"
     label = f"v2_reserve_tail_{role}" if plan.get("variant") == RESERVE_TAIL_VARIANT else f"dec11_tail_{role}"
     return f"fast_c{plan['cycle']:03d}_progressive_{label}"
 

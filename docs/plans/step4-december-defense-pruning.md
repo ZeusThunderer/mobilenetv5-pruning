@@ -368,6 +368,17 @@ original three-check absolute, paired and net-removal gates. A passing
 continuation keeps the primary dose. A failed one leaves the ordinary
 reserve available and records a terminal outcome for the continuation.
 
+The reserve can use the same paired continuation after a close early CE
+miss. In the archived C387 pair at 52,800 weights per cut, the absolute
+window and paired top-1 passed. The first two CE gaps were +0.005710 and
++0.005730, and the final one was +0.004728. The continuation rule would
+have prescribed 500 additional updates on each saved mask. Those results
+establish eligibility for a trial. The reserve continuation uses its own
+checkpoint names and cutoff proof, requires about 13.34 GiB before
+launching a fresh pair, and can reopen an unattended quality stop once
+while its original checkpoints and eligible result are available. The
+three paired and absolute checks still decide acceptance.
+
 After one first-attempt acceptance with at least 0.10 percentage point
 top-1 headroom at each check and a maximum paired CE gap of 0.0025, a
 fresh 15-cut stage can compare a 12.5% higher per-cut dose. All 14 live
