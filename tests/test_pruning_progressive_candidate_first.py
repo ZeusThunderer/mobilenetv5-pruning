@@ -169,19 +169,20 @@ def test_v2_only_reopens_the_original_quality_stop_and_names_its_arms(progressiv
     plan, registered = progressive.registered_plan(tmp_path, tmp_path, state, settings, compute)
     assert registered.target == 26000 and plan["candidate_first"] is True and plan["work"] == "progressive_v2"
     assert plan["stop_infeasible"] is True
-    assert plan["checkpoint_every"] == 1750
+    assert plan["checkpoint_every"] == 2000
     assert plan["decision_holdout_only"] is True
     assert progressive.training_options(registered, plan, cut={"pack": "signed.pt"})["gate"].stop_infeasible
-    assert progressive.training_options(registered, plan, cut=None)["checkpoint_every"] == 1750
+    assert progressive.training_options(registered, plan, cut=None)["checkpoint_every"] == 2000
     assert progressive.registered_plan(tmp_path, tmp_path, state, settings, compute) == (plan, registered)
     with pytest.raises(ValueError, match="changed on resume"):
         progressive.registered_plan(tmp_path, tmp_path, state, {**settings, "progressive_pruning": {**v2, "initial_target": 25344}}, compute)
 
-    previous_plan = {**plan, "checkpoint_every": 1250}
-    progressive.record(tmp_path / "progressive_plan.json", previous_plan)
-    assert progressive.registered_plan(tmp_path, tmp_path, state, settings, compute) == (previous_plan, registered)
-    assert progressive.training_options(registered, previous_plan, cut=None)["checkpoint_every"] == 1250
-    progressive.record(tmp_path / "progressive_plan.json", {**plan, "checkpoint_every": 2000})
+    for interval in (1250, 1750):
+        previous_plan = {**plan, "checkpoint_every": interval}
+        progressive.record(tmp_path / "progressive_plan.json", previous_plan)
+        assert progressive.registered_plan(tmp_path, tmp_path, state, settings, compute) == (previous_plan, registered)
+        assert progressive.training_options(registered, previous_plan, cut=None)["checkpoint_every"] == interval
+    progressive.record(tmp_path / "progressive_plan.json", {**plan, "checkpoint_every": 2250})
     with pytest.raises(ValueError, match="changed on resume"):
         progressive.registered_plan(tmp_path, tmp_path, state, settings, compute)
 
@@ -202,7 +203,7 @@ def test_v2_only_reopens_the_original_quality_stop_and_names_its_arms(progressiv
     assert progressive.arm_name(tmp_path, plan, label, moving=False) == name
     assert progressive.archival_control(plan, stage, name, moving=False)
     assert progressive.checkpoint_interval(plan, stage, name, moving=False) == 1000
-    assert progressive.checkpoint_interval(plan, stage, f"fast_c395_progressive_v2_{label}", moving=False) == 1750
+    assert progressive.checkpoint_interval(plan, stage, f"fast_c395_progressive_v2_{label}", moving=False) == 2000
     assert progressive.arm_name(tmp_path, {**plan, "source": "another"}, label, moving=False) == f"fast_c395_progressive_v2_{label}"
     assert progressive.arm_name(tmp_path, plan, "candidate_0", moving=True) == "fast_c395_progressive_v2_candidate_0"
     progressive.record(run / "config.json", {**config, "train": {"ckpt_every": 2000}})

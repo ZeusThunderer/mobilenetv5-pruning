@@ -41,6 +41,14 @@ def test_pilot_and_two_series_share_a_single_fixed_mask_tail(progressive):
     assert [b - a for a, b in zip(wider.window[:-1], wider.window[1:], strict=True)] == [250, 250]
 
 
+@pytest.mark.parametrize("cuts", [15, 30])
+def test_last_periodic_checkpoint_can_supply_the_terminal_collector(progressive, cuts):
+    stage = progressive.Stage(start=1062500, cuts=cuts, target=12672)
+    saves = range(stage.start + progressive.CHECKPOINT_EVERY, stage.end, progressive.CHECKPOINT_EVERY)
+    assert len(saves) == cuts // 15
+    assert stage.return_steps[-1] < saves[-1] < stage.window[0]
+
+
 @pytest.mark.parametrize("control_passed", [True, False])
 def test_single_retry_reuses_a_good_control_and_repairs_a_weak_one(progressive, control_passed):
     stage = progressive.Stage(start=10000, cuts=15, target=50688)
@@ -69,8 +77,8 @@ def test_measured_compensation_can_favor_one_layer(progressive):
 
 
 @pytest.mark.parametrize("moving", [False, True])
-@pytest.mark.parametrize("decision_only", [False, True])
-def test_real_cli_receives_a_matched_progressive_schedule(progressive, tmp_path, monkeypatch, moving, decision_only):
+@pytest.mark.parametrize("interval", [None, 1750, 2000])
+def test_real_cli_receives_a_matched_progressive_schedule(progressive, tmp_path, monkeypatch, moving, interval):
     campaign = importlib.import_module("pruning_campaign")
     trainer = importlib.import_module("train")
     project = Path(__file__).resolve().parents[1]
@@ -81,16 +89,17 @@ def test_real_cli_receives_a_matched_progressive_schedule(progressive, tmp_path,
     cut = {"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt", "budget_carry": True,
            "minimize_signed_spend": True, "signed_spend_margin": .004, "activation_residual": True,
            "live_activation_residual": True, "repair_recent_defrost": True, "calibrated_allocation": True} if moving else None
+    decision_only = interval is not None
     plan = {"max_loss": .69, "min_top1": .835, "decision_holdout_only": decision_only}
     if decision_only:
-        plan["checkpoint_every"] = 1750
+        plan["checkpoint_every"] = interval
     options = progressive.training_options(stage, plan, cut=cut)
 
     def check_model(cfg, *args, **kwargs):
         assert cfg.seed == 0 and cfg.data.eval_splits == ["holdout"]
         assert (cfg.optim.schedule, cfg.optim.recovery_start_step) == ("linear_tail_recovery", stage.fixed)
         assert cfg.optim.recovery_decay_steps == 1250
-        assert cfg.train.ckpt_every == (1750 if decision_only else 1000)
+        assert cfg.train.ckpt_every == (interval if decision_only else 1000)
         assert cfg.train.deterministic_recovery_holdout
         assert getattr(cfg.train, "deterministic_recovery_holdout_start", None) == (stage.window[0] if decision_only else None)
         assert (cfg.prune.enabled, cfg.defrost.enabled) == (moving, moving)

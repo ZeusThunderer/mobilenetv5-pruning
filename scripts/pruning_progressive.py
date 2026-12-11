@@ -48,8 +48,9 @@ MIN_FREE_FIXED = 2 * FIXED_CHECKPOINT_BYTES + 7 * GIB // 4
 WIDENED_MIN_FREE = MOVING_CHECKPOINT_BYTES + MIN_FREE_FIXED + FIXED_CHECKPOINT_BYTES
 CALIBRATION_SECONDS = 600
 LEGACY_CHECKPOINT_EVERY = 1000
-PREVIOUS_CHECKPOINT_EVERY = 1250
-CHECKPOINT_EVERY = 1750
+HISTORICAL_CHECKPOINT_INTERVALS = (1250, 1750)
+# The last periodic save follows the final return for both 15- and 30-cut stages.
+CHECKPOINT_EVERY = 2000
 COMMIT = "progressive_acceptance_commit.json"
 PAIRED_CE_WORK = "paired_ce"
 SKIPPED_CONTROL = {"passed": False, "skipped": True, "reason": "The moving arm did not pass the absolute gate"}
@@ -374,7 +375,7 @@ def registered_plan(root, work, state, settings, compute):
             if existing is None:
                 base["checkpoint_every"] = CHECKPOINT_EVERY
             elif (type(interval := existing.get("checkpoint_every")) is int
-                  and interval in (PREVIOUS_CHECKPOINT_EVERY, CHECKPOINT_EVERY)):
+                  and interval in (*HISTORICAL_CHECKPOINT_INTERVALS, CHECKPOINT_EVERY)):
                 base["checkpoint_every"] = interval
     if existing is not None:
         plan = existing

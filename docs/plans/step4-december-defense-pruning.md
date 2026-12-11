@@ -556,6 +556,17 @@ reuses the signed opening selection when the registered inputs match.
 The fallback requires a terminal stop, room before the cutoff and no
 pending acceptance. Its GPU quality and throughput remain unmeasured.
 
+C399 finished all 15 cuts and returns with 133,050 provisional removals.
+Its 4.96 GiB periodic checkpoint at +1,750 took 64.1 seconds to write.
+New pairs place the last periodic save at the start of fixed-mask
+recovery, at +2,000 or +4,000. The collector has finished by then, so
+the terminal checkpoint can reuse its 1.10 GiB of checkpoint data via
+the existing hard-link path. The short and wide arms write one and two
+periodic checkpoints, respectively. The maximum replay interval after
+a hard interruption rises from 1,750 to 2,000 updates. Registered
+1,250- and 1,750-update plans resume on their original cadence. The
+write saving awaits a live pair.
+
 The C398 preview uses the accepted 116,234,640 live weights and 83.60%
 holdout top-1. The report and slides mark the run as ongoing. The Windows
 Desktop draft contains the eight-page report, ten slides in PDF and
