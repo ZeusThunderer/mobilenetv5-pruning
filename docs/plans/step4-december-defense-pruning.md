@@ -676,6 +676,17 @@ caches before starting C402 calibration from the accepted C401 model.
 C402 applied its first 12,672-weight positive signed cut at step
 1,087,500 with spend 0.00464224 and logged training through step
 1,087,550 under the reloaded controller.
+C402 completed all 15 signed cuts and returns. Its 190,080 removals
+and 57,030 returns give 133,050 provisional net removals. The cut phase
+took 987.9 seconds from first to last cut, compared with 989.2 in C401
+and 993.5 in C400. The +1,250 holdout slipped to 83.41% top-1 and the
++2,000 holdout returned to 83.50%, with CE 0.627958. The three strict
+decision holdouts start at +2,750. The registered primary recovery
+remains eligible for a measured near miss. Its projected space after
+the moving checkpoint was 18.42 GiB against 17.20 GiB needed for a
+fresh reference prefix and both recovery tails.
+The worker saved its complete +2,000 checkpoint in 60.0 seconds and
+reported training at +2,050 on the same process.
 
 C400 used 190 occupied seconds before the moving arm, 1,852 seconds
 from moving-arm launch to control launch and 1,805 seconds from control
