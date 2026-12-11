@@ -308,6 +308,21 @@ checkpoint with the cutoff witness for the regular launcher to adopt.
 Charge the original cycle's calibration, rejected arms, probe and
 continuation in the occupied-time rate.
 
+The reserve continuation passed at 83.56%, 83.61% and 83.60% top-1.
+The maximum paired CE increase was 0.001439, and the maximum paired
+top-1 drop was 0.09 percentage points. The saved model retained all
+133,050 removals and had 116,650,425 live weights, or 2.53655×
+compression. The launcher replayed the witnessed receipt and adopted
+step 1,066,500 as C395. The full sequence delivered 81,100 removals
+per occupied hour and 3,240 per calendar hour from the previous
+acceptance. The projected 3× and 20× milestones required about
+104,600 and 591,400 per calendar hour at that point.
+
+C396 registered a fresh matched pair from C395 with 15 cuts at
+12,672 weights per cut. Early rejection and the 1,250-update checkpoint
+cadence are enabled in its frozen plan. The first signed cut applied
+the full 12,672 weights at step 1,066,500 on the RTX 5070 Ti.
+
 After a qualifying headroom probe, register a fresh pair from its
 verified checkpoint while retaining the accepted C394 model and both
 earlier registrations. Use the same signed criterion and quality gates
