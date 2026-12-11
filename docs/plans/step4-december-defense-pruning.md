@@ -283,6 +283,21 @@ rejection evidence. The dispatcher checks the complete receipts every
 30 seconds. A smoke test on D: showed that its atomic receipt rename
 did not wake the systemd path unit.
 
+After a qualifying headroom probe, register a fresh pair from its
+verified checkpoint while retaining the accepted C394 model and both
+earlier registrations. Use the same signed criterion and quality gates
+for 25,344 weights per cut with one half-dose reserve. Recheck the
+headroom witness on resume and before recovering a pending first
+acceptance. The new stage rotates only its own checkpoint families.
+
+The moving phase reserves disk space for its fresh matched reference
+before calibration. The current C395 reserve already has the exact
+archived reference. Its complete moving checkpoint carries about 4.96 GiB
+of reusable space, so a resume needs about 7.04 GiB free instead of 12.
+A fresh moving and reference pair needs about 14.47 GiB. Additional
+space for the headroom continuation can come from byte-verified archives
+of the failed half-LR control and the failed original C395 candidate.
+
 **Unattended evidence.** Persist active parent, actual child PID, phase, last advancing metric or checkpoint, rejected reason, net/hour and next action. Check a stalled phase against twice its recent same-phase duration with a 15-minute minimum and a 30-minute cold-compile allowance. Verify the child, GPU and checkpoint writer before a graceful retry. A resource retry must preserve its cursor. A quality stop must preserve its evidence. Rehearse the freeze with a candidate accepted before 20:00 and an in-flight one after it. Align `run_until`, the metered deadline, the timer, the service's epoch guard and the publisher's deadline check. Preserve the original calendar start in the final report. Keep the final test and the development holdout labelled separately in the report. [Cutoff service](../../scripts/systemd/efficient-nn-defense-cutoff.service) · [Publisher](../../scripts/update_defense_materials.py)
 
 **Outputs for the supervisor.** Export the accepted accuracy versus compression curve with its dense and C386 references, the calendar net/hour curve with the required rate, predicted versus measured CE for each cut and return amplitude, and gradient sign changes versus sample count. Include the number of cases, uncertainty, training images and GPU minutes per diagnostic. Keep the underlying CSV with the plotted values. Update the report PDF, slides PDF/PPTX and message in the Windows desktop ZIP. Use Закиров Тимур on the report and slides, with the public repository link near the start of the report and on the closing slide. Open the public files and check the ZIP contents against the verified exports. [Current submission files and formats](../../submission/README.md)

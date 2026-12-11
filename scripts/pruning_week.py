@@ -839,7 +839,11 @@ def main():
         if progressive:
             from pruning_progressive import launch_authorized
 
-            authorized = launch_authorized(existing, config, stop, deadline)
+            try:
+                authorized = launch_authorized(existing, config, stop, deadline, root=root)
+            except (LookupError, OSError, TypeError, ValueError, RuntimeError) as error:
+                print(f"Cannot verify the progressive restart: {error}", flush=True)
+                return os.EX_TEMPFAIL if isinstance(error, OSError) and error.errno == errno.ENODATA else 21
         else:
             authorized = status == "quality_stop" and (
                 requested_control_extension(root, stop, existing) or recoverable_quality_stop(root, stop.get("reason"), existing)

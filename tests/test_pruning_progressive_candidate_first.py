@@ -190,6 +190,66 @@ def test_v2_widens_only_after_consecutive_first_attempts_with_quality_headroom(p
     assert next_after_retry.cuts == 15 and next_after_retry.target == 12672
 
 
+def test_headroom_registration_keeps_the_accepted_parent_and_legacy_checkpoints(progressive, tmp_path, monkeypatch):
+    headroom = importlib.import_module("pruning_progressive_headroom")
+    source = str(tmp_path / "headroom/ckpt/step_01066500")
+    state = {"cycle": 394, "checkpoint": str(tmp_path / "accepted"), "step": 1058500, "accepted_at": 1000}
+    old = {"version": 2, "baseline_calendar_rate": 237336}
+    settings = {"progressive_pruning": old, "mode": "moving", "prunable_weights": 295889472,
+                "max_loss": .69, "min_top1": .835}
+    stop = {"state": "quality_stop", "reason": progressive.QUALITY_STOP_V2}
+    progressive.record(tmp_path / "status.json", stop)
+    evidence = {"checkpoint": source, "receipt_sha256": "a" * 64}
+    monkeypatch.setattr(headroom, "verify_headroom", lambda *args: evidence)
+    deadline = time.time() + 6000
+    request = progressive.headroom_registration(tmp_path, state, settings, deadline)
+    assert request["version"] == 3 and request["warm_anchor"] == source
+    assert request["initial_checkpoint"] == state["checkpoint"]
+    new_settings = {**settings, "progressive_pruning": request}
+    assert progressive.launch_authorized(state, new_settings, stop, deadline, root=tmp_path)
+    with pytest.raises(ValueError, match="verified headroom checkpoint"):
+        progressive.launch_authorized(state, {**settings, "progressive_pruning": {**request, "warm_anchor": "elsewhere"}},
+                                      stop, deadline, root=tmp_path)
+    cycle = tmp_path / "cycle_395"
+    work = cycle / "progressive_v3"
+    work.mkdir(parents=True)
+    compute = SimpleNamespace(deadline=deadline, remaining_seconds=6000, checkpoint=lambda: 6000)
+    plan, stage = progressive.registered_plan(tmp_path, work, state, new_settings, compute)
+    assert plan["headroom_sha256"] == evidence["receipt_sha256"] and stage.start == 1066500
+    assert progressive.arm_name(tmp_path, plan, "candidate_0", moving=True) == "fast_c395_progressive_v3_candidate_0"
+    progressive.record(cycle / "accepted.json", {"existing": True})
+    with pytest.raises(ValueError, match="no pending acceptance"):
+        progressive.headroom_registration(tmp_path, state, settings, deadline)
+
+    legacy = tmp_path / "fast_c395_progressive_v2_control_headroom/ckpt"
+    rejected = tmp_path / "fast_c395_progressive_v3_candidate_0/ckpt"
+    new = tmp_path / "fast_c395_progressive_v3_candidate_1/ckpt"
+    for path in (legacy, rejected, new):
+        path.mkdir(parents=True)
+    next_state = {**state, "checkpoint": str(new / "step_01069750"),
+                  "deadline_policy": {"progressive": {"work": "progressive_v3"}}}
+    progressive.cleanup_progressive(tmp_path, next_state, None)
+    assert legacy.exists() and new.exists() and not rejected.exists()
+
+
+def test_v2_reserves_disk_for_a_fresh_pair(progressive, tmp_path, monkeypatch):
+    stage = progressive.Stage(start=1062500, cuts=15, target=25344)
+    plan = {"work": "progressive_v2", "cycle": 395, "candidate_first": True, "source": str(tmp_path / "accepted")}
+    moving = progressive.arm_name(tmp_path, plan, "candidate_0", moving=True)
+    control = progressive.arm_name(tmp_path, plan, f"control_{stage.control_key}", moving=False)
+    both_fresh = progressive.MOVING_CHECKPOINT_BYTES + progressive.MIN_FREE_FIXED
+    assert progressive.minimum_arm_free(tmp_path, plan, stage, moving, moving=True) == both_fresh
+    credit = progressive.GIB
+    monkeypatch.setattr(progressive, "checkpoint_credit", lambda run, limit: credit if run.name == moving else 0)
+    assert progressive.minimum_arm_free(tmp_path, plan, stage, moving, moving=True) == both_fresh - credit
+    tip = tmp_path / control / "ckpt" / f"step_{stage.end:08d}"
+    tip.mkdir(parents=True)
+    progressive.record(tip / "meta.json", {"step": stage.end})
+    for component in ("model", "optimizer", "scheduler", "collector", "halt"):
+        (tip / f"{component}.pt").touch()
+    assert progressive.minimum_arm_free(tmp_path, plan, stage, moving, moving=True) == progressive.MIN_FREE - credit
+
+
 def test_v2_replays_an_infeasible_window_without_a_control_or_physical_acceptance(progressive, tmp_path, monkeypatch):
     stage = progressive.Stage(start=1062500, cuts=15, target=25344)
     plan = {"work": "progressive_v2", "cycle": 395, "candidate_first": True, "stop_infeasible": True,

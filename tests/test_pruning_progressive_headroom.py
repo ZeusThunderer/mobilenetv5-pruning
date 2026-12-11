@@ -1,0 +1,162 @@
+"""A progressive warm source must replay both rejections and the fixed-mask probe."""
+
+import importlib
+import json
+import shutil
+import time
+from dataclasses import asdict
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+
+@pytest.fixture
+def headroom(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    policy = importlib.import_module("pruning_progressive_headroom")
+    progressive = importlib.import_module("pruning_progressive")
+    deadline = time.time() + 300
+    stage = progressive.Stage(start=2500, cuts=15, target=25344)
+
+    def row(step, top1=.838, loss=.63):
+        return {"kind": "holdout", "step": step, "t": deadline - 120, "top1": top1, "loss": loss,
+                "evaluator": "deterministic_eager"}
+
+    def metrics(run, holdouts):
+        rows = [*holdouts, *({"kind": "recovery_weight_average", "step": reading["step"]} for reading in holdouts)]
+        (run / "metrics.jsonl").write_text("".join(json.dumps(value) + "\n" for value in rows))
+
+    def save(name, step, source, *, recipe=None, moving=False, fixed_start=None):
+        run = tmp_path / name
+        checkpoint = run / "ckpt" / f"step_{step:08d}"
+        checkpoint.mkdir(parents=True)
+        config = {"init": {"ckpt": str(source)}, "prune": {"enabled": moving}, "defrost": {"enabled": moving},
+                  "collector": {"enabled": moving}, "seed": 0, "data": {"eval_splits": ["holdout"]},
+                  "model": {"drop_rate": .2}, "aug": {"train_img_size": 224, "smoothing": 0.},
+                  "optim": {"lr": stage.lr, "schedule": "constant"},
+                  "train": {"steps": policy.SPAN, "eval_every": 250, "eval_relative": True,
+                            "recovery_weight_average_every": 250, "deterministic_recovery_holdout": True,
+                            "fixed_recovery_average_start": fixed_start}}
+        if recipe is not None:
+            config["optim"].update(schedule="linear_tail_recovery", recovery_start_step=recipe.fixed,
+                                   recovery_decay_steps=recipe.end - recipe.fixed, min_lr_ratio=recipe.floor_lr / recipe.lr)
+            config["train"].update(steps=recipe.end - recipe.start, fixed_recovery_average_start=None if moving else recipe.average_from,
+                                   moving_recovery_average_start=recipe.average_from if moving else None)
+        progressive.record(run / "config.json", config)
+        progressive.record(checkpoint / "meta.json", {"step": step})
+        for component in ("model", "optimizer", "scheduler", "recovery_average", *(("collector",) if moving else ())):
+            (checkpoint / f"{component}.pt").touch()
+        torch.save({"masks": [torch.tensor([True, False])]}, checkpoint / "halt.pt")
+        return run, checkpoint
+
+    _, parent = save("accepted", 1000, None)
+    _, warm = save("old_warm", stage.start, parent)
+    state = {"cycle": 394, "step": 1000, "checkpoint": str(parent)}
+    work = tmp_path / "cycle_395/progressive_v2"
+    work.mkdir(parents=True)
+    registration = {"work": "progressive_v2", "candidate_first": True, "parent": str(parent), "source": str(warm),
+                    "cycle": 395, "stage": asdict(stage), "deadline": deadline, "max_loss": .69, "min_top1": .835}
+    plan_sha = progressive.recipe_digest(registration)
+    progressive.record(work / "progressive_plan.json", registration)
+    reference_run, source = save(f"fast_c395_progressive_control_{stage.control_key}", stage.end, warm, recipe=stage)
+    previous_window = [row(step, top1=.834 if i == 1 else .836) for i, step in enumerate(stage.window)]
+    metrics(reference_run, previous_window)
+
+    rejection_digests, candidates = [], []
+    for attempt, recipe in enumerate((stage, progressive.retry_stage(stage, False, candidate_first=True))):
+        name = f"fast_c395_progressive_v2_candidate_{attempt}"
+        run, tip = save(name, recipe.end, warm, recipe=recipe, moving=True)
+        rejected = [row(step, top1=.8349) for step in recipe.window]
+        metrics(run, rejected)
+        identity = {"plan_sha256": plan_sha, "stage": asdict(recipe)}
+        arm = {**identity, "run": name, "checkpoint": str(tip), "window": rejected, "passed": False}
+        decision = {**identity, "candidate": arm, "control": progressive.SKIPPED_CONTROL, "paired": [],
+                    "passed": False, "mask_net": recipe.nominal_net, "net": recipe.nominal_net}
+        progressive.record(work / f"progressive_candidate_{attempt}.json", arm)
+        progressive.record(work / f"progressive_attempt_{attempt}.json", decision)
+        rejection_digests.append(progressive.recipe_digest(decision))
+        candidates.append(tip)
+
+    end = stage.end + policy.SPAN
+    run, tip = save("fast_c395_progressive_v2_control_headroom", end, source, fixed_start=stage.end)
+    window = [row(step) for step in range(stage.end + 250, end + 1, 250)]
+    metrics(run, window)
+    probe = work / "headroom"
+    probe.mkdir()
+    plan = {"progressive_plan_sha256": plan_sha, "parent": str(parent), "source": str(source), "start": stage.end,
+            "end": end, "lr": stage.lr, "deadline": deadline, "previous_window": previous_window, "min_top1": .837,
+            "max_ce": .631, "rejections": rejection_digests}
+    progressive.record(probe / "plan.json", plan)
+    receipt = {"plan_sha256": progressive.recipe_digest(plan), "checkpoint": str(tip), "window": window, "passed": True}
+    progressive.record(probe / "result.json", receipt)
+    return SimpleNamespace(policy=policy, progressive=progressive, root=tmp_path, work=work, probe=probe, deadline=deadline,
+                           state=state, plan=plan, tip=tip, receipt=receipt, candidates=candidates, metrics=metrics)
+
+
+@pytest.mark.parametrize("rotated", [False, True])
+def test_headroom_replays_real_mask_and_holdout_records(headroom, rotated):
+    proof = headroom
+    if rotated:
+        opening = proof.candidates[0]
+        proof.progressive.record(proof.work / "progressive_rejected_rotation.json", {
+            "result_sha256": proof.plan["rejections"][0], "checkpoint": str(opening),
+        })
+        shutil.rmtree(opening)
+    expected = {"checkpoint": str(proof.tip), "receipt_sha256": proof.progressive.recipe_digest(proof.receipt)}
+    assert proof.policy.verify_headroom(proof.root, proof.state, proof.deadline) == expected
+    with pytest.raises(ValueError, match="parent and deadline"):
+        proof.policy.verify_headroom(proof.root, proof.state, proof.deadline + 1)
+
+
+def test_headroom_rejects_unwitnessed_or_altered_primary_rotation(headroom):
+    proof = headroom
+    opening = proof.candidates[0]
+    shutil.rmtree(opening)
+    with pytest.raises(FileNotFoundError):
+        proof.policy.verify_headroom(proof.root, proof.state, proof.deadline)
+    rotation = proof.work / "progressive_rejected_rotation.json"
+    proof.progressive.record(rotation, {"result_sha256": "unrelated", "checkpoint": str(opening)})
+    with pytest.raises(ValueError, match="rotation witness"):
+        proof.policy.verify_headroom(proof.root, proof.state, proof.deadline)
+
+    proof.progressive.record(rotation, {"result_sha256": proof.plan["rejections"][0], "checkpoint": str(opening)})
+    result = proof.progressive.read(proof.work / "progressive_attempt_0.json")
+    result["candidate"]["window"][0]["top1"] = .837
+    proof.metrics(opening.parents[1], result["candidate"]["window"])
+    with pytest.raises(ValueError, match="measured absolute rejection"):
+        proof.policy.verify_headroom(proof.root, proof.state, proof.deadline)
+
+
+def test_headroom_rejects_a_swapped_reserve_and_a_changed_mask(headroom):
+    proof = headroom
+    reserve = proof.work / "progressive_attempt_1.json"
+    original = proof.progressive.read(reserve)
+    proof.progressive.record(reserve, {**original, "stage": proof.progressive.read(proof.work / "progressive_attempt_0.json")["stage"]})
+    with pytest.raises(ValueError, match="both registered absolute rejections"):
+        proof.policy.verify_headroom(proof.root, proof.state, proof.deadline)
+    proof.progressive.record(reserve, original)
+    torch.save({"masks": [torch.tensor([False, True])]}, proof.tip / "halt.pt")
+    with pytest.raises(ValueError, match="fixed-mask recovery schedule"):
+        proof.policy.verify_headroom(proof.root, proof.state, proof.deadline)
+
+
+def test_headroom_rejects_a_different_fixed_mask_training_recipe(headroom):
+    proof = headroom
+    path = proof.tip.parents[1] / "config.json"
+    config = proof.progressive.read(path)
+    config["init"]["saved_mask_repair"] = "repair.json"
+    proof.progressive.record(path, config)
+    with pytest.raises(ValueError, match="init.saved_mask_repair"):
+        proof.policy.verify_headroom(proof.root, proof.state, proof.deadline)
+
+
+@pytest.mark.parametrize(("field", "value"), [("top1", .8369), ("loss", .63101), ("evaluator", "compiled")])
+def test_headroom_rechecks_the_quality_window_even_if_the_receipt_agrees(headroom, field, value):
+    proof = headroom
+    proof.receipt["window"][-1][field] = value
+    proof.metrics(proof.tip.parents[1], proof.receipt["window"])
+    proof.progressive.record(proof.probe / "result.json", proof.receipt)
+    with pytest.raises(ValueError, match="deterministic window|fixed-mask recovery schedule"):
+        proof.policy.verify_headroom(proof.root, proof.state, proof.deadline)

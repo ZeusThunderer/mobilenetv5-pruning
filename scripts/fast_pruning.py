@@ -477,8 +477,11 @@ def pending_dynamic_acceptance(work: Path, state: dict, *, cutoff=None) -> dict 
     sustained = policy.get("sustained", {})
     registered = "registration_sha256" in sustained
     progressive = "progressive" in policy
-    if not progressive and any((work / name / "progressive_plan.json").is_file() for name in ("progressive", "progressive_v2")):
-        raise InvalidPendingAcceptance(f"Pending acceptance is missing its progressive pruning policy at {path}")
+    if not progressive:
+        from pruning_progressive import PROGRESSIVE_WORK
+
+        if any((work / name / "progressive_plan.json").is_file() for name in PROGRESSIVE_WORK.values()):
+            raise InvalidPendingAcceptance(f"Pending acceptance is missing its progressive pruning policy at {path}")
     if not registered and not progressive:
         for name in ("sustained_average_plan.json", "sustained_plan.json"):
             plan = work / name
@@ -1353,11 +1356,16 @@ def campaign(
         frozen = json.loads((effective if effective.exists() else settings).read_text())
         global_settings = json.loads(settings.read_text()) if effective.exists() else frozen
         if global_settings.get("progressive_pruning"):
-            from pruning_progressive import cleanup_progressive, run_cycle
+            from pruning_progressive import (
+                PROGRESSIVE_WORK,
+                cleanup_progressive,
+                run_cycle,
+            )
 
             prog = global_settings["progressive_pruning"]
-            directory = "progressive_v2" if prog.get("version") == 2 else "progressive"
-            if ("progressive" in state.get("deadline_policy", {})
+            directory = PROGRESSIVE_WORK[prog.get("version", 1)]
+            uses_warm_headroom = prog.get("version") == 3 and state["cycle"] == prog["initial_cycle"]
+            if (not uses_warm_headroom and "progressive" in state.get("deadline_policy", {})
                     and not (work / directory / "progressive_plan.json").exists()):
                 # Resume rotation if the launcher stopped just after publishing the last cursor.
                 cleanup_progressive(root, state, milestone)

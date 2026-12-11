@@ -520,12 +520,15 @@ def campaign_status(root, now, deadline=None):
     activity = work / "sustained_activity.json"
     status_active = status["state"] == "running"
     if request := settings.get("progressive_pruning"):
-        directory = "progressive_v2" if request.get("version") == 2 else "progressive"
+        from pruning_progressive import PROGRESSIVE_WORK
+
+        version = request.get("version", 1)
+        directory = PROGRESSIVE_WORK[version]
         activity = work / directory / "progressive_activity.json"
-        if status["state"] == "quality_stop":
+        if status["state"] == "quality_stop" and version in (1, 2):
             # A fixed-mask recovery probe can run while the production cursor stays stopped.
             status_active = True
-            probe = "progressive_v2/headroom" if directory == "progressive_v2" else "progressive/dec11_tail"
+            probe = "progressive_v2/headroom" if version == 2 else "progressive/dec11_tail"
             activity = work / probe / "progressive_activity.json"
         if progressive := state.get("deadline_policy", {}).get("progressive"):
             result["progressive"] = {key: progressive[key] for key in ("windows", "sustained_speedup", "feasible_milestone")

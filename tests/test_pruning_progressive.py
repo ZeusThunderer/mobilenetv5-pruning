@@ -144,7 +144,8 @@ def test_four_stage_windows_use_elapsed_calendar_time(progressive, tmp_path):
     assert progressive.feasible_milestone(both, 112_000_000, 295_889_472, 635_000) == 5
 
 
-def test_cutoff_recovers_only_a_witnessed_progressive_acceptance(progressive, tmp_path, monkeypatch):
+@pytest.mark.parametrize("namespace", ["progressive", "progressive_v3"])
+def test_cutoff_recovers_only_a_witnessed_progressive_acceptance(progressive, tmp_path, monkeypatch, namespace):
     fast = importlib.import_module("fast_pruning")
     stage = progressive.Stage(start=1062500, cuts=15, target=50688)
     source = tmp_path / "parent/ckpt" / f"step_{stage.start:08d}"
@@ -181,19 +182,24 @@ def test_cutoff_recovers_only_a_witnessed_progressive_acceptance(progressive, tm
 
     candidate, control = save_arm("candidate", True), save_arm("control", False)
     work = tmp_path / "cycle_395"
-    (work / "progressive").mkdir(parents=True)
+    review = work / namespace
+    review.mkdir(parents=True)
     progressive.record(work / "sustained_average_plan.json", {"registration": {"version": 2}})
     plan = {"parent": str(source), "source": str(source), "deadline": deadline, "registration_sha256": "request",
             "stage": asdict(stage), "max_loss": .690, "min_top1": .835}
+    if namespace != "progressive":
+        plan["work"] = namespace
     monkeypatch.setattr(progressive, "verify_dose", lambda *args: (stage.nominal_net, stage.nominal_net))
     result = progressive.verify_decision(tmp_path, plan, parent, stage, candidate, control)
     assert result["passed"]
-    progressive.record(work / "progressive/progressive_plan.json", plan)
-    progressive.record(work / "progressive/progressive_attempt_0.json", result)
-    progressive.record(work / "progressive/progressive_candidate_0.json", candidate)
-    progressive.record(work / "progressive" / f"progressive_control_{stage.control_key}.json", control)
+    progressive.record(review / "progressive_plan.json", plan)
+    progressive.record(review / "progressive_attempt_0.json", result)
+    progressive.record(review / "progressive_candidate_0.json", candidate)
+    progressive.record(review / f"progressive_control_{stage.control_key}.json", control)
     proof = {"stage": asdict(stage), "attempt": 0, "registration_sha256": "request",
              "decision_sha256": progressive.recipe_digest(result)}
+    if namespace != "progressive":
+        proof.update(work=namespace, quality_streak=progressive.quality_streak(plan, parent, result, 0))
     accepted = {"initial": "dense", "cycle": 395, "checkpoint": candidate["checkpoint"], "step": stage.end, "compression": compression,
                 "previous_checkpoint": parent["checkpoint"], "accepted_at": time.time(), "holdout": rows[-1],
                 "live_weights": parent["live_weights"] - result["net"], "net_removed": result["net"],
@@ -210,7 +216,7 @@ def test_cutoff_recovers_only_a_witnessed_progressive_acceptance(progressive, tm
     with pytest.raises(ValueError, match="deterministic holdout window"):
         fast.pending_dynamic_acceptance(work, parent, **cutoff)
     control_log.write_text(measurements)
-    progressive.record(work / "progressive/progressive_attempt_0.json", {**result, "net": 50})
+    progressive.record(review / "progressive_attempt_0.json", {**result, "net": 50})
     with pytest.raises(ValueError, match="disagrees with its paired decision"):
         fast.pending_dynamic_acceptance(work, parent, **cutoff)
 
