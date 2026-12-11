@@ -71,10 +71,10 @@ def complete_checkpoint(run, step, *, tag=None):
     return path
 
 
-def checkpoint_masks(checkpoint):
+def checkpoint_masks(checkpoint, *, mmap=True):
     import torch
 
-    return torch.load(checkpoint / "halt.pt", map_location="cpu", weights_only=True, mmap=True)["masks"]
+    return torch.load(checkpoint / "halt.pt", map_location="cpu", weights_only=True, mmap=mmap)["masks"]
 
 
 def same_checkpoint_masks(parent, control):

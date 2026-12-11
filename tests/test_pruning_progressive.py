@@ -271,11 +271,26 @@ def test_rejected_candidate_rotation_is_replayable_at_low_disk(progressive, tmp_
         assert not candidate.exists() and accepted.exists()
 
 
-def test_saved_nonzeros_checks_the_physical_mask(progressive, tmp_path):
+@pytest.mark.parametrize(("has_headroom", "oversize", "expected_mmap"), [(True, False, False), (False, False, True), (True, True, True)])
+def test_saved_nonzeros_checks_the_physical_mask(progressive, tmp_path, monkeypatch, has_headroom, oversize, expected_mmap):
+    from sparsify.train import checkpoint
+
+    monkeypatch.setattr(checkpoint, "enough_memory_for_parent_pages", lambda: has_headroom)
+    if oversize:
+        monkeypatch.setattr(progressive, "BUFFERED_CHECKPOINT_SCAN_BYTES", 1)
+    original_load = torch.load
+    reads = []
+
+    def observe(path, **kwargs):
+        reads.append((path.name, kwargs["mmap"]))
+        return original_load(path, **kwargs)
+
+    monkeypatch.setattr(torch, "load", observe)
     weights = {"linear.weight": torch.tensor([[0., .5, 0.]]), "norm.weight": torch.tensor([1.])}
     torch.save(weights, tmp_path / "model.pt")
     torch.save({"masks": [torch.tensor([[True, False, False]])]}, tmp_path / "halt.pt")
     assert progressive.physical_nonzeros(tmp_path, 3) == 1
+    assert reads == [("model.pt", expected_mmap), ("halt.pt", expected_mmap)]
     weights["linear.weight"][0, 0] = 1.
     torch.save(weights, tmp_path / "model.pt")
     with pytest.raises(ValueError, match="nonzeros at frozen positions"):

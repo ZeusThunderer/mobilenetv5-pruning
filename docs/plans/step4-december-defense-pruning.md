@@ -416,6 +416,15 @@ again after closing the mapping. The client page cache has therefore
 shown no reuse on this drive. Compare the next reference's measured
 restore time before crediting the cache change.
 
+The C397 reference finished about 98 seconds before acceptance. A separate
+CPU scan of the accepted model and its mask did not finish within 60 seconds
+with mapped reads. Ordinary reads checked the same 116,367,690 nonzero
+weights and every frozen position in 12.9 seconds at a peak RSS of 2.16 GiB.
+Both probes ran at low CPU and disk priority while C398 trained. Physical
+verification now uses ordinary reads when at least 6 GiB is available and
+the two files fit within 2 GiB. Keep mapped reads for larger inputs and
+tight memory. Log the actual verification duration at the next acceptance.
+
 The first expansion from 15 to 30 cuts now registers the preceding
 15-cut geometry at the full accepted dose as its reserve. At 14,256
 weights per cut, it yields 149,685 nominal removals in 3,250 updates per

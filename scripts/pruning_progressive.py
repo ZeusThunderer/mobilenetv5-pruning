@@ -39,6 +39,8 @@ SIGNED_MARGIN = .00436584
 GIB = 2**30
 MOVING_CHECKPOINT_BYTES = 5 * GIB
 FIXED_CHECKPOINT_BYTES = math.ceil(3.862 * GIB)
+# The full model and mask verification read about 1.65 GiB on MobileNetV5.
+BUFFERED_CHECKPOINT_SCAN_BYTES = 2 * GIB
 # The writer commits the next generation before rotating the previous one.
 MIN_FREE = 12 * GIB
 MIN_FREE_FIXED = 2 * FIXED_CHECKPOINT_BYTES + 7 * GIB // 4
@@ -513,12 +515,17 @@ def physical_nonzeros(checkpoint, total):
     import torch
 
     from sparsify.oscache import drop_page_cache
+    from sparsify.train.checkpoint import enough_memory_for_parent_pages
 
+    started = time.perf_counter()
     model_path, mask_path = checkpoint / "model.pt", checkpoint / "halt.pt"
-    weights = torch.load(model_path, weights_only=True, map_location="cpu", mmap=True)
+    # On a Windows drive, sequential reads avoid faults while walking the model and mask together.
+    buffered = (enough_memory_for_parent_pages()
+                and model_path.stat().st_size + mask_path.stat().st_size <= BUFFERED_CHECKPOINT_SCAN_BYTES)
+    weights = torch.load(model_path, weights_only=True, map_location="cpu", mmap=not buffered)
     # MobileNetV5's 2D and 4D weight tensors are precisely its Linear and Conv2d inventory.
     values = [value for name, value in weights.items() if name.endswith(".weight") and value.ndim in (2, 4)]
-    masks = checkpoint_masks(checkpoint)
+    masks = checkpoint_masks(checkpoint, mmap=not buffered)
     if len(values) != len(masks) or sum(value.numel() for value in values) != total:
         raise ValueError("The saved weights disagree with the expected prunable inventory")
     count = 0
@@ -531,6 +538,8 @@ def physical_nonzeros(checkpoint, total):
         count += int(torch.count_nonzero(nonzero))
     drop_page_cache(model_path)
     drop_page_cache(mask_path)
+    mode = "buffered" if buffered else "mapped"
+    print(f"Verified physical nonzeros at {checkpoint.name} in {time.perf_counter() - started:.1f}s ({mode} reads)", flush=True)
     return count
 
 
