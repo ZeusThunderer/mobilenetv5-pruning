@@ -145,7 +145,7 @@ def reference(root, work, state, original, stage, plan, compute):
             if archival_control(original, stage, run.name, moving=False):
                 options.pop("deterministic_recovery_holdout_start", None)
         options["timeout"] = timed_phase(work, compute, "prefix", .65 * (step - stage.start) + 360)
-        tip = activity(work.parent, plan, "near_miss_control_prefix", train, run.name, root, Path(original["source"]), None,
+        tip = activity(work.parent, original, "near_miss_control_prefix", train, run.name, root, Path(original["source"]), None,
                        stage.start, stage.end - stage.start, lr=stage.lr, training_options=options,
                        before_launch=lambda: check_resources(root, minimum_free=MIN_FREE_FIXED))
         if tip != path:

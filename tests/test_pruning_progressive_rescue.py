@@ -184,6 +184,9 @@ def test_reference_cli_keeps_the_original_decay_at_every_rescue_boundary(modules
     def launch(script, flag, config, *args, **kwargs):
         assert (script, flag) == ("scripts/train.py", "--config")
         assert ("--stop-at-stage" in args) is (index < 2)
+        activity = campaign.ACTIVE_ARM.get()
+        assert activity.parent == original["parent"] and activity.label == "near_miss_control_prefix"
+        assert activity.native_branch_cache.parent == tmp_path / "runs/.progressive-branch-cache"
         monkeypatch.setattr(sys, "argv", ["train", flag, str(project / config), *map(str, args)])
         trainer.main()
 

@@ -507,6 +507,15 @@ function and retries transient Windows reads that return `ENODATA`.
 The watcher restarted while the reserve trainer retained its PID and
 kept training past its complete +1,250 checkpoint.
 
+The C399 reserve verified 66,525 physical removals at 83.72%, 83.59% and
+83.49% across its three exact observations. The last missed the absolute
+floor by one image. The existing near-miss route resumed the reserve
+with the same fixed mask for 750 more updates at 7.5e-6. Its own
+no-cut pair launches only after the new candidate window passes. The
+reload watcher targets the last matched recovery checkpoint for this
+route. The rescue's reference prefix can also reuse the verified native
+copy of its original input under the same registered training settings.
+
 The C398 preview uses the accepted 116,234,640 live weights and 83.60%
 holdout top-1. The report and slides mark the run as ongoing. The Windows
 Desktop draft contains the eight-page report, ten slides in PDF and
