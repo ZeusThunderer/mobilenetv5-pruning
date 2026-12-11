@@ -1,5 +1,7 @@
 import hashlib
 import importlib
+import subprocess
+import sys
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -128,6 +130,58 @@ def test_desktop_archive_labels_snapshots_and_preserves_a_final_archive(publishe
         assert "Сейчас принят C392" in message and "Прунинг ещё идёт" in message
         assert "К защите закончил прогон" not in message and "официальной выборке" not in message
     assert publisher.PROJECT_URL in message and "Закиров Тимур" in message
+
+
+@pytest.mark.parametrize("cached_template", [False, True])
+def test_final_desktop_archive_is_ready_when_publication_is_unavailable(publisher, tmp_path, monkeypatch, cached_template):
+    root = tmp_path / "project"
+    source = root / "submission"
+    source.mkdir(parents=True)
+    template = root / "runs/public_submission/submission" if cached_template else source
+    (template / "data").mkdir(parents=True)
+    (template / "report.pdf").write_bytes(b"local template")
+    for name in ("report-header.tex", "slides-header.tex"):
+        (template / name).write_text("local header")
+    for name in ("build.py", "figures.py", "report.md", "slides.md"):
+        (source / name).write_text("local source")
+    campaign, desktop = tmp_path / "campaign", tmp_path / "desktop"
+    campaign.mkdir()
+    desktop.mkdir()
+    start = publisher.DEADLINE - 10 * 3600
+    cutoff = {"cycle": 396, "as_of": publisher.DEADLINE, "step": 1069750,
+              "compression": 2.54, "holdout": {"top1": .8375}}
+    official = {"split": "val", "precision": "bf16", "n": 50000, "step": cutoff["step"],
+                "compression": cutoff["compression"], "top1": .82, "top5": .96, "loss": .71}
+    (campaign / publisher.OFFICIAL).parent.mkdir()
+    publisher.record(campaign / publisher.OFFICIAL, official)
+    publisher.record(campaign / "settings.json", {"sustained_window": {"started_at": start}})
+    window = {"start": start, "end": publisher.DEADLINE, "last_cycle": 396}
+    archive_path = desktop / publisher.DESKTOP_NAME
+    monkeypatch.setattr(publisher, "ROOT", root)
+    monkeypatch.setattr(publisher.time, "time", lambda: publisher.DEADLINE + 1)
+    monkeypatch.setattr(publisher, "measurement", lambda *a: window.copy())
+    monkeypatch.setattr(publisher, "check_documents", lambda *a: None)
+
+    def run(*args, **kwargs):
+        if args[0] == "pdfinfo":
+            assert args[1] == template / "report.pdf"
+            return "Author: Закиров Тимур\n"
+        if args[0] == sys.executable:
+            work = args[1].parent
+            if args[1].name == "build.py":
+                for name in publisher.DOCUMENTS:
+                    (work / name).write_bytes(b"frozen document")
+            return ""
+        assert args[:2] == ("git", "clone") and archive_path.is_file()
+        raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(publisher, "run", run)
+    with pytest.raises(subprocess.CalledProcessError):
+        publisher.rebuild(campaign, cutoff, preview=None, desktop=desktop)
+    with zipfile.ZipFile(archive_path) as archive:
+        assert archive.testzip() is None
+        assert all(archive.read(name) == b"frozen document" for name in publisher.DOCUMENTS)
+        assert "82,00% top-1" in archive.read("message.txt").decode()
 
 
 @pytest.mark.parametrize("final", [False, True])

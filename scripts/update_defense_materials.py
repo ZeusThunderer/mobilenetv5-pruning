@@ -222,19 +222,10 @@ def rebuild(campaign, cutoff, preview, *, diagnostics=None, desktop=None):
     with tempfile.TemporaryDirectory() as tmp:
         checkout, work = Path(tmp) / "public", Path(tmp) / "submission"
         public = checkout / "submission"
-        if preview is None:
-            run("git", "clone", "--quiet", "--single-branch", "--branch", "main", REMOTE, checkout)
-        else:
-            shutil.copytree(ROOT / "runs/public_submission/submission", public)
-        previous = public / "data/defense_window.json"
-        if preview is None and previous.is_file() and read(previous) == window:
-            check_documents(public, window)
-            if desktop is not None:
-                make_desktop_archive(public, cutoff, desktop)
-            revision = run("git", "rev-parse", "HEAD", cwd=checkout).strip()
-            verify_anonymous_documents(public, revision)
-            return revision
-        shutil.copytree(public, work)
+        template = ROOT / "runs/public_submission/submission"
+        if not all((template / name).is_file() for name in ("report.pdf", "report-header.tex", "slides-header.tex")):
+            template = ROOT / "submission"
+        shutil.copytree(template, work)
         diagnostic_files = []
         for stage, names in DIAGNOSTIC_STAGES.items():
             for name in names:
@@ -256,7 +247,7 @@ def rebuild(campaign, cutoff, preview, *, diagnostics=None, desktop=None):
         stamp = datetime.fromtimestamp(window["end"], ZoneInfo("Europe/Moscow"))
         if stamp.month != 12:
             raise ValueError("Expected the December reporting interval")
-        author = re.search(r"(?m)^Author:\s*([^\n]+)", run("pdfinfo", public / "report.pdf"))[1].strip()
+        author = re.search(r"(?m)^Author:\s*([^\n]+)", run("pdfinfo", template / "report.pdf"))[1].strip()
         tex = Path(tmp) / "tex"
         tex.mkdir()
         mpl = Path(tmp) / "matplotlib"
@@ -269,6 +260,14 @@ def rebuild(campaign, cutoff, preview, *, diagnostics=None, desktop=None):
             make_desktop_archive(work, cutoff, desktop)
         if preview is not None:
             preview.mkdir(parents=True, exist_ok=True)
+        else:
+            run("git", "clone", "--quiet", "--single-branch", "--branch", "main", REMOTE, checkout)
+            previous = public / "data/defense_window.json"
+            if previous.is_file() and read(previous) == window:
+                check_documents(public, window)
+                revision = run("git", "rev-parse", "HEAD", cwd=checkout).strip()
+                verify_anonymous_documents(public, revision)
+                return revision
         figures = sorted(p.relative_to(work).as_posix() for p in (work / "figures").glob("*.png"))
         outputs = list(dict.fromkeys((*RESULTS, *figures, *diagnostic_files)))
         files = outputs if preview is not None else [*outputs, *sources]

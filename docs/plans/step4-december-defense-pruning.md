@@ -321,7 +321,10 @@ acceptance. The projected 3× and 20× milestones required about
 C396 registered a fresh matched pair from C395 with 15 cuts at
 12,672 weights per cut. Early rejection and the 1,250-update checkpoint
 cadence are enabled in its frozen plan. The first signed cut applied
-the full 12,672 weights at step 1,066,500 on the RTX 5070 Ti.
+the full 12,672 weights at step 1,066,500 on the RTX 5070 Ti. The saved
+candidate retained 133,050 fewer nonzero weights and passed the absolute
+window at 83.65%, 83.79% and 83.75% top-1. The matched no-cut control
+started from C395 before the campaign considered acceptance.
 
 The C395 sequence spent 1,226 of its 5,906 occupied seconds evaluating
 the holdout. In the archived matched arms, a warm deterministic holdout
@@ -1468,9 +1471,10 @@ dose for the scheduled mask change and the observed reduction in nonzero weights
 The defense timer is installed for December 18 at 15:00 Moscow. A preview from the actual C386 receipt
 produced the four-page report, seven-slide PDF and PPTX, and a 14-member ZIP. A separate local template
 fixture exercised the optional official validation text. The publisher builds diagnostic
-sections from complete stage receipts, puts the verified ZIP on the desktop before contacting
-GitHub for publication, and verifies anonymous document downloads on retry as well as first
-publication. The official evaluation waits for the cutoff.
+sections from complete stage receipts. It builds the verified desktop ZIP from local templates
+and the official measurement before opening the GitHub checkout. A network failure leaves
+the finished ZIP in place. The publisher verifies anonymous document downloads on retry as
+well as on first publication. The official evaluation waits for the cutoff.
 
 The installed cutoff service and timer matched the tracked definitions on December 9.
 The user's systemd environment reached the public repository with `git push --dry-run`
