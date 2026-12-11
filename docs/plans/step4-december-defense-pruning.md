@@ -635,6 +635,21 @@ C401 starts at the accepted C400 checkpoint with 15 cuts of 12,672 at
 uses the recorded initial holdout. C401 applied its first 12,672-weight
 positive signed cut at 1,084,250 with spend 0.00485265. The new cycle
 will measure whether the C400 rate repeats at the new parent.
+C401 completed all 15 registered cuts and returns. Its log records
+190,080 removals and 57,030 returns, for a provisional net of 133,050.
+The opening-to-final cut interval was 989.2 seconds, compared with
+993.5 seconds in C400. Its latest intermediate holdout at that point
+was 83.60% top-1 and CE 0.626871. The final paired holdouts and the
+physical verification determine acceptance.
+
+C400 used 190 occupied seconds before the moving arm, 1,852 seconds
+from moving-arm launch to control launch and 1,805 seconds from control
+launch through acceptance. The control and final verification took 47%
+of the cycle. The two arms spent 322 seconds on their six deterministic
+holdouts. During a 40-second C401 sample, seven readings on the RTX
+5070 Ti showed 96–99% SM utilization and one showed 13%. These timings
+prioritize shortening the paired path while retaining its decision
+evidence. The sample gives no evidence of a sustained loader stall.
 
 C399 and C400 each wrote about 140 MiB of binary calibration caches.
 With 23.2 GiB free on D: and about 14.5 GiB needed for a fresh moving
