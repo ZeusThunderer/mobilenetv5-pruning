@@ -205,7 +205,8 @@ def registered_plan(root, work, state, settings, compute):
     if version != 1:
         base["work"] = PROGRESSIVE_WORK[version]
         if candidate_first:
-            for key, value in (("stop_infeasible", True), ("checkpoint_every", CHECKPOINT_EVERY)):
+            for key, value in (("stop_infeasible", True), ("checkpoint_every", CHECKPOINT_EVERY),
+                               ("decision_holdout_only", True)):
                 if existing is None or existing.get(key) == value:
                     base[key] = value
     if existing is not None:
@@ -214,6 +215,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("candidate_first", False) is not candidate_first or plan.get("work") != base.get("work")
                 or plan.get("stop_infeasible", False) is not base.get("stop_infeasible", False)
                 or plan.get("checkpoint_every") != base.get("checkpoint_every")
+                or plan.get("decision_holdout_only", False) is not base.get("decision_holdout_only", False)
                 or plan.get("headroom_sha256") != base.get("headroom_sha256")):
             raise ValueError("The registered progressive stage changed on resume")
     else:
@@ -247,6 +249,8 @@ def training_options(stage, plan, *, cut):
                "linear_tail_lr": (stage.fixed, stage.floor_lr),
                "train_img_size": 224, "model_drop_rate": .2, "label_smoothing": 0.,
                "recovery_weight_average_every": RECOVERY_INTERVAL, "deterministic_recovery_holdout": True}
+    if plan.get("decision_holdout_only"):
+        options["deterministic_recovery_holdout_start"] = stage.window[0]
     if cut is not None:
         options.update(gate=progressive_gate(stage, plan), adaptive_cut_target=stage.target,
                        moving_cadence=stage.cuts, moving_defrost_ratio=RETURN_RATIO,
@@ -318,9 +322,13 @@ def arm_name(root, plan, label, *, moving):
                       and cadence == LEGACY_CHECKPOINT_EVERY) else current
 
 
+def archival_control(plan, stage, name, *, moving):
+    return (not moving and plan.get("work") == "progressive_v2"
+            and name == f"fast_c{plan['cycle']:03d}_progressive_control_{stage.control_key}")
+
+
 def checkpoint_interval(plan, stage, name, *, moving):
-    if (not moving and plan.get("work") == "progressive_v2"
-            and name == f"fast_c{plan['cycle']:03d}_progressive_control_{stage.control_key}"):
+    if archival_control(plan, stage, name, moving=moving):
         # The archival reference used the same trajectory and saved more often.
         return LEGACY_CHECKPOINT_EVERY
     return plan.get("checkpoint_every", LEGACY_CHECKPOINT_EVERY)
@@ -368,6 +376,8 @@ def measure_arm(root, work, plan, stage, compute, label, *, cut=None):
     remaining = timed_phase(work, compute, label, allowance)
     options = {**training_options(stage, plan, cut=cut), "timeout": remaining,
                "checkpoint_every": checkpoint_interval(plan, stage, name, moving=cut is not None)}
+    if archival_control(plan, stage, name, moving=cut is not None):
+        options.pop("deterministic_recovery_holdout_start", None)
     try:
         tip = activity(work, plan, label, train, name, root, Path(plan["source"]), None, stage.start, stage.end - stage.start,
                        moving_budget=SIGNED_BUDGET if cut else None, lr=stage.lr, training_options=options,
@@ -449,6 +459,7 @@ def verify_arm(root, plan, stage, receipt, *, moving):
     tip = complete_checkpoint(run, stage.end if early is None else early).resolve()
     if str(tip) != receipt["checkpoint"] or tip.parents[2] != root:
         raise ValueError("The progressive arm differs from its saved checkpoint")
+    decision_only = plan.get("decision_holdout_only") and not archival_control(plan, stage, run.name, moving=moving)
     validate_training_inputs(run, {
         "init.ckpt": plan["source"], "init.damage": None, "init.selection": None,
         "prune.enabled": moving, "defrost.enabled": moving, "data.eval_splits": ["holdout"],
@@ -458,6 +469,7 @@ def verify_arm(root, plan, stage, receipt, *, moving):
         "train.steps": stage.end - stage.start,
         "train.moving_recovery_average_start": stage.average_from if moving else None,
         "train.fixed_recovery_average_start": None if moving else stage.average_from,
+        "train.deterministic_recovery_holdout_start": stage.window[0] if decision_only else None,
         **({"train.ckpt_every": checkpoint_interval(plan, stage, run.name, moving=moving)} if "checkpoint_every" in plan else {}),
     })
     metrics = holdout(run)

@@ -523,6 +523,9 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
     deterministic = getattr(c.train, "deterministic_recovery_holdout", False)
     if type(deterministic) is not bool:
         raise ValueError("deterministic_recovery_holdout must be a boolean")
+    witness_start = getattr(c.train, "deterministic_recovery_holdout_start", None)
+    if witness_start is not None and not deterministic:
+        raise ValueError("A deterministic recovery start requires deterministic holdout evaluation")
     deterministic_start = None
     if deterministic:
         anchors = [step for key in ("fixed_recovery_average_start", "moving_recovery_average_start")
@@ -533,6 +536,11 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
                 or (anchors[0] - phase) % every):
             raise ValueError("Deterministic recovery holdout requires an explicit averaging anchor on the holdout cadence")
         deterministic_start = anchors[0] + every
+        if witness_start is not None:
+            if (type(witness_start) is not int or witness_start < deterministic_start
+                    or (witness_start - phase) % every):
+                raise ValueError("Deterministic recovery must start on a holdout after weight averaging begins")
+            deterministic_start = witness_start
     hooks = []
     first_bounded_prune = None
     prune = defrost = None

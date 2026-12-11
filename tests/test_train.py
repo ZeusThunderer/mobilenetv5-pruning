@@ -1197,13 +1197,15 @@ def test_periodic_compiled_eval_prepares_headroom_once_without_initial_holdout(p
 
 
 @pytest.mark.parametrize("anchor_key", ["fixed_recovery_average_start", "moving_recovery_average_start"])
-def test_deterministic_recovery_holdout_starts_after_average_anchor(packed, tmp_path, monkeypatch, anchor_key):
+@pytest.mark.parametrize("witness_start", [None, 2000])
+def test_deterministic_recovery_holdout_starts_after_average_anchor(packed, tmp_path, monkeypatch, anchor_key, witness_start):
     from sparsify.train import hooks
 
     state, *_, logger = _make(packed, tmp_path)
     state.cfg.train.eval_every = 250
     state.cfg.train.recovery_weight_average_every = 250
     state.cfg.train.deterministic_recovery_holdout = True
+    state.cfg.train.deterministic_recovery_holdout_start = witness_start
     setattr(state.cfg.train, anchor_key, 1500)
     state.fwd = object()
     calls = []
@@ -1223,14 +1225,16 @@ def test_deterministic_recovery_holdout_starts_after_average_anchor(packed, tmp_
     evaluation = next(h for h in hooks.standard_hooks(state, logger, tmp_path, {"holdout": list, "train10pc": list})
                       if h.name == "eval")
     try:
-        for state.step in (1500, 1750):
+        steps = (1500, 1750, 2000, 2250, 2500)
+        for state.step in steps:
             evaluation.fn(state)
     finally:
         logger.close()
-    assert calls == ["compiled", "compiled", "eager", "compiled"]
+    first_eager = witness_start or 1750
+    assert calls == [mode for step in steps for mode in ("compiled" if step < first_eager else "eager", "compiled")]
     rows = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
     assert [(row["step"], row["kind"], row["evaluator"]) for row in rows if "evaluator" in row] == [
-        (1750, "holdout", "deterministic_eager")
+        (step, "holdout", "deterministic_eager") for step in steps if step >= first_eager
     ]
 
 

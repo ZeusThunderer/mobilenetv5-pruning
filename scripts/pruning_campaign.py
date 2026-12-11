@@ -534,6 +534,7 @@ def ensure_training(
     fixed_recovery_average_start: int | None = None,
     moving_recovery_average_offset: int | None = None,
     deterministic_recovery_holdout: bool = False,
+    deterministic_recovery_holdout_start: int | None = None,
     averaged_recovery_lr: float | None = None,
     averaged_recovery_margin_weight: float | None = None,
     averaged_recovery_rank_temperature: float | None = None,
@@ -1059,6 +1060,15 @@ def ensure_training(
                     or type(carry_multiplier) not in (int, float) or not 1.5 < carry_multiplier <= 2.):
                 raise ValueError("Additional carry requires adaptive row limits and a bounded signed budget")
             options["prune.bounded_budget_carry_multiplier"] = carry_multiplier
+    if deterministic_recovery_holdout_start is not None:
+        average_start = options.get("train.fixed_recovery_average_start", options.get("train.moving_recovery_average_start"))
+        if not deterministic_recovery_holdout or average_start is None:
+            raise ValueError("An explicit deterministic recovery start requires holdout and weight averaging")
+        if (type(deterministic_recovery_holdout_start) is not int
+                or not average_start + recovery_weight_average_every <= deterministic_recovery_holdout_start <= end
+                or (deterministic_recovery_holdout_start - (end - steps)) % recovery_weight_average_every):
+            raise ValueError("Deterministic recovery must start on a scheduled holdout after weight averaging begins")
+        options["train.deterministic_recovery_holdout_start"] = deterministic_recovery_holdout_start
     if attenuation:
         if selection is None or steps != 2000:
             raise ValueError(
@@ -1094,6 +1104,7 @@ def ensure_training(
                 "train.fixed_recovery_average_start": None,
                 "train.moving_recovery_average_start": None,
                 "train.deterministic_recovery_holdout": False,
+                "train.deterministic_recovery_holdout_start": None,
                 "train.averaged_recovery_margin_weight": None,
                 "train.averaged_recovery_rank_temperature": None,
                 "train.averaged_recovery_rank_from_start": None,

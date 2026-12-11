@@ -502,7 +502,9 @@ def main() -> None:
             raise ValueError("Fixed recovery averaging anchor changed on resume")
         if previous_train.get("moving_recovery_average_start") != getattr(cfg.train, "moving_recovery_average_start", None):
             raise ValueError("Moving recovery averaging anchor changed on resume")
-        if previous_train.get("deterministic_recovery_holdout", False) != deterministic_holdout:
+        if (previous_train.get("deterministic_recovery_holdout", False) != deterministic_holdout
+                or previous_train.get("deterministic_recovery_holdout_start")
+                != getattr(cfg.train, "deterministic_recovery_holdout_start", None)):
             raise ValueError("Deterministic recovery holdout changed on resume")
         if previous_train.get("averaged_recovery_margin_weight") != getattr(cfg.train, "averaged_recovery_margin_weight", None):
             raise ValueError("Averaged recovery margin weight changed on resume")

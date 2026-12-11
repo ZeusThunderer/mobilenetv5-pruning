@@ -323,6 +323,16 @@ C396 registered a fresh matched pair from C395 with 15 cuts at
 cadence are enabled in its frozen plan. The first signed cut applied
 the full 12,672 weights at step 1,066,500 on the RTX 5070 Ti.
 
+The C395 sequence spent 1,226 of its 5,906 occupied seconds evaluating
+the holdout. In the archived matched arms, a warm deterministic holdout
+took about 51.4 seconds and the ordinary compiled holdout took about
+12.8 seconds. Start deterministic evaluation at the first qualifying
+observation in newly registered pairs. Keep the preceding observation
+on the compiled path with the same safety thresholds and retain all
+three deterministic absolute and paired witnesses. The measured timings
+imply a saving of about 77 seconds per fresh passing pair. C396's frozen
+schedule and the three-check fixed-mask tails keep their original cadence.
+
 After a qualifying headroom probe, register a fresh pair from its
 verified checkpoint while retaining the accepted C394 model and both
 earlier registrations. Use the same signed criterion and quality gates
