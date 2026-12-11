@@ -274,6 +274,7 @@ def test_wider_stage_registers_the_proven_shorter_reserve(progressive, tmp_path,
     monkeypatch.setattr(progressive.shutil, "disk_usage", lambda _: SimpleNamespace(free=24 * 2**30))
     plan, stage = progressive.registered_plan(tmp_path, tmp_path, state, settings, compute)
     assert (stage.cuts, plan["incumbent_cuts"], stage.target) == (30, 15, 14256)
+    assert plan["shared_reserve_calibration"] is True
     for control_passed in (False, True):
         reserve = progressive.reserve_stage(stage, plan, control_passed)
         assert (reserve.start, reserve.cuts, reserve.end - reserve.start, reserve.nominal_net) == (stage.start, 15, 3250, 149685)
@@ -293,7 +294,7 @@ def test_wider_stage_registers_the_proven_shorter_reserve(progressive, tmp_path,
     progressive.record(path, {**plan, "incumbent_cuts": 12})
     with pytest.raises(ValueError, match="changed on resume"):
         progressive.registered_plan(tmp_path, tmp_path, state, settings, compute)
-    legacy = {key: value for key, value in plan.items() if key != "incumbent_cuts"}
+    legacy = {key: value for key, value in plan.items() if key not in {"incumbent_cuts", "shared_reserve_calibration"}}
     progressive.record(path, legacy)
     assert progressive.registered_plan(tmp_path, tmp_path, state, settings, compute) == (legacy, stage)
     legacy_reserve = progressive.reserve_stage(stage, legacy, control_passed=False)
@@ -312,6 +313,42 @@ def test_wider_stage_registers_the_proven_shorter_reserve(progressive, tmp_path,
         assert saved_stage == reserve
     monkeypatch.setattr(progressive.shutil, "disk_usage", lambda _: SimpleNamespace(free=24 * 2**30))
     assert progressive.registered_plan(tmp_path, low_space, state, settings, compute) == deferred_space
+
+
+def test_same_dose_reserve_uses_the_frozen_calibration_pack(progressive, tmp_path, monkeypatch):
+    bounded = importlib.import_module("pruning_bounded")
+    stage = progressive.Stage(start=1073000, cuts=30, target=14256)
+    source = str(tmp_path / "accepted")
+    plan = {"work": "progressive_v2", "cycle": 398, "parent": source, "source": source, "stage": asdict(stage),
+            "candidate_first": True, "incumbent_cuts": 15, "shared_reserve_calibration": True}
+    reserve = progressive.reserve_stage(stage, plan, control_passed=False)
+    monkeypatch.setattr(progressive, "timed_phase", lambda *a: lambda: 90)
+    monkeypatch.setattr(progressive, "check_resources", lambda *a, **k: None)
+    launches = []
+
+    def run_script(script, flag, parent, output_flag, path, *args, **kwargs):
+        assert (script, flag, parent, output_flag) == ("scripts/pruning_reconstruction.py", "--checkpoint", source, "--output")
+        launches.append(path)
+        path.touch()
+        progressive.record(path.with_suffix(".json"), {
+            "source": source, "target": stage.target, "budget": progressive.SIGNED_BUDGET, "risk_cap": progressive.RISK_CAP,
+            "block": True, "curvature": True, "model_drop_rate": .2, "label_smoothing": 0., "train_img_size": 224,
+            "row_cut_fraction": .005, "first_row_cut_fraction_max": .02, "emphasize_signed_strength": True,
+            "minimize_signed_spend": True, "signed_spend_margin": progressive.SIGNED_MARGIN, "activation_residual": True,
+            "layer_costs": {}, "training_images": 8000, "training_screen": {"images": 1024},
+            "pruning_config": str(Path("configs/prune_moving.yaml").resolve()), "sha256": "frozen",
+            "initial_cut": {"pos_n": stage.target, "pos_sum": .004},
+        })
+
+    monkeypatch.setattr(bounded, "run_script", run_script)
+    first = progressive.calibration(tmp_path, tmp_path, plan, stage, None, "calibration_0")
+    for _ in range(2):
+        assert progressive.calibration(tmp_path, tmp_path, plan, reserve, None, "calibration_1") == first
+    assert launches == [tmp_path / "calibration_0/calibration.pt"]
+    assert not (tmp_path / "calibration_1").exists()
+    incompatible = progressive.Stage(start=reserve.start, cuts=15, target=12672)
+    with pytest.raises(ValueError, match="registered reserve at the same dose"):
+        progressive.calibration(tmp_path, tmp_path, plan, incompatible, None, "calibration_1")
 
 
 def test_short_stages_keep_the_recent_witnessed_reserve(progressive, tmp_path):

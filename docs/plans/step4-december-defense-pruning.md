@@ -453,6 +453,13 @@ save 4,000 fallback updates across the two arms. If the wide control is
 already complete, the short reserve requires its own reference because
 the decay and averaging boundaries differ.
 
+The shorter reserve and wider opening share their first calibration pack
+when the parent and signed dose match. The pack measures one cut. The
+number of later moving cuts does not enter its reconstruction or its
+independent training screen. The reserve still validates the pack and
+starts its own fine-tuning trajectory from the accepted checkpoint.
+Frozen plans with separate packs keep their original inputs.
+
 Routine 15-cut cycles also look for a smaller dose that passed on the
 same accepted lineage and learning-rate schedule. The controller checks
 the prior acceptance receipt and cutoff witness before recording its

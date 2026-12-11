@@ -308,6 +308,8 @@ def registered_plan(root, work, state, settings, compute):
         base["incumbent_target"] = incumbent_target
     if incumbent_cuts is not None:
         base["incumbent_cuts"] = incumbent_cuts
+        if existing is None or existing.get("shared_reserve_calibration") is True:
+            base["shared_reserve_calibration"] = True
     if incumbent_from_cycle is not None:
         base["incumbent_from_cycle"] = incumbent_from_cycle
     if width_deferred:
@@ -328,6 +330,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("decision_holdout_only", False) is not base.get("decision_holdout_only", False)
                 or plan.get("incumbent_target") != base.get("incumbent_target")
                 or plan.get("incumbent_cuts") != base.get("incumbent_cuts")
+                or plan.get("shared_reserve_calibration") is not base.get("shared_reserve_calibration")
                 or plan.get("incumbent_from_cycle") != base.get("incumbent_from_cycle")
                 or plan.get("width_deferred") is not base.get("width_deferred")
                 or plan.get("headroom_sha256") != base.get("headroom_sha256")):
@@ -401,7 +404,13 @@ def calibration(root, work, plan, stage, compute, label):
     dose = {"target": stage.target, "budget": SIGNED_BUDGET, "risk_cap": RISK_CAP}
     remaining = timed_phase(work, compute, label, CALIBRATION_SECONDS)
     name = arm_name(root, plan, label.replace("calibration_", "candidate_", 1), moving=True)
-    pack = activity(work, plan, label, prepare_pack, root, work / label, plan["source"], dose, compute, remaining,
+    directory = work / label
+    if label == "calibration_1" and plan.get("shared_reserve_calibration"):
+        if stage.cuts != plan.get("incumbent_cuts") or stage.target != plan["stage"]["target"]:
+            raise ValueError("Shared calibration requires the registered reserve at the same dose")
+        # Reconstruction depends on the parent and signed dose, with no input for cut count.
+        directory = work / "calibration_0"
+    pack = activity(work, plan, label, prepare_pack, root, directory, plan["source"], dose, compute, remaining,
                     block=True, curvature=True, model_drop_rate=.2, train_img_size=224, label_smoothing=0.,
                     pruning_config=Path("configs/prune_moving.yaml"), row_cut_fraction=.005,
                     first_row_cut_fraction_max=.02, emphasize_signed_strength=True, minimize_signed_spend=True,
