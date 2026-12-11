@@ -579,6 +579,13 @@ the primary remains eligible after an unsuccessful reserve. Acceptance
 requires three new absolute and matched holdout measurements. GPU
 quality and throughput on the primary recovery route remain unmeasured.
 
+Each new primary continuation starts from an already recorded finite
+deterministic holdout. It uses that measurement at the source, then
+evaluates the three new averaged checkpoints at +250, +500 and +750.
+The earlier C399 reserve continuation spent 63.2 seconds on its separate
+initial evaluation. The new primary plan records the start-evaluation
+setting so a resume can replay its original schedule.
+
 The C398 preview uses the accepted 116,234,640 live weights and 83.60%
 holdout top-1. The report and slides mark the run as ongoing. The Windows
 Desktop draft contains the eight-page report, ten slides in PDF and

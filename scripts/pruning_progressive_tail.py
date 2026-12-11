@@ -36,6 +36,7 @@ from pruning_progressive_headroom import MIN_TOP1, verify_headroom_probe
 from pruning_sustained import committed_before
 from pruning_week import WEEK_SECONDS
 
+from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
 from sparsify.train.recovery import (
     RECOVERY_INTERVAL,
     RecoveryGate,
@@ -116,6 +117,14 @@ def tail_run(plan, role):
     return f"fast_c{plan['cycle']:03d}_progressive_{label}"
 
 
+def verify_start_holdout(plan, parent):
+    step = plan["start"]
+    row = holdout(parent.parents[1]).get(step, {})
+    if (parent.name != f"step_{step:08d}" or row.get("evaluator") != DETERMINISTIC_HOLDOUT
+            or not 0 <= row.get("top1", math.nan) <= 1 or not 0 < row.get("loss", math.nan) < math.inf):
+        raise ValueError("Skipping the initial evaluation requires a finite deterministic holdout at the source checkpoint")
+
+
 def arm(root, work, plan, compute, role):
     start, end = plan["start"], plan["end"]
     parent = Path(plan["sources"][role])
@@ -133,6 +142,9 @@ def arm(root, work, plan, compute, role):
     if paired_ce:
         prefix = plan["prefix"][role]
         options.update(recovery_prefix=prefix, gate=RecoveryGate(end - prefix["start"], plan["max_loss"], plan["min_top1"]))
+    if plan.get("skip_start_eval") is True:
+        verify_start_holdout(plan, parent)
+        options["eval_at_start"] = False
 
     def before_launch():
         free = MIN_FREE_FIXED - checkpoint_credit(root / run, FIXED_CHECKPOINT_BYTES) if reserve or automatic else MIN_FREE
@@ -168,6 +180,9 @@ def verify_tail(tip, plan, role):
                        "train.recovery": {"min_steps": end - prefix["start"], "max_loss": plan["max_loss"], "min_top1": plan["min_top1"]}})
         source = read(parent.parents[1] / "config.json")
         inputs.update({key: source[key] for key in ("seed", "data", "aug", "model")})
+    if plan.get("skip_start_eval") is True:
+        verify_start_holdout(plan, parent)
+        inputs["train.eval_at_start"] = False
     validate_training_inputs(run, inputs)
     if (complete_checkpoint(run, end).resolve() != tip or not same_checkpoint_masks(parent, tip)
             or not observed_full_recovery(run, start, stages, deterministic_holdout=True)):

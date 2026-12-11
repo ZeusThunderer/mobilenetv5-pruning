@@ -120,13 +120,16 @@ def freeze(root, work, state, original, stage, result, *, attempt=1):
             "cycle": original["cycle"], "deadline": original["deadline"], "total": original["total"],
             "max_loss": original["max_loss"], "min_top1": original["min_top1"], "net": net, "lr": stage.lr,
             "start": step, "end": step + STEPS, "sources": {"candidate": str(source), "control": str(control)}}
+    frozen = work / "plan.json"
+    registered = read(frozen) if frozen.is_file() else None
     if attempt == 0:
         plan.update(attempt=0, lr=stage.floor_lr, primary_sha256=recipe_digest(result))
+        if registered is None or registered.get("skip_start_eval") is True:
+            plan["skip_start_eval"] = True
     else:
         plan["reserve_sha256"] = recipe_digest(result)
-    frozen = work / "plan.json"
-    if frozen.is_file():
-        if read(frozen) != plan:
+    if registered is not None:
+        if registered != plan:
             raise ValueError("The registered near-miss recovery changed on resume")
     else:
         work.mkdir(exist_ok=True)

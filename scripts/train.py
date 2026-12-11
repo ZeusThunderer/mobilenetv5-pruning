@@ -35,6 +35,7 @@ from sparsify.pruning.reconstruction import INITIAL_LAYOUT_SAMPLES
 from sparsify.pruning.saved_mask_repair import apply_saved_repair, digest_file
 from sparsify.train import checkpoint
 from sparsify.train.config import load, to_dict
+from sparsify.train.evaluate import autotune_headroom
 from sparsify.train.event_probe import event_probe_hooks
 from sparsify.train.hooks import (
     PANEL_CONSENSUS_STOP,
@@ -750,8 +751,12 @@ def main() -> None:
         action is None for action in (recovery, schedule, exchange, attenuation, repair_path)
     ) and not getattr(cfg.prune, "compensated_attenuation", False)
     try:
-        if cfg.train.eval_at_start and evals and not a.resume:
-            next(h for h in hooks if h.name == "eval").fn(state, track=False)
+        if evals and not a.resume:
+            if cfg.train.eval_at_start:
+                next(h for h in hooks if h.name == "eval").fn(state, track=False)
+            elif getattr(cfg.train, "deterministic_recovery_holdout", False) and getattr(cfg.model, "compile", False):
+                # The initial evaluation normally reserves this allocator headroom before the first compiled update.
+                autotune_headroom(3.0, str(state.device))
         resolution_options = {"full_resolution_loader": full_resolution_loader} if staged_resolution else {}
         train(state, loader, sampler, max_steps, hooks, logger, cfg.train.log_every,
               before_step=before_step, after_backward=after_backward, **resolution_options)

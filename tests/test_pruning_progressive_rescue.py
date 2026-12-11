@@ -136,6 +136,7 @@ def test_near_miss_uses_the_control_only_after_absolute_pass_and_replays_its_rec
         return
 
     plan, decision = accepted
+    assert plan.get("skip_start_eval", False) is (attempt == 0)
     if attempt == 1:
         primary = {"passed": False, "reason": "primary cut missed quality"}
         progressive.record(work / "progressive_candidate_0.json", primary)
@@ -189,6 +190,52 @@ def test_primary_tail_gets_one_opportunity_without_interrupting_a_registered_res
     with pytest.raises(progressive.QualityStop, match="headroom recovery exhausted"):
         progressive.run_cycle(tmp_path, work.parent, state, settings, None)
     assert events == (["reserve", "primary tail"] if reserve_started else ["primary tail", "reserve"])
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_primary_tail_cli_uses_its_verified_start_and_keeps_three_new_measurements(modules, tmp_path, monkeypatch, skip):
+    progressive, _, tail = modules
+    campaign = importlib.import_module("pruning_campaign")
+    trainer = importlib.import_module("train")
+    project = Path(__file__).resolve().parents[1]
+    start = 1079000
+    source = checkpoint(tmp_path / "source", start, progressive.record)
+    plan = {"variant": tail.NEAR_MISS_TAIL_VARIANT, "attempt": 0, "work": "progressive_v3", "cycle": 399,
+            "parent": str(source), "sources": {"candidate": str(source)}, "start": start, "end": start + 750,
+            "lr": 1.9e-6, "max_loss": .69, "min_top1": .835}
+    work = tmp_path / "work/near_miss_primary"
+    work.mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "runs").mkdir()
+    monkeypatch.setattr(campaign, "RUNS", tmp_path / "runs")
+    monkeypatch.setattr(tail, "check_resources", lambda *a, **k: None)
+    monkeypatch.setattr(tail, "timed_phase", lambda *a: lambda: 60)
+    monkeypatch.setattr(trainer, "configure_cuda_training", lambda: None)
+    if skip:
+        plan["skip_start_eval"] = True
+        metrics = source.parents[1] / "metrics.jsonl"
+        row = {"step": start, "kind": "holdout", "top1": .8346, "loss": .6285}
+        metrics.write_text(json.dumps(row) + "\n")
+        with pytest.raises(ValueError, match="finite deterministic holdout"):
+            tail.arm(tmp_path, work, plan, None, "candidate")
+        metrics.write_text(json.dumps({**row, "evaluator": "deterministic_eager"}) + "\n")
+
+    def check_model(cfg, *args, **kwargs):
+        assert cfg.train.eval_at_start is (not skip)
+        assert cfg.train.steps == 750 and cfg.train.eval_every == 250
+        assert cfg.train.fixed_recovery_average_start == start and cfg.train.deterministic_recovery_holdout
+        assert cfg.optim.lr == 1.9e-6 and cfg.train.min_holdout_top1 == .82 and cfg.train.max_holdout_loss == .72
+        raise InterruptedError("verified fixed-mask primary continuation")
+
+    def launch(script, flag, config, *args, **kwargs):
+        assert (script, flag) == ("scripts/train.py", "--config")
+        monkeypatch.setattr(sys, "argv", ["train", flag, str(project / config), *map(str, args)])
+        trainer.main()
+
+    monkeypatch.setattr(trainer, "build_state", check_model)
+    monkeypatch.setattr(campaign, "run_script", launch)
+    with pytest.raises(InterruptedError, match="verified fixed-mask primary continuation"):
+        tail.arm(tmp_path, work, plan, None, "candidate")
 
 
 @pytest.mark.parametrize("index", [0, 1, 2])
