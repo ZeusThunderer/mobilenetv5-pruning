@@ -700,6 +700,23 @@ control started at 01:45:55 Moscow from the accepted C401 checkpoint.
 It reused that checkpoint's deterministic holdout, matched the moving
 arm's seed, data, augmentation, model and optimizer settings, and
 reported optimizer updates through step 1,087,600.
+C402 accepted at 02:16:12 Moscow on December 12. It retained 133,050
+physical removals at 2.55586× and 83.52% top-1, with CE 0.625940. The
+largest paired CE increase was 0.0020004 and the greatest top-1 drop
+was 0.34 percentage points. The cycle delivered 125,289 accepted
+removals per calendar hour across 3,823.00 seconds. The last three
+cycles averaged 124,877 per hour. The last four averaged 70,515 per
+hour. Reaching 3× by cutoff requires about 105,974 per hour from here.
+The final control save reused 564.5 MiB of unchanged mask state and
+took 38.7 seconds. The controller reloaded after both trainers exited,
+so it repeated the physical scan in 26.0 seconds before publication.
+C403 starts with the same 15 cuts of 12,672 at LR 3.75e-6 from C402.
+Its frozen plan binds the 6,336-weight reserve at 7.5e-6 to the C399
+recovery and shares training panels during calibration. The C402
+minimum top-1 was below the growth margin, so the primary dose held.
+Both C403 calibration checksums matched their manifests. C403 applied
+its first 12,672-weight signed cut at 1,090,750 with spend 0.00473905
+and logged training at 1,090,800 on the updated controller.
 
 C400 used 190 occupied seconds before the moving arm, 1,852 seconds
 from moving-arm launch to control launch and 1,805 seconds from control
