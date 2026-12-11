@@ -594,6 +594,25 @@ at its first exact observation. The early stop would have saved 500
 updates and two eager holdouts, about five minutes at the measured pace.
 The in-flight C399 reserve continuation follows its recorded plan.
 
+C399 spent 75.4 calendar minutes in the rejected v2 sequence, then
+22.4 minutes on the headroom probe and handoff. Its two v3 moving
+attempts occupied another 58.6 minutes before the 11.3-minute
+fixed-mask recovery and matched reference. Across both registrations,
+four opening calibrations accounted for about 10 minutes and the
+recorded checkpoint writes for about 12 minutes. At the current 3×
+pace requirement, 66,525 removals allow about 38 minutes per accepted
+cycle, and 133,050 allow about 75 minutes.
+
+If the repaired C399 reserve qualifies, the next pair can revisit
+the C398 dose of 12,672 weights per cut at an initial LR of 3.75e-6.
+The recorded full-dose C399 miss was four images below the first exact
+threshold, within the registered near-miss band. The retry requires
+the previous larger dose's committed acceptance and the new
+smaller-dose recovery receipt. The reserve uses the accepted 6,336
+weights and 7.5e-6 trajectory. Both comparisons require their own
+same-source no-cut match and all three existing holdout checks. The
+larger dose at the lower rate remains unmeasured on the GPU.
+
 The C398 preview uses the accepted 116,234,640 live weights and 83.60%
 holdout top-1. The report and slides mark the run as ongoing. The Windows
 Desktop draft contains the eight-page report, ten slides in PDF and

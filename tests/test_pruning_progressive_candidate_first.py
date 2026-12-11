@@ -1,6 +1,7 @@
 """Exercise candidate-first scheduling, v2 evidence, and disk requirements."""
 
 import importlib
+import json
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -56,6 +57,59 @@ def test_failed_pair_with_weak_control_retries_smaller_without_switching_lr(prog
     with pytest.raises(progressive.QualityStop, match="v2 exhausted"):
         progressive.run_cycle(tmp_path, tmp_path, {}, {"progressive_pruning": {"version": 2}}, None)
     assert attempts == [(0, stage, False), (1, progressive.Stage(start=stage.start, cuts=15, target=12672), False)]
+
+
+def test_warm_reserve_acceptance_can_retry_the_proven_dose_at_a_lower_rate(progressive, tmp_path):
+    deadline = time.time() + 6000
+    previous = progressive.Stage(start=1073000, cuts=15, target=12672)
+    parent = str(tmp_path / "accepted_c398")
+    a = {"cycle": 398, "checkpoint": parent, "step": previous.end, "accepted_at": time.time() - 1500,
+         "deadline_policy": {"progressive": {"stage": asdict(previous)}}}
+    earlier = tmp_path / "cycle_398"
+    earlier.mkdir()
+    progressive.record(earlier / "accepted.json", a)
+    progressive.record(earlier / progressive.COMMIT, {"at": a["accepted_at"] + 1, "receipt_sha256": progressive.recipe_digest(a)})
+    request = {"version": 3, "candidate_first": True, "initial_cycle": 398, "initial_checkpoint": parent}
+    settings = {"mode": "moving", "prunable_weights": 295889472, "max_loss": .69, "min_top1": .835,
+                "progressive_pruning": request}
+    primary = progressive.Stage(start=1077500, cuts=15, target=12672)
+    origin = {"work": "progressive_v3", "cycle": 399, "headroom_sha256": "warm", "parent": parent,
+              "source": str(tmp_path / "warm"), "registration_sha256": progressive.recipe_digest(request),
+              "candidate_first": True, "deadline": deadline, "stage": asdict(primary), "min_top1": .835, "max_loss": .69}
+    work = tmp_path / "cycle_399/progressive_v3"
+    recovery = {"start": primary.window[0], "end": primary.window[0] + 750}
+    (work / "near_miss").mkdir(parents=True)
+    progressive.record(work / "progressive_plan.json", origin)
+    progressive.record(work / "near_miss/plan.json", recovery)
+    run = progressive.arm_name(tmp_path, origin, "candidate_0", moving=True)
+    candidate = {"run": run, "passed": False, "infeasible_at": primary.window[0],
+                 "plan_sha256": progressive.recipe_digest(origin), "stage": asdict(primary)}
+    progressive.record(work / "progressive_candidate_0.json", candidate)
+    progressive.record(work / "progressive_attempt_0.json", {"plan_sha256": progressive.recipe_digest(origin),
+                       "stage": asdict(primary), "passed": False, "candidate": candidate, "control": progressive.SKIPPED_CONTROL})
+    (tmp_path / run).mkdir()
+    (tmp_path / run / "metrics.jsonl").write_text(json.dumps({"step": primary.window[0], "kind": "holdout",
+                                                             "top1": .8346, "loss": .6285, "evaluator": "deterministic_eager"}) + "\n")
+    accepted_reserve = progressive.reserve_stage(primary, origin, False)
+    state = {"cycle": 399, "checkpoint": str(tmp_path / "accepted_c399"), "previous_checkpoint": parent,
+             "reason": "progressive_fixed_mask_tail", "step": recovery["end"], "accepted_at": time.time() - 10,
+             "deadline_policy": {"progressive": {"stage": asdict(accepted_reserve), "attempt": 1, "work": "progressive_v3",
+              "rescue_sha256": progressive.recipe_digest(recovery), "registration_sha256": progressive.recipe_digest(request),
+              "dose_ceiling": 14256}}}
+    after = tmp_path / "cycle_400/progressive_v3"
+    after.mkdir(parents=True)
+    compute = SimpleNamespace(deadline=deadline, remaining_seconds=6000, checkpoint=lambda: 6000)
+    assert progressive.lower_rate_dose_retrial(tmp_path, {**state, "reason": "progressive_paired_holdout"}, deadline) is None
+    plan, stage = progressive.registered_plan(tmp_path, after, state, settings, compute)
+    assert (stage.start, stage.cuts, stage.target, stage.lr, stage.floor_lr) == (state["step"], 15, 12672, 3.75e-6, 1.9e-6)
+    retry = progressive.reserve_stage(stage, plan, False)
+    assert retry == progressive.Stage(start=state["step"], cuts=15, target=6336)
+    assert retry.control_key != stage.control_key and plan["joint_reserve_calibration"] is True
+    assert plan["source"] == state["checkpoint"] and progressive.registered_plan(tmp_path, after, state, settings, compute) == (plan, stage)
+    tampered = {**plan, "incumbent_lr": 6e-6}
+    progressive.record(after / "progressive_plan.json", tampered)
+    with pytest.raises(ValueError, match="learning rate"):
+        progressive.verify_pending(after.parent, state, {"deadline_policy": {"progressive": {"work": "progressive_v3"}}}, None)
 
 
 @pytest.mark.parametrize(("widened", "paired_miss"), [(False, False), (True, False), (True, True)])
