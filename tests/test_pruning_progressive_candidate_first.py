@@ -284,6 +284,7 @@ def test_wider_stage_registers_the_proven_shorter_reserve(progressive, tmp_path,
     plan, stage = progressive.registered_plan(tmp_path, tmp_path, state, settings, compute)
     assert (stage.cuts, plan["incumbent_cuts"], stage.target) == (30, 15, 14256)
     assert plan["shared_reserve_calibration"] is True
+    assert plan["wide_dose_growth"] is True
     for control_passed in (False, True):
         reserve = progressive.reserve_stage(stage, plan, control_passed)
         assert (reserve.start, reserve.cuts, reserve.end - reserve.start, reserve.nominal_net) == (stage.start, 15, 3250, 149685)
@@ -303,7 +304,8 @@ def test_wider_stage_registers_the_proven_shorter_reserve(progressive, tmp_path,
     progressive.record(path, {**plan, "incumbent_cuts": 12})
     with pytest.raises(ValueError, match="changed on resume"):
         progressive.registered_plan(tmp_path, tmp_path, state, settings, compute)
-    legacy = {key: value for key, value in plan.items() if key not in {"incumbent_cuts", "shared_reserve_calibration"}}
+    legacy = {key: value for key, value in plan.items()
+              if key not in {"incumbent_cuts", "shared_reserve_calibration", "wide_dose_growth"}}
     progressive.record(path, legacy)
     assert progressive.registered_plan(tmp_path, tmp_path, state, settings, compute) == (legacy, stage)
     legacy_reserve = progressive.reserve_stage(stage, legacy, control_passed=False)
@@ -322,6 +324,53 @@ def test_wider_stage_registers_the_proven_shorter_reserve(progressive, tmp_path,
         assert saved_stage == reserve
     monkeypatch.setattr(progressive.shutil, "disk_usage", lambda _: SimpleNamespace(free=24 * 2**30))
     assert progressive.registered_plan(tmp_path, low_space, state, settings, compute) == deferred_space
+
+
+def test_wide_dose_can_grow_and_retain_a_verified_same_width_reserve(progressive, tmp_path):
+    prior = progressive.Stage(start=1076250, cuts=30, target=7128)
+    request = {"version": 2, "candidate_first": True, "initial_cycle": 394}
+    registered = progressive.recipe_digest(request)
+    previous = {"stage": asdict(prior), "attempt": 0, "quality_streak": 2, "wide_dose_growth": True,
+                "registration_sha256": registered}
+    state = {"cycle": 402, "step": prior.end, "checkpoint": str(tmp_path / "accepted"), "accepted_at": time.time() - 10,
+             "deadline_policy": {"progressive": previous}}
+    settings = {"progressive_pruning": request, "mode": "moving", "prunable_weights": 295889472,
+                "max_loss": .69, "min_top1": .835}
+    compute = SimpleNamespace(deadline=time.time() + 7000, remaining_seconds=7000, checkpoint=lambda: 7000)
+    wide_options = {"version": 2, "grow_dose": True, "grow_wide": True}
+    single = {**previous, "quality_streak": 1}
+    unversioned = {key: value for key, value in previous.items() if key != "wide_dose_growth"}
+    for unqualified in (single, unversioned):
+        assert progressive.next_stage(unqualified, prior.end, **wide_options).target == 7128
+
+    work = tmp_path / "cycle_403/progressive_v2"
+    work.mkdir(parents=True)
+    plan, stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
+    reserve = progressive.reserve_stage(stage, plan, control_passed=False)
+    assert (stage.cuts, stage.target, reserve.cuts, reserve.target) == (30, 8019, 30, 7128)
+    assert stage.control_key == reserve.control_key and plan["joint_reserve_calibration"] is True
+    assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
+    strong = {"candidate": {"window": [{"top1": .838}] * 3}, "paired": [{"ce_gap": .002}] * 3}
+    assert progressive.quality_streak(plan, state, strong, 0) == 1
+    matching = {**previous, "quality_streak": 1, "stage": asdict(stage)}
+    assert progressive.quality_streak(plan, {"deadline_policy": {"progressive": matching}}, strong, 0) == 2
+    assert progressive.retains_wide_reserve(plan, 1)
+
+    assert progressive.dose_ceiling(plan, state, 1, {"candidate": {"passed": False}}) is None
+    rejection = {"candidate": {"passed": False, "checkpoint": "verified reject"}}
+    ceiling = progressive.dose_ceiling(plan, state, 1, rejection)
+    fallback = {**previous, "stage": asdict(reserve), "attempt": 1, "retained_wide_dose": True,
+                "quality_streak": 0, "dose_ceiling": ceiling}
+    assert ceiling == stage.target
+    settled = progressive.next_stage(fallback, reserve.end, **wide_options)
+    assert (settled.cuts, settled.target) == (30, 7128)
+    qualified = {**fallback, "attempt": 0, "quality_streak": 2, "stage": asdict(settled)}
+    assert progressive.next_stage(qualified, settled.end, **wide_options).target == 7128
+
+    progressive.record(work / "progressive_plan.json", {**plan, "incumbent_target": 6500})
+    pending = {"deadline_policy": {"progressive": {"work": "progressive_v2"}}}
+    with pytest.raises(ValueError, match="wide dose reserve differs"):
+        progressive.verify_pending(work.parent, state, pending, cutoff=compute.deadline)
 
 
 def test_same_dose_reserve_uses_the_frozen_calibration_pack(progressive, tmp_path, monkeypatch):

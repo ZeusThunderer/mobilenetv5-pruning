@@ -469,6 +469,29 @@ consistent update, and the registered quality checks stay at the same
 steps. Frozen 1,250-update plans and archival 1,000-update references
 retain their own intervals.
 
+C399 completed 15 cuts and returns for 133,050 provisional removals.
+Its first exact recovery check returned 83.39% top-1 and 0.631776 CE.
+The three-check window could no longer meet the 83.50% floor. The
+controller saved step 1,079,000 and skipped the primary reference.
+It opened the registered 6,336-weight reserve from C398. The reserve's
+calibration reused the native checkpoint and spent 8.6 seconds in build
+and restore. Its moving trainer restored the same source in 1.11 seconds,
+removed 6,336 weights and recorded 83.58% on its initial holdout. The
+registered reserve still needs its three absolute and paired checks.
+
+A controller replay from a hypothetical 6,336-weight reserve acceptance
+showed that the old growth rule could reach 30 cuts of 7,128 and then stay
+at 149,700 nominal removals regardless of further quality headroom. At
+104,620 accepted removals per hour that stage has about 86 minutes. Its
+updates and holdouts alone project about 82 minutes at observed rates.
+New 30-cut plans can increase the dose by one eighth after two consecutive
+strict qualifying windows at the same width and dose. Opening a new width
+or dose starts that streak over. A comparison from 7,128 tests 8,019 and
+registers the accepted 7,128 dose as its same-width reserve, using one
+matched reference. If that reserve passes, the next cycle keeps 30 cuts at
+its accepted dose. Only a measured rejection sets the new dose ceiling.
+Frozen earlier plans and their cutoff witnesses replay with the old rules.
+
 After C398 loaded C397, the WSL client still reported zero resident
 pages for the reusable checkpoint files. A separate read of a 2 MiB
 slice of the mask left zero resident bytes after ordinary I/O. It

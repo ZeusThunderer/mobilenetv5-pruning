@@ -149,17 +149,18 @@ def reserve_stage(stage, plan, control_passed):
     return replace(stage, target=target)
 
 
-def next_stage(previous, start, *, version, grow_dose=False):
+def next_stage(previous, start, *, version, grow_dose=False, grow_wide=False):
     prior = Stage(**previous["stage"])
     if version == 1:
         return replace(prior, start=start, cuts=30)
     if previous["attempt"] == 1:
-        return replace(prior, start=start, cuts=15)
+        return replace(prior, start=start, cuts=prior.cuts if previous.get("retained_wide_dose") else 15)
     streak = previous.get("quality_streak", 0)
     ceiling = previous.get("cut_ceiling")
     cuts = 30 if streak >= 2 and (ceiling is None or 30 < ceiling) else prior.cuts
     target = prior.target
-    if grow_dose and streak == 1 and cuts == 15:
+    wide_headroom = grow_wide and previous.get("wide_dose_growth") is True and prior.cuts == cuts == 30 and streak >= 2
+    if grow_dose and (streak == 1 and cuts == 15 or wide_headroom):
         proposed = target + target // 8
         ceiling = previous.get("dose_ceiling")
         if ceiling is None or proposed < ceiling:
@@ -174,10 +175,14 @@ def measured_rejection(opening):
 
 def dose_ceiling(plan, state, attempt, opening=None):
     previous = state.get("deadline_policy", {}).get("progressive", {}).get("dose_ceiling")
-    if (attempt == 1 and "incumbent_target" in plan
-            and ("incumbent_from_cycle" not in plan or measured_rejection(opening))):
+    witnessed_reserve = "incumbent_from_cycle" in plan or plan.get("wide_dose_growth") is True
+    if attempt == 1 and "incumbent_target" in plan and (not witnessed_reserve or measured_rejection(opening)):
         return min(previous, plan["stage"]["target"]) if previous is not None else plan["stage"]["target"]
     return previous
+
+
+def retains_wide_reserve(plan, attempt):
+    return attempt == 1 and plan.get("wide_dose_growth") is True and "incumbent_target" in plan
 
 
 def cut_ceiling(plan, state, attempt, opening=None):
@@ -195,6 +200,10 @@ def quality_streak(plan, state, result, attempt):
             or max(row["ce_gap"] for row in paired) > .0025):
         return 0
     previous = {} if "headroom_sha256" in plan else state.get("deadline_policy", {}).get("progressive", {})
+    if plan.get("wide_dose_growth") is True and (previous.get("wide_dose_growth") is not True or any(
+        plan["stage"][field] != previous.get("stage", {}).get(field) for field in ("cuts", "target")
+    )):
+        return 1
     return min(2, 1 + previous.get("quality_streak", 0))
 
 
@@ -265,6 +274,7 @@ def registered_plan(root, work, state, settings, compute):
     existing = read(path) if path.is_file() else None
     headroom = incumbent_target = incumbent_cuts = incumbent_from_cycle = None
     width_deferred = False
+    wide_dose_growth = version != 1 and candidate_first and (existing is None or existing.get("wide_dose_growth") is True)
     if state["cycle"] == request["initial_cycle"]:
         if str(parent) != request["initial_checkpoint"]:
             raise ValueError("The progressive pilot lost its original accepted parent")
@@ -281,7 +291,7 @@ def registered_plan(root, work, state, settings, compute):
         if not previous or previous["registration_sha256"] != recipe_digest(request):
             raise ValueError("Progressive continuation lacks its accepted predecessor")
         grow_dose = candidate_first and (existing is None or "incumbent_target" in existing)
-        source, stage = parent, next_stage(previous, start, version=version, grow_dose=grow_dose)
+        source, stage = parent, next_stage(previous, start, version=version, grow_dose=grow_dose, grow_wide=wide_dose_growth)
         if stage.target > previous["stage"]["target"]:
             incumbent_target = previous["stage"]["target"]
         if version != 1 and candidate_first and stage.cuts > previous["stage"]["cuts"]:
@@ -304,6 +314,8 @@ def registered_plan(root, work, state, settings, compute):
             "total": settings["prunable_weights"], "max_loss": settings["max_loss"], "min_top1": settings["min_top1"]}
     if candidate_first:
         base["candidate_first"] = True
+    if wide_dose_growth and stage.cuts == 30:
+        base["wide_dose_growth"] = True
     if headroom is not None:
         base["headroom_sha256"] = headroom["receipt_sha256"]
     if incumbent_target is not None:
@@ -339,6 +351,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("incumbent_target") != base.get("incumbent_target")
                 or plan.get("joint_reserve_calibration") is not base.get("joint_reserve_calibration")
                 or plan.get("incumbent_cuts") != base.get("incumbent_cuts")
+                or plan.get("wide_dose_growth") is not base.get("wide_dose_growth")
                 or plan.get("shared_reserve_calibration") is not base.get("shared_reserve_calibration")
                 or plan.get("incumbent_from_cycle") != base.get("incumbent_from_cycle")
                 or plan.get("width_deferred") is not base.get("width_deferred")
@@ -826,6 +839,10 @@ def run_cycle(root, cycle_work, state, settings, compute):
     if version != 1:
         proof["work"] = PROGRESSIVE_WORK[version]
         proof["quality_streak"] = 0 if ce_extension is not None else quality_streak(plan, state, result, attempt)
+        if plan.get("wide_dose_growth") is True:
+            proof["wide_dose_growth"] = True
+        if retains_wide_reserve(plan, attempt):
+            proof["retained_wide_dose"] = True
         if (ceiling := dose_ceiling(plan, state, attempt, opening)) is not None:
             proof["dose_ceiling"] = ceiling
         if (ceiling := cut_ceiling(plan, state, attempt, opening)) is not None:
@@ -875,6 +892,12 @@ def verify_pending(work, state, pending, cutoff):
     if namespace == PROGRESSIVE_WORK[3] and plan["source"] != plan["parent"]:
         verify_headroom_request(work.parent, state, {**plan, "warm_anchor": plan["source"]}, plan["deadline"])
     stage = Stage(**plan["stage"])
+    if retains_wide_reserve(plan, 1):
+        previous = state.get("deadline_policy", {}).get("progressive", {})
+        if (previous.get("registration_sha256") != plan["registration_sha256"] or stage.cuts != 30
+                or stage.start != state["step"] or plan["source"] != state["checkpoint"]
+                or reserve_stage(stage, plan, False) != replace(Stage(**previous["stage"]), start=stage.start)):
+            raise ValueError("The wide dose reserve differs from the accepted predecessor")
     if "incumbent_cuts" in plan:
         previous = state.get("deadline_policy", {}).get("progressive", {})
         if (previous.get("registration_sha256") != plan["registration_sha256"] or stage.start != state["step"]
@@ -897,7 +920,7 @@ def verify_pending(work, state, pending, cutoff):
                                                      or initial["stage"] != asdict(stage)
                                                      or initial["candidate"] != read(stage_work / "progressive_candidate_0.json"))):
             raise ValueError("Pending progressive retry does not follow a registered rejection")
-        if "incumbent_cuts" in plan or "incumbent_from_cycle" in plan:
+        if "incumbent_cuts" in plan or "incumbent_from_cycle" in plan or retains_wide_reserve(plan, 1):
             verify_incumbent_rejection(work.parent, stage_work, plan, state, stage, initial)
         stage = reserve_stage(stage, plan, first_control["passed"])
     result = read(stage_work / f"progressive_attempt_{proof['attempt']}.json")
@@ -938,6 +961,10 @@ def verify_pending(work, state, pending, cutoff):
         expected_streak = 0 if ce_extended else quality_streak(plan, state, result, proof["attempt"])
         if proof.get("quality_streak") != expected_streak:
             raise ValueError("Pending progressive checkpoint disagrees with the measured quality headroom")
+        if proof.get("wide_dose_growth") is not plan.get("wide_dose_growth"):
+            raise ValueError("Pending progressive checkpoint disagrees with the registered wide-dose policy")
+        if proof.get("retained_wide_dose", False) is not retains_wide_reserve(plan, proof["attempt"]):
+            raise ValueError("Pending progressive checkpoint disagrees with the qualified wide reserve")
         if proof.get("dose_ceiling") != dose_ceiling(plan, state, proof["attempt"], initial):
             raise ValueError("Pending progressive checkpoint disagrees with the rejected dose ceiling")
         if proof.get("cut_ceiling") != cut_ceiling(plan, state, proof["attempt"], initial):
