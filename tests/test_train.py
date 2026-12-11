@@ -1060,6 +1060,72 @@ def test_matched_cuda_branch_keeps_reusable_parent_pages(tmp_path, monkeypatch, 
                        state.optimizer.state[state.model.c1.weight]["exp_avg"])
 
 
+@pytest.mark.parametrize("mode", ["branch", "rotated_cache", "rotated_during_load", "resume"])
+def test_native_branch_cache_keeps_exact_training_state(tmp_path, monkeypatch, mode):
+    from sparsify.train import branch_cache
+
+    cfg = load(ROOT / "configs/base.yaml", OVERRIDES)
+    original = build_state(cfg, model=TinyNet(), num_classes=2)
+    inputs = torch.ones(1, 3, 32, 32)
+    original.model(inputs).sum().backward()
+    original.optimizer.step()
+    original.scheduler.step()
+    original.step = 1
+    parent = checkpoint.save(original, tmp_path / "original")
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    native = {}
+    for component in checkpoint.NEXT_BRANCH_COMPONENTS:
+        name = f"{component}.pt"
+        path = cache / name
+        path.write_bytes((parent / name).read_bytes())
+        native[name] = path
+    if mode == "rotated_cache":
+        native["optimizer.pt"].unlink()
+    lookups = []
+
+    def cached(source, directory):
+        lookups.append((source, directory))
+        return native
+
+    baseline = build_state(cfg, model=TinyNet(), num_classes=2)
+    checkpoint.load(baseline, parent, branch=mode != "resume")
+    restored = build_state(cfg, model=TinyNet(), num_classes=2)
+    monkeypatch.setenv("SPARSIFY_PROGRESSIVE_BRANCH_CACHE", str(cache))
+    monkeypatch.setattr(branch_cache, "cached_branch_files", cached)
+    attempts = []
+    load_tensor = torch.load
+
+    def observe(path, **options):
+        attempts.append(path)
+        if mode == "rotated_during_load" and path == native["optimizer.pt"]:
+            path.unlink()
+            raise RuntimeError("The mapped storage file is gone")
+        return load_tensor(path, **options)
+
+    monkeypatch.setattr(torch, "load", observe)
+    checkpoint.load(restored, parent, branch=mode != "resume")
+    if mode == "resume":
+        assert not lookups and all(path.parent == parent for path in attempts)
+    else:
+        assert lookups == [(parent, cache)]
+        assert set(native.values()) <= set(attempts)
+        assert ((parent / "optimizer.pt") in attempts) is (mode in ("rotated_cache", "rotated_during_load"))
+    assert restored.step == baseline.step
+    for m, n in zip(restored.halt.masks, baseline.halt.masks, strict=True):
+        assert torch.equal(m, n)
+    for current, expected in zip(restored.halt.protect, baseline.halt.protect, strict=True):
+        assert torch.equal(current, expected)
+    for branch in (restored, baseline):
+        branch.model(inputs).sum().backward()
+        branch.optimizer.step()
+    for current, expected in zip(restored.model.parameters(), baseline.model.parameters(), strict=True):
+        assert torch.equal(current, expected)
+        for key in ("step", "exp_avg", "exp_avg_sq"):
+            assert torch.equal(restored.optimizer.state[current][key], baseline.optimizer.state[expected][key])
+
+
 def test_sigint_stops_cleanly_after_current_step(packed, tmp_path):
     import os
     import signal

@@ -19,6 +19,7 @@ class ActiveArm:
     parent: str
     label: str
     on_metric: Callable[[dict], None] | None = None
+    native_branch_cache: Path | None = None
 
 
 class WorkerStalled(RuntimeError):

@@ -295,6 +295,13 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
     paired_parent = (branch and fresh_gradients and _obj(state.device, "type") == "cuda"
                      and _obj(_obj(cfg, "prune"), "bounded_pack") and (_obj(recovery, "paired_holdout") or candidate_first))
     reusable = NEXT_BRANCH_COMPONENTS if (adam_second_moments_only or paired_parent) and enough_memory_for_parent_pages() else ()
+    native = {}
+    if branch and (directory := os.environ.get("SPARSIFY_PROGRESSIVE_BRANCH_CACHE")):
+        from .branch_cache import cached_branch_files
+
+        native = cached_branch_files(path, Path(directory))
+        if native:
+            print(f"Using verified native checkpoint files for {path.name}", flush=True)
     if hasattr(state, "_saved_collector"):
         del state._saved_collector
     for c in COMPONENTS:
@@ -311,19 +318,32 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
             continue
         identity = (_file_identity(f) if c == "collector" and not branch
                     and _finished_collector(state, meta["step"]) is not None else None)
-        if c == "optimizer" and adam_second_moments_only:
-            data = torch.load(f, map_location="cpu", weights_only=True, mmap=True)
+        second_moments = c == "optimizer" and adam_second_moments_only
+        read_options = {"map_location": "cpu" if second_moments else device, "weights_only": second_moments,
+                        "mmap": second_moments or fp16}
+        load_path = native.get(f.name, f)
+        try:
+            data = torch.load(load_path, **read_options)
+        except (FileNotFoundError, RuntimeError) as error:
+            if load_path == f or isinstance(error, RuntimeError) and load_path.exists():
+                raise
+            load_path = f
+            data = torch.load(f, **read_options)
+        if second_moments:
             # Keep the original groups and bias-correction step. Adam's first
             # moment is never read by the calibration selector.
             data["state"] = {index: {key: value for key, value in moment.items() if key in ("step", "exp_avg_sq")}
                              for index, moment in data["state"].items()}
-            obj.load_state_dict(data)
-        else:
-            obj.load_state_dict(torch.load(f, map_location=device, weights_only=False, mmap=fp16))
+        obj.load_state_dict(data)
+        del data
         if identity is not None and _file_identity(f) == identity:
             state._saved_collector = _finished_collector(state, meta["step"]), f, identity
         if c not in reusable:
-            drop_page_cache(f)
+            try:
+                drop_page_cache(load_path)
+            except FileNotFoundError:
+                if load_path == f:
+                    raise
     state.step = meta["step"]
     state.removed_since_defrost = meta["removed_since_defrost"]
     if not branch and meta.get("tracker") is not None and hasattr(state, "tracker"):

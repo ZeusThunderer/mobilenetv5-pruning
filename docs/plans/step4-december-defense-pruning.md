@@ -437,8 +437,17 @@ pages for the reusable checkpoint files. A separate read of a 2 MiB
 slice of the mask left zero resident bytes after ordinary I/O. It
 reported 2,211,840 resident bytes while the slice was mapped and zero
 again after closing the mapping. The client page cache has therefore
-shown no reuse on this drive. Compare the next reference's measured
-restore time before crediting the cache change.
+shown no reuse on this drive. The C398 reference took 69.79 seconds to
+restore C397. The C397 reference took 66.15 seconds to restore C396.
+
+A CPU-only probe read the full C397 model, optimizer, mask and scheduler
+from D: in 71.61 seconds. Copying their exact bytes to the Linux filesystem
+and verifying the copies with SHA-256 took 27.18 seconds. Deserializing
+the cold Linux copies took 7.55 seconds. A new progressive branch can
+reuse verified Linux copies of the three large components while its
+registered input path remains the original checkpoint. The controller
+still verifies the original candidate and control snapshots. The timing
+probe did not measure the effect on a live CUDA branch.
 
 The C397 reference finished about 98 seconds before acceptance. A separate
 CPU scan of the accepted model and its mask did not finish within 60 seconds

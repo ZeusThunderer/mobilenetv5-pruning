@@ -1,5 +1,6 @@
 """One signed moving-mask trajectory per stage, with a linear fixed-mask tail."""
 
+import hashlib
 import math
 import shutil
 import time
@@ -346,7 +347,12 @@ def registered_plan(root, work, state, settings, compute):
 
 
 def activity(work, plan, label, action, *args, **kwargs):
-    token = ACTIVE_ARM.set(ActiveArm(work / "progressive_activity.json", plan["parent"], label))
+    cache = None
+    if plan.get("candidate_first") is True:
+        campaign = work.resolve().parents[1]
+        identity = hashlib.sha256(str(campaign).encode()).hexdigest()[:16]
+        cache = (Path("runs/.progressive-branch-cache") / identity).resolve()
+    token = ACTIVE_ARM.set(ActiveArm(work / "progressive_activity.json", plan["parent"], label, native_branch_cache=cache))
     try:
         return action(*args, **kwargs)
     finally:

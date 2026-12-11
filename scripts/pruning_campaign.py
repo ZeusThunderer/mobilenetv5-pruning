@@ -134,6 +134,11 @@ def run_script(path: str, *args: object, timeout: float | None = None) -> None:
     arguments = list(map(str, args))
     command = [sys.executable, "-u", path, *arguments]
     training = path == "scripts/train.py"
+    activity = ACTIVE_ARM.get()
+    native_cache = getattr(activity, "native_branch_cache", None)
+    launch = {}
+    if native_cache is not None and path in ("scripts/train.py", "scripts/pruning_reconstruction.py"):
+        launch["env"] = {**os.environ, "SPARSIFY_PROGRESSIVE_BRANCH_CACHE": str(native_cache)}
     deadline = ACTIVE_DEADLINE.get()
     calendar_limited = False
     if deadline is not None:
@@ -144,14 +149,13 @@ def run_script(path: str, *args: object, timeout: float | None = None) -> None:
             timeout, calendar_limited = left, True
     try:
         if timeout is None and signal.getsignal(signal.SIGTERM) is not stop_campaign:
-            subprocess.run(command, check=True)
+            subprocess.run(command, check=True, **launch)
         else:
-            with subprocess.Popen(command, start_new_session=True) as process:
+            with subprocess.Popen(command, start_new_session=True, **launch) as process:
                 try:
                     grace = CHECKPOINT_GRACE_SECONDS if calendar_limited or training else 20
                     if timeout is not None:
                         grace = min(timeout, grace)
-                    activity = ACTIVE_ARM.get()
                     progress = (WorkerProgress(activity.path, activity.parent, activity.label, path, arguments, process.pid,
                                                on_metric=activity.on_metric) if activity is not None else None)
                     check_alarm = PACE_INTERRUPT.get() if training else None
