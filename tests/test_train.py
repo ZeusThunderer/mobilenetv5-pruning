@@ -932,6 +932,65 @@ def bounded_collector_state(progressive=False):
     return state
 
 
+def fixed_mask_state():
+    cfg = load(ROOT / "configs/base.yaml", [*OVERRIDES, "prune.enabled=false", "defrost.enabled=false"])
+    return build_state(cfg, model=TinyNet(), num_classes=2)
+
+
+@pytest.mark.parametrize("moving", [False, True])
+def test_unchanged_halt_payload_survives_checkpoint_rotation(tmp_path, moving):
+    state = bounded_collector_state(progressive=True) if moving else fixed_mask_state()
+    state.halt.masks[0][0] = True
+    state.halt.protect[0][1] = 4
+    state.halt.apply()
+    if moving:
+        state.recovery_average.begin(3)
+        state.recovery_average.update(4)
+        state.recovery_average.update(5)
+    state.step = 5
+    first = checkpoint.save(state, tmp_path, keep_last=1)
+    inode = (first / "halt.pt").stat().st_ino
+    state.step = 6
+    if moving:
+        state.recovery_average.update(state.step)
+    second = checkpoint.save(state, tmp_path, keep_last=1)
+    assert not first.exists() and (second / "halt.pt").stat().st_ino == inode
+
+    restored = bounded_collector_state(progressive=True) if moving else fixed_mask_state()
+    checkpoint.load(restored, second)
+    assert restored.step == state.step
+    assert all(torch.equal(actual, original) for actual, original in zip(
+        restored.halt.masks + restored.halt.protect, state.halt.masks + state.halt.protect, strict=True,
+    ))
+
+
+@pytest.mark.parametrize("invalidated", ["mask", "protection", "branch", "link_failure"])
+def test_halt_serializes_when_unchanged_payload_cannot_be_proven(tmp_path, monkeypatch, invalidated):
+    state = fixed_mask_state()
+    run = tmp_path / "run"
+    first = checkpoint.save(state, run)
+    if invalidated == "mask":
+        state.halt.masks[0][0] = True
+    elif invalidated == "protection":
+        state.halt.protect[0][1] = 4
+    elif invalidated == "branch":
+        checkpoint.load(state, first, branch=True)
+        run = tmp_path / "other"
+    else:
+        def link(source, destination):
+            assert source.name == destination.name == "halt.pt"
+            raise OSError("Hard links are unavailable")
+
+        monkeypatch.setattr(checkpoint.os, "link", link)
+    state.step += 1
+    second = checkpoint.save(state, run)
+    assert not (first / "halt.pt").samefile(second / "halt.pt")
+    saved = torch.load(second / "halt.pt", map_location="cpu", mmap=True, weights_only=True)
+    assert all(torch.equal(actual, original) for actual, original in zip(
+        saved["masks"] + saved["protect"], state.halt.masks + state.halt.protect, strict=True,
+    ))
+
+
 @pytest.mark.parametrize("resume", [False, True])
 @pytest.mark.parametrize("progressive", [False, True])
 def test_frozen_collector_reuses_saved_bytes_after_collection(tmp_path, resume, progressive):
@@ -995,7 +1054,11 @@ def test_frozen_collector_serializes_when_previous_file_cannot_be_reused(tmp_pat
     else:
         import errno
 
+        link_file = checkpoint.os.link
+
         def link(source, target):
+            if source.name != "collector.pt":
+                return link_file(source, target)
             attempts.append((source, target))
             raise OSError(errno.EXDEV, "Cannot link across filesystems")
 

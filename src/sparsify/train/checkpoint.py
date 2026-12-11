@@ -7,6 +7,7 @@ being pickled, not the whole checkpoint.
 import json
 import os
 import shutil
+import stat
 import time
 from pathlib import Path
 
@@ -23,6 +24,7 @@ from ..pruning.compensated_attenuation import (
     recent_compensated_returns_enabled,
     recent_postmask_enabled,
 )
+from ..pruning.halt import HaltWeights
 
 COMPONENTS = ("model", "optimizer", "scheduler", "collector", "halt", "pruner", "defroster", "exchange", "scaler", "recovery_average")
 NEXT_BRANCH_COMPONENTS = frozenset(("model", "optimizer", "halt"))
@@ -102,17 +104,17 @@ def _finished_collector(state, step):
 
 def _file_identity(path):
     try:
-        stat = path.stat()
+        info = path.lstat()
     except OSError:
         return None
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
-def _link_collector(destination, previous, collector):
+def _link_checkpoint_file(destination, saved):
     # The source has already been flushed. Rotation can unlink either directory independently.
-    if previous is None or collector != previous[0]:
-        return False
-    _, source, identity = previous
+    _, source, identity = saved
     if source.parent.parent.resolve() != destination.parent.parent.resolve() or _file_identity(source) != identity:
         return False
     try:
@@ -125,6 +127,26 @@ def _link_collector(destination, previous, collector):
         return True
     destination.unlink()
     return False
+
+
+def _halt_revision(state, finished_collector):
+    halt = _obj(state, "halt")
+    cfg = _obj(state, "cfg")
+    fixed = _obj(_obj(cfg, "prune"), "enabled") is False and _obj(_obj(cfg, "defrost"), "enabled") is False
+    if type(halt) is not HaltWeights or not (fixed or finished_collector is not None):
+        return None
+    tensors = (*halt.masks, *halt.protect)
+    if any(tensor.is_inference() for tensor in tensors):
+        return None
+    # Keep the tensor objects alive and track PyTorch's in-place updates between saves.
+    return tuple((tensor, tensor._version) for tensor in tensors)
+
+
+def _same_halt_revision(current, saved):
+    return len(current) == len(saved) and all(
+        tensor is previous and version == saved_version
+        for (tensor, version), (previous, saved_version) in zip(current, saved, strict=True)
+    )
 
 
 def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, cache_for_next_branch=False) -> Path:
@@ -150,12 +172,19 @@ def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, ca
     tmp.mkdir()
     t0 = time.time()
     collector = _finished_collector(state, state.step)
+    halt = _halt_revision(state, collector)
+    shared_halt = False
     reusable = NEXT_BRANCH_COMPONENTS if cache_for_next_branch and enough_memory_for_parent_pages() else ()
     for c in COMPONENTS:
         obj = _obj(state, c)
         if obj is not None:
             file = tmp / f"{c}.pt"
-            if c == "collector" and collector is not None and _link_collector(file, _obj(state, "_saved_collector"), collector):
+            if (c == "collector" and collector is not None and (saved := _obj(state, "_saved_collector")) is not None
+                    and collector == saved[0] and _link_checkpoint_file(file, saved)):
+                continue
+            if (c == "halt" and halt is not None and (saved := _obj(state, "_saved_halt")) is not None
+                    and _same_halt_revision(halt, saved[0]) and _link_checkpoint_file(file, saved)):
+                shared_halt = True
                 continue
             torch.save(obj.state_dict(), file)
             if c in reusable:
@@ -185,8 +214,13 @@ def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, ca
     source = final / "collector.pt"
     if collector is not None and (identity := _file_identity(source)) is not None:
         state._saved_collector = collector, source, identity
+    source = final / "halt.pt"
+    if halt is not None and (identity := _file_identity(source)) is not None:
+        state._saved_halt = halt, source, identity
     print(f"checkpoint {final} ({sum(f.stat().st_size for f in final.iterdir()) / 2**30:.2f} GiB, "
           f"{time.time() - t0:.1f} s)", flush=True)
+    if shared_halt:
+        print(f"Reused {source.stat().st_size / 2**20:.1f} MiB of unchanged mask state at {final}", flush=True)
     return final
 
 
@@ -304,6 +338,8 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
             print(f"Using verified native checkpoint files for {path.name}", flush=True)
     if hasattr(state, "_saved_collector"):
         del state._saved_collector
+    if hasattr(state, "_saved_halt"):
+        del state._saved_halt
     for c in COMPONENTS:
         obj, f = _obj(state, c), path / f"{c}.pt"
         if c == "recovery_average":

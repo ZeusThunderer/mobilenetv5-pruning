@@ -651,6 +651,16 @@ holdouts. During a 40-second C401 sample, seven readings on the RTX
 prioritize shortening the paired path while retaining its decision
 evidence. The sample gives no evidence of a sustained loader stall.
 
+C400's two fixed-control checkpoint writes took 47.8 and 43.9 seconds.
+Each checkpoint includes about 564.5 MiB of masks and defrost protection
+counters. A later save can now share those bytes with an earlier save
+in the same run when the tensors are unchanged. This applies to fixed
+controls and bounded recovery after collection ends. The load format
+is unchanged, and the previous checkpoint can be rotated after the
+link is created. A failed link falls back to serializing the tensors.
+An isolated NTFS test on D: saved through the normal checkpoint writer,
+rotated the previous generation and restored the exact mask and counters.
+
 C399 and C400 each wrote about 140 MiB of binary calibration caches.
 With 23.2 GiB free on D: and about 14.5 GiB needed for a fresh moving
 arm and its control, this growth could block the campaign in about 69
