@@ -1,4 +1,4 @@
-"""One fixed-mask recovery window after a close progressive reserve rejection."""
+"""One fixed-mask recovery window after a close progressive rejection."""
 
 import math
 import shutil
@@ -14,6 +14,7 @@ from pruning_pilot import complete_checkpoint, holdout
 from pruning_progressive import (
     FIXED_CHECKPOINT_BYTES,
     MIN_FREE_FIXED,
+    PROGRESSIVE_WORK,
     SKIPPED_CONTROL,
     QualityStop,
     Stage,
@@ -41,20 +42,27 @@ from pruning_progressive_tail import (
 )
 
 DIRECTORY = "near_miss"
+PRIMARY_DIRECTORY = "near_miss_primary"
 TOP1_BAND = .001
 
 
-def reserve_source(work, state, plan, stage, result):
+def supports_primary(plan):
+    return plan.get("work") in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4]) and plan.get("candidate_first") is True
+
+
+def candidate_source(work, state, plan, stage, result, attempt):
+    if attempt == 0 and not supports_primary(plan):
+        return None
     candidate = result["candidate"]
     if (result["passed"] or candidate["passed"] or result["control"] != SKIPPED_CONTROL
             or not candidate.get("checkpoint") or result["stage"] != asdict(stage)
             or result["plan_sha256"] != recipe_digest(plan) or plan["parent"] != state["checkpoint"]
-            or candidate != read(work / "progressive_candidate_1.json")):
+            or candidate != read(work / f"progressive_candidate_{attempt}.json")):
         return None
     step = candidate.get("infeasible_at", stage.end)
     path = Path(candidate["checkpoint"])
     root = work.parents[1]
-    name = arm_name(root, plan, "candidate_1", moving=True)
+    name = arm_name(root, plan, f"candidate_{attempt}", moving=True)
     if (step not in stage.window or path != root / name / "ckpt" / f"step_{step:08d}"
             or not (path / "recovery_average.pt").is_file()):
         return None
@@ -69,23 +77,33 @@ def reserve_source(work, state, plan, stage, result):
     return path, step
 
 
-def can_reopen(work, state, deadline):
-    if (work / DIRECTORY / "result.json").exists() or not (work / "progressive_attempt_1.json").is_file():
+def can_reopen(work, state, deadline, *, attempt=1):
+    tail = work / (PRIMARY_DIRECTORY if attempt == 0 else DIRECTORY)
+    decision = work / f"progressive_attempt_{attempt}.json"
+    if (tail / "result.json").exists() or not decision.is_file():
         return False
     plan = read(work / "progressive_plan.json")
-    result = read(work / "progressive_attempt_1.json")
-    stage = reserve_stage(Stage(**plan["stage"]), plan, False)
+    result = read(decision)
+    stage = Stage(**plan["stage"])
+    if attempt == 1:
+        stage = reserve_stage(stage, plan, False)
+    else:
+        reserve = work / "progressive_attempt_1.json"
+        if (not supports_primary(plan) or not reserve.is_file() or read(reserve)["passed"]
+                or not (tail / "plan.json").is_file()
+                and shutil.disk_usage(work).free < MIN_FREE_FIXED + 2 * FIXED_CHECKPOINT_BYTES):
+            return False
     return (plan.get("candidate_first") is True and plan["deadline"] == deadline
-            and ((work / DIRECTORY / "plan.json").is_file() or has_time(stage, deadline - time.time()))
-            and reserve_source(work, state, plan, stage, result) is not None)
+            and ((tail / "plan.json").is_file() or has_time(stage, deadline - time.time()))
+            and candidate_source(work, state, plan, stage, result, attempt) is not None)
 
 
 def has_time(stage, seconds):
     return seconds > .50 * (stage.end - stage.start) + 2 * 750 + CHECKPOINT_GRACE_SECONDS
 
 
-def freeze(root, work, state, original, stage, result):
-    selected = reserve_source(work.parent, state, original, stage, result)
+def freeze(root, work, state, original, stage, result, *, attempt=1):
+    selected = candidate_source(work.parent, state, original, stage, result, attempt)
     if selected is None:
         return None
     source, step = selected
@@ -94,15 +112,18 @@ def freeze(root, work, state, original, stage, result):
     if min(mask_net, net) < stage.minimum_net:
         return None
     if step == stage.end and (result["mask_net"], result["net"]) != (mask_net, net):
-        raise ValueError("The rejected reserve differs from its verified signed dose")
+        raise ValueError("The rejected candidate differs from its verified signed dose")
     name = (arm_name(root, original, f"control_{stage.control_key}", moving=False) if step == stage.end
             else f"fast_c{original['cycle']:03d}_{original['work']}_near_miss_control_prefix_{stage.control_key}_{step}")
     control = root / name / "ckpt" / f"step_{step:08d}"
     plan = {"variant": NEAR_MISS_TAIL_VARIANT, "work": original["work"], "parent": original["parent"],
             "cycle": original["cycle"], "deadline": original["deadline"], "total": original["total"],
             "max_loss": original["max_loss"], "min_top1": original["min_top1"], "net": net, "lr": stage.lr,
-            "start": step, "end": step + STEPS, "sources": {"candidate": str(source), "control": str(control)},
-            "reserve_sha256": recipe_digest(result)}
+            "start": step, "end": step + STEPS, "sources": {"candidate": str(source), "control": str(control)}}
+    if attempt == 0:
+        plan.update(attempt=0, lr=stage.floor_lr, primary_sha256=recipe_digest(result))
+    else:
+        plan["reserve_sha256"] = recipe_digest(result)
     frozen = work / "plan.json"
     if frozen.is_file():
         if read(frozen) != plan:
@@ -153,15 +174,15 @@ def reference(root, work, state, original, stage, plan, compute):
     verify_prefix(root, state, original, stage, plan)
 
 
-def run_rescue(root, work, state, original, stage, result, compute):
-    work = work / DIRECTORY
+def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1):
+    work = work / (PRIMARY_DIRECTORY if attempt == 0 else DIRECTORY)
     if not (work / "plan.json").is_file() and (not has_time(stage, compute.deadline - time.time())
             or shutil.disk_usage(root).free < MIN_FREE_FIXED + 2 * FIXED_CHECKPOINT_BYTES):
         return None
     if (work / "result.json").is_file():
         data = read(work / "result.json")
-        return replay(root, work.parent, state, original, stage, result) if data["passed"] else None
-    plan = freeze(root, work, state, original, stage, result)
+        return replay(root, work.parent, state, original, stage, result, attempt=attempt) if data["passed"] else None
+    plan = freeze(root, work, state, original, stage, result, attempt=attempt)
     if plan is None:
         return None
     try:
@@ -182,13 +203,13 @@ def run_rescue(root, work, state, original, stage, result, compute):
     return (plan, data) if data["passed"] else None
 
 
-def replay(root, work, state, original, stage, result):
-    work = work / DIRECTORY
+def replay(root, work, state, original, stage, result, *, attempt=1):
+    work = work / (PRIMARY_DIRECTORY if attempt == 0 else DIRECTORY)
     if not (work / "plan.json").is_file():
         raise ValueError("Near-miss acceptance lacks a frozen recovery plan")
-    plan = freeze(root, work, state, original, stage, result)
+    plan = freeze(root, work, state, original, stage, result, attempt=attempt)
     if plan is None:
-        raise ValueError("Near-miss acceptance lacks a qualifying reserve checkpoint")
+        raise ValueError("Near-miss acceptance lacks a qualifying candidate checkpoint")
     verify_prefix(root, state, original, stage, plan)
     candidate, control = [verify_tail(complete_checkpoint(root / tail_run(plan, role), plan["end"]).resolve(), plan, role)
                           for role in ("candidate", "control")]

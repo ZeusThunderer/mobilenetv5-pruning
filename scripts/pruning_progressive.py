@@ -248,7 +248,8 @@ def launch_authorized(state, settings, stop, deadline, *, root=None):
         from pruning_progressive_rescue import can_reopen
 
         work = root / f"cycle_{state['cycle'] + 1:03d}" / PROGRESSIVE_WORK[version]
-        return can_reopen(work, state, deadline) or can_reopen_reserve(work, state, deadline)
+        return (can_reopen(work, state, deadline) or can_reopen_reserve(work, state, deadline)
+                or version >= 3 and can_reopen(work, state, deadline, attempt=0))
     if (stop["reason"] != previous_stop
             or (request.get("initial_cycle"), request.get("initial_checkpoint")) != (state.get("cycle"), state.get("checkpoint"))):
         return False
@@ -773,6 +774,8 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
 
 def primary_attempt(root, work, plan, state, stage, compute):
     """Keep the verified rejection and release its checkpoint only when needed for the reserve."""
+    from pruning_progressive_rescue import PRIMARY_DIRECTORY
+
     rotation = work / "progressive_rejected_rotation.json"
     if rotation.is_file():
         witness = read(rotation)
@@ -784,9 +787,10 @@ def primary_attempt(root, work, plan, state, stage, compute):
         result = run_attempt(root, work, plan, state, stage, compute, 0)
         if result["passed"] or not result["candidate"].get("checkpoint"):
             return result
-        ce_work = work / PAIRED_CE_WORK
-        if (ce_work / "plan.json").is_file() and (not (ce_work / "result.json").is_file() or read(ce_work / "result.json")["passed"]):
-            return result
+        for directory in (PAIRED_CE_WORK, PRIMARY_DIRECTORY):
+            tail = work / directory
+            if (tail / "plan.json").is_file() and (not (tail / "result.json").is_file() or read(tail / "result.json")["passed"]):
+                return result
         control = result["control"]
         if plan.get("candidate_first"):
             retry = reserve_stage(stage, plan, control["passed"])
@@ -834,14 +838,24 @@ def feasible_milestone(windows, live, total, seconds):
 
 def run_cycle(root, cycle_work, state, settings, compute):
     from pruning_deadline import publish, recent
+    from pruning_progressive_rescue import (
+        PRIMARY_DIRECTORY,
+        run_rescue,
+        supports_primary,
+    )
 
     version = settings.get("progressive_pruning", {}).get("version", 1)
     work = cycle_work / PROGRESSIVE_WORK[version]
     work.mkdir(exist_ok=True)
     plan, stage = registered_plan(root, work, state, settings, compute)
+    opening_stage = stage
     opening = result = primary_attempt(root, work, plan, state, stage, compute)
     candidate_first = plan.get("candidate_first", False)
-    ce_extension = None
+    primary_supported = supports_primary(plan)
+    reserve_started = any((work / name).is_file() for name in ("calibration_1_clock.json", "candidate_1_clock.json",
+                                                             "progressive_attempt_1.json"))
+    primary_tried = False
+    rescue = ce_extension = None
     for attempt in (0, 1):
         if attempt == 1:
             control_passed = result["control"]["passed"]
@@ -857,12 +871,20 @@ def run_cycle(root, cycle_work, state, settings, compute):
             if ce_extension is not None:
                 ce_plan, result = ce_extension
                 break
-    rescue = None
-    if not result["passed"]:
+        if (attempt == 0 and primary_supported and (not reserve_started or (work / PRIMARY_DIRECTORY / "plan.json").is_file())
+                and result["candidate"].get("checkpoint") and result["control"] == SKIPPED_CONTROL):
+            primary_tried = True
+            rescue = run_rescue(root, work, state, plan, stage, result, compute, attempt=0)
+            if rescue is not None:
+                break
+    if not result["passed"] and rescue is None:
         if candidate_first and result["candidate"].get("checkpoint") and result["control"] == SKIPPED_CONTROL:
-            from pruning_progressive_rescue import run_rescue
-
             rescue = run_rescue(root, work, state, plan, stage, result, compute)
+        if (rescue is None and primary_supported and not primary_tried and opening["candidate"].get("checkpoint")
+                and opening["control"] == SKIPPED_CONTROL):
+            rescue = run_rescue(root, work, state, plan, opening_stage, opening, compute, attempt=0)
+            if rescue is not None:
+                attempt, stage = 0, opening_stage
         if rescue is None:
             raise QualityStop(PROGRESSIVE_STOPS[version])
     endpoint = stage.end
@@ -881,7 +903,7 @@ def run_cycle(root, cycle_work, state, settings, compute):
              "sustained_speedup": len(windows) == 2 and all(row["faster_than_baseline"] for row in windows)}
     if version != 1:
         proof["work"] = PROGRESSIVE_WORK[version]
-        proof["quality_streak"] = 0 if ce_extension is not None else quality_streak(plan, state, result, attempt)
+        proof["quality_streak"] = 0 if ce_extension is not None or rescue is not None else quality_streak(plan, state, result, attempt)
         if plan.get("wide_dose_growth") is True:
             proof["wide_dose_growth"] = True
         if retains_wide_reserve(plan, attempt):
@@ -989,11 +1011,12 @@ def verify_pending(work, state, pending, cutoff):
             raise ValueError("Pending paired CE acceptance changed the verified fixed-mask pair")
         endpoint = ce_plan["end"]
     elif rescued:
-        from pruning_progressive_rescue import replay
+        from pruning_progressive_rescue import replay, supports_primary
 
-        if proof["attempt"] != 1 or not plan.get("candidate_first") or result["passed"]:
-            raise ValueError("The near-miss acceptance does not follow a rejected reserve")
-        rescue_plan, result = replay(work.parent, stage_work, state, plan, stage, result)
+        attempt = proof["attempt"]
+        if (not plan.get("candidate_first") or result["passed"] or attempt == 0 and not supports_primary(plan)):
+            raise ValueError("The near-miss acceptance does not follow a registered rejection")
+        rescue_plan, result = replay(work.parent, stage_work, state, plan, stage, result, attempt=attempt)
         if recipe_digest(rescue_plan) != proof["rescue_sha256"] or result["live_weights"] != pending["live_weights"]:
             raise ValueError("Pending near-miss acceptance changed the verified fixed-mask pair")
         endpoint = rescue_plan["end"]
@@ -1010,7 +1033,7 @@ def verify_pending(work, state, pending, cutoff):
         if verify_decision(work.parent, plan, state, stage, candidate, control) != result:
             raise ValueError("Pending progressive checkpoint disagrees with the verified training and control evidence")
     if namespace != PROGRESSIVE_WORK[1]:
-        expected_streak = 0 if ce_extended else quality_streak(plan, state, result, proof["attempt"])
+        expected_streak = 0 if ce_extended or rescued else quality_streak(plan, state, result, proof["attempt"])
         if proof.get("quality_streak") != expected_streak:
             raise ValueError("Pending progressive checkpoint disagrees with the measured quality headroom")
         if proof.get("wide_dose_growth") is not plan.get("wide_dose_growth"):

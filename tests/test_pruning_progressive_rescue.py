@@ -28,19 +28,20 @@ def checkpoint(run, step, record, *, tracker=None):
     return path
 
 
-def registered_reserve(root, progressive, index, *, top1=.8348):
-    work = root / "cycle_396/progressive_v2"
+def registered_reserve(root, progressive, index, *, top1=.8348, attempt=1):
+    namespace = "progressive_v3" if attempt == 0 else "progressive_v2"
+    work = root / "cycle_396" / namespace
     work.mkdir(parents=True)
     primary = progressive.Stage(start=1066500, cuts=15, target=25344)
-    stage = progressive.retry_stage(primary, False, candidate_first=True)
+    stage = primary if attempt == 0 else progressive.retry_stage(primary, False, candidate_first=True)
     step = stage.window[index]
     source = checkpoint(root / "accepted", primary.start, progressive.record)
     state = {"cycle": 395, "step": primary.start, "checkpoint": str(source), "live_weights": 116650425}
-    original = {"cycle": 396, "work": "progressive_v2", "source": str(source), "parent": str(source),
+    original = {"cycle": 396, "work": namespace, "source": str(source), "parent": str(source),
                 "max_loss": .69, "min_top1": .835, "total": 295889472, "stage": asdict(primary),
                 "deadline": time.time() + 10000, "registration_sha256": "test", "candidate_first": True,
                 "checkpoint_every": 1250, "stop_infeasible": True, "decision_holdout_only": True}
-    name = progressive.arm_name(root, original, "candidate_1", moving=True)
+    name = progressive.arm_name(root, original, f"candidate_{attempt}", moving=True)
     run = root / name
     rows = {s: {"step": s, "kind": "holdout", "top1": top1 if s == step else .836,
                 "loss": .63, "evaluator": "deterministic_eager"} for s in stage.window[:index + 1]}
@@ -69,8 +70,8 @@ def registered_reserve(root, progressive, index, *, top1=.8348):
     result = {**identity, "candidate": candidate, "control": progressive.SKIPPED_CONTROL,
               "passed": False, "mask_net": net, "net": net}
     progressive.record(work / "progressive_plan.json", original)
-    progressive.record(work / "progressive_candidate_1.json", candidate)
-    progressive.record(work / "progressive_attempt_1.json", result)
+    progressive.record(work / f"progressive_candidate_{attempt}.json", candidate)
+    progressive.record(work / f"progressive_attempt_{attempt}.json", result)
     return work, state, original, stage, result
 
 
@@ -93,11 +94,12 @@ def test_near_miss_freezes_the_verified_reserve_at_its_actual_step(modules, tmp_
 
 
 @pytest.mark.parametrize("candidate_passed", [False, True])
+@pytest.mark.parametrize("attempt", [0, 1])
 def test_near_miss_uses_the_control_only_after_absolute_pass_and_replays_its_receipt(
-    modules, tmp_path, monkeypatch, candidate_passed,
+    modules, tmp_path, monkeypatch, candidate_passed, attempt,
 ):
     progressive, rescue, tail = modules
-    work, state, original, stage, result = registered_reserve(tmp_path, progressive, 1)
+    work, state, original, stage, result = registered_reserve(tmp_path, progressive, 1, attempt=attempt)
     compute = SimpleNamespace(deadline=original["deadline"])
     monkeypatch.setattr(rescue.shutil, "disk_usage", lambda _: SimpleNamespace(free=24 * 2**30))
     monkeypatch.setattr(rescue, "verify_dose", lambda *a, **k: (stage.nominal_net, stage.nominal_net))
@@ -106,6 +108,8 @@ def test_near_miss_uses_the_control_only_after_absolute_pass_and_replays_its_rec
     results = {}
 
     def arm(root, work_dir, plan, budget, role):
+        assert plan["lr"] == (stage.floor_lr if attempt == 0 else stage.lr)
+        assert ("near_miss_primary" in rescue.tail_run(plan, role)) == (attempt == 0)
         events.append(role)
         cp = checkpoint(root / rescue.tail_run(plan, role), plan["end"], progressive.record)
         progressive.record(cp.parents[1] / "config.json", {k: {} for k in ("seed", "data", "aug", "model", "optim")})
@@ -118,24 +122,28 @@ def test_near_miss_uses_the_control_only_after_absolute_pass_and_replays_its_rec
     monkeypatch.setattr(rescue, "reference", lambda *a: events.append("prefix"))
     monkeypatch.setattr(rescue, "verify_prefix", lambda *a: None)
     monkeypatch.setattr(rescue, "verify_tail", lambda path, plan, role: results[role])
-    assert rescue.can_reopen(work, state, original["deadline"])
-    accepted = rescue.run_rescue(tmp_path, work, state, original, stage, result, compute)
+    if attempt == 0:
+        assert not rescue.can_reopen(work, state, original["deadline"], attempt=0)
+        progressive.record(work / "progressive_attempt_1.json", {"passed": False})
+    assert rescue.can_reopen(work, state, original["deadline"], attempt=attempt)
+    accepted = rescue.run_rescue(tmp_path, work, state, original, stage, result, compute, attempt=attempt)
     assert bool(accepted) == candidate_passed
     assert events == (["candidate", "prefix", "control"] if candidate_passed else ["candidate"])
-    assert not rescue.can_reopen(work, state, original["deadline"])
-    assert rescue.run_rescue(tmp_path, work, state, original, stage, result, compute) == accepted
+    assert not rescue.can_reopen(work, state, original["deadline"], attempt=attempt)
+    assert rescue.run_rescue(tmp_path, work, state, original, stage, result, compute, attempt=attempt) == accepted
     assert events == (["candidate", "prefix", "control"] if candidate_passed else ["candidate"])
     if not candidate_passed:
         return
 
     plan, decision = accepted
-    primary = {"passed": False, "reason": "primary cut missed quality"}
-    progressive.record(work / "progressive_candidate_0.json", primary)
-    progressive.record(work / "progressive_attempt_0.json", {
-        "passed": False, "plan_sha256": progressive.recipe_digest(original), "stage": original["stage"],
-        "candidate": primary, "control": progressive.SKIPPED_CONTROL,
-    })
-    proof = {"work": "progressive_v2", "attempt": 1, "stage": asdict(stage), "quality_streak": 0,
+    if attempt == 1:
+        primary = {"passed": False, "reason": "primary cut missed quality"}
+        progressive.record(work / "progressive_candidate_0.json", primary)
+        progressive.record(work / "progressive_attempt_0.json", {
+            "passed": False, "plan_sha256": progressive.recipe_digest(original), "stage": original["stage"],
+            "candidate": primary, "control": progressive.SKIPPED_CONTROL,
+        })
+    proof = {"work": original["work"], "attempt": attempt, "stage": asdict(stage), "quality_streak": 0,
              "registration_sha256": original["registration_sha256"], "decision_sha256": progressive.recipe_digest(decision),
              "rescue_sha256": progressive.recipe_digest(plan)}
     pending = {"deadline_policy": {"progressive": proof}, "checkpoint": decision["candidate"]["checkpoint"],
@@ -153,6 +161,34 @@ def test_a_large_miss_cannot_reopen_the_controller(modules, tmp_path):
     assert not rescue.can_reopen(work, state, original["deadline"])
     assert rescue.freeze(tmp_path, work / rescue.DIRECTORY, state, original, stage, result) is None
     assert not (work / rescue.DIRECTORY).exists()
+
+
+@pytest.mark.parametrize("reserve_started", [False, True])
+def test_primary_tail_gets_one_opportunity_without_interrupting_a_registered_reserve(modules, tmp_path, monkeypatch, reserve_started):
+    progressive, rescue, _ = modules
+    work, state, original, stage, opening = registered_reserve(tmp_path, progressive, 0, attempt=0)
+    if reserve_started:
+        (work / "calibration_1_clock.json").touch()
+    settings = {"progressive_pruning": {"version": 3}}
+    reserve = progressive.reserve_stage(stage, original, False)
+    events = []
+
+    def run_attempt(root, directory, plan, parent, recipe, compute, attempt, *, control_first=False):
+        assert attempt == 1 and recipe == reserve
+        events.append("reserve")
+        return {"passed": False, "candidate": {"passed": False}, "control": progressive.SKIPPED_CONTROL}
+
+    def run_rescue(root, directory, parent, plan, recipe, result, compute, *, attempt=1):
+        assert attempt == 0 and recipe == stage and result == opening
+        events.append("primary tail")
+
+    monkeypatch.setattr(progressive, "registered_plan", lambda *a: (original, stage))
+    monkeypatch.setattr(progressive, "primary_attempt", lambda *a: opening)
+    monkeypatch.setattr(progressive, "run_attempt", run_attempt)
+    monkeypatch.setattr(rescue, "run_rescue", run_rescue)
+    with pytest.raises(progressive.QualityStop, match="headroom recovery exhausted"):
+        progressive.run_cycle(tmp_path, work.parent, state, settings, None)
+    assert events == (["reserve", "primary tail"] if reserve_started else ["primary tail", "reserve"])
 
 
 @pytest.mark.parametrize("index", [0, 1, 2])

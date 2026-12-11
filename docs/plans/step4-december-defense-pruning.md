@@ -567,6 +567,18 @@ a hard interruption rises from 1,750 to 2,000 updates. Registered
 1,250- and 1,750-update plans resume on their original cadence. The
 write saving awaits a live pair.
 
+C399's primary reached 83.46% top-1 and 0.628532 CE at its first
+deterministic check. The early stop was four images short of the floor.
+It saved the full-dose mask and the existing controller started the
+6,336-weight reserve. For a primary miss within ten images, the new
+recovery route verifies the signed cuts and saved physical dose, then
+tries 750 fixed-mask updates at 1.9e-6. A passing candidate triggers
+the matching no-cut prefix and tail. Future pairs can try this shorter
+route before the reserve. An already started reserve has priority, and
+the primary remains eligible after an unsuccessful reserve. Acceptance
+requires three new absolute and matched holdout measurements. GPU
+quality and throughput on the primary recovery route remain unmeasured.
+
 The C398 preview uses the accepted 116,234,640 live weights and 83.60%
 holdout top-1. The report and slides mark the run as ongoing. The Windows
 Desktop draft contains the eight-page report, ten slides in PDF and
