@@ -11,16 +11,20 @@ from pathlib import Path
 
 import pytest
 
+DEFENSE_CUTOFF = 1797613200
+FINALIZATION_END = DEFENSE_CUTOFF + 3 * 3600
+
 
 @pytest.mark.parametrize(("state", "now", "submission_until", "expected"), [
-    ("quality_stop", 1797595199, 1797606000, 92),
-    ("quality_stop", 1797605999, 1797606000, 92),
-    ("compute_limit", 1797606000, 1797606000, 0),
-    ("running", 1797606000, 1797606000, 0),
-    ("quality_stop", 1797595199, 0, 0),
-    ("running", 1797606000, 0, 92),
+    ("quality_stop", DEFENSE_CUTOFF - 1, FINALIZATION_END, 92),
+    ("compute_limit", DEFENSE_CUTOFF, FINALIZATION_END, 92),
+    ("compute_limit", FINALIZATION_END - 1, FINALIZATION_END, 92),
+    ("compute_limit", FINALIZATION_END, FINALIZATION_END, 0),
+    ("running", FINALIZATION_END, FINALIZATION_END, 0),
+    ("quality_stop", DEFENSE_CUTOFF - 1, 0, 0),
+    ("running", FINALIZATION_END, 0, 92),
 ])
-def test_keepalive_runs_through_the_defense_submission_window(tmp_path, state, now, submission_until, expected):
+def test_keepalive_runs_through_defense_finalization(tmp_path, state, now, submission_until, expected):
     main = Path(__file__).resolve().parents[1] / "scripts/pruning_week_keepalive.sh"
     status = tmp_path / "status.json"
     status.write_text(f'{{"state":"{state}"}}')

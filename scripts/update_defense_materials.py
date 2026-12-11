@@ -23,7 +23,7 @@ from pruning_bounded import accepted_by
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT_URL = "https://github.com/ZeusThunderer/mobilenetv5-pruning"
 REMOTE = PROJECT_URL + ".git"
-DEADLINE = datetime.fromisoformat("2026-12-18T15:00:00+03:00").timestamp()
+DEADLINE = datetime.fromisoformat("2026-12-18T20:00:00+03:00").timestamp()
 RESULTS = ("data/trajectory.csv", "data/defense_window.json", "figures/accuracy.png", "figures/pace.png",
            "report.pdf", "slides.pdf", "slides.pptx")
 OFFICIAL = Path("bounded_pruning/official_validation.json")

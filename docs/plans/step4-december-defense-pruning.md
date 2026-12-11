@@ -1,6 +1,6 @@
 # Step 4 implementation plan for the December 19 defense
 
-**Goal.** Maximize accepted unstructured compression of MobileNetV5-300M at the established ImageNet quality gates. The stretch target is 20×. Freeze the model by **15:00 Moscow time on December 18, 2026** and finish the deliverables by **18:00**. All times below are Moscow time. Use the local RTX 5070 Ti. The RTX 2070 is reserved.
+**Goal.** Maximize accepted unstructured compression of MobileNetV5-300M at the established ImageNet quality gates. The stretch target is 20×. Stop pruning at **20:00 Moscow time on December 18, 2026**, as authorized on December 11. The cutoff worker then evaluates the frozen model and rebuilds the defense materials. All times below are Moscow time. Use the local RTX 5070 Ti. The RTX 2070 is reserved. The earlier acceptance records retain their original deadlines.
 
 ## Starting evidence and budget
 
@@ -118,7 +118,7 @@ Use the accepted parent plus snapshots from one disposable 15-cut reference bran
 | December 8 evening–9 noon | Pin C386, replay the controller, exercise restart cases on CPU and start the frozen-gradient audit on the free 5070 Ti. Budget up to 10 GPU-hours for that audit. Save intermediate estimates and revise its ETA after the first eighth. |
 | December 9–10 | Allow 4 GPU-hours for return/linearity panels, 2 for repeated or precision controls and 8 for the first matched comparisons. Initial diagnostic and qualification budget is 24 GPU-hours in total. Run the CPU repair concurrently. If a probe overruns, preserve its completed evidence and prioritize the controller and baseline comparison. |
 | December 10–17 | Run the registered pair and consecutive four-cycle windows from the accepted parent. Check the first real events and restart cursor, then review the rolling four-cycle rate after every acceptance. On December 17 rehearse freeze, exports, public links and the Windows submission archive in preview. |
-| December 18, 15:00–18:00 | Stop launching work that cannot finish before 15:00. Select the last model accepted by that timestamp, perform one official validation evaluation, build and verify the report, deck, plots and teacher ZIP by 18:00. Keep the intermediate release available. |
+| December 18, 20:00–23:00 | Stop launching work that cannot finish before 20:00. Select the last model accepted by that timestamp, perform one official validation evaluation, and build and verify the report, deck, plots and teacher ZIP. The Windows keepalive reserves three hours for finalization. Keep the intermediate release available. |
 
 **Qualification.** Start at 66,000 requested removals per cut, 15 cuts, 30% returns, positive signed budget 0.05 and existing risk cap. Compare against just one preregistered change from the same parent, with common seeds, input order and matched no-new-cut control. Require at least 98% of the registered net dose, three consecutive 250-update holdouts with top-1 ≥83.50%, mean CE ≤0.690 and every CE ≤0.700. On every matched observation require ΔCE ≤+0.005 and Δtop-1 ≥−0.50 percentage points. If both recipes pass, require at least 5% more removals per charged hour to replace the incumbent. Record borderline independent precision checks separately. The predefined production gates decide acceptance.
 
@@ -208,6 +208,16 @@ status 20. The complete pilot and reserve charged 106.36 occupied minutes
 and added zero accepted removals. The latest accepted checkpoint remains
 C394 at 2.53366× and 83.59% holdout top-1. The December 18 cutoff timer
 remains active for 15:00 Moscow.
+
+**December 11 continuation.** The active settings and installed timer now
+use December 18 at 20:00. The saved C395 candidate and its exact primary
+control provide a single additional window of 750 updates at 1.9e-6. Begin
+at their committed averaging boundary and retain the AdamW state. Verify
+three new deterministic holdouts at +250, +500 and +750. Run the control
+only if the candidate reaches the absolute gate. The original C395
+rejection and its cutoff remain part of the evidence. A passing continuation
+still requires the signed-dose replay, unchanged mask positions, physical
+weight count and three paired checks before it can advance the cursor.
 
 **Unattended evidence.** Persist active parent, actual child PID, phase, last advancing metric or checkpoint, rejected reason, net/hour and next action. Check a stalled phase against twice its recent same-phase duration with a 15-minute minimum and a 30-minute cold-compile allowance. Verify the child, GPU and checkpoint writer before a graceful retry. A resource retry must preserve its cursor. A quality stop must preserve its evidence. Rehearse the freeze with a candidate accepted before 15:00 and an in-flight one after it. Align `run_until`, the metered deadline, the timer, the service's epoch guard and the publisher's deadline check. Preserve the original calendar start in the final report. Keep the final test and the development holdout labelled separately in the report. [Cutoff service](../../scripts/systemd/efficient-nn-defense-cutoff.service) · [Publisher](../../scripts/update_defense_materials.py)
 

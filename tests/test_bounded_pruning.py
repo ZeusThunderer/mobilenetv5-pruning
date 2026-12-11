@@ -149,7 +149,8 @@ def test_status_charges_failed_and_idle_tail_through_the_deadline(policy, tmp_pa
     assert end["remaining_hours"] == 0 and end["required_per_hour"] is None
 
 
-def test_cutoff_report_uses_the_checkpoint_accepted_by_midnight(policy, tmp_path):
+@pytest.mark.parametrize("rescheduled", [False, True])
+def test_cutoff_report_uses_the_checkpoint_accepted_by_midnight(policy, tmp_path, rescheduled):
     root = tmp_path
     rollback = root / "bounded_pruning/rollback"; rollback.mkdir(parents=True)
     parent = {"cycle": 1, "step": 1750, "accepted_at": 2000, "live_weights": 170000, "compression": 2.,
@@ -162,8 +163,11 @@ def test_cutoff_report_uses_the_checkpoint_accepted_by_midnight(policy, tmp_path
     policy.record(cycle / "accepted.json", parent)
     policy.record(root / "accepted.json", {**parent, "cycle": 2, "step": 3500, "accepted_at": 8200,
                                           "checkpoint": "after-cutoff", "live_weights": 160000})
-    policy.record(root / "status.json", {"state": "compute_limit", "deadline": 8000})
-    policy.record(root / "settings.json", {"prunable_weights": 340000, "goal_started_at": 1500})
+    settings = {"prunable_weights": 340000, "goal_started_at": 1500}
+    if rescheduled:
+        settings.update(run_until="1970-01-01T05:13:20+03:00", sustained_window={"deadline": 6500})
+    policy.record(root / "status.json", {"state": "compute_limit", "deadline": 6500 if rescheduled else 8000})
+    policy.record(root / "settings.json", settings)
     with pytest.raises(ValueError, match="cutoff"):
         policy.save_cutoff_report(root, 7999)
     report = root / "bounded_pruning/deadline_report.json"

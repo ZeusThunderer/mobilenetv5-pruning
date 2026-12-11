@@ -6,6 +6,7 @@ import math
 import subprocess
 import tempfile
 import time
+from datetime import datetime
 from functools import partial
 from itertools import pairwise
 from pathlib import Path
@@ -491,7 +492,14 @@ def campaign_status(root, now, deadline=None):
     status = read(root / "status.json")
     settings = read(root / "settings.json")
     if deadline is None:
-        deadline = settings.get("sustained_window", {}).get("deadline", status["deadline"])
+        run_until = settings.get("run_until")
+        if run_until is None:
+            deadline = settings.get("sustained_window", {}).get("deadline", status["deadline"])
+        else:
+            end = datetime.fromisoformat(run_until)
+            if end.utcoffset() is None:
+                raise ValueError("run_until requires an ISO 8601 date and time with a UTC offset")
+            deadline = end.timestamp()
     total = settings["prunable_weights"]
     at = min(now, deadline)
     state = accepted_by(root, read(root / "accepted.json"), at)

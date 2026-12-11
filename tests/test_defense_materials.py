@@ -1,7 +1,9 @@
 import hashlib
 import importlib
 import zipfile
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -10,6 +12,24 @@ import pytest
 def publisher(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     return importlib.import_module("update_defense_materials")
+
+
+def test_defense_cutoff_agrees_across_timer_service_publisher_and_keepalive(publisher):
+    scripts = Path(publisher.__file__).parent
+    systemd = scripts / "systemd"
+    cutoff = datetime(2026, 12, 18, 20, tzinfo=ZoneInfo("Europe/Moscow"))
+    epoch = int(cutoff.timestamp())
+    timer = (systemd / "efficient-nn-defense-cutoff.timer").read_text().splitlines()
+    service = (systemd / "efficient-nn-defense-cutoff.service").read_text().splitlines()
+    keepalive = (scripts / "windows/pruning_keepalive.ps1").read_text().splitlines()
+
+    assert publisher.DEADLINE == epoch
+    assert f"OnCalendar={cutoff:%Y-%m-%d %H:%M:%S} {cutoff.tzinfo.key}" in timer
+    condition = next(line for line in service if line.startswith("ExecCondition="))
+    snapshot = next(line for line in service if "--save-cutoff" in line)
+    assert condition.endswith(f"-ge {epoch}'")
+    assert snapshot.endswith(f"--cutoff-at {epoch}'")
+    assert f"$defenseCutoff = {epoch}" in keepalive
 
 
 def test_official_eval_is_frozen_and_reused_on_publisher_retry(publisher, tmp_path, monkeypatch):
@@ -33,6 +53,8 @@ def test_official_eval_is_frozen_and_reused_on_publisher_retry(publisher, tmp_pa
     with pytest.raises(ValueError, match="cutoff"):
         publisher.evaluate_frozen(tmp_path, cutoff)
     now[0] += 1
+    with pytest.raises(ValueError, match="cutoff"):
+        publisher.evaluate_frozen(tmp_path, {**cutoff, "as_of": publisher.DEADLINE - 5 * 3600})
     result = publisher.evaluate_frozen(tmp_path, cutoff)
     assert publisher.evaluate_frozen(tmp_path, cutoff) == result
     assert len(calls) == 1
