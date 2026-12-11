@@ -266,6 +266,23 @@ the space from its rejected checkpoint, and skipped the no-cut phase.
 The reserve calibrated on 8,000 training images and cut 12,672 weights
 at step 1,062,500 on the RTX 5070 Ti. C394 remains the accepted model.
 
+If both C395 doses miss absolute quality, run one fixed-mask headroom
+probe from the verified no-cut checkpoint at step 1,065,750. Its previous
+deterministic window measured 83.64%, 83.46% and 83.59% top-1. The probe
+allows 750 labelled updates at constant LR 7.5e-6. A stronger training
+source requires 83.70% at all three deterministic checks and at most
+0.631 endpoint CE. Keep the accepted C394 cursor until a future cut
+passes the ordinary quality and physical-dose checks.
+
+A one-shot dispatcher shares the campaign's RTX 5070 Ti lock and reads
+both rejection receipts before running this probe. If the checkpoint
+drive falls below the fixed-mask reserve, copy the failed rank-penalty
+checkpoint to local storage and verify each component before freeing its
+original space. Retain the successful references and both acceptance and
+rejection evidence. The dispatcher checks the complete receipts every
+30 seconds. A smoke test on D: showed that its atomic receipt rename
+did not wake the systemd path unit.
+
 **Unattended evidence.** Persist active parent, actual child PID, phase, last advancing metric or checkpoint, rejected reason, net/hour and next action. Check a stalled phase against twice its recent same-phase duration with a 15-minute minimum and a 30-minute cold-compile allowance. Verify the child, GPU and checkpoint writer before a graceful retry. A resource retry must preserve its cursor. A quality stop must preserve its evidence. Rehearse the freeze with a candidate accepted before 20:00 and an in-flight one after it. Align `run_until`, the metered deadline, the timer, the service's epoch guard and the publisher's deadline check. Preserve the original calendar start in the final report. Keep the final test and the development holdout labelled separately in the report. [Cutoff service](../../scripts/systemd/efficient-nn-defense-cutoff.service) · [Publisher](../../scripts/update_defense_materials.py)
 
 **Outputs for the supervisor.** Export the accepted accuracy versus compression curve with its dense and C386 references, the calendar net/hour curve with the required rate, predicted versus measured CE for each cut and return amplitude, and gradient sign changes versus sample count. Include the number of cases, uncertainty, training images and GPU minutes per diagnostic. Keep the underlying CSV with the plotted values. Update the report PDF, slides PDF/PPTX and message in the Windows desktop ZIP. Use Закиров Тимур on the report and slides, with the public repository link near the start of the report and on the closing slide. Open the public files and check the ZIP contents against the verified exports. [Current submission files and formats](../../submission/README.md)

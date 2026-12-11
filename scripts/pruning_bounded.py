@@ -523,9 +523,10 @@ def campaign_status(root, now, deadline=None):
         directory = "progressive_v2" if request.get("version") == 2 else "progressive"
         activity = work / directory / "progressive_activity.json"
         if status["state"] == "quality_stop":
-            # A bounded tail may run while the old progressive stop is still the authoritative cursor.
+            # A fixed-mask recovery probe can run while the production cursor stays stopped.
             status_active = True
-            activity = work / "progressive/dec11_tail/progressive_activity.json"
+            probe = "progressive_v2/headroom" if directory == "progressive_v2" else "progressive/dec11_tail"
+            activity = work / probe / "progressive_activity.json"
         if progressive := state.get("deadline_policy", {}).get("progressive"):
             result["progressive"] = {key: progressive[key] for key in ("windows", "sustained_speedup", "feasible_milestone")
                                      if key in progressive}
