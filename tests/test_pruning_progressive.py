@@ -81,13 +81,16 @@ def test_real_cli_receives_a_matched_progressive_schedule(progressive, tmp_path,
     cut = {"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt", "budget_carry": True,
            "minimize_signed_spend": True, "signed_spend_margin": .004, "activation_residual": True,
            "live_activation_residual": True, "repair_recent_defrost": True, "calibrated_allocation": True} if moving else None
-    options = progressive.training_options(stage, {"max_loss": .69, "min_top1": .835,
-                                                   "decision_holdout_only": decision_only}, cut=cut)
+    plan = {"max_loss": .69, "min_top1": .835, "decision_holdout_only": decision_only}
+    if decision_only:
+        plan["checkpoint_every"] = 1750
+    options = progressive.training_options(stage, plan, cut=cut)
 
     def check_model(cfg, *args, **kwargs):
         assert cfg.seed == 0 and cfg.data.eval_splits == ["holdout"]
         assert (cfg.optim.schedule, cfg.optim.recovery_start_step) == ("linear_tail_recovery", stage.fixed)
-        assert cfg.optim.recovery_decay_steps == 1250 and cfg.train.ckpt_every == 1000
+        assert cfg.optim.recovery_decay_steps == 1250
+        assert cfg.train.ckpt_every == (1750 if decision_only else 1000)
         assert cfg.train.deterministic_recovery_holdout
         assert getattr(cfg.train, "deterministic_recovery_holdout_start", None) == (stage.window[0] if decision_only else None)
         assert (cfg.prune.enabled, cfg.defrost.enabled) == (moving, moving)

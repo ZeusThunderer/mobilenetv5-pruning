@@ -48,7 +48,8 @@ MIN_FREE_FIXED = 2 * FIXED_CHECKPOINT_BYTES + 7 * GIB // 4
 WIDENED_MIN_FREE = MOVING_CHECKPOINT_BYTES + MIN_FREE_FIXED + FIXED_CHECKPOINT_BYTES
 CALIBRATION_SECONDS = 600
 LEGACY_CHECKPOINT_EVERY = 1000
-CHECKPOINT_EVERY = 1250
+PREVIOUS_CHECKPOINT_EVERY = 1250
+CHECKPOINT_EVERY = 1750
 COMMIT = "progressive_acceptance_commit.json"
 PAIRED_CE_WORK = "paired_ce"
 SKIPPED_CONTROL = {"passed": False, "skipped": True, "reason": "The moving arm did not pass the absolute gate"}
@@ -320,10 +321,14 @@ def registered_plan(root, work, state, settings, compute):
     if version != 1:
         base["work"] = PROGRESSIVE_WORK[version]
         if candidate_first:
-            for key, value in (("stop_infeasible", True), ("checkpoint_every", CHECKPOINT_EVERY),
-                               ("decision_holdout_only", True)):
-                if existing is None or existing.get(key) == value:
-                    base[key] = value
+            for key in ("stop_infeasible", "decision_holdout_only"):
+                if existing is None or existing.get(key) is True:
+                    base[key] = True
+            if existing is None:
+                base["checkpoint_every"] = CHECKPOINT_EVERY
+            elif (type(interval := existing.get("checkpoint_every")) is int
+                  and interval in (PREVIOUS_CHECKPOINT_EVERY, CHECKPOINT_EVERY)):
+                base["checkpoint_every"] = interval
     if existing is not None:
         plan = existing
         if (any(plan.get(key) != value for key, value in base.items())

@@ -456,6 +456,19 @@ their existing inputs. If interrupted after saving the reserve, replay
 keeps that file and finishes the opening pack. The old C398 and C399
 registrations still replay under their original policies.
 
+C398 spent 490.0 seconds on nine checkpoint writes. Newly registered
+progressive stages save every 1,750 updates and at their terminal step.
+A 3,250-update arm saves once mid-run, at +1,750. A 5,250-update arm
+saves at +1,750 and +3,500 before its terminal checkpoint. This removes
+one periodic write in the short arm and two in the wide arm. The preceding
+short pair spent 61.1 and 50.6 seconds on its two +2,500 saves. Some of
+that I/O returns at the moving endpoint when there is no frozen collector
+to hard-link. The upper bound on replay after an abrupt interruption
+rises from 1,250 to 1,750 updates. Graceful stops still save their final
+consistent update, and the registered quality checks stay at the same
+steps. Frozen 1,250-update plans and archival 1,000-update references
+retain their own intervals.
+
 After C398 loaded C397, the WSL client still reported zero resident
 pages for the reusable checkpoint files. A separate read of a 2 MiB
 slice of the mask left zero resident bytes after ordinary I/O. It
