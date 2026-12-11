@@ -149,7 +149,8 @@ def test_status_charges_failed_and_idle_tail_through_the_deadline(policy, tmp_pa
     assert end["remaining_hours"] == 0 and end["required_per_hour"] is None
 
 
-def test_status_checks_the_running_headroom_probe_on_the_accepted_parent(policy, tmp_path, monkeypatch):
+@pytest.mark.parametrize("phase", ["headroom", "reserve_tail"])
+def test_status_checks_the_running_recovery_probe_on_the_accepted_parent(policy, tmp_path, monkeypatch, phase):
     state = {"cycle": 394, "step": 1750, "accepted_at": 3600, "live_weights": 170000, "compression": 2.,
              "holdout": {"top1": .836, "loss": .629}, "checkpoint": "best"}
     rollback = tmp_path / "bounded_pruning/rollback"
@@ -158,7 +159,7 @@ def test_status_checks_the_running_headroom_probe_on_the_accepted_parent(policy,
     policy.record(tmp_path / "accepted.json", state)
     policy.record(tmp_path / "status.json", {"state": "quality_stop", "deadline": 14400})
     policy.record(tmp_path / "settings.json", {"prunable_weights": 340000, "progressive_pruning": {"version": 2}})
-    path = tmp_path / "cycle_395/progressive_v2/headroom/progressive_activity.json"
+    path = tmp_path / "cycle_395/progressive_v2" / phase / "progressive_activity.json"
     path.parent.mkdir(parents=True)
     worker = {"parent": state["checkpoint"], "state": "running", "pid": 42, "pid_start": "900",
               "arm": "control_headroom", "phase": "control"}

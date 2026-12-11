@@ -266,6 +266,14 @@ the space from its rejected checkpoint, and skipped the no-cut phase.
 The reserve calibrated on 8,000 training images and cut 12,672 weights
 at step 1,062,500 on the RTX 5070 Ti. C394 remains the accepted model.
 
+The reserve completed all cuts and returns and retained 133,050 physical
+removals. The qualifying checks were 83.56%, 83.47% and 83.55%. The
+middle check missed the absolute floor by three images. A read-only
+comparison against the existing exact control gave CE differences of
+−0.000369, +0.001275 and +0.000222, all within the paired limit.
+The controller rejected the absolute window and recorded a terminal
+v2 decision, which triggered the fixed-mask headroom probe.
+
 If both C395 doses miss absolute quality, run one fixed-mask headroom
 probe from the verified no-cut checkpoint at step 1,065,750. Its previous
 deterministic window measured 83.64%, 83.46% and 83.59% top-1. The probe
@@ -282,6 +290,20 @@ original space. Retain the successful references and both acceptance and
 rejection evidence. The dispatcher checks the complete receipts every
 30 seconds. A smoke test on D: showed that its atomic receipt rename
 did not wake the systemd path unit.
+
+After both C395 absolute rejections, the dispatcher verified the six
+components of the rejected rank-penalty checkpoint in a local archive
+before releasing about 3.86 GiB on D:. The fixed-mask probe loaded the
+verified control on the RTX 5070 Ti and logged AdamW updates at step
+1,065,800 with LR 7.5e-6.
+
+If the completed probe misses the headroom threshold, its checkpoint
+can still serve as the exact reference for one continuation of the
+saved reserve. Start from its checkpoint at the same
+step, hold its mask fixed and match the probe's 750 updates, constant
+LR and deterministic evaluation. Recheck the original signed dose and
+require all three absolute and paired holdouts. Stage a passing
+checkpoint with the cutoff witness for the regular launcher to adopt.
 
 After a qualifying headroom probe, register a fresh pair from its
 verified checkpoint while retaining the accepted C394 model and both

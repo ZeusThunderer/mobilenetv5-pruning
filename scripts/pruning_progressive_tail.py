@@ -3,6 +3,8 @@
 import argparse
 import math
 import signal
+import time
+from dataclasses import asdict
 from pathlib import Path
 
 from fast_pruning import train
@@ -13,17 +15,24 @@ from pruning_pilot import complete_checkpoint, holdout, same_checkpoint_masks
 from pruning_profile_study import matched_window
 from pruning_progressive import (
     COMMIT,
+    FIXED_CHECKPOINT_BYTES,
     MIN_FREE,
+    MIN_FREE_FIXED,
+    QUALITY_STOP_V2,
     SIGNED_BUDGET,
+    SKIPPED_CONTROL,
     Stage,
     activity,
+    checkpoint_credit,
     physical_nonzeros,
     read,
     recipe_digest,
     record,
+    retry_stage,
     timed_phase,
     verify_decision,
 )
+from pruning_progressive_headroom import MIN_TOP1, verify_headroom_probe
 from pruning_sustained import committed_before
 from pruning_week import WEEK_SECONDS
 
@@ -31,6 +40,8 @@ from sparsify.train.recovery import RECOVERY_INTERVAL, recovery_window_passes
 
 STEPS = 3 * RECOVERY_INTERVAL
 TAIL_DIRECTORY = "progressive/dec11_tail"
+RESERVE_TAIL_DIRECTORY = "progressive_v2/reserve_tail"
+RESERVE_TAIL_VARIANT = "v2_reserve"
 
 
 def freeze(root, work, state, deadline):
@@ -58,17 +69,59 @@ def freeze(root, work, state, deadline):
     return plan
 
 
+def reserve_tail_plan(root, work, state, deadline):
+    """Rebuild the reserve continuation from the rejected dose and the completed no-cut probe."""
+    control = verify_headroom_probe(root, state, deadline)
+    if control["passed"] or all(row["top1"] >= MIN_TOP1 for row in control["window"]):
+        raise ValueError("The reserve tail requires a completed probe that missed the top-1 headroom threshold")
+    original = read(work.parent / "progressive_plan.json")
+    trial = read(work.parent / "progressive_attempt_1.json")
+    stage = retry_stage(Stage(**original["stage"]), False, candidate_first=True)
+    candidate = trial["candidate"]
+    missed = candidate.get("window", [])
+    paired, _ = matched_window({row["step"]: row for row in missed},
+                               {row["step"]: row for row in control["previous_window"]}, stage.end)
+    if (trial["passed"] or candidate["passed"] or trial["control"] != SKIPPED_CONTROL
+            or candidate.get("infeasible_at") is not None or len(missed) != 3
+            or sum(row["top1"] < original["min_top1"] for row in missed) != 1 or not paired
+            or min(trial["net"], trial["mask_net"]) < stage.minimum_net
+            or verify_decision(root, original, state, stage, candidate, trial["control"]) != trial):
+        raise ValueError("The original reserve must retain its signed dose and miss only one absolute top-1 check")
+    plan = {"variant": RESERVE_TAIL_VARIANT, "parent": state["checkpoint"], "cycle": original["cycle"],
+            "registration_sha256": original["registration_sha256"], "start": stage.end, "end": stage.end + STEPS,
+            "lr": stage.lr, "deadline": deadline, "total": original["total"], "net": trial["net"],
+            "max_loss": original["max_loss"], "min_top1": original["min_top1"],
+            "sources": {"candidate": candidate["checkpoint"], "control": control["source"]},
+            "control_checkpoint": control["checkpoint"], "headroom_sha256": control["receipt_sha256"],
+            "comparison_sha256": recipe_digest(trial)}
+    if (work / "plan.json").exists() and read(work / "plan.json") != plan:
+        raise ValueError("The saved reserve continuation has different evidence")
+    return plan, stage
+
+
+def tail_run(plan, role):
+    label = f"v2_reserve_tail_{role}" if plan.get("variant") == RESERVE_TAIL_VARIANT else f"dec11_tail_{role}"
+    return f"fast_c{plan['cycle']:03d}_progressive_{label}"
+
+
 def arm(root, work, plan, compute, role):
     start, end = plan["start"], plan["end"]
     parent = Path(plan["sources"][role])
-    label = f"dec11_tail_{role}"
-    run = f"fast_c{plan['cycle']:03d}_progressive_{label}"
+    reserve = plan.get("variant") == RESERVE_TAIL_VARIANT
+    if reserve and role != "candidate":
+        raise ValueError("The reserve continuation must reuse its completed headroom control")
+    run = tail_run(plan, role)
     time_left = timed_phase(work, compute, role, 1100)
     options = {"fixed_recovery_average_start": start, "recovery_weight_average_every": RECOVERY_INTERVAL,
                "skip_fixed_mask_collection": True, "eval_relative": True, "deterministic_recovery_holdout": True,
                "train_img_size": 224, "model_drop_rate": .2, "label_smoothing": 0., "timeout": time_left}
+    def before_launch():
+        free = MIN_FREE_FIXED - checkpoint_credit(root / run, FIXED_CHECKPOINT_BYTES) if reserve else MIN_FREE
+        check_resources(root, minimum_free=free)
+
+    label = "v2_reserve_tail_candidate" if reserve else f"dec11_tail_{role}"
     tip = activity(work, plan, label, train, run, root, parent, None, start, end - start, lr=plan["lr"],
-                   training_options=options, before_launch=lambda: check_resources(root, minimum_free=MIN_FREE))
+                   training_options=options, before_launch=before_launch)
     return verify_tail(tip, plan, role)
 
 
@@ -77,10 +130,19 @@ def verify_tail(tip, plan, role):
     parent = Path(plan["sources"][role])
     run = tip.parents[1]
     stages = list(range(start + RECOVERY_INTERVAL, end + 1, RECOVERY_INTERVAL))
-    validate_training_inputs(run, {"init.ckpt": str(parent), "init.damage": None, "init.selection": None,
-                                  "prune.enabled": False, "defrost.enabled": False, "optim.lr": plan["lr"],
-                                  "optim.schedule": "constant", "data.eval_splits": ["holdout"], "train.steps": end - start,
-                                  "model.drop_rate": .2, "aug.train_img_size": 224, "aug.smoothing": 0.})
+    inputs = {"init.ckpt": str(parent), "init.damage": None, "init.selection": None,
+              "prune.enabled": False, "defrost.enabled": False, "optim.lr": plan["lr"],
+              "optim.schedule": "constant", "data.eval_splits": ["holdout"], "train.steps": end - start,
+              "model.drop_rate": .2, "aug.train_img_size": 224, "aug.smoothing": 0.}
+    if plan.get("variant") == RESERVE_TAIL_VARIANT:
+        inputs.update({"init.saved_mask_repair": None, "collector.enabled": False,
+                       "train.eval_every": RECOVERY_INTERVAL, "train.eval_relative": True,
+                       "train.recovery_weight_average_every": RECOVERY_INTERVAL,
+                       "train.averaged_recovery_margin_weight": None, "train.label_smoothing_switch": None,
+                       "train.full_resolution_after": None, "optim.averaged_recovery_lr": None})
+        if not (tip / "recovery_average.pt").is_file():
+            raise ValueError(f"The {role} reserve tail lacks its saved recovery average")
+    validate_training_inputs(run, inputs)
     if (complete_checkpoint(run, end).resolve() != tip or not same_checkpoint_masks(parent, tip)
             or not observed_full_recovery(run, start, stages, deterministic_holdout=True)):
         raise ValueError(f"The {role} tail differs from its fixed mask or deterministic schedule")
@@ -105,15 +167,22 @@ def pair_result(plan, state, candidate, control):
 
 
 def replay_tail(root, work, state, deadline):
-    plan = freeze(root, work, state, deadline)
-    original_plan = read(work.parent / "progressive_plan.json")
-    original = read(work.parent / "progressive_attempt_0.json")
-    stage = Stage(**original_plan["stage"])
-    if verify_decision(root, original_plan, state, stage, original["candidate"], original["control"]) != original:
-        raise ValueError("The original signed cuts or paired checkpoints changed")
+    if work.name == "reserve_tail":
+        plan, stage = reserve_tail_plan(root, work, state, deadline)
+        if read(work / "plan.json") != plan:
+            raise ValueError("The reserve continuation has no matching frozen plan")
+    else:
+        plan = freeze(root, work, state, deadline)
+        original_plan = read(work.parent / "progressive_plan.json")
+        original = read(work.parent / "progressive_attempt_0.json")
+        stage = Stage(**original_plan["stage"])
+        if verify_decision(root, original_plan, state, stage, original["candidate"], original["control"]) != original:
+            raise ValueError("The original signed cuts or paired checkpoints changed")
 
     def restore(role):
-        run = root / f"fast_c{plan['cycle']:03d}_progressive_dec11_tail_{role}"
+        if role == "control" and plan.get("variant") == RESERVE_TAIL_VARIANT:
+            return verify_tail(Path(plan["control_checkpoint"]), plan, role)
+        run = root / tail_run(plan, role)
         return verify_tail(complete_checkpoint(run, plan["end"]).resolve(), plan, role)
 
     result = pair_result(plan, state, restore("candidate"), restore("control"))
@@ -122,14 +191,26 @@ def replay_tail(root, work, state, deadline):
     return plan, stage, result
 
 
+def tail_policy(plan, stage, result):
+    proof = {"tail": True, "plan_sha256": recipe_digest(plan), "decision_sha256": recipe_digest(result), "windows": []}
+    if plan.get("variant") == RESERVE_TAIL_VARIANT:
+        proof.update(tail_variant=RESERVE_TAIL_VARIANT, work="progressive_v2", registration_sha256=plan["registration_sha256"],
+                     stage=asdict(stage), attempt=1, quality_streak=0)
+    return proof
+
+
 def verify_pending_tail(cycle_work, state, pending, cutoff):
-    work = cycle_work / TAIL_DIRECTORY
-    recorded = read(work / "plan.json")
-    plan, _, result = replay_tail(cycle_work.parent, work, state, recorded["deadline"])
     proof = pending["deadline_policy"]["progressive"]
+    variant = proof.get("tail_variant")
+    if variant not in (None, RESERVE_TAIL_VARIANT):
+        raise ValueError("Pending tail acceptance refers to an unknown fixed-mask continuation")
+    work = cycle_work / (RESERVE_TAIL_DIRECTORY if variant else TAIL_DIRECTORY)
+    recorded = read(work / "plan.json")
+    plan, stage, result = replay_tail(cycle_work.parent, work, state, recorded["deadline"])
     if (proof["decision_sha256"] != recipe_digest(result) or proof["plan_sha256"] != recipe_digest(plan)
             or result["candidate"]["checkpoint"] != pending["checkpoint"] or result["net"] != pending["net_removed"]
-            or result["live_weights"] != pending["live_weights"] or plan["end"] != pending["step"]):
+            or result["live_weights"] != pending["live_weights"] or plan["end"] != pending["step"]
+            or variant == RESERVE_TAIL_VARIANT and proof != tail_policy(plan, stage, result)):
         raise ValueError("Pending tail acceptance disagrees with its verified pair")
     return committed_before(cycle_work, pending, plan["deadline"], cutoff=cutoff, filename=COMMIT, check_rename_time=True)
 
@@ -139,16 +220,20 @@ def publish_tail(root, work, state, compute):
     from pruning_deadline import publish, recent
 
     cycle_work = work.parent.parent
+    reserve = work.name == "reserve_tail"
     if (cycle_work / "accepted.json").exists():
         accepted = pending_dynamic_acceptance(cycle_work, state)
         if accepted is None:
             raise ValueError("The pending tail acceptance has no committed witness")
+        variant = accepted.get("deadline_policy", {}).get("progressive", {}).get("tail_variant")
+        if reserve != (variant == RESERVE_TAIL_VARIANT):
+            raise ValueError("The pending acceptance belongs to a different continuation")
     else:
         plan, stage, result = replay_tail(root, work, state, compute.deadline)
-        proof = {"tail": True, "plan_sha256": recipe_digest(plan), "decision_sha256": recipe_digest(result), "windows": []}
+        proof = tail_policy(plan, stage, result)
         picked = {"checkpoint": result["candidate"]["checkpoint"], "step": plan["end"], "budget_per_cut": SIGNED_BUDGET,
                   "cut_cadence": stage.cuts, "reason": "progressive_fixed_mask_tail", "recovery": {
-                      "checkpoint": result["candidate"]["checkpoint"], "status": "progressive_verified", "attempt": 0,
+                      "checkpoint": result["candidate"]["checkpoint"], "status": "progressive_verified", "attempt": int(reserve),
                       "recipe": {"max_loss": plan["max_loss"], "min_top1": plan["min_top1"]}}}
         values = {**plan, "prunable_weights": plan["total"]}
         accepted = publish(root, cycle_work, state, values, compute, work / "candidate_clock.json", recent(root, state["cycle"]),
@@ -156,18 +241,39 @@ def publish_tail(root, work, state, compute):
                            {"active": "progressive", "bounded": True, "progressive": proof})
         if not committed_before(cycle_work, accepted, compute.deadline, filename=COMMIT, check_rename_time=True):
             raise ValueError("The tail acceptance could not commit before its deadline")
-    record(root / "accepted.json", accepted)
+    if reserve:
+        print(f"Verified reserve-tail acceptance pending at {cycle_work / 'accepted.json'}.", flush=True)
+    else:
+        record(root / "accepted.json", accepted)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--deadline", type=float, required=True)
-    parser.add_argument("--publish", action="store_true", help="Replay and publish an already qualified continuation")
+    parser.add_argument("--reserve-tail", action="store_true", help="Continue the v2 reserve against the completed headroom control")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--publish", action="store_true", help="Replay and publish an already qualified continuation")
+    mode.add_argument("--check-plan", action="store_true", help="Verify the reserve-tail inputs without writing or training")
     args = parser.parse_args()
+    if args.check_plan and not args.reserve_tail:
+        parser.error("--check-plan requires --reserve-tail")
     root = args.root.resolve()
     state = read(root / "accepted.json")
-    work = root / f"cycle_{state['cycle']+1:03d}" / TAIL_DIRECTORY
+    directory = RESERVE_TAIL_DIRECTORY if args.reserve_tail else TAIL_DIRECTORY
+    work = root / f"cycle_{state['cycle']+1:03d}" / directory
+    if args.reserve_tail and not args.publish:
+        status = read(root / "status.json")
+        if status["state"] != "quality_stop" or status["reason"] != QUALITY_STOP_V2:
+            raise ValueError("The reserve continuation requires the stopped v2 controller")
+        if (work.parent.parent / "accepted.json").exists() or not time.time() < args.deadline < math.inf:
+            raise ValueError("The reserve continuation requires time before cutoff and no pending acceptance")
+        if (work / "result.json").exists():
+            raise ValueError("The reserve continuation already finished")
+    if args.check_plan:
+        plan, _ = reserve_tail_plan(root, work, state, args.deadline)
+        print(plan, flush=True)
+        return
     work.mkdir(exist_ok=True)
     if not args.publish and (work / "result.json").exists():
         raise ValueError("The fixed-mask continuation already finished")
@@ -175,11 +281,19 @@ def main():
         if args.publish:
             publish_tail(root, work, state, compute)
             return
-        plan = freeze(root, work, state, args.deadline)
+        if args.reserve_tail:
+            plan, _ = reserve_tail_plan(root, work, state, args.deadline)
+            if not (work / "plan.json").exists():
+                record(work / "plan.json", plan)
+        else:
+            plan = freeze(root, work, state, args.deadline)
         moved = arm(root, work, plan, compute, "candidate")
         result = {"plan_sha256": recipe_digest(plan), "candidate": moved, "passed": False}
         if moved["passed"]:
-            control = arm(root, work, plan, compute, "control")
+            if args.reserve_tail:
+                control = verify_tail(Path(plan["control_checkpoint"]), plan, "control")
+            else:
+                control = arm(root, work, plan, compute, "control")
             result = pair_result(plan, state, moved, control)
         record(work / "result.json", result)
         print(f"Progressive tail qualified: {result['passed']}. Evidence: {work / 'result.json'}", flush=True)

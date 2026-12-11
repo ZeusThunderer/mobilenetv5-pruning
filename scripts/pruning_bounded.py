@@ -530,6 +530,9 @@ def campaign_status(root, now, deadline=None):
             status_active = True
             probe = "progressive_v2/headroom" if version == 2 else "progressive/dec11_tail"
             activity = work / probe / "progressive_activity.json"
+            reserve_tail = work / "progressive_v2/reserve_tail/progressive_activity.json"
+            if version == 2 and reserve_tail.is_file():
+                activity = reserve_tail
         if progressive := state.get("deadline_policy", {}).get("progressive"):
             result["progressive"] = {key: progressive[key] for key in ("windows", "sustained_speedup", "feasible_milestone")
                                      if key in progressive}

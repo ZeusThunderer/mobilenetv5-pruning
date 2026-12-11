@@ -152,6 +152,19 @@ def test_headroom_rejects_a_different_fixed_mask_training_recipe(headroom):
         proof.policy.verify_headroom(proof.root, proof.state, proof.deadline)
 
 
+def test_complete_failed_probe_is_available_only_as_comparison_evidence(headroom):
+    proof = headroom
+    proof.receipt["window"][1]["top1"] = .8369
+    proof.receipt["passed"] = False
+    proof.metrics(proof.tip.parents[1], proof.receipt["window"])
+    proof.progressive.record(proof.probe / "result.json", proof.receipt)
+    measured = proof.policy.verify_headroom_probe(proof.root, proof.state, proof.deadline)
+    assert measured["passed"] is False and measured["checkpoint"] == str(proof.tip)
+    assert measured["receipt_sha256"] == proof.progressive.recipe_digest(proof.receipt)
+    with pytest.raises(ValueError, match="qualifying deterministic window"):
+        proof.policy.verify_headroom(proof.root, proof.state, proof.deadline)
+
+
 @pytest.mark.parametrize(("field", "value"), [("top1", .8369), ("loss", .63101), ("evaluator", "compiled")])
 def test_headroom_rechecks_the_quality_window_even_if_the_receipt_agrees(headroom, field, value):
     proof = headroom

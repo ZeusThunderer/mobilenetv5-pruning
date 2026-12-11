@@ -126,16 +126,25 @@ def _verify_headroom(root, state, deadline):
     window = [metrics[step] for step in steps]
     path = probe / "result.json"
     result = read(path)
-    if (not all(MIN_TOP1 <= row["top1"] <= 1 and 0 < row["loss"] < math.inf and 0 < row["t"] < deadline for row in window)
-            or window[-1]["loss"] > MAX_CE or path.stat().st_ctime_ns / 1e9 >= deadline
-            or result != {"plan_sha256": recipe_digest(plan), "checkpoint": str(tip), "window": window, "passed": True}):
-        raise ValueError("The headroom result does not match a qualifying deterministic window before the cutoff")
-    return {"checkpoint": str(tip), "receipt_sha256": recipe_digest(result)}
+    passed = all(row["top1"] >= MIN_TOP1 for row in window) and window[-1]["loss"] <= MAX_CE
+    if (not all(0 <= row["top1"] <= 1 and 0 < row["loss"] < math.inf and 0 < row["t"] < deadline for row in window)
+            or path.stat().st_ctime_ns / 1e9 >= deadline or result.get("passed") is not passed
+            or result != {"plan_sha256": recipe_digest(plan), "checkpoint": str(tip), "window": window, "passed": passed}):
+        raise ValueError("The headroom result does not match its deterministic window before the cutoff")
+    return {**result, "source": str(source), "previous_window": previous_window, "receipt_sha256": recipe_digest(result)}
 
 
-def verify_headroom(root, state, deadline) -> dict:
-    """Return the qualified warm source and its receipt identity without advancing the cursor."""
+def verify_headroom_probe(root, state, deadline) -> dict:
+    """Verify the complete probe, including outcomes below the headroom threshold."""
     try:
         return _verify_headroom(root, state, deadline)
     except RuntimeError as error:
         raise ValueError(f"Invalid headroom evidence: {error}") from error
+
+
+def verify_headroom(root, state, deadline) -> dict:
+    """Return the qualified warm source and its receipt identity without advancing the cursor."""
+    result = verify_headroom_probe(root, state, deadline)
+    if not result["passed"]:
+        raise ValueError("The headroom result does not match a qualifying deterministic window before the cutoff")
+    return {key: result[key] for key in ("checkpoint", "receipt_sha256")}
