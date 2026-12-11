@@ -397,10 +397,24 @@ policy to these registered moving arms as well. Keep the three reusable
 files in reclaimable cache when at least 6 GiB is available. The next
 same-parent reference will measure the effect on restore time.
 
-C397 completed all 15 signed cuts and 15 returns for 149,685 provisional
-removals. The saved candidate passed its three deterministic absolute
-checks at 83.69%, 83.81% and 83.95%. The exact C396-based no-cut reference
-started before acceptance.
+C397 completed all 15 signed cuts and 15 returns. The saved candidate
+passed its three deterministic absolute checks at 83.69%, 83.81% and
+83.95%. Its paired CE gaps against the exact C396-based no-cut reference
+were +0.002722, +0.003146 and +0.001125. The controller reloaded after the
+reference exited, replayed the pair and accepted 149,685 physical net
+removals at 2.54271×. The complete stage delivered 133,480 removals per
+calendar hour and 133,540 per occupied hour. C398 registered from this
+checkpoint at 15 cuts of 14,256 with the witnessed C396 reserve of 12,672.
+Its first live cut applied all 14,256 weights at step 1,073,000 with a
+signed spend of 0.004886.
+
+After C398 loaded C397, the WSL client still reported zero resident
+pages for the reusable checkpoint files. A separate read of a 2 MiB
+slice of the mask left zero resident bytes after ordinary I/O. It
+reported 2,211,840 resident bytes while the slice was mapped and zero
+again after closing the mapping. The client page cache has therefore
+shown no reuse on this drive. Compare the next reference's measured
+restore time before crediting the cache change.
 
 The first expansion from 15 to 30 cuts now registers the preceding
 15-cut geometry at the full accepted dose as its reserve. At 14,256
