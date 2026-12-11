@@ -326,6 +326,14 @@ candidate retained 133,050 fewer nonzero weights and passed the absolute
 window at 83.65%, 83.79% and 83.75% top-1. The matched no-cut control
 started from C395 before the campaign considered acceptance.
 
+The three C396 paired CE gaps were +0.001876, +0.001861 and +0.000720.
+The corresponding top-1 changes were −0.05, −0.10 and −0.13 percentage
+points. The exact pair passed, and the launcher accepted step 1,069,750
+with 116,517,375 live weights at 2.53945×. The complete cycle delivered
+111,484 removals per occupied hour and 110,507 per calendar hour. The
+3× milestone required about 104,600 per calendar hour at acceptance.
+Two complete four-cycle windows determine the sustained pace.
+
 The C395 sequence spent 1,226 of its 5,906 occupied seconds evaluating
 the holdout. In the archived matched arms, a warm deterministic holdout
 took about 51.4 seconds and the ordinary compiled holdout took about
@@ -371,6 +379,15 @@ and paired holdouts. If it fails, run the proven 12,672 dose at the same
 schedule and reuse any completed no-cut control. Carry the rejected dose
 as a ceiling so consecutive cycles cannot keep retrying it. Registered
 stages keep the dose and reserve frozen at launch.
+
+C396 qualified this increase with its first-attempt pair. The controller
+reloaded after the reference saved its final checkpoint, replayed the
+pair and registered C397 from the accepted C396 model with 14,256
+weights per cut and a 12,672 reserve. The 1,250-update checkpoint cadence
+and three deterministic qualifying checks are active in the new stage.
+Calibration used 8,000 labelled training images and a disjoint 1,024-image
+training screen. The first live cut removed all 14,256 weights at step
+1,069,750 with a signed spend of 0.004665.
 
 After a qualifying headroom probe, register a fresh pair from its
 verified checkpoint while retaining the accepted C394 model and both
