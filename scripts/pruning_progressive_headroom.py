@@ -1,21 +1,37 @@
 """Replay the fixed-mask headroom probe before using its checkpoint for pruning."""
 
+import argparse
+import fcntl
 import math
+import signal
 from dataclasses import asdict
 from pathlib import Path
 
-from fast_pruning import verify_control_anchor
+from fast_pruning import QualityStop, train, verify_control_anchor
 from pruning_bounded import observed_full_recovery
-from pruning_campaign import validate_training_inputs
+from pruning_campaign import (
+    TrialTimeLimit,
+    check_resources,
+    stop_campaign,
+    validate_training_inputs,
+)
+from pruning_compute import ComputeBudget
 from pruning_pilot import complete_checkpoint, holdout, same_checkpoint_masks
 from pruning_progressive import (
+    COMMIT,
+    MIN_FREE_FIXED,
+    QUALITY_STOP_V2,
     SKIPPED_CONTROL,
     Stage,
+    activity,
     arm_name,
     progressive_gate,
     read,
     recipe_digest,
+    record,
     reserve_stage,
+    stage_budget_seconds,
+    timed_phase,
     verify_arm,
 )
 
@@ -24,6 +40,9 @@ from sparsify.train.recovery import RECOVERY_INTERVAL, recovery_window_passes
 MIN_TOP1 = .837
 MAX_CE = .631
 SPAN = 3 * RECOVERY_INTERVAL
+DIRECT_DIRECTORY = "parent_headroom"
+DIRECT_UPDATES = 5 * RECOVERY_INTERVAL
+DIRECT_ALLOWANCE = 1400
 
 
 def _rotated_rejection(run, registration, stage, receipt):
@@ -144,7 +163,140 @@ def verify_headroom_probe(root, state, deadline) -> dict:
 
 def verify_headroom(root, state, deadline) -> dict:
     """Return the qualified warm source and its receipt identity without advancing the cursor."""
+    root = Path(root).resolve()
+    if (direct_work(root, state) / "plan.json").is_file():
+        return verify_direct_headroom(root, state, deadline)
     result = verify_headroom_probe(root, state, deadline)
     if not result["passed"]:
         raise ValueError("The headroom result does not match a qualifying deterministic window before the cutoff")
     return {key: result[key] for key in ("checkpoint", "receipt_sha256")}
+
+
+def direct_work(root, state):
+    return root / f"cycle_{state['cycle'] + 1:03d}" / "progressive_v2" / DIRECT_DIRECTORY
+
+
+def direct_plan(root, state, deadline):
+    work = direct_work(root, state).parent
+    original = read(work / "progressive_plan.json")
+    cycle, start = state["cycle"] + 1, state["step"]
+    source = state["checkpoint"]
+    stage = Stage(**original["stage"])
+    if (original.get("work") != "progressive_v2" or original.get("candidate_first") is not True
+            or original["cycle"] != cycle or original["deadline"] != deadline or stage.start != start
+            or original["source"] != source or original["parent"] != source):
+        raise ValueError("Fixed-mask headroom requires the original accepted parent after a v2 rejection")
+    prior = state["deadline_policy"]["progressive"]
+    if prior["registration_sha256"] != original["registration_sha256"]:
+        raise ValueError("Fixed-mask headroom lost its registered accepted predecessor")
+    return {"cycle": cycle, "work": original["work"], "parent": source, "candidate_first": True, "deadline": deadline,
+            "start": start, "end": start + DIRECT_UPDATES, "average_from": start + 2 * RECOVERY_INTERVAL,
+            "lr": stage.floor_lr, "initial_target": min(stage.target, prior["stage"]["target"]),
+            "min_top1": MIN_TOP1, "max_ce": MAX_CE, "progressive_plan_sha256": recipe_digest(original),
+            "rejections": _rejections(root, work, original, stage)}
+
+
+def direct_endpoint(root, plan):
+    run = root / f"fast_c{plan['cycle']:03d}_progressive_v2_control_parent_headroom"
+    return complete_checkpoint(run, plan["end"])
+
+
+def direct_result(root, state, plan):
+    tip = direct_endpoint(root, plan)
+    run, source = tip.parents[1], Path(plan["parent"])
+    average = plan["average_from"]
+    steps = range(average + RECOVERY_INTERVAL, plan["end"] + 1, RECOVERY_INTERVAL)
+    config = read(source.parents[1] / "config.json")
+    inputs = {key: config[key] for key in ("seed", "data", "aug", "model")}
+    inputs.update({"init.ckpt": str(source), "init.damage": None, "init.selection": None, "init.saved_mask_repair": None,
+                   "prune.enabled": False, "defrost.enabled": False, "collector.enabled": False, "optim.lr": plan["lr"],
+                   "optim.schedule": "constant", "optim.averaged_recovery_lr": None, "train.eval_relative": True,
+                   "train.steps": DIRECT_UPDATES, "train.eval_every": RECOVERY_INTERVAL,
+                   "train.fixed_recovery_average_start": average, "train.recovery_weight_average_every": RECOVERY_INTERVAL,
+                   "train.deterministic_recovery_holdout_start": steps.start, "train.label_smoothing_switch": None,
+                   "train.averaged_recovery_margin_weight": None, "train.full_resolution_after": None})
+    validate_training_inputs(run, inputs)
+    if (tip.resolve() != tip or not (tip / "recovery_average.pt").is_file()
+            or verify_control_anchor(root, state, tip) != plan["end"]
+            or not observed_full_recovery(run, average, steps, deterministic_holdout=True)):
+        raise ValueError("The direct headroom checkpoint differs from its fixed-mask recovery plan")
+    metrics = holdout(run)
+    window = [metrics[step] for step in steps]
+    if not all(0 <= row["top1"] <= 1 and 0 < row["loss"] < math.inf and 0 < row["t"] < plan["deadline"] for row in window):
+        raise ValueError("The direct headroom result has invalid deterministic measurements")
+    passed = all(row["top1"] >= plan["min_top1"] for row in window) and window[-1]["loss"] <= plan["max_ce"]
+    return {"plan_sha256": recipe_digest(plan), "checkpoint": str(tip), "window": window, "passed": passed}
+
+
+def verify_direct_headroom(root, state, deadline):
+    work = direct_work(root, state)
+    plan = direct_plan(root, state, deadline)
+    if read(work / "plan.json") != plan:
+        raise ValueError("The direct headroom plan differs from its registered parent and rejections")
+    result = direct_result(root, state, plan)
+    path = work / "result.json"
+    if not result["passed"] or read(path) != result or path.stat().st_ctime_ns / 1e9 >= deadline:
+        raise ValueError("The direct headroom result did not qualify before the cutoff")
+    return {"checkpoint": result["checkpoint"], "receipt_sha256": recipe_digest(result), "initial_target": plan["initial_target"]}
+
+
+def run_direct_headroom(root, state, compute):
+    work = direct_work(root, state)
+    plan = direct_plan(root, state, compute.deadline)
+    cycle = work.parents[1]
+    status = read(root / "status.json")
+    tail = work.parent / "near_miss/result.json"
+    if (status["state"] != "quality_stop" or status["reason"] != QUALITY_STOP_V2
+            or read(root / "accepted.json") != state or any((cycle / name).exists() for name in ("accepted.json", COMMIT))
+            or tail.is_file() and read(tail)["passed"]):
+        raise ValueError("Direct headroom requires a terminal v2 rejection with no pending acceptance")
+    if compute.remaining_seconds <= stage_budget_seconds(Stage(plan["end"], 15, plan["initial_target"])) + DIRECT_ALLOWANCE:
+        raise ValueError("Insufficient time to check headroom and run a new matched pair")
+    work.mkdir(parents=True, exist_ok=True)
+    path, result_path = work / "plan.json", work / "result.json"
+    if path.is_file():
+        if read(path) != plan:
+            raise ValueError("The registered direct headroom plan changed on resume")
+    else:
+        record(path, plan)
+    if result_path.is_file():
+        result = read(result_path)
+        if result.get("checkpoint") and result != direct_result(root, state, plan):
+            raise ValueError("The direct headroom receipt changed on resume")
+        return result
+    run = f"fast_c{plan['cycle']:03d}_progressive_v2_control_parent_headroom"
+    options = {"fixed_recovery_average_start": plan["average_from"], "recovery_weight_average_every": RECOVERY_INTERVAL,
+               "skip_fixed_mask_collection": True, "eval_relative": True, "deterministic_recovery_holdout": True,
+               "deterministic_recovery_holdout_start": plan["average_from"] + RECOVERY_INTERVAL,
+               "train_img_size": 224, "model_drop_rate": .2, "label_smoothing": 0.,
+               "timeout": timed_phase(work, compute, "candidate", DIRECT_ALLOWANCE)}
+
+    def before_launch():
+        check_resources(root, minimum_free=MIN_FREE_FIXED)
+
+    try:
+        tip = activity(work.parent, plan, run, train, run, root, Path(plan["parent"]), None, plan["start"], DIRECT_UPDATES,
+                       lr=plan["lr"], training_options=options, before_launch=before_launch)
+        if tip != direct_endpoint(root, plan):
+            raise ValueError("The direct headroom probe ended before its registered checkpoint")
+        result = direct_result(root, state, plan)
+    except (QualityStop, TrialTimeLimit) as error:
+        result = {"plan_sha256": recipe_digest(plan), "passed": False, "reason": str(error)}
+    record(result_path, result)
+    return result
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Run one verified fixed-mask probe from the last accepted parent")
+    parser.add_argument("--direct-campaign", type=Path, required=True)
+    args = parser.parse_args()
+    root = args.direct_campaign.resolve()
+    lock = Path(__file__).resolve().parents[1] / "runs/cadence189_inputs/gpu0.lock"
+    with lock.open("a") as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        state, status = (read(root / name) for name in ("accepted.json", "status.json"))
+        signal.signal(signal.SIGTERM, stop_campaign)
+        with ComputeBudget(root / "compute.json", 7 * 24 * 3600,
+                           initial_charge_seconds=0, deadline=status["deadline"]) as compute:
+            result = run_direct_headroom(root, state, compute)
+    print(result, flush=True)

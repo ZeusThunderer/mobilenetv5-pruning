@@ -65,6 +65,8 @@ def verify_headroom_request(root, state, request, deadline):
     evidence = verify_headroom(root, state, deadline)
     if (request.get("warm_anchor"), request.get("headroom_sha256")) != (evidence["checkpoint"], evidence["receipt_sha256"]):
         raise ValueError("The progressive registration differs from the verified headroom checkpoint")
+    if "initial_target" in evidence and request.get("initial_target", request.get("stage", {}).get("target")) != evidence["initial_target"]:
+        raise ValueError("The progressive registration differs from the qualified headroom dose")
     return evidence
 
 
@@ -81,7 +83,7 @@ def headroom_registration(root, state, settings, deadline):
     evidence = verify_headroom(root, state, deadline)
     return {**previous, "version": 3, "initial_cycle": state["cycle"], "initial_checkpoint": state["checkpoint"],
             "warm_anchor": evidence["checkpoint"], "headroom_sha256": evidence["receipt_sha256"],
-            "initial_target": 25344, "candidate_first": True}
+            "initial_target": evidence.get("initial_target", 25344), "candidate_first": True}
 
 
 @dataclass(frozen=True)

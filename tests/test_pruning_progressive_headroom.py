@@ -92,7 +92,8 @@ def headroom(monkeypatch, tmp_path):
     receipt = {"plan_sha256": progressive.recipe_digest(plan), "checkpoint": str(tip), "window": window, "passed": True}
     progressive.record(probe / "result.json", receipt)
     return SimpleNamespace(policy=policy, progressive=progressive, root=tmp_path, work=work, probe=probe, deadline=deadline,
-                           state=state, plan=plan, tip=tip, receipt=receipt, candidates=candidates, metrics=metrics)
+                           state=state, plan=plan, tip=tip, receipt=receipt, candidates=candidates, metrics=metrics,
+                           save=save, row=row)
 
 
 @pytest.mark.parametrize("rotated", [False, True])
@@ -108,6 +109,62 @@ def test_headroom_replays_real_mask_and_holdout_records(headroom, rotated):
     assert proof.policy.verify_headroom(proof.root, proof.state, proof.deadline) == expected
     with pytest.raises(ValueError, match="parent and deadline"):
         proof.policy.verify_headroom(proof.root, proof.state, proof.deadline + 1)
+
+
+def test_direct_probe_reuses_the_accepted_mask_and_caps_the_new_dose(headroom, monkeypatch):
+    h = headroom
+    original = h.progressive.read(h.work / "progressive_plan.json")
+    stage = h.progressive.Stage(**original["stage"])
+    _, parent = h.save("direct_accepted", stage.start, h.state["checkpoint"])
+    original.update(parent=str(parent), source=str(parent), registration_sha256="active")
+    h.progressive.record(h.work / "progressive_plan.json", original)
+    for attempt, candidate in enumerate(h.candidates):
+        run = candidate.parents[1]
+        config = h.progressive.read(run / "config.json")
+        config["init"]["ckpt"] = str(parent)
+        h.progressive.record(run / "config.json", config)
+        path = h.work / f"progressive_attempt_{attempt}.json"
+        rejection = h.progressive.read(path)
+        rejection["plan_sha256"] = rejection["candidate"]["plan_sha256"] = h.progressive.recipe_digest(original)
+        h.progressive.record(path, rejection)
+        h.progressive.record(h.work / f"progressive_candidate_{attempt}.json", rejection["candidate"])
+    state = {**h.state, "step": stage.start, "checkpoint": str(parent),
+             "deadline_policy": {"progressive": {"stage": {"target": 12672}, "registration_sha256": "active"}}}
+    h.progressive.record(h.root / "accepted.json", state)
+    status = {"state": "quality_stop", "reason": h.progressive.QUALITY_STOP_V2}
+    h.progressive.record(h.root / "status.json", status)
+    monkeypatch.setattr(h.policy, "timed_phase", lambda *a: lambda: 60)
+    launches = []
+
+    def activity(work, plan, label, train, name, root, source, selection, start, steps, *, lr, training_options, before_launch):
+        assert work == h.work and source == parent and selection is None and steps == 1250 and lr == stage.floor_lr
+        assert plan["candidate_first"] is True and label == name
+        assert training_options["deterministic_recovery_holdout_start"] == start + 750
+        average = training_options["fixed_recovery_average_start"]
+        run, tip = h.save(name, start + steps, parent, fixed_start=average)
+        config = h.progressive.read(run / "config.json")
+        config["train"].update(steps=steps, deterministic_recovery_holdout_start=start + 750)
+        config["optim"]["lr"] = lr
+        h.progressive.record(run / "config.json", config)
+        h.metrics(run, [h.row(at) for at in range(start + 750, start + 1251, 250)])
+        launches.append(tip)
+        return tip
+
+    monkeypatch.setattr(h.policy, "activity", activity)
+    compute = SimpleNamespace(remaining_seconds=6500, deadline=h.deadline)
+    result = h.policy.run_direct_headroom(h.root, state, compute)
+    assert result["passed"] and len(launches) == 1
+    assert h.policy.run_direct_headroom(h.root, state, compute) == result and len(launches) == 1
+    assert h.progressive.read(h.root / "accepted.json") == state
+    settings = {"progressive_pruning": {"version": 2}}
+    request = h.progressive.headroom_registration(h.root, state, settings, h.deadline)
+    assert request["version"] == 3 and request["initial_target"] == 12672 and request["warm_anchor"] == str(launches[0])
+    assert h.progressive.verify_headroom_request(h.root, state, request, h.deadline)["receipt_sha256"] == request["headroom_sha256"]
+    with pytest.raises(ValueError, match="qualified headroom dose"):
+        h.progressive.verify_headroom_request(h.root, state, {**request, "initial_target": 25344}, h.deadline)
+    torch.save({"masks": [torch.tensor([False, True])]}, launches[0] / "halt.pt")
+    with pytest.raises(ValueError, match="changed the accepted mask"):
+        h.policy.verify_headroom(h.root, state, h.deadline)
 
 
 def test_headroom_rejects_unwitnessed_or_altered_primary_rotation(headroom):

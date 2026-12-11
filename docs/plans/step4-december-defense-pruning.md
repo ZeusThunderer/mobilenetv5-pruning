@@ -516,6 +516,17 @@ reload watcher targets the last matched recovery checkpoint for this
 route. The rescue's reference prefix can also reuse the verified native
 copy of its original input under the same registered training settings.
 
+C399's extra candidate window returned 83.45%, 83.54% and 83.44%.
+It failed the unchanged absolute gate, so no paired reference ran and
+the accepted cursor stayed at C398. A dedicated probe then took the same
+GPU lock and restored the accepted C398 checkpoint from its verified
+native copy. It trains the fixed mask for 1,250 updates at 1.9e-6. The
+three deterministic checks at +750, +1,000 and +1,250 must each reach
+83.70%, with endpoint CE at most 0.631, to authorize a new matched pair.
+The pair starts at the last accepted 12,672-weight dose and still verifies
+its physical removals, absolute metrics and matched reference. The probe
+itself does not change the accepted cursor.
+
 The C398 preview uses the accepted 116,234,640 live weights and 83.60%
 holdout top-1. The report and slides mark the run as ongoing. The Windows
 Desktop draft contains the eight-page report, ten slides in PDF and
