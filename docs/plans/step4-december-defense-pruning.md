@@ -586,6 +586,12 @@ PowerPoint, ten plots, twelve source CSVs and the teacher message. All
 27 archive entries passed verification. Official ImageNet validation
 is reserved for the registered cutoff.
 
+At the 20:00 Moscow cutoff on December 18, the installed service stops
+training, evaluates the last accepted checkpoint on official ImageNet
+validation and builds the verified final ZIP on the Windows desktop.
+GitHub publication requires the manual `--publish` command. The report,
+slides and message include the course repository link.
+
 After C398 loaded C397, the WSL client still reported zero resident
 pages for the reusable checkpoint files. A separate read of a 2 MiB
 slice of the mask left zero resident bytes after ordinary I/O. It

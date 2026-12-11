@@ -1,4 +1,4 @@
-"""Rebuild the public defense files from the last accepted checkpoint at the registered cutoff."""
+"""Build the defense files from the last accepted checkpoint at the registered cutoff."""
 import argparse
 import csv
 import hashlib
@@ -209,14 +209,18 @@ def verify_anonymous_documents(folder, revision):
             raise RuntimeError(f"Anonymous download differs from the verified build: {name}")
 
 
-def rebuild(campaign, cutoff, preview, *, diagnostics=None, desktop=None):
+def rebuild(campaign, cutoff, preview, *, diagnostics=None, desktop=None, publish=False):
+    if preview is None and not publish and desktop is None:
+        raise ValueError("The local final build requires a desktop destination")
+    if preview is not None and publish:
+        raise ValueError("A preview cannot be published")
     window = measurement(campaign, cutoff)
     if stages := completed_diagnostics(diagnostics, through_cycle=window["last_cycle"]):
         window["diagnostics"] = stages
     if preview is None:
         registration = read(campaign / "settings.json")["sustained_window"]
         if time.time() < DEADLINE or cutoff["as_of"] != DEADLINE or registration["started_at"] != window["start"]:
-            raise ValueError("Publication requires the registered December 18 cutoff")
+            raise ValueError("The final build requires the registered December 18 cutoff")
         official = read(campaign / OFFICIAL)
         check_official(official, cutoff)
         window["official_validation"] = official
@@ -258,7 +262,9 @@ def rebuild(campaign, cutoff, preview, *, diagnostics=None, desktop=None):
             "--author", author, env=build_env)
         check_documents(work, window)
         if desktop is not None:
-            make_desktop_archive(work, cutoff, desktop)
+            archive = make_desktop_archive(work, cutoff, desktop)
+            if preview is None and not publish:
+                return str(archive)
         if preview is not None:
             preview.mkdir(parents=True, exist_ok=True)
         else:
@@ -299,15 +305,19 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--campaign", required=True, type=Path)
     parser.add_argument("--cutoff", required=True, type=Path)
-    parser.add_argument("--preview", type=Path, help="Build and check locally, without publication")
-    parser.add_argument("--evaluate", action="store_true", help="Evaluate only the frozen official validation split")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--preview", type=Path, help="Build and check an interim snapshot locally")
+    mode.add_argument("--evaluate", action="store_true", help="Evaluate only the frozen official validation split")
+    mode.add_argument("--local-final", action="store_true", help="Build the verified final ZIP on the desktop")
+    mode.add_argument("--publish", action="store_true", help="Publish the verified final files to GitHub")
     parser.add_argument("--diagnostics", type=Path, help="Directory with the verified December diagnostic CSVs")
     parser.add_argument("--desktop", type=Path, help="Write the verified submission ZIP in this directory")
     args = parser.parse_args()
+    if args.local_final and args.desktop is None:
+        parser.error("--local-final requires --desktop")
     if args.evaluate:
-        if args.preview is not None:
-            parser.error("--evaluate cannot run in preview")
         print(evaluate_frozen(args.campaign, read(args.cutoff)))
     else:
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
-        print(rebuild(args.campaign, read(args.cutoff), args.preview, diagnostics=args.diagnostics, desktop=args.desktop))
+        print(rebuild(args.campaign, read(args.cutoff), args.preview, diagnostics=args.diagnostics, desktop=args.desktop,
+                      publish=args.publish))

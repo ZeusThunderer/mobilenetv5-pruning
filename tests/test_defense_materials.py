@@ -29,8 +29,10 @@ def test_defense_cutoff_agrees_across_timer_service_publisher_and_keepalive(publ
     assert f"OnCalendar={cutoff:%Y-%m-%d %H:%M:%S} {cutoff.tzinfo.key}" in timer
     condition = next(line for line in service if line.startswith("ExecCondition="))
     snapshot = next(line for line in service if "--save-cutoff" in line)
+    final = next(line for line in service if "--desktop" in line)
     assert condition.endswith(f"-ge {epoch}'")
     assert snapshot.endswith(f"--cutoff-at {epoch}'")
+    assert final.endswith("--local-final'") and all("--publish" not in line for line in service)
     assert f"$defenseCutoff = {epoch}" in keepalive
 
 
@@ -133,7 +135,8 @@ def test_desktop_archive_labels_snapshots_and_preserves_a_final_archive(publishe
 
 
 @pytest.mark.parametrize("cached_template", [False, True])
-def test_final_desktop_archive_is_ready_when_publication_is_unavailable(publisher, tmp_path, monkeypatch, cached_template):
+@pytest.mark.parametrize("publish", [False, True])
+def test_final_desktop_archive_is_ready_with_no_network_access(publisher, tmp_path, monkeypatch, cached_template, publish):
     root = tmp_path / "project"
     source = root / "submission"
     source.mkdir(parents=True)
@@ -172,12 +175,19 @@ def test_final_desktop_archive_is_ready_when_publication_is_unavailable(publishe
                 for name in publisher.DOCUMENTS:
                     (work / name).write_bytes(b"frozen document")
             return ""
-        assert args[:2] == ("git", "clone") and archive_path.is_file()
+        assert publish and args[:2] == ("git", "clone") and archive_path.is_file()
         raise subprocess.CalledProcessError(1, args)
 
     monkeypatch.setattr(publisher, "run", run)
-    with pytest.raises(subprocess.CalledProcessError):
-        publisher.rebuild(campaign, cutoff, preview=None, desktop=desktop)
+    with pytest.raises(ValueError, match="requires the registered December 18 cutoff"):
+        publisher.rebuild(campaign, {**cutoff, "as_of": publisher.DEADLINE - 1}, preview=None, desktop=desktop,
+                          publish=publish)
+    assert not archive_path.exists()
+    if publish:
+        with pytest.raises(subprocess.CalledProcessError):
+            publisher.rebuild(campaign, cutoff, preview=None, desktop=desktop, publish=True)
+    else:
+        assert publisher.rebuild(campaign, cutoff, preview=None, desktop=desktop) == str(archive_path)
     with zipfile.ZipFile(archive_path) as archive:
         assert archive.testzip() is None
         assert all(archive.read(name) == b"frozen document" for name in publisher.DOCUMENTS)
