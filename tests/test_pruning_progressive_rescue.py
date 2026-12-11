@@ -75,6 +75,23 @@ def registered_reserve(root, progressive, index, *, top1=.8348, attempt=1):
     return work, state, original, stage, result
 
 
+def test_primary_rescue_credits_only_its_complete_reference_prefix(modules, tmp_path, monkeypatch):
+    progressive, rescue, _ = modules
+    work, state, original, stage, result = registered_reserve(tmp_path, progressive, 0, attempt=0)
+    progressive.record(work / "progressive_attempt_1.json", {"passed": False})
+    free = rescue.MIN_FREE_FIXED + rescue.FIXED_CHECKPOINT_BYTES
+    monkeypatch.setattr(rescue.shutil, "disk_usage", lambda _: SimpleNamespace(free=free))
+    step = result["candidate"]["infeasible_at"]
+    deadline = original["deadline"]
+    prefix = rescue.reference_checkpoint(tmp_path, original, stage, step)
+    assert not rescue.can_reopen(work, state, deadline, attempt=0)
+
+    assert checkpoint(prefix.parents[1], step, progressive.record) == prefix
+    assert rescue.can_reopen(work, state, deadline, attempt=0)
+    (prefix / "recovery_average.pt").unlink()
+    assert not rescue.can_reopen(work, state, deadline, attempt=0)
+
+
 @pytest.mark.parametrize("index", [0, 1, 2])
 def test_near_miss_freezes_the_verified_reserve_at_its_actual_step(modules, tmp_path, monkeypatch, index):
     progressive, rescue, _ = modules

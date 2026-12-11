@@ -613,6 +613,14 @@ weights and 7.5e-6 trajectory. Both comparisons require their own
 same-source no-cut match and all three existing holdout checks. The
 larger dose at the lower rate remains unmeasured on the GPU.
 
+Both C399 v3 doses reached the same first exact check on the same LR
+schedule. Their fixed-mask recovery controls share that completed
+prefix. Recovery preflight now credits the existing checkpoint and its
+saved average. Replay still verifies its lineage, mask, schedule and
+exact holdout before using it. If the reserve pair rejects, the local
+handoff can archive its verified tails to free space while keeping the
+shared prefix and both original moving endpoints.
+
 The C398 preview uses the accepted 116,234,640 live weights and 83.60%
 holdout top-1. The report and slides mark the run as ongoing. The Windows
 Desktop draft contains the eight-page report, ten slides in PDF and
