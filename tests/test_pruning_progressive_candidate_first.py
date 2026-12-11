@@ -270,6 +270,40 @@ def test_headroom_compares_one_larger_dose_and_freezes_the_proven_reserve(progre
     assert progressive.dose_ceiling({}, {"deadline_policy": {"progressive": settled}}, attempt=0) == ceiling
 
 
+def test_dose_growth_can_use_room_below_a_rejected_ceiling(progressive, tmp_path):
+    prior = progressive.Stage(start=1073000, cuts=15, target=12672)
+    request = {"version": 2, "candidate_first": True, "initial_cycle": 394}
+    previous = {"stage": asdict(prior), "attempt": 0, "quality_streak": 1, "dose_ceiling": 14256,
+                "registration_sha256": progressive.recipe_digest(request)}
+    state = {"cycle": 398, "step": prior.end, "checkpoint": str(tmp_path / "accepted"), "accepted_at": time.time() - 10,
+             "deadline_policy": {"progressive": previous}}
+    settings = {"progressive_pruning": request, "mode": "moving", "prunable_weights": 295889472,
+                "max_loss": .69, "min_top1": .835}
+    compute = SimpleNamespace(deadline=time.time() + 7000, remaining_seconds=7000, checkpoint=lambda: 7000)
+    work = tmp_path / "cycle_399/progressive_v2"
+    work.mkdir(parents=True)
+    plan, stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
+    reserve = progressive.reserve_stage(stage, plan, control_passed=False)
+    assert (plan["interpolated_dose"], stage.target, reserve.target) == (True, 13464, 12672)
+    assert plan["joint_reserve_calibration"] is True and stage.control_key == reserve.control_key
+    assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
+    assert progressive.dose_ceiling(plan, state, 1, {"candidate": {"passed": False}}) == 14256
+    measured = {"candidate": {"passed": False, "checkpoint": "verified reject"}}
+    assert progressive.dose_ceiling(plan, state, 1, measured) == 13464
+    assert progressive.growth_target(reserve.target, 13464, interpolate=True) == reserve.target
+
+    progressive.record(work / "progressive_plan.json", {**plan, "stage": {**plan["stage"], "target": 13465}})
+    pending = {"deadline_policy": {"progressive": {"work": "progressive_v2"}}}
+    with pytest.raises(ValueError, match="interpolated dose differs from the witnessed ceiling"):
+        progressive.verify_pending(work.parent, state, pending, cutoff=compute.deadline)
+
+    legacy = {key: value for key, value in plan.items()
+              if key not in {"incumbent_target", "joint_reserve_calibration", "interpolated_dose"}}
+    legacy["stage"] = asdict(reserve)
+    progressive.record(work / "progressive_plan.json", legacy)
+    assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (legacy, reserve)
+
+
 def test_wider_stage_registers_the_proven_shorter_reserve(progressive, tmp_path, monkeypatch):
     prior = progressive.Stage(start=1069750, cuts=15, target=14256)
     request = {"version": 2, "candidate_first": True, "initial_cycle": 394}

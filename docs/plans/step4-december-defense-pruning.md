@@ -492,6 +492,15 @@ matched reference. If that reserve passes, the next cycle keeps 30 cuts at
 its accepted dose. Only a measured rejection sets the new dose ceiling.
 Frozen earlier plans and their cutoff witnesses replay with the old rules.
 
+After a measured dose rejection, a qualified growth step can test the
+midpoint between the accepted dose and the rejected ceiling when the
+ordinary one-eighth increase would reach or cross that ceiling. The
+midpoint must add at least 5% to the accepted dose. The observed 12,672
+and 14,256 bounds permit a 13,464-weight comparison with the accepted
+12,672 reserve. If 13,464 is rejected, the remaining midpoint is too
+small to trigger another comparison. Both arms require the same
+deterministic holdouts and the same-parent reference as before.
+
 After C398 loaded C397, the WSL client still reported zero resident
 pages for the reusable checkpoint files. A separate read of a 2 MiB
 slice of the mask left zero resident bytes after ordinary I/O. It
