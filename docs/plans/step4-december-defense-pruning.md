@@ -610,8 +610,15 @@ threshold, within the registered near-miss band. The retry requires
 the previous larger dose's committed acceptance and the new
 smaller-dose recovery receipt. The reserve uses the accepted 6,336
 weights and 7.5e-6 trajectory. Both comparisons require their own
-same-source no-cut match and all three existing holdout checks. The
-larger dose at the lower rate remains unmeasured on the GPU.
+same-source no-cut match and all three existing holdout checks.
+
+At 23:04 Moscow on December 11, C399 accepted 66,525 net removals at
+2.54708×, 83.56% final holdout top-1 and CE 0.626438. The maximum paired
+CE gap was +0.001029 and the worst top-1 drop was 0.06 percentage points.
+With both rejected sequences and the recoveries included, the calendar
+rate was 19,523 removals per hour. The reloaded controller registered the
+larger, lower-rate C400 trial and started joint calibration from C399.
+The new trial's resulting quality and accepted rate remain unmeasured.
 
 Both C399 v3 doses reached the same first exact check on the same LR
 schedule. Their fixed-mask recovery controls share that completed
@@ -619,7 +626,10 @@ prefix. Recovery preflight now credits the existing checkpoint and its
 saved average. Replay still verifies its lineage, mask, schedule and
 exact holdout before using it. If the reserve pair rejects, the local
 handoff can archive its verified tails to free space while keeping the
-shared prefix and both original moving endpoints.
+shared prefix and both original moving endpoints. Review of the C399
+reload also exposed a redundant rotation when the reserve already had
+a frozen recovery and a measured moving decision. Future replays keep
+the primary endpoint across that boundary.
 
 The C398 preview uses the accepted 116,234,640 live weights and 83.60%
 holdout top-1. The report and slides mark the run as ongoing. The Windows

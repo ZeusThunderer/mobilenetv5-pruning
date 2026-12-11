@@ -259,7 +259,8 @@ def test_rename_after_cutoff_cannot_publish_the_witness(progressive, tmp_path):
                                             check_rename_time=True)
 
 
-def test_rejected_candidate_rotation_is_replayable_at_low_disk(progressive, tmp_path, monkeypatch):
+@pytest.mark.parametrize("reserve_frozen", [False, True])
+def test_rejected_candidate_rotation_is_replayable_at_low_disk(progressive, tmp_path, monkeypatch, reserve_frozen):
     stage = progressive.Stage(start=1062500, cuts=15, target=50688)
     plan = {"cycle": 395}
     work = tmp_path / "cycle_395/progressive"
@@ -271,6 +272,12 @@ def test_rejected_candidate_rotation_is_replayable_at_low_disk(progressive, tmp_
     result = {"passed": False, "control": {"passed": False}, "candidate": {"checkpoint": str(candidate)},
               "plan_sha256": progressive.recipe_digest(plan)}
     progressive.record(work / "progressive_attempt_0.json", result)
+    if reserve_frozen:
+        reserve = {**result, "control": progressive.SKIPPED_CONTROL}
+        progressive.record(work / "progressive_attempt_1.json", reserve)
+        recovery = work / "near_miss"
+        recovery.mkdir()
+        progressive.record(recovery / "plan.json", {"reserve_sha256": progressive.recipe_digest(reserve)})
 
     def measure(*args):
         assert candidate.exists(), "Replaying the reserve must not launch the discarded arm"
@@ -280,7 +287,7 @@ def test_rejected_candidate_rotation_is_replayable_at_low_disk(progressive, tmp_
     monkeypatch.setattr(progressive.shutil, "disk_usage", lambda root: SimpleNamespace(free=12 * 2**30))
     for _ in range(2):
         assert progressive.primary_attempt(tmp_path, work, plan, {"checkpoint": str(accepted)}, stage, None) == result
-        assert not candidate.exists() and accepted.exists()
+        assert candidate.exists() is reserve_frozen and accepted.exists()
 
 
 @pytest.mark.parametrize(("has_headroom", "oversize", "expected_mmap"), [(True, False, False), (False, False, True), (True, True, True)])

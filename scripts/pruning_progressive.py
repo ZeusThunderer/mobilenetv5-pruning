@@ -840,7 +840,7 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
 
 def primary_attempt(root, work, plan, state, stage, compute):
     """Keep the verified rejection and release its checkpoint only when needed for the reserve."""
-    from pruning_progressive_rescue import PRIMARY_DIRECTORY
+    from pruning_progressive_rescue import DIRECTORY, PRIMARY_DIRECTORY
 
     rotation = work / "progressive_rejected_rotation.json"
     if rotation.is_file():
@@ -857,6 +857,15 @@ def primary_attempt(root, work, plan, state, stage, compute):
             tail = work / directory
             if (tail / "plan.json").is_file() and (not (tail / "result.json").is_file() or read(tail / "result.json")["passed"]):
                 return result
+        reserve_recovery = work / DIRECTORY / "plan.json"
+        measured_reserve = work / "progressive_attempt_1.json"
+        if reserve_recovery.is_file() and measured_reserve.is_file():
+            reserve = read(measured_reserve)
+            if (reserve["plan_sha256"] != result["plan_sha256"] or reserve["passed"]
+                    or reserve["control"] != SKIPPED_CONTROL
+                    or read(reserve_recovery)["reserve_sha256"] != recipe_digest(reserve)):
+                raise ValueError("The registered reserve recovery differs from its moving decision")
+            return result
         control = result["control"]
         if plan.get("candidate_first"):
             retry = reserve_stage(stage, plan, control["passed"])
