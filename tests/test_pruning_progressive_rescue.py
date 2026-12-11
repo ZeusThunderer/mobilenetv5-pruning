@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from sparsify.train.recovery import RECOVERY_DECISION
+from sparsify.train.recovery import COMPLETE_STEP, RECOVERY_DECISION
 
 
 @pytest.fixture
@@ -137,6 +137,7 @@ def test_near_miss_uses_the_control_only_after_absolute_pass_and_replays_its_rec
 
     plan, decision = accepted
     assert plan.get("skip_start_eval", False) is (attempt == 0)
+    assert plan.get("stop_infeasible", False) is (attempt == 0)
     if attempt == 1:
         primary = {"passed": False, "reason": "primary cut missed quality"}
         progressive.record(work / "progressive_candidate_0.json", primary)
@@ -213,6 +214,7 @@ def test_primary_tail_cli_uses_its_verified_start_and_keeps_three_new_measuremen
     monkeypatch.setattr(trainer, "configure_cuda_training", lambda: None)
     if skip:
         plan["skip_start_eval"] = True
+        plan["stop_infeasible"] = True
         metrics = source.parents[1] / "metrics.jsonl"
         row = {"step": start, "kind": "holdout", "top1": .8346, "loss": .6285}
         metrics.write_text(json.dumps(row) + "\n")
@@ -225,6 +227,10 @@ def test_primary_tail_cli_uses_its_verified_start_and_keeps_three_new_measuremen
         assert cfg.train.steps == 750 and cfg.train.eval_every == 250
         assert cfg.train.fixed_recovery_average_start == start and cfg.train.deterministic_recovery_holdout
         assert cfg.optim.lr == 1.9e-6 and cfg.train.min_holdout_top1 == .82 and cfg.train.max_holdout_loss == .72
+        if skip:
+            assert cfg.train.recovery.max_steps == 750 and cfg.train.recovery.stop_infeasible
+        else:
+            assert getattr(cfg.train, "recovery", None) is None
         raise InterruptedError("verified fixed-mask primary continuation")
 
     def launch(script, flag, config, *args, **kwargs):
@@ -236,6 +242,56 @@ def test_primary_tail_cli_uses_its_verified_start_and_keeps_three_new_measuremen
     monkeypatch.setattr(campaign, "run_script", launch)
     with pytest.raises(InterruptedError, match="verified fixed-mask primary continuation"):
         tail.arm(tmp_path, work, plan, None, "candidate")
+
+
+@pytest.mark.parametrize(("top1", "terminal"), [
+    ((.8346,), "trend_stop"), ((.8354, .8349), "trend_stop"),
+    ((.8354, .8351, .8349), "ceiling"), ((.8354, .8351, .835), "passed"),
+])
+def test_short_near_miss_replays_only_the_deterministic_candidate_decision(modules, tmp_path, monkeypatch, top1, terminal):
+    progressive, _, tail = modules
+    campaign = importlib.import_module("pruning_campaign")
+    start = 1080250
+    source = checkpoint(tmp_path / "source", start, progressive.record)
+    plan = {"variant": tail.NEAR_MISS_TAIL_VARIANT, "work": "progressive_v3", "cycle": 399,
+            "sources": {"candidate": str(source)}, "start": start, "end": start + 750,
+            "lr": 1.9e-6, "max_loss": .69, "min_top1": .835, "stop_infeasible": True}
+    gate = tail.near_miss_candidate_gate(plan, "candidate")
+    assert tail.near_miss_candidate_gate(plan, "control") is None
+    rows = {start + 250 * i: {"step": start + 250 * i, "kind": "holdout", "top1": value, "loss": .63,
+                             "evaluator": "deterministic_eager"} for i, value in enumerate(top1, 1)}
+    step = max(rows)
+    for at in rows:
+        if at < step:
+            assert gate.decision(rows, start, at, 250) is None
+    decision = gate.decision(rows, start, step, 250)
+    assert decision["status"] == terminal
+    tracker = {RECOVERY_DECISION: decision}
+    if terminal == "passed":
+        tracker[COMPLETE_STEP] = step
+    run = tmp_path / tail.tail_run(plan, "candidate")
+    tip = checkpoint(run, step, progressive.record, tracker=tracker)
+    config = {"init": {"ckpt": str(source)}, "prune": {"enabled": False}, "defrost": {"enabled": False},
+              "collector": {"enabled": False}, "optim": {"lr": 1.9e-6, "schedule": "constant"},
+              "data": {"eval_splits": ["holdout"]}, "model": {"drop_rate": .2},
+              "aug": {"train_img_size": 224, "smoothing": 0.},
+              "train": {"steps": 750, "eval_every": 250, "eval_relative": True, "fixed_recovery_average_start": start,
+                        "recovery_weight_average_every": 250, "deterministic_recovery_holdout": True,
+                        "recovery": {"min_steps": 750, "max_steps": 750, "max_loss": .69, "min_top1": .835,
+                                     "stop_infeasible": True}}}
+    progressive.record(run / "config.json", config)
+    with (run / "metrics.jsonl").open("w") as stream:
+        for at, row in rows.items():
+            for event in ({"step": at, "kind": "recovery_weight_average"}, row):
+                stream.write(json.dumps(event) + "\n")
+    monkeypatch.setattr(tail, "same_checkpoint_masks", lambda parent, saved: (parent, saved) == (source, tip))
+    assert campaign.prepare_training(run, start, plan["end"], gate) == (tip, ())
+    result = tail.verify_tail(tip, plan, "candidate")
+    assert result["passed"] is (terminal == "passed") and result["window"] == list(rows.values())
+    assert result.get("infeasible_at") == (step if terminal == "trend_stop" else None)
+    progressive.record(tip / "meta.json", {"step": step, "tracker": {RECOVERY_DECISION: {**decision, "offset": 0}}})
+    with pytest.raises(ValueError, match="saved deterministic decision"):
+        tail.verify_tail(tip, plan, "candidate")
 
 
 @pytest.mark.parametrize("index", [0, 1, 2])

@@ -586,6 +586,14 @@ The earlier C399 reserve continuation spent 63.2 seconds on its separate
 initial evaluation. The new primary plan records the start-evaluation
 setting so a resume can replay its original schedule.
 
+New short recoveries save a terminal checkpoint on the first averaged
+observation that makes the candidate's three-check window impossible.
+The paired control still supplies all three observations whenever the
+candidate qualifies. C399's earlier reserve continuation scored 83.45%
+at its first exact observation. The early stop would have saved 500
+updates and two eager holdouts, about five minutes at the measured pace.
+The in-flight C399 reserve continuation follows its recorded plan.
+
 The C398 preview uses the accepted 116,234,640 live weights and 83.60%
 holdout top-1. The report and slides mark the run as ongoing. The Windows
 Desktop draft contains the eight-page report, ten slides in PDF and

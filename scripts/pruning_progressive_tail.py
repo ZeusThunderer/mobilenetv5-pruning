@@ -38,6 +38,8 @@ from pruning_week import WEEK_SECONDS
 
 from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
 from sparsify.train.recovery import (
+    COMPLETE_STEP,
+    RECOVERY_DECISION,
     RECOVERY_INTERVAL,
     RecoveryGate,
     recovery_window_passes,
@@ -125,6 +127,12 @@ def verify_start_holdout(plan, parent):
         raise ValueError("Skipping the initial evaluation requires a finite deterministic holdout at the source checkpoint")
 
 
+def near_miss_candidate_gate(plan, role):
+    if plan.get("variant") == NEAR_MISS_TAIL_VARIANT and role == "candidate" and plan.get("stop_infeasible") is True:
+        return RecoveryGate(STEPS, plan["max_loss"], plan["min_top1"], max_steps=STEPS, stop_infeasible=True)
+    return None
+
+
 def arm(root, work, plan, compute, role):
     start, end = plan["start"], plan["end"]
     parent = Path(plan["sources"][role])
@@ -142,6 +150,8 @@ def arm(root, work, plan, compute, role):
     if paired_ce:
         prefix = plan["prefix"][role]
         options.update(recovery_prefix=prefix, gate=RecoveryGate(end - prefix["start"], plan["max_loss"], plan["min_top1"]))
+    if gate := near_miss_candidate_gate(plan, role):
+        options["gate"] = gate
     if plan.get("skip_start_eval") is True:
         verify_start_holdout(plan, parent)
         options["eval_at_start"] = False
@@ -162,6 +172,15 @@ def verify_tail(tip, plan, role):
     parent = Path(plan["sources"][role])
     run = tip.parents[1]
     stages = list(range(start + RECOVERY_INTERVAL, end + 1, RECOVERY_INTERVAL))
+    gate = near_miss_candidate_gate(plan, role)
+    step = end
+    tracker = None
+    if gate is not None:
+        meta = read(tip / "meta.json")
+        step, tracker = meta["step"], meta.get("tracker") or {}
+        if step not in stages:
+            raise ValueError("The candidate recovery stopped outside its registered holdout window")
+        stages = [at for at in stages if at <= step]
     inputs = {"init.ckpt": str(parent), "init.damage": None, "init.selection": None,
               "prune.enabled": False, "defrost.enabled": False, "optim.lr": plan["lr"],
               "optim.schedule": "constant", "data.eval_splits": ["holdout"], "train.steps": end - start,
@@ -183,8 +202,11 @@ def verify_tail(tip, plan, role):
     if plan.get("skip_start_eval") is True:
         verify_start_holdout(plan, parent)
         inputs["train.eval_at_start"] = False
+    if gate is not None:
+        inputs["train.recovery"] = {"min_steps": STEPS, "max_steps": STEPS, "max_loss": plan["max_loss"],
+                                    "min_top1": plan["min_top1"], "stop_infeasible": True}
     validate_training_inputs(run, inputs)
-    if (complete_checkpoint(run, end).resolve() != tip or not same_checkpoint_masks(parent, tip)
+    if (complete_checkpoint(run, step).resolve() != tip or not same_checkpoint_masks(parent, tip)
             or not observed_full_recovery(run, start, stages, deterministic_holdout=True)):
         raise ValueError(f"The {role} tail differs from its fixed mask or deterministic schedule")
     metrics = holdout(run)
@@ -195,8 +217,17 @@ def verify_tail(tip, plan, role):
     window = {step: metrics[step] for step in stages}
     if not all(math.isfinite(row["top1"]) and 0 < row["loss"] < math.inf for row in window.values()):
         raise ValueError(f"Nonfinite {role} holdout")
-    return {"checkpoint": str(tip), "window": list(window.values()),
-            "passed": recovery_window_passes(metrics, end, plan["max_loss"], plan["min_top1"])}
+    passed = step == end and recovery_window_passes(metrics, end, plan["max_loss"], plan["min_top1"])
+    result = {"checkpoint": str(tip), "window": list(window.values()), "passed": passed}
+    if gate is not None:
+        expected = gate.decision(metrics, start, step, RECOVERY_INTERVAL)
+        if (expected is None or tracker.get(RECOVERY_DECISION) != expected or passed != (expected["status"] == "passed")
+                or passed != (tracker.get(COMPLETE_STEP) == step)
+                or step < end and expected.get("infeasible_step") not in stages):
+            raise ValueError("The candidate recovery disagrees with its saved deterministic decision")
+        if step < end:
+            result["infeasible_at"] = step
+    return result
 
 
 def pair_result(plan, state, candidate, control):

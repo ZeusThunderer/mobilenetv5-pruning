@@ -90,6 +90,11 @@ class RecoveryGate:
     stop_infeasible: bool = False
     paired_holdout: list[dict] | None = None
 
+    @property
+    def fixed_three_check_window(self) -> bool:
+        return (self.stop_infeasible and self.min_steps == self.max_steps == 3 * RECOVERY_INTERVAL
+                and self.trend_offset == 0 and not self.window_trial and self.paired_holdout is None)
+
     def __post_init__(self) -> None:
         if self.paired_holdout is not None and (self.max_steps is None or self.grace_max_steps is not None
                 or not isinstance(self.paired_holdout, list) or not self.paired_holdout
@@ -117,7 +122,8 @@ class RecoveryGate:
             raise ValueError("Invalid dynamic recovery trend offset")
         if self.max_steps is not None and (
             type(self.max_steps) is not int or self.max_steps % RECOVERY_INTERVAL
-            or self.min_steps > self.trend_offset + self.max_steps or self.max_steps < RECOVERY_LOOKAHEAD
+            or self.min_steps > self.trend_offset + self.max_steps
+            or self.max_steps < RECOVERY_LOOKAHEAD and not self.fixed_three_check_window
         ):
             raise ValueError("Invalid dynamic recovery step limit")
         if self.grace_policy not in (None, RECOVERY_GRACE_V1, RECOVERY_GRACE_AVERAGED, RECOVERY_GRACE_LATE_FEATURE) or (
@@ -204,6 +210,8 @@ class RecoveryGate:
                 if row is not None and sample in reference and not paired_holdout_passes(row, reference[sample]):
                     return {"offset": offset, "status": "trend_stop", "censored": False, "infeasible_step": sample,
                             "paired_holdout_passed": False}
+        if self.fixed_three_check_window and step == end:
+            return {"offset": offset, "status": "ceiling", "censored": True}
         if self.paired_holdout is not None and self._absolute_passes(results, start, step, every):
             stopped = offset >= self.max_steps
             return {"offset": offset, "status": "ceiling" if stopped else "continue", "censored": stopped,

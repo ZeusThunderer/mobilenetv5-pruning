@@ -128,6 +128,8 @@ def freeze(root, work, state, original, stage, result, *, attempt=1):
             plan["skip_start_eval"] = True
     else:
         plan["reserve_sha256"] = recipe_digest(result)
+    if supports_primary(original) and (registered is None or registered.get("stop_infeasible") is True):
+        plan["stop_infeasible"] = True
     if registered is not None:
         if registered != plan:
             raise ValueError("The registered near-miss recovery changed on resume")
