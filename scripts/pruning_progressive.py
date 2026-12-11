@@ -1289,8 +1289,64 @@ def verify_pending(work, state, pending, cutoff):
     return committed_before(work, pending, plan["deadline"], cutoff=cutoff, filename=COMMIT, check_rename_time=True)
 
 
+def retire_progressive_calibrations(root, state, milestone=None):
+    """Release verified binary calibration caches of a superseded accepted cycle."""
+    policy = state.get("deadline_policy", {}).get("progressive", {})
+    namespace = policy.get("work")
+    cycle = state.get("cycle")
+    if namespace not in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4]) or type(cycle) is not int or cycle <= 1:
+        return 0
+    current = root / f"cycle_{cycle:03d}"
+    earlier = root / f"cycle_{cycle - 1:03d}"
+    try:
+        if read(root / "accepted.json") != state or read(current / "accepted.json") != state:
+            return 0
+        prior = read(earlier / "accepted.json")
+        prior_namespace = prior.get("deadline_policy", {}).get("progressive", {}).get("work")
+        if (prior.get("cycle") != cycle - 1 or prior.get("checkpoint") != state.get("previous_checkpoint")
+                or prior_namespace not in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4])
+                or milestone is not None and prior["checkpoint"] == str(milestone)):
+            return 0
+        work = earlier / prior_namespace
+        if work.resolve() != work:
+            return 0
+        current_plan = read(current / namespace / "progressive_plan.json")
+        prior_plan = read(work / "progressive_plan.json")
+        if current_plan.get("cycle") != cycle or prior_plan.get("cycle") != cycle - 1:
+            return 0
+        for directory, receipt, plan in ((current, state, current_plan), (earlier, prior, prior_plan)):
+            deadline = plan["deadline"]
+            if not committed_before(directory, receipt, deadline, cutoff=deadline, filename=COMMIT, check_rename_time=True):
+                return 0
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0
+
+    released = 0
+    for label in ("calibration_0", "calibration_1", "calibration_reanchor"):
+        directory = work / label
+        pack = directory / "calibration.pt"
+        try:
+            if not pack.is_file() or pack.resolve() != pack:
+                continue
+            manifest = read(directory / "calibration.json")
+            recipe = read(work / "reanchor/retry_plan.json") if label == "calibration_reanchor" else prior_plan
+            if manifest.get("source") != recipe["source"] or manifest.get("training_images") != 8000:
+                continue
+            info = pack.stat()
+            if info.st_nlink != 1:
+                continue
+            with pack.open("rb") as file:
+                if hashlib.file_digest(file, "sha256").hexdigest() != manifest.get("sha256"):
+                    continue
+            pack.unlink()
+            released += info.st_size
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return released
+
+
 def cleanup_progressive(root, state, milestone):
-    """Rotate only checkpoints created by this recipe after verified publication."""
+    """Rotate checkpoints and superseded binary calibration caches after publication."""
     keep = {Path(state["checkpoint"]).parent}
     if milestone is not None:
         keep.add(milestone.parent)
@@ -1303,3 +1359,5 @@ def cleanup_progressive(root, state, milestone):
     for path in root.glob(pattern):
         if path not in keep:
             shutil.rmtree(path)
+    if released := retire_progressive_calibrations(root, state, milestone):
+        print(f"Reclaimed {released / 2**20:.1f} MiB of verified calibration cache after cycle {state['cycle']}", flush=True)

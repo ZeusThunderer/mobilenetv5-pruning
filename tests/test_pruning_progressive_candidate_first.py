@@ -1,5 +1,6 @@
 """Exercise candidate-first scheduling, v2 evidence, and disk requirements."""
 
+import hashlib
 import importlib
 import json
 import time
@@ -747,6 +748,57 @@ def test_headroom_registration_keeps_the_accepted_parent_and_legacy_checkpoints(
                   "deadline_policy": {"progressive": {"work": "progressive_v3"}}}
     progressive.cleanup_progressive(tmp_path, next_state, None)
     assert legacy.exists() and new.exists() and not rejected.exists()
+
+
+def test_cleanup_retires_only_witnessed_superseded_calibration_packs(progressive, tmp_path):
+    deadline = time.time() + 6000
+    checkpoint = str(tmp_path / "original")
+    states, packs = {}, {}
+    for cycle in (399, 400, 401):
+        cycle_root = tmp_path / f"cycle_{cycle}"
+        work = cycle_root / "progressive_v3"
+        for label in ("calibration_0", "calibration_1", "calibration_reanchor"):
+            pack = work / label / "calibration.pt"
+            pack.parent.mkdir(parents=True)
+            pack.write_bytes(b"valid calibration")
+            source = str(tmp_path / "warm") if label == "calibration_reanchor" else checkpoint
+            manifest = {"sha256": hashlib.sha256(pack.read_bytes()).hexdigest(), "source": source, "training_images": 8000}
+            progressive.record(pack.with_suffix(".json"), manifest)
+            packs[cycle, label] = pack
+        retry = work / "reanchor/retry_plan.json"
+        retry.parent.mkdir()
+        progressive.record(retry, {"source": str(tmp_path / "warm")})
+        progressive.record(work / "progressive_plan.json", {"cycle": cycle, "deadline": deadline, "source": checkpoint})
+        if cycle == 401:
+            break
+        state = {"cycle": cycle, "checkpoint": str(tmp_path / f"accepted_{cycle}"), "previous_checkpoint": checkpoint,
+                 "accepted_at": time.time() - 10, "deadline_policy": {"progressive": {"work": "progressive_v3"}}}
+        progressive.record(cycle_root / "accepted.json", state)
+        states[cycle] = state
+        checkpoint = state["checkpoint"]
+
+    cursor = tmp_path / "accepted.json"
+    state = states[400]
+    progressive.record(cursor, states[399])
+    assert progressive.retire_progressive_calibrations(tmp_path, state) == 0
+    progressive.record(cursor, state)
+    assert progressive.retire_progressive_calibrations(tmp_path, state) == 0
+    for cycle, receipt in states.items():
+        progressive.record(tmp_path / f"cycle_{cycle}" / progressive.COMMIT,
+                           {"at": time.time(), "receipt_sha256": progressive.recipe_digest(receipt)})
+    assert progressive.retire_progressive_calibrations(tmp_path, state, Path(states[399]["checkpoint"])) == 0
+
+    good = packs[399, "calibration_0"]
+    tampered = packs[399, "calibration_1"]
+    tampered.write_bytes(b"invalid calibration")
+    reanchor = packs[399, "calibration_reanchor"]
+    expected_size = good.stat().st_size + reanchor.stat().st_size
+    receipts = {path.with_suffix(".json"): path.with_suffix(".json").read_bytes() for path in packs.values()}
+    assert progressive.retire_progressive_calibrations(tmp_path, state) == expected_size
+    assert not good.exists() and not reanchor.exists()
+    assert all(path.exists() for path in packs.values() if path not in (good, reanchor))
+    assert all(path.read_bytes() == contents for path, contents in receipts.items())
+    assert progressive.retire_progressive_calibrations(tmp_path, state) == 0
 
 
 def test_v2_reserves_disk_for_a_fresh_pair(progressive, tmp_path, monkeypatch):

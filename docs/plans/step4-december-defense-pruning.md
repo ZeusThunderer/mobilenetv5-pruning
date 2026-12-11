@@ -636,6 +636,19 @@ uses the recorded initial holdout. C401 applied its first 12,672-weight
 positive signed cut at 1,084,250 with spend 0.00485265. The new cycle
 will measure whether the C400 rate repeats at the new parent.
 
+C399 and C400 each wrote about 140 MiB of binary calibration caches.
+With 23.2 GiB free on D: and about 14.5 GiB needed for a fresh moving
+arm and its control, this growth could block the campaign in about 69
+hours at the C400 cadence. The controller now verifies the previous
+cycle's accepted receipt and binary checksums before retiring its
+superseded packs. The JSON receipts, the latest accepted cycle's packs
+and the active cycle's packs are retained.
+During C401, a temporary storage-only service applied this policy
+without reloading the active worker. It reclaimed 139.7 MiB from C399,
+and the checksums of both C399 JSON receipts stayed identical. C401's
+training and cut steps continued. The service follows the existing
+controller process until it is replaced or the campaign reaches cutoff.
+
 Of the twelve moving arms with a recorded 1,024-image training screen
 and a completed absolute decision in C395–C400, ten had a negative
 first-cut CE change on the screen. Six of those ten missed absolute
