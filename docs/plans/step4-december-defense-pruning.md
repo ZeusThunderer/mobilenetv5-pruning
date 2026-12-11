@@ -621,7 +621,20 @@ larger, lower-rate C400 trial and started joint calibration from C399.
 C400 completed 15 cuts and returns for 133,050 provisional removals.
 It passed its three deterministic holdouts at 83.77%, 83.59% and 83.62%
 top-1, with final CE 0.623754. It saved the candidate at 1,084,250 and
-started the matched control. The paired decision and rate remain pending.
+started the matched control.
+
+C400 accepted at 00:08:33 Moscow on December 12. It retained 133,050
+physical removals at 2.55000× and 83.62% holdout top-1. The maximum
+matched CE increase was 0.002132 and the worst top-1 drop was 0.07
+percentage points. The calendar interval was 3,848.39 seconds and
+delivered 124,463 accepted removals per hour. The remaining rate for
+3× was 106,222 per hour. C398–C400 together delivered 54,603/hour.
+The positive C400 comparison activated the qualification repeat.
+C401 starts at the accepted C400 checkpoint with 15 cuts of 12,672 at
+3.75e-6 and the registered 6,336 reserve at 7.5e-6. Its no-cut control
+uses the recorded initial holdout. C401 applied its first 12,672-weight
+positive signed cut at 1,084,250 with spend 0.00485265. The new cycle
+will measure whether the C400 rate repeats at the new parent.
 
 Of the twelve moving arms with a recorded 1,024-image training screen
 and a completed absolute decision in C395–C400, ten had a negative
