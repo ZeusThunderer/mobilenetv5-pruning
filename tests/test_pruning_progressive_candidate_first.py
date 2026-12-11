@@ -194,6 +194,68 @@ def test_v2_widens_only_after_consecutive_first_attempts_with_quality_headroom(p
     assert next_after_retry.cuts == 15 and next_after_retry.target == 12672
 
 
+def test_headroom_compares_one_larger_dose_and_freezes_the_proven_reserve(progressive, tmp_path):
+    prior = progressive.Stage(start=1066500, cuts=15, target=12672)
+    source = str(tmp_path / "accepted" / f"step_{prior.end:08d}")
+    request = {"version": 2, "candidate_first": True, "initial_cycle": 394}
+    previous = {"stage": asdict(prior), "attempt": 0, "quality_streak": 1,
+                "registration_sha256": progressive.recipe_digest(request)}
+    state = {"cycle": 396, "step": prior.end, "checkpoint": source, "accepted_at": time.time() - 10,
+             "deadline_policy": {"progressive": previous}}
+    settings = {"progressive_pruning": request, "mode": "moving", "prunable_weights": 295889472,
+                "max_loss": .69, "min_top1": .835}
+    compute = SimpleNamespace(deadline=time.time() + 7000, remaining_seconds=7000, checkpoint=lambda: 7000)
+    work = tmp_path / "new"
+    work.mkdir()
+    plan, stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
+    reserve = progressive.reserve_stage(stage, plan, control_passed=False)
+    assert (stage.target, reserve.target, plan["incumbent_target"]) == (14256, 12672, 12672)
+    assert (stage.nominal_net, stage.minimum_net) == (149685, 146692)
+    assert (stage.start, stage.end, stage.control_key) == (reserve.start, reserve.end, reserve.control_key)
+    assert progressive.reserve_stage(stage, plan, control_passed=True) == reserve
+    assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
+    progressive.record(work / "progressive_plan.json", {**plan, "incumbent_target": 11000})
+    with pytest.raises(ValueError, match="changed on resume"):
+        progressive.registered_plan(tmp_path, work, state, settings, compute)
+
+    old_work = tmp_path / "old"
+    old_work.mkdir()
+    old_plan = {key: value for key, value in plan.items() if key != "incumbent_target"}
+    old_plan["stage"] = asdict(reserve)
+    progressive.record(old_work / "progressive_plan.json", old_plan)
+    assert progressive.registered_plan(tmp_path, old_work, state, settings, compute) == (old_plan, reserve)
+
+    ceiling = progressive.dose_ceiling(plan, state, attempt=1)
+    settled = {**previous, "dose_ceiling": ceiling}
+    next_after_recovery = progressive.next_stage(settled, reserve.end, version=2, grow_dose=True)
+    assert ceiling == stage.target and next_after_recovery.target == reserve.target
+    assert progressive.dose_ceiling({}, {"deadline_policy": {"progressive": settled}}, attempt=0) == ceiling
+
+
+def test_larger_dose_and_incumbent_share_one_exact_reference_across_restarts(progressive, tmp_path, monkeypatch):
+    stage = progressive.Stage(start=1069750, cuts=15, target=14256)
+    plan = {"candidate_first": True, "incumbent_target": 12672}
+    reserve = progressive.reserve_stage(stage, plan, control_passed=True)
+    calls = []
+
+    def measure(root, work, plan, recipe, compute, label, *, cut=None):
+        calls.append((label, recipe.target))
+        return {"passed": True, "target": recipe.target}
+
+    def decision(root, plan, state, recipe, candidate, control):
+        return {"passed": recipe.target == reserve.target, "candidate": candidate, "control": control}
+
+    monkeypatch.setattr(progressive, "calibration", lambda *a: {"pack": "signed.pt"})
+    monkeypatch.setattr(progressive, "measure_arm", measure)
+    monkeypatch.setattr(progressive, "verify_decision", decision)
+    for _ in range(2):
+        first = progressive.run_attempt(tmp_path, tmp_path, plan, {}, stage, None, 0)
+        second = progressive.run_attempt(tmp_path, tmp_path, plan, {}, reserve, None, 1)
+        assert not first["passed"] and second["passed"]
+        assert first["control"] == second["control"]
+    assert calls == [("candidate_0", 14256), (f"control_{stage.control_key}", 14256), ("candidate_1", 12672)]
+
+
 def test_headroom_registration_keeps_the_accepted_parent_and_legacy_checkpoints(progressive, tmp_path, monkeypatch):
     headroom = importlib.import_module("pruning_progressive_headroom")
     source = str(tmp_path / "headroom/ckpt/step_01066500")

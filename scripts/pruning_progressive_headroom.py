@@ -15,7 +15,7 @@ from pruning_progressive import (
     progressive_gate,
     read,
     recipe_digest,
-    retry_stage,
+    reserve_stage,
     verify_arm,
 )
 
@@ -49,7 +49,7 @@ def _rotated_rejection(run, registration, stage, receipt):
 def _rejections(root, work, registration, stage):
     plan_sha = recipe_digest(registration)
     decisions = []
-    for attempt, recipe in enumerate((stage, retry_stage(stage, False, candidate_first=True))):
+    for attempt, recipe in enumerate((stage, reserve_stage(stage, registration, False))):
         result = read(work / f"progressive_attempt_{attempt}.json")
         receipt = read(work / f"progressive_candidate_{attempt}.json")
         name = arm_name(root, registration, f"candidate_{attempt}", moving=True)

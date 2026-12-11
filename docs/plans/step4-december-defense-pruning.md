@@ -346,6 +346,18 @@ trajectory up to the exact candidate checkpoint step, then the same
 paired windows pass and the mask and removal counts are verified. The
 durable result prevents another continuation on the same rejection.
 
+After one first-attempt acceptance with at least 0.10 percentage point
+top-1 headroom at each check and a maximum paired CE gap of 0.0025, a
+fresh 15-cut stage can compare a 12.5% higher per-cut dose. All 14 live
+selection screens in C396 could fill a 15,207-weight prefix under the
+signed spend limits. The next comparison from a qualifying 12,672 dose
+would request 14,256 weights per cut and target 149,685 net removals
+instead of 133,050. Qualify the larger mask on the usual exact absolute
+and paired holdouts. If it fails, run the proven 12,672 dose at the same
+schedule and reuse any completed no-cut control. Carry the rejected dose
+as a ceiling so consecutive cycles cannot keep retrying it. Registered
+stages keep the dose and reserve frozen at launch.
+
 After a qualifying headroom probe, register a fresh pair from its
 verified checkpoint while retaining the accepted C394 model and both
 earlier registrations. Use the same signed criterion and quality gates

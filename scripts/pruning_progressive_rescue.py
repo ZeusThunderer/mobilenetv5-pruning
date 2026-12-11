@@ -25,7 +25,7 @@ from pruning_progressive import (
     read,
     recipe_digest,
     record,
-    retry_stage,
+    reserve_stage,
     timed_phase,
     training_options,
     verify_arm,
@@ -74,7 +74,7 @@ def can_reopen(work, state, deadline):
         return False
     plan = read(work / "progressive_plan.json")
     result = read(work / "progressive_attempt_1.json")
-    stage = retry_stage(Stage(**plan["stage"]), False, candidate_first=True)
+    stage = reserve_stage(Stage(**plan["stage"]), plan, False)
     return (plan.get("candidate_first") is True and plan["deadline"] == deadline
             and ((work / DIRECTORY / "plan.json").is_file() or has_time(stage, deadline - time.time()))
             and reserve_source(work, state, plan, stage, result) is not None)
