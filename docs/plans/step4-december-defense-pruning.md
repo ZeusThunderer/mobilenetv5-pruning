@@ -255,6 +255,17 @@ when the parent, training schedule and holdout checks match. A replay
 confirmed that the complete C395 reference can serve a stage registered
 with the new save cadence without opening a new GPU process.
 
+The December 11 half-dose arm completed all 15 cut and return events. A
+CPU read of its first fixed-mask checkpoint verified 266,115 physical
+removals and 2.53945× compression. Its three deterministic qualifying
+checks returned 83.44%, 83.32% and 83.34% top-1, with CE of 0.631814,
+0.630066 and 0.629103. The original 83.50% floor rejected the window.
+The reserve targets 12,672 weights per cut at the same schedule, for
+133,050 nominal net removals. The controller saved the rejection, reused
+the space from its rejected checkpoint, and skipped the no-cut phase.
+The reserve calibrated on 8,000 training images and cut 12,672 weights
+at step 1,062,500 on the RTX 5070 Ti. C394 remains the accepted model.
+
 **Unattended evidence.** Persist active parent, actual child PID, phase, last advancing metric or checkpoint, rejected reason, net/hour and next action. Check a stalled phase against twice its recent same-phase duration with a 15-minute minimum and a 30-minute cold-compile allowance. Verify the child, GPU and checkpoint writer before a graceful retry. A resource retry must preserve its cursor. A quality stop must preserve its evidence. Rehearse the freeze with a candidate accepted before 20:00 and an in-flight one after it. Align `run_until`, the metered deadline, the timer, the service's epoch guard and the publisher's deadline check. Preserve the original calendar start in the final report. Keep the final test and the development holdout labelled separately in the report. [Cutoff service](../../scripts/systemd/efficient-nn-defense-cutoff.service) · [Publisher](../../scripts/update_defense_materials.py)
 
 **Outputs for the supervisor.** Export the accepted accuracy versus compression curve with its dense and C386 references, the calendar net/hour curve with the required rate, predicted versus measured CE for each cut and return amplitude, and gradient sign changes versus sample count. Include the number of cases, uncertainty, training images and GPU minutes per diagnostic. Keep the underlying CSV with the plotted values. Update the report PDF, slides PDF/PPTX and message in the Windows desktop ZIP. Use Закиров Тимур on the report and slides, with the public repository link near the start of the report and on the closing slide. Open the public files and check the ZIP contents against the verified exports. [Current submission files and formats](../../submission/README.md)
