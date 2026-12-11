@@ -236,7 +236,11 @@ def publish_tail(root, work, state, compute):
                       "checkpoint": result["candidate"]["checkpoint"], "status": "progressive_verified", "attempt": int(reserve),
                       "recipe": {"max_loss": plan["max_loss"], "min_top1": plan["min_top1"]}}}
         values = {**plan, "prunable_weights": plan["total"]}
-        accepted = publish(root, cycle_work, state, values, compute, work / "candidate_clock.json", recent(root, state["cycle"]),
+        clock = work / "candidate_clock.json"
+        if reserve:
+            clock = work / "acceptance_cycle_clock.json"
+            record(clock, read(work.parent / "progressive_plan.json")["clock"])
+        accepted = publish(root, cycle_work, state, values, compute, clock, recent(root, state["cycle"]),
                            {**plan, "wall_start": state["accepted_at"]}, picked,
                            {"active": "progressive", "bounded": True, "progressive": proof})
         if not committed_before(cycle_work, accepted, compute.deadline, filename=COMMIT, check_rename_time=True):

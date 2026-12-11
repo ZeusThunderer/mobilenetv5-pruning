@@ -295,7 +295,8 @@ After both C395 absolute rejections, the dispatcher verified the six
 components of the rejected rank-penalty checkpoint in a local archive
 before releasing about 3.86 GiB on D:. The fixed-mask probe loaded the
 verified control on the RTX 5070 Ti and logged AdamW updates at step
-1,065,800 with LR 7.5e-6.
+1,065,800 with LR 7.5e-6. Its deterministic checks returned 83.65%,
+83.70% and 83.66%, so the probe missed the stricter headroom threshold.
 
 If the completed probe misses the headroom threshold, its checkpoint
 can still serve as the exact reference for one continuation of the
@@ -304,6 +305,8 @@ step, hold its mask fixed and match the probe's 750 updates, constant
 LR and deterministic evaluation. Recheck the original signed dose and
 require all three absolute and paired holdouts. Stage a passing
 checkpoint with the cutoff witness for the regular launcher to adopt.
+Charge the original cycle's calibration, rejected arms, probe and
+continuation in the occupied-time rate.
 
 After a qualifying headroom probe, register a fresh pair from its
 verified checkpoint while retaining the accepted C394 model and both

@@ -25,6 +25,7 @@ def reserve(monkeypatch, tmp_path):
     work = cycle / tail.RESERVE_TAIL_DIRECTORY
     work.parent.mkdir(parents=True)
     original = {"cycle": 395, "stage": asdict(stage), "deadline": deadline, "registration_sha256": "v2-digest",
+                "clock": {"remaining_seconds": 900, "occupied_seconds": 600},
                 "max_loss": .69, "min_top1": .835, "total": 295889472}
     candidate = {"passed": False, "checkpoint": str(tmp_path / "reserve_checkpoint"),
                  "window": [{"step": step, "top1": top1, "loss": .627} for step, top1 in
@@ -106,6 +107,7 @@ def test_reserve_publish_leaves_the_cursor_pending_and_binds_successor_lineage(r
 
     def publish(root, work, state, settings, compute, clock, rows, observed, picked, policy):
         assert picked["recovery"]["attempt"] == 1 and observed["end"] == 1066500
+        assert p.tail.read(clock) == {"remaining_seconds": 900, "occupied_seconds": 600}
         accepted = {"deadline_policy": policy, "checkpoint": picked["checkpoint"], "step": picked["step"],
                     "net_removed": result["net"], "live_weights": result["live_weights"], "accepted_at": time.time()}
         p.tail.record(work / "accepted.json", accepted)
