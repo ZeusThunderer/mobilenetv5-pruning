@@ -687,6 +687,19 @@ the moving checkpoint was 18.42 GiB against 17.20 GiB needed for a
 fresh reference prefix and both recovery tails.
 The worker saved its complete +2,000 checkpoint in 60.0 seconds and
 reported training at +2,050 on the same process.
+C402 allocated 32.12% of its cuts to `blocks.2`, compared with 18.60%
+in C400 and 13.71% in C401 at the same gross dose. The median share
+over the 14 live cuts after the opening was 32.19% in C402, 13.42%
+in C400 and 13.31% in C401. C400's opening alone had a 32.46% share.
+The three arms start from distinct parents. This identifies a persistent
+allocation shift within C402 and leaves its effect on quality untested.
+The three strict C402 checks passed at 83.64%, 83.72% and 83.52%
+top-1, with final CE 0.625940. Saving the moving endpoint took 38.8
+seconds and reused 564.5 MiB of unchanged mask state. The matched
+control started at 01:45:55 Moscow from the accepted C401 checkpoint.
+It reused that checkpoint's deterministic holdout, matched the moving
+arm's seed, data, augmentation, model and optimizer settings, and
+reported optimizer updates through step 1,087,600.
 
 C400 used 190 occupied seconds before the moving arm, 1,852 seconds
 from moving-arm launch to control launch and 1,805 seconds from control
