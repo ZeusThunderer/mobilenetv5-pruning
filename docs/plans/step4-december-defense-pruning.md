@@ -411,6 +411,16 @@ save 4,000 fallback updates across the two arms. If the wide control is
 already complete, the short reserve requires its own reference because
 the decay and averaging boundaries differ.
 
+Routine 15-cut cycles also look for a smaller dose that passed on the
+same accepted lineage and learning-rate schedule. The controller checks
+the prior acceptance receipt and cutoff witness before recording its
+cycle in the new plan. In the 14,256-weight stage this retains the
+12,672 dose from C396, with 133,050 nominal removals instead of 74,850
+for a half dose. Both doses use the same no-cut reference and must pass
+fresh absolute and paired gates. An operational interruption without
+measured quality or signed-dose evidence leaves the dose ceiling
+untouched.
+
 Reserve about 18.34 GiB before opening a fresh wide stage so its archived
 reference can coexist with the short pair after rotating a rejected
 candidate. If disk space or deadline time is too short, freeze the next

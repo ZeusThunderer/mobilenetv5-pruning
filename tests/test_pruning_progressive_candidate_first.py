@@ -123,7 +123,7 @@ def test_pending_reserve_requires_its_measured_control(progressive, tmp_path, mo
         progressive.record(path, witness)
         assert progressive.verify_pending(tmp_path, state, pending, None)
         progressive.record(path, {**witness, "checkpoint": "wrong"})
-        with pytest.raises(ValueError, match="rotated wider stage"):
+        with pytest.raises(ValueError, match="rotated primary stage"):
             progressive.verify_pending(tmp_path, state, pending, None)
         path.unlink()
 
@@ -147,7 +147,7 @@ def test_pending_reserve_requires_its_measured_control(progressive, tmp_path, mo
     opening = progressive.read(work / "progressive_attempt_0.json")
     opening["candidate"]["reason"] = "An altered rejection"
     progressive.record(work / "progressive_attempt_0.json", opening)
-    with pytest.raises(ValueError, match="wider stage rejection" if paired_miss else "does not follow a registered rejection"):
+    with pytest.raises(ValueError, match="primary stage rejection" if paired_miss else "does not follow a registered rejection"):
         progressive.verify_pending(tmp_path, state, pending, None)
 
 
@@ -314,9 +314,66 @@ def test_wider_stage_registers_the_proven_shorter_reserve(progressive, tmp_path,
     assert progressive.registered_plan(tmp_path, low_space, state, settings, compute) == deferred_space
 
 
-def test_larger_dose_and_incumbent_share_one_exact_reference_across_restarts(progressive, tmp_path, monkeypatch):
+def test_short_stages_keep_the_recent_witnessed_reserve(progressive, tmp_path):
+    request = {"version": 2, "candidate_first": True, "initial_cycle": 394}
+    registration = progressive.recipe_digest(request)
+    settings = {"progressive_pruning": request, "mode": "moving", "prunable_weights": 295889472,
+                "max_loss": .69, "min_top1": .835}
+    deadline = time.time() + 7000
+    compute = SimpleNamespace(deadline=deadline, remaining_seconds=7000, checkpoint=lambda: 7000)
+    step, source = 1066500, str(tmp_path / "initial")
+    states = {}
+    for cycle, target in ((396, 12672), (397, 14256), (398, 14256)):
+        stage = progressive.Stage(start=step, cuts=15, target=target)
+        work = tmp_path / f"cycle_{cycle:03d}"
+        work.mkdir()
+        tip = str(tmp_path / f"candidate_{cycle}" / f"step_{stage.end:08d}")
+        proof = {"stage": asdict(stage), "attempt": 0, "quality_streak": 0, "registration_sha256": registration}
+        state = {"cycle": cycle, "step": stage.end, "checkpoint": tip, "previous_checkpoint": source,
+                 "accepted_at": deadline - 7100 + cycle - 396, "deadline_policy": {"progressive": proof}}
+        progressive.record(work / "accepted.json", state)
+        assert progressive.committed_before(work, state, deadline, filename=progressive.COMMIT, check_rename_time=True)
+        states[cycle] = state
+        step, source = stage.end, tip
+
+    for cycle in (397, 398):
+        state = states[cycle]
+        work = tmp_path / f"carry_{cycle + 1}"
+        work.mkdir()
+        plan, stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
+        assert (stage.cuts, stage.target, plan["incumbent_target"], plan["incumbent_from_cycle"]) == (15, 14256, 12672, 396)
+        reserve = progressive.reserve_stage(stage, plan, control_passed=False)
+        assert reserve.nominal_net == 133050 and stage.control_key == reserve.control_key
+        assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
+        interrupted = {"candidate": {"passed": False, "reason": "Timeout"}}
+        rejected = {"candidate": {"passed": False, "checkpoint": "candidate checkpoint"}}
+        assert progressive.dose_ceiling(plan, state, attempt=1, opening=interrupted) is None
+        assert progressive.dose_ceiling(plan, state, attempt=1, opening=rejected) == 14256
+
+    cycle_work = tmp_path / "cycle_399"
+    pending_work = cycle_work / "progressive_v2"
+    pending_work.mkdir(parents=True)
+    progressive.record(pending_work / "progressive_plan.json", {**plan, "incumbent_from_cycle": 397})
+    pending = {"deadline_policy": {"progressive": {"work": "progressive_v2"}}}
+    with pytest.raises(ValueError, match="carried dose differs"):
+        progressive.verify_pending(cycle_work, state, pending, cutoff=deadline)
+
+    witness = tmp_path / "cycle_396" / progressive.COMMIT
+    progressive.record(witness, {**progressive.read(witness), "receipt_sha256": "wrong"})
+    with pytest.raises(ValueError, match="changed on resume"):
+        progressive.registered_plan(tmp_path, work, state, settings, compute)
+    legacy = {key: value for key, value in plan.items() if key not in {"incumbent_target", "incumbent_from_cycle"}}
+    progressive.record(work / "progressive_plan.json", legacy)
+    assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (legacy, stage)
+    assert progressive.reserve_stage(stage, legacy, False).target == 7128
+
+
+@pytest.mark.parametrize("historical", [False, True])
+def test_larger_dose_and_incumbent_share_one_exact_reference_across_restarts(progressive, tmp_path, monkeypatch, historical):
     stage = progressive.Stage(start=1069750, cuts=15, target=14256)
     plan = {"candidate_first": True, "incumbent_target": 12672}
+    if historical:
+        plan["incumbent_from_cycle"] = 396
     reserve = progressive.reserve_stage(stage, plan, control_passed=True)
     calls = []
 
