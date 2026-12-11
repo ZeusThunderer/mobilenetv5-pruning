@@ -25,6 +25,7 @@ from pruning_sustained import AVERAGED_QUALITY_STOP, committed_before, recipe_di
 from pruning_sustained import read_receipt as read
 
 from sparsify.train.recovery import (
+    RECOVERY_DECISION,
     RECOVERY_INTERVAL,
     RecoveryGate,
     recovery_window_passes,
@@ -155,6 +156,7 @@ def registered_plan(root, work, state, settings, compute):
             raise ValueError("Progressive continuation lacks its accepted predecessor")
         source, stage = parent, next_stage(previous, start, version=version)
     path = work / "progressive_plan.json"
+    existing = read(path) if path.is_file() else None
     base = {"registration_sha256": recipe_digest(request), "parent": str(parent), "source": str(source),
             "cycle": state["cycle"] + 1, "deadline": compute.deadline, "stage": asdict(stage),
             "total": settings["prunable_weights"], "max_loss": settings["max_loss"], "min_top1": settings["min_top1"]}
@@ -162,10 +164,13 @@ def registered_plan(root, work, state, settings, compute):
         base["candidate_first"] = True
     if version == 2:
         base["work"] = "progressive_v2"
-    if path.is_file():
-        plan = read(path)
+        if candidate_first and (existing is None or existing.get("stop_infeasible") is True):
+            base["stop_infeasible"] = True
+    if existing is not None:
+        plan = existing
         if (any(plan.get(key) != value for key, value in base.items())
-                or plan.get("candidate_first", False) is not candidate_first or plan.get("work") != base.get("work")):
+                or plan.get("candidate_first", False) is not candidate_first or plan.get("work") != base.get("work")
+                or plan.get("stop_infeasible", False) is not base.get("stop_infeasible", False)):
             raise ValueError("The registered progressive stage changed on resume")
     else:
         if source != parent and verify_control_anchor(root, state, source) != start:
@@ -187,14 +192,19 @@ def activity(work, plan, label, action, *args, **kwargs):
         ACTIVE_ARM.reset(token)
 
 
+def progressive_gate(stage, plan):
+    steps = stage.end - stage.start
+    return RecoveryGate(steps, plan["max_loss"], plan["min_top1"], max_steps=steps,
+                        stop_infeasible=plan.get("stop_infeasible", False))
+
+
 def training_options(stage, plan, *, cut):
     options = {"eval_relative": True, "checkpoint_every": 1000, "linear_tail_lr": (stage.fixed, stage.floor_lr),
                "train_img_size": 224, "model_drop_rate": .2, "label_smoothing": 0.,
                "recovery_weight_average_every": RECOVERY_INTERVAL, "deterministic_recovery_holdout": True}
     if cut is not None:
-        steps = stage.end - stage.start
-        gate = RecoveryGate(steps, plan["max_loss"], plan["min_top1"], max_steps=steps)
-        options.update(gate=gate, adaptive_cut_target=stage.target, moving_cadence=stage.cuts, moving_defrost_ratio=RETURN_RATIO,
+        options.update(gate=progressive_gate(stage, plan), adaptive_cut_target=stage.target,
+                       moving_cadence=stage.cuts, moving_defrost_ratio=RETURN_RATIO,
                        bounded_cadence=(CUT_INTERVAL, RETURN_OFFSET, PROTECTION_TICKS), bounded_cut=cut,
                        bounded_minimum_net=stage.minimum_net, moving_recovery_average_offset=stage.average_from - stage.start)
     else:
@@ -273,7 +283,9 @@ def measure_arm(root, work, plan, stage, compute, label, *, cut=None):
             raise
         return {"run": name, "reason": str(error), "passed": False}
     if tip.name != f"step_{stage.end:08d}":
-        raise ValueError("The progressive arm missed its registered deterministic recovery window")
+        if cut is None or not plan.get("stop_infeasible") or tip.name not in {f"step_{step:08d}" for step in stage.window[:-1]}:
+            raise ValueError("The progressive arm missed its registered deterministic recovery window")
+        return {"run": name, "checkpoint": str(tip), "infeasible_at": int(tip.name.removeprefix("step_")), "passed": False}
     metrics = holdout(tip.parents[1])
     return {"run": name, "checkpoint": str(tip), "window": [metrics[step] for step in stage.window],
             "passed": recovery_window_passes(metrics, stage.end, plan["max_loss"], plan["min_top1"])}
@@ -334,7 +346,10 @@ def verify_arm(root, plan, stage, receipt, *, moving):
             raise ValueError("A passing progressive arm requires a saved checkpoint")
         return {}, None
     run = root / receipt["run"]
-    tip = complete_checkpoint(run, stage.end).resolve()
+    early = receipt.get("infeasible_at")
+    if early is not None and (not moving or not plan.get("stop_infeasible") or early not in stage.window[:-1] or receipt["passed"]):
+        raise ValueError("The progressive arm reports an unregistered early stop")
+    tip = complete_checkpoint(run, stage.end if early is None else early).resolve()
     if str(tip) != receipt["checkpoint"] or tip.parents[2] != root:
         raise ValueError("The progressive arm differs from its saved checkpoint")
     validate_training_inputs(run, {
@@ -348,6 +363,14 @@ def verify_arm(root, plan, stage, receipt, *, moving):
         "train.fixed_recovery_average_start": None if moving else stage.average_from,
     })
     metrics = holdout(run)
+    if early is not None:
+        decision = read(tip / "meta.json").get("tracker", {}).get(RECOVERY_DECISION)
+        expected = progressive_gate(stage, plan).decision(metrics, stage.start, early, RECOVERY_INTERVAL)
+        observed = [step for step in stage.window if step <= early]
+        if (not expected or expected.get("infeasible_step") not in observed or decision != expected
+                or not observed_full_recovery(run, stage.average_from, observed, moving=True, deterministic_holdout=True)):
+            raise ValueError("The early rejection disagrees with its deterministic holdout evidence")
+        return {}, None
     if (not observed_full_recovery(run, stage.average_from, stage.window, moving=moving, deterministic_holdout=True)
             or [metrics.get(step) for step in stage.window] != receipt["window"]
             or recovery_window_passes(metrics, stage.end, plan["max_loss"], plan["min_top1"]) != receipt["passed"]):
@@ -369,7 +392,8 @@ def verify_decision(root, plan, state, stage, moved, control):
     ):
         raise ValueError("The progressive pair used different training settings")
     paired, window = matched_window(candidate_metrics, control_metrics, stage.end)
-    mask_net, net = verify_dose(plan, state, stage, Path(moved["checkpoint"])) if moved.get("checkpoint") else (0, 0)
+    mask_net, net = (verify_dose(plan, state, stage, Path(moved["checkpoint"]))
+                     if moved.get("checkpoint") and "infeasible_at" not in moved else (0, 0))
     return {"plan_sha256": recipe_digest(plan), "stage": asdict(stage), "candidate": moved, "control": control,
             "paired": window, "mask_net": mask_net, "net": net,
             "passed": moved["passed"] and paired and min(mask_net, net) >= stage.minimum_net}

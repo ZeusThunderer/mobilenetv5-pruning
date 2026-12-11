@@ -235,6 +235,14 @@ the 30-cut stage. A reserve acceptance brings the next stage back to 15
 cuts. Measure sustained accepted throughput in the complete four-stage
 windows already defined in the protocol.
 
+New stages stop at the first deterministic check that mathematically rules
+out the final three-check window. In the first C395 attempt, the check at
+1,065,250 was already below the floor and had to remain in the final window.
+The next 500 updates and two holdouts took 357 seconds in the recorded run.
+This exit retains its checkpoint and replays its holdout decision. It
+adds no accepted removals and skips the no-cut arm. An in-flight registered
+stage retains its original schedule.
+
 **Unattended evidence.** Persist active parent, actual child PID, phase, last advancing metric or checkpoint, rejected reason, net/hour and next action. Check a stalled phase against twice its recent same-phase duration with a 15-minute minimum and a 30-minute cold-compile allowance. Verify the child, GPU and checkpoint writer before a graceful retry. A resource retry must preserve its cursor. A quality stop must preserve its evidence. Rehearse the freeze with a candidate accepted before 20:00 and an in-flight one after it. Align `run_until`, the metered deadline, the timer, the service's epoch guard and the publisher's deadline check. Preserve the original calendar start in the final report. Keep the final test and the development holdout labelled separately in the report. [Cutoff service](../../scripts/systemd/efficient-nn-defense-cutoff.service) · [Publisher](../../scripts/update_defense_materials.py)
 
 **Outputs for the supervisor.** Export the accepted accuracy versus compression curve with its dense and C386 references, the calendar net/hour curve with the required rate, predicted versus measured CE for each cut and return amplitude, and gradient sign changes versus sample count. Include the number of cases, uncertainty, training images and GPU minutes per diagnostic. Keep the underlying CSV with the plotted values. Update the report PDF, slides PDF/PPTX and message in the Windows desktop ZIP. Use Закиров Тимур on the report and slides, with the public repository link near the start of the report and on the closing slide. Open the public files and check the ZIP contents against the verified exports. [Current submission files and formats](../../submission/README.md)

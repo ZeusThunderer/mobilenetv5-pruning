@@ -139,9 +139,16 @@ def test_v2_only_reopens_the_original_quality_stop_and_names_its_arms(progressiv
     compute = SimpleNamespace(deadline=deadline, remaining_seconds=6000, checkpoint=lambda: 6000)
     plan, registered = progressive.registered_plan(tmp_path, tmp_path, state, settings, compute)
     assert registered.target == 26000 and plan["candidate_first"] is True and plan["work"] == "progressive_v2"
+    assert plan["stop_infeasible"] is True
+    assert progressive.training_options(registered, plan, cut={"pack": "signed.pt"})["gate"].stop_infeasible
     assert progressive.registered_plan(tmp_path, tmp_path, state, settings, compute) == (plan, registered)
     with pytest.raises(ValueError, match="changed on resume"):
         progressive.registered_plan(tmp_path, tmp_path, state, {**settings, "progressive_pruning": {**v2, "initial_target": 25344}}, compute)
+
+    legacy_plan = {key: value for key, value in plan.items() if key != "stop_infeasible"}
+    progressive.record(tmp_path / "progressive_plan.json", legacy_plan)
+    assert progressive.registered_plan(tmp_path, tmp_path, state, settings, compute) == (legacy_plan, registered)
+    assert not progressive.training_options(registered, legacy_plan, cut={"pack": "signed.pt"})["gate"].stop_infeasible
 
     label = f"control_{stage.control_key}"
     name = f"fast_c395_progressive_{label}"
@@ -173,6 +180,41 @@ def test_v2_widens_only_after_consecutive_first_attempts_with_quality_headroom(p
     retry = progressive.retry_stage(widened, False, candidate_first=True)
     next_after_retry = progressive.next_stage({"stage": asdict(retry), "attempt": 1}, retry.end, version=2)
     assert next_after_retry.cuts == 15 and next_after_retry.target == 12672
+
+
+def test_v2_replays_an_infeasible_window_without_a_control_or_physical_acceptance(progressive, tmp_path, monkeypatch):
+    stage = progressive.Stage(start=1062500, cuts=15, target=25344)
+    plan = {"work": "progressive_v2", "cycle": 395, "candidate_first": True, "stop_infeasible": True,
+            "source": str(tmp_path / "parent"), "max_loss": .69, "min_top1": .835}
+    early = stage.window[0]
+    metrics = {early: {"step": early, "top1": .8349, "loss": .631}}
+    decision = progressive.progressive_gate(stage, plan).decision(metrics, stage.start, early, progressive.RECOVERY_INTERVAL)
+    name = progressive.arm_name(tmp_path, plan, "candidate_0", moving=True)
+    run = tmp_path / name
+    tip = run / "ckpt" / f"step_{early:08d}"
+    tip.mkdir(parents=True)
+    meta = {"step": early, "tracker": {progressive.RECOVERY_DECISION: decision}}
+    progressive.record(tip / "meta.json", meta)
+    for component in ("model", "optimizer", "scheduler", "collector", "halt"):
+        (tip / f"{component}.pt").touch()
+    monkeypatch.setattr(progressive, "timed_phase", lambda *args: lambda: 100)
+    monkeypatch.setattr(progressive, "activity", lambda *args, **kwargs: tip)
+    monkeypatch.setattr(progressive, "validate_training_inputs", lambda *args: None)
+    monkeypatch.setattr(progressive, "holdout", lambda *args: metrics)
+    monkeypatch.setattr(progressive, "verify_dose", lambda *args: pytest.fail("A rejected checkpoint cannot contribute net removals"))
+    progress = importlib.import_module("pruning_bounded")
+    monkeypatch.setattr(progress, "observed_full_recovery",
+                        lambda run, anchor, steps, **kwargs: steps == [early] and kwargs["deterministic_holdout"])
+    moved = progressive.measure_arm(tmp_path, tmp_path, plan, stage, None, "candidate_0", cut={"pack": "signed.pt"})
+    assert moved["infeasible_at"] == early and not moved["passed"]
+    result = progressive.verify_decision(tmp_path, plan, {}, stage, moved, progressive.SKIPPED_CONTROL)
+    assert not result["passed"] and result["net"] == 0
+
+    metrics[early]["top1"] = .835
+    with pytest.raises(ValueError, match="deterministic holdout evidence"):
+        progressive.verify_decision(tmp_path, plan, {}, stage, moved, progressive.SKIPPED_CONTROL)
+    with pytest.raises(ValueError, match="unregistered early stop"):
+        progressive.verify_decision(tmp_path, {**plan, "stop_infeasible": False}, {}, stage, moved, progressive.SKIPPED_CONTROL)
 
 
 def test_fixed_control_fits_after_a_moving_checkpoint(progressive, tmp_path, monkeypatch):
