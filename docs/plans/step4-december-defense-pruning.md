@@ -726,6 +726,14 @@ at +2,000 (CE 0.62960, provisional compression 2.55880×). The complete
 +2,000 checkpoint took 59.3 seconds to write, and the same worker logged
 +2,050 and +2,100 after the save. The strict acceptance comparisons
 begin at +2,750.
+C403 passed the absolute deterministic holdouts at +2,750, +3,000 and
++3,250 with 83.56%, 83.69% and 83.65% top-1. The endpoint CE was
+0.624395. The final save took 38.8 seconds and reused 564.5 MiB of
+unchanged mask state. The matched control started at 02:49:52 Moscow
+from the accepted C402 checkpoint. Its seed, augmentation, data, model
+and optimizer settings match the moving arm. It logged the first 50
+optimizer updates at 02:51:16. The accepted cursor remains at C402 while
+the matched control runs.
 
 C400 used 190 occupied seconds before the moving arm, 1,852 seconds
 from moving-arm launch to control launch and 1,805 seconds from control
