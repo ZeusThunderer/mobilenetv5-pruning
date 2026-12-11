@@ -650,6 +650,25 @@ training metric arrived 74.7 seconds after initialization, compared
 with 139.5 seconds in C400. The first scheduled holdout at +250
 took 52.5 seconds in C401 and 12.8 in C400. By the end of that holdout
 the measured difference was 23.0 seconds (205.3 versus 228.3).
+C401 accepted at 01:12:29 Moscow on December 12. It retained 133,050
+physical removals at 2.55293×, with 83.86% top-1 and CE 0.624192.
+The maximum paired CE gap was +0.004628 and the largest top-1 loss
+against the control was 0.17 percentage points. The cycle delivered
+124,883 accepted removals per calendar hour across 3,835.43 seconds.
+C400–C401 averaged 124,672 per hour and C398–C401 averaged 65,065 per
+hour. Reaching 3× by cutoff requires about 106,100 per hour from here.
+The matched CE margin reset the growth streak. C402 therefore starts
+at the same 15 cuts of 12,672 and 3.75e-6 to 1.9e-6 schedule.
+Its frozen 6,336-weight reserve uses 3.75e-6. The C399 reserve that
+passed after a fixed-mask tail used 7.5e-6, carried by the C400 and
+C401 plans. The one-time comparison repeat ended at C401. The
+same-rate historical lookup then excluded the C399 receipt.
+The controller reloaded after the C401 trainers exited and replayed the
+saved pair. It verified and retired 139.7 MiB from the C400 calibration
+caches before starting C402 calibration from the accepted C401 model.
+C402 applied its first 12,672-weight positive signed cut at step
+1,087,500 with spend 0.00464224 and logged training through step
+1,087,550 under the reloaded controller.
 
 C400 used 190 occupied seconds before the moving arm, 1,852 seconds
 from moving-arm launch to control launch and 1,805 seconds from control
@@ -669,6 +688,9 @@ is unchanged, and the previous checkpoint can be rotated after the
 link is created. A failed link falls back to serializing the tensors.
 An isolated NTFS test on D: saved through the normal checkpoint writer,
 rotated the previous generation and restored the exact mask and counters.
+In production, the C401 control saved its +2,000 checkpoint in 47.8
+seconds and its endpoint in 38.6 seconds. The endpoint reused 564.5 MiB
+of mask state and kept the intermediate file's inode after rotation.
 
 While the C401 control trained, a low-priority CPU check independently
 confirmed all 133,050 physical removals. The complete dose verification
