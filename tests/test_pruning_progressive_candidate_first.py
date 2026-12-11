@@ -5,6 +5,7 @@ import importlib
 import json
 import time
 from dataclasses import asdict
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -706,6 +707,65 @@ def test_larger_dose_and_incumbent_share_one_exact_reference_across_restarts(pro
         assert not first["passed"] and second["passed"]
         assert first["control"] == second["control"]
     assert calls == [("candidate_0", 14256), (f"control_{stage.control_key}", 14256), ("candidate_1", 12672)]
+
+
+@pytest.mark.parametrize("outcome", ["match", "checkpoint_changed", "low_memory", "paired_rejection"])
+def test_candidate_dose_is_verified_during_control_with_serial_fallback(progressive, tmp_path, monkeypatch, outcome):
+    worker = importlib.import_module("pruning_progressive_dose")
+    stage = progressive.Stage(start=1069750, cuts=15, target=12672)
+    parent = tmp_path / "parent/ckpt/step_01069750"
+    candidate = tmp_path / "candidate/ckpt" / f"step_{stage.end:08d}"
+    for path in (parent / "halt.pt", candidate / "halt.pt", candidate / "model.pt", candidate.parents[1] / "metrics.jsonl"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    plan = {"work": "progressive_v3", "candidate_first": True, "deadline": time.time() + 6000, "parent": str(parent)}
+    state = {"live_weights": 60_000_000}
+    scanned = []
+
+    def launch(command, **options):
+        assert options["env"]["CUDA_VISIBLE_DEVICES"] == ""
+        assert json.loads(command[-1])["checkpoint"] == str(candidate)
+        scanned.append("overlap")
+        return SimpleNamespace(poll=lambda: 0, stdout=StringIO(json.dumps([stage.nominal_net] * 2)))
+
+    read_text = Path.read_text
+
+    def memory(path, *args, **kwargs):
+        if path == Path("/proc/meminfo"):
+            available = 6 if outcome == "low_memory" else 10
+            return f"MemAvailable: {available * 2**20} kB\n"
+        return read_text(path, *args, **kwargs)
+
+    def measure(root, work, plan, stage, compute, label, *, cut=None, on_metric=None):
+        if cut is not None:
+            return {"passed": True, "checkpoint": str(candidate)}
+        on_metric({"step": stage.start + 750})
+        assert scanned == ([] if outcome == "low_memory" else ["overlap"])
+        if outcome == "checkpoint_changed":
+            (candidate / "model.pt").write_bytes(b"new image")
+        return {"passed": True, "checkpoint": str(tmp_path / "reference")}
+
+    def arm(root, plan, stage, receipt, *, moving):
+        top1 = .85 if outcome == "paired_rejection" and not moving else .837
+        return {step: {"step": step, "top1": top1, "loss": .63} for step in stage.window}, None
+
+    def serial(*args):
+        scanned.append("serial")
+        return stage.nominal_net, stage.nominal_net
+
+    monkeypatch.setattr(Path, "read_text", memory)
+    monkeypatch.setattr(worker.subprocess, "Popen", launch)
+    monkeypatch.setattr(progressive, "calibration", lambda *a: {"pack": "signed.pt"})
+    monkeypatch.setattr(progressive, "measure_arm", measure)
+    monkeypatch.setattr(progressive, "verify_arm", arm)
+    monkeypatch.setattr(progressive, "verify_dose", serial)
+    result = progressive.run_attempt(tmp_path, tmp_path, plan, state, stage, None, 0)
+    expected = ["serial"] if outcome == "low_memory" else ["overlap"]
+    if outcome == "checkpoint_changed":
+        expected.append("serial")
+    assert scanned == expected
+    assert result["net"] == stage.nominal_net
+    assert result["passed"] is (outcome != "paired_rejection")
 
 
 def test_headroom_registration_keeps_the_accepted_parent_and_legacy_checkpoints(progressive, tmp_path, monkeypatch):

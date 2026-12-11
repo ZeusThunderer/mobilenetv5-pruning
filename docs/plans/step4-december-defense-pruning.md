@@ -670,6 +670,17 @@ link is created. A failed link falls back to serializing the tensors.
 An isolated NTFS test on D: saved through the normal checkpoint writer,
 rotated the previous generation and restored the exact mask and counters.
 
+While the C401 control trained, a low-priority CPU check independently
+confirmed all 133,050 physical removals. The complete dose verification
+took 37.5 seconds and peaked at 2.16 GiB RSS. The two 50-step training
+intervals overlapping the check ran at 163.10 and 163.12 images per
+second. The preceding steady intervals ran at about 163.2 images per
+second. Candidate-first v3 and v4 can now run that verification during
+control steps +750 to +1,499 when at least 9 GiB of host memory is
+available. A failed, unfinished or stale result falls back to the full
+serial check. Publication still requires the matched deterministic
+holdouts and the control's fixed-mask lineage.
+
 C399 and C400 each wrote about 140 MiB of binary calibration caches.
 With 23.2 GiB free on D: and about 14.5 GiB needed for a fresh moving
 arm and its control, this growth could block the campaign in about 69

@@ -4,6 +4,7 @@ import hashlib
 import math
 import shutil
 import time
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from pruning_compute import (
 )
 from pruning_pilot import checkpoint_masks, complete_checkpoint, holdout
 from pruning_progress import ACTIVE_ARM, ActiveArm
+from pruning_progressive_dose import CandidateDoseVerification
 from pruning_sustained import AVERAGED_QUALITY_STOP, committed_before, recipe_digest
 from pruning_sustained import read_receipt as read
 
@@ -579,13 +581,14 @@ def registered_plan(root, work, state, settings, compute):
     return plan, stage
 
 
-def activity(work, plan, label, action, *args, **kwargs):
+def activity(work, plan, label, action, *args, on_metric=None, **kwargs):
     cache = None
     if plan.get("candidate_first") is True:
         campaign = work.resolve().parents[1]
         identity = hashlib.sha256(str(campaign).encode()).hexdigest()[:16]
         cache = (Path("runs/.progressive-branch-cache") / identity).resolve()
-    token = ACTIVE_ARM.set(ActiveArm(work / "progressive_activity.json", plan["parent"], label, native_branch_cache=cache))
+    token = ACTIVE_ARM.set(ActiveArm(work / "progressive_activity.json", plan["parent"], label,
+                                    on_metric=on_metric, native_branch_cache=cache))
     try:
         return action(*args, **kwargs)
     finally:
@@ -743,7 +746,7 @@ def minimum_arm_free(root, plan, stage, name, *, moving):
     return MIN_FREE - credit
 
 
-def measure_arm(root, work, plan, stage, compute, label, *, cut=None):
+def measure_arm(root, work, plan, stage, compute, label, *, cut=None, on_metric=None):
     name = arm_name(root, plan, label, moving=cut is not None)
     allowance = .65 * (stage.end - stage.start) + 360
     remaining = timed_phase(work, compute, label, allowance)
@@ -753,7 +756,7 @@ def measure_arm(root, work, plan, stage, compute, label, *, cut=None):
         options.pop("deterministic_recovery_holdout_start", None)
     try:
         tip = activity(work, plan, label, train, name, root, Path(plan["source"]), None, stage.start, stage.end - stage.start,
-                       moving_budget=SIGNED_BUDGET if cut else None, lr=stage.lr, training_options=options,
+                       moving_budget=SIGNED_BUDGET if cut else None, lr=stage.lr, training_options=options, on_metric=on_metric,
                        before_launch=lambda: check_resources(root, minimum_free=minimum_arm_free(
                            root, plan, stage, name, moving=cut is not None)))
     except (QualityStop, TrialTimeLimit) as error:
@@ -880,7 +883,7 @@ def arm_inputs(plan, stage, name, *, moving):
     return inputs
 
 
-def verify_decision(root, plan, state, stage, moved, control):
+def verify_decision(root, plan, state, stage, moved, control, *, dose_verification=None):
     from pruning_profile_study import matched_window
 
     if control.get("skipped") and (control != SKIPPED_CONTROL or plan.get("candidate_first") is not True or moved["passed"]):
@@ -894,8 +897,10 @@ def verify_decision(root, plan, state, stage, moved, control):
     ):
         raise ValueError("The progressive pair used different training settings")
     paired, window = matched_window(candidate_metrics, control_metrics, stage.end)
-    mask_net, net = (verify_dose(plan, state, stage, Path(moved["checkpoint"]))
-                     if moved.get("checkpoint") and "infeasible_at" not in moved else (0, 0))
+    mask_net, net = 0, 0
+    if moved.get("checkpoint") and "infeasible_at" not in moved:
+        verified = dose_verification.verified() if dose_verification is not None else None
+        mask_net, net = verified if verified is not None else verify_dose(plan, state, stage, Path(moved["checkpoint"]))
     return {"plan_sha256": recipe_digest(plan), "stage": asdict(stage), "candidate": moved, "control": control,
             "paired": window, "mask_net": mask_net, "net": net,
             "passed": moved["passed"] and paired and min(mask_net, net) >= stage.minimum_net}
@@ -923,25 +928,35 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
             return {"reason": str(error), "passed": False}
         return measure_arm(root, work, plan, stage, compute, label, cut=cut)
 
-    def reference():
+    def reference(on_metric=None):
         name = f"control_{stage.control_key}"
+        options = {"on_metric": on_metric} if on_metric is not None else {}
         return arm_receipt(work / f"progressive_{name}.json",
-                           lambda: measure_arm(root, work, plan, stage, compute, name), plan, stage, False)
+                           lambda: measure_arm(root, work, plan, stage, compute, name, **options), plan, stage, False)
 
     def cut_arm():
         return arm_receipt(work / f"progressive_{label}.json", candidate, plan, stage, True)
 
-    if control_first and not plan.get("candidate_first"):
-        control = reference()
-        if control["passed"]:
-            verify_arm(root, plan, stage, control, moving=False)
-            if verify_control_anchor(root, state, Path(control["checkpoint"])) != stage.end:
-                raise ValueError("The half-LR control differs from the accepted mask or registered endpoint")
-        moved = cut_arm() if control["passed"] else {"passed": False, "reason": "The half-LR control missed absolute quality"}
-    else:
-        moved = cut_arm()
-        control = SKIPPED_CONTROL.copy() if plan.get("candidate_first") and not moved["passed"] else reference()
-    result = verify_decision(root, plan, state, stage, moved, control)
+    with ExitStack() as stack:
+        verification = None
+        if control_first and not plan.get("candidate_first"):
+            control = reference()
+            if control["passed"]:
+                verify_arm(root, plan, stage, control, moving=False)
+                if verify_control_anchor(root, state, Path(control["checkpoint"])) != stage.end:
+                    raise ValueError("The half-LR control differs from the accepted mask or registered endpoint")
+            moved = cut_arm() if control["passed"] else {"passed": False, "reason": "The half-LR control missed absolute quality"}
+        else:
+            moved = cut_arm()
+            if plan.get("candidate_first") and not moved["passed"]:
+                control = SKIPPED_CONTROL.copy()
+            else:
+                if (plan.get("work") in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4])
+                        and plan.get("candidate_first") and moved.get("checkpoint") and "live_weights" in state):
+                    verification = stack.enter_context(CandidateDoseVerification(plan, state, stage, Path(moved["checkpoint"])))
+                control = reference(verification.observe if verification is not None else None)
+        options = {"dose_verification": verification} if verification is not None else {}
+        result = verify_decision(root, plan, state, stage, moved, control, **options)
     path = work / f"progressive_attempt_{attempt}.json"
     if path.is_file() and read(path) != result:
         raise ValueError("The progressive paired decision changed on replay")
