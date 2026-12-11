@@ -733,6 +733,15 @@ control steps +750 to +1,499 when at least 9 GiB of host memory is
 available. A failed, unfinished or stale result falls back to the full
 serial check. Publication still requires the matched deterministic
 holdouts and the control's fixed-mask lineage.
+The C402 controller launched the verifier automatically after +750
+control updates. The physical scan took 27.0 seconds and the verifier
+exited successfully. The GPU trainer continued on the same process.
+The two observations around the scan were 162.88 and 162.95 images per
+second, compared with a 163.02 median in the preceding three steady
+observations. The matched decision still has to recheck the verifier's
+file identities before using its result. C402's first scheduled control
+holdout arrived 206.3 seconds after initialization, compared with
+205.3 in C401 and 228.3 in C400.
 
 C399 and C400 each wrote about 140 MiB of binary calibration caches.
 With 23.2 GiB free on D: and about 14.5 GiB needed for a fresh moving
