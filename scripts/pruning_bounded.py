@@ -518,12 +518,18 @@ def campaign_status(root, now, deadline=None):
                                ("phase", "winner_recipe", "pilot_anchor", "qualified_windows", "feasible_milestone")}
     work = root / f"cycle_{state['cycle']+1:03d}"
     activity = work / "sustained_activity.json"
-    if settings.get("progressive_pruning"):
-        activity = work / "progressive/progressive_activity.json"
+    status_active = status["state"] == "running"
+    if request := settings.get("progressive_pruning"):
+        directory = "progressive_v2" if request.get("version") == 2 else "progressive"
+        activity = work / directory / "progressive_activity.json"
+        if status["state"] == "quality_stop":
+            # A bounded tail may run while the old progressive stop is still the authoritative cursor.
+            status_active = True
+            activity = work / "progressive/dec11_tail/progressive_activity.json"
         if progressive := state.get("deadline_policy", {}).get("progressive"):
             result["progressive"] = {key: progressive[key] for key in ("windows", "sustained_speedup", "feasible_milestone")
                                      if key in progressive}
-    if now < deadline and status["state"] == "running" and activity.is_file():
+    if now < deadline and status_active and activity.is_file():
         worker = read(activity)
         if (worker["parent"] == state["checkpoint"] and worker["state"] == "running" and worker.get("pid_start")
                 and process_stamp(worker["pid"]) == worker["pid_start"]):

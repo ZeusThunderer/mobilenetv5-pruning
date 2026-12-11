@@ -477,7 +477,7 @@ def pending_dynamic_acceptance(work: Path, state: dict, *, cutoff=None) -> dict 
     sustained = policy.get("sustained", {})
     registered = "registration_sha256" in sustained
     progressive = "progressive" in policy
-    if not progressive and (work / "progressive/progressive_plan.json").is_file():
+    if not progressive and any((work / name / "progressive_plan.json").is_file() for name in ("progressive", "progressive_v2")):
         raise InvalidPendingAcceptance(f"Pending acceptance is missing its progressive pruning policy at {path}")
     if not registered and not progressive:
         for name in ("sustained_average_plan.json", "sustained_plan.json"):
@@ -516,7 +516,10 @@ def pending_dynamic_acceptance(work: Path, state: dict, *, cutoff=None) -> dict 
         if not committed_before(work, pending, deadline, cutoff=cutoff):
             return None
     if progressive:
-        from pruning_progressive import verify_pending
+        if policy["progressive"].get("tail") is True:
+            from pruning_progressive_tail import verify_pending_tail as verify_pending
+        else:
+            from pruning_progressive import verify_pending
 
         if not verify_pending(work, state, pending, cutoff):
             return None
@@ -1352,8 +1355,10 @@ def campaign(
         if global_settings.get("progressive_pruning"):
             from pruning_progressive import cleanup_progressive, run_cycle
 
+            prog = global_settings["progressive_pruning"]
+            directory = "progressive_v2" if prog.get("version") == 2 else "progressive"
             if ("progressive" in state.get("deadline_policy", {})
-                    and not (work / "progressive/progressive_plan.json").exists()):
+                    and not (work / directory / "progressive_plan.json").exists()):
                 # Resume rotation if the launcher stopped just after publishing the last cursor.
                 cleanup_progressive(root, state, milestone)
             state = run_cycle(root, work, state, global_settings, compute)

@@ -219,7 +219,23 @@ rejection and its cutoff remain part of the evidence. A passing continuation
 still requires the signed-dose replay, unchanged mask positions, physical
 weight count and three paired checks before it can advance the cursor.
 
-**Unattended evidence.** Persist active parent, actual child PID, phase, last advancing metric or checkpoint, rejected reason, net/hour and next action. Check a stalled phase against twice its recent same-phase duration with a 15-minute minimum and a 30-minute cold-compile allowance. Verify the child, GPU and checkpoint writer before a graceful retry. A resource retry must preserve its cursor. A quality stop must preserve its evidence. Rehearse the freeze with a candidate accepted before 15:00 and an in-flight one after it. Align `run_until`, the metered deadline, the timer, the service's epoch guard and the publisher's deadline check. Preserve the original calendar start in the final report. Keep the final test and the development holdout labelled separately in the report. [Cutoff service](../../scripts/systemd/efficient-nn-defense-cutoff.service) · [Publisher](../../scripts/update_defense_materials.py)
+The candidate returned 83.48%, 83.44% and 83.57% on the three new checks.
+The first two missed the 83.50% floor. The late improvement could not
+qualify the complete window, so the extra no-cut arm was skipped.
+
+The next registration keeps the same 15 cut and return events, recovery
+schedule, seeds and data. It halves the target to 25,344 weights per cut
+for 266,115 nominal net removals. Check the deterministic reference
+after the candidate clears the absolute gate and reuse its checkpoint
+when the exact inputs match. Reject the pair if any required holdout fails. One
+same-rate retry halves the target again. Two consecutive first-try
+acceptances with at least 0.10 percentage point absolute top-1 headroom
+and at most 0.0025 paired CE increase across the three checks qualify
+the 30-cut stage. A reserve acceptance brings the next stage back to 15
+cuts. Measure sustained accepted throughput in the complete four-stage
+windows already defined in the protocol.
+
+**Unattended evidence.** Persist active parent, actual child PID, phase, last advancing metric or checkpoint, rejected reason, net/hour and next action. Check a stalled phase against twice its recent same-phase duration with a 15-minute minimum and a 30-minute cold-compile allowance. Verify the child, GPU and checkpoint writer before a graceful retry. A resource retry must preserve its cursor. A quality stop must preserve its evidence. Rehearse the freeze with a candidate accepted before 20:00 and an in-flight one after it. Align `run_until`, the metered deadline, the timer, the service's epoch guard and the publisher's deadline check. Preserve the original calendar start in the final report. Keep the final test and the development holdout labelled separately in the report. [Cutoff service](../../scripts/systemd/efficient-nn-defense-cutoff.service) · [Publisher](../../scripts/update_defense_materials.py)
 
 **Outputs for the supervisor.** Export the accepted accuracy versus compression curve with its dense and C386 references, the calendar net/hour curve with the required rate, predicted versus measured CE for each cut and return amplitude, and gradient sign changes versus sample count. Include the number of cases, uncertainty, training images and GPU minutes per diagnostic. Keep the underlying CSV with the plotted values. Update the report PDF, slides PDF/PPTX and message in the Windows desktop ZIP. Use Закиров Тимур on the report and slides, with the public repository link near the start of the report and on the closing slide. Open the public files and check the ZIP contents against the verified exports. [Current submission files and formats](../../submission/README.md)
 

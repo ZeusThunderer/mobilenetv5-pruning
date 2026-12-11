@@ -4,10 +4,10 @@ Window: 2026-11-08 → ~2026-11-22. Revised 2026-11-09 after the supervisor's an
 `starters/supervisor-answers-2026-11-09.md`; questions we sent: `starters/supervisor-questions.md`).
 Lecture method summary: `research-brief.md`. Checklists: `plans/roadmap.md`, `plans/step1-infrastructure.md`.
 
-**December 8 defense plan.** The public C386 checkpoint is the accepted parent at 2.45161×. The
-December 8 replay reproduced a controller hold after two successful reserve arms. The current plan
-covers restart-safe qualification, the supervisor's defrost and gradient measurements, and a
-December 18 model freeze at 15:00 Moscow time for delivery by 18:00.
+**December 11 defense plan.** The local accepted parent is C394 at 2.53366× and 83.59% holdout top-1.
+The progressive C395 candidate missed the prescribed three-check quality window. The next comparison halves
+the number of weights selected per cut and uses the existing matched reference if the candidate qualifies.
+The model freeze is December 18 at 20:00 Moscow time.
 [Implementation plan, compute budget and acceptance criteria](plans/step4-december-defense-pruning.md)
 
 **December 1 production decision.** Retire the depleted legacy fallback and qualify deletion with activation-based

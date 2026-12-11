@@ -35,9 +35,17 @@ RETURN_RATIO = .30
 SIGNED_BUDGET = .05
 RISK_CAP = 3.200899072908214e-05
 SIGNED_MARGIN = .00436584
-MIN_FREE = 12 * 2**30  # Two sequential 5 GiB checkpoints and temporary data.
+GIB = 2**30
+MOVING_CHECKPOINT_BYTES = 5 * GIB
+FIXED_CHECKPOINT_BYTES = math.ceil(3.862 * GIB)
+# The writer commits the next generation before rotating the previous one.
+MIN_FREE = 12 * GIB
+MIN_FREE_FIXED = 2 * FIXED_CHECKPOINT_BYTES + 7 * GIB // 4
 CALIBRATION_SECONDS = 600
 COMMIT = "progressive_acceptance_commit.json"
+SKIPPED_CONTROL = {"passed": False, "skipped": True, "reason": "The moving arm did not pass the absolute gate"}
+QUALITY_STOP_V1 = "Progressive pruning exhausted its registered attempts. The accepted checkpoint is retained."
+QUALITY_STOP_V2 = "Progressive pruning v2 exhausted its registered attempts. The accepted checkpoint is retained."
 
 
 @dataclass(frozen=True)
@@ -85,44 +93,79 @@ class Stage:
         return recipe_digest((self.start, self.end, self.lr, self.floor_lr))[:10]
 
 
-def retry_stage(stage, control_passed):
-    if control_passed:
+def retry_stage(stage, control_passed, *, candidate_first=False):
+    if control_passed or candidate_first:
         return replace(stage, target=stage.target // 2)
     return replace(stage, lr=stage.lr / 2, floor_lr=stage.floor_lr / 2)
 
 
+def next_stage(previous, start, *, version):
+    prior = Stage(**previous["stage"])
+    if version == 1:
+        return replace(prior, start=start, cuts=30)
+    if previous["attempt"] == 1:
+        return replace(prior, start=start, cuts=15)
+    cuts = 30 if previous.get("quality_streak", 0) >= 2 else prior.cuts
+    return replace(prior, start=start, cuts=cuts)
+
+
+def quality_streak(plan, state, result, attempt):
+    """Require headroom in two accepted windows before doubling the number of cuts."""
+    candidate, paired = result["candidate"]["window"], result["paired"]
+    if (attempt != 0 or len(candidate) != 3 or len(paired) != 3
+            or min(row["top1"] for row in candidate) < plan["min_top1"] + .001
+            or max(row["ce_gap"] for row in paired) > .0025):
+        return 0
+    previous = state.get("deadline_policy", {}).get("progressive", {})
+    return min(2, 1 + previous.get("quality_streak", 0))
+
+
 def launch_authorized(state, settings, stop, deadline):
     request = settings.get("progressive_pruning")
-    return (isinstance(request, dict) and request.get("version") == 1 and isinstance(state, dict) and deadline is not None
-            and time.time() < deadline and stop["state"] == "quality_stop" and stop["reason"] == AVERAGED_QUALITY_STOP
+    if not isinstance(request, dict) or type(request.get("version")) is not int or request["version"] not in (1, 2):
+        return False
+    previous_stop = AVERAGED_QUALITY_STOP if request["version"] == 1 else QUALITY_STOP_V1
+    return (isinstance(state, dict) and deadline is not None and time.time() < deadline
+            and stop["state"] == "quality_stop" and stop["reason"] == previous_stop
             and (request.get("initial_cycle"), request.get("initial_checkpoint")) == (state.get("cycle"), state.get("checkpoint")))
 
 
 def registered_plan(root, work, state, settings, compute):
     request = settings["progressive_pruning"]
-    if (request["version"] != 1 or settings["mode"] != "moving" or compute.deadline is None
+    version = request.get("version")
+    if (type(version) is not int or version not in (1, 2) or settings["mode"] != "moving" or compute.deadline is None
             or state["cycle"] < request["initial_cycle"]):
         raise ValueError("Progressive pruning needs its registered parent and calendar deadline")
+    candidate_first = request.get("candidate_first", False)
+    if type(candidate_first) is not bool:
+        raise ValueError("Progressive candidate-first scheduling requires a boolean")
     parent, start = Path(state["checkpoint"]), state["step"]
     if state["cycle"] == request["initial_cycle"]:
         if str(parent) != request["initial_checkpoint"]:
             raise ValueError("The progressive pilot lost its original accepted parent")
         source = Path(request["warm_anchor"])
         start = int(source.name.removeprefix("step_"))
-        stage = Stage(start, 15, 50688)
+        target = request.get("initial_target", 25344) if version == 2 else 50688
+        if type(target) is not int or target < 2:
+            raise ValueError("The progressive pilot requires a target of at least two weights per cut")
+        stage = Stage(start, 15, target)
     else:
         previous = state.get("deadline_policy", {}).get("progressive")
         if not previous or previous["registration_sha256"] != recipe_digest(request):
             raise ValueError("Progressive continuation lacks its accepted predecessor")
-        prior = Stage(**previous["stage"])
-        source, stage = parent, replace(prior, start=start, cuts=30)
+        source, stage = parent, next_stage(previous, start, version=version)
     path = work / "progressive_plan.json"
     base = {"registration_sha256": recipe_digest(request), "parent": str(parent), "source": str(source),
             "cycle": state["cycle"] + 1, "deadline": compute.deadline, "stage": asdict(stage),
             "total": settings["prunable_weights"], "max_loss": settings["max_loss"], "min_top1": settings["min_top1"]}
+    if candidate_first:
+        base["candidate_first"] = True
+    if version == 2:
+        base["work"] = "progressive_v2"
     if path.is_file():
         plan = read(path)
-        if any(plan.get(key) != value for key, value in base.items()):
+        if (any(plan.get(key) != value for key, value in base.items())
+                or plan.get("candidate_first", False) is not candidate_first or plan.get("work") != base.get("work")):
             raise ValueError("The registered progressive stage changed on resume")
     else:
         if source != parent and verify_control_anchor(root, state, source) != start:
@@ -200,15 +243,29 @@ def calibration(root, work, plan, stage, compute, label):
             "localize_compensation": True, "repair_recent_defrost": True, "live_activation_residual": True}
 
 
+def arm_name(root, plan, label, *, moving):
+    prefix = f"fast_c{plan['cycle']:03d}_progressive"
+    legacy = f"{prefix}_{label}"
+    if plan.get("work") != "progressive_v2":
+        return legacy
+    current = f"{prefix}_v2_{label}"
+    config = root / legacy / "config.json"
+    if moving or (root / current).exists() or not config.is_file():
+        return current
+    source = read(config).get("init", {}).get("ckpt")
+    return legacy if source and Path(source).resolve() == Path(plan["source"]).resolve() else current
+
+
 def measure_arm(root, work, plan, stage, compute, label, *, cut=None):
-    name = f"fast_c{plan['cycle']:03d}_progressive_{label}"
+    name = arm_name(root, plan, label, moving=cut is not None)
     allowance = .65 * (stage.end - stage.start) + 360
     remaining = timed_phase(work, compute, label, allowance)
     options = {**training_options(stage, plan, cut=cut), "timeout": remaining}
+    minimum_free = MIN_FREE_FIXED if cut is None else MIN_FREE
     try:
         tip = activity(work, plan, label, train, name, root, Path(plan["source"]), None, stage.start, stage.end - stage.start,
                        moving_budget=SIGNED_BUDGET if cut else None, lr=stage.lr, training_options=options,
-                       before_launch=lambda: check_resources(root, minimum_free=MIN_FREE))
+                       before_launch=lambda: check_resources(root, minimum_free=minimum_free))
     except (QualityStop, TrialTimeLimit) as error:
         return {"run": name, "reason": str(error), "passed": False}
     except RuntimeError as error:
@@ -301,6 +358,8 @@ def verify_arm(root, plan, stage, receipt, *, moving):
 def verify_decision(root, plan, state, stage, moved, control):
     from pruning_profile_study import matched_window
 
+    if control.get("skipped") and (control != SKIPPED_CONTROL or plan.get("candidate_first") is not True or moved["passed"]):
+        raise ValueError("A progressive control may be skipped only after a registered absolute rejection")
     candidate_metrics, candidate_config = verify_arm(root, plan, stage, moved, moving=True)
     control_metrics, control_config = verify_arm(root, plan, stage, control, moving=False)
     if control_config is not None and verify_control_anchor(root, state, Path(control["checkpoint"])) != stage.end:
@@ -346,7 +405,7 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
     def cut_arm():
         return arm_receipt(work / f"progressive_{label}.json", candidate, plan, stage, True)
 
-    if control_first:
+    if control_first and not plan.get("candidate_first"):
         control = reference()
         if control["passed"]:
             verify_arm(root, plan, stage, control, moving=False)
@@ -354,7 +413,8 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
                 raise ValueError("The half-LR control differs from the accepted mask or registered endpoint")
         moved = cut_arm() if control["passed"] else {"passed": False, "reason": "The half-LR control missed absolute quality"}
     else:
-        moved, control = cut_arm(), reference()
+        moved = cut_arm()
+        control = SKIPPED_CONTROL.copy() if plan.get("candidate_first") and not moved["passed"] else reference()
     result = verify_decision(root, plan, state, stage, moved, control)
     path = work / f"progressive_attempt_{attempt}.json"
     if path.is_file() and read(path) != result:
@@ -377,12 +437,18 @@ def primary_attempt(root, work, plan, state, stage, compute):
         result = run_attempt(root, work, plan, state, stage, compute, 0)
         if result["passed"] or not result["candidate"].get("checkpoint"):
             return result
-        reserve = MIN_FREE + (0 if result["control"]["passed"] else 4 * 2**30)
+        control = result["control"]
+        if control["passed"] or plan.get("candidate_first") and control.get("checkpoint"):
+            reserve = MIN_FREE
+        elif plan.get("candidate_first"):
+            reserve = max(MIN_FREE, MOVING_CHECKPOINT_BYTES + MIN_FREE_FIXED)
+        else:
+            reserve = max(MIN_FREE_FIXED, FIXED_CHECKPOINT_BYTES + MIN_FREE)
         if shutil.disk_usage(root).free >= reserve:
             return result
         record(rotation, {"result_sha256": recipe_digest(result), "checkpoint": result["candidate"]["checkpoint"]})
     retired = Path(result["candidate"]["checkpoint"]).parent
-    expected = root / f"fast_c{plan['cycle']:03d}_progressive_candidate_0/ckpt"
+    expected = root / arm_name(root, plan, "candidate_0", moving=True) / "ckpt"
     if retired != expected or retired.resolve() != expected or Path(state["checkpoint"]).parent == retired:
         raise ValueError("Refusing to rotate a checkpoint outside the rejected progressive arm")
     if retired.exists():
@@ -415,18 +481,21 @@ def feasible_milestone(windows, live, total, seconds):
 def run_cycle(root, cycle_work, state, settings, compute):
     from pruning_deadline import publish, recent
 
-    work = cycle_work / "progressive"
+    version = settings.get("progressive_pruning", {}).get("version", 1)
+    work = cycle_work / ("progressive_v2" if version == 2 else "progressive")
     work.mkdir(exist_ok=True)
     plan, stage = registered_plan(root, work, state, settings, compute)
     result = primary_attempt(root, work, plan, state, stage, compute)
     attempt = 0
     if not result["passed"]:
         control_passed = result["control"]["passed"]
-        stage = retry_stage(stage, control_passed)
-        result = run_attempt(root, work, plan, state, stage, compute, 1, control_first=not control_passed)
+        candidate_first = plan.get("candidate_first", False)
+        stage = retry_stage(stage, control_passed, candidate_first=candidate_first)
+        result = run_attempt(root, work, plan, state, stage, compute, 1,
+                             control_first=not control_passed and not candidate_first)
         attempt = 1
     if not result["passed"]:
-        raise QualityStop("Progressive pruning exhausted its registered attempts. The accepted checkpoint is retained.")
+        raise QualityStop(QUALITY_STOP_V2 if version == 2 else QUALITY_STOP_V1)
     request = settings["progressive_pruning"]
     now = time.time()
     windows = pace_evidence(root, state, request, result["net"], now, plan["deadline"], plan["total"])
@@ -435,6 +504,9 @@ def run_cycle(root, cycle_work, state, settings, compute):
              "registration_sha256": plan["registration_sha256"], "windows": windows,
              "feasible_milestone": milestone,
              "sustained_speedup": len(windows) == 2 and all(row["faster_than_baseline"] for row in windows)}
+    if version == 2:
+        proof["work"] = "progressive_v2"
+        proof["quality_streak"] = quality_streak(plan, state, result, attempt)
     picked = {"checkpoint": result["candidate"]["checkpoint"], "step": stage.end, "budget_per_cut": SIGNED_BUDGET,
               "cut_cadence": stage.cuts, "reason": "progressive_paired_holdout", "recovery": {
                   "checkpoint": result["candidate"]["checkpoint"], "status": "progressive_verified", "attempt": attempt,
@@ -451,16 +523,27 @@ def run_cycle(root, cycle_work, state, settings, compute):
 
 def verify_pending(work, state, pending, cutoff):
     proof = pending["deadline_policy"]["progressive"]
-    stage_work = work / "progressive"
+    namespace = proof.get("work", "progressive")
+    if namespace not in ("progressive", "progressive_v2"):
+        raise ValueError("Pending progressive checkpoint uses an unregistered work directory")
+    stage_work = work / namespace
     plan = read(stage_work / "progressive_plan.json")
+    if plan.get("work", "progressive") != namespace:
+        raise ValueError("Pending progressive checkpoint disagrees with its registered work directory")
     stage = Stage(**plan["stage"])
     if proof["attempt"] not in (0, 1):
         raise ValueError("Pending progressive checkpoint uses an unregistered attempt")
     if proof["attempt"] == 1:
         initial = read(stage_work / "progressive_attempt_0.json")
-        if initial["passed"] or initial["plan_sha256"] != recipe_digest(plan):
+        first_control = initial["control"]
+        control_skipped = first_control == SKIPPED_CONTROL
+        if (initial["passed"] or initial["plan_sha256"] != recipe_digest(plan)
+                or first_control.get("skipped") and (not control_skipped or plan.get("candidate_first") is not True
+                                                     or initial["candidate"]["passed"]
+                                                     or initial["stage"] != asdict(stage)
+                                                     or initial["candidate"] != read(stage_work / "progressive_candidate_0.json"))):
             raise ValueError("Pending progressive retry does not follow a registered rejection")
-        stage = retry_stage(stage, initial["control"]["passed"])
+        stage = retry_stage(stage, first_control["passed"], candidate_first=plan.get("candidate_first", False))
     result = read(stage_work / f"progressive_attempt_{proof['attempt']}.json")
     if (not result["passed"] or result["plan_sha256"] != recipe_digest(plan) or recipe_digest(result) != proof["decision_sha256"]
             or proof["registration_sha256"] != plan["registration_sha256"] or plan["parent"] != state["checkpoint"]
@@ -472,6 +555,8 @@ def verify_pending(work, state, pending, cutoff):
     control = read(stage_work / f"progressive_control_{stage.control_key}.json")
     if verify_decision(work.parent, plan, state, stage, candidate, control) != result:
         raise ValueError("Pending progressive checkpoint disagrees with the verified training and control evidence")
+    if namespace == "progressive_v2" and proof.get("quality_streak") != quality_streak(plan, state, result, proof["attempt"]):
+        raise ValueError("Pending progressive checkpoint disagrees with the measured quality headroom")
     return committed_before(work, pending, plan["deadline"], cutoff=cutoff, filename=COMMIT, check_rename_time=True)
 
 

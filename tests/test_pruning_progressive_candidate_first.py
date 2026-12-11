@@ -1,0 +1,203 @@
+"""Exercise candidate-first scheduling, v2 evidence, and disk requirements."""
+
+import importlib
+import time
+from dataclasses import asdict
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+
+@pytest.fixture
+def progressive(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    return importlib.import_module("pruning_progressive")
+
+
+def test_absolute_rejections_use_only_two_moving_arms_across_restarts(progressive, tmp_path, monkeypatch):
+    stage = progressive.Stage(start=1062500, cuts=15, target=25344)
+    plan = {"candidate_first": True, "work": "progressive_v2"}
+    settings = {"progressive_pruning": {"version": 2}}
+    monkeypatch.setattr(progressive, "registered_plan", lambda *args: (plan, stage))
+    calls = []
+
+    def measure(root, work, plan, recipe, compute, label, *, cut=None):
+        calls.append((label, recipe, cut))
+        return {"passed": False, "reason": "Reached the absolute ceiling"}
+
+    monkeypatch.setattr(progressive, "calibration", lambda *args: {"pack": "signed.pt"})
+    monkeypatch.setattr(progressive, "measure_arm", measure)
+    for _ in range(2):
+        with pytest.raises(progressive.QualityStop, match="v2 exhausted"):
+            progressive.run_cycle(tmp_path, tmp_path, {}, settings, None)
+
+    reserve = progressive.retry_stage(stage, False, candidate_first=True)
+    assert reserve.target == 12672 and reserve.control_key == stage.control_key
+    assert calls == [("candidate_0", stage, {"pack": "signed.pt"}), ("candidate_1", reserve, {"pack": "signed.pt"})]
+    work = tmp_path / "progressive_v2"
+    assert not list(work.glob("progressive_control_*.json"))
+    assert progressive.read(work / "progressive_attempt_0.json")["control"] == progressive.SKIPPED_CONTROL
+    assert progressive.read(work / "progressive_attempt_1.json")["stage"] == asdict(reserve)
+    assert not (tmp_path / "accepted.json").exists()
+
+
+def test_failed_pair_with_weak_control_retries_smaller_without_switching_lr(progressive, tmp_path, monkeypatch):
+    stage = progressive.Stage(start=1062500, cuts=15, target=25344)
+    plan = {"candidate_first": True, "work": "progressive_v2"}
+    monkeypatch.setattr(progressive, "registered_plan", lambda *args: (plan, stage))
+    attempts = []
+
+    def rejected(root, work, plan, state, recipe, compute, attempt, *, control_first=False):
+        attempts.append((attempt, recipe, control_first))
+        return {"passed": False, "candidate": {"passed": True}, "control": {"passed": False}}
+
+    monkeypatch.setattr(progressive, "run_attempt", rejected)
+    with pytest.raises(progressive.QualityStop, match="v2 exhausted"):
+        progressive.run_cycle(tmp_path, tmp_path, {}, {"progressive_pruning": {"version": 2}}, None)
+    assert attempts == [(0, stage, False), (1, progressive.Stage(start=stage.start, cuts=15, target=12672), False)]
+
+
+def test_pending_half_dose_requires_its_measured_control(progressive, tmp_path, monkeypatch):
+    stage = progressive.Stage(start=1062500, cuts=15, target=25344)
+    reserve = progressive.retry_stage(stage, False, candidate_first=True)
+    state = {"checkpoint": str(tmp_path / "accepted"), "live_weights": 116783475}
+    plan = {"candidate_first": True, "work": "progressive_v2", "registration_sha256": "v2", "stage": asdict(stage),
+            "parent": state["checkpoint"], "deadline": time.time() + 60}
+    work = tmp_path / "progressive_v2"
+    work.mkdir()
+    progressive.record(work / "progressive_plan.json", plan)
+    calls = []
+
+    def measure(root, work, plan, recipe, compute, label, *, cut=None):
+        calls.append(label)
+        if label == "candidate_0":
+            return {"passed": False, "reason": "Reached the absolute ceiling"}
+        rows = [{"step": step, "loss": .63, "top1": .837} for step in recipe.window]
+        return {"passed": True, "window": rows, "checkpoint": str(root / label / f"step_{recipe.end:08d}")}
+
+    def replay(root, plan, stage, receipt, *, moving):
+        if "window" not in receipt:
+            return {}, None
+        return {row["step"]: row for row in receipt["window"]}, {key: {} for key in ("seed", "data", "aug", "model", "optim")}
+
+    monkeypatch.setattr(progressive, "calibration", lambda *args: {"pack": "signed.pt"})
+    monkeypatch.setattr(progressive, "measure_arm", measure)
+    monkeypatch.setattr(progressive, "verify_arm", replay)
+    monkeypatch.setattr(progressive, "verify_control_anchor", lambda *args: stage.end)
+    monkeypatch.setattr(progressive, "verify_dose", lambda *args: (reserve.nominal_net, reserve.nominal_net))
+    monkeypatch.setattr(progressive, "committed_before", lambda *args, **kwargs: True)
+    first = progressive.run_attempt(tmp_path, work, plan, state, stage, None, 0)
+    assert not first["passed"] and calls == ["candidate_0"]
+    result = progressive.run_attempt(tmp_path, work, plan, state, reserve, None, 1)
+    assert result["passed"] and calls == ["candidate_0", "candidate_1", f"control_{reserve.control_key}"]
+
+    proof = {"work": "progressive_v2", "attempt": 1, "stage": asdict(reserve), "registration_sha256": "v2", "quality_streak": 0,
+             "decision_sha256": progressive.recipe_digest(result)}
+    pending = {"deadline_policy": {"progressive": proof}, "checkpoint": result["candidate"]["checkpoint"], "step": reserve.end,
+               "net_removed": result["net"], "live_weights": state["live_weights"] - result["net"]}
+    assert progressive.verify_pending(tmp_path, state, pending, None)
+
+    proof["quality_streak"] = 2
+    with pytest.raises(ValueError, match="measured quality headroom"):
+        progressive.verify_pending(tmp_path, state, pending, None)
+    proof["quality_streak"] = 0
+
+    proof["work"] = "../progressive_v2"
+    with pytest.raises(ValueError, match="unregistered work directory"):
+        progressive.verify_pending(tmp_path, state, pending, None)
+    proof["work"] = "progressive_v2"
+
+    control_path = work / f"progressive_control_{reserve.control_key}.json"
+    control = progressive.read(control_path)
+    progressive.record(control_path, progressive.SKIPPED_CONTROL)
+    with pytest.raises(ValueError, match="skipped only after"):
+        progressive.verify_pending(tmp_path, state, pending, None)
+    progressive.record(control_path, control)
+
+    opening = progressive.read(work / "progressive_attempt_0.json")
+    opening["candidate"]["reason"] = "An altered rejection"
+    progressive.record(work / "progressive_attempt_0.json", opening)
+    with pytest.raises(ValueError, match="does not follow a registered rejection"):
+        progressive.verify_pending(tmp_path, state, pending, None)
+
+
+def test_v2_only_reopens_the_original_quality_stop_and_names_its_arms(progressive, tmp_path):
+    stage = progressive.Stage(start=1062500, cuts=15, target=25344)
+    source = str(tmp_path / f"step_{stage.start:08d}")
+    legacy = {"version": 1, "initial_cycle": 394, "initial_checkpoint": source, "warm_anchor": source}
+    v2 = {**legacy, "version": 2, "candidate_first": True, "initial_target": 26000}
+    state = {"cycle": 394, "checkpoint": source, "step": stage.start, "accepted_at": time.time() - 10}
+    stop = {"state": "quality_stop", "reason": progressive.QUALITY_STOP_V1}
+    deadline = time.time() + 6000
+    settings = {"progressive_pruning": v2, "mode": "moving", "prunable_weights": 295889472, "max_loss": .69, "min_top1": .835}
+    assert progressive.launch_authorized(state, settings, stop, deadline)
+    assert not progressive.launch_authorized(state, settings, {**stop, "reason": progressive.QUALITY_STOP_V2}, deadline)
+    assert not progressive.launch_authorized(state, {"progressive_pruning": legacy}, stop, deadline)
+    assert not progressive.launch_authorized({**state, "checkpoint": "another"}, settings, stop, deadline)
+
+    compute = SimpleNamespace(deadline=deadline, remaining_seconds=6000, checkpoint=lambda: 6000)
+    plan, registered = progressive.registered_plan(tmp_path, tmp_path, state, settings, compute)
+    assert registered.target == 26000 and plan["candidate_first"] is True and plan["work"] == "progressive_v2"
+    assert progressive.registered_plan(tmp_path, tmp_path, state, settings, compute) == (plan, registered)
+    with pytest.raises(ValueError, match="changed on resume"):
+        progressive.registered_plan(tmp_path, tmp_path, state, {**settings, "progressive_pruning": {**v2, "initial_target": 25344}}, compute)
+
+    label = f"control_{stage.control_key}"
+    name = f"fast_c395_progressive_{label}"
+    run = tmp_path / name
+    run.mkdir()
+    progressive.record(run / "config.json", {"init": {"ckpt": source}})
+    assert progressive.arm_name(tmp_path, plan, label, moving=False) == name
+    assert progressive.arm_name(tmp_path, {**plan, "source": "another"}, label, moving=False) == f"fast_c395_progressive_v2_{label}"
+    assert progressive.arm_name(tmp_path, plan, "candidate_0", moving=True) == "fast_c395_progressive_v2_candidate_0"
+
+
+def test_v2_widens_only_after_consecutive_first_attempts_with_quality_headroom(progressive):
+    stage = progressive.Stage(start=1062500, cuts=15, target=25344)
+    plan = {"min_top1": .835}
+    result = {"candidate": {"window": [{"top1": .837}] * 3}, "paired": [{"ce_gap": .002}] * 3}
+    first = progressive.quality_streak(plan, {}, result, 0)
+    previous = {"stage": asdict(stage), "attempt": 0, "quality_streak": first}
+    assert first == 1
+    assert progressive.next_stage(previous, stage.end, version=2).cuts == 15
+    state = {"deadline_policy": {"progressive": previous}}
+    second = progressive.quality_streak(plan, state, result, 0)
+    assert second == 2
+    assert progressive.next_stage({**previous, "quality_streak": second}, stage.end, version=2).cuts == 30
+
+    narrow = {**result, "candidate": {"window": [{"top1": .8355}] * 3}}
+    assert progressive.quality_streak(plan, state, narrow, 0) == 0
+    assert progressive.quality_streak(plan, state, result, 1) == 0
+    widened = progressive.next_stage({**previous, "quality_streak": second}, stage.end, version=2)
+    retry = progressive.retry_stage(widened, False, candidate_first=True)
+    next_after_retry = progressive.next_stage({"stage": asdict(retry), "attempt": 1}, retry.end, version=2)
+    assert next_after_retry.cuts == 15 and next_after_retry.target == 12672
+
+
+def test_fixed_control_fits_after_a_moving_checkpoint(progressive, tmp_path, monkeypatch):
+    stage = progressive.Stage(start=1062500, cuts=15, target=25344)
+    source = str(tmp_path / "parent")
+    plan = {"cycle": 395, "source": source, "parent": source, "max_loss": .69, "min_top1": .835}
+    available = int((16.459 - 4.965) * 2**30)
+    limits = []
+
+    def check(root, *, minimum_free):
+        limits.append(minimum_free)
+        if minimum_free > available:
+            from pruning_campaign import ResourceUnavailable
+
+            raise ResourceUnavailable("Not enough checkpoint space")
+
+    def train(name, root, source, selection, start, steps, *, before_launch, **kwargs):
+        before_launch()
+        return root / name / "ckpt" / f"step_{start + steps:08d}"
+
+    monkeypatch.setattr(progressive, "timed_phase", lambda *args: lambda: 60)
+    monkeypatch.setattr(progressive, "train", train)
+    monkeypatch.setattr(progressive, "check_resources", check)
+    monkeypatch.setattr(progressive, "holdout", lambda run: {step: {"loss": .63, "top1": .837} for step in stage.window})
+    assert progressive.measure_arm(tmp_path, tmp_path, plan, stage, None, "control")["passed"]
+    with pytest.raises(RuntimeError, match="Not enough checkpoint space"):
+        progressive.measure_arm(tmp_path, tmp_path, plan, stage, None, "candidate", cut={"pack": "signed.pt"})
+    assert limits == [progressive.MIN_FREE_FIXED, progressive.MIN_FREE]
