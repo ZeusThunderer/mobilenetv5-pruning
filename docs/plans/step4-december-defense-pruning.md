@@ -426,6 +426,11 @@ checkpoint, skipped the no-cut reference and calibrated the registered
 12,672-weight reserve from C397 on 8,000 labelled training images and the
 disjoint 1,024-image training screen. The reserve applied its first
 12,672-weight cut at step 1,073,000 with a signed spend of 0.004792.
+All 15 cuts and returns produced 133,050 provisional removals. The
+deterministic recovery window passed at 83.52%, 83.56% and 83.60% top-1
+with CE 0.625707, 0.626009 and 0.625008. The completed checkpoint at
+step 1,076,250 triggered the matched no-cut reference from C397 at
+19:08 Moscow, while C397 remained the accepted model.
 
 After C398 loaded C397, the WSL client still reported zero resident
 pages for the reusable checkpoint files. A separate read of a 2 MiB
