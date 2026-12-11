@@ -25,6 +25,7 @@ from pruning_progress import ACTIVE_ARM, ActiveArm
 from pruning_sustained import AVERAGED_QUALITY_STOP, committed_before, recipe_digest
 from pruning_sustained import read_receipt as read
 
+from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
 from sparsify.train.recovery import (
     RECOVERY_DECISION,
     RECOVERY_INTERVAL,
@@ -398,6 +399,33 @@ def accepted_dose_followup(root, state, deadline):
     return replace(reserve, start=start), None
 
 
+def control_source_holdout(plan, stage):
+    source = Path(plan["source"])
+    if plan["source"] != plan["parent"] or source.name != f"step_{stage.start:08d}":
+        return None
+    run = source.parents[1]
+    try:
+        if complete_checkpoint(run, stage.start).resolve() != source:
+            return None
+        row = holdout(run, through_step=stage.start).get(stage.start)
+    except (FileNotFoundError, RuntimeError):
+        return None
+    if (row is not None and row.get("evaluator") == DETERMINISTIC_HOLDOUT and 0 < row.get("t", math.inf) < plan["deadline"]
+            and plan["min_top1"] <= row.get("top1", math.nan) <= 1
+            and 0 < row.get("loss", math.nan) <= plan["max_loss"]):
+        return row
+    return None
+
+
+def reused_control_holdout(plan, stage):
+    if "control_source_holdout_sha256" not in plan:
+        return False
+    source = control_source_holdout(plan, stage)
+    if source is None or recipe_digest(source) != plan["control_source_holdout_sha256"]:
+        raise ValueError("The no-cut control lost its accepted initial holdout")
+    return True
+
+
 def registered_plan(root, work, state, settings, compute):
     request = settings["progressive_pruning"]
     version = request.get("version")
@@ -503,6 +531,10 @@ def registered_plan(root, work, state, settings, compute):
             for key in ("stop_infeasible", "decision_holdout_only"):
                 if existing is None or existing.get(key) is True:
                     base[key] = True
+            if base.get("decision_holdout_only") and (existing is None or "control_source_holdout_sha256" in existing):
+                source_holdout = control_source_holdout(base, stage)
+                if source_holdout is not None and source_holdout == state.get("holdout"):
+                    base["control_source_holdout_sha256"] = recipe_digest(source_holdout)
             if existing is None:
                 base["checkpoint_every"] = CHECKPOINT_EVERY
             elif (type(interval := existing.get("checkpoint_every")) is int
@@ -518,6 +550,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("incumbent_target") != base.get("incumbent_target")
                 or plan.get("incumbent_lr") != base.get("incumbent_lr")
                 or plan.get("previous_comparison_sha256") != base.get("previous_comparison_sha256")
+                or plan.get("control_source_holdout_sha256") != base.get("control_source_holdout_sha256")
                 or plan.get("joint_reserve_calibration") is not base.get("joint_reserve_calibration")
                 or plan.get("incumbent_cuts") != base.get("incumbent_cuts")
                 or plan.get("wide_dose_growth") is not base.get("wide_dose_growth")
@@ -571,6 +604,8 @@ def training_options(stage, plan, *, cut):
                        bounded_minimum_net=stage.minimum_net, moving_recovery_average_offset=stage.average_from - stage.start)
     else:
         options.update(fixed_recovery_average_start=stage.average_from, skip_fixed_mask_collection=True)
+        if reused_control_holdout(plan, stage):
+            options["eval_at_start"] = False
     return options
 
 
@@ -821,7 +856,7 @@ def verify_arm(root, plan, stage, receipt, *, moving):
 
 def arm_inputs(plan, stage, name, *, moving):
     decision_only = plan.get("decision_holdout_only") and not archival_control(plan, stage, name, moving=moving)
-    return {
+    inputs = {
         "init.ckpt": plan["source"], "init.damage": None, "init.selection": None,
         "prune.enabled": moving, "defrost.enabled": moving, "data.eval_splits": ["holdout"],
         "optim.lr": stage.lr, "optim.schedule": "linear_tail_recovery", "optim.recovery_start_step": stage.fixed,
@@ -832,6 +867,9 @@ def arm_inputs(plan, stage, name, *, moving):
         "train.fixed_recovery_average_start": None if moving else stage.average_from,
         "train.deterministic_recovery_holdout_start": stage.window[0] if decision_only else None,
     }
+    if not moving and reused_control_holdout(plan, stage):
+        inputs["train.eval_at_start"] = False
+    return inputs
 
 
 def verify_decision(root, plan, state, stage, moved, control):

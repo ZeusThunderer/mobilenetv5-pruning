@@ -167,6 +167,28 @@ def test_direct_acceptance_follows_through_on_its_qualified_dose(progressive, tm
         progressive.verify_pending(followup.parent, state, {"deadline_policy": {"progressive": {"work": namespace}}}, None)
 
 
+def test_control_reuses_only_the_frozen_accepted_source_holdout(progressive, tmp_path, monkeypatch):
+    stage = progressive.Stage(start=1081000, cuts=15, target=12672)
+    run = tmp_path / "accepted"
+    source = run / "ckpt" / f"step_{stage.start:08d}"
+    source.mkdir(parents=True)
+    row = {"top1": .8356, "loss": .6264, "step": stage.start, "t": time.time(), "evaluator": "deterministic_eager"}
+    plan = {"cycle": 401, "source": str(source), "parent": str(source), "min_top1": .835, "max_loss": .69,
+            "deadline": time.time() + 6000, "decision_holdout_only": True,
+            "control_source_holdout_sha256": progressive.recipe_digest(row)}
+    monkeypatch.setattr(progressive, "complete_checkpoint", lambda *a: source)
+    monkeypatch.setattr(progressive, "holdout", lambda *a, **k: {stage.start: row})
+    control = progressive.training_options(stage, plan, cut=None)
+    assert control["eval_at_start"] is False and control["deterministic_recovery_holdout_start"] == stage.window[0]
+    assert progressive.arm_inputs(plan, stage, "control", moving=False)["train.eval_at_start"] is False
+    assert "eval_at_start" not in progressive.training_options(stage, plan, cut={})
+    assert "train.eval_at_start" not in progressive.arm_inputs(plan, stage, "candidate", moving=True)
+    assert "eval_at_start" not in progressive.training_options(stage, {"decision_holdout_only": True}, cut=None)
+    row["top1"] = .837
+    with pytest.raises(ValueError, match="accepted initial holdout"):
+        progressive.arm_inputs(plan, stage, "control", moving=False)
+
+
 @pytest.mark.parametrize(("widened", "paired_miss"), [(False, False), (True, False), (True, True)])
 def test_pending_reserve_requires_its_measured_control(progressive, tmp_path, monkeypatch, widened, paired_miss):
     stage = progressive.Stage(start=1062500, cuts=30 if widened else 15, target=25344)

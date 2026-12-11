@@ -631,6 +631,15 @@ its 12,672 dose and retains the registered 6,336 reserve at its proven
 rate. The follow-up binds the exact accepted comparison and inherits
 the existing absolute, paired and signed-dose checks.
 
+The no-cut arms in C396–C398 spent 62–66 seconds on their initial
+compiled holdout, including setup. New controls that use the accepted
+checkpoint reuse its finite deterministic holdout at that exact step.
+The plan records the measurement digest. Launch and replay verify it
+before using the same recovery schedule and all three
+deterministic decision measurements. The moving arm retains its
+post-cut startup evaluation. The frozen C400 configuration is unchanged.
+The end-to-end startup saving remains unmeasured on the GPU.
+
 Both C399 v3 doses reached the same first exact check on the same LR
 schedule. Their fixed-mask recovery controls share that completed
 prefix. Recovery preflight now credits the existing checkpoint and its
