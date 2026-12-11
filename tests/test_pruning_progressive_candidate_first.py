@@ -1,10 +1,11 @@
 """Exercise candidate-first scheduling, v2 evidence, and disk requirements."""
 
+import errno
 import hashlib
 import importlib
 import json
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -61,7 +62,8 @@ def test_failed_pair_with_weak_control_retries_smaller_without_switching_lr(prog
     assert attempts == [(0, stage, False), (1, progressive.Stage(start=stage.start, cuts=15, target=12672), False)]
 
 
-def test_warm_reserve_acceptance_can_retry_the_proven_dose_at_a_lower_rate(progressive, tmp_path):
+@pytest.fixture
+def warm_reserve_history(progressive, tmp_path):
     deadline = time.time() + 6000
     previous = progressive.Stage(start=1073000, cuts=15, target=12672)
     parent = str(tmp_path / "accepted_c398")
@@ -98,10 +100,19 @@ def test_warm_reserve_acceptance_can_retry_the_proven_dose_at_a_lower_rate(progr
              "deadline_policy": {"progressive": {"stage": asdict(accepted_reserve), "attempt": 1, "work": "progressive_v3",
               "rescue_sha256": progressive.recipe_digest(recovery), "registration_sha256": progressive.recipe_digest(request),
               "dose_ceiling": 14256}}}
+    progressive.record(work.parent / "accepted.json", state)
+    progressive.record(work.parent / progressive.COMMIT, {"at": state["accepted_at"] + 1,
+                       "receipt_sha256": progressive.recipe_digest(state)})
+    return state, settings, SimpleNamespace(deadline=deadline, remaining_seconds=6000, checkpoint=lambda: 6000)
+
+
+def test_warm_reserve_acceptance_can_retry_the_proven_dose_at_a_lower_rate(progressive, tmp_path, warm_reserve_history):
+    state, settings, compute = warm_reserve_history
     after = tmp_path / "cycle_400/progressive_v3"
     after.mkdir(parents=True)
-    compute = SimpleNamespace(deadline=deadline, remaining_seconds=6000, checkpoint=lambda: 6000)
-    assert progressive.lower_rate_dose_retrial(tmp_path, {**state, "reason": "progressive_paired_holdout"}, deadline) is None
+    assert progressive.lower_rate_dose_retrial(
+        tmp_path, {**state, "reason": "progressive_paired_holdout"}, compute.deadline,
+    ) is None
     plan, stage = progressive.registered_plan(tmp_path, after, state, settings, compute)
     assert (stage.start, stage.cuts, stage.target, stage.lr, stage.floor_lr) == (state["step"], 15, 12672, 3.75e-6, 1.9e-6)
     retry = progressive.reserve_stage(stage, plan, False)
@@ -112,6 +123,85 @@ def test_warm_reserve_acceptance_can_retry_the_proven_dose_at_a_lower_rate(progr
     progressive.record(after / "progressive_plan.json", tampered)
     with pytest.raises(ValueError, match="learning rate"):
         progressive.verify_pending(after.parent, state, {"deadline_policy": {"progressive": {"work": "progressive_v3"}}}, None)
+
+
+@pytest.mark.parametrize("growth_streak", [0, 1])
+def test_recovered_historical_reserve_persists_without_forcing_an_extra_repeat(
+    progressive, tmp_path, monkeypatch, warm_reserve_history, growth_streak,
+):
+    anchor, settings, compute = warm_reserve_history
+    primary, recovered = progressive.lower_rate_dose_retrial(tmp_path, anchor, compute.deadline)
+    registration = progressive.recipe_digest(settings["progressive_pruning"])
+
+    def accept(cycle, previous, stage, *, plan=None, streak=0):
+        work = tmp_path / f"cycle_{cycle}"
+        work.mkdir(exist_ok=True)
+        checkpoint = str(tmp_path / f"accepted_c{cycle}")
+        proof = {"stage": asdict(stage), "attempt": 0, "work": "progressive_v3", "registration_sha256": registration,
+                 "quality_streak": streak, "dose_ceiling": 14256}
+        receipt = {"cycle": cycle, "checkpoint": checkpoint, "previous_checkpoint": previous["checkpoint"],
+                   "step": stage.end, "accepted_at": previous["accepted_at"] + 2, "reason": "progressive_paired_holdout",
+                   "net_removed": stage.nominal_net, "deadline_policy": {"progressive": proof}}
+        if plan is not None:
+            decision = {"plan_sha256": progressive.recipe_digest(plan), "stage": asdict(stage), "passed": True,
+                        "candidate": {"checkpoint": checkpoint}, "net": stage.nominal_net}
+            proof["decision_sha256"] = progressive.recipe_digest(decision)
+            progressive.record(work / "progressive_v3/progressive_attempt_0.json", decision)
+        progressive.record(work / "accepted.json", receipt)
+        progressive.record(work / progressive.COMMIT, {"at": receipt["accepted_at"] + 1,
+                           "receipt_sha256": progressive.recipe_digest(receipt)})
+        return receipt
+
+    c400 = accept(400, anchor, primary)
+    c401 = accept(401, c400, replace(primary, start=c400["step"]))
+    legacy = tmp_path / "already_frozen"
+    legacy.mkdir()
+    lookup = progressive.historical_dose_reserve
+    with monkeypatch.context() as changes:
+        changes.setattr(progressive, "historical_dose_reserve", lambda *args, **kwargs: lookup(*args))
+        frozen, _ = progressive.registered_plan(tmp_path, legacy, c401, settings, compute)
+    assert "incumbent_from_cycle" not in frozen and "incumbent_lr" not in frozen
+    assert progressive.registered_plan(tmp_path, legacy, c401, settings, compute)[0] == frozen
+
+    work = tmp_path / "cycle_402/progressive_v3"
+    work.mkdir(parents=True)
+    plan, stage = progressive.registered_plan(tmp_path, work, c401, settings, compute)
+    assert plan["incumbent_from_cycle"] == 399 and plan["incumbent_lr"] == recovered.lr
+    reserve = progressive.reserve_stage(stage, plan, False)
+    assert reserve == replace(recovered, start=stage.start) and reserve.control_key != stage.control_key
+    assert plan["joint_reserve_calibration"] is True
+    assert progressive.registered_plan(tmp_path, work, c401, settings, compute) == (plan, stage)
+    read_receipt = progressive.read
+
+    def temporarily_unavailable(path):
+        if path == tmp_path / "cycle_399/progressive_v3/near_miss/plan.json":
+            raise OSError(errno.ENODATA, "Windows checkpoint drive is temporarily unavailable")
+        return read_receipt(path)
+
+    with monkeypatch.context() as changes:
+        changes.setattr(progressive, "read", temporarily_unavailable)
+        with pytest.raises(OSError) as exc:
+            progressive.registered_plan(tmp_path, work, c401, settings, compute)
+        assert exc.value.errno == errno.ENODATA
+    minimal = {"deadline_policy": {"progressive": {"work": "progressive_v3", "attempt": 2}}}
+    with pytest.raises(ValueError, match="unregistered attempt"):
+        progressive.verify_pending(work.parent, c401, minimal, None)
+    progressive.record(work / "progressive_plan.json", {**plan, "incumbent_from_cycle": 400})
+    with pytest.raises(ValueError, match="carried dose"):
+        progressive.verify_pending(work.parent, c401, minimal, None)
+    progressive.record(work / "progressive_plan.json", plan)
+
+    c402 = accept(402, c401, stage, plan=plan, streak=growth_streak)
+    following = tmp_path / "cycle_403/progressive_v3"
+    following.mkdir(parents=True)
+    next_plan, next_stage = progressive.registered_plan(tmp_path, following, c402, settings, compute)
+    assert "previous_comparison_sha256" not in next_plan
+    if growth_streak:
+        assert next_stage.target == 13464 and next_plan["incumbent_target"] == stage.target
+        assert "incumbent_lr" not in next_plan and "incumbent_from_cycle" not in next_plan
+    else:
+        assert next_stage == replace(stage, start=c402["step"])
+        assert next_plan["incumbent_from_cycle"] == 399 and next_plan["incumbent_lr"] == recovered.lr
 
 
 @pytest.mark.parametrize("lower_rate_trial", [False, True])

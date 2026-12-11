@@ -1,5 +1,6 @@
 """One signed moving-mask trajectory per stage, with a linear fixed-mask tail."""
 
+import errno
 import hashlib
 import math
 import shutil
@@ -279,9 +280,10 @@ def stage_budget_seconds(stage):
     return stage.end - stage.start + 480 + CHECKPOINT_GRACE_SECONDS
 
 
-def historical_dose_reserve(root, state, stage, registration, deadline):
-    """Find a recent accepted dose for the same short schedule without reopening its checkpoints."""
+def historical_dose_reserve(root, state, stage, registration, deadline, *, allow_recovered=False):
+    """Prefer a same-rate acceptance, then the verified warm recovery for this lower-rate stage."""
     cursor = state
+    recovered = None
     for cycle in range(state["cycle"] - 1, 0, -1):
         work = root / f"cycle_{cycle:03d}"
         try:
@@ -294,11 +296,20 @@ def historical_dose_reserve(root, state, stage, registration, deadline):
             prior = Stage(**proof["stage"])
             if (row["step"] == prior.end and prior.cuts == stage.cuts and prior.lr == stage.lr and prior.floor_lr == stage.floor_lr
                     and stage.target // 2 < prior.target < stage.target):
-                return prior.target, cycle
-        except (OSError, KeyError, TypeError, ValueError):
+                return replace(prior, start=stage.start), cycle
+            if (allow_recovered and recovered is None and stage.cuts == prior.cuts == 15 and prior.lr == 2 * stage.lr
+                    and prior.floor_lr == stage.floor_lr and 1 < prior.target < stage.target):
+                retrial = lower_rate_dose_retrial(root, row, deadline)
+                if retrial is not None and replace(retrial[0], start=stage.start) == stage and retrial[1] == prior:
+                    recovered = replace(prior, start=stage.start), cycle
+        except OSError as error:
+            if error.errno == errno.ENODATA:
+                raise
+            break
+        except (KeyError, TypeError, ValueError):
             break
         cursor = row
-    return None
+    return recovered
 
 
 def lower_rate_dose_retrial(root, state, deadline):
@@ -371,6 +382,8 @@ def accepted_dose_followup(root, state, deadline):
     if "incumbent_target" not in original or "previous_comparison_sha256" in original:
         return None
     repeat = "incumbent_lr" in original
+    if repeat and "incumbent_from_cycle" in original:
+        return None
     if not repeat and proof.get("quality_streak") != 0:
         return None
     stage = Stage(**original["stage"])
@@ -477,7 +490,8 @@ def registered_plan(root, work, state, settings, compute):
         if version != 1 and candidate_first and (existing is None or "previous_comparison_sha256" in existing):
             followup = accepted_dose_followup(root, state, compute.deadline)
         retrial = None
-        if (followup is None and version == 3 and candidate_first and (existing is None or "incumbent_lr" in existing)
+        if (followup is None and version == 3 and candidate_first
+                and (existing is None or "incumbent_lr" in existing and "incumbent_from_cycle" not in existing)
                 and (existing is None or "previous_comparison_sha256" not in existing)):
             retrial = lower_rate_dose_retrial(root, state, compute.deadline)
         if followup is not None:
@@ -503,9 +517,14 @@ def registered_plan(root, work, state, settings, compute):
                 incumbent_cuts = previous["stage"]["cuts"]
         if (version != 1 and candidate_first and stage.cuts == 15 and incumbent_target is None
                 and (existing is None or "incumbent_from_cycle" in existing)):
-            inherited = historical_dose_reserve(root, state, stage, previous["registration_sha256"], compute.deadline)
+            allow_recovered = version == 3 and previous_comparison is None and (existing is None or "incumbent_lr" in existing)
+            inherited = historical_dose_reserve(root, state, stage, previous["registration_sha256"], compute.deadline,
+                                                allow_recovered=allow_recovered)
             if inherited is not None:
-                incumbent_target, incumbent_from_cycle = inherited
+                incumbent, incumbent_from_cycle = inherited
+                incumbent_target = incumbent.target
+                if incumbent.lr != stage.lr:
+                    incumbent_lr = incumbent.lr
     base = {"registration_sha256": recipe_digest(request), "parent": str(parent), "source": str(source),
             "cycle": state["cycle"] + 1, "deadline": compute.deadline, "stage": asdict(stage),
             "total": settings["prunable_weights"], "max_loss": settings["max_loss"], "min_top1": settings["min_top1"]}
@@ -1218,8 +1237,12 @@ def verify_pending(work, state, pending, cutoff):
                 or reserve_stage(stage, plan, False) != replace(Stage(**previous["stage"]), start=stage.start)):
             raise ValueError("The short reserve differs from the accepted predecessor")
     if "incumbent_from_cycle" in plan:
-        inherited = historical_dose_reserve(work.parent, state, stage, plan["registration_sha256"], plan["deadline"])
-        if stage.cuts != 15 or inherited != (plan.get("incumbent_target"), plan["incumbent_from_cycle"]):
+        recovered = "incumbent_lr" in plan
+        inherited = historical_dose_reserve(work.parent, state, stage, plan["registration_sha256"], plan["deadline"],
+                                            allow_recovered=recovered and namespace == PROGRESSIVE_WORK[3])
+        if (stage.cuts != 15 or recovered and (namespace != PROGRESSIVE_WORK[3] or "previous_comparison_sha256" in plan
+                                              or stage.start != state["step"] or plan["source"] != state["checkpoint"])
+                or inherited != (reserve_stage(stage, plan, False), plan["incumbent_from_cycle"])):
             raise ValueError("The carried dose differs from the witnessed acceptance")
     if "previous_comparison_sha256" in plan:
         previous = state.get("deadline_policy", {}).get("progressive", {})
@@ -1230,7 +1253,7 @@ def verify_pending(work, state, pending, cutoff):
                 or followup[1] is None and "incumbent_lr" in plan
                 or followup[1] is not None and followup[1] != reserve_stage(stage, plan, False)):
             raise ValueError("The follow-up dose differs from the last witnessed comparison")
-    elif "incumbent_lr" in plan:
+    elif "incumbent_lr" in plan and "incumbent_from_cycle" not in plan:
         earlier = state.get("deadline_policy", {}).get("progressive", {})
         retrial = lower_rate_dose_retrial(work.parent, state, plan["deadline"])
         if (namespace != PROGRESSIVE_WORK[3] or earlier.get("registration_sha256") != plan["registration_sha256"]

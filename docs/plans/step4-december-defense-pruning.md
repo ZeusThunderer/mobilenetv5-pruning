@@ -663,6 +663,13 @@ Its frozen 6,336-weight reserve uses 3.75e-6. The C399 reserve that
 passed after a fixed-mask tail used 7.5e-6, carried by the C400 and
 C401 plans. The one-time comparison repeat ended at C401. The
 same-rate historical lookup then excluded the C399 receipt.
+New v3 plans can carry the recovered recipe when the primary exactly
+matches its registered lower-rate counterpart. A current dose or width
+promotion and a more recent qualifying same-rate reserve take precedence.
+The amended planner replayed the actual C402 plan without changing its
+bytes. A fresh replay from C401 recovered 6,336 at 7.5e-6 from the
+committed C399 receipt. Any future use of that reserve still requires
+its own same-rate no-cut control and all three deterministic checks.
 The controller reloaded after the C401 trainers exited and replayed the
 saved pair. It verified and retired 139.7 MiB from the C400 calibration
 caches before starting C402 calibration from the accepted C401 model.
