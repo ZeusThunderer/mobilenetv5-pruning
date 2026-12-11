@@ -43,6 +43,7 @@ FIXED_CHECKPOINT_BYTES = math.ceil(3.862 * GIB)
 MIN_FREE = 12 * GIB
 MIN_FREE_FIXED = 2 * FIXED_CHECKPOINT_BYTES + 7 * GIB // 4
 CALIBRATION_SECONDS = 600
+LEGACY_CHECKPOINT_EVERY = 1000
 CHECKPOINT_EVERY = 1250
 COMMIT = "progressive_acceptance_commit.json"
 SKIPPED_CONTROL = {"passed": False, "skipped": True, "reason": "The moving arm did not pass the absolute gate"}
@@ -203,7 +204,7 @@ def progressive_gate(stage, plan):
 
 
 def training_options(stage, plan, *, cut):
-    options = {"eval_relative": True, "checkpoint_every": plan.get("checkpoint_every", 1000),
+    options = {"eval_relative": True, "checkpoint_every": plan.get("checkpoint_every", LEGACY_CHECKPOINT_EVERY),
                "linear_tail_lr": (stage.fixed, stage.floor_lr),
                "train_img_size": 224, "model_drop_rate": .2, "label_smoothing": 0.,
                "recovery_weight_average_every": RECOVERY_INTERVAL, "deterministic_recovery_holdout": True}
@@ -267,15 +268,27 @@ def arm_name(root, plan, label, *, moving):
     config = root / legacy / "config.json"
     if moving or (root / current).exists() or not config.is_file():
         return current
-    source = read(config).get("init", {}).get("ckpt")
-    return legacy if source and Path(source).resolve() == Path(plan["source"]).resolve() else current
+    inputs = read(config)
+    source = inputs.get("init", {}).get("ckpt")
+    cadence = inputs.get("train", {}).get("ckpt_every")
+    return legacy if (source and Path(source).resolve() == Path(plan["source"]).resolve()
+                      and cadence == LEGACY_CHECKPOINT_EVERY) else current
+
+
+def checkpoint_interval(plan, stage, name, *, moving):
+    if (not moving and plan.get("work") == "progressive_v2"
+            and name == f"fast_c{plan['cycle']:03d}_progressive_control_{stage.control_key}"):
+        # The archival reference used the same trajectory and saved more often.
+        return LEGACY_CHECKPOINT_EVERY
+    return plan.get("checkpoint_every", LEGACY_CHECKPOINT_EVERY)
 
 
 def measure_arm(root, work, plan, stage, compute, label, *, cut=None):
     name = arm_name(root, plan, label, moving=cut is not None)
     allowance = .65 * (stage.end - stage.start) + 360
     remaining = timed_phase(work, compute, label, allowance)
-    options = {**training_options(stage, plan, cut=cut), "timeout": remaining}
+    options = {**training_options(stage, plan, cut=cut), "timeout": remaining,
+               "checkpoint_every": checkpoint_interval(plan, stage, name, moving=cut is not None)}
     minimum_free = MIN_FREE_FIXED if cut is None else MIN_FREE
     try:
         tip = activity(work, plan, label, train, name, root, Path(plan["source"]), None, stage.start, stage.end - stage.start,
@@ -366,7 +379,7 @@ def verify_arm(root, plan, stage, receipt, *, moving):
         "train.steps": stage.end - stage.start,
         "train.moving_recovery_average_start": stage.average_from if moving else None,
         "train.fixed_recovery_average_start": None if moving else stage.average_from,
-        **({"train.ckpt_every": plan["checkpoint_every"]} if "checkpoint_every" in plan else {}),
+        **({"train.ckpt_every": checkpoint_interval(plan, stage, run.name, moving=moving)} if "checkpoint_every" in plan else {}),
     })
     metrics = holdout(run)
     if early is not None:

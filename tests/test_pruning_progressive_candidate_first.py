@@ -157,10 +157,15 @@ def test_v2_only_reopens_the_original_quality_stop_and_names_its_arms(progressiv
     name = f"fast_c395_progressive_{label}"
     run = tmp_path / name
     run.mkdir()
-    progressive.record(run / "config.json", {"init": {"ckpt": source}})
+    config = {"init": {"ckpt": source}, "train": {"ckpt_every": 1000}}
+    progressive.record(run / "config.json", config)
     assert progressive.arm_name(tmp_path, plan, label, moving=False) == name
+    assert progressive.checkpoint_interval(plan, stage, name, moving=False) == 1000
+    assert progressive.checkpoint_interval(plan, stage, f"fast_c395_progressive_v2_{label}", moving=False) == 1250
     assert progressive.arm_name(tmp_path, {**plan, "source": "another"}, label, moving=False) == f"fast_c395_progressive_v2_{label}"
     assert progressive.arm_name(tmp_path, plan, "candidate_0", moving=True) == "fast_c395_progressive_v2_candidate_0"
+    progressive.record(run / "config.json", {**config, "train": {"ckpt_every": 2000}})
+    assert progressive.arm_name(tmp_path, plan, label, moving=False) == f"fast_c395_progressive_v2_{label}"
 
 
 def test_v2_widens_only_after_consecutive_first_attempts_with_quality_headroom(progressive):

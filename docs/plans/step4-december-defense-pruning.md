@@ -250,6 +250,10 @@ moving arm and 45–48 seconds in the reference. The longer interval can
 add up to 250 updates of replay after an abrupt interruption. After the
 final return, successive moving checkpoints reuse the unchanged 1.18 GB
 collector payload through the existing verified hard-link path.
+An archived fixed-mask reference can retain its original save interval
+when the parent, training schedule and holdout checks match. A replay
+confirmed that the complete C395 reference can serve a stage registered
+with the new save cadence without opening a new GPU process.
 
 **Unattended evidence.** Persist active parent, actual child PID, phase, last advancing metric or checkpoint, rejected reason, net/hour and next action. Check a stalled phase against twice its recent same-phase duration with a 15-minute minimum and a 30-minute cold-compile allowance. Verify the child, GPU and checkpoint writer before a graceful retry. A resource retry must preserve its cursor. A quality stop must preserve its evidence. Rehearse the freeze with a candidate accepted before 20:00 and an in-flight one after it. Align `run_until`, the metered deadline, the timer, the service's epoch guard and the publisher's deadline check. Preserve the original calendar start in the final report. Keep the final test and the development holdout labelled separately in the report. [Cutoff service](../../scripts/systemd/efficient-nn-defense-cutoff.service) · [Publisher](../../scripts/update_defense_materials.py)
 
