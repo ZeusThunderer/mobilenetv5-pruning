@@ -619,8 +619,27 @@ With both rejected sequences and the recoveries included, the calendar
 rate was 19,523 removals per hour. The reloaded controller registered the
 larger, lower-rate C400 trial and started joint calibration from C399.
 C400 completed 15 cuts and returns for 133,050 provisional removals.
-Its first deterministic holdout at step 1,083,750 reached 83.77% top-1
-and CE 0.624624. The full window and matched rate remain pending.
+It passed its three deterministic holdouts at 83.77%, 83.59% and 83.62%
+top-1, with final CE 0.623754. It saved the candidate at 1,084,250 and
+started the matched control. The paired decision and rate remain pending.
+
+Of the twelve moving arms with a recorded 1,024-image training screen
+and a completed absolute decision in C395–C400, ten had a negative
+first-cut CE change on the screen. Six of those ten missed absolute
+holdout quality. The screen selects the opening reconstruction pack.
+The deterministic holdout still determines whether the arm qualifies.
+At the same 190,080 gross removals, C398, C399 v3 and C400 allocated
+23.6%, 31.8% and 18.6% of their cuts to `blocks.2`, respectively.
+The three arms started from different checkpoints. C400 also used a
+lower learning rate.
+
+At +850 control updates on C400, the median training interval reached
+167.9 images/s. The same measurement in C396–C398 ranged from 167.6
+to 168.1 images/s. Their time from +850 updates to acceptance puts a
+direct C400 pass near 00:10 Moscow, about 121,000 removals per calendar
+hour. Reaching 3× requires about 107,000 accepted removals per hour.
+The no-cut arm committed its complete +2,000 checkpoint at 23:55:53
+Moscow and continued beyond +2,150 at the same pace.
 
 A dose increase can pass the acceptance gates and lose the headroom
 needed to repeat that dose. C397 passed at 14,256 per cut with a maximum

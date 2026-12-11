@@ -4,10 +4,9 @@ Window: 2026-11-08 → ~2026-11-22. Revised 2026-11-09 after the supervisor's an
 `starters/supervisor-answers-2026-11-09.md`; questions we sent: `starters/supervisor-questions.md`).
 Lecture method summary: `research-brief.md`. Checklists: `plans/roadmap.md`, `plans/step1-infrastructure.md`.
 
-**December 11 defense plan.** The local accepted parent is C396 at 2.53945× and 83.75% holdout top-1.
-Its complete matched pair retained 133,050 removals at 110,507 per calendar hour.
-C397 compares 14,256 weights per cut with the proven 12,672 dose registered as the reserve.
-The model freeze is December 18 at 20:00 Moscow time.
+**December defense plan.** The model freeze is December 18 at 20:00 Moscow time.
+The December plan records the accepted checkpoints and measured calendar rates.
+The campaign's accepted cursor and current trainer are the live sources for status.
 [Implementation plan, compute budget and acceptance criteria](plans/step4-december-defense-pruning.md)
 
 **December 1 production decision.** Retire the depleted legacy fallback and qualify deletion with activation-based
