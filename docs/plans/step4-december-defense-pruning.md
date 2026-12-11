@@ -432,6 +432,18 @@ with CE 0.625707, 0.626009 and 0.625008. The completed checkpoint at
 step 1,076,250 triggered the matched no-cut reference from C397 at
 19:08 Moscow, while C397 remained the accepted model.
 
+The C398 reference completed all 3,250 updates and recorded 83.60%,
+83.79% and 83.70% top-1 at the three matching steps. The reserve passed
+all paired checks. Its top-1 gaps were −0.08, −0.23 and −0.10 percentage
+points, with CE gaps of −0.000797, +0.001972 and +0.000455. The controller
+reloaded after the reference checkpoint was complete and the trainer had
+exited. The physical scan took 30.0 seconds using buffered reads and
+verified 116,234,640 live weights. C398 accepted 133,050 net removals at
+2.54562× and 83.60% top-1. The rejected opening brought the complete
+cycle rate down to 82,381 removals per calendar hour. C399 registered
+15 cuts of 12,672 from C398 and retained 14,256 as the measured rejected
+dose ceiling.
+
 After C398 loaded C397, the WSL client still reported zero resident
 pages for the reusable checkpoint files. A separate read of a 2 MiB
 slice of the mask left zero resident bytes after ordinary I/O. It
@@ -447,7 +459,13 @@ the cold Linux copies took 7.55 seconds. A new progressive branch can
 reuse verified Linux copies of the three large components while its
 registered input path remains the original checkpoint. The controller
 still verifies the original candidate and control snapshots. The timing
-probe did not measure the effect on a live CUDA branch.
+probe was CPU-only. In C399 the first CUDA calibration staged and loaded
+the C398 checkpoint in 65.3 seconds including model construction. C398's
+reserve took 60.9 seconds for that phase. The C399 moving arm reused the
+verified copy and restored the checkpoint in 2.20 seconds, down from
+33.69 seconds for the C398 reserve. Its first live signed cut removed
+12,672 weights at step 1,076,250 with signed spend 0.004661. The C399
+fixed-mask reference has yet to measure restore time from the same copy.
 
 The C397 reference finished about 98 seconds before acceptance. A separate
 CPU scan of the accepted model and its mask did not finish within 60 seconds
@@ -455,8 +473,10 @@ with mapped reads. Ordinary reads checked the same 116,367,690 nonzero
 weights and every frozen position in 12.9 seconds at a peak RSS of 2.16 GiB.
 Both probes ran at low CPU and disk priority while C398 trained. Physical
 verification now uses ordinary reads when at least 6 GiB is available and
-the two files fit within 2 GiB. Keep mapped reads for larger inputs and
-tight memory. Log the actual verification duration at the next acceptance.
+the two files fit within 2 GiB. Larger inputs and tight memory use mapped
+reads. A separate exact comparison of the C397 mask with C398's fixed
+intermediate mask took 9.68 seconds with mapped reads and 9.34 seconds
+with buffered reads. The mask-only check retained mapped reads.
 
 The first expansion from 15 to 30 cuts now registers the preceding
 15-cut geometry at the full accepted dose as its reserve. At 14,256
