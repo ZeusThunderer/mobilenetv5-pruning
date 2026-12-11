@@ -106,6 +106,8 @@ def check_documents(folder, window):
         raise ValueError("Export included a different accepted endpoint")
     documents = {}
     author = re.search(r"(?m)^Author:\s*([^\n]+)", run("pdfinfo", folder / "report.pdf"))[1].strip()
+    official = window.get("official_validation")
+    closing = ("К концу прогона",) if official else ("На дату отчёта", "Прунинг продолжается.")
     for name in ("report.pdf", "slides.pdf"):
         pdf = folder / name
         info, body = run("pdfinfo", pdf), run("pdftotext", "-layout", pdf, "-")
@@ -113,10 +115,9 @@ def check_documents(folder, window):
         body = " ".join(body.split())
         link_page = "1" if name == "report.pdf" else str(documents[name])
         first_page = " ".join(run("pdftotext", "-f", "1", "-l", "1", pdf, "-").split())
-        official = window.get("official_validation")
         if (documents[name] < 1
                 or author not in first_page or PROJECT_URL not in run("pdfinfo", "-f", link_page, "-l", link_page, "-url", pdf)
-                or any(word not in body for word in ("MobileNetV5", "К концу прогона", f"{100 * float(last['top1']):.2f}".replace(".", ","),
+                or any(word not in body for word in ("MobileNetV5", *closing, f"{100 * float(last['top1']):.2f}".replace(".", ","),
                                                      f"{float(last['compression']):.2f}".replace(".", ",")))
                 or official and f"{100 * official['top1']:.2f}".replace(".", ",") not in body
                 or "{{" in body):

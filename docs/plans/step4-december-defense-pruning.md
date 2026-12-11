@@ -501,6 +501,19 @@ and 14,256 bounds permit a 13,464-weight comparison with the accepted
 small to trigger another comparison. Both arms require the same
 deterministic holdouts and the same-parent reference as before.
 
+The live C399 reload watcher initially used a C398 reference path. It
+now resolves the current registered arm through the controller's naming
+function and retries transient Windows reads that return `ENODATA`.
+The watcher restarted while the reserve trainer retained its PID and
+kept training past its complete +1,250 checkpoint.
+
+The C398 preview uses the accepted 116,234,640 live weights and 83.60%
+holdout top-1. The report and slides mark the run as ongoing. The Windows
+Desktop draft contains the eight-page report, ten slides in PDF and
+PowerPoint, ten plots, twelve source CSVs and the teacher message. All
+27 archive entries passed verification. Official ImageNet validation
+is reserved for the registered cutoff.
+
 After C398 loaded C397, the WSL client still reported zero resident
 pages for the reusable checkpoint files. A separate read of a 2 MiB
 slice of the mask left zero resident bytes after ordinary I/O. It

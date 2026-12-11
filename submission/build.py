@@ -29,17 +29,20 @@ def build(date, author):
     if final_window.exists():
         window = json.loads(final_window.read_bytes())
         if int(last.cycle) != window["last_cycle"] or int(last.live) != window["live_weights"]:
-            raise ValueError("The final measurement belongs to a different checkpoint")
+            raise ValueError("The reported measurement belongs to a different checkpoint")
         count = f"{window['net_removed']:,}".replace(",", " ")
-        fields["closing"] = (f"К концу прогона принял ещё {count} новых нулей за {ru(window['hours'], 1)} ч. "
-                             f"Средний темп за это время — {ru(window['per_hour']/1e6, 3)} млн весов в час. "
-                             f"В итоговую таблицу вошёл цикл {window['last_cycle']}.")
+        official = window.get("official_validation")
+        opening = "К концу прогона" if official else "На дату отчёта"
+        ending = (f"В итоговую таблицу вошёл цикл {window['last_cycle']}." if official
+                  else f"Последний принятый цикл — {window['last_cycle']}. Прунинг продолжается.")
+        fields["closing"] = (f"{opening} принял ещё {count} новых нулей за {ru(window['hours'], 1)} ч. "
+                             f"Средний темп за это время — {ru(window['per_hour']/1e6, 3)} млн весов в час. {ending}")
         if sustained := window.get("sustained"):
             if sustained["qualified_windows"] >= 2:
                 fields["closing"] += " Темп для цели 20× выдержался в двух непересекающихся окнах по четыре цикла."
             elif sustained["phase"] == "production_below_target" and (milestone := sustained["feasible_milestone"]):
                 fields["closing"] += f" После двух медленных окон расчётный ориентир на оставшееся время составил {milestone}×."
-        if official := window.get("official_validation"):
+        if official:
             top1, top5 = ru(100 * official["top1"], 2), ru(100 * official["top5"], 2)
             fields["validation"] = (f"Последнюю принятую модель отдельно проверил на официальных 50 000 "
                                     f"изображений ImageNet. Top-1 составил **{top1}%**, top-5 — **{top5}%**.")
