@@ -776,6 +776,12 @@ observations. The matched decision still has to recheck the verifier's
 file identities before using its result. C402's first scheduled control
 holdout arrived 206.3 seconds after initialization, compared with
 205.3 in C401 and 228.3 in C400.
+During the C403 matched control, the verifier launched between +850
+and +900 control updates and exited with status zero. The buffered
+physical scan of the moving endpoint reported 16.3 seconds. The
+50-update training interval overlapping the scan ran at 163.09
+images per second, compared with a 163.15 median in the three prior
+steady intervals. The matched decision still needs to confirm reuse.
 
 A short paired CE extension writes one fixed checkpoint per arm. The
 opening extension now checks 13.336 GiB, which covers one saved candidate
@@ -800,6 +806,13 @@ without reloading the active worker. It reclaimed 139.7 MiB from C399,
 and the checksums of both C399 JSON receipts stayed identical. C401's
 training and cut steps continued. The service follows the existing
 controller process until it is replaced or the campaign reaches cutoff.
+During the C403 matched control, the rotated C400 and C401 stage
+directories and their branch logs occupied 380 and 372 KiB respectively.
+Another 150 routine cycles at that retention rate would leave under
+60 MiB of these records. D: had 18.46 GiB free with both the accepted
+and active checkpoints present. The native branch cache keeps one
+3.86 GiB input bundle on C: and falls back to the original D: checkpoint
+when copying would exceed its Windows free-space limit.
 
 Of the twelve moving arms with a recorded 1,024-image training screen
 and a completed absolute decision in C395–C400, ten had a negative
