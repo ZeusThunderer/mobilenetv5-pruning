@@ -1013,8 +1013,10 @@ def test_frozen_collector_serializes_when_previous_file_cannot_be_reused(tmp_pat
     assert all(torch.equal(a, b) for a, b in zip(result["grads"], state.collector.grads, strict=True))
 
 
-@pytest.mark.parametrize(("paired", "headroom"), [(True, True), (True, False), (False, True)])
-def test_paired_cuda_branch_keeps_reusable_parent_pages(tmp_path, monkeypatch, paired, headroom):
+@pytest.mark.parametrize(("protocol", "headroom"), [
+    ("paired", True), ("paired", False), ("candidate_first", True), ("candidate_first", False), ("other", True),
+])
+def test_matched_cuda_branch_keeps_reusable_parent_pages(tmp_path, monkeypatch, protocol, headroom):
     cfg = load(ROOT / "configs/base.yaml", OVERRIDES)
     state = build_state(cfg, model=TinyNet(), num_classes=2)
     state.model(torch.ones(1, 3, 32, 32)).sum().backward()
@@ -1023,7 +1025,21 @@ def test_paired_cuda_branch_keeps_reusable_parent_pages(tmp_path, monkeypatch, p
     state.step = 1
     parent = checkpoint.save(state, tmp_path)
     cfg.prune.bounded_pack = "pack.pt"
-    cfg.train.recovery = SimpleNamespace(paired_holdout=[{"step": 750, "top1": .84, "loss": .62}] if paired else None)
+    cfg.train.recovery = SimpleNamespace(
+        paired_holdout=[{"step": 750, "top1": .84, "loss": .62}] if protocol == "paired" else None,
+        stop_infeasible=protocol == "candidate_first",
+    )
+    if protocol == "candidate_first":
+        cfg.prune.every = cfg.defrost.every = 132
+        cfg.prune.fresh_window = True
+        cfg.prune.bounded_method = "curvature"
+        cfg.prune.budget_neg = 0.
+        cfg.prune.until_offset, cfg.defrost.until_offset = 1848, 1917
+        cfg.defrost.offset = 69
+        cfg.train.collect_until_step = 1918
+        cfg.train.eval_every = cfg.train.recovery_weight_average_every = 250
+        cfg.train.deterministic_recovery_holdout = True
+        cfg.train.moving_recovery_average_start = 2251
     restored = build_state(cfg, model=TinyNet(), num_classes=2)
     restored.device = torch.device("cuda:0")  # Exercise the CUDA path with CPU model and checkpoint tensors.
     dropped = set()
@@ -1038,7 +1054,7 @@ def test_paired_cuda_branch_keeps_reusable_parent_pages(tmp_path, monkeypatch, p
     monkeypatch.setattr(torch, "load", restore_tensor)
     checkpoint.load(restored, parent, branch=True, fresh_gradients=True)
     loaded = {path.stem for path in parent.glob("*.pt")} - {"collector"}
-    assert dropped == loaded - (checkpoint.NEXT_BRANCH_COMPONENTS if paired and headroom else set())
+    assert dropped == loaded - (checkpoint.NEXT_BRANCH_COMPONENTS if protocol != "other" and headroom else set())
     assert restored.step == 1 and torch.equal(restored.model.c1.weight, state.model.c1.weight)
     assert torch.equal(restored.optimizer.state[restored.model.c1.weight]["exp_avg"],
                        state.optimizer.state[state.model.c1.weight]["exp_avg"])

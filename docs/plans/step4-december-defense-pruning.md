@@ -389,6 +389,14 @@ Calibration used 8,000 labelled training images and a disjoint 1,024-image
 training screen. The first live cut removed all 14,256 weights at step
 1,069,750 with a signed spend of 0.004665.
 
+After the C397 candidate loaded C396, the kernel reported zero resident
+pages for the parent's model, optimizer and mask despite more than 9 GiB
+available. Its loader used the candidate-first recovery gate, which
+carries no inline paired metrics. Apply the existing checkpoint cache
+policy to these registered moving arms as well. Keep the three reusable
+files in reclaimable cache when at least 6 GiB is available. The next
+same-parent reference will measure the effect on restore time.
+
 After a qualifying headroom probe, register a fresh pair from its
 verified checkpoint while retaining the accepted C394 model and both
 earlier registrations. Use the same signed criterion and quality gates

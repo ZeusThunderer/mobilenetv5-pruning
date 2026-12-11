@@ -286,9 +286,14 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
     device = "cpu" if fp16 else state.device
     # Calibration and paired pruning arms can each reuse the same immutable
     # parent. Keep its file-backed pages reclaimable under memory pressure.
-    recovery = _obj(_obj(cfg, "train"), "recovery")
+    training = _obj(cfg, "train")
+    recovery = _obj(training, "recovery")
+    # Candidate-first recovery measures the paired reference in a later process.
+    candidate_first = (_obj(recovery, "stop_infeasible") is True
+                       and _obj(training, "deterministic_recovery_holdout") is True
+                       and type(_obj(training, "moving_recovery_average_start")) is int)
     paired_parent = (branch and fresh_gradients and _obj(state.device, "type") == "cuda"
-                     and _obj(_obj(cfg, "prune"), "bounded_pack") and _obj(recovery, "paired_holdout"))
+                     and _obj(_obj(cfg, "prune"), "bounded_pack") and (_obj(recovery, "paired_holdout") or candidate_first))
     reusable = NEXT_BRANCH_COMPONENTS if (adam_second_moments_only or paired_parent) and enough_memory_for_parent_pages() else ()
     if hasattr(state, "_saved_collector"):
         del state._saved_collector
