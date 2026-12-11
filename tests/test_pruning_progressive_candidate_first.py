@@ -112,6 +112,61 @@ def test_warm_reserve_acceptance_can_retry_the_proven_dose_at_a_lower_rate(progr
         progressive.verify_pending(after.parent, state, {"deadline_policy": {"progressive": {"work": "progressive_v3"}}}, None)
 
 
+@pytest.mark.parametrize("lower_rate_trial", [False, True])
+def test_direct_acceptance_follows_through_on_its_qualified_dose(progressive, tmp_path, lower_rate_trial):
+    deadline = time.time() + 10000
+    cycle = 400 if lower_rate_trial else 397
+    version = 3 if lower_rate_trial else 2
+    namespace = progressive.PROGRESSIVE_WORK[version]
+    request = {"version": version, "candidate_first": True, "initial_cycle": 395}
+    registration = progressive.recipe_digest(request)
+    settings = {"mode": "moving", "prunable_weights": 295889472, "max_loss": .69, "min_top1": .835,
+                "progressive_pruning": request}
+    prior = progressive.Stage(start=1070000, cuts=15, target=6336 if lower_rate_trial else 12672)
+    opening = progressive.Stage(start=prior.end, cuts=15, target=12672 if lower_rate_trial else 14256,
+                                lr=3.75e-6 if lower_rate_trial else 7.5e-6)
+    parent, winner = str(tmp_path / "parent"), str(tmp_path / "winner")
+    previous = {"cycle": cycle - 1, "checkpoint": parent, "step": prior.end, "accepted_at": time.time() - 6000,
+                "deadline_policy": {"progressive": {"stage": asdict(prior), "registration_sha256": registration}}}
+    origin = {"work": namespace, "cycle": cycle, "parent": parent, "source": parent, "registration_sha256": registration,
+              "candidate_first": True, "deadline": deadline, "stage": asdict(opening), "incumbent_target": prior.target}
+    if lower_rate_trial:
+        origin["incumbent_lr"] = prior.lr
+    decision = {"plan_sha256": progressive.recipe_digest(origin), "stage": asdict(opening), "passed": True,
+                "candidate": {"checkpoint": winner}, "net": opening.nominal_net}
+    state = {"cycle": cycle, "checkpoint": winner, "previous_checkpoint": parent, "step": opening.end,
+             "accepted_at": time.time() - 1200, "reason": "progressive_paired_holdout", "net_removed": opening.nominal_net,
+             "deadline_policy": {"progressive": {"stage": asdict(opening), "attempt": 0, "work": namespace,
+              "registration_sha256": registration, "decision_sha256": progressive.recipe_digest(decision),
+              "quality_streak": int(lower_rate_trial)}}}
+    for row in (previous, state):
+        workspace = tmp_path / f"cycle_{row['cycle']:03d}"
+        workspace.mkdir()
+        progressive.record(workspace / "accepted.json", row)
+        progressive.record(workspace / progressive.COMMIT, {"at": row["accepted_at"] + 1,
+                           "receipt_sha256": progressive.recipe_digest(row)})
+    work = tmp_path / f"cycle_{cycle:03d}" / namespace
+    work.mkdir()
+    progressive.record(work / "progressive_plan.json", origin)
+    progressive.record(work / "progressive_attempt_0.json", decision)
+    followup = tmp_path / f"cycle_{cycle + 1:03d}" / namespace
+    followup.mkdir(parents=True)
+    compute = SimpleNamespace(deadline=deadline, remaining_seconds=10000, checkpoint=lambda: 10000)
+    plan, stage = progressive.registered_plan(tmp_path, followup, state, settings, compute)
+    assert (stage.start, stage.cuts, stage.target, stage.lr) == (state["step"], 15, 12672, opening.lr)
+    assert plan["source"] == winner and plan["previous_comparison_sha256"] == progressive.recipe_digest(state)
+    if lower_rate_trial:
+        retry = progressive.reserve_stage(stage, plan, False)
+        assert retry.target == prior.target and retry.lr == prior.lr and retry.control_key != stage.control_key
+        assert plan["joint_reserve_calibration"] is True
+    else:
+        assert "incumbent_target" not in plan
+    assert progressive.registered_plan(tmp_path, followup, state, settings, compute) == (plan, stage)
+    progressive.record(followup / "progressive_plan.json", {**plan, "previous_comparison_sha256": "unwitnessed"})
+    with pytest.raises(ValueError, match="witnessed comparison"):
+        progressive.verify_pending(followup.parent, state, {"deadline_policy": {"progressive": {"work": namespace}}}, None)
+
+
 @pytest.mark.parametrize(("widened", "paired_miss"), [(False, False), (True, False), (True, True)])
 def test_pending_reserve_requires_its_measured_control(progressive, tmp_path, monkeypatch, widened, paired_miss):
     stage = progressive.Stage(start=1062500, cuts=30 if widened else 15, target=25344)

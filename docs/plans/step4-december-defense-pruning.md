@@ -620,6 +620,17 @@ rate was 19,523 removals per hour. The reloaded controller registered the
 larger, lower-rate C400 trial and started joint calibration from C399.
 The new trial's resulting quality and accepted rate remain unmeasured.
 
+A dose increase can pass the acceptance gates and lose the headroom
+needed to repeat that dose. C397 passed at 14,256 per cut with a maximum
+matched CE increase of 0.003146. Repeating that dose cost C398 about
+30 minutes before its 12,672 reserve started and passed from the same
+parent. A follow-up planner replay on the real C397 receipt now keeps
+its accepted model and starts the next cycle at the previously qualified
+12,672. If C400 passes its direct lower-rate pair, the next cycle repeats
+its 12,672 dose and retains the registered 6,336 reserve at its proven
+rate. The follow-up binds the exact accepted comparison and inherits
+the existing absolute, paired and signed-dose checks.
+
 Both C399 v3 doses reached the same first exact check on the same LR
 schedule. Their fixed-mask recovery controls share that completed
 prefix. Recovery preflight now credits the existing checkpoint and its

@@ -344,6 +344,60 @@ def lower_rate_dose_retrial(root, state, deadline):
     return replace(primary, start=state["step"], lr=primary.lr / 2), stage
 
 
+def accepted_dose_followup(root, state, deadline):
+    """Keep a qualified dose after a weak promotion, or repeat the first accepted lower-rate dose."""
+    proof = state.get("deadline_policy", {}).get("progressive", {})
+    namespace = proof.get("work")
+    if (namespace not in (PROGRESSIVE_WORK[2], PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4])
+            or proof.get("attempt") != 0 or state.get("reason") != "progressive_paired_holdout"):
+        return None
+    cycle = root / f"cycle_{state['cycle']:03d}"
+    work = cycle / namespace
+    path = work / "progressive_plan.json"
+    if not path.is_file():
+        return None
+    original = read(path)
+    if "incumbent_target" not in original or "previous_comparison_sha256" in original:
+        return None
+    repeat = "incumbent_lr" in original
+    if not repeat and proof.get("quality_streak") != 0:
+        return None
+    stage = Stage(**original["stage"])
+    reserve = reserve_stage(stage, original, False)
+    if stage.cuts != 15:
+        return None
+    decision_path = work / "progressive_attempt_0.json"
+    accepted_path = cycle / "accepted.json"
+    if not decision_path.is_file() or not accepted_path.is_file():
+        return None
+    decision = read(decision_path)
+    if (original.get("work") != namespace or original["cycle"] != state["cycle"]
+            or original["deadline"] != deadline or original["source"] != original["parent"]
+            or original["parent"] != state["previous_checkpoint"] or original["registration_sha256"] != proof["registration_sha256"]
+            or asdict(stage) != proof["stage"] or stage.end != state["step"]
+            or not decision["passed"] or decision["plan_sha256"] != recipe_digest(original)
+            or decision["stage"] != asdict(stage) or recipe_digest(decision) != proof["decision_sha256"]
+            or decision["candidate"]["checkpoint"] != state["checkpoint"] or decision["net"] != state["net_removed"]
+            or read(accepted_path) != state
+            or not committed_before(cycle, state, deadline, cutoff=deadline, filename=COMMIT, check_rename_time=True)):
+        return None
+    start = state["step"]
+    if repeat:
+        return replace(stage, start=start), replace(reserve, start=start)
+    earlier_work = root / f"cycle_{state['cycle'] - 1:03d}"
+    earlier_path = earlier_work / "accepted.json"
+    if not earlier_path.is_file():
+        return None
+    earlier = read(earlier_path)
+    prior = earlier.get("deadline_policy", {}).get("progressive", {})
+    if (earlier["cycle"] != state["cycle"] - 1 or earlier["checkpoint"] != state["previous_checkpoint"] or earlier["step"] != stage.start
+            or earlier["accepted_at"] >= state["accepted_at"] or prior.get("registration_sha256") != proof["registration_sha256"]
+            or prior.get("stage") is None or replace(Stage(**prior["stage"]), start=stage.start) != reserve
+            or not committed_before(earlier_work, earlier, deadline, cutoff=deadline, filename=COMMIT, check_rename_time=True)):
+        return None
+    return replace(reserve, start=start), None
+
+
 def registered_plan(root, work, state, settings, compute):
     request = settings["progressive_pruning"]
     version = request.get("version")
@@ -356,7 +410,7 @@ def registered_plan(root, work, state, settings, compute):
     parent, start = Path(state["checkpoint"]), state["step"]
     path = work / "progressive_plan.json"
     existing = read(path) if path.is_file() else None
-    headroom = incumbent_target = incumbent_cuts = incumbent_from_cycle = incumbent_lr = None
+    headroom = incumbent_target = incumbent_cuts = incumbent_from_cycle = incumbent_lr = previous_comparison = None
     width_deferred = False
     interpolated_dose = False
     wide_dose_growth = version != 1 and candidate_first and (existing is None or existing.get("wide_dose_growth") is True)
@@ -381,10 +435,19 @@ def registered_plan(root, work, state, settings, compute):
         interpolate = existing is None or existing.get("interpolated_dose") is True
         source, stage = parent, next_stage(previous, start, version=version, grow_dose=grow_dose, grow_wide=wide_dose_growth,
                                            interpolate_dose=interpolate)
+        followup = None
+        if version != 1 and candidate_first and (existing is None or "previous_comparison_sha256" in existing):
+            followup = accepted_dose_followup(root, state, compute.deadline)
         retrial = None
-        if version == 3 and candidate_first and (existing is None or "incumbent_lr" in existing):
+        if (followup is None and version == 3 and candidate_first and (existing is None or "incumbent_lr" in existing)
+                and (existing is None or "previous_comparison_sha256" not in existing)):
             retrial = lower_rate_dose_retrial(root, state, compute.deadline)
-        if retrial is not None:
+        if followup is not None:
+            stage, incumbent = followup
+            previous_comparison = recipe_digest(state)
+            if incumbent is not None:
+                incumbent_target, incumbent_lr = incumbent.target, incumbent.lr
+        elif retrial is not None:
             stage, incumbent = retrial
             incumbent_target, incumbent_lr = incumbent.target, incumbent.lr
         elif stage.target > previous["stage"]["target"]:
@@ -424,6 +487,8 @@ def registered_plan(root, work, state, settings, compute):
             base["joint_reserve_calibration"] = True
     if incumbent_lr is not None:
         base["incumbent_lr"] = incumbent_lr
+    if previous_comparison is not None:
+        base["previous_comparison_sha256"] = previous_comparison
     if incumbent_cuts is not None:
         base["incumbent_cuts"] = incumbent_cuts
         if existing is None or existing.get("shared_reserve_calibration") is True:
@@ -452,6 +517,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("decision_holdout_only", False) is not base.get("decision_holdout_only", False)
                 or plan.get("incumbent_target") != base.get("incumbent_target")
                 or plan.get("incumbent_lr") != base.get("incumbent_lr")
+                or plan.get("previous_comparison_sha256") != base.get("previous_comparison_sha256")
                 or plan.get("joint_reserve_calibration") is not base.get("joint_reserve_calibration")
                 or plan.get("incumbent_cuts") != base.get("incumbent_cuts")
                 or plan.get("wide_dose_growth") is not base.get("wide_dose_growth")
@@ -1056,7 +1122,16 @@ def verify_pending(work, state, pending, cutoff):
         inherited = historical_dose_reserve(work.parent, state, stage, plan["registration_sha256"], plan["deadline"])
         if stage.cuts != 15 or inherited != (plan.get("incumbent_target"), plan["incumbent_from_cycle"]):
             raise ValueError("The carried dose differs from the witnessed acceptance")
-    if "incumbent_lr" in plan:
+    if "previous_comparison_sha256" in plan:
+        previous = state.get("deadline_policy", {}).get("progressive", {})
+        followup = accepted_dose_followup(work.parent, state, plan["deadline"])
+        if (previous.get("work") != namespace or previous.get("registration_sha256") != plan["registration_sha256"]
+                or plan["source"] != state["checkpoint"] or plan["previous_comparison_sha256"] != recipe_digest(state)
+                or followup is None or followup[0] != stage
+                or followup[1] is None and "incumbent_lr" in plan
+                or followup[1] is not None and followup[1] != reserve_stage(stage, plan, False)):
+            raise ValueError("The follow-up dose differs from the last witnessed comparison")
+    elif "incumbent_lr" in plan:
         earlier = state.get("deadline_policy", {}).get("progressive", {})
         retrial = lower_rate_dose_retrial(work.parent, state, plan["deadline"])
         if (namespace != PROGRESSIVE_WORK[3] or earlier.get("registration_sha256") != plan["registration_sha256"]
