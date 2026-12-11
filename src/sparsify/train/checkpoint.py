@@ -86,14 +86,16 @@ def enough_memory_for_parent_pages() -> bool:
 
 
 def _finished_collector(state, step):
-    """Identify a collector after a bounded paired run has finished collecting."""
+    """Identify an unchanged collector in bounded recovery."""
     cfg = _obj(state, "cfg")
     training = _obj(cfg, "train")
     until = _obj(training, "collect_until_step")
     collector = _obj(state, "collector")
+    moving_average = _obj(training, "moving_recovery_average_start")
     if (collector is not None and type(until) is int and step > until
             and _obj(_obj(cfg, "prune"), "bounded_pack")
-            and _obj(_obj(training, "recovery"), "paired_holdout")):
+            and (_obj(_obj(training, "recovery"), "paired_holdout")
+                 or type(moving_average) is int and moving_average > until)):
         return collector, collector.revision, collector.beta, collector.steps
     return None
 

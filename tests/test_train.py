@@ -913,12 +913,19 @@ def test_failed_checkpoint_flush_leaves_the_previous_step_available_for_retry(tm
     assert restored.step == 1 and torch.equal(restored.model.c1.weight, state.model.c1.weight)
 
 
-def paired_collector_state():
+def bounded_collector_state(progressive=False):
     cfg = load(ROOT / "configs/base.yaml", [
         *OVERRIDES, "prune.bounded_pack=frozen.pt", "prune.bounded_method=curvature",
         "prune.fresh_window=true", "prune.budget_neg=0", "train.collect_until_step=4",
     ])
-    cfg.train.recovery = SimpleNamespace(paired_holdout=[{"step": 5, "loss": .63, "top1": .836}])
+    if progressive:
+        cfg.prune.until_offset = 3
+        cfg.defrost.until_offset = 4
+        cfg.train.eval_every = cfg.train.recovery_weight_average_every = 5
+        cfg.train.eval_relative = True
+        cfg.train.moving_recovery_average_start = 5
+    else:
+        cfg.train.recovery = SimpleNamespace(paired_holdout=[{"step": 5, "loss": .63, "top1": .836}])
     state = build_state(cfg, model=TinyNet(), num_classes=2)
     state.model(torch.ones(1, 3, 32, 32)).sum().backward()
     state.collector.collect()
@@ -926,30 +933,40 @@ def paired_collector_state():
 
 
 @pytest.mark.parametrize("resume", [False, True])
-def test_frozen_collector_reuses_saved_bytes_after_collection(tmp_path, resume):
-    state = paired_collector_state()
+@pytest.mark.parametrize("progressive", [False, True])
+def test_frozen_collector_reuses_saved_bytes_after_collection(tmp_path, resume, progressive):
+    state = bounded_collector_state(progressive)
     state.optimizer.step()
     state.step = 3
+    if progressive:
+        state.recovery_average.begin(state.step)
     before_last_return = checkpoint.save(state, tmp_path, keep_last=1)
     original_inode = (before_last_return / "collector.pt").stat().st_ino
     state.step = 5
+    if progressive:
+        state.recovery_average.update(4)
+        state.recovery_average.update(state.step)
     first = checkpoint.save(state, tmp_path, keep_last=1)
     payload = first / "collector.pt"
     expected_bytes = payload.read_bytes()
     shared_inode = payload.stat().st_ino
     assert shared_inode != original_inode
     if resume:
-        state = paired_collector_state()
+        state = bounded_collector_state(progressive)
         checkpoint.load(state, first)
+        if progressive:
+            state.recovery_average.begin(state.step)
     state.optimizer.zero_grad(set_to_none=True)
     state.model(torch.ones(1, 3, 32, 32)).sum().backward()
     state.optimizer.step()
     state.step = 6
+    if progressive:
+        state.recovery_average.update(state.step)
     second = checkpoint.save(state, tmp_path, keep_last=1)
     assert not first.exists()
     assert (second / "collector.pt").stat().st_ino == shared_inode
     assert (second / "collector.pt").read_bytes() == expected_bytes
-    restored = paired_collector_state()
+    restored = bounded_collector_state(progressive)
     checkpoint.load(restored, second)
     assert restored.step == 6 and restored.collector.steps == state.collector.steps
     expected_weight, restored_weight = state.model.c1.weight, restored.model.c1.weight
@@ -960,7 +977,7 @@ def test_frozen_collector_reuses_saved_bytes_after_collection(tmp_path, resume):
 
 @pytest.mark.parametrize("change", ["collect", "beta", "replace", "link_failure"])
 def test_frozen_collector_serializes_when_previous_file_cannot_be_reused(tmp_path, monkeypatch, change):
-    state = paired_collector_state()
+    state = bounded_collector_state()
     state.step = 5
     first = checkpoint.save(state, tmp_path)
     payload = first / "collector.pt"

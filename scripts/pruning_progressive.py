@@ -43,6 +43,7 @@ FIXED_CHECKPOINT_BYTES = math.ceil(3.862 * GIB)
 MIN_FREE = 12 * GIB
 MIN_FREE_FIXED = 2 * FIXED_CHECKPOINT_BYTES + 7 * GIB // 4
 CALIBRATION_SECONDS = 600
+CHECKPOINT_EVERY = 1250
 COMMIT = "progressive_acceptance_commit.json"
 SKIPPED_CONTROL = {"passed": False, "skipped": True, "reason": "The moving arm did not pass the absolute gate"}
 QUALITY_STOP_V1 = "Progressive pruning exhausted its registered attempts. The accepted checkpoint is retained."
@@ -164,13 +165,16 @@ def registered_plan(root, work, state, settings, compute):
         base["candidate_first"] = True
     if version == 2:
         base["work"] = "progressive_v2"
-        if candidate_first and (existing is None or existing.get("stop_infeasible") is True):
-            base["stop_infeasible"] = True
+        if candidate_first:
+            for key, value in (("stop_infeasible", True), ("checkpoint_every", CHECKPOINT_EVERY)):
+                if existing is None or existing.get(key) == value:
+                    base[key] = value
     if existing is not None:
         plan = existing
         if (any(plan.get(key) != value for key, value in base.items())
                 or plan.get("candidate_first", False) is not candidate_first or plan.get("work") != base.get("work")
-                or plan.get("stop_infeasible", False) is not base.get("stop_infeasible", False)):
+                or plan.get("stop_infeasible", False) is not base.get("stop_infeasible", False)
+                or plan.get("checkpoint_every") != base.get("checkpoint_every")):
             raise ValueError("The registered progressive stage changed on resume")
     else:
         if source != parent and verify_control_anchor(root, state, source) != start:
@@ -199,7 +203,8 @@ def progressive_gate(stage, plan):
 
 
 def training_options(stage, plan, *, cut):
-    options = {"eval_relative": True, "checkpoint_every": 1000, "linear_tail_lr": (stage.fixed, stage.floor_lr),
+    options = {"eval_relative": True, "checkpoint_every": plan.get("checkpoint_every", 1000),
+               "linear_tail_lr": (stage.fixed, stage.floor_lr),
                "train_img_size": 224, "model_drop_rate": .2, "label_smoothing": 0.,
                "recovery_weight_average_every": RECOVERY_INTERVAL, "deterministic_recovery_holdout": True}
     if cut is not None:
@@ -361,6 +366,7 @@ def verify_arm(root, plan, stage, receipt, *, moving):
         "train.steps": stage.end - stage.start,
         "train.moving_recovery_average_start": stage.average_from if moving else None,
         "train.fixed_recovery_average_start": None if moving else stage.average_from,
+        **({"train.ckpt_every": plan["checkpoint_every"]} if "checkpoint_every" in plan else {}),
     })
     metrics = holdout(run)
     if early is not None:

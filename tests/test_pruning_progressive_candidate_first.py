@@ -140,15 +140,18 @@ def test_v2_only_reopens_the_original_quality_stop_and_names_its_arms(progressiv
     plan, registered = progressive.registered_plan(tmp_path, tmp_path, state, settings, compute)
     assert registered.target == 26000 and plan["candidate_first"] is True and plan["work"] == "progressive_v2"
     assert plan["stop_infeasible"] is True
+    assert plan["checkpoint_every"] == 1250
     assert progressive.training_options(registered, plan, cut={"pack": "signed.pt"})["gate"].stop_infeasible
+    assert progressive.training_options(registered, plan, cut=None)["checkpoint_every"] == 1250
     assert progressive.registered_plan(tmp_path, tmp_path, state, settings, compute) == (plan, registered)
     with pytest.raises(ValueError, match="changed on resume"):
         progressive.registered_plan(tmp_path, tmp_path, state, {**settings, "progressive_pruning": {**v2, "initial_target": 25344}}, compute)
 
-    legacy_plan = {key: value for key, value in plan.items() if key != "stop_infeasible"}
+    legacy_plan = {key: value for key, value in plan.items() if key not in {"stop_infeasible", "checkpoint_every"}}
     progressive.record(tmp_path / "progressive_plan.json", legacy_plan)
     assert progressive.registered_plan(tmp_path, tmp_path, state, settings, compute) == (legacy_plan, registered)
     assert not progressive.training_options(registered, legacy_plan, cut={"pack": "signed.pt"})["gate"].stop_infeasible
+    assert progressive.training_options(registered, legacy_plan, cut=None)["checkpoint_every"] == 1000
 
     label = f"control_{stage.control_key}"
     name = f"fast_c395_progressive_{label}"
