@@ -1,0 +1,347 @@
+"""One fixed-mask recovery probe and fresh signed pair after an ordinary terminal stop."""
+
+import errno
+import math
+import shutil
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+from fast_pruning import QualityStop, train
+from pruning_campaign import TrialTimeLimit, check_resources, validate_training_inputs
+from pruning_pilot import complete_checkpoint
+from pruning_progressive import (
+    COMMIT,
+    FIXED_CHECKPOINT_BYTES,
+    MIN_FREE,
+    MIN_FREE_FIXED,
+    MOVING_CHECKPOINT_BYTES,
+    PROGRESSIVE_WORK,
+    Stage,
+    activity,
+    arm_name,
+    checkpoint_credit,
+    read,
+    recipe_digest,
+    record,
+    reserve_stage,
+    run_attempt,
+    stage_budget_seconds,
+    timed_phase,
+    verify_decision,
+    verify_dose,
+)
+from pruning_progressive_headroom import (
+    DIRECT_ALLOWANCE,
+    DIRECT_UPDATES,
+    MAX_CE,
+    MIN_TOP1,
+    _rejections,
+    fixed_mask_probe_options,
+    fixed_mask_probe_result,
+    rejection_rotation,
+)
+from pruning_progressive_rescue import DIRECTORY as RESERVE_TAIL
+from pruning_progressive_rescue import PRIMARY_DIRECTORY as PRIMARY_TAIL
+from pruning_progressive_rescue import candidate_source
+from pruning_progressive_tail import NEAR_MISS_TAIL_VARIANT
+from pruning_sustained import committed_before
+
+from sparsify.train.recovery import RECOVERY_INTERVAL
+
+ATTEMPT = "reanchor"
+PAIR_RECEIPT = f"progressive_attempt_{ATTEMPT}.json"
+CANDIDATE_RECEIPT = f"progressive_candidate_{ATTEMPT}.json"
+
+
+def _near_miss_failures(work, state, original, recipes, rejections):
+    failures = {}
+    for attempt, (name, stage, rejection) in enumerate(zip((PRIMARY_TAIL, RESERVE_TAIL), recipes, rejections, strict=True)):
+        result = read(work / f"progressive_attempt_{attempt}.json")
+        candidate = result["candidate"]
+        if "reason" in candidate or candidate.get("infeasible_at", stage.end) not in stage.window:
+            raise ValueError("The original moving arm was not a measured absolute rejection")
+        directory = work / name
+        frozen, receipt = directory / "plan.json", directory / "result.json"
+        if frozen.exists() or receipt.exists():
+            plan, outcome = read(frozen), read(receipt)
+            key = "primary_sha256" if attempt == 0 else "reserve_sha256"
+            if (outcome.get("passed") is not False or plan.get(key) != rejection
+                    or plan.get("variant") != NEAR_MISS_TAIL_VARIANT or plan.get("parent") != original["parent"]
+                    or any(plan.get(field) != original[field] for field in ("cycle", "deadline", "work"))
+                    or plan.get("sources", {}).get("candidate") != candidate["checkpoint"]):
+                raise ValueError("An existing near-miss path lacks a terminal rejection from the same trial")
+            failures[name] = {"plan_sha256": recipe_digest(plan), "result_sha256": recipe_digest(outcome)}
+            continue
+        chosen = candidate_source(work, state, original, stage, result, attempt)
+        if chosen is not None:
+            tip, step = chosen
+            if min(verify_dose(original, state, stage, tip, endpoint=step)) >= stage.minimum_net:
+                raise ValueError("An eligible near-miss recovery has no terminal result")
+    return failures
+
+
+def _plan(root, work, state, original, deadline):
+    namespace = original.get("work")
+    previous = state.get("deadline_policy", {}).get("progressive", {})
+    stage = Stage(**original["stage"])
+    accepted_work = root / f"cycle_{state['cycle']:03d}"
+    if (namespace not in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4])
+            or work != root / f"cycle_{state['cycle'] + 1:03d}" / namespace or work.resolve() != work
+            or (work / ATTEMPT).resolve() != work / ATTEMPT
+            or read(work / "progressive_plan.json") != original or original.get("candidate_first") is not True
+            or original.get("cycle") != state["cycle"] + 1 or stage.start != state["step"]
+            or original.get("source") != state["checkpoint"] or original.get("parent") != state["checkpoint"]
+            or previous.get("work") != namespace or previous.get("registration_sha256") != original["registration_sha256"]
+            or type(deadline) not in (int, float) or not math.isfinite(deadline) or original.get("deadline") != deadline
+            or read(accepted_work / "accepted.json") != state
+            or not committed_before(accepted_work, state, deadline, cutoff=deadline, filename=COMMIT, check_rename_time=True)):
+        raise ValueError("Reanchoring requires an ordinary v3 or v4 pair at the registered accepted parent")
+
+    incumbent = Stage(**previous["stage"])
+    reserve = reserve_stage(stage, original, False)
+    end = stage.start + DIRECT_UPDATES
+    retry = Stage(end, 15, min(incumbent.target, reserve.target), lr=incumbent.lr, floor_lr=incumbent.floor_lr)
+    if (type(retry.target) is not int or retry.target < 2 or not 0 < retry.floor_lr <= retry.lr < math.inf
+            or not 0 < stage.floor_lr <= stage.lr < math.inf):
+        raise ValueError("Reanchoring requires a valid accepted dose and learning rate")
+    rejections = _rejections(root, work, original, stage)
+    failures = _near_miss_failures(work, state, original, (stage, reserve), rejections)
+    return {"progressive_plan_sha256": recipe_digest(original), "accepted_sha256": recipe_digest(state),
+            "registration_sha256": original["registration_sha256"],
+            "cycle": original["cycle"], "work": namespace, "parent": original["parent"], "deadline": deadline,
+            "candidate_first": True, "start": stage.start, "end": end, "average_from": stage.start + 2 * RECOVERY_INTERVAL,
+            "lr": stage.floor_lr, "min_top1": MIN_TOP1, "max_ce": MAX_CE, "rejections": rejections,
+            "near_miss_failures": failures, "retry_stage": asdict(retry)}
+
+
+def _admit(root, work, state, original, deadline):
+    directory = work / ATTEMPT
+    if original.get("deadline") != deadline or any((work.parent / name).exists() for name in ("accepted.json", COMMIT)):
+        return None
+    try:
+        settings = read(root / "settings.json")
+        request = settings["progressive_pruning"]
+        version = request.get("version")
+        if (read(root / "accepted.json") != state or settings.get("mode") != "moving"
+                or type(version) is not int or version not in (3, 4) or PROGRESSIVE_WORK[version] != original.get("work")
+                or request["initial_cycle"] >= state["cycle"] or recipe_digest(request) != original["registration_sha256"]):
+            return None
+        plan = _plan(root, work, state, original, deadline)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
+        # A terminal stop can have no complete, measured rejections. An existing recovery
+        # plan, however, must continue to match the evidence that originally authorized it.
+        if getattr(error, "errno", None) == errno.ENODATA or (directory / "plan.json").exists():
+            raise
+        return None
+    if (directory / "plan.json").is_file() and read(directory / "plan.json") != plan:
+        raise ValueError("The frozen reanchor plan differs from its accepted parent or rejection evidence")
+    if not (directory / "plan.json").is_file() and any((directory / name).exists() for name in (
+            "probe.json", "retry_plan.json", "result.json")):
+        raise ValueError("Reanchor evidence exists without its original frozen plan")
+    return plan
+
+
+def _probe_name(plan):
+    return f"fast_c{plan['cycle']:03d}_{plan['work']}_reanchor_probe"
+
+
+def _minimum_seconds(root, work, plan):
+    directory = work / ATTEMPT
+    if (directory / "result.json").is_file() or (work / PAIR_RECEIPT).is_file():
+        return 0
+    retry = Stage(**plan["retry_stage"])
+    run = root / arm_name(root, plan, f"candidate_{ATTEMPT}", moving=True)
+    calibration = work / f"calibration_{ATTEMPT}" / "calibration.json"
+    if (run / "config.json").is_file() or calibration.is_file() or (work / CANDIDATE_RECEIPT).is_file():
+        return 0
+    enough_for_pair = stage_budget_seconds(retry)
+    probe_run = root / _probe_name(plan)
+    if (directory / "probe.json").is_file() or (probe_run / "ckpt" / f"step_{plan['end']:08d}").is_dir():
+        return enough_for_pair
+    return enough_for_pair + DIRECT_ALLOWANCE
+
+
+def can_reanchor(root, work, state, original, deadline) -> bool:
+    """Check whether a terminal ordinary stop can enter or resume the single recovery."""
+    plan = _admit(root, work, state, original, deadline)
+    if plan is None:
+        return False
+    directory = work / ATTEMPT
+    for path in (directory / "result.json", directory / "probe.json", work / PAIR_RECEIPT):
+        if path.is_file() and read(path)["passed"] is not True:
+            return False
+    needed = _minimum_seconds(root, work, plan)
+    return needed == 0 or deadline - time.time() > needed
+
+
+def _frozen(path, expected, *, create=False):
+    if create and not path.exists():
+        record(path, expected)
+    elif read(path) != expected:
+        raise ValueError(f"The reanchor evidence changed at {path}")
+
+
+def _measure_probe(root, state, plan):
+    run = root / _probe_name(plan)
+    tip = complete_checkpoint(run, plan["end"])
+    validate_training_inputs(run, {"data.eval_splits": ["holdout"], "init.saved_mask_repair_sha256": None,
+                                   "train.moving_recovery_average_start": None, "train.staged_endpoint": None})
+    return fixed_mask_probe_result(root, state, plan, tip)
+
+
+def _verified_probe(root, state, plan, path):
+    probe = _measure_probe(root, state, plan)
+    _frozen(path, probe)
+    if path.stat().st_ctime_ns / 1e9 >= plan["deadline"]:
+        raise ValueError("The reanchor probe receipt arrived after the registered cutoff")
+    return probe
+
+
+def _probe_resources(root, work, state, plan):
+    run = root / _probe_name(plan)
+    need = FIXED_CHECKPOINT_BYTES + max(MIN_FREE, MOVING_CHECKPOINT_BYTES + MIN_FREE_FIXED)
+    need -= checkpoint_credit(run, FIXED_CHECKPOINT_BYTES)
+    free = shutil.disk_usage(root).free
+    if free < need and not (run / "config.json").exists():
+        result = read(work / "progressive_attempt_0.json")
+        stage = Stage(**result["stage"])
+        candidate = result["candidate"]
+        step = candidate.get("infeasible_at", stage.end)
+        name = arm_name(root, plan, "candidate_0", moving=True)
+        tip = root / name / "ckpt" / f"step_{step:08d}"
+        credit = checkpoint_credit(root / name, MOVING_CHECKPOINT_BYTES)
+        if credit >= need - free:
+            if (candidate["checkpoint"] != str(tip) or complete_checkpoint(root / name, step).resolve() != tip
+                    or tip.resolve() != tip or tip.parent in (Path(state["checkpoint"]).parent, run / "ckpt")
+                    or tip != max(tip.parent.glob("step_*"))
+                    or recipe_digest(result) != plan["rejections"][0]):
+                raise ValueError("Refusing to rotate a checkpoint outside the verified rejected primary arm")
+            # Confirm GPU availability before dropping any saved checkpoint.
+            check_resources(root, minimum_free=need - credit)
+            _frozen(rejection_rotation(work, 0), {"result_sha256": recipe_digest(result), "checkpoint": str(tip)}, create=True)
+            shutil.rmtree(tip)
+            print(f"Rotated the verified rejected primary checkpoint to make space for the reanchor at {work}", flush=True)
+    check_resources(root, minimum_free=need)
+
+
+def _run_probe(root, work, state, plan, compute):
+    directory = work / ATTEMPT
+    name = _probe_name(plan)
+    time_left = timed_phase(directory, compute, "probe", DIRECT_ALLOWANCE)
+    options = fixed_mask_probe_options(plan, time_left)
+
+    def before_launch():
+        time_left()
+        _probe_resources(root, work, state, plan)
+
+    try:
+        tip = activity(work, plan, name, train, name, root, Path(plan["parent"]), None, plan["start"], DIRECT_UPDATES,
+                       lr=plan["lr"], training_options=options, before_launch=before_launch)
+        if tip != complete_checkpoint(root / name, plan["end"]):
+            raise ValueError("The reanchor probe stopped before its registered endpoint")
+        result = _measure_probe(root, state, plan)
+    except (QualityStop, TrialTimeLimit) as error:
+        result = {"plan_sha256": recipe_digest(plan), "passed": False, "reason": str(error)}
+    except RuntimeError as error:
+        if "safety stop recorded" not in str(error):
+            raise
+        result = {"plan_sha256": recipe_digest(plan), "passed": False, "reason": str(error)}
+    record(directory / "probe.json", result)
+    return result
+
+
+def _retry_plan(original, plan, probe):
+    fields = ("parent", "registration_sha256", "cycle", "deadline", "total", "max_loss", "min_top1", "candidate_first",
+              "work", "stop_infeasible", "decision_holdout_only", "checkpoint_every")
+    return {**{field: original[field] for field in fields if field in original}, "source": probe["checkpoint"],
+            "stage": plan["retry_stage"], "reanchor_plan_sha256": recipe_digest(plan), "reanchor_probe_sha256": recipe_digest(probe)}
+
+
+def _paired_result(root, work, state, plan, stage, expected):
+    candidate = read(work / CANDIDATE_RECEIPT)
+    control = read(work / f"progressive_control_{stage.control_key}.json")
+    sha = recipe_digest(plan)
+    arms = ((candidate, f"candidate_{ATTEMPT}", asdict(stage), True),
+            (control, f"control_{stage.control_key}", stage.control_key, False))
+    for receipt, label, identity, moving in arms:
+        name = arm_name(root, plan, label, moving=moving)
+        path = root / name / "ckpt" / f"step_{stage.end:08d}"
+        window = receipt.get("window", [])
+        if (receipt.get("plan_sha256") != sha or receipt.get("stage") != identity or receipt.get("run") != name
+                or receipt.get("checkpoint") != str(path) or path.resolve() != path or receipt.get("skipped")
+                or len(window) != len(stage.window) or not all(0 < row.get("t", math.inf) < plan["deadline"] for row in window)):
+            raise ValueError("Reanchor acceptance lacks the registered fresh candidate and paired control")
+    result = verify_decision(root, plan, state, stage, candidate, control)
+    if result != expected or result["passed"] is not True:
+        raise ValueError("The reanchored candidate and control did not pass the registered comparison")
+    return result
+
+
+def _success(directory, plan, probe, retry_plan, result, *, create=False):
+    proof = {"plan_sha256": recipe_digest(plan), "probe_sha256": recipe_digest(probe),
+             "retry_plan_sha256": recipe_digest(retry_plan), "decision_sha256": recipe_digest(result), "passed": True}
+    digest = recipe_digest(proof)
+    _frozen(directory / "result.json", {**proof, "reanchor_sha256": digest}, create=create)
+    return retry_plan, Stage(**retry_plan["stage"]), {**result, "reanchor_sha256": digest}
+
+
+def _replay(root, work, state, original, plan):
+    directory = work / ATTEMPT
+    _frozen(directory / "plan.json", plan)
+    probe = _verified_probe(root, state, plan, directory / "probe.json")
+    if probe["passed"] is not True:
+        raise ValueError("The fixed-mask reanchor probe missed its headroom thresholds")
+    retry_plan = _retry_plan(original, plan, probe)
+    _frozen(directory / "retry_plan.json", retry_plan)
+    stage = Stage(**plan["retry_stage"])
+    result = _paired_result(root, work, state, retry_plan, stage, read(work / PAIR_RECEIPT))
+    return _success(directory, plan, probe, retry_plan, result)
+
+
+def replay_reanchor(root, work, state, original):
+    """Rebuild a successful receipt without opening a new compute or acceptance window."""
+    return _replay(root, work, state, original, _plan(root, work, state, original, original["deadline"]))
+
+
+def run_reanchor(root, work, state, original, compute):
+    """Resume or run the registered recovery once, returning only an independently verified pass."""
+    plan = _admit(root, work, state, original, compute.deadline)
+    if plan is None:
+        return None
+    directory = work / ATTEMPT
+    result_path, probe_path = directory / "result.json", directory / "probe.json"
+    if result_path.is_file():
+        return _replay(root, work, state, original, plan) if read(result_path)["passed"] is True else None
+    needed = _minimum_seconds(root, work, plan)
+    if needed and compute.remaining_seconds <= needed:
+        return None
+    directory.mkdir(exist_ok=True)
+    _frozen(directory / "plan.json", plan, create=True)
+    if probe_path.is_file():
+        probe = read(probe_path)
+        if probe.get("checkpoint"):
+            probe = _verified_probe(root, state, plan, probe_path)
+    else:
+        probe = _run_probe(root, work, state, plan, compute)
+    if probe["passed"] is not True:
+        record(result_path, {"plan_sha256": recipe_digest(plan), "probe_sha256": recipe_digest(probe), "passed": False})
+        return None
+    if not probe.get("checkpoint"):
+        raise ValueError("A passing reanchor probe requires its fixed-mask checkpoint")
+    needed = _minimum_seconds(root, work, plan)
+    if needed and compute.remaining_seconds <= needed:
+        return None
+    retry_plan = _retry_plan(original, plan, probe)
+    stage = Stage(**plan["retry_stage"])
+    _frozen(directory / "retry_plan.json", retry_plan, create=True)
+    pair_path = work / PAIR_RECEIPT
+    if not pair_path.is_file():
+        run_attempt(root, work, retry_plan, state, stage, compute, ATTEMPT)
+    result = read(pair_path)
+    if result["passed"] is not True:
+        record(result_path, {"plan_sha256": recipe_digest(plan), "probe_sha256": recipe_digest(probe),
+                             "decision_sha256": recipe_digest(result), "passed": False})
+        return None
+    result = _paired_result(root, work, state, retry_plan, stage, result)
+    return _success(directory, plan, probe, retry_plan, result, create=True)

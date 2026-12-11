@@ -618,7 +618,9 @@ CE gap was +0.001029 and the worst top-1 drop was 0.06 percentage points.
 With both rejected sequences and the recoveries included, the calendar
 rate was 19,523 removals per hour. The reloaded controller registered the
 larger, lower-rate C400 trial and started joint calibration from C399.
-The new trial's resulting quality and accepted rate remain unmeasured.
+C400 completed 15 cuts and returns for 133,050 provisional removals.
+Its first deterministic holdout at step 1,083,750 reached 83.77% top-1
+and CE 0.624624. The full window and matched rate remain pending.
 
 A dose increase can pass the acceptance gates and lose the headroom
 needed to repeat that dose. C397 passed at 14,256 per cut with a maximum
@@ -639,6 +641,19 @@ before using the same recovery schedule and all three
 deterministic decision measurements. The moving arm retains its
 post-cut startup evaluation. The frozen C400 configuration is unchanged.
 The end-to-end startup saving remains unmeasured on the GPU.
+
+After two measured absolute rejections in an ordinary v3 or v4 cycle,
+the controller can check headroom once from the last accepted mask.
+It preserves both original moving decisions and completes eligible
+near-miss recovery first. The fixed-mask probe runs 1,250 steps at the
+recovery floor and needs three exact top-1 scores of at least 83.70%
+and final CE of at most 0.631. A qualifying probe supplies the source
+for one new 15-cut pair at the accepted dose or the rejected reserve
+dose, whichever is smaller. Acceptance still requires the regular
+signed-dose, physical removal, and deterministic paired checks. The
+rejected work and probe stay in the original calendar and compute
+denominators. An eligible tail waiting for disk space remains a
+resource retry. GPU qualification of this fallback is pending.
 
 Both C399 v3 doses reached the same first exact check on the same LR
 schedule. Their fixed-mask recovery controls share that completed

@@ -125,6 +125,21 @@ def has_time(stage, seconds):
     return seconds > .50 * (stage.end - stage.start) + 2 * 750 + CHECKPOINT_GRACE_SECONDS
 
 
+def pending_rescue_space(root, work, state, original, stage, result, deadline, *, attempt):
+    tail = work / (PRIMARY_DIRECTORY if attempt == 0 else DIRECTORY)
+    if (tail / "result.json").is_file() or not has_time(stage, deadline - time.time()):
+        return None
+    selected = candidate_source(work, state, original, stage, result, attempt)
+    if selected is None:
+        return None
+    source, step = selected
+    minimum = minimum_recovery_free(root, original, stage, step)
+    if shutil.disk_usage(root).free >= minimum:
+        return None
+    mask_net, net = verify_dose(original, state, stage, source, endpoint=step)
+    return minimum if min(mask_net, net) >= stage.minimum_net else None
+
+
 def freeze(root, work, state, original, stage, result, *, attempt=1):
     selected = candidate_source(work.parent, state, original, stage, result, attempt)
     if selected is None:

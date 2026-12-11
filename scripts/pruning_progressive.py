@@ -252,8 +252,16 @@ def launch_authorized(state, settings, stop, deadline, *, root=None):
         from pruning_progressive_rescue import can_reopen
 
         work = root / f"cycle_{state['cycle'] + 1:03d}" / PROGRESSIVE_WORK[version]
-        return (can_reopen(work, state, deadline) or can_reopen_reserve(work, state, deadline)
-                or version >= 3 and can_reopen(work, state, deadline, attempt=0))
+        if (can_reopen(work, state, deadline) or can_reopen_reserve(work, state, deadline)
+                or version >= 3 and can_reopen(work, state, deadline, attempt=0)):
+            return True
+        if version >= 3 and (work / "progressive_plan.json").is_file():
+            from pruning_progressive_reanchor import can_reanchor
+
+            original = read(work / "progressive_plan.json")
+            return (original.get("registration_sha256") == recipe_digest(request)
+                    and can_reanchor(root, work, state, original, deadline))
+        return False
     if (stop["reason"] != previous_stop
             or (request.get("initial_cycle"), request.get("initial_checkpoint")) != (state.get("cycle"), state.get("checkpoint"))):
         return False
@@ -1019,6 +1027,7 @@ def run_cycle(root, cycle_work, state, settings, compute):
     from pruning_deadline import publish, recent
     from pruning_progressive_rescue import (
         PRIMARY_DIRECTORY,
+        pending_rescue_space,
         run_rescue,
         supports_primary,
     )
@@ -1034,7 +1043,7 @@ def run_cycle(root, cycle_work, state, settings, compute):
     reserve_started = any((work / name).is_file() for name in ("calibration_1_clock.json", "candidate_1_clock.json",
                                                              "progressive_attempt_1.json"))
     primary_tried = False
-    rescue = ce_extension = None
+    rescue = ce_extension = reanchor = None
     for attempt in (0, 1):
         if attempt == 1:
             control_passed = result["control"]["passed"]
@@ -1065,7 +1074,21 @@ def run_cycle(root, cycle_work, state, settings, compute):
             if rescue is not None:
                 attempt, stage = 0, opening_stage
         if rescue is None:
-            raise QualityStop(PROGRESSIVE_STOPS[version])
+            previous = state.get("deadline_policy", {}).get("progressive", {})
+            if (version >= 3 and candidate_first and previous.get("work") == PROGRESSIVE_WORK[version]
+                    and plan.get("source") == state.get("checkpoint")):
+                from pruning_progressive_reanchor import run_reanchor
+
+                required = [space for attempt_number, recipe, decision in ((0, opening_stage, opening), (1, stage, result))
+                            if (space := pending_rescue_space(root, work, state, plan, recipe, decision,
+                                                              compute.deadline, attempt=attempt_number)) is not None]
+                if required:
+                    check_resources(root, minimum_free=min(required))
+                reanchor = run_reanchor(root, work, state, plan, compute)
+            if reanchor is None:
+                raise QualityStop(PROGRESSIVE_STOPS[version])
+            _, stage, result = reanchor
+            attempt = 0
     endpoint = stage.end
     if rescue is not None:
         rescue_plan, result = rescue
@@ -1082,8 +1105,9 @@ def run_cycle(root, cycle_work, state, settings, compute):
              "sustained_speedup": len(windows) == 2 and all(row["faster_than_baseline"] for row in windows)}
     if version != 1:
         proof["work"] = PROGRESSIVE_WORK[version]
-        proof["quality_streak"] = 0 if ce_extension is not None or rescue is not None else quality_streak(plan, state, result, attempt)
-        if plan.get("wide_dose_growth") is True:
+        recovered = any(value is not None for value in (ce_extension, rescue, reanchor))
+        proof["quality_streak"] = 0 if recovered else quality_streak(plan, state, result, attempt)
+        if plan.get("wide_dose_growth") is True and reanchor is None:
             proof["wide_dose_growth"] = True
         if retains_wide_reserve(plan, attempt):
             proof["retained_wide_dose"] = True
@@ -1096,6 +1120,9 @@ def run_cycle(root, cycle_work, state, settings, compute):
     if ce_extension is not None:
         proof["paired_ce_sha256"] = recipe_digest(ce_plan)
     reason = "progressive_fixed_mask_tail" if rescue is not None or ce_extension is not None else "progressive_paired_holdout"
+    if reanchor is not None:
+        proof["reanchor_sha256"] = result["reanchor_sha256"]
+        reason = "progressive_reanchored_pair"
     picked = {"checkpoint": result["candidate"]["checkpoint"], "step": endpoint, "budget_per_cut": SIGNED_BUDGET,
               "cut_cadence": stage.cuts, "reason": reason, "recovery": {
                   "checkpoint": result["candidate"]["checkpoint"], "status": "progressive_verified", "attempt": attempt,
@@ -1124,6 +1151,23 @@ def verify_incumbent_rejection(root, work, plan, state, stage, result):
         raise ValueError("The primary stage rejection differs from its replayed decision")
 
 
+def verify_reanchored_pending(work, stage_work, state, pending, original, proof, cutoff):
+    from pruning_progressive_reanchor import replay_reanchor
+
+    plan, stage, result = replay_reanchor(work.parent, stage_work, state, original)
+    previous = state.get("deadline_policy", {}).get("progressive", {})
+    if (pending["reason"] != "progressive_reanchored_pair" or proof.get("attempt") != 0 or proof.get("quality_streak") != 0
+            or any(key in proof for key in ("rescue_sha256", "paired_ce_sha256", "retained_wide_dose", "wide_dose_growth"))
+            or proof["reanchor_sha256"] != result["reanchor_sha256"] or proof["decision_sha256"] != recipe_digest(result)
+            or proof["registration_sha256"] != original["registration_sha256"] or asdict(stage) != proof["stage"]
+            or proof.get("dose_ceiling") != previous.get("dose_ceiling") or proof.get("cut_ceiling") != previous.get("cut_ceiling")
+            or not result["passed"] or plan["parent"] != state["checkpoint"] or pending["previous_checkpoint"] != state["checkpoint"]
+            or result["candidate"]["checkpoint"] != pending["checkpoint"] or stage.end != pending["step"]
+            or result["net"] != pending["net_removed"] or state["live_weights"] - pending["live_weights"] != result["net"]):
+        raise ValueError("Pending progressive checkpoint disagrees with its reanchored pair")
+    return committed_before(work, pending, original["deadline"], cutoff=cutoff, filename=COMMIT, check_rename_time=True)
+
+
 def verify_pending(work, state, pending, cutoff):
     proof = pending["deadline_policy"]["progressive"]
     namespace = proof.get("work", "progressive")
@@ -1133,6 +1177,8 @@ def verify_pending(work, state, pending, cutoff):
     plan = read(stage_work / "progressive_plan.json")
     if plan.get("work", "progressive") != namespace:
         raise ValueError("Pending progressive checkpoint disagrees with its registered work directory")
+    if "reanchor_sha256" in proof:
+        return verify_reanchored_pending(work, stage_work, state, pending, plan, proof, cutoff)
     previous_work = state.get("deadline_policy", {}).get("progressive", {}).get("work")
     if (namespace in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4]) and plan["source"] != plan["parent"]
             or namespace == PROGRESSIVE_WORK[4] and previous_work != namespace):

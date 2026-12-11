@@ -248,7 +248,10 @@ def direct_endpoint(root, plan):
 
 
 def direct_result(root, state, plan):
-    tip = direct_endpoint(root, plan)
+    return fixed_mask_probe_result(root, state, plan, direct_endpoint(root, plan))
+
+
+def fixed_mask_probe_result(root, state, plan, tip):
     run, source = tip.parents[1], Path(plan["parent"])
     average = plan["average_from"]
     steps = range(average + RECOVERY_INTERVAL, plan["end"] + 1, RECOVERY_INTERVAL)
@@ -272,6 +275,13 @@ def direct_result(root, state, plan):
         raise ValueError("The direct headroom result has invalid deterministic measurements")
     passed = all(row["top1"] >= plan["min_top1"] for row in window) and window[-1]["loss"] <= plan["max_ce"]
     return {"plan_sha256": recipe_digest(plan), "checkpoint": str(tip), "window": window, "passed": passed}
+
+
+def fixed_mask_probe_options(plan, timeout):
+    return {"fixed_recovery_average_start": plan["average_from"], "recovery_weight_average_every": RECOVERY_INTERVAL,
+            "skip_fixed_mask_collection": True, "eval_relative": True, "deterministic_recovery_holdout": True,
+            "deterministic_recovery_holdout_start": plan["average_from"] + RECOVERY_INTERVAL,
+            "train_img_size": 224, "model_drop_rate": .2, "label_smoothing": 0., "timeout": timeout}
 
 
 def verify_direct_headroom(root, state, deadline):
@@ -311,11 +321,7 @@ def run_direct_headroom(root, state, compute):
             raise ValueError("The direct headroom receipt changed on resume")
         return result
     run = f"fast_c{plan['cycle']:03d}_progressive_v2_control_parent_headroom"
-    options = {"fixed_recovery_average_start": plan["average_from"], "recovery_weight_average_every": RECOVERY_INTERVAL,
-               "skip_fixed_mask_collection": True, "eval_relative": True, "deterministic_recovery_holdout": True,
-               "deterministic_recovery_holdout_start": plan["average_from"] + RECOVERY_INTERVAL,
-               "train_img_size": 224, "model_drop_rate": .2, "label_smoothing": 0.,
-               "timeout": timed_phase(work, compute, "candidate", DIRECT_ALLOWANCE)}
+    options = fixed_mask_probe_options(plan, timed_phase(work, compute, "candidate", DIRECT_ALLOWANCE))
 
     def before_launch():
         check_resources(root, minimum_free=MIN_FREE_FIXED)

@@ -1,0 +1,166 @@
+"""Exercise the ordinary controller's one-pair recovery and pending-acceptance replay."""
+
+import importlib
+import time
+from dataclasses import asdict
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+
+@pytest.fixture
+def modules(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    return tuple(importlib.import_module(name) for name in (
+        "pruning_progressive", "pruning_progressive_reanchor", "pruning_deadline",
+    ))
+
+
+@pytest.mark.parametrize("rescue_space_pending", [False, True])
+def test_exhausted_ordinary_pair_publishes_one_reanchored_pair_and_replays_its_proof(
+    modules, tmp_path, monkeypatch, rescue_space_pending,
+):
+    progressive, reanchor, publisher = modules
+    stage = progressive.Stage(start=1081000, cuts=15, target=12672, lr=3.75e-6)
+    deadline = time.time() + 18000
+    request = {"version": 3, "candidate_first": True, "initial_cycle": 398, "baseline_calendar_rate": 100000}
+    registration = progressive.recipe_digest(request)
+    state = {"cycle": 399, "step": stage.start, "checkpoint": str(tmp_path / "accepted"), "live_weights": 116168115,
+             "accepted_at": time.time() - 15000, "deadline_policy": {"progressive": {"registration_sha256": registration,
+             "work": "progressive_v3", "cut_ceiling": 30, "dose_ceiling": 14256}}}
+    cycle = tmp_path / "cycle_400"
+    cycle.mkdir()
+    work = cycle / "progressive_v3"
+    original = {"cycle": 400, "work": "progressive_v3", "registration_sha256": registration, "candidate_first": True,
+                "source": state["checkpoint"], "parent": state["checkpoint"], "stage": asdict(stage), "deadline": deadline,
+                "total": 295889472, "max_loss": .69, "min_top1": .835, "wall_start": state["accepted_at"],
+                "clock": {"occupied_seconds": 1234}}
+    retry = progressive.Stage(start=stage.start + 1250, cuts=15, target=6336)
+    retry_plan = {**original, "source": str(tmp_path / "same-mask-probe"), "stage": asdict(retry)}
+    recovery_result = {"passed": True, "candidate": {"checkpoint": str(tmp_path / "winner")},
+                       "net": retry.nominal_net, "reanchor_sha256": "verified-reanchor-chain"}
+    failed = {"passed": False, "candidate": {"passed": False, "checkpoint": "verified-rejection"},
+              "control": progressive.SKIPPED_CONTROL}
+    settings = {"progressive_pruning": request}
+    calls = []
+
+    monkeypatch.setattr(progressive, "registered_plan", lambda *a: (original, stage))
+    monkeypatch.setattr(progressive, "primary_attempt", lambda *a: failed)
+    monkeypatch.setattr(progressive, "run_attempt", lambda *a, **k: calls.append("reserve") or failed)
+    rescue = importlib.import_module("pruning_progressive_rescue")
+    monkeypatch.setattr(rescue, "run_rescue", lambda *a, attempt=1: calls.append(f"tail-{attempt}"))
+    required = 17 * 2**30
+    monkeypatch.setattr(rescue, "pending_rescue_space", lambda *a, **k: required if rescue_space_pending else None)
+    monkeypatch.setattr(reanchor, "run_reanchor", lambda *a: calls.append("reanchor") or (retry_plan, retry, recovery_result))
+    monkeypatch.setattr(progressive, "pace_evidence", lambda *a: [])
+    monkeypatch.setattr(publisher, "recent", lambda *a: [])
+
+    def publish(root, workspace, prior, values, compute, clock, rows, plan, picked, policy):
+        assert plan == original and progressive.read(clock) == original["clock"]
+        return {"cycle": 400, "previous_checkpoint": state["checkpoint"], "step": picked["step"],
+                "checkpoint": picked["checkpoint"], "reason": picked["reason"], "deadline_policy": policy,
+                "net_removed": retry.nominal_net, "live_weights": state["live_weights"] - retry.nominal_net,
+                "accepted_at": time.time() - 1}
+
+    monkeypatch.setattr(publisher, "publish", publish)
+    if rescue_space_pending:
+        resource_unavailable = importlib.import_module("pruning_campaign").ResourceUnavailable
+
+        def wait_for_space(root, *, minimum_free):
+            assert root == tmp_path and minimum_free == required
+            raise resource_unavailable("Waiting for the measured recovery's checkpoint space")
+
+        monkeypatch.setattr(progressive, "check_resources", wait_for_space)
+        with pytest.raises(resource_unavailable, match="checkpoint space"):
+            progressive.run_cycle(tmp_path, cycle, state, settings, SimpleNamespace(deadline=deadline))
+        assert calls == ["tail-0", "reserve", "tail-1"]
+        return
+    pending = progressive.run_cycle(tmp_path, cycle, state, settings, SimpleNamespace(deadline=deadline))
+    assert calls == ["tail-0", "reserve", "tail-1", "reanchor"]
+    assert pending["step"] == retry.end and pending["reason"] == "progressive_reanchored_pair"
+    proof = pending["deadline_policy"]["progressive"]
+    assert proof["cut_ceiling"] == 30 and proof["dose_ceiling"] == 14256 and proof["quality_streak"] == 0
+    assert proof["reanchor_sha256"] == recovery_result["reanchor_sha256"]
+    progressive.record(work / "progressive_plan.json", original)
+    monkeypatch.setattr(reanchor, "replay_reanchor", lambda *a: (retry_plan, retry, recovery_result))
+    assert progressive.verify_pending(cycle, state, pending, cutoff=deadline)
+    with pytest.raises(ValueError, match="reanchored pair"):
+        progressive.verify_pending(cycle, state, {**pending, "checkpoint": str(tmp_path / "unverified")}, cutoff=deadline)
+
+
+def test_restart_reopens_only_the_registered_exhausted_pair(modules, tmp_path, monkeypatch):
+    progressive, reanchor, _ = modules
+    request = {"version": 3, "initial_cycle": 398, "initial_checkpoint": "previous"}
+    settings = {"progressive_pruning": request}
+    deadline = time.time() + 18000
+    state = {"cycle": 399, "checkpoint": "accepted"}
+    work = tmp_path / "cycle_400/progressive_v3"
+    work.mkdir(parents=True)
+    original = {"registration_sha256": progressive.recipe_digest(request)}
+    progressive.record(work / "progressive_plan.json", original)
+    calls = []
+    monkeypatch.setattr(reanchor, "can_reanchor", lambda *a: calls.append(a) or True)
+    stop = {"state": "quality_stop", "reason": progressive.QUALITY_STOP_V3}
+    assert progressive.launch_authorized(state, settings, stop, deadline, root=tmp_path)
+    assert calls == [(tmp_path, work, state, original, deadline)]
+    progressive.record(work / "progressive_plan.json", {"registration_sha256": "different"})
+    assert not progressive.launch_authorized(state, settings, stop, deadline, root=tmp_path)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("probe_passed", [False, True])
+def test_completed_reanchor_replays_the_same_pair_without_new_compute(modules, tmp_path, monkeypatch, probe_passed):
+    progressive, reanchor, _ = modules
+    work = tmp_path / "cycle_400/progressive_v3"
+    work.mkdir(parents=True)
+    deadline = time.time() + 18000
+    prior = {"checkpoint": str(tmp_path / "accepted"), "step": 1081000, "cycle": 399}
+    retry = progressive.Stage(start=prior["step"] + 1250, cuts=15, target=6336)
+    original = {"cycle": 400, "work": "progressive_v3", "parent": prior["checkpoint"], "source": prior["checkpoint"],
+                "registration_sha256": "registered", "deadline": deadline, "total": 295889472,
+                "min_top1": .835, "max_loss": .69, "candidate_first": True, "checkpoint_every": 2000}
+    plan = {"cycle": 400, "work": "progressive_v3", "stage": asdict(retry), "retry_stage": asdict(retry),
+            "end": retry.start, "deadline": deadline}
+    probe = {"passed": probe_passed, "checkpoint": str(tmp_path / "same-mask-probe")}
+    monkeypatch.setattr(reanchor, "_admit", lambda *a: plan)
+    monkeypatch.setattr(reanchor, "_plan", lambda *a: plan)
+    monkeypatch.setattr(reanchor, "_measure_probe", lambda *a: probe)
+    attempts = []
+
+    def run_probe(root, workspace, state, expected, compute):
+        attempts.append("probe")
+        progressive.record(workspace / reanchor.ATTEMPT / "probe.json", probe)
+        return probe
+
+    def run_pair(root, workspace, plan, state, stage, compute, attempt):
+        assert stage == retry and attempt == reanchor.ATTEMPT and plan["source"] == probe["checkpoint"]
+        attempts.append("pair")
+        sha = progressive.recipe_digest(plan)
+        control = f"control_{stage.control_key}"
+        evidence = {}
+        for role, name, identity in (("candidate", f"candidate_{attempt}", asdict(stage)), ("control", control, stage.control_key)):
+            run = progressive.arm_name(root, plan, name, moving=role == "candidate")
+            evidence[role] = {"passed": True, "plan_sha256": sha, "stage": identity, "run": run,
+                              "checkpoint": str(root / run / "ckpt" / f"step_{stage.end:08d}"),
+                              "window": [{"step": step, "t": time.time()} for step in stage.window]}
+            progressive.record(workspace / f"progressive_{name}.json", evidence[role])
+        progressive.record(workspace / reanchor.PAIR_RECEIPT, {"passed": True, "net": retry.nominal_net, **evidence})
+
+    monkeypatch.setattr(reanchor, "_run_probe", run_probe)
+    monkeypatch.setattr(reanchor, "run_attempt", run_pair)
+    monkeypatch.setattr(reanchor, "verify_decision", lambda root, plan, state, stage, candidate, control: {
+        "passed": True, "net": stage.nominal_net, "candidate": candidate, "control": control,
+    })
+    completed = reanchor.run_reanchor(tmp_path, work, prior, original, SimpleNamespace(deadline=deadline, remaining_seconds=18000))
+    if not probe_passed:
+        assert completed is None
+        assert reanchor.run_reanchor(tmp_path, work, prior, original, SimpleNamespace(deadline=deadline, remaining_seconds=18000)) is None
+        assert attempts == ["probe"]
+        return
+    assert completed[1] == retry and completed[2]["net"] == retry.nominal_net
+    assert reanchor.run_reanchor(tmp_path, work, prior, original, SimpleNamespace(deadline=deadline, remaining_seconds=1)) == completed
+    assert attempts == ["probe", "pair"]
+    progressive.record(work / reanchor.ATTEMPT / "probe.json", {**probe, "checkpoint": "changed"})
+    with pytest.raises(ValueError, match="reanchor evidence changed"):
+        reanchor.replay_reanchor(tmp_path, work, prior, original)
