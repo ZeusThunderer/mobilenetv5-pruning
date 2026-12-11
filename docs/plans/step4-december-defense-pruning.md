@@ -419,6 +419,14 @@ checkpoint at 15 cuts of 14,256 with the witnessed C396 reserve of 12,672.
 Its first live cut applied all 14,256 weights at step 1,073,000 with a
 signed spend of 0.004886.
 
+C398 completed the main stage's 15 cuts and returns. Its first deterministic
+recovery observation measured 83.41% top-1 and 0.626643 CE at step 1,075,750.
+The top-1 result missed the floor by nine images. The controller saved that
+checkpoint, skipped the no-cut reference and calibrated the registered
+12,672-weight reserve from C397 on 8,000 labelled training images and the
+disjoint 1,024-image training screen. The reserve applied its first
+12,672-weight cut at step 1,073,000 with a signed spend of 0.004792.
+
 After C398 loaded C397, the WSL client still reported zero resident
 pages for the reusable checkpoint files. A separate read of a 2 MiB
 slice of the mask left zero resident bytes after ordinary I/O. It
