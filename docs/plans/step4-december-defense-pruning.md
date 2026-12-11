@@ -349,6 +349,17 @@ trajectory up to the exact candidate checkpoint step, then the same
 paired windows pass and the mask and removal counts are verified. The
 durable result prevents another continuation on the same rejection.
 
+A completed primary pair can take one shorter recovery window before
+the controller cuts again. The candidate must already pass absolute
+quality and retain the full signed dose. The final paired check must
+pass, top-1 must stay within its paired limit, and every CE gap must be
+at most 0.0075. Continue both saved masks at the original floor learning
+rate for 250 or 500 updates to replace the earlier CE miss. Match the
+retained deterministic observations with the fresh ones and apply the
+original three-check absolute, paired and net-removal gates. A passing
+continuation keeps the primary dose. A failed one leaves the ordinary
+reserve available and records a terminal outcome for the continuation.
+
 After one first-attempt acceptance with at least 0.10 percentage point
 top-1 headroom at each check and a maximum paired CE gap of 0.0025, a
 fresh 15-cut stage can compare a 12.5% higher per-cut dose. All 14 live

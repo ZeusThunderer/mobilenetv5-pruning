@@ -46,6 +46,7 @@ CALIBRATION_SECONDS = 600
 LEGACY_CHECKPOINT_EVERY = 1000
 CHECKPOINT_EVERY = 1250
 COMMIT = "progressive_acceptance_commit.json"
+PAIRED_CE_WORK = "paired_ce"
 SKIPPED_CONTROL = {"passed": False, "skipped": True, "reason": "The moving arm did not pass the absolute gate"}
 QUALITY_STOP_V1 = "Progressive pruning exhausted its registered attempts. The accepted checkpoint is retained."
 QUALITY_STOP_V2 = "Progressive pruning v2 exhausted its registered attempts. The accepted checkpoint is retained."
@@ -617,6 +618,9 @@ def primary_attempt(root, work, plan, state, stage, compute):
         result = run_attempt(root, work, plan, state, stage, compute, 0)
         if result["passed"] or not result["candidate"].get("checkpoint"):
             return result
+        ce_work = work / PAIRED_CE_WORK
+        if (ce_work / "plan.json").is_file() and (not (ce_work / "result.json").is_file() or read(ce_work / "result.json")["passed"]):
+            return result
         control = result["control"]
         if plan.get("candidate_first"):
             retry = reserve_stage(stage, plan, control["passed"])
@@ -670,6 +674,13 @@ def run_cycle(root, cycle_work, state, settings, compute):
     work.mkdir(exist_ok=True)
     plan, stage = registered_plan(root, work, state, settings, compute)
     result = primary_attempt(root, work, plan, state, stage, compute)
+    ce_extension = None
+    if not result["passed"] and plan.get("candidate_first") and result["candidate"]["passed"]:
+        from pruning_progressive_ce import run_extension
+
+        ce_extension = run_extension(root, work, state, plan, stage, result, compute)
+        if ce_extension is not None:
+            ce_plan, result = ce_extension
     attempt = 0
     if not result["passed"]:
         control_passed = result["control"]["passed"]
@@ -690,6 +701,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
     if rescue is not None:
         rescue_plan, result = rescue
         endpoint = rescue_plan["end"]
+    if ce_extension is not None:
+        endpoint = ce_plan["end"]
     request = settings["progressive_pruning"]
     now = time.time()
     windows = pace_evidence(root, state, request, result["net"], now, plan["deadline"], plan["total"])
@@ -700,12 +713,14 @@ def run_cycle(root, cycle_work, state, settings, compute):
              "sustained_speedup": len(windows) == 2 and all(row["faster_than_baseline"] for row in windows)}
     if version != 1:
         proof["work"] = PROGRESSIVE_WORK[version]
-        proof["quality_streak"] = quality_streak(plan, state, result, attempt)
+        proof["quality_streak"] = 0 if ce_extension is not None else quality_streak(plan, state, result, attempt)
         if (ceiling := dose_ceiling(plan, state, attempt)) is not None:
             proof["dose_ceiling"] = ceiling
     if rescue is not None:
         proof["rescue_sha256"] = recipe_digest(rescue_plan)
-    reason = "progressive_fixed_mask_tail" if rescue is not None else "progressive_paired_holdout"
+    if ce_extension is not None:
+        proof["paired_ce_sha256"] = recipe_digest(ce_plan)
+    reason = "progressive_fixed_mask_tail" if rescue is not None or ce_extension is not None else "progressive_paired_holdout"
     picked = {"checkpoint": result["candidate"]["checkpoint"], "step": endpoint, "budget_per_cut": SIGNED_BUDGET,
               "cut_cadence": stage.cuts, "reason": reason, "recovery": {
                   "checkpoint": result["candidate"]["checkpoint"], "status": "progressive_verified", "attempt": attempt,
@@ -748,7 +763,17 @@ def verify_pending(work, state, pending, cutoff):
     result = read(stage_work / f"progressive_attempt_{proof['attempt']}.json")
     endpoint = stage.end
     rescued = "rescue_sha256" in proof
-    if rescued:
+    ce_extended = "paired_ce_sha256" in proof
+    if ce_extended:
+        from pruning_progressive_ce import replay as replay_ce
+
+        if rescued or proof["attempt"] != 0 or not plan.get("candidate_first") or result["passed"]:
+            raise ValueError("The paired CE acceptance does not follow a rejected primary comparison")
+        ce_plan, result = replay_ce(work.parent, stage_work, state, plan, stage, result)
+        if recipe_digest(ce_plan) != proof["paired_ce_sha256"] or result["live_weights"] != pending["live_weights"]:
+            raise ValueError("Pending paired CE acceptance changed the verified fixed-mask pair")
+        endpoint = ce_plan["end"]
+    elif rescued:
         from pruning_progressive_rescue import replay
 
         if proof["attempt"] != 1 or not plan.get("candidate_first") or result["passed"]:
@@ -764,15 +789,17 @@ def verify_pending(work, state, pending, cutoff):
             or result["candidate"]["checkpoint"] != pending["checkpoint"] or asdict(stage) != proof["stage"] or endpoint != pending["step"]
             or result["net"] != pending["net_removed"] or state["live_weights"] - pending["live_weights"] != result["net"]):
         raise ValueError("Pending progressive checkpoint disagrees with its paired decision")
-    if not rescued:
+    if not (rescued or ce_extended):
         candidate = read(stage_work / f"progressive_candidate_{proof['attempt']}.json")
         control = read(stage_work / f"progressive_control_{stage.control_key}.json")
         if verify_decision(work.parent, plan, state, stage, candidate, control) != result:
             raise ValueError("Pending progressive checkpoint disagrees with the verified training and control evidence")
-    if namespace != PROGRESSIVE_WORK[1] and proof.get("quality_streak") != quality_streak(plan, state, result, proof["attempt"]):
-        raise ValueError("Pending progressive checkpoint disagrees with the measured quality headroom")
-    if namespace != PROGRESSIVE_WORK[1] and proof.get("dose_ceiling") != dose_ceiling(plan, state, proof["attempt"]):
-        raise ValueError("Pending progressive checkpoint disagrees with the rejected dose ceiling")
+    if namespace != PROGRESSIVE_WORK[1]:
+        expected_streak = 0 if ce_extended else quality_streak(plan, state, result, proof["attempt"])
+        if proof.get("quality_streak") != expected_streak:
+            raise ValueError("Pending progressive checkpoint disagrees with the measured quality headroom")
+        if proof.get("dose_ceiling") != dose_ceiling(plan, state, proof["attempt"]):
+            raise ValueError("Pending progressive checkpoint disagrees with the rejected dose ceiling")
     return committed_before(work, pending, plan["deadline"], cutoff=cutoff, filename=COMMIT, check_rename_time=True)
 
 

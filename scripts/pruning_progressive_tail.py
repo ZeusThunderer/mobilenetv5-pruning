@@ -36,13 +36,18 @@ from pruning_progressive_headroom import MIN_TOP1, verify_headroom_probe
 from pruning_sustained import committed_before
 from pruning_week import WEEK_SECONDS
 
-from sparsify.train.recovery import RECOVERY_INTERVAL, recovery_window_passes
+from sparsify.train.recovery import (
+    RECOVERY_INTERVAL,
+    RecoveryGate,
+    recovery_window_passes,
+)
 
 STEPS = 3 * RECOVERY_INTERVAL
 TAIL_DIRECTORY = "progressive/dec11_tail"
 RESERVE_TAIL_DIRECTORY = "progressive_v2/reserve_tail"
 RESERVE_TAIL_VARIANT = "v2_reserve"
 NEAR_MISS_TAIL_VARIANT = "progressive_near_miss"
+PAIRED_CE_VARIANT = "progressive_paired_ce"
 
 
 def freeze(root, work, state, deadline):
@@ -103,6 +108,8 @@ def reserve_tail_plan(root, work, state, deadline):
 def tail_run(plan, role):
     if plan.get("variant") == NEAR_MISS_TAIL_VARIANT:
         return f"fast_c{plan['cycle']:03d}_{plan['work']}_near_miss_{role}"
+    if plan.get("variant") == PAIRED_CE_VARIANT:
+        return f"fast_c{plan['cycle']:03d}_{plan['work']}_paired_ce_{role}"
     label = f"v2_reserve_tail_{role}" if plan.get("variant") == RESERVE_TAIL_VARIANT else f"dec11_tail_{role}"
     return f"fast_c{plan['cycle']:03d}_progressive_{label}"
 
@@ -112,19 +119,25 @@ def arm(root, work, plan, compute, role):
     parent = Path(plan["sources"][role])
     reserve = plan.get("variant") == RESERVE_TAIL_VARIANT
     near_miss = plan.get("variant") == NEAR_MISS_TAIL_VARIANT
+    paired_ce = plan.get("variant") == PAIRED_CE_VARIANT
+    automatic = near_miss or paired_ce
     if reserve and role != "candidate":
         raise ValueError("The reserve continuation must reuse its completed headroom control")
     run = tail_run(plan, role)
-    time_left = timed_phase(work, compute, role, 1100)
+    time_left = timed_phase(work, compute, role, .7 * (end - start) + 360 if paired_ce else 1100)
     options = {"fixed_recovery_average_start": start, "recovery_weight_average_every": RECOVERY_INTERVAL,
                "skip_fixed_mask_collection": True, "eval_relative": True, "deterministic_recovery_holdout": True,
                "train_img_size": 224, "model_drop_rate": .2, "label_smoothing": 0., "timeout": time_left}
+    if paired_ce:
+        prefix = plan["prefix"][role]
+        options.update(recovery_prefix=prefix, gate=RecoveryGate(end - prefix["start"], plan["max_loss"], plan["min_top1"]))
+
     def before_launch():
-        free = MIN_FREE_FIXED - checkpoint_credit(root / run, FIXED_CHECKPOINT_BYTES) if reserve or near_miss else MIN_FREE
+        free = MIN_FREE_FIXED - checkpoint_credit(root / run, FIXED_CHECKPOINT_BYTES) if reserve or automatic else MIN_FREE
         check_resources(root, minimum_free=free)
 
-    label = run if near_miss else "v2_reserve_tail_candidate" if reserve else f"dec11_tail_{role}"
-    activity_work = work.parent if near_miss else work
+    label = run if automatic else "v2_reserve_tail_candidate" if reserve else f"dec11_tail_{role}"
+    activity_work = work.parent if automatic else work
     tip = activity(activity_work, plan, label, train, run, root, parent, None, start, end - start, lr=plan["lr"],
                    training_options=options, before_launch=before_launch)
     return verify_tail(tip, plan, role)
@@ -139,7 +152,7 @@ def verify_tail(tip, plan, role):
               "prune.enabled": False, "defrost.enabled": False, "optim.lr": plan["lr"],
               "optim.schedule": "constant", "data.eval_splits": ["holdout"], "train.steps": end - start,
               "model.drop_rate": .2, "aug.train_img_size": 224, "aug.smoothing": 0.}
-    if plan.get("variant") in (RESERVE_TAIL_VARIANT, NEAR_MISS_TAIL_VARIANT):
+    if plan.get("variant") in (RESERVE_TAIL_VARIANT, NEAR_MISS_TAIL_VARIANT, PAIRED_CE_VARIANT):
         inputs.update({"init.saved_mask_repair": None, "collector.enabled": False,
                        "train.eval_every": RECOVERY_INTERVAL, "train.eval_relative": True,
                        "train.recovery_weight_average_every": RECOVERY_INTERVAL,
@@ -147,11 +160,21 @@ def verify_tail(tip, plan, role):
                        "train.full_resolution_after": None, "optim.averaged_recovery_lr": None})
         if not (tip / "recovery_average.pt").is_file():
             raise ValueError(f"The {role} reserve tail lacks its saved recovery average")
+    if plan.get("variant") == PAIRED_CE_VARIANT:
+        prefix = plan["prefix"][role]
+        inputs.update({"train.eval_at_start": False, "train.recovery_prefix": prefix,
+                       "train.recovery": {"min_steps": end - prefix["start"], "max_loss": plan["max_loss"], "min_top1": plan["min_top1"]}})
+        source = read(parent.parents[1] / "config.json")
+        inputs.update({key: source[key] for key in ("seed", "data", "aug", "model")})
     validate_training_inputs(run, inputs)
     if (complete_checkpoint(run, end).resolve() != tip or not same_checkpoint_masks(parent, tip)
             or not observed_full_recovery(run, start, stages, deterministic_holdout=True)):
         raise ValueError(f"The {role} tail differs from its fixed mask or deterministic schedule")
     metrics = holdout(run)
+    if plan.get("variant") == PAIRED_CE_VARIANT:
+        if any(metrics.get(row["step"]) != row for row in plan["prefix"][role]["holdout"]):
+            raise ValueError(f"The {role} tail changed a retained deterministic holdout")
+        stages = range(end - 2 * RECOVERY_INTERVAL, end + 1, RECOVERY_INTERVAL)
     window = {step: metrics[step] for step in stages}
     if not all(math.isfinite(row["top1"]) and 0 < row["loss"] < math.inf for row in window.values()):
         raise ValueError(f"Nonfinite {role} holdout")
@@ -167,8 +190,9 @@ def pair_result(plan, state, candidate, control):
                                     {row["step"]: row for row in control["window"]}, plan["end"])
     live = physical_nonzeros(Path(candidate["checkpoint"]), plan["total"])
     net = state["live_weights"] - live
+    minimum = max(plan.get("minimum_net", 0), math.ceil(.98 * plan["net"]))
     return {"plan_sha256": recipe_digest(plan), "candidate": candidate, "control": control, "paired": window,
-            "live_weights": live, "net": net, "passed": candidate["passed"] and paired and net >= math.ceil(.98 * plan["net"])}
+            "live_weights": live, "net": net, "passed": candidate["passed"] and paired and net >= minimum}
 
 
 def replay_tail(root, work, state, deadline):
