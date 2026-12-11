@@ -717,7 +717,8 @@ def ensure_training(
         raise ValueError("Training endpoint must match recovery ceiling")
     if stop_at_stage or staged_endpoint is not None:
         every = RECOVERY_INTERVAL
-        if (not valid_reference_stage(staged_endpoint, end) or type(stop_at_stage) is not bool
+        short_control = recovery is None and linear_tail_lr is not None and moving_budget is None
+        if (not valid_reference_stage(staged_endpoint, end, allow_one_interval=short_control) or type(stop_at_stage) is not bool
                 or not anchor < staged_endpoint or (staged_endpoint - anchor) % every
                 or recovery_weight_average_every != every or recovery_prefix is not None
                 or (recovery is None and not eval_relative)

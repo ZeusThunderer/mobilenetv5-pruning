@@ -364,7 +364,9 @@ def main() -> None:
         start = json.loads((init / "meta.json").read_text())["step"]
         end = start + cfg.train.steps
         limit = staged_endpoint if a.stop_at_stage else end
-        if (not cfg.train.save_final or not valid_reference_stage(staged_endpoint, end)
+        short_control = (recovery is None and cfg.optim.schedule == "linear_tail_recovery"
+                         and not cfg.prune.enabled and not cfg.defrost.enabled)
+        if (not cfg.train.save_final or not valid_reference_stage(staged_endpoint, end, allow_one_interval=short_control)
                 or not start < staged_endpoint or (staged_endpoint - start) % every
                 or (cfg.train.eval_every, getattr(cfg.train, "recovery_weight_average_every", None)) != (every, every)
                 or (recovery is None and not getattr(cfg.train, "eval_relative", False)) or recovery_prefix is not None

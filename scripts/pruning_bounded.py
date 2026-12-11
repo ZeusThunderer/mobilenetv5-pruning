@@ -567,7 +567,8 @@ def save_cutoff_report(root, now, deadline=None):
                 raise ValueError(f"Pending acceptance has an invalid timestamp at {pending}")
             if accepted_at <= status["as_of"]:
                 verified = pending_dynamic_acceptance(work, current, cutoff=status["as_of"])
-        except (IncompleteCheckpoint, InvalidPendingAcceptance, ValueError, KeyError, TypeError, FileNotFoundError) as error:
+        except (IncompleteCheckpoint, InvalidPendingAcceptance, TrainingInputsError,
+                ValueError, KeyError, TypeError, FileNotFoundError) as error:
             checkpoint = Path(status["checkpoint"]).resolve()
             if complete_checkpoint(checkpoint.parents[1], status["step"]).resolve() != checkpoint:
                 raise ValueError(f"The accepted checkpoint differs from the cutoff cursor: {checkpoint}") from error

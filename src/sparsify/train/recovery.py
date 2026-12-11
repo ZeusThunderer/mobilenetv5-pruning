@@ -20,9 +20,10 @@ def paired_holdout_passes(candidate, reference):
     return candidate["loss"] <= reference["loss"] + .005 and candidate["top1"] >= reference["top1"] - .005
 
 
-def valid_reference_stage(stage, end):
+def valid_reference_stage(stage, end, *, allow_one_interval=False):
     every = RECOVERY_INTERVAL
-    return type(stage) is int and type(end) is int and end - stage in (2 * every, 3 * every, 4 * every)
+    shortest = every if allow_one_interval else 2 * every
+    return type(stage) is int and type(end) is int and end - stage in range(shortest, 5 * every, every)
 
 
 def paired_recovery_extension(previous, current, stage, end):

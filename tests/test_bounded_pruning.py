@@ -208,8 +208,8 @@ def test_cutoff_report_uses_the_checkpoint_accepted_by_midnight(policy, tmp_path
     assert policy.read(report) == saved
 
 
-@pytest.mark.parametrize("corruption", ["wrong_parent", "malformed", "incomplete_checkpoint"])
-def test_cutoff_keeps_the_accepted_checkpoint_when_a_pending_receipt_is_invalid(policy, tmp_path, corruption):
+@pytest.mark.parametrize("corruption", ["wrong_parent", "malformed", "incomplete_checkpoint", "training_config"])
+def test_cutoff_keeps_the_accepted_checkpoint_when_a_pending_receipt_is_invalid(policy, tmp_path, corruption, monkeypatch):
     step = 1750
     checkpoint = tmp_path / "accepted" / "ckpt" / f"step_{step:08d}"
     checkpoint.mkdir(parents=True)
@@ -235,6 +235,14 @@ def test_cutoff_keeps_the_accepted_checkpoint_when_a_pending_receipt_is_invalid(
     elif corruption == "malformed":
         pending.write_text('{"accepted_at":')
         error = "Expecting value"
+    elif corruption == "training_config":
+        policy.record(pending, {**parent, "cycle": 2, "accepted_at": 7900})
+        error = "Training inputs differ for the pending comparison"
+
+        def reject_inputs(*args, **kwargs):
+            raise policy.TrainingInputsError(error)
+
+        monkeypatch.setattr(policy, "pending_dynamic_acceptance", reject_inputs)
     else:
         candidate = tmp_path / "candidate" / "ckpt" / "step_00002000"
         candidate.mkdir(parents=True)

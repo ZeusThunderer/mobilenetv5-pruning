@@ -154,12 +154,20 @@ def launch_authorized(state, settings, stop, deadline, *, root=None):
     request = settings.get("progressive_pruning")
     if not isinstance(request, dict) or type(request.get("version")) is not int or request["version"] not in PROGRESSIVE_WORK:
         return False
-    previous_stop = {1: AVERAGED_QUALITY_STOP, 2: QUALITY_STOP_V1, 3: QUALITY_STOP_V2}[request["version"]]
+    version = request["version"]
+    previous_stop = {1: AVERAGED_QUALITY_STOP, 2: QUALITY_STOP_V1, 3: QUALITY_STOP_V2}[version]
     if (not isinstance(state, dict) or deadline is None or time.time() >= deadline
-            or stop["state"] != "quality_stop" or stop["reason"] != previous_stop
+            or stop["state"] != "quality_stop"):
+        return False
+    current_stop = {2: QUALITY_STOP_V2, 3: QUALITY_STOP_V3}.get(version)
+    if root is not None and current_stop is not None and stop["reason"] == current_stop:
+        from pruning_progressive_rescue import can_reopen
+
+        return can_reopen(root / f"cycle_{state['cycle'] + 1:03d}" / PROGRESSIVE_WORK[version], state, deadline)
+    if (stop["reason"] != previous_stop
             or (request.get("initial_cycle"), request.get("initial_checkpoint")) != (state.get("cycle"), state.get("checkpoint"))):
         return False
-    if request["version"] == 3:
+    if version == 3:
         if root is None:
             return False
         verify_headroom_request(root, state, request, deadline)
@@ -424,10 +432,13 @@ def physical_nonzeros(checkpoint, total):
     return count
 
 
-def verify_dose(plan, state, stage, path):
+def verify_dose(plan, state, stage, path, *, endpoint=None):
     from pruning_bounded import saved_mask_removals_match
     from pruning_deadline import carried_cuts_fit_budget, recent_defrost_matches
 
+    end = stage.end if endpoint is None else endpoint
+    if end not in stage.window or path.name != f"step_{end:08d}":
+        raise ValueError("The signed dose must come from a registered recovery checkpoint")
     run = path.parents[1]
     rows = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes())]
     cuts, returns = ([row for row in rows if row["kind"] == kind] for kind in ("prune", "defrost"))
@@ -438,7 +449,7 @@ def verify_dose(plan, state, stage, path):
         raise ValueError("The progressive checkpoint disagrees with its signed cuts, returns or layer accounting")
     mask_net = sum(cut["pos_n"] for cut in cuts) - sum(row["restored"] for row in returns)
     live = physical_nonzeros(path, plan["total"])
-    if not live or compression(run, stage.end) != plan["total"] / live:
+    if not live or compression(run, end) != plan["total"] / live:
         raise ValueError("The sparsity measurement disagrees with the saved model weights")
     if not saved_mask_removals_match(Path(plan["parent"]), path, plan["total"], state["live_weights"], live, mask_net):
         raise ValueError("The progressive mask dose disagrees with the saved checkpoint")
@@ -459,19 +470,10 @@ def verify_arm(root, plan, stage, receipt, *, moving):
     tip = complete_checkpoint(run, stage.end if early is None else early).resolve()
     if str(tip) != receipt["checkpoint"] or tip.parents[2] != root:
         raise ValueError("The progressive arm differs from its saved checkpoint")
-    decision_only = plan.get("decision_holdout_only") and not archival_control(plan, stage, run.name, moving=moving)
-    validate_training_inputs(run, {
-        "init.ckpt": plan["source"], "init.damage": None, "init.selection": None,
-        "prune.enabled": moving, "defrost.enabled": moving, "data.eval_splits": ["holdout"],
-        "optim.lr": stage.lr, "optim.schedule": "linear_tail_recovery", "optim.recovery_start_step": stage.fixed,
-        "optim.recovery_decay_steps": stage.end - stage.fixed, "optim.min_lr_ratio": stage.floor_lr / stage.lr,
-        "train.recovery_weight_average_every": RECOVERY_INTERVAL, "train.eval_every": RECOVERY_INTERVAL,
-        "train.steps": stage.end - stage.start,
-        "train.moving_recovery_average_start": stage.average_from if moving else None,
-        "train.fixed_recovery_average_start": None if moving else stage.average_from,
-        "train.deterministic_recovery_holdout_start": stage.window[0] if decision_only else None,
-        **({"train.ckpt_every": checkpoint_interval(plan, stage, run.name, moving=moving)} if "checkpoint_every" in plan else {}),
-    })
+    inputs = arm_inputs(plan, stage, run.name, moving=moving)
+    if "checkpoint_every" in plan:
+        inputs["train.ckpt_every"] = checkpoint_interval(plan, stage, run.name, moving=moving)
+    validate_training_inputs(run, inputs)
     metrics = holdout(run)
     if early is not None:
         decision = read(tip / "meta.json").get("tracker", {}).get(RECOVERY_DECISION)
@@ -486,6 +488,21 @@ def verify_arm(root, plan, stage, receipt, *, moving):
             or recovery_window_passes(metrics, stage.end, plan["max_loss"], plan["min_top1"]) != receipt["passed"]):
         raise ValueError("The progressive arm disagrees with its deterministic holdout window")
     return metrics, read(run / "config.json")
+
+
+def arm_inputs(plan, stage, name, *, moving):
+    decision_only = plan.get("decision_holdout_only") and not archival_control(plan, stage, name, moving=moving)
+    return {
+        "init.ckpt": plan["source"], "init.damage": None, "init.selection": None,
+        "prune.enabled": moving, "defrost.enabled": moving, "data.eval_splits": ["holdout"],
+        "optim.lr": stage.lr, "optim.schedule": "linear_tail_recovery", "optim.recovery_start_step": stage.fixed,
+        "optim.recovery_decay_steps": stage.end - stage.fixed, "optim.min_lr_ratio": stage.floor_lr / stage.lr,
+        "train.recovery_weight_average_every": RECOVERY_INTERVAL, "train.eval_every": RECOVERY_INTERVAL,
+        "train.steps": stage.end - stage.start,
+        "train.moving_recovery_average_start": stage.average_from if moving else None,
+        "train.fixed_recovery_average_start": None if moving else stage.average_from,
+        "train.deterministic_recovery_holdout_start": stage.window[0] if decision_only else None,
+    }
 
 
 def verify_decision(root, plan, state, stage, moved, control):
@@ -632,8 +649,18 @@ def run_cycle(root, cycle_work, state, settings, compute):
         result = run_attempt(root, work, plan, state, stage, compute, 1,
                              control_first=not control_passed and not candidate_first)
         attempt = 1
+    rescue = None
     if not result["passed"]:
-        raise QualityStop({1: QUALITY_STOP_V1, 2: QUALITY_STOP_V2, 3: QUALITY_STOP_V3}[version])
+        if plan.get("candidate_first") and result["candidate"].get("checkpoint") and result["control"] == SKIPPED_CONTROL:
+            from pruning_progressive_rescue import run_rescue
+
+            rescue = run_rescue(root, work, state, plan, stage, result, compute)
+        if rescue is None:
+            raise QualityStop({1: QUALITY_STOP_V1, 2: QUALITY_STOP_V2, 3: QUALITY_STOP_V3}[version])
+    endpoint = stage.end
+    if rescue is not None:
+        rescue_plan, result = rescue
+        endpoint = rescue_plan["end"]
     request = settings["progressive_pruning"]
     now = time.time()
     windows = pace_evidence(root, state, request, result["net"], now, plan["deadline"], plan["total"])
@@ -645,8 +672,11 @@ def run_cycle(root, cycle_work, state, settings, compute):
     if version != 1:
         proof["work"] = PROGRESSIVE_WORK[version]
         proof["quality_streak"] = quality_streak(plan, state, result, attempt)
-    picked = {"checkpoint": result["candidate"]["checkpoint"], "step": stage.end, "budget_per_cut": SIGNED_BUDGET,
-              "cut_cadence": stage.cuts, "reason": "progressive_paired_holdout", "recovery": {
+    if rescue is not None:
+        proof["rescue_sha256"] = recipe_digest(rescue_plan)
+    reason = "progressive_fixed_mask_tail" if rescue is not None else "progressive_paired_holdout"
+    picked = {"checkpoint": result["candidate"]["checkpoint"], "step": endpoint, "budget_per_cut": SIGNED_BUDGET,
+              "cut_cadence": stage.cuts, "reason": reason, "recovery": {
                   "checkpoint": result["candidate"]["checkpoint"], "status": "progressive_verified", "attempt": attempt,
                   "recipe": {"max_loss": plan["max_loss"], "min_top1": plan["min_top1"]}}}
     clock = work / "cycle_clock.json"
@@ -685,16 +715,29 @@ def verify_pending(work, state, pending, cutoff):
             raise ValueError("Pending progressive retry does not follow a registered rejection")
         stage = retry_stage(stage, first_control["passed"], candidate_first=plan.get("candidate_first", False))
     result = read(stage_work / f"progressive_attempt_{proof['attempt']}.json")
-    if (not result["passed"] or result["plan_sha256"] != recipe_digest(plan) or recipe_digest(result) != proof["decision_sha256"]
+    endpoint = stage.end
+    rescued = "rescue_sha256" in proof
+    if rescued:
+        from pruning_progressive_rescue import replay
+
+        if proof["attempt"] != 1 or not plan.get("candidate_first") or result["passed"]:
+            raise ValueError("The near-miss acceptance does not follow a rejected reserve")
+        rescue_plan, result = replay(work.parent, stage_work, state, plan, stage, result)
+        if recipe_digest(rescue_plan) != proof["rescue_sha256"] or result["live_weights"] != pending["live_weights"]:
+            raise ValueError("Pending near-miss acceptance changed the verified fixed-mask pair")
+        endpoint = rescue_plan["end"]
+    elif result["plan_sha256"] != recipe_digest(plan) or result["stage"] != asdict(stage):
+        raise ValueError("Pending progressive checkpoint uses a different registered stage")
+    if (not result["passed"] or recipe_digest(result) != proof["decision_sha256"]
             or proof["registration_sha256"] != plan["registration_sha256"] or plan["parent"] != state["checkpoint"]
-            or result["candidate"]["checkpoint"] != pending["checkpoint"] or result["stage"] != proof["stage"]
-            or asdict(stage) != proof["stage"] or stage.end != pending["step"]
+            or result["candidate"]["checkpoint"] != pending["checkpoint"] or asdict(stage) != proof["stage"] or endpoint != pending["step"]
             or result["net"] != pending["net_removed"] or state["live_weights"] - pending["live_weights"] != result["net"]):
         raise ValueError("Pending progressive checkpoint disagrees with its paired decision")
-    candidate = read(stage_work / f"progressive_candidate_{proof['attempt']}.json")
-    control = read(stage_work / f"progressive_control_{stage.control_key}.json")
-    if verify_decision(work.parent, plan, state, stage, candidate, control) != result:
-        raise ValueError("Pending progressive checkpoint disagrees with the verified training and control evidence")
+    if not rescued:
+        candidate = read(stage_work / f"progressive_candidate_{proof['attempt']}.json")
+        control = read(stage_work / f"progressive_control_{stage.control_key}.json")
+        if verify_decision(work.parent, plan, state, stage, candidate, control) != result:
+            raise ValueError("Pending progressive checkpoint disagrees with the verified training and control evidence")
     if namespace != PROGRESSIVE_WORK[1] and proof.get("quality_streak") != quality_streak(plan, state, result, proof["attempt"]):
         raise ValueError("Pending progressive checkpoint disagrees with the measured quality headroom")
     return committed_before(work, pending, plan["deadline"], cutoff=cutoff, filename=COMMIT, check_rename_time=True)

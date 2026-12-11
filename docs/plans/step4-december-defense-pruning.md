@@ -333,6 +333,19 @@ three deterministic absolute and paired witnesses. The measured timings
 imply a saving of about 77 seconds per fresh passing pair. C396's frozen
 schedule and the three-check fixed-mask tails keep their original cadence.
 
+After both registered attempts have missed the absolute gate, allow one
+fixed-mask continuation of the reserve if exactly one observed top-1
+check missed by at most 0.10 percentage points, the CE checks stayed
+within the gate, and the saved checkpoint retained the registered signed
+dose. This also covers an early rejection after all scheduled returns.
+Run the compressed candidate for 750 labelled updates at the reserve's
+opening learning rate. Open a matched control only if all three new
+deterministic candidate checks pass. Use the original learning-rate
+trajectory up to the exact candidate checkpoint step, then the same
+750-update fixed-mask schedule. Commit only after the new absolute and
+paired windows pass and the mask and removal counts are verified. The
+durable result prevents another continuation on the same rejection.
+
 After a qualifying headroom probe, register a fresh pair from its
 verified checkpoint while retaining the accepted C394 model and both
 earlier registrations. Use the same signed criterion and quality gates

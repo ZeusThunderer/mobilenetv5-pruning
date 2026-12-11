@@ -42,6 +42,7 @@ STEPS = 3 * RECOVERY_INTERVAL
 TAIL_DIRECTORY = "progressive/dec11_tail"
 RESERVE_TAIL_DIRECTORY = "progressive_v2/reserve_tail"
 RESERVE_TAIL_VARIANT = "v2_reserve"
+NEAR_MISS_TAIL_VARIANT = "progressive_near_miss"
 
 
 def freeze(root, work, state, deadline):
@@ -100,6 +101,8 @@ def reserve_tail_plan(root, work, state, deadline):
 
 
 def tail_run(plan, role):
+    if plan.get("variant") == NEAR_MISS_TAIL_VARIANT:
+        return f"fast_c{plan['cycle']:03d}_{plan['work']}_near_miss_{role}"
     label = f"v2_reserve_tail_{role}" if plan.get("variant") == RESERVE_TAIL_VARIANT else f"dec11_tail_{role}"
     return f"fast_c{plan['cycle']:03d}_progressive_{label}"
 
@@ -108,6 +111,7 @@ def arm(root, work, plan, compute, role):
     start, end = plan["start"], plan["end"]
     parent = Path(plan["sources"][role])
     reserve = plan.get("variant") == RESERVE_TAIL_VARIANT
+    near_miss = plan.get("variant") == NEAR_MISS_TAIL_VARIANT
     if reserve and role != "candidate":
         raise ValueError("The reserve continuation must reuse its completed headroom control")
     run = tail_run(plan, role)
@@ -116,11 +120,12 @@ def arm(root, work, plan, compute, role):
                "skip_fixed_mask_collection": True, "eval_relative": True, "deterministic_recovery_holdout": True,
                "train_img_size": 224, "model_drop_rate": .2, "label_smoothing": 0., "timeout": time_left}
     def before_launch():
-        free = MIN_FREE_FIXED - checkpoint_credit(root / run, FIXED_CHECKPOINT_BYTES) if reserve else MIN_FREE
+        free = MIN_FREE_FIXED - checkpoint_credit(root / run, FIXED_CHECKPOINT_BYTES) if reserve or near_miss else MIN_FREE
         check_resources(root, minimum_free=free)
 
-    label = "v2_reserve_tail_candidate" if reserve else f"dec11_tail_{role}"
-    tip = activity(work, plan, label, train, run, root, parent, None, start, end - start, lr=plan["lr"],
+    label = run if near_miss else "v2_reserve_tail_candidate" if reserve else f"dec11_tail_{role}"
+    activity_work = work.parent if near_miss else work
+    tip = activity(activity_work, plan, label, train, run, root, parent, None, start, end - start, lr=plan["lr"],
                    training_options=options, before_launch=before_launch)
     return verify_tail(tip, plan, role)
 
@@ -134,7 +139,7 @@ def verify_tail(tip, plan, role):
               "prune.enabled": False, "defrost.enabled": False, "optim.lr": plan["lr"],
               "optim.schedule": "constant", "data.eval_splits": ["holdout"], "train.steps": end - start,
               "model.drop_rate": .2, "aug.train_img_size": 224, "aug.smoothing": 0.}
-    if plan.get("variant") == RESERVE_TAIL_VARIANT:
+    if plan.get("variant") in (RESERVE_TAIL_VARIANT, NEAR_MISS_TAIL_VARIANT):
         inputs.update({"init.saved_mask_repair": None, "collector.enabled": False,
                        "train.eval_every": RECOVERY_INTERVAL, "train.eval_relative": True,
                        "train.recovery_weight_average_every": RECOVERY_INTERVAL,

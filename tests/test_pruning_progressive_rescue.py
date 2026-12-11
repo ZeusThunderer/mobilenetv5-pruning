@@ -1,0 +1,193 @@
+import importlib
+import json
+import sys
+import time
+from dataclasses import asdict
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from sparsify.train.recovery import RECOVERY_DECISION
+
+
+@pytest.fixture
+def modules(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    return tuple(importlib.import_module(name) for name in (
+        "pruning_progressive", "pruning_progressive_rescue", "pruning_progressive_tail",
+    ))
+
+
+def checkpoint(run, step, record, *, tracker=None):
+    path = run / "ckpt" / f"step_{step:08d}"
+    path.mkdir(parents=True)
+    record(path / "meta.json", {"step": step, "tracker": tracker or {}})
+    for name in ("model", "optimizer", "scheduler", "collector", "halt", "recovery_average"):
+        (path / f"{name}.pt").touch()
+    return path
+
+
+def registered_reserve(root, progressive, index, *, top1=.8348):
+    work = root / "cycle_396/progressive_v2"
+    work.mkdir(parents=True)
+    primary = progressive.Stage(start=1066500, cuts=15, target=25344)
+    stage = progressive.retry_stage(primary, False, candidate_first=True)
+    step = stage.window[index]
+    source = checkpoint(root / "accepted", primary.start, progressive.record)
+    state = {"cycle": 395, "step": primary.start, "checkpoint": str(source), "live_weights": 116650425}
+    original = {"cycle": 396, "work": "progressive_v2", "source": str(source), "parent": str(source),
+                "max_loss": .69, "min_top1": .835, "total": 295889472, "stage": asdict(primary),
+                "deadline": time.time() + 10000, "registration_sha256": "test", "candidate_first": True,
+                "checkpoint_every": 1250, "stop_infeasible": True, "decision_holdout_only": True}
+    name = progressive.arm_name(root, original, "candidate_1", moving=True)
+    run = root / name
+    rows = {s: {"step": s, "kind": "holdout", "top1": top1 if s == step else .836,
+                "loss": .63, "evaluator": "deterministic_eager"} for s in stage.window[:index + 1]}
+    tracker = None if index == 2 else {RECOVERY_DECISION: progressive.progressive_gate(stage, original).decision(
+        rows, stage.start, step, progressive.RECOVERY_INTERVAL,
+    )}
+    moving = checkpoint(run, step, progressive.record, tracker=tracker)
+    inputs = progressive.arm_inputs(original, stage, run.name, moving=True)
+    inputs.update({"train.ckpt_every": 1250, "train.deterministic_recovery_holdout": True})
+    config = {}
+    for key, value in inputs.items():
+        group, field = key.split(".")
+        config.setdefault(group, {})[field] = value
+    progressive.record(run / "config.json", config)
+    with (run / "metrics.jsonl").open("w") as stream:
+        for s, row in rows.items():
+            for event in (row, {"step": s, "kind": "recovery_weight_average"}):
+                stream.write(json.dumps(event) + "\n")
+    identity = {"plan_sha256": progressive.recipe_digest(original), "stage": asdict(stage)}
+    candidate = {**identity, "run": name, "checkpoint": str(moving), "passed": False}
+    if index == 2:
+        candidate["window"] = list(rows.values())
+    else:
+        candidate["infeasible_at"] = step
+    net = stage.nominal_net if index == 2 else 0
+    result = {**identity, "candidate": candidate, "control": progressive.SKIPPED_CONTROL,
+              "passed": False, "mask_net": net, "net": net}
+    progressive.record(work / "progressive_plan.json", original)
+    progressive.record(work / "progressive_candidate_1.json", candidate)
+    progressive.record(work / "progressive_attempt_1.json", result)
+    return work, state, original, stage, result
+
+
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_near_miss_freezes_the_verified_reserve_at_its_actual_step(modules, tmp_path, monkeypatch, index):
+    progressive, rescue, _ = modules
+    work, state, original, stage, result = registered_reserve(tmp_path, progressive, index)
+
+    def dose(plan, accepted, recipe, path, *, endpoint):
+        assert (plan, accepted, recipe, endpoint) == (original, state, stage, stage.window[index])
+        assert path.name == f"step_{endpoint:08d}"
+        return stage.nominal_net, stage.nominal_net
+
+    monkeypatch.setattr(rescue, "verify_dose", dose)
+    plan = rescue.freeze(tmp_path, work / rescue.DIRECTORY, state, original, stage, result)
+    assert plan["start"] == stage.window[index] and plan["end"] == stage.window[index] + 750
+    assert plan["net"] == stage.nominal_net and plan["lr"] == stage.lr
+    assert plan["sources"]["candidate"] == result["candidate"]["checkpoint"]
+    assert rescue.freeze(tmp_path, work / rescue.DIRECTORY, state, original, stage, result) == plan
+
+
+@pytest.mark.parametrize("candidate_passed", [False, True])
+def test_near_miss_uses_the_control_only_after_absolute_pass_and_replays_its_receipt(
+    modules, tmp_path, monkeypatch, candidate_passed,
+):
+    progressive, rescue, tail = modules
+    work, state, original, stage, result = registered_reserve(tmp_path, progressive, 1)
+    compute = SimpleNamespace(deadline=original["deadline"])
+    monkeypatch.setattr(rescue.shutil, "disk_usage", lambda _: SimpleNamespace(free=24 * 2**30))
+    monkeypatch.setattr(rescue, "verify_dose", lambda *a, **k: (stage.nominal_net, stage.nominal_net))
+    monkeypatch.setattr(tail, "physical_nonzeros", lambda *a: state["live_weights"] - stage.nominal_net)
+    events = []
+    results = {}
+
+    def arm(root, work_dir, plan, budget, role):
+        events.append(role)
+        cp = checkpoint(root / rescue.tail_run(plan, role), plan["end"], progressive.record)
+        progressive.record(cp.parents[1] / "config.json", {k: {} for k in ("seed", "data", "aug", "model", "optim")})
+        results[role] = {"checkpoint": str(cp), "passed": candidate_passed or role == "control",
+                         "window": [{"step": s, "loss": .63, "top1": .836 if candidate_passed else .834}
+                                    for s in range(plan["start"] + 250, plan["end"] + 1, 250)]}
+        return results[role]
+
+    monkeypatch.setattr(rescue, "arm", arm)
+    monkeypatch.setattr(rescue, "reference", lambda *a: events.append("prefix"))
+    monkeypatch.setattr(rescue, "verify_prefix", lambda *a: None)
+    monkeypatch.setattr(rescue, "verify_tail", lambda path, plan, role: results[role])
+    assert rescue.can_reopen(work, state, original["deadline"])
+    accepted = rescue.run_rescue(tmp_path, work, state, original, stage, result, compute)
+    assert bool(accepted) == candidate_passed
+    assert events == (["candidate", "prefix", "control"] if candidate_passed else ["candidate"])
+    assert not rescue.can_reopen(work, state, original["deadline"])
+    assert rescue.run_rescue(tmp_path, work, state, original, stage, result, compute) == accepted
+    assert events == (["candidate", "prefix", "control"] if candidate_passed else ["candidate"])
+    if not candidate_passed:
+        return
+
+    plan, decision = accepted
+    primary = {"passed": False, "reason": "primary cut missed quality"}
+    progressive.record(work / "progressive_candidate_0.json", primary)
+    progressive.record(work / "progressive_attempt_0.json", {
+        "passed": False, "plan_sha256": progressive.recipe_digest(original), "stage": original["stage"],
+        "candidate": primary, "control": progressive.SKIPPED_CONTROL,
+    })
+    proof = {"work": "progressive_v2", "attempt": 1, "stage": asdict(stage), "quality_streak": 0,
+             "registration_sha256": original["registration_sha256"], "decision_sha256": progressive.recipe_digest(decision),
+             "rescue_sha256": progressive.recipe_digest(plan)}
+    pending = {"deadline_policy": {"progressive": proof}, "checkpoint": decision["candidate"]["checkpoint"],
+               "step": plan["end"], "net_removed": decision["net"], "live_weights": decision["live_weights"]}
+    monkeypatch.setattr(progressive, "committed_before", lambda *args, **kwargs: True)
+    assert progressive.verify_pending(work.parent, state, pending, cutoff=original["deadline"])
+    proof["rescue_sha256"] = "wrong"
+    with pytest.raises(ValueError, match="changed the verified fixed-mask pair"):
+        progressive.verify_pending(work.parent, state, pending, cutoff=original["deadline"])
+
+
+def test_a_large_miss_cannot_reopen_the_controller(modules, tmp_path):
+    progressive, rescue, _ = modules
+    work, state, original, stage, result = registered_reserve(tmp_path, progressive, 0, top1=.8339)
+    assert not rescue.can_reopen(work, state, original["deadline"])
+    assert rescue.freeze(tmp_path, work / rescue.DIRECTORY, state, original, stage, result) is None
+    assert not (work / rescue.DIRECTORY).exists()
+
+
+@pytest.mark.parametrize("index", [0, 1, 2])
+def test_reference_cli_keeps_the_original_decay_at_every_rescue_boundary(modules, tmp_path, monkeypatch, index):
+    progressive, rescue, _ = modules
+    campaign = importlib.import_module("pruning_campaign")
+    trainer = importlib.import_module("train")
+    project = Path(__file__).resolve().parents[1]
+    work, state, original, stage, result = registered_reserve(tmp_path, progressive, index)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "runs").mkdir()
+    monkeypatch.setattr(campaign, "RUNS", tmp_path / "runs")
+    monkeypatch.setattr(trainer, "configure_cuda_training", lambda: None)
+    monkeypatch.setattr(rescue, "verify_dose", lambda *args, **kwargs: (stage.nominal_net, stage.nominal_net))
+    monkeypatch.setattr(rescue, "check_resources", lambda *args, **kwargs: None)
+    monkeypatch.setattr(rescue, "timed_phase", lambda *args: lambda: 60)
+    rescue_work = work / rescue.DIRECTORY
+    plan = rescue.freeze(tmp_path, rescue_work, state, original, stage, result)
+
+    def check_model(cfg, *args, **kwargs):
+        assert (cfg.optim.schedule, cfg.optim.recovery_start_step) == ("linear_tail_recovery", stage.fixed)
+        assert cfg.optim.recovery_decay_steps == stage.end - stage.fixed
+        assert cfg.train.steps == stage.end - stage.start
+        assert getattr(cfg.train, "staged_endpoint", None) == (plan["start"] if index < 2 else None)
+        assert not cfg.prune.enabled and not cfg.defrost.enabled and not cfg.collector.enabled
+        assert cfg.train.deterministic_recovery_holdout_start == stage.window[0]
+        raise InterruptedError("verified exact no-cut schedule")
+
+    def launch(script, flag, config, *args, **kwargs):
+        assert (script, flag) == ("scripts/train.py", "--config")
+        assert ("--stop-at-stage" in args) is (index < 2)
+        monkeypatch.setattr(sys, "argv", ["train", flag, str(project / config), *map(str, args)])
+        trainer.main()
+
+    monkeypatch.setattr(trainer, "build_state", check_model)
+    monkeypatch.setattr(campaign, "run_script", launch)
+    with pytest.raises(InterruptedError, match="verified exact no-cut schedule"):
+        rescue.reference(tmp_path, rescue_work, state, original, stage, plan, None)
