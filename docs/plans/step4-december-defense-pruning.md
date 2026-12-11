@@ -641,6 +641,15 @@ The opening-to-final cut interval was 989.2 seconds, compared with
 993.5 seconds in C400. Its latest intermediate holdout at that point
 was 83.60% top-1 and CE 0.626871. The final paired holdouts and the
 physical verification determine acceptance.
+The C401 moving arm passed its absolute deterministic window at
+83.81%, 83.76% and 83.86% top-1, with final CE 0.624192. It saved the
+complete candidate at step 1,087,500. The controller started the
+matched no-cut arm at 00:42:20 Moscow using the C400 checkpoint.
+The no-cut arm reused the exact C400 endpoint holdout. Its first
+training metric arrived 74.7 seconds after initialization, compared
+with 139.5 seconds in C400. The first scheduled holdout at +250
+took 52.5 seconds in C401 and 12.8 in C400. By the end of that holdout
+the measured difference was 23.0 seconds (205.3 versus 228.3).
 
 C400 used 190 occupied seconds before the moving arm, 1,852 seconds
 from moving-arm launch to control launch and 1,805 seconds from control
