@@ -265,7 +265,7 @@ def test_batch_headroom_replays_each_successful_followup(refresh, monkeypatch, l
     start = probe["end"]
     source = str(root / "warm/ckpt" / f"step_{start:08d}")
     now = time.time()
-    opening = {"step": start, "top1": .836, "loss": .625, "t": now}
+    opening = {"step": start, "top1": .8364, "loss": .626379, "t": now}
     observed = {"plan_sha256": progressive.recipe_digest(probe), "checkpoint": source, "window": [opening] * 3, "passed": True}
     progressive.record(trial / "plan.json", probe)
     progressive.record(trial / "result.json", observed)
@@ -347,6 +347,8 @@ def test_batch_headroom_replays_each_successful_followup(refresh, monkeypatch, l
                 step: {"step": step, "top1": score, "loss": .628, "t": now, "evaluator": "deterministic_eager"}
                 for step, score in zip(range(reserve_end - 500, reserve_end + 1, 250), (.8346, .8348, .8347), strict=True)
             }
+            if attempt == batch.CAPPED_ATTEMPT:
+                arm_holdouts[run.name][reserve_end]["loss"] = .631327
             if attempt == batch.ACCUMULATED_ATTEMPT:
                 (run / "metrics.jsonl").write_text("".join(json.dumps({"kind": "prune", "step": step,
                                                                        "layer_removed": {"tensor": 6000}}) + "\n"
@@ -370,6 +372,12 @@ def test_batch_headroom_replays_each_successful_followup(refresh, monkeypatch, l
               "capped": "progressive_layer_capped_pair", "cadence": "progressive_layer_capped_cadence_pair"}[last]
     assert progressive.reanchor_acceptance_reason(measured[0]) == reason
     assert case.reanchor.replay_reanchor(*args) == measured
+    if last == "cadence":
+        cap_final = arm_holdouts[capped_name][max(arm_holdouts[capped_name])]
+        cap_final["loss"] = opening["loss"] + .005001
+        with pytest.raises(ValueError, match="layer-capped cadence lost its qualifying rejection"):
+            case.reanchor.replay_reanchor(*args)
+        cap_final["loss"] = .631327
     holdouts[end - 250]["top1"] = .831
     assert not batch.can_batch_wide(work, original, case.compute.remaining_seconds)
     with pytest.raises(ValueError, match="qualifying wider rejection"):

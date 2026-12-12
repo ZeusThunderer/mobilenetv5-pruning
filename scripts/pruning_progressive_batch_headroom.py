@@ -41,7 +41,7 @@ from pruning_progressive_reanchor import (
 )
 
 from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
-from sparsify.train.recovery import RECOVERY_INTERVAL
+from sparsify.train.recovery import RECOVERY_INTERVAL, paired_holdout_passes
 
 DIRECTORY = "effective_batch_128"
 ATTEMPT = "batch_wide"
@@ -242,8 +242,10 @@ def _near_rejection_source(work, original, result, attempt):
     rows = [measures.get(step, {}) for step in steps]
     floor = original["min_top1"]
     best_floor = floor - .0004 if attempt in (RESERVE_ATTEMPT, CAPPED_ATTEMPT) else floor
+    warm = read(work / DIRECTORY / "result.json")["window"][-1] if attempt == CAPPED_ATTEMPT else None
     if (all(row.get("evaluator") == DETERMINISTIC_HOLDOUT and 0 < row.get("t", math.inf) < original["deadline"]
-            and floor - .0015 <= row.get("top1", math.nan) <= 1 and 0 < row.get("loss", math.nan) <= .631 for row in rows)
+            and floor - .0015 <= row.get("top1", math.nan) <= 1 and 0 < row.get("loss", math.nan) <= original["max_loss"]
+            and (paired_holdout_passes(row, warm) if warm is not None else row["loss"] <= .631) for row in rows)
             and min(row["top1"] for row in rows) < floor and max(row["top1"] for row in rows) >= best_floor):
         return source, end
     return None

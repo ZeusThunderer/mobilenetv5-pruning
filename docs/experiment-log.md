@@ -54,6 +54,9 @@ The first three strict capped checks reached 83.45%, 83.52% and 83.55%, with
 CE of 0.629210, 0.630147 and 0.630425. The last two passed the absolute
 floor. The moving arm continued through its registered +2,000-update
 boundary because one further passing check could complete the window.
+That check measured 83.44% top-1 and 0.631327 CE. The trainer stopped at
+step 1,107,000. The final window missed the top-1 floor and the matched
+control was skipped.
 
 A read-only CPU comparison on the C406 checkpoint produced identical BF16
 logits on four holdout images when the gradient-only RMSNorm hook skipped
@@ -67,7 +70,15 @@ It keeps the batch-64 warm parent and 12% tensor limit and distributes the
 cuts over 15 slots. This targets 133,050 net removals after returns, versus
 106,448 for eight wider cuts. The comparison has a new opening calibration
 and the same signed and paired limits. It opens only after verifying the
-rejected capped dose and its strict holdout window.
+rejected capped dose and its strict holdout window. The admission screen
+uses the existing paired tolerances against the verified warm anchor.
+Final acceptance still compares with the independently trained no-cut arm
+at the same steps.
+
+At 15:58 Moscow time the controller verified the rejected checkpoint's
+106,448 physical removals and registered the 15-slot schedule. Calibration
+started from step 1,105,000 on batch 64. Each slot targets 12,672 weights
+with at most 1,520 removals per tensor.
 
 ## 2026-12-12 — Fixed-mask affine recovery from the C407 seed retrial
 
