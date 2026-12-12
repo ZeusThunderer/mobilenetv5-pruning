@@ -855,7 +855,23 @@ loaded the verified native input, and is registered for 1,250 updates
 at LR 1.9e-6. The follow-up cut requires three checks at or above
 83.70% top-1 and final CE at or below 0.631. The probe's initial
 compiled holdout was 83.59% top-1 and CE 0.629372. The same worker
-logged its first 100 optimizer updates by 05:37:10.
+logged its first 100 optimizer updates by 05:37:10. Its three strict
+measurements were 83.57%, 83.59%, and 83.59% top-1. The last check
+finished at 05:47:36 with CE 0.626994. The probe missed the 83.70%
+headroom threshold.
+
+A completed failed probe can admit one paired retry from the accepted
+parent. Both original moving arms and their fixed-mask recoveries must
+have measured absolute rejections. The retry requires a smaller reserve
+dose run at twice the rate of the accepted primary recipe. It reuses the
+reserve's signed selection from the same parent and training panels,
+checks the selection and manifest hashes, and applies the accepted
+primary rate to the reserve dose. For C405 this means 15 cuts of 6,336
+weights at `3.75e-6`, followed by the same tail down to `1.9e-6`.
+The paired control uses the same source and schedule. Acceptance requires
+the existing absolute and paired gates and a physical count of net
+removals. The failed probe stays recorded, and its weights are excluded
+from both arms of this retry. A second retry requires a new decision.
 
 New v3/v4 reserve recoveries can reuse the verified deterministic
 holdout at their starting checkpoint, as primary recoveries already do.

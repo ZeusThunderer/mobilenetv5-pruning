@@ -1,6 +1,7 @@
 """One fixed-mask recovery probe and fresh signed pair after an ordinary terminal stop."""
 
 import errno
+import hashlib
 import math
 import shutil
 import time
@@ -21,6 +22,7 @@ from pruning_progressive import (
     activity,
     arm_name,
     checkpoint_credit,
+    control_source_holdout,
     read,
     recipe_digest,
     record,
@@ -47,11 +49,14 @@ from pruning_progressive_rescue import candidate_source
 from pruning_progressive_tail import NEAR_MISS_TAIL_VARIANT
 from pruning_sustained import committed_before
 
+from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
 from sparsify.train.recovery import RECOVERY_INTERVAL
 
 ATTEMPT = "reanchor"
 PAIR_RECEIPT = f"progressive_attempt_{ATTEMPT}.json"
 CANDIDATE_RECEIPT = f"progressive_candidate_{ATTEMPT}.json"
+FALLBACK_PLAN = "fallback_plan.json"
+FALLBACK_RESULT = "fallback_result.json"
 
 
 def _near_miss_failures(work, state, original, recipes, rejections):
@@ -137,7 +142,7 @@ def _admit(root, work, state, original, deadline):
     if (directory / "plan.json").is_file() and read(directory / "plan.json") != plan:
         raise ValueError("The frozen reanchor plan differs from its accepted parent or rejection evidence")
     if not (directory / "plan.json").is_file() and any((directory / name).exists() for name in (
-            "probe.json", "retry_plan.json", "result.json")):
+            "probe.json", "retry_plan.json", "result.json", FALLBACK_PLAN, FALLBACK_RESULT)):
         raise ValueError("Reanchor evidence exists without its original frozen plan")
     return plan
 
@@ -168,6 +173,10 @@ def can_reanchor(root, work, state, original, deadline) -> bool:
     if plan is None:
         return False
     directory = work / ATTEMPT
+    probe_path = directory / "probe.json"
+    if probe_path.is_file() and read(probe_path)["passed"] is False:
+        retry = _fallback_from_receipts(root, work, state, original, plan)
+        return retry is not None and _fallback_can_run(root, work, retry, deadline - time.time())
     for path in (directory / "result.json", directory / "probe.json", work / PAIR_RECEIPT):
         if path.is_file() and read(path)["passed"] is not True:
             return False
@@ -258,6 +267,117 @@ def _retry_plan(original, plan, probe):
             "stage": plan["retry_stage"], "reanchor_plan_sha256": recipe_digest(plan), "reanchor_probe_sha256": recipe_digest(probe)}
 
 
+def _failure(plan, probe):
+    return {"plan_sha256": recipe_digest(plan), "probe_sha256": recipe_digest(probe), "passed": False}
+
+
+def _failed_tail_measured(work, name, plan):
+    paths = [work / name / filename for filename in ("plan.json", "result.json")]
+    tail_plan, outcome = (read(path) for path in paths)
+    failure = plan["near_miss_failures"][name]
+    if (failure != {"plan_sha256": recipe_digest(tail_plan), "result_sha256": recipe_digest(outcome)}
+            or any(path.stat().st_ctime_ns / 1e9 >= plan["deadline"] for path in paths)):
+        return False
+    candidate = outcome.get("candidate", {})
+    window = candidate.get("window", [])
+    until = candidate.get("infeasible_at", tail_plan["end"])
+    steps = list(range(tail_plan["start"] + RECOVERY_INTERVAL, until + 1, RECOVERY_INTERVAL))
+    return (outcome.get("passed") is False and candidate.get("passed") is False and candidate.get("checkpoint")
+            and bool(window) and [row.get("step") for row in window] == steps
+            and tail_plan["start"] < until <= tail_plan["end"]
+            and all(row.get("evaluator") == DETERMINISTIC_HOLDOUT and 0 < row.get("t", math.inf) < plan["deadline"]
+                    and 0 <= row.get("top1", math.nan) <= 1 and 0 < row.get("loss", math.nan) < math.inf for row in window)
+            and any(row["top1"] < tail_plan["min_top1"] or row["loss"] > tail_plan["max_loss"] for row in window))
+
+
+def _reserve_calibration(work, original, reserve):
+    pack = work / "calibration_1/calibration.pt"
+    receipt = pack.with_suffix(".json")
+    if any(not path.is_file() or path.resolve() != path or path.stat().st_ctime_ns / 1e9 >= original["deadline"]
+           for path in (receipt, pack)):
+        return None
+    manifest = read(receipt)
+    initial = manifest.get("initial_cut", {})
+    if (manifest.get("source") != original["source"] or manifest.get("target") != reserve.target
+            or manifest.get("training_images") != 8000 or manifest.get("training_screen", {}).get("images") != 1024
+            or initial.get("pos_n") != reserve.target or initial.get("neg_n") != 0
+            or not 0 < initial.get("pos_sum", math.nan) <= manifest.get("budget", 0)):
+        return None
+    with pack.open("rb") as handle:
+        return recipe_digest(manifest) if hashlib.file_digest(handle, "sha256").hexdigest() == manifest.get("sha256") else None
+
+
+def _fallback_plan(work, state, original, plan, probe):
+    """Change only the reserve learning rate after a measured, failed warm-up."""
+    if set(plan.get("near_miss_failures", {})) != {PRIMARY_TAIL, RESERVE_TAIL}:
+        return None
+    prior = Stage(**state["deadline_policy"]["progressive"]["stage"])
+    stage = Stage(**original["stage"])
+    reserve = reserve_stage(stage, original, False)
+    if (prior.end != state["step"] or prior.cuts != 15 or stage.cuts != 15 or reserve.cuts != 15
+            or not 2 <= reserve.target < stage.target == prior.target or not 0 < prior.floor_lr <= prior.lr < math.inf
+            or not prior.lr == stage.lr == reserve.lr / 2 or not prior.floor_lr == stage.floor_lr == reserve.floor_lr
+            or not all(_failed_tail_measured(work, name, plan) for name in (PRIMARY_TAIL, RESERVE_TAIL))):
+        return None
+    calibration_sha256 = _reserve_calibration(work, original, reserve)
+    if calibration_sha256 is None:
+        return None
+    retry = _retry_plan(original, plan, probe)
+    retry_stage = Stage(stage.start, 15, reserve.target, prior.lr, prior.floor_lr)
+    retry.update(source=original["parent"], stage=asdict(retry_stage),
+                 failed_reanchor_sha256=recipe_digest(_failure(plan, probe)), reused_reserve_calibration_sha256=calibration_sha256)
+    source_digest = original.get("control_source_holdout_sha256")
+    if source_digest is not None:
+        source = control_source_holdout(retry, retry_stage)
+        if source is None or source != state.get("holdout") or recipe_digest(source) != source_digest:
+            raise ValueError("The reanchor fallback lost the accepted control source holdout")
+        retry.update(control_source_holdout_sha256=source_digest, early_control_holdout_every=2 * RECOVERY_INTERVAL)
+    return retry
+
+
+def _fallback_from_receipts(root, work, state, original, plan, *, measured_probe=None):
+    directory = work / ATTEMPT
+    frozen, probe_path = directory / FALLBACK_PLAN, directory / "probe.json"
+    probe = read(probe_path)
+    if probe.get("passed") is not False or not probe.get("checkpoint") or "reason" in probe:
+        return None
+    if measured_probe is None:
+        probe = _verified_probe(root, state, plan, probe_path)
+    elif measured_probe != probe or probe_path.stat().st_ctime_ns / 1e9 >= plan["deadline"]:
+        raise ValueError("The reanchor fallback probe differs from its measured result before the cutoff")
+    retry = _fallback_plan(work, state, original, plan, probe)
+    if frozen.is_file():
+        if retry is None or frozen.stat().st_ctime_ns / 1e9 >= plan["deadline"]:
+            raise ValueError("The frozen reanchor fallback lost its verified inputs or cutoff")
+        _frozen(frozen, retry)
+        stage = Stage(**retry["stage"])
+        paths = (work / CANDIDATE_RECEIPT, work / PAIR_RECEIPT, work / f"progressive_control_{stage.control_key}.json")
+        if any(path.is_file() and read(path).get("plan_sha256") != recipe_digest(retry) for path in paths):
+            raise ValueError("The reanchor fallback found an arm receipt from a different plan")
+    elif retry is not None:
+        stage = Stage(**retry["stage"])
+        candidate, control = f"candidate_{ATTEMPT}", f"control_{stage.control_key}"
+        branches = [root / arm_name(root, retry, label, moving=moving) for label, moving in ((candidate, True), (control, False))]
+        receipts = [work / f"progressive_{control}.json", work / CANDIDATE_RECEIPT, work / PAIR_RECEIPT,
+                    work / f"calibration_{ATTEMPT}", directory / "retry_plan.json", directory / FALLBACK_RESULT,
+                    *(work / f"{label}_clock.json" for label in (candidate, control, f"calibration_{ATTEMPT}"))]
+        if any(path.exists() or path.is_symlink() for path in (*branches, *receipts)):
+            raise ValueError("The reanchor fallback conflicts with an existing candidate or control")
+    if retry is not None and (directory / "result.json").is_file():
+        _frozen(directory / "result.json", _failure(plan, probe))
+    return retry
+
+
+def _fallback_can_run(root, work, retry, remaining):
+    pair, result = work / PAIR_RECEIPT, work / ATTEMPT / FALLBACK_RESULT
+    if result.is_file():
+        return read(result)["passed"] is True
+    stage = Stage(**retry["stage"])
+    candidate = root / arm_name(root, retry, f"candidate_{ATTEMPT}", moving=True)
+    return (remaining > stage_budget_seconds(stage) or (candidate / "config.json").is_file()
+            or (work / CANDIDATE_RECEIPT).is_file() or pair.is_file())
+
+
 def _paired_result(root, work, state, plan, stage, expected):
     candidate = read(work / CANDIDATE_RECEIPT)
     control = read(work / f"progressive_control_{stage.control_key}.json")
@@ -278,11 +398,11 @@ def _paired_result(root, work, state, plan, stage, expected):
     return result
 
 
-def _success(directory, plan, probe, retry_plan, result, *, create=False):
+def _success(path, plan, probe, retry_plan, result, *, create=False):
     proof = {"plan_sha256": recipe_digest(plan), "probe_sha256": recipe_digest(probe),
              "retry_plan_sha256": recipe_digest(retry_plan), "decision_sha256": recipe_digest(result), "passed": True}
     digest = recipe_digest(proof)
-    _frozen(directory / "result.json", {**proof, "reanchor_sha256": digest}, create=create)
+    _frozen(path, {**proof, "reanchor_sha256": digest}, create=create)
     return retry_plan, Stage(**retry_plan["stage"]), {**result, "reanchor_sha256": digest}
 
 
@@ -290,13 +410,18 @@ def _replay(root, work, state, original, plan):
     directory = work / ATTEMPT
     _frozen(directory / "plan.json", plan)
     probe = _verified_probe(root, state, plan, directory / "probe.json")
-    if probe["passed"] is not True:
-        raise ValueError("The fixed-mask reanchor probe missed its headroom thresholds")
-    retry_plan = _retry_plan(original, plan, probe)
-    _frozen(directory / "retry_plan.json", retry_plan)
-    stage = Stage(**plan["retry_stage"])
+    if probe["passed"] is True:
+        retry_plan = _retry_plan(original, plan, probe)
+        _frozen(directory / "retry_plan.json", retry_plan)
+        result_path = directory / "result.json"
+    else:
+        retry_plan = _fallback_from_receipts(root, work, state, original, plan, measured_probe=probe)
+        result_path = directory / FALLBACK_RESULT
+        if retry_plan is None or not result_path.is_file() or result_path.stat().st_ctime_ns / 1e9 >= plan["deadline"]:
+            raise ValueError("The fixed-mask reanchor probe missed its headroom thresholds without a verified fallback")
+    stage = Stage(**retry_plan["stage"])
     result = _paired_result(root, work, state, retry_plan, stage, read(work / PAIR_RECEIPT))
-    return _success(directory, plan, probe, retry_plan, result)
+    return _success(result_path, plan, probe, retry_plan, result)
 
 
 def replay_reanchor(root, work, state, original):
@@ -312,7 +437,10 @@ def run_reanchor(root, work, state, original, compute):
     directory = work / ATTEMPT
     result_path, probe_path = directory / "result.json", directory / "probe.json"
     if result_path.is_file():
-        return _replay(root, work, state, original, plan) if read(result_path)["passed"] is True else None
+        if read(result_path)["passed"] is True:
+            return _replay(root, work, state, original, plan)
+        if not probe_path.is_file() or read(probe_path)["passed"] is True:
+            return None
     needed = _minimum_seconds(root, work, plan)
     if needed and compute.remaining_seconds <= needed:
         return None
@@ -325,23 +453,29 @@ def run_reanchor(root, work, state, original, compute):
     else:
         probe = _run_probe(root, work, state, plan, compute)
     if probe["passed"] is not True:
-        record(result_path, {"plan_sha256": recipe_digest(plan), "probe_sha256": recipe_digest(probe), "passed": False})
-        return None
-    if not probe.get("checkpoint"):
-        raise ValueError("A passing reanchor probe requires its fixed-mask checkpoint")
-    needed = _minimum_seconds(root, work, plan)
-    if needed and compute.remaining_seconds <= needed:
-        return None
-    retry_plan = _retry_plan(original, plan, probe)
-    stage = Stage(**plan["retry_stage"])
-    _frozen(directory / "retry_plan.json", retry_plan, create=True)
+        _frozen(result_path, _failure(plan, probe), create=True)
+        retry_plan = _fallback_from_receipts(root, work, state, original, plan, measured_probe=probe)
+        if retry_plan is None or not _fallback_can_run(root, work, retry_plan, compute.remaining_seconds):
+            return None
+        _frozen(directory / FALLBACK_PLAN, retry_plan, create=True)
+        result_path = directory / FALLBACK_RESULT
+        if result_path.is_file():
+            return _replay(root, work, state, original, plan)
+    else:
+        if not probe.get("checkpoint"):
+            raise ValueError("A passing reanchor probe requires its fixed-mask checkpoint")
+        needed = _minimum_seconds(root, work, plan)
+        if needed and compute.remaining_seconds <= needed:
+            return None
+        retry_plan = _retry_plan(original, plan, probe)
+        _frozen(directory / "retry_plan.json", retry_plan, create=True)
+    stage = Stage(**retry_plan["stage"])
     pair_path = work / PAIR_RECEIPT
     if not pair_path.is_file():
         run_attempt(root, work, retry_plan, state, stage, compute, ATTEMPT)
     result = read(pair_path)
     if result["passed"] is not True:
-        record(result_path, {"plan_sha256": recipe_digest(plan), "probe_sha256": recipe_digest(probe),
-                             "decision_sha256": recipe_digest(result), "passed": False})
+        record(result_path, {**_failure(plan, probe), "decision_sha256": recipe_digest(result)})
         return None
     result = _paired_result(root, work, state, retry_plan, stage, result)
-    return _success(directory, plan, probe, retry_plan, result, create=True)
+    return _success(result_path, plan, probe, retry_plan, result, create=True)

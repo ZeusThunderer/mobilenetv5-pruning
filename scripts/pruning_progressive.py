@@ -678,7 +678,15 @@ def calibration(root, work, plan, stage, compute, label):
     remaining = timed_phase(work, compute, label, CALIBRATION_SECONDS)
     name = arm_name(root, plan, label.replace("calibration_", "candidate_", 1), moving=True)
     directory = work / label
-    if plan.get("lower_lr_sha256"):
+    if label == "calibration_reanchor" and "reused_reserve_calibration_sha256" in plan:
+        directory = work / "calibration_1"
+        pack_path = directory / "calibration.pt"
+        receipt_path = pack_path.with_suffix(".json")
+        if (directory.resolve() != directory or pack_path.resolve() != pack_path or receipt_path.resolve() != receipt_path
+                or not pack_path.is_file() or not receipt_path.is_file()
+                or recipe_digest(read(receipt_path)) != plan["reused_reserve_calibration_sha256"]):
+            raise ValueError("The lower-rate retry requires the complete registered reserve calibration")
+    elif plan.get("lower_lr_sha256"):
         # The opening selection uses the same checkpoint and training examples at either learning rate.
         warm_calibration = work.parent / PROGRESSIVE_WORK[3] / label
         if (warm_calibration / "calibration.json").is_file():
@@ -1223,7 +1231,7 @@ def run_cycle(root, cycle_work, state, settings, compute):
     reason = "progressive_fixed_mask_tail" if rescue is not None or ce_extension is not None else "progressive_paired_holdout"
     if reanchor is not None:
         proof["reanchor_sha256"] = result["reanchor_sha256"]
-        reason = "progressive_reanchored_pair"
+        reason = reanchor_acceptance_reason(reanchor[0])
     picked = {"checkpoint": result["candidate"]["checkpoint"], "step": endpoint, "budget_per_cut": SIGNED_BUDGET,
               "cut_cadence": stage.cuts, "reason": reason, "recovery": {
                   "checkpoint": result["candidate"]["checkpoint"], "status": "progressive_verified", "attempt": attempt,
@@ -1235,7 +1243,9 @@ def run_cycle(root, cycle_work, state, settings, compute):
                        {"active": "progressive", "bounded": True, "progressive": proof})
     if not committed_before(cycle_work, accepted, plan["deadline"], filename=COMMIT, check_rename_time=True):
         raise DeadlineReached("The progressive acceptance missed the cutoff witness")
-    if (version in (3, 4) and reason == "progressive_paired_holdout" and plan["source"] == plan["parent"]
+    actual_plan = plan if reanchor is None else reanchor[0]
+    if (version in (3, 4) and reason in ("progressive_paired_holdout", "progressive_lower_rate_recovery_pair")
+            and actual_plan["source"] == actual_plan["parent"]
             and promote_prefetched_branch_files(Path(accepted["checkpoint"]), native_branch_cache(root))):
         print(f"Promoted prefetched branch files for {accepted['checkpoint']}", flush=True)
     return accepted
@@ -1255,12 +1265,18 @@ def verify_incumbent_rejection(root, work, plan, state, stage, result):
         raise ValueError("The primary stage rejection differs from its replayed decision")
 
 
+def reanchor_acceptance_reason(plan):
+    if "failed_reanchor_sha256" in plan:
+        return "progressive_lower_rate_recovery_pair"
+    return "progressive_reanchored_pair"
+
+
 def verify_reanchored_pending(work, stage_work, state, pending, original, proof, cutoff):
     from pruning_progressive_reanchor import replay_reanchor
 
     plan, stage, result = replay_reanchor(work.parent, stage_work, state, original)
     previous = state.get("deadline_policy", {}).get("progressive", {})
-    if (pending["reason"] != "progressive_reanchored_pair" or proof.get("attempt") != 0 or proof.get("quality_streak") != 0
+    if (pending["reason"] != reanchor_acceptance_reason(plan) or proof.get("attempt") != 0 or proof.get("quality_streak") != 0
             or any(key in proof for key in ("rescue_sha256", "paired_ce_sha256", "retained_wide_dose", "wide_dose_growth"))
             or proof["reanchor_sha256"] != result["reanchor_sha256"] or proof["decision_sha256"] != recipe_digest(result)
             or proof["registration_sha256"] != original["registration_sha256"] or asdict(stage) != proof["stage"]

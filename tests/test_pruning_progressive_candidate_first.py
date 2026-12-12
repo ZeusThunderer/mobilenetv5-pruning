@@ -781,6 +781,19 @@ def test_joint_progressive_calibration_reuses_the_independently_screened_reserve
     assert first["sha256"] != second["sha256"]
     assert launches == [primary] * (1 + interrupt)
 
+    receipt = progressive.read(other.with_suffix(".json"))
+    retry = replace(reserve, lr=stage.lr, floor_lr=stage.floor_lr)
+    retry_plan = {**plan, "stage": asdict(retry), "reused_reserve_calibration_sha256": progressive.recipe_digest(receipt)}
+    assert progressive.calibration(tmp_path, tmp_path, retry_plan, retry, None, "calibration_reanchor") == second
+    assert not (tmp_path / "calibration_reanchor").exists()
+    progressive.record(other.with_suffix(".json"), {**receipt, "sha256": "different"})
+    with pytest.raises(ValueError, match="requires the complete registered reserve calibration"):
+        progressive.calibration(tmp_path, tmp_path, retry_plan, retry, None, "calibration_reanchor")
+    other.with_suffix(".json").unlink()
+    with pytest.raises(ValueError, match="requires the complete registered reserve calibration"):
+        progressive.calibration(tmp_path, tmp_path, retry_plan, retry, None, "calibration_reanchor")
+    assert launches == [primary] * (1 + interrupt)
+
 
 def test_short_stages_keep_the_recent_witnessed_reserve(progressive, tmp_path):
     request = {"version": 2, "candidate_first": True, "initial_cycle": 394}
