@@ -36,6 +36,7 @@ from pruning_progressive import (
     read,
     recipe_digest,
     record,
+    reload_before_pruning_retry,
     reserve_stage,
     timed_phase,
     training_options,
@@ -499,6 +500,7 @@ def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1
         data = read(work / "result.json")
         if data["passed"]:
             return replay(root, work.parent, state, original, stage, result, attempt=attempt)
+        reload_before_pruning_retry(root, original)
         if not retain:
             retire_failed_recovery(root, work.parent, state, original, stage, result, attempt)
         return None
@@ -532,8 +534,10 @@ def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1
             raise
         data = {"passed": False, "reason": str(error)}
     record(work / "result.json", data)
-    if not data["passed"] and not retain:
-        retire_failed_recovery(root, work.parent, state, original, stage, result, attempt)
+    if not data["passed"]:
+        reload_before_pruning_retry(root, original)
+        if not retain:
+            retire_failed_recovery(root, work.parent, state, original, stage, result, attempt)
     return (plan, data) if data["passed"] else None
 
 

@@ -140,6 +140,10 @@ the controller yields to that release. A terminal quality result also lets
 the launcher try a newly requested release once through its normal restart
 checks. The launcher retains the 5070 Ti lease across the handoff. The
 campaign status records the controller token for subsequent verification.
+During a progressive cycle the controller also checks the token after a
+saved rejection, before starting its next retry. A rejected fixed-mask
+recovery writes its result before yielding, so the new controller can check
+its checkpoint and decide whether to reuse or rotate it.
 
 After a layer-capped cadence recovery is accepted against its matched
 control, newly registered stages with the same cap carry its two-microbatch
@@ -158,6 +162,12 @@ first strict check. Its first batch-128 recovery check reached 83.44%, with CE
 improving from 0.630672 to 0.629717. The fixed three-check window stopped
 there. The controller rotated both rejected checkpoints and started the
 smaller registered reserve from C407.
+
+The reserve completed 15 cuts of 6,336 weights and 15 returns of 1,901
+weights. Its 66,525 net removals remained provisional. The three strict
+candidate checks reached 83.61%, 83.57% and 83.60%, with CE of 0.630894,
+0.630141 and 0.629729. The controller saved step 1,111,750 and started the
+matched no-cut arm from C407 at 18:42 Moscow time.
 
 New ordinary, qualified batch-128 recoveries can retain a first top-1 miss
 of at most 0.10 percentage points for one extra interval. The candidate must

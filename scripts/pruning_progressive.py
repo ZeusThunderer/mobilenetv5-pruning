@@ -10,7 +10,15 @@ from contextlib import ExitStack
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
-from fast_pruning import QualityStop, compression, record, train, verify_control_anchor
+from fast_pruning import (
+    ControllerReload,
+    QualityStop,
+    compression,
+    controller_reload_requested,
+    record,
+    train,
+    verify_control_anchor,
+)
 from pruning_campaign import (
     TrialTimeLimit,
     check_resources,
@@ -1505,6 +1513,11 @@ def feasible_milestone(windows, live, total, seconds):
     return max((ratio for ratio in (3, 5, 10, 20) if live - rate * seconds / 3600 <= total // ratio), default=None)
 
 
+def reload_before_pruning_retry(root, plan):
+    if controller_reload_requested(root):
+        raise ControllerReload(f"Reloading the controller before the next retry in cycle {plan['cycle']}")
+
+
 def run_cycle(root, cycle_work, state, settings, compute):
     from pruning_deadline import publish, recent
     from pruning_progressive_rescue import (
@@ -1529,6 +1542,7 @@ def run_cycle(root, cycle_work, state, settings, compute):
     rescue = ce_extension = reanchor = None
     for attempt in (0, 1):
         if attempt == 1:
+            reload_before_pruning_retry(root, plan)
             if result["candidate"].get("checkpoint"):
                 if primary_supported:
                     reclaim_failed_primary_recovery(root, work, plan, state, opening_stage, result)
@@ -1539,6 +1553,7 @@ def run_cycle(root, cycle_work, state, settings, compute):
                                  control_first=not control_passed and not candidate_first)
         if result["passed"]:
             break
+        reload_before_pruning_retry(root, plan)
         if candidate_first and not plan.get("continuous_compact_recovery") and result["candidate"]["passed"]:
             from pruning_progressive_ce import run_extension
 
@@ -1561,6 +1576,7 @@ def run_cycle(root, cycle_work, state, settings, compute):
             if rescue is not None:
                 attempt, stage = 0, opening_stage
         if rescue is None:
+            reload_before_pruning_retry(root, plan)
             previous = state.get("deadline_policy", {}).get("progressive", {})
             if (version >= 3 and candidate_first and previous.get("work") == PROGRESSIVE_WORK[version]
                     and plan.get("source") == state.get("checkpoint")):

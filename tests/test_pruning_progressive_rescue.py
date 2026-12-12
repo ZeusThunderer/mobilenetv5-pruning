@@ -462,6 +462,55 @@ def test_a_large_miss_cannot_reopen_the_controller(modules, tmp_path):
     assert not (work / rescue.DIRECTORY).exists()
 
 
+def test_queued_controller_stops_at_a_moving_rejection_before_the_retry(modules, tmp_path, monkeypatch):
+    progressive, rescue, _ = modules
+    work, state, original, stage, opening = registered_reserve(tmp_path, progressive, 0, attempt=0)
+    progressive.record(tmp_path / "accepted.json", state)
+    monkeypatch.setattr(progressive, "registered_plan", lambda *a: (original, stage))
+    monkeypatch.setenv("SPARSIFY_CONTROLLER_GENERATION", "active")
+    monkeypatch.setattr(rescue, "run_rescue", lambda *a, **k: pytest.fail("started recovery before the reload"))
+    monkeypatch.setattr(progressive, "run_attempt", lambda *a, **k: pytest.fail("started the reserve before the reload"))
+
+    def finish_primary(*args):
+        (tmp_path / "controller-reload").write_text("queued\n")
+        return opening
+
+    monkeypatch.setattr(progressive, "primary_attempt", finish_primary)
+    with pytest.raises(progressive.ControllerReload, match="cycle 396"):
+        progressive.run_cycle(tmp_path, work.parent, state, {"progressive_pruning": {"version": 3}}, None)
+    assert progressive.read(tmp_path / "accepted.json") == state
+    assert progressive.read(work / "progressive_attempt_0.json") == opening
+    assert Path(opening["candidate"]["checkpoint"]).is_dir()
+
+
+def test_queued_controller_yields_after_saving_failed_recovery_before_rotation(modules, tmp_path, monkeypatch):
+    progressive, rescue, _ = modules
+    work, state, original, stage, opening = registered_reserve(tmp_path, progressive, 0, attempt=0)
+    saved = work / rescue.PRIMARY_DIRECTORY / "plan.json"
+    saved.parent.mkdir()
+    progressive.record(saved, {})
+    monkeypatch.setenv("SPARSIFY_CONTROLLER_GENERATION", "active")
+    monkeypatch.setattr(rescue, "freeze", lambda *a, **k: {"end": stage.end})
+    retired = []
+    monkeypatch.setattr(rescue, "retire_failed_recovery", lambda *a: retired.append(a[-1]))
+    tip = Path(opening["candidate"]["checkpoint"])
+    failed = {"checkpoint": str(tip), "passed": False}
+
+    def finish_candidate(*args):
+        (tmp_path / "controller-reload").write_text("queued\n")
+        return failed
+
+    monkeypatch.setattr(rescue, "arm", finish_candidate)
+    with pytest.raises(progressive.ControllerReload, match="cycle 396"):
+        rescue.run_rescue(tmp_path, work, state, original, stage, opening, None, attempt=0)
+    assert progressive.read(saved.parent / "result.json") == {"candidate": failed, "passed": False}
+    assert tip.is_dir() and not retired
+    monkeypatch.setenv("SPARSIFY_CONTROLLER_GENERATION", "queued")
+    monkeypatch.setattr(rescue, "arm", lambda *a: pytest.fail("repeated the completed recovery"))
+    assert rescue.run_rescue(tmp_path, work, state, original, stage, opening, None, attempt=0) is None
+    assert retired == [0]
+
+
 @pytest.mark.parametrize("reserve_started", [False, True])
 def test_primary_tail_gets_one_opportunity_without_interrupting_a_registered_reserve(modules, tmp_path, monkeypatch, reserve_started):
     progressive, rescue, _ = modules
