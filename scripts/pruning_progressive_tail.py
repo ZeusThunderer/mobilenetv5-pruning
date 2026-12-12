@@ -112,7 +112,7 @@ def tail_run(plan, role):
     if plan.get("variant") == NEAR_MISS_TAIL_VARIANT:
         phase = plan.get("attempt")
         label = {0: "near_miss_primary", "allocation": "allocation_tail",
-                 "allocation_low_dropout": "allocation_low_dropout"}.get(phase, "near_miss")
+                 "allocation_low_dropout": "allocation_low_dropout", "compact": "near_miss_compact"}.get(phase, "near_miss")
         return f"fast_c{plan['cycle']:03d}_{plan['work']}_{label}_{role}"
     if plan.get("variant") == PAIRED_CE_VARIANT:
         label = "paired_ce_reserve" if plan.get("attempt") == 1 else "paired_ce"

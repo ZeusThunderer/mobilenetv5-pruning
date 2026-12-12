@@ -25,6 +25,15 @@ from pruning_progressive_reanchor import (
     _retry_plan,
     _success,
 )
+from pruning_progressive_rescue import (
+    COMPACT_DIRECTORY,
+    candidate_source,
+    has_time,
+    run_rescue,
+)
+from pruning_progressive_rescue import (
+    replay as replay_rescue,
+)
 
 from sparsify.train.recovery import RECOVERY_INTERVAL
 
@@ -142,9 +151,17 @@ def can_rewarm(root, work, state, original, remaining):
     if remaining <= 0 or attempt is None:
         return False
     pair_path = work / f"progressive_attempt_{attempt}.json"
-    if pair_path.is_file() and read(pair_path)["passed"] is not True:
-        return False
     registered = _registered(root, work, state, original)
+    if registered is not None and pair_path.is_file() and read(pair_path)["passed"] is not True:
+        if attempt != COMPACT:
+            return False
+        _, _, plan, stage, _ = registered
+        directory = work / COMPACT_DIRECTORY
+        result = directory / "result.json"
+        if result.is_file() and read(result)["passed"] is not True:
+            return False
+        return (candidate_source(work, state, plan, stage, read(pair_path), COMPACT) is not None
+                and ((directory / "plan.json").is_file() or has_time(stage, remaining)))
     return registered is not None and ((work / DIRECTORY / "pair_plan.json").is_file()
                                        or remaining > stage_budget_seconds(registered[3]))
 
@@ -157,16 +174,32 @@ def run_rewarm(root, work, state, original, compute):
     pair_path = work / f"progressive_attempt_{attempt}.json"
     if pair_path.is_file():
         pair = read(pair_path)
-        if pair["passed"] is not True:
-            return None
-        pair = _paired_result(root, work, state, plan, stage, pair, attempt=attempt)
+        if pair["passed"]:
+            pair = _paired_result(root, work, state, plan, stage, pair, attempt=attempt)
     else:
         frozen = work / DIRECTORY / "pair_plan.json"
         if not frozen.is_file() and compute.remaining_seconds <= stage_budget_seconds(stage):
             return None
         _frozen(frozen, plan, create=True)
         pair = run_attempt(root, work, plan, state, stage, compute, attempt)
-    return _success(work / WITNESS, refresh, measured, plan, pair, create=True) if pair["passed"] else None
+    if pair["passed"]:
+        return _success(work / WITNESS, refresh, measured, plan, pair, create=True)
+    if attempt != COMPACT:
+        return None
+    recovered = run_rescue(root, work, state, plan, stage, pair, compute, attempt=COMPACT)
+    if recovered is None:
+        return None
+    return _compact_acceptance(work, refresh, measured, plan, recovered, create=True)
+
+
+def _compact_acceptance(work, refresh, measured, plan, recovered, *, create=False):
+    tail_plan, pair = recovered
+    paths = [work / COMPACT_DIRECTORY / name for name in ("plan.json", "result.json")]
+    if (any(path.stat().st_ctime_ns / 1e9 >= plan["deadline"] for path in paths)
+            or any(not 0 < row["t"] < plan["deadline"] for role in ("candidate", "control") for row in pair[role]["window"])):
+        raise ValueError("The compact recovery lacks timely acceptance evidence")
+    return _success(work / WITNESS, refresh, measured, {**plan, "compact_tail_sha256": recipe_digest(tail_plan)},
+                    {**pair, "recovery_end": tail_plan["end"]}, create=create)
 
 
 def replay_rewarm(root, work, state, original):
@@ -178,5 +211,9 @@ def replay_rewarm(root, work, state, original):
     pair_path = work / f"progressive_attempt_{attempt}.json"
     if any(not item.is_file() or item.stat().st_ctime_ns / 1e9 >= original["deadline"] for item in (path, pair_path)):
         raise ValueError("The rewarm pair lacks timely acceptance evidence")
-    pair = _paired_result(root, work, state, plan, stage, read(pair_path), attempt=attempt)
+    pair = read(pair_path)
+    if attempt == COMPACT and pair["passed"] is False:
+        recovered = replay_rescue(root, work, state, plan, stage, pair, attempt=COMPACT)
+        return _compact_acceptance(work, refresh, measured, plan, recovered)
+    pair = _paired_result(root, work, state, plan, stage, pair, attempt=attempt)
     return _success(path, refresh, measured, plan, pair)

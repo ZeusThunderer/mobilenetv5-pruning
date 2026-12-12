@@ -1308,6 +1308,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
         proof["rewarm_sha256"] = actual_plan["rewarm_sha256"]
     if "compact_sha256" in actual_plan:
         proof["compact_sha256"] = actual_plan["compact_sha256"]
+    if "compact_tail_sha256" in actual_plan:
+        proof["compact_tail_sha256"] = actual_plan["compact_tail_sha256"]
     if ce_extension is not None:
         proof["paired_ce_sha256"] = recipe_digest(ce_plan)
     reason = "progressive_fixed_mask_tail" if rescue is not None or ce_extension is not None else "progressive_paired_holdout"
@@ -1347,6 +1349,8 @@ def verify_incumbent_rejection(root, work, plan, state, stage, result):
 
 
 def reanchor_acceptance_reason(plan):
+    if "compact_tail_sha256" in plan:
+        return "progressive_compact_recovery_pair"
     if "compact_sha256" in plan:
         return "progressive_compact_pair"
     if "rewarm_sha256" in plan:
@@ -1370,6 +1374,7 @@ def verify_reanchored_pending(work, stage_work, state, pending, original, proof,
             or proof.get("allocation_tail_sha256") != plan.get("allocation_tail_sha256")
             or proof.get("rewarm_sha256") != plan.get("rewarm_sha256")
             or proof.get("compact_sha256") != plan.get("compact_sha256")
+            or proof.get("compact_tail_sha256") != plan.get("compact_tail_sha256")
             or any(key in proof for key in ("rescue_sha256", "paired_ce_sha256", "retained_wide_dose", "wide_dose_growth"))
             or proof["reanchor_sha256"] != result["reanchor_sha256"] or proof["decision_sha256"] != recipe_digest(result)
             or proof["registration_sha256"] != original["registration_sha256"] or asdict(stage) != proof["stage"]

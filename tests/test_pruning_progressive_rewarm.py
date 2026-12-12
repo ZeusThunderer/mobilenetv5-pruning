@@ -97,7 +97,8 @@ def test_refresh_receipt_requires_verified_qualifying_measurements(refresh):
         case.reanchor.can_reanchor(*case.inputs, case.deadline)
 
 
-def test_compact_pair_keeps_accepted_parent_and_reuses_the_verified_opening(refresh, monkeypatch):
+@pytest.mark.parametrize("rescued", [False, True])
+def test_compact_pair_keeps_accepted_parent_and_reuses_the_verified_opening(refresh, monkeypatch, rescued):
     case = refresh
     rewarm, progressive = case.rewarm, case.progressive
     _, work, state, original = case.inputs
@@ -123,15 +124,34 @@ def test_compact_pair_keeps_accepted_parent_and_reuses_the_verified_opening(refr
         assert plan["reused_primary_calibration_sha256"] == "unchanged-signed-opening"
         assert plan["control_source_holdout_sha256"] == progressive.recipe_digest(state["holdout"])
         assert plan["compact_sha256"] == progressive.recipe_digest(observed)
-        pair = {"passed": True, "net": 70960}
+        pair = {"passed": not rescued, "net": 0 if rescued else 70960}
         progressive.record(work / "progressive_attempt_compact.json", pair)
         return pair
 
     monkeypatch.setattr(rewarm, "_reserve_calibration", verified_opening)
     monkeypatch.setattr(rewarm, "run_attempt", run_pair)
     monkeypatch.setattr(rewarm, "_paired_result", lambda root, work, state, plan, stage, pair, *, attempt: pair)
+    if rescued:
+        tail_work = work / rewarm.COMPACT_DIRECTORY
+        tail_work.mkdir()
+        tail_plan = {"end": 1099250, "attempt": "compact"}
+        tail_pair = {"passed": True, "net": 70960,
+                     **{role: {"window": [{"t": time.time()}]} for role in ("candidate", "control")}}
+        progressive.record(tail_work / "plan.json", tail_plan)
+        progressive.record(tail_work / "result.json", tail_pair)
+
+        def replay_tail(root, workspace, prior, plan, stage, rejected, *, attempt):
+            assert attempt == "compact" and rejected == {"passed": False, "net": 0} and stage.cuts == 8
+            return tail_plan, tail_pair
+
+        monkeypatch.setattr(rewarm, "run_rescue", lambda *a, **k: replay_tail(*a[:-1], **k))
+        monkeypatch.setattr(rewarm, "replay_rescue", replay_tail)
     assert case.reanchor.can_reanchor(*case.inputs, case.deadline)
     result = case.reanchor.run_reanchor(*case.inputs, case.compute)
     assert result[2]["net"] == 70960
-    assert progressive.reanchor_acceptance_reason(result[0]) == "progressive_compact_pair"
+    reason = "progressive_compact_recovery_pair" if rescued else "progressive_compact_pair"
+    assert progressive.reanchor_acceptance_reason(result[0]) == reason
+    if rescued:
+        assert result[2]["recovery_end"] == tail_plan["end"]
+        assert result[0]["compact_tail_sha256"] == progressive.recipe_digest(tail_plan)
     assert case.reanchor.replay_reanchor(*case.inputs) == result

@@ -24,6 +24,7 @@ from pruning_progressive import (
     archival_control,
     arm_inputs,
     arm_name,
+    checkpoint_credit,
     checkpoint_interval,
     read,
     recipe_digest,
@@ -48,6 +49,7 @@ from sparsify.train.recovery import RECOVERY_INTERVAL
 
 DIRECTORY = "near_miss"
 PRIMARY_DIRECTORY = "near_miss_primary"
+COMPACT_DIRECTORY = "near_miss_compact"
 TOP1_BAND = .001
 
 
@@ -73,6 +75,10 @@ def minimum_recovery_free(root, original, stage, step):
 
 def supports_primary(plan):
     return plan.get("work") in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4]) and plan.get("candidate_first") is True
+
+
+def recovery_directory(attempt):
+    return {0: PRIMARY_DIRECTORY, "compact": COMPACT_DIRECTORY}.get(attempt, DIRECTORY)
 
 
 def candidate_source(work, state, plan, stage, result, attempt):
@@ -176,6 +182,8 @@ def recovery_plan(root, original, stage, result, source, step, net, attempt, reg
             "start": step, "end": step + STEPS, "sources": {"candidate": str(source), "control": str(control)}}
     if attempt == 0:
         plan.update(attempt=0, lr=stage.floor_lr, primary_sha256=recipe_digest(result))
+    elif attempt == "compact":
+        plan.update(attempt=attempt, lr=stage.floor_lr, compact_sha256=recipe_digest(result), minimum_net=stage.minimum_net)
     else:
         plan["reserve_sha256"] = recipe_digest(result)
     if supports_primary(original) and (registered is None or registered.get("skip_start_eval") is True):
@@ -356,17 +364,21 @@ def reference(root, work, state, original, stage, plan, compute):
 
 
 def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1):
-    work = work / (PRIMARY_DIRECTORY if attempt == 0 else DIRECTORY)
+    work = work / recovery_directory(attempt)
     if (work / "result.json").is_file():
         data = read(work / "result.json")
         if data["passed"]:
             return replay(root, work.parent, state, original, stage, result, attempt=attempt)
-        retire_failed_recovery(root, work.parent, state, original, stage, result, attempt)
+        if attempt != "compact":
+            retire_failed_recovery(root, work.parent, state, original, stage, result, attempt)
         return None
     if not (work / "plan.json").is_file():
         selected = candidate_source(work.parent, state, original, stage, result, attempt)
-        if (selected is None or not has_time(stage, compute.deadline - time.time())
-                or shutil.disk_usage(root).free < minimum_recovery_free(root, original, stage, selected[1])):
+        if selected is None or not has_time(stage, compute.deadline - time.time()):
+            return None
+        if attempt == "compact":
+            check_resources(root, minimum_free=MIN_FREE_FIXED)
+        elif shutil.disk_usage(root).free < minimum_recovery_free(root, original, stage, selected[1]):
             return None
     plan = freeze(root, work, state, original, stage, result, attempt=attempt)
     if plan is None:
@@ -374,6 +386,10 @@ def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1
     try:
         candidate = arm(root, work, plan, compute, "candidate")
         if candidate["passed"]:
+            prefix = Path(plan["sources"]["control"])
+            if attempt == "compact" and not prefix.is_dir():
+                credit = checkpoint_credit(prefix.parents[1], FIXED_CHECKPOINT_BYTES)
+                check_resources(root, minimum_free=MIN_FREE_FIXED + FIXED_CHECKPOINT_BYTES - credit)
             reference(root, work, state, original, stage, plan, compute)
             control = arm(root, work, plan, compute, "control")
             data = pair_result(plan, state, candidate, control)
@@ -386,13 +402,13 @@ def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1
             raise
         data = {"passed": False, "reason": str(error)}
     record(work / "result.json", data)
-    if not data["passed"]:
+    if not data["passed"] and attempt != "compact":
         retire_failed_recovery(root, work.parent, state, original, stage, result, attempt)
     return (plan, data) if data["passed"] else None
 
 
 def replay(root, work, state, original, stage, result, *, attempt=1):
-    work = work / (PRIMARY_DIRECTORY if attempt == 0 else DIRECTORY)
+    work = work / recovery_directory(attempt)
     if not (work / "plan.json").is_file():
         raise ValueError("Near-miss acceptance lacks a frozen recovery plan")
     plan = freeze(root, work, state, original, stage, result, attempt=attempt)

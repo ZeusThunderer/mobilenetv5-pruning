@@ -29,10 +29,10 @@ def checkpoint(run, step, record, *, tracker=None):
 
 
 def registered_reserve(root, progressive, index, *, top1=.8348, attempt=1, spaced_control=False, separate_reserve=False):
-    namespace = "progressive_v3" if attempt == 0 or separate_reserve else "progressive_v2"
+    namespace = "progressive_v3" if attempt in (0, "compact") or separate_reserve else "progressive_v2"
     work = root / "cycle_396" / namespace
     work.mkdir(parents=True)
-    primary = progressive.Stage(start=1066500, cuts=15, target=25344)
+    primary = progressive.Stage(start=1066500, cuts=8 if attempt == "compact" else 15, target=25344)
     source = checkpoint(root / "accepted", primary.start, progressive.record)
     state = {"cycle": 395, "step": primary.start, "checkpoint": str(source), "live_weights": 116650425}
     original = {"cycle": 396, "work": namespace, "source": str(source), "parent": str(source),
@@ -41,7 +41,7 @@ def registered_reserve(root, progressive, index, *, top1=.8348, attempt=1, space
                 "checkpoint_every": 1250, "stop_infeasible": True, "decision_holdout_only": True}
     if separate_reserve:
         original.update(incumbent_target=primary.target // 2, incumbent_lr=2 * primary.lr)
-    stage = primary if attempt == 0 else progressive.reserve_stage(primary, original, False)
+    stage = primary if attempt in (0, "compact") else progressive.reserve_stage(primary, original, False)
     step = stage.window[index]
     if spaced_control:
         row = {"step": primary.start, "kind": "holdout", "top1": .836, "loss": .63,
@@ -119,7 +119,7 @@ def test_near_miss_freezes_the_verified_reserve_at_its_actual_step(modules, tmp_
 
 
 @pytest.mark.parametrize("candidate_passed", [False, True])
-@pytest.mark.parametrize("attempt", [0, 1])
+@pytest.mark.parametrize("attempt", [0, 1, "compact"])
 def test_near_miss_uses_the_control_only_after_absolute_pass_and_replays_its_receipt(
     modules, tmp_path, monkeypatch, candidate_passed, attempt,
 ):
@@ -127,14 +127,17 @@ def test_near_miss_uses_the_control_only_after_absolute_pass_and_replays_its_rec
     work, state, original, stage, result = registered_reserve(tmp_path, progressive, 1, attempt=attempt)
     compute = SimpleNamespace(deadline=original["deadline"])
     monkeypatch.setattr(rescue.shutil, "disk_usage", lambda _: SimpleNamespace(free=24 * 2**30))
+    space = []
+    monkeypatch.setattr(rescue, "check_resources", lambda root, *, minimum_free: space.append(minimum_free))
     monkeypatch.setattr(rescue, "verify_dose", lambda *a, **k: (stage.nominal_net, stage.nominal_net))
     monkeypatch.setattr(tail, "physical_nonzeros", lambda *a: state["live_weights"] - stage.nominal_net)
     events = []
     results = {}
 
     def arm(root, work_dir, plan, budget, role):
-        assert plan["lr"] == (stage.floor_lr if attempt == 0 else stage.lr)
+        assert plan["lr"] == (stage.floor_lr if attempt in (0, "compact") else stage.lr)
         assert ("near_miss_primary" in rescue.tail_run(plan, role)) == (attempt == 0)
+        assert ("near_miss_compact" in rescue.tail_run(plan, role)) == (attempt == "compact")
         events.append(role)
         cp = checkpoint(root / rescue.tail_run(plan, role), plan["end"], progressive.record)
         progressive.record(cp.parents[1] / "config.json", {k: {} for k in ("seed", "data", "aug", "model", "optim")})
@@ -150,13 +153,22 @@ def test_near_miss_uses_the_control_only_after_absolute_pass_and_replays_its_rec
     if attempt == 0:
         assert not rescue.can_reopen(work, state, original["deadline"], attempt=0)
         progressive.record(work / "progressive_attempt_1.json", {"passed": False})
-    assert rescue.can_reopen(work, state, original["deadline"], attempt=attempt)
+    if attempt != "compact":
+        assert rescue.can_reopen(work, state, original["deadline"], attempt=attempt)
     accepted = rescue.run_rescue(tmp_path, work, state, original, stage, result, compute, attempt=attempt)
     assert bool(accepted) == candidate_passed
     assert events == (["candidate", "prefix", "control"] if candidate_passed else ["candidate"])
-    assert not rescue.can_reopen(work, state, original["deadline"], attempt=attempt)
+    if attempt != "compact":
+        assert not rescue.can_reopen(work, state, original["deadline"], attempt=attempt)
     assert rescue.run_rescue(tmp_path, work, state, original, stage, result, compute, attempt=attempt) == accepted
     assert events == (["candidate", "prefix", "control"] if candidate_passed else ["candidate"])
+    if attempt == "compact":
+        assert space == ([rescue.MIN_FREE_FIXED, rescue.MIN_FREE_FIXED + rescue.FIXED_CHECKPOINT_BYTES]
+                         if candidate_passed else [rescue.MIN_FREE_FIXED])
+        if candidate_passed:
+            plan, decision = accepted
+            assert plan["skip_start_eval"] and plan["stop_infeasible"] and decision["net"] == stage.nominal_net
+        return
     if not candidate_passed:
         return
 

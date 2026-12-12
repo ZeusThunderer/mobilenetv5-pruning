@@ -1035,6 +1035,19 @@ live selections each filled the same count with zero negative removals and
 used 2,262 and 2,280 stage 2 positions under the 2,280-position limit.
 The trainer recorded both 3,802-weight returns and continued training at
 3.75e-6. The recorded signed removals remain provisional until acceptance.
+All eight cuts and returns followed the registered schedule in 575.1 seconds.
+The ledger passed the signed-budget, recent-return and layer allocation
+checks. It recorded 101,376 gross removals and 30,416 returns, or 70,960 net
+positions before physical checkpoint verification. Stage 2 accounted for
+17.97% of the live cuts after the opening. The trainer reached the first
+weight-averaging boundary at step 1,098,500 with LR 3.1333e-6.
+That deterministic check returned 83.49% top-1 and CE 0.628914, one image
+below the floor. The trainer saved its early checkpoint. The controller
+now allows a single 750-update continuation of that verified fixed mask at
+1.9e-6. A passing candidate opens the corresponding truncated no-cut
+reference to step 1,098,500, followed by the same 750-update continuation.
+The final endpoint is step 1,099,250. The accepted cursor still requires
+three new absolute holdouts, their matched pairs and the physical dose.
 
 A Windows D: probe confirmed that a cross-run hard link changes the source
 mask's `ctime` on creation and removal. This would invalidate an earlier
