@@ -1,5 +1,27 @@
 # Experiment log
 
+## 2026-12-13 — C410 matched acceptance and control restart
+
+C410 was accepted at 00:18:36 Moscow time at step 1,116,750. The saved
+mask and the physical nonzero count both confirmed 66,528 net removals.
+Compression reached 2.571526× and final holdout top-1 reached 83.62%
+with CE 0.626929. The three top-1 differences against the same-parent
+control were −0.07, −0.21 and +0.07 percentage points. The CE gaps were
++0.002289, +0.000029 and −0.000239. All three pairs passed.
+
+After the final control holdout and the start of its checkpoint write,
+the service restarted gracefully to load `98f6f07` before the old local
+timeout could record a failed comparison. The writer finished the 3.86 GiB
+checkpoint in 44.0 seconds. The new controller reused step 1,116,750,
+verified the original control window and physical candidate dose, and
+accepted the pair without repeating training.
+
+C410 took 38 minutes and 3 seconds from the previous acceptance, yielding
+104,917 accepted removals per calendar hour. The trailing six acceptances
+averaged 22,051 per hour. The current rate needed for 20× by the cutoff is
+717,799 per hour. C411 started from the C410 checkpoint with four cuts of
+23,760 and the same learning-rate floor and quality limits.
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1
