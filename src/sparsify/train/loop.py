@@ -150,6 +150,7 @@ def configure_training(state):
     average_new_fraction = getattr(train_cfg, "recovery_average_new_fraction", None)
     activation_step = getattr(train_cfg, "fixed_recovery_average_start", None)
     moving_start = getattr(train_cfg, "moving_recovery_average_start", None)
+    head_only = getattr(train_cfg, "head_only", False)
     if moving_start is not None and (average_every is None or state.pruner is None or state.defroster is None):
         raise ValueError("A delayed moving average requires bounded mask updates and weight averaging")
     if activation_step is not None and (
@@ -161,10 +162,10 @@ def configure_training(state):
         raise ValueError("A custom recovery weight fraction requires an explicit fixed-mask averaging anchor")
     if average_every is not None and (
         type(average_every) is not int or average_every <= 0 or average_every != train_cfg.eval_every
-        or getattr(train_cfg, "head_only", False) or getattr(train_cfg, "head_only_after", None) is not None
+        or (head_only and activation_step is None) or getattr(train_cfg, "head_only_after", None) is not None
         or getattr(train_cfg, "fixed_tail_blocks", None) is not None
     ):
-        raise ValueError("Recovery weight averaging requires full-model training at the evaluation cadence")
+        raise ValueError("Recovery weight averaging requires an eligible training scope at the evaluation cadence")
     if average_every is not None and (state.pruner is not None or state.defroster is not None):
         prune, defrost = state.cfg.prune, state.cfg.defrost
         last_cut = getattr(prune, "until_offset", None)
@@ -194,13 +195,13 @@ def configure_training(state):
         raise ValueError("Averaged recovery LR must switch at the first bounded weight-averaging anchor")
     feature_tail = getattr(train_cfg, "averaged_fixed_tail_blocks", None)
     if feature_tail is not None:
-        if (activation_step is None or getattr(train_cfg, "fixed_tail_blocks", None) is not None
+        if (activation_step is None or head_only or getattr(train_cfg, "fixed_tail_blocks", None) is not None
                 or getattr(state, "training_forward", None) is not None):
             raise ValueError("Late feature recovery requires an exclusive fixed-mask averaging anchor")
         feature_tail_modules(state.model, feature_tail)
     backbone_blocks = getattr(train_cfg, "averaged_fixed_backbone_blocks", None)
     if backbone_blocks is not None:
-        if (getattr(train_cfg, "fixed_recovery_average_start", None) is None or feature_tail is not None
+        if (getattr(train_cfg, "fixed_recovery_average_start", None) is None or head_only or feature_tail is not None
                 or getattr(state, "training_forward", None) is not None):
             raise ValueError("Named backbone recovery requires an exclusive explicit fixed-mask averaging anchor")
         named_backbone_modules(state.model, backbone_blocks)
@@ -220,11 +221,15 @@ def configure_training(state):
         raise ValueError("Averaged recovery rank temperature requires a margin weight and a finite positive temperature")
     if type(rank_from_start) is not bool or rank_from_start and rank_temperature is None:
         raise ValueError("Rank training from the first update requires the bounded ranking penalty")
-    state.recovery_average = (
-        RecoveryWeightAverage(state.model.parameters(), average_every, activation_step=activation_step,
-                              new_fraction=.5 if average_new_fraction is None else average_new_fraction)
-        if average_every else None
-    )
+    state.recovery_average = None
+    if average_every is not None:
+        parameters = state.model.parameters()
+        if head_only:
+            parameters = (parameter for parameter in parameters if parameter.requires_grad)
+        state.recovery_average = RecoveryWeightAverage(
+            parameters, average_every, activation_step=activation_step,
+            new_fraction=.5 if average_new_fraction is None else average_new_fraction,
+        )
     state.precision = getattr(train_cfg, "precision", "bf16")
     state.grad_accum_steps = getattr(train_cfg, "grad_accum_steps", 1)
     state.fp16_max_retries = getattr(train_cfg, "fp16_max_retries", 8)

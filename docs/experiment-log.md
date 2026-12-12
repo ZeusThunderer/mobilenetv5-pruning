@@ -1,5 +1,24 @@
 # Experiment log
 
+## 2026-12-12 — Fixed-mask affine recovery from the C407 seed retrial
+
+C406 remains accepted at step 1,103,250 with 115,396,421 live weights,
+2.56411× compression, 83.51% holdout top-1 and 0.62532 CE. The next cycle's
+seed-1 compact candidate physically retained 35,480 additional removals.
+Its strict holdouts were 83.51%, 83.45% and 83.39%. The last two missed
+the 83.50% floor. Two fixed-mask, no-cut probes from C406 also missed the
+floor on at least two checks.
+
+The next trial keeps the cut mask and optimizer state from step 1,104,500.
+It updates the classifier, normalization scales and LayerScale for 750 steps
+at constant LR 3.8e-6 and uses the same seed. The trainer previously rejected
+weight averaging in every classifier-only phase. It now supports averaging
+the trainable parameters in a fixed scope with an explicit fixed-mask anchor
+and no gradient collection. The CPU regression verifies the exact parameter
+scope, the masked zero and restoration of the averaging state on resume.
+Three deterministic 10,000-image holdouts determine whether to spend GPU
+time on the matched no-cut prefix and identical affine recovery.
+
 ## 2026-12-09 — C386 continuation and frozen-gradient audit
 
 The original C385 and C386 receipts recorded two completed holdout rejections

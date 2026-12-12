@@ -177,7 +177,8 @@ def test_fixed_tail_keeps_full_adam_and_updates_only_late_layers(packed, tmp_pat
     assert not torch.equal(full.model.c1.weight, state.model.c1.weight)
 
 
-def test_affine_recovery_updates_norm_and_layer_scale_with_the_mask_fixed(packed, tmp_path):
+@pytest.mark.parametrize("average", [False, True])
+def test_affine_recovery_updates_norm_and_layer_scale_with_the_mask_fixed(packed, tmp_path, average):
     class AffineNet(TinyNet):
         def __init__(self):
             super().__init__()
@@ -188,8 +189,10 @@ def test_affine_recovery_updates_norm_and_layer_scale_with_the_mask_fixed(packed
             h = self.pw(self.dw(torch.relu(self.c1(x))))
             return self.classifier(self.norm(h.mean((2, 3))) * self.scale["gamma"])
 
+    averaging = ["collector.enabled=false", "train.eval_every=2", "train.recovery_weight_average_every=2",
+                 "train.fixed_recovery_average_start=0"] if average else []
     cfg = load(ROOT / "configs/base.yaml", [*OVERRIDES, f"data.root={packed}", "prune.enabled=false",
-                "defrost.enabled=false", "train.head_only=true", "train.recovery_affine=true"])
+                "defrost.enabled=false", "train.head_only=true", "train.recovery_affine=true", *averaging])
     state = build_state(cfg, model=AffineNet(), num_classes=2)
     index = next(i for i, item in enumerate(state.prunables) if item.name.startswith("classifier"))
     with torch.no_grad():
@@ -197,7 +200,8 @@ def test_affine_recovery_updates_norm_and_layer_scale_with_the_mask_fixed(packed
         state.halt.params[index][0, 0] = 0
     before = {name: p.detach().clone() for name, p in state.model.named_parameters()}
     loader, sampler = train_loader(packed, aug_cfg(cfg), 4, cfg.seed, workers=0)
-    train(state, loader, sampler, 3, [])
+    hooks = [Hook(2, lambda _: None, name="eval")] if average else []
+    train(state, loader, sampler, 3, hooks)
     expected = {"classifier.weight", "classifier.bias", "norm.weight", "scale.gamma"}
     changed = {name for name, p in state.model.named_parameters() if not torch.equal(before[name], p)}
     assert changed == expected
@@ -206,6 +210,13 @@ def test_affine_recovery_updates_norm_and_layer_scale_with_the_mask_fixed(packed
     assert {name for name, p in restored.model.named_parameters() if p.requires_grad} == expected
     assert restored.step == 3 and torch.equal(restored.halt.masks[index], state.halt.masks[index])
     assert restored.halt.params[index][0, 0] == 0
+    if average:
+        for current in (state, restored):
+            selected = {id(p) for p in current.recovery_average.parameters}
+            assert {name for name, p in current.model.named_parameters() if id(p) in selected} == expected
+        assert restored.recovery_average.anchors is not None
+        for left, right in zip(state.recovery_average.anchors, restored.recovery_average.anchors, strict=True):
+            assert torch.equal(left, right)
 
 
 @pytest.mark.parametrize("train_img_size", [None, 48])
