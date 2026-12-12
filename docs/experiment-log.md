@@ -20,11 +20,24 @@ holdouts.
 The next recovery uses one 1,750-update fixed-mask warm-up from C408,
 with two 64-image microbatches and a linear learning-rate decay from
 3.8e-6 to 1.9e-6. The prior C407 probe with this schedule reached 83.53%,
-83.56% and 83.64%, ahead of its batch-64 warm-ups. A new cut requires the
-registered probe screen of 83.55% at each strict check, 83.60% at the
-last, and CE at most 0.631 throughout. A passing probe opens one matched
-batch-64 comparison at the incumbent dose of 15 cuts of 6,336 weights.
+83.56% and 83.64%, ahead of its batch-64 warm-ups. The probe screen is
+83.55% at each strict check, 83.60% at the last, and CE at most 0.631
+throughout. Before C409's first strict check, we added the previously
+observed C407 rebound as a second way to open the same-dose comparison.
+The first check may fall short of the warm-up screen by up to two images
+if the next two pass and the final CE is at most the first CE. Either
+route opens one matched batch-64 comparison at 15 cuts of 6,336 weights.
 The original absolute, paired and physical acceptance checks apply.
+
+Trainer timestamps show that C409's two rejected moving arms took 25.5
+and 25.8 minutes from checkpoint loading through the first strict check.
+Their holdout forwards took 8.2 minutes combined and live selection took
+17.7 seconds. No matched control ran for either arm. C408's accepted
+3,250-update control spent 29.0 minutes through its final check,
+including 4.4 minutes evaluating holdout.
+Training sustained about 162–168 images per second in the recent arms.
+Avoiding a redundant full branch therefore has a larger effect on the
+schedule than speeding up individual tensor selections.
 
 ## 2026-12-12 — Tensor concentration in the C407 wider cut
 

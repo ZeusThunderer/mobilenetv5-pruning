@@ -68,6 +68,7 @@ WITNESS = f"{DIRECTORY}/acceptance.json"
 INCUMBENT = "batch128_incumbent"
 INCUMBENT_PAIR = f"progressive_attempt_{INCUMBENT}.json"
 INCUMBENT_ALLOWANCE = 2100
+INCUMBENT_REBOUND_SLACK = .0002
 
 
 def probe_plan(state, original):
@@ -140,17 +141,29 @@ def _measure_probe(root, state, original, probe):
     return {"plan_sha256": recipe_digest(probe), "checkpoint": str(tip), "window": window, "passed": passed}
 
 
+def _incumbent_probe_rebounds(probe, observed):
+    window = observed.get("window", [])
+    if observed["passed"] is not False or len(window) != 3:
+        return False
+    first, second, last = window
+    floor = probe["min_all_top1"]
+    return (round(floor - INCUMBENT_REBOUND_SLACK, 4) <= first["top1"] < floor <= second["top1"] <= 1
+            and probe["min_final_top1"] <= last["top1"] <= 1
+            and all(0 < row["loss"] <= probe["max_ce"] for row in window)
+            and last["loss"] <= first["loss"])
+
+
 def incumbent_probe_ready(work, stage, remaining):
     directory = work / INCUMBENT
-    observed, pair = directory / "probe.json", work / INCUMBENT_PAIR
+    frozen, observed, pair = directory / "plan.json", directory / "probe.json", work / INCUMBENT_PAIR
     if pair.is_file():
         return read(pair)["passed"] is True
     enough_for_pair = remaining > stage_budget_seconds(stage)
     if observed.is_file():
-        return (read(observed)["passed"] is True
+        result = read(observed)
+        return (frozen.is_file() and (result["passed"] is True or _incumbent_probe_rebounds(read(frozen), result))
                 and ((directory / "retry_plan.json").is_file() or enough_for_pair))
-    return ((directory / "plan.json").is_file()
-            or remaining > stage_budget_seconds(stage) + INCUMBENT_ALLOWANCE)
+    return frozen.is_file() or remaining > stage_budget_seconds(stage) + INCUMBENT_ALLOWANCE
 
 
 def run_incumbent_probe(root, work, state, original, stage, witness, compute=None):
@@ -163,7 +176,8 @@ def run_incumbent_probe(root, work, state, original, stage, witness, compute=Non
     probe = {**probe_plan(state, original), "name": name, "training_seed": original.get("training_seed", 0),
              "prior_recovery_sha256": witness}
     start, end = probe["start"], probe["end"]
-    if not result_path.is_file():
+    has_observation = result_path.is_file()
+    if not has_observation:
         if compute is None:
             return None
         directory.mkdir(exist_ok=True)
@@ -196,15 +210,18 @@ def run_incumbent_probe(root, work, state, original, stage, witness, compute=Non
     else:
         observed = read(result_path)
         _frozen(plan_path, probe)
-        if observed["passed"] and _measure_probe(root, state, original, probe) != observed:
-            raise ValueError("The incumbent batch-128 probe disagrees with its verified holdout or mask")
-    if not observed["passed"]:
+    rebound = _incumbent_probe_rebounds(probe, observed)
+    if observed["passed"] is not True and not rebound:
         return None
     if any(path.resolve() != path or path.stat().st_ctime_ns / 1e9 >= probe["deadline"] for path in (plan_path, result_path)):
         raise ValueError("The incumbent batch-128 probe lacks timely fixed-mask evidence")
+    if has_observation and _measure_probe(root, state, original, probe) != observed:
+        raise ValueError("The incumbent batch-128 probe disagrees with its verified holdout or mask")
     stage = replace(stage, start=end)
     retry = _retry_plan(original, {**probe, "retry_stage": asdict(stage)}, observed)
     retry.update(incumbent_batch128=True, rewarm_sha256=recipe_digest(observed), early_control_holdout_every=2 * RECOVERY_INTERVAL)
+    if rebound:
+        retry["incumbent_rebound"] = True
     initial = control_source_holdout(retry, stage)
     if initial is None or initial != observed["window"][-1]:
         raise ValueError("The incumbent cut lost the registered batch-128 opening measurement")
