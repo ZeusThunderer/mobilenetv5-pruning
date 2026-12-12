@@ -1195,6 +1195,19 @@ and requires the same absolute and paired gates.
 New successor cycles cap the checkpoint interval at their actual
 duration. Four- and eight-cut cycles can therefore retain their
 qualified geometry and terminal save on the next launch.
+The continuation verified the 70,964 physical removals at its source.
+Its three strict checks reached 83.58%, 83.52% and 83.66%, with CE
+0.625818, 0.624690 and 0.625067. The candidate qualified for the
+no-cut prefix and matching recovery tail. The accepted cursor still
+requires verification of the full pair.
+The controller saved the passing candidate at step 1,101,500 and
+started the no-cut prefix at 10:26:59 Moscow. Its worker restored the
+registered step 1,099,750 source and is scheduled to save at 1,100,750.
+
+The rejected C395 42,240-dose checkpoints at 1,062,000 and 1,062,250
+moved to Q: after SHA-256 verification. The copy preserves their
+shared collector and latest-checkpoint pointer. It released 8.83 GiB
+and left 22.11 GiB free on D: before the candidate's final save.
 
 Reopening the four-cut comparison took two physical scans of unchanged
 rejected candidates, at 28.0 and 26.0 seconds. A completed scan of a
