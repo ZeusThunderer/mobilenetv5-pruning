@@ -36,6 +36,7 @@ from pruning_progressive import (
     verify_dose,
     verify_early_control_holdouts,
 )
+from pruning_progressive_dose import verify_rejected_dose
 from pruning_progressive_tail import (
     NEAR_MISS_TAIL_VARIANT,
     STEPS,
@@ -183,7 +184,7 @@ def freeze(root, work, state, original, stage, result, *, attempt=1):
         return None
     source, step = selected
     verify_arm(root, original, stage, result["candidate"], moving=True)
-    mask_net, net = verify_dose(original, state, stage, source, endpoint=step)
+    mask_net, net = verify_rejected_dose(verify_dose, original, state, stage, source, endpoint=step)
     if min(mask_net, net) < stage.minimum_net:
         return None
     if step == stage.end and (result["mask_net"], result["net"]) != (mask_net, net):

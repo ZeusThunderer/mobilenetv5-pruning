@@ -52,6 +52,38 @@ def test_repeated_frozen_mask_comparison_rechecks_an_edited_file(progressive, tm
     assert reads == [parent, control, parent, control]
 
 
+def test_rejected_dose_cache_reopens_changed_checkpoint_inputs(progressive, tmp_path):
+    worker = importlib.import_module("pruning_progressive_dose")
+    parent = tmp_path / "accepted"
+    tip = tmp_path / "rejected" / "ckpt" / "step_01099750"
+    plan = {"parent": str(parent), "total": 295889472}
+    state = {"live_weights": 115502865}
+    stage = progressive.Stage(start=1098500, cuts=8, target=12672)
+    endpoint = stage.window[0]
+    paths = worker.dose_files(tip, parent)
+    for path in paths:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"before")
+    calls = []
+
+    def verify(*args, endpoint):
+        assert args == (plan, state, stage, tip) and endpoint == stage.window[0]
+        calls.append(endpoint)
+        return (70960, 70960) if len(calls) == 1 else (70960, 70958)
+
+    def verify_saved():
+        return worker.verify_rejected_dose(verify, plan, state, stage, tip, endpoint=endpoint)
+
+    assert verify_saved() == verify_saved() == (70960, 70960)
+    assert calls == [endpoint]
+    metrics = paths[-1]
+    previous = metrics.stat()
+    metrics.write_bytes(b"edited")
+    os.utime(metrics, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+    assert verify_saved() == (70960, 70958)
+    assert calls == [endpoint, endpoint]
+
+
 def test_absolute_rejections_use_only_two_moving_arms_across_restarts(progressive, tmp_path, monkeypatch):
     stage = progressive.Stage(start=1062500, cuts=15, target=25344)
     plan = {"candidate_first": True, "work": "progressive_v2"}

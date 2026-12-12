@@ -21,6 +21,7 @@ from pruning_progressive import (
     verify_dose,
 )
 from pruning_progressive_allocation import STAGE2_CAP
+from pruning_progressive_dose import verify_rejected_dose
 from pruning_progressive_reanchor import (
     _frozen,
     _paired_result,
@@ -130,7 +131,7 @@ def _warm_low_plan(root, work, state, warm, stage, result):
     if source is None:
         return None
     verify_arm(root, warm, stage, result["candidate"], moving=True)
-    if min(verify_dose(warm, state, stage, source[0], endpoint=source[1])) < stage.minimum_net:
+    if min(verify_rejected_dose(verify_dose, warm, state, stage, source[0], endpoint=source[1])) < stage.minimum_net:
         return None
     calibration = _reserve_calibration(work, warm, stage, label=f"calibration_{WARM_COMPACT}")
     if calibration is None:
@@ -169,7 +170,7 @@ def _probe_warm_low_control(root, work, state, plan, stage, result, compute):
         return
     candidate, step = source
     verify_arm(root, plan, stage, result["candidate"], moving=True)
-    mask_net, net = verify_dose(plan, state, stage, candidate, endpoint=step)
+    mask_net, net = verify_rejected_dose(verify_dose, plan, state, stage, candidate, endpoint=step)
     if min(mask_net, net) < stage.minimum_net:
         return
     directory = work / WARM_LOW_CONTROL

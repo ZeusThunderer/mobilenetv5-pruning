@@ -24,13 +24,55 @@ def background_environment():
     return {**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
 
 
+def dose_files(checkpoint, parent):
+    return (checkpoint / "model.pt", checkpoint / "halt.pt",
+            Path(parent) / "halt.pt", checkpoint.parents[1] / "metrics.jsonl")
+
+
+def file_identities(files):
+    return tuple((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                 for info in (path.stat() for path in files))
+
+
+def verify_rejected_dose(verify, plan, state, stage, checkpoint, *, endpoint):
+    """Reuse an earlier physical scan when reopening a rejected endpoint."""
+    from fast_pruning import record
+    from pruning_sustained import recipe_digest
+
+    files = dose_files(checkpoint, plan["parent"])
+    try:
+        identity = file_identities(files)
+    except FileNotFoundError:
+        return verify(plan, state, stage, checkpoint, endpoint=endpoint)
+    receipt = checkpoint.parents[1] / f"rejected_dose_{endpoint:08d}.json"
+    key = recipe_digest({"plan": plan, "live_weights": state["live_weights"], "stage": asdict(stage),
+                         "checkpoint": str(checkpoint), "endpoint": endpoint, "files": identity})
+    try:
+        saved = json.loads(receipt.read_bytes()) if receipt.resolve() == receipt else None
+    except (OSError, ValueError):
+        saved = None
+    if isinstance(saved, dict) and saved.get("inputs_sha256") == key:
+        counts = saved.get("counts")
+        if (isinstance(counts, list) and len(counts) == 2 and all(type(value) is int and value >= 0 for value in counts)
+                and file_identities(files) == identity):
+            return tuple(counts)
+    counts = verify(plan, state, stage, checkpoint, endpoint=endpoint)
+    if file_identities(files) != identity:
+        raise ValueError("The rejected checkpoint changed during physical dose verification")
+    if all(value >= 0 for value in counts) and receipt.resolve() == receipt:
+        try:
+            record(receipt, {"inputs_sha256": key, "counts": counts})
+        except OSError:
+            pass
+    return counts
+
+
 class CandidateDoseVerification:
     def __init__(self, plan, state, stage, checkpoint, *, prefetch_cache=None):
         self.deadline = plan["deadline"]
         self.start = stage.start
         self.checkpoint = checkpoint
-        self.files = (checkpoint / "model.pt", checkpoint / "halt.pt",
-                      Path(plan["parent"]) / "halt.pt", checkpoint.parents[1] / "metrics.jsonl")
+        self.files = dose_files(checkpoint, plan["parent"])
         self.request = json.dumps({"plan": plan, "live_weights": state["live_weights"], "stage": asdict(stage),
                                    "checkpoint": str(checkpoint)})
         self.attempted = False
@@ -46,8 +88,7 @@ class CandidateDoseVerification:
         self.stop()
 
     def signature(self):
-        return tuple((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-                     for info in (path.stat() for path in self.files))
+        return file_identities(self.files)
 
     def observe(self, metric):
         step = metric["step"]

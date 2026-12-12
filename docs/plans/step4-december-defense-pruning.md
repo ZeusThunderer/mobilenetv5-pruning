@@ -1173,6 +1173,27 @@ A fixed-mask arm may save once at its final strict check even when that
 step falls between two early 500-update checks. Periodic saves before
 the end retain their evaluation alignment.
 
+The four-cut calibration collected 8,000 training images and selected
+all 25,344 opening positions with positive wdw. On the disjoint
+1,024-image training screen, ordinary allocation changed CE by
+−0.005376 and calibrated allocation by −0.001403, so the calibrator
+selected ordinary allocation. The worker applied it at step 1,099,750
+with signed spend 0.0059852 and zero negative cuts.
+
+Reopening the four-cut comparison took two physical scans of unchanged
+rejected candidates, at 28.0 and 26.0 seconds. A completed scan of a
+rejected endpoint now records its counts under the affected run. Reuse
+requires the same frozen comparison, source live count and identities
+of the model, both masks and cut ledger. The controller checks identities
+again after reading a receipt or completing a scan. Publication checks
+the new candidate's physical nonzero count and paired holdouts.
+On the rejected 70,960-weight C405 run, the physical verification returned
+the mask and nonzero reductions in 37.31 seconds. A separate process
+reopened the same checkpoint and returned both counts in 0.021 seconds
+from the matching receipt. The regression changes the cut ledger in
+place with the original size and modification time and requires a
+fresh verification.
+
 The controller can reuse an exact mask comparison within one process.
 The key includes the device, inode, size, modification time and change
 time of both files. A read whose files change during comparison fails.
