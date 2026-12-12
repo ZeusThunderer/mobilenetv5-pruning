@@ -100,8 +100,12 @@ def test_incomplete_windows_sample_is_retried_without_advancing_the_watchdog(tmp
     assert seen == [2000, 2050]
 
 
-@pytest.mark.parametrize("use_native_cache, use_resident", [(False, False), (True, False), (True, True)])
-def test_control_metric_reaches_the_registered_worker_callback(tmp_path, monkeypatch, use_native_cache, use_resident):
+@pytest.mark.parametrize("use_native_cache, use_resident, watch_end, paced", [
+    (False, False, False, False), (True, False, False, False), (True, True, False, False),
+    (True, True, True, False), (True, True, True, True),
+])
+def test_control_metric_reaches_the_registered_worker_callback(tmp_path, monkeypatch, use_native_cache, use_resident,
+                                                               watch_end, paced):
     scripts = Path(__file__).resolve().parents[1] / "scripts"
     monkeypatch.syspath_prepend(str(scripts))
     campaign = importlib.import_module("pruning_campaign")
@@ -126,19 +130,27 @@ def test_control_metric_reaches_the_registered_worker_callback(tmp_path, monkeyp
     )
     steps = []
 
-    def wait(process, _seconds, check):
+    def wait(process, _seconds, check, *, interval=None):
+        assert (interval is not None) == (watch_end and not paced)
+        if interval is not None:
+            assert interval() == 60.
         code = process.wait(timeout=5)
         assert not check()
+        if interval is not None:
+            assert interval() == 15.
         return code
 
     monkeypatch.setattr(campaign, "wait_training", wait)
     context = progress.ACTIVE_ARM.set(progress.ActiveArm(tmp_path / "status.json", "parent", "control",
                                                         lambda row: steps.append(row["step"]), native_branch_cache=cache,
-                                                        resident_branch=resident))
+                                                        resident_branch=resident, watch_terminal_from=4000 if watch_end else None))
+    pace = campaign.PACE_INTERRUPT.set(lambda: False) if paced else None
     try:
         campaign.run_script("scripts/train.py", "run=test_control", timeout=180.)
     finally:
         progress.ACTIVE_ARM.reset(context)
+        if pace is not None:
+            campaign.PACE_INTERRUPT.reset(pace)
     assert steps == [4000]
 
 

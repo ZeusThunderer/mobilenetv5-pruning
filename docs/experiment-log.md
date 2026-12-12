@@ -229,7 +229,22 @@ parent using its precomputed calibration. Its first cut removed all
 11,880 positive-score weights. The reserve restored that same parent in
 59.95 seconds on the ordinary path, versus 5.77 seconds after overlapping
 the primary restore with calibration. The two restores were measured at
-different times in the same cycle.
+different times in the same cycle. The reserve made all four cuts and
+returns for 33,264 provisional net removals. Its first three strict
+top-1 results were 83.58%, 83.45% and 83.54%. The controller continued
+to the final two registered checks because the last window could still
+qualify.
+
+The next same-parent reserve can use current checkpoint identities as a
+hint to the mapped reader even after the controller reloads. That reader
+checks full residency by component and uses ordinary reads for files
+without resident pages. For a registered joint reserve, the controller
+checks the primary's progress every 15 seconds near its terminal window.
+Only a fresh terminal quality rejection can start the reserve warmer
+while the rejected checkpoint saves. The handoff does not wait for the
+warmer. A replay of C414 identified the terminal rejection at step
+1,122,250 and validated its accepted parent identities. The elapsed
+handoff on a fresh rejection still needs a live measurement.
 
 A requested RMSNorm evaluation audit now runs after the exact terminal
 checkpoint of a fixed-mask BF16 CUDA control has been saved. It replays

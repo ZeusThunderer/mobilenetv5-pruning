@@ -65,6 +65,16 @@ def windows_branch_identity(source: Path) -> dict[str, list[int]]:
     return {}
 
 
+def resident_branch_hint(source: Path) -> dict | None:
+    """Offer current file identities. The next reader checks residency itself."""
+    try:
+        source = source.resolve(strict=True)
+    except (OSError, ValueError):
+        return None
+    origin = windows_branch_identity(source)
+    return {"source": str(source), "files": origin} if origin else None
+
+
 def resident_branch_files(source: Path, receipt: dict) -> frozenset[str]:
     """Use mapped reads only for unchanged components with resident file pages."""
     try:

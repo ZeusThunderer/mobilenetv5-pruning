@@ -81,13 +81,15 @@ class BranchPages:
 def hold_branch_pages(source, cache, deadline):
     from sparsify.train.branch_cache import (
         cached_branch_files,
+        resident_branch_hint,
         windows_branch_identity,
     )
 
     source = source.resolve(strict=True)
-    origin = windows_branch_identity(source)
-    if not origin or cached_branch_files(source, cache, populate=False):
+    receipt = resident_branch_hint(source)
+    if receipt is None or cached_branch_files(source, cache, populate=False):
         return 0
+    origin = receipt["files"]
     started = time.monotonic()
     read_until = started + 45.
     with ExitStack() as stack:
@@ -108,7 +110,7 @@ def hold_branch_pages(source, cache, deadline):
         if windows_branch_identity(source) != origin:
             return 0
         print(f"Warmed parent mask and optimizer at {source.name} in {time.monotonic() - started:.1f}s", file=sys.stderr, flush=True)
-        print(json.dumps({"source": str(source), "files": origin}), flush=True)
+        print(json.dumps(receipt), flush=True)
         select([sys.stdin], [], [], max(0., deadline - time.time()))
     return 0
 

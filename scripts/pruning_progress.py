@@ -22,6 +22,7 @@ class ActiveArm:
     on_metric: Callable[[dict], None] | None = None
     native_branch_cache: Path | None = None
     resident_branch: dict | None = None
+    watch_terminal_from: int | None = None
 
 
 class WorkerStalled(RuntimeError):

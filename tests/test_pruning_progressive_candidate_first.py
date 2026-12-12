@@ -2078,6 +2078,69 @@ def test_compact_pair_holds_shared_parent_only_for_the_feasible_control(progress
     assert events == expected
 
 
+@pytest.mark.parametrize("same_accepted_parent", [True, False])
+def test_joint_reserve_reuses_pages_after_primary_rejection_and_reload(progressive, tmp_path, monkeypatch, same_accepted_parent):
+    stage = progressive.Stage(start=1116750, cuts=4, target=23760)
+    source = str(tmp_path / "accepted")
+    plan = {"work": "progressive_v3", "cycle": 411, "four_cut_tail": True, "candidate_first": True,
+            "continuous_compact_recovery": True, "joint_reserve_calibration": True, "parent": source, "source": source,
+            "max_loss": .69, "min_top1": .835, "deadline": time.time() + 3600}
+    state = {"checkpoint": source}
+    receipt = {"source": source, "files": {}}
+    warmed = []
+    run = tmp_path / "fast_c411_progressive_v3_candidate_0"
+    run.mkdir()
+    metrics = run / "metrics.jsonl"
+
+    class Pages:
+        def __init__(self, path, cache, deadline):
+            self.closed = False
+            assert (path, deadline) == (Path(source), plan["deadline"])
+
+        def start(self):
+            warmed.append(self)
+
+        def close(self):
+            self.closed = True
+
+        def ready(self):
+            return receipt
+
+    def calibration(*_, on_metric=None):
+        if on_metric is not None:
+            on_metric({"kind": "calibration_restored", "step": stage.start})
+        return {"pack": "signed.pt"}
+
+    def measure(root, work, plan, stage, compute, label, *, cut, on_metric=None, **options):
+        if label == "candidate_1":
+            assert len(warmed) == 2 and all(holder.closed for holder in warmed)
+            assert options == ({"resident_branch": receipt} if same_accepted_parent else {})
+            assert on_metric is None
+            return {"passed": False}
+        assert options == {"resident_branch": receipt, "watch_terminal_from": stage.end - 200}
+        on_metric({"kind": "prune", "step": stage.start, "t": time.time()})
+        assert len(warmed) == 1 and warmed[0].closed
+        for status, when in (("trend_stop", time.time() - 10.), ("continue", time.time())):
+            metrics.write_text(json.dumps({"kind": "recovery_decision", "step": stage.end, "t": when, "status": status}) + "\n")
+            on_metric({"kind": "tracker", "step": stage.end, "t": time.time()})
+            assert len(warmed) == 1
+        metrics.write_text(json.dumps({"kind": "recovery_decision", "step": stage.end, "t": time.time(),
+                                       "status": "trend_stop"}) + '\n{"partial":')
+        on_metric({"kind": "tracker", "step": stage.end, "t": time.time()})
+        assert len(warmed) == 2 and not warmed[1].closed
+        return {"passed": False, "endpoint": stage.end}
+
+    monkeypatch.setattr(progressive, "BranchPages", Pages)
+    monkeypatch.setattr(progressive, "resident_branch_hint", lambda path: receipt if path == Path(source) else None)
+    monkeypatch.setattr(progressive, "calibration", calibration)
+    monkeypatch.setattr(progressive, "measure_arm", measure)
+    monkeypatch.setattr(progressive, "verify_decision", lambda *a, **kw: {"passed": False})
+    assert progressive.run_attempt(tmp_path, tmp_path, plan, state, stage, None, 0) == {"passed": False}
+    reserve_parent = state if same_accepted_parent else {"checkpoint": "another accepted checkpoint"}
+    reserve = progressive.reserve_stage(stage, plan, False)
+    assert progressive.run_attempt(tmp_path, tmp_path, plan, reserve_parent, reserve, None, 1) == {"passed": False}
+
+
 def test_parent_page_holder_starts_once(progressive, tmp_path, monkeypatch):
     worker = importlib.import_module("pruning_progressive_dose")
     launches = []

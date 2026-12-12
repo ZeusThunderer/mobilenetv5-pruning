@@ -46,6 +46,7 @@ from sparsify.oscache import drop_page_cache
 from sparsify.train.branch_cache import (
     promote_prefetched_branch_files,
     reclaim_superseded_branch_files,
+    resident_branch_hint,
 )
 from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
 from sparsify.train.recovery import (
@@ -1059,11 +1060,12 @@ def native_branch_cache(root):
     return (Path("runs/.progressive-branch-cache") / identity).resolve()
 
 
-def activity(work, plan, label, action, *args, on_metric=None, resident_branch=None, **kwargs):
+def activity(work, plan, label, action, *args, on_metric=None, resident_branch=None, watch_terminal_from=None, **kwargs):
     activity_work = work.parent if "rejected_lower_rate_sha256" in plan else work
     cache = native_branch_cache(activity_work.resolve().parents[1]) if plan.get("candidate_first") is True else None
     token = ACTIVE_ARM.set(ActiveArm(activity_work / "progressive_activity.json", plan["parent"], label,
-                                    on_metric=on_metric, native_branch_cache=cache, resident_branch=resident_branch))
+                                    on_metric=on_metric, native_branch_cache=cache, resident_branch=resident_branch,
+                                    watch_terminal_from=watch_terminal_from))
     try:
         return action(*args, **kwargs)
     finally:
@@ -1297,7 +1299,8 @@ def run_compact_control(run, work, compute, label, endpoint, allowance, launch):
                 return launch(require_saved_endpoint)
 
 
-def measure_arm(root, work, plan, stage, compute, label, *, cut=None, on_metric=None, control_end=None, resident_branch=None):
+def measure_arm(root, work, plan, stage, compute, label, *, cut=None, on_metric=None, control_end=None, resident_branch=None,
+                watch_terminal_from=None):
     moving = cut is not None
     name = arm_name(root, plan, label, moving=moving)
     limit = recovery_ceiling(stage, plan)
@@ -1314,6 +1317,7 @@ def measure_arm(root, work, plan, stage, compute, label, *, cut=None, on_metric=
         return activity(work, plan, label, train, name, root, Path(plan["source"]), None, stage.start, limit - stage.start,
                        moving_budget=SIGNED_BUDGET if cut else None, lr=stage.lr,
                        training_options={**options, "timeout": remaining}, on_metric=on_metric, resident_branch=resident_branch,
+                       watch_terminal_from=watch_terminal_from,
                        before_launch=lambda: check_resources(root, minimum_free=minimum_arm_free(
                            root, plan, stage, name, moving=moving)))
 
@@ -1611,30 +1615,48 @@ def feasible_control_endpoint(run, plan, stage, step):
     return None
 
 
+def compact_recovery_rejected(run, plan, stage, step, since):
+    if step not in range(stage.end, recovery_ceiling(stage, plan) + 1, RECOVERY_INTERVAL):
+        return False
+    try:
+        rows = complete_metric_lines((run / "metrics.jsonl").read_bytes())
+        return any(isinstance(row, dict) and row.get("kind") == RECOVERY_DECISION and row.get("step") == step
+                   and row.get("t", 0.) >= since and row.get("status") in ("trend_stop", "ceiling") for _, row in rows)
+    except (OSError, TypeError, ValueError):
+        return False
+
+
 def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_first=False):
     label = f"candidate_{attempt}"
     pages = initial_pages = None
     warming_endpoint = None
     candidate_started = None
+    reserve_warming = False
+    compact_pair = (plan.get("four_cut_tail") is True and plan.get("candidate_first") is True
+                    and plan["source"] == plan["parent"])
+    joint_reserve = (compact_pair and plan.get("joint_reserve_calibration") is True
+                     and plan["source"] == state.get("checkpoint"))
 
     def after_calibration_restore(metric):
         if metric["kind"] == "calibration_restored" and metric["step"] == stage.start:
             initial_pages.start()
 
     def candidate_metric(metric):
-        nonlocal pages, warming_endpoint
+        nonlocal pages, warming_endpoint, reserve_warming
         if metric.get("t", 0.) < candidate_started:
             return  # The observer also sees the old log before a resumable worker starts.
-        if metric["kind"] == "init" or metric["step"] > stage.start:
+        if metric["kind"] in ("init", "prune", "holdout") or metric["step"] > stage.start:
             initial_pages.close()
         if pages is not None and metric["step"] > warming_endpoint:
             pages.close()
             pages = warming_endpoint = None
+        run = root / arm_name(root, plan, label, moving=True)
         if metric["kind"] != "train":
-            return
+            if not joint_reserve or not compact_recovery_rejected(run, plan, stage, metric["step"], candidate_started):
+                return
+            reserve_warming = True
         if pages is None:
-            run = root / arm_name(root, plan, label, moving=True)
-            warming_endpoint = feasible_control_endpoint(run, plan, stage, metric["step"])
+            warming_endpoint = metric["step"] if reserve_warming else feasible_control_endpoint(run, plan, stage, metric["step"])
             if warming_endpoint is None:
                 return
             pages = BranchPages(source, cache, plan["deadline"])
@@ -1649,11 +1671,14 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
         except (QualityStop, TrialTimeLimit) as error:
             return {"reason": str(error), "passed": False}
         if initial_pages is None:
+            if joint_reserve and attempt == 1 and (hint := resident_branch_hint(Path(plan["source"]))) is not None:
+                return measure_arm(root, work, plan, stage, compute, label, cut=cut, resident_branch=hint)
             return measure_arm(root, work, plan, stage, compute, label, cut=cut)
         try:
             candidate_started = time.time()
+            options = {"watch_terminal_from": stage.end - 200} if joint_reserve else {}
             return measure_arm(root, work, plan, stage, compute, label, cut=cut,
-                               on_metric=candidate_metric, resident_branch=initial_pages.ready())
+                               on_metric=candidate_metric, resident_branch=initial_pages.ready(), **options)
         finally:
             initial_pages.close()
 
@@ -1682,8 +1707,7 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
 
     with ExitStack() as stack:
         verification = None
-        if (attempt == 0 and plan.get("four_cut_tail") is True and plan.get("candidate_first") is True
-                and plan["source"] == plan["parent"]):
+        if attempt == 0 and compact_pair:
             source, cache = Path(plan["source"]), native_branch_cache(root)
             initial_pages = BranchPages(source, cache, plan["deadline"])
             stack.callback(initial_pages.close)
@@ -1697,7 +1721,7 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
         else:
             moved = cut_arm()
             if plan.get("candidate_first") and not moved["passed"]:
-                if pages is not None:
+                if pages is not None and not reserve_warming:
                     pages.close()
                 control = SKIPPED_CONTROL.copy()
             else:

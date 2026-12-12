@@ -116,14 +116,15 @@ def stop_worker(process, grace, *, training):
         process.wait()
 
 
-def wait_training(process, seconds, check_alarm):
+def wait_training(process, seconds, check_alarm, *, interval=None):
     until = time.monotonic() + seconds
     while True:
         remaining = max(0., until - time.monotonic())
+        wait = interval() if interval is not None else 60.
         try:
-            return process.wait(timeout=min(60., remaining))
+            return process.wait(timeout=min(wait, remaining))
         except subprocess.TimeoutExpired:
-            if remaining <= 60:
+            if remaining <= wait:
                 raise
             if check_alarm():
                 stop_worker(process, min(90., max(0., until - time.monotonic())), training=True)
@@ -169,7 +170,15 @@ def run_script(path: str, *args: object, timeout: float | None = None) -> None:
                                 progress.check()
                             return bool(check_alarm and check_alarm())
 
-                        code = wait_training(process, max(0, timeout - grace), check)
+                        observation = getattr(activity, "watch_terminal_from", None)
+                        if progress is None or observation is None or not training or check_alarm is not None:
+                            code = wait_training(process, max(0, timeout - grace), check)
+                        else:
+                            def interval():
+                                metric = progress.result.get("last_metric") or {}
+                                return 15. if metric.get("step", -1) >= observation else 60.
+
+                            code = wait_training(process, max(0, timeout - grace), check, interval=interval)
                     else:
                         code = process.wait(timeout=max(0, timeout - grace) if timeout is not None else None)
                 except subprocess.TimeoutExpired as exc:
