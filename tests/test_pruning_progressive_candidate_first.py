@@ -486,7 +486,8 @@ def test_continuous_compact_matches_oneshot_control_at_saved_endpoint(
                 progressive.verify_pending(cycle, state, pending, cutoff=plan["deadline"])
 
 
-def test_compact_half_dose_acceptance_registers_one_witnessed_midpoint(progressive, tmp_path):
+@pytest.mark.parametrize("extension", [None, 0, 250, 500])
+def test_compact_half_dose_acceptance_registers_one_witnessed_midpoint(progressive, tmp_path, extension):
     deadline = time.time() + 10000
     stage = progressive.Stage(start=1101500, cuts=4, target=25344, lr=1.9e-6, floor_lr=1.9e-6)
     parent, winner = str(tmp_path / "parent"), str(tmp_path / "winner")
@@ -495,24 +496,40 @@ def test_compact_half_dose_acceptance_registers_one_witnessed_midpoint(progressi
     original = {"work": "progressive_v3", "cycle": 406, "parent": parent, "source": parent,
                 "registration_sha256": registration, "candidate_first": True, "deadline": deadline,
                 "stage": asdict(stage), "min_top1": .835, "max_loss": .69, "live_stage2_cut_fraction": .18}
+    if extension is not None:
+        original["continuous_compact_recovery"] = True
     reserve = progressive.reserve_stage(stage, original, False)
+    primary_end = progressive.recovery_ceiling(stage, original)
+    reserve_end = reserve.end + (extension or 0)
+    primary_window = progressive.holdout_window(primary_end)
+    reserve_window = progressive.holdout_window(reserve_end)
     digest = progressive.recipe_digest(original)
     window = [{"step": step, "t": time.time() - 300, "evaluator": "deterministic_eager", "top1": top1, "loss": loss}
-              for step, top1, loss in zip(stage.window, (.8351, .8357, .8335), (.6267, .6275, .6269), strict=True)]
+              for step, top1, loss in zip(primary_window, (.8351, .8357, .8335), (.6267, .6275, .6269), strict=True)]
     opening = {"passed": False, "control": progressive.SKIPPED_CONTROL, "stage": asdict(stage), "plan_sha256": digest,
                "net": stage.nominal_net, "mask_net": stage.nominal_net,
                "candidate": {"passed": False, "window": window, "checkpoint": str(tmp_path / "rejected")}}
     decision = {"passed": True, "plan_sha256": digest, "stage": asdict(reserve), "net": reserve.nominal_net,
                 "candidate": {"checkpoint": winner, "passed": True},
-                "paired": [{"step": step, "ce_gap": .001, "passed": True} for step in reserve.window]}
+                "paired": [{"step": step, "ce_gap": .001, "passed": True} for step in reserve_window]}
+    if extension is not None:
+        opening["endpoint"] = opening["candidate"]["endpoint"] = primary_end
+        decision["endpoint"] = decision["candidate"]["endpoint"] = reserve_end
+        decision["candidate"]["window"] = [{"step": step, "t": time.time() - 200, "evaluator": "deterministic_eager",
+                                           "top1": .836, "loss": .626} for step in reserve_window]
+        decision["control"] = {"endpoint": reserve_end}
+        assert progressive.compact_bracket_digest(original, {**opening, "endpoint": stage.end}, decision) is None
+        assert progressive.compact_bracket_digest(original, opening, {**decision, "control": {"endpoint": reserve_end - 250}}) is None
     witness = progressive.compact_bracket_digest(original, opening, decision)
     assert witness
     proof = {"stage": asdict(reserve), "work": "progressive_v3", "attempt": 1, "quality_streak": 0,
              "registration_sha256": registration, "decision_sha256": progressive.recipe_digest(decision),
              "live_stage2_cut_fraction": .18, "compact_bracket_sha256": witness}
-    state = {"cycle": 406, "checkpoint": winner, "previous_checkpoint": parent, "step": reserve.end,
+    state = {"cycle": 406, "checkpoint": winner, "previous_checkpoint": parent, "step": reserve_end,
              "accepted_at": time.time() - 10, "reason": "progressive_paired_holdout", "net_removed": reserve.nominal_net,
              "deadline_policy": {"progressive": proof}}
+    if extension is not None:
+        state["holdout"] = decision["candidate"]["window"][-1]
     earlier = tmp_path / "cycle_406"
     work = earlier / "progressive_v3"
     work.mkdir(parents=True)
@@ -529,8 +546,8 @@ def test_compact_half_dose_acceptance_registers_one_witnessed_midpoint(progressi
                 "progressive_pruning": request}
     compute = SimpleNamespace(deadline=deadline, remaining_seconds=10000, checkpoint=lambda: 10000)
     plan, grown = progressive.registered_plan(tmp_path, following, state, settings, compute)
-    assert grown == replace(reserve, start=reserve.end, target=19008)
-    assert progressive.reserve_stage(grown, plan, False) == replace(reserve, start=reserve.end)
+    assert grown == replace(reserve, start=reserve_end, target=19008)
+    assert progressive.reserve_stage(grown, plan, False) == replace(reserve, start=reserve_end)
     assert plan["previous_comparison_sha256"] == progressive.recipe_digest(state) and plan["joint_reserve_calibration"] is True
     assert progressive.registered_plan(tmp_path, following, state, settings, compute) == (plan, grown)
     assert progressive.compact_bracket_digest({**original, "incumbent_target": reserve.target}, opening, decision) is None
@@ -877,8 +894,9 @@ def test_control_reuses_only_the_frozen_accepted_source_holdout(progressive, tmp
         progressive.arm_inputs(plan, stage, "control", moving=False)
 
 
-def test_compact_repeat_omits_only_its_registered_moving_opening_holdout(progressive, tmp_path, monkeypatch):
-    prior = progressive.Stage(start=1101500, cuts=4, target=25344, lr=1.9e-6, floor_lr=1.9e-6)
+@pytest.mark.parametrize("cuts", [4, 8])
+def test_compact_repeat_uses_the_registered_opening_holdout_and_spaced_control(progressive, tmp_path, monkeypatch, cuts):
+    prior = progressive.Stage(start=1101500, cuts=cuts, target=25344, lr=1.9e-6, floor_lr=1.9e-6)
     request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
     previous = {"work": "progressive_v3", "stage": asdict(prior), "attempt": 0, "quality_streak": 0,
                 "live_stage2_cut_fraction": .18, "registration_sha256": progressive.recipe_digest(request)}
@@ -894,6 +912,7 @@ def test_compact_repeat_omits_only_its_registered_moving_opening_holdout(progres
     plan, stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
     assert stage == replace(prior, start=prior.end)
     assert plan["joint_reserve_calibration"] is True and "incumbent_target" not in plan
+    assert plan["continuous_compact_recovery"] is True and plan["early_control_holdout_every"] == 500
     assert progressive.reserve_stage(stage, plan, control_passed=False).target == 12672
     assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
     options = progressive.training_options(stage, plan, cut={})
@@ -902,14 +921,20 @@ def test_compact_repeat_omits_only_its_registered_moving_opening_holdout(progres
     assert inputs["train.eval_every"] == 250
     assert options["deterministic_recovery_holdout_start"] == stage.window[0]
     assert options["gate"].min_top1 == settings["min_top1"] and options["gate"].max_loss == settings["max_loss"]
+    assert "early_holdout_every" not in options
+    control = progressive.training_options(stage, plan, cut=None)
+    assert control["early_holdout_every"] == 500 and control["eval_at_start"] is False
+    assert control["deterministic_recovery_holdout_start"] == stage.window[0]
     assert "eval_at_start" not in progressive.training_options(replace(stage, target=12672), plan, cut={})
     assert "eval_at_start" not in progressive.training_options(stage, {**plan, "source": "other"}, cut={})
     assert "eval_at_start" not in progressive.training_options(stage, {**plan, "live_stage2_cut_fraction": .2}, cut={})
 
-    legacy = {key: value for key, value in plan.items() if key not in {"skip_moving_opening_sha256", "joint_reserve_calibration"}}
+    legacy = {key: value for key, value in plan.items()
+              if key not in {"skip_moving_opening_sha256", "joint_reserve_calibration", "early_control_holdout_every"}}
     progressive.record(work / "progressive_plan.json", legacy)
     assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (legacy, stage)
     assert "eval_at_start" not in progressive.training_options(stage, legacy, cut={})
+    assert "early_holdout_every" not in progressive.training_options(stage, legacy, cut=None)
     progressive.record(work / "progressive_plan.json", {**plan, "skip_moving_opening_sha256": "unwitnessed"})
     with pytest.raises(ValueError, match="changed on resume"):
         progressive.registered_plan(tmp_path, work, state, settings, compute)
@@ -1308,11 +1333,21 @@ def test_compact_width_uses_two_qualified_windows_and_the_same_dose_reserve(prog
     plan, stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
     assert (stage.cuts, stage.target, plan["incumbent_cuts"]) == (8, prior.target, 4)
     assert plan["compact_width_growth"] and plan["continuous_compact_recovery"] and plan["shared_reserve_calibration"]
+    assert plan["bind_control_schedule"] is True
     assert "joint_reserve_calibration" not in plan
     assert plan.get("training_seed") == previous.get("training_seed")
     reserve = progressive.reserve_stage(stage, plan, control_passed=False)
     assert reserve == replace(prior, start=stage.start)
     assert stage.control_key != reserve.control_key
+    same_endpoint = stage.end
+    assert progressive.recovery_ceiling(reserve, plan) == same_endpoint
+    primary_key = progressive.comparison_control_key(plan, stage, same_endpoint)
+    reserve_key = progressive.comparison_control_key(plan, reserve, same_endpoint)
+    assert primary_key != reserve_key
+    assert primary_key == progressive.comparison_control_key(plan, replace(stage, target=stage.target // 2), same_endpoint)
+    legacy = {key: value for key, value in plan.items() if key != "bind_control_schedule"}
+    assert progressive.comparison_control_key(legacy, stage, same_endpoint) == progressive.comparison_control_key(
+        legacy, reserve, same_endpoint)
     assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
     rejection = {"candidate": {"passed": False, "checkpoint": "verified reject"}}
     assert progressive.cut_ceiling(plan, state, attempt=1, opening=rejection) == 8
@@ -1328,6 +1363,8 @@ def test_compact_width_uses_two_qualified_windows_and_the_same_dose_reserve(prog
     ]}, 0) == 0
 
     plan_file = work / "progressive_plan.json"
+    progressive.record(plan_file, legacy)
+    assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (legacy, stage)
     progressive.record(plan_file, {**plan, "incumbent_cuts": 6})
     with pytest.raises(ValueError, match="changed on resume"):
         progressive.registered_plan(tmp_path, work, state, settings, compute)

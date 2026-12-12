@@ -74,6 +74,31 @@ Calibration ran while the CPU suite tested the new route. It used 8,000
 training images, selected all 11,880 opening weights at signed spend
 0.00452775, and produced a matching pack checksum. The calibrated opening
 changed CE by −0.001233 on its separate 1,024-image training screen.
+The compact candidate applied its eight cuts and returns in 567.0 seconds
+from the first cut through the last return. The earlier C409 reserve took
+1,008.5 seconds for the same 95,040 gross removals. The compact ledger
+retained 66,528 provisional net removals, with 4.44 seconds recorded for
+live selection. Acceptance still requires the physical and paired checks.
+
+New ordinary compact stages also evaluate the preliminary no-cut holdouts
+every 500 updates when the accepted source holdout is available. The strict
+250-update decision window stays registered at the original steps. This
+removes two preliminary holdouts from a new eight-cut control. Frozen
+stages preserve their recorded evaluation schedule.
+
+A four-cut reserve at its extended ceiling and an eight-cut primary at its
+first eligible endpoint both end at update 1,750. They have different
+averaging anchors, learning-rate schedules and decision windows. Newly
+registered width comparisons bind these settings to the no-cut control
+identifier, so both trajectories can be verified at their shared endpoint.
+Dose reserves with the same width and training schedule share one control.
+
+When a larger continuous compact dose misses narrowly at its full ceiling,
+the recovery bracket now uses the three holdouts at that measured endpoint.
+A passing half-dose reserve may also finish at any of its registered
+extended endpoints. The existing midpoint-dose follow-up checks its
+measured endpoint, accepted checkpoint, dose and matched holdout results
+before it registers a new comparison.
 
 ## 2026-12-12 — Tensor concentration in the C407 wider cut
 

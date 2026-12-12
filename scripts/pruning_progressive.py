@@ -191,17 +191,23 @@ def receipt_endpoint(stage, receipt):
     return receipt.get("endpoint", receipt.get("infeasible_at", stage.end))
 
 
-def control_key_at(stage, end, *, training_seed=None, grad_accum_steps=None):
+def control_key_at(stage, end, *, training_seed=None, grad_accum_steps=None, recovery_schedule=None):
     schedule = (stage.start, end, stage.lr, stage.floor_lr)
     if training_seed is not None:
         schedule = (*schedule, training_seed)
     if grad_accum_steps is not None:
         schedule = (*schedule, ("grad_accum_steps", grad_accum_steps))
+    if recovery_schedule is not None:
+        schedule = (*schedule, ("recovery_schedule", recovery_schedule))
     return recipe_digest(schedule)[:10]
 
 
 def comparison_control_key(plan, stage, end):
-    return control_key_at(stage, end, training_seed=plan.get("training_seed"), grad_accum_steps=plan.get("grad_accum_steps"))
+    recovery_schedule = None
+    if plan.get("bind_control_schedule") is True:
+        recovery_schedule = (stage.fixed, stage.average_from, stage.window[0], recovery_ceiling(stage, plan))
+    return control_key_at(stage, end, training_seed=plan.get("training_seed"), grad_accum_steps=plan.get("grad_accum_steps"),
+                          recovery_schedule=recovery_schedule)
 
 
 def retry_stage(stage, control_passed, *, candidate_first=False):
@@ -300,10 +306,22 @@ def compact_bracket_digest(plan, opening, decision):
     candidate = opening["candidate"]
     window = candidate.get("window", [])
     paired = decision["paired"]
+    primary_end, reserve_end = stage.end, reserve.end
+    if plan.get("continuous_compact_recovery") is True:
+        primary_end = recovery_ceiling(stage, plan)
+        reserve_end = decision.get("endpoint")
+        accepted = decision["candidate"]
+        if (opening.get("endpoint") != primary_end or candidate.get("endpoint") != primary_end
+                or "infeasible_at" in candidate or type(reserve_end) is not int
+                or reserve_end not in range(reserve.end, recovery_ceiling(reserve, plan) + 1, RECOVERY_INTERVAL)
+                or accepted.get("endpoint") != reserve_end or decision["control"].get("endpoint") != reserve_end
+                or [row["step"] for row in accepted.get("window", [])] != holdout_window(reserve_end)):
+            return None
     if (candidate["passed"] or not candidate.get("checkpoint") or opening["stage"] != asdict(stage)
             or opening["plan_sha256"] != original_digest or min(opening["net"], opening["mask_net"]) < stage.minimum_net
             or decision["stage"] != asdict(reserve) or decision["plan_sha256"] != original_digest
-            or [row["step"] for row in window] != stage.window or [row["step"] for row in paired] != reserve.window
+            or [row["step"] for row in window] != holdout_window(primary_end)
+            or [row["step"] for row in paired] != holdout_window(reserve_end)
             or not all(row["passed"] and row["ce_gap"] <= .0025 for row in paired)):
         return None
     floor = plan["min_top1"]
@@ -501,9 +519,11 @@ def witnessed_dose_followup(root, state, deadline):
             return None
         original, opening, decision = map(read, receipts)
         accepted = Stage(**proof["stage"])
+        extended_bracket = compact_bracket and original.get("continuous_compact_recovery") is True
+        accepted_end = decision.get("endpoint") if extended_bracket else accepted.end
         if (original["work"] != namespace or original["cycle"] != state["cycle"] or original["deadline"] != deadline
                 or original["registration_sha256"] != proof["registration_sha256"] or original["parent"] != state["previous_checkpoint"]
-                or not decision["passed"] or asdict(accepted) != decision["stage"] or accepted.end != state["step"]
+                or not decision["passed"] or asdict(accepted) != decision["stage"] or accepted_end != state["step"]
                 or decision["plan_sha256"] != recipe_digest(original) or decision["net"] != state["net_removed"]
                 or decision["candidate"]["checkpoint"] != state["checkpoint"] or recipe_digest(decision) != proof["decision_sha256"]
                 or read(cycle / "accepted.json") != state
@@ -511,6 +531,8 @@ def witnessed_dose_followup(root, state, deadline):
             return None
         if compact_bracket:
             if compact_bracket_digest(original, opening, decision) != compact_bracket:
+                return None
+            if extended_bracket and decision["candidate"]["window"][-1] != state.get("holdout"):
                 return None
         else:
             from pruning_progressive_rescue import qualified_capped_dose_bracket
@@ -888,6 +910,8 @@ def registered_plan(root, work, state, settings, compute):
         base["incumbent_cuts"] = incumbent_cuts
         if existing is None or existing.get("shared_reserve_calibration") is True:
             base["shared_reserve_calibration"] = True
+        if compact_width_growth and (existing is None or existing.get("bind_control_schedule") is True):
+            base["bind_control_schedule"] = True
     if incumbent_from_cycle is not None:
         base["incumbent_from_cycle"] = incumbent_from_cycle
     if width_deferred:
@@ -903,7 +927,6 @@ def registered_plan(root, work, state, settings, compute):
                 if source_holdout is not None and source_holdout == state.get("holdout"):
                     base["control_source_holdout_sha256"] = recipe_digest(source_holdout)
             if (version in (3, 4) and source == parent and stage.cuts in (*COMPACT_WIDTHS, 15) and "control_source_holdout_sha256" in base
-                    and not base.get("continuous_compact_recovery")
                     and (existing is None or "early_control_holdout_every" in existing)):
                 base["early_control_holdout_every"] = 2 * RECOVERY_INTERVAL
             if (version in (3, 4) and previous is not None and previous["attempt"] == 0 and source == parent
@@ -938,6 +961,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("continuous_compact_recovery") is not base.get("continuous_compact_recovery")
                 or plan.get("incumbent_cuts") != base.get("incumbent_cuts")
                 or plan.get("compact_width_growth") is not base.get("compact_width_growth")
+                or plan.get("bind_control_schedule") is not base.get("bind_control_schedule")
                 or plan.get("wide_dose_growth") is not base.get("wide_dose_growth")
                 or plan.get("interpolated_dose") is not base.get("interpolated_dose")
                 or plan.get("shared_reserve_calibration") is not base.get("shared_reserve_calibration")
@@ -1868,6 +1892,9 @@ def verify_pending(work, state, pending, cutoff):
     plan = read(stage_work / "progressive_plan.json")
     if plan.get("work", "progressive") != namespace:
         raise ValueError("Pending progressive checkpoint disagrees with its registered work directory")
+    if "bind_control_schedule" in plan and (plan["bind_control_schedule"] is not True
+            or plan.get("compact_width_growth") is not True or "incumbent_cuts" not in plan):
+        raise ValueError("The registered control schedule key requires a compact width comparison")
     if "reanchor_sha256" in proof:
         return verify_reanchored_pending(work, stage_work, state, pending, plan, proof, cutoff)
     if proof.get("training_seed") != plan.get("training_seed"):
