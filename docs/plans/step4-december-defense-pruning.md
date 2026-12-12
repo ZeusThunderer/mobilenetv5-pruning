@@ -792,6 +792,14 @@ identities leave the normal restore path available. The C404 controller
 process started before this change. Live qualification still needs a
 completed copy, comparable control throughput and an exact warm hit
 on a subsequent accepted checkpoint.
+The C404 pilot completed the 3.86 GiB verified copy in 44.8 seconds
+after +1,050 control updates and after the 15.1-second physical scan.
+The same fixed-mask trainer measured a median of 163.12 images/s in
+three preceding steady intervals, 163.02 in both fully overlapping
+intervals, and 163.21 in three subsequent intervals. The ordinary
+C403 cache and separate C404 copy both matched their source identities.
+Windows C: retained 6.93 GiB free with both present. C404 acceptance
+and a warm restore are still pending.
 
 C400 used 190 occupied seconds before the moving arm, 1,852 seconds
 from moving-arm launch to control launch and 1,805 seconds from control
