@@ -1099,6 +1099,22 @@ fresh opening selection from the probe, and a passing candidate opens
 a no-cut control from the same probe. C404 remains the accepted parent
 until the three absolute and paired checks and physical dose pass.
 
+The live calibration completed the 8,000-image gradient pass in 78.8
+seconds. On the disjoint 1,024-image training screen, ordinary allocation
+increased CE by 0.001832 and calibrated allocation increased it by 0.006186.
+The calibrator selected the ordinary opening. The trainer applied it at
+1,098,500 with 12,672 positive signed cuts, zero negative cuts, and spend
+0.0046312. The first three cuts and returns followed the registered
+132-update cadence and 69-update offset. The ledger contains 26,610 net
+positions after these returns. The first intermediate training holdout
+at +250 was 83.42% top-1 with CE 0.630508.
+The low-dropout branch's rejected endpoint at step 1,100,750 was archived
+to Q: after each file passed SHA-256 verification. Its rejection receipt
+stays with cycle 405. Moving the old checkpoint released 3.86 GiB and
+left 19.42 GiB free on D: for the pending comparison and the next launch.
+The warm candidate continued training during the copy, with steady 50-step
+intervals around 163 images/s.
+
 The verified C404 parent cache contained all three expected files and
 matched their original identities. Windows C: had 7.39 GiB free, below
 the 7.86 GiB required to cache a different fixed-mask checkpoint with its
