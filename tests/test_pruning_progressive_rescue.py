@@ -556,6 +556,11 @@ def test_reference_cli_keeps_the_original_decay_at_every_rescue_boundary(modules
     monkeypatch.setattr(rescue, "timed_phase", lambda *args: lambda: 60)
     rescue_work = work / rescue.recovery_directory(attempt)
     plan = rescue.freeze(tmp_path, rescue_work, state, original, stage, result, attempt=attempt)
+    if attempt == progressive.LAYER_CAPPED_CADENCE:
+        legacy = {key: value for key, value in plan.items() if key != "spaced_prefix_holdouts"}
+        progressive.record(rescue_work / "plan.json", legacy)
+        assert rescue.freeze(tmp_path, rescue_work, state, original, stage, result, attempt=attempt) == legacy
+        progressive.record(rescue_work / "plan.json", plan)
 
     def check_model(cfg, *args, **kwargs):
         assert (cfg.optim.schedule, cfg.optim.recovery_start_step) == ("linear_tail_recovery", stage.fixed)
@@ -564,7 +569,8 @@ def test_reference_cli_keeps_the_original_decay_at_every_rescue_boundary(modules
         assert getattr(cfg.train, "staged_endpoint", None) == (plan["start"] if index < 2 else None)
         assert not cfg.prune.enabled and not cfg.defrost.enabled and not cfg.collector.enabled
         assert cfg.train.deterministic_recovery_holdout_start == stage.window[0]
-        assert getattr(cfg.train, "early_holdout_every", None) == (500 if spaced and index == 2 else None)
+        spaced_prefix = attempt == progressive.LAYER_CAPPED_CADENCE
+        assert getattr(cfg.train, "early_holdout_every", None) == (500 if spaced and (index == 2 or spaced_prefix) else None)
         raise InterruptedError("verified exact no-cut schedule")
 
     def launch(script, flag, config, *args, **kwargs):

@@ -244,6 +244,8 @@ def recovery_plan(root, original, stage, result, source, step, net, attempt, reg
     elif attempt == LAYER_CAPPED_CADENCE:
         plan.update(attempt=attempt, lr=stage.floor_lr, cadence_rejection_sha256=recipe_digest(result),
                     minimum_net=stage.minimum_net, grad_accum_steps=2, training_seed=original["training_seed"])
+        if "early_control_holdout_every" in original and (registered is None or registered.get("spaced_prefix_holdouts") is True):
+            plan["spaced_prefix_holdouts"] = True
     else:
         plan["reserve_sha256"] = recipe_digest(result)
     if supports_primary(original) and (registered is None or registered.get("skip_start_eval") is True):
@@ -384,7 +386,7 @@ def verify_prefix(root, state, original, stage, plan):
     run, step = path.parents[1], plan["start"]
     inputs = arm_inputs(original, stage, run.name, moving=False)
     inputs.update({"collector.enabled": False, "train.staged_endpoint": step if step < stage.end else None})
-    if step < stage.end:
+    if step < stage.end and not plan.get("spaced_prefix_holdouts"):
         inputs["train.early_holdout_every"] = None
     validate_training_inputs(run, inputs)
     steps = [s for s in stage.window if s <= step]
@@ -408,7 +410,8 @@ def reference(root, work, state, original, stage, plan, compute):
         options = training_options(stage, original, cut=None)
         if step < stage.end:
             options.pop("checkpoint_every")
-            options.pop("early_holdout_every", None)
+            if not plan.get("spaced_prefix_holdouts"):
+                options.pop("early_holdout_every", None)
             options.update(staged_endpoint=step, stop_at_stage=True)
         else:
             options["checkpoint_every"] = checkpoint_interval(original, stage, run.name, moving=False)

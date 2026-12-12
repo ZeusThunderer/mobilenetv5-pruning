@@ -110,6 +110,15 @@ The saved weights and mask confirmed 133,050 removals relative to C406.
 The recovery arm restored step 1,107,750 at 16:30 Moscow time, kept the
 mask fixed, and used two 64-image microbatches at LR 1.9e-6. Its decision
 checks are at steps 1,108,000, 1,108,250 and 1,108,500.
+The first two decision checks measured 83.60% and 83.62% top-1, with CE of
+0.630078 and 0.629269. The third strict check and the independent control
+still determine acceptance.
+
+New fixed-mask recovery plans keep the registered 500-update early
+holdout cadence when the no-cut prefix ends at an early strict checkpoint.
+For the C407 schedule this removes five preliminary evaluations. The
+deterministic measurements and optimizer schedule still follow the same
+steps. Saved prefix plans retain their original cadence on replay.
 
 ## 2026-12-12 — Fixed-mask affine recovery from the C407 seed retrial
 
