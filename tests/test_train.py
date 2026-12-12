@@ -1401,6 +1401,20 @@ def _early_holdout_control(start):
     return build_state(cfg, model=TinyNet(), num_classes=2)
 
 
+@pytest.mark.parametrize("steps,fixed", [(1250, 500), (1750, 1000)])
+def test_spaced_control_accepts_a_terminal_only_checkpoint(tmp_path, steps, fixed):
+    start = 1_097_250
+    state = _early_holdout_control(start)
+    state.step = start
+    state.cfg.train.steps = state.cfg.train.ckpt_every = steps
+    state.cfg.train.fixed_recovery_average_start = start + fixed
+    state.cfg.train.deterministic_recovery_holdout_start = start + fixed + 250
+    with closing(Logger(tmp_path, tensorboard=False)) as logger:
+        hooks = standard_hooks(state, logger, tmp_path, {"holdout": list}, start=start)
+    assert any(hook.name == "eval" and hook.due(start + steps) for hook in hooks)
+    assert any(hook.name == "ckpt" and hook.due(start + steps) for hook in hooks)
+
+
 def test_spaced_control_holdouts_keep_checkpoint_and_strict_cadences_after_resume(tmp_path, monkeypatch):
     from sparsify.train import hooks
 

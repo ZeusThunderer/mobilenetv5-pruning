@@ -10,6 +10,7 @@ from pruning_campaign import validate_training_inputs
 from pruning_pilot import complete_checkpoint, holdout
 from pruning_progressive import (
     COMPACT_CUTS,
+    SHORT_CUTS,
     Stage,
     control_source_holdout,
     read,
@@ -40,6 +41,7 @@ from pruning_progressive_rescue import (
     reference,
     reference_checkpoint,
     run_rescue,
+    verify_prefix,
 )
 from pruning_progressive_rescue import (
     replay as replay_rescue,
@@ -56,6 +58,7 @@ WITNESS = f"{DIRECTORY}/acceptance.json"
 WARM_COMPACT = "compact_warm"
 WARM_LOW = "compact_warm_low"
 WARM_LOW_CONTROL = "compact_warm_low_control"
+SHORT_ATTEMPT = "compact_four"
 
 
 def _warm_compact_rejection(work, plan):
@@ -151,6 +154,15 @@ def _warm_low_control_source(work, state, plan, stage, result, remaining):
     return None
 
 
+def _control_observations(probe, deadline):
+    step = probe["start"]
+    cut, fixed = (holdout(Path(probe["sources"][role]).parents[1])[step] for role in ("candidate", "control"))
+    if any(row["evaluator"] != DETERMINISTIC_HOLDOUT or not 0 < row["t"] < deadline for row in (cut, fixed)):
+        raise ValueError("The fixed-mask diagnostic lacks timely deterministic evidence")
+    return {"plan_sha256": recipe_digest(probe), "candidate": cut, "control": fixed,
+            "top1_gap": cut["top1"] - fixed["top1"], "ce_gap": cut["loss"] - fixed["loss"]}
+
+
 def _probe_warm_low_control(root, work, state, plan, stage, result, compute):
     source = _warm_low_control_source(work, state, plan, stage, result, compute.remaining_seconds)
     if source is None:
@@ -171,13 +183,48 @@ def _probe_warm_low_control(root, work, state, plan, stage, result, compute):
     registered = directory / "plan.json"
     _frozen(registered, probe_plan, create=True)
     reference(root, directory, state, plan, stage, probe_plan, compute)
-    cut, fixed = (holdout(endpoint.parents[1])[step] for endpoint in (candidate, control))
-    if (registered.stat().st_ctime_ns / 1e9 >= plan["deadline"]
-            or any(row["evaluator"] != DETERMINISTIC_HOLDOUT or not 0 < row["t"] < plan["deadline"] for row in (cut, fixed))):
-        raise ValueError("The fixed-mask diagnostic lacks timely deterministic evidence")
-    _frozen(directory / "result.json",
-            {"plan_sha256": recipe_digest(probe_plan), "candidate": cut, "control": fixed,
-             "top1_gap": cut["top1"] - fixed["top1"], "ce_gap": cut["loss"] - fixed["loss"]}, create=True)
+    if registered.stat().st_ctime_ns / 1e9 >= plan["deadline"]:
+        raise ValueError("The fixed-mask diagnostic was registered after the cutoff")
+    _frozen(directory / "result.json", _control_observations(probe_plan, plan["deadline"]), create=True)
+
+
+def _short_control_evidence(work, plan):
+    directory = work / WARM_LOW_CONTROL
+    files = [directory / name for name in ("plan.json", "result.json")]
+    if not all(path.is_file() and path.stat().st_ctime_ns / 1e9 < plan["deadline"] for path in files):
+        return None
+    probe, observed = map(read, files)
+    control = observed["control"]
+    if (observed["plan_sha256"] == recipe_digest(probe) and probe["comparison_sha256"] == recipe_digest(plan)
+            and plan["min_top1"] + .0005 <= control["top1"] <= 1 and 0 < control["loss"] <= plan["max_loss"]
+            and observed["top1_gap"] <= -.001 and observed["ce_gap"] >= .002):
+        return probe, observed
+    return None
+
+
+def _short_plan(root, work, state, plan, stage, result):
+    evidence = _short_control_evidence(work, plan)
+    if evidence is None:
+        return None
+    probe, observed = evidence
+    source = candidate_source(work, state, plan, stage, result, WARM_LOW)
+    if source is None or stage.cuts != COMPACT_CUTS or source[1] != stage.window[0]:
+        return None
+    candidate, step = source
+    control = reference_checkpoint(root, plan, stage, step)
+    if (probe["start"] != step or probe["sources"] != {"candidate": str(candidate), "control": str(control)}
+            or probe["rejection_sha256"] != recipe_digest(result) or probe["physical_net"] < stage.minimum_net):
+        raise ValueError("The shorter comparison lost its matched pruning evidence")
+    verify_prefix(root, state, plan, stage, probe)
+    if _control_observations(probe, plan["deadline"]) != observed:
+        raise ValueError("The shorter comparison's recorded control has changed")
+    short = replace(stage, start=step, cuts=SHORT_CUTS, target=stage.target * stage.cuts // SHORT_CUTS)
+    retry = _retry_plan(plan, {**probe, "retry_stage": asdict(short)}, {"checkpoint": str(control)})
+    retry.update(checkpoint_every=short.end - short.start, rewarm_sha256=recipe_digest(observed),
+                 compact_sha256=recipe_digest({"comparison": result, "control": observed}))
+    if control_source_holdout(retry, short) == observed["control"]:
+        retry.update(control_source_holdout_sha256=recipe_digest(observed["control"]), early_control_holdout_every=2 * RECOVERY_INTERVAL)
+    return retry, short
 
 
 def _warm_decision(root, work, state, plan, stage, attempt, compute):
@@ -222,7 +269,17 @@ def _run_warm_compact(root, work, state, original, plan, stage, pair, refresh, m
         if not verdict["passed"]:
             if compute is not None:
                 _probe_warm_low_control(root, work, state, retry, warmed, verdict, compute)
-            return None
+            attempt = SHORT_ATTEMPT
+            if (compute is not None and not (work / attempt / "plan.json").is_file()
+                    and compute.remaining_seconds <= stage_budget_seconds(warmed)):
+                return None
+            short = _short_plan(root, work, state, retry, warmed, verdict)
+            if short is None:
+                return None
+            retry, warmed = short
+            verdict = _warm_decision(root, work, state, retry, warmed, attempt, compute)
+            if not verdict["passed"]:
+                return None
     verdict = _paired_result(root, work, state, retry, warmed, verdict, attempt=attempt)
     return _success(work / WITNESS, refresh, measured, retry, verdict, create=compute is not None)
 
@@ -359,8 +416,14 @@ def can_rewarm(root, work, state, original, remaining):
             low_result = low / "result.json"
             if low_result.is_file() and (low_verdict := read(low_result))["passed"] is False:
                 low_plan = read(low / "plan.json")
-                return _warm_low_control_source(work, state, low_plan, Stage(**low_plan["stage"]),
-                                                low_verdict, remaining) is not None
+                low_stage = Stage(**low_plan["stage"])
+                if _warm_low_control_source(work, state, low_plan, low_stage, low_verdict, remaining) is not None:
+                    return True
+                short = work / SHORT_ATTEMPT
+                short_result = short / "result.json"
+                return (_short_control_evidence(work, low_plan) is not None
+                        and ((short / "plan.json").is_file() or remaining > stage_budget_seconds(low_stage))
+                        and (not short_result.is_file() or read(short_result)["passed"] is True))
             return (_warm_low_source(work, state, warm, warm_stage, read(decision)) is not None
                     and ((low / "plan.json").is_file() or remaining > stage_budget_seconds(warm_stage)))
         return (candidate_source(work, state, plan, stage, read(pair_path), tail_attempt) is not None

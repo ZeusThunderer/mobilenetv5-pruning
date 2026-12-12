@@ -1152,6 +1152,26 @@ Publication still requires three matched measurements and a
 quality-qualified candidate.
 The low-rate candidate's saved checkpoint verified 70,960 physical
 removals before the fixed-mask controller launched at 09:37.
+The control's first optimizer updates ran at 1.9e-6 from step 1,098,500.
+While it trained, the two legacy 52,800-dose C395 checkpoints moved to Q:
+after SHA-256 verification. The archive retains their shared collector
+hard link and checkpoint pointer. The move released 8.83 GiB, leaving
+22.18 GiB free on D: before the control checkpoint.
+The saved control reached 83.61% top-1 and CE 0.626325 at step 1,099,750.
+At the same update the moving arm was 0.15 percentage points lower in
+top-1 and 0.003329 higher in CE. The control preserved the C404 mask.
+
+The next comparison starts from this saved control and schedules four
+positive signed cuts of 25,344 weights, with 30% returns. It targets
+70,964 net positions, essentially the same dose as eight smaller cuts.
+The last return is at +465, and the mask is fixed from +500. Both arms
+stay at LR 1.9e-6 and use strict checks at +750, +1,000 and +1,250.
+The controller collects a fresh opening pack from the new source.
+The shorter schedule removes 500 optimizer updates per arm while
+retaining the three strict measurements and signed and physical checks.
+A fixed-mask arm may save once at its final strict check even when that
+step falls between two early 500-update checks. Periodic saves before
+the end retain their evaluation alignment.
 
 The controller can reuse an exact mask comparison within one process.
 The key includes the device, inode, size, modification time and change

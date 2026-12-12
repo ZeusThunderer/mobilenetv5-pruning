@@ -41,6 +41,8 @@ from sparsify.train.recovery import (
 
 CUT_INTERVAL, RETURN_OFFSET, PROTECTION_TICKS = 132, 69, 8
 COMPACT_CUTS = 8
+SHORT_CUTS = 4
+COMPACT_WIDTHS = (SHORT_CUTS, COMPACT_CUTS)
 RETURN_RATIO = .30
 SIGNED_BUDGET = .05
 RISK_CAP = 3.200899072908214e-05
@@ -135,19 +137,20 @@ class Stage:
 
     @property
     def fixed(self):
-        if self.cuts == COMPACT_CUTS:
-            return self.start + 4 * RECOVERY_INTERVAL
+        if self.cuts in COMPACT_WIDTHS:
+            final_return = (self.cuts - 1) * CUT_INTERVAL + RETURN_OFFSET
+            return self.start + (final_return // RECOVERY_INTERVAL + 1) * RECOVERY_INTERVAL
         return self.start + 2000 * (self.cuts // 15)
 
     @property
     def average_from(self):
-        if self.cuts == COMPACT_CUTS:
+        if self.cuts in COMPACT_WIDTHS:
             return self.fixed
         return self.fixed + RECOVERY_INTERVAL
 
     @property
     def end(self):
-        if self.cuts == COMPACT_CUTS:
+        if self.cuts in COMPACT_WIDTHS:
             return self.fixed + 3 * RECOVERY_INTERVAL
         return self.fixed + 1250
 
@@ -198,7 +201,7 @@ def next_stage(previous, start, *, version, grow_dose=False, grow_wide=False, in
     prior = Stage(**previous["stage"])
     if version == 1:
         return replace(prior, start=start, cuts=30)
-    if prior.cuts == COMPACT_CUTS:
+    if prior.cuts in COMPACT_WIDTHS:
         increase = grow_dose and previous["attempt"] == 0 and previous.get("quality_streak", 0) >= 1
         target = growth_target(prior.target, previous.get("dose_ceiling"), interpolate=interpolate_dose) if increase else prior.target
         return replace(prior, start=start, target=target)
@@ -607,7 +610,7 @@ def registered_plan(root, work, state, settings, compute):
                 source_holdout = control_source_holdout(base, stage)
                 if source_holdout is not None and source_holdout == state.get("holdout"):
                     base["control_source_holdout_sha256"] = recipe_digest(source_holdout)
-            if (version in (3, 4) and source == parent and stage.cuts in (COMPACT_CUTS, 15) and "control_source_holdout_sha256" in base
+            if (version in (3, 4) and source == parent and stage.cuts in (*COMPACT_WIDTHS, 15) and "control_source_holdout_sha256" in base
                     and (existing is None or "early_control_holdout_every" in existing)):
                 base["early_control_holdout_every"] = 2 * RECOVERY_INTERVAL
             if existing is None:

@@ -857,7 +857,8 @@ def ensure_training(
     if bounded_cut is not None:
         from sparsify.pruning.reconstruction import BLOCK_METHODS
 
-        if (moving_cadence not in BOUNDED_SCHEDULE or adaptive_cut_target is None or moving_negative_budget
+        short_progressive = moving_cadence == 4 and bounded_cadence == (132, 69, 8)
+        if ((moving_cadence not in BOUNDED_SCHEDULE and not short_progressive) or adaptive_cut_target is None or moving_negative_budget
                 or bounded_cut["method"] not in ("direct", "compensated", *BLOCK_METHODS)):
             raise ValueError("Bounded pruning requires a supported schedule of fresh positive cuts")
         interval, return_offset, protect_ticks = bounded_cadence or BOUNDED_SCHEDULE[moving_cadence]

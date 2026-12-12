@@ -133,6 +133,15 @@ def test_rejected_compact_run_records_the_single_matched_control_observation(ref
     recorded = progressive.read(trial / "result.json")
     assert recorded["top1_gap"] == pytest.approx(-.0012) and recorded["ce_gap"] == pytest.approx(.00255)
 
+    monkeypatch.setattr(rewarm, "verify_prefix", lambda *a: None)
+    monkeypatch.setattr(rewarm, "control_source_holdout", lambda *a: rows[control.parents[1]][step])
+    new_plan, short = rewarm._short_plan(root, work, state, original, stage, decision)
+    assert (short.start, short.cuts, short.target, short.nominal_net) == (step, 4, 25344, 70964)
+    assert short.lr == short.floor_lr == stage.lr
+    assert new_plan["source"] == str(control) and new_plan["parent"] == state["checkpoint"]
+    assert new_plan["control_source_holdout_sha256"] == progressive.recipe_digest(rows[control.parents[1]][step])
+    assert new_plan["checkpoint_every"] == 1250 and new_plan["early_control_holdout_every"] == 500
+
 
 @pytest.mark.parametrize("rescue_attempt", [None, "compact", "compact_smooth", "compact_warm", "compact_warm_low"])
 def test_compact_pair_keeps_accepted_parent_and_reuses_the_verified_opening(refresh, monkeypatch, rescue_attempt):

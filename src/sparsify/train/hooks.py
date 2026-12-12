@@ -563,9 +563,10 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
                 or getattr(t, "eval_relative", False) is not True or getattr(t, "eval_at_start", True) is not False
                 or getattr(t, "save_best", False) or getattr(t, "patience", 0)
                 or (getattr(t, "max_holdout_loss", None), getattr(t, "min_holdout_top1", None)) != (.72, .82)
-                or type(checkpoint_every) is not int or checkpoint_every <= 0 or checkpoint_every % early_holdout_every
+                or type(steps) is not int or type(checkpoint_every) is not int or checkpoint_every <= 0
+                or (checkpoint_every < steps and checkpoint_every % early_holdout_every)
                 or getattr(t, "checkpoint_offset", None) is not None or getattr(t, "staged_endpoint", None) is not None
-                or type(steps) is not int or witness_start != start + steps - 2 * RECOVERY_INTERVAL):
+                or witness_start != start + steps - 2 * RECOVERY_INTERVAL):
             raise ValueError("Spaced early holdouts require a direct fixed-mask control with the original holdout guards")
     hooks = []
     first_bounded_prune = None
