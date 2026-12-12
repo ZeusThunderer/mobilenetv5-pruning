@@ -21,14 +21,18 @@ from pruning_progressive_allocation import STAGE2_CAP
 from pruning_progressive_reanchor import (
     _frozen,
     _paired_result,
+    _plan,
     _reserve_calibration,
     _retry_plan,
     _success,
+    _verified_probe,
 )
 from pruning_progressive_rescue import (
     COMPACT,
+    COMPACT_SMOOTH,
     candidate_source,
     compact_tail_attempt,
+    freeze,
     has_time,
     recovery_directory,
     run_rescue,
@@ -36,6 +40,7 @@ from pruning_progressive_rescue import (
 from pruning_progressive_rescue import (
     replay as replay_rescue,
 )
+from pruning_progressive_tail import tail_run, verify_tail
 
 from sparsify.train.recovery import RECOVERY_INTERVAL
 
@@ -43,6 +48,90 @@ DIRECTORY = "headroom_rewarm"
 ATTEMPT = "rewarm"
 PAIR = f"progressive_attempt_{ATTEMPT}.json"
 WITNESS = f"{DIRECTORY}/acceptance.json"
+WARM_COMPACT = "compact_warm"
+
+
+def _warm_compact_rejection(work, plan):
+    directory = work / recovery_directory(COMPACT_SMOOTH)
+    paths = [directory / name for name in ("plan.json", "result.json")]
+    if not all(path.is_file() and path.stat().st_ctime_ns / 1e9 < plan["deadline"] for path in paths):
+        return None
+    result = read(paths[-1])
+    candidate = result.get("candidate", {})
+    window = candidate.get("window", [])
+    floor = plan["min_top1"]
+    if (result.get("passed") is False and "control" not in result and candidate.get("passed") is False
+            and len(window) == 3 and all(0 < row["t"] < plan["deadline"] and 0 < row["loss"] <= plan["max_loss"] for row in window)
+            and all(1 >= row["top1"] >= floor for row in window[:2])
+            and floor - .0002 <= window[-1]["top1"] < floor):
+        return result
+    return None
+
+
+def _warm_compact_source_qualifies(probe, plan, parent):
+    window = probe.get("window", [])
+    return (probe.get("passed") is False and len(window) == 3
+            and all(plan["min_top1"] + .0005 <= row["top1"] <= 1 and 0 < row["loss"] <= parent["loss"] for row in window)
+            and window[-1]["top1"] >= parent["top1"])
+
+
+def _warm_compact_plan(root, work, state, original, plan, stage, pair):
+    rejected = _warm_compact_rejection(work, plan)
+    if rejected is None:
+        return None
+    smoother = work / recovery_directory(COMPACT_SMOOTH)
+    tail = freeze(root, smoother, state, plan, stage, pair, attempt=COMPACT_SMOOTH)
+    if tail is None:
+        return None
+    tip = root / tail_run(tail, "candidate") / "ckpt" / f"step_{tail['end']:08d}"
+    if verify_tail(tip, tail, "candidate") != rejected["candidate"]:
+        raise ValueError("The rejected compact tail differs from its fixed-mask checkpoint")
+
+    evidence = _plan(root, work, state, original, original["deadline"])
+    probe_dir = work / "reanchor"
+    _frozen(probe_dir / "plan.json", evidence)
+    probe = _verified_probe(root, state, evidence, probe_dir / "probe.json")
+    if not _warm_compact_source_qualifies(probe, plan, state["holdout"]):
+        return None
+    initial = probe["window"][-1]
+    warmed = replace(stage, start=evidence["end"])
+    retry = _retry_plan(plan, {**evidence, "retry_stage": asdict(warmed)}, probe)
+    retry["rewarm_sha256"] = recipe_digest(probe)
+    retry["compact_sha256"] = recipe_digest({"rejected_tail": rejected, "warm_anchor": probe})
+    if plan.get("decision_holdout_only") and control_source_holdout(retry, warmed) == initial:
+        retry.update(control_source_holdout_sha256=recipe_digest(initial), early_control_holdout_every=2 * RECOVERY_INTERVAL)
+    return retry, warmed
+
+
+def _run_warm_compact(root, work, state, original, plan, stage, pair, refresh, measured, *, compute=None):
+    trial = work / WARM_COMPACT
+    decision, frozen = trial / "result.json", trial / "plan.json"
+    if compute is not None and not frozen.is_file() and compute.remaining_seconds <= stage_budget_seconds(stage):
+        return None
+    if decision.is_file() and read(decision)["passed"] is False:
+        return None
+    registered = _warm_compact_plan(root, work, state, original, plan, stage, pair)
+    if registered is None:
+        return None
+    retry, warmed = registered
+    if trial.resolve() != trial or any(
+        p.is_file() and p.stat().st_ctime_ns / 1e9 >= original["deadline"] for p in (decision, frozen)
+    ):
+        raise ValueError("The warm compact comparison missed its registered cutoff")
+    if compute is not None:
+        trial.mkdir(exist_ok=True)
+    _frozen(frozen, retry, create=compute is not None)
+    if decision.is_file():
+        verdict = read(decision)
+    elif compute is not None:
+        verdict = run_attempt(root, work, retry, state, warmed, compute, WARM_COMPACT)
+        _frozen(decision, verdict, create=True)
+    else:
+        raise ValueError("The warm compact acceptance lacks a paired decision")
+    if not verdict["passed"]:
+        return None
+    verdict = _paired_result(root, work, state, retry, warmed, verdict, attempt=WARM_COMPACT)
+    return _success(work / WITNESS, refresh, measured, retry, verdict, create=compute is not None)
 
 
 def _refresh_plan(work, state, original):
@@ -163,7 +252,13 @@ def can_rewarm(root, work, state, original, remaining):
         directory = work / recovery_directory(tail_attempt)
         result = directory / "result.json"
         if result.is_file() and read(result)["passed"] is not True:
-            return False
+            trial = work / WARM_COMPACT
+            decision = trial / "result.json"
+            probe = work / "reanchor/probe.json"
+            return (tail_attempt == COMPACT_SMOOTH and _warm_compact_rejection(work, plan) is not None
+                    and probe.is_file() and _warm_compact_source_qualifies(read(probe), plan, state["holdout"])
+                    and ((trial / "plan.json").is_file() or remaining > stage_budget_seconds(stage))
+                    and (not decision.is_file() or read(decision)["passed"] is True))
         return (candidate_source(work, state, plan, stage, read(pair_path), tail_attempt) is not None
                 and ((directory / "plan.json").is_file() or has_time(stage, remaining)))
     return registered is not None and ((work / DIRECTORY / "pair_plan.json").is_file()
@@ -195,7 +290,9 @@ def run_rewarm(root, work, state, original, compute):
         return None
     recovered = run_rescue(root, work, state, plan, stage, pair, compute, attempt=tail_attempt)
     if recovered is None:
-        return None
+        if tail_attempt != COMPACT_SMOOTH:
+            return None
+        return _run_warm_compact(root, work, state, original, plan, stage, pair, refresh, measured, compute=compute)
     return _compact_acceptance(work, refresh, measured, plan, recovered, create=True)
 
 
@@ -221,6 +318,11 @@ def replay_rewarm(root, work, state, original):
         raise ValueError("The rewarm pair lacks timely acceptance evidence")
     pair = read(pair_path)
     if attempt == COMPACT and pair["passed"] is False:
+        if (work / WARM_COMPACT / "plan.json").is_file():
+            accepted = _run_warm_compact(root, work, state, original, plan, stage, pair, refresh, measured)
+            if accepted is None:
+                raise ValueError("The warm compact acceptance lacks its qualifying source or paired decision")
+            return accepted
         tail_attempt = compact_tail_attempt(work, plan)
         if tail_attempt is None:
             raise ValueError("The rewarm pair lacks a qualifying compact recovery")

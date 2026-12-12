@@ -19,13 +19,16 @@ def modules(monkeypatch):
     ))
 
 
-@pytest.mark.parametrize("recovery", ["reanchor", "space_pending", "lower_rate", "allocation", "allocation_tail", "rewarm", "compact"])
+@pytest.mark.parametrize("recovery", [
+    "reanchor", "space_pending", "lower_rate", "allocation", "allocation_tail", "rewarm", "compact", "compact_tail",
+])
 def test_exhausted_ordinary_pair_publishes_one_reanchored_pair_and_replays_its_proof(
     modules, tmp_path, monkeypatch, recovery,
 ):
     progressive, reanchor, publisher = modules
     lower_rate_fallback = recovery == "lower_rate"
     allocation = recovery in {"allocation", "allocation_tail"}
+    compact = recovery in {"compact", "compact_tail"}
     stage = progressive.Stage(start=1081000, cuts=15, target=12672, lr=3.75e-6)
     deadline = time.time() + 18000
     request = {"version": 3, "candidate_first": True, "initial_cycle": 398, "baseline_calendar_rate": 100000}
@@ -54,7 +57,7 @@ def test_exhausted_ordinary_pair_publishes_one_reanchored_pair_and_replays_its_p
         retry = progressive.Stage(start=stage.start + 3000, cuts=stage.cuts, target=stage.target, lr=stage.lr)
         retry_plan.update(source=str(tmp_path / "verified-warm-parent"), stage=asdict(retry),
                           live_stage2_cut_fraction=.18, rewarm_sha256="verified-warm-parent")
-    if recovery == "compact":
+    if compact:
         retry = progressive.Stage(start=stage.start, cuts=8, target=stage.target, lr=stage.lr)
         retry_plan.update(source=state["checkpoint"], stage=asdict(retry), live_stage2_cut_fraction=.18,
                           compact_sha256="verified-refresh-rejection")
@@ -63,6 +66,9 @@ def test_exhausted_ordinary_pair_publishes_one_reanchored_pair_and_replays_its_p
     if recovery == "allocation_tail":
         retry_plan["allocation_tail_sha256"] = "verified-allocation-tail"
         recovery_result["recovery_end"] = retry.end + 750
+    if recovery == "compact_tail":
+        retry_plan["compact_tail_sha256"] = "verified-compact-tail"
+        recovery_result["recovery_end"] = retry.window[0] + 750
     failed = {"passed": False, "candidate": {"passed": False, "checkpoint": "verified-rejection"},
               "control": progressive.SKIPPED_CONTROL}
     settings = {"progressive_pruning": request}
@@ -108,13 +114,13 @@ def test_exhausted_ordinary_pair_publishes_one_reanchored_pair_and_replays_its_p
         reason = "progressive_stage2_allocation_recovery_pair"
     if recovery == "rewarm":
         reason = "progressive_rewarm_pair"
-    if recovery == "compact":
-        reason = "progressive_compact_pair"
+    if compact:
+        reason = "progressive_compact_recovery_pair" if recovery == "compact_tail" else "progressive_compact_pair"
     assert pending["step"] == recovery_result.get("recovery_end", retry.end) and pending["reason"] == reason
     proof = pending["deadline_policy"]["progressive"]
     assert proof["cut_ceiling"] == 30 and proof["dose_ceiling"] == 14256 and proof["quality_streak"] == 0
     assert proof["reanchor_sha256"] == recovery_result["reanchor_sha256"]
-    assert proof.get("live_stage2_cut_fraction") == (.18 if allocation or recovery in {"rewarm", "compact"} else None)
+    assert proof.get("live_stage2_cut_fraction") == (.18 if allocation or compact or recovery == "rewarm" else None)
     progressive.record(work / "progressive_plan.json", original)
     monkeypatch.setattr(reanchor, "replay_reanchor", lambda *a: (retry_plan, retry, recovery_result))
     assert progressive.verify_pending(cycle, state, pending, cutoff=deadline)
@@ -140,7 +146,15 @@ def test_exhausted_ordinary_pair_publishes_one_reanchored_pair_and_replays_its_p
         proof["rewarm_sha256"] = "changed"
         with pytest.raises(ValueError, match="reanchored pair"):
             progressive.verify_pending(cycle, state, pending, cutoff=deadline)
-    if recovery == "compact":
+    if recovery == "compact_tail":
+        assert proof["compact_tail_sha256"] == retry_plan["compact_tail_sha256"]
+        with pytest.raises(ValueError, match="reanchored pair"):
+            progressive.verify_pending(cycle, state, {**pending, "step": retry.end}, cutoff=deadline)
+        proof["compact_tail_sha256"] = "changed"
+        with pytest.raises(ValueError, match="reanchored pair"):
+            progressive.verify_pending(cycle, state, pending, cutoff=deadline)
+        proof["compact_tail_sha256"] = retry_plan["compact_tail_sha256"]
+    if compact:
         assert proof["compact_sha256"] == retry_plan["compact_sha256"]
         proof["compact_sha256"] = "changed"
         with pytest.raises(ValueError, match="reanchored pair"):

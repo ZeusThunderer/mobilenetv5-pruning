@@ -97,11 +97,12 @@ def test_refresh_receipt_requires_verified_qualifying_measurements(refresh):
         case.reanchor.can_reanchor(*case.inputs, case.deadline)
 
 
-@pytest.mark.parametrize("rescue_attempt", [None, "compact", "compact_smooth"])
+@pytest.mark.parametrize("rescue_attempt", [None, "compact", "compact_smooth", "compact_warm"])
 def test_compact_pair_keeps_accepted_parent_and_reuses_the_verified_opening(refresh, monkeypatch, rescue_attempt):
     case = refresh
     rewarm, progressive = case.rewarm, case.progressive
     rescued = rescue_attempt is not None
+    warm = rescue_attempt == rewarm.WARM_COMPACT
     _, work, state, original = case.inputs
     state["holdout"] = {"step": state["step"], "top1": .8358, "loss": .6289}
     plan = rewarm._refresh_plan(work, state, original)
@@ -110,7 +111,8 @@ def test_compact_pair_keeps_accepted_parent_and_reuses_the_verified_opening(refr
                 "holdouts": [{**row, "top1": .8344} for row in case.observed["holdouts"]]}
     progressive.record(case.trial / "result.json", observed)
     monkeypatch.setattr(rewarm, "_measure_refresh", lambda *a: observed)
-    monkeypatch.setattr(rewarm, "control_source_holdout", lambda *a: state["holdout"])
+    starting_holdouts = {state["checkpoint"]: state["holdout"]}
+    monkeypatch.setattr(rewarm, "control_source_holdout", lambda plan, stage: starting_holdouts[plan["source"]])
     assert not case.reanchor.can_reanchor(*case.inputs, case.deadline)
 
     def verified_opening(receipt_work, registered, stage, *, label):
@@ -119,6 +121,13 @@ def test_compact_pair_keeps_accepted_parent_and_reuses_the_verified_opening(refr
         return "unchanged-signed-opening"
 
     def run_pair(root, workspace, plan, parent, stage, compute, attempt):
+        if attempt == rewarm.WARM_COMPACT:
+            assert warm and plan["source"] == probe["checkpoint"] and plan["parent"] == state["checkpoint"]
+            assert (stage.start, stage.end, stage.cuts, stage.target) == (1098500, 1100250, 8, 12672)
+            assert plan["live_stage2_cut_fraction"] == .18 and plan["rewarm_sha256"] == progressive.recipe_digest(probe)
+            assert plan["control_source_holdout_sha256"] == progressive.recipe_digest(probe["window"][-1])
+            assert not any(key.startswith("reused_") for key in plan)
+            return {"passed": True, "net": 70960}
         assert plan["source"] == plan["parent"] == state["checkpoint"]
         assert attempt == "compact" and plan["live_stage2_cut_fraction"] == .18 and parent == state
         assert plan["checkpoint_every"] == 1750 and stage.start == state["step"] and stage.nominal_net == 70960
@@ -133,38 +142,63 @@ def test_compact_pair_keeps_accepted_parent_and_reuses_the_verified_opening(refr
     monkeypatch.setattr(rewarm, "run_attempt", run_pair)
     monkeypatch.setattr(rewarm, "_paired_result", lambda root, work, state, plan, stage, pair, *, attempt: pair)
     if rescued:
-        if rescue_attempt == "compact_smooth":
+        tail_attempt = "compact_smooth" if warm else rescue_attempt
+        if tail_attempt == "compact_smooth":
             prior = work / rewarm.recovery_directory("compact")
             prior.mkdir()
             window = [{"t": time.time(), "loss": .629, "top1": acc} for acc in (.8361, .8362, .8344)]
             rejection = {"passed": False, "candidate": {"passed": False, "window": window}}
             progressive.record(prior / "result.json", rejection)
-            assert rewarm.compact_tail_attempt(work, original) == rescue_attempt
+            assert rewarm.compact_tail_attempt(work, original) == tail_attempt
             window[-1]["top1"] = .8339
             progressive.record(prior / "result.json", rejection)
             assert rewarm.compact_tail_attempt(work, original) is None
             window[-1]["top1"] = .8344
             progressive.record(prior / "result.json", rejection)
-        tail_work = work / rewarm.recovery_directory(rescue_attempt)
+        tail_work = work / rewarm.recovery_directory(tail_attempt)
         tail_work.mkdir()
-        tail_plan = {"end": 1099250, "attempt": rescue_attempt}
+        tail_plan = {"end": 1099250, "attempt": tail_attempt, "cycle": 405, "variant": "progressive_near_miss",
+                     "work": "progressive_v3"}
         tail_pair = {"passed": True, "net": 70960,
                      **{role: {"window": [{"t": time.time()}]} for role in ("candidate", "control")}}
+        if warm:
+            tail_pair = {"passed": False, "candidate": {"passed": False, "window": [
+                {"t": time.time(), "loss": .629, "top1": acc} for acc in (.8354, .835, .8349)
+            ]}}
+            probe = {"checkpoint": str(case.inputs[0] / "reanchor_probe/ckpt/step_01098500"), "passed": False,
+                     "window": [{"top1": acc, "loss": .6269} for acc in (.8357, .8359, .8359)]}
+            starting_holdouts[probe["checkpoint"]] = probe["window"][-1]
+            reanchor_work = work / "reanchor"
+            reanchor_work.mkdir()
+            evidence = {"end": 1098500}
+            progressive.record(reanchor_work / "plan.json", evidence)
+            progressive.record(reanchor_work / "probe.json", probe)
+            monkeypatch.setattr(rewarm, "_plan", lambda *a: evidence)
+            monkeypatch.setattr(rewarm, "_verified_probe", lambda *a: probe)
+            monkeypatch.setattr(rewarm, "freeze", lambda *a, **k: tail_plan)
+            monkeypatch.setattr(rewarm, "verify_tail", lambda *a: tail_pair["candidate"])
         progressive.record(tail_work / "plan.json", tail_plan)
         progressive.record(tail_work / "result.json", tail_pair)
 
         def replay_tail(root, workspace, prior, plan, stage, rejected, *, attempt):
-            assert attempt == rescue_attempt and rejected == {"passed": False, "net": 0} and stage.cuts == 8
-            return tail_plan, tail_pair
+            assert attempt == tail_attempt and rejected == {"passed": False, "net": 0} and stage.cuts == 8
+            return None if warm else (tail_plan, tail_pair)
 
         monkeypatch.setattr(rewarm, "run_rescue", lambda *a, **k: replay_tail(*a[:-1], **k))
         monkeypatch.setattr(rewarm, "replay_rescue", replay_tail)
     assert case.reanchor.can_reanchor(*case.inputs, case.deadline)
     result = case.reanchor.run_reanchor(*case.inputs, case.compute)
     assert result[2]["net"] == 70960
-    reason = "progressive_compact_recovery_pair" if rescued else "progressive_compact_pair"
+    reason = "progressive_compact_recovery_pair" if rescued and not warm else "progressive_compact_pair"
     assert progressive.reanchor_acceptance_reason(result[0]) == reason
-    if rescued:
+    if rescued and not warm:
         assert result[2]["recovery_end"] == tail_plan["end"]
         assert result[0]["compact_tail_sha256"] == progressive.recipe_digest(tail_plan)
+    if warm:
+        assert result[0]["source"] == probe["checkpoint"] and result[1].start == 1098500
+        tail_pair["candidate"]["window"][-1]["top1"] = .8344
+        progressive.record(tail_work / "result.json", tail_pair)
+        assert case.rewarm._warm_compact_rejection(work, original) is None
+        tail_pair["candidate"]["window"][-1]["top1"] = .8349
+        progressive.record(tail_work / "result.json", tail_pair)
     assert case.reanchor.replay_reanchor(*case.inputs) == result

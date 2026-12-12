@@ -1083,6 +1083,21 @@ at 08:43. The first strict check returned 83.54% top-1 and CE 0.628810 at
 checkpoint at step 1,065,250 was archived to Q: with per-file SHA-256
 verification after the new trainer began updating. This released 4.96 GiB
 and left 19.49 GiB free on D: before the next checkpoint.
+Stronger averaging gave 83.50% at 1,099,000 and 83.49% at 1,099,250.
+The last result missed by one image even as CE reached 0.627738. The
+controller saved the endpoint, rejected it, and skipped the control.
+
+The next comparison starts a new signed selection from the existing
+1,098,500 fixed-mask probe of C404. The probe preserved C404's mask and
+measured 83.57%, 83.59% and 83.59% with maximum CE 0.626994. It missed
+the 83.70% criterion for the earlier refresh protocol. For this compact
+comparison the controller requires three results at or above 83.55%,
+an endpoint with at least the accepted parent's top-1, and all three
+CEs within the accepted parent's CE. The new moving arm keeps eight
+cuts of 12,672 weights and the 18% live stage 2 limit. It collects a
+fresh opening selection from the probe, and a passing candidate opens
+a no-cut control from the same probe. C404 remains the accepted parent
+until the three absolute and paired checks and physical dose pass.
 
 The verified C404 parent cache contained all three expected files and
 matched their original identities. Windows C: had 7.39 GiB free, below
