@@ -302,10 +302,13 @@ def fixed_mask_probe_result(root, state, plan, tip):
 
 
 def fixed_mask_probe_options(plan, timeout):
-    return {"fixed_recovery_average_start": plan["average_from"], "recovery_weight_average_every": RECOVERY_INTERVAL,
-            "skip_fixed_mask_collection": True, "eval_relative": True, "deterministic_recovery_holdout": True,
-            "deterministic_recovery_holdout_start": plan["average_from"] + RECOVERY_INTERVAL,
-            "train_img_size": 224, "model_drop_rate": .2, "label_smoothing": 0., "timeout": timeout}
+    options = {"fixed_recovery_average_start": plan["average_from"], "recovery_weight_average_every": RECOVERY_INTERVAL,
+               "skip_fixed_mask_collection": True, "eval_relative": True, "deterministic_recovery_holdout": True,
+               "deterministic_recovery_holdout_start": plan["average_from"] + RECOVERY_INTERVAL,
+               "train_img_size": 224, "model_drop_rate": .2, "label_smoothing": 0., "timeout": timeout}
+    if "training_seed" in plan:
+        options["training_seed"] = plan["training_seed"]
+    return options
 
 
 def verify_direct_headroom(root, state, deadline):

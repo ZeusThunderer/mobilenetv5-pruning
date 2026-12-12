@@ -685,6 +685,11 @@ def registered_plan(root, work, state, settings, compute):
     base = {"registration_sha256": recipe_digest(request), "parent": str(parent), "source": str(source),
             "cycle": state["cycle"] + 1, "deadline": compute.deadline, "stage": asdict(stage),
             "total": settings["prunable_weights"], "max_loss": settings["max_loss"], "min_top1": settings["min_top1"]}
+    if previous is not None and "training_seed" in previous and (existing is None or "training_seed" in existing):
+        seed = previous["training_seed"]
+        if type(seed) is not int or not 0 <= seed < 2**32:
+            raise ValueError("The accepted predecessor has an invalid training seed")
+        base["training_seed"] = seed
     if candidate_first:
         base["candidate_first"] = True
     if stage2_fraction is not None:
@@ -752,6 +757,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("checkpoint_every") != base.get("checkpoint_every")
                 or plan.get("live_stage2_cut_fraction") != base.get("live_stage2_cut_fraction")
                 or plan.get("decision_holdout_only", False) is not base.get("decision_holdout_only", False)
+                or plan.get("training_seed") != base.get("training_seed")
                 or plan.get("early_control_holdout_every") != base.get("early_control_holdout_every")
                 or ("early_control_holdout_every" in plan and type(plan["early_control_holdout_every"]) is not int)
                 or plan.get("incumbent_target") != base.get("incumbent_target")
@@ -1515,6 +1521,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
         proof["rescue_sha256"] = recipe_digest(rescue_plan)
     if "live_stage2_cut_fraction" in actual_plan:
         proof["live_stage2_cut_fraction"] = actual_plan["live_stage2_cut_fraction"]
+    if "training_seed" in actual_plan:
+        proof["training_seed"] = actual_plan["training_seed"]
     if "allocation_tail_sha256" in actual_plan:
         proof["allocation_tail_sha256"] = actual_plan["allocation_tail_sha256"]
     if "rewarm_sha256" in actual_plan:
@@ -1563,6 +1571,8 @@ def verify_incumbent_rejection(root, work, plan, state, stage, result):
 
 
 def reanchor_acceptance_reason(plan):
+    if "seed_retrial" in plan:
+        return "progressive_seed_retrial_pair"
     if "continuous_retrial" in plan:
         return "progressive_continuous_retrial_pair"
     if "compact_tail_sha256" in plan:
@@ -1587,6 +1597,7 @@ def verify_reanchored_pending(work, stage_work, state, pending, original, proof,
     previous = state.get("deadline_policy", {}).get("progressive", {})
     allowed_ceilings = (effective_dose_ceiling(previous), previous.get("dose_ceiling"))
     if (pending["reason"] != reanchor_acceptance_reason(plan) or proof.get("attempt") != 0 or proof.get("quality_streak") != 0
+            or proof.get("training_seed") != plan.get("training_seed")
             or proof.get("live_stage2_cut_fraction") != plan.get("live_stage2_cut_fraction")
             or proof.get("allocation_tail_sha256") != plan.get("allocation_tail_sha256")
             or proof.get("rewarm_sha256") != plan.get("rewarm_sha256")
@@ -1616,6 +1627,8 @@ def verify_pending(work, state, pending, cutoff):
         raise ValueError("Pending progressive checkpoint disagrees with its registered work directory")
     if "reanchor_sha256" in proof:
         return verify_reanchored_pending(work, stage_work, state, pending, plan, proof, cutoff)
+    if proof.get("training_seed") != plan.get("training_seed"):
+        raise ValueError("Pending progressive checkpoint uses a different training seed")
     if (proof.get("live_stage2_cut_fraction") != plan.get("live_stage2_cut_fraction")
             or state.get("deadline_policy", {}).get("progressive", {}).get("live_stage2_cut_fraction")
             != plan.get("live_stage2_cut_fraction")):

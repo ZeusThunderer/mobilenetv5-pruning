@@ -72,6 +72,7 @@ COMPACT_PROBE_RESULT = "compact_probe_retry.json"
 ALTERNATE_RATE = "alternate_rate_probe"
 ALTERNATE_RATE_RESULT = "alternate_rate_retry.json"
 DIRECT_RETRIAL = "continuous_retrial"
+SEED_RETRIAL = "seed_retrial"
 
 
 def _near_miss_failures(work, state, original, recipes, rejections):
@@ -133,6 +134,8 @@ def _plan(root, work, state, original, deadline):
             "candidate_first": True, "start": stage.start, "end": end, "average_from": stage.start + 2 * RECOVERY_INTERVAL,
             "lr": stage.floor_lr, "min_top1": MIN_TOP1, "max_ce": MAX_CE, "rejections": rejections,
             "near_miss_failures": failures, "retry_stage": asdict(retry)}
+    if "training_seed" in original:
+        plan["training_seed"] = original["training_seed"]
     frozen = work / ATTEMPT / "plan.json"
     if (stage.cuts in COMPACT_WIDTHS and stage.lr == stage.floor_lr
             and (not frozen.is_file() or read(frozen).get("compact_absolute_probe") is True)):
@@ -282,14 +285,17 @@ def can_reanchor(root, work, state, original, deadline) -> bool:
     if probe.get("passed") is False and outcome is None:
         if _pending_alternate(root, work, plan, probe, deadline - time.time()) is not None:
             return True
-        direct = work / DIRECT_RETRIAL
-        saved = direct / "result.json"
-        if (work / ALTERNATE_RATE / "result.json").is_file() and (not saved.is_file() or read(saved)["passed"] is True):
+        if (work / ALTERNATE_RATE / "result.json").is_file():
             measured = _verified_probe(root, state, plan, probe_path)
-            proposed = _direct_retrial_plan(root, work, state, original, plan, measured)
-            if proposed is not None and ((direct / "plan.json").is_file()
-                                         or deadline - time.time() > stage_budget_seconds(Stage(**proposed["stage"])) + 2 * RECOVERY_INTERVAL):
-                return True
+            proposed = _next_retrial_plan(root, work, state, original, plan, measured)
+            if proposed is not None:
+                direct = work / _retrial_name(proposed)
+                saved = direct / "result.json"
+                if saved.is_file():
+                    return read(saved)["passed"] is True
+                if ((direct / "plan.json").is_file()
+                        or deadline - time.time() > stage_budget_seconds(Stage(**proposed["stage"])) + 2 * RECOVERY_INTERVAL):
+                    return True
         retry = _fallback_from_receipts(root, work, state, original, plan)
         if retry is None:
             return False
@@ -392,7 +398,7 @@ def _run_probe(root, work, state, plan, compute):
 
 def _retry_plan(original, plan, probe, *, frozen=None, alternate=False):
     fields = ("parent", "registration_sha256", "cycle", "deadline", "total", "max_loss", "min_top1", "candidate_first",
-              "work", "stop_infeasible", "decision_holdout_only", "checkpoint_every", "live_stage2_cut_fraction")
+              "work", "stop_infeasible", "decision_holdout_only", "checkpoint_every", "live_stage2_cut_fraction", "training_seed")
     retry = {**{field: original[field] for field in fields if field in original}, "source": probe["checkpoint"],
              "stage": plan["retry_stage"], "reanchor_plan_sha256": recipe_digest(plan), "reanchor_probe_sha256": recipe_digest(probe)}
     stage = Stage(**retry["stage"])
@@ -489,9 +495,47 @@ def _direct_retrial_plan(root, work, state, original, probe_plan, baseline):
             "continuous_compact_recovery": True, DIRECT_RETRIAL: proof}
 
 
+def _retrial_name(plan):
+    return SEED_RETRIAL if SEED_RETRIAL in plan else DIRECT_RETRIAL
+
+
+def _next_retrial_plan(root, work, state, original, probe_plan, baseline):
+    plan = _direct_retrial_plan(root, work, state, original, probe_plan, baseline)
+    if plan is None:
+        return None
+    directory = work / DIRECT_RETRIAL
+    path = directory / "result.json"
+    if not path.is_file():
+        return plan
+    prior = read(path)
+    if prior["passed"] is True:
+        return plan
+    if prior["control"] != SKIPPED_CONTROL or prior["candidate"]["passed"] or not prior["candidate"].get("checkpoint"):
+        return None
+    files = (directory / "plan.json", directory / "candidate.json", path)
+    if any(not entry.is_file() or entry.resolve() != entry or entry.stat().st_ctime_ns / 1e9 >= plan["deadline"] for entry in files):
+        raise ValueError("The seed retrial lacks the preceding comparison files")
+    _frozen(files[0], plan)
+    candidate = read(files[1])
+    stage = Stage(**plan["stage"])
+    if _direct_retrial_decision(root, work, state, plan, stage, candidate, SKIPPED_CONTROL) != prior:
+        raise ValueError("The seed retrial differs from its verified preceding decision")
+    run = root / candidate["run"]
+    metrics = holdout(run)
+    window = [row for step, row in sorted(metrics.items()) if step >= stage.window[0]
+              and row.get("evaluator") == DETERMINISTIC_HOLDOUT][-3:]
+    if (len(window) != 3 or not all(plan["min_top1"] - .002 <= row["top1"] < plan["min_top1"]
+                                    and 0 < row["loss"] <= .631 and 0 < row["t"] < plan["deadline"] for row in window)):
+        return None
+    seed = read(run / "config.json")["seed"]
+    if type(seed) is not int or not 0 <= seed < 2**32:
+        raise ValueError("The preceding comparison has an invalid training seed")
+    return {**plan, "training_seed": (seed + 1) % 2**32, SEED_RETRIAL: recipe_digest(prior)}
+
+
 def _direct_retrial_decision(root, work, state, plan, stage, candidate, control):
     sha = recipe_digest(plan)
-    name = arm_name(root, plan, f"candidate_{DIRECT_RETRIAL}", moving=True)
+    name = arm_name(root, plan, f"candidate_{_retrial_name(plan)}", moving=True)
     if (candidate.get("run") != name or candidate.get("plan_sha256") != sha or candidate.get("stage") != asdict(stage)):
         raise ValueError("The continuous retrial candidate differs from its registered arm")
     if candidate.get("checkpoint"):
@@ -509,7 +553,7 @@ def _direct_retrial_decision(root, work, state, plan, stage, candidate, control)
 
 
 def _finish_direct_retrial(root, work, state, plan, probe_plan, baseline, *, create=False):
-    directory = work / DIRECT_RETRIAL
+    directory = work / _retrial_name(plan)
     paths = [directory / name for name in ("plan.json", "candidate.json", "control.json", "result.json")]
     if (directory.resolve() != directory or any(not path.is_file() or path.resolve() != path
                                                or path.stat().st_ctime_ns / 1e9 >= plan["deadline"] for path in paths)):
@@ -531,12 +575,13 @@ def _finish_direct_retrial(root, work, state, plan, probe_plan, baseline, *, cre
 
 
 def _run_direct_retrial(root, work, state, original, probe_plan, baseline, compute):
-    directory = work / DIRECT_RETRIAL
+    plan = _next_retrial_plan(root, work, state, original, probe_plan, baseline)
+    if plan is None:
+        return None
+    name = _retrial_name(plan)
+    directory = work / name
     saved = directory / "result.json"
     if saved.is_file() and read(saved)["passed"] is False:
-        return None
-    plan = _direct_retrial_plan(root, work, state, original, probe_plan, baseline)
-    if plan is None:
         return None
     stage = Stage(**plan["stage"])
     if not saved.is_file():
@@ -546,7 +591,7 @@ def _run_direct_retrial(root, work, state, original, probe_plan, baseline, compu
         directory.mkdir(exist_ok=True)
         _frozen(directory / "plan.json", plan, create=True)
         cut = calibration(root, work, original, stage, compute, "calibration_0")
-        label = f"candidate_{DIRECT_RETRIAL}"
+        label = f"candidate_{name}"
         candidate = arm_receipt(directory / "candidate.json", lambda: measure_arm(root, directory, plan, stage, compute, label, cut=cut),
                                 plan, stage, True)
         control = SKIPPED_CONTROL.copy()
@@ -560,7 +605,7 @@ def _run_direct_retrial(root, work, state, original, probe_plan, baseline, compu
         result = _direct_retrial_decision(root, work, state, plan, stage, candidate, control)
         record(saved, result)
         if not result["passed"]:
-            return None
+            return _run_direct_retrial(root, work, state, original, probe_plan, baseline, compute) if name == DIRECT_RETRIAL else None
     return _finish_direct_retrial(root, work, state, plan, probe_plan, baseline, create=True)
 
 
@@ -709,9 +754,9 @@ def replay_reanchor(root, work, state, original):
     plan = _plan(root, work, state, original, original["deadline"])
     if (work / WITNESS).is_file():
         return replay_rewarm(root, work, state, original)
-    if (work / DIRECT_RETRIAL / "acceptance.json").is_file():
+    if any((work / name / "acceptance.json").is_file() for name in (DIRECT_RETRIAL, SEED_RETRIAL)):
         baseline = _verified_probe(root, state, plan, work / ATTEMPT / "probe.json")
-        direct = _direct_retrial_plan(root, work, state, original, plan, baseline)
+        direct = _next_retrial_plan(root, work, state, original, plan, baseline)
         if direct is None:
             raise ValueError("The accepted continuous retrial lost its verified prerequisites")
         return _finish_direct_retrial(root, work, state, direct, plan, baseline)

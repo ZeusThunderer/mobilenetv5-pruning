@@ -455,6 +455,8 @@ def test_continuous_compact_matches_oneshot_control_at_saved_endpoint(progressiv
         assert (work / f"progressive_control_{control_key}.json").is_file()
         proof = {"work": "progressive_v3", "stage": asdict(stage), "attempt": 0, "registration_sha256": "continuous",
                  "decision_sha256": progressive.recipe_digest(result), "quality_streak": 2 if cuts == 8 else 1}
+        if seed is not None:
+            proof["training_seed"] = seed
         pending = {"step": endpoint, "checkpoint": result["candidate"]["checkpoint"], "net_removed": result["net"],
                    "live_weights": state["live_weights"] - result["net"], "deadline_policy": {"progressive": proof}}
         monkeypatch.setattr(progressive, "committed_before", lambda *a, **k: True)
@@ -1066,6 +1068,8 @@ def test_compact_width_uses_two_qualified_windows_and_the_same_dose_reserve(prog
     request = {"version": version, "candidate_first": True, "initial_cycle": 398}
     previous = {"stage": asdict(prior), "attempt": 0, "quality_streak": 2, "work": namespace,
                 "registration_sha256": progressive.recipe_digest(request)}
+    if version == 3:
+        previous["training_seed"] = 1
     state = {"cycle": 408, "step": prior.end, "checkpoint": str(tmp_path / "accepted"), "accepted_at": time.time() - 10,
              "deadline_policy": {"progressive": previous}}
     settings = {"progressive_pruning": request, "mode": "moving", "prunable_weights": 295889472,
@@ -1081,6 +1085,7 @@ def test_compact_width_uses_two_qualified_windows_and_the_same_dose_reserve(prog
     assert (stage.cuts, stage.target, plan["incumbent_cuts"]) == (8, prior.target, 4)
     assert plan["compact_width_growth"] and plan["continuous_compact_recovery"] and plan["shared_reserve_calibration"]
     assert "joint_reserve_calibration" not in plan
+    assert plan.get("training_seed") == previous.get("training_seed")
     reserve = progressive.reserve_stage(stage, plan, control_passed=False)
     assert reserve == replace(prior, start=stage.start)
     assert stage.control_key != reserve.control_key
@@ -1102,7 +1107,10 @@ def test_compact_width_uses_two_qualified_windows_and_the_same_dose_reserve(prog
     progressive.record(plan_file, {**plan, "incumbent_cuts": 6})
     with pytest.raises(ValueError, match="changed on resume"):
         progressive.registered_plan(tmp_path, work, state, settings, compute)
-    pending = {"deadline_policy": {"progressive": {"work": namespace}}}
+    proof = {"work": namespace}
+    if "training_seed" in previous:
+        proof["training_seed"] = previous["training_seed"]
+    pending = {"deadline_policy": {"progressive": proof}}
     with pytest.raises(ValueError, match="differs from its registered reserve"):
         progressive.verify_pending(work.parent, state, pending, cutoff=compute.deadline)
 

@@ -386,7 +386,8 @@ def test_completed_reanchor_replays_the_same_pair_without_new_compute(modules, t
         reanchor.replay_reanchor(tmp_path, work, prior, original)
 
 
-def test_continuous_retrial_publishes_only_the_verified_pair_and_pack(modules, tmp_path, monkeypatch):
+@pytest.mark.parametrize("seeded", [False, True])
+def test_continuous_retrial_publishes_only_the_verified_pair_and_pack(modules, tmp_path, monkeypatch, seeded):
     progressive, reanchor, _ = modules
     work = tmp_path / "cycle_407/progressive_v3"
     probe_dir = work / reanchor.ATTEMPT
@@ -440,15 +441,35 @@ def test_continuous_retrial_publishes_only_the_verified_pair_and_pack(modules, t
     assert plan["continuous_compact_recovery"] and "joint_reserve_calibration" not in plan
     assert plan[reanchor.DIRECT_RETRIAL]["reused_calibration_sha256"] == "verified-pack-manifest"
     endpoint = stage.end + 250
-    key = progressive.control_key_at(stage, endpoint)
-    candidate_name = progressive.arm_name(tmp_path, plan, "candidate_continuous_retrial", moving=True)
-    control_name = progressive.arm_name(tmp_path, plan, f"control_{key}", moving=False)
     calibration = work / "calibration_0"
     calibration.mkdir()
     progressive.record(calibration / "calibration.json", {"sha256": "pack-file"})
-    (tmp_path / candidate_name).mkdir()
     config = {"prune": {"bounded_pack": str(calibration / "calibration.pt"), "bounded_digest": "pack-file",
                         "bounded_method": "curvature", "adaptive_cut_target": stage.target}}
+    prior_plan = plan
+    name = reanchor.DIRECT_RETRIAL
+    if seeded:
+        prior_dir = work / reanchor.DIRECT_RETRIAL
+        prior_dir.mkdir()
+        prior_run = tmp_path / progressive.arm_name(tmp_path, plan, "candidate_continuous_retrial", moving=True)
+        prior_run.mkdir()
+        progressive.record(prior_run / "config.json", {**config, "seed": 0})
+        observations = [{"kind": "holdout", "step": step, "top1": top1, "loss": .625,
+                         "evaluator": "deterministic_eager", "t": time.time()}
+                        for step, top1 in zip(stage.window, (.8341, .8340, .8338), strict=True)]
+        (prior_run / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in observations))
+        rejected = {"plan_sha256": progressive.recipe_digest(plan), "stage": asdict(stage), "passed": False,
+                    "run": prior_run.name, "endpoint": stage.end, "infeasible_at": stage.end,
+                    "checkpoint": str(prior_run / "ckpt" / f"step_{stage.end:08d}")}
+        failed = {"candidate": rejected, "control": progressive.SKIPPED_CONTROL, "net": 0, "passed": False}
+        for label, receipt in (("plan", plan), ("candidate", rejected), ("result", failed)):
+            progressive.record(prior_dir / f"{label}.json", receipt)
+        plan = {**plan, "training_seed": 1, reanchor.SEED_RETRIAL: progressive.recipe_digest(failed)}
+        name = reanchor.SEED_RETRIAL
+    key = progressive.control_key_at(stage, endpoint, training_seed=plan.get("training_seed"))
+    candidate_name = progressive.arm_name(tmp_path, plan, f"candidate_{name}", moving=True)
+    control_name = progressive.arm_name(tmp_path, plan, f"control_{key}", moving=False)
+    (tmp_path / candidate_name).mkdir()
     progressive.record(tmp_path / candidate_name / "config.json", config)
     identity = {"plan_sha256": progressive.recipe_digest(plan), "endpoint": endpoint, "passed": True}
     window = [{"step": step, "t": time.time()} for step in progressive.holdout_window(endpoint)]
@@ -456,12 +477,15 @@ def test_continuous_retrial_publishes_only_the_verified_pair_and_pack(modules, t
                  "checkpoint": str(tmp_path / candidate_name / "ckpt" / f"step_{endpoint:08d}"), "window": window}
     control = {**identity, "run": control_name, "stage": key, "window": window}
     decision = {**identity, "candidate": candidate, "control": control, "net": stage.nominal_net}
-    directory = work / reanchor.DIRECT_RETRIAL
+    directory = work / name
     directory.mkdir()
     for name, value in (("plan", plan), ("candidate", candidate), ("control", control), ("result", decision)):
         progressive.record(directory / f"{name}.json", value)
 
     def verify_pair(root, actual, parent_state, recipe, moved, reference):
+        if seeded and actual == prior_plan:
+            assert (root, parent_state, recipe, moved, reference) == (tmp_path, state, stage, rejected, progressive.SKIPPED_CONTROL)
+            return failed
         assert (root, actual, parent_state, recipe, moved, reference) == (tmp_path, plan, state, stage, candidate, control)
         return decision
 
@@ -472,7 +496,10 @@ def test_continuous_retrial_publishes_only_the_verified_pair_and_pack(modules, t
     proof = {"work": "progressive_v3", "stage": asdict(stage), "attempt": 0, "quality_streak": 0,
              "registration_sha256": original["registration_sha256"], "reanchor_sha256": result["reanchor_sha256"],
              "decision_sha256": progressive.recipe_digest(result), "live_stage2_cut_fraction": .18}
-    pending = {"reason": "progressive_continuous_retrial_pair", "previous_checkpoint": parent,
+    if seeded:
+        proof["training_seed"] = 1
+    pending = {"reason": "progressive_seed_retrial_pair" if seeded else "progressive_continuous_retrial_pair",
+               "previous_checkpoint": parent,
                "checkpoint": candidate["checkpoint"], "step": endpoint, "net_removed": stage.nominal_net,
                "live_weights": state["live_weights"] - stage.nominal_net, "deadline_policy": {"progressive": proof}}
     monkeypatch.setattr(progressive, "committed_before", lambda *a, **k: True)

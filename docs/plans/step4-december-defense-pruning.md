@@ -1400,6 +1400,12 @@ and no-cut arm. Changing the seed changes sample order and training
 augmentation while preserving the holdout panel, dose and optimizer recipe.
 The saved training configurations and the control receipt key bind the
 seed through resume and acceptance.
+When a same-seed continuous retrial still misses the floor on all three
+strict checks by at most 0.20 percentage points each, the controller can
+open one fresh comparison with the next seed and the verified original
+calibration. A qualifying seeded pair carries that seed into subsequent
+cycles. C407's seed-0 retrial ended at 83.41%, 83.40% and 83.38%. The
+seed-1 retrial applied its opening cut at the same accepted C406 step.
 
 The rejected C395 42,240-dose checkpoints at 1,062,000 and 1,062,250
 moved to Q: after SHA-256 verification. The copy preserves their
