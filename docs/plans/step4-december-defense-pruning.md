@@ -1360,6 +1360,14 @@ PDF and PPTX, and checked all 27 archive entries. The author and repository
 link render on the first report page and final slide. The preview uses the
 accepted C404 measurements and the December 18 20:00 Moscow cutoff.
 
+A second local preview exercised the accepted compact recovery receipt
+from C405. The report has eight pages and the PDF deck has ten slides.
+The ZIP passed its CRC check for all 27 entries. The archive and rendered
+files agree on 115,431,901 surviving weights and 83.66% holdout top-1.
+The first report page and last slide render the author and repository
+link. The data window starts at C384 and ends at accepted C405, with
+6,507,494 net removals over that interval.
+
 New v3/v4 reserve recoveries can reuse the verified deterministic
 holdout at their starting checkpoint, as primary recoveries already do.
 Frozen earlier launches retain their initial evaluation behavior. A
