@@ -1115,6 +1115,24 @@ left 19.42 GiB free on D: for the pending comparison and the next launch.
 The warm candidate continued training during the copy, with steady 50-step
 intervals around 163 images/s.
 
+The warm candidate completed eight cuts and returns in 574.4 seconds.
+The live cuts assigned 15,703 of 88,704 positions to stage 2, or 17.70%.
+At the first strict check at 1,099,750 the candidate reached 83.48%
+top-1 and CE 0.630495. Its warm source had 83.59% top-1 and CE 0.626994.
+The controller rejected the candidate and skipped the control.
+
+One matched retry keeps the original fixed-mask probe's rate at 1.9e-6
+for the entire compact schedule. Both arms use that rate. The moving
+arm reuses the verified initial positive-wdw selection from that exact
+source and collects fresh gradients for subsequent cuts. This holds the
+opening dose, allocation, and all decision gates fixed while checking
+the effect of raising the learning rate at the start. The verifier
+requires the prior early rejection, a CE increase of at least 0.002
+against the warm source, and the signed and physical dose of that arm.
+The earlier allocation-tail endpoint at 1,100,750 was also archived on
+Q: with per-file SHA-256 verification. Its rejection receipt stays on
+D:. The move left 18.32 GiB free before the low-rate retry.
+
 The verified C404 parent cache contained all three expected files and
 matched their original identities. Windows C: had 7.39 GiB free, below
 the 7.86 GiB required to cache a different fixed-mask checkpoint with its

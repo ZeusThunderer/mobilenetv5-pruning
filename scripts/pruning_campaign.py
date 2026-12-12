@@ -761,8 +761,8 @@ def ensure_training(
         if (selection is not None or attenuation or recovery_schedule is not None or step_lr is not None
                 or fixed_mask_lr_rise is not None or head_only or head_only_after is not None
                 or type(switch) is not int or not anchor < switch < end
-                or type(lr) not in (int, float) or type(floor) not in (int, float) or not 0 < floor < lr < math.inf):
-            raise ValueError("A linear recovery tail requires a fixed-mask boundary and two finite learning rates")
+                or type(lr) not in (int, float) or type(floor) not in (int, float) or not 0 < floor <= lr < math.inf):
+            raise ValueError("A linear recovery tail requires a fixed-mask boundary and finite nonincreasing learning rates")
         options.update({"optim.schedule": "linear_tail_recovery", "optim.recovery_start_step": switch,
                         "optim.recovery_decay_steps": end - switch, "optim.min_lr_ratio": floor / lr})
     if averaged_recovery_lr is not None and (

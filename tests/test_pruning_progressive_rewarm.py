@@ -97,12 +97,13 @@ def test_refresh_receipt_requires_verified_qualifying_measurements(refresh):
         case.reanchor.can_reanchor(*case.inputs, case.deadline)
 
 
-@pytest.mark.parametrize("rescue_attempt", [None, "compact", "compact_smooth", "compact_warm"])
+@pytest.mark.parametrize("rescue_attempt", [None, "compact", "compact_smooth", "compact_warm", "compact_warm_low"])
 def test_compact_pair_keeps_accepted_parent_and_reuses_the_verified_opening(refresh, monkeypatch, rescue_attempt):
     case = refresh
     rewarm, progressive = case.rewarm, case.progressive
     rescued = rescue_attempt is not None
-    warm = rescue_attempt == rewarm.WARM_COMPACT
+    low = rescue_attempt == rewarm.WARM_LOW
+    warm = rescue_attempt == rewarm.WARM_COMPACT or low
     _, work, state, original = case.inputs
     state["holdout"] = {"step": state["step"], "top1": .8358, "loss": .6289}
     plan = rewarm._refresh_plan(work, state, original)
@@ -116,8 +117,12 @@ def test_compact_pair_keeps_accepted_parent_and_reuses_the_verified_opening(refr
     assert not case.reanchor.can_reanchor(*case.inputs, case.deadline)
 
     def verified_opening(receipt_work, registered, stage, *, label):
-        assert receipt_work == work and registered == original and label == "calibration_0"
+        assert receipt_work == work
         assert stage.cuts == 8 and stage.target == 12672
+        if label == "calibration_compact_warm":
+            assert low and registered["source"] == probe["checkpoint"] and stage.lr > stage.floor_lr
+            return "same-warm-source-opening"
+        assert registered == original and label == "calibration_0"
         return "unchanged-signed-opening"
 
     def run_pair(root, workspace, plan, parent, stage, compute, attempt):
@@ -127,6 +132,13 @@ def test_compact_pair_keeps_accepted_parent_and_reuses_the_verified_opening(refr
             assert plan["live_stage2_cut_fraction"] == .18 and plan["rewarm_sha256"] == progressive.recipe_digest(probe)
             assert plan["control_source_holdout_sha256"] == progressive.recipe_digest(probe["window"][-1])
             assert not any(key.startswith("reused_") for key in plan)
+            if low:
+                return {"passed": False, "net": 0, "candidate": {"passed": False}}
+            return {"passed": True, "net": 70960}
+        if attempt == rewarm.WARM_LOW:
+            assert low and plan["source"] == probe["checkpoint"] and plan["parent"] == state["checkpoint"]
+            assert stage.lr == stage.floor_lr == 1.9e-6 and stage.cuts == 8 and stage.target == 12672
+            assert plan["stage"] == asdict(stage) and plan["reused_warm_calibration_sha256"] == "same-warm-source-opening"
             return {"passed": True, "net": 70960}
         assert plan["source"] == plan["parent"] == state["checkpoint"]
         assert attempt == "compact" and plan["live_stage2_cut_fraction"] == .18 and parent == state
@@ -177,6 +189,15 @@ def test_compact_pair_keeps_accepted_parent_and_reuses_the_verified_opening(refr
             monkeypatch.setattr(rewarm, "_verified_probe", lambda *a: probe)
             monkeypatch.setattr(rewarm, "freeze", lambda *a, **k: tail_plan)
             monkeypatch.setattr(rewarm, "verify_tail", lambda *a: tail_pair["candidate"])
+            if low:
+                trial_checkpoint = case.inputs[0] / "rejected_warm"
+                monkeypatch.setattr(rewarm, "candidate_source", lambda root, state, plan, stage, result, attempt:
+                                    (trial_checkpoint, stage.window[0]) if attempt == rewarm.WARM_COMPACT else None)
+                monkeypatch.setattr(rewarm, "holdout", lambda *a: {1099750: {
+                    "evaluator": rewarm.DETERMINISTIC_HOLDOUT, "top1": .8348, "loss": .6305, "t": time.time(),
+                }})
+                monkeypatch.setattr(rewarm, "verify_arm", lambda *a, **k: None)
+                monkeypatch.setattr(rewarm, "verify_dose", lambda *a, **k: (70960, 70960))
         progressive.record(tail_work / "plan.json", tail_plan)
         progressive.record(tail_work / "result.json", tail_pair)
 
@@ -196,6 +217,8 @@ def test_compact_pair_keeps_accepted_parent_and_reuses_the_verified_opening(refr
         assert result[0]["compact_tail_sha256"] == progressive.recipe_digest(tail_plan)
     if warm:
         assert result[0]["source"] == probe["checkpoint"] and result[1].start == 1098500
+        if low:
+            assert result[1].lr == result[1].floor_lr
         tail_pair["candidate"]["window"][-1]["top1"] = .8344
         progressive.record(tail_work / "result.json", tail_pair)
         assert case.rewarm._warm_compact_rejection(work, original) is None

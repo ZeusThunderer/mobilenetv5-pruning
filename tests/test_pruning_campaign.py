@@ -352,8 +352,8 @@ def test_split_bounded_training_launches_with_the_exact_staggered_offsets(tmp_pa
                                bounded_cut={"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt"})
 
 
-@pytest.mark.parametrize("interval, return_offset", [(64, 33), (132, 69)])
-def test_abrupt_training_passes_the_live_stage2_quota_to_the_worker(tmp_path, monkeypatch, runner, interval, return_offset):
+@pytest.mark.parametrize("interval, return_offset, rate", [(64, 33, None), (132, 69, 3.75e-6), (132, 69, 1.9e-6)])
+def test_abrupt_training_passes_the_live_stage2_quota_to_the_worker(tmp_path, monkeypatch, runner, interval, return_offset, rate):
     from sparsify.train.recovery import RecoveryGate
 
     root = Path(__file__).resolve().parents[1]
@@ -368,6 +368,9 @@ def test_abrupt_training_passes_the_live_stage2_quota_to_the_worker(tmp_path, mo
         assert cfg.prune.live_stage2_cut_fraction == .18 and cfg.prune.every == interval
         assert not getattr(cfg.prune, "compensated_attenuation", False)
         assert cfg.defrost.repair_recent and cfg.defrost.offset == return_offset
+        if rate is not None:
+            assert cfg.optim.lr == rate and cfg.optim.min_lr_ratio == 1.9e-6 / rate
+            assert cfg.optim.schedule == "linear_tail_recovery"
         raise InterruptedError("verified direct-cut allocation")
 
     monkeypatch.setattr(trainer, "build_state", model_ready)
@@ -381,7 +384,7 @@ def test_abrupt_training_passes_the_live_stage2_quota_to_the_worker(tmp_path, mo
 
     monkeypatch.setattr(runner, "run_script", launch)
     common = {"gate": RecoveryGate(1750, .69, .835), "moving_budget": .05, "adaptive_cut_target": 40, "bounded_cut": cut}
-    options = {"bounded_cadence": (132, 69, 8), "lr": 3.75e-6, "linear_tail_lr": (172000, 1.9e-6)} if interval == 132 else {}
+    options = {"bounded_cadence": (132, 69, 8), "lr": rate, "linear_tail_lr": (172000, 1.9e-6)} if rate is not None else {}
     updates = 3250 if options else 2000
     with pytest.raises(InterruptedError, match="verified direct-cut allocation"):
         runner.ensure_training("stage2", tmp_path / "parent", None, 170000 + updates, updates, moving_cadence=15, **common, **options)

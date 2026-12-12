@@ -722,7 +722,8 @@ def calibration(root, work, plan, stage, compute, label):
     name = arm_name(root, plan, label.replace("calibration_", "candidate_", 1), moving=True)
     directory = work / label
     reused = {"calibration_reanchor": ("reserve", "calibration_1"), "calibration_allocation": ("primary", "calibration_0"),
-              "calibration_compact": ("primary", "calibration_0")}.get(label)
+              "calibration_compact": ("primary", "calibration_0"),
+              "calibration_compact_warm_low": ("warm", "calibration_compact_warm")}.get(label)
     if reused is not None and f"reused_{reused[0]}_calibration_sha256" in plan:
         role, source = reused
         directory = (work.parent if label == "calibration_allocation" else work) / source

@@ -16,6 +16,8 @@ from pruning_progressive import (
     recipe_digest,
     run_attempt,
     stage_budget_seconds,
+    verify_arm,
+    verify_dose,
 )
 from pruning_progressive_allocation import STAGE2_CAP
 from pruning_progressive_reanchor import (
@@ -42,6 +44,7 @@ from pruning_progressive_rescue import (
 )
 from pruning_progressive_tail import tail_run, verify_tail
 
+from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
 from sparsify.train.recovery import RECOVERY_INTERVAL
 
 DIRECTORY = "headroom_rewarm"
@@ -49,6 +52,7 @@ ATTEMPT = "rewarm"
 PAIR = f"progressive_attempt_{ATTEMPT}.json"
 WITNESS = f"{DIRECTORY}/acceptance.json"
 WARM_COMPACT = "compact_warm"
+WARM_LOW = "compact_warm_low"
 
 
 def _warm_compact_rejection(work, plan):
@@ -103,34 +107,76 @@ def _warm_compact_plan(root, work, state, original, plan, stage, pair):
     return retry, warmed
 
 
-def _run_warm_compact(root, work, state, original, plan, stage, pair, refresh, measured, *, compute=None):
-    trial = work / WARM_COMPACT
-    decision, frozen = trial / "result.json", trial / "plan.json"
-    if compute is not None and not frozen.is_file() and compute.remaining_seconds <= stage_budget_seconds(stage):
+def _warm_low_source(work, state, warm, stage, result):
+    source = candidate_source(work, state, warm, stage, result, WARM_COMPACT)
+    if source is None or source[1] != stage.window[0]:
         return None
-    if decision.is_file() and read(decision)["passed"] is False:
+    initial = control_source_holdout(warm, stage)
+    final = holdout(source[0].parents[1]).get(source[1], {})
+    if (initial is None or final.get("evaluator") != DETERMINISTIC_HOLDOUT or not 0 < final["t"] < warm["deadline"]
+            or final["loss"] - initial["loss"] < .002 or stage.lr <= stage.floor_lr):
+        return None
+    return source
+
+
+def _warm_low_plan(root, work, state, warm, stage, result):
+    source = _warm_low_source(work, state, warm, stage, result)
+    if source is None:
+        return None
+    verify_arm(root, warm, stage, result["candidate"], moving=True)
+    if min(verify_dose(warm, state, stage, source[0], endpoint=source[1])) < stage.minimum_net:
+        return None
+    calibration = _reserve_calibration(work, warm, stage, label=f"calibration_{WARM_COMPACT}")
+    if calibration is None:
+        return None
+    retry = replace(stage, lr=stage.floor_lr)
+    expected = {**warm, "stage": asdict(retry), "reused_warm_calibration_sha256": calibration,
+                "compact_sha256": recipe_digest({"prior_plan": warm, "prior_result": result})}
+    return expected, retry
+
+
+def _warm_decision(root, work, state, plan, stage, attempt, compute):
+    trial = work / attempt
+    decision, frozen = trial / "result.json", trial / "plan.json"
+    if trial.resolve() != trial or any(
+        p.is_file() and p.stat().st_ctime_ns / 1e9 >= plan["deadline"] for p in (decision, frozen)
+    ):
+        raise ValueError("The warm compact comparison missed its registered cutoff")
+    if compute is not None:
+        trial.mkdir(exist_ok=True)
+    _frozen(frozen, plan, create=compute is not None)
+    if decision.is_file():
+        return read(decision)
+    if compute is None:
+        raise ValueError("The warm compact acceptance lacks a paired decision")
+    verdict = run_attempt(root, work, plan, state, stage, compute, attempt)
+    _frozen(decision, verdict, create=True)
+    return verdict
+
+
+def _run_warm_compact(root, work, state, original, plan, stage, pair, refresh, measured, *, compute=None):
+    if (compute is not None and not (work / WARM_COMPACT / "plan.json").is_file()
+            and compute.remaining_seconds <= stage_budget_seconds(stage)):
         return None
     registered = _warm_compact_plan(root, work, state, original, plan, stage, pair)
     if registered is None:
         return None
     retry, warmed = registered
-    if trial.resolve() != trial or any(
-        p.is_file() and p.stat().st_ctime_ns / 1e9 >= original["deadline"] for p in (decision, frozen)
-    ):
-        raise ValueError("The warm compact comparison missed its registered cutoff")
-    if compute is not None:
-        trial.mkdir(exist_ok=True)
-    _frozen(frozen, retry, create=compute is not None)
-    if decision.is_file():
-        verdict = read(decision)
-    elif compute is not None:
-        verdict = run_attempt(root, work, retry, state, warmed, compute, WARM_COMPACT)
-        _frozen(decision, verdict, create=True)
-    else:
-        raise ValueError("The warm compact acceptance lacks a paired decision")
+    attempt = WARM_COMPACT
+    verdict = _warm_decision(root, work, state, retry, warmed, attempt, compute)
     if not verdict["passed"]:
-        return None
-    verdict = _paired_result(root, work, state, retry, warmed, verdict, attempt=WARM_COMPACT)
+        attempt = WARM_LOW
+        if (compute is not None and not (work / attempt / "plan.json").is_file()
+                and compute.remaining_seconds <= stage_budget_seconds(warmed)):
+            return None
+        lower = _warm_low_plan(root, work, state, retry, warmed, verdict)
+        if lower is None:
+            return None
+        retry, warmed = lower
+        verdict = _warm_decision(root, work, state, retry, warmed, attempt, compute)
+        if not verdict["passed"]:
+            return None
+    verdict = _paired_result(root, work, state, retry, warmed, verdict, attempt=attempt)
     return _success(work / WITNESS, refresh, measured, retry, verdict, create=compute is not None)
 
 
@@ -255,10 +301,18 @@ def can_rewarm(root, work, state, original, remaining):
             trial = work / WARM_COMPACT
             decision = trial / "result.json"
             probe = work / "reanchor/probe.json"
-            return (tail_attempt == COMPACT_SMOOTH and _warm_compact_rejection(work, plan) is not None
-                    and probe.is_file() and _warm_compact_source_qualifies(read(probe), plan, state["holdout"])
-                    and ((trial / "plan.json").is_file() or remaining > stage_budget_seconds(stage))
-                    and (not decision.is_file() or read(decision)["passed"] is True))
+            if (tail_attempt != COMPACT_SMOOTH or _warm_compact_rejection(work, plan) is None
+                    or not probe.is_file() or not _warm_compact_source_qualifies(read(probe), plan, state["holdout"])):
+                return False
+            if not decision.is_file() or read(decision)["passed"] is True:
+                return (trial / "plan.json").is_file() or remaining > stage_budget_seconds(stage)
+            warm = read(trial / "plan.json")
+            warm_stage = Stage(**warm["stage"])
+            low = work / WARM_LOW
+            low_result = low / "result.json"
+            return (_warm_low_source(work, state, warm, warm_stage, read(decision)) is not None
+                    and ((low / "plan.json").is_file() or remaining > stage_budget_seconds(warm_stage))
+                    and (not low_result.is_file() or read(low_result)["passed"] is True))
         return (candidate_source(work, state, plan, stage, read(pair_path), tail_attempt) is not None
                 and ((directory / "plan.json").is_file() or has_time(stage, remaining)))
     return registered is not None and ((work / DIRECTORY / "pair_plan.json").is_file()
