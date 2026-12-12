@@ -235,13 +235,14 @@ def test_headroom_recovery_cannot_widen_a_failed_short_stage(modules, tmp_path, 
 
 
 @pytest.mark.parametrize("mode", ["failed", "ordinary", "continuous", "narrow_miss", "alternate_rate", "alternate_near",
-                                  "alternate_two_early", "scheduled_alternate", "ordinary_alternate"])
+                                  "alternate_two_early", "scheduled_alternate", "ordinary_alternate", "ordinary_recovering"])
 def test_completed_reanchor_replays_the_same_pair_without_new_compute(modules, tmp_path, monkeypatch, mode):
     progressive, reanchor, _ = modules
     probe_passed = mode in ("ordinary", "continuous")
-    ordinary_alternate = mode == "ordinary_alternate"
+    ordinary_recovering = mode == "ordinary_recovering"
+    ordinary_alternate = mode in ("ordinary_alternate", "ordinary_recovering")
     scheduled_alternate = mode == "scheduled_alternate" or ordinary_alternate
-    continuous = mode not in ("failed", "ordinary", "ordinary_alternate")
+    continuous = mode not in ("failed", "ordinary") and not ordinary_alternate
     narrow_miss = mode == "narrow_miss"
     alternate_near = mode == "alternate_near"
     alternate_two_early = mode == "alternate_two_early"
@@ -276,21 +277,26 @@ def test_completed_reanchor_replays_the_same_pair_without_new_compute(modules, t
             plan.update(lr=1.9e-6, average_from=prior["step"] + 500)
             if ordinary_alternate:
                 plan.update(min_top1=.837, max_ce=.631)
+                strict_top1s = (.8350, .8343, .8365) if ordinary_recovering else (.8356, .8361, .8364)
                 probe["window"] = [{"step": step, "top1": top1, "loss": .629, "t": time.time(),
                                     "evaluator": "deterministic_eager"} for step, top1 in
-                                   zip(progressive.holdout_window(plan["end"]), (.8356, .8361, .8364), strict=True)]
+                                   zip(progressive.holdout_window(plan["end"]), strict_top1s, strict=True)]
             probe["plan_sha256"] = progressive.recipe_digest(plan)
         directory = work / reanchor.ATTEMPT
         directory.mkdir()
         progressive.record(directory / "plan.json", plan)
         progressive.record(directory / "probe.json", probe)
         progressive.record(directory / "result.json", reanchor._failure(plan, probe))
-        for index, top1 in ((0, .8329), (1, .8349), (2, .8352)):
+        for index, top1 in ((0, .8329), (1, .8339 if ordinary_recovering else .8349), (2, .8352)):
             window = [dict(row) for row in probe["window"]]
             window[index]["top1"] = top1
             assert not reanchor._compact_probe_retry(plan, {**probe, "window": window})
             if ordinary_alternate:
                 assert reanchor._alternate_plan(plan, {**probe, "window": window}) is None
+        if ordinary_recovering:
+            window = [dict(row) for row in probe["window"]]
+            window[-1]["loss"] = .630
+            assert reanchor._alternate_plan(plan, {**probe, "window": window}) is None
     selected = probe
     if alternate_rate:
         alt_dir = work / reanchor.ALTERNATE_RATE

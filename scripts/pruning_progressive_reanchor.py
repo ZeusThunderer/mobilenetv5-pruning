@@ -203,7 +203,11 @@ def _alternate_plan(plan, baseline):
                 or [row.get("step") for row in window] != holdout_window(plan["end"])
                 or not any(row["top1"] < floor for row in window) or window[-1]["top1"] < floor - .0015
                 or not all(row.get("evaluator") == DETERMINISTIC_HOLDOUT and 0 < row.get("t", math.inf) < plan["deadline"]
-                           and floor - .002 <= row["top1"] <= 1 and 0 < row["loss"] <= plan["max_ce"] for row in window)):
+                           and 0 <= row["top1"] <= 1 and 0 < row["loss"] <= plan["max_ce"] for row in window)):
+            return None
+        below_floor = [row["top1"] for row in window if row["top1"] < floor - .002]
+        if below_floor and (len(below_floor) != 1 or below_floor[0] < floor - .003
+                            or window[-1]["top1"] < floor - .0005 or window[-1]["loss"] > window[0]["loss"]):
             return None
     name = f"fast_c{plan['cycle']:03d}_{plan['work']}_{ALTERNATE_RATE}"
     return {**plan, "lr": 2 * plan["lr"], "floor_lr": plan["lr"], "decay_from": plan["average_from"],

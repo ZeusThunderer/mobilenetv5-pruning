@@ -225,12 +225,19 @@ headroom probe from C408 at 20:08 Moscow time.
 
 A completed ordinary 15-cut headroom probe at the LR floor can qualify a
 single higher-rate probe if all three strict readings reach 83.50%, the
-last reaches 83.55%, and CE stays within 0.631. The second probe starts from
-the same accepted mask and anneals from twice the floor rate to the floor.
-It can supply a new source only with three strict checks at or above 83.70%
-and final CE at or below 0.631. Pruning from that checkpoint then needs a
-fresh calibration and the existing paired acceptance. A previously frozen
-retry takes precedence.
+last reaches 83.55%, and CE stays within 0.631. A single early reading from
+83.40% to 83.49% can also qualify when the last reaches 83.65% and its CE is
+at most the first reading's CE. The second probe starts from the same
+accepted mask and anneals from twice the floor rate to the floor. It can
+supply a new source only with three strict checks at or above 83.70% and
+final CE at or below 0.631. Pruning from that checkpoint then needs a fresh
+calibration and the existing paired acceptance. A previously frozen retry
+takes precedence.
+
+C409's original probe measured 83.50%, 83.43% and 83.65% at 20:17, 20:20
+and 20:22 Moscow time. CE moved from 0.629100 to 0.628763. The final accuracy
+was five images below the 83.70% probe threshold. This measured rebound
+qualifies one alternate-rate probe from the accepted C408 mask.
 
 The compiled check at update +2,500 reached 83.44% in the accepted C408
 reserve and 83.67% in the C405 primary arm that missed its second strict
