@@ -1294,6 +1294,22 @@ reserve reached 83.55% and then 83.47%. Its verified endpoint retained
 35,480 physical removals and opened the registered 750-update fixed-mask
 recovery at constant 1.9e-6 from step 1,102,500.
 
+C406 was committed at 11:58 Moscow on December 12. The recovery
+candidate's top-1 values were 83.56%, 83.55% and 83.51%. All three
+matched points passed with top-1 gaps of −0.01, −0.10 and −0.01 percentage
+points. The endpoint achieved 2.564113x with 115,396,421 surviving
+weights and CE 0.625319. Its 35,480 accepted removals took 68.5 calendar
+minutes, or 31,098 removals per hour.
+
+The service reloaded after the final control worker exited and its
+checkpoint was durable. The controller used both saved tails and
+published the C406 acceptance witness. Replaying the original absolute
+rejection repeated a 27.5-second scan of the saved 25,344-dose candidate.
+That path now shares the existing identity-bound physical-dose receipt
+used by near-miss recovery. Changed model, mask or metric files require
+a fresh scan. C407 opened one calibration process with the registered
+12,672-weight primary and 6,336-weight reserve as two outputs.
+
 The rejected C395 42,240-dose checkpoints at 1,062,000 and 1,062,250
 moved to Q: after SHA-256 verification. The copy preserves their
 shared collector and latest-checkpoint pointer. It released 8.83 GiB

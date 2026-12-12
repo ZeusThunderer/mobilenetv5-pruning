@@ -84,6 +84,36 @@ def test_rejected_dose_cache_reopens_changed_checkpoint_inputs(progressive, tmp_
     assert calls == [endpoint, endpoint]
 
 
+def test_terminal_absolute_rejection_reuses_its_verified_physical_dose(progressive, tmp_path, monkeypatch):
+    worker = importlib.import_module("pruning_progressive_dose")
+    stage = progressive.Stage(start=1101500, cuts=4, target=25344, lr=1.9e-6, floor_lr=1.9e-6)
+    parent = tmp_path / "accepted"
+    tip = tmp_path / "candidate" / "ckpt" / f"step_{stage.end:08d}"
+    files = worker.dose_files(tip, parent)
+    for path in files:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"complete")
+    plan = {"work": "progressive_v3", "parent": str(parent), "candidate_first": True, "total": 295889472}
+    state = {"live_weights": 115431901}
+    moved = {"passed": False, "checkpoint": str(tip)}
+    scans = []
+
+    def scan(plan, state, recipe, path, *, endpoint):
+        assert recipe == stage and path == tip and endpoint == stage.end
+        scans.append(endpoint)
+        return stage.nominal_net, stage.nominal_net
+
+    monkeypatch.setattr(progressive, "verify_arm", lambda *a, **k: ({}, None))
+    monkeypatch.setattr(progressive, "verify_dose", scan)
+    original = progressive.verify_decision(tmp_path, plan, state, stage, moved, progressive.SKIPPED_CONTROL)
+    assert not original["passed"] and original["net"] == stage.nominal_net
+    assert progressive.verify_decision(tmp_path, plan, state, stage, moved, progressive.SKIPPED_CONTROL) == original
+    assert scans == [stage.end]
+    files[0].write_bytes(b"changed")
+    assert progressive.verify_decision(tmp_path, plan, state, stage, moved, progressive.SKIPPED_CONTROL) == original
+    assert scans == [stage.end, stage.end]
+
+
 def test_absolute_rejections_use_only_two_moving_arms_across_restarts(progressive, tmp_path, monkeypatch):
     stage = progressive.Stage(start=1062500, cuts=15, target=25344)
     plan = {"candidate_first": True, "work": "progressive_v2"}

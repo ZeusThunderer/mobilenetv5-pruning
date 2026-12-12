@@ -25,7 +25,7 @@ from pruning_compute import (
 )
 from pruning_pilot import checkpoint_masks, complete_checkpoint, holdout
 from pruning_progress import ACTIVE_ARM, ActiveArm
-from pruning_progressive_dose import CandidateDoseVerification
+from pruning_progressive_dose import CandidateDoseVerification, verify_rejected_dose
 from pruning_sustained import AVERAGED_QUALITY_STOP, committed_before, recipe_digest
 from pruning_sustained import read_receipt as read
 
@@ -1112,7 +1112,13 @@ def verify_decision(root, plan, state, stage, moved, control, *, dose_verificati
     mask_net, net = 0, 0
     if moved.get("checkpoint") and "infeasible_at" not in moved:
         verified = dose_verification.verified() if dose_verification is not None else None
-        mask_net, net = verified if verified is not None else verify_dose(plan, state, stage, Path(moved["checkpoint"]))
+        checkpoint = Path(moved["checkpoint"])
+        if verified is not None:
+            mask_net, net = verified
+        elif not moved["passed"] and plan.get("work") in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4]):
+            mask_net, net = verify_rejected_dose(verify_dose, plan, state, stage, checkpoint, endpoint=stage.end)
+        else:
+            mask_net, net = verify_dose(plan, state, stage, checkpoint)
     return {"plan_sha256": recipe_digest(plan), "stage": asdict(stage), "candidate": moved, "control": control,
             "paired": window, "mask_net": mask_net, "net": net,
             "passed": moved["passed"] and paired and min(mask_net, net) >= stage.minimum_net}
