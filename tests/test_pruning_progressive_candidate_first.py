@@ -1011,6 +1011,52 @@ def test_promotes_only_the_published_checkpoint_after_cutoff_witness(progressive
         assert events == ["published", "witness"]
 
 
+def test_failed_primary_recovery_releases_only_verified_rejections(progressive, tmp_path, monkeypatch):
+    rescue = importlib.import_module("pruning_progressive_rescue")
+    stage = progressive.Stage(start=1_097_250, cuts=15, target=12672)
+    parent = tmp_path / "accepted" / f"step_{stage.start:08d}"
+    parent.mkdir(parents=True)
+    state = {"cycle": 404, "checkpoint": str(parent)}
+    plan = {"work": "progressive_v3", "cycle": 405, "parent": str(parent), "source": str(parent)}
+    work = tmp_path / "cycle_405/progressive_v3"
+    work.mkdir(parents=True)
+    name = progressive.arm_name(tmp_path, plan, "candidate_0", moving=True)
+    run = tmp_path / name
+    checkpoint = run / "ckpt" / f"step_{stage.window[1]:08d}"
+    checkpoint.mkdir(parents=True)
+    metrics = run / "metrics.jsonl"
+    metrics.write_text("measured rejection\n")
+    candidate = {"passed": False, "checkpoint": str(checkpoint)}
+    result = {"passed": False, "candidate": candidate, "control": progressive.SKIPPED_CONTROL,
+              "plan_sha256": progressive.recipe_digest(plan), "stage": asdict(stage)}
+    progressive.record(tmp_path / "accepted.json", state)
+    progressive.record(work / "progressive_candidate_0.json", candidate)
+    progressive.record(work / "progressive_attempt_0.json", result)
+    verified = [False]
+    checked = []
+
+    def retire(*args, attempt):
+        assert args == (tmp_path, work, state, plan, stage, result) and attempt == 0
+        return verified[0]
+
+    def verify(*args):
+        checked.append(checkpoint.exists())
+        return result
+
+    monkeypatch.setattr(rescue, "retire_failed_rescue_candidate", retire)
+    monkeypatch.setattr(progressive, "verify_decision", verify)
+    assert not progressive.reclaim_failed_primary_recovery(tmp_path, work, plan, state, stage, result)
+    assert checkpoint.is_dir() and not checked
+    verified[0] = True
+    assert progressive.reclaim_failed_primary_recovery(tmp_path, work, plan, state, stage, result)
+    assert not checkpoint.exists() and metrics.is_file() and parent.is_dir()
+    assert progressive.reclaim_failed_primary_recovery(tmp_path, work, plan, state, stage, result)
+    assert checked == [True]
+    assert progressive.read(work / "progressive_rejected_rotation.json") == {
+        "checkpoint": str(checkpoint), "result_sha256": progressive.recipe_digest(result),
+    }
+
+
 def test_headroom_registration_keeps_the_accepted_parent_and_legacy_checkpoints(progressive, tmp_path, monkeypatch):
     headroom = importlib.import_module("pruning_progressive_headroom")
     source = str(tmp_path / "headroom/ckpt/step_01066500")

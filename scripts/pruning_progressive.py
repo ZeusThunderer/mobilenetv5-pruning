@@ -3,6 +3,7 @@
 import errno
 import hashlib
 import math
+import os
 import shutil
 import time
 from contextlib import ExitStack
@@ -1053,15 +1054,47 @@ def primary_attempt(root, work, plan, state, stage, compute, measured=None):
             reserve = max(MIN_FREE_FIXED, FIXED_CHECKPOINT_BYTES + MIN_FREE)
         if shutil.disk_usage(root).free >= reserve:
             return result
-        record(rotation, {"result_sha256": recipe_digest(result), "checkpoint": result["candidate"]["checkpoint"]})
+    rotate_rejected_primary(root, work, plan, state, result)
+    return result
+
+
+def rotate_rejected_primary(root, work, plan, state, result):
     retired = Path(result["candidate"]["checkpoint"]).parent
     expected = root / arm_name(root, plan, "candidate_0", moving=True) / "ckpt"
-    if retired != expected or retired.resolve() != expected or Path(state["checkpoint"]).parent == retired:
+    if (retired != expected or retired.resolve() != expected or Path(state["checkpoint"]).parent == retired
+            or result["passed"] or result["plan_sha256"] != recipe_digest(plan)):
         raise ValueError("Refusing to rotate a checkpoint outside the rejected progressive arm")
+    rotation = work / "progressive_rejected_rotation.json"
+    witness = {"result_sha256": recipe_digest(result), "checkpoint": result["candidate"]["checkpoint"]}
+    if rotation.is_file():
+        if read(rotation) != witness:
+            raise ValueError("The rotated candidate no longer matches its frozen rejection")
+    else:
+        record(rotation, witness)
     if retired.exists():
+        with rotation.open("rb") as handle:
+            os.fsync(handle.fileno())
         shutil.rmtree(retired)
         print(f"Rotated the rejected candidate checkpoint to make space for the registered reserve at {work}", flush=True)
-    return result
+
+
+def reclaim_failed_primary_recovery(root, work, plan, state, stage, result):
+    from pruning_progressive_rescue import retire_failed_rescue_candidate
+
+    if (result["passed"] or result["candidate"]["passed"] or result["control"] != SKIPPED_CONTROL
+            or not result["candidate"].get("checkpoint") or (work.parent / "accepted.json").exists()):
+        return False
+    try:
+        current = read(root / "accepted.json")
+    except FileNotFoundError:
+        return False
+    if current["cycle"] != state["cycle"] or current["checkpoint"] != state["checkpoint"]:
+        return False
+    if not retire_failed_rescue_candidate(root, work, state, plan, stage, result, attempt=0):
+        return False
+    verify_incumbent_rejection(root, work, plan, state, stage, result)
+    rotate_rejected_primary(root, work, plan, state, result)
+    return True
 
 
 def pace_evidence(root, state, request, net, now, deadline, total):
@@ -1111,6 +1144,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
     for attempt in (0, 1):
         if attempt == 1:
             if result["candidate"].get("checkpoint"):
+                if primary_supported:
+                    reclaim_failed_primary_recovery(root, work, plan, state, opening_stage, result)
                 result = primary_attempt(root, work, plan, state, opening_stage, compute, result)
             control_passed = result["control"]["passed"]
             stage = reserve_stage(stage, plan, control_passed)

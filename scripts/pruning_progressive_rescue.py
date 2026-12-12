@@ -1,6 +1,7 @@
 """One fixed-mask recovery window after a close progressive rejection."""
 
 import math
+import os
 import shutil
 import time
 from dataclasses import asdict
@@ -12,6 +13,7 @@ from pruning_campaign import TrialTimeLimit, check_resources, validate_training_
 from pruning_compute import CHECKPOINT_GRACE_SECONDS
 from pruning_pilot import complete_checkpoint, holdout
 from pruning_progressive import (
+    COMMIT,
     FIXED_CHECKPOINT_BYTES,
     MIN_FREE_FIXED,
     PROGRESSIVE_WORK,
@@ -41,6 +43,8 @@ from pruning_progressive_tail import (
     tail_run,
     verify_tail,
 )
+
+from sparsify.train.recovery import RECOVERY_INTERVAL
 
 DIRECTORY = "near_miss"
 PRIMARY_DIRECTORY = "near_miss_primary"
@@ -152,13 +156,24 @@ def freeze(root, work, state, original, stage, result, *, attempt=1):
         return None
     if step == stage.end and (result["mask_net"], result["net"]) != (mask_net, net):
         raise ValueError("The rejected candidate differs from its verified signed dose")
+    frozen = work / "plan.json"
+    registered = read(frozen) if frozen.is_file() else None
+    plan = recovery_plan(root, original, stage, result, source, step, net, attempt, registered)
+    if registered is not None:
+        if registered != plan:
+            raise ValueError("The registered near-miss recovery changed on resume")
+    else:
+        work.mkdir(exist_ok=True)
+        record(frozen, plan)
+    return plan
+
+
+def recovery_plan(root, original, stage, result, source, step, net, attempt, registered):
     control = reference_checkpoint(root, original, stage, step)
     plan = {"variant": NEAR_MISS_TAIL_VARIANT, "work": original["work"], "parent": original["parent"],
             "cycle": original["cycle"], "deadline": original["deadline"], "total": original["total"],
             "max_loss": original["max_loss"], "min_top1": original["min_top1"], "net": net, "lr": stage.lr,
             "start": step, "end": step + STEPS, "sources": {"candidate": str(source), "control": str(control)}}
-    frozen = work / "plan.json"
-    registered = read(frozen) if frozen.is_file() else None
     if attempt == 0:
         plan.update(attempt=0, lr=stage.floor_lr, primary_sha256=recipe_digest(result))
         if registered is None or registered.get("skip_start_eval") is True:
@@ -167,13 +182,67 @@ def freeze(root, work, state, original, stage, result, *, attempt=1):
         plan["reserve_sha256"] = recipe_digest(result)
     if supports_primary(original) and (registered is None or registered.get("stop_infeasible") is True):
         plan["stop_infeasible"] = True
-    if registered is not None:
-        if registered != plan:
-            raise ValueError("The registered near-miss recovery changed on resume")
-    else:
-        work.mkdir(exist_ok=True)
-        record(frozen, plan)
     return plan
+
+
+def retire_failed_rescue_candidate(root, work, state, original, stage, result, *, attempt=1):
+    """Retire only a measured, terminal near-miss output after recording its verification."""
+    tail = work / (PRIMARY_DIRECTORY if attempt == 0 else DIRECTORY)
+    accepted = root / "accepted.json"
+    frozen, receipt = tail / "plan.json", tail / "result.json"
+    if (type(attempt) is not int or attempt not in (0, 1) or root.resolve() != root
+            or original.get("work") not in PROGRESSIVE_WORK.values() or original.get("cycle") != state["cycle"] + 1
+            or work != root / f"cycle_{state['cycle'] + 1:03d}" / original["work"] or tail.resolve() != tail
+            or not accepted.is_file() or read(accepted) != state or not frozen.is_file() or not receipt.is_file()
+            or any((work.parent / name).exists() for name in ("accepted.json", COMMIT))):
+        return False
+    outcome = read(receipt)
+    failed = outcome.get("candidate")
+    if (set(outcome) != {"candidate", "passed"} or outcome["passed"] is not False
+            or not isinstance(failed, dict) or failed.get("passed") is not False or not failed.get("checkpoint")):
+        return False
+    plan = read(frozen)
+    moving = result["candidate"]
+    step = moving.get("infeasible_at", stage.end)
+    source = root / arm_name(root, original, f"candidate_{attempt}", moving=True) / "ckpt" / f"step_{step:08d}"
+    primary = Stage(**original["stage"])
+    expected_stage = primary if attempt == 0 else reserve_stage(primary, original, False)
+    if (stage != expected_stage or step not in stage.window or original.get("candidate_first") is not True
+            or original.get("parent") != state["checkpoint"] or result.get("control") != SKIPPED_CONTROL
+            or result.get("passed") is not False or moving.get("passed") is not False
+            or result.get("stage") != asdict(stage) or result.get("plan_sha256") != recipe_digest(original)
+            or read(work / "progressive_plan.json") != original
+            or read(work / f"progressive_attempt_{attempt}.json") != result
+            or read(work / f"progressive_candidate_{attempt}.json") != moving or moving.get("checkpoint") != str(source)
+            or type(net := plan.get("net")) is not int or not stage.minimum_net <= net <= stage.nominal_net
+            or step == stage.end and (result.get("mask_net"), result.get("net")) != (net, net)
+            or plan != recovery_plan(root, original, stage, result, source, step, net, attempt, plan)):
+        raise ValueError("The rejected near-miss candidate differs from its frozen recovery")
+    end = failed.get("infeasible_at", plan["end"])
+    run = root / tail_run(plan, "candidate")
+    tip = run / "ckpt" / f"step_{end:08d}"
+    protected = {Path(path).parent.resolve() for path in (*plan["sources"].values(), state["checkpoint"])}
+    if (end not in range(plan["start"] + RECOVERY_INTERVAL, plan["end"] + 1, RECOVERY_INTERVAL)
+            or failed["checkpoint"] != str(tip) or tip.resolve() != tip or tip.parent in protected):
+        raise ValueError("Refusing to retire a checkpoint outside the rejected near-miss candidate")
+    witness = tail / "rejected_candidate_rotation.json"
+    proof = {"checkpoint": str(tip), "plan_sha256": recipe_digest(plan), "result_sha256": recipe_digest(outcome)}
+    if witness.exists():
+        if read(witness) != proof:
+            raise ValueError("The rejected near-miss candidate differs from its rotation witness")
+    else:
+        if not tip.is_dir():
+            return False
+        if verify_tail(tip, plan, "candidate") != failed:
+            raise ValueError("The rejected near-miss candidate differs from its saved decision")
+        record(witness, proof)
+    if not tip.is_dir():
+        return True
+    with witness.open("rb") as handle:
+        os.fsync(handle.fileno())
+    shutil.rmtree(tip)
+    print(f"Rotated the verified rejected near-miss candidate checkpoint at {tip}", flush=True)
+    return True
 
 
 def verify_prefix(root, state, original, stage, plan):
@@ -224,7 +293,10 @@ def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1
     work = work / (PRIMARY_DIRECTORY if attempt == 0 else DIRECTORY)
     if (work / "result.json").is_file():
         data = read(work / "result.json")
-        return replay(root, work.parent, state, original, stage, result, attempt=attempt) if data["passed"] else None
+        if data["passed"]:
+            return replay(root, work.parent, state, original, stage, result, attempt=attempt)
+        retire_failed_rescue_candidate(root, work.parent, state, original, stage, result, attempt=attempt)
+        return None
     if not (work / "plan.json").is_file():
         selected = candidate_source(work.parent, state, original, stage, result, attempt)
         if (selected is None or not has_time(stage, compute.deadline - time.time())
@@ -248,6 +320,8 @@ def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1
             raise
         data = {"passed": False, "reason": str(error)}
     record(work / "result.json", data)
+    if not data["passed"]:
+        retire_failed_rescue_candidate(root, work.parent, state, original, stage, result, attempt=attempt)
     return (plan, data) if data["passed"] else None
 
 

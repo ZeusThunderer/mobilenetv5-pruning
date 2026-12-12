@@ -808,6 +808,21 @@ cuts. The compiled holdout rose from 83.43% top-1 and CE 0.633765
 at +1,750 to 83.49% and CE 0.631001 at +2,000. The 4.96 GiB
 checkpoint took 59.8 seconds to write, and the same worker logged
 +2,050 after the save. The strict holdouts begin at +2,750.
+C405's first two strict checks were 83.53% and 83.49% top-1. The
+second check missed by one of the 10,000 holdout images. The moving
+arm exited at +3,000 and saved its checkpoint in 39.5 seconds. The
+controller verified 133,050 physical removals and started the frozen
+750-update primary recovery at LR 1.9e-6 from that checkpoint. The
+first new strict holdout reached 83.54% top-1 with CE 0.628301.
+The second recovery holdout reached 83.48%, so the fixed-mask attempt
+saved its rejected endpoint and stopped after 500 updates. The
+registered 6,336-weight reserve started from accepted C404 at 05:02:17
+Moscow, applied its full opening cut with signed spend 0.00452611,
+and reported a compiled 83.72% top-1 and a subsequent optimizer update.
+The failed recovery output left 14.527 GiB free on D: against 14.474
+GiB required to start the reserve. Retaining both rejected primary
+outputs would leave about 5.70 GiB after saving the reserve pair,
+below the 13.336 GiB needed for its short paired CE continuation.
 The next measurable I/O opportunity is the ~80-second cold build and
 restore on acceptance-to-calibration handoff. The moving endpoint is
 already immutable during matched control. A speculative second native

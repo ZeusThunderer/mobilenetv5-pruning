@@ -180,6 +180,65 @@ def test_near_miss_uses_the_control_only_after_absolute_pass_and_replays_its_rec
         progressive.verify_pending(work.parent, state, pending, cutoff=original["deadline"])
 
 
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_failed_primary_rescue_retires_only_its_verified_candidate_tip(modules, tmp_path, monkeypatch, interrupt):
+    progressive, rescue, tail = modules
+    work, state, original, stage, result = registered_reserve(tmp_path, progressive, 1, attempt=0)
+    progressive.record(tmp_path / "accepted.json", state)
+    monkeypatch.setattr(rescue, "verify_dose", lambda *a, **k: (stage.nominal_net, stage.nominal_net))
+    recovery = work / rescue.PRIMARY_DIRECTORY
+    plan = rescue.freeze(tmp_path, recovery, state, original, stage, result, attempt=0)
+    start = plan["start"]
+    source = Path(plan["sources"]["candidate"])
+    control = Path(plan["sources"]["control"])
+    assert checkpoint(control.parents[1], start, progressive.record) == control
+    rows = {start + 250 * i: {"step": start + 250 * i, "kind": "holdout", "top1": top1, "loss": .63,
+                             "evaluator": "deterministic_eager"} for i, top1 in enumerate((.8354, .8348), 1)}
+    step = max(rows)
+    gate = tail.near_miss_candidate_gate(plan, "candidate")
+    run = tmp_path / tail.tail_run(plan, "candidate")
+    tip = checkpoint(run, step, progressive.record,
+                     tracker={RECOVERY_DECISION: gate.decision(rows, start, step, 250)})
+    config = {"init": {"ckpt": str(source)}, "prune": {"enabled": False}, "defrost": {"enabled": False},
+              "collector": {"enabled": False}, "optim": {"lr": plan["lr"], "schedule": "constant"},
+              "data": {"eval_splits": ["holdout"]}, "model": {"drop_rate": .2},
+              "aug": {"train_img_size": 224, "smoothing": 0.},
+              "train": {"steps": 750, "eval_every": 250, "eval_relative": True, "eval_at_start": False,
+                        "fixed_recovery_average_start": start, "recovery_weight_average_every": 250,
+                        "deterministic_recovery_holdout": True,
+                        "recovery": {"min_steps": 750, "max_steps": 750, "max_loss": .69, "min_top1": .835,
+                                     "stop_infeasible": True}}}
+    progressive.record(run / "config.json", config)
+    events = [event for at, row in rows.items() for event in ({"step": at, "kind": "recovery_weight_average"}, row)]
+    metrics = run / "metrics.jsonl"
+    metrics.write_text("".join(json.dumps(event) + "\n" for event in events))
+    monkeypatch.setattr(tail, "same_checkpoint_masks", lambda parent, saved: (parent, saved) == (source, tip))
+    failed = tail.verify_tail(tip, plan, "candidate")
+    outcome = {"candidate": failed, "passed": False}
+    monkeypatch.setattr(rescue, "arm", lambda *a, **k: failed)
+    compute = SimpleNamespace(deadline=original["deadline"])
+    witness = recovery / "rejected_candidate_rotation.json"
+    if interrupt:
+        def stop_before_unlink(path):
+            assert path == tip and witness.is_file()
+            raise OSError("interrupted after verification")
+
+        with monkeypatch.context() as changes:
+            changes.setattr(rescue.shutil, "rmtree", stop_before_unlink)
+            with pytest.raises(OSError, match="after verification"):
+                rescue.run_rescue(tmp_path, work, state, original, stage, result, compute, attempt=0)
+        assert tip.is_dir()
+        monkeypatch.setattr(rescue, "verify_tail", lambda *a: pytest.fail("repeated first-unlink verification"))
+
+    assert rescue.run_rescue(tmp_path, work, state, original, stage, result, compute, attempt=0) is None
+    assert not tip.exists() and source.is_dir() and control.is_dir() and Path(state["checkpoint"]).is_dir()
+    assert metrics.read_text() == "".join(json.dumps(event) + "\n" for event in events)
+    assert progressive.read(recovery / "plan.json") == plan and progressive.read(recovery / "result.json") == outcome
+    assert progressive.read(witness) == {"checkpoint": str(tip), "plan_sha256": progressive.recipe_digest(plan),
+                                         "result_sha256": progressive.recipe_digest(outcome)}
+    assert rescue.retire_failed_rescue_candidate(tmp_path, work, state, original, stage, result, attempt=0)
+
+
 def test_a_large_miss_cannot_reopen_the_controller(modules, tmp_path):
     progressive, rescue, _ = modules
     work, state, original, stage, result = registered_reserve(tmp_path, progressive, 0, top1=.8339)
