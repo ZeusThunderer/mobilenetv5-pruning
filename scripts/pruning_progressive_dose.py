@@ -29,15 +29,11 @@ def background_environment():
 class BranchPages:
     """Keep an immutable branch source warm for its next reader."""
 
-    def __init__(self, source, cache, deadline, *, window=None):
+    def __init__(self, source, cache, deadline):
         self.source, self.cache = source, cache
-        self.deadline, self.window = deadline, window
+        self.deadline = deadline
         self.process = None
         self.attempted = False
-
-    def observe(self, metric):
-        if self.window is not None and metric["kind"] == "train" and self.window[0] <= metric["step"] <= self.window[1]:
-            self.start()
 
     def start(self):
         if self.attempted or self.deadline - time.time() <= 180:

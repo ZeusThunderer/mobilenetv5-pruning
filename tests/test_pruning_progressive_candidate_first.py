@@ -1981,28 +1981,28 @@ def test_prefetch_waits_for_dose_and_ends_before_checkpoint_write(
     assert stops == [signal.SIGINT, .25, "kill"]
 
 
-@pytest.mark.parametrize("passed", [False, True])
-def test_compact_pair_holds_shared_parent_only_until_control_restores(progressive, tmp_path, monkeypatch, passed):
+@pytest.mark.parametrize("outcome", ["base", "extended", "shifted", "missed shift", "infeasible", "last check missed"])
+def test_compact_pair_holds_shared_parent_only_for_the_feasible_control(progressive, tmp_path, monkeypatch, outcome):
     stage = progressive.Stage(start=1116750, cuts=4, target=23760)
     source = str(tmp_path / "accepted")
     plan = {"work": "progressive_v3", "cycle": 411, "four_cut_tail": True, "candidate_first": True,
-            "continuous_compact_recovery": True, "parent": source, "source": source, "deadline": time.time() + 3600}
+            "continuous_compact_recovery": True, "parent": source, "source": source,
+            "max_loss": .69, "min_top1": .835, "deadline": time.time() + 3600}
     events = []
     receipt = {"source": source, "files": {}}
+    observations = {}
+    passed = outcome in ("base", "extended", "shifted", "missed shift")
+    endpoint = stage.end + {"extended": 500, "shifted": 250, "missed shift": 250}.get(outcome, 0)
+    can_warm = outcome != "infeasible"
 
     class Pages:
-        def __init__(self, path, cache, deadline, *, window=None):
+        def __init__(self, path, cache, deadline):
             assert (path, deadline) == (Path(source), plan["deadline"])
-            assert window in (None, (stage.end - 200, stage.end - 50))
-            self.arm = "candidate" if window is None else "control"
+            self.arm = "candidate" if not events else "control"
             self.closed = False
 
         def start(self):
             events.append(f"{self.arm}_warm")
-
-        def observe(self, metric):
-            if metric["kind"] == "train":
-                self.start()
 
         def ready(self):
             events.append(f"{self.arm}_resident")
@@ -2013,19 +2013,48 @@ def test_compact_pair_holds_shared_parent_only_until_control_restores(progressiv
                 events.append(f"{self.arm}_released")
                 self.closed = True
 
+    def holdout(run, *, through_step):
+        assert run.name.endswith("_candidate_0")
+        return {step: row for step, row in observations.items() if step <= through_step}
+
+    def observed(step, top1, loss=.631):
+        observations[step] = {"evaluator": "deterministic_eager", "loss": loss, "top1": top1}
+
     def measure(root, work, plan, stage, compute, label, *, cut=None, on_metric=None, **options):
         if cut is not None:
             assert options == {"resident_branch": receipt}
             assert events == ["candidate_warm", "candidate_resident"]
-            on_metric({"kind": "init", "step": stage.start})
+            on_metric({"kind": "train", "step": stage.end - 100, "t": time.time() - 10})
+            assert events[-1] == "candidate_resident"
+            on_metric({"kind": "init", "step": stage.start, "t": time.time()})
             assert events[-1] == "candidate_released"
-            on_metric({"kind": "train", "step": stage.end - 100})
-            return {"passed": passed, "endpoint": stage.end}
-        assert options == {"control_end": stage.end, "resident_branch": receipt}
+            prefix_loss = .69 if outcome in ("shifted", "missed shift") else .631
+            observed(stage.end - 500, .8356, prefix_loss)
+            observed(stage.end - 250, .8345 if outcome in ("extended", "infeasible") else .8352, prefix_loss)
+            on_metric({"kind": "train", "step": stage.end - 100, "t": time.time()})
+            if outcome == "extended":
+                assert events[-1] == "candidate_released"
+                observed(stage.end, .835)
+                on_metric({"kind": "train", "step": stage.end + 150, "t": time.time()})
+                assert events[-1] == "candidate_released"
+                observed(stage.end + 250, .8352)
+                on_metric({"kind": "train", "step": stage.end + 500, "t": time.time()})
+            if outcome in ("shifted", "missed shift"):
+                assert events[-1] == "control_warm"
+                observed(stage.end, .835, .70)
+            if outcome == "shifted":
+                on_metric({"kind": "train", "step": stage.end + 100, "t": time.time()})
+                assert events[-2:] == ["control_released", "control_warm"]
+            return {"passed": passed, "endpoint": endpoint}
+        if outcome == "missed shift":
+            assert options == {"control_end": endpoint} and on_metric is None
+            assert events[-2:] == ["control_warm", "control_released"]
+            return {"passed": True, "endpoint": endpoint}
+        assert options == {"control_end": endpoint, "resident_branch": receipt}
         assert events[-2:] == ["control_warm", "control_resident"]
         on_metric({"kind": "init", "step": stage.start})
         assert events[-1] == "control_released"
-        return {"passed": True, "endpoint": stage.end}
+        return {"passed": True, "endpoint": endpoint}
 
     def calibrate(*_, on_metric):
         on_metric({"kind": "calibration_restored", "step": stage.start})
@@ -2033,26 +2062,30 @@ def test_compact_pair_holds_shared_parent_only_until_control_restores(progressiv
 
     monkeypatch.setattr(progressive, "BranchPages", Pages)
     monkeypatch.setattr(progressive, "calibration", calibrate)
+    monkeypatch.setattr(progressive, "holdout", holdout)
     monkeypatch.setattr(progressive, "measure_arm", measure)
     monkeypatch.setattr(progressive, "verify_decision", lambda *a, **kw: {"passed": passed})
 
     assert progressive.run_attempt(tmp_path, tmp_path, plan, {}, stage, None, 0) == {"passed": passed}
-    assert events == ["candidate_warm", "candidate_resident", "candidate_released", "control_warm",
-                      *(["control_resident", "control_released"] if passed else ["control_released"])]
+    expected = ["candidate_warm", "candidate_resident", "candidate_released"]
+    if outcome == "shifted":
+        expected.extend(["control_warm", "control_released"])
+    if can_warm:
+        expected.append("control_warm")
+        if passed and outcome != "missed shift":
+            expected.append("control_resident")
+        expected.append("control_released")
+    assert events == expected
 
 
-def test_parent_page_holder_starts_once_on_late_training(progressive, tmp_path, monkeypatch):
+def test_parent_page_holder_starts_once(progressive, tmp_path, monkeypatch):
     worker = importlib.import_module("pruning_progressive_dose")
     launches = []
-    holder = worker.BranchPages(tmp_path / "source", tmp_path / "cache", time.time() + 3600, window=(1050, 1200))
+    holder = worker.BranchPages(tmp_path / "source", tmp_path / "cache", time.time() + 3600)
     monkeypatch.setattr(worker, "enough_background_memory", lambda: True)
     monkeypatch.setattr(worker.subprocess, "Popen", lambda command, **options: launches.append((command, options)))
-    holder.observe({"kind": "train", "step": 1000})
-    holder.observe({"kind": "holdout", "step": 1050})
-    holder.observe({"kind": "train", "step": 1250})
-    assert not launches
-    holder.observe({"kind": "train", "step": 1150})
-    holder.observe({"kind": "train", "step": 1200})
+    holder.start()
+    holder.start()
     (command, options), = launches
     assert command[-4:-1] == ["--hold-parent", str(holder.source), str(holder.cache)]
     assert options["env"]["CUDA_VISIBLE_DEVICES"] == ""

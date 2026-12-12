@@ -177,6 +177,16 @@ and the matched no-cut control started from the accepted C412 parent.
 It restored the parent in 57.81 seconds. The helper had finished warming
 the source at 01:39:00, more than eight minutes before this restore.
 
+The matched-control holder now uses the two completed deterministic
+checks before a feasible recovery endpoint. It can start in the last
+150 updates or during the final holdout for that endpoint. If training
+moves past that check, the controller releases the original holder. A
+missed or unreadable prefix keeps the ordinary load path available. The
+C413 metrics replay left the holder idle at +1,250 and +1,500, then made
+it eligible from +1,600 for the +1,750 endpoint. This moves the optional
+read closer to the matched restore and keeps the quality checks intact.
+The throughput effect on a fresh worker still needs live measurement.
+
 A four-cut dose probe can now keep a verified accepted checkpoint while
 returning to the previous dose for the next cut schedule. It does so when
 the probe needed an extended strict window and delivered over 5% fewer
@@ -187,6 +197,20 @@ acceptance boundaries. The next plan binds the preceding accepted receipt
 and holds growth in dose and number of cuts for four accepted cycles.
 Existing plans replay with their original schedules. The quality checks
 and the physical acceptance rule still decide which checkpoint advances.
+
+C413 was accepted at 02:06:36 Moscow time with 68,744 physical and
+mask removals, 2.576043× compression and final holdout top-1 of 83.56%.
+Its three matched top-1 gaps were −0.11, +0.04 and +0.24 percentage
+points. The CE gaps were +0.002852, +0.002151 and +0.001533. The cycle
+took 42.83 minutes between acceptances, or 96,308 accepted removals per
+calendar hour. The trailing three cycles averaged 112,115 per hour.
+
+C414 registered four cuts of 23,760 from the newly accepted C413
+checkpoint, with the pace review after C417. It retained the larger cut
+already verified in C413 and used the faster earlier dose for the next
+comparison. The live controller started calibration from that parent.
+It observed the calibration restore at step 1,121,000 and warmed the
+parent mask and optimizer in 26.9 seconds during gradient collection.
 
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 

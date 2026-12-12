@@ -1590,20 +1590,59 @@ def arm_receipt(path, measure, plan, stage, moving, *, endpoint=None):
     return receipt
 
 
+def feasible_control_endpoint(run, plan, stage, step):
+    """Use the two committed observations before a possible candidate pass."""
+    # Include the final train row, which can remain visible during its evaluation.
+    endpoint = next((end for end in range(stage.end, recovery_ceiling(stage, plan) + 1, RECOVERY_INTERVAL)
+                     if end - 150 <= step <= end), None)
+    if endpoint is None:
+        return None
+    try:
+        prefix = holdout(run, through_step=endpoint - RECOVERY_INTERVAL)
+        known = [prefix.get(end) for end in holdout_window(endpoint)[:-1]]
+        if any(row is None or row.get("evaluator") != DETERMINISTIC_HOLDOUT for row in known):
+            return None
+        # A best-case final row asks only whether the observed prefix can still qualify.
+        if recovery_window_passes({**prefix, endpoint: {"loss": 0., "top1": 1.}}, endpoint,
+                                  plan["max_loss"], plan["min_top1"]):
+            return endpoint
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError):
+        pass  # The ordinary restore remains available if advisory evidence is unreadable.
+    return None
+
+
 def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_first=False):
     label = f"candidate_{attempt}"
     pages = initial_pages = None
+    warming_endpoint = None
+    candidate_started = None
 
     def after_calibration_restore(metric):
         if metric["kind"] == "calibration_restored" and metric["step"] == stage.start:
             initial_pages.start()
 
     def candidate_metric(metric):
+        nonlocal pages, warming_endpoint
+        if metric.get("t", 0.) < candidate_started:
+            return  # The observer also sees the old log before a resumable worker starts.
         if metric["kind"] == "init" or metric["step"] > stage.start:
             initial_pages.close()
-        pages.observe(metric)
+        if pages is not None and metric["step"] > warming_endpoint:
+            pages.close()
+            pages = warming_endpoint = None
+        if metric["kind"] != "train":
+            return
+        if pages is None:
+            run = root / arm_name(root, plan, label, moving=True)
+            warming_endpoint = feasible_control_endpoint(run, plan, stage, metric["step"])
+            if warming_endpoint is None:
+                return
+            pages = BranchPages(source, cache, plan["deadline"])
+            stack.callback(pages.close)
+        pages.start()
 
     def candidate():
+        nonlocal candidate_started
         calibration_options = {"on_metric": after_calibration_restore} if initial_pages is not None else {}
         try:
             cut = calibration(root, work, plan, stage, compute, f"calibration_{attempt}", **calibration_options)
@@ -1612,6 +1651,7 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
         if initial_pages is None:
             return measure_arm(root, work, plan, stage, compute, label, cut=cut)
         try:
+            candidate_started = time.time()
             return measure_arm(root, work, plan, stage, compute, label, cut=cut,
                                on_metric=candidate_metric, resident_branch=initial_pages.ready())
         finally:
@@ -1623,7 +1663,9 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
         options = {"on_metric": on_metric} if on_metric is not None else {}
         if endpoint is not None:
             options["control_end"] = endpoint
-        if pages is not None and (resident := pages.ready()) is not None:
+        if pages is not None and warming_endpoint != (endpoint or stage.end):
+            pages.close()
+        elif pages is not None and (resident := pages.ready()) is not None:
             def after_load(metric):
                 if metric["kind"] == "init" or metric["step"] > stage.start:
                     pages.close()
@@ -1644,10 +1686,7 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
                 and plan["source"] == plan["parent"]):
             source, cache = Path(plan["source"]), native_branch_cache(root)
             initial_pages = BranchPages(source, cache, plan["deadline"])
-            # Use late updates while avoiding the final row, which can remain current through evaluation.
-            pages = BranchPages(source, cache, plan["deadline"], window=(stage.end - 200, stage.end - 50))
             stack.callback(initial_pages.close)
-            stack.callback(pages.close)
         if control_first and not plan.get("candidate_first"):
             control = reference()
             if control["passed"]:
