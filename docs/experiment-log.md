@@ -187,6 +187,19 @@ checkpoint remain available while the reserve fits within the existing
 wide-stage disk budget. A started rotation still completes, and acceptance
 rotates the superseded checkpoints through the regular cleanup.
 
+A strong paired half-dose result can register one intermediate dose for
+the following 15-cut cycle at the LR floor. The controller checks that the
+immediately preceding committed cycle accepted the same upper dose, and that
+the failed upper arm was a strict first-check miss of at most 0.10 percentage
+points with a physically verified cut. The half-dose candidate must clear the
+absolute floor by at least 0.05 percentage points at each check, with paired
+CE gap at most 0.0025 and paired top-1 drop at most 0.15 percentage points.
+For C408 this would try 9,504 per cut, nominally 99,795 net removals, and keep
+6,336 as a reserve at the same cadence. The two doses share opening gradient
+calibration and the matched control schedule. Publication uses the existing
+three strict quality checks. An interrupted intermediate run does not
+establish a quality ceiling.
+
 ## 2026-12-12 — Fixed-mask affine recovery from the C407 seed retrial
 
 C406 remains accepted at step 1,103,250 with 115,396,421 live weights,

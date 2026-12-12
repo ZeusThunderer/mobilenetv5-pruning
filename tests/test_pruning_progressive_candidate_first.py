@@ -542,6 +542,88 @@ def test_compact_half_dose_acceptance_registers_one_witnessed_midpoint(progressi
         progressive.verify_pending(following.parent, state, pending, None)
 
 
+def test_capped_half_dose_bracket_replays_a_rotated_moving_miss(progressive, tmp_path):
+    now = time.time()
+    deadline = now + 10000
+    upper = progressive.Stage(start=1108500, cuts=15, target=12672, lr=1.9e-6)
+    request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
+    policy = {"work": "progressive_v3", "registration_sha256": progressive.recipe_digest(request),
+              "max_layer_cut_fraction": .12, "live_stage2_cut_fraction": .18, "training_seed": 0}
+    parent, winner = str(tmp_path / "parent"), str(tmp_path / "winner")
+    prior = {"cycle": 407, "step": upper.start, "accepted_at": now - 60, "checkpoint": parent,
+             "live_weights": 115263371, "net_removed": upper.nominal_net,
+             "reason": progressive.CAPPED_RECOVERY_ACCEPTANCE, "deadline_policy": {"progressive": {
+                 **policy, "stage": asdict(replace(upper, start=1105000)), "cadence_tail_sha256": "a" * 64}}}
+    original = {**policy, "cycle": 408, "parent": parent, "source": parent, "candidate_first": True,
+                "stage": asdict(upper), "deadline": deadline, "min_top1": .835, "max_loss": .69,
+                "total": 295889472, "stop_infeasible": True}
+    reserve = progressive.reserve_stage(upper, original, False)
+    digest = progressive.recipe_digest(original)
+    run = tmp_path / progressive.arm_name(tmp_path, original, "candidate_0", moving=True)
+    first = upper.window[0]
+    raw_source = run / "ckpt" / f"step_{first:08d}"
+    arm = {"passed": False, "infeasible_at": first, "checkpoint": str(raw_source),
+           "stage": asdict(upper), "plan_sha256": digest, "run": run.name}
+    opening = {"passed": False, "control": progressive.SKIPPED_CONTROL, "candidate": arm,
+               "stage": asdict(upper), "plan_sha256": digest, "net": 0, "mask_net": 0, "paired": []}
+    window = [{"step": step, "t": now + 300, "evaluator": "deterministic_eager", "top1": .8357, "loss": .63}
+              for step in reserve.window]
+    decision = {"passed": True, "plan_sha256": digest, "stage": asdict(reserve), "net": reserve.nominal_net,
+                "candidate": {"checkpoint": winner, "passed": True, "window": window},
+                "paired": [{"step": step, "ce_gap": .001, "top1_gap": 0., "passed": True} for step in reserve.window]}
+    state = {"cycle": 408, "checkpoint": winner, "previous_checkpoint": parent, "step": reserve.end,
+             "accepted_at": now + 400, "reason": "progressive_paired_holdout", "net_removed": reserve.nominal_net,
+             "live_weights": prior["live_weights"] - reserve.nominal_net, "deadline_policy": {"progressive": {
+                 **policy, "attempt": 1, "stage": asdict(reserve), "decision_sha256": progressive.recipe_digest(decision)}}}
+    cycle = tmp_path / "cycle_408"
+    work = cycle / policy["work"]
+    recovery = work / "near_miss_primary"
+    earlier = tmp_path / "cycle_407"
+    for folder in (recovery, earlier, run):
+        folder.mkdir(parents=True)
+    for folder, row in ((earlier, prior), (cycle, state)):
+        progressive.record(folder / "accepted.json", row)
+        progressive.record(folder / progressive.COMMIT, {"at": row["accepted_at"] + 1,
+                           "receipt_sha256": progressive.recipe_digest(row)})
+    for filename, row in (("progressive_plan.json", original), ("progressive_candidate_0.json", arm),
+                          ("progressive_attempt_0.json", opening), ("progressive_attempt_1.json", decision),
+                          ("progressive_rejected_rotation.json", {"checkpoint": str(raw_source),
+                           "result_sha256": progressive.recipe_digest(opening)})):
+        progressive.record(work / filename, row)
+    rescue = importlib.import_module("pruning_progressive_rescue")
+    frozen = rescue.recovery_plan(tmp_path, original, upper, opening, raw_source, first, upper.nominal_net, 0, {})
+    progressive.record(recovery / "plan.json", frozen)
+    dose = run / f"rejected_dose_{first:08d}.json"
+    progressive.record(dose, {"counts": [upper.nominal_net, upper.nominal_net]})
+    progressive.record(run / "config.json", {"init": {"ckpt": parent}, "prune": {"enabled": True},
+                       "defrost": {"enabled": True}, "optim": {"lr": upper.lr, "schedule": "linear_tail_recovery"},
+                       "train": {"steps": upper.end - upper.start, "moving_recovery_average_start": upper.average_from,
+                                 "deterministic_recovery_holdout": True}})
+    (run / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in (
+        {"step": first, "kind": "recovery_weight_average"}, {"step": first, "kind": "holdout", "t": now + 100,
+         "evaluator": "deterministic_eager", "top1": .8342, "loss": .6307})))
+    following = tmp_path / "cycle_409/progressive_v3"
+    following.mkdir(parents=True)
+    settings = {"mode": "moving", "prunable_weights": original["total"], "max_loss": .69, "min_top1": .835,
+                "progressive_pruning": request}
+    compute = SimpleNamespace(deadline=deadline, remaining_seconds=10000, checkpoint=lambda: 10000)
+    plan, grown = progressive.registered_plan(tmp_path, following, state, settings, compute)
+    assert grown == replace(reserve, start=reserve.end, target=9504)
+    assert plan["previous_comparison_sha256"] == progressive.recipe_digest(state) and plan["joint_reserve_calibration"] is True
+    assert progressive.reserve_stage(grown, plan, False) == replace(reserve, start=reserve.end)
+    assert progressive.registered_plan(tmp_path, following, state, settings, compute) == (plan, grown)
+    assert progressive.dose_ceiling(plan, state, 1, {"candidate": {"passed": False}}) is None
+    assert progressive.dose_ceiling(plan, state, 1, opening) == grown.target
+
+    progressive.record(dose, {"counts": [upper.nominal_net, upper.nominal_net - 1]})
+    assert progressive.accepted_dose_followup(tmp_path, state, deadline) is None
+    pending = {"deadline_policy": {"progressive": {"work": policy["work"], "max_layer_cut_fraction": .12,
+                                                   "live_stage2_cut_fraction": .18, "training_seed": 0,
+                                                   "fixed_recovery_grad_accum_steps": plan["fixed_recovery_grad_accum_steps"]}}}
+    with pytest.raises(ValueError, match="witnessed comparison"):
+        progressive.verify_pending(following.parent, state, pending, cutoff=deadline)
+
+
 @pytest.mark.parametrize(("ceiling", "remaining", "target"), [(None, 10000, 11088), (10000, 10000, 9999), (None, 4500, 6336)])
 def test_accepted_lower_rate_recovery_can_bracket_the_mild_failure(progressive, tmp_path, monkeypatch, ceiling, remaining, target):
     reanchor = importlib.import_module("pruning_progressive_reanchor")

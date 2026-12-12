@@ -311,6 +311,7 @@ def dose_ceiling(plan, state, attempt, opening=None, *, legacy=False):
     ceiling = previous.get("dose_ceiling") if legacy else effective_dose_ceiling(previous)
     witnessed_reserve = ("incumbent_from_cycle" in plan or plan.get("wide_dose_growth") is True
                          or plan.get("interpolated_dose") is True or "incumbent_lr" in plan
+                         or not legacy and "previous_comparison_sha256" in plan
                          or not legacy and plan.get("stage", {}).get("cuts") in COMPACT_WIDTHS)
     if attempt == 1 and "incumbent_target" in plan and (not witnessed_reserve or measured_rejection(opening)):
         return min(ceiling, plan["stage"]["target"]) if ceiling is not None else plan["stage"]["target"]
@@ -480,8 +481,10 @@ def accepted_dose_followup(root, state, deadline):
     proof = state.get("deadline_policy", {}).get("progressive", {})
     namespace = proof.get("work")
     reason = state.get("reason")
+    compact_bracket = proof.get("compact_bracket_sha256")
+    capped_bracket = proof.get("max_layer_cut_fraction") == LAYER_CUT_FRACTION
     if (namespace in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4]) and reason == "progressive_paired_holdout"
-            and proof.get("attempt") == 1 and proof.get("compact_bracket_sha256")):
+            and proof.get("attempt") == 1 and (compact_bracket or capped_bracket)):
         cycle = root / f"cycle_{state['cycle']:03d}"
         work = cycle / namespace
         receipts = [work / name for name in ("progressive_plan.json", "progressive_attempt_0.json", "progressive_attempt_1.json")]
@@ -491,12 +494,20 @@ def accepted_dose_followup(root, state, deadline):
         accepted = Stage(**proof["stage"])
         if (original["work"] != namespace or original["cycle"] != state["cycle"] or original["deadline"] != deadline
                 or original["registration_sha256"] != proof["registration_sha256"] or original["parent"] != state["previous_checkpoint"]
-                or asdict(accepted) != decision["stage"] or accepted.end != state["step"] or decision["net"] != state["net_removed"]
+                or not decision["passed"] or asdict(accepted) != decision["stage"] or accepted.end != state["step"]
+                or decision["plan_sha256"] != recipe_digest(original) or decision["net"] != state["net_removed"]
                 or decision["candidate"]["checkpoint"] != state["checkpoint"] or recipe_digest(decision) != proof["decision_sha256"]
-                or compact_bracket_digest(original, opening, decision) != proof["compact_bracket_sha256"]
                 or read(cycle / "accepted.json") != state
                 or not committed_before(cycle, state, deadline, cutoff=deadline, filename=COMMIT, check_rename_time=True)):
             return None
+        if compact_bracket:
+            if compact_bracket_digest(original, opening, decision) != compact_bracket:
+                return None
+        else:
+            from pruning_progressive_rescue import qualified_capped_dose_bracket
+
+            if not qualified_capped_dose_bracket(root, work, state, original, opening, decision):
+                return None
         target = (accepted.target + opening["stage"]["target"]) // 2
         if (ceiling := effective_dose_ceiling(proof)) is not None:
             target = min(target, ceiling - 1)
@@ -695,7 +706,10 @@ def registered_plan(root, work, state, settings, compute):
         followup = None
         if version != 1 and candidate_first and (existing is None or "previous_comparison_sha256" in existing):
             followup = accepted_dose_followup(root, state, compute.deadline)
-            if (followup is not None and existing is None and state.get("reason") == "progressive_lower_rate_recovery_pair"
+            near_deadline_comparison = (state.get("reason") == "progressive_lower_rate_recovery_pair"
+                                        or previous.get("attempt") == 1 and previous.get("max_layer_cut_fraction") == LAYER_CUT_FRACTION
+                                        and not previous.get("compact_bracket_sha256"))
+            if (followup is not None and existing is None and near_deadline_comparison
                     and compute.remaining_seconds <= 3 * stage_budget_seconds(followup[0]) / 2):
                 # The wider dose and the incumbent share the same control and opening gradient pass.
                 followup = None

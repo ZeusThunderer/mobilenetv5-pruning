@@ -4,7 +4,7 @@ import math
 import os
 import shutil
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from fast_pruning import train, verify_control_anchor
@@ -43,8 +43,10 @@ from pruning_progressive import (
     verify_arm,
     verify_dose,
     verify_early_control_holdouts,
+    verify_incumbent_rejection,
 )
 from pruning_progressive_dose import verify_rejected_dose
+from pruning_progressive_headroom import _rotated_rejection
 from pruning_progressive_tail import (
     NEAR_MISS_TAIL_VARIANT,
     STEPS,
@@ -56,6 +58,7 @@ from pruning_progressive_tail import (
 )
 from pruning_sustained import committed_before
 
+from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
 from sparsify.train.recovery import RECOVERY_INTERVAL
 
 DIRECTORY = "near_miss"
@@ -290,6 +293,61 @@ def recovery_plan(root, original, stage, result, source, step, net, attempt, reg
             and plan.get("stop_infeasible") is True and (registered is None or "first_check_top1_slack" in registered)):
         plan.update(first_check_top1_slack=TOP1_BAND, end=plan["end"] + RECOVERY_INTERVAL)
     return plan
+
+
+def qualified_capped_dose_bracket(root, work, state, original, opening, decision):
+    """Use a strong half-dose pair and a physically verified first-check miss at the larger dose."""
+    upper = Stage(**original["stage"])
+    if (upper.cuts != 15 or upper.lr != upper.floor_lr or not supports_primary(original)
+            or original.get("max_layer_cut_fraction") != LAYER_CUT_FRACTION
+            or "incumbent_target" in original or "incumbent_cuts" in original
+            or original.get("continuous_compact_recovery") or opening["passed"] or opening["control"] != SKIPPED_CONTROL):
+        return False
+    reserve = reserve_stage(upper, original, False)
+    window, paired = decision["candidate"]["window"], decision["paired"]
+    floor = original["min_top1"]
+    if (decision["stage"] != asdict(reserve) or [row["step"] for row in window] != reserve.window
+            or [row["step"] for row in paired] != reserve.window
+            or not all(row["passed"] and row["ce_gap"] <= .0025 and row["top1_gap"] >= -.0015 for row in paired)
+            or not all(row["evaluator"] == DETERMINISTIC_HOLDOUT and floor + .0005 <= row["top1"] <= 1
+                       and 0 < row["loss"] <= original["max_loss"] and 0 < row["t"] <= state["accepted_at"] for row in window)):
+        return False
+    prior_cycle = root / f"cycle_{state['cycle'] - 1:03d}"
+    rotation = work / "progressive_rejected_rotation.json"
+    frozen = work / PRIMARY_DIRECTORY / "plan.json"
+    arm = opening["candidate"]
+    first = upper.window[0]
+    run = root / arm_name(root, original, "candidate_0", moving=True)
+    source = run / "ckpt" / f"step_{first:08d}"
+    dose = run / f"rejected_dose_{first:08d}.json"
+    if (arm["passed"] or arm.get("infeasible_at") != first or arm["run"] != run.name or arm["checkpoint"] != str(source)
+            or opening["plan_sha256"] != recipe_digest(original) or arm["plan_sha256"] != opening["plan_sha256"]
+            or arm["stage"] != asdict(upper)
+            or not all(path.is_file() and path.resolve() == path and path.stat().st_ctime_ns / 1e9 <= state["accepted_at"]
+                       for path in (rotation, frozen, dose, prior_cycle / "accepted.json"))):
+        return False
+    try:
+        prior, plan, counts = (read(path) for path in (prior_cycle / "accepted.json", frozen, dose))
+        proof = prior["deadline_policy"]["progressive"]
+        if (prior["cycle"] != state["cycle"] - 1 or prior["checkpoint"] != original["parent"] or prior["step"] != upper.start
+                or not 0 < prior["accepted_at"] < window[0]["t"] or prior["net_removed"] < upper.minimum_net
+                or prior["live_weights"] - state["live_weights"] != decision["net"]
+                or not committed_before(prior_cycle, prior, original["deadline"], cutoff=window[0]["t"],
+                                        filename=COMMIT, check_rename_time=True)
+                or replace(Stage(**proof["stage"]), start=upper.start) != upper
+                or any(proof.get(key) != original.get(key) for key in
+                       ("work", "registration_sha256", "max_layer_cut_fraction", "live_stage2_cut_fraction", "training_seed", "grad_accum_steps"))
+                or type(net := plan["net"]) is not int or not upper.minimum_net <= net <= upper.nominal_net
+                or counts["counts"] != [net, net]
+                or plan != recovery_plan(root, original, upper, opening, source, first, net, 0, plan, accepted_parent=prior)):
+            return False
+        verify_incumbent_rejection(root, work, original, prior, upper, opening)
+        _rotated_rejection(run, original, upper, arm)
+        row = holdout(run)[first]
+        return (row["evaluator"] == DETERMINISTIC_HOLDOUT and prior["accepted_at"] < row["t"] < window[0]["t"]
+                and floor - TOP1_BAND <= row["top1"] < floor and 0 < row["loss"] <= original["max_loss"])
+    except (FileNotFoundError, KeyError, TypeError, ValueError, RuntimeError):
+        return False
 
 
 def failed_recovery_registration(root, work, state, original, stage, result, attempt, *, paired):
