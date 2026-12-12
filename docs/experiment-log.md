@@ -117,6 +117,22 @@ opening weights with positive signed spend 0.004775. The disjoint
 0.002827, and the saved pack checksum matched its manifest. Restore,
 gradients, selection and write took about 156 seconds in total.
 
+The live four-cut trainer applied all 95,040 scheduled cuts and returned
+28,512 weights. The ledger retained 66,528 provisional removals. Each
+tensor stayed within the 2,851-weight cap. The three live cuts placed
+4,276, 3,244 and 4,276 weights in stage 2 against a limit of 4,276. The
+time from the first cut through the last return was 307.5 seconds, versus
+567.0 seconds for eight cuts and 1,008.5 seconds for fifteen cuts at the
+same gross dose. The three live selections took 15.57 seconds combined.
+The two preliminary holdout forwards took 52.9 and 12.7 seconds and
+reported 83.45% and 83.46% top-1. The deterministic decision window and
+matched reference determine the accepted rate separately.
+The first strict four-cut check reached 83.61% top-1 and CE 0.628841
+492.5 seconds after the first cut. The eight-cut arm from the same warm
+source reached 83.27% and CE 0.628538 after 740.8 seconds. These are
+first-check timings within each arm. The second strict four-cut check
+reached 83.56% and CE 0.627714.
+
 New ordinary compact stages also evaluate the preliminary no-cut holdouts
 every 500 updates when the accepted source holdout is available. The strict
 250-update decision window stays registered at the original steps. This
@@ -143,6 +159,13 @@ within the registered ceiling. A regression reproduces an early accuracy dip
 that the old trend stopped even though the same trajectory could pass at the
 ceiling. The controller still stops immediately when a below-floor sample
 appears in every remaining window. Existing trials keep their frozen rule.
+
+The deadline publisher now retries official validation if cutoff replay
+recovers a newer pre-cutoff acceptance after an earlier checkpoint was
+evaluated. It verifies the earlier result against the accepted history and
+model SHA-256. Only a complete 50,000-image measurement of the newer
+checkpoint replaces the existing receipt. A change to the bytes of a
+previously evaluated checkpoint still fails validation.
 
 ## 2026-12-12 — Tensor concentration in the C407 wider cut
 

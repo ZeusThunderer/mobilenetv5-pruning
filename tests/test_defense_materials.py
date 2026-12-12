@@ -41,7 +41,7 @@ def test_official_eval_is_frozen_and_reused_on_publisher_retry(publisher, tmp_pa
     cycle = tmp_path / "c386"
     cycle.mkdir()
     (cycle / "model.pt").write_bytes(b"accepted model")
-    cutoff = {"as_of": publisher.DEADLINE, "step": 1031750, "compression": 2.45, "checkpoint": str(cycle)}
+    cutoff = {"as_of": publisher.DEADLINE, "cycle": 386, "step": 1031750, "compression": 2.45, "checkpoint": str(cycle)}
     now = [publisher.DEADLINE - 1]
     monkeypatch.setattr(publisher.time, "time", lambda: now[0])
     monkeypatch.setattr(publisher, "measurement", lambda *args: {})
@@ -66,6 +66,45 @@ def test_official_eval_is_frozen_and_reused_on_publisher_retry(publisher, tmp_pa
     (cycle / "model.pt").write_bytes(b"different model")
     with pytest.raises(ValueError, match="different checkpoint"):
         publisher.evaluate_frozen(tmp_path, cutoff)
+
+
+def test_official_eval_retries_when_cutoff_recovers_a_newer_accepted_checkpoint(publisher, tmp_path, monkeypatch):
+    deadline = publisher.DEADLINE
+    parent, child = tmp_path / "c408", tmp_path / "c409"
+    for model in (parent, child):
+        model.mkdir()
+        (model / "model.pt").write_text(model.name)
+    older = {"cycle": 408, "step": 1111750, "compression": 2.5685, "checkpoint": str(parent), "accepted_at": deadline - 120}
+    newer = {"cycle": 409, "step": 1114750, "compression": 2.5700, "checkpoint": str(child), "accepted_at": deadline - 30}
+    cursor = tmp_path / "accepted.json"
+    history = tmp_path / "cycle_408"
+    history.mkdir()
+    publisher.record(history / "accepted.json", older)
+    publisher.record(cursor, older)
+    monkeypatch.setattr(publisher.time, "time", lambda: deadline + 60)
+    monkeypatch.setattr(publisher, "measurement", lambda *_: {})
+    calls = []
+
+    def run(*cmd):
+        source = cmd[cmd.index("--ckpt") + 1]
+        selected = older if source == parent else newer
+        calls.append(source)
+        publisher.record(Path(cmd[cmd.index("--output") + 1]),
+                         {"top1": .78, "top5": .92, "loss": .84, "n": 49999 if len(calls) == 2 else 50000,
+                          "step": selected["step"], "compression": selected["compression"], "split": "val", "precision": "bf16"})
+
+    monkeypatch.setattr(publisher, "run", run)
+    first = publisher.evaluate_frozen(tmp_path, {**older, "as_of": deadline})
+    assert first["cycle"] == 408
+    publisher.record(cursor, newer)
+    cutoff = {**newer, "as_of": deadline}
+    with pytest.raises(ValueError, match="Invalid official validation"):
+        publisher.evaluate_frozen(tmp_path, cutoff)
+    assert publisher.read(tmp_path / publisher.OFFICIAL) == first
+    second = publisher.evaluate_frozen(tmp_path, cutoff)
+    assert second["cycle"] == 409 and second["n"] == 50000
+    assert publisher.evaluate_frozen(tmp_path, cutoff) == second
+    assert calls == [parent, child, child]
 
 
 def test_defense_publishes_only_complete_diagnostic_stages(publisher, tmp_path):

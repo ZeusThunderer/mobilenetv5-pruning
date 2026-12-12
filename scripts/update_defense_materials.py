@@ -73,13 +73,27 @@ def frozen_model_sha256(cutoff):
 def check_official(result, cutoff, *, model_sha256=None):
     digest = result.get("model_sha256")
     if (result.get("cutoff") != cutoff["as_of"] or not isinstance(digest, str)
-            or re.fullmatch(r"[0-9a-f]{64}", digest) is None or model_sha256 is not None and digest != model_sha256):
+            or re.fullmatch(r"[0-9a-f]{64}", digest) is None or model_sha256 is not None and digest != model_sha256
+            or "cycle" in result and result["cycle"] != cutoff["cycle"]):
         raise ValueError("Official validation belongs to a different checkpoint or cutoff")
     if (result["split"] != "val" or result["precision"] != "bf16" or result["n"] != 50000
             or result["step"] != cutoff["step"] or result["compression"] != cutoff["compression"]
             or not 0 <= result["top1"] <= result["top5"] <= 1
             or not math.isfinite(result["loss"]) or result["loss"] <= 0):
         raise ValueError("Invalid official validation measurement")
+
+
+def earlier_cutoff_evaluation(campaign, cutoff, result):
+    cycle = result.get("cycle")
+    if type(cycle) is not int or cycle >= cutoff["cycle"] or result.get("cutoff") != cutoff["as_of"]:
+        return False
+    previous = read(campaign / f"cycle_{cycle:03d}" / "accepted.json")
+    current = read(campaign / "accepted.json")
+    if (previous["cycle"] != cycle or not 0 < previous["accepted_at"] <= cutoff["as_of"]
+            or accepted_by(campaign, current, previous["accepted_at"]) != previous):
+        raise ValueError("The earlier official result is outside the cutoff checkpoint history")
+    check_official(result, {**previous, "as_of": cutoff["as_of"]}, model_sha256=frozen_model_sha256(previous))
+    return True
 
 
 def evaluate_frozen(campaign, cutoff):
@@ -89,19 +103,20 @@ def evaluate_frozen(campaign, cutoff):
     checkpoint = Path(cutoff["checkpoint"])
     digest = frozen_model_sha256(cutoff)
     path = campaign / OFFICIAL
-    identity = {"model_sha256": digest, "cutoff": cutoff["as_of"]}
+    identity = {"model_sha256": digest, "cutoff": cutoff["as_of"], "cycle": cutoff["cycle"]}
     if path.is_file():
         result = read(path)
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=path.parent) as temp:
-            output = Path(temp) / "evaluation.json"
-            run(sys.executable, ROOT / "scripts/eval_ckpt.py", "--ckpt", checkpoint, "--split", "val", "--device",
-                "cuda:0", "--precision", "bf16", "--output", output)
-            result = {**read(output), **identity}
+        if not earlier_cutoff_evaluation(campaign, cutoff, result):
             check_official(result, cutoff, model_sha256=digest)
-            record(path, result)
-    check_official(result, cutoff, model_sha256=digest)
+            return result
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+        output = Path(temp) / "evaluation.json"
+        run(sys.executable, ROOT / "scripts/eval_ckpt.py", "--ckpt", checkpoint, "--split", "val", "--device",
+            "cuda:0", "--precision", "bf16", "--output", output)
+        result = {**read(output), **identity}
+        check_official(result, cutoff, model_sha256=digest)
+        record(path, result)
     return result
 
 
