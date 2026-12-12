@@ -113,6 +113,7 @@ def tail_run(plan, role):
     if plan.get("variant") == NEAR_MISS_TAIL_VARIANT:
         phase = plan.get("attempt")
         label = {0: "near_miss_primary", "allocation": "allocation_tail",
+                 "after_headroom": "near_miss_after_headroom",
                  "allocation_low_dropout": "allocation_low_dropout", "compact": "near_miss_compact",
                  "compact_smooth": "near_miss_compact_smooth", "compact_four": "near_miss_compact_four",
                  LAYER_CAPPED_CADENCE: "near_miss_layer_capped_cadence"}.get(phase, "near_miss")

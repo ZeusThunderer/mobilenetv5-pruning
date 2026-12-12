@@ -55,10 +55,18 @@ from pruning_progressive_headroom import (
     fixed_mask_probe_result,
     rejection_rotation,
 )
+from pruning_progressive_rescue import (
+    AFTER_HEADROOM,
+    candidate_source,
+    has_time,
+    minimum_recovery_free,
+    recovery_directory,
+    run_rescue,
+)
 from pruning_progressive_rescue import DIRECTORY as RESERVE_TAIL
 from pruning_progressive_rescue import PRIMARY_DIRECTORY as PRIMARY_TAIL
-from pruning_progressive_rescue import candidate_source
-from pruning_progressive_tail import NEAR_MISS_TAIL_VARIANT
+from pruning_progressive_rescue import replay as replay_rescue
+from pruning_progressive_tail import NEAR_MISS_TAIL_VARIANT, paired_tail_endpoint
 from pruning_sustained import committed_before
 
 from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
@@ -290,6 +298,54 @@ def _pending_alternate(root, work, plan, probe, remaining):
     return alternate if remaining > needed + DIRECT_ALLOWANCE else None
 
 
+def _after_headroom_trial(root, work, state, original, plan, probe):
+    stage = Stage(**original["stage"])
+    opening = read(work / "progressive_attempt_0.json")
+    source = candidate_source(work, state, original, stage, opening, AFTER_HEADROOM)
+    if source is None or probe["passed"] or (work / PRIMARY_TAIL / "plan.json").exists():
+        return None
+    alternate = _alternate_probe(root, work, state, plan, probe, require_qualified=False)
+    if alternate is None or _alternate_qualifies_as_source(plan, probe, alternate):
+        return None
+    return stage, opening, source[1], recipe_digest((plan, probe, alternate))
+
+
+def _after_headroom_ready(root, work, state, original, plan):
+    directory = work / recovery_directory(AFTER_HEADROOM)
+    receipt = directory / "result.json"
+    if receipt.is_file() and not read(receipt)["passed"]:
+        return False
+    if not (work / ALTERNATE_RATE / "result.json").is_file():
+        return False
+    probe = _verified_probe(root, state, plan, work / ATTEMPT / "probe.json")
+    trial = _after_headroom_trial(root, work, state, original, plan, probe)
+    if trial is None:
+        return False
+    if (directory / "plan.json").is_file():
+        return True
+    stage, _, step, _ = trial
+    return (has_time(stage, plan["deadline"] - time.time())
+            and shutil.disk_usage(root).free >= minimum_recovery_free(root, original, stage, step))
+
+
+def _recover_after_headroom(root, work, state, original, plan, probe, compute=None):
+    if not (work / ALTERNATE_RATE / "result.json").is_file():
+        return None
+    trial = _after_headroom_trial(root, work, state, original, plan, probe)
+    if trial is None:
+        return None
+    stage, opening, _, witness = trial
+    args = (root, work, state, original, stage, opening)
+    options = {"attempt": AFTER_HEADROOM, "headroom_witness": witness}
+    result = replay_rescue(*args, **options) if compute is None else run_rescue(*args, compute, **options)
+    if result is None:
+        return None
+    recovery, data = result
+    retry = {**original, "after_headroom_recovery_sha256": recipe_digest(recovery)}
+    return retry, stage, {**data, "recovery_end": paired_tail_endpoint(recovery, data["candidate"]),
+                          "reanchor_sha256": recipe_digest((witness, recovery, data))}
+
+
 def can_reanchor(root, work, state, original, deadline) -> bool:
     """Check whether a terminal ordinary stop can enter or resume the single recovery."""
     from pruning_progressive_batch_headroom import can_batch_wide
@@ -324,7 +380,7 @@ def can_reanchor(root, work, state, original, deadline) -> bool:
                     return True
         retry = _fallback_from_receipts(root, work, state, original, plan)
         if retry is None:
-            return False
+            return _after_headroom_ready(root, work, state, original, plan)
         remaining = deadline - time.time()
         if _fallback_can_run(root, work, retry, remaining):
             return True
@@ -791,6 +847,13 @@ def replay_reanchor(root, work, state, original):
         if direct is None:
             raise ValueError("The accepted continuous retrial lost its verified prerequisites")
         return _finish_direct_retrial(root, work, state, direct, plan, baseline)
+    late = work / recovery_directory(AFTER_HEADROOM) / "result.json"
+    if late.is_file() and read(late)["passed"]:
+        baseline = _verified_probe(root, state, plan, work / ATTEMPT / "probe.json")
+        recovery = _recover_after_headroom(root, work, state, original, plan, baseline)
+        if recovery is None:
+            raise ValueError("The accepted fixed-mask retry lost its exhausted headroom evidence")
+        return recovery
     return _replay(root, work, state, original, plan)
 
 
@@ -932,7 +995,7 @@ def run_reanchor(root, work, state, original, compute):
             return direct
         retry_plan = _fallback_from_receipts(root, work, state, original, plan, measured_probe=probe)
         if retry_plan is None:
-            return None
+            return _recover_after_headroom(root, work, state, original, plan, probe, compute)
         if not _fallback_can_run(root, work, retry_plan, compute.remaining_seconds):
             from pruning_progressive_allocation import run_allocation
 

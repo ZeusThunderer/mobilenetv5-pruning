@@ -1501,7 +1501,12 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
 
 def primary_attempt(root, work, plan, state, stage, compute, measured=None):
     """Keep the verified rejection and release its checkpoint only when needed for the reserve."""
-    from pruning_progressive_rescue import DIRECTORY, PRIMARY_DIRECTORY
+    from pruning_progressive_rescue import (
+        AFTER_HEADROOM,
+        DIRECTORY,
+        PRIMARY_DIRECTORY,
+        recovery_directory,
+    )
 
     rotation = work / "progressive_rejected_rotation.json"
     if rotation.is_file():
@@ -1514,7 +1519,7 @@ def primary_attempt(root, work, plan, state, stage, compute, measured=None):
         result = measured if measured is not None else run_attempt(root, work, plan, state, stage, compute, 0)
         if result["passed"] or not result["candidate"].get("checkpoint"):
             return result
-        for directory in (PAIRED_CE_WORK, PRIMARY_DIRECTORY):
+        for directory in (PAIRED_CE_WORK, PRIMARY_DIRECTORY, recovery_directory(AFTER_HEADROOM)):
             tail = work / directory
             if (tail / "plan.json").is_file() and (not (tail / "result.json").is_file() or read(tail / "result.json")["passed"]):
                 return result
@@ -1815,6 +1820,8 @@ def reanchor_acceptance_reason(plan):
         return "progressive_stage2_allocation_pair"
     if "failed_reanchor_sha256" in plan:
         return "progressive_lower_rate_recovery_pair"
+    if "after_headroom_recovery_sha256" in plan:
+        return "progressive_after_headroom_recovery_pair"
     return "progressive_reanchored_pair"
 
 

@@ -239,6 +239,20 @@ and 20:22 Moscow time. CE moved from 0.629100 to 0.628763. The final accuracy
 was five images below the 83.70% probe threshold. This measured rebound
 qualifies one alternate-rate probe from the accepted C408 mask.
 
+The alternate-rate probe reached 83.44%, 83.44% and 83.60% at its strict
+checks, with final CE 0.628631. The probe stopped at its registered endpoint
+at 20:43 Moscow time and fell short of the headroom threshold.
+
+After both headroom probes finish without qualifying, the controller can
+make one fixed-mask recovery attempt from a preserved 15-cut primary
+checkpoint. It requires the qualified batch-128 recovery, the 12% tensor cap,
+a first strict miss within 0.20 percentage points of the absolute floor,
+and CE at or below 0.631. It verifies the original signed cuts and physical
+dose before training. C409's saved 9,504-weight arm measured 83.34% and
+0.630736 CE and retains a complete checkpoint. The 6,336-weight arm missed
+the floor by 0.29 points. The matched no-cut
+prefix and recovery run only after the candidate passes the absolute window.
+
 The compiled check at update +2,500 reached 83.44% in the accepted C408
 reserve and 83.67% in the C405 primary arm that missed its second strict
 check. The existing deterministic window remains the basis for comparisons.

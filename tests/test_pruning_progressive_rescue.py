@@ -28,13 +28,16 @@ def checkpoint(run, step, record, *, tracker=None):
     return path
 
 
-def registered_reserve(root, progressive, index, *, top1=.8348, attempt=1, spaced_control=False, separate_reserve=False):
+def registered_reserve(root, progressive, index, *, top1=.8348, attempt=1, spaced_control=False, separate_reserve=False,
+                       after_headroom=False):
     compact = attempt in ("compact", "compact_four")
     cadence = attempt == progressive.LAYER_CAPPED_CADENCE
     namespace = "progressive_v3" if attempt == 0 or compact or separate_reserve or cadence else "progressive_v2"
     work = root / "cycle_396" / namespace
     work.mkdir(parents=True)
     primary = progressive.Stage(start=1066500, cuts={"compact": 8, "compact_four": 4}.get(attempt, 15), target=25344)
+    if after_headroom:
+        primary = progressive.Stage(start=primary.start, cuts=15, target=9504, lr=1.9e-6)
     source = checkpoint(root / "accepted", primary.start, progressive.record)
     state = {"cycle": 395, "step": primary.start, "checkpoint": str(source), "live_weights": 116650425}
     original = {"cycle": 396, "work": namespace, "source": str(source), "parent": str(source),
@@ -53,6 +56,8 @@ def registered_reserve(root, progressive, index, *, top1=.8348, attempt=1, space
                         control_source_holdout_sha256=progressive.recipe_digest(row))
     if cadence:
         original.update(batch_headroom=True, capped_rejection_sha256="verified", max_layer_cut_fraction=.12, training_seed=0)
+    if after_headroom:
+        original.update(max_layer_cut_fraction=.12, fixed_recovery_grad_accum_steps=2, training_seed=0)
     name = progressive.arm_name(root, original, f"candidate_{attempt}", moving=True)
     run = root / name
     rows = {s: {"step": s, "kind": "holdout", "top1": top1 if s == step else .836,
@@ -113,6 +118,52 @@ def test_capped_cadence_recovery_refuses_a_large_accuracy_miss(modules, tmp_path
     work, state, original, stage, result = registered_reserve(tmp_path, progressive, 0, attempt=attempt,
                                                              spaced_control=True, top1=.8338)
     assert rescue.candidate_source(work, state, original, stage, result, attempt) is None
+
+
+def test_after_headroom_retry_preserves_the_original_dose_and_checks_both_failed_probes(modules, tmp_path, monkeypatch):
+    progressive, rescue, tail = modules
+    reanchor = importlib.import_module("pruning_progressive_reanchor")
+    work, state, original, stage, result = registered_reserve(tmp_path, progressive, 0, attempt=0,
+                                                             after_headroom=True, top1=.8334)
+    assert rescue.candidate_source(work, state, original, stage, result, 0) is None
+    probe_plan, baseline = {"deadline": original["deadline"]}, {"passed": False, "checkpoint": "verified-constant"}
+    alternate = {"passed": False, "checkpoint": "verified-alternate"}
+    alternate_work = work / reanchor.ALTERNATE_RATE
+    alternate_work.mkdir()
+    monkeypatch.setattr(reanchor, "_alternate_probe", lambda *a, **k: alternate)
+    monkeypatch.setattr(reanchor, "_verified_probe", lambda *a: baseline)
+    monkeypatch.setattr(reanchor.shutil, "disk_usage", lambda *_: SimpleNamespace(free=0))
+    monkeypatch.setattr(rescue, "verify_rejected_dose", lambda *a, **k: (stage.nominal_net, stage.nominal_net))
+    witness = progressive.recipe_digest((probe_plan, baseline, alternate))
+    recovery_work = work / rescue.recovery_directory(rescue.AFTER_HEADROOM)
+    assert reanchor._recover_after_headroom(tmp_path, work, state, original, probe_plan, baseline) is None
+    progressive.record(alternate_work / "result.json", alternate)
+    assert not reanchor._after_headroom_ready(tmp_path, work, state, original, probe_plan)
+    with pytest.raises(ValueError, match="requires its exhausted headroom evidence"):
+        rescue.freeze(tmp_path, recovery_work, state, original, stage, result, attempt=rescue.AFTER_HEADROOM)
+    frozen = rescue.freeze(tmp_path, recovery_work, state, original, stage, result,
+                           attempt=rescue.AFTER_HEADROOM, headroom_witness=witness)
+    assert reanchor._after_headroom_ready(tmp_path, work, state, original, probe_plan)
+    assert frozen["grad_accum_steps"] == 2 and frozen["net"] == stage.nominal_net
+    assert frozen["min_top1"] == original["min_top1"] and frozen["first_check_top1_slack"] == .001
+    assert frozen["sources"]["candidate"] == result["candidate"]["checkpoint"]
+    assert tail.tail_run(frozen, "candidate").endswith("_near_miss_after_headroom_candidate")
+    end = frozen["start"] + 750
+    candidate = {"passed": True, "checkpoint": str(tmp_path / "recovered/ckpt" / f"step_{end:08d}"),
+                 "window": [{"step": step} for step in progressive.holdout_window(end)]}
+    passed = {"passed": True, "candidate": candidate, "net": stage.nominal_net}
+
+    def replay(*args, **options):
+        assert args == (tmp_path, work, state, original, stage, result)
+        assert options == {"attempt": rescue.AFTER_HEADROOM, "headroom_witness": witness}
+        return frozen, passed
+
+    monkeypatch.setattr(reanchor, "replay_rescue", replay)
+    retry, replayed_stage, success = reanchor._recover_after_headroom(tmp_path, work, state, original, probe_plan, baseline)
+    assert replayed_stage == stage and success["recovery_end"] == end and success["net"] == stage.nominal_net
+    assert progressive.reanchor_acceptance_reason(retry) == "progressive_after_headroom_recovery_pair"
+    alternate["passed"] = True
+    assert reanchor._recover_after_headroom(tmp_path, work, state, original, probe_plan, baseline) is None
 
 
 def test_regular_near_miss_uses_the_accepted_fixed_mask_recovery_settings(modules, tmp_path):

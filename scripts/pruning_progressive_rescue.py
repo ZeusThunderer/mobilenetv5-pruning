@@ -64,6 +64,7 @@ from sparsify.train.recovery import RECOVERY_INTERVAL
 
 DIRECTORY = "near_miss"
 PRIMARY_DIRECTORY = "near_miss_primary"
+AFTER_HEADROOM = "after_headroom"
 COMPACT = "compact"
 COMPACT_SMOOTH = "compact_smooth"
 COMPACT_FOUR = "compact_four"
@@ -98,7 +99,7 @@ def supports_primary(plan):
 
 
 def recovery_directory(attempt):
-    return {0: PRIMARY_DIRECTORY, COMPACT: COMPACT_DIRECTORY,
+    return {0: PRIMARY_DIRECTORY, AFTER_HEADROOM: "near_miss_after_headroom", COMPACT: COMPACT_DIRECTORY,
             COMPACT_SMOOTH: "near_miss_compact_smooth", COMPACT_FOUR: "near_miss_compact_four",
             LAYER_CAPPED_CADENCE: "near_miss_layer_capped_cadence"}.get(attempt, DIRECTORY)
 
@@ -106,6 +107,12 @@ def recovery_directory(attempt):
 def candidate_source(work, state, plan, stage, result, attempt):
     if plan.get("continuous_compact_recovery"):
         return None
+    after_headroom = attempt == AFTER_HEADROOM
+    if after_headroom:
+        if (stage.cuts != 15 or stage.lr != stage.floor_lr or plan.get("max_layer_cut_fraction") != LAYER_CUT_FRACTION
+                or plan.get("fixed_recovery_grad_accum_steps") != CAPPED_RECOVERY_ACCUMULATION):
+            return None
+        attempt = 0
     if attempt == COMPACT_SMOOTH:
         attempt = COMPACT
     if attempt == 0 and not supports_primary(plan):
@@ -125,11 +132,15 @@ def candidate_source(work, state, plan, stage, result, attempt):
         return None
     metrics = holdout(path.parents[1])
     observed = [metrics[s] for s in stage.window if s <= step and s in metrics]
+    band = .002 if after_headroom else TOP1_BAND
     if (len(observed) != sum(s <= step for s in stage.window)
             or sum(row["top1"] < plan["min_top1"] for row in observed) != 1
-            or not all(plan["min_top1"] - TOP1_BAND <= row["top1"] <= 1.
+            or not all(plan["min_top1"] - band <= row["top1"] <= 1.
                        and math.isfinite(row["loss"]) and 0 < row["loss"] <= plan["max_loss"]
                        for row in observed)):
+        return None
+    if after_headroom and (step != stage.window[0] or observed[0]["loss"] > .631
+                           or observed[0]["top1"] >= plan["min_top1"] - TOP1_BAND):
         return None
     if attempt == LAYER_CAPPED_CADENCE:
         warm = control_source_holdout(plan, stage)
@@ -204,7 +215,9 @@ def pending_rescue_space(root, work, state, original, stage, result, deadline, *
     return minimum if min(mask_net, net) >= stage.minimum_net else None
 
 
-def freeze(root, work, state, original, stage, result, *, attempt=1):
+def freeze(root, work, state, original, stage, result, *, attempt=1, headroom_witness=None):
+    if (attempt == AFTER_HEADROOM) != bool(headroom_witness):
+        raise ValueError("The additional fixed-mask trial requires its exhausted headroom evidence")
     selected = candidate_source(work.parent, state, original, stage, result, attempt)
     if selected is None:
         return None
@@ -218,6 +231,8 @@ def freeze(root, work, state, original, stage, result, *, attempt=1):
     frozen = work / "plan.json"
     registered = read(frozen) if frozen.is_file() else None
     plan = recovery_plan(root, original, stage, result, source, step, net, attempt, registered, accepted_parent=state)
+    if headroom_witness:
+        plan["headroom_witness"] = headroom_witness
     if attempt == COMPACT_SMOOTH:
         if compact_tail_attempt(work.parent, original) != COMPACT_SMOOTH:
             return None
@@ -266,6 +281,8 @@ def recovery_plan(root, original, stage, result, source, step, net, attempt, reg
             "start": step, "end": step + STEPS, "sources": {"candidate": str(source), "control": str(control)}}
     if attempt == 0:
         plan.update(attempt=0, lr=stage.floor_lr, primary_sha256=recipe_digest(result))
+    elif attempt == AFTER_HEADROOM:
+        plan.update(attempt=attempt, lr=stage.floor_lr, primary_sha256=recipe_digest(result))
     elif attempt in (COMPACT, COMPACT_SMOOTH, COMPACT_FOUR):
         plan.update(attempt=attempt, lr=stage.floor_lr, compact_sha256=recipe_digest(result), minimum_net=stage.minimum_net)
         if attempt == COMPACT_SMOOTH:
@@ -290,7 +307,7 @@ def recovery_plan(root, original, stage, result, source, step, net, attempt, reg
         plan["skip_start_eval"] = True
     if supports_primary(original) and (registered is None or registered.get("stop_infeasible") is True):
         plan["stop_infeasible"] = True
-    if (attempt in (0, 1) and plan.get("grad_accum_steps") == CAPPED_RECOVERY_ACCUMULATION
+    if (attempt in (0, 1, AFTER_HEADROOM) and plan.get("grad_accum_steps") == CAPPED_RECOVERY_ACCUMULATION
             and plan.get("stop_infeasible") is True and (registered is None or "first_check_top1_slack" in registered)):
         plan.update(first_check_top1_slack=TOP1_BAND, end=plan["end"] + RECOVERY_INTERVAL)
     return plan
@@ -547,14 +564,14 @@ def reference(root, work, state, original, stage, plan, compute):
     verify_prefix(root, state, original, stage, plan)
 
 
-def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1):
+def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1, headroom_witness=None):
     work = work / recovery_directory(attempt)
     compact = attempt in (COMPACT, COMPACT_SMOOTH, COMPACT_FOUR)
-    retain = compact or attempt == LAYER_CAPPED_CADENCE
+    retain = compact or attempt in (LAYER_CAPPED_CADENCE, AFTER_HEADROOM)
     if (work / "result.json").is_file():
         data = read(work / "result.json")
         if data["passed"]:
-            return replay(root, work.parent, state, original, stage, result, attempt=attempt)
+            return replay(root, work.parent, state, original, stage, result, attempt=attempt, headroom_witness=headroom_witness)
         reload_before_pruning_retry(root, original)
         if not retain:
             retire_failed_recovery(root, work.parent, state, original, stage, result, attempt)
@@ -567,7 +584,7 @@ def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1
             check_resources(root, minimum_free=MIN_FREE_FIXED)
         elif shutil.disk_usage(root).free < minimum_recovery_free(root, original, stage, selected[1]):
             return None
-    plan = freeze(root, work, state, original, stage, result, attempt=attempt)
+    plan = freeze(root, work, state, original, stage, result, attempt=attempt, headroom_witness=headroom_witness)
     if plan is None:
         return None
     try:
@@ -596,11 +613,11 @@ def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1
     return (plan, data) if data["passed"] else None
 
 
-def replay(root, work, state, original, stage, result, *, attempt=1):
+def replay(root, work, state, original, stage, result, *, attempt=1, headroom_witness=None):
     work = work / recovery_directory(attempt)
     if not (work / "plan.json").is_file():
         raise ValueError("Near-miss acceptance lacks a frozen recovery plan")
-    plan = freeze(root, work, state, original, stage, result, attempt=attempt)
+    plan = freeze(root, work, state, original, stage, result, attempt=attempt, headroom_witness=headroom_witness)
     if plan is None:
         raise ValueError("Near-miss acceptance lacks a qualifying candidate checkpoint")
     verify_prefix(root, state, original, stage, plan)
