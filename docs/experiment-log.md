@@ -210,6 +210,19 @@ The two doses share the matched control schedule. Publication uses the existing
 three strict quality checks. An interrupted intermediate run does not establish
 a quality ceiling.
 
+Paired CE recovery now reads the same control receipt that created the rejected
+comparison. That receipt uses the registered seed and gradient accumulation
+count in its filename when set. Both new recovery branches inherit those
+settings from the compared arms and verify them on replay. The disk reserve
+calculation also locates the control under that registered name.
+
+Evaluation transfers summaries to the host in groups of up to 128 batches.
+It keeps the original per-batch reductions, the order of CE additions, and
+the immediate FP16 nonfinite check. The CPU regression verifies exact metrics
+and per-image losses across a transfer boundary. A CPU profile of 79 synthetic
+batches found 237 individual tensor-scalar reads in the previous evaluator and
+zero in the new evaluator, with identical metrics. GPU timing is pending.
+
 ## 2026-12-12 — Fixed-mask affine recovery from the C407 seed retrial
 
 C406 remains accepted at step 1,103,250 with 115,396,421 live weights,

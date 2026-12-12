@@ -4,6 +4,7 @@ import torch
 import torch.nn.functional as F
 
 DETERMINISTIC_HOLDOUT = "deterministic_eager"
+_SCORE_BATCHES_PER_READ = 128
 
 
 def autotune_headroom(gb: float = 4.0, device: str = "cuda") -> None:
@@ -27,22 +28,38 @@ def evaluate(model: torch.nn.Module, batches, *, amp: bool = True, per_sample: b
     was_training = model.training
     model.eval()
     n, c1, c5, loss_sum, losses, ces = 0, 0, 0, 0.0, [], []
+    batch_correct, batch_losses = [], []
+
+    def read_scores():
+        nonlocal c1, c5, loss_sum
+        correct = torch.stack(batch_correct).tolist()
+        c1 += sum(correct[::2])
+        c5 += sum(correct[1::2])
+        # Keep the original batch order and Python float additions for exact CE.
+        for value in torch.stack(batch_losses).tolist():
+            loss_sum += value
+        batch_correct.clear()
+        batch_losses.clear()
+
     for x, y in batches:
         x = x.float().div_(255).contiguous(memory_format=torch.channels_last)
         with torch.autocast(x.device.type, dtype=amp_dtype, enabled=amp and (x.is_cuda or amp_dtype == torch.float16)):
             logits = model(x)
         loss = F.cross_entropy(logits.float(), y, reduction="none", label_smoothing=smoothing)
         top5 = logits.topk(min(5, logits.shape[1]), dim=1).indices
-        c1 += int((top5[:, 0] == y).sum())
-        c5 += int((top5 == y[:, None]).any(1).sum())
-        batch_loss = float(loss.sum())
-        if amp and amp_dtype == torch.float16 and not math.isfinite(batch_loss):
+        batch_loss = loss.sum()
+        if amp and amp_dtype == torch.float16 and not math.isfinite(float(batch_loss)):
             raise FloatingPointError("FP16 holdout forward pass produced non-finite loss")
-        loss_sum += batch_loss
+        batch_correct.extend(((top5[:, 0] == y).sum(), (top5 == y[:, None]).any(1).sum()))
+        batch_losses.append(batch_loss)
+        if len(batch_losses) == _SCORE_BATCHES_PER_READ:
+            read_scores()
         n += len(y)
         if per_sample:
             losses.append(loss)
             ces.append(F.cross_entropy(logits.float(), y, reduction="none") if smoothing else loss)
+    if batch_losses:
+        read_scores()
     model.train(was_training)
     out = {"top1": c1 / n, "top5": c5 / n, "loss": loss_sum / n, "n": n}
     if per_sample:

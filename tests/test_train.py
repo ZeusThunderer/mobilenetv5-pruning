@@ -1670,6 +1670,34 @@ def test_deterministic_holdout_restores_training_settings_on_error(monkeypatch):
             torch.backends.cudnn.deterministic, getattr(inductor_config, "deterministic", None)) == original
 
 
+def test_holdout_batched_score_reads_preserve_metrics_and_per_sample_losses():
+    from sparsify.train.evaluate import evaluate
+
+    generator = torch.Generator().manual_seed(7)
+    batches = [(torch.randint(256, (count, 6, 1, 1), dtype=torch.uint8, generator=generator),
+                torch.randint(6, (count,), generator=generator)) for count in (1, 3) * 65]
+    model = nn.Flatten()
+    n = top1 = top5 = 0
+    loss_sum = 0.0
+    losses, plain = [], []
+    for x, y in batches:
+        logits = model(x.float().div_(255))
+        indices = logits.topk(5, dim=1).indices
+        top1 += int((indices[:, 0] == y).sum())
+        top5 += int((indices == y[:, None]).any(1).sum())
+        loss = nn.functional.cross_entropy(logits, y, reduction="none", label_smoothing=.1)
+        loss_sum += float(loss.sum())
+        losses.append(loss)
+        plain.append(nn.functional.cross_entropy(logits, y, reduction="none"))
+        n += len(y)
+
+    result = evaluate(model, iter(batches), amp=False, smoothing=.1, per_sample=True)
+    assert torch.equal(result.pop("losses"), torch.cat(losses))
+    assert torch.equal(result.pop("ce"), torch.cat(plain))
+    assert result == {"n": n, "top1": top1 / n, "top5": top5 / n, "loss": loss_sum / n}
+    assert model.training
+
+
 def test_load_head(tmp_path):
     from sparsify.train.state import load_head
 
