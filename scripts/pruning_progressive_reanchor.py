@@ -402,7 +402,7 @@ def _run_probe(root, work, state, plan, compute):
 def _retry_plan(original, plan, probe, *, frozen=None, alternate=False):
     fields = ("parent", "registration_sha256", "cycle", "deadline", "total", "max_loss", "min_top1", "candidate_first",
               "work", "stop_infeasible", "decision_holdout_only", "checkpoint_every", "live_stage2_cut_fraction", "training_seed",
-              "grad_accum_steps", "max_layer_cut_fraction")
+              "grad_accum_steps", "max_layer_cut_fraction", "fixed_recovery_grad_accum_steps")
     retry = {**{field: original[field] for field in fields if field in original}, "source": probe["checkpoint"],
              "stage": plan["retry_stage"], "reanchor_plan_sha256": recipe_digest(plan), "reanchor_probe_sha256": recipe_digest(probe)}
     stage = Stage(**retry["stage"])

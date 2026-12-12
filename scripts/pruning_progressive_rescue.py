@@ -13,6 +13,7 @@ from pruning_campaign import TrialTimeLimit, check_resources, validate_training_
 from pruning_compute import CHECKPOINT_GRACE_SECONDS
 from pruning_pilot import complete_checkpoint, holdout
 from pruning_progressive import (
+    CAPPED_RECOVERY_ACCUMULATION,
     COMMIT,
     FIXED_CHECKPOINT_BYTES,
     LAYER_CAPPED_CADENCE,
@@ -62,7 +63,8 @@ TOP1_BAND = .001
 
 
 def reference_checkpoint(root, original, stage, step):
-    key = comparison_control_key(original, stage, stage.end) if "capped_rejection_sha256" in original else stage.control_key
+    uses_registered_key = "capped_rejection_sha256" in original or "fixed_recovery_grad_accum_steps" in original
+    key = comparison_control_key(original, stage, stage.end) if uses_registered_key else stage.control_key
     if step == stage.end:
         name = arm_name(root, original, f"control_{key}", moving=False)
     else:
@@ -243,11 +245,16 @@ def recovery_plan(root, original, stage, result, source, step, net, attempt, reg
             plan["recovery_average_new_fraction"] = .25
     elif attempt == LAYER_CAPPED_CADENCE:
         plan.update(attempt=attempt, lr=stage.floor_lr, cadence_rejection_sha256=recipe_digest(result),
-                    minimum_net=stage.minimum_net, grad_accum_steps=2, training_seed=original["training_seed"])
-        if "early_control_holdout_every" in original and (registered is None or registered.get("spaced_prefix_holdouts") is True):
-            plan["spaced_prefix_holdouts"] = True
+                    minimum_net=stage.minimum_net, grad_accum_steps=CAPPED_RECOVERY_ACCUMULATION,
+                    training_seed=original["training_seed"])
     else:
         plan["reserve_sha256"] = recipe_digest(result)
+    if "fixed_recovery_grad_accum_steps" in original:
+        plan.update(lr=stage.floor_lr, grad_accum_steps=original["fixed_recovery_grad_accum_steps"],
+                    training_seed=original.get("training_seed", 0))
+    if ("grad_accum_steps" in plan and "early_control_holdout_every" in original
+            and (registered is None or registered.get("spaced_prefix_holdouts") is True)):
+        plan["spaced_prefix_holdouts"] = True
     if supports_primary(original) and (registered is None or registered.get("skip_start_eval") is True):
         plan["skip_start_eval"] = True
     if supports_primary(original) and (registered is None or registered.get("stop_infeasible") is True):

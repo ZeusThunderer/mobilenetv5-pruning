@@ -132,6 +132,12 @@ the launcher try a newly requested release once through its normal restart
 checks. The launcher retains the 5070 Ti lease across the handoff. The
 campaign status records the controller token for subsequent verification.
 
+After a layer-capped cadence recovery is accepted against its matched
+control, newly registered stages with the same cap carry its two-microbatch
+settings into later fixed-mask recovery windows. Moving cuts and their
+no-cut prefixes keep their registered batch schedule. Existing frozen
+plans keep their recorded settings.
+
 ## 2026-12-12 — Fixed-mask affine recovery from the C407 seed retrial
 
 C406 remains accepted at step 1,103,250 with 115,396,421 live weights,

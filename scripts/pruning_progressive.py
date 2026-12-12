@@ -49,6 +49,7 @@ RISK_CAP = 3.200899072908214e-05
 SIGNED_MARGIN = .00436584
 LAYER_CUT_FRACTION = .12
 LAYER_CAPPED_CADENCE = "batch_layer_capped_cadence"
+CAPPED_RECOVERY_ACCUMULATION = 2
 GIB = 2**30
 MOVING_CHECKPOINT_BYTES = 5 * GIB
 FIXED_CHECKPOINT_BYTES = math.ceil(3.862 * GIB)
@@ -616,7 +617,7 @@ def registered_plan(root, work, state, settings, compute):
     existing = read(path) if path.is_file() else None
     headroom = incumbent_target = incumbent_cuts = incumbent_from_cycle = incumbent_lr = previous_comparison = None
     previous = None
-    stage2_fraction = layer_fraction = None
+    stage2_fraction = layer_fraction = fixed_recovery_accumulation = None
     width_deferred = False
     compact_width_growth = False
     interpolated_dose = False
@@ -644,6 +645,16 @@ def registered_plan(root, work, state, settings, compute):
         layer_fraction = previous.get("max_layer_cut_fraction")
         if layer_fraction is not None and (version < 3 or not candidate_first or layer_fraction != LAYER_CUT_FRACTION):
             raise ValueError("Unregistered progressive layer cut limit")
+        if existing is None or "fixed_recovery_grad_accum_steps" in existing:
+            fixed_recovery_accumulation = previous.get("fixed_recovery_grad_accum_steps")
+            if (fixed_recovery_accumulation is None and state.get("reason") == "progressive_layer_capped_cadence_recovery_pair"
+                    and previous.get("cadence_tail_sha256")):
+                fixed_recovery_accumulation = CAPPED_RECOVERY_ACCUMULATION
+            if fixed_recovery_accumulation is not None and (
+                type(fixed_recovery_accumulation) is not int or fixed_recovery_accumulation != CAPPED_RECOVERY_ACCUMULATION
+                or layer_fraction != LAYER_CUT_FRACTION or not candidate_first or version < 3
+            ):
+                raise ValueError("Unregistered progressive fixed-mask recovery accumulation")
         grow_dose = candidate_first and (existing is None or "incumbent_target" in existing)
         grow_compact = candidate_first and (existing is None or existing.get("compact_width_growth") is True)
         interpolate = existing is None or existing.get("interpolated_dose") is True
@@ -715,6 +726,8 @@ def registered_plan(root, work, state, settings, compute):
         base["live_stage2_cut_fraction"] = stage2_fraction
     if layer_fraction is not None:
         base["max_layer_cut_fraction"] = layer_fraction
+    if fixed_recovery_accumulation is not None:
+        base["fixed_recovery_grad_accum_steps"] = fixed_recovery_accumulation
     if wide_dose_growth and stage.cuts == 30:
         base["wide_dose_growth"] = True
     if compact_width_growth:
@@ -778,6 +791,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("checkpoint_every") != base.get("checkpoint_every")
                 or plan.get("live_stage2_cut_fraction") != base.get("live_stage2_cut_fraction")
                 or plan.get("max_layer_cut_fraction") != base.get("max_layer_cut_fraction")
+                or plan.get("fixed_recovery_grad_accum_steps") != base.get("fixed_recovery_grad_accum_steps")
                 or plan.get("decision_holdout_only", False) is not base.get("decision_holdout_only", False)
                 or plan.get("training_seed") != base.get("training_seed")
                 or plan.get("early_control_holdout_every") != base.get("early_control_holdout_every")
@@ -1573,6 +1587,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
         proof["training_seed"] = actual_plan["training_seed"]
     if "grad_accum_steps" in actual_plan:
         proof["grad_accum_steps"] = actual_plan["grad_accum_steps"]
+    if "fixed_recovery_grad_accum_steps" in actual_plan:
+        proof["fixed_recovery_grad_accum_steps"] = actual_plan["fixed_recovery_grad_accum_steps"]
     if "allocation_tail_sha256" in actual_plan:
         proof["allocation_tail_sha256"] = actual_plan["allocation_tail_sha256"]
     if "rewarm_sha256" in actual_plan:
@@ -1663,6 +1679,7 @@ def verify_reanchored_pending(work, stage_work, state, pending, original, proof,
     if (pending["reason"] != reanchor_acceptance_reason(plan) or proof.get("attempt") != 0 or proof.get("quality_streak") != 0
             or proof.get("training_seed") != plan.get("training_seed")
             or proof.get("grad_accum_steps") != plan.get("grad_accum_steps")
+            or proof.get("fixed_recovery_grad_accum_steps") != plan.get("fixed_recovery_grad_accum_steps")
             or proof.get("live_stage2_cut_fraction") != plan.get("live_stage2_cut_fraction")
             or proof.get("max_layer_cut_fraction") != plan.get("max_layer_cut_fraction")
             or proof.get("allocation_tail_sha256") != plan.get("allocation_tail_sha256")
@@ -1698,6 +1715,8 @@ def verify_pending(work, state, pending, cutoff):
         raise ValueError("Pending progressive checkpoint uses a different training seed")
     if proof.get("grad_accum_steps") != plan.get("grad_accum_steps"):
         raise ValueError("Pending progressive checkpoint uses a different gradient accumulation count")
+    if proof.get("fixed_recovery_grad_accum_steps") != plan.get("fixed_recovery_grad_accum_steps"):
+        raise ValueError("Pending progressive checkpoint uses a different fixed-mask recovery accumulation count")
     if (proof.get("live_stage2_cut_fraction") != plan.get("live_stage2_cut_fraction")
             or state.get("deadline_policy", {}).get("progressive", {}).get("live_stage2_cut_fraction")
             != plan.get("live_stage2_cut_fraction")):

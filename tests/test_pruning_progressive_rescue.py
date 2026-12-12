@@ -115,6 +115,18 @@ def test_capped_cadence_recovery_refuses_a_large_accuracy_miss(modules, tmp_path
     assert rescue.candidate_source(work, state, original, stage, result, attempt) is None
 
 
+def test_regular_near_miss_uses_the_accepted_fixed_mask_recovery_settings(modules, tmp_path):
+    progressive, rescue, _ = modules
+    _, _, original, stage, result = registered_reserve(tmp_path, progressive, 0, attempt=0, spaced_control=True)
+    original.update(training_seed=7, fixed_recovery_grad_accum_steps=2)
+    source = Path(result["candidate"]["checkpoint"])
+    step = result["candidate"]["infeasible_at"]
+    frozen = rescue.recovery_plan(tmp_path, original, stage, result, source, step, stage.nominal_net, 0, None)
+    assert (frozen["grad_accum_steps"], frozen["training_seed"], frozen["lr"]) == (2, 7, stage.floor_lr)
+    assert frozen["spaced_prefix_holdouts"] is True
+    assert progressive.comparison_control_key(original, stage, stage.end) in frozen["sources"]["control"]
+
+
 @pytest.mark.parametrize("index", [0, 1, 2])
 def test_near_miss_freezes_the_verified_reserve_at_its_actual_step(modules, tmp_path, monkeypatch, index):
     progressive, rescue, _ = modules

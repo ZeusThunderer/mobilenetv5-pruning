@@ -155,7 +155,7 @@ def arm(root, work, plan, compute, role):
                "label_smoothing": 0., "timeout": time_left}
     if "recovery_average_new_fraction" in plan:
         options["recovery_average_new_fraction"] = plan["recovery_average_new_fraction"]
-    if plan.get("attempt") == LAYER_CAPPED_CADENCE:
+    if "grad_accum_steps" in plan:
         options.update(grad_accum_steps=plan["grad_accum_steps"], training_seed=plan["training_seed"])
     if paired_ce:
         prefix = plan["prefix"][role]
@@ -213,7 +213,7 @@ def verify_tail(tip, plan, role):
     if plan.get("skip_start_eval") is True:
         verify_start_holdout(plan, parent)
         inputs["train.eval_at_start"] = False
-    if plan.get("attempt") == LAYER_CAPPED_CADENCE:
+    if "grad_accum_steps" in plan:
         inputs.update({"train.grad_accum_steps": plan["grad_accum_steps"], "seed": plan["training_seed"]})
     if gate is not None:
         inputs["train.recovery"] = {"min_steps": STEPS, "max_steps": STEPS, "max_loss": plan["max_loss"],

@@ -608,6 +608,38 @@ def test_qualified_stage2_allocation_survives_the_next_registration(progressive,
         progressive.registered_plan(tmp_path, work, state, settings, compute)
 
 
+@pytest.mark.parametrize("predecessor", ["ordinary", "paired_tail", "inherited"])
+def test_registered_stage_carries_only_a_qualified_fixed_mask_batch(progressive, tmp_path, monkeypatch, predecessor):
+    stage = progressive.Stage(start=1105000, cuts=15, target=12672, lr=1.9e-6)
+    request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
+    proof = {"work": "progressive_v3", "stage": asdict(stage), "attempt": 0, "quality_streak": 0,
+             "max_layer_cut_fraction": .12, "live_stage2_cut_fraction": .18, "training_seed": 0,
+             "registration_sha256": progressive.recipe_digest(request)}
+    reason = "progressive_layer_capped_cadence_pair"
+    if predecessor == "paired_tail":
+        proof["cadence_tail_sha256"] = "4" * 64
+        reason = "progressive_layer_capped_cadence_recovery_pair"
+    if predecessor == "inherited":
+        proof["fixed_recovery_grad_accum_steps"] = 2
+    state = {"cycle": 407, "step": stage.end + 250, "checkpoint": str(tmp_path / "accepted"),
+             "accepted_at": time.time() - 10, "reason": reason, "deadline_policy": {"progressive": proof}}
+    settings = {"mode": "moving", "prunable_weights": 295889472, "max_loss": .69, "min_top1": .835,
+                "progressive_pruning": request}
+    compute = SimpleNamespace(deadline=time.time() + 10000, remaining_seconds=10000, checkpoint=lambda: 10000)
+    work = tmp_path / "cycle_408/progressive_v3"
+    work.mkdir(parents=True)
+    monkeypatch.setattr(progressive, "historical_dose_reserve", lambda *a, **k: None)
+    plan, next_stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
+    assert next_stage == replace(stage, start=state["step"]) and plan["max_layer_cut_fraction"] == .12
+    assert plan.get("fixed_recovery_grad_accum_steps") == (None if predecessor == "ordinary" else 2)
+    assert "grad_accum_steps" not in progressive.training_options(next_stage, plan, cut={})
+    assert "grad_accum_steps" not in progressive.training_options(next_stage, plan, cut=None)
+    assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, next_stage)
+    legacy = {key: value for key, value in plan.items() if key != "fixed_recovery_grad_accum_steps"}
+    progressive.record(work / "progressive_plan.json", legacy)
+    assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (legacy, next_stage)
+
+
 def test_compact_growth_retires_a_surpassed_ceiling_and_records_a_new_rejection(progressive, tmp_path):
     prior = progressive.Stage(start=1100000, cuts=4, target=25344, lr=1.9e-6, floor_lr=1.9e-6)
     request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
