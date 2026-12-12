@@ -65,6 +65,8 @@ CANDIDATE_RECEIPT = f"progressive_candidate_{ATTEMPT}.json"
 FALLBACK_PLAN = "fallback_plan.json"
 FALLBACK_RESULT = "fallback_result.json"
 COMPACT_PROBE_RESULT = "compact_probe_retry.json"
+ALTERNATE_RATE = "alternate_rate_probe"
+ALTERNATE_RATE_RESULT = "alternate_rate_retry.json"
 
 
 def _near_miss_failures(work, state, original, recipes, rejections):
@@ -155,7 +157,8 @@ def _admit(root, work, state, original, deadline):
     if (directory / "plan.json").is_file() and read(directory / "plan.json") != plan:
         raise ValueError("The frozen reanchor plan differs from its accepted parent or rejection evidence")
     if not (directory / "plan.json").is_file() and any((directory / name).exists() for name in (
-            "probe.json", "retry_plan.json", "result.json", FALLBACK_PLAN, FALLBACK_RESULT, COMPACT_PROBE_RESULT)):
+            "probe.json", "retry_plan.json", "result.json", FALLBACK_PLAN, FALLBACK_RESULT,
+            COMPACT_PROBE_RESULT, ALTERNATE_RATE_RESULT)):
         raise ValueError("Reanchor evidence exists without its original frozen plan")
     return plan
 
@@ -175,12 +178,50 @@ def _compact_probe_retry(plan, probe):
             and all(0 < row["loss"] <= plan["max_ce"] for row in window))
 
 
-def _minimum_seconds(root, work, plan):
+def _alternate_plan(plan, baseline):
+    window = baseline.get("window", [])
+    if (plan.get("compact_absolute_probe") is not True or baseline.get("passed") is not False
+            or baseline.get("plan_sha256") != recipe_digest(plan) or not baseline.get("checkpoint")
+            or len(window) != 3 or sum(row["top1"] < plan["min_top1"] for row in window) < 2
+            or not all(plan["min_top1"] - .003 <= row["top1"] <= 1 and 0 < row["loss"] <= plan["max_ce"] for row in window)):
+        return None
+    name = f"fast_c{plan['cycle']:03d}_{plan['work']}_{ALTERNATE_RATE}"
+    return {**plan, "lr": 2 * plan["lr"], "floor_lr": plan["lr"], "decay_from": plan["average_from"],
+            "reference_probe_sha256": recipe_digest(baseline), "name": name}
+
+
+def _alternate_probe(root, work, state, plan, baseline):
+    directory = work / ALTERNATE_RATE
+    result_path = directory / "result.json"
+    expected = _alternate_plan(plan, baseline)
+    if expected is None or not result_path.is_file():
+        return None
+    plan_path = directory / "plan.json"
+    if (directory.resolve() != directory or not plan_path.is_file() or read(plan_path) != expected
+            or any(path.resolve() != path or path.stat().st_ctime_ns / 1e9 >= plan["deadline"] for path in (plan_path, result_path))):
+        raise ValueError("The alternate-rate probe differs from its fixed-mask comparison plan")
+    result = read(result_path)
+    if result.get("passed") is False and not _compact_probe_retry(plan, result):
+        return None
+    verified = _measure_probe(root, state, expected)
+    if verified != result or (verified["passed"] is not True and not _compact_probe_retry(plan, verified)):
+        raise ValueError("The alternate-rate probe differs from its verified holdouts and mask")
+    return verified
+
+
+def _selected_probe(root, work, state, plan, baseline):
+    if baseline.get("passed") is True:
+        return "result.json", baseline
+    if _compact_probe_retry(plan, baseline):
+        return COMPACT_PROBE_RESULT, baseline
+    alternate = _alternate_probe(root, work, state, plan, baseline)
+    return (ALTERNATE_RATE_RESULT, alternate) if alternate is not None else (None, baseline)
+
+
+def _minimum_seconds(root, work, plan, *, outcome="result.json"):
     directory = work / ATTEMPT
     probe_path = directory / "probe.json"
-    compact = probe_path.is_file() and _compact_probe_retry(plan, read(probe_path))
-    outcome = directory / (COMPACT_PROBE_RESULT if compact else "result.json")
-    if outcome.is_file() or (work / PAIR_RECEIPT).is_file():
+    if (directory / outcome).is_file() or (work / PAIR_RECEIPT).is_file():
         return 0
     retry = Stage(**plan["retry_stage"])
     run = root / arm_name(root, plan, f"candidate_{ATTEMPT}", moving=True)
@@ -198,6 +239,14 @@ def _minimum_seconds(root, work, plan):
     return enough_for_pair + DIRECT_ALLOWANCE
 
 
+def _pending_alternate(root, work, plan, probe, remaining):
+    alternate = _alternate_plan(plan, probe)
+    if alternate is None or (work / ALTERNATE_RATE / "result.json").exists():
+        return None
+    needed = _minimum_seconds(root, work, plan, outcome=ALTERNATE_RATE_RESULT)
+    return alternate if remaining > needed + DIRECT_ALLOWANCE else None
+
+
 def can_reanchor(root, work, state, original, deadline) -> bool:
     """Check whether a terminal ordinary stop can enter or resume the single recovery."""
     from pruning_progressive_rewarm import can_rewarm, followup_attempt
@@ -212,8 +261,10 @@ def can_reanchor(root, work, state, original, deadline) -> bool:
     probe = read(probe_path) if probe_path.is_file() else {}
     if probe_path.is_file() and type(probe.get("passed")) is not bool:
         return False
-    compact = _compact_probe_retry(plan, probe)
-    if probe.get("passed") is False and not compact:
+    outcome, _ = _selected_probe(root, work, state, plan, probe)
+    if probe.get("passed") is False and outcome is None:
+        if _pending_alternate(root, work, plan, probe, deadline - time.time()) is not None:
+            return True
         retry = _fallback_from_receipts(root, work, state, original, plan)
         if retry is None:
             return False
@@ -223,11 +274,12 @@ def can_reanchor(root, work, state, original, deadline) -> bool:
         from pruning_progressive_allocation import can_allocate
 
         return can_allocate(root, work, state, original, plan, retry, remaining)
-    result_path = directory / (COMPACT_PROBE_RESULT if compact else "result.json")
+    outcome = outcome or "result.json"
+    result_path = directory / outcome
     for path in (result_path, work / PAIR_RECEIPT):
         if path.is_file() and read(path)["passed"] is not True:
             return False
-    needed = _minimum_seconds(root, work, plan)
+    needed = _minimum_seconds(root, work, plan, outcome=outcome)
     return needed == 0 or deadline - time.time() > needed
 
 
@@ -239,7 +291,7 @@ def _frozen(path, expected, *, create=False):
 
 
 def _measure_probe(root, state, plan):
-    run = root / _probe_name(plan)
+    run = root / plan.get("name", _probe_name(plan))
     tip = complete_checkpoint(run, plan["end"])
     validate_training_inputs(run, {"data.eval_splits": ["holdout"], "init.saved_mask_repair_sha256": None,
                                    "train.moving_recovery_average_start": None, "train.staged_endpoint": None})
@@ -282,14 +334,20 @@ def _probe_resources(root, work, state, plan):
 
 
 def _run_probe(root, work, state, plan, compute):
-    directory = work / ATTEMPT
-    name = _probe_name(plan)
+    alternate = "floor_lr" in plan
+    directory = work / (ALTERNATE_RATE if alternate else ATTEMPT)
+    name = plan.get("name", _probe_name(plan))
     time_left = timed_phase(directory, compute, "probe", DIRECT_ALLOWANCE)
     options = fixed_mask_probe_options(plan, time_left)
+    if alternate:
+        options.update(linear_tail_lr=(plan["decay_from"], plan["floor_lr"]), checkpoint_every=DIRECT_UPDATES)
 
     def before_launch():
         time_left()
-        _probe_resources(root, work, state, plan)
+        if alternate:
+            check_resources(root, minimum_free=MIN_FREE_FIXED)
+        else:
+            _probe_resources(root, work, state, plan)
 
     try:
         tip = activity(work, plan, name, train, name, root, Path(plan["parent"]), None, plan["start"], DIRECT_UPDATES,
@@ -303,7 +361,7 @@ def _run_probe(root, work, state, plan, compute):
         if "safety stop recorded" not in str(error):
             raise
         result = {"plan_sha256": recipe_digest(plan), "passed": False, "reason": str(error)}
-    record(directory / "probe.json", result)
+    record(directory / ("result.json" if alternate else "probe.json"), result)
     return result
 
 
@@ -476,16 +534,18 @@ def _replay(root, work, state, original, plan):
     directory = work / ATTEMPT
     _frozen(directory / "plan.json", plan)
     probe = _verified_probe(root, state, plan, directory / "probe.json")
-    compact = _compact_probe_retry(plan, probe)
-    if probe["passed"] is True or compact:
+    outcome, selected = _selected_probe(root, work, state, plan, probe)
+    if outcome is not None:
         frozen = directory / "retry_plan.json"
-        retry_plan = _retry_plan(original, plan, probe, frozen=frozen)
+        retry_plan = _retry_plan(original, plan, selected, frozen=frozen)
         _frozen(frozen, retry_plan)
-        if compact:
+        if outcome != "result.json":
             _frozen(directory / "result.json", _failure(plan, probe))
-        result_path = directory / (COMPACT_PROBE_RESULT if compact else "result.json")
-        if compact and any(not path.is_file() or path.stat().st_ctime_ns / 1e9 >= plan["deadline"] for path in (frozen, result_path)):
-            raise ValueError("The compact probe retry lacks its pre-cutoff evidence")
+        result_path = directory / outcome
+        if outcome != "result.json" and any(
+            not path.is_file() or path.stat().st_ctime_ns / 1e9 >= plan["deadline"] for path in (frozen, result_path)
+        ):
+            raise ValueError("The additional probe retry lacks its pre-cutoff evidence")
     else:
         retry_plan = _fallback_from_receipts(root, work, state, original, plan, measured_probe=probe)
         if retry_plan is not None and (work / "allocation/result.json").is_file():
@@ -497,7 +557,7 @@ def _replay(root, work, state, original, plan):
             raise ValueError("The fixed-mask reanchor probe missed its headroom thresholds without a verified fallback")
     stage = Stage(**retry_plan["stage"])
     result = _paired_result(root, work, state, retry_plan, stage, read(work / PAIR_RECEIPT))
-    return _success(result_path, plan, probe, retry_plan, result)
+    return _success(result_path, plan, selected, retry_plan, result)
 
 
 def replay_reanchor(root, work, state, original):
@@ -630,10 +690,16 @@ def run_reanchor(root, work, state, original, compute):
             probe = _verified_probe(root, state, plan, probe_path)
     else:
         probe = _run_probe(root, work, state, plan, compute)
-    compact = _compact_probe_retry(plan, probe)
+    outcome, selected = _selected_probe(root, work, state, plan, probe)
     if probe["passed"] is not True:
         _frozen(result_path, _failure(plan, probe), create=True)
-    if probe["passed"] is not True and not compact:
+    if outcome is None and (alternate := _pending_alternate(root, work, plan, probe, compute.remaining_seconds)) is not None:
+        alternate_dir = work / ALTERNATE_RATE
+        alternate_dir.mkdir(exist_ok=True)
+        _frozen(alternate_dir / "plan.json", alternate, create=True)
+        _run_probe(root, work, state, alternate, compute)
+        outcome, selected = _selected_probe(root, work, state, plan, probe)
+    if outcome is None:
         retry_plan = _fallback_from_receipts(root, work, state, original, plan, measured_probe=probe)
         if retry_plan is None:
             return None
@@ -646,17 +712,17 @@ def run_reanchor(root, work, state, original, compute):
         if result_path.is_file():
             return _replay(root, work, state, original, plan)
     else:
-        if not probe.get("checkpoint"):
+        if not selected.get("checkpoint"):
             raise ValueError("A passing reanchor probe requires its fixed-mask checkpoint")
-        if compact:
-            result_path = directory / COMPACT_PROBE_RESULT
+        if outcome != "result.json":
+            result_path = directory / outcome
             if result_path.is_file():
                 return _replay(root, work, state, original, plan) if read(result_path)["passed"] is True else None
-        needed = _minimum_seconds(root, work, plan)
+        needed = _minimum_seconds(root, work, plan, outcome=outcome)
         if needed and compute.remaining_seconds <= needed:
             return None
         frozen = directory / "retry_plan.json"
-        retry_plan = _retry_plan(original, plan, probe, frozen=frozen)
+        retry_plan = _retry_plan(original, plan, selected, frozen=frozen)
         _frozen(frozen, retry_plan, create=True)
     stage = Stage(**retry_plan["stage"])
     pair_path = work / PAIR_RECEIPT
@@ -664,11 +730,11 @@ def run_reanchor(root, work, state, original, compute):
         run_attempt(root, work, retry_plan, state, stage, compute, ATTEMPT)
     result = read(pair_path)
     if result["passed"] is not True:
-        record(result_path, {**_failure(plan, probe), "decision_sha256": recipe_digest(result)})
-        if probe["passed"] is False and not compact:
+        record(result_path, {**_failure(plan, selected), "decision_sha256": recipe_digest(result)})
+        if outcome is None:
             from pruning_progressive_allocation import run_allocation
 
             return run_allocation(root, work, state, original, plan, probe, retry_plan, compute)
         return None
     result = _paired_result(root, work, state, retry_plan, stage, result)
-    return _success(result_path, plan, probe, retry_plan, result, create=True)
+    return _success(result_path, plan, selected, retry_plan, result, create=True)

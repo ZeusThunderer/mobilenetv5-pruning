@@ -1370,6 +1370,16 @@ two strict scores reach 83.50% and 83.55%, and every CE stays at or below
 candidate and no-cut control must satisfy the full acceptance checks,
 including the signed dose and physical mask.
 
+The constant-rate C407 probe finished at 83.35%, 83.36% and 83.48% on
+its three strict checks. A single alternate-rate probe from the same
+accepted parent holds LR at 3.8e-6 for 500 updates and decays to 1.9e-6
+over the next 750. It uses the same fixed mask, seed, data, augmentation,
+and holdout schedule. The full probe gate and the single early-miss rule
+can each qualify the endpoint for one continuous compact candidate and
+its matched control. The controller reconstructs
+the learning-rate schedule, mask lineage and all three deterministic
+measurements from the checkpoint and logs before using the probe.
+
 The rejected C395 42,240-dose checkpoints at 1,062,000 and 1,062,250
 moved to Q: after SHA-256 verification. The copy preserves their
 shared collector and latest-checkpoint pointer. It released 8.83 GiB

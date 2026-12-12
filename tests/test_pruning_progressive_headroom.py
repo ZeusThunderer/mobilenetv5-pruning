@@ -111,6 +111,30 @@ def test_headroom_replays_real_mask_and_holdout_records(headroom, rotated):
         proof.policy.verify_headroom(proof.root, proof.state, proof.deadline + 1)
 
 
+def test_alternate_rate_probe_verifies_its_decay_and_exact_fixed_mask(headroom):
+    h = headroom
+    start = h.state["step"]
+    plan = {"parent": h.state["checkpoint"], "start": start, "end": start + 1250,
+            "lr": 3.8e-6, "floor_lr": 1.9e-6, "decay_from": start + 500, "average_from": start + 500,
+            "min_top1": .835, "max_ce": .631, "deadline": h.deadline}
+    run, tip = h.save("alternate_rate", plan["end"], plan["parent"], fixed_start=plan["average_from"])
+    config = h.progressive.read(run / "config.json")
+    config["optim"].update(schedule="linear_tail_recovery", lr=plan["lr"], min_lr_ratio=.5,
+                           recovery_start_step=start + 500, recovery_decay_steps=750)
+    config["train"].update(steps=1250, deterministic_recovery_holdout_start=start + 750)
+    h.progressive.record(run / "config.json", config)
+    window = [h.row(at) for at in range(start + 750, start + 1251, 250)]
+    h.metrics(run, window)
+    assert h.policy.fixed_mask_probe_result(h.root, h.state, plan, tip) == {
+        "plan_sha256": h.progressive.recipe_digest(plan), "checkpoint": str(tip), "window": window, "passed": True,
+    }
+    config["optim"]["min_lr_ratio"] = 1.
+    h.progressive.record(run / "config.json", config)
+    error = importlib.import_module("pruning_campaign").TrainingInputsError
+    with pytest.raises(error, match="optim.min_lr_ratio"):
+        h.policy.fixed_mask_probe_result(h.root, h.state, plan, tip)
+
+
 def test_direct_probe_reuses_the_accepted_mask_and_caps_the_new_dose(headroom, monkeypatch):
     h = headroom
     original = h.progressive.read(h.work / "progressive_plan.json")

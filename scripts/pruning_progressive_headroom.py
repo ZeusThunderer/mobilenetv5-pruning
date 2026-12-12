@@ -285,6 +285,9 @@ def fixed_mask_probe_result(root, state, plan, tip):
                    "train.fixed_recovery_average_start": average, "train.recovery_weight_average_every": RECOVERY_INTERVAL,
                    "train.deterministic_recovery_holdout_start": steps.start, "train.label_smoothing_switch": None,
                    "train.averaged_recovery_margin_weight": None, "train.full_resolution_after": None})
+    if "floor_lr" in plan:
+        inputs.update({"optim.schedule": "linear_tail_recovery", "optim.min_lr_ratio": plan["floor_lr"] / plan["lr"],
+                       "optim.recovery_start_step": plan["decay_from"], "optim.recovery_decay_steps": plan["end"] - plan["decay_from"]})
     validate_training_inputs(run, inputs)
     if (tip.resolve() != tip or not (tip / "recovery_average.pt").is_file()
             or verify_control_anchor(root, state, tip) != plan["end"]
