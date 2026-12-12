@@ -19,9 +19,11 @@ def modules(monkeypatch):
     ))
 
 
-@pytest.mark.parametrize("rescue_space_pending, lower_rate_fallback", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("rescue_space_pending, lower_rate_fallback, allocation", [
+    (False, False, False), (True, False, False), (False, True, False), (False, False, True),
+])
 def test_exhausted_ordinary_pair_publishes_one_reanchored_pair_and_replays_its_proof(
-    modules, tmp_path, monkeypatch, rescue_space_pending, lower_rate_fallback,
+    modules, tmp_path, monkeypatch, rescue_space_pending, lower_rate_fallback, allocation,
 ):
     progressive, reanchor, publisher = modules
     stage = progressive.Stage(start=1081000, cuts=15, target=12672, lr=3.75e-6)
@@ -44,6 +46,10 @@ def test_exhausted_ordinary_pair_publishes_one_reanchored_pair_and_replays_its_p
     retry_plan = {**original, "source": str(tmp_path / "same-mask-probe"), "stage": asdict(retry)}
     if lower_rate_fallback:
         retry_plan.update(source=state["checkpoint"], failed_reanchor_sha256="verified-failed-warm-up")
+    if allocation:
+        retry = stage
+        retry_plan.update(source=state["checkpoint"], stage=asdict(stage), live_stage2_cut_fraction=.18,
+                          rejected_lower_rate_sha256="verified-rejected-lower-dose")
     recovery_result = {"passed": True, "candidate": {"checkpoint": str(tmp_path / "winner")},
                        "net": retry.nominal_net, "reanchor_sha256": "verified-reanchor-chain"}
     failed = {"passed": False, "candidate": {"passed": False, "checkpoint": "verified-rejection"},
@@ -85,10 +91,13 @@ def test_exhausted_ordinary_pair_publishes_one_reanchored_pair_and_replays_its_p
     pending = progressive.run_cycle(tmp_path, cycle, state, settings, SimpleNamespace(deadline=deadline))
     assert calls == ["tail-0", "reserve", "tail-1", "reanchor"]
     reason = "progressive_lower_rate_recovery_pair" if lower_rate_fallback else "progressive_reanchored_pair"
+    if allocation:
+        reason = "progressive_stage2_allocation_pair"
     assert pending["step"] == retry.end and pending["reason"] == reason
     proof = pending["deadline_policy"]["progressive"]
     assert proof["cut_ceiling"] == 30 and proof["dose_ceiling"] == 14256 and proof["quality_streak"] == 0
     assert proof["reanchor_sha256"] == recovery_result["reanchor_sha256"]
+    assert proof.get("live_stage2_cut_fraction") == (.18 if allocation else None)
     progressive.record(work / "progressive_plan.json", original)
     monkeypatch.setattr(reanchor, "replay_reanchor", lambda *a: (retry_plan, retry, recovery_result))
     assert progressive.verify_pending(cycle, state, pending, cutoff=deadline)
@@ -97,6 +106,10 @@ def test_exhausted_ordinary_pair_publishes_one_reanchored_pair_and_replays_its_p
     if lower_rate_fallback:
         with pytest.raises(ValueError, match="reanchored pair"):
             progressive.verify_pending(cycle, state, {**pending, "reason": "progressive_reanchored_pair"}, cutoff=deadline)
+    if allocation:
+        proof["live_stage2_cut_fraction"] = .19
+        with pytest.raises(ValueError, match="reanchored pair"):
+            progressive.verify_pending(cycle, state, pending, cutoff=deadline)
 
 
 def test_restart_reopens_only_the_registered_exhausted_pair(modules, tmp_path, monkeypatch):

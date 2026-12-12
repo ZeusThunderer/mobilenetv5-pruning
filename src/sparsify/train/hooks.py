@@ -109,8 +109,8 @@ def prune_hook(logger, *, start=0, attenuation=False):
             consensus = getattr(state.cfg.prune, "live_panel_consensus", False)
             energy_cap = getattr(state.cfg.prune, "live_panel_consensus_energy_cap", None)
             stage2_fraction = getattr(state.cfg.prune, "live_stage2_cut_fraction", None)
-            if stage2_fraction is not None and state.cfg.prune.every != 64:
-                raise ValueError("A live stage 2 quota requires 64-update cut intervals")
+            if stage2_fraction is not None and state.cfg.prune.every not in (64, 132):
+                raise ValueError("A live stage 2 quota requires 64- or 132-update cut intervals")
             compare_consensus = consensus and state.step - start in (64, 128)
             if consensus and (not state.collector.panels_ready or state.collector.panel_half != 32):
                 check_panel_consensus(state, logger, {}, screen=compare_consensus, energy_cap=energy_cap)
@@ -211,14 +211,19 @@ def prune_hook(logger, *, start=0, attenuation=False):
                         break
             if consensus and not check_panel_consensus(state, logger, st, screen=compare_consensus, energy_cap=energy_cap):
                 return
+            budget_limit = st.get("pos_selection_cap", st["budget_pos"]) if window else None
             if stage2_fraction is not None:
+                interval = state.cfg.prune.every
                 target = state.cfg.prune.adaptive_cut_target
                 quota = math.floor(stage2_fraction * target)
+                limit = state.pruner.budget_pos if budget_limit is None else budget_limit
+                if st["neg_n"] or st["pos_n"] > 0 and not 0 < st["pos_sum"] <= limit:
+                    raise ValueError("Live stage 2 selection differs from the verified signed budget")
                 allocated = sum(edit["index"].numel() for name, edit in edits.items() if name.startswith("blocks.2."))
                 within_quota = (st.get("live_stage2_cut_fraction") == stage2_fraction and st.get("stage2_limit") == quota
                                 and type(st.get("stage2_count")) is int and st["stage2_count"] == allocated
                                 and allocated <= min(quota, st["pos_n"]))
-                if state.step - start in (64, 128):
+                if state.step - start in (interval, 2 * interval):
                     passed = within_quota and st["pos_n"] == target
                     logger.log(state.step, "stage2_allocation_screen", target_count=target, selected_count=st["pos_n"],
                                stage2_count=st.get("stage2_count"), stage2_limit=quota, passed=passed)
@@ -237,7 +242,6 @@ def prune_hook(logger, *, start=0, attenuation=False):
                                               dtype=torch.float16 if state.scaler is not None else torch.bfloat16)
             if refresh:
                 st["reconstruction_refresh_layers"] = len(layout)
-            budget_limit = st.get("pos_selection_cap", st["budget_pos"]) if window else None
             if attenuation:
                 if getattr(state, "compensated_attenuation", None) is not None or state.removed_since_defrost:
                     raise ValueError("Cannot stage a cut before the preceding pruning slot finishes")

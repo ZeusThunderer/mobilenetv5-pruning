@@ -901,6 +901,39 @@ the previous, smaller pair and mild primary miss can be verified from their
 durable evidence. Both recipes keep all six strict holdout measurements and
 the independent physical removal check.
 
+The small low-rate retry completed 95,040 signed removals and 28,515
+returns. Its first deterministic holdout at +2,750 gave 83.38% top-1 and
+CE 0.626649. This was 12 images below the 83.50% floor. The original
+full-dose arm at the same step and LR had 83.53% top-1 and CE 0.628624.
+The smaller dose reduced CE while top-1 fell by 0.15 percentage points.
+The controller saved the absolute rejection on December 12 at 06:14 Moscow
+and retained C404. The first strict miss exceeded the ten-image near-miss
+allowance used for a short fixed-mask recovery.
+
+One allocation trial uses the same accepted C404, the already screened
+12,672-weight opening, LR `3.75e-6` down to `1.9e-6` and the existing 15-cut
+schedule. Stage 2 accounted for 35.0% of the original 14 live cuts versus
+17.61% in C400 and 13.97% in C401. C402 accepted at 31.87%, so these
+observations motivate a controlled comparison of allocations. The trial
+limits stage 2 to 18% of any live cut (2,280 weights at this dose). The
+first two live cuts must fill their targets under the original signed
+budget and curvature cap before editing. The original opening stays
+byte-identical. Additional cuts retain the same quota and dose gate.
+The no-cut reference is measured after all three strict candidate checks
+pass. The main controller retains the allocation limit on subsequent
+cycles if the complete pair qualifies.
+
+Two completed C395 diagnostic endpoints were archived on Q: with per-file
+SHA-256 witnesses and their configurations and metric logs. The verified
+archives released 7.72 GiB from D: before the allocation trial. The local
+archive receipts identify the moved checkpoints. D: had 17.29 GiB free
+against the 14.474 GiB needed for a fresh moving candidate and its reference.
+
+A local C404 preview rehearsal rebuilt the eight-page report and ten-slide
+PDF and PPTX, and checked all 27 archive entries. The author and repository
+link render on the first report page and final slide. The preview uses the
+accepted C404 measurements and the December 18 20:00 Moscow cutoff.
+
 New v3/v4 reserve recoveries can reuse the verified deterministic
 holdout at their starting checkpoint, as primary recoveries already do.
 Frozen earlier launches retain their initial evaluation behavior. A

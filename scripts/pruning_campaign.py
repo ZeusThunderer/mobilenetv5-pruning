@@ -1015,9 +1015,9 @@ def ensure_training(
             options["defrost.repair_recent"] = True
         stage2_fraction = bounded_cut.get("live_stage2_cut_fraction")
         if stage2_fraction is not None:
-            if (interval != 64 or not live_activation or consensus or panel_floor is not None or risk_caps is not None
+            if (interval not in (64, 132) or not live_activation or consensus or panel_floor is not None or risk_caps is not None
                     or not repair_recent_defrost or type(stage2_fraction) not in (int, float) or not 0 < stage2_fraction < 1):
-                raise ValueError("Stage 2 allocation requires 64-update live activation ranking with recent returns "
+                raise ValueError("Stage 2 allocation requires 64- or 132-update live activation ranking with recent returns "
                                  "at the original score and risk limits")
             options["prune.live_stage2_cut_fraction"] = stage2_fraction
         postmask = bounded_cut.get("recent_postmask_gradients", False)

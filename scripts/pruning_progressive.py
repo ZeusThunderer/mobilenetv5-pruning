@@ -480,6 +480,7 @@ def registered_plan(root, work, state, settings, compute):
     path = work / "progressive_plan.json"
     existing = read(path) if path.is_file() else None
     headroom = incumbent_target = incumbent_cuts = incumbent_from_cycle = incumbent_lr = previous_comparison = None
+    stage2_fraction = None
     width_deferred = False
     interpolated_dose = False
     wide_dose_growth = version != 1 and candidate_first and (existing is None or existing.get("wide_dose_growth") is True)
@@ -500,6 +501,9 @@ def registered_plan(root, work, state, settings, compute):
         previous = state.get("deadline_policy", {}).get("progressive")
         if not previous or previous["registration_sha256"] != recipe_digest(request):
             raise ValueError("Progressive continuation lacks its accepted predecessor")
+        stage2_fraction = previous.get("live_stage2_cut_fraction")
+        if stage2_fraction is not None and (version < 3 or not candidate_first or stage2_fraction != .18):
+            raise ValueError("Unregistered progressive stage 2 allocation")
         grow_dose = candidate_first and (existing is None or "incumbent_target" in existing)
         interpolate = existing is None or existing.get("interpolated_dose") is True
         source, stage = parent, next_stage(previous, start, version=version, grow_dose=grow_dose, grow_wide=wide_dose_growth,
@@ -541,7 +545,8 @@ def registered_plan(root, work, state, settings, compute):
                 incumbent_cuts = previous["stage"]["cuts"]
         if (version != 1 and candidate_first and stage.cuts == 15 and incumbent_target is None
                 and (existing is None or "incumbent_from_cycle" in existing)):
-            allow_recovered = version == 3 and previous_comparison is None and (existing is None or "incumbent_lr" in existing)
+            allow_recovered = (version == 3 and previous_comparison is None and stage2_fraction is None
+                               and (existing is None or "incumbent_lr" in existing))
             inherited = historical_dose_reserve(root, state, stage, previous["registration_sha256"], compute.deadline,
                                                 allow_recovered=allow_recovered)
             if inherited is not None:
@@ -554,6 +559,8 @@ def registered_plan(root, work, state, settings, compute):
             "total": settings["prunable_weights"], "max_loss": settings["max_loss"], "min_top1": settings["min_top1"]}
     if candidate_first:
         base["candidate_first"] = True
+    if stage2_fraction is not None:
+        base["live_stage2_cut_fraction"] = stage2_fraction
     if wide_dose_growth and stage.cuts == 30:
         base["wide_dose_growth"] = True
     if interpolated_dose:
@@ -602,6 +609,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("candidate_first", False) is not candidate_first or plan.get("work") != base.get("work")
                 or plan.get("stop_infeasible", False) is not base.get("stop_infeasible", False)
                 or plan.get("checkpoint_every") != base.get("checkpoint_every")
+                or plan.get("live_stage2_cut_fraction") != base.get("live_stage2_cut_fraction")
                 or plan.get("decision_holdout_only", False) is not base.get("decision_holdout_only", False)
                 or plan.get("early_control_holdout_every") != base.get("early_control_holdout_every")
                 or ("early_control_holdout_every" in plan and type(plan["early_control_holdout_every"]) is not int)
@@ -635,8 +643,9 @@ def native_branch_cache(root):
 
 
 def activity(work, plan, label, action, *args, on_metric=None, **kwargs):
-    cache = native_branch_cache(work.resolve().parents[1]) if plan.get("candidate_first") is True else None
-    token = ACTIVE_ARM.set(ActiveArm(work / "progressive_activity.json", plan["parent"], label,
+    activity_work = work.parent if "rejected_lower_rate_sha256" in plan else work
+    cache = native_branch_cache(activity_work.resolve().parents[1]) if plan.get("candidate_first") is True else None
+    token = ACTIVE_ARM.set(ActiveArm(activity_work / "progressive_activity.json", plan["parent"], label,
                                     on_metric=on_metric, native_branch_cache=cache))
     try:
         return action(*args, **kwargs)
@@ -700,14 +709,17 @@ def calibration(root, work, plan, stage, compute, label):
     remaining = timed_phase(work, compute, label, CALIBRATION_SECONDS)
     name = arm_name(root, plan, label.replace("calibration_", "candidate_", 1), moving=True)
     directory = work / label
-    if label == "calibration_reanchor" and "reused_reserve_calibration_sha256" in plan:
-        directory = work / "calibration_1"
+    reused = {"calibration_reanchor": ("reserve", "calibration_1"),
+              "calibration_allocation": ("primary", "calibration_0")}.get(label)
+    if reused is not None and f"reused_{reused[0]}_calibration_sha256" in plan:
+        role, source = reused
+        directory = (work.parent if role == "primary" else work) / source
         pack_path = directory / "calibration.pt"
         receipt_path = pack_path.with_suffix(".json")
         if (directory.resolve() != directory or pack_path.resolve() != pack_path or receipt_path.resolve() != receipt_path
                 or not pack_path.is_file() or not receipt_path.is_file()
-                or recipe_digest(read(receipt_path)) != plan["reused_reserve_calibration_sha256"]):
-            raise ValueError("The lower-rate retry requires the complete registered reserve calibration")
+                or recipe_digest(read(receipt_path)) != plan[f"reused_{role}_calibration_sha256"]):
+            raise ValueError(f"The progressive retry requires the complete registered {role} calibration")
     elif plan.get("lower_lr_sha256"):
         # The opening selection uses the same checkpoint and training examples at either learning rate.
         warm_calibration = work.parent / PROGRESSIVE_WORK[3] / label
@@ -732,6 +744,8 @@ def calibration(root, work, plan, stage, compute, label):
     receipt = read(Path(pack["pack"]).with_suffix(".json"))
     if receipt["training_images"] != 8000 or receipt["training_screen"]["images"] != 1024:
         raise ValueError("Progressive calibration lacks the registered disjoint training panels")
+    if (fraction := plan.get("live_stage2_cut_fraction")) is not None:
+        pack["live_stage2_cut_fraction"] = fraction
     return {**pack, "method": "curvature", "budget_carry": True, "row_cut_fraction_max": .02, "carry_multiplier": 2.,
             "refresh_reconstruction": True, "limit_compensation": True, "project_compensation": True,
             "localize_compensation": True, "repair_recent_defrost": True, "live_activation_residual": True}
@@ -868,7 +882,11 @@ def physical_nonzeros(checkpoint, total):
 
 def verify_dose(plan, state, stage, path, *, endpoint=None):
     from pruning_bounded import saved_mask_removals_match
-    from pruning_deadline import carried_cuts_fit_budget, recent_defrost_matches
+    from pruning_deadline import (
+        carried_cuts_fit_budget,
+        recent_defrost_matches,
+        verified_stage2_allocation,
+    )
 
     end = stage.end if endpoint is None else endpoint
     if end not in stage.window or path.name != f"step_{end:08d}":
@@ -881,6 +899,10 @@ def verify_dose(plan, state, stage, path, *, endpoint=None):
             or not carried_cuts_fit_budget(cuts, SIGNED_BUDGET, stage.target, RISK_CAP, carry_multiplier=2., signed_spend_margin=SIGNED_MARGIN)
             or any(cut["neg_n"] or cut["noise_floor"] != 1e-8 or sum(cut["layer_removed"].values()) != cut["pos_n"] for cut in cuts)):
         raise ValueError("The progressive checkpoint disagrees with its signed cuts, returns or layer accounting")
+    if (fraction := plan.get("live_stage2_cut_fraction")) is not None:
+        verified_stage2_allocation(rows, cuts, stage.start, stage.target, fraction, complete=True, interval=CUT_INTERVAL)
+    elif any("live_stage2_cut_fraction" in cut for cut in cuts):
+        raise ValueError("The progressive checkpoint has an unregistered stage 2 allocation")
     mask_net = sum(cut["pos_n"] for cut in cuts) - sum(row["restored"] for row in returns)
     live = physical_nonzeros(path, plan["total"])
     if not live or compression(run, end) != plan["total"] / live:
@@ -952,6 +974,8 @@ def arm_inputs(plan, stage, name, *, moving):
     }
     if not moving and reused_control_holdout(plan, stage):
         inputs["train.eval_at_start"] = False
+    if "live_stage2_cut_fraction" in plan:
+        inputs["prune.live_stage2_cut_fraction"] = plan["live_stage2_cut_fraction"] if moving else None
     return inputs
 
 
@@ -1226,6 +1250,7 @@ def run_cycle(root, cycle_work, state, settings, compute):
         endpoint = rescue_plan["end"]
     if ce_extension is not None:
         endpoint = ce_plan["end"]
+    actual_plan = plan if reanchor is None else reanchor[0]
     request = settings["progressive_pruning"]
     now = time.time()
     windows = pace_evidence(root, state, request, result["net"], now, plan["deadline"], plan["total"])
@@ -1248,6 +1273,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
             proof["cut_ceiling"] = ceiling
     if rescue is not None:
         proof["rescue_sha256"] = recipe_digest(rescue_plan)
+    if "live_stage2_cut_fraction" in actual_plan:
+        proof["live_stage2_cut_fraction"] = actual_plan["live_stage2_cut_fraction"]
     if ce_extension is not None:
         proof["paired_ce_sha256"] = recipe_digest(ce_plan)
     reason = "progressive_fixed_mask_tail" if rescue is not None or ce_extension is not None else "progressive_paired_holdout"
@@ -1265,8 +1292,7 @@ def run_cycle(root, cycle_work, state, settings, compute):
                        {"active": "progressive", "bounded": True, "progressive": proof})
     if not committed_before(cycle_work, accepted, plan["deadline"], filename=COMMIT, check_rename_time=True):
         raise DeadlineReached("The progressive acceptance missed the cutoff witness")
-    actual_plan = plan if reanchor is None else reanchor[0]
-    if (version in (3, 4) and reason in ("progressive_paired_holdout", "progressive_lower_rate_recovery_pair")
+    if (version in (3, 4) and reason in ("progressive_paired_holdout", "progressive_lower_rate_recovery_pair", "progressive_stage2_allocation_pair")
             and actual_plan["source"] == actual_plan["parent"]
             and promote_prefetched_branch_files(Path(accepted["checkpoint"]), native_branch_cache(root))):
         print(f"Promoted prefetched branch files for {accepted['checkpoint']}", flush=True)
@@ -1288,6 +1314,8 @@ def verify_incumbent_rejection(root, work, plan, state, stage, result):
 
 
 def reanchor_acceptance_reason(plan):
+    if "rejected_lower_rate_sha256" in plan:
+        return "progressive_stage2_allocation_pair"
     if "failed_reanchor_sha256" in plan:
         return "progressive_lower_rate_recovery_pair"
     return "progressive_reanchored_pair"
@@ -1299,6 +1327,7 @@ def verify_reanchored_pending(work, stage_work, state, pending, original, proof,
     plan, stage, result = replay_reanchor(work.parent, stage_work, state, original)
     previous = state.get("deadline_policy", {}).get("progressive", {})
     if (pending["reason"] != reanchor_acceptance_reason(plan) or proof.get("attempt") != 0 or proof.get("quality_streak") != 0
+            or proof.get("live_stage2_cut_fraction") != plan.get("live_stage2_cut_fraction")
             or any(key in proof for key in ("rescue_sha256", "paired_ce_sha256", "retained_wide_dose", "wide_dose_growth"))
             or proof["reanchor_sha256"] != result["reanchor_sha256"] or proof["decision_sha256"] != recipe_digest(result)
             or proof["registration_sha256"] != original["registration_sha256"] or asdict(stage) != proof["stage"]
@@ -1321,6 +1350,10 @@ def verify_pending(work, state, pending, cutoff):
         raise ValueError("Pending progressive checkpoint disagrees with its registered work directory")
     if "reanchor_sha256" in proof:
         return verify_reanchored_pending(work, stage_work, state, pending, plan, proof, cutoff)
+    if (proof.get("live_stage2_cut_fraction") != plan.get("live_stage2_cut_fraction")
+            or state.get("deadline_policy", {}).get("progressive", {}).get("live_stage2_cut_fraction")
+            != plan.get("live_stage2_cut_fraction")):
+        raise ValueError("Pending progressive checkpoint uses a different stage 2 allocation")
     previous_work = state.get("deadline_policy", {}).get("progressive", {}).get("work")
     if (namespace in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4]) and plan["source"] != plan["parent"]
             or namespace == PROGRESSIVE_WORK[4] and previous_work != namespace):

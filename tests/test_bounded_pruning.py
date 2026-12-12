@@ -6864,6 +6864,20 @@ def test_stage_balanced_screen_binds_stage2_quota_to_physical_receipts(policy):
         deadline.verified_stage2_allocation(events, cuts, 1000, 100, .18, complete=True)
 
 
+def test_progressive_stage2_allocation_replays_132_step_screens_and_layer_counts(policy):
+    deadline = importlib.import_module("pruning_deadline")
+    steps = (1132, 1264)
+    cuts = [{"step": 1000}] + [{"step": step, "pos_n": 100, "live_stage2_cut_fraction": .18, "stage2_count": 18,
+                                "stage2_limit": 18, "layer_removed": {"blocks.2.0.conv.weight": 18, "blocks.3.0.conv.weight": 82}}
+                               for step in steps]
+    events = [{"kind": "stage2_allocation_screen", "step": step, "target_count": 100, "selected_count": 100,
+               "stage2_count": 18, "stage2_limit": 18, "passed": True} for step in steps]
+    assert deadline.verified_stage2_allocation(events, cuts, 1000, 100, .18, complete=True, interval=132) == events
+    cuts[-1]["layer_removed"] = {"blocks.2.0.conv.weight": 19, "blocks.3.0.conv.weight": 81}
+    with pytest.raises(ValueError, match="disagrees with the recorded layer counts"):
+        deadline.verified_stage2_allocation(events, cuts, 1000, 100, .18, complete=True, interval=132)
+
+
 def test_stage_balanced_saved_tail_requires_exact_full_mask_and_near_quality(policy, tmp_path, monkeypatch):
     work = tmp_path / "cycle_383"
     phase = work / policy.STAGE_BALANCED_FEATURE_PHASE

@@ -310,9 +310,11 @@ def main() -> None:
     if live_consensus or stage2_fraction is not None:
         margin = getattr(cfg.prune, "signed_spend_margin", None)
         risk = getattr(cfg.prune, "bounded_risk_cap", None)
+        interval = cfg.prune.every
+        supported_intervals = (64,) if live_consensus else (64, 132)
         if (not pack_path or not cfg.prune.enabled or not getattr(cfg.prune, "fresh_window", False)
-                or not carries_budget or cfg.prune.bounded_method != "curvature" or cfg.prune.every != 64
-                or type(last_cut_offset) is not int or last_cut_offset < 128 or last_cut_offset % 64
+                or not carries_budget or cfg.prune.bounded_method != "curvature" or interval not in supported_intervals
+                or type(last_cut_offset) is not int or last_cut_offset < 2 * interval or last_cut_offset % interval
                 or not cfg.collector.enabled or cfg.collector.beta != 0.
                 or not getattr(cfg.prune, "live_activation_residual", False)
                 or not getattr(cfg.prune, "minimize_signed_spend", False)

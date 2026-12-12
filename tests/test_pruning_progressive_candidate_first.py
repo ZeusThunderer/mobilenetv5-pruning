@@ -304,6 +304,27 @@ def test_accepted_lower_rate_recovery_can_bracket_the_mild_failure(progressive, 
             progressive.verify_pending(work.parent, state, pending, cutoff=deadline)
 
 
+def test_qualified_stage2_allocation_survives_the_next_registration(progressive, tmp_path, monkeypatch):
+    stage = progressive.Stage(start=1097250, cuts=15, target=12672, lr=3.75e-6)
+    request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
+    state = {"cycle": 405, "step": stage.end, "checkpoint": str(tmp_path / "accepted"),
+             "reason": "progressive_stage2_allocation_pair", "accepted_at": time.time() - 10,
+             "deadline_policy": {"progressive": {"work": "progressive_v3", "stage": asdict(stage), "attempt": 0,
+                 "quality_streak": 0, "live_stage2_cut_fraction": .18, "registration_sha256": progressive.recipe_digest(request)}}}
+    settings = {"mode": "moving", "prunable_weights": 295889472, "max_loss": .69, "min_top1": .835,
+                "progressive_pruning": request}
+    compute = SimpleNamespace(deadline=time.time() + 10000, remaining_seconds=10000, checkpoint=lambda: 10000)
+    work = tmp_path / "cycle_406/progressive_v3"
+    work.mkdir(parents=True)
+    monkeypatch.setattr(progressive, "historical_dose_reserve", lambda *a, **k: None)
+    plan, next_stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
+    assert next_stage == replace(stage, start=stage.end) and plan["live_stage2_cut_fraction"] == .18
+    assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, next_stage)
+    progressive.record(work / "progressive_plan.json", {**plan, "live_stage2_cut_fraction": .19})
+    with pytest.raises(ValueError, match="changed on resume"):
+        progressive.registered_plan(tmp_path, work, state, settings, compute)
+
+
 def test_control_reuses_only_the_frozen_accepted_source_holdout(progressive, tmp_path, monkeypatch):
     stage = progressive.Stage(start=1081000, cuts=15, target=12672)
     run = tmp_path / "accepted"
@@ -829,6 +850,14 @@ def test_joint_progressive_calibration_reuses_the_independently_screened_reserve
     retry_plan = {**plan, "stage": asdict(retry), "reused_reserve_calibration_sha256": progressive.recipe_digest(receipt)}
     assert progressive.calibration(tmp_path, tmp_path, retry_plan, retry, None, "calibration_reanchor") == second
     assert not (tmp_path / "calibration_reanchor").exists()
+    allocation = tmp_path / "allocation"
+    allocation.mkdir()
+    capped = {**plan, "live_stage2_cut_fraction": .18,
+              "reused_primary_calibration_sha256": progressive.recipe_digest(progressive.read(primary.with_suffix(".json")))}
+    assert progressive.calibration(tmp_path, allocation, capped, stage, None, "calibration_allocation") == {
+        **first, "live_stage2_cut_fraction": .18,
+    }
+    assert not (allocation / "calibration_allocation").exists()
     progressive.record(other.with_suffix(".json"), {**receipt, "sha256": "different"})
     with pytest.raises(ValueError, match="requires the complete registered reserve calibration"):
         progressive.calibration(tmp_path, tmp_path, retry_plan, retry, None, "calibration_reanchor")

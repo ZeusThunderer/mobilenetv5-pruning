@@ -374,9 +374,11 @@ def verified_live_panel_consensus(events, cuts, anchor, *, complete=False, energ
     return screens
 
 
-def verified_stage2_allocation(events, cuts, anchor, target, fraction, *, complete=False):
+def verified_stage2_allocation(events, cuts, anchor, target, fraction, *, complete=False, interval=64):
+    if type(interval) is not int or interval <= 0:
+        raise ValueError("Invalid stage 2 allocation interval")
     screens = [row for row in events if row["kind"] == "stage2_allocation_screen"]
-    steps = (anchor + 64, anchor + 128)
+    steps = (anchor + interval, anchor + 2 * interval)
     limit = math.floor(target * fraction)
     if [row["step"] for row in screens] != list(steps[:len(screens)]) or complete and len(screens) != len(steps):
         raise ValueError("Stage 2 cut allocation requires two full-count screens")
@@ -397,6 +399,9 @@ def verified_stage2_allocation(events, cuts, anchor, target, fraction, *, comple
         if (row.get("live_stage2_cut_fraction"), row.get("stage2_limit")) != (fraction, limit) or (
                 any(type(v) is not int for v in (count, allocated)) or not 0 <= allocated <= min(count, limit)):
             raise ValueError("Live stage 2 cut allocation exceeds its frozen limit")
+        if (layers := row.get("layer_removed")) is not None and (
+                sum(value for name, value in layers.items() if name.startswith("blocks.2.")) != allocated):
+            raise ValueError("Live stage 2 cut allocation disagrees with the recorded layer counts")
         if row["step"] in steps:
             screen = screened.get(row["step"], {})
             if screen.get("passed") is not True or (screen.get("selected_count"), screen.get("stage2_count")) != (count, allocated):

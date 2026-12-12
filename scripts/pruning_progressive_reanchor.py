@@ -179,7 +179,14 @@ def can_reanchor(root, work, state, original, deadline) -> bool:
     probe_path = directory / "probe.json"
     if probe_path.is_file() and read(probe_path)["passed"] is False:
         retry = _fallback_from_receipts(root, work, state, original, plan)
-        return retry is not None and _fallback_can_run(root, work, retry, deadline - time.time())
+        if retry is None:
+            return False
+        remaining = deadline - time.time()
+        if _fallback_can_run(root, work, retry, remaining):
+            return True
+        from pruning_progressive_allocation import can_allocate
+
+        return can_allocate(root, work, state, original, plan, retry, remaining)
     for path in (directory / "result.json", directory / "probe.json", work / PAIR_RECEIPT):
         if path.is_file() and read(path)["passed"] is not True:
             return False
@@ -265,7 +272,7 @@ def _run_probe(root, work, state, plan, compute):
 
 def _retry_plan(original, plan, probe):
     fields = ("parent", "registration_sha256", "cycle", "deadline", "total", "max_loss", "min_top1", "candidate_first",
-              "work", "stop_infeasible", "decision_holdout_only", "checkpoint_every")
+              "work", "stop_infeasible", "decision_holdout_only", "checkpoint_every", "live_stage2_cut_fraction")
     return {**{field: original[field] for field in fields if field in original}, "source": probe["checkpoint"],
             "stage": plan["retry_stage"], "reanchor_plan_sha256": recipe_digest(plan), "reanchor_probe_sha256": recipe_digest(probe)}
 
@@ -293,8 +300,8 @@ def _failed_tail_measured(work, name, plan):
             and any(row["top1"] < tail_plan["min_top1"] or row["loss"] > tail_plan["max_loss"] for row in window))
 
 
-def _reserve_calibration(work, original, reserve):
-    pack = work / "calibration_1/calibration.pt"
+def _reserve_calibration(work, original, reserve, *, label="calibration_1"):
+    pack = work / label / "calibration.pt"
     receipt = pack.with_suffix(".json")
     if any(not path.is_file() or path.resolve() != path or path.stat().st_ctime_ns / 1e9 >= original["deadline"]
            for path in (receipt, pack)):
@@ -381,11 +388,11 @@ def _fallback_can_run(root, work, retry, remaining):
             or (work / CANDIDATE_RECEIPT).is_file() or pair.is_file())
 
 
-def _paired_arms(root, work, plan, stage):
-    candidate = read(work / CANDIDATE_RECEIPT)
+def _paired_arms(root, work, plan, stage, *, attempt=ATTEMPT):
+    candidate = read(work / f"progressive_candidate_{attempt}.json")
     control = read(work / f"progressive_control_{stage.control_key}.json")
     sha = recipe_digest(plan)
-    arms = ((candidate, f"candidate_{ATTEMPT}", asdict(stage), True),
+    arms = ((candidate, f"candidate_{attempt}", asdict(stage), True),
             (control, f"control_{stage.control_key}", stage.control_key, False))
     for receipt, label, identity, moving in arms:
         name = arm_name(root, plan, label, moving=moving)
@@ -398,8 +405,8 @@ def _paired_arms(root, work, plan, stage):
     return candidate, control
 
 
-def _paired_result(root, work, state, plan, stage, expected):
-    candidate, control = _paired_arms(root, work, plan, stage)
+def _paired_result(root, work, state, plan, stage, expected, *, attempt=ATTEMPT):
+    candidate, control = _paired_arms(root, work, plan, stage, attempt=attempt)
     result = verify_decision(root, plan, state, stage, candidate, control)
     if result != expected or result["passed"] is not True:
         raise ValueError("The reanchored candidate and control did not pass the registered comparison")
@@ -424,6 +431,10 @@ def _replay(root, work, state, original, plan):
         result_path = directory / "result.json"
     else:
         retry_plan = _fallback_from_receipts(root, work, state, original, plan, measured_probe=probe)
+        if retry_plan is not None and (work / "allocation/result.json").is_file():
+            from pruning_progressive_allocation import replay_allocation
+
+            return replay_allocation(root, work, state, original, plan, probe, retry_plan)
         result_path = directory / FALLBACK_RESULT
         if retry_plan is None or not result_path.is_file() or result_path.stat().st_ctime_ns / 1e9 >= plan["deadline"]:
             raise ValueError("The fixed-mask reanchor probe missed its headroom thresholds without a verified fallback")
@@ -556,8 +567,12 @@ def run_reanchor(root, work, state, original, compute):
     if probe["passed"] is not True:
         _frozen(result_path, _failure(plan, probe), create=True)
         retry_plan = _fallback_from_receipts(root, work, state, original, plan, measured_probe=probe)
-        if retry_plan is None or not _fallback_can_run(root, work, retry_plan, compute.remaining_seconds):
+        if retry_plan is None:
             return None
+        if not _fallback_can_run(root, work, retry_plan, compute.remaining_seconds):
+            from pruning_progressive_allocation import run_allocation
+
+            return run_allocation(root, work, state, original, plan, probe, retry_plan, compute)
         _frozen(directory / FALLBACK_PLAN, retry_plan, create=True)
         result_path = directory / FALLBACK_RESULT
         if result_path.is_file():
@@ -577,6 +592,10 @@ def run_reanchor(root, work, state, original, compute):
     result = read(pair_path)
     if result["passed"] is not True:
         record(result_path, {**_failure(plan, probe), "decision_sha256": recipe_digest(result)})
+        if probe["passed"] is False:
+            from pruning_progressive_allocation import run_allocation
+
+            return run_allocation(root, work, state, original, plan, probe, retry_plan, compute)
         return None
     result = _paired_result(root, work, state, retry_plan, stage, result)
     return _success(result_path, plan, probe, retry_plan, result, create=True)
