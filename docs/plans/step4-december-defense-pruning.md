@@ -1357,6 +1357,19 @@ uses the continuous recovery window. The verifier ties the accepted
 checkpoint, the matched controls and pre-cutoff receipts to the actual
 selected endpoint. Existing retry plans use their recorded timing.
 
+At +750 updates, the C407 fixed-mask probe scored 83.35% and 0.623097 CE.
+The 12,672- and 6,336-dose arms from the same source scored 83.46% and
+83.37% at that step. They use matching seed, data, model, augmentation,
+constant effective LR and recovery-average boundary. This comparison
+uses one strict observation; cycle acceptance requires a full pair.
+
+After one early miss within 0.20 percentage points of the floor, a
+constant-rate compact probe can supply one new paired trial if its last
+two strict scores reach 83.50% and 83.55%, and every CE stays at or below
+0.631. The probe's original outcome remains recorded. The next pruning
+candidate and no-cut control must satisfy the full acceptance checks,
+including the signed dose and physical mask.
+
 The rejected C395 42,240-dose checkpoints at 1,062,000 and 1,062,250
 moved to Q: after SHA-256 verification. The copy preserves their
 shared collector and latest-checkpoint pointer. It released 8.83 GiB

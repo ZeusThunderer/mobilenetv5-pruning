@@ -234,8 +234,9 @@ def test_headroom_recovery_cannot_widen_a_failed_short_stage(modules, tmp_path, 
         assert planned["min_top1"] == reanchor.MIN_TOP1 and "compact_absolute_probe" not in planned
 
 
-@pytest.mark.parametrize("probe_passed,continuous", [(False, False), (True, False), (True, True)])
-def test_completed_reanchor_replays_the_same_pair_without_new_compute(modules, tmp_path, monkeypatch, probe_passed, continuous):
+@pytest.mark.parametrize("probe_passed,continuous,narrow_miss", [(False, False, False), (True, False, False),
+                                                               (True, True, False), (False, True, True)])
+def test_completed_reanchor_replays_the_same_pair_without_new_compute(modules, tmp_path, monkeypatch, probe_passed, continuous, narrow_miss):
     progressive, reanchor, _ = modules
     work = tmp_path / "cycle_400/progressive_v3"
     work.mkdir(parents=True)
@@ -252,11 +253,23 @@ def test_completed_reanchor_replays_the_same_pair_without_new_compute(modules, t
     endpoint = retry.end + (250 if continuous else 0)
     if continuous:
         original.update(stop_infeasible=True, decision_holdout_only=True)
-        plan["compact_absolute_probe"] = True
-        archived = work / "archived_retry.json"
-        legacy = reanchor._retry_plan(original, plan, probe)
-        progressive.record(archived, legacy)
-        assert reanchor._retry_plan(original, plan, probe, frozen=archived) == legacy
+        plan.update(compact_absolute_probe=True, min_top1=.835, max_ce=.631)
+        if not narrow_miss:
+            archived = work / "archived_retry.json"
+            legacy = reanchor._retry_plan(original, plan, probe)
+            progressive.record(archived, legacy)
+            assert reanchor._retry_plan(original, plan, probe, frozen=archived) == legacy
+    if narrow_miss:
+        probe["window"] = [{"top1": top1, "loss": .624} for top1 in (.8335, .8352, .8357)]
+        directory = work / reanchor.ATTEMPT
+        directory.mkdir()
+        progressive.record(directory / "plan.json", plan)
+        progressive.record(directory / "probe.json", probe)
+        progressive.record(directory / "result.json", reanchor._failure(plan, probe))
+        for index, top1 in ((0, .8329), (1, .8349), (2, .8352)):
+            window = [dict(row) for row in probe["window"]]
+            window[index]["top1"] = top1
+            assert not reanchor._compact_probe_retry(plan, {**probe, "window": window})
     progressive.record(work / "progressive_plan.json", original)
     monkeypatch.setattr(reanchor, "_admit", lambda *a: plan)
     monkeypatch.setattr(reanchor, "_plan", lambda *a: plan)
@@ -271,6 +284,7 @@ def test_completed_reanchor_replays_the_same_pair_without_new_compute(modules, t
     def run_pair(root, workspace, plan, state, stage, compute, attempt):
         assert stage == retry and attempt == reanchor.ATTEMPT and plan["source"] == probe["checkpoint"]
         assert bool(plan.get("continuous_compact_recovery")) is continuous
+        assert bool(plan.get("compact_probe_retry")) is narrow_miss
         attempts.append("pair")
         sha = progressive.recipe_digest(plan)
         control_key = progressive.control_key_at(stage, endpoint)
@@ -293,15 +307,20 @@ def test_completed_reanchor_replays_the_same_pair_without_new_compute(modules, t
     monkeypatch.setattr(reanchor, "verify_decision", lambda root, plan, state, stage, candidate, control: {
         "passed": True, "net": stage.nominal_net, "candidate": candidate, "control": control, **endpoint_field,
     })
+    if narrow_miss:
+        assert reanchor.can_reanchor(tmp_path, work, prior, original, deadline)
     completed = reanchor.run_reanchor(tmp_path, work, prior, original, SimpleNamespace(deadline=deadline, remaining_seconds=18000))
-    if not probe_passed:
+    if not (probe_passed or narrow_miss):
         assert completed is None
         assert reanchor.run_reanchor(tmp_path, work, prior, original, SimpleNamespace(deadline=deadline, remaining_seconds=18000)) is None
         assert attempts == ["probe"]
         return
     assert completed[1] == retry and completed[2]["net"] == retry.nominal_net
     assert reanchor.run_reanchor(tmp_path, work, prior, original, SimpleNamespace(deadline=deadline, remaining_seconds=1)) == completed
-    assert attempts == ["probe", "pair"]
+    assert attempts == (["pair"] if narrow_miss else ["probe", "pair"])
+    if narrow_miss:
+        assert progressive.read(directory / "result.json") == reanchor._failure(plan, probe)
+        assert progressive.read(directory / reanchor.COMPACT_PROBE_RESULT)["passed"] is True
     if continuous:
         result = completed[2]
         proof = {"work": "progressive_v3", "stage": asdict(retry), "attempt": 0, "quality_streak": 0,

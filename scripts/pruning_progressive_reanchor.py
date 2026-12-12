@@ -64,6 +64,7 @@ PAIR_RECEIPT = f"progressive_attempt_{ATTEMPT}.json"
 CANDIDATE_RECEIPT = f"progressive_candidate_{ATTEMPT}.json"
 FALLBACK_PLAN = "fallback_plan.json"
 FALLBACK_RESULT = "fallback_result.json"
+COMPACT_PROBE_RESULT = "compact_probe_retry.json"
 
 
 def _near_miss_failures(work, state, original, recipes, rejections):
@@ -154,7 +155,7 @@ def _admit(root, work, state, original, deadline):
     if (directory / "plan.json").is_file() and read(directory / "plan.json") != plan:
         raise ValueError("The frozen reanchor plan differs from its accepted parent or rejection evidence")
     if not (directory / "plan.json").is_file() and any((directory / name).exists() for name in (
-            "probe.json", "retry_plan.json", "result.json", FALLBACK_PLAN, FALLBACK_RESULT)):
+            "probe.json", "retry_plan.json", "result.json", FALLBACK_PLAN, FALLBACK_RESULT, COMPACT_PROBE_RESULT)):
         raise ValueError("Reanchor evidence exists without its original frozen plan")
     return plan
 
@@ -163,9 +164,23 @@ def _probe_name(plan):
     return f"fast_c{plan['cycle']:03d}_{plan['work']}_reanchor_probe"
 
 
+def _compact_probe_retry(plan, probe):
+    if (plan.get("compact_absolute_probe") is not True or probe.get("passed") is not False
+            or not probe.get("checkpoint")):
+        return False
+    window = probe.get("window", [])
+    floor = plan["min_top1"]
+    return (len(window) == 3 and floor - .002 <= window[0]["top1"] < floor
+            and window[1]["top1"] >= floor and window[2]["top1"] >= floor + .0005
+            and all(0 < row["loss"] <= plan["max_ce"] for row in window))
+
+
 def _minimum_seconds(root, work, plan):
     directory = work / ATTEMPT
-    if (directory / "result.json").is_file() or (work / PAIR_RECEIPT).is_file():
+    probe_path = directory / "probe.json"
+    compact = probe_path.is_file() and _compact_probe_retry(plan, read(probe_path))
+    outcome = directory / (COMPACT_PROBE_RESULT if compact else "result.json")
+    if outcome.is_file() or (work / PAIR_RECEIPT).is_file():
         return 0
     retry = Stage(**plan["retry_stage"])
     run = root / arm_name(root, plan, f"candidate_{ATTEMPT}", moving=True)
@@ -178,7 +193,7 @@ def _minimum_seconds(root, work, plan):
     )
     enough_for_pair = stage_budget_seconds(retry) + (2 * RECOVERY_INTERVAL if accepts_later else 0)
     probe_run = root / _probe_name(plan)
-    if (directory / "probe.json").is_file() or (probe_run / "ckpt" / f"step_{plan['end']:08d}").is_dir():
+    if probe_path.is_file() or (probe_run / "ckpt" / f"step_{plan['end']:08d}").is_dir():
         return enough_for_pair
     return enough_for_pair + DIRECT_ALLOWANCE
 
@@ -194,7 +209,11 @@ def can_reanchor(root, work, state, original, deadline) -> bool:
         return can_rewarm(root, work, state, original, deadline - time.time())
     directory = work / ATTEMPT
     probe_path = directory / "probe.json"
-    if probe_path.is_file() and read(probe_path)["passed"] is False:
+    probe = read(probe_path) if probe_path.is_file() else {}
+    if probe_path.is_file() and type(probe.get("passed")) is not bool:
+        return False
+    compact = _compact_probe_retry(plan, probe)
+    if probe.get("passed") is False and not compact:
         retry = _fallback_from_receipts(root, work, state, original, plan)
         if retry is None:
             return False
@@ -204,7 +223,8 @@ def can_reanchor(root, work, state, original, deadline) -> bool:
         from pruning_progressive_allocation import can_allocate
 
         return can_allocate(root, work, state, original, plan, retry, remaining)
-    for path in (directory / "result.json", directory / "probe.json", work / PAIR_RECEIPT):
+    result_path = directory / (COMPACT_PROBE_RESULT if compact else "result.json")
+    for path in (result_path, work / PAIR_RECEIPT):
         if path.is_file() and read(path)["passed"] is not True:
             return False
     needed = _minimum_seconds(root, work, plan)
@@ -293,7 +313,10 @@ def _retry_plan(original, plan, probe, *, frozen=None):
     retry = {**{field: original[field] for field in fields if field in original}, "source": probe["checkpoint"],
              "stage": plan["retry_stage"], "reanchor_plan_sha256": recipe_digest(plan), "reanchor_probe_sha256": recipe_digest(probe)}
     stage = Stage(**retry["stage"])
-    if (frozen is not None and plan.get("compact_absolute_probe") is True and probe.get("passed") is True
+    compact = _compact_probe_retry(plan, probe)
+    if frozen is not None and compact:
+        retry["compact_probe_retry"] = True
+    if (frozen is not None and plan.get("compact_absolute_probe") is True and (probe.get("passed") is True or compact)
             and stage.cuts in COMPACT_WIDTHS and stage.lr == stage.floor_lr
             and retry.get("decision_holdout_only") is True and retry.get("stop_infeasible") is True
             and (not frozen.is_file() or read(frozen).get("continuous_compact_recovery") is True)):
@@ -453,11 +476,16 @@ def _replay(root, work, state, original, plan):
     directory = work / ATTEMPT
     _frozen(directory / "plan.json", plan)
     probe = _verified_probe(root, state, plan, directory / "probe.json")
-    if probe["passed"] is True:
+    compact = _compact_probe_retry(plan, probe)
+    if probe["passed"] is True or compact:
         frozen = directory / "retry_plan.json"
         retry_plan = _retry_plan(original, plan, probe, frozen=frozen)
         _frozen(frozen, retry_plan)
-        result_path = directory / "result.json"
+        if compact:
+            _frozen(directory / "result.json", _failure(plan, probe))
+        result_path = directory / (COMPACT_PROBE_RESULT if compact else "result.json")
+        if compact and any(not path.is_file() or path.stat().st_ctime_ns / 1e9 >= plan["deadline"] for path in (frozen, result_path)):
+            raise ValueError("The compact probe retry lacks its pre-cutoff evidence")
     else:
         retry_plan = _fallback_from_receipts(root, work, state, original, plan, measured_probe=probe)
         if retry_plan is not None and (work / "allocation/result.json").is_file():
@@ -602,8 +630,10 @@ def run_reanchor(root, work, state, original, compute):
             probe = _verified_probe(root, state, plan, probe_path)
     else:
         probe = _run_probe(root, work, state, plan, compute)
+    compact = _compact_probe_retry(plan, probe)
     if probe["passed"] is not True:
         _frozen(result_path, _failure(plan, probe), create=True)
+    if probe["passed"] is not True and not compact:
         retry_plan = _fallback_from_receipts(root, work, state, original, plan, measured_probe=probe)
         if retry_plan is None:
             return None
@@ -618,6 +648,10 @@ def run_reanchor(root, work, state, original, compute):
     else:
         if not probe.get("checkpoint"):
             raise ValueError("A passing reanchor probe requires its fixed-mask checkpoint")
+        if compact:
+            result_path = directory / COMPACT_PROBE_RESULT
+            if result_path.is_file():
+                return _replay(root, work, state, original, plan) if read(result_path)["passed"] is True else None
         needed = _minimum_seconds(root, work, plan)
         if needed and compute.remaining_seconds <= needed:
             return None
@@ -631,7 +665,7 @@ def run_reanchor(root, work, state, original, compute):
     result = read(pair_path)
     if result["passed"] is not True:
         record(result_path, {**_failure(plan, probe), "decision_sha256": recipe_digest(result)})
-        if probe["passed"] is False:
+        if probe["passed"] is False and not compact:
             from pruning_progressive_allocation import run_allocation
 
             return run_allocation(root, work, state, original, plan, probe, retry_plan, compute)
