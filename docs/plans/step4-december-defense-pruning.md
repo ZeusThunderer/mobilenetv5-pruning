@@ -801,6 +801,13 @@ C405 verified both calibration packs and applied the full positive
 12,672-weight opening cut at 1,097,250 with signed spend 0.00488964.
 Its compiled post-cut holdout measured 83.57% top-1 and CE 0.627910,
 and the same worker logged updates through 1,097,300.
+C405 completed all 15 signed cuts and returns. Its 190,080 removals
+and 57,030 returns give 133,050 provisional net removals. The cut
+span was 990.1 seconds and `blocks.2` accounted for 33.94% of the
+cuts. The compiled holdout rose from 83.43% top-1 and CE 0.633765
+at +1,750 to 83.49% and CE 0.631001 at +2,000. The 4.96 GiB
+checkpoint took 59.8 seconds to write, and the same worker logged
++2,050 after the save. The strict holdouts begin at +2,750.
 The next measurable I/O opportunity is the ~80-second cold build and
 restore on acceptance-to-calibration handoff. The moving endpoint is
 already immutable during matched control. A speculative second native
