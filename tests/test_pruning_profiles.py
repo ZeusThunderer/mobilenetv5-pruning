@@ -410,11 +410,15 @@ def test_moving_recovery_recipe_and_fixed_prefix_gate_through_trainer_resume(tmp
     moving_holdout = campaign.holdout(moving_run)
     prefix = {"start": start, "holdout": [moving_holdout[step] for step in range(start, prefix_step + 1, 250)]}
     fixed_args = ("fixed_prefix", prefix_source, None, end, end - prefix_step)
-    fixed_options = {"gate": gate, "recovery_prefix": prefix, "lr": 1.5e-5, "step_lr": (prefix_step, 7.5e-6)}
+    fixed_options = {"gate": gate, "recovery_prefix": prefix, "lr": 1.5e-5, "step_lr": (prefix_step, 7.5e-6),
+                     "grad_accum_steps": 2}
     with pytest.raises(RuntimeError, match="Training exited before a recovery checkpoint"):
         campaign.ensure_training(*fixed_args, **fixed_options)
     assert prefix_source / "collector.pt" in collector_loads
     fixed_run = campaign.RUNS / "fixed_prefix"
+    assert json.loads((fixed_run / "config.json").read_text())["train"]["grad_accum_steps"] == 2
+    with pytest.raises(RuntimeError, match="train.grad_accum_steps"):
+        campaign.ensure_training(*fixed_args, **{**fixed_options, "grad_accum_steps": 1})
     intermediate = checkpoint.exists(fixed_run, start + 1500)
     history = json.loads((intermediate / "meta.json").read_text())["tracker"]["recovery_holdout"]
     assert [row["step"] for row in history] == [start + offset for offset in (500, 750, 1000, 1250, 1500)]

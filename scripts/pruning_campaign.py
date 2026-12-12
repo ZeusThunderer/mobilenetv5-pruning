@@ -529,6 +529,7 @@ def ensure_training(
     eval_relative: bool = False,
     eval_at_start: bool | None = None,
     training_seed: int | None = None,
+    grad_accum_steps: int | None = None,
     moving_negative_budget: float = 0.0,
     grad_clip: float | None = None,
     model_drop_rate: float | None = None,
@@ -585,6 +586,10 @@ def ensure_training(
         if type(training_seed) is not int or not 0 <= training_seed < 2**32:
             raise ValueError("Training seed must be an unsigned 32-bit integer")
         options["seed"] = training_seed
+    if grad_accum_steps is not None:
+        if type(grad_accum_steps) is not int or grad_accum_steps < 1:
+            raise ValueError("Training gradient accumulation must be a positive integer")
+        options["train.grad_accum_steps"] = grad_accum_steps
     if guard_at_start:
         options["train.guard_at_start"] = True
     if saved_mask_repair is not None:

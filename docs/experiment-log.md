@@ -19,6 +19,23 @@ scope, the masked zero and restoration of the averaging state on resume.
 Three deterministic 10,000-image holdouts determine whether to spend GPU
 time on the matched no-cut prefix and identical affine recovery.
 
+The affine trial measured 83.46%, 83.53% and 83.48% top-1, with CE from
+0.62628 to 0.62694. Its saved mask retained the same provisional removals.
+The absolute gate rejected the window and skipped the matched control.
+C406 remains accepted. Two no-cut probes at batch 64 also ended below the
+floor, so halving the cut alone has weak support as a recovery strategy.
+
+A fixed-mask headroom trial branches from C406 with two 64-image
+microbatches per optimizer update. It trains the full model at 3.8e-6 for
+500 updates, then decays to 1.9e-6 by update 1,750. The trial reserves the
+final three deterministic holdouts for the decision. Each must reach
+83.55%, with the last reaching 83.60% and every CE at most 0.631. This trial
+can qualify a starting checkpoint for a wider paired cut. The accepted
+cursor still requires the signed mask verification and the standard three
+absolute and paired checks after that cut. The recovery launcher now pins
+the accumulation count in its saved configuration and validates it on
+resume.
+
 ## 2026-12-09 — C386 continuation and frozen-gradient audit
 
 The original C385 and C386 receipts recorded two completed holdout rejections
