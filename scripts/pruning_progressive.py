@@ -197,13 +197,23 @@ def growth_target(target, ceiling, *, interpolate=False):
     return target
 
 
+def effective_dose_ceiling(previous):
+    """Retire a ceiling already surpassed by a qualified compact stage."""
+    stage = previous.get("stage", {})
+    ceiling = previous.get("dose_ceiling")
+    if ceiling is not None and stage.get("cuts") in COMPACT_WIDTHS and stage["target"] > ceiling:
+        return None
+    return ceiling
+
+
 def next_stage(previous, start, *, version, grow_dose=False, grow_wide=False, interpolate_dose=False):
     prior = Stage(**previous["stage"])
     if version == 1:
         return replace(prior, start=start, cuts=30)
     if prior.cuts in COMPACT_WIDTHS:
         increase = grow_dose and previous["attempt"] == 0 and previous.get("quality_streak", 0) >= 1
-        target = growth_target(prior.target, previous.get("dose_ceiling"), interpolate=interpolate_dose) if increase else prior.target
+        ceiling = effective_dose_ceiling(previous)
+        target = growth_target(prior.target, ceiling, interpolate=interpolate_dose) if increase else prior.target
         return replace(prior, start=start, target=target)
     if previous["attempt"] == 1:
         return replace(prior, start=start, cuts=prior.cuts if previous.get("retained_wide_dose") else 15)
@@ -222,13 +232,15 @@ def measured_rejection(opening):
                 and (not opening["candidate"]["passed"] or opening["control"].get("checkpoint")))
 
 
-def dose_ceiling(plan, state, attempt, opening=None):
-    previous = state.get("deadline_policy", {}).get("progressive", {}).get("dose_ceiling")
+def dose_ceiling(plan, state, attempt, opening=None, *, legacy=False):
+    previous = state.get("deadline_policy", {}).get("progressive", {})
+    ceiling = previous.get("dose_ceiling") if legacy else effective_dose_ceiling(previous)
     witnessed_reserve = ("incumbent_from_cycle" in plan or plan.get("wide_dose_growth") is True
-                         or plan.get("interpolated_dose") is True or "incumbent_lr" in plan)
+                         or plan.get("interpolated_dose") is True or "incumbent_lr" in plan
+                         or not legacy and plan.get("stage", {}).get("cuts") in COMPACT_WIDTHS)
     if attempt == 1 and "incumbent_target" in plan and (not witnessed_reserve or measured_rejection(opening)):
-        return min(previous, plan["stage"]["target"]) if previous is not None else plan["stage"]["target"]
-    return previous
+        return min(ceiling, plan["stage"]["target"]) if ceiling is not None else plan["stage"]["target"]
+    return ceiling
 
 
 def retains_wide_reserve(plan, attempt):
@@ -1373,6 +1385,7 @@ def verify_reanchored_pending(work, stage_work, state, pending, original, proof,
 
     plan, stage, result = replay_reanchor(work.parent, stage_work, state, original)
     previous = state.get("deadline_policy", {}).get("progressive", {})
+    allowed_ceilings = (effective_dose_ceiling(previous), previous.get("dose_ceiling"))
     if (pending["reason"] != reanchor_acceptance_reason(plan) or proof.get("attempt") != 0 or proof.get("quality_streak") != 0
             or proof.get("live_stage2_cut_fraction") != plan.get("live_stage2_cut_fraction")
             or proof.get("allocation_tail_sha256") != plan.get("allocation_tail_sha256")
@@ -1382,7 +1395,7 @@ def verify_reanchored_pending(work, stage_work, state, pending, original, proof,
             or any(key in proof for key in ("rescue_sha256", "paired_ce_sha256", "retained_wide_dose", "wide_dose_growth"))
             or proof["reanchor_sha256"] != result["reanchor_sha256"] or proof["decision_sha256"] != recipe_digest(result)
             or proof["registration_sha256"] != original["registration_sha256"] or asdict(stage) != proof["stage"]
-            or proof.get("dose_ceiling") != previous.get("dose_ceiling") or proof.get("cut_ceiling") != previous.get("cut_ceiling")
+            or proof.get("dose_ceiling") not in allowed_ceilings or proof.get("cut_ceiling") != previous.get("cut_ceiling")
             or not result["passed"] or plan["parent"] != state["checkpoint"] or pending["previous_checkpoint"] != state["checkpoint"]
             or result["candidate"]["checkpoint"] != pending["checkpoint"] or result.get("recovery_end", stage.end) != pending["step"]
             or result["net"] != pending["net_removed"] or state["live_weights"] - pending["live_weights"] != result["net"]):
@@ -1418,7 +1431,7 @@ def verify_pending(work, state, pending, cutoff):
                 or reserve_stage(stage, plan, False) != replace(Stage(**previous["stage"]), start=stage.start)):
             name = "interpolated" if interpolated else "wide"
             raise ValueError(f"The {name} dose reserve differs from the accepted predecessor")
-        if interpolated and (stage.target != growth_target(plan["incumbent_target"], previous.get("dose_ceiling"), interpolate=True)
+        if interpolated and (stage.target != growth_target(plan["incumbent_target"], effective_dose_ceiling(previous), interpolate=True)
                              or stage.target >= growth_target(plan["incumbent_target"], None)):
             raise ValueError("The interpolated dose differs from the witnessed ceiling")
         if not interpolated and stage.cuts != 30:
@@ -1513,7 +1526,9 @@ def verify_pending(work, state, pending, cutoff):
             raise ValueError("Pending progressive checkpoint disagrees with the registered wide-dose policy")
         if proof.get("retained_wide_dose", False) is not retains_wide_reserve(plan, proof["attempt"]):
             raise ValueError("Pending progressive checkpoint disagrees with the qualified wide reserve")
-        if proof.get("dose_ceiling") != dose_ceiling(plan, state, proof["attempt"], initial):
+        allowed_ceilings = (dose_ceiling(plan, state, proof["attempt"], initial),
+                            dose_ceiling(plan, state, proof["attempt"], initial, legacy=True))
+        if proof.get("dose_ceiling") not in allowed_ceilings:
             raise ValueError("Pending progressive checkpoint disagrees with the rejected dose ceiling")
         if proof.get("cut_ceiling") != cut_ceiling(plan, state, proof["attempt"], initial):
             raise ValueError("Pending progressive checkpoint disagrees with the rejected cut ceiling")

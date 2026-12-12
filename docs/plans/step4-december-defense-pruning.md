@@ -1202,7 +1202,25 @@ no-cut prefix and matching recovery tail. The accepted cursor still
 requires verification of the full pair.
 The controller saved the passing candidate at step 1,101,500 and
 started the no-cut prefix at 10:26:59 Moscow. Its worker restored the
-registered step 1,099,750 source and is scheduled to save at 1,100,750.
+registered step 1,099,750 source. Its two deterministic holdouts at
+1,100,500 and 1,100,750 returned 83.71% and 83.64% top-1 with CE
+0.62533 and 0.62540. The final paired comparison uses three subsequent
+observations at 1,101,000, 1,101,250 and 1,101,500.
+An isolated C406 registration rehearsal used the saved C405 candidate
+as a hypothetical accepted parent. Two registrations resolved to four
+cuts of 25,344 at 1.9e-6 from step 1,101,500, a terminal save at +1,250,
+and matching control observations at +750, +1,000 and +1,250. The
+publication regression also checks the four-cut recovery endpoint,
+its source witness, and rejection of a cutoff earlier than acceptance.
+The recorded 14,256 ceiling came from a rejected increase of the
+15-cut schedule. An accepted compact stage above that count now
+retires the inherited ceiling for future dose increases. A recovered
+stage still repeats its accepted dose. With a subsequent qualifying
+three-check window, four cuts of 25,344 can advance to 28,512 with
+25,344 reserved in the same comparison. A measured rejection at
+28,512 preserves that ceiling and allows a later bounded trial at
+26,928 when the quality rule permits growth again. The controller
+continues to replay existing registrations and acceptance receipts.
 
 The rejected C395 42,240-dose checkpoints at 1,062,000 and 1,062,250
 moved to Q: after SHA-256 verification. The copy preserves their

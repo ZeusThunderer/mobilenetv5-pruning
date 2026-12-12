@@ -390,6 +390,41 @@ def test_qualified_stage2_allocation_survives_the_next_registration(progressive,
         progressive.registered_plan(tmp_path, work, state, settings, compute)
 
 
+def test_compact_growth_retires_a_surpassed_ceiling_and_records_a_new_rejection(progressive, tmp_path):
+    prior = progressive.Stage(start=1100000, cuts=4, target=25344, lr=1.9e-6, floor_lr=1.9e-6)
+    request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
+    previous = {"work": "progressive_v3", "stage": asdict(prior), "attempt": 0, "quality_streak": 0,
+                "live_stage2_cut_fraction": .18, "dose_ceiling": 14256,
+                "registration_sha256": progressive.recipe_digest(request)}
+    state = {"cycle": 406, "step": prior.end, "checkpoint": str(tmp_path / "accepted"),
+             "accepted_at": time.time() - 10, "deadline_policy": {"progressive": previous}}
+    settings = {"mode": "moving", "prunable_weights": 295889472, "max_loss": .69, "min_top1": .835,
+                "progressive_pruning": request}
+    compute = SimpleNamespace(deadline=time.time() + 10000, remaining_seconds=10000, checkpoint=lambda: 10000)
+    frozen, work = tmp_path / "frozen", tmp_path / "cycle_407/progressive_v3"
+    frozen.mkdir()
+    work.mkdir(parents=True)
+    options = {"version": 3, "grow_dose": True, "interpolate_dose": True}
+    old_plan, incumbent = progressive.registered_plan(tmp_path, frozen, state, settings, compute)
+    assert incumbent.target == prior.target and "incumbent_target" not in old_plan
+    previous["quality_streak"] = 1
+    assert progressive.registered_plan(tmp_path, frozen, state, settings, compute) == (old_plan, incumbent)
+    plan, stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
+    assert stage == replace(incumbent, target=28512)
+    assert plan["live_stage2_cut_fraction"] == .18 and plan["joint_reserve_calibration"] is True
+    assert progressive.reserve_stage(stage, plan, control_passed=False) == incumbent
+    assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
+    assert progressive.dose_ceiling(plan, state, 0) is None
+    unfinished = {"candidate": {"passed": False}}
+    measured = {"candidate": {"passed": False, "checkpoint": "verified-rejection"}}
+    assert progressive.dose_ceiling(plan, state, 1, unfinished) is None
+    ceiling = progressive.dose_ceiling(plan, state, 1, measured)
+    assert ceiling == stage.target
+    assert progressive.dose_ceiling(plan, state, 1, measured, legacy=True) == 14256
+    assert progressive.next_stage({**previous, "dose_ceiling": ceiling}, stage.end, **options).target == 26928
+    assert progressive.next_stage({**previous, "dose_ceiling": incumbent.target}, stage.end, **options).target == incumbent.target
+
+
 def test_control_reuses_only_the_frozen_accepted_source_holdout(progressive, tmp_path, monkeypatch):
     stage = progressive.Stage(start=1081000, cuts=15, target=12672)
     run = tmp_path / "accepted"
