@@ -405,9 +405,12 @@ def test_fixed_mask_weight_average_resumes_mid_interval(packed, tmp_path):
     assert resumed.recovery_average.state_dict()["anchors"] is None
 
 
-@pytest.mark.parametrize(("tail_updates", "spaced"), [(500, False), (1000, False), (250, True), (500, True)])
+@pytest.mark.parametrize(("tail_updates", "spaced", "ordinary"), [
+    (500, False, False), (1000, False, False), (250, True, False), (500, True, False),
+    (250, True, True), (500, True, True),
+])
 def test_staged_control_resumes_with_the_same_weights_optimizer_and_holdouts(
-    packed, tmp_path, monkeypatch, tail_updates, spaced,
+    packed, tmp_path, monkeypatch, tail_updates, spaced, ordinary,
 ):
     subprocess.run([sys.executable, str(ROOT / "scripts/predecode.py"), "--root", str(packed),
                     "--split", "holdout", "--size", "32", "--workers", "0"], check=True, capture_output=True)
@@ -419,21 +422,23 @@ def test_staged_control_resumes_with_the_same_weights_optimizer_and_holdouts(
     start, stage = 13, 263
     end = stage + tail_updates
     if spaced:
-        end = start + 2250
+        end = start + (3250 if ordinary else 2250)
         stage = end - tail_updates
         good = {"top1": .84, "top5": .96, "loss": .63}
         monkeypatch.setattr("sparsify.train.hooks.evaluate", lambda *_: good)
         monkeypatch.setattr("sparsify.train.hooks.evaluate_deterministic_holdout", lambda *_: good)
-    average_from = start + (1000 if spaced else 0)
+    average_from = start + (2250 if ordinary else 1000 if spaced else 0)
     options = [*OVERRIDES, f"data.root={packed}", "data.eval_splits=[holdout]", "collector.enabled=false",
                "prune.enabled=false", "defrost.enabled=false", f"train.steps={end - start}", "train.keep_last=2",
                "train.eval_every=250", "train.eval_relative=true", "train.recovery_weight_average_every=250",
                f"train.fixed_recovery_average_start={average_from}", "train.log_every=250"]
     if spaced:
+        strict_start = start + 2750 if ordinary else average_from + 250
+        decay_start = start + 2000 if ordinary else average_from
         options.extend(["train.eval_at_start=false", "train.early_holdout_every=500", "train.max_holdout_loss=.72",
                         "train.min_holdout_top1=.82", "train.deterministic_recovery_holdout=true",
-                        f"train.deterministic_recovery_holdout_start={average_from+250}", "train.ckpt_every=2250",
-                        "optim.schedule=linear_tail_recovery", f"optim.recovery_start_step={average_from}",
+                        f"train.deterministic_recovery_holdout_start={strict_start}", f"train.ckpt_every={end-start}",
+                        "optim.schedule=linear_tail_recovery", f"optim.recovery_start_step={decay_start}",
                         "optim.recovery_decay_steps=1250", "optim.min_lr_ratio=.5"])
     parent = build_state(load(cfg, options), model=TinyNet(), num_classes=2)
     parent.step = start
@@ -472,10 +477,10 @@ def test_staged_control_resumes_with_the_same_weights_optimizer_and_holdouts(
     measured = holdouts(staged_run)
     expected_steps = list(range(stage, end + 1, 250))
     if spaced:
-        expected_steps = [start + 500, start + 1000, *range(average_from + 250, end + 1, 250)]
+        expected_steps = [*range(start + 500, strict_start, 500), *range(strict_start, end + 1, 250)]
     assert [row[0] for row in measured] == expected_steps
     if spaced:
-        assert [row[-1] for row in measured] == [None] * 2 + ["deterministic_eager"] * 5
+        assert [row[-1] for row in measured] == ["deterministic_eager" if step >= strict_start else None for step in expected_steps]
     assert measured == holdouts(whole_run)
     # A resumed reference can take more than one checkpoint before the tail completes.
     resumed.cfg.train.staged_endpoint = stage

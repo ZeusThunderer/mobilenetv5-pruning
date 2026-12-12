@@ -1,5 +1,31 @@
 # Experiment log
 
+## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
+
+C408 remained the accepted checkpoint at 2.568555× with holdout top-1
+83.60% and CE 0.629729. The C409 candidates with 15 cuts of 9,504 and
+6,336 weights reached 83.34% and 83.21% at their first strict check.
+The saved 99,795-removal mask received a separate fixed-mask recovery
+with an effective batch of 128. Its first strict check reached 83.33%,
+below the 83.40% continuation floor. The controller skipped its control
+and stopped with C408 still accepted.
+
+CPU replay exposed a second issue in the unlaunched control. With
+500-update preliminary holdouts, the trainer rejected the ordinary
+staged control before training. The corrected guard accepts the original
+linear-tail schedule at both registered prefix endpoints. Staged and
+uninterrupted CPU runs produced identical weights, optimizer state and
+holdouts.
+
+The next recovery uses one 1,750-update fixed-mask warm-up from C408,
+with two 64-image microbatches and a linear learning-rate decay from
+3.8e-6 to 1.9e-6. The prior C407 probe with this schedule reached 83.53%,
+83.56% and 83.64%, ahead of its batch-64 warm-ups. A new cut requires the
+registered probe screen of 83.55% at each strict check, 83.60% at the
+last, and CE at most 0.631 throughout. A passing probe opens one matched
+batch-64 comparison at the incumbent dose of 15 cuts of 6,336 weights.
+The original absolute, paired and physical acceptance checks apply.
+
 ## 2026-12-12 — Tensor concentration in the C407 wider cut
 
 Both eight-cut attempts started from the same fixed-mask warm checkpoint at

@@ -162,8 +162,26 @@ def test_after_headroom_retry_preserves_the_original_dose_and_checks_both_failed
     retry, replayed_stage, success = reanchor._recover_after_headroom(tmp_path, work, state, original, probe_plan, baseline)
     assert replayed_stage == stage and success["recovery_end"] == end and success["net"] == stage.nominal_net
     assert progressive.reanchor_acceptance_reason(retry) == "progressive_after_headroom_recovery_pair"
+
+    fixed_step = frozen["start"] + 250
+    failed = {"passed": False, "infeasible_at": fixed_step,
+              "checkpoint": str(tmp_path / tail.tail_run(frozen, "candidate") / "ckpt" / f"step_{fixed_step:08d}"),
+              "window": [{"step": fixed_step, "t": time.time(), "top1": .8333, "loss": .6307}]}
+    measured = {"passed": False, "candidate": failed}
+    retry_stage = progressive.Stage(start=frozen["start"], cuts=15, target=stage.target // 2, lr=stage.floor_lr)
+    probe_plan["retry_stage"] = asdict(retry_stage)
+    progressive.record(recovery_work / "result.json", measured)
+    assert not reanchor._after_headroom_ready(tmp_path, work, state, original, probe_plan)
+    new_witness = progressive.recipe_digest((probe_plan, baseline, alternate))
+    progressive.record(recovery_work / "plan.json", {**frozen, "headroom_witness": new_witness})
+    monkeypatch.setattr(reanchor, "verify_tail", lambda *_: failed)
+    assert reanchor._incumbent_probe_trial(tmp_path, work, state, original, probe_plan, baseline)[0] == retry_stage
+    progressive.record(recovery_work / "result.json", {**measured, "candidate": {**failed, "infeasible_at": fixed_step + 250}})
+    with pytest.raises(ValueError, match="verified pre-cutoff fixed-mask recovery miss"):
+        reanchor._incumbent_probe_trial(tmp_path, work, state, original, probe_plan, baseline)
     alternate["passed"] = True
     assert reanchor._recover_after_headroom(tmp_path, work, state, original, probe_plan, baseline) is None
+    assert reanchor._incumbent_probe_trial(tmp_path, work, state, original, probe_plan, baseline) is None
 
 
 def test_regular_near_miss_uses_the_accepted_fixed_mask_recovery_settings(modules, tmp_path):

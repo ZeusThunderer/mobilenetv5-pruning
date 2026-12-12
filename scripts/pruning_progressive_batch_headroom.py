@@ -1,4 +1,4 @@
-"""Qualify a wider paired cut from the fixed-mask batch-128 recovery."""
+"""Qualify paired cuts from verified fixed-mask batch-128 recoveries."""
 
 import hashlib
 import math
@@ -6,9 +6,14 @@ import shutil
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from fast_pruning import verify_control_anchor
+from fast_pruning import QualityStop, train, verify_control_anchor
 from pruning_bounded import observed_full_recovery
-from pruning_campaign import complete_metric_lines, validate_training_inputs
+from pruning_campaign import (
+    TrialTimeLimit,
+    check_resources,
+    complete_metric_lines,
+    validate_training_inputs,
+)
 from pruning_pilot import complete_checkpoint, holdout
 from pruning_progressive import (
     CALIBRATION_SECONDS,
@@ -17,9 +22,11 @@ from pruning_progressive import (
     COMPACT_WIDTHS,
     LAYER_CAPPED_CADENCE,
     LAYER_CUT_FRACTION,
+    MIN_FREE_FIXED,
     SHORT_CUTS,
     SKIPPED_CONTROL,
     Stage,
+    activity,
     arm_name,
     control_source_holdout,
     moving_opening_digest,
@@ -30,6 +37,7 @@ from pruning_progressive import (
     record,
     run_attempt,
     stage_budget_seconds,
+    timed_phase,
     verify_decision,
     verify_dose,
 )
@@ -57,6 +65,9 @@ CAPPED_PAIR = f"progressive_attempt_{CAPPED_ATTEMPT}.json"
 CADENCE_ATTEMPT = LAYER_CAPPED_CADENCE
 CADENCE_PAIR = f"progressive_attempt_{CADENCE_ATTEMPT}.json"
 WITNESS = f"{DIRECTORY}/acceptance.json"
+INCUMBENT = "batch128_incumbent"
+INCUMBENT_PAIR = f"progressive_attempt_{INCUMBENT}.json"
+INCUMBENT_ALLOWANCE = 2100
 
 
 def probe_plan(state, original):
@@ -95,7 +106,7 @@ def _verified_probe_nonzeros(checkpoint, total):
 
 
 def _measure_probe(root, state, original, probe):
-    run = root / f"fast_c{original['cycle']:03d}_{original['work']}_{DIRECTORY}"
+    run = root / probe.get("name", f"fast_c{original['cycle']:03d}_{original['work']}_{DIRECTORY}")
     start, end = probe["start"], probe["end"]
     average_from, strict_start = end - 3 * RECOVERY_INTERVAL, end - 2 * RECOVERY_INTERVAL
     steps = range(strict_start, end + 1, RECOVERY_INTERVAL)
@@ -127,6 +138,89 @@ def _measure_probe(root, state, original, probe):
     passed = (min(row["top1"] for row in window) >= probe["min_all_top1"] and window[-1]["top1"] >= probe["min_final_top1"]
               and max(row["loss"] for row in window) <= probe["max_ce"])
     return {"plan_sha256": recipe_digest(probe), "checkpoint": str(tip), "window": window, "passed": passed}
+
+
+def incumbent_probe_ready(work, stage, remaining):
+    directory = work / INCUMBENT
+    observed, pair = directory / "probe.json", work / INCUMBENT_PAIR
+    if pair.is_file():
+        return read(pair)["passed"] is True
+    enough_for_pair = remaining > stage_budget_seconds(stage)
+    if observed.is_file():
+        return (read(observed)["passed"] is True
+                and ((directory / "retry_plan.json").is_file() or enough_for_pair))
+    return ((directory / "plan.json").is_file()
+            or remaining > stage_budget_seconds(stage) + INCUMBENT_ALLOWANCE)
+
+
+def run_incumbent_probe(root, work, state, original, stage, witness, compute=None):
+    """One fixed-mask batch-128 warm-up followed by the same-size batch-64 comparison."""
+    directory = work / INCUMBENT
+    plan_path, result_path = directory / "plan.json", directory / "probe.json"
+    if compute is not None and not incumbent_probe_ready(work, stage, compute.remaining_seconds):
+        return None
+    name = f"fast_c{original['cycle']:03d}_{original['work']}_{INCUMBENT}"
+    probe = {**probe_plan(state, original), "name": name, "training_seed": original.get("training_seed", 0),
+             "prior_recovery_sha256": witness}
+    start, end = probe["start"], probe["end"]
+    if not result_path.is_file():
+        if compute is None:
+            return None
+        directory.mkdir(exist_ok=True)
+        _frozen(plan_path, probe, create=True)
+        time_left = timed_phase(directory, compute, "probe", INCUMBENT_ALLOWANCE)
+        options = {"grad_accum_steps": probe["grad_accum_steps"], "training_seed": probe["training_seed"],
+                   "linear_tail_lr": (start + 2 * RECOVERY_INTERVAL, probe["floor"]), "checkpoint_every": end - start,
+                   "fixed_recovery_average_start": end - 3 * RECOVERY_INTERVAL,
+                   "deterministic_recovery_holdout_start": end - 2 * RECOVERY_INTERVAL,
+                   "recovery_weight_average_every": RECOVERY_INTERVAL, "deterministic_recovery_holdout": True,
+                   "skip_fixed_mask_collection": True, "eval_relative": True, "eval_at_start": False,
+                   "early_holdout_every": 2 * RECOVERY_INTERVAL, "train_img_size": 224,
+                   "model_drop_rate": .2, "label_smoothing": 0., "timeout": time_left}
+
+        def before_launch():
+            time_left()
+            check_resources(root, minimum_free=MIN_FREE_FIXED)
+
+        try:
+            activity(work, probe, name, train, name, root, Path(probe["parent"]), None, start, end - start, lr=probe["lr"],
+                     training_options=options, before_launch=before_launch)
+            observed = _measure_probe(root, state, original, probe)
+        except (QualityStop, TrialTimeLimit) as error:
+            observed = {"plan_sha256": recipe_digest(probe), "passed": False, "reason": str(error)}
+        except RuntimeError as error:
+            if "safety stop recorded" not in str(error):
+                raise
+            observed = {"plan_sha256": recipe_digest(probe), "passed": False, "reason": str(error)}
+        record(result_path, observed)
+    else:
+        observed = read(result_path)
+        _frozen(plan_path, probe)
+        if observed["passed"] and _measure_probe(root, state, original, probe) != observed:
+            raise ValueError("The incumbent batch-128 probe disagrees with its verified holdout or mask")
+    if not observed["passed"]:
+        return None
+    if any(path.resolve() != path or path.stat().st_ctime_ns / 1e9 >= probe["deadline"] for path in (plan_path, result_path)):
+        raise ValueError("The incumbent batch-128 probe lacks timely fixed-mask evidence")
+    stage = replace(stage, start=end)
+    retry = _retry_plan(original, {**probe, "retry_stage": asdict(stage)}, observed)
+    retry.update(incumbent_batch128=True, rewarm_sha256=recipe_digest(observed), early_control_holdout_every=2 * RECOVERY_INTERVAL)
+    initial = control_source_holdout(retry, stage)
+    if initial is None or initial != observed["window"][-1]:
+        raise ValueError("The incumbent cut lost the registered batch-128 opening measurement")
+    retry["control_source_holdout_sha256"] = recipe_digest(initial)
+    retry["skip_moving_opening_sha256"] = moving_opening_digest(retry, stage)
+    frozen, pair = directory / "retry_plan.json", work / INCUMBENT_PAIR
+    if compute is not None and not frozen.is_file() and compute.remaining_seconds <= stage_budget_seconds(stage):
+        return None
+    _frozen(frozen, retry, create=compute is not None)
+    if not pair.is_file():
+        if compute is None:
+            return None
+        run_attempt(root, work, retry, state, stage, compute, INCUMBENT)
+    if not read(pair)["passed"]:
+        return None
+    return _acceptance(root, work, state, probe, observed, retry, stage, create=compute is not None)
 
 
 def _cut_target(original, observed):
@@ -444,7 +538,11 @@ def run_batch_wide(root, work, state, original, compute):
 
 
 def _acceptance(root, work, state, probe, observed, plan, stage, *, create=False):
-    if "capped_rejection_sha256" in plan:
+    directory = work / DIRECTORY
+    if plan.get("incumbent_batch128") is True:
+        directory = work / INCUMBENT
+        attempt, filename = INCUMBENT, "retry_plan.json"
+    elif "capped_rejection_sha256" in plan:
         attempt, filename = CADENCE_ATTEMPT, "cadence_plan.json"
     elif "accumulated_rejection_sha256" in plan:
         attempt, filename = CAPPED_ATTEMPT, "capped_plan.json"
@@ -454,17 +552,17 @@ def _acceptance(root, work, state, probe, observed, plan, stage, *, create=False
         attempt, filename = RESERVE_ATTEMPT, "reserve_plan.json"
     else:
         attempt, filename = ATTEMPT, "pair_plan.json"
-    trail = (work / f"progressive_attempt_{attempt}.json", work / DIRECTORY / filename)
+    trail = (work / f"progressive_attempt_{attempt}.json", directory / filename)
     if any(not path.is_file() or path.resolve() != path or path.stat().st_ctime_ns / 1e9 >= plan["deadline"] for path in trail):
         raise ValueError("The wider pair lacks its timely registration and decision")
     _frozen(trail[1], plan)
     result = _paired_result(root, work, state, plan, stage, read(trail[0]), attempt=attempt)
     _verify_calibration(root, work, plan, stage, attempt, result["candidate"]["run"])
-    return _verified_acceptance(work, probe, observed, plan, result, create=create)
+    return _verified_acceptance(directory / "acceptance.json", probe, observed, plan, result, create=create)
 
 
 def _verify_calibration(root, work, plan, stage, attempt, run):
-    pack_attempt = attempt if attempt in (CAPPED_ATTEMPT, CADENCE_ATTEMPT) else ATTEMPT
+    pack_attempt = attempt if attempt in (CAPPED_ATTEMPT, CADENCE_ATTEMPT, INCUMBENT) else ATTEMPT
     pack = work / f"calibration_{pack_attempt}/calibration.pt"
     manifest_path = pack.with_suffix(".json")
     if any(not path.is_file() or path.resolve() != path or path.stat().st_ctime_ns / 1e9 >= plan["deadline"]
@@ -484,8 +582,7 @@ def _verify_calibration(root, work, plan, stage, attempt, run):
     })
 
 
-def _verified_acceptance(work, probe, observed, plan, result, *, create):
-    witness = work / WITNESS
+def _verified_acceptance(witness, probe, observed, plan, result, *, create):
     acceptance = _success(witness, probe, observed, plan, result, create=create)
     if witness.resolve() != witness or witness.stat().st_ctime_ns / 1e9 >= plan["deadline"]:
         raise ValueError("The wider pair acceptance missed its cutoff witness")
@@ -503,7 +600,7 @@ def _cadence_acceptance(root, work, probe, observed, plan, stage, rejection, rec
         raise ValueError("The cadence recovery lacks timely acceptance evidence")
     _verify_calibration(root, work, plan, stage, CADENCE_ATTEMPT, rejection["candidate"]["run"])
     retry = {**plan, "cadence_tail_sha256": recipe_digest(tail)}
-    return _verified_acceptance(work, probe, observed, retry, {**result, "recovery_end": tail["end"]}, create=create)
+    return _verified_acceptance(work / WITNESS, probe, observed, retry, {**result, "recovery_end": tail["end"]}, create=create)
 
 
 def replay_batch_wide(root, work, state, original):

@@ -19,6 +19,73 @@ def modules(monkeypatch):
     ))
 
 
+@pytest.mark.parametrize("probe_outcome", ["miss", "pass", "insufficient_time"])
+def test_batch128_incumbent_runs_one_same_size_batch64_pair_and_replays(modules, tmp_path, monkeypatch, probe_outcome):
+    progressive, _, _ = modules
+    batch = importlib.import_module("pruning_progressive_batch_headroom")
+    stage = progressive.Stage(start=1113000, cuts=15, target=6336)
+    state = {"checkpoint": str(tmp_path / "accepted"), "step": 1111750, "live_weights": 115196846}
+    deadline = time.time() + 18000
+    original = {"parent": state["checkpoint"], "cycle": 409, "work": "progressive_v3", "deadline": deadline,
+                "total": 295889472, "max_loss": .69, "min_top1": .835, "candidate_first": True, "training_seed": 0,
+                "fixed_recovery_grad_accum_steps": 2, "checkpoint_every": 2000, "decision_holdout_only": True,
+                "max_layer_cut_fraction": .12, "live_stage2_cut_fraction": .18}
+    compute = SimpleNamespace(remaining_seconds=18000)
+    started = []
+    observed = {}
+    probe_passes = probe_outcome != "miss"
+    monkeypatch.setattr(batch, "timed_phase", lambda *a: lambda: 2000)
+    monkeypatch.setattr(batch, "check_resources", lambda *_a, **_kw: None)
+
+    def train_probe(work, probe, label, train, name, root, source, selection, start, updates, *, lr, training_options,
+                    before_launch):
+        assert work == root == tmp_path and train is batch.train and label == name
+        assert source == Path(state["checkpoint"]) and selection is None
+        assert probe["prior_recovery_sha256"] == "verified-miss" and (start, updates, lr) == (state["step"], 1750, 3.8e-6)
+        assert training_options["grad_accum_steps"] == 2 and training_options["linear_tail_lr"] == (start + 500, 1.9e-6)
+        assert training_options["deterministic_recovery_holdout_start"] == start + 1250
+        before_launch()
+        started.append("probe")
+        accuracy = .836 if probe_passes else .8354
+        observed.update(plan_sha256=progressive.recipe_digest(probe), passed=probe_passes,
+                        checkpoint=str(root / name / "ckpt" / f"step_{start + updates:08d}"),
+                        window=[{"step": start + step, "top1": accuracy, "loss": .629} for step in (1250, 1500, 1750)])
+        if probe_outcome == "insufficient_time":
+            compute.remaining_seconds = progressive.stage_budget_seconds(stage)
+
+    def compare(root, work, plan, parent, retry, meter, attempt):
+        assert retry == progressive.Stage(1113500, stage.cuts, stage.target)
+        assert parent == state and meter == compute and attempt == batch.INCUMBENT
+        assert root == work == tmp_path and plan["source"] == observed["checkpoint"]
+        assert "grad_accum_steps" not in plan and plan["fixed_recovery_grad_accum_steps"] == 2
+        assert (plan["max_loss"], plan["min_top1"], plan["max_layer_cut_fraction"], plan["live_stage2_cut_fraction"]) == (
+            .69, .835, .12, .18)
+        assert plan["control_source_holdout_sha256"] == progressive.recipe_digest(observed["window"][-1])
+        started.append("pair")
+        progressive.record(work / batch.INCUMBENT_PAIR,
+                           {"passed": True, "net": retry.nominal_net, "candidate": {"run": "bound-mock"}})
+
+    monkeypatch.setattr(batch, "activity", train_probe)
+    monkeypatch.setattr(batch, "_measure_probe", lambda *_: observed)
+    monkeypatch.setattr(batch, "control_source_holdout", lambda *_: observed["window"][-1])
+    monkeypatch.setattr(batch, "run_attempt", compare)
+    monkeypatch.setattr(batch, "_paired_result", lambda *_a, **_kw: _a[-1])
+    monkeypatch.setattr(batch, "_verify_calibration", lambda *_: None)
+    monkeypatch.setattr(progressive, "control_source_holdout", lambda *_: observed["window"][-1])
+    assert not batch.incumbent_probe_ready(tmp_path, stage, 0)
+    assert batch.incumbent_probe_ready(tmp_path, stage, compute.remaining_seconds)
+    args = (tmp_path, tmp_path, state, original, stage, "verified-miss")
+    result = batch.run_incumbent_probe(*args, compute)
+    if probe_outcome == "pass":
+        assert result == batch.run_incumbent_probe(*args)
+        assert started == ["probe", "pair"] and result[2]["net"] == stage.nominal_net
+        assert progressive.reanchor_acceptance_reason(result[0]) == "progressive_batch128_incumbent_pair"
+        assert progressive.skips_moving_opening_holdout(result[0], result[1])
+    else:
+        assert result is None and started == ["probe"]
+        assert not batch.incumbent_probe_ready(tmp_path, stage, compute.remaining_seconds)
+
+
 @pytest.mark.parametrize("recovery", [
     "reanchor", "space_pending", "lower_rate", "allocation", "allocation_tail", "rewarm", "compact", "compact_tail", "four_tail",
 ])

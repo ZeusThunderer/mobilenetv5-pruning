@@ -565,13 +565,22 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
         every = RECOVERY_INTERVAL
         end = start + steps if type(steps) is int else None
         decision_end = witness_start + 2 * every if type(witness_start) is int else None
-        direct_window = staged_end is None and end == decision_end
+        decay_start = getattr(c.optim, "recovery_start_step", None)
+        keep_last = getattr(t, "keep_last", None)
+        staged_direct = (
+            end is not None and decision_end == end and type(staged_end) is int
+            and staged_end in (end - 2 * every, end - every) and type(keep_last) is int and keep_last >= 2
+            and c.optim.schedule == "linear_tail_recovery" and type(decay_start) is int
+            and average_start == decay_start + every == end - 4 * every
+            and getattr(c.optim, "recovery_decay_steps", None) == end - decay_start
+        )
+        direct_window = staged_direct or (staged_end is None and end == decision_end)
         # A compact candidate may use the last two intervals of its frozen LR
         # schedule. Its reference keeps that schedule at either staged endpoint.
         compact_window = (
             end is not None and decision_end == end - 2 * every
             and c.optim.schedule == "linear_tail_recovery"
-            and average_start == witness_start - every == getattr(c.optim, "recovery_start_step", None)
+            and average_start == witness_start - every == decay_start
             and (staged_end is None or type(staged_end) is int and staged_end in (decision_end, end - every))
         )
         if (type(early_holdout_every) is not int or early_holdout_every != 2 * RECOVERY_INTERVAL
