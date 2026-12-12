@@ -233,7 +233,11 @@ different times in the same cycle. The reserve made all four cuts and
 returns for 33,264 provisional net removals. Its first three strict
 top-1 results were 83.58%, 83.45% and 83.54%. The controller continued
 to the final two registered checks because the last window could still
-qualify.
+qualify. Those checks reached 83.50% and 83.47%. The last result was
+three of 10,000 images below the gate. Its CE was 0.632364. After both
+moving arms were rejected, the controller reloaded at 02:45:22 and
+started the registered fixed-mask probe from C413. The C413 acceptance
+remained current.
 
 The next same-parent reserve can use current checkpoint identities as a
 hint to the mapped reader even after the controller reloads. That reader
