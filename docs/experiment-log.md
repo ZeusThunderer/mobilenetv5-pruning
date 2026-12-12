@@ -87,6 +87,21 @@ selection still has its own training screen and signed-dose receipt. The
 reserve reuses its verified pack only if the moving comparison qualifies
 it. Previously frozen registrations retain their saved calibration paths.
 
+The 15-slot C407 arm reached every 12,672-weight cut and returned 3,802
+weights per slot. The cut-to-last-return span was 1,017.3 seconds. Its
+ledger records 133,050 provisional net removals and signed spend of
+0.071990899 across the slots. The +2,000-update compiled check measured
+83.45% top-1 and 0.633490 CE. Strict recovery still determines acceptance.
+
+A single verified near miss can now continue from the same saved mask.
+The candidate and matched control each receive 750 updates with two
+64-image microbatches per optimizer update at the registered floor LR.
+The control prefix follows the original batch-64 schedule. The launcher
+requires the original signed-dose audit and allows one recovery attempt
+when exactly one strict check misses by at most 0.10 percentage points.
+The new candidate tail must clear all three absolute checks before the
+controller spends GPU time on the no-cut prefix and matching recovery.
+
 ## 2026-12-12 — Fixed-mask affine recovery from the C407 seed retrial
 
 C406 remains accepted at step 1,103,250 with 115,396,421 live weights,

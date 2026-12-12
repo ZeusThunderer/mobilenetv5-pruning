@@ -252,11 +252,12 @@ def test_batch_headroom_nonzero_receipt_requires_unchanged_model_and_mask(refres
         batch._verified_probe_nonzeros(tip, 10)
 
 
-@pytest.mark.parametrize("last", ["reserve", "accumulated", "capped", "cadence"])
+@pytest.mark.parametrize("last", ["reserve", "accumulated", "capped", "cadence", "cadence_tail"])
 def test_batch_headroom_replays_each_successful_followup(refresh, monkeypatch, last):
     case = refresh
     progressive = case.progressive
     batch = importlib.import_module("pruning_progressive_batch_headroom")
+    rescue = importlib.import_module("pruning_progressive_rescue")
     root, work, state, original = case.inputs
     original = {**original, "stage": {**original["stage"], "cuts": 4}, "stop_infeasible": True}
     trial = work / batch.DIRECTORY
@@ -336,9 +337,12 @@ def test_batch_headroom_replays_each_successful_followup(refresh, monkeypatch, l
         }})
         result = {"passed": True, "candidate": {"run": run.name}, "net": stage.nominal_net}
         if (attempt == batch.RESERVE_ATTEMPT and last != "reserve"
-                or attempt == batch.ACCUMULATED_ATTEMPT and last in ("capped", "cadence")
-                or attempt == batch.CAPPED_ATTEMPT and last == "cadence"):
+                or attempt == batch.ACCUMULATED_ATTEMPT and last in ("capped", "cadence", "cadence_tail")
+                or attempt == batch.CAPPED_ATTEMPT and last in ("cadence", "cadence_tail")
+                or attempt == batch.CADENCE_ATTEMPT and last == "cadence_tail"):
             reserve_end = stage.end + 500
+            if attempt == batch.CADENCE_ATTEMPT:
+                reserve_end = stage.window[0]
             checkpoint = run / "ckpt" / f"step_{reserve_end:08d}"
             result = {"candidate": {"run": run.name, "checkpoint": str(checkpoint), "endpoint": reserve_end, "passed": False},
                       "control": progressive.SKIPPED_CONTROL, "passed": False, "stage": asdict(stage),
@@ -360,17 +364,37 @@ def test_batch_headroom_replays_each_successful_followup(refresh, monkeypatch, l
     reserve_name = progressive.arm_name(root, original, f"candidate_{batch.RESERVE_ATTEMPT}", moving=True)
     accumulated_name = progressive.arm_name(root, original, f"candidate_{batch.ACCUMULATED_ATTEMPT}", moving=True)
     capped_name = progressive.arm_name(root, original, f"candidate_{batch.CAPPED_ATTEMPT}", moving=True)
+
+    def fixed_recovery(root, work, state, plan, stage, rejection, compute=None, *, attempt):
+        assert last == "cadence_tail" and attempt == batch.CADENCE_ATTEMPT and stage.cuts == 15
+        assert rejection == progressive.read(work / batch.CADENCE_PAIR)
+        tail_work = work / rescue.recovery_directory(attempt)
+        tail = {"end": stage.window[0] + 750}
+        result = {"candidate": {"window": [opening]}, "control": {"window": [opening]},
+                  "passed": True, "net": stage.nominal_net}
+        if compute is not None:
+            tail_work.mkdir()
+            progressive.record(tail_work / "plan.json", tail)
+            progressive.record(tail_work / "result.json", result)
+        else:
+            assert progressive.read(tail_work / "result.json") == result
+        return tail, result
+
     monkeypatch.setattr(batch, "run_attempt", run_pair)
     monkeypatch.setattr(batch, "_paired_result", lambda *args, **kwargs: args[-1])
+    monkeypatch.setattr(rescue, "run_rescue", fixed_recovery)
+    monkeypatch.setattr(rescue, "replay", fixed_recovery)
     args = (root, work, state, original)
     assert case.reanchor.can_reanchor(*args, case.deadline)
     measured = case.reanchor.run_reanchor(*args, case.compute)
     expected_attempts = [batch.RESERVE_ATTEMPT, batch.ACCUMULATED_ATTEMPT, batch.CAPPED_ATTEMPT, batch.CADENCE_ATTEMPT]
-    expected_attempts = expected_attempts[:["reserve", "accumulated", "capped", "cadence"].index(last) + 1]
+    expected_attempts = expected_attempts[:["reserve", "accumulated", "capped", "cadence", "cadence_tail"].index(last) + 1]
     assert launches == expected_attempts
-    assert measured[2]["net"] == {"reserve": 70964, "accumulated": 141928, "capped": 141928, "cadence": 133050}[last]
+    assert measured[2]["net"] == {"reserve": 70964, "accumulated": 141928, "capped": 141928,
+                                    "cadence": 133050, "cadence_tail": 133050}[last]
     reason = {"reserve": "progressive_batch_headroom_reserve_pair", "accumulated": "progressive_batch_accumulated_pair",
-              "capped": "progressive_layer_capped_pair", "cadence": "progressive_layer_capped_cadence_pair"}[last]
+              "capped": "progressive_layer_capped_pair", "cadence": "progressive_layer_capped_cadence_pair",
+              "cadence_tail": "progressive_layer_capped_cadence_recovery_pair"}[last]
     assert progressive.reanchor_acceptance_reason(measured[0]) == reason
     assert case.reanchor.replay_reanchor(*args) == measured
     if last == "cadence":

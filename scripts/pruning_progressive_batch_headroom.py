@@ -2,6 +2,7 @@
 
 import hashlib
 import math
+import shutil
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from pruning_progressive import (
     CHECKPOINT_EVERY,
     COMPACT_CUTS,
     COMPACT_WIDTHS,
+    LAYER_CAPPED_CADENCE,
     LAYER_CUT_FRACTION,
     SHORT_CUTS,
     SKIPPED_CONTROL,
@@ -52,7 +54,7 @@ ACCUMULATED_ATTEMPT = "batch_accumulated"
 ACCUMULATED_PAIR = f"progressive_attempt_{ACCUMULATED_ATTEMPT}.json"
 CAPPED_ATTEMPT = "batch_layer_capped"
 CAPPED_PAIR = f"progressive_attempt_{CAPPED_ATTEMPT}.json"
-CADENCE_ATTEMPT = "batch_layer_capped_cadence"
+CADENCE_ATTEMPT = LAYER_CAPPED_CADENCE
 CADENCE_PAIR = f"progressive_attempt_{CADENCE_ATTEMPT}.json"
 WITNESS = f"{DIRECTORY}/acceptance.json"
 
@@ -205,7 +207,8 @@ def can_batch_wide(work, original, remaining):
                         return True
                     cadence = work / CADENCE_PAIR
                     if cadence.is_file():
-                        return read(cadence)["passed"] is True
+                        measured = read(cadence)
+                        return measured["passed"] is True or _cadence_recovery_ready(work, original, measured, remaining)
                     if _near_rejection_source(work, original, measured, CAPPED_ATTEMPT) is None:
                         return False
                     stage = _cadence_stage(original, Stage(**measured["stage"]))
@@ -363,6 +366,24 @@ def _cadence_plan(root, work, state, original, plan, stage, result):
     return retry, cadence
 
 
+def _cadence_recovery_ready(work, original, result, remaining):
+    from pruning_progressive_rescue import (
+        candidate_source,
+        has_time,
+        minimum_recovery_free,
+        recovery_directory,
+    )
+
+    plan = read(work / DIRECTORY / "cadence_plan.json")
+    stage = Stage(**plan["stage"])
+    recovery = work / recovery_directory(CADENCE_ATTEMPT)
+    if (recovery / "result.json").is_file():
+        return read(recovery / "result.json")["passed"] is True
+    selected = candidate_source(work, {"checkpoint": original["parent"]}, plan, stage, result, CADENCE_ATTEMPT)
+    return selected is not None and ((recovery / "plan.json").is_file() or has_time(stage, remaining)
+                                     and shutil.disk_usage(work).free >= minimum_recovery_free(work.parents[1], plan, stage, selected[1]))
+
+
 def run_batch_wide(root, work, state, original, compute):
     if not (work / DIRECTORY / "result.json").is_file() or not can_batch_wide(work, original, compute.remaining_seconds):
         return None
@@ -414,7 +435,12 @@ def run_batch_wide(root, work, state, original, compute):
         return None
     _frozen(frozen, plan, create=True)
     result = read(path) if path.is_file() else run_attempt(root, work, plan, state, stage, compute, CADENCE_ATTEMPT)
-    return _acceptance(root, work, state, probe, observed, plan, stage, create=True) if result["passed"] is True else None
+    if result["passed"] is True:
+        return _acceptance(root, work, state, probe, observed, plan, stage, create=True)
+    from pruning_progressive_rescue import run_rescue
+
+    tail = run_rescue(root, work, state, plan, stage, result, compute, attempt=CADENCE_ATTEMPT)
+    return None if tail is None else _cadence_acceptance(root, work, probe, observed, plan, stage, result, tail, create=True)
 
 
 def _acceptance(root, work, state, probe, observed, plan, stage, *, create=False):
@@ -428,14 +454,22 @@ def _acceptance(root, work, state, probe, observed, plan, stage, *, create=False
         attempt, filename = RESERVE_ATTEMPT, "reserve_plan.json"
     else:
         attempt, filename = ATTEMPT, "pair_plan.json"
-    pack_attempt = attempt if attempt in (CAPPED_ATTEMPT, CADENCE_ATTEMPT) else ATTEMPT
-    pack = work / f"calibration_{pack_attempt}/calibration.pt"
-    manifest_path = pack.with_suffix(".json")
-    trail = (work / f"progressive_attempt_{attempt}.json", work / DIRECTORY / filename, pack, manifest_path)
+    trail = (work / f"progressive_attempt_{attempt}.json", work / DIRECTORY / filename)
     if any(not path.is_file() or path.resolve() != path or path.stat().st_ctime_ns / 1e9 >= plan["deadline"] for path in trail):
         raise ValueError("The wider pair lacks its timely registration and decision")
     _frozen(trail[1], plan)
     result = _paired_result(root, work, state, plan, stage, read(trail[0]), attempt=attempt)
+    _verify_calibration(root, work, plan, stage, attempt, result["candidate"]["run"])
+    return _verified_acceptance(work, probe, observed, plan, result, create=create)
+
+
+def _verify_calibration(root, work, plan, stage, attempt, run):
+    pack_attempt = attempt if attempt in (CAPPED_ATTEMPT, CADENCE_ATTEMPT) else ATTEMPT
+    pack = work / f"calibration_{pack_attempt}/calibration.pt"
+    manifest_path = pack.with_suffix(".json")
+    if any(not path.is_file() or path.resolve() != path or path.stat().st_ctime_ns / 1e9 >= plan["deadline"]
+           for path in (pack, manifest_path)):
+        raise ValueError("The wider cut lacks its timely frozen calibration")
     manifest = read(manifest_path)
     with pack.open("rb") as handle:
         digest = hashlib.file_digest(handle, "sha256").hexdigest()
@@ -443,16 +477,33 @@ def _acceptance(root, work, state, probe, observed, plan, stage, *, create=False
             or manifest.get("max_layer_cut_fraction") != plan.get("max_layer_cut_fraction")
             or manifest.get("training_images") != 8000 or manifest.get("training_screen", {}).get("images") != 1024):
         raise ValueError("The wider cut calibration differs from its verified warm source")
-    validate_training_inputs(root / result["candidate"]["run"], {
+    validate_training_inputs(root / run, {
         "init.ckpt": plan["source"], "prune.bounded_pack": str(pack), "prune.bounded_digest": digest,
         "prune.bounded_method": "curvature", "prune.adaptive_cut_target": stage.target,
         "prune.max_layer_cut_fraction": plan.get("max_layer_cut_fraction"),
     })
+
+
+def _verified_acceptance(work, probe, observed, plan, result, *, create):
     witness = work / WITNESS
     acceptance = _success(witness, probe, observed, plan, result, create=create)
     if witness.resolve() != witness or witness.stat().st_ctime_ns / 1e9 >= plan["deadline"]:
         raise ValueError("The wider pair acceptance missed its cutoff witness")
     return acceptance
+
+
+def _cadence_acceptance(root, work, probe, observed, plan, stage, rejection, recovered, *, create=False):
+    from pruning_progressive_rescue import recovery_directory
+
+    tail, result = recovered
+    recovery = work / recovery_directory(CADENCE_ATTEMPT)
+    paths = (work / CADENCE_PAIR, recovery / "plan.json", recovery / "result.json")
+    if (any(path.resolve() != path or path.stat().st_ctime_ns / 1e9 >= plan["deadline"] for path in paths)
+            or any(not 0 < row["t"] < plan["deadline"] for role in ("candidate", "control") for row in result[role]["window"])):
+        raise ValueError("The cadence recovery lacks timely acceptance evidence")
+    _verify_calibration(root, work, plan, stage, CADENCE_ATTEMPT, rejection["candidate"]["run"])
+    retry = {**plan, "cadence_tail_sha256": recipe_digest(tail)}
+    return _verified_acceptance(work, probe, observed, retry, {**result, "recovery_end": tail["end"]}, create=create)
 
 
 def replay_batch_wide(root, work, state, original):
@@ -488,4 +539,11 @@ def replay_batch_wide(root, work, state, original):
                     if cadence is None:
                         raise ValueError("The layer-capped cadence lost its qualifying rejection")
                     plan, stage = cadence
+                    result = read(work / CADENCE_PAIR)
+                    if result["passed"] is not True:
+                        from pruning_progressive_rescue import replay
+
+                        _frozen(work / DIRECTORY / "cadence_plan.json", plan)
+                        recovered = replay(root, work, state, plan, stage, result, attempt=CADENCE_ATTEMPT)
+                        return _cadence_acceptance(root, work, probe, observed, plan, stage, result, recovered)
     return _acceptance(root, work, state, probe, observed, plan, stage)

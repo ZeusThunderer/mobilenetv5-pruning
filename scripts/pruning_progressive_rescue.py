@@ -15,6 +15,8 @@ from pruning_pilot import complete_checkpoint, holdout
 from pruning_progressive import (
     COMMIT,
     FIXED_CHECKPOINT_BYTES,
+    LAYER_CAPPED_CADENCE,
+    LAYER_CUT_FRACTION,
     MIN_FREE_FIXED,
     PROGRESSIVE_WORK,
     SKIPPED_CONTROL,
@@ -26,6 +28,8 @@ from pruning_progressive import (
     arm_name,
     checkpoint_credit,
     checkpoint_interval,
+    comparison_control_key,
+    control_source_holdout,
     read,
     recipe_digest,
     record,
@@ -58,10 +62,11 @@ TOP1_BAND = .001
 
 
 def reference_checkpoint(root, original, stage, step):
+    key = comparison_control_key(original, stage, stage.end) if "capped_rejection_sha256" in original else stage.control_key
     if step == stage.end:
-        name = arm_name(root, original, f"control_{stage.control_key}", moving=False)
+        name = arm_name(root, original, f"control_{key}", moving=False)
     else:
-        name = f"fast_c{original['cycle']:03d}_{original['work']}_near_miss_control_prefix_{stage.control_key}_{step}"
+        name = f"fast_c{original['cycle']:03d}_{original['work']}_near_miss_control_prefix_{key}_{step}"
     return root / name / "ckpt" / f"step_{step:08d}"
 
 
@@ -83,7 +88,8 @@ def supports_primary(plan):
 
 def recovery_directory(attempt):
     return {0: PRIMARY_DIRECTORY, COMPACT: COMPACT_DIRECTORY,
-            COMPACT_SMOOTH: "near_miss_compact_smooth", COMPACT_FOUR: "near_miss_compact_four"}.get(attempt, DIRECTORY)
+            COMPACT_SMOOTH: "near_miss_compact_smooth", COMPACT_FOUR: "near_miss_compact_four",
+            LAYER_CAPPED_CADENCE: "near_miss_layer_capped_cadence"}.get(attempt, DIRECTORY)
 
 
 def candidate_source(work, state, plan, stage, result, attempt):
@@ -114,6 +120,12 @@ def candidate_source(work, state, plan, stage, result, attempt):
                        and math.isfinite(row["loss"]) and 0 < row["loss"] <= plan["max_loss"]
                        for row in observed)):
         return None
+    if attempt == LAYER_CAPPED_CADENCE:
+        warm = control_source_holdout(plan, stage)
+        if (plan.get("batch_headroom") is not True or plan.get("max_layer_cut_fraction") != LAYER_CUT_FRACTION
+                or "capped_rejection_sha256" not in plan or stage.cuts != 15 or warm is None
+                or recipe_digest(warm) != plan.get("control_source_holdout_sha256")):
+            return None
     return path, step
 
 
@@ -229,6 +241,9 @@ def recovery_plan(root, original, stage, result, source, step, net, attempt, reg
         plan.update(attempt=attempt, lr=stage.floor_lr, compact_sha256=recipe_digest(result), minimum_net=stage.minimum_net)
         if attempt == COMPACT_SMOOTH:
             plan["recovery_average_new_fraction"] = .25
+    elif attempt == LAYER_CAPPED_CADENCE:
+        plan.update(attempt=attempt, lr=stage.floor_lr, cadence_rejection_sha256=recipe_digest(result),
+                    minimum_net=stage.minimum_net, grad_accum_steps=2, training_seed=original["training_seed"])
     else:
         plan["reserve_sha256"] = recipe_digest(result)
     if supports_primary(original) and (registered is None or registered.get("skip_start_eval") is True):
@@ -411,11 +426,12 @@ def reference(root, work, state, original, stage, plan, compute):
 def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1):
     work = work / recovery_directory(attempt)
     compact = attempt in (COMPACT, COMPACT_SMOOTH, COMPACT_FOUR)
+    retain = compact or attempt == LAYER_CAPPED_CADENCE
     if (work / "result.json").is_file():
         data = read(work / "result.json")
         if data["passed"]:
             return replay(root, work.parent, state, original, stage, result, attempt=attempt)
-        if not compact:
+        if not retain:
             retire_failed_recovery(root, work.parent, state, original, stage, result, attempt)
         return None
     if not (work / "plan.json").is_file():
@@ -448,7 +464,7 @@ def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1
             raise
         data = {"passed": False, "reason": str(error)}
     record(work / "result.json", data)
-    if not data["passed"] and not compact:
+    if not data["passed"] and not retain:
         retire_failed_recovery(root, work.parent, state, original, stage, result, attempt)
     return (plan, data) if data["passed"] else None
 

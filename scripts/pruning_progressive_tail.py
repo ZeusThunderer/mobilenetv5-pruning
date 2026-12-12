@@ -16,6 +16,7 @@ from pruning_profile_study import matched_window
 from pruning_progressive import (
     COMMIT,
     FIXED_CHECKPOINT_BYTES,
+    LAYER_CAPPED_CADENCE,
     MIN_FREE,
     MIN_FREE_FIXED,
     QUALITY_STOP_V2,
@@ -113,7 +114,8 @@ def tail_run(plan, role):
         phase = plan.get("attempt")
         label = {0: "near_miss_primary", "allocation": "allocation_tail",
                  "allocation_low_dropout": "allocation_low_dropout", "compact": "near_miss_compact",
-                 "compact_smooth": "near_miss_compact_smooth", "compact_four": "near_miss_compact_four"}.get(phase, "near_miss")
+                 "compact_smooth": "near_miss_compact_smooth", "compact_four": "near_miss_compact_four",
+                 LAYER_CAPPED_CADENCE: "near_miss_layer_capped_cadence"}.get(phase, "near_miss")
         return f"fast_c{plan['cycle']:03d}_{plan['work']}_{label}_{role}"
     if plan.get("variant") == PAIRED_CE_VARIANT:
         label = "paired_ce_reserve" if plan.get("attempt") == 1 else "paired_ce"
@@ -153,6 +155,8 @@ def arm(root, work, plan, compute, role):
                "label_smoothing": 0., "timeout": time_left}
     if "recovery_average_new_fraction" in plan:
         options["recovery_average_new_fraction"] = plan["recovery_average_new_fraction"]
+    if plan.get("attempt") == LAYER_CAPPED_CADENCE:
+        options.update(grad_accum_steps=plan["grad_accum_steps"], training_seed=plan["training_seed"])
     if paired_ce:
         prefix = plan["prefix"][role]
         options.update(recovery_prefix=prefix, gate=RecoveryGate(end - prefix["start"], plan["max_loss"], plan["min_top1"]))
@@ -209,6 +213,8 @@ def verify_tail(tip, plan, role):
     if plan.get("skip_start_eval") is True:
         verify_start_holdout(plan, parent)
         inputs["train.eval_at_start"] = False
+    if plan.get("attempt") == LAYER_CAPPED_CADENCE:
+        inputs.update({"train.grad_accum_steps": plan["grad_accum_steps"], "seed": plan["training_seed"]})
     if gate is not None:
         inputs["train.recovery"] = {"min_steps": STEPS, "max_steps": STEPS, "max_loss": plan["max_loss"],
                                     "min_top1": plan["min_top1"], "stop_infeasible": True}

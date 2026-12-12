@@ -30,7 +30,8 @@ def checkpoint(run, step, record, *, tracker=None):
 
 def registered_reserve(root, progressive, index, *, top1=.8348, attempt=1, spaced_control=False, separate_reserve=False):
     compact = attempt in ("compact", "compact_four")
-    namespace = "progressive_v3" if attempt == 0 or compact or separate_reserve else "progressive_v2"
+    cadence = attempt == progressive.LAYER_CAPPED_CADENCE
+    namespace = "progressive_v3" if attempt == 0 or compact or separate_reserve or cadence else "progressive_v2"
     work = root / "cycle_396" / namespace
     work.mkdir(parents=True)
     primary = progressive.Stage(start=1066500, cuts={"compact": 8, "compact_four": 4}.get(attempt, 15), target=25344)
@@ -42,7 +43,7 @@ def registered_reserve(root, progressive, index, *, top1=.8348, attempt=1, space
                 "checkpoint_every": 1250, "stop_infeasible": True, "decision_holdout_only": True}
     if separate_reserve:
         original.update(incumbent_target=primary.target // 2, incumbent_lr=2 * primary.lr)
-    stage = primary if attempt == 0 or compact else progressive.reserve_stage(primary, original, False)
+    stage = primary if attempt == 0 or compact or cadence else progressive.reserve_stage(primary, original, False)
     step = stage.window[index]
     if spaced_control:
         row = {"step": primary.start, "kind": "holdout", "top1": .836, "loss": .63,
@@ -50,6 +51,8 @@ def registered_reserve(root, progressive, index, *, top1=.8348, attempt=1, space
         (source.parents[1] / "metrics.jsonl").write_text(json.dumps(row) + "\n")
         original.update(checkpoint_every=min(2000, stage.end - stage.start), early_control_holdout_every=500,
                         control_source_holdout_sha256=progressive.recipe_digest(row))
+    if cadence:
+        original.update(batch_headroom=True, capped_rejection_sha256="verified", max_layer_cut_fraction=.12, training_seed=0)
     name = progressive.arm_name(root, original, f"candidate_{attempt}", moving=True)
     run = root / name
     rows = {s: {"step": s, "kind": "holdout", "top1": top1 if s == step else .836,
@@ -62,8 +65,11 @@ def registered_reserve(root, progressive, index, *, top1=.8348, attempt=1, space
     inputs.update({"train.ckpt_every": original["checkpoint_every"], "train.deterministic_recovery_holdout": True})
     config = {}
     for key, value in inputs.items():
-        group, field = key.split(".")
-        config.setdefault(group, {})[field] = value
+        group, _, field = key.partition(".")
+        if field:
+            config.setdefault(group, {})[field] = value
+        else:
+            config[group] = value
     progressive.record(run / "config.json", config)
     with (run / "metrics.jsonl").open("w") as stream:
         for s, row in rows.items():
@@ -99,6 +105,14 @@ def test_primary_rescue_credits_only_its_complete_reference_prefix(modules, tmp_
     assert rescue.can_reopen(work, state, deadline, attempt=0)
     (prefix / "recovery_average.pt").unlink()
     assert not rescue.can_reopen(work, state, deadline, attempt=0)
+
+
+def test_capped_cadence_recovery_refuses_a_large_accuracy_miss(modules, tmp_path):
+    progressive, rescue, _ = modules
+    attempt = progressive.LAYER_CAPPED_CADENCE
+    work, state, original, stage, result = registered_reserve(tmp_path, progressive, 0, attempt=attempt,
+                                                             spaced_control=True, top1=.8338)
+    assert rescue.candidate_source(work, state, original, stage, result, attempt) is None
 
 
 @pytest.mark.parametrize("index", [0, 1, 2])
@@ -413,7 +427,10 @@ def test_primary_tail_gets_one_opportunity_without_interrupting_a_registered_res
 
 @pytest.mark.parametrize(("skip", "fraction", "role"), [(False, None, "candidate"), (True, None, "candidate"),
                                                         (True, .25, "candidate"), (True, .25, "control")])
-def test_tail_cli_uses_its_verified_start_and_keeps_three_new_measurements(modules, tmp_path, monkeypatch, skip, fraction, role):
+@pytest.mark.parametrize("cadence", [False, True])
+def test_tail_cli_uses_its_verified_start_and_keeps_three_new_measurements(
+    modules, tmp_path, monkeypatch, skip, fraction, role, cadence,
+):
     progressive, _, tail = modules
     campaign = importlib.import_module("pruning_campaign")
     trainer = importlib.import_module("train")
@@ -433,6 +450,8 @@ def test_tail_cli_uses_its_verified_start_and_keeps_three_new_measurements(modul
     monkeypatch.setattr(trainer, "configure_cuda_training", lambda: None)
     if fraction is not None:
         plan.update(attempt="compact_smooth", recovery_average_new_fraction=fraction)
+    if cadence:
+        plan.update(attempt=progressive.LAYER_CAPPED_CADENCE, grad_accum_steps=2, training_seed=7)
     if skip:
         plan["skip_start_eval"] = True
         plan["stop_infeasible"] = True
@@ -448,6 +467,9 @@ def test_tail_cli_uses_its_verified_start_and_keeps_three_new_measurements(modul
         assert cfg.train.steps == 750 and cfg.train.eval_every == 250
         assert cfg.train.fixed_recovery_average_start == start and cfg.train.deterministic_recovery_holdout
         assert getattr(cfg.train, "recovery_average_new_fraction", None) == fraction
+        assert getattr(cfg.train, "grad_accum_steps", 1) == (2 if cadence else 1)
+        if cadence:
+            assert cfg.seed == 7
         assert cfg.optim.lr == 1.9e-6 and cfg.train.min_holdout_top1 == .82 and cfg.train.max_holdout_loss == .72
         if skip and role == "candidate":
             assert cfg.train.recovery.max_steps == 750 and cfg.train.recovery.stop_infeasible
@@ -517,7 +539,7 @@ def test_short_near_miss_replays_only_the_deterministic_candidate_decision(modul
 
 
 @pytest.mark.parametrize("index", [0, 1, 2])
-@pytest.mark.parametrize("attempt,spaced", [(1, False), (0, True), ("compact_four", True)])
+@pytest.mark.parametrize("attempt,spaced", [(1, False), (0, True), ("compact_four", True), ("batch_layer_capped_cadence", True)])
 def test_reference_cli_keeps_the_original_decay_at_every_rescue_boundary(modules, tmp_path, monkeypatch, index, attempt, spaced):
     progressive, rescue, _ = modules
     campaign = importlib.import_module("pruning_campaign")

@@ -48,6 +48,7 @@ SIGNED_BUDGET = .05
 RISK_CAP = 3.200899072908214e-05
 SIGNED_MARGIN = .00436584
 LAYER_CUT_FRACTION = .12
+LAYER_CAPPED_CADENCE = "batch_layer_capped_cadence"
 GIB = 2**30
 MOVING_CHECKPOINT_BYTES = 5 * GIB
 FIXED_CHECKPOINT_BYTES = math.ceil(3.862 * GIB)
@@ -1580,6 +1581,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
         proof["compact_sha256"] = actual_plan["compact_sha256"]
     if "compact_tail_sha256" in actual_plan:
         proof["compact_tail_sha256"] = actual_plan["compact_tail_sha256"]
+    if "cadence_tail_sha256" in actual_plan:
+        proof["cadence_tail_sha256"] = actual_plan["cadence_tail_sha256"]
     if ce_extension is not None:
         proof["paired_ce_sha256"] = recipe_digest(ce_plan)
     reason = "progressive_fixed_mask_tail" if rescue is not None or ce_extension is not None else "progressive_paired_holdout"
@@ -1621,6 +1624,8 @@ def verify_incumbent_rejection(root, work, plan, state, stage, result):
 
 def reanchor_acceptance_reason(plan):
     if plan.get("batch_headroom") is True:
+        if "cadence_tail_sha256" in plan:
+            return "progressive_layer_capped_cadence_recovery_pair"
         if "capped_rejection_sha256" in plan:
             return "progressive_layer_capped_cadence_pair"
         if "accumulated_rejection_sha256" in plan:
@@ -1664,6 +1669,7 @@ def verify_reanchored_pending(work, stage_work, state, pending, original, proof,
             or proof.get("rewarm_sha256") != plan.get("rewarm_sha256")
             or proof.get("compact_sha256") != plan.get("compact_sha256")
             or proof.get("compact_tail_sha256") != plan.get("compact_tail_sha256")
+            or proof.get("cadence_tail_sha256") != plan.get("cadence_tail_sha256")
             or any(key in proof for key in ("rescue_sha256", "paired_ce_sha256", "retained_wide_dose", "wide_dose_growth",
                                            "compact_bracket_sha256"))
             or proof["reanchor_sha256"] != result["reanchor_sha256"] or proof["decision_sha256"] != recipe_digest(result)
