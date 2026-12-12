@@ -10,7 +10,8 @@ from pathlib import Path
 
 from fast_pruning import QualityStop, train
 from pruning_campaign import TrialTimeLimit, check_resources, validate_training_inputs
-from pruning_pilot import complete_checkpoint
+from pruning_pilot import complete_checkpoint, holdout
+from pruning_profile_study import matched_window
 from pruning_progressive import (
     COMMIT,
     FIXED_CHECKPOINT_BYTES,
@@ -18,6 +19,7 @@ from pruning_progressive import (
     MIN_FREE_FIXED,
     MOVING_CHECKPOINT_BYTES,
     PROGRESSIVE_WORK,
+    SKIPPED_CONTROL,
     Stage,
     activity,
     arm_name,
@@ -39,6 +41,7 @@ from pruning_progressive_headroom import (
     MAX_CE,
     MIN_TOP1,
     _rejections,
+    _rotated_rejection,
     fixed_mask_probe_options,
     fixed_mask_probe_result,
     rejection_rotation,
@@ -50,7 +53,7 @@ from pruning_progressive_tail import NEAR_MISS_TAIL_VARIANT
 from pruning_sustained import committed_before
 
 from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
-from sparsify.train.recovery import RECOVERY_INTERVAL
+from sparsify.train.recovery import RECOVERY_INTERVAL, recovery_window_passes
 
 ATTEMPT = "reanchor"
 PAIR_RECEIPT = f"progressive_attempt_{ATTEMPT}.json"
@@ -378,7 +381,7 @@ def _fallback_can_run(root, work, retry, remaining):
             or (work / CANDIDATE_RECEIPT).is_file() or pair.is_file())
 
 
-def _paired_result(root, work, state, plan, stage, expected):
+def _paired_arms(root, work, plan, stage):
     candidate = read(work / CANDIDATE_RECEIPT)
     control = read(work / f"progressive_control_{stage.control_key}.json")
     sha = recipe_digest(plan)
@@ -392,6 +395,11 @@ def _paired_result(root, work, state, plan, stage, expected):
                 or receipt.get("checkpoint") != str(path) or path.resolve() != path or receipt.get("skipped")
                 or len(window) != len(stage.window) or not all(0 < row.get("t", math.inf) < plan["deadline"] for row in window)):
             raise ValueError("Reanchor acceptance lacks the registered fresh candidate and paired control")
+    return candidate, control
+
+
+def _paired_result(root, work, state, plan, stage, expected):
+    candidate, control = _paired_arms(root, work, plan, stage)
     result = verify_decision(root, plan, state, stage, candidate, control)
     if result != expected or result["passed"] is not True:
         raise ValueError("The reanchored candidate and control did not pass the registered comparison")
@@ -427,6 +435,99 @@ def _replay(root, work, state, original, plan):
 def replay_reanchor(root, work, state, original):
     """Rebuild a successful receipt without opening a new compute or acceptance window."""
     return _replay(root, work, state, original, _plan(root, work, state, original, original["deadline"]))
+
+
+def accepted_lower_rate_comparison(root, state, deadline):
+    """Find the accepted reserve and its narrowly rejected larger comparison after checkpoint rotation."""
+    if state.get("reason") != "progressive_lower_rate_recovery_pair":
+        return None
+    proof = state["deadline_policy"]["progressive"]
+    namespace = proof["work"]
+    index = state["cycle"]
+    if namespace not in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4]) or proof.get("attempt") != 0:
+        raise ValueError("The accepted lower-rate comparison has an invalid registration")
+    cycle, prior_cycle = root / f"cycle_{index:03d}", root / f"cycle_{index - 1:03d}"
+    work = cycle / namespace
+    directory = work / ATTEMPT
+    prior = read(prior_cycle / "accepted.json")
+    previous = prior["deadline_policy"]["progressive"]
+    registration = proof["registration_sha256"]
+    if (read(cycle / "accepted.json") != state or prior["cycle"] != index - 1
+            or not 0 < prior["accepted_at"] < state["accepted_at"] < deadline
+            or any(not committed_before(folder, row, deadline, cutoff=deadline, filename=COMMIT, check_rename_time=True)
+                   for folder, row in ((cycle, state), (prior_cycle, prior)))
+            or previous["work"] != namespace or previous["registration_sha256"] != registration
+            or prior["checkpoint"] != state["previous_checkpoint"]):
+        raise ValueError("The accepted lower-rate comparison lost its committed parent or cutoff witness")
+
+    original = read(work / "progressive_plan.json")
+    plan, probe, retry = (read(directory / filename) for filename in ("plan.json", "probe.json", FALLBACK_PLAN))
+    defeat = _failure(plan, probe)
+    _frozen(directory / "result.json", defeat)
+    parent = prior["checkpoint"]
+    failed, accepted, incumbent = Stage(**original["stage"]), Stage(**retry["stage"]), Stage(**previous["stage"])
+    reserve = reserve_stage(failed, original, False)
+    manifest = read(work / "calibration_1/calibration.json")
+    expected = _retry_plan(original, plan, probe)
+    expected.update(source=parent, stage=asdict(Stage(failed.start, 15, reserve.target, incumbent.lr, incumbent.floor_lr)),
+                    failed_reanchor_sha256=recipe_digest(defeat), reused_reserve_calibration_sha256=recipe_digest(manifest))
+    if "control_source_holdout_sha256" in original:
+        expected.update(control_source_holdout_sha256=recipe_digest(prior["holdout"]), early_control_holdout_every=2 * RECOVERY_INTERVAL)
+    if (work.resolve() != work or directory.resolve() != directory or original["cycle"] != index
+            or original["work"] != namespace or original["deadline"] != deadline or original["source"] != parent
+            or original["parent"] != parent or original["registration_sha256"] != registration
+            or original.get("candidate_first") is not True or retry != expected or probe.get("passed") is not False
+            or not probe.get("checkpoint") or "reason" in probe or probe["plan_sha256"] != recipe_digest(plan)
+            or plan["progressive_plan_sha256"] != recipe_digest(original) or plan["accepted_sha256"] != recipe_digest(prior)
+            or not all((directory / filename).stat().st_ctime_ns / 1e9 < deadline
+                       for filename in ("plan.json", "probe.json", "result.json", FALLBACK_PLAN, FALLBACK_RESULT))
+            or failed.start != prior["step"] or incumbent.end != prior["step"] or accepted.end != state["step"]
+            or not incumbent.cuts == failed.cuts == reserve.cuts == accepted.cuts == 15
+            or not 2 <= accepted.target == reserve.target < failed.target == incumbent.target
+            or not 0 < incumbent.floor_lr <= incumbent.lr < math.inf
+            or not incumbent.lr == failed.lr == accepted.lr == reserve.lr / 2
+            or not incumbent.floor_lr == failed.floor_lr == reserve.floor_lr == accepted.floor_lr
+            or manifest["source"] != parent or manifest["target"] != accepted.target
+            or original.get("control_source_holdout_sha256") != expected.get("control_source_holdout_sha256")):
+        raise ValueError("The accepted lower-rate comparison differs from its original recipe or rejected warm-up")
+
+    decision = read(work / PAIR_RECEIPT)
+    _, _, measured = _success(directory / FALLBACK_RESULT, plan, probe, retry, decision)
+    accepted_arm, control = _paired_arms(root, work, retry, accepted)
+    candidate_metrics, control_metrics = ({row["step"]: row for row in arm["window"]} for arm in (accepted_arm, control))
+    paired, window = matched_window(candidate_metrics, control_metrics, accepted.end)
+    if (decision.get("passed") is not True or decision["plan_sha256"] != recipe_digest(retry)
+            or decision["stage"] != asdict(accepted) or proof["stage"] != decision["stage"]
+            or proof["reanchor_sha256"] != measured["reanchor_sha256"] or proof["decision_sha256"] != recipe_digest(measured)
+            or accepted_arm != decision["candidate"] or not accepted_arm["passed"] or control != decision["control"]
+            or accepted_arm["checkpoint"] != state["checkpoint"] or accepted_arm["window"][-1] != state["holdout"]
+            or any(row.get("evaluator") != DETERMINISTIC_HOLDOUT for arm in (accepted_arm, control) for row in arm["window"])
+            or not recovery_window_passes(candidate_metrics, accepted.end, retry["max_loss"], retry["min_top1"])
+            or not paired or window != decision["paired"]
+            or not accepted.minimum_net <= decision["mask_net"] <= accepted.nominal_net
+            or not accepted.minimum_net <= decision["net"] == state["net_removed"] == prior["live_weights"] - state["live_weights"]):
+        raise ValueError("The accepted lower-rate result differs from its paired decision or verified dose")
+
+    opening = read(work / "progressive_attempt_0.json")
+    arm = opening["candidate"]
+    run = root / arm_name(root, original, "candidate_0", moving=True)
+    end = arm.get("infeasible_at", failed.end)
+    if (recipe_digest(opening) != plan["rejections"][0] or opening.get("passed") is not False
+            or opening["plan_sha256"] != recipe_digest(original) or opening["stage"] != asdict(failed)
+            or arm != read(work / "progressive_candidate_0.json") or arm.get("passed") is not False
+            or opening["control"] != SKIPPED_CONTROL or arm["run"] != run.name or end not in failed.window
+            or arm["checkpoint"] != str(run / "ckpt" / f"step_{end:08d}")):
+        raise ValueError("The accepted lower-rate comparison lost its original larger-dose rejection")
+    _rotated_rejection(run, original, failed, arm)
+    metrics = holdout(run)
+    rows = [metrics[step] for step in failed.window if step <= end]
+    threshold = original["min_top1"]
+    if (not all(0 < row.get("t", math.inf) < deadline and 0 <= row.get("top1", math.nan) <= 1
+                and 0 < row.get("loss", math.nan) < math.inf for row in rows)):
+        raise ValueError("The original larger-dose rejection has invalid holdout evidence")
+    if min(row["top1"] for row in rows) < threshold - .001 or max(row["loss"] for row in rows) > original["max_loss"]:
+        return None
+    return (accepted, failed) if any(row["top1"] < threshold for row in rows) else None
 
 
 def run_reanchor(root, work, state, original, compute):

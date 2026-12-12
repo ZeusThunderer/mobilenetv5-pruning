@@ -2,6 +2,7 @@
 
 import hashlib
 import importlib
+import json
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -286,3 +287,83 @@ def test_failed_probe_cannot_reuse_a_control_receipt_from_another_plan(modules, 
     progressive.record(case.work / f"progressive_control_{case.retry.control_key}.json", {"plan_sha256": "different"})
     with pytest.raises(ValueError, match="conflicts with an existing candidate or control"):
         reanchor.can_reanchor(case.root, case.work, case.state, case.original, case.compute.deadline)
+
+
+@pytest.mark.parametrize("primary_top1, eligible", [(.8349, True), (.8339, False)])
+def test_accepted_lower_rate_comparison_replays_without_retired_checkpoints_and_pack(modules, failed_probe, primary_top1, eligible):
+    progressive, reanchor, _ = modules
+    case = failed_probe
+    work, directory = case.work, case.directory
+    deadline = case.compute.deadline
+    root, original, retry_stage = case.root, case.original, case.retry
+    prior = {**case.state, "accepted_at": time.time() - 50, "live_weights": 115502865}
+    prior["deadline_policy"]["progressive"].update(work="progressive_v3", registration_sha256=original["registration_sha256"])
+    primary = progressive.Stage(**original["stage"])
+    primary_name = progressive.arm_name(root, original, "candidate_0", moving=True)
+    run = root / primary_name
+    run.mkdir()
+    progressive.record(run / "config.json", {"init": {"ckpt": prior["checkpoint"]}, "prune": {"enabled": True},
+                                               "defrost": {"enabled": True}, "optim": {"lr": primary.lr, "schedule": "linear_tail_recovery"},
+                                               "train": {"steps": primary.end - primary.start, "deterministic_recovery_holdout": True,
+                                                         "moving_recovery_average_start": primary.average_from}})
+    first, end, _ = primary.window
+    rows = []
+    for step, top1 in ((first, .8353), (end, primary_top1)):
+        rows.extend(({"step": step, "kind": "recovery_weight_average"}, {"step": step, "kind": "holdout", "t": time.time(),
+                      "top1": top1, "loss": .629, "evaluator": "deterministic_eager"}))
+    (run / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    primary_arm = {"run": primary_name, "checkpoint": str(run / "ckpt" / f"step_{end:08d}"), "infeasible_at": end, "passed": False}
+    rejection = {"plan_sha256": progressive.recipe_digest(original), "stage": original["stage"], "passed": False,
+                 "candidate": primary_arm, "control": progressive.SKIPPED_CONTROL}
+    progressive.record(work / "progressive_plan.json", original)
+    progressive.record(work / "progressive_candidate_0.json", primary_arm)
+    progressive.record(work / "progressive_attempt_0.json", rejection)
+    plan = progressive.read(directory / "plan.json")
+    plan.update(accepted_sha256=progressive.recipe_digest(prior), progressive_plan_sha256=progressive.recipe_digest(original),
+                rejections=[progressive.recipe_digest(rejection)])
+    probe = progressive.read(directory / "probe.json")
+    probe["plan_sha256"] = progressive.recipe_digest(plan)
+    progressive.record(directory / "plan.json", plan)
+    progressive.record(directory / "probe.json", probe)
+    progressive.record(directory / "result.json", reanchor._failure(plan, probe))
+    retry = reanchor._fallback_plan(work, prior, original, plan, probe)
+    progressive.record(directory / reanchor.FALLBACK_PLAN, retry)
+    case.pack.unlink()
+
+    measurements = [{"step": step, "top1": .836, "loss": .63, "evaluator": "deterministic_eager", "t": time.time()}
+                    for step in retry_stage.window]
+    pair_sha = progressive.recipe_digest(retry)
+    arms = []
+    for label, identity, moving in (("candidate_reanchor", asdict(retry_stage), True),
+                                    (f"control_{retry_stage.control_key}", retry_stage.control_key, False)):
+        name = progressive.arm_name(root, retry, label, moving=moving)
+        arms.append({"plan_sha256": pair_sha, "stage": identity, "run": name, "passed": True, "window": measurements,
+                     "checkpoint": str(root / name / "ckpt" / f"step_{retry_stage.end:08d}")})
+    candidate, control = arms
+    net = retry_stage.nominal_net
+    decision = {"plan_sha256": pair_sha, "stage": asdict(retry_stage), "passed": True,
+                "candidate": candidate, "control": control, "mask_net": net, "net": net,
+                "paired": [{"step": step, "ce_gap": 0., "top1_gap": 0., "passed": True} for step in retry_stage.window]}
+    progressive.record(work / reanchor.CANDIDATE_RECEIPT, candidate)
+    progressive.record(work / f"progressive_control_{retry_stage.control_key}.json", control)
+    progressive.record(work / reanchor.PAIR_RECEIPT, decision)
+    _, _, measured = reanchor._success(directory / reanchor.FALLBACK_RESULT, plan, probe, retry, decision, create=True)
+    accepted = {"reason": "progressive_lower_rate_recovery_pair", "cycle": 405, "step": retry_stage.end,
+                "checkpoint": candidate["checkpoint"], "previous_checkpoint": prior["checkpoint"],
+                "accepted_at": time.time(), "net_removed": net, "live_weights": prior["live_weights"] - net,
+                "holdout": measurements[-1],
+                "deadline_policy": {"progressive": {"work": "progressive_v3", "attempt": 0, "stage": asdict(retry_stage),
+                                                    "registration_sha256": original["registration_sha256"],
+                                                    "decision_sha256": progressive.recipe_digest(measured),
+                                                    "reanchor_sha256": measured["reanchor_sha256"]}}}
+    prior_cycle = root / "cycle_404"
+    prior_cycle.mkdir()
+    for cycle, row in ((prior_cycle, prior), (work.parent, accepted)):
+        progressive.record(cycle / "accepted.json", row)
+        assert progressive.committed_before(cycle, row, deadline, filename=progressive.COMMIT)
+    assert not list(root.rglob("*.pt"))
+    expected = (retry_stage, primary) if eligible else None
+    assert reanchor.accepted_lower_rate_comparison(root, accepted, deadline) == expected
+    progressive.record(work / reanchor.PAIR_RECEIPT, {**decision, "net": net - 1})
+    with pytest.raises(ValueError, match="reanchor evidence changed"):
+        reanchor.accepted_lower_rate_comparison(root, accepted, deadline)

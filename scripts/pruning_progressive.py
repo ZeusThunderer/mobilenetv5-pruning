@@ -369,11 +369,27 @@ def lower_rate_dose_retrial(root, state, deadline):
 
 
 def accepted_dose_followup(root, state, deadline):
-    """Keep a qualified dose after a weak promotion, or repeat the first accepted lower-rate dose."""
+    """Carry a witnessed dose or bracket a mild failure with the qualified reserve."""
     proof = state.get("deadline_policy", {}).get("progressive", {})
     namespace = proof.get("work")
+    reason = state.get("reason")
+    if reason == "progressive_lower_rate_recovery_pair":
+        from pruning_progressive_reanchor import accepted_lower_rate_comparison
+
+        comparison = accepted_lower_rate_comparison(root, state, deadline)
+        if comparison is None:
+            return None
+        accepted, failed = comparison
+        # Close most of the dose gap while staying below the witnessed miss.
+        target = accepted.target + 3 * (failed.target - accepted.target) // 4
+        if (ceiling := proof.get("dose_ceiling")) is not None:
+            target = min(target, ceiling - 1)
+        if target < accepted.target + max(1, accepted.target // 8):
+            return None
+        incumbent = replace(accepted, start=state["step"])
+        return replace(incumbent, target=target), incumbent
     if (namespace not in (PROGRESSIVE_WORK[2], PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4])
-            or proof.get("attempt") != 0 or state.get("reason") != "progressive_paired_holdout"):
+            or proof.get("attempt") != 0 or reason != "progressive_paired_holdout"):
         return None
     cycle = root / f"cycle_{state['cycle']:03d}"
     work = cycle / namespace
@@ -491,6 +507,10 @@ def registered_plan(root, work, state, settings, compute):
         followup = None
         if version != 1 and candidate_first and (existing is None or "previous_comparison_sha256" in existing):
             followup = accepted_dose_followup(root, state, compute.deadline)
+            if (followup is not None and existing is None and state.get("reason") == "progressive_lower_rate_recovery_pair"
+                    and compute.remaining_seconds <= 3 * stage_budget_seconds(followup[0]) / 2):
+                # The wider dose and the incumbent share the same control and opening gradient pass.
+                followup = None
         retrial = None
         if (followup is None and version == 3 and candidate_first
                 and (existing is None or "incumbent_lr" in existing and "incumbent_from_cycle" not in existing)
@@ -500,7 +520,9 @@ def registered_plan(root, work, state, settings, compute):
             stage, incumbent = followup
             previous_comparison = recipe_digest(state)
             if incumbent is not None:
-                incumbent_target, incumbent_lr = incumbent.target, incumbent.lr
+                incumbent_target = incumbent.target
+                if incumbent.lr != stage.lr:
+                    incumbent_lr = incumbent.lr
         elif retrial is not None:
             stage, incumbent = retrial
             incumbent_target, incumbent_lr = incumbent.target, incumbent.lr
@@ -1360,6 +1382,7 @@ def verify_pending(work, state, pending, cutoff):
                                                      or initial["candidate"] != read(stage_work / "progressive_candidate_0.json"))):
             raise ValueError("Pending progressive retry does not follow a registered rejection")
         if ("incumbent_cuts" in plan or "incumbent_from_cycle" in plan or "incumbent_lr" in plan
+                or "previous_comparison_sha256" in plan and "incumbent_target" in plan
                 or retains_wide_reserve(plan, 1) or interpolated):
             verify_incumbent_rejection(work.parent, stage_work, plan, state, stage, initial)
         stage = reserve_stage(stage, plan, first_control["passed"])

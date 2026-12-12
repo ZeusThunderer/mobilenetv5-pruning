@@ -261,6 +261,49 @@ def test_direct_acceptance_follows_through_on_its_qualified_dose(progressive, tm
         progressive.verify_pending(followup.parent, state, {"deadline_policy": {"progressive": {"work": namespace}}}, None)
 
 
+@pytest.mark.parametrize(("ceiling", "remaining", "target"), [(None, 10000, 11088), (10000, 10000, 9999), (None, 4500, 6336)])
+def test_accepted_lower_rate_recovery_can_bracket_the_mild_failure(progressive, tmp_path, monkeypatch, ceiling, remaining, target):
+    reanchor = importlib.import_module("pruning_progressive_reanchor")
+    accepted = progressive.Stage(start=1097250, cuts=15, target=6336, lr=3.75e-6)
+    maximum = replace(accepted, target=12672)
+    request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
+    settings = {"mode": "moving", "prunable_weights": 295889472, "max_loss": .69, "min_top1": .835,
+                "progressive_pruning": request}
+    state = {"cycle": 405, "step": accepted.end, "checkpoint": str(tmp_path / "accepted"),
+             "reason": "progressive_lower_rate_recovery_pair", "accepted_at": time.time() - 10,
+             "deadline_policy": {"progressive": {"work": "progressive_v3", "stage": asdict(accepted), "attempt": 0,
+                 "quality_streak": 0, "dose_ceiling": ceiling, "registration_sha256": progressive.recipe_digest(request)}}}
+    deadline = time.time() + 10000
+    compute = SimpleNamespace(deadline=deadline, remaining_seconds=remaining, checkpoint=lambda: remaining)
+    comparisons = []
+
+    def evidence(root, accepted_state, cutoff):
+        comparisons.append((root, accepted_state, cutoff))
+        return accepted, maximum
+
+    monkeypatch.setattr(reanchor, "accepted_lower_rate_comparison", evidence)
+    work = tmp_path / "cycle_406/progressive_v3"
+    work.mkdir(parents=True)
+    plan, stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
+    assert stage == replace(accepted, start=accepted.end, target=target)
+    assert plan["source"] == plan["parent"] == state["checkpoint"]
+    if target != accepted.target:
+        reserve = progressive.reserve_stage(stage, plan, False)
+        assert reserve == replace(accepted, start=accepted.end) and reserve.control_key == stage.control_key
+        assert plan["joint_reserve_calibration"] is True and "incumbent_lr" not in plan
+        assert plan["previous_comparison_sha256"] == progressive.recipe_digest(state)
+        assert comparisons == [(tmp_path, state, deadline)]
+    else:
+        assert "previous_comparison_sha256" not in plan and "incumbent_target" not in plan
+    compute.remaining_seconds = 4500 if remaining == 10000 else 10000
+    assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
+    if target != accepted.target:
+        progressive.record(work / "progressive_plan.json", {**plan, "incumbent_target": accepted.target + 1})
+        pending = {"deadline_policy": {"progressive": {"work": "progressive_v3"}}}
+        with pytest.raises(ValueError, match="witnessed comparison"):
+            progressive.verify_pending(work.parent, state, pending, cutoff=deadline)
+
+
 def test_control_reuses_only_the_frozen_accepted_source_holdout(progressive, tmp_path, monkeypatch):
     stage = progressive.Stage(start=1081000, cuts=15, target=12672)
     run = tmp_path / "accepted"

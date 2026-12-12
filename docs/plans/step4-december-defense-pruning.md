@@ -885,6 +885,22 @@ images below the earlier reserve's opening compiled observation. Both
 observations occurred before the first optimizer update. Acceptance uses
 the three deterministic holdouts and the paired control.
 
+If the low-rate pair passes, the next accepted parent admits one comparison
+at the same LR and cadence. A 6,336-weight opening removes 66,525 net over
+15 cuts. The C400–C404 calendar durations of 3,803–3,858 seconds would put
+its pace at 62–63 thousand per hour, below the roughly 107 thousand per hour
+required for 3×. Those five cycles each accepted 133,050 removals at the
+12,672-weight opening. The next comparison retains 6,336 as a measured
+reserve and proposes 11,088, three quarters of the gap toward the mildly
+rejected opening. At the registered 98% floor it would qualify at about
+106–108 thousand net per hour over the historical durations before any
+control-cadence savings. A witnessed ceiling can lower the proposal.
+Both doses share one gradient collection and one matched no-cut trajectory.
+The recipe freezes only when the calendar budget covers the comparison and
+the previous, smaller pair and mild primary miss can be verified from their
+durable evidence. Both recipes keep all six strict holdout measurements and
+the independent physical removal check.
+
 New v3/v4 reserve recoveries can reuse the verified deterministic
 holdout at their starting checkpoint, as primary recoveries already do.
 Frozen earlier launches retain their initial evaluation behavior. A
