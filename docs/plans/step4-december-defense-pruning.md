@@ -1395,6 +1395,12 @@ both rejected probes, the opening selection digest, the final physical
 nonzero count and the three matched strict holdout checks. The C407
 retrial applied its first 12,672 positive-wdw cuts at step 1,103,250.
 
+A compact comparison can freeze a separate training seed for its candidate
+and no-cut arm. Changing the seed changes sample order and training
+augmentation while preserving the holdout panel, dose and optimizer recipe.
+The saved training configurations and the control receipt key bind the
+seed through resume and acceptance.
+
 The rejected C395 42,240-dose checkpoints at 1,062,000 and 1,062,250
 moved to Q: after SHA-256 verification. The copy preserves their
 shared collector and latest-checkpoint pointer. It released 8.83 GiB

@@ -528,6 +528,7 @@ def ensure_training(
     bounded_cut: dict | None = None,
     eval_relative: bool = False,
     eval_at_start: bool | None = None,
+    training_seed: int | None = None,
     moving_negative_budget: float = 0.0,
     grad_clip: float | None = None,
     model_drop_rate: float | None = None,
@@ -580,6 +581,10 @@ def ensure_training(
         if type(eval_at_start) is not bool:
             raise ValueError("Initial holdout evaluation must be a boolean")
         options["train.eval_at_start"] = eval_at_start
+    if training_seed is not None:
+        if type(training_seed) is not int or not 0 <= training_seed < 2**32:
+            raise ValueError("Training seed must be an unsigned 32-bit integer")
+        options["seed"] = training_seed
     if guard_at_start:
         options["train.guard_at_start"] = True
     if saved_mask_repair is not None:

@@ -179,8 +179,11 @@ def receipt_endpoint(stage, receipt):
     return receipt.get("endpoint", receipt.get("infeasible_at", stage.end))
 
 
-def control_key_at(stage, end):
-    return recipe_digest((stage.start, end, stage.lr, stage.floor_lr))[:10]
+def control_key_at(stage, end, *, training_seed=None):
+    schedule = (stage.start, end, stage.lr, stage.floor_lr)
+    if training_seed is not None:
+        schedule = (*schedule, training_seed)
+    return recipe_digest(schedule)[:10]
 
 
 def retry_stage(stage, control_passed, *, candidate_first=False):
@@ -805,6 +808,8 @@ def training_options(stage, plan, *, cut):
                "linear_tail_lr": (stage.fixed, stage.floor_lr),
                "train_img_size": 224, "model_drop_rate": .2, "label_smoothing": 0.,
                "recovery_weight_average_every": RECOVERY_INTERVAL, "deterministic_recovery_holdout": True}
+    if "training_seed" in plan:
+        options["training_seed"] = plan["training_seed"]
     if plan.get("decision_holdout_only"):
         options["deterministic_recovery_holdout_start"] = stage.window[0]
     if cut is not None:
@@ -1179,6 +1184,8 @@ def arm_inputs(plan, stage, name, *, moving):
         "train.deterministic_recovery_holdout_start": stage.window[0] if decision_only else None,
         "train.early_holdout_every": None if moving else plan.get("early_control_holdout_every"),
     }
+    if "training_seed" in plan:
+        inputs["seed"] = plan["training_seed"]
     skip_opening = skips_moving_opening_holdout(plan, stage) if moving else reused_control_holdout(plan, stage)
     if skip_opening:
         inputs["train.eval_at_start"] = False
@@ -1226,7 +1233,7 @@ def verify_decision(root, plan, state, stage, moved, control, *, dose_verificati
 
 def arm_receipt(path, measure, plan, stage, moving, *, endpoint=None):
     identity = {"plan_sha256": recipe_digest(plan),
-                "stage": asdict(stage) if moving else control_key_at(stage, endpoint or stage.end)}
+                "stage": asdict(stage) if moving else control_key_at(stage, endpoint or stage.end, training_seed=plan.get("training_seed"))}
     if path.is_file():
         receipt = read(path)
         if any(receipt.get(key) != value for key, value in identity.items()):
@@ -1248,7 +1255,8 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
         return measure_arm(root, work, plan, stage, compute, label, cut=cut)
 
     def reference(on_metric=None, *, endpoint=None):
-        name = f"control_{control_key_at(stage, endpoint or stage.end)}"
+        key = control_key_at(stage, endpoint or stage.end, training_seed=plan.get("training_seed"))
+        name = f"control_{key}"
         options = {"on_metric": on_metric} if on_metric is not None else {}
         if endpoint is not None:
             options["control_end"] = endpoint
@@ -1541,7 +1549,7 @@ def run_cycle(root, cycle_work, state, settings, compute):
 
 def verify_incumbent_rejection(root, work, plan, state, stage, result):
     candidate, control = result["candidate"], result["control"]
-    control_key = control_key_at(stage, result.get("endpoint", stage.end))
+    control_key = control_key_at(stage, result.get("endpoint", stage.end), training_seed=plan.get("training_seed"))
     if (result["stage"] != asdict(stage) or candidate != read(work / "progressive_candidate_0.json")
             or control != SKIPPED_CONTROL and control != read(work / f"progressive_control_{control_key}.json")):
         raise ValueError("The primary stage rejection differs from its measured arms")
@@ -1724,7 +1732,8 @@ def verify_pending(work, state, pending, cutoff):
         raise ValueError("Pending progressive checkpoint disagrees with its paired decision")
     if not (rescued or ce_extended):
         candidate = read(stage_work / f"progressive_candidate_{proof['attempt']}.json")
-        control = read(stage_work / f"progressive_control_{control_key_at(stage, endpoint)}.json")
+        control_key = control_key_at(stage, endpoint, training_seed=plan.get("training_seed"))
+        control = read(stage_work / f"progressive_control_{control_key}.json")
         if verify_decision(work.parent, plan, state, stage, candidate, control) != result:
             raise ValueError("Pending progressive checkpoint disagrees with the verified training and control evidence")
     if namespace != PROGRESSIVE_WORK[1]:

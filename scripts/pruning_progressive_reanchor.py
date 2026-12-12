@@ -501,7 +501,7 @@ def _direct_retrial_decision(root, work, state, plan, stage, candidate, control)
                                                "prune.bounded_digest": pack["sha256"], "prune.bounded_method": "curvature",
                                                "prune.adaptive_cut_target": stage.target})
     if control != SKIPPED_CONTROL:
-        key = control_key_at(stage, receipt_endpoint(stage, candidate))
+        key = control_key_at(stage, receipt_endpoint(stage, candidate), training_seed=plan.get("training_seed"))
         name = arm_name(root, plan, f"control_{key}", moving=False)
         if control.get("plan_sha256") != sha or control.get("stage") != key or control.get("run") != name:
             raise ValueError("The continuous retrial control differs from its registered endpoint")
@@ -552,7 +552,8 @@ def _run_direct_retrial(root, work, state, original, probe_plan, baseline, compu
         control = SKIPPED_CONTROL.copy()
         if candidate["passed"]:
             endpoint = receipt_endpoint(stage, candidate)
-            control_label = f"control_{control_key_at(stage, endpoint)}"
+            key = control_key_at(stage, endpoint, training_seed=plan.get("training_seed"))
+            control_label = f"control_{key}"
             control = arm_receipt(directory / "control.json", lambda: measure_arm(root, directory, plan, stage, compute, control_label,
                                                                                  control_end=endpoint),
                                   plan, stage, False, endpoint=endpoint)
@@ -639,7 +640,7 @@ def _paired_arms(root, work, plan, stage, *, attempt=ATTEMPT):
     endpoint = receipt_endpoint(stage, candidate) if plan.get("continuous_compact_recovery") else stage.end
     if type(endpoint) is not int or endpoint < stage.end or endpoint not in recovery_steps(stage, plan):
         raise ValueError("Reanchor acceptance uses an unregistered recovery endpoint")
-    control_key = control_key_at(stage, endpoint)
+    control_key = control_key_at(stage, endpoint, training_seed=plan.get("training_seed"))
     control = read(work / f"progressive_control_{control_key}.json")
     sha = recipe_digest(plan)
     arms = ((candidate, f"candidate_{attempt}", asdict(stage), True),

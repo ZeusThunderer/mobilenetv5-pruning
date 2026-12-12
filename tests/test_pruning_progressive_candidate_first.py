@@ -354,8 +354,10 @@ def test_direct_acceptance_follows_through_on_its_qualified_dose(progressive, tm
         progressive.verify_pending(followup.parent, state, {"deadline_policy": {"progressive": {"work": namespace}}}, None)
 
 
-@pytest.mark.parametrize("cuts,offset,rejected", [(4, 0, False), (4, 250, False), (4, 500, False), (4, 0, True), (4, 500, True), (8, 250, False)])
-def test_continuous_compact_matches_oneshot_control_at_saved_endpoint(progressive, tmp_path, monkeypatch, cuts, offset, rejected):
+@pytest.mark.parametrize("cuts,offset,rejected,seed", [(4, 0, False, None), (4, 250, False, None), (4, 500, False, None),
+                                                        (4, 0, True, None), (4, 500, True, None), (8, 250, False, None),
+                                                        (4, 250, False, 1)])
+def test_continuous_compact_matches_oneshot_control_at_saved_endpoint(progressive, tmp_path, monkeypatch, cuts, offset, rejected, seed):
     campaign = importlib.import_module("pruning_campaign")
     fast = importlib.import_module("fast_pruning")
     config_io = importlib.import_module("sparsify.train.config")
@@ -372,6 +374,8 @@ def test_continuous_compact_matches_oneshot_control_at_saved_endpoint(progressiv
             "continuous_compact_recovery": True, "stop_infeasible": True, "decision_holdout_only": True,
             "checkpoint_every": stage.end - stage.start, "min_top1": .835, "max_loss": .69, "deadline": time.time() + 10000,
             "total": 295889472}
+    if seed is not None:
+        plan["training_seed"] = seed
     state = {"checkpoint": source, "step": stage.start, "live_weights": 115396421,
              "deadline_policy": {"progressive": {"work": "progressive_v3"}}}
     if cuts == 8:
@@ -384,6 +388,8 @@ def test_continuous_compact_matches_oneshot_control_at_saved_endpoint(progressiv
     def run_script(script, *args, timeout):
         assert script == "scripts/train.py" and timeout == 90
         config = config_io.to_dict(config_io.load(args[1], args[args.index("--set") + 1:]))
+        if seed is not None:
+            assert config["seed"] == seed
         config["init"]["ckpt"] = str(args[args.index("--init") + 1])
         moving = config["prune"]["enabled"]
         training = config["train"]
@@ -445,7 +451,8 @@ def test_continuous_compact_matches_oneshot_control_at_saved_endpoint(progressiv
     else:
         assert result["net"] == stage.nominal_net and result["control"]["endpoint"] == endpoint
         assert [row["step"] for row in result["paired"]] == progressive.holdout_window(endpoint)
-        assert (work / f"progressive_control_{progressive.control_key_at(stage, endpoint)}.json").is_file()
+        control_key = progressive.control_key_at(stage, endpoint, training_seed=seed)
+        assert (work / f"progressive_control_{control_key}.json").is_file()
         proof = {"work": "progressive_v3", "stage": asdict(stage), "attempt": 0, "registration_sha256": "continuous",
                  "decision_sha256": progressive.recipe_digest(result), "quality_streak": 2 if cuts == 8 else 1}
         pending = {"step": endpoint, "checkpoint": result["candidate"]["checkpoint"], "net_removed": result["net"],
@@ -454,6 +461,12 @@ def test_continuous_compact_matches_oneshot_control_at_saved_endpoint(progressiv
         assert progressive.verify_pending(cycle, state, pending, cutoff=plan["deadline"])
         with pytest.raises(ValueError, match="disagrees with its paired decision"):
             progressive.verify_pending(cycle, state, {**pending, "step": endpoint - 250}, cutoff=plan["deadline"])
+        if seed is not None:
+            assert control_key != progressive.control_key_at(stage, endpoint)
+            control_config = tmp_path / result["control"]["run"] / "config.json"
+            progressive.record(control_config, {**progressive.read(control_config), "seed": 0})
+            with pytest.raises(campaign.TrainingInputsError, match="Training inputs differ for seed"):
+                progressive.verify_pending(cycle, state, pending, cutoff=plan["deadline"])
 
 
 def test_compact_half_dose_acceptance_registers_one_witnessed_midpoint(progressive, tmp_path):
