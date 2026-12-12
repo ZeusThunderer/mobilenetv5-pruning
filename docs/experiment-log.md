@@ -40,7 +40,9 @@ The compiled holdouts at +500 and +1,000 updates measured 83.55% and 83.48%
 top-1, with CE 0.628412 and 0.626718. The first deterministic holdout at
 +1,250 measured 83.53% and 0.626612. It missed the wider trial's 83.55%
 headroom threshold by two images. The second strict check reached 83.56%
-with CE 0.625784.
+with CE 0.625784. The last strict check reached 83.64% with CE 0.626379.
+The saved step-1,105,000 checkpoint has the same mask and physical
+115,396,421 live weights as C406.
 
 A qualified warm checkpoint opens one eight-cut comparison. The full
 headroom gate admits 25,344 weights per cut for the current 12,672-weight
@@ -53,6 +55,13 @@ controller replays the warm training configuration, physical mask,
 calibration digest and paired holdouts before publishing either dose.
 It resumes an interrupted comparison with its saved plan and preserves a
 completed rejection. The larger dose still needs live qualification.
+The recorded window admitted the 19,008 dose. The unattended controller
+reopened at 14:20 Moscow time and began a fresh signed calibration from the
+verified warm checkpoint. The accepted cursor remained on C406 during the
+calibration. The opening pack used 8,000 training images. The trainer
+applied all 19,008 positive-wdw removals at step 1,105,000, with signed spend
+0.004677107 and zero negative-score removals. The batch is provisional
+until the returns and matched quality checks finish.
 
 A compact cut can qualify at the nominal endpoint or either of its last
 two 250-update boundaries. The matching no-cut run now handles early
