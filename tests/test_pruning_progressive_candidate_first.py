@@ -640,6 +640,25 @@ def test_registered_stage_carries_only_a_qualified_fixed_mask_batch(progressive,
     assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (legacy, next_stage)
 
 
+@pytest.mark.parametrize("legacy_parent", ["verified", "missing_witness", "detached", "different_cap"])
+def test_fixed_mask_batch_qualification_crosses_a_verified_legacy_cycle(progressive, tmp_path, legacy_parent):
+    now = time.time()
+    policy = {"work": "progressive_v3", "max_layer_cut_fraction": .12, "registration_sha256": "0" * 64}
+    prior = {"cycle": 407, "checkpoint": str(tmp_path / "c407"), "accepted_at": now - 120,
+             "reason": progressive.CAPPED_RECOVERY_ACCEPTANCE, "deadline_policy": {"progressive": {
+                 **policy, "cadence_tail_sha256": "4" * 64,
+                 "max_layer_cut_fraction": .15 if legacy_parent == "different_cap" else .12}}}
+    state = {"cycle": 408, "checkpoint": str(tmp_path / "c408"), "accepted_at": now - 60,
+             "previous_checkpoint": str(tmp_path / "other") if legacy_parent == "detached" else prior["checkpoint"],
+             "reason": "progressive_paired_holdout", "deadline_policy": {"progressive": policy}}
+    history = tmp_path / "cycle_407"
+    history.mkdir()
+    progressive.record(history / "accepted.json", prior)
+    if legacy_parent != "missing_witness":
+        progressive.record(history / progressive.COMMIT, {"receipt_sha256": progressive.recipe_digest(prior), "at": now - 119})
+    assert progressive.accepted_capped_recovery(tmp_path, state, policy, now + 60) is (legacy_parent == "verified")
+
+
 def test_compact_growth_retires_a_surpassed_ceiling_and_records_a_new_rejection(progressive, tmp_path):
     prior = progressive.Stage(start=1100000, cuts=4, target=25344, lr=1.9e-6, floor_lr=1.9e-6)
     request = {"version": 3, "candidate_first": True, "initial_cycle": 398}

@@ -119,6 +119,15 @@ no-cut prefix from the warm step 1,105,000 checkpoint at 16:44, with
 batch 64 and LR 1.9e-6 through step 1,107,750. The following control
 recovery uses the same two-microbatch configuration as the candidate.
 
+The paired C407 comparison passed all three checks at 17:24 Moscow time.
+Candidate top-1 exceeded the no-cut control by 0.21, 0.15 and 0.13
+percentage points. The CE gaps were 0.002207, 0.002165 and 0.002415.
+The controller verified 115,263,371 live weights and recorded 133,050 net
+removals, 2.56707× compression and 83.60% holdout top-1. From C406
+acceptance to C407 acceptance the campaign took 5 hours 26 minutes.
+C408 started from C407 with the same 15 slots of 12,672 weights, the 12%
+per-tensor cap, the stage-2 cap and LR 1.9e-6.
+
 New fixed-mask recovery plans keep the registered 500-update early
 holdout cadence when the no-cut prefix ends at an early strict checkpoint.
 For the C407 schedule this removes five preliminary evaluations. The
@@ -136,7 +145,9 @@ After a layer-capped cadence recovery is accepted against its matched
 control, newly registered stages with the same cap carry its two-microbatch
 settings into later fixed-mask recovery windows. Moving cuts and their
 no-cut prefixes keep their registered batch schedule. Existing frozen
-plans keep their recorded settings.
+plans keep their recorded settings. When a cycle was registered by the
+older controller before the handoff, subsequent plans recover the same
+qualification through its committed, same-cap checkpoint lineage.
 
 ## 2026-12-12 — Fixed-mask affine recovery from the C407 seed retrial
 

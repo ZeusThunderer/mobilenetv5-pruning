@@ -50,6 +50,7 @@ SIGNED_MARGIN = .00436584
 LAYER_CUT_FRACTION = .12
 LAYER_CAPPED_CADENCE = "batch_layer_capped_cadence"
 CAPPED_RECOVERY_ACCUMULATION = 2
+CAPPED_RECOVERY_ACCEPTANCE = "progressive_layer_capped_cadence_recovery_pair"
 GIB = 2**30
 MOVING_CHECKPOINT_BYTES = 5 * GIB
 FIXED_CHECKPOINT_BYTES = math.ceil(3.862 * GIB)
@@ -603,6 +604,30 @@ def skips_moving_opening_holdout(plan, stage):
             and reused_control_holdout(plan, stage))
 
 
+def accepted_capped_recovery(root, state, proof, deadline):
+    """Recover the paired qualification across compatible cycles run by an older controller."""
+    registration, namespace = proof["registration_sha256"], proof.get("work")
+    while (proof.get("max_layer_cut_fraction") == LAYER_CUT_FRACTION
+           and proof.get("registration_sha256") == registration and proof.get("work") == namespace):
+        if state.get("reason") == CAPPED_RECOVERY_ACCEPTANCE and proof.get("cadence_tail_sha256"):
+            return True
+        cycle = state["cycle"] - 1
+        if cycle < 1 or not state.get("previous_checkpoint"):
+            return False
+        work = root / f"cycle_{cycle:03d}"
+        try:
+            parent = read(work / "accepted.json")
+            if (parent["cycle"] != cycle or parent["checkpoint"] != state["previous_checkpoint"]
+                    or not 0 < parent["accepted_at"] < state["accepted_at"]
+                    or not committed_before(work, parent, deadline, cutoff=deadline, filename=COMMIT, check_rename_time=True)):
+                return False
+            proof = parent["deadline_policy"]["progressive"]
+        except (FileNotFoundError, KeyError, TypeError, ValueError):
+            return False
+        state = parent
+    return False
+
+
 def registered_plan(root, work, state, settings, compute):
     request = settings["progressive_pruning"]
     version = request.get("version")
@@ -647,8 +672,7 @@ def registered_plan(root, work, state, settings, compute):
             raise ValueError("Unregistered progressive layer cut limit")
         if existing is None or "fixed_recovery_grad_accum_steps" in existing:
             fixed_recovery_accumulation = previous.get("fixed_recovery_grad_accum_steps")
-            if (fixed_recovery_accumulation is None and state.get("reason") == "progressive_layer_capped_cadence_recovery_pair"
-                    and previous.get("cadence_tail_sha256")):
+            if fixed_recovery_accumulation is None and accepted_capped_recovery(root, state, previous, compute.deadline):
                 fixed_recovery_accumulation = CAPPED_RECOVERY_ACCUMULATION
             if fixed_recovery_accumulation is not None and (
                 type(fixed_recovery_accumulation) is not int or fixed_recovery_accumulation != CAPPED_RECOVERY_ACCUMULATION
@@ -1641,7 +1665,7 @@ def verify_incumbent_rejection(root, work, plan, state, stage, result):
 def reanchor_acceptance_reason(plan):
     if plan.get("batch_headroom") is True:
         if "cadence_tail_sha256" in plan:
-            return "progressive_layer_capped_cadence_recovery_pair"
+            return CAPPED_RECOVERY_ACCEPTANCE
         if "capped_rejection_sha256" in plan:
             return "progressive_layer_capped_cadence_pair"
         if "accumulated_rejection_sha256" in plan:
