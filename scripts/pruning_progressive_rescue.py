@@ -119,6 +119,8 @@ def recovery_directory(attempt):
 
 
 def candidate_source(work, state, plan, stage, result, attempt):
+    if attempt == 0 and plan.get("four_cut_dose_probe") is True:
+        return None
     continuous = plan.get("continuous_compact_recovery") is True
     if continuous and (plan.get("four_cut_tail") is not True or attempt not in (0, 1)
             or not supports_primary(plan) or plan["source"] != plan["parent"] or stage.cuts != SHORT_CUTS

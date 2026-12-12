@@ -367,6 +367,9 @@ def cut_ceiling(plan, state, attempt, opening=None):
 
 def quality_streak(plan, state, result, attempt):
     """Require headroom in two accepted windows before doubling the number of cuts."""
+    if plan.get("four_cut_dose_probe") is True:
+        # A new dose must survive an ordinary repeat before its streak can grow it again.
+        return 0
     candidate, paired = result["candidate"]["window"], result["paired"]
     if (attempt != 0 or len(candidate) != 3 or len(paired) != 3
             or max(row["ce_gap"] for row in paired) > .0025):
@@ -792,6 +795,7 @@ def registered_plan(root, work, state, settings, compute):
     width_deferred = False
     compact_width_growth = False
     interpolated_dose = False
+    four_cut_dose_probe = False
     wide_dose_growth = version != 1 and candidate_first and (existing is None or existing.get("wide_dose_growth") is True)
     if state["cycle"] == request["initial_cycle"]:
         if str(parent) != request["initial_checkpoint"]:
@@ -833,7 +837,15 @@ def registered_plan(root, work, state, settings, compute):
         followup = None
         if version != 1 and candidate_first and (existing is None or "previous_comparison_sha256" in existing):
             quality = settings["min_top1"], settings["max_loss"], settings["prunable_weights"]
-            followup = accepted_dose_followup(root, state, compute.deadline, quality=quality)
+            if existing is None or existing.get("four_cut_dose_probe") is not True:
+                followup = accepted_dose_followup(root, state, compute.deadline, quality=quality)
+            if followup is None and (existing is None or existing.get("four_cut_dose_probe") is True):
+                from pruning_progressive_compact_dose import (
+                    repeated_compact_dose_followup,
+                )
+
+                followup = repeated_compact_dose_followup(root, state, compute.deadline, quality=quality)
+                four_cut_dose_probe = followup is not None
             if followup is not None and existing is None:
                 proposed, reserve = followup
                 needs_reserve_time = (state.get("reason") == "progressive_lower_rate_recovery_pair"
@@ -843,6 +855,7 @@ def registered_plan(root, work, state, settings, compute):
                 if needs_reserve_time and compute.remaining_seconds <= 3 * stage_budget_seconds(proposed) / 2:
                     # The wider dose and the incumbent share the same control and opening gradient pass.
                     followup = None
+                    four_cut_dose_probe = False
         retrial = None
         if (followup is None and version == 3 and candidate_first
                 and (existing is None or "incumbent_lr" in existing and "incumbent_from_cycle" not in existing)
@@ -910,6 +923,8 @@ def registered_plan(root, work, state, settings, compute):
         base["compact_width_growth"] = True
     if interpolated_dose:
         base["interpolated_dose"] = True
+    if four_cut_dose_probe:
+        base["four_cut_dose_probe"] = True
     if headroom is not None:
         base["headroom_sha256"] = headroom["receipt_sha256"]
         if version == 4:
@@ -987,6 +1002,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("continuous_compact_recovery") is not base.get("continuous_compact_recovery")
                 or plan.get("continue_feasible_window") is not base.get("continue_feasible_window")
                 or plan.get("four_cut_tail") is not base.get("four_cut_tail")
+                or plan.get("four_cut_dose_probe") is not base.get("four_cut_dose_probe")
                 or plan.get("incumbent_cuts") != base.get("incumbent_cuts")
                 or plan.get("compact_width_growth") is not base.get("compact_width_growth")
                 or plan.get("bind_control_schedule") is not base.get("bind_control_schedule")
@@ -2010,6 +2026,18 @@ def verify_pending(work, state, pending, cutoff):
     if (proof.get("four_cut_tail") is not plan.get("four_cut_tail") or "four_cut_tail" in plan
             and (plan["four_cut_tail"] is not True or not can_register_four_cut_tail(plan, state))):
         raise ValueError("The four-cut recovery policy lacks its accepted predecessor")
+    four_cut_followup = None
+    if "four_cut_dose_probe" in plan:
+        from pruning_progressive_compact_dose import repeated_compact_dose_followup
+
+        if (plan["four_cut_dose_probe"] is not True or plan.get("four_cut_tail") is not True
+                or plan.get("previous_comparison_sha256") != recipe_digest(state) or "incumbent_target" not in plan):
+            raise ValueError("The four-cut dose probe lacks its registered comparison and incumbent")
+        quality = plan["min_top1"], plan["max_loss"], plan["total"]
+        trial = Stage(**plan["stage"])
+        four_cut_followup = repeated_compact_dose_followup(work.parent, state, plan["deadline"], quality=quality)
+        if four_cut_followup != (trial, reserve_stage(trial, plan, False)):
+            raise ValueError("The four-cut dose probe differs from its witnessed comparison")
     if "reanchor_sha256" in proof:
         return verify_reanchored_pending(work, stage_work, state, pending, plan, proof, cutoff)
     if proof.get("training_seed") != plan.get("training_seed"):
@@ -2075,7 +2103,7 @@ def verify_pending(work, state, pending, cutoff):
     if "previous_comparison_sha256" in plan:
         previous = state.get("deadline_policy", {}).get("progressive", {})
         quality = plan["min_top1"], plan["max_loss"], plan["total"]
-        followup = accepted_dose_followup(work.parent, state, plan["deadline"], quality=quality)
+        followup = four_cut_followup or accepted_dose_followup(work.parent, state, plan["deadline"], quality=quality)
         if (previous.get("work") != namespace or previous.get("registration_sha256") != plan["registration_sha256"]
                 or plan["source"] != state["checkpoint"] or plan["previous_comparison_sha256"] != recipe_digest(state)
                 or followup is None or followup[0] != stage

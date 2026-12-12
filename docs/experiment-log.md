@@ -69,7 +69,34 @@ only for components whose source identity and full page residency match
 at restore. It releases the holder after loading. Verified native files
 retain priority. Missing or reclaimed pages and recognized mapping
 compatibility failures use the buffered read. The live GPU qualification
-is pending.
+started on C412. Its candidate passed with 83.57%, 83.66%, and 83.52%
+top-1 and 66,528 provisional ledger removals. The helper finished reading
+the C411 parent during candidate recovery. By control initialization,
+only the full mask file stayed resident. The trainer used mapped reads
+for that file and restored the branch in 52.37 seconds, compared with
+60.40 seconds for C411 on a different parent. The helper exited after
+restore. These timings do not isolate the mapped path's effect.
+
+The regular promotion rule kept the dose at 23,760 after C410 and C411.
+C410's worst matched top-1 difference was −0.21 percentage points, and
+C411's middle candidate reading was 83.54%. A new four-cut follow-up can
+request a smaller increase after two consecutive verified direct pairs
+at the same dose and learning rate. It checks the original strict windows,
+their paired margins, the recorded physical dose and the commit witnesses.
+It uses the midpoint below a recent measured four-cut rejection only when
+the increase is at least 3%. It also uses that midpoint if a single
+headroom-qualified window would otherwise promote past the measured miss.
+A passing probe repeats its new dose through the ordinary scheduler
+before accumulating a new promotion streak.
+
+The C406 rejection at 25,344 weights per cut supplies the current upper
+bound. C406 used a different tensor cap and recovery schedule, so it only
+bounds this exploratory step. A registration replay from C411 proposed
+24,552 with 23,760 as the jointly calibrated same-parent reserve, or
+68,744 and 66,528 scheduled net removals respectively. The frozen C412
+plan replayed byte-for-byte. The new comparison proceeds to the incumbent
+after a measured opening miss and records the failed dose as a ceiling
+if the reserve is accepted. Both arms use the existing acceptance checks.
 
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
