@@ -127,6 +127,30 @@ def test_regular_near_miss_uses_the_accepted_fixed_mask_recovery_settings(module
     assert progressive.comparison_control_key(original, stage, stage.end) in frozen["sources"]["control"]
 
 
+def test_unstarted_recovery_can_reuse_a_committed_parent_after_legacy_stage_registration(modules, tmp_path):
+    progressive, rescue, _ = modules
+    _, parent, original, stage, result = registered_reserve(tmp_path, progressive, 0, attempt=0, spaced_control=True)
+    original.update(training_seed=7, max_layer_cut_fraction=.12)
+    parent.update(accepted_at=time.time() - 10, reason=progressive.CAPPED_RECOVERY_ACCEPTANCE,
+                  deadline_policy={"progressive": {"work": original["work"], "max_layer_cut_fraction": .12,
+                                                 "registration_sha256": original["registration_sha256"], "cadence_tail_sha256": "a" * 64}})
+    history = tmp_path / f"cycle_{parent['cycle']:03d}"
+    history.mkdir()
+    progressive.record(history / "accepted.json", parent)
+    source = Path(result["candidate"]["checkpoint"])
+    step = result["candidate"]["infeasible_at"]
+    args = (tmp_path, original, stage, result, source, step, stage.nominal_net, 0)
+    legacy = rescue.recovery_plan(*args, None, accepted_parent=parent)
+    assert "grad_accum_steps" not in legacy
+    progressive.record(history / progressive.COMMIT, {"receipt_sha256": progressive.recipe_digest(parent), "at": time.time()})
+    frozen = rescue.recovery_plan(*args, None, accepted_parent=parent)
+    assert (frozen["grad_accum_steps"], frozen["training_seed"], frozen["lr"]) == (2, 7, stage.floor_lr)
+    assert frozen["accepted_recovery_parent_sha256"] == progressive.recipe_digest(parent)
+    assert frozen["sources"] == legacy["sources"] and frozen["spaced_prefix_holdouts"] is True
+    assert rescue.recovery_plan(*args, frozen, accepted_parent=parent) == frozen
+    assert rescue.recovery_plan(*args, legacy, accepted_parent=parent) == legacy
+
+
 @pytest.mark.parametrize("index", [0, 1, 2])
 def test_near_miss_freezes_the_verified_reserve_at_its_actual_step(modules, tmp_path, monkeypatch, index):
     progressive, rescue, _ = modules

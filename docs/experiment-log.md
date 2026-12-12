@@ -148,6 +148,9 @@ no-cut prefixes keep their registered batch schedule. Existing frozen
 plans keep their recorded settings. When a cycle was registered by the
 older controller before the handoff, subsequent plans recover the same
 qualification through its committed, same-cap checkpoint lineage.
+An ordinary fixed-mask recovery can also use that qualification when its
+moving stage was already registered by the older controller and the recovery
+plan has yet to be written. Its own plan binds the committed parent digest.
 
 ## 2026-12-12 — Fixed-mask affine recovery from the C407 seed retrial
 

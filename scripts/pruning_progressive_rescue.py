@@ -23,6 +23,7 @@ from pruning_progressive import (
     SKIPPED_CONTROL,
     QualityStop,
     Stage,
+    accepted_capped_recovery,
     activity,
     archival_control,
     arm_inputs,
@@ -50,6 +51,7 @@ from pruning_progressive_tail import (
     tail_run,
     verify_tail,
 )
+from pruning_sustained import committed_before
 
 from sparsify.train.recovery import RECOVERY_INTERVAL
 
@@ -208,7 +210,7 @@ def freeze(root, work, state, original, stage, result, *, attempt=1):
         raise ValueError("The rejected candidate differs from its verified signed dose")
     frozen = work / "plan.json"
     registered = read(frozen) if frozen.is_file() else None
-    plan = recovery_plan(root, original, stage, result, source, step, net, attempt, registered)
+    plan = recovery_plan(root, original, stage, result, source, step, net, attempt, registered, accepted_parent=state)
     if attempt == COMPACT_SMOOTH:
         if compact_tail_attempt(work.parent, original) != COMPACT_SMOOTH:
             return None
@@ -231,7 +233,25 @@ def freeze(root, work, state, original, stage, result, *, attempt=1):
     return plan
 
 
-def recovery_plan(root, original, stage, result, source, step, net, attempt, registered):
+def capped_recovery_parent_digest(root, original, state):
+    if (state is None or not supports_primary(original) or original.get("max_layer_cut_fraction") != LAYER_CUT_FRACTION
+            or state.get("cycle") != original["cycle"] - 1 or state.get("checkpoint") != original["parent"]):
+        return None
+    proof = state.get("deadline_policy", {}).get("progressive", {})
+    if (proof.get("work") != original["work"] or proof.get("registration_sha256") != original["registration_sha256"]
+            or not accepted_capped_recovery(root, state, proof, original["deadline"])):
+        return None
+    work = root / f"cycle_{state['cycle']:03d}"
+    try:
+        if (read(work / "accepted.json") == state and committed_before(work, state, original["deadline"],
+                cutoff=original["deadline"], filename=COMMIT, check_rename_time=True)):
+            return recipe_digest(state)
+    except (FileNotFoundError, KeyError, TypeError, ValueError):
+        return None
+    return None
+
+
+def recovery_plan(root, original, stage, result, source, step, net, attempt, registered, *, accepted_parent=None):
     control = reference_checkpoint(root, original, stage, step)
     plan = {"variant": NEAR_MISS_TAIL_VARIANT, "work": original["work"], "parent": original["parent"],
             "cycle": original["cycle"], "deadline": original["deadline"], "total": original["total"],
@@ -252,6 +272,10 @@ def recovery_plan(root, original, stage, result, source, step, net, attempt, reg
     if "fixed_recovery_grad_accum_steps" in original:
         plan.update(lr=stage.floor_lr, grad_accum_steps=original["fixed_recovery_grad_accum_steps"],
                     training_seed=original.get("training_seed", 0))
+    elif (attempt in (0, 1) and (registered is None or "accepted_recovery_parent_sha256" in registered)
+          and (digest := capped_recovery_parent_digest(root, original, accepted_parent))):
+        plan.update(lr=stage.floor_lr, grad_accum_steps=CAPPED_RECOVERY_ACCUMULATION,
+                    training_seed=original.get("training_seed", 0), accepted_recovery_parent_sha256=digest)
     if ("grad_accum_steps" in plan and "early_control_holdout_every" in original
             and (registered is None or registered.get("spaced_prefix_holdouts") is True)):
         plan["spaced_prefix_holdouts"] = True
@@ -293,7 +317,7 @@ def failed_recovery_registration(root, work, state, original, stage, result, att
             or read(work / f"progressive_candidate_{attempt}.json") != moving or moving.get("checkpoint") != str(source)
             or type(net := plan.get("net")) is not int or not stage.minimum_net <= net <= stage.nominal_net
             or step == stage.end and (result.get("mask_net"), result.get("net")) != (net, net)
-            or plan != recovery_plan(root, original, stage, result, source, step, net, attempt, plan)):
+            or plan != recovery_plan(root, original, stage, result, source, step, net, attempt, plan, accepted_parent=state)):
         raise ValueError("The rejected near-miss candidate differs from its frozen recovery")
     return tail, plan, outcome
 
