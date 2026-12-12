@@ -48,6 +48,7 @@ from pruning_progressive_tail import (
     STEPS,
     arm,
     pair_result,
+    paired_tail_endpoint,
     tail_run,
     verify_tail,
 )
@@ -283,6 +284,9 @@ def recovery_plan(root, original, stage, result, source, step, net, attempt, reg
         plan["skip_start_eval"] = True
     if supports_primary(original) and (registered is None or registered.get("stop_infeasible") is True):
         plan["stop_infeasible"] = True
+    if (attempt in (0, 1) and plan.get("grad_accum_steps") == CAPPED_RECOVERY_ACCUMULATION
+            and plan.get("stop_infeasible") is True and (registered is None or "first_check_top1_slack" in registered)):
+        plan.update(first_check_top1_slack=TOP1_BAND, end=plan["end"] + RECOVERY_INTERVAL)
     return plan
 
 
@@ -365,7 +369,8 @@ def retire_failed_rescue_pair(root, work, state, original, stage, result):
     if outcome["plan_sha256"] != recipe_digest(plan):
         raise ValueError("The rejected near-miss pair differs from its frozen recovery")
     roles = ("candidate", "control")
-    tips = {role: root / tail_run(plan, role) / "ckpt" / f"step_{plan['end']:08d}" for role in roles}
+    end = paired_tail_endpoint(plan, outcome["candidate"])
+    tips = {role: root / tail_run(plan, role) / "ckpt" / f"step_{end:08d}" for role in roles}
     protected = {Path(path).parent.resolve() for path in (original["source"], state["checkpoint"], plan["sources"]["candidate"])}
     protected.update((root / arm_name(root, original, f"candidate_{attempt}", moving=True) / "ckpt").resolve()
                      for attempt in (0, 1))
@@ -394,7 +399,8 @@ def retire_failed_rescue_pair(root, work, state, original, stage, result):
         if not all(tip.is_dir() for tip in (*tips.values(), prefix)):
             return False
         verify_prefix(root, state, original, stage, plan)
-        candidate, control = [verify_tail(tips[role], plan, role) for role in roles]
+        candidate = verify_tail(tips["candidate"], plan, "candidate")
+        control = verify_tail(tips["control"], {**plan, "end": end}, "control")
         if pair_result(plan, state, candidate, control) != outcome:
             raise ValueError("The rejected near-miss pair differs from the verified fixed-mask pair")
         record(witness, proof)
@@ -487,7 +493,7 @@ def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1
                 credit = checkpoint_credit(prefix.parents[1], FIXED_CHECKPOINT_BYTES)
                 check_resources(root, minimum_free=MIN_FREE_FIXED + FIXED_CHECKPOINT_BYTES - credit)
             reference(root, work, state, original, stage, plan, compute)
-            control = arm(root, work, plan, compute, "control")
+            control = arm(root, work, {**plan, "end": paired_tail_endpoint(plan, candidate)}, compute, "control")
             data = pair_result(plan, state, candidate, control)
         else:
             data = {"candidate": candidate, "passed": False}
@@ -511,9 +517,11 @@ def replay(root, work, state, original, stage, result, *, attempt=1):
     if plan is None:
         raise ValueError("Near-miss acceptance lacks a qualifying candidate checkpoint")
     verify_prefix(root, state, original, stage, plan)
-    candidate, control = [verify_tail(complete_checkpoint(root / tail_run(plan, role), plan["end"]).resolve(), plan, role)
-                          for role in ("candidate", "control")]
+    saved = read(work / "result.json")
+    end = paired_tail_endpoint(plan, saved["candidate"])
+    candidate = verify_tail(complete_checkpoint(root / tail_run(plan, "candidate"), end).resolve(), plan, "candidate")
+    control = verify_tail(complete_checkpoint(root / tail_run(plan, "control"), end).resolve(), {**plan, "end": end}, "control")
     data = pair_result(plan, state, candidate, control)
-    if not data["passed"] or data != read(work / "result.json"):
+    if not data["passed"] or data != saved:
         raise ValueError("Near-miss acceptance disagrees with the verified fixed-mask pair")
     return plan, data

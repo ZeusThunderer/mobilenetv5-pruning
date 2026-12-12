@@ -1508,6 +1508,7 @@ def run_cycle(root, cycle_work, state, settings, compute):
         run_rescue,
         supports_primary,
     )
+    from pruning_progressive_tail import paired_tail_endpoint
 
     version = settings.get("progressive_pruning", {}).get("version", 1)
     work = cycle_work / PROGRESSIVE_WORK[version]
@@ -1573,7 +1574,7 @@ def run_cycle(root, cycle_work, state, settings, compute):
     endpoint = result.get("endpoint", stage.end)
     if rescue is not None:
         rescue_plan, result = rescue
-        endpoint = rescue_plan["end"]
+        endpoint = paired_tail_endpoint(rescue_plan, result["candidate"])
     if ce_extension is not None:
         endpoint = ce_plan["end"]
     actual_plan = plan if reanchor is None else reanchor[0]
@@ -1844,6 +1845,7 @@ def verify_pending(work, state, pending, cutoff):
         endpoint = ce_plan["end"]
     elif rescued:
         from pruning_progressive_rescue import replay, supports_primary
+        from pruning_progressive_tail import paired_tail_endpoint
 
         attempt = proof["attempt"]
         if (not plan.get("candidate_first") or result["passed"] or attempt == 0 and not supports_primary(plan)):
@@ -1851,7 +1853,7 @@ def verify_pending(work, state, pending, cutoff):
         rescue_plan, result = replay(work.parent, stage_work, state, plan, stage, result, attempt=attempt)
         if recipe_digest(rescue_plan) != proof["rescue_sha256"] or result["live_weights"] != pending["live_weights"]:
             raise ValueError("Pending near-miss acceptance changed the verified fixed-mask pair")
-        endpoint = rescue_plan["end"]
+        endpoint = paired_tail_endpoint(rescue_plan, result["candidate"])
     elif result["plan_sha256"] != recipe_digest(plan) or result["stage"] != asdict(stage):
         raise ValueError("Pending progressive checkpoint uses a different registered stage")
     if (not result["passed"] or recipe_digest(result) != proof["decision_sha256"]

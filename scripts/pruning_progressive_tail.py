@@ -134,8 +134,20 @@ def verify_start_holdout(plan, parent):
 
 def near_miss_candidate_gate(plan, role):
     if plan.get("variant") == NEAR_MISS_TAIL_VARIANT and role == "candidate" and plan.get("stop_infeasible") is True:
-        return RecoveryGate(STEPS, plan["max_loss"], plan["min_top1"], max_steps=STEPS, stop_infeasible=True)
+        return RecoveryGate(STEPS, plan["max_loss"], plan["min_top1"], max_steps=plan["end"] - plan["start"],
+                            stop_infeasible=True, first_check_top1_slack=plan.get("first_check_top1_slack"))
     return None
+
+
+def paired_tail_endpoint(plan, candidate):
+    if "first_check_top1_slack" not in plan:
+        return plan["end"]
+    window = candidate.get("window", [])
+    step = window[-1]["step"] if window else None
+    if (candidate["passed"] is not True or step not in (plan["start"] + STEPS, plan["end"])
+            or Path(candidate["checkpoint"]).name != f"step_{step:08d}"):
+        raise ValueError("The matched control must end at a passing candidate recovery checkpoint")
+    return step
 
 
 def arm(root, work, plan, compute, role):
@@ -148,7 +160,8 @@ def arm(root, work, plan, compute, role):
     if reserve and role != "candidate":
         raise ValueError("The reserve continuation must reuse its completed headroom control")
     run = tail_run(plan, role)
-    time_left = timed_phase(work, compute, role, .7 * (end - start) + 360 if paired_ce else 1100)
+    allowance = 1400 if end - start > STEPS and "first_check_top1_slack" in plan else 1100
+    time_left = timed_phase(work, compute, role, .7 * (end - start) + 360 if paired_ce else allowance)
     options = {"fixed_recovery_average_start": start, "recovery_weight_average_every": RECOVERY_INTERVAL,
                "skip_fixed_mask_collection": True, "eval_relative": True, "deterministic_recovery_holdout": True,
                "train_img_size": 224, "model_drop_rate": plan.get("model_drop_rate", .2),
@@ -216,8 +229,10 @@ def verify_tail(tip, plan, role):
     if "grad_accum_steps" in plan:
         inputs.update({"train.grad_accum_steps": plan["grad_accum_steps"], "seed": plan["training_seed"]})
     if gate is not None:
-        inputs["train.recovery"] = {"min_steps": STEPS, "max_steps": STEPS, "max_loss": plan["max_loss"],
+        inputs["train.recovery"] = {"min_steps": STEPS, "max_steps": gate.max_steps, "max_loss": plan["max_loss"],
                                     "min_top1": plan["min_top1"], "stop_infeasible": True}
+        if gate.first_check_top1_slack is not None:
+            inputs["train.recovery"]["first_check_top1_slack"] = gate.first_check_top1_slack
     validate_training_inputs(run, inputs)
     if (complete_checkpoint(run, step).resolve() != tip or not same_checkpoint_masks(parent, tip)
             or not observed_full_recovery(run, start, stages, deterministic_holdout=True)):
@@ -230,15 +245,16 @@ def verify_tail(tip, plan, role):
     window = {step: metrics[step] for step in stages}
     if not all(math.isfinite(row["top1"]) and 0 < row["loss"] < math.inf for row in window.values()):
         raise ValueError(f"Nonfinite {role} holdout")
-    passed = step == end and recovery_window_passes(metrics, end, plan["max_loss"], plan["min_top1"])
+    passing_endpoint = step == end or "first_check_top1_slack" in plan and step == start + STEPS
+    passed = passing_endpoint and recovery_window_passes(metrics, step, plan["max_loss"], plan["min_top1"])
     result = {"checkpoint": str(tip), "window": list(window.values()), "passed": passed}
     if gate is not None:
         expected = gate.decision(metrics, start, step, RECOVERY_INTERVAL)
         if (expected is None or tracker.get(RECOVERY_DECISION) != expected or passed != (expected["status"] == "passed")
                 or passed != (tracker.get(COMPLETE_STEP) == step)
-                or step < end and expected.get("infeasible_step") not in stages):
+                or step < end and not passed and expected.get("infeasible_step") not in stages):
             raise ValueError("The candidate recovery disagrees with its saved deterministic decision")
-        if step < end:
+        if step < end and not passed:
             result["infeasible_at"] = step
     return result
 
@@ -247,8 +263,11 @@ def pair_result(plan, state, candidate, control):
     configs = [read(Path(row["checkpoint"]).parents[1] / "config.json") for row in (candidate, control)]
     if any(configs[0][key] != configs[1][key] for key in ("seed", "data", "aug", "model", "optim")):
         raise ValueError("The fixed-mask pair used different training settings")
+    end = paired_tail_endpoint(plan, candidate)
+    if "first_check_top1_slack" in plan and Path(control["checkpoint"]).name != f"step_{end:08d}":
+        raise ValueError("The control checkpoint does not match the candidate recovery endpoint")
     paired, window = matched_window({row["step"]: row for row in candidate["window"]},
-                                    {row["step"]: row for row in control["window"]}, plan["end"])
+                                    {row["step"]: row for row in control["window"]}, end)
     live = physical_nonzeros(Path(candidate["checkpoint"]), plan["total"])
     net = state["live_weights"] - live
     minimum = max(plan.get("minimum_net", 0), math.ceil(.98 * plan["net"]))

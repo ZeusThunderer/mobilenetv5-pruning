@@ -89,6 +89,7 @@ class RecoveryGate:
     trend_offset: int = 0
     stop_infeasible: bool = False
     paired_holdout: list[dict] | None = None
+    first_check_top1_slack: float | None = None
 
     @property
     def fixed_three_check_window(self) -> bool:
@@ -109,6 +110,12 @@ class RecoveryGate:
             self.max_steps is None or self.grace_max_steps is not None
         ):
             raise ValueError("Infeasible-window stopping requires a fixed recovery ceiling")
+        if self.first_check_top1_slack is not None and (
+            type(self.first_check_top1_slack) is not float or not 0 < self.first_check_top1_slack <= .001
+            or self.min_steps != 3 * RECOVERY_INTERVAL or self.max_steps != 4 * RECOVERY_INTERVAL
+            or not self.stop_infeasible or self.trend_offset != 0 or self.window_trial or self.paired_holdout is not None
+        ):
+            raise ValueError("First-check top-1 slack requires one extra fixed recovery check")
         if type(self.min_steps) is not int or self.min_steps <= 0:
             raise ValueError("Recovery requires a positive minimum number of steps")
         if any(not isinstance(value, (float, int)) or isinstance(value, bool) or not math.isfinite(value)
@@ -199,6 +206,10 @@ class RecoveryGate:
         if self.passes(results, start, step, every):
             return {"offset": offset, "status": "passed", "censored": False}
         end = start + self.trend_offset + self.max_steps
+        if (self.first_check_top1_slack is not None and step == start + every and (row := results.get(step)) is not None
+                and (not math.isfinite(row["loss"]) or not 0 < row["loss"] <= RAW_LOSS_LIMIT
+                     or not math.isfinite(row["top1"]) or row["top1"] < self.min_top1 - self.first_check_top1_slack)):
+            return {"offset": offset, "status": "trend_stop", "censored": False, "infeasible_step": step}
         if self.stop_infeasible and end - 2 * every <= step < end:
             # Every remaining three-sample window contains these observed steps.
             reference = {row["step"]: row for row in self.paired_holdout or ()}
@@ -210,7 +221,7 @@ class RecoveryGate:
                 if row is not None and sample in reference and not paired_holdout_passes(row, reference[sample]):
                     return {"offset": offset, "status": "trend_stop", "censored": False, "infeasible_step": sample,
                             "paired_holdout_passed": False}
-        if self.fixed_three_check_window and step == end:
+        if (self.fixed_three_check_window or self.first_check_top1_slack is not None) and step == end:
             return {"offset": offset, "status": "ceiling", "censored": True}
         if self.paired_holdout is not None and self._absolute_passes(results, start, step, every):
             stopped = offset >= self.max_steps

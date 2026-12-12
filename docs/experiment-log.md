@@ -152,6 +152,19 @@ An ordinary fixed-mask recovery can also use that qualification when its
 moving stage was already registered by the older controller and the recovery
 plan has yet to be written. Its own plan binds the committed parent digest.
 
+C408 took 33 minutes from opening calibration to fixed-mask recovery, versus
+4 hours 32 minutes for C407. The C408 moving candidate reached 83.42% on its
+first strict check. Its first batch-128 recovery check reached 83.44%, with CE
+improving from 0.630672 to 0.629717. The fixed three-check window stopped
+there. The controller rotated both rejected checkpoints and started the
+smaller registered reserve from C407.
+
+New ordinary, qualified batch-128 recoveries can retain a first top-1 miss
+of at most 0.10 percentage points for one extra interval. The candidate must
+still pass three consecutive strict checks. The no-cut control ends at the
+same step as the passing candidate and uses the same paired limits. A worse
+first miss or a later failing check stops when the planned window cannot pass.
+
 ## 2026-12-12 — Fixed-mask affine recovery from the C407 seed retrial
 
 C406 remains accepted at step 1,103,250 with 115,396,421 live weights,

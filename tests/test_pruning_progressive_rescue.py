@@ -147,6 +147,7 @@ def test_unstarted_recovery_can_reuse_a_committed_parent_after_legacy_stage_regi
     assert (frozen["grad_accum_steps"], frozen["training_seed"], frozen["lr"]) == (2, 7, stage.floor_lr)
     assert frozen["accepted_recovery_parent_sha256"] == progressive.recipe_digest(parent)
     assert frozen["sources"] == legacy["sources"] and frozen["spaced_prefix_holdouts"] is True
+    assert frozen["end"] == step + 1000 and frozen["first_check_top1_slack"] == .001
     assert rescue.recovery_plan(*args, frozen, accepted_parent=parent) == frozen
     assert rescue.recovery_plan(*args, legacy, accepted_parent=parent) == legacy
 
@@ -524,11 +525,14 @@ def test_tail_cli_uses_its_verified_start_and_keeps_three_new_measurements(
         tail.arm(tmp_path, work, plan, None, role)
 
 
-@pytest.mark.parametrize(("top1", "terminal"), [
-    ((.8346,), "trend_stop"), ((.8354, .8349), "trend_stop"),
-    ((.8354, .8351, .8349), "ceiling"), ((.8354, .8351, .835), "passed"),
+@pytest.mark.parametrize(("top1", "terminal", "rolling"), [
+    ((.8346,), "trend_stop", False), ((.8354, .8349), "trend_stop", False),
+    ((.8354, .8351, .8349), "ceiling", False), ((.8354, .8351, .835), "passed", False),
+    ((.8339,), "trend_stop", True), ((.8344, .8349), "trend_stop", True),
+    ((.8354, .8351, .835), "passed", True),
+    ((.8344, .8354, .8351, .835), "passed", True), ((.8344, .8354, .8351, .8349), "ceiling", True),
 ])
-def test_short_near_miss_replays_only_the_deterministic_candidate_decision(modules, tmp_path, monkeypatch, top1, terminal):
+def test_short_near_miss_replays_only_the_deterministic_candidate_decision(modules, tmp_path, monkeypatch, top1, terminal, rolling):
     progressive, _, tail = modules
     campaign = importlib.import_module("pruning_campaign")
     start = 1080250
@@ -536,6 +540,8 @@ def test_short_near_miss_replays_only_the_deterministic_candidate_decision(modul
     plan = {"variant": tail.NEAR_MISS_TAIL_VARIANT, "work": "progressive_v3", "cycle": 399,
             "sources": {"candidate": str(source)}, "start": start, "end": start + 750,
             "lr": 1.9e-6, "max_loss": .69, "min_top1": .835, "stop_infeasible": True}
+    if rolling:
+        plan.update(first_check_top1_slack=.001, end=start + 1000)
     gate = tail.near_miss_candidate_gate(plan, "candidate")
     assert tail.near_miss_candidate_gate(plan, "control") is None
     rows = {start + 250 * i: {"step": start + 250 * i, "kind": "holdout", "top1": value, "loss": .63,
@@ -555,10 +561,12 @@ def test_short_near_miss_replays_only_the_deterministic_candidate_decision(modul
               "collector": {"enabled": False}, "optim": {"lr": 1.9e-6, "schedule": "constant"},
               "data": {"eval_splits": ["holdout"]}, "model": {"drop_rate": .2},
               "aug": {"train_img_size": 224, "smoothing": 0.},
-              "train": {"steps": 750, "eval_every": 250, "eval_relative": True, "fixed_recovery_average_start": start,
+              "train": {"steps": gate.max_steps, "eval_every": 250, "eval_relative": True, "fixed_recovery_average_start": start,
                         "recovery_weight_average_every": 250, "deterministic_recovery_holdout": True,
-                        "recovery": {"min_steps": 750, "max_steps": 750, "max_loss": .69, "min_top1": .835,
+                        "recovery": {"min_steps": 750, "max_steps": gate.max_steps, "max_loss": .69, "min_top1": .835,
                                      "stop_infeasible": True}}}
+    if rolling:
+        config["train"]["recovery"]["first_check_top1_slack"] = gate.first_check_top1_slack
     progressive.record(run / "config.json", config)
     with (run / "metrics.jsonl").open("w") as stream:
         for at, row in rows.items():
@@ -569,9 +577,53 @@ def test_short_near_miss_replays_only_the_deterministic_candidate_decision(modul
     result = tail.verify_tail(tip, plan, "candidate")
     assert result["passed"] is (terminal == "passed") and result["window"] == list(rows.values())
     assert result.get("infeasible_at") == (step if terminal == "trend_stop" else None)
+    if result["passed"]:
+        assert tail.paired_tail_endpoint(plan, result) == step
     progressive.record(tip / "meta.json", {"step": step, "tracker": {RECOVERY_DECISION: {**decision, "offset": 0}}})
     with pytest.raises(ValueError, match="saved deterministic decision"):
         tail.verify_tail(tip, plan, "candidate")
+
+
+@pytest.mark.parametrize("endpoint", [750, 1000])
+def test_qualified_recovery_matches_the_control_to_the_saved_candidate_endpoint(modules, tmp_path, monkeypatch, endpoint):
+    progressive, rescue, tail = modules
+    work, state, original, stage, rejection = registered_reserve(tmp_path, progressive, 0, attempt=0)
+    start = stage.window[0]
+    plan = {"variant": tail.NEAR_MISS_TAIL_VARIANT, "work": "progressive_v3", "cycle": 396,
+            "parent": state["checkpoint"], "start": start, "end": start + 1000,
+            "first_check_top1_slack": .001, "net": stage.nominal_net, "total": original["total"],
+            "sources": {"candidate": rejection["candidate"]["checkpoint"], "control": str(tmp_path / "control_prefix")}}
+    saved = work / rescue.PRIMARY_DIRECTORY / "plan.json"
+    saved.parent.mkdir()
+    progressive.record(saved, plan)
+    monkeypatch.setattr(rescue, "freeze", lambda *a, **k: plan)
+    monkeypatch.setattr(rescue, "reference", lambda *a: None)
+    monkeypatch.setattr(rescue, "verify_prefix", lambda *a: None)
+    monkeypatch.setattr(tail, "physical_nonzeros", lambda *a: state["live_weights"] - stage.nominal_net)
+    results = {}
+
+    def run_arm(root, work_dir, leg, compute, role):
+        assert leg["end"] == (plan["end"] if role == "candidate" else start + endpoint)
+        tip = checkpoint(root / tail.tail_run(leg, role), start + endpoint, progressive.record)
+        progressive.record(tip.parents[1] / "config.json", {k: {} for k in ("seed", "data", "aug", "model", "optim")})
+        rows = [{"step": at, "loss": .63, "top1": .836} for at in range(start + 250, start + endpoint + 1, 250)]
+        if endpoint == 1000 and role == "candidate":
+            rows[0]["top1"] = .8344
+        results[role] = {"checkpoint": str(tip), "window": rows, "passed": True}
+        return results[role]
+
+    def verify(tip, leg, role):
+        assert leg["end"] == (plan["end"] if role == "candidate" else start + endpoint)
+        assert str(tip) == results[role]["checkpoint"]
+        return results[role]
+
+    monkeypatch.setattr(rescue, "arm", run_arm)
+    monkeypatch.setattr(rescue, "verify_tail", verify)
+    compute = SimpleNamespace(deadline=original["deadline"])
+    frozen, decision = rescue.run_rescue(tmp_path, work, state, original, stage, rejection, compute, attempt=0)
+    assert frozen == plan and decision["passed"]
+    assert [row["step"] for row in decision["paired"]] == list(range(start + endpoint - 500, start + endpoint + 1, 250))
+    assert rescue.replay(tmp_path, work, state, original, stage, rejection, attempt=0) == (frozen, decision)
 
 
 @pytest.mark.parametrize("index", [0, 1, 2])
