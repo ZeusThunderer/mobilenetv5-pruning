@@ -823,6 +823,14 @@ The failed recovery output left 14.527 GiB free on D: against 14.474
 GiB required to start the reserve. Retaining both rejected primary
 outputs would leave about 5.70 GiB after saving the reserve pair,
 below the 13.336 GiB needed for its short paired CE continuation.
+The verified retirement recorded separate witnesses for the failed
+recovery endpoint and original moving rejection before reclaiming
+8.83 GiB. D: free space rose from 14.527 to 23.354 GiB. Both runs'
+metrics, configs and decision receipts remained, as did the C404
+accepted checkpoint. The same reserve worker advanced through five
+cuts and returns. At the observed checkpoint sizes the reserve pair
+now leaves about 14.53 GiB free, enough for a registered CE extension
+if its measured quality gap qualifies.
 The next measurable I/O opportunity is the ~80-second cold build and
 restore on acceptance-to-calibration handoff. The moving endpoint is
 already immutable during matched control. A speculative second native
