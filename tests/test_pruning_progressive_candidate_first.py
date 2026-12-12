@@ -858,6 +858,11 @@ def test_joint_progressive_calibration_reuses_the_independently_screened_reserve
         **first, "live_stage2_cut_fraction": .18,
     }
     assert not (allocation / "calibration_allocation").exists()
+    compact = replace(stage, cuts=8)
+    assert progressive.calibration(tmp_path, tmp_path, capped, compact, None, "calibration_compact") == {
+        **first, "live_stage2_cut_fraction": .18,
+    }
+    assert not (tmp_path / "calibration_compact").exists()
     progressive.record(other.with_suffix(".json"), {**receipt, "sha256": "different"})
     with pytest.raises(ValueError, match="requires the complete registered reserve calibration"):
         progressive.calibration(tmp_path, tmp_path, retry_plan, retry, None, "calibration_reanchor")

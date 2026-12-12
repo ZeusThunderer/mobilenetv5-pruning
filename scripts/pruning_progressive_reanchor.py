@@ -172,12 +172,12 @@ def _minimum_seconds(root, work, plan):
 
 def can_reanchor(root, work, state, original, deadline) -> bool:
     """Check whether a terminal ordinary stop can enter or resume the single recovery."""
-    from pruning_progressive_rewarm import can_rewarm, rewarm_ready
+    from pruning_progressive_rewarm import can_rewarm, followup_attempt
 
     plan = _admit(root, work, state, original, deadline)
     if plan is None:
         return False
-    if rewarm_ready(work):
+    if followup_attempt(work, original) is not None:
         return can_rewarm(root, work, state, original, deadline - time.time())
     directory = work / ATTEMPT
     probe_path = directory / "probe.json"
@@ -552,12 +552,12 @@ def accepted_lower_rate_comparison(root, state, deadline):
 
 def run_reanchor(root, work, state, original, compute):
     """Resume or run the registered recovery once, returning only an independently verified pass."""
-    from pruning_progressive_rewarm import rewarm_ready, run_rewarm
+    from pruning_progressive_rewarm import followup_attempt, run_rewarm
 
     plan = _admit(root, work, state, original, compute.deadline)
     if plan is None:
         return None
-    if rewarm_ready(work):
+    if followup_attempt(work, original) is not None:
         return run_rewarm(root, work, state, original, compute)
     directory = work / ATTEMPT
     result_path, probe_path = directory / "result.json", directory / "probe.json"

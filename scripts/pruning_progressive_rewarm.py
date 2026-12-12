@@ -9,6 +9,7 @@ from pruning_bounded import observed_full_recovery
 from pruning_campaign import validate_training_inputs
 from pruning_pilot import complete_checkpoint, holdout
 from pruning_progressive import (
+    COMPACT_CUTS,
     Stage,
     control_source_holdout,
     read,
@@ -17,13 +18,20 @@ from pruning_progressive import (
     stage_budget_seconds,
 )
 from pruning_progressive_allocation import STAGE2_CAP
-from pruning_progressive_reanchor import _frozen, _paired_result, _retry_plan, _success
+from pruning_progressive_reanchor import (
+    _frozen,
+    _paired_result,
+    _reserve_calibration,
+    _retry_plan,
+    _success,
+)
 
 from sparsify.train.recovery import RECOVERY_INTERVAL
 
 DIRECTORY = "headroom_rewarm"
 ATTEMPT = "rewarm"
 PAIR = f"progressive_attempt_{ATTEMPT}.json"
+COMPACT = "compact"
 WITNESS = f"{DIRECTORY}/acceptance.json"
 
 
@@ -73,15 +81,26 @@ def _measure_refresh(root, state, plan):
     return {"plan_sha256": recipe_digest(plan), "checkpoint": str(tip), "passed": passed, "holdouts": window}
 
 
-def rewarm_ready(work):
+def followup_attempt(work, original):
     result = work / DIRECTORY / "result.json"
-    return result.is_file() and read(result)["passed"] is True
+    if not result.is_file():
+        return None
+    measured = read(result)
+    if measured["passed"] is True:
+        return ATTEMPT
+    holdouts = measured.get("holdouts", [])
+    if (measured["passed"] is False and original["stage"]["cuts"] == 15 and len(holdouts) == 3
+            and original["min_top1"] - .0025 <= holdouts[0]["top1"] < original["min_top1"]
+            and all(0 < row["loss"] <= original["max_loss"] for row in holdouts)):
+        return COMPACT
+    return None
 
 
 def _registered(root, work, state, original):
     trial = work / DIRECTORY
     result_path = trial / "result.json"
-    if not rewarm_ready(work):
+    attempt = followup_attempt(work, original)
+    if attempt is None:
         return None
     refresh = _refresh_plan(work, state, original)
     path = trial / "plan.json"
@@ -89,60 +108,75 @@ def _registered(root, work, state, original):
             or any(receipt.stat().st_ctime_ns / 1e9 >= original["deadline"] for receipt in (path, result_path))):
         raise ValueError("The rewarm receipt changed or missed the cutoff")
     measured = _measure_refresh(root, state, refresh)
-    if measured != read(result_path) or measured["passed"] is not True:
+    if measured != read(result_path) or (attempt == ATTEMPT) != measured["passed"]:
         raise ValueError("The recorded warm parent differs from its verified measurements")
-    stage = replace(Stage(**original["stage"]), start=refresh["end"])
+    stage = Stage(**original["stage"])
+    stage = replace(stage, start=refresh["end"]) if attempt == ATTEMPT else replace(stage, cuts=COMPACT_CUTS)
     plan = _retry_plan(original, {**refresh, "retry_stage": asdict(stage)}, measured)
-    plan.update(rewarm_sha256=recipe_digest(measured), live_stage2_cut_fraction=STAGE2_CAP)
-    if plan.get("decision_holdout_only") and control_source_holdout(plan, stage) == measured["holdouts"][-1]:
-        plan.update(control_source_holdout_sha256=recipe_digest(measured["holdouts"][-1]),
+    plan["live_stage2_cut_fraction"] = STAGE2_CAP
+    if attempt == ATTEMPT:
+        plan["rewarm_sha256"] = recipe_digest(measured)
+        initial = measured["holdouts"][-1]
+    else:
+        pack = _reserve_calibration(work, original, stage, label="calibration_0")
+        if pack is None:
+            return None
+        plan.update(source=state["checkpoint"], compact_sha256=recipe_digest(measured),
+                    reused_primary_calibration_sha256=pack, checkpoint_every=stage.end - stage.start)
+        initial = state["holdout"]
+    if initial is not None and plan.get("decision_holdout_only") and control_source_holdout(plan, stage) == initial:
+        plan.update(control_source_holdout_sha256=recipe_digest(initial),
                     early_control_holdout_every=2 * RECOVERY_INTERVAL)
     pair_plan = trial / "pair_plan.json"
     if pair_plan.is_file():
         if pair_plan.stat().st_ctime_ns / 1e9 >= original["deadline"]:
             raise ValueError("The rewarm pair was registered after the cutoff")
         _frozen(pair_plan, plan)
-    elif (work / PAIR).exists() or (work / WITNESS).exists():
+    elif (work / f"progressive_attempt_{attempt}.json").exists() or (work / WITNESS).exists():
         raise ValueError("The rewarm pair receipt has no frozen plan")
-    return refresh, measured, plan, stage
+    return refresh, measured, plan, stage, attempt
 
 
 def can_rewarm(root, work, state, original, remaining):
-    pair_path = work / PAIR
-    if remaining <= 0 or pair_path.is_file() and read(pair_path)["passed"] is not True:
+    attempt = followup_attempt(work, original)
+    if remaining <= 0 or attempt is None:
+        return False
+    pair_path = work / f"progressive_attempt_{attempt}.json"
+    if pair_path.is_file() and read(pair_path)["passed"] is not True:
         return False
     registered = _registered(root, work, state, original)
     return registered is not None and ((work / DIRECTORY / "pair_plan.json").is_file()
-                                       or remaining > stage_budget_seconds(registered[-1]))
+                                       or remaining > stage_budget_seconds(registered[3]))
 
 
 def run_rewarm(root, work, state, original, compute):
     registered = _registered(root, work, state, original)
     if registered is None:
         return None
-    refresh, measured, plan, stage = registered
-    pair_path = work / PAIR
+    refresh, measured, plan, stage, attempt = registered
+    pair_path = work / f"progressive_attempt_{attempt}.json"
     if pair_path.is_file():
         pair = read(pair_path)
         if pair["passed"] is not True:
             return None
-        pair = _paired_result(root, work, state, plan, stage, pair, attempt=ATTEMPT)
+        pair = _paired_result(root, work, state, plan, stage, pair, attempt=attempt)
     else:
         frozen = work / DIRECTORY / "pair_plan.json"
         if not frozen.is_file() and compute.remaining_seconds <= stage_budget_seconds(stage):
             return None
         _frozen(frozen, plan, create=True)
-        pair = run_attempt(root, work, plan, state, stage, compute, ATTEMPT)
+        pair = run_attempt(root, work, plan, state, stage, compute, attempt)
     return _success(work / WITNESS, refresh, measured, plan, pair, create=True) if pair["passed"] else None
 
 
 def replay_rewarm(root, work, state, original):
     registered = _registered(root, work, state, original)
     path = work / WITNESS
-    pair_path = work / PAIR
-    if registered is None or any(not item.is_file() or item.stat().st_ctime_ns / 1e9 >= original["deadline"]
-                                 for item in (path, pair_path)):
+    if registered is None:
         raise ValueError("The rewarm pair lacks timely acceptance evidence")
-    refresh, measured, plan, stage = registered
-    pair = _paired_result(root, work, state, plan, stage, read(pair_path), attempt=ATTEMPT)
+    refresh, measured, plan, stage, attempt = registered
+    pair_path = work / f"progressive_attempt_{attempt}.json"
+    if any(not item.is_file() or item.stat().st_ctime_ns / 1e9 >= original["deadline"] for item in (path, pair_path)):
+        raise ValueError("The rewarm pair lacks timely acceptance evidence")
+    pair = _paired_result(root, work, state, plan, stage, read(pair_path), attempt=attempt)
     return _success(path, refresh, measured, plan, pair)

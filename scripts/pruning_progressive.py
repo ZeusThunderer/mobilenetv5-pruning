@@ -40,6 +40,7 @@ from sparsify.train.recovery import (
 )
 
 CUT_INTERVAL, RETURN_OFFSET, PROTECTION_TICKS = 132, 69, 8
+COMPACT_CUTS = 8
 RETURN_RATIO = .30
 SIGNED_BUDGET = .05
 RISK_CAP = 3.200899072908214e-05
@@ -134,14 +135,20 @@ class Stage:
 
     @property
     def fixed(self):
+        if self.cuts == COMPACT_CUTS:
+            return self.start + 4 * RECOVERY_INTERVAL
         return self.start + 2000 * (self.cuts // 15)
 
     @property
     def average_from(self):
+        if self.cuts == COMPACT_CUTS:
+            return self.fixed
         return self.fixed + RECOVERY_INTERVAL
 
     @property
     def end(self):
+        if self.cuts == COMPACT_CUTS:
+            return self.fixed + 3 * RECOVERY_INTERVAL
         return self.fixed + 1250
 
     @property
@@ -191,6 +198,10 @@ def next_stage(previous, start, *, version, grow_dose=False, grow_wide=False, in
     prior = Stage(**previous["stage"])
     if version == 1:
         return replace(prior, start=start, cuts=30)
+    if prior.cuts == COMPACT_CUTS:
+        increase = grow_dose and previous["attempt"] == 0 and previous.get("quality_streak", 0) >= 1
+        target = growth_target(prior.target, previous.get("dose_ceiling"), interpolate=interpolate_dose) if increase else prior.target
+        return replace(prior, start=start, target=target)
     if previous["attempt"] == 1:
         return replace(prior, start=start, cuts=prior.cuts if previous.get("retained_wide_dose") else 15)
     streak = previous.get("quality_streak", 0)
@@ -596,7 +607,7 @@ def registered_plan(root, work, state, settings, compute):
                 source_holdout = control_source_holdout(base, stage)
                 if source_holdout is not None and source_holdout == state.get("holdout"):
                     base["control_source_holdout_sha256"] = recipe_digest(source_holdout)
-            if (version in (3, 4) and source == parent and stage.cuts == 15 and "control_source_holdout_sha256" in base
+            if (version in (3, 4) and source == parent and stage.cuts in (COMPACT_CUTS, 15) and "control_source_holdout_sha256" in base
                     and (existing is None or "early_control_holdout_every" in existing)):
                 base["early_control_holdout_every"] = 2 * RECOVERY_INTERVAL
             if existing is None:
@@ -710,11 +721,11 @@ def calibration(root, work, plan, stage, compute, label):
     remaining = timed_phase(work, compute, label, CALIBRATION_SECONDS)
     name = arm_name(root, plan, label.replace("calibration_", "candidate_", 1), moving=True)
     directory = work / label
-    reused = {"calibration_reanchor": ("reserve", "calibration_1"),
-              "calibration_allocation": ("primary", "calibration_0")}.get(label)
+    reused = {"calibration_reanchor": ("reserve", "calibration_1"), "calibration_allocation": ("primary", "calibration_0"),
+              "calibration_compact": ("primary", "calibration_0")}.get(label)
     if reused is not None and f"reused_{reused[0]}_calibration_sha256" in plan:
         role, source = reused
-        directory = (work.parent if role == "primary" else work) / source
+        directory = (work.parent if label == "calibration_allocation" else work) / source
         pack_path = directory / "calibration.pt"
         receipt_path = pack_path.with_suffix(".json")
         if (directory.resolve() != directory or pack_path.resolve() != pack_path or receipt_path.resolve() != receipt_path
@@ -1295,6 +1306,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
         proof["allocation_tail_sha256"] = actual_plan["allocation_tail_sha256"]
     if "rewarm_sha256" in actual_plan:
         proof["rewarm_sha256"] = actual_plan["rewarm_sha256"]
+    if "compact_sha256" in actual_plan:
+        proof["compact_sha256"] = actual_plan["compact_sha256"]
     if ce_extension is not None:
         proof["paired_ce_sha256"] = recipe_digest(ce_plan)
     reason = "progressive_fixed_mask_tail" if rescue is not None or ce_extension is not None else "progressive_paired_holdout"
@@ -1334,6 +1347,8 @@ def verify_incumbent_rejection(root, work, plan, state, stage, result):
 
 
 def reanchor_acceptance_reason(plan):
+    if "compact_sha256" in plan:
+        return "progressive_compact_pair"
     if "rewarm_sha256" in plan:
         return "progressive_rewarm_pair"
     if "allocation_tail_sha256" in plan:
@@ -1354,6 +1369,7 @@ def verify_reanchored_pending(work, stage_work, state, pending, original, proof,
             or proof.get("live_stage2_cut_fraction") != plan.get("live_stage2_cut_fraction")
             or proof.get("allocation_tail_sha256") != plan.get("allocation_tail_sha256")
             or proof.get("rewarm_sha256") != plan.get("rewarm_sha256")
+            or proof.get("compact_sha256") != plan.get("compact_sha256")
             or any(key in proof for key in ("rescue_sha256", "paired_ce_sha256", "retained_wide_dose", "wide_dose_growth"))
             or proof["reanchor_sha256"] != result["reanchor_sha256"] or proof["decision_sha256"] != recipe_digest(result)
             or proof["registration_sha256"] != original["registration_sha256"] or asdict(stage) != proof["stage"]

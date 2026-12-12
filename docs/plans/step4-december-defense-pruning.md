@@ -1006,6 +1006,28 @@ The two rejected C395 `long_window` and `signed_floor` endpoints at step
 moves released 9.93 GiB. D: had 23.35 GiB free before the refresh checkpoint
 was written, enough for the subsequent signed candidate and its reference.
 
+The refresh returned 83.44%, 83.47%, and 83.53% top-1 at the three strict
+measurements, with CE 0.629548, 0.627053, and 0.626261. It missed the
+83.70% requirement. C404 remains accepted.
+
+A CPU screen moved the surviving C405 weights 25% toward C404 and checked
+the same 115,369,815 physical nonzeros. On two disjoint 96-image training
+panels, both predictions had 171 correct labels out of 192. CE changed from
+0.415540 to 0.413174, with paired 95% interval [-0.009187, 0.004540] for the
+change. The screen does not supply evidence of an accuracy improvement.
+
+The shorter comparison starts from accepted C404 after the completed
+fixed-mask refresh confirms a narrow first strict accuracy miss with losses
+within the established gate. It keeps the 12,672-weight signed dose, the
+18% live stage 2 limit, the 132-update cut interval and the 69-update return
+offset. It reuses the already verified opening selection from C404. Eight
+cuts and their returns finish at +993. The mask is fixed from +1,000, and
+the three averaged decision holdouts occur at +1,250, +1,500 and +1,750.
+A qualifying candidate opens a no-cut control on the same 1,750-update
+schedule. The nominal physical removal is 70,960. Acceptance requires all
+existing absolute and paired gates. An accepted short cycle preserves the
+eight-cut schedule for its successor.
+
 A Windows D: probe confirmed that a cross-run hard link changes the source
 mask's `ctime` on creation and removal. This would invalidate an earlier
 physical-dose receipt and the same-parent branch cache. A synchronized copy

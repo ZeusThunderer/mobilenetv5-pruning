@@ -95,3 +95,43 @@ def test_refresh_receipt_requires_verified_qualifying_measurements(refresh):
     case.progressive.record(case.trial / "result.json", altered)
     with pytest.raises(ValueError, match="verified measurements"):
         case.reanchor.can_reanchor(*case.inputs, case.deadline)
+
+
+def test_compact_pair_keeps_accepted_parent_and_reuses_the_verified_opening(refresh, monkeypatch):
+    case = refresh
+    rewarm, progressive = case.rewarm, case.progressive
+    _, work, state, original = case.inputs
+    state["holdout"] = {"step": state["step"], "top1": .8358, "loss": .6289}
+    plan = rewarm._refresh_plan(work, state, original)
+    progressive.record(case.trial / "plan.json", plan)
+    observed = {**case.observed, "plan_sha256": progressive.recipe_digest(plan), "passed": False,
+                "holdouts": [{**row, "top1": .8344} for row in case.observed["holdouts"]]}
+    progressive.record(case.trial / "result.json", observed)
+    monkeypatch.setattr(rewarm, "_measure_refresh", lambda *a: observed)
+    monkeypatch.setattr(rewarm, "control_source_holdout", lambda *a: state["holdout"])
+    assert not case.reanchor.can_reanchor(*case.inputs, case.deadline)
+
+    def verified_opening(receipt_work, registered, stage, *, label):
+        assert receipt_work == work and registered == original and label == "calibration_0"
+        assert stage.cuts == 8 and stage.target == 12672
+        return "unchanged-signed-opening"
+
+    def run_pair(root, workspace, plan, parent, stage, compute, attempt):
+        assert plan["source"] == plan["parent"] == state["checkpoint"]
+        assert attempt == "compact" and plan["live_stage2_cut_fraction"] == .18 and parent == state
+        assert plan["checkpoint_every"] == 1750 and stage.start == state["step"] and stage.nominal_net == 70960
+        assert plan["reused_primary_calibration_sha256"] == "unchanged-signed-opening"
+        assert plan["control_source_holdout_sha256"] == progressive.recipe_digest(state["holdout"])
+        assert plan["compact_sha256"] == progressive.recipe_digest(observed)
+        pair = {"passed": True, "net": 70960}
+        progressive.record(work / "progressive_attempt_compact.json", pair)
+        return pair
+
+    monkeypatch.setattr(rewarm, "_reserve_calibration", verified_opening)
+    monkeypatch.setattr(rewarm, "run_attempt", run_pair)
+    monkeypatch.setattr(rewarm, "_paired_result", lambda root, work, state, plan, stage, pair, *, attempt: pair)
+    assert case.reanchor.can_reanchor(*case.inputs, case.deadline)
+    result = case.reanchor.run_reanchor(*case.inputs, case.compute)
+    assert result[2]["net"] == 70960
+    assert progressive.reanchor_acceptance_reason(result[0]) == "progressive_compact_pair"
+    assert case.reanchor.replay_reanchor(*case.inputs) == result
