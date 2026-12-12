@@ -176,17 +176,16 @@ def recovery_plan(root, original, stage, result, source, step, net, attempt, reg
             "start": step, "end": step + STEPS, "sources": {"candidate": str(source), "control": str(control)}}
     if attempt == 0:
         plan.update(attempt=0, lr=stage.floor_lr, primary_sha256=recipe_digest(result))
-        if registered is None or registered.get("skip_start_eval") is True:
-            plan["skip_start_eval"] = True
     else:
         plan["reserve_sha256"] = recipe_digest(result)
+    if supports_primary(original) and (registered is None or registered.get("skip_start_eval") is True):
+        plan["skip_start_eval"] = True
     if supports_primary(original) and (registered is None or registered.get("stop_infeasible") is True):
         plan["stop_infeasible"] = True
     return plan
 
 
-def retire_failed_rescue_candidate(root, work, state, original, stage, result, *, attempt=1):
-    """Retire only a measured, terminal near-miss output after recording its verification."""
+def failed_recovery_registration(root, work, state, original, stage, result, attempt, *, paired):
     tail = work / (PRIMARY_DIRECTORY if attempt == 0 else DIRECTORY)
     accepted = root / "accepted.json"
     frozen, receipt = tail / "plan.json", tail / "result.json"
@@ -195,12 +194,13 @@ def retire_failed_rescue_candidate(root, work, state, original, stage, result, *
             or work != root / f"cycle_{state['cycle'] + 1:03d}" / original["work"] or tail.resolve() != tail
             or not accepted.is_file() or read(accepted) != state or not frozen.is_file() or not receipt.is_file()
             or any((work.parent / name).exists() for name in ("accepted.json", COMMIT))):
-        return False
+        return None
     outcome = read(receipt)
     failed = outcome.get("candidate")
-    if (set(outcome) != {"candidate", "passed"} or outcome["passed"] is not False
-            or not isinstance(failed, dict) or failed.get("passed") is not False or not failed.get("checkpoint")):
-        return False
+    keys = {"candidate", "passed", "control", "paired", "live_weights", "net", "plan_sha256"} if paired else {"candidate", "passed"}
+    if (set(outcome) != keys or outcome["passed"] is not False or not isinstance(failed, dict)
+            or failed.get("passed") is not paired or not failed.get("checkpoint")):
+        return None
     plan = read(frozen)
     moving = result["candidate"]
     step = moving.get("infeasible_at", stage.end)
@@ -218,6 +218,16 @@ def retire_failed_rescue_candidate(root, work, state, original, stage, result, *
             or step == stage.end and (result.get("mask_net"), result.get("net")) != (net, net)
             or plan != recovery_plan(root, original, stage, result, source, step, net, attempt, plan)):
         raise ValueError("The rejected near-miss candidate differs from its frozen recovery")
+    return tail, plan, outcome
+
+
+def retire_failed_rescue_candidate(root, work, state, original, stage, result, *, attempt=1):
+    """Retire only a measured, terminal near-miss output after recording its verification."""
+    registration = failed_recovery_registration(root, work, state, original, stage, result, attempt, paired=False)
+    if registration is None:
+        return False
+    tail, plan, outcome = registration
+    failed = outcome["candidate"]
     end = failed.get("infeasible_at", plan["end"])
     run = root / tail_run(plan, "candidate")
     tip = run / "ckpt" / f"step_{end:08d}"
@@ -243,6 +253,62 @@ def retire_failed_rescue_candidate(root, work, state, original, stage, result, *
     shutil.rmtree(tip)
     print(f"Rotated the verified rejected near-miss candidate checkpoint at {tip}", flush=True)
     return True
+
+
+def retire_failed_rescue_pair(root, work, state, original, stage, result):
+    """Retire a reserve near-miss pair's terminal outputs and its private reference prefix."""
+    registration = failed_recovery_registration(root, work, state, original, stage, result, 1, paired=True)
+    if registration is None:
+        return False
+    tail, plan, outcome = registration
+    if outcome["plan_sha256"] != recipe_digest(plan):
+        raise ValueError("The rejected near-miss pair differs from its frozen recovery")
+    roles = ("candidate", "control")
+    tips = {role: root / tail_run(plan, role) / "ckpt" / f"step_{plan['end']:08d}" for role in roles}
+    protected = {Path(path).parent.resolve() for path in (original["source"], state["checkpoint"], plan["sources"]["candidate"])}
+    protected.update((root / arm_name(root, original, f"candidate_{attempt}", moving=True) / "ckpt").resolve()
+                     for attempt in (0, 1))
+    primary = work / PRIMARY_DIRECTORY / "plan.json"
+    if primary.is_file():
+        protected.update(Path(path).parent.resolve() for path in read(primary)["sources"].values())
+    opening = read(work / "progressive_attempt_0.json")["candidate"]
+    if opening.get("checkpoint"):
+        primary_stage = Stage(**original["stage"])
+        primary_step = opening.get("infeasible_at", primary_stage.end)
+        protected.add(reference_checkpoint(root, original, primary_stage, primary_step).parent.resolve())
+    prefix = Path(plan["sources"]["control"])
+    if (prefix.resolve() != prefix or any(not isinstance(outcome[role], dict) or outcome[role].get("checkpoint") != str(tip)
+                                          or tip.resolve() != tip or tip.parent in protected or tip.parent == prefix.parent
+                                          for role, tip in tips.items())):
+        raise ValueError("Refusing to retire a checkpoint outside the rejected near-miss pair")
+    if plan["start"] < stage.end and prefix.parent not in protected:
+        tips["prefix"] = prefix
+    witness = tail / "rejected_pair_rotation.json"
+    proof = {"checkpoints": {role: str(tip) for role, tip in tips.items()},
+             "plan_sha256": recipe_digest(plan), "result_sha256": recipe_digest(outcome)}
+    if witness.exists():
+        if witness.resolve() != witness or read(witness) != proof:
+            raise ValueError("The rejected near-miss pair differs from its rotation witness")
+    else:
+        if not all(tip.is_dir() for tip in (*tips.values(), prefix)):
+            return False
+        verify_prefix(root, state, original, stage, plan)
+        candidate, control = [verify_tail(tips[role], plan, role) for role in roles]
+        if pair_result(plan, state, candidate, control) != outcome:
+            raise ValueError("The rejected near-miss pair differs from the verified fixed-mask pair")
+        record(witness, proof)
+    with witness.open("rb") as handle:
+        os.fsync(handle.fileno())
+    for role, tip in tips.items():
+        if tip.is_dir():
+            shutil.rmtree(tip)
+            print(f"Rotated the verified rejected near-miss {role} checkpoint at {tip}", flush=True)
+    return True
+
+
+def retire_failed_recovery(root, work, state, original, stage, result, attempt):
+    if not retire_failed_rescue_candidate(root, work, state, original, stage, result, attempt=attempt) and attempt == 1:
+        retire_failed_rescue_pair(root, work, state, original, stage, result)
 
 
 def verify_prefix(root, state, original, stage, plan):
@@ -295,7 +361,7 @@ def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1
         data = read(work / "result.json")
         if data["passed"]:
             return replay(root, work.parent, state, original, stage, result, attempt=attempt)
-        retire_failed_rescue_candidate(root, work.parent, state, original, stage, result, attempt=attempt)
+        retire_failed_recovery(root, work.parent, state, original, stage, result, attempt)
         return None
     if not (work / "plan.json").is_file():
         selected = candidate_source(work.parent, state, original, stage, result, attempt)
@@ -321,7 +387,7 @@ def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1
         data = {"passed": False, "reason": str(error)}
     record(work / "result.json", data)
     if not data["passed"]:
-        retire_failed_rescue_candidate(root, work.parent, state, original, stage, result, attempt=attempt)
+        retire_failed_recovery(root, work.parent, state, original, stage, result, attempt)
     return (plan, data) if data["passed"] else None
 
 

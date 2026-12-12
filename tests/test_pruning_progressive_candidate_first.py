@@ -1057,6 +1057,21 @@ def test_failed_primary_recovery_releases_only_verified_rejections(progressive, 
     }
 
 
+def test_new_reserve_recovery_reuses_an_exact_source_holdout_without_changing_frozen_plan(progressive, tmp_path):
+    rescue = importlib.import_module("pruning_progressive_rescue")
+    stage = progressive.Stage(start=1_097_250, cuts=15, target=6336)
+    source = tmp_path / "reserve" / "ckpt" / f"step_{stage.window[0]:08d}"
+    plan = {"work": "progressive_v3", "candidate_first": True, "cycle": 405, "parent": "accepted",
+            "deadline": time.time() + 6000, "total": 295889472, "max_loss": .69, "min_top1": .835}
+    result = {"candidate": {"checkpoint": str(source), "passed": False}}
+    args = (tmp_path, plan, stage, result, source, stage.window[0], stage.nominal_net, 1)
+    fresh = rescue.recovery_plan(*args, None)
+    assert fresh["skip_start_eval"] is True
+    assert rescue.recovery_plan(*args, fresh) == fresh
+    legacy = {key: value for key, value in fresh.items() if key != "skip_start_eval"}
+    assert rescue.recovery_plan(*args, legacy) == legacy
+
+
 def test_headroom_registration_keeps_the_accepted_parent_and_legacy_checkpoints(progressive, tmp_path, monkeypatch):
     headroom = importlib.import_module("pruning_progressive_headroom")
     source = str(tmp_path / "headroom/ckpt/step_01066500")

@@ -839,6 +839,32 @@ to 83.34% and CE 0.634076. The complete 4.96 GiB reserve checkpoint
 took 60.1 seconds to write, and the same worker logged +2,050 and
 +2,100 after the save. D: had 18.39 GiB free with that checkpoint
 present. The strict comparison starts at +2,750.
+The reserve's first strict holdout was 83.49% top-1 with CE 0.629883,
+one image short of the floor. It saved the +2,750 checkpoint in 39.8
+seconds. The service reloaded after the worker exited and replayed the
+measured rejection from the accepted C404 cursor. The controller
+verified all 66,525 removals and started the registered 750-update
+fixed-mask recovery from +2,750 at LR 7.5e-6. This frozen recovery
+retains its starting evaluation.
+That recovery stopped after its first new strict check at 83.34%
+top-1 and CE 0.629143. The controller saved the rejected 3.86 GiB
+output and recorded a verification witness before retiring the output.
+D: returned to 18.39 GiB free, which admitted the 18.336 GiB reanchor
+preflight. The fixed-mask probe started at 05:34:23 Moscow from C404,
+loaded the verified native input, and is registered for 1,250 updates
+at LR 1.9e-6. The follow-up cut requires three checks at or above
+83.70% top-1 and final CE at or below 0.631. The probe's initial
+compiled holdout was 83.59% top-1 and CE 0.629372. The same worker
+logged its first 100 optimizer updates by 05:37:10.
+
+New v3/v4 reserve recoveries can reuse the verified deterministic
+holdout at their starting checkpoint, as primary recoveries already do.
+Frozen earlier launches retain their initial evaluation behavior. A
+terminal reserve recovery that fails its paired decision can release
+only its verified tail outputs and any private shortened reference
+prefix after recording the full replay digest. Standard and shared
+references, original moving checkpoints, accepted checkpoints, and
+the measured receipts remain available.
 The next measurable I/O opportunity is the ~80-second cold build and
 restore on acceptance-to-calibration handoff. The moving endpoint is
 already immutable during matched control. A speculative second native

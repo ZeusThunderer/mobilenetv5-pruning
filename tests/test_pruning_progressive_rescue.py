@@ -28,19 +28,21 @@ def checkpoint(run, step, record, *, tracker=None):
     return path
 
 
-def registered_reserve(root, progressive, index, *, top1=.8348, attempt=1, spaced_control=False):
-    namespace = "progressive_v3" if attempt == 0 else "progressive_v2"
+def registered_reserve(root, progressive, index, *, top1=.8348, attempt=1, spaced_control=False, separate_reserve=False):
+    namespace = "progressive_v3" if attempt == 0 or separate_reserve else "progressive_v2"
     work = root / "cycle_396" / namespace
     work.mkdir(parents=True)
     primary = progressive.Stage(start=1066500, cuts=15, target=25344)
-    stage = primary if attempt == 0 else progressive.retry_stage(primary, False, candidate_first=True)
-    step = stage.window[index]
     source = checkpoint(root / "accepted", primary.start, progressive.record)
     state = {"cycle": 395, "step": primary.start, "checkpoint": str(source), "live_weights": 116650425}
     original = {"cycle": 396, "work": namespace, "source": str(source), "parent": str(source),
                 "max_loss": .69, "min_top1": .835, "total": 295889472, "stage": asdict(primary),
                 "deadline": time.time() + 10000, "registration_sha256": "test", "candidate_first": True,
                 "checkpoint_every": 1250, "stop_infeasible": True, "decision_holdout_only": True}
+    if separate_reserve:
+        original.update(incumbent_target=primary.target // 2, incumbent_lr=2 * primary.lr)
+    stage = primary if attempt == 0 else progressive.reserve_stage(primary, original, False)
+    step = stage.window[index]
     if spaced_control:
         row = {"step": primary.start, "kind": "holdout", "top1": .836, "loss": .63,
                "t": time.time(), "evaluator": "deterministic_eager"}
@@ -237,6 +239,126 @@ def test_failed_primary_rescue_retires_only_its_verified_candidate_tip(modules, 
     assert progressive.read(witness) == {"checkpoint": str(tip), "plan_sha256": progressive.recipe_digest(plan),
                                          "result_sha256": progressive.recipe_digest(outcome)}
     assert rescue.retire_failed_rescue_candidate(tmp_path, work, state, original, stage, result, attempt=0)
+
+
+@pytest.mark.parametrize("mode", ["interrupted", "wrong_pair", "shared_prefix", "full_reference", "passed"])
+def test_terminal_reserve_pair_retires_only_its_private_verified_checkpoints(modules, tmp_path, monkeypatch, mode):
+    progressive, rescue, tail = modules
+    index = 2 if mode == "full_reference" else 0
+    work, state, original, stage, result = registered_reserve(tmp_path, progressive, index,
+                                                             separate_reserve=mode != "shared_prefix")
+    progressive.record(tmp_path / "accepted.json", state)
+    primary = progressive.Stage(**original["stage"])
+    primary_run = tmp_path / progressive.arm_name(tmp_path, original, "candidate_0", moving=True)
+    primary_tip = checkpoint(primary_run, primary.window[0], progressive.record)
+    progressive.record(work / "progressive_attempt_0.json",
+                       {"candidate": {"checkpoint": str(primary_tip), "infeasible_at": primary.window[0]}})
+    monkeypatch.setattr(rescue, "verify_dose", lambda *a, **k: (stage.nominal_net, stage.nominal_net))
+    recovery = work / rescue.DIRECTORY
+    plan = rescue.freeze(tmp_path, recovery, state, original, stage, result)
+    start = plan["start"]
+    sources = {role: Path(path) for role, path in plan["sources"].items()}
+    prefix_run = sources["control"].parents[1]
+    assert checkpoint(prefix_run, start, progressive.record) == sources["control"]
+
+    def write_rows(run, rows):
+        metrics = run / "metrics.jsonl"
+        events = [event for row in rows for event in ({"step": row["step"], "kind": "recovery_weight_average"}, row)]
+        metrics.write_text("".join(json.dumps(event) + "\n" for event in events))
+        return metrics
+
+    def row(step, top1):
+        return {"step": step, "kind": "holdout", "top1": top1, "loss": .63, "evaluator": "deterministic_eager"}
+
+    moving_config = progressive.read(sources["candidate"].parents[1] / "config.json")
+    moving_config.update({"seed": 1, "model": {"drop_rate": .2}, "aug": {"train_img_size": 224, "smoothing": 0.}})
+    progressive.record(sources["candidate"].parents[1] / "config.json", moving_config)
+    prefix_config = {key: moving_config[key] for key in ("seed", "model", "aug")}
+    for key, value in progressive.arm_inputs(original, stage, prefix_run.name, moving=False).items():
+        section, field = key.split(".")
+        prefix_config.setdefault(section, {})[field] = value
+    prefix_config.update(collector={"enabled": False})
+    prefix_config["train"].update(deterministic_recovery_holdout=True, staged_endpoint=start if start < stage.end else None)
+    progressive.record(prefix_run / "config.json", prefix_config)
+    logs = [write_rows(prefix_run, [row(step, .836) for step in stage.window if step <= start])]
+    tips = {}
+    for role, top1 in (("candidate", .836), ("control", .836 if mode == "passed" else .845)):
+        run = tmp_path / tail.tail_run(plan, role)
+        gate = tail.near_miss_candidate_gate(plan, role)
+        rows = [row(step, top1) for step in range(start + 250, plan["end"] + 1, 250)]
+        tracker = {RECOVERY_DECISION: gate.decision({item["step"]: item for item in rows}, start, plan["end"], 250),
+                   COMPLETE_STEP: plan["end"]} if gate else None
+        tips[role] = checkpoint(run, plan["end"], progressive.record, tracker=tracker)
+        config = {"seed": moving_config["seed"], "model": moving_config["model"], "aug": moving_config["aug"],
+                  "init": {"ckpt": str(sources[role])}, "prune": {"enabled": False}, "defrost": {"enabled": False},
+                  "collector": {"enabled": False}, "optim": {"lr": plan["lr"], "schedule": "constant"},
+                  "data": {"eval_splits": ["holdout"]},
+                  "train": {"steps": 750, "eval_every": 250, "eval_relative": True, "fixed_recovery_average_start": start,
+                            "recovery_weight_average_every": 250, "deterministic_recovery_holdout": True}}
+        if plan.get("skip_start_eval"):
+            config["train"]["eval_at_start"] = False
+        if gate:
+            config["train"]["recovery"] = {key: getattr(gate, key) for key in
+                                           ("min_steps", "max_steps", "max_loss", "min_top1", "stop_infeasible")}
+        progressive.record(run / "config.json", config)
+        logs.append(write_rows(run, rows))
+    monkeypatch.setattr(rescue, "verify_control_anchor", lambda root, accepted, tip: start if tip == sources["control"] else None)
+    monkeypatch.setattr(tail, "same_checkpoint_masks", lambda parent, saved: (parent, saved) in
+                        {(sources[role], tips[role]) for role in tips})
+    monkeypatch.setattr(tail, "physical_nonzeros", lambda *a: state["live_weights"] - stage.nominal_net)
+    legs = {role: tail.verify_tail(tip, plan, role) for role, tip in tips.items()}
+    outcome = tail.pair_result(plan, state, legs["candidate"], legs["control"])
+    assert outcome["passed"] is (mode == "passed")
+    read_logs = [path.read_bytes() for path in logs]
+    witness = recovery / "rejected_pair_rotation.json"
+    compute = SimpleNamespace(deadline=original["deadline"])
+
+    def attempt():
+        return rescue.run_rescue(tmp_path, work, state, original, stage, result, compute)
+
+    if mode == "wrong_pair":
+        outcome["paired"][0]["top1_gap"] = 0.
+        progressive.record(recovery / "result.json", outcome)
+        with pytest.raises(ValueError, match="verified fixed-mask pair"):
+            attempt()
+        assert not witness.exists() and all(tip.is_dir() for tip in (*tips.values(), *sources.values()))
+        return
+
+    monkeypatch.setattr(rescue, "arm", lambda *args: legs[args[-1]])
+    if mode == "interrupted":
+        remove = rescue.shutil.rmtree
+
+        def partial_unlink(path):
+            assert witness.is_file()
+            if path == tips["control"]:
+                raise OSError("interrupted after the first checkpoint")
+            remove(path)
+
+        with monkeypatch.context() as changes:
+            changes.setattr(rescue.shutil, "rmtree", partial_unlink)
+            with pytest.raises(OSError, match="after the first checkpoint"):
+                attempt()
+        assert not tips["candidate"].exists() and tips["control"].is_dir() and sources["control"].is_dir()
+        proof = progressive.read(witness)
+        progressive.record(witness, {**proof, "result_sha256": "wrong"})
+        with pytest.raises(ValueError, match="rotation witness"):
+            attempt()
+        assert tips["control"].is_dir() and sources["control"].is_dir()
+        progressive.record(witness, proof)
+        monkeypatch.setattr(rescue, "verify_prefix", lambda *a: pytest.fail("repeated first-unlink verification"))
+        monkeypatch.setattr(rescue, "verify_tail", lambda *a: pytest.fail("repeated first-unlink verification"))
+
+    accepted = attempt()
+    assert bool(accepted) is (mode == "passed")
+    assert sources["candidate"].is_dir() and primary_tip.is_dir() and Path(state["checkpoint"]).is_dir()
+    assert [path.read_bytes() for path in logs] == read_logs
+    assert progressive.read(recovery / "plan.json") == plan and progressive.read(recovery / "result.json") == outcome
+    if mode == "passed":
+        assert not witness.exists() and all(tip.is_dir() for tip in (*tips.values(), sources["control"]))
+        return
+    assert not any(tip.exists() for tip in tips.values())
+    assert sources["control"].is_dir() is (mode in ("shared_prefix", "full_reference"))
+    assert rescue.retire_failed_rescue_pair(tmp_path, work, state, original, stage, result)
 
 
 def test_a_large_miss_cannot_reopen_the_controller(modules, tmp_path):
