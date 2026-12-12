@@ -1027,6 +1027,12 @@ A qualifying candidate opens a no-cut control on the same 1,750-update
 schedule. The nominal physical removal is 70,960. Acceptance requires all
 existing absolute and paired gates. An accepted short cycle preserves the
 eight-cut schedule for its successor.
+The campaign resumed at 08:02 Moscow on December 12. The opening selection
+removed 12,672 positive signed positions at spend 0.004890. The next two
+live selections each filled the same count with zero negative removals and
+used 2,262 and 2,280 stage 2 positions under the 2,280-position limit.
+The trainer recorded both 3,802-weight returns and continued training at
+3.75e-6. The recorded signed removals remain provisional until acceptance.
 
 A Windows D: probe confirmed that a cross-run hard link changes the source
 mask's `ctime` on creation and removal. This would invalidate an earlier
