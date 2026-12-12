@@ -1228,6 +1228,16 @@ For the four-cut schedule the old copy window extended across the terminal
 checkpoint write at +1,250. The copy still requires host memory and Windows
 drive headroom, and acceptance waits for the same verified physical counts.
 
+C405 was committed at 10:49:33 Moscow on December 12. All three matched
+points passed. The candidate-minus-control top-1 gaps were −0.05, −0.22
+and +0.10 percentage points, with CE gaps +0.001369, +0.000798 and
+−0.000066. The final candidate achieved 83.66% top-1 and 0.62507 CE at
+2.563325x, with 70,964 net removals and 115,431,901 surviving weights.
+The full recovery cost produced 11,040 accepted removals per calendar
+hour for C405. C406 registered the four cuts of 25,344 at constant 1.9e-6
+from the accepted recovery endpoint and opened calibration. Rotation
+after publication returned about 66 GiB of checkpoint space on D:.
+
 The rejected C395 42,240-dose checkpoints at 1,062,000 and 1,062,250
 moved to Q: after SHA-256 verification. The copy preserves their
 shared collector and latest-checkpoint pointer. It released 8.83 GiB
