@@ -196,8 +196,9 @@ def reserve_stage(stage, plan, control_passed):
     if "incumbent_lr" in plan and (cuts is not None or target is None or type(lr) not in (int, float) or lr != 2 * stage.lr):
         raise ValueError("The lower-rate trial needs the accepted reserve learning rate")
     if cuts is not None:
-        if type(cuts) is not int or cuts != 15 or stage.cuts != 2 * cuts or target is not None or not plan.get("candidate_first"):
-            raise ValueError("The registered incumbent must match the preceding 15-cut stage")
+        short = SHORT_CUTS if plan.get("compact_width_growth") is True else 15
+        if type(cuts) is not int or cuts != short or stage.cuts != 2 * short or target is not None or not plan.get("candidate_first"):
+            raise ValueError("The registered incumbent must match the preceding cut schedule")
         return replace(stage, cuts=cuts)
     if target is None:
         return retry_stage(stage, control_passed, candidate_first=plan.get("candidate_first", False))
@@ -226,11 +227,16 @@ def effective_dose_ceiling(previous):
     return ceiling
 
 
-def next_stage(previous, start, *, version, grow_dose=False, grow_wide=False, interpolate_dose=False):
+def next_stage(previous, start, *, version, grow_dose=False, grow_wide=False, grow_compact=False, interpolate_dose=False):
     prior = Stage(**previous["stage"])
     if version == 1:
         return replace(prior, start=start, cuts=30)
     if prior.cuts in COMPACT_WIDTHS:
+        cut_limit = previous.get("cut_ceiling")
+        if (grow_compact and version in (3, 4) and prior.cuts == SHORT_CUTS and prior.lr == prior.floor_lr
+                and previous["attempt"] == 0 and previous.get("quality_streak", 0) >= 2
+                and (cut_limit is None or COMPACT_CUTS < cut_limit)):
+            return replace(prior, start=start, cuts=COMPACT_CUTS)
         increase = grow_dose and previous["attempt"] == 0 and previous.get("quality_streak", 0) >= 1
         ceiling = effective_dose_ceiling(previous)
         target = growth_target(prior.target, ceiling, interpolate=interpolate_dose) if increase else prior.target
@@ -305,8 +311,14 @@ def quality_streak(plan, state, result, attempt):
     """Require headroom in two accepted windows before doubling the number of cuts."""
     candidate, paired = result["candidate"]["window"], result["paired"]
     if (attempt != 0 or len(candidate) != 3 or len(paired) != 3
-            or min(row["top1"] for row in candidate) < plan["min_top1"] + .001
             or max(row["ce_gap"] for row in paired) > .0025):
+        return 0
+    floor = plan["min_top1"]
+    top1 = sorted(row["top1"] for row in candidate)
+    if plan.get("continuous_compact_recovery") and plan["stage"]["cuts"] == SHORT_CUTS:
+        if top1[0] < floor or top1[1] < floor + .0005 or min(row["top1_gap"] for row in paired) < -.0015:
+            return 0
+    elif top1[0] < floor + .001:
         return 0
     previous = {} if "headroom_sha256" in plan else state.get("deadline_policy", {}).get("progressive", {})
     if plan.get("wide_dose_growth") is True and (previous.get("wide_dose_growth") is not True or any(
@@ -592,6 +604,7 @@ def registered_plan(root, work, state, settings, compute):
     previous = None
     stage2_fraction = None
     width_deferred = False
+    compact_width_growth = False
     interpolated_dose = False
     wide_dose_growth = version != 1 and candidate_first and (existing is None or existing.get("wide_dose_growth") is True)
     if state["cycle"] == request["initial_cycle"]:
@@ -615,9 +628,10 @@ def registered_plan(root, work, state, settings, compute):
         if stage2_fraction is not None and (version < 3 or not candidate_first or stage2_fraction != .18):
             raise ValueError("Unregistered progressive stage 2 allocation")
         grow_dose = candidate_first and (existing is None or "incumbent_target" in existing)
+        grow_compact = candidate_first and (existing is None or existing.get("compact_width_growth") is True)
         interpolate = existing is None or existing.get("interpolated_dose") is True
         source, stage = parent, next_stage(previous, start, version=version, grow_dose=grow_dose, grow_wide=wide_dose_growth,
-                                           interpolate_dose=interpolate)
+                                           grow_compact=grow_compact, interpolate_dose=interpolate)
         followup = None
         if version != 1 and candidate_first and (existing is None or "previous_comparison_sha256" in existing):
             followup = accepted_dose_followup(root, state, compute.deadline)
@@ -644,8 +658,9 @@ def registered_plan(root, work, state, settings, compute):
             incumbent_target = previous["stage"]["target"]
             interpolated_dose = stage.target < growth_target(incumbent_target, None)
         if version != 1 and candidate_first and stage.cuts > previous["stage"]["cuts"]:
+            compact_width_growth = stage.cuts == COMPACT_CUTS
             if existing is None:
-                width_deferred = (compute.remaining_seconds <= stage_budget_seconds(stage)
+                width_deferred = (compute.remaining_seconds <= stage_budget_seconds(stage) + (2 * RECOVERY_INTERVAL if compact_width_growth else 0)
                                   or shutil.disk_usage(root).free < WIDENED_MIN_FREE)
             else:
                 width_deferred = existing.get("width_deferred") is True
@@ -673,6 +688,8 @@ def registered_plan(root, work, state, settings, compute):
         base["live_stage2_cut_fraction"] = stage2_fraction
     if wide_dose_growth and stage.cuts == 30:
         base["wide_dose_growth"] = True
+    if compact_width_growth:
+        base["compact_width_growth"] = True
     if interpolated_dose:
         base["interpolated_dose"] = True
     if headroom is not None:
@@ -682,7 +699,8 @@ def registered_plan(root, work, state, settings, compute):
     if incumbent_target is not None:
         base["incumbent_target"] = incumbent_target
     compact_reserve = version in (3, 4) and candidate_first and source == parent and stage.cuts in COMPACT_WIDTHS and stage.target >= 4
-    if (incumbent_target is not None or compact_reserve) and (existing is None or existing.get("joint_reserve_calibration") is True):
+    if (incumbent_target is not None or compact_reserve and incumbent_cuts is None) and (
+            existing is None or existing.get("joint_reserve_calibration") is True):
         base["joint_reserve_calibration"] = True
     if (compact_reserve and stage.lr == stage.floor_lr
             and (existing is None or existing.get("continuous_compact_recovery") is True)):
@@ -741,6 +759,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("joint_reserve_calibration") is not base.get("joint_reserve_calibration")
                 or plan.get("continuous_compact_recovery") is not base.get("continuous_compact_recovery")
                 or plan.get("incumbent_cuts") != base.get("incumbent_cuts")
+                or plan.get("compact_width_growth") is not base.get("compact_width_growth")
                 or plan.get("wide_dose_growth") is not base.get("wide_dose_growth")
                 or plan.get("interpolated_dose") is not base.get("interpolated_dose")
                 or plan.get("shared_reserve_calibration") is not base.get("shared_reserve_calibration")
@@ -1595,6 +1614,21 @@ def verify_pending(work, state, pending, cutoff):
             or namespace == PROGRESSIVE_WORK[4] and previous_work != namespace):
         verify_headroom_request(work.parent, state, {**plan, "warm_anchor": plan["source"]}, plan["deadline"])
     stage = Stage(**plan["stage"])
+    if "compact_width_growth" in plan:
+        previous = state.get("deadline_policy", {}).get("progressive", {})
+        version = 3 if namespace == PROGRESSIVE_WORK[3] else 4
+        if (plan["compact_width_growth"] is not True or namespace not in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4])
+                or plan.get("candidate_first") is not True or plan.get("continuous_compact_recovery") is not True
+                or previous.get("registration_sha256") != plan["registration_sha256"]
+                or plan["source"] != state["checkpoint"]):
+            raise ValueError("The compact width comparison lacks its qualified predecessor")
+        expected = next_stage(previous, state["step"], version=version, grow_compact=True)
+        deferred = plan.get("width_deferred") is True
+        if (expected.cuts != COMPACT_CUTS or stage != (replace(expected, cuts=SHORT_CUTS) if deferred else expected)
+                or (deferred and "incumbent_cuts" in plan)
+                or (not deferred and (plan.get("incumbent_cuts") != SHORT_CUTS or plan.get("shared_reserve_calibration") is not True
+                                      or "joint_reserve_calibration" in plan))):
+            raise ValueError("The compact width comparison differs from its registered reserve")
     interpolated = plan.get("interpolated_dose") is True
     if retains_wide_reserve(plan, 1) or interpolated:
         previous = state.get("deadline_policy", {}).get("progressive", {})

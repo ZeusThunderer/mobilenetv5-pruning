@@ -354,13 +354,13 @@ def test_direct_acceptance_follows_through_on_its_qualified_dose(progressive, tm
         progressive.verify_pending(followup.parent, state, {"deadline_policy": {"progressive": {"work": namespace}}}, None)
 
 
-@pytest.mark.parametrize("offset,rejected", [(0, False), (250, False), (500, False), (0, True), (500, True)])
-def test_continuous_compact_matches_oneshot_control_at_saved_endpoint(progressive, tmp_path, monkeypatch, offset, rejected):
+@pytest.mark.parametrize("cuts,offset,rejected", [(4, 0, False), (4, 250, False), (4, 500, False), (4, 0, True), (4, 500, True), (8, 250, False)])
+def test_continuous_compact_matches_oneshot_control_at_saved_endpoint(progressive, tmp_path, monkeypatch, cuts, offset, rejected):
     campaign = importlib.import_module("pruning_campaign")
     fast = importlib.import_module("fast_pruning")
     config_io = importlib.import_module("sparsify.train.config")
     recover = importlib.import_module("sparsify.train.recovery")
-    stage = progressive.Stage(start=1103250, cuts=4, target=12672, lr=1.9e-6, floor_lr=1.9e-6)
+    stage = progressive.Stage(start=1103250, cuts=cuts, target=12672, lr=1.9e-6, floor_lr=1.9e-6)
     endpoint = stage.end + offset
     limit = stage.end + 500
     cycle = tmp_path / "cycle_407"
@@ -370,10 +370,15 @@ def test_continuous_compact_matches_oneshot_control_at_saved_endpoint(progressiv
     plan = {"work": "progressive_v3", "cycle": 407, "parent": source, "source": source,
             "registration_sha256": "continuous", "stage": asdict(stage), "candidate_first": True,
             "continuous_compact_recovery": True, "stop_infeasible": True, "decision_holdout_only": True,
-            "checkpoint_every": 1250, "min_top1": .835, "max_loss": .69, "deadline": time.time() + 10000,
+            "checkpoint_every": stage.end - stage.start, "min_top1": .835, "max_loss": .69, "deadline": time.time() + 10000,
             "total": 295889472}
     state = {"checkpoint": source, "step": stage.start, "live_weights": 115396421,
              "deadline_policy": {"progressive": {"work": "progressive_v3"}}}
+    if cuts == 8:
+        prior = replace(stage, cuts=4, start=stage.start - 1250)
+        plan.update(compact_width_growth=True, incumbent_cuts=4, shared_reserve_calibration=True)
+        state["deadline_policy"]["progressive"].update(stage=asdict(prior), registration_sha256="continuous",
+                                                       attempt=0, quality_streak=2)
     launches = []
 
     def run_script(script, *args, timeout):
@@ -442,7 +447,7 @@ def test_continuous_compact_matches_oneshot_control_at_saved_endpoint(progressiv
         assert [row["step"] for row in result["paired"]] == progressive.holdout_window(endpoint)
         assert (work / f"progressive_control_{progressive.control_key_at(stage, endpoint)}.json").is_file()
         proof = {"work": "progressive_v3", "stage": asdict(stage), "attempt": 0, "registration_sha256": "continuous",
-                 "decision_sha256": progressive.recipe_digest(result), "quality_streak": 1}
+                 "decision_sha256": progressive.recipe_digest(result), "quality_streak": 2 if cuts == 8 else 1}
         pending = {"step": endpoint, "checkpoint": result["candidate"]["checkpoint"], "net_removed": result["net"],
                    "live_weights": state["live_weights"] - result["net"], "deadline_policy": {"progressive": proof}}
         monkeypatch.setattr(progressive, "committed_before", lambda *a, **k: True)
@@ -1041,6 +1046,63 @@ def test_wider_stage_registers_the_proven_shorter_reserve(progressive, tmp_path,
     assert progressive.registered_plan(tmp_path, low_space, state, settings, compute) == deferred_space
 
 
+@pytest.mark.parametrize("version", [3, 4])
+def test_compact_width_uses_two_qualified_windows_and_the_same_dose_reserve(progressive, tmp_path, monkeypatch, version):
+    prior = progressive.Stage(start=1103250, cuts=4, target=12672, lr=1.9e-6, floor_lr=1.9e-6)
+    namespace = progressive.PROGRESSIVE_WORK[version]
+    request = {"version": version, "candidate_first": True, "initial_cycle": 398}
+    previous = {"stage": asdict(prior), "attempt": 0, "quality_streak": 2, "work": namespace,
+                "registration_sha256": progressive.recipe_digest(request)}
+    state = {"cycle": 408, "step": prior.end, "checkpoint": str(tmp_path / "accepted"), "accepted_at": time.time() - 10,
+             "deadline_policy": {"progressive": previous}}
+    settings = {"progressive_pruning": request, "mode": "moving", "prunable_weights": 295889472,
+                "max_loss": .69, "min_top1": .835}
+    compute = SimpleNamespace(deadline=time.time() + 7000, remaining_seconds=7000, checkpoint=lambda: 7000)
+    work = tmp_path / "cycle_409" / namespace
+    work.mkdir(parents=True)
+    monkeypatch.setattr(progressive.shutil, "disk_usage", lambda _: SimpleNamespace(free=24 * 2**30))
+
+    for ineligible in ({**previous, "quality_streak": 1}, {**previous, "attempt": 1}, {**previous, "cut_ceiling": 8}):
+        assert progressive.next_stage(ineligible, prior.end, version=version, grow_compact=True).cuts == 4
+    plan, stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
+    assert (stage.cuts, stage.target, plan["incumbent_cuts"]) == (8, prior.target, 4)
+    assert plan["compact_width_growth"] and plan["continuous_compact_recovery"] and plan["shared_reserve_calibration"]
+    assert "joint_reserve_calibration" not in plan
+    reserve = progressive.reserve_stage(stage, plan, control_passed=False)
+    assert reserve == replace(prior, start=stage.start)
+    assert stage.control_key != reserve.control_key
+    assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
+    rejection = {"candidate": {"passed": False, "checkpoint": "verified reject"}}
+    assert progressive.cut_ceiling(plan, state, attempt=1, opening=rejection) == 8
+
+    short_plan = {**plan, "stage": asdict(reserve)}
+    paired = {"candidate": {"window": [{"top1": top1} for top1 in (.8351, .8355, .8357)]},
+              "paired": [{"top1_gap": -.001, "ce_gap": .001}] * 3}
+    assert progressive.quality_streak(short_plan, {}, paired, 0) == 1
+    assert progressive.quality_streak(short_plan, state, paired, 0) == 2
+    assert progressive.quality_streak(short_plan, state, paired, 1) == 0
+    assert progressive.quality_streak(short_plan, state, {**paired, "paired": [
+        {"top1_gap": -.002, "ce_gap": .001}, *paired["paired"][1:],
+    ]}, 0) == 0
+
+    plan_file = work / "progressive_plan.json"
+    progressive.record(plan_file, {**plan, "incumbent_cuts": 6})
+    with pytest.raises(ValueError, match="changed on resume"):
+        progressive.registered_plan(tmp_path, work, state, settings, compute)
+    pending = {"deadline_policy": {"progressive": {"work": namespace}}}
+    with pytest.raises(ValueError, match="differs from its registered reserve"):
+        progressive.verify_pending(work.parent, state, pending, cutoff=compute.deadline)
+
+    deferred_work = tmp_path / "deferred"
+    deferred_work.mkdir()
+    monkeypatch.setattr(progressive.shutil, "disk_usage", lambda _: SimpleNamespace(free=16 * 2**30))
+    deferred, short = progressive.registered_plan(tmp_path, deferred_work, state, settings, compute)
+    assert short == reserve and deferred["width_deferred"] and deferred["compact_width_growth"]
+    assert "incumbent_cuts" not in deferred and deferred["joint_reserve_calibration"] is True
+    monkeypatch.setattr(progressive.shutil, "disk_usage", lambda _: SimpleNamespace(free=24 * 2**30))
+    assert progressive.registered_plan(tmp_path, deferred_work, state, settings, compute) == (deferred, short)
+
+
 def test_wide_dose_can_grow_and_retain_a_verified_same_width_reserve(progressive, tmp_path):
     prior = progressive.Stage(start=1076250, cuts=30, target=7128)
     request = {"version": 2, "candidate_first": True, "initial_cycle": 394}
@@ -1088,12 +1150,16 @@ def test_wide_dose_can_grow_and_retain_a_verified_same_width_reserve(progressive
         progressive.verify_pending(work.parent, state, pending, cutoff=compute.deadline)
 
 
-def test_same_dose_reserve_uses_the_frozen_calibration_pack(progressive, tmp_path, monkeypatch):
+@pytest.mark.parametrize("cuts,lower_width", [(30, 15), (8, 4)])
+def test_same_dose_reserve_uses_the_frozen_calibration_pack(progressive, tmp_path, monkeypatch, cuts, lower_width):
     bounded = importlib.import_module("pruning_bounded")
-    stage = progressive.Stage(start=1073000, cuts=30, target=14256)
+    stage = progressive.Stage(start=1073000, cuts=cuts, target=14256)
     source = str(tmp_path / "accepted")
-    plan = {"work": "progressive_v2", "cycle": 398, "parent": source, "source": source, "stage": asdict(stage),
-            "candidate_first": True, "incumbent_cuts": 15, "shared_reserve_calibration": True}
+    plan = {"work": "progressive_v2" if cuts == 30 else "progressive_v3", "cycle": 398,
+            "parent": source, "source": source, "stage": asdict(stage), "candidate_first": True,
+            "incumbent_cuts": lower_width, "shared_reserve_calibration": True}
+    if cuts == 8:
+        plan["compact_width_growth"] = True
     reserve = progressive.reserve_stage(stage, plan, control_passed=False)
     monkeypatch.setattr(progressive, "timed_phase", lambda *a: lambda: 90)
     monkeypatch.setattr(progressive, "check_resources", lambda *a, **k: None)

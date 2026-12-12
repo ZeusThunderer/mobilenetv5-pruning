@@ -1328,6 +1328,23 @@ a terminal rejection at +1,250 in that replay. These are control-flow
 checks on saved observations. The first live continuous comparison
 will measure the trajectory and calendar cost.
 
+A direct four-cut cycle with continuous recovery can qualify for a wider
+successor when all three top-1 measurements meet 83.50%, at least two
+reach 83.55%, and the matched top-1 and CE gaps stay within 0.15 percentage
+points of loss and +0.0025 CE at every check. Two consecutive qualifying
+primary acceptances register eight cuts at the most recently accepted
+per-cut dose. The wider trial keeps the four-cut schedule as its reserve
+and reuses its opening calibration for that reserve. Each arm has its
+own matched control window. A measured rejection of the wider trial
+records a cut-count ceiling if the four-cut reserve is accepted.
+
+C407's opening 12,672-dose arm measured 83.46% at its first strict check.
+The separate recovery reached 83.52% and 83.49%. The second result fell
+one image short of the floor on the 10,000-image holdout. The controller
+rejected that arm and opened the registered reserve from C406. The
+reserve's first cut removed 6,336 positive-wdw weights using the second
+pack from the original calibration pass.
+
 The rejected C395 42,240-dose checkpoints at 1,062,000 and 1,062,250
 moved to Q: after SHA-256 verification. The copy preserves their
 shared collector and latest-checkpoint pointer. It released 8.83 GiB
