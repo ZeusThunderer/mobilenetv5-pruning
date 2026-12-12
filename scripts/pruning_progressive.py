@@ -1613,6 +1613,8 @@ def verify_incumbent_rejection(root, work, plan, state, stage, result):
 
 def reanchor_acceptance_reason(plan):
     if plan.get("batch_headroom") is True:
+        if "capped_rejection_sha256" in plan:
+            return "progressive_layer_capped_cadence_pair"
         if "accumulated_rejection_sha256" in plan:
             return "progressive_layer_capped_pair"
         if "reserve_rejection_sha256" in plan:

@@ -43,6 +43,32 @@ It passed the stage-2 screen at 3,421 weights. Signed spend was 0.005288322,
 and the live selector took 0.715 seconds. The absolute and matched holdout
 checks still determine whether the candidate enters the accepted ledger.
 
+All eight capped cuts and returns took 564.0 seconds from the first cut to
+the last return, compared with 563.4 seconds in the uncapped batch-64 arm.
+Median live selection took 0.622 and 0.631 seconds, respectively. Both arms
+recorded 106,448 provisional net removals. The capped arm's preliminary
+top-1 was 83.64%, 83.56%, 83.40% and 83.56% at +250 through +1,000 updates.
+Its last compiled check took 13.4 seconds. The uncapped arm's three strict
+checks had taken 60.5, 51.5 and 51.5 seconds on the same GPU.
+The first three strict capped checks reached 83.45%, 83.52% and 83.55%, with
+CE of 0.629210, 0.630147 and 0.630425. The last two passed the absolute
+floor. The moving arm continued through its registered +2,000-update
+boundary because one further passing check could complete the window.
+
+A read-only CPU comparison on the C406 checkpoint produced identical BF16
+logits on four holdout images when the gradient-only RMSNorm hook skipped
+its statistics on dense channels-last activations during inference. All
+368 hook calls qualified. CUDA parity and timing still need measurement
+before changing the decision evaluator.
+
+If the capped 19,008-weight schedule ends in a verified near miss, the
+controller can return to the smaller 12,672-weight slots used by C400–C404.
+It keeps the batch-64 warm parent and 12% tensor limit and distributes the
+cuts over 15 slots. This targets 133,050 net removals after returns, versus
+106,448 for eight wider cuts. The comparison has a new opening calibration
+and the same signed and paired limits. It opens only after verifying the
+rejected capped dose and its strict holdout window.
+
 ## 2026-12-12 — Fixed-mask affine recovery from the C407 seed retrial
 
 C406 remains accepted at step 1,103,250 with 115,396,421 live weights,

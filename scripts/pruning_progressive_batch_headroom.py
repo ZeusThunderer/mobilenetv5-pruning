@@ -11,6 +11,7 @@ from pruning_campaign import complete_metric_lines, validate_training_inputs
 from pruning_pilot import complete_checkpoint, holdout
 from pruning_progressive import (
     CALIBRATION_SECONDS,
+    CHECKPOINT_EVERY,
     COMPACT_CUTS,
     COMPACT_WIDTHS,
     LAYER_CUT_FRACTION,
@@ -51,6 +52,8 @@ ACCUMULATED_ATTEMPT = "batch_accumulated"
 ACCUMULATED_PAIR = f"progressive_attempt_{ACCUMULATED_ATTEMPT}.json"
 CAPPED_ATTEMPT = "batch_layer_capped"
 CAPPED_PAIR = f"progressive_attempt_{CAPPED_ATTEMPT}.json"
+CADENCE_ATTEMPT = "batch_layer_capped_cadence"
+CADENCE_PAIR = f"progressive_attempt_{CADENCE_ATTEMPT}.json"
 WITNESS = f"{DIRECTORY}/acceptance.json"
 
 
@@ -197,7 +200,16 @@ def can_batch_wide(work, original, remaining):
                     return True
                 capped = work / CAPPED_PAIR
                 if capped.is_file():
-                    return read(capped)["passed"] is True
+                    measured = read(capped)
+                    if measured["passed"] is True:
+                        return True
+                    cadence = work / CADENCE_PAIR
+                    if cadence.is_file():
+                        return read(cadence)["passed"] is True
+                    if _near_rejection_source(work, original, measured, CAPPED_ATTEMPT) is None:
+                        return False
+                    stage = _cadence_stage(original, Stage(**measured["stage"]))
+                    return (work / DIRECTORY / "cadence_plan.json").is_file() or remaining > _capped_time(stage)
                 if _concentrated_rejection(work, original, measured) is None:
                     return False
                 stage = Stage(original["stage"]["start"], COMPACT_CUTS, target)
@@ -229,7 +241,7 @@ def _near_rejection_source(work, original, result, attempt):
     steps = range(end - 2 * RECOVERY_INTERVAL, end + 1, RECOVERY_INTERVAL)
     rows = [measures.get(step, {}) for step in steps]
     floor = original["min_top1"]
-    best_floor = floor - .0004 if attempt == RESERVE_ATTEMPT else floor
+    best_floor = floor - .0004 if attempt in (RESERVE_ATTEMPT, CAPPED_ATTEMPT) else floor
     if (all(row.get("evaluator") == DETERMINISTIC_HOLDOUT and 0 < row.get("t", math.inf) < original["deadline"]
             and floor - .0015 <= row.get("top1", math.nan) <= 1 and 0 < row.get("loss", math.nan) <= .631 for row in rows)
             and min(row["top1"] for row in rows) < floor and max(row["top1"] for row in rows) >= best_floor):
@@ -331,6 +343,21 @@ def _capped_plan(root, work, state, original, plan, stage, result):
     return retry, stage
 
 
+def _cadence_stage(original, stage):
+    return replace(stage, cuts=15, target=original["stage"]["target"])
+
+
+def _cadence_plan(root, work, state, original, plan, stage, result):
+    rejection = _verified_rejection(root, work, state, original, plan, stage, result, CAPPED_ATTEMPT)
+    if rejection is None:
+        return None
+    cadence = _cadence_stage(original, stage)
+    retry = {key: value for key, value in plan.items() if key != "continuous_compact_recovery"}
+    retry.update(stage=asdict(cadence), capped_rejection_sha256=rejection, checkpoint_every=CHECKPOINT_EVERY)
+    retry["skip_moving_opening_sha256"] = moving_opening_digest(retry, cadence)
+    return retry, cadence
+
+
 def run_batch_wide(root, work, state, original, compute):
     if not (work / DIRECTORY / "result.json").is_file() or not can_batch_wide(work, original, compute.remaining_seconds):
         return None
@@ -371,14 +398,24 @@ def run_batch_wide(root, work, state, original, compute):
         return None
     _frozen(frozen, plan, create=True)
     result = read(path) if path.is_file() else run_attempt(root, work, plan, state, stage, compute, CAPPED_ATTEMPT)
+    if result["passed"] is True:
+        return _acceptance(root, work, state, probe, observed, plan, stage, create=True)
+    cadence = _cadence_plan(root, work, state, original, plan, stage, result)
+    if cadence is None:
+        return None
+    plan, stage = cadence
+    frozen, path = work / DIRECTORY / "cadence_plan.json", work / CADENCE_PAIR
+    if not frozen.is_file() and compute.remaining_seconds <= _capped_time(stage):
+        return None
+    _frozen(frozen, plan, create=True)
+    result = read(path) if path.is_file() else run_attempt(root, work, plan, state, stage, compute, CADENCE_ATTEMPT)
     return _acceptance(root, work, state, probe, observed, plan, stage, create=True) if result["passed"] is True else None
 
 
 def _acceptance(root, work, state, probe, observed, plan, stage, *, create=False):
-    pack_attempt = CAPPED_ATTEMPT if "accumulated_rejection_sha256" in plan else ATTEMPT
-    pack = work / f"calibration_{pack_attempt}/calibration.pt"
-    manifest_path = pack.with_suffix(".json")
-    if pack_attempt == CAPPED_ATTEMPT:
+    if "capped_rejection_sha256" in plan:
+        attempt, filename = CADENCE_ATTEMPT, "cadence_plan.json"
+    elif "accumulated_rejection_sha256" in plan:
         attempt, filename = CAPPED_ATTEMPT, "capped_plan.json"
     elif "reserve_rejection_sha256" in plan:
         attempt, filename = ACCUMULATED_ATTEMPT, "accumulated_plan.json"
@@ -386,6 +423,9 @@ def _acceptance(root, work, state, probe, observed, plan, stage, *, create=False
         attempt, filename = RESERVE_ATTEMPT, "reserve_plan.json"
     else:
         attempt, filename = ATTEMPT, "pair_plan.json"
+    pack_attempt = attempt if attempt in (CAPPED_ATTEMPT, CADENCE_ATTEMPT) else ATTEMPT
+    pack = work / f"calibration_{pack_attempt}/calibration.pt"
+    manifest_path = pack.with_suffix(".json")
     trail = (work / f"progressive_attempt_{attempt}.json", work / DIRECTORY / filename, pack, manifest_path)
     if any(not path.is_file() or path.resolve() != path or path.stat().st_ctime_ns / 1e9 >= plan["deadline"] for path in trail):
         raise ValueError("The wider pair lacks its timely registration and decision")
@@ -436,4 +476,11 @@ def replay_batch_wide(root, work, state, original):
                 if capped is None:
                     raise ValueError("The layer-capped pair lost its qualifying accumulated rejection")
                 plan, stage = capped
+                result = read(work / CAPPED_PAIR)
+                if result["passed"] is not True:
+                    _frozen(work / DIRECTORY / "capped_plan.json", plan)
+                    cadence = _cadence_plan(root, work, state, original, plan, stage, result)
+                    if cadence is None:
+                        raise ValueError("The layer-capped cadence lost its qualifying rejection")
+                    plan, stage = cadence
     return _acceptance(root, work, state, probe, observed, plan, stage)
