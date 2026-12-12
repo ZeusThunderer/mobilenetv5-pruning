@@ -923,6 +923,16 @@ The no-cut reference is measured after all three strict candidate checks
 pass. The main controller retains the allocation limit on subsequent
 cycles if the complete pair qualifies.
 
+The allocation worker started from C404 on December 12. Its opening cut at
+06:28:35 Moscow removed 12,672 weights with signed spend 0.004889642 and
+matched the original cut receipt except for the timestamp. The live screens
+at +132 and +264 both filled the full target. Their layer counts each put
+2,280 removals in stage 2, compared with 2,347 and 3,892 at those steps in the
+original arm. The new cuts reported zero negative removals and signed spends
+of 0.004797253 and 0.004805893. The worker continued training after the second
+live cut. Its compiled +250 holdout was 83.51% top-1 and CE 0.629606. The
+deterministic decision window starts at +2,750.
+
 Two completed C395 diagnostic endpoints were archived on Q: with per-file
 SHA-256 witnesses and their configurations and metric logs. The verified
 archives released 7.72 GiB from D: before the allocation trial. The local
