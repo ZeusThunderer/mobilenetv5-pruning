@@ -110,9 +110,14 @@ The saved weights and mask confirmed 133,050 removals relative to C406.
 The recovery arm restored step 1,107,750 at 16:30 Moscow time, kept the
 mask fixed, and used two 64-image microbatches at LR 1.9e-6. Its decision
 checks are at steps 1,108,000, 1,108,250 and 1,108,500.
-The first two decision checks measured 83.60% and 83.62% top-1, with CE of
-0.630078 and 0.629269. The third strict check and the independent control
-still determine acceptance.
+The three decision checks measured 83.60%, 83.62% and 83.60% top-1, with CE
+of 0.630078, 0.629269 and 0.628524. The candidate passed the absolute gate
+at step 1,108,500 at 16:44 Moscow time. The comparison with the no-cut
+prefix and matched recovery still determines acceptance.
+The saved candidate checkpoint is complete. The controller started the
+no-cut prefix from the warm step 1,105,000 checkpoint at 16:44, with
+batch 64 and LR 1.9e-6 through step 1,107,750. The following control
+recovery uses the same two-microbatch configuration as the candidate.
 
 New fixed-mask recovery plans keep the registered 500-update early
 holdout cadence when the no-cut prefix ends at an early strict checkpoint.
