@@ -167,6 +167,19 @@ that endpoint and a matched tail. A verified failed pair releases its
 private tail checkpoints and retains the reusable control prefix.
 Existing frozen plans retain their registered path.
 
+C409 was accepted at 23:40:33 Moscow time after all three matched checks
+passed. The candidate's top-1 gaps were +0.14, +0.09 and 0.00 percentage
+points. Its CE gaps were −0.001169, +0.001383 and +0.001864. The saved
+checkpoint had 115,130,318 physical live weights, 66,528 fewer than C408.
+It reached 2.570040×, 83.52% holdout top-1 and CE 0.628625. Calendar
+throughput for C409 including its earlier attempts was 14,888 weights
+per hour. The trailing six accepted cycles averaged 24,846 per hour.
+
+The unattended service loaded the new controller at the C409 boundary.
+C410 registered from the accepted checkpoint with four cuts of 23,760,
+constant LR 1.9e-6 and the inherited direct-recovery policy. Its
+calibration process started on the main GPU.
+
 New ordinary compact stages also evaluate the preliminary no-cut holdouts
 every 500 updates when the accepted source holdout is available. The strict
 250-update decision window stays registered at the original steps. This
