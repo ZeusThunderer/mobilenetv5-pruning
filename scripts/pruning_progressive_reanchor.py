@@ -25,6 +25,7 @@ from pruning_progressive import (
     activity,
     arm_name,
     checkpoint_credit,
+    control_key_at,
     control_source_holdout,
     read,
     receipt_endpoint,
@@ -171,7 +172,11 @@ def _minimum_seconds(root, work, plan):
     calibration = work / f"calibration_{ATTEMPT}" / "calibration.json"
     if (run / "config.json").is_file() or calibration.is_file() or (work / CANDIDATE_RECEIPT).is_file():
         return 0
-    enough_for_pair = stage_budget_seconds(retry)
+    frozen = directory / "retry_plan.json"
+    accepts_later = plan.get("compact_absolute_probe") is True and retry.lr == retry.floor_lr and (
+        not frozen.is_file() or read(frozen).get("continuous_compact_recovery") is True
+    )
+    enough_for_pair = stage_budget_seconds(retry) + (2 * RECOVERY_INTERVAL if accepts_later else 0)
     probe_run = root / _probe_name(plan)
     if (directory / "probe.json").is_file() or (probe_run / "ckpt" / f"step_{plan['end']:08d}").is_dir():
         return enough_for_pair
@@ -282,11 +287,18 @@ def _run_probe(root, work, state, plan, compute):
     return result
 
 
-def _retry_plan(original, plan, probe):
+def _retry_plan(original, plan, probe, *, frozen=None):
     fields = ("parent", "registration_sha256", "cycle", "deadline", "total", "max_loss", "min_top1", "candidate_first",
               "work", "stop_infeasible", "decision_holdout_only", "checkpoint_every", "live_stage2_cut_fraction")
-    return {**{field: original[field] for field in fields if field in original}, "source": probe["checkpoint"],
-            "stage": plan["retry_stage"], "reanchor_plan_sha256": recipe_digest(plan), "reanchor_probe_sha256": recipe_digest(probe)}
+    retry = {**{field: original[field] for field in fields if field in original}, "source": probe["checkpoint"],
+             "stage": plan["retry_stage"], "reanchor_plan_sha256": recipe_digest(plan), "reanchor_probe_sha256": recipe_digest(probe)}
+    stage = Stage(**retry["stage"])
+    if (frozen is not None and plan.get("compact_absolute_probe") is True and probe.get("passed") is True
+            and stage.cuts in COMPACT_WIDTHS and stage.lr == stage.floor_lr
+            and retry.get("decision_holdout_only") is True and retry.get("stop_infeasible") is True
+            and (not frozen.is_file() or read(frozen).get("continuous_compact_recovery") is True)):
+        retry["continuous_compact_recovery"] = True
+    return retry
 
 
 def _failure(plan, probe):
@@ -402,13 +414,17 @@ def _fallback_can_run(root, work, retry, remaining):
 
 def _paired_arms(root, work, plan, stage, *, attempt=ATTEMPT):
     candidate = read(work / f"progressive_candidate_{attempt}.json")
-    control = read(work / f"progressive_control_{stage.control_key}.json")
+    endpoint = receipt_endpoint(stage, candidate) if plan.get("continuous_compact_recovery") else stage.end
+    if type(endpoint) is not int or endpoint < stage.end or endpoint not in recovery_steps(stage, plan):
+        raise ValueError("Reanchor acceptance uses an unregistered recovery endpoint")
+    control_key = control_key_at(stage, endpoint)
+    control = read(work / f"progressive_control_{control_key}.json")
     sha = recipe_digest(plan)
     arms = ((candidate, f"candidate_{attempt}", asdict(stage), True),
-            (control, f"control_{stage.control_key}", stage.control_key, False))
+            (control, f"control_{control_key}", control_key, False))
     for receipt, label, identity, moving in arms:
         name = arm_name(root, plan, label, moving=moving)
-        path = root / name / "ckpt" / f"step_{stage.end:08d}"
+        path = root / name / "ckpt" / f"step_{endpoint:08d}"
         window = receipt.get("window", [])
         if (receipt.get("plan_sha256") != sha or receipt.get("stage") != identity or receipt.get("run") != name
                 or receipt.get("checkpoint") != str(path) or path.resolve() != path or receipt.get("skipped")
@@ -438,8 +454,9 @@ def _replay(root, work, state, original, plan):
     _frozen(directory / "plan.json", plan)
     probe = _verified_probe(root, state, plan, directory / "probe.json")
     if probe["passed"] is True:
-        retry_plan = _retry_plan(original, plan, probe)
-        _frozen(directory / "retry_plan.json", retry_plan)
+        frozen = directory / "retry_plan.json"
+        retry_plan = _retry_plan(original, plan, probe, frozen=frozen)
+        _frozen(frozen, retry_plan)
         result_path = directory / "result.json"
     else:
         retry_plan = _fallback_from_receipts(root, work, state, original, plan, measured_probe=probe)
@@ -604,8 +621,9 @@ def run_reanchor(root, work, state, original, compute):
         needed = _minimum_seconds(root, work, plan)
         if needed and compute.remaining_seconds <= needed:
             return None
-        retry_plan = _retry_plan(original, plan, probe)
-        _frozen(directory / "retry_plan.json", retry_plan, create=True)
+        frozen = directory / "retry_plan.json"
+        retry_plan = _retry_plan(original, plan, probe, frozen=frozen)
+        _frozen(frozen, retry_plan, create=True)
     stage = Stage(**retry_plan["stage"])
     pair_path = work / PAIR_RECEIPT
     if not pair_path.is_file():

@@ -1345,6 +1345,18 @@ rejected that arm and opened the registered reserve from C406. The
 reserve's first cut removed 6,336 positive-wdw weights using the second
 pack from the original calibration pass.
 
+The reserve completed four cuts and returns for 17,740 logged removals.
+Its first strict holdout scored 83.37% with 0.624079 CE. The service
+reloaded after the rejected checkpoint was saved at step 1,104,000.
+The new controller replayed both rejections and launched a 1,250-update
+fixed-mask probe from C406 at 1.9e-6. Its compact probe requires all three
+strict top-1 results at or above 83.50% and terminal CE at most 0.631.
+
+A newly registered compact pair on a passing constant-rate probe now
+uses the continuous recovery window. The verifier ties the accepted
+checkpoint, the matched controls and pre-cutoff receipts to the actual
+selected endpoint. Existing retry plans use their recorded timing.
+
 The rejected C395 42,240-dose checkpoints at 1,062,000 and 1,062,250
 moved to Q: after SHA-256 verification. The copy preserves their
 shared collector and latest-checkpoint pointer. It released 8.83 GiB

@@ -1588,7 +1588,8 @@ def verify_reanchored_pending(work, stage_work, state, pending, original, proof,
             or proof["registration_sha256"] != original["registration_sha256"] or asdict(stage) != proof["stage"]
             or proof.get("dose_ceiling") not in allowed_ceilings or proof.get("cut_ceiling") != previous.get("cut_ceiling")
             or not result["passed"] or plan["parent"] != state["checkpoint"] or pending["previous_checkpoint"] != state["checkpoint"]
-            or result["candidate"]["checkpoint"] != pending["checkpoint"] or result.get("recovery_end", stage.end) != pending["step"]
+            or result["candidate"]["checkpoint"] != pending["checkpoint"]
+            or result.get("recovery_end", result.get("endpoint", stage.end)) != pending["step"]
             or result["net"] != pending["net_removed"] or state["live_weights"] - pending["live_weights"] != result["net"]):
         raise ValueError("Pending progressive checkpoint disagrees with its reanchored pair")
     return committed_before(work, pending, original["deadline"], cutoff=cutoff, filename=COMMIT, check_rename_time=True)
