@@ -1,7 +1,8 @@
-"""Overlap the CPU checkpoint scan with a running matched control."""
+"""Verify and stage a moving endpoint while its matched control trains."""
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -10,21 +11,38 @@ from dataclasses import asdict
 from pathlib import Path
 
 
+def enough_background_memory():
+    lines = Path("/proc/meminfo").read_text().splitlines()
+    return next(int(line.split()[1]) for line in lines if line.startswith("MemAvailable:")) >= 9 * 2**20
+
+
+def background_command(*args):
+    return ["nice", "-n", "15", "ionice", "-c", "3", sys.executable, "-u", __file__, *args]
+
+
+def background_environment():
+    return {**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
+
+
 class CandidateDoseVerification:
-    def __init__(self, plan, state, stage, checkpoint):
+    def __init__(self, plan, state, stage, checkpoint, *, prefetch_cache=None):
         self.deadline = plan["deadline"]
         self.start = stage.start
+        self.checkpoint = checkpoint
         self.files = (checkpoint / "model.pt", checkpoint / "halt.pt",
                       Path(plan["parent"]) / "halt.pt", checkpoint.parents[1] / "metrics.jsonl")
         self.request = json.dumps({"plan": plan, "live_weights": state["live_weights"], "stage": asdict(stage),
                                    "checkpoint": str(checkpoint)})
         self.attempted = False
         self.process = None
+        self.prefetch_cache = prefetch_cache
+        self.prefetch_process = None
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
+        self.stop_prefetch()
         self.stop()
 
     def signature(self):
@@ -32,22 +50,53 @@ class CandidateDoseVerification:
                      for info in (path.stat() for path in self.files))
 
     def observe(self, metric):
+        step = metric["step"]
+        self.observe_dose(step)
+        if self.prefetch_cache is not None:
+            self.observe_prefetch(step)
+
+    def observe_dose(self, step):
         # Leave process startup and periodic checkpoint writes clear of the disk scan.
-        if (self.attempted or not self.start + 750 <= metric["step"] < self.start + 1500
+        if (self.attempted or not self.start + 750 <= step < self.start + 1500
                 or self.deadline - time.time() <= 180):
             return
         try:
-            lines = Path("/proc/meminfo").read_text().splitlines()
-            available = next(int(line.split()[1]) for line in lines if line.startswith("MemAvailable:"))
-            if available < 9 * 2**20:
+            if not enough_background_memory():
                 return
             self.attempted = True
             self.origin = self.signature()
-            env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
-            command = ["nice", "-n", "15", "ionice", "-c", "3", sys.executable, "-u", __file__, self.request]
-            self.process = subprocess.Popen(command, stdout=subprocess.PIPE, env=env, text=True)
+            self.process = subprocess.Popen(background_command(self.request), stdout=subprocess.PIPE,
+                                            env=background_environment(), text=True)
         except (OSError, ValueError, StopIteration):
             return
+
+    def observe_prefetch(self, step):
+        # Finish before the +2,000 save and leave the verification read isolated.
+        if step >= self.start + 1800 or self.deadline - time.time() <= 180:
+            self.stop_prefetch()
+            return
+        if (self.prefetch_process is not None or not self.start + 1050 <= step < self.start + 1450
+                or self.process is not None and self.process.poll() is None):
+            return
+        try:
+            if enough_background_memory():
+                self.prefetch_process = subprocess.Popen(
+                    background_command("--stage-branch", str(self.checkpoint), str(self.prefetch_cache)),
+                    env=background_environment(),
+                )
+        except (OSError, ValueError, StopIteration):
+            return
+
+    def stop_prefetch(self):
+        process, self.prefetch_process = self.prefetch_process, None
+        if process is not None and process.poll() is None:
+            process.send_signal(signal.SIGINT)
+            try:
+                process.wait(timeout=.25)
+            except subprocess.TimeoutExpired:
+                # The speculative lock is separate even if a 9p read remains uninterruptible.
+                process.kill()
+                process.poll()
 
     def stop(self):
         if self.process is None:
@@ -58,7 +107,7 @@ class CandidateDoseVerification:
                 self.process.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 self.process.kill()
-                self.process.wait()
+                self.process.poll()
         self.process.stdout.close()
 
     def verified(self):
@@ -74,7 +123,23 @@ class CandidateDoseVerification:
         return None
 
 
+def stage_candidate(checkpoint, cache):
+    from sparsify.train.branch_cache import cached_branch_files, prefetch_cache_path
+
+    start = time.monotonic()
+    try:
+        files = cached_branch_files(checkpoint, prefetch_cache_path(cache))
+    except (OSError, ValueError, KeyboardInterrupt):
+        return 1
+    if not files:
+        return 1
+    print(f"Prefetched verified branch files for {checkpoint} in {time.monotonic() - start:.1f}s", flush=True)
+    return 0
+
+
 if __name__ == "__main__":
+    if sys.argv[1] == "--stage-branch":
+        raise SystemExit(stage_candidate(Path(sys.argv[2]), Path(sys.argv[3])))
     from pruning_progressive import Stage, verify_dose
 
     request = json.loads(sys.argv[1])

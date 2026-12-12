@@ -8,6 +8,7 @@ import re
 import shutil
 import stat
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 FILES = ("model.pt", "optimizer.pt", "halt.pt")
@@ -114,8 +115,10 @@ def _sync_directory(path: Path) -> None:
         os.close(fd)
 
 
-def _retire_stages(root: Path) -> None:
+def _retire_stages(root: Path, *, keep: Path | None = None) -> None:
     for entry in root.iterdir():
+        if entry == keep:
+            continue
         if re.fullmatch(r"\.copy-[a-z0-9_]{8}", entry.name):
             info = entry.lstat()
             if stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700:
@@ -123,6 +126,66 @@ def _retire_stages(root: Path) -> None:
                 shutil.rmtree(entry)
         elif re.fullmatch(r"[a-f0-9]{64}", entry.name) and _read_stage(entry):
             shutil.rmtree(entry)
+
+
+@contextmanager
+def _locked_cache(root: Path, *, nonblocking: bool = False):
+    directory = root.lstat()
+    if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.geteuid() or directory.st_mode & 0o077:
+        raise ValueError("The branch cache directory must be private and owned by the current user")
+    fd = os.open(root / ".lock", os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    with os.fdopen(fd, "rb") as lock:
+        if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
+            raise ValueError("The branch cache lock must be a regular file")
+        flags = fcntl.LOCK_EX | fcntl.LOCK_NB if nonblocking else fcntl.LOCK_EX
+        fcntl.flock(lock, flags)
+        yield
+
+
+def prefetch_cache_path(cache: Path) -> Path:
+    """Use a separate cache root so speculative I/O cannot block a trainer."""
+    cache = cache.resolve()
+    sibling = cache.with_name(f"{cache.name}.prefetch")
+    if sibling.is_symlink():
+        raise ValueError("The speculative branch cache must be a canonical sibling")
+    return sibling
+
+
+def promote_prefetched_branch_files(source: Path, cache: Path) -> bool:
+    """Publish the exact verified prefetch without waiting for either cache lock."""
+    try:
+        cache = cache.resolve()
+        root = cache / _DIRECTORY
+        speculative = prefetch_cache_path(cache) / _DIRECTORY
+        if not speculative.is_dir():
+            return False
+        source = source.resolve(strict=True)
+        if not _supported_storage(source, root) or not _supported_storage(source, speculative):
+            return False
+        root.mkdir(parents=True, mode=0o700, exist_ok=True)
+        with _locked_cache(root, nonblocking=True), _locked_cache(speculative, nonblocking=True):
+            if root.stat().st_dev != speculative.stat().st_dev:
+                return False
+            origin = _identities(source)
+            key = _key(str(source), origin)
+            pending, stage = speculative / key, root / key
+            if not _read_stage(pending, str(source), origin):
+                return False
+            if stage.exists() or stage.is_symlink():
+                if not _read_stage(stage, str(source), origin):
+                    return False
+                shutil.rmtree(pending)
+            else:
+                pending.rename(stage)
+            _sync_directory(root)
+            _sync_directory(speculative)
+            if _identities(source) != origin or not _read_stage(stage, str(source), origin):
+                return False
+            _retire_stages(root, keep=stage)
+            _sync_directory(root)
+            return True
+    except (OSError, ValueError):
+        return False
 
 
 def cached_branch_files(source: Path, cache: Path) -> dict[str, Path]:
@@ -137,15 +200,7 @@ def cached_branch_files(source: Path, cache: Path) -> dict[str, Path]:
         if not _supported_storage(source, root):
             return {}
         root.mkdir(parents=True, mode=0o700, exist_ok=True)
-        directory = root.lstat()
-        if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.geteuid()
-                or directory.st_mode & 0o077):
-            return {}
-        fd = os.open(root / ".lock", os.O_CREAT | os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-        with os.fdopen(fd, "rb") as lock:
-            if not stat.S_ISREG(os.fstat(lock.fileno()).st_mode):
-                return {}
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with _locked_cache(root):
             origin = _identities(source)
             source_device = source.stat().st_dev
             if any(value[0] != source_device or value[2] <= 0 for value in origin.values()):

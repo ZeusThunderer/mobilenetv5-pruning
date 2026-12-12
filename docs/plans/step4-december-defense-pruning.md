@@ -764,7 +764,17 @@ already immutable during matched control. A speculative second native
 bundle must preserve the incumbent bundle, keep the 4 GiB Windows
 reserve and use a separate lock so a stopped copy cannot block the
 normal trainer. Promotion should require the exact published checkpoint
-and its cutoff witness. The current controller stages synchronously.
+and its cutoff witness.
+The controller now supports a CPU-only prefetch during the matched
+control once physical verification finishes. It starts before +1,450
+and ends by the observation at +1,800, ahead of the checkpoint write.
+The speculative bundle uses its own lock. After the publication witness,
+the controller can move the verified bundle into the ordinary cache
+without recopying it. Busy locks, missing space and changed file
+identities leave the normal restore path available. The C404 controller
+process started before this change. Live qualification still needs a
+completed copy, comparable control throughput and an exact warm hit
+on a subsequent accepted checkpoint.
 
 C400 used 190 occupied seconds before the moving arm, 1,852 seconds
 from moving-arm launch to control launch and 1,805 seconds from control

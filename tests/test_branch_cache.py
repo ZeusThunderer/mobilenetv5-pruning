@@ -1,4 +1,5 @@
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -178,3 +179,86 @@ def test_concurrent_requests_publish_the_same_stage_once(paths, monkeypatch):
         assert first.result(timeout=10) == second.result(timeout=10)
         assert len(first.result()) == 3
     assert calls == list(branch_cache.FILES)
+
+
+def test_prefetch_preserves_incumbent_and_promotes_without_copy(paths, monkeypatch):
+    drive, cache = paths
+    incumbent = parent(drive)
+    candidate = parent(drive, "step_00002000")
+    old = branch_cache.cached_branch_files(incumbent, cache)
+    prefetch = branch_cache.prefetch_cache_path(cache)
+    staged = branch_cache.cached_branch_files(candidate, prefetch)
+    assert branch_cache.cached_branch_files(incumbent, cache) == old
+    identities = {name: path.stat().st_ino for name, path in staged.items()}
+    sync_directory = branch_cache._sync_directory
+    synced = []
+
+    def sync(path):
+        synced.append(path)
+        sync_directory(path)
+
+    monkeypatch.setattr(branch_cache, "_sync_directory", sync)
+    monkeypatch.setattr(branch_cache, "_copy_verified", lambda *_: pytest.fail("Promotion recopied data"))
+    assert branch_cache.promote_prefetched_branch_files(candidate, cache)
+    loaded = branch_cache.cached_branch_files(candidate, cache)
+    assert set(loaded) == set(branch_cache.FILES)
+    for name, path in loaded.items():
+        assert path.stat().st_ino == identities[name]
+        assert path.read_bytes() == (candidate / name).read_bytes()
+    assert {cache / branch_cache._DIRECTORY, prefetch / branch_cache._DIRECTORY} <= set(synced)
+    assert not old["model.pt"].parent.exists()
+    assert not staged["model.pt"].parent.exists()
+    assert (incumbent / "model.pt").read_bytes() == b"step_00001000/model.pt"
+
+
+@pytest.mark.parametrize("locked", ["ordinary", "speculative"])
+def test_promotion_falls_back_while_either_cache_is_locked(paths, locked):
+    drive, cache = paths
+    incumbent = parent(drive)
+    candidate = parent(drive, "step_00002000")
+    prefetch = branch_cache.prefetch_cache_path(cache)
+    old = branch_cache.cached_branch_files(incumbent, cache)
+    staged = branch_cache.cached_branch_files(candidate, prefetch)
+    held = cache if locked == "ordinary" else prefetch
+    with ThreadPoolExecutor(max_workers=1) as executor, (held / branch_cache._DIRECTORY / ".lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        pending = executor.submit(branch_cache.promote_prefetched_branch_files, candidate, cache)
+        assert pending.result(timeout=3) is False
+    assert all(path.is_file() for path in (*old.values(), *staged.values()))
+    assert branch_cache.promote_prefetched_branch_files(candidate, cache)
+
+
+@pytest.mark.parametrize("change", ["wrong-source", "origin", "staged-file", "rename-error"])
+def test_invalid_prefetch_preserves_incumbent(paths, monkeypatch, change):
+    drive, cache = paths
+    incumbent = parent(drive)
+    candidate = parent(drive, "step_00002000")
+    old = branch_cache.cached_branch_files(incumbent, cache)
+    staged = branch_cache.cached_branch_files(candidate, branch_cache.prefetch_cache_path(cache))
+    if change == "wrong-source":
+        candidate = parent(drive, "step_00003000")
+    elif change == "origin":
+        (candidate / "model.pt").write_bytes(b"new origin")
+    elif change == "staged-file":
+        staged["model.pt"].chmod(0o600)
+        staged["model.pt"].write_bytes(b"modified cached bytes")
+    else:
+        def cross_device(*_):
+            raise OSError(errno.EXDEV, "different filesystems")
+
+        monkeypatch.setattr(type(candidate), "rename", cross_device)
+    assert not branch_cache.promote_prefetched_branch_files(candidate, cache)
+    assert branch_cache.cached_branch_files(incumbent, cache) == old
+    assert all(path.read_bytes() == (incumbent / name).read_bytes() for name, path in old.items())
+    assert (candidate / "optimizer.pt").is_file()
+
+
+def test_prefetch_rejects_an_alias_of_the_ordinary_cache(paths):
+    drive, cache = paths
+    source = parent(drive)
+    original = branch_cache.cached_branch_files(source, cache)
+    branch_cache.prefetch_cache_path(cache).symlink_to(cache, target_is_directory=True)
+    with pytest.raises(ValueError, match="canonical sibling"):
+        branch_cache.prefetch_cache_path(cache)
+    assert not branch_cache.promote_prefetched_branch_files(source, cache)
+    assert branch_cache.cached_branch_files(source, cache) == original

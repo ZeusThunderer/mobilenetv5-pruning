@@ -28,6 +28,7 @@ from pruning_progressive_dose import CandidateDoseVerification
 from pruning_sustained import AVERAGED_QUALITY_STOP, committed_before, recipe_digest
 from pruning_sustained import read_receipt as read
 
+from sparsify.train.branch_cache import promote_prefetched_branch_files
 from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
 from sparsify.train.recovery import (
     RECOVERY_DECISION,
@@ -600,12 +601,13 @@ def registered_plan(root, work, state, settings, compute):
     return plan, stage
 
 
+def native_branch_cache(root):
+    identity = hashlib.sha256(str(root.resolve()).encode()).hexdigest()[:16]
+    return (Path("runs/.progressive-branch-cache") / identity).resolve()
+
+
 def activity(work, plan, label, action, *args, on_metric=None, **kwargs):
-    cache = None
-    if plan.get("candidate_first") is True:
-        campaign = work.resolve().parents[1]
-        identity = hashlib.sha256(str(campaign).encode()).hexdigest()[:16]
-        cache = (Path("runs/.progressive-branch-cache") / identity).resolve()
+    cache = native_branch_cache(work.resolve().parents[1]) if plan.get("candidate_first") is True else None
     token = ACTIVE_ARM.set(ActiveArm(work / "progressive_activity.json", plan["parent"], label,
                                     on_metric=on_metric, native_branch_cache=cache))
     try:
@@ -972,7 +974,10 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
             else:
                 if (plan.get("work") in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4])
                         and plan.get("candidate_first") and moved.get("checkpoint") and "live_weights" in state):
-                    verification = stack.enter_context(CandidateDoseVerification(plan, state, stage, Path(moved["checkpoint"])))
+                    cache = native_branch_cache(root) if plan.get("source") == plan["parent"] else None
+                    verification = stack.enter_context(CandidateDoseVerification(
+                        plan, state, stage, Path(moved["checkpoint"]), prefetch_cache=cache,
+                    ))
                 control = reference(verification.observe if verification is not None else None)
         options = {"dose_verification": verification} if verification is not None else {}
         result = verify_decision(root, plan, state, stage, moved, control, **options)
@@ -1175,6 +1180,9 @@ def run_cycle(root, cycle_work, state, settings, compute):
                        {"active": "progressive", "bounded": True, "progressive": proof})
     if not committed_before(cycle_work, accepted, plan["deadline"], filename=COMMIT, check_rename_time=True):
         raise DeadlineReached("The progressive acceptance missed the cutoff witness")
+    if (version in (3, 4) and reason == "progressive_paired_holdout" and plan["source"] == plan["parent"]
+            and promote_prefetched_branch_files(Path(accepted["checkpoint"]), native_branch_cache(root))):
+        print(f"Promoted prefetched branch files for {accepted['checkpoint']}", flush=True)
     return accepted
 
 

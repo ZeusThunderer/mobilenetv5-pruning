@@ -4,6 +4,8 @@ import errno
 import hashlib
 import importlib
 import json
+import signal
+import subprocess
 import time
 from dataclasses import asdict, replace
 from io import StringIO
@@ -856,6 +858,94 @@ def test_candidate_dose_is_verified_during_control_with_serial_fallback(progress
     assert scanned == expected
     assert result["net"] == stage.nominal_net
     assert result["passed"] is (outcome != "paired_rejection")
+
+
+def test_prefetch_waits_for_dose_and_ends_before_checkpoint_write(progressive, tmp_path, monkeypatch):
+    worker = importlib.import_module("pruning_progressive_dose")
+    stage = progressive.Stage(start=1000, cuts=15, target=12672)
+    candidate = tmp_path / "candidate" / "ckpt" / f"step_{stage.end:08d}"
+    cache = tmp_path / "cache"
+    dose = SimpleNamespace(returncode=None, stdout=StringIO("[133050, 133050]"))
+    dose.poll = lambda: dose.returncode
+    launches, stops = [], []
+
+    def wait(*, timeout):
+        stops.append(timeout)
+        raise subprocess.TimeoutExpired("prefetch", timeout)
+
+    prefetch = SimpleNamespace(poll=lambda: None, send_signal=stops.append, wait=wait, kill=lambda: stops.append("kill"))
+
+    def launch(command, **options):
+        assert options["env"]["CUDA_VISIBLE_DEVICES"] == ""
+        launches.append(command)
+        return prefetch if "--stage-branch" in command else dose
+
+    monkeypatch.setattr(worker, "enough_background_memory", lambda: True)
+    monkeypatch.setattr(worker, "subprocess", SimpleNamespace(Popen=launch, TimeoutExpired=subprocess.TimeoutExpired,
+                                                             PIPE=subprocess.PIPE))
+    monkeypatch.setattr(worker.CandidateDoseVerification, "signature", lambda _: ("immutable",))
+    with worker.CandidateDoseVerification({"deadline": time.time() + 3600, "parent": str(tmp_path / "parent")},
+                                          {"live_weights": 60_000_000}, stage, candidate, prefetch_cache=cache) as verifier:
+        verifier.observe({"step": stage.start + 750})
+        verifier.observe({"step": stage.start + 1050})
+        assert len(launches) == 1
+        dose.returncode = 0
+        verifier.observe({"step": stage.start + 1100})
+        verifier.observe({"step": stage.start + 1150})
+        assert len(launches) == 2
+        assert launches[1][-3:] == ["--stage-branch", str(candidate), str(cache)]
+        verifier.observe({"step": stage.start + 1800})
+        assert stops == [signal.SIGINT, .25, "kill"]
+        assert verifier.verified() == (133050, 133050)
+    assert stops == [signal.SIGINT, .25, "kill"]
+
+
+@pytest.mark.parametrize("witness", [False, True])
+def test_promotes_only_the_published_checkpoint_after_cutoff_witness(progressive, tmp_path, monkeypatch, witness):
+    deadline = time.time() + 3600
+    stage = progressive.Stage(start=1000, cuts=15, target=12672)
+    parent = str(tmp_path / "parent")
+    candidate = str(tmp_path / "candidate")
+    plan = {"work": "progressive_v3", "candidate_first": True, "parent": parent, "source": parent,
+            "registration_sha256": "test", "deadline": deadline, "total": 295889472,
+            "max_loss": .69, "min_top1": .835, "clock": {}}
+    state = {"cycle": 403, "live_weights": 60_000_000}
+    passed = {"passed": True, "candidate": {"checkpoint": candidate, "window": []}, "net": 133050, "paired": []}
+    accepted = {"checkpoint": candidate}
+    events = []
+
+    def publish(*args):
+        assert args[-2]["checkpoint"] == candidate
+        events.append("published")
+        return accepted
+
+    def cutoff_witness(work, row, at, **options):
+        assert work == tmp_path and row == accepted and at == deadline
+        assert options["filename"] == progressive.COMMIT and options["check_rename_time"]
+        events.append("witness")
+        return witness
+
+    def promote(source, cache):
+        assert source == Path(candidate) and cache == progressive.native_branch_cache(tmp_path)
+        events.append("promotion")
+        return False
+
+    publisher = importlib.import_module("pruning_deadline")
+    monkeypatch.setattr(publisher, "publish", publish)
+    monkeypatch.setattr(publisher, "recent", lambda *a: [])
+    monkeypatch.setattr(progressive, "registered_plan", lambda *a: (plan, stage))
+    monkeypatch.setattr(progressive, "primary_attempt", lambda *a: passed)
+    monkeypatch.setattr(progressive, "pace_evidence", lambda *a: [])
+    monkeypatch.setattr(progressive, "committed_before", cutoff_witness)
+    monkeypatch.setattr(progressive, "promote_prefetched_branch_files", promote)
+    settings = {"progressive_pruning": {"version": 3}}
+    if witness:
+        assert progressive.run_cycle(tmp_path, tmp_path, state, settings, None) == accepted
+        assert events == ["published", "witness", "promotion"]
+    else:
+        with pytest.raises(progressive.DeadlineReached, match="missed the cutoff witness"):
+            progressive.run_cycle(tmp_path, tmp_path, state, settings, None)
+        assert events == ["published", "witness"]
 
 
 def test_headroom_registration_keeps_the_accepted_parent_and_legacy_checkpoints(progressive, tmp_path, monkeypatch):
