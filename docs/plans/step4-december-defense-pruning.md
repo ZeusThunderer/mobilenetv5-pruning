@@ -957,6 +957,17 @@ in 36.5 seconds. The candidate trainer recorded the first 50 updates at
 1,100,550 with LR 1.9e-6. The deterministic continuation window starts at
 1,100,750.
 
+At step 1,100,750 the continuation measured 83.38% top-1 and CE 0.629576.
+It saved the unchanged mask and stopped at the first infeasible holdout.
+The earlier C380 dropout trial also saved all five recent top-1 results at or
+above 83.50% but missed its loss gate under the different moving-mask recipe.
+The new C405 comparison changes only training dropout from 0.2 to 0.1 for
+the 750-update continuation, starting again from the original capped endpoint
+at 1,100,500. It keeps augmentation, LR, data order and the three deterministic
+holdouts. The candidate must pass before training a matched reference with
+the original prefix and the same reduced-dropout tail. A narrow accuracy-only
+failure at the original continuation's first check admits this comparison once.
+
 A Windows D: probe confirmed that a cross-run hard link changes the source
 mask's `ctime` on creation and removal. This would invalidate an earlier
 physical-dose receipt and the same-parent branch cache. A synchronized copy

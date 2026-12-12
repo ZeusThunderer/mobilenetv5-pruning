@@ -1,4 +1,4 @@
-"""One fixed-mask recovery after a narrow miss on the capped allocation pair."""
+"""Bounded fixed-mask recovery after a narrow miss on the capped allocation pair."""
 
 import math
 from dataclasses import asdict
@@ -37,8 +37,10 @@ from pruning_progressive_tail import (
 )
 
 from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
+from sparsify.train.recovery import RECOVERY_INTERVAL
 
 DIRECTORY = "allocation_tail"
+LOW_DROPOUT = "allocation_low_dropout"
 
 
 def _before_cutoff(row, deadline):
@@ -92,10 +94,14 @@ def _expected(root, work, state, allocation_plan, stage, decision):
 
 def _registered(root, work, state, allocation_plan, stage, decision):
     trial = work / DIRECTORY
-    path = trial / "plan.json"
     plan = _expected(root, work, state, allocation_plan, stage, decision)
+    primary = trial / "result.json"
+    if plan is not None and primary.is_file() and read(primary)["passed"] is not True:
+        plan = _lower_dropout_plan(root, trial, plan, decision)
+        trial = work / LOW_DROPOUT
+    path = trial / "plan.json"
     if path.is_file():
-        if plan is None or path.stat().st_ctime_ns / 1e9 >= allocation_plan["deadline"]:
+        if plan is None or trial.resolve() != trial or path.stat().st_ctime_ns / 1e9 >= allocation_plan["deadline"]:
             raise ValueError("The frozen allocation continuation lost its evidence or cutoff")
         _frozen(path, plan)
     elif plan is not None:
@@ -103,7 +109,29 @@ def _registered(root, work, state, allocation_plan, stage, decision):
         if (trial.is_symlink() or trial.exists() and (not trial.is_dir() or any(trial.iterdir()))
                 or any(run.exists() or run.is_symlink() for run in runs)):
             raise ValueError("The allocation continuation conflicts with an existing run or receipt")
-    return plan
+    return trial, plan
+
+
+def _lower_dropout_plan(root, trial, plan, decision):
+    """Reduce training dropout only after a measured accuracy-only failure."""
+    outcome_path = trial / "result.json"
+    outcome = read(outcome_path)
+    candidate = outcome.get("candidate", {})
+    window = candidate.get("window", [])
+    first = plan["start"] + RECOVERY_INTERVAL
+    if (outcome != {"candidate": candidate, "passed": False} or candidate.get("passed") is not False
+            or candidate.get("infeasible_at") != first or len(window) != 1 or window[0].get("step") != first):
+        return None
+    row = window[0]
+    if (not _before_cutoff(row, plan["deadline"]) or not plan["min_top1"] - .0025 <= row["top1"] < plan["min_top1"]
+            or not 0 < row["loss"] <= min(plan["max_loss"], decision["candidate"]["window"][-1]["loss"] + .0025)):
+        return None
+    path = trial / "plan.json"
+    if (not path.is_file() or any(p.stat().st_ctime_ns / 1e9 >= plan["deadline"] for p in (path, outcome_path))
+            or read(path) != plan or _saved_arm(root, trial, plan, "candidate") != candidate):
+        raise ValueError("The lower-dropout continuation lacks its verified prior recovery failure")
+    return {**plan, "attempt": LOW_DROPOUT, "model_drop_rate": .1,
+            "rejected_allocation_tail_sha256": recipe_digest(outcome)}
 
 
 def _verify_source(root, state, allocation_plan, stage, decision):
@@ -129,19 +157,21 @@ def _saved_arm(root, trial, plan, role):
 
 
 def can_allocation_tail(root, work, state, allocation_plan, stage, decision, remaining):
-    trial = work / DIRECTORY
     if remaining <= 0 or any((work.parent / name).exists() for name in ("accepted.json", COMMIT)):
         return False
+    trial, plan = _registered(root, work, state, allocation_plan, stage, decision)
     result = trial / "result.json"
     if result.is_file() and read(result)["passed"] is not True:
         return False
-    return (_registered(root, work, state, allocation_plan, stage, decision) is not None
-            and ((trial / "plan.json").is_file() or has_time(stage, remaining)))
+    return plan is not None and ((trial / "plan.json").is_file() or has_time(stage, remaining))
 
 
 def replay_allocation_tail(root, work, state, allocation_plan, stage, decision):
-    trial = work / DIRECTORY
-    plan = _registered(root, work, state, allocation_plan, stage, decision)
+    trial, plan = _registered(root, work, state, allocation_plan, stage, decision)
+    return _replay(root, trial, state, allocation_plan, stage, decision, plan)
+
+
+def _replay(root, trial, state, allocation_plan, stage, decision, plan):
     path = trial / "result.json"
     if plan is None or not path.is_file() or path.stat().st_ctime_ns / 1e9 >= plan["deadline"]:
         raise ValueError("The allocation continuation has no verified result before the cutoff")
@@ -168,14 +198,21 @@ def _measure_arm(root, trial, plan, compute, role):
 
 
 def run_allocation_tail(root, work, state, allocation_plan, stage, decision, compute):
-    trial = work / DIRECTORY
-    path = trial / "result.json"
-    if path.is_file():
-        return replay_allocation_tail(root, work, state, allocation_plan, stage, decision)
-    plan = _registered(root, work, state, allocation_plan, stage, decision)
-    if (plan is None or plan["deadline"] != compute.deadline
-            or not (trial / "plan.json").is_file() and not has_time(stage, compute.remaining_seconds)):
-        return None
+    for _ in range(2):
+        trial, plan = _registered(root, work, state, allocation_plan, stage, decision)
+        if plan is None or plan["deadline"] != compute.deadline:
+            return None
+        if (trial / "result.json").is_file():
+            return _replay(root, trial, state, allocation_plan, stage, decision, plan)
+        if not (trial / "plan.json").is_file() and not has_time(stage, compute.remaining_seconds):
+            return None
+        result = _run_tail(root, trial, state, allocation_plan, stage, decision, compute, plan)
+        if result is not None or trial.name == LOW_DROPOUT:
+            return result
+    return None
+
+
+def _run_tail(root, trial, state, allocation_plan, stage, decision, compute, plan):
     _verify_source(root, state, allocation_plan, stage, decision)
     trial.mkdir(exist_ok=True)
     _frozen(trial / "plan.json", plan, create=True)
@@ -199,5 +236,5 @@ def run_allocation_tail(root, work, state, allocation_plan, stage, decision, com
         if "safety stop recorded" not in str(error):
             raise
         result = {"passed": False, "reason": str(error)}
-    _frozen(path, result, create=True)
+    _frozen(trial / "result.json", result, create=True)
     return (plan, result) if result["passed"] else None

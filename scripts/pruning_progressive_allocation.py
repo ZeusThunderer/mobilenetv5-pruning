@@ -30,7 +30,6 @@ ATTEMPT = "allocation"
 RESULT = "result.json"
 PAIR = f"progressive_attempt_{ATTEMPT}.json"
 STAGE2_CAP = .18
-TAIL_ACCEPTANCE = "allocation_tail/acceptance.json"
 
 
 def stage2_fraction(run, stage):
@@ -142,8 +141,11 @@ def can_allocate(root, work, state, original, reanchor, fallback, remaining):
 
 
 def allocation_tail_acceptance(work, reanchor, probe, plan, tail, *, create=False):
+    from pruning_progressive_allocation_tail import DIRECTORY, LOW_DROPOUT
+
     tail_plan, result = tail
-    path = work / TAIL_ACCEPTANCE
+    trial = LOW_DROPOUT if tail_plan["attempt"] == LOW_DROPOUT else DIRECTORY
+    path = work / trial / "acceptance.json"
     if not create and (not path.is_file() or path.stat().st_ctime_ns / 1e9 >= plan["deadline"]):
         raise ValueError("The allocation recovery lacks a timely acceptance witness")
     return _success(path, reanchor, probe, {**plan, "allocation_tail_sha256": recipe_digest(tail_plan)},

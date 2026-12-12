@@ -111,7 +111,8 @@ def reserve_tail_plan(root, work, state, deadline):
 def tail_run(plan, role):
     if plan.get("variant") == NEAR_MISS_TAIL_VARIANT:
         phase = plan.get("attempt")
-        label = {0: "near_miss_primary", "allocation": "allocation_tail"}.get(phase, "near_miss")
+        label = {0: "near_miss_primary", "allocation": "allocation_tail",
+                 "allocation_low_dropout": "allocation_low_dropout"}.get(phase, "near_miss")
         return f"fast_c{plan['cycle']:03d}_{plan['work']}_{label}_{role}"
     if plan.get("variant") == PAIRED_CE_VARIANT:
         label = "paired_ce_reserve" if plan.get("attempt") == 1 else "paired_ce"
@@ -147,7 +148,8 @@ def arm(root, work, plan, compute, role):
     time_left = timed_phase(work, compute, role, .7 * (end - start) + 360 if paired_ce else 1100)
     options = {"fixed_recovery_average_start": start, "recovery_weight_average_every": RECOVERY_INTERVAL,
                "skip_fixed_mask_collection": True, "eval_relative": True, "deterministic_recovery_holdout": True,
-               "train_img_size": 224, "model_drop_rate": .2, "label_smoothing": 0., "timeout": time_left}
+               "train_img_size": 224, "model_drop_rate": plan.get("model_drop_rate", .2),
+               "label_smoothing": 0., "timeout": time_left}
     if paired_ce:
         prefix = plan["prefix"][role]
         options.update(recovery_prefix=prefix, gate=RecoveryGate(end - prefix["start"], plan["max_loss"], plan["min_top1"]))
@@ -185,7 +187,7 @@ def verify_tail(tip, plan, role):
     inputs = {"init.ckpt": str(parent), "init.damage": None, "init.selection": None,
               "prune.enabled": False, "defrost.enabled": False, "optim.lr": plan["lr"],
               "optim.schedule": "constant", "data.eval_splits": ["holdout"], "train.steps": end - start,
-              "model.drop_rate": .2, "aug.train_img_size": 224, "aug.smoothing": 0.}
+              "model.drop_rate": plan.get("model_drop_rate", .2), "aug.train_img_size": 224, "aug.smoothing": 0.}
     if plan.get("variant") in (RESERVE_TAIL_VARIANT, NEAR_MISS_TAIL_VARIANT, PAIRED_CE_VARIANT):
         inputs.update({"init.saved_mask_repair": None, "collector.enabled": False,
                        "train.eval_every": RECOVERY_INTERVAL, "train.eval_relative": True,

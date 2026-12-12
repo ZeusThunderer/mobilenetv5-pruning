@@ -136,7 +136,7 @@ def test_capped_candidate_rejection_is_terminal_and_skips_the_reference(capped_m
     def rejected(root, work, plan, compute, role):
         calls.append(role)
         step = plan["start"] + 250
-        return {"passed": False, "infeasible_at": step, "window": [evaluation(step, .8349)], "checkpoint": "verified-rejection"}
+        return {"passed": False, "infeasible_at": step, "window": [evaluation(step, .8320)], "checkpoint": "verified-rejection"}
 
     monkeypatch.setattr(case.tail, "arm", rejected)
     monkeypatch.setattr(case.tail, "reference", lambda *a: pytest.fail("a rejected candidate cannot open the reference"))
@@ -144,3 +144,58 @@ def test_capped_candidate_rejection_is_terminal_and_skips_the_reference(capped_m
     assert case.tail.run_allocation_tail(*case.inputs, case.compute) is None
     assert not case.tail.can_allocation_tail(*case.inputs, case.compute.remaining_seconds)
     assert calls == ["candidate"]
+
+
+@pytest.mark.parametrize("passes", [False, True])
+def test_accuracy_only_stop_registers_one_same_mask_lower_dropout_pair(capped_miss, monkeypatch, passes):
+    case = capped_miss
+    tail, progressive = case.tail, case.progressive
+    calls = []
+    receipts = {}
+
+    def train_arm(root, work, plan, compute, role):
+        attempt = plan["attempt"]
+        calls.append((attempt, role))
+        assert plan["start"] == case.stage.end and plan["lr"] == case.stage.floor_lr
+        assert plan["sources"]["candidate"] == case.inputs[-1]["candidate"]["checkpoint"]
+        assert plan["net"] == 133050
+        name = tail.tail_run(plan, role)
+        endpoint = plan["end"]
+        if attempt == "allocation":
+            assert "model_drop_rate" not in plan
+            endpoint = plan["start"] + 250
+        else:
+            outcome = progressive.read(case.work / tail.DIRECTORY / "result.json")
+            assert plan["model_drop_rate"] == .1 and plan["rejected_allocation_tail_sha256"] == progressive.recipe_digest(outcome)
+            if not passes:
+                endpoint = plan["start"] + 250
+        accepted = endpoint == plan["end"]
+        tip = root / name / "ckpt" / f"step_{endpoint:08d}"
+        receipt = {"checkpoint": str(tip), "passed": accepted, "window": [
+            evaluation(step, .836 if accepted else .8338) for step in range(plan["start"] + 250, endpoint + 1, 250)
+        ]}
+        if not accepted:
+            receipt["infeasible_at"] = endpoint
+        receipts[tip] = receipt
+        return receipt
+
+    monkeypatch.setattr(tail, "arm", train_arm)
+    monkeypatch.setattr(tail, "complete_checkpoint", lambda run, step: run / "ckpt" / f"step_{step:08d}")
+    monkeypatch.setattr(tail, "verify_tail", lambda tip, plan, role: receipts[tip])
+    monkeypatch.setattr(tail, "check_resources", lambda *a, **k: None)
+    monkeypatch.setattr(tail, "reference", lambda *args: calls.append("reference"))
+    monkeypatch.setattr(tail, "verify_prefix", lambda *a: None)
+    monkeypatch.setattr(tail, "pair_result", lambda plan, state, candidate, control: {"candidate": candidate, "control": control,
+                                                                                 "passed": True, "net": 133050})
+    assert tail.can_allocation_tail(*case.inputs, case.compute.remaining_seconds)
+    result = tail.run_allocation_tail(*case.inputs, case.compute)
+    assert calls[:2] == [("allocation", "candidate"), (tail.LOW_DROPOUT, "candidate")]
+    if passes:
+        assert result[0]["attempt"] == tail.LOW_DROPOUT and result[1]["passed"]
+        assert calls[2:] == ["reference", (tail.LOW_DROPOUT, "control")]
+        assert tail.replay_allocation_tail(*case.inputs) == result
+    else:
+        assert result is None and len(calls) == 2
+        assert not tail.can_allocation_tail(*case.inputs, case.compute.remaining_seconds)
+        assert tail.run_allocation_tail(*case.inputs, case.compute) is None
+        assert len(calls) == 2
