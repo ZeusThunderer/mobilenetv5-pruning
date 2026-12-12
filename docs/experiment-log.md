@@ -197,6 +197,12 @@ limit of 4,276. Live selectors took 17.59 seconds combined. The two
 preliminary holdouts reached 83.53% and 83.54% top-1. The first
 deterministic holdout reached 83.60% and CE 0.626501 after 496.2 seconds
 from the first cut. Its BF16 eager forward took 60.4 seconds.
+The next two strict checks were 83.50% and 83.62%, so the candidate
+passed the first eligible window at step 1,116,750. Saving its 4.96 GiB
+checkpoint to D: took 143.7 seconds. The no-cut control restored the
+accepted parent in 262.1 seconds. Process counters showed that the
+DrvFS read was still advancing during the delay. The control finished
+loading and continued at its original matched endpoint schedule.
 
 New ordinary compact stages also evaluate the preliminary no-cut holdouts
 every 500 updates when the accepted source holdout is available. The strict
