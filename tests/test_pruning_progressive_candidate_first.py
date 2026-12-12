@@ -450,6 +450,49 @@ def test_control_reuses_only_the_frozen_accepted_source_holdout(progressive, tmp
         progressive.arm_inputs(plan, stage, "control", moving=False)
 
 
+def test_compact_repeat_omits_only_its_registered_moving_opening_holdout(progressive, tmp_path, monkeypatch):
+    prior = progressive.Stage(start=1101500, cuts=4, target=25344, lr=1.9e-6, floor_lr=1.9e-6)
+    request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
+    previous = {"work": "progressive_v3", "stage": asdict(prior), "attempt": 0, "quality_streak": 0,
+                "live_stage2_cut_fraction": .18, "registration_sha256": progressive.recipe_digest(request)}
+    row = {"step": prior.end, "top1": .8366, "loss": .625, "evaluator": "deterministic_eager"}
+    state = {"cycle": 406, "step": prior.end, "checkpoint": str(tmp_path / "accepted"), "holdout": row,
+             "accepted_at": time.time() - 10, "deadline_policy": {"progressive": previous}}
+    settings = {"mode": "moving", "prunable_weights": 295889472, "max_loss": .69, "min_top1": .835,
+                "progressive_pruning": request}
+    compute = SimpleNamespace(deadline=time.time() + 10000, remaining_seconds=10000, checkpoint=lambda: 10000)
+    work = tmp_path / "cycle_407/progressive_v3"
+    work.mkdir(parents=True)
+    monkeypatch.setattr(progressive, "control_source_holdout", lambda *a: row)
+    plan, stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
+    assert stage == replace(prior, start=prior.end)
+    assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
+    options = progressive.training_options(stage, plan, cut={})
+    inputs = progressive.arm_inputs(plan, stage, "candidate_0", moving=True)
+    assert options["eval_at_start"] is inputs["train.eval_at_start"] is False
+    assert inputs["train.eval_every"] == 250
+    assert options["deterministic_recovery_holdout_start"] == stage.window[0]
+    assert options["gate"].min_top1 == settings["min_top1"] and options["gate"].max_loss == settings["max_loss"]
+    assert "eval_at_start" not in progressive.training_options(replace(stage, target=12672), plan, cut={})
+    assert "eval_at_start" not in progressive.training_options(stage, {**plan, "source": "other"}, cut={})
+    assert "eval_at_start" not in progressive.training_options(stage, {**plan, "live_stage2_cut_fraction": .2}, cut={})
+
+    legacy = {key: value for key, value in plan.items() if key != "skip_moving_opening_sha256"}
+    progressive.record(work / "progressive_plan.json", legacy)
+    assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (legacy, stage)
+    assert "eval_at_start" not in progressive.training_options(stage, legacy, cut={})
+    progressive.record(work / "progressive_plan.json", {**plan, "skip_moving_opening_sha256": "unwitnessed"})
+    with pytest.raises(ValueError, match="changed on resume"):
+        progressive.registered_plan(tmp_path, work, state, settings, compute)
+
+    trial = tmp_path / "larger-dose"
+    trial.mkdir()
+    previous["quality_streak"] = 1
+    increased, grown = progressive.registered_plan(tmp_path, trial, state, settings, compute)
+    assert grown.target == 28512 and "skip_moving_opening_sha256" not in increased
+    assert "eval_at_start" not in progressive.training_options(grown, increased, cut={})
+
+
 def test_qualified_early_control_schedule_freezes_and_preserves_legacy_replay(progressive, tmp_path, monkeypatch,
                                                                       warm_reserve_history):
     state, settings, compute = warm_reserve_history

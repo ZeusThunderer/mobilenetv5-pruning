@@ -494,6 +494,17 @@ def reused_control_holdout(plan, stage):
     return True
 
 
+def moving_opening_digest(plan, stage):
+    return recipe_digest((plan["cycle"], plan["parent"], plan["source"], asdict(stage), plan["control_source_holdout_sha256"],
+                          plan.get("live_stage2_cut_fraction")))
+
+
+def skips_moving_opening_holdout(plan, stage):
+    witness = plan.get("skip_moving_opening_sha256")
+    return (witness is not None and "control_source_holdout_sha256" in plan and witness == moving_opening_digest(plan, stage)
+            and reused_control_holdout(plan, stage))
+
+
 def registered_plan(root, work, state, settings, compute):
     request = settings["progressive_pruning"]
     version = request.get("version")
@@ -507,6 +518,7 @@ def registered_plan(root, work, state, settings, compute):
     path = work / "progressive_plan.json"
     existing = read(path) if path.is_file() else None
     headroom = incumbent_target = incumbent_cuts = incumbent_from_cycle = incumbent_lr = previous_comparison = None
+    previous = None
     stage2_fraction = None
     width_deferred = False
     interpolated_dose = False
@@ -625,6 +637,11 @@ def registered_plan(root, work, state, settings, compute):
             if (version in (3, 4) and source == parent and stage.cuts in (*COMPACT_WIDTHS, 15) and "control_source_holdout_sha256" in base
                     and (existing is None or "early_control_holdout_every" in existing)):
                 base["early_control_holdout_every"] = 2 * RECOVERY_INTERVAL
+            if (version in (3, 4) and previous is not None and previous["attempt"] == 0 and source == parent
+                    and stage.cuts in COMPACT_WIDTHS and "control_source_holdout_sha256" in base
+                    and stage == replace(Stage(**previous["stage"]), start=start)
+                    and (existing is None or "skip_moving_opening_sha256" in existing)):
+                base["skip_moving_opening_sha256"] = moving_opening_digest(base, stage)
             if existing is None:
                 base["checkpoint_every"] = min(CHECKPOINT_EVERY, stage.end - stage.start)
             elif (type(interval := existing.get("checkpoint_every")) is int
@@ -644,6 +661,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("incumbent_lr") != base.get("incumbent_lr")
                 or plan.get("previous_comparison_sha256") != base.get("previous_comparison_sha256")
                 or plan.get("control_source_holdout_sha256") != base.get("control_source_holdout_sha256")
+                or plan.get("skip_moving_opening_sha256") != base.get("skip_moving_opening_sha256")
                 or plan.get("joint_reserve_calibration") is not base.get("joint_reserve_calibration")
                 or plan.get("incumbent_cuts") != base.get("incumbent_cuts")
                 or plan.get("wide_dose_growth") is not base.get("wide_dose_growth")
@@ -698,6 +716,8 @@ def training_options(stage, plan, *, cut):
                        moving_cadence=stage.cuts, moving_defrost_ratio=RETURN_RATIO,
                        bounded_cadence=(CUT_INTERVAL, RETURN_OFFSET, PROTECTION_TICKS), bounded_cut=cut,
                        bounded_minimum_net=stage.minimum_net, moving_recovery_average_offset=stage.average_from - stage.start)
+        if skips_moving_opening_holdout(plan, stage):
+            options["eval_at_start"] = False
     else:
         options.update(fixed_recovery_average_start=stage.average_from, skip_fixed_mask_collection=True)
         if reused_control_holdout(plan, stage):
@@ -972,6 +992,8 @@ def verify_arm(root, plan, stage, receipt, *, moving):
         inputs["train.ckpt_every"] = checkpoint_interval(plan, stage, run.name, moving=moving)
     validate_training_inputs(run, inputs)
     metrics = holdout(run)
+    if moving and inputs.get("train.eval_at_start") is False and stage.start in metrics:
+        raise ValueError("The compact moving arm recorded an unregistered initial holdout")
     verify_early_control_holdouts(metrics, stage, inputs["train.early_holdout_every"])
     if early is not None:
         decision = read(tip / "meta.json").get("tracker", {}).get(RECOVERY_DECISION)
@@ -1013,7 +1035,8 @@ def arm_inputs(plan, stage, name, *, moving):
         "train.deterministic_recovery_holdout_start": stage.window[0] if decision_only else None,
         "train.early_holdout_every": None if moving else plan.get("early_control_holdout_every"),
     }
-    if not moving and reused_control_holdout(plan, stage):
+    skip_opening = skips_moving_opening_holdout(plan, stage) if moving else reused_control_holdout(plan, stage)
+    if skip_opening:
         inputs["train.eval_at_start"] = False
     if "live_stage2_cut_fraction" in plan:
         inputs["prune.live_stage2_cut_fraction"] = plan["live_stage2_cut_fraction"] if moving else None

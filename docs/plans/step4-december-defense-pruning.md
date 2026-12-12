@@ -1238,6 +1238,22 @@ hour for C405. C406 registered the four cuts of 25,344 at constant 1.9e-6
 from the accepted recovery endpoint and opened calibration. Rotation
 after publication returned about 66 GiB of checkpoint space on D:.
 
+The C406 calibration restored its source in 40.5 seconds and the
+moving trainer restored it in 29.7 seconds. A read-only check on that
+source's 1.18 GB model file found no retained pages on the D: mount.
+Buffered reads took 4.51 and 4.55 seconds. Mapped reads took 5.88 and
+5.75 seconds. The Debian virtual disk is hosted on C:, where available
+space falls below the required reserve for a new verified native copy.
+
+C406's moving opening holdout took 60.96 seconds, followed by 12.81
+and 12.82 seconds at +250 and +500. Future direct repeats of a qualified
+compact recipe can omit this post-cut diagnostic. The plan binds the
+omission to the accepted source holdout and full moving recipe. Dose
+changes, derived arms and older registered plans retain their opening
+evaluation. The +250 and +500 safety checks and three strict holdouts
+still run. Part of the opening latency can move to the first compiled
+periodic evaluation. Measure the effect over the complete cycle.
+
 The rejected C395 42,240-dose checkpoints at 1,062,000 and 1,062,250
 moved to Q: after SHA-256 verification. The copy preserves their
 shared collector and latest-checkpoint pointer. It released 8.83 GiB
