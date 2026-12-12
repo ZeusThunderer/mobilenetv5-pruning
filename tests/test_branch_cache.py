@@ -153,6 +153,33 @@ def test_keeps_the_verified_parent_when_its_replacement_cannot_publish(paths, mo
     assert not orphan.exists()
 
 
+def test_accepted_replacement_reclaims_one_bundle_under_space_pressure(paths, monkeypatch):
+    drive, cache = paths
+    previous_source = parent(drive)
+    previous = branch_cache.cached_branch_files(previous_source, cache)
+    previous_stage = previous["model.pt"].parent
+    replacement = parent(drive, "step_00002000")
+    unknown = previous_stage.parent / ("f" * 64)
+    unknown.mkdir(mode=0o700)
+    free = branch_cache._RESERVE + 100_000
+    monkeypatch.setattr(branch_cache, "_available_space", lambda _: free)
+
+    assert not branch_cache.reclaim_superseded_branch_files(replacement, cache)
+    assert previous_stage.is_dir()
+    free = branch_cache._RESERVE
+    assert not branch_cache.reclaim_superseded_branch_files(previous_source, cache)
+    assert previous_stage.is_dir()
+    assert branch_cache.reclaim_superseded_branch_files(replacement, cache)
+    assert not previous_stage.exists() and unknown.is_dir()
+    assert all((previous_source / name).is_file() for name in branch_cache.FILES)
+
+    free = branch_cache._RESERVE + 100_000
+    current = branch_cache.cached_branch_files(replacement, cache)
+    free = branch_cache._RESERVE
+    assert not branch_cache.reclaim_superseded_branch_files(replacement, cache)
+    assert branch_cache.cached_branch_files(replacement, cache, populate=False) == current
+
+
 def test_sha_reread_rejects_mismatch_and_discards_the_incomplete_stage(paths, monkeypatch):
     drive, cache = paths
     source = parent(drive)

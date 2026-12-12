@@ -39,7 +39,10 @@ from pruning_sustained import AVERAGED_QUALITY_STOP, committed_before, recipe_di
 from pruning_sustained import read_receipt as read
 
 from sparsify.oscache import drop_page_cache
-from sparsify.train.branch_cache import promote_prefetched_branch_files
+from sparsify.train.branch_cache import (
+    promote_prefetched_branch_files,
+    reclaim_superseded_branch_files,
+)
 from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
 from sparsify.train.recovery import (
     RECOVERY_DECISION,
@@ -1737,6 +1740,9 @@ def run_cycle(root, cycle_work, state, settings, compute):
     work = cycle_work / PROGRESSIVE_WORK[version]
     work.mkdir(exist_ok=True)
     plan, stage = registered_plan(root, work, state, settings, compute)
+    if (version in (3, 4) and plan.get("candidate_first") is True and plan["source"] == plan["parent"]
+            and reclaim_superseded_branch_files(Path(plan["source"]), native_branch_cache(root))):
+        print(f"Reclaimed superseded native branch files before cycle {plan['cycle']}", flush=True)
     opening_stage = stage
     opening = result = primary_attempt(root, work, plan, state, stage, compute)
     candidate_first = plan.get("candidate_first", False)

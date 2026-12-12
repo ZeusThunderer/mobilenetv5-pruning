@@ -22,6 +22,28 @@ averaged 22,051 per hour. The current rate needed for 20× by the cutoff is
 717,799 per hour. C411 started from the C410 checkpoint with four cuts of
 23,760 and the same learning-rate floor and quality limits.
 
+C411 completed four cuts and all four returns in 308.6 seconds. Its
+ledger records 95,040 removals and 28,512 returns. The cut budgets, layer
+cap and stage-2 allocation matched the registered limits. The first
+strict check reached 83.52% top-1 and CE 0.629167 at step 1,117,500.
+The paired control and physical nonzero count are pending.
+
+The native cache still held a verified, superseded 3.86 GiB bundle from
+C407. Under storage pressure, progressive continuation now retires older
+managed copies for the registered accepted parent. It keeps an already
+verified copy of that parent and leaves the original checkpoints and the
+four-GiB storage reserve in place. The C411 cleanup recovered 3.86 GiB
+inside ext4. Windows C: still reported about 4.75 GiB free, below the
+7.86 GiB needed for a new bundle, so C411 continued with direct reads.
+
+A read-only probe checked two 16 MiB regions of the accepted optimizer
+file. Buffered reads in a separate process took 72–76 ms while the
+regions were held mapped and 79–80 ms after release. Mapped reads took
+12–13 ms while held and 150–151 ms after release. Both paths returned the
+same SHA-256 for each region. The production loader still uses its
+ordinary buffered reads for this BF16 branch. The small-slice result
+does not establish full-checkpoint restore time.
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1

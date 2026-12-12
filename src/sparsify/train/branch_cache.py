@@ -115,7 +115,8 @@ def _sync_directory(path: Path) -> None:
         os.close(fd)
 
 
-def _retire_stages(root: Path, *, keep: Path | None = None, temporary_only: bool = False) -> None:
+def _retire_stages(root: Path, *, keep: Path | None = None, temporary_only: bool = False) -> bool:
+    retired = False
     for entry in root.iterdir():
         if entry == keep:
             continue
@@ -124,8 +125,11 @@ def _retire_stages(root: Path, *, keep: Path | None = None, temporary_only: bool
             if stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700:
                 # The flock guarantees no live publisher owns this staging directory.
                 shutil.rmtree(entry)
+                retired = True
         elif not temporary_only and re.fullmatch(r"[a-f0-9]{64}", entry.name) and _read_stage(entry):
             shutil.rmtree(entry)
+            retired = True
+    return retired
 
 
 @contextmanager
@@ -149,6 +153,27 @@ def prefetch_cache_path(cache: Path) -> Path:
     if sibling.is_symlink():
         raise ValueError("The speculative branch cache must be a canonical sibling")
     return sibling
+
+
+def reclaim_superseded_branch_files(source: Path, cache: Path) -> bool:
+    """Free a prior cache generation when a newly accepted source needs its space."""
+    try:
+        source, cache = source.resolve(strict=True), cache.resolve()
+        root = cache / _DIRECTORY
+        if not root.is_dir() or not _supported_storage(source, root):
+            return False
+        with _locked_cache(root, nonblocking=True):
+            origin = _identities(source)
+            current = root / _key(str(source), origin)
+            needed = sum(info[2] for info in origin.values()) + _RESERVE
+            if _available_space(root) >= needed or _read_stage(current, str(source), origin):
+                return False
+            retired = _retire_stages(root, keep=current)
+            if retired:
+                _sync_directory(root)
+            return retired
+    except (OSError, ValueError):
+        return False
 
 
 def promote_prefetched_branch_files(source: Path, cache: Path) -> bool:
