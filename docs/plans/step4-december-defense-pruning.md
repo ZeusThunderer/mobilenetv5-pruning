@@ -738,6 +738,33 @@ The C403 control reached 83.68% top-1 and CE 0.62844 at +2,000 on
 the compiled holdout. Its complete 3.86 GiB fixed-mask checkpoint took
 46.2 seconds to write, and the same worker logged +2,050 and +2,100
 after the save. The three strict paired checks begin at +2,750.
+C403 accepted at 03:19:35 Moscow on December 12. It retained 133,050
+physical removals at 2.55880×, 83.65% top-1 and CE 0.624395. The
+largest paired CE increase was 0.0018234 and the worst top-1 change
+was −0.16 percentage points. The cycle delivered 125,937 accepted
+removals per calendar hour across 3,803.32 seconds. C400–C403 averaged
+125,143 per hour. From C403, 3× by cutoff requires about 105,843 per
+hour and 20× requires about 627,617 per hour. At the recent four-cycle
+rate, the simple extrapolation is 3.10× by cutoff.
+The final control save took 40.4 seconds and reused 564.5 MiB of mask
+state. The controller used the physical scan completed during training
+and reclaimed 69.9 MiB of C402 calibration cache. C404 started calibration
+from the accepted C403 checkpoint with the same 15 cuts of 12,672 and
+the C399 6,336-weight reserve. The first C403 strict top-1 was below
+the growth margin, so the primary dose held.
+C404 verified both 8,000-image calibration packs. Calibration reported
+79.9 seconds for build and restore, 78.3 for gradients and 41.2 for
+selection and writes. The moving arm then reused the native copy, made
+its full 12,672-weight opening cut at 1,094,000 with signed spend
+0.00466926, and logged optimizer updates through step 1,094,050. Its
+compiled post-cut holdout was 83.61% top-1 with CE 0.625775.
+The next measurable I/O opportunity is the ~80-second cold build and
+restore on acceptance-to-calibration handoff. The moving endpoint is
+already immutable during matched control. A speculative second native
+bundle must preserve the incumbent bundle, keep the 4 GiB Windows
+reserve and use a separate lock so a stopped copy cannot block the
+normal trainer. Promotion should require the exact published checkpoint
+and its cutoff witness. The current controller stages synchronously.
 
 C400 used 190 occupied seconds before the moving arm, 1,852 seconds
 from moving-arm launch to control launch and 1,805 seconds from control
@@ -836,6 +863,18 @@ At the same 190,080 gross removals, C398, C399 v3 and C400 allocated
 23.6%, 31.8% and 18.6% of their cuts to `blocks.2`, respectively.
 The three arms started from different checkpoints. C400 also used a
 lower learning rate.
+
+The 60 actual return events in C400–C403 give an estimate of the
+weights gained by reducing the 30% return. A 25% prefix would retain
+142,560 weights per cycle at the same gross cut count, 7.15% more than
+the observed 133,050. It retained 93.36% of the measured first-order
+signed benefit at the median event and 92.72% at the worst. The 20%
+prefix retained 84.59% at the median and 83.24% at the worst. A single
+C403 event supplied 45.68% of the benefit pooled over all 60 events.
+Using the logged per-event prefixes at a 98% benefit floor would gain
+an average of only 951 weights per cycle. These are training-gradient
+measurements on the 30% trajectory. The current recipe keeps 30% returns
+pending a same-parent quality comparison at a smaller fraction.
 
 At +850 control updates on C400, the median training interval reached
 167.9 images/s. The same measurement in C396–C398 ranged from 167.6
