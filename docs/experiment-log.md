@@ -180,6 +180,24 @@ C410 registered from the accepted checkpoint with four cuts of 23,760,
 constant LR 1.9e-6 and the inherited direct-recovery policy. Its
 calibration process started on the main GPU.
 
+The C410 joint calibration verified a 23,760-weight opening and an
+11,880-weight reserve from one 8,000-image gradient pass. Both used the
+same disjoint 1,024-image training screen. Build and restore, gradients,
+and selection plus writes took 35.7, 79.0 and 42.6 seconds. Joint
+calibration now evaluates the unchanged parent once and reuses that
+score and the exact screen batches for both doses. The two edited
+comparisons for each dose still run separately. CPU replay reproduced
+the independent calibration selections, statistics and screen results.
+
+The C410 candidate applied all four cuts and returns. Its ledger
+retained 66,528 provisional net removals after 311.3 seconds from the
+first cut through the last return, compared with 307.5 seconds at C409.
+Each live selection used 4,276 stage-2 coordinates against its registered
+limit of 4,276. Live selectors took 17.59 seconds combined. The two
+preliminary holdouts reached 83.53% and 83.54% top-1. The first
+deterministic holdout reached 83.60% and CE 0.626501 after 496.2 seconds
+from the first cut. Its BF16 eager forward took 60.4 seconds.
+
 New ordinary compact stages also evaluate the preliminary no-cut holdouts
 every 500 updates when the accepted source holdout is available. The strict
 250-update decision window stays registered at the original steps. This

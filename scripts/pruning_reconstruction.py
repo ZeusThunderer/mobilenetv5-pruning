@@ -103,18 +103,16 @@ def measure_layer_costs(state, layout, edits):
 
 
 @torch.no_grad()
-def compare_train_cut(state, layout, indices, seed, original, calibrated):
+def score_training_panel(state, batches):
     cfg = state.cfg
-    loader = grads.list_loader(cfg.data.root, indices, aug_cfg(cfg), seed, cfg.data.batch_size, 2, augment=False)
-    batches = [(x, y) for x, y in loader]
+    return evaluate(state.model, ((x.to(state.device), y.to(state.device)) for x, y in batches),
+                    smoothing=cfg.aug.smoothing)["loss"]
 
-    def score():
-        return evaluate(state.model, ((x.to(state.device), y.to(state.device)) for x, y in batches),
-                        smoothing=cfg.aug.smoothing)["loss"]
 
+@torch.no_grad()
+def compare_train_cut(state, layout, indices, batches, baseline, original, calibrated):
     weights = {item.name: (matrix(item.param), matrix(mask))
                for item, mask in zip(state.prunables, state.halt.masks, strict=True)}
-    baseline = score()
     measurements = []
     for edits, stats in (original, calibrated):
         saved = {}
@@ -124,7 +122,7 @@ def compare_train_cut(state, layout, indices, seed, original, calibrated):
                 rows = (edit["index"] // weight.shape[1]).unique()
                 saved[name] = (rows, weight[rows], mask[rows])
             apply_edits(state, layout, edits, stats, "curvature")
-            measurements.append(score())
+            measurements.append(score_training_panel(state, batches))
         finally:
             for name, (rows, values, masks) in saved.items():
                 weight, mask = weights[name]
@@ -174,7 +172,7 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
         edits, stats = widen_row_cuts(edits, stats, row_cut_fraction, first_row_cut_fraction_max, select)
     extra = {}
     if independent_panel is not None:
-        indices, seed, calibration_hash = independent_panel
+        indices, batches, baseline, calibration_hash = independent_panel
         costs = measure_layer_costs(state, layout, edits)
 
         def weighted(fraction):
@@ -183,7 +181,7 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
         adjusted = weighted(row_cut_fraction)
         if first_row_cut_fraction_max is not None:
             adjusted = widen_row_cuts(*adjusted, row_cut_fraction, first_row_cut_fraction_max, weighted)
-        measured = compare_train_cut(state, layout, indices, seed, (edits, stats), adjusted)
+        measured = compare_train_cut(state, layout, indices, batches, baseline, (edits, stats), adjusted)
         if measured["calibrated_selected"]:
             edits, stats = adjusted
         else:
@@ -290,9 +288,6 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
         indices, screen = indices[:8000], indices[8000:9024]
         if len(screen) != 1024 or set(indices).intersection(screen):
             raise ValueError("The two training panels must be disjoint and complete")
-        options_panel = {"independent_panel": (screen, seed, hashlib.sha256(json.dumps(indices).encode()).hexdigest())}
-    else:
-        options_panel = {}
     loader = grads.list_loader(cfg.data.root, indices, aug_cfg(cfg), seed, cfg.data.batch_size, 4)
     modules = dict(state.model.named_modules())
     grams, widths, handles = {}, {}, []
@@ -380,6 +375,15 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
         options["emphasize_signed_strength"] = True
     if activation_residual:
         options["measure_activation_energy"] = True
+    options_panel = {}
+    if calibrated_allocation:
+        panel_loader = grads.list_loader(cfg.data.root, screen, aug_cfg(cfg), seed, cfg.data.batch_size, 2, augment=False)
+        batches = list(panel_loader)
+        baseline = score_training_panel(state, batches)
+        if not math.isfinite(baseline):
+            raise ValueError("Nonfinite classification loss in the independent training panel")
+        calibration_hash = hashlib.sha256(json.dumps(indices).encode()).hexdigest()
+        options_panel["independent_panel"] = (screen, batches, baseline, calibration_hash)
     # Publish the other dose first, with its origin in the same atomic receipt.
     if also is not None:
         freeze_pack(state, layout, parent, *also, shared_calibration_origin=output, **options, **options_panel)

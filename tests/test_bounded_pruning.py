@@ -4382,6 +4382,7 @@ def test_joint_calibration_records_the_origin_without_changing_the_selection(pol
     monkeypatch.setattr(calibration.grads, "shuffled_subset", lambda *a: list(range(9024 if allocation else 8)))
     panels = []
     collections = []
+    scores = []
 
     def loader(root, indices, *args, **kwargs):
         panels.append(tuple(indices))
@@ -4397,6 +4398,7 @@ def test_joint_calibration_records_the_origin_without_changing_the_selection(pol
 
     def evaluate(model, batches, **kwargs):
         x, y = next(iter(batches))
+        scores.append(torch.equal(model[0].weight, original))
         return {"loss": float(torch.nn.functional.cross_entropy(model(x), y))}
 
     monkeypatch.setattr(calibration.grads, "list_loader", loader)
@@ -4409,7 +4411,8 @@ def test_joint_calibration_records_the_origin_without_changing_the_selection(pol
     calibration.collect_and_freeze(state, parent, first, .003, 1, 1., also=(second, .02, 2, 1.), **options)
     assert collections == [42]
     if allocation:
-        assert panels == [tuple(range(8000)), tuple(range(8000, 9024)), tuple(range(8000, 9024))]
+        assert panels == [tuple(range(8000)), tuple(range(8000, 9024))]
+        assert scores == [True, False, False, False, False]
     receipt = policy.read(second.with_suffix(".json"))
     assert receipt["shared_calibration_origin"] == str(first.resolve())
     for shared, budget, target in ((first, .003, 1), (second, .02, 2)):
