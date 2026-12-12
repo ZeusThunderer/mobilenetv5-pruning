@@ -1571,6 +1571,8 @@ def verify_incumbent_rejection(root, work, plan, state, stage, result):
 
 
 def reanchor_acceptance_reason(plan):
+    if plan.get("batch_headroom") is True:
+        return "progressive_batch_headroom_wide_pair"
     if "seed_retrial" in plan:
         return "progressive_seed_retrial_pair"
     if "continuous_retrial" in plan:

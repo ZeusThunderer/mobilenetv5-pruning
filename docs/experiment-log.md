@@ -36,6 +36,18 @@ absolute and paired checks after that cut. The recovery launcher now pins
 the accumulation count in its saved configuration and validates it on
 resume.
 
+A preliminary compiled holdout at +500 updates measured 83.55% top-1 and
+0.628412 CE. It precedes the three deterministic qualification checks.
+
+A qualified warm checkpoint opens one comparison at eight cuts of 25,344
+weights for the current 12,672-weight incumbent. The proposed net count
+after returns is 141,928. The optimizer uses the compact constant 1.9e-6
+schedule in the candidate and the no-cut control. Both start from the same
+warm checkpoint. The controller replays the warm training configuration,
+physical mask, calibration digest and paired holdouts before publishing.
+It resumes an interrupted comparison with its saved plan and preserves a
+completed rejection. The larger dose still needs live qualification.
+
 ## 2026-12-09 — C386 continuation and frozen-gradient audit
 
 The original C385 and C386 receipts recorded two completed holdout rejections

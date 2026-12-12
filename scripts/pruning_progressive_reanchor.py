@@ -269,11 +269,14 @@ def _pending_alternate(root, work, plan, probe, remaining):
 
 def can_reanchor(root, work, state, original, deadline) -> bool:
     """Check whether a terminal ordinary stop can enter or resume the single recovery."""
+    from pruning_progressive_batch_headroom import can_batch_wide
     from pruning_progressive_rewarm import can_rewarm, followup_attempt
 
     plan = _admit(root, work, state, original, deadline)
     if plan is None:
         return False
+    if can_batch_wide(work, original, deadline - time.time()):
+        return True
     if followup_attempt(work, original) is not None:
         return can_rewarm(root, work, state, original, deadline - time.time())
     directory = work / ATTEMPT
@@ -749,9 +752,13 @@ def _replay(root, work, state, original, plan):
 
 def replay_reanchor(root, work, state, original):
     """Rebuild a successful receipt without opening a new compute or acceptance window."""
+    from pruning_progressive_batch_headroom import WITNESS as BATCH_WITNESS
+    from pruning_progressive_batch_headroom import replay_batch_wide
     from pruning_progressive_rewarm import WITNESS, replay_rewarm
 
     plan = _plan(root, work, state, original, original["deadline"])
+    if (work / BATCH_WITNESS).is_file():
+        return replay_batch_wide(root, work, state, original)
     if (work / WITNESS).is_file():
         return replay_rewarm(root, work, state, original)
     if any((work / name / "acceptance.json").is_file() for name in (DIRECT_RETRIAL, SEED_RETRIAL)):
@@ -858,11 +865,14 @@ def accepted_lower_rate_comparison(root, state, deadline):
 
 def run_reanchor(root, work, state, original, compute):
     """Resume or run the registered recovery once, returning only an independently verified pass."""
+    from pruning_progressive_batch_headroom import run_batch_wide
     from pruning_progressive_rewarm import followup_attempt, run_rewarm
 
     plan = _admit(root, work, state, original, compute.deadline)
     if plan is None:
         return None
+    if (wide := run_batch_wide(root, work, state, original, compute)) is not None:
+        return wide
     if followup_attempt(work, original) is not None:
         return run_rewarm(root, work, state, original, compute)
     directory = work / ATTEMPT
