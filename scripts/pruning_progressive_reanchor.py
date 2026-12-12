@@ -190,6 +190,17 @@ def _alternate_plan(plan, baseline):
             "reference_probe_sha256": recipe_digest(baseline), "name": name}
 
 
+def _alternate_qualifies_as_source(plan, baseline, result):
+    if result.get("passed") is True or _compact_probe_retry(plan, result):
+        return True
+    window = result.get("window", [])
+    floor = plan["min_top1"]
+    return (result.get("passed") is False and len(window) == 3 and window[-1]["top1"] >= floor + .0005
+            and all(0 < row["loss"] <= plan["max_ce"] for row in window)
+            and all(floor - .0002 <= row["top1"] < floor and row["top1"] >= reference["top1"] + .001
+                    for row, reference in zip(window[:2], baseline["window"][:2], strict=True)))
+
+
 def _alternate_probe(root, work, state, plan, baseline):
     directory = work / ALTERNATE_RATE
     result_path = directory / "result.json"
@@ -201,10 +212,10 @@ def _alternate_probe(root, work, state, plan, baseline):
             or any(path.resolve() != path or path.stat().st_ctime_ns / 1e9 >= plan["deadline"] for path in (plan_path, result_path))):
         raise ValueError("The alternate-rate probe differs from its fixed-mask comparison plan")
     result = read(result_path)
-    if result.get("passed") is False and not _compact_probe_retry(plan, result):
+    if result.get("passed") is False and not _alternate_qualifies_as_source(plan, baseline, result):
         return None
     verified = _measure_probe(root, state, expected)
-    if verified != result or (verified["passed"] is not True and not _compact_probe_retry(plan, verified)):
+    if verified != result or not _alternate_qualifies_as_source(plan, baseline, verified):
         raise ValueError("The alternate-rate probe differs from its verified holdouts and mask")
     return verified
 
@@ -365,7 +376,7 @@ def _run_probe(root, work, state, plan, compute):
     return result
 
 
-def _retry_plan(original, plan, probe, *, frozen=None):
+def _retry_plan(original, plan, probe, *, frozen=None, alternate=False):
     fields = ("parent", "registration_sha256", "cycle", "deadline", "total", "max_loss", "min_top1", "candidate_first",
               "work", "stop_infeasible", "decision_holdout_only", "checkpoint_every", "live_stage2_cut_fraction")
     retry = {**{field: original[field] for field in fields if field in original}, "source": probe["checkpoint"],
@@ -374,7 +385,7 @@ def _retry_plan(original, plan, probe, *, frozen=None):
     compact = _compact_probe_retry(plan, probe)
     if frozen is not None and compact:
         retry["compact_probe_retry"] = True
-    if (frozen is not None and plan.get("compact_absolute_probe") is True and (probe.get("passed") is True or compact)
+    if (frozen is not None and plan.get("compact_absolute_probe") is True and (probe.get("passed") is True or compact or alternate)
             and stage.cuts in COMPACT_WIDTHS and stage.lr == stage.floor_lr
             and retry.get("decision_holdout_only") is True and retry.get("stop_infeasible") is True
             and (not frozen.is_file() or read(frozen).get("continuous_compact_recovery") is True)):
@@ -537,7 +548,7 @@ def _replay(root, work, state, original, plan):
     outcome, selected = _selected_probe(root, work, state, plan, probe)
     if outcome is not None:
         frozen = directory / "retry_plan.json"
-        retry_plan = _retry_plan(original, plan, selected, frozen=frozen)
+        retry_plan = _retry_plan(original, plan, selected, frozen=frozen, alternate=outcome == ALTERNATE_RATE_RESULT)
         _frozen(frozen, retry_plan)
         if outcome != "result.json":
             _frozen(directory / "result.json", _failure(plan, probe))
@@ -722,7 +733,7 @@ def run_reanchor(root, work, state, original, compute):
         if needed and compute.remaining_seconds <= needed:
             return None
         frozen = directory / "retry_plan.json"
-        retry_plan = _retry_plan(original, plan, selected, frozen=frozen)
+        retry_plan = _retry_plan(original, plan, selected, frozen=frozen, alternate=outcome == ALTERNATE_RATE_RESULT)
         _frozen(frozen, retry_plan, create=True)
     stage = Stage(**retry_plan["stage"])
     pair_path = work / PAIR_RECEIPT

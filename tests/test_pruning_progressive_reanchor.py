@@ -234,14 +234,16 @@ def test_headroom_recovery_cannot_widen_a_failed_short_stage(modules, tmp_path, 
         assert planned["min_top1"] == reanchor.MIN_TOP1 and "compact_absolute_probe" not in planned
 
 
-@pytest.mark.parametrize("mode", ["failed", "ordinary", "continuous", "narrow_miss", "alternate_rate", "alternate_near", "scheduled_alternate"])
+@pytest.mark.parametrize("mode", ["failed", "ordinary", "continuous", "narrow_miss", "alternate_rate", "alternate_near",
+                                  "alternate_two_early", "scheduled_alternate"])
 def test_completed_reanchor_replays_the_same_pair_without_new_compute(modules, tmp_path, monkeypatch, mode):
     progressive, reanchor, _ = modules
     probe_passed = mode in ("ordinary", "continuous")
-    continuous = mode in ("continuous", "narrow_miss", "alternate_rate", "alternate_near", "scheduled_alternate")
+    continuous = mode not in ("failed", "ordinary")
     narrow_miss = mode == "narrow_miss"
     alternate_near = mode == "alternate_near"
-    alternate_rate = mode in ("alternate_rate", "alternate_near", "scheduled_alternate")
+    alternate_two_early = mode == "alternate_two_early"
+    alternate_rate = mode in ("alternate_rate", "alternate_near", "alternate_two_early", "scheduled_alternate")
     work = tmp_path / "cycle_400/progressive_v3"
     work.mkdir(parents=True)
     deadline = time.time() + 18000
@@ -285,9 +287,13 @@ def test_completed_reanchor_replays_the_same_pair_without_new_compute(modules, t
         alt_plan = {**plan, "lr": 3.8e-6, "floor_lr": 1.9e-6, "decay_from": prior["step"] + 500,
                     "reference_probe_sha256": progressive.recipe_digest(probe), "name": name}
         tip = tmp_path / name / "ckpt" / f"step_{plan['end']:08d}"
-        top1s = (.8348 if alternate_near else .8351, .8362, .8364)
-        selected = {"plan_sha256": progressive.recipe_digest(alt_plan), "checkpoint": str(tip), "passed": not alternate_near,
+        top1s = (.8348 if alternate_near or alternate_two_early else .8351, .8349 if alternate_two_early else .8362, .8364)
+        selected = {"plan_sha256": progressive.recipe_digest(alt_plan), "checkpoint": str(tip),
+                    "passed": not (alternate_near or alternate_two_early),
                     "window": [{"top1": top1, "loss": .624} for top1 in top1s]}
+        if alternate_two_early:
+            low_terminal = [*selected["window"][:2], {"top1": .8354, "loss": .624}]
+            assert not reanchor._alternate_qualifies_as_source(plan, probe, {**selected, "window": low_terminal})
         if mode != "scheduled_alternate":
             alt_dir.mkdir()
             progressive.record(alt_dir / "plan.json", alt_plan)

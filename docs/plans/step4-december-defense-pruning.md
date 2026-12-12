@@ -1379,6 +1379,10 @@ can each qualify the endpoint for one continuous compact candidate and
 its matched control. The controller reconstructs
 the learning-rate schedule, mask lineage and all three deterministic
 measurements from the checkpoint and logs before using the probe.
+An alternate-rate probe can also provide the pair's source when both
+early checks miss by at most two images each, each improves by at least
+ten images over the corresponding constant-rate check, and the final
+check reaches 83.55% with all three CEs at most 0.631.
 
 The rejected C395 42,240-dose checkpoints at 1,062,000 and 1,062,250
 moved to Q: after SHA-256 verification. The copy preserves their
