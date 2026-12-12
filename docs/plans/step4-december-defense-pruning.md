@@ -967,6 +967,26 @@ at 1,100,500. It keeps augmentation, LR, data order and the three deterministic
 holdouts. The candidate must pass before training a matched reference with
 the original prefix and the same reduced-dropout tail. A narrow accuracy-only
 failure at the original continuation's first check admits this comparison once.
+The reduced-dropout candidate restored the step 1,100,500 capped endpoint
+at 07:25 Moscow and logged 50 optimizer updates at the registered LR by
+07:28. The RTX 5070 Ti performed the training. The C395 plain-CE rank
+recovery endpoint at step 1,066,500 was archived and verified by SHA-256
+before launch, releasing 3.86 GiB and leaving 17.29 GiB free on D:.
+The first strict reduced-dropout check reached 83.44% top-1 and CE 0.628899
+at step 1,100,750. This was six additional correct predictions relative to
+the original continuation, six short of the floor. The candidate saved its
+endpoint and stopped. The controller retained C404 and skipped the reference.
+
+A separate fixed-mask run starts with accepted C404 at step 1,097,250.
+It uses 500 updates at 7.5e-6 and then decays to 1.9e-6 at step 1,100,250.
+The run averages the final 750 updates, preserves augmentation and the accepted
+mask, acquires the campaign's RTX 5070 Ti lock and charges the campaign clock.
+Three deterministic measurements must each reach 83.70% top-1 with final
+CE at most 0.631 to qualify the endpoint as a possible parent for a new cut.
+It runs as `efficient-nn-c405-headroom-rewarm.service` with a 40-minute
+ceiling. The trainer loaded C404 from the verified native cache and logged
+its first 50 optimizer updates at step 1,097,300 and LR 7.5e-6 at 07:35
+Moscow time. The accepted cursor still advances only after a new matched cut.
 
 A Windows D: probe confirmed that a cross-run hard link changes the source
 mask's `ctime` on creation and removal. This would invalidate an earlier
