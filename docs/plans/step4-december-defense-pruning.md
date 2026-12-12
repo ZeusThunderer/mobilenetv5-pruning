@@ -873,6 +873,18 @@ the existing absolute and paired gates and a physical count of net
 removals. The failed probe stays recorded, and its weights are excluded
 from both arms of this retry. A second retry requires a new decision.
 
+The service resumed at 05:49 Moscow after the failed probe committed its
+receipt. The C405 retry loaded the accepted C404 checkpoint in 7.8 seconds
+and applied the verified selection at 05:49:19. The cut removed all 6,336
+weights from the positive signed pool, with spent wdw 0.004526105 and zero
+negative removals. Its opening cut receipt matched the high-rate reserve
+apart from the timestamp. The two trainer configs differed in the run name
+and the learning-rate parameters. At 05:51:37 the retry reported +50
+optimizer updates at `3.75e-6`. The opening compiled top-1 was 83.66%, six
+images below the earlier reserve's opening compiled observation. Both
+observations occurred before the first optimizer update. Acceptance uses
+the three deterministic holdouts and the paired control.
+
 New v3/v4 reserve recoveries can reuse the verified deterministic
 holdout at their starting checkpoint, as primary recoveries already do.
 Frozen earlier launches retain their initial evaluation behavior. A
