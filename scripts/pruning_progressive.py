@@ -156,11 +156,31 @@ class Stage:
 
     @property
     def window(self):
-        return list(range(self.end - 2 * RECOVERY_INTERVAL, self.end + 1, RECOVERY_INTERVAL))
+        return holdout_window(self.end)
 
     @property
     def control_key(self):
-        return recipe_digest((self.start, self.end, self.lr, self.floor_lr))[:10]
+        return control_key_at(self, self.end)
+
+
+def holdout_window(end):
+    return list(range(end - 2 * RECOVERY_INTERVAL, end + 1, RECOVERY_INTERVAL))
+
+
+def recovery_ceiling(stage, plan):
+    return stage.end + (2 * RECOVERY_INTERVAL if plan.get("continuous_compact_recovery") is True else 0)
+
+
+def recovery_steps(stage, plan):
+    return range(stage.window[0], recovery_ceiling(stage, plan) + 1, RECOVERY_INTERVAL)
+
+
+def receipt_endpoint(stage, receipt):
+    return receipt.get("endpoint", receipt.get("infeasible_at", stage.end))
+
+
+def control_key_at(stage, end):
+    return recipe_digest((stage.start, end, stage.lr, stage.floor_lr))[:10]
 
 
 def retry_stage(stage, control_passed, *, candidate_first=False):
@@ -664,6 +684,9 @@ def registered_plan(root, work, state, settings, compute):
     compact_reserve = version in (3, 4) and candidate_first and source == parent and stage.cuts in COMPACT_WIDTHS and stage.target >= 4
     if (incumbent_target is not None or compact_reserve) and (existing is None or existing.get("joint_reserve_calibration") is True):
         base["joint_reserve_calibration"] = True
+    if (compact_reserve and stage.lr == stage.floor_lr
+            and (existing is None or existing.get("continuous_compact_recovery") is True)):
+        base["continuous_compact_recovery"] = True
     if incumbent_lr is not None:
         base["incumbent_lr"] = incumbent_lr
     if previous_comparison is not None:
@@ -687,6 +710,7 @@ def registered_plan(root, work, state, settings, compute):
                 if source_holdout is not None and source_holdout == state.get("holdout"):
                     base["control_source_holdout_sha256"] = recipe_digest(source_holdout)
             if (version in (3, 4) and source == parent and stage.cuts in (*COMPACT_WIDTHS, 15) and "control_source_holdout_sha256" in base
+                    and not base.get("continuous_compact_recovery")
                     and (existing is None or "early_control_holdout_every" in existing)):
                 base["early_control_holdout_every"] = 2 * RECOVERY_INTERVAL
             if (version in (3, 4) and previous is not None and previous["attempt"] == 0 and source == parent
@@ -715,6 +739,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("control_source_holdout_sha256") != base.get("control_source_holdout_sha256")
                 or plan.get("skip_moving_opening_sha256") != base.get("skip_moving_opening_sha256")
                 or plan.get("joint_reserve_calibration") is not base.get("joint_reserve_calibration")
+                or plan.get("continuous_compact_recovery") is not base.get("continuous_compact_recovery")
                 or plan.get("incumbent_cuts") != base.get("incumbent_cuts")
                 or plan.get("wide_dose_growth") is not base.get("wide_dose_growth")
                 or plan.get("interpolated_dose") is not base.get("interpolated_dose")
@@ -727,7 +752,7 @@ def registered_plan(root, work, state, settings, compute):
     else:
         if source != parent and headroom is None and verify_control_anchor(root, state, source) != start:
             raise ValueError("The warm checkpoint changed its accepted mask or lineage")
-        if compute.remaining_seconds <= stage_budget_seconds(stage):
+        if compute.remaining_seconds <= stage_budget_seconds(stage) + recovery_ceiling(stage, base) - stage.end:
             raise DeadlineReached("The next progressive stage cannot finish before the cutoff")
         plan = {**base, "wall_start": state["accepted_at"], "clock": meter_stamp(compute, compute.checkpoint())}
         record(path, plan)
@@ -752,7 +777,7 @@ def activity(work, plan, label, action, *args, on_metric=None, **kwargs):
 
 def progressive_gate(stage, plan):
     steps = stage.end - stage.start
-    return RecoveryGate(steps, plan["max_loss"], plan["min_top1"], max_steps=steps,
+    return RecoveryGate(steps, plan["max_loss"], plan["min_top1"], max_steps=recovery_ceiling(stage, plan) - stage.start,
                         stop_infeasible=plan.get("stop_infeasible", False))
 
 
@@ -875,6 +900,8 @@ def archival_control(plan, stage, name, *, moving):
 
 
 def checkpoint_interval(plan, stage, name, *, moving):
+    if plan.get("continuous_compact_recovery"):
+        return recovery_ceiling(stage, plan) - stage.start
     if archival_control(plan, stage, name, moving=moving):
         # The archival reference used the same trajectory and saved more often.
         return LEGACY_CHECKPOINT_EVERY
@@ -919,16 +946,22 @@ def minimum_arm_free(root, plan, stage, name, *, moving):
     return MIN_FREE - credit
 
 
-def measure_arm(root, work, plan, stage, compute, label, *, cut=None, on_metric=None):
-    name = arm_name(root, plan, label, moving=cut is not None)
-    allowance = .65 * (stage.end - stage.start) + 360
+def measure_arm(root, work, plan, stage, compute, label, *, cut=None, on_metric=None, control_end=None):
+    moving = cut is not None
+    name = arm_name(root, plan, label, moving=moving)
+    limit = recovery_ceiling(stage, plan)
+    planned_end = limit if moving else control_end or stage.end
+    allowance = .65 * (planned_end - stage.start) + 360
     remaining = timed_phase(work, compute, label, allowance)
     options = {**training_options(stage, plan, cut=cut), "timeout": remaining,
-               "checkpoint_every": checkpoint_interval(plan, stage, name, moving=cut is not None)}
-    if archival_control(plan, stage, name, moving=cut is not None):
+               "checkpoint_every": checkpoint_interval(plan, stage, name, moving=moving)}
+    if not moving and planned_end < limit:
+        options.pop("checkpoint_every")
+        options.update(staged_endpoint=planned_end, stop_at_stage=True)
+    if archival_control(plan, stage, name, moving=moving):
         options.pop("deterministic_recovery_holdout_start", None)
     try:
-        tip = activity(work, plan, label, train, name, root, Path(plan["source"]), None, stage.start, stage.end - stage.start,
+        tip = activity(work, plan, label, train, name, root, Path(plan["source"]), None, stage.start, limit - stage.start,
                        moving_budget=SIGNED_BUDGET if cut else None, lr=stage.lr, training_options=options, on_metric=on_metric,
                        before_launch=lambda: check_resources(root, minimum_free=minimum_arm_free(
                            root, plan, stage, name, moving=cut is not None)))
@@ -938,6 +971,16 @@ def measure_arm(root, work, plan, stage, compute, label, *, cut=None, on_metric=
         if "safety stop recorded" not in str(error):
             raise
         return {"run": name, "reason": str(error), "passed": False}
+    if plan.get("continuous_compact_recovery"):
+        endpoint = int(tip.name.removeprefix("step_"))
+        if endpoint not in range(stage.end, limit + 1, RECOVERY_INTERVAL) or not moving and endpoint != planned_end:
+            raise ValueError("The continuous compact arm missed its registered endpoint")
+        metrics = holdout(tip.parents[1])
+        passed = recovery_window_passes(metrics, endpoint, plan["max_loss"], plan["min_top1"])
+        receipt = {"run": name, "checkpoint": str(tip), "passed": passed, "endpoint": endpoint}
+        if moving and not passed and endpoint < limit:
+            return {**receipt, "infeasible_at": endpoint}
+        return {**receipt, "window": [metrics[step] for step in holdout_window(endpoint)]}
     if tip.name != f"step_{stage.end:08d}":
         if cut is None or not plan.get("stop_infeasible") or tip.name not in {f"step_{step:08d}" for step in stage.window[:-1]}:
             raise ValueError("The progressive arm missed its registered deterministic recovery window")
@@ -992,8 +1035,10 @@ def verify_dose(plan, state, stage, path, *, endpoint=None):
         verified_stage2_allocation,
     )
 
+    if endpoint is None and plan.get("continuous_compact_recovery"):
+        endpoint = int(path.name.removeprefix("step_"))
     end = stage.end if endpoint is None else endpoint
-    if end not in stage.window or path.name != f"step_{end:08d}":
+    if end not in recovery_steps(stage, plan) or path.name != f"step_{end:08d}":
         raise ValueError("The signed dose must come from a registered recovery checkpoint")
     run = path.parents[1]
     rows = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes())]
@@ -1034,12 +1079,22 @@ def verify_arm(root, plan, stage, receipt, *, moving):
         return {}, None
     run = root / receipt["run"]
     early = receipt.get("infeasible_at")
-    if early is not None and (not moving or not plan.get("stop_infeasible") or early not in stage.window[:-1] or receipt["passed"]):
+    continuous = plan.get("continuous_compact_recovery") is True
+    limit = recovery_ceiling(stage, plan)
+    endpoint = receipt_endpoint(stage, receipt) if continuous else stage.end if early is None else early
+    if continuous and (type(endpoint) is not int or receipt.get("endpoint") != endpoint
+                       or endpoint not in range(stage.end, limit + 1, RECOVERY_INTERVAL)):
+        raise ValueError("The continuous compact arm uses an unregistered endpoint")
+    early_steps = range(stage.end, limit, RECOVERY_INTERVAL) if continuous else stage.window[:-1]
+    if early is not None and (not moving or not plan.get("stop_infeasible") or early not in early_steps
+                              or early != endpoint or receipt["passed"]):
         raise ValueError("The progressive arm reports an unregistered early stop")
-    tip = complete_checkpoint(run, stage.end if early is None else early).resolve()
+    tip = complete_checkpoint(run, endpoint).resolve()
     if str(tip) != receipt["checkpoint"] or tip.parents[2] != root:
         raise ValueError("The progressive arm differs from its saved checkpoint")
     inputs = arm_inputs(plan, stage, run.name, moving=moving)
+    if continuous and not moving:
+        inputs["train.staged_endpoint"] = endpoint if endpoint < limit else None
     if "checkpoint_every" in plan:
         inputs["train.ckpt_every"] = checkpoint_interval(plan, stage, run.name, moving=moving)
     validate_training_inputs(run, inputs)
@@ -1047,6 +1102,23 @@ def verify_arm(root, plan, stage, receipt, *, moving):
     if moving and inputs.get("train.eval_at_start") is False and stage.start in metrics:
         raise ValueError("The compact moving arm recorded an unregistered initial holdout")
     verify_early_control_holdouts(metrics, stage, inputs["train.early_holdout_every"])
+    if continuous:
+        observed = range(stage.window[0], endpoint + 1, RECOVERY_INTERVAL)
+        if not observed_full_recovery(run, stage.average_from, observed, moving=moving, deterministic_holdout=True):
+            raise ValueError("The continuous compact arm lacks its deterministic holdouts")
+        if moving:
+            decision = read(tip / "meta.json").get("tracker", {}).get(RECOVERY_DECISION)
+            expected = progressive_gate(stage, plan).decision(metrics, stage.start, endpoint, RECOVERY_INTERVAL)
+            if (not expected or decision != expected or expected["status"] == "continue"
+                    or (expected["status"] == "passed") != receipt["passed"]
+                    or not receipt["passed"] and endpoint < limit and early is None):
+                raise ValueError("The continuous compact arm disagrees with its terminal recovery decision")
+        if early is not None:
+            return {}, None
+        if ([metrics.get(step) for step in holdout_window(endpoint)] != receipt["window"]
+                or recovery_window_passes(metrics, endpoint, plan["max_loss"], plan["min_top1"]) != receipt["passed"]):
+            raise ValueError("The continuous compact arm disagrees with its selected holdout window")
+        return metrics, read(run / "config.json")
     if early is not None:
         decision = read(tip / "meta.json").get("tracker", {}).get(RECOVERY_DECISION)
         expected = progressive_gate(stage, plan).decision(metrics, stage.start, early, RECOVERY_INTERVAL)
@@ -1075,13 +1147,14 @@ def verify_early_control_holdouts(metrics, stage, interval):
 
 def arm_inputs(plan, stage, name, *, moving):
     decision_only = plan.get("decision_holdout_only") and not archival_control(plan, stage, name, moving=moving)
+    limit = recovery_ceiling(stage, plan)
     inputs = {
         "init.ckpt": plan["source"], "init.damage": None, "init.selection": None,
         "prune.enabled": moving, "defrost.enabled": moving, "data.eval_splits": ["holdout"],
         "optim.lr": stage.lr, "optim.schedule": "linear_tail_recovery", "optim.recovery_start_step": stage.fixed,
-        "optim.recovery_decay_steps": stage.end - stage.fixed, "optim.min_lr_ratio": stage.floor_lr / stage.lr,
+        "optim.recovery_decay_steps": limit - stage.fixed, "optim.min_lr_ratio": stage.floor_lr / stage.lr,
         "train.recovery_weight_average_every": RECOVERY_INTERVAL, "train.eval_every": RECOVERY_INTERVAL,
-        "train.steps": stage.end - stage.start,
+        "train.steps": limit - stage.start,
         "train.moving_recovery_average_start": stage.average_from if moving else None,
         "train.fixed_recovery_average_start": None if moving else stage.average_from,
         "train.deterministic_recovery_holdout_start": stage.window[0] if decision_only else None,
@@ -1090,6 +1163,9 @@ def arm_inputs(plan, stage, name, *, moving):
     skip_opening = skips_moving_opening_holdout(plan, stage) if moving else reused_control_holdout(plan, stage)
     if skip_opening:
         inputs["train.eval_at_start"] = False
+    if moving and plan.get("continuous_compact_recovery"):
+        inputs["train.recovery"] = {"min_steps": stage.end - stage.start, "max_steps": limit - stage.start,
+                                    "max_loss": plan["max_loss"], "min_top1": plan["min_top1"], "stop_infeasible": True}
     if "live_stage2_cut_fraction" in plan:
         inputs["prune.live_stage2_cut_fraction"] = plan["live_stage2_cut_fraction"] if moving else None
     return inputs
@@ -1102,13 +1178,15 @@ def verify_decision(root, plan, state, stage, moved, control, *, dose_verificati
         raise ValueError("A progressive control may be skipped only after a registered absolute rejection")
     candidate_metrics, candidate_config = verify_arm(root, plan, stage, moved, moving=True)
     control_metrics, control_config = verify_arm(root, plan, stage, control, moving=False)
-    if control_config is not None and verify_control_anchor(root, state, Path(control["checkpoint"])) != stage.end:
+    continuous = plan.get("continuous_compact_recovery") is True
+    endpoint = receipt_endpoint(stage, moved) if continuous else stage.end
+    if control_config is not None and verify_control_anchor(root, state, Path(control["checkpoint"])) != endpoint:
         raise ValueError("The progressive control differs from the accepted mask or pre-registered endpoint")
     if candidate_config is not None and control_config is not None and any(
         candidate_config[key] != control_config[key] for key in ("seed", "data", "aug", "model", "optim")
     ):
         raise ValueError("The progressive pair used different training settings")
-    paired, window = matched_window(candidate_metrics, control_metrics, stage.end)
+    paired, window = matched_window(candidate_metrics, control_metrics, endpoint)
     mask_net, net = 0, 0
     if moved.get("checkpoint") and "infeasible_at" not in moved:
         verified = dose_verification.verified() if dose_verification is not None else None
@@ -1116,16 +1194,20 @@ def verify_decision(root, plan, state, stage, moved, control, *, dose_verificati
         if verified is not None:
             mask_net, net = verified
         elif not moved["passed"] and plan.get("work") in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4]):
-            mask_net, net = verify_rejected_dose(verify_dose, plan, state, stage, checkpoint, endpoint=stage.end)
+            mask_net, net = verify_rejected_dose(verify_dose, plan, state, stage, checkpoint, endpoint=endpoint)
         else:
             mask_net, net = verify_dose(plan, state, stage, checkpoint)
-    return {"plan_sha256": recipe_digest(plan), "stage": asdict(stage), "candidate": moved, "control": control,
-            "paired": window, "mask_net": mask_net, "net": net,
-            "passed": moved["passed"] and paired and min(mask_net, net) >= stage.minimum_net}
+    result = {"plan_sha256": recipe_digest(plan), "stage": asdict(stage), "candidate": moved, "control": control,
+              "paired": window, "mask_net": mask_net, "net": net,
+              "passed": moved["passed"] and paired and min(mask_net, net) >= stage.minimum_net}
+    if continuous:
+        result["endpoint"] = endpoint
+    return result
 
 
-def arm_receipt(path, measure, plan, stage, moving):
-    identity = {"plan_sha256": recipe_digest(plan), "stage": asdict(stage) if moving else stage.control_key}
+def arm_receipt(path, measure, plan, stage, moving, *, endpoint=None):
+    identity = {"plan_sha256": recipe_digest(plan),
+                "stage": asdict(stage) if moving else control_key_at(stage, endpoint or stage.end)}
     if path.is_file():
         receipt = read(path)
         if any(receipt.get(key) != value for key, value in identity.items()):
@@ -1146,11 +1228,14 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
             return {"reason": str(error), "passed": False}
         return measure_arm(root, work, plan, stage, compute, label, cut=cut)
 
-    def reference(on_metric=None):
-        name = f"control_{stage.control_key}"
+    def reference(on_metric=None, *, endpoint=None):
+        name = f"control_{control_key_at(stage, endpoint or stage.end)}"
         options = {"on_metric": on_metric} if on_metric is not None else {}
+        if endpoint is not None:
+            options["control_end"] = endpoint
         return arm_receipt(work / f"progressive_{name}.json",
-                           lambda: measure_arm(root, work, plan, stage, compute, name, **options), plan, stage, False)
+                           lambda: measure_arm(root, work, plan, stage, compute, name, **options), plan, stage, False,
+                           endpoint=endpoint)
 
     def cut_arm():
         return arm_receipt(work / f"progressive_{label}.json", candidate, plan, stage, True)
@@ -1175,7 +1260,8 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
                     verification = stack.enter_context(CandidateDoseVerification(
                         plan, state, stage, Path(moved["checkpoint"]), prefetch_cache=cache,
                     ))
-                control = reference(verification.observe if verification is not None else None)
+                endpoint = receipt_endpoint(stage, moved) if plan.get("continuous_compact_recovery") else None
+                control = reference(verification.observe if verification is not None else None, endpoint=endpoint)
         options = {"dose_verification": verification} if verification is not None else {}
         result = verify_decision(root, plan, state, stage, moved, control, **options)
     path = work / f"progressive_attempt_{attempt}.json"
@@ -1216,7 +1302,8 @@ def primary_attempt(root, work, plan, state, stage, compute, measured=None):
             return result
         control = result["control"]
         if plan.get("candidate_first"):
-            if measured is None and result["candidate"].get("passed") and not (work / PAIRED_CE_WORK / "result.json").is_file():
+            if (measured is None and not plan.get("continuous_compact_recovery") and result["candidate"].get("passed")
+                    and not (work / PAIRED_CE_WORK / "result.json").is_file()):
                 from pruning_progressive_ce import can_start_extension
 
                 if can_start_extension(root, work, stage, result, compute.deadline):
@@ -1329,7 +1416,7 @@ def run_cycle(root, cycle_work, state, settings, compute):
                                  control_first=not control_passed and not candidate_first)
         if result["passed"]:
             break
-        if candidate_first and result["candidate"]["passed"]:
+        if candidate_first and not plan.get("continuous_compact_recovery") and result["candidate"]["passed"]:
             from pruning_progressive_ce import run_extension
 
             ce_extension = run_extension(root, work, state, plan, stage, result, compute, attempt=attempt)
@@ -1366,7 +1453,7 @@ def run_cycle(root, cycle_work, state, settings, compute):
                 raise QualityStop(PROGRESSIVE_STOPS[version])
             _, stage, result = reanchor
             attempt = 0
-    endpoint = stage.end
+    endpoint = result.get("endpoint", stage.end)
     if rescue is not None:
         rescue_plan, result = rescue
         endpoint = rescue_plan["end"]
@@ -1435,8 +1522,9 @@ def run_cycle(root, cycle_work, state, settings, compute):
 
 def verify_incumbent_rejection(root, work, plan, state, stage, result):
     candidate, control = result["candidate"], result["control"]
+    control_key = control_key_at(stage, result.get("endpoint", stage.end))
     if (result["stage"] != asdict(stage) or candidate != read(work / "progressive_candidate_0.json")
-            or control != SKIPPED_CONTROL and control != read(work / f"progressive_control_{stage.control_key}.json")):
+            or control != SKIPPED_CONTROL and control != read(work / f"progressive_control_{control_key}.json")):
         raise ValueError("The primary stage rejection differs from its measured arms")
     rotation = work / "progressive_rejected_rotation.json"
     if rotation.is_file():
@@ -1568,7 +1656,7 @@ def verify_pending(work, state, pending, cutoff):
             verify_incumbent_rejection(work.parent, stage_work, plan, state, stage, initial)
         stage = reserve_stage(stage, plan, first_control["passed"])
     result = read(stage_work / f"progressive_attempt_{proof['attempt']}.json")
-    endpoint = stage.end
+    endpoint = result.get("endpoint", stage.end)
     rescued = "rescue_sha256" in proof
     ce_extended = "paired_ce_sha256" in proof
     if ce_extended:
@@ -1599,7 +1687,7 @@ def verify_pending(work, state, pending, cutoff):
         raise ValueError("Pending progressive checkpoint disagrees with its paired decision")
     if not (rescued or ce_extended):
         candidate = read(stage_work / f"progressive_candidate_{proof['attempt']}.json")
-        control = read(stage_work / f"progressive_control_{stage.control_key}.json")
+        control = read(stage_work / f"progressive_control_{control_key_at(stage, endpoint)}.json")
         if verify_decision(work.parent, plan, state, stage, candidate, control) != result:
             raise ValueError("Pending progressive checkpoint disagrees with the verified training and control evidence")
     if namespace != PROGRESSIVE_WORK[1]:

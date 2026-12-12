@@ -27,8 +27,10 @@ from pruning_progressive import (
     checkpoint_credit,
     control_source_holdout,
     read,
+    receipt_endpoint,
     recipe_digest,
     record,
+    recovery_steps,
     reserve_stage,
     run_attempt,
     stage_budget_seconds,
@@ -68,7 +70,7 @@ def _near_miss_failures(work, state, original, recipes, rejections):
     for attempt, (name, stage, rejection) in enumerate(zip((PRIMARY_TAIL, RESERVE_TAIL), recipes, rejections, strict=True)):
         result = read(work / f"progressive_attempt_{attempt}.json")
         candidate = result["candidate"]
-        if "reason" in candidate or candidate.get("infeasible_at", stage.end) not in stage.window:
+        if "reason" in candidate or receipt_endpoint(stage, candidate) not in recovery_steps(stage, original):
             raise ValueError("The original moving arm was not a measured absolute rejection")
         directory = work / name
         frozen, receipt = directory / "plan.json", directory / "result.json"
@@ -236,7 +238,7 @@ def _probe_resources(root, work, state, plan):
         result = read(work / "progressive_attempt_0.json")
         stage = Stage(**result["stage"])
         candidate = result["candidate"]
-        step = candidate.get("infeasible_at", stage.end)
+        step = receipt_endpoint(stage, candidate)
         name = arm_name(root, plan, "candidate_0", moving=True)
         tip = root / name / "ckpt" / f"step_{step:08d}"
         credit = checkpoint_credit(root / name, MOVING_CHECKPOINT_BYTES)

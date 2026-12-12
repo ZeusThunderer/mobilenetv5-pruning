@@ -1310,6 +1310,24 @@ used by near-miss recovery. Changed model, mask or metric files require
 a fresh scan. C407 opened one calibration process with the registered
 12,672-weight primary and 6,336-weight reserve as two outputs.
 
+New direct compact cycles with constant LR register up to 500 extra
+fixed-mask updates in the same process. The candidate can qualify at
+the original endpoint or at either subsequent 250-update boundary.
+The no-cut control ends at that same recorded step under the same
+optimizer schedule. The last three deterministic holdouts, signed
+cuts and physical removals define acceptance. A rejection at the
+extended horizon counts as the completed recovery attempt for that
+dose. Existing plans replay their registered endpoints.
+
+The split C406 reserve spent 57.8 seconds saving its intermediate
+checkpoint, 42.2 seconds restoring it, and about 57 seconds of extra
+startup before steady training. Replaying its recorded observations
+through the new gate is consistent with continuing after the +1,000
+miss and qualifying at +1,750. The original larger dose still reaches
+a terminal rejection at +1,250 in that replay. These are control-flow
+checks on saved observations. The first live continuous comparison
+will measure the trajectory and calendar cost.
+
 The rejected C395 42,240-dose checkpoints at 1,062,000 and 1,062,250
 moved to Q: after SHA-256 verification. The copy preserves their
 shared collector and latest-checkpoint pointer. It released 8.83 GiB

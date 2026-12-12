@@ -27,11 +27,16 @@ from pruning_progressive import (
     SKIPPED_CONTROL,
     Stage,
     activity,
+    arm_inputs,
     arm_name,
+    checkpoint_interval,
+    holdout_window,
     progressive_gate,
     read,
+    receipt_endpoint,
     recipe_digest,
     record,
+    recovery_ceiling,
     reserve_stage,
     stage_budget_seconds,
     timed_phase,
@@ -55,6 +60,22 @@ def rejection_rotation(work, attempt):
 
 
 def _rotated_rejection(run, registration, stage, receipt):
+    if registration.get("continuous_compact_recovery"):
+        limit = recovery_ceiling(stage, registration)
+        endpoint = receipt_endpoint(stage, receipt)
+        inputs = arm_inputs(registration, stage, run.name, moving=True)
+        inputs["train.ckpt_every"] = checkpoint_interval(registration, stage, run.name, moving=True)
+        validate_training_inputs(run, inputs)
+        metrics = holdout(run)
+        steps = range(stage.window[0], endpoint + 1, RECOVERY_INTERVAL)
+        decision = progressive_gate(stage, registration).decision(metrics, stage.start, endpoint, RECOVERY_INTERVAL)
+        if (receipt.get("endpoint") != endpoint or endpoint not in range(stage.end, limit + 1, RECOVERY_INTERVAL)
+                or not decision or decision["status"] in ("passed", "continue")
+                or endpoint < limit and receipt.get("infeasible_at") != endpoint
+                or endpoint == limit and [metrics.get(step) for step in holdout_window(endpoint)] != receipt.get("window")
+                or not observed_full_recovery(run, stage.average_from, steps, moving=True, deterministic_holdout=True)):
+            raise ValueError("The rotated compact candidate differs from its measured absolute rejection")
+        return
     validate_training_inputs(run, {"init.ckpt": registration["source"], "prune.enabled": True, "defrost.enabled": True,
                                    "optim.lr": stage.lr, "optim.schedule": "linear_tail_recovery",
                                    "train.steps": stage.end - stage.start,
@@ -81,7 +102,7 @@ def _rejections(root, work, registration, stage):
         result = read(work / f"progressive_attempt_{attempt}.json")
         receipt = read(work / f"progressive_candidate_{attempt}.json")
         name = arm_name(root, registration, f"candidate_{attempt}", moving=True)
-        step = receipt.get("infeasible_at", recipe.end)
+        step = receipt_endpoint(recipe, receipt)
         tip = root / name / "ckpt" / f"step_{step:08d}"
         identity = {"plan_sha256": plan_sha, "stage": asdict(recipe)}
         if (result.get("passed") is not False or receipt.get("passed") is not False

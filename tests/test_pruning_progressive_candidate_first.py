@@ -354,6 +354,103 @@ def test_direct_acceptance_follows_through_on_its_qualified_dose(progressive, tm
         progressive.verify_pending(followup.parent, state, {"deadline_policy": {"progressive": {"work": namespace}}}, None)
 
 
+@pytest.mark.parametrize("offset,rejected", [(0, False), (250, False), (500, False), (0, True), (500, True)])
+def test_continuous_compact_matches_oneshot_control_at_saved_endpoint(progressive, tmp_path, monkeypatch, offset, rejected):
+    campaign = importlib.import_module("pruning_campaign")
+    fast = importlib.import_module("fast_pruning")
+    config_io = importlib.import_module("sparsify.train.config")
+    recover = importlib.import_module("sparsify.train.recovery")
+    stage = progressive.Stage(start=1103250, cuts=4, target=12672, lr=1.9e-6, floor_lr=1.9e-6)
+    endpoint = stage.end + offset
+    limit = stage.end + 500
+    cycle = tmp_path / "cycle_407"
+    work = cycle / "progressive_v3"
+    work.mkdir(parents=True)
+    source = str(tmp_path / "accepted")
+    plan = {"work": "progressive_v3", "cycle": 407, "parent": source, "source": source,
+            "registration_sha256": "continuous", "stage": asdict(stage), "candidate_first": True,
+            "continuous_compact_recovery": True, "stop_infeasible": True, "decision_holdout_only": True,
+            "checkpoint_every": 1250, "min_top1": .835, "max_loss": .69, "deadline": time.time() + 10000,
+            "total": 295889472}
+    state = {"checkpoint": source, "step": stage.start, "live_weights": 115396421,
+             "deadline_policy": {"progressive": {"work": "progressive_v3"}}}
+    launches = []
+
+    def run_script(script, *args, timeout):
+        assert script == "scripts/train.py" and timeout == 90
+        config = config_io.to_dict(config_io.load(args[1], args[args.index("--set") + 1:]))
+        config["init"]["ckpt"] = str(args[args.index("--init") + 1])
+        moving = config["prune"]["enabled"]
+        training = config["train"]
+        assert training["steps"] == limit - stage.start and training["ckpt_every"] == limit - stage.start
+        assert config["optim"]["recovery_decay_steps"] == limit - stage.fixed
+        if moving:
+            assert training.get("staged_endpoint") is None and training["recovery"]["min_steps"] == stage.end - stage.start
+        else:
+            assert training.get("staged_endpoint") == (endpoint if endpoint < limit else None)
+            assert ("--stop-at-stage" in args) is (endpoint < limit)
+        run = tmp_path / config["run"]
+        checkpoint = run / "ckpt" / f"step_{endpoint:08d}"
+        checkpoint.mkdir(parents=True)
+        progressive.record(run / "config.json", config)
+        for component in ("model", "optimizer", "scheduler", "collector", "halt"):
+            (checkpoint / f"{component}.pt").touch()
+        missed_step = endpoint if rejected else {0: None, 250: stage.window[0], 500: stage.window[1]}[offset]
+        rows = {}
+        writes = []
+        for step in range(stage.start + 250, endpoint + 1, 250):
+            top1 = .836 if not moving or step != missed_step else .8335 if rejected else .8347
+            row = {"step": step, "kind": "holdout", "top1": top1, "loss": .625, "t": time.time()}
+            if step >= stage.window[0]:
+                row["evaluator"] = "deterministic_eager"
+                writes.append({"step": step, "kind": "recovery_weight_average"})
+            rows[step] = row
+            writes.append(row)
+        (run / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in writes))
+        tracker = {}
+        if moving:
+            decision = progressive.progressive_gate(stage, plan).decision(rows, stage.start, endpoint, 250)
+            assert decision["status"] != "continue" and (decision["status"] == "passed") is (not rejected)
+            tracker[recover.RECOVERY_DECISION] = decision
+            if not rejected:
+                tracker[recover.COMPLETE_STEP] = endpoint
+        progressive.record(checkpoint / "meta.json", {"step": endpoint, "tracker": tracker})
+        (checkpoint.parent / "latest").write_text(checkpoint.name)
+        launches.append(moving)
+
+    monkeypatch.setattr(campaign, "RUNS", tmp_path)
+    monkeypatch.setattr(campaign, "run_script", run_script)
+    monkeypatch.setattr(fast, "run_link", lambda *a: None)
+    monkeypatch.setattr(progressive, "calibration", lambda *a: {"pack": str(tmp_path / "pack.pt"), "sha256": "pack",
+                                                               "method": "curvature", "risk_cap": progressive.RISK_CAP})
+    monkeypatch.setattr(progressive, "verify_control_anchor", lambda root, state, path: int(path.name.removeprefix("step_")))
+    monkeypatch.setattr(progressive, "verify_dose", lambda *a, **k: (stage.nominal_net, stage.nominal_net))
+    monkeypatch.setattr(progressive, "timed_phase", lambda *a: lambda: 90)
+    monkeypatch.setattr(progressive, "check_resources", lambda *a, **k: None)
+    progressive.record(work / "progressive_plan.json", plan)
+    result = progressive.run_attempt(tmp_path, work, plan, state, stage, None, 0)
+    assert result["endpoint"] == endpoint and result["passed"] is (not rejected)
+    assert launches == ([True] if rejected else [True, False])
+    assert progressive.run_attempt(tmp_path, work, plan, state, stage, None, 0) == result
+    if rejected:
+        assert result["candidate"].get("infeasible_at") == (endpoint if endpoint < limit else None)
+        assert result["control"] == progressive.SKIPPED_CONTROL
+        headroom = importlib.import_module("pruning_progressive_headroom")
+        headroom._rotated_rejection(tmp_path / result["candidate"]["run"], plan, stage, result["candidate"])
+    else:
+        assert result["net"] == stage.nominal_net and result["control"]["endpoint"] == endpoint
+        assert [row["step"] for row in result["paired"]] == progressive.holdout_window(endpoint)
+        assert (work / f"progressive_control_{progressive.control_key_at(stage, endpoint)}.json").is_file()
+        proof = {"work": "progressive_v3", "stage": asdict(stage), "attempt": 0, "registration_sha256": "continuous",
+                 "decision_sha256": progressive.recipe_digest(result), "quality_streak": 1}
+        pending = {"step": endpoint, "checkpoint": result["candidate"]["checkpoint"], "net_removed": result["net"],
+                   "live_weights": state["live_weights"] - result["net"], "deadline_policy": {"progressive": proof}}
+        monkeypatch.setattr(progressive, "committed_before", lambda *a, **k: True)
+        assert progressive.verify_pending(cycle, state, pending, cutoff=plan["deadline"])
+        with pytest.raises(ValueError, match="disagrees with its paired decision"):
+            progressive.verify_pending(cycle, state, {**pending, "step": endpoint - 250}, cutoff=plan["deadline"])
+
+
 def test_compact_half_dose_acceptance_registers_one_witnessed_midpoint(progressive, tmp_path):
     deadline = time.time() + 10000
     stage = progressive.Stage(start=1101500, cuts=4, target=25344, lr=1.9e-6, floor_lr=1.9e-6)

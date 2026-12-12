@@ -87,6 +87,8 @@ def recovery_directory(attempt):
 
 
 def candidate_source(work, state, plan, stage, result, attempt):
+    if plan.get("continuous_compact_recovery"):
+        return None
     if attempt == COMPACT_SMOOTH:
         attempt = COMPACT
     if attempt == 0 and not supports_primary(plan):

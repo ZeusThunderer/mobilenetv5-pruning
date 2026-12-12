@@ -61,7 +61,7 @@ def can_reopen_reserve(original_work, state, deadline):
     if (work / "result.json").is_file() or not (original_work / "progressive_attempt_1.json").is_file():
         return False
     plan = read(original_work / "progressive_plan.json")
-    if (plan.get("candidate_first") is not True or plan["parent"] != state["checkpoint"]
+    if (plan.get("continuous_compact_recovery") or plan.get("candidate_first") is not True or plan["parent"] != state["checkpoint"]
             or plan["cycle"] != state["cycle"] + 1 or plan["deadline"] != deadline):
         return False
     initial = read(original_work / "progressive_attempt_0.json")
