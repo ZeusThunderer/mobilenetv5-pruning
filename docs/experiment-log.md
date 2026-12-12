@@ -239,6 +239,18 @@ moving arms were rejected, the controller reloaded at 02:45:22 and
 started the registered fixed-mask probe from C413. The C413 acceptance
 remained current.
 
+The short four-cut recovery still used a 0.631 CE admission ceiling from
+earlier checkpoints. C414's reserve was within three images of the top-1
+floor after its previous two hits, with a worst CE of 0.632454 over the
+last three checks. C413's accepted CE was 0.632242. A new qualifying
+plan can register the accepted deterministic holdout CE plus 0.00025,
+capped at the campaign's loss limit. It does so only when that bound is
+higher than the legacy ceiling and binds it to the existing digest of
+the accepted source holdout. The shorter continuation tries the candidate
+before it runs a matched prefix. Its physical dose, strict holdout and
+matched reference still determine acceptance. Existing registered plans
+without the bound retain their original admission ceiling.
+
 The next same-parent reserve can use current checkpoint identities as a
 hint to the mapped reader even after the controller reloads. That reader
 checks full residency by component and uses ordinary reads for files
@@ -259,6 +271,12 @@ BF16 logits, batch sizes, labels and the exact aggregate metrics. Four
 short runs in opposite orders on the warmed model supplement the full-pass
 timings. The audit writes its own receipt and the ordinary evaluator
 continues to supply the metrics used by the controller.
+
+After the two moving arms were rejected, the one-shot audit was attached
+to the active C414 fixed-mask probe at step 1,122,250. Its request binds
+the live run and accepted C413 parent. There were 698 seconds before the
+worker's soft timeout when the request was set, with two more training
+intervals, two strict checks and the terminal save remaining.
 
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 

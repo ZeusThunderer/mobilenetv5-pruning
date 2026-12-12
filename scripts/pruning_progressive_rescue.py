@@ -33,6 +33,7 @@ from pruning_progressive import (
     capped_pair_has_headroom,
     checkpoint_credit,
     checkpoint_interval,
+    compact_rescue_ce_limit,
     comparison_control_key,
     control_source_holdout,
     holdout_window,
@@ -156,8 +157,9 @@ def candidate_source(work, state, plan, stage, result, attempt):
             return None
         rows = [metrics.get(at, {}) for at in holdout_window(step)]
         floor = plan["min_top1"]
+        max_ce = compact_rescue_ce_limit(plan, state)
         if (all(row.get("evaluator") == DETERMINISTIC_HOLDOUT and 0 < row.get("t", math.inf) < plan["deadline"]
-                and 0 < row.get("loss", math.nan) <= min(plan["max_loss"], .631) for row in rows)
+                and 0 < row.get("loss", math.nan) <= max_ce for row in rows)
                 and all(floor <= row.get("top1", math.nan) <= 1 for row in rows[:2])
                 and round(floor - .0005, 4) <= rows[-1].get("top1", math.nan) < floor):
             return path, step

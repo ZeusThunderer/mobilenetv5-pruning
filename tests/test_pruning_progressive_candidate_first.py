@@ -1055,22 +1055,24 @@ def test_control_reuses_only_the_frozen_accepted_source_holdout(progressive, tmp
         progressive.arm_inputs(plan, stage, "control", moving=False)
 
 
-def test_new_compact_registrations_inherit_only_a_qualified_four_cut_recovery(progressive, tmp_path, monkeypatch):
+@pytest.mark.parametrize("higher_parent_ce", [False, True])
+def test_new_compact_registrations_inherit_only_a_qualified_four_cut_recovery(progressive, tmp_path, monkeypatch, higher_parent_ce):
     prior = progressive.Stage(start=1113500, cuts=4, target=23760, lr=1.9e-6)
     request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
     previous = {"work": "progressive_v3", "stage": asdict(prior), "attempt": 0, "quality_streak": 0,
                 "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12, "fixed_recovery_grad_accum_steps": 2,
                 "registration_sha256": progressive.recipe_digest(request), "compact_tail_sha256": "matched"}
-    row = {"step": prior.end + 750, "top1": .8352, "loss": .6286, "evaluator": "deterministic_eager"}
+    row = {"step": prior.end + 750, "t": time.time() - 30, "top1": .8352,
+           "loss": .632242026424408 if higher_parent_ce else .6286, "evaluator": "deterministic_eager"}
     state = {"cycle": 409, "step": row["step"], "checkpoint": str(tmp_path / "accepted"), "holdout": row,
              "accepted_at": time.time() - 10, "deadline_policy": {"progressive": previous}}
     settings = {"mode": "moving", "prunable_weights": 295889472, "max_loss": .69, "min_top1": .835,
                 "progressive_pruning": request}
     compute = SimpleNamespace(deadline=time.time() + 18000, remaining_seconds=18000, checkpoint=lambda: 18000)
     monkeypatch.setattr(progressive, "control_source_holdout", lambda *a: row)
-    old_work, new_work = tmp_path / "old", tmp_path / "new"
+    old_work, new_work = tmp_path / "old", tmp_path / "cycle_410/progressive_v3"
     old_work.mkdir()
-    new_work.mkdir()
+    new_work.mkdir(parents=True)
     frozen, _ = progressive.registered_plan(tmp_path, old_work, state, settings, compute)
     assert "four_cut_tail" not in frozen
     state["reason"] = progressive.FOUR_CUT_RECOVERY_ACCEPTANCE
@@ -1082,6 +1084,20 @@ def test_new_compact_registrations_inherit_only_a_qualified_four_cut_recovery(pr
     previous.pop("compact_tail_sha256")
     previous["four_cut_tail"] = True
     assert progressive.registered_plan(tmp_path, new_work, state, settings, compute) == (plan, stage)
+    if higher_parent_ce:
+        assert progressive.compact_rescue_ce_limit(plan, state) == row["loss"] + .00025
+        archived = {key: value for key, value in plan.items() if key != "compact_rescue_max_ce"}
+        progressive.record(new_work / "progressive_plan.json", archived)
+        assert progressive.registered_plan(tmp_path, new_work, state, settings, compute) == (archived, stage)
+        assert progressive.compact_rescue_ce_limit(archived, state) == .631
+        progressive.record(new_work / "progressive_plan.json", {**plan, "compact_rescue_max_ce": .635})
+        with pytest.raises(ValueError, match="stage changed"):
+            progressive.registered_plan(tmp_path, new_work, state, settings, compute)
+        pending = {"deadline_policy": {"progressive": {"work": plan["work"], "four_cut_tail": True}}}
+        with pytest.raises(ValueError, match="compact rescue CE differs"):
+            progressive.verify_pending(new_work.parent, state, pending, cutoff=compute.deadline)
+    else:
+        assert "compact_rescue_max_ce" not in plan
 
 
 @pytest.mark.parametrize("cuts", [4, 8])

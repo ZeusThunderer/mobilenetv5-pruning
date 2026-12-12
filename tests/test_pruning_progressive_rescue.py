@@ -267,13 +267,18 @@ def test_near_miss_freezes_the_verified_reserve_at_its_actual_step(modules, tmp_
     assert rescue.freeze(tmp_path, work / rescue.DIRECTORY, state, original, stage, result) == plan
 
 
-@pytest.mark.parametrize(("attempt", "offset", "top1", "expected"), [
-    (0, 0, .8348, True),
-    (1, 250, .8345, True),
-    (1, 500, .8348, True),
-    (0, 0, .8344, False),
+@pytest.mark.parametrize(("attempt", "offset", "top1", "loss", "relative_ce", "expected"), [
+    (0, 0, .8348, .628, False, True),
+    (1, 250, .8345, .628, False, True),
+    (1, 500, .8348, .628, False, True),
+    (0, 0, .8344, .628, False, False),
+    (1, 500, .8347, .6324541997909546, False, False),
+    (1, 500, .8347, .6324541997909546, True, True),
+    (1, 500, .8347, .63251, True, False),
+    (1, 500, .8344, .6324541997909546, True, False),
 ])
-def test_ordinary_four_cut_recovery_binds_the_actual_rejected_endpoint(modules, tmp_path, monkeypatch, attempt, offset, top1, expected):
+def test_ordinary_four_cut_recovery_binds_the_actual_rejected_endpoint(modules, tmp_path, monkeypatch, attempt,
+                                                                      offset, top1, loss, relative_ce, expected):
     progressive, rescue, _ = modules
     work = tmp_path / "cycle_410/progressive_v3"
     work.mkdir(parents=True)
@@ -290,10 +295,18 @@ def test_ordinary_four_cut_recovery_binds_the_actual_rejected_endpoint(modules, 
                 "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12, "training_seed": 0}
     if attempt:
         original.update(incumbent_cuts=4, compact_width_growth=True, bind_control_schedule=True)
+    if relative_ce:
+        prior = {"step": primary.start, "t": time.time() - 180, "kind": "holdout", "evaluator": "deterministic_eager",
+                 "top1": .8356, "loss": .632242026424408}
+        state.update(holdout=prior, accepted_at=time.time() - 120)
+        (parent.parents[1] / "metrics.jsonl").write_text(json.dumps(prior) + "\n")
+        original["control_source_holdout_sha256"] = progressive.recipe_digest(prior)
+        original["compact_rescue_max_ce"] = progressive.compact_rescue_parent_ce(original, state)
+        assert original["compact_rescue_max_ce"] == prior["loss"] + .00025
     stage = progressive.reserve_stage(primary, original, False) if attempt else primary
     endpoint = stage.end + offset
     run = tmp_path / progressive.arm_name(tmp_path, original, f"candidate_{attempt}", moving=True)
-    rows = {step: {"step": step, "t": time.time(), "kind": "holdout", "loss": .628, "evaluator": "deterministic_eager",
+    rows = {step: {"step": step, "t": time.time(), "kind": "holdout", "loss": loss, "evaluator": "deterministic_eager",
                    "top1": .8348 if step < endpoint - 500 else .836 if step < endpoint else top1}
             for step in range(stage.window[0], endpoint + 1, 250)}
     gate = progressive.progressive_gate(stage, original)

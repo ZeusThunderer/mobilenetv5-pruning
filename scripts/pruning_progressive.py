@@ -60,6 +60,8 @@ CUT_INTERVAL, RETURN_OFFSET, PROTECTION_TICKS = 132, 69, 8
 COMPACT_CUTS = 8
 SHORT_CUTS = 4
 COMPACT_WIDTHS = (SHORT_CUTS, COMPACT_CUTS)
+COMPACT_RESCUE_BASE_CE = .631
+COMPACT_RESCUE_PARENT_CE_SLACK = .00025
 RETURN_RATIO = .30
 SIGNED_BUDGET = .05
 RISK_CAP = 3.200899072908214e-05
@@ -749,6 +751,31 @@ def reused_control_holdout(plan, stage):
     return True
 
 
+def compact_rescue_parent_ce(plan, state):
+    row = state.get("holdout")
+    if (plan.get("four_cut_tail") is not True or plan.get("control_source_holdout_sha256") is None
+            or plan["source"] != plan["parent"] or plan["source"] != state.get("checkpoint")
+            or not isinstance(row, dict) or row.get("step") != state.get("step")
+            or row.get("evaluator") != DETERMINISTIC_HOLDOUT
+            or not 0 < row.get("t", math.nan) < min(state.get("accepted_at", 0.), plan["deadline"])
+            or not plan["min_top1"] <= row.get("top1", math.nan) <= 1.
+            or not 0 < row.get("loss", math.nan) <= plan["max_loss"]
+            or plan["control_source_holdout_sha256"] != recipe_digest(row)):
+        return None
+    limit = min(plan["max_loss"], row["loss"] + COMPACT_RESCUE_PARENT_CE_SLACK)
+    return limit if limit > COMPACT_RESCUE_BASE_CE else None
+
+
+def compact_rescue_ce_limit(plan, state):
+    if "compact_rescue_max_ce" not in plan:
+        return min(plan["max_loss"], COMPACT_RESCUE_BASE_CE)
+    limit = compact_rescue_parent_ce(plan, state)
+    if (limit is None or plan["compact_rescue_max_ce"] != limit
+            or not reused_control_holdout(plan, Stage(**plan["stage"]))):
+        raise ValueError("The compact rescue CE differs from its accepted parent holdout")
+    return limit
+
+
 def moving_opening_digest(plan, stage):
     inputs = (plan["cycle"], plan["parent"], plan["source"], asdict(stage), plan["control_source_holdout_sha256"],
               plan.get("live_stage2_cut_fraction"))
@@ -995,6 +1022,9 @@ def registered_plan(root, work, state, settings, compute):
                     base["control_source_holdout_sha256"] = recipe_digest(source_holdout)
             if (existing is None or existing.get("four_cut_tail") is True) and can_register_four_cut_tail(base, state):
                 base["four_cut_tail"] = True
+                if ((existing is None or "compact_rescue_max_ce" in existing)
+                        and (limit := compact_rescue_parent_ce(base, state)) is not None):
+                    base["compact_rescue_max_ce"] = limit
             if (version in (3, 4) and source == parent and stage.cuts in (*COMPACT_WIDTHS, 15) and "control_source_holdout_sha256" in base
                     and (existing is None or "early_control_holdout_every" in existing)):
                 base["early_control_holdout_every"] = 2 * RECOVERY_INTERVAL
@@ -1030,6 +1060,8 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("continuous_compact_recovery") is not base.get("continuous_compact_recovery")
                 or plan.get("continue_feasible_window") is not base.get("continue_feasible_window")
                 or plan.get("four_cut_tail") is not base.get("four_cut_tail")
+                or "compact_rescue_max_ce" in plan and ("compact_rescue_max_ce" not in base
+                                                       or plan["compact_rescue_max_ce"] != base["compact_rescue_max_ce"])
                 or plan.get("four_cut_dose_probe") is not base.get("four_cut_dose_probe")
                 or plan.get("slower_dose_probe_sha256") != base.get("slower_dose_probe_sha256")
                 or plan.get("dose_pace_review_after") != base.get("dose_pace_review_after")
@@ -2139,6 +2171,8 @@ def verify_pending(work, state, pending, cutoff):
     if (proof.get("four_cut_tail") is not plan.get("four_cut_tail") or "four_cut_tail" in plan
             and (plan["four_cut_tail"] is not True or not can_register_four_cut_tail(plan, state))):
         raise ValueError("The four-cut recovery policy lacks its accepted predecessor")
+    if "compact_rescue_max_ce" in plan:
+        compact_rescue_ce_limit(plan, state)
     four_cut_followup = None
     if "four_cut_dose_probe" in plan:
         from pruning_progressive_compact_dose import repeated_compact_dose_followup
