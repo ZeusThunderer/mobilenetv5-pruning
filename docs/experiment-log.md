@@ -204,6 +204,14 @@ accepted parent in 262.1 seconds. Process counters showed that the
 DrvFS read was still advancing during the delay. The control finished
 loading and continued at its original matched endpoint schedule.
 
+Compact controls now replay an exact endpoint committed during local-timeout
+shutdown through the normal training and holdout checks. If it is absent,
+the same control has one separately metered retry from the last complete
+checkpoint, or from the registered parent if no checkpoint was published.
+A second timeout retains operational wait status and the candidate. A
+recorded safety stop still ends the control, and the calendar cutoff
+applies to both phases.
+
 New ordinary compact stages also evaluate the preliminary no-cut holdouts
 every 500 updates when the accepted source holdout is available. The strict
 250-update decision window stays registered at the original steps. This

@@ -20,6 +20,7 @@ from fast_pruning import (
     verify_control_anchor,
 )
 from pruning_campaign import (
+    ResourceUnavailable,
     TrialTimeLimit,
     check_resources,
     complete_metric_lines,
@@ -1204,25 +1205,70 @@ def minimum_arm_free(root, plan, stage, name, *, moving):
     return MIN_FREE - credit
 
 
+def run_compact_control(run, work, compute, label, endpoint, allowance, launch):
+    """Keep a matched control recoverable when checkpoint I/O exhausts its allowance."""
+    retry = f"{label}_io_retry"
+    exhausted = work / f"{retry}_exhausted.json"
+    phase = retry if (work / f"{retry}_clock.json").is_file() else label
+    timeout_reason = f"Matched control {run.name} could not save step {endpoint} within its retry allowance"
+
+    def require_saved_endpoint():
+        raise ResourceUnavailable(timeout_reason)
+
+    while True:
+        # A safety stop may have landed just before a forced shutdown, without a saved checkpoint.
+        metrics = run / "metrics.jsonl"
+        if metrics.is_file() and any(row["kind"] == "safety_stop"
+                                     for _, row in complete_metric_lines(metrics.read_bytes())):
+            raise QualityStop(f"{run}: safety stop recorded")
+        if exhausted.is_file():
+            try:
+                complete_checkpoint(run, endpoint)
+            except FileNotFoundError as error:
+                raise ResourceUnavailable(timeout_reason) from error
+            return launch(require_saved_endpoint)
+        try:
+            return launch(timed_phase(work, compute, phase, allowance))
+        except TrialTimeLimit:
+            # The worker may have committed the exact endpoint while it was being stopped.
+            try:
+                complete_checkpoint(run, endpoint)
+            except FileNotFoundError:
+                if phase == retry:
+                    record(exhausted, {"reason": timeout_reason})
+                else:
+                    print(f"Resuming matched control {run.name} after a local timeout", flush=True)
+                    phase = retry
+            else:
+                # The ordinary training entry point revalidates the recipe and committed holdouts.
+                return launch(require_saved_endpoint)
+
+
 def measure_arm(root, work, plan, stage, compute, label, *, cut=None, on_metric=None, control_end=None):
     moving = cut is not None
     name = arm_name(root, plan, label, moving=moving)
     limit = recovery_ceiling(stage, plan)
     planned_end = limit if moving else control_end or stage.end
     allowance = .65 * (planned_end - stage.start) * plan.get("grad_accum_steps", 1) + 360
-    remaining = timed_phase(work, compute, label, allowance)
-    options = {**training_options(stage, plan, cut=cut), "timeout": remaining,
+    options = {**training_options(stage, plan, cut=cut),
                "checkpoint_every": checkpoint_interval(plan, stage, name, moving=moving)}
     if not moving and planned_end < limit:
         options.pop("checkpoint_every")
         options.update(staged_endpoint=planned_end, stop_at_stage=True)
     if archival_control(plan, stage, name, moving=moving):
         options.pop("deterministic_recovery_holdout_start", None)
-    try:
-        tip = activity(work, plan, label, train, name, root, Path(plan["source"]), None, stage.start, limit - stage.start,
-                       moving_budget=SIGNED_BUDGET if cut else None, lr=stage.lr, training_options=options, on_metric=on_metric,
+    def launch(remaining):
+        return activity(work, plan, label, train, name, root, Path(plan["source"]), None, stage.start, limit - stage.start,
+                       moving_budget=SIGNED_BUDGET if cut else None, lr=stage.lr,
+                       training_options={**options, "timeout": remaining}, on_metric=on_metric,
                        before_launch=lambda: check_resources(root, minimum_free=minimum_arm_free(
-                           root, plan, stage, name, moving=cut is not None)))
+                           root, plan, stage, name, moving=moving)))
+
+    try:
+        if not moving and plan.get("continuous_compact_recovery") is True:
+            tip = run_compact_control(root / name, work, compute, label, planned_end, allowance, launch)
+        else:
+            tip = launch(timed_phase(work, compute, label, allowance))
     except (QualityStop, TrialTimeLimit) as error:
         return {"run": name, "reason": str(error), "passed": False}
     except RuntimeError as error:

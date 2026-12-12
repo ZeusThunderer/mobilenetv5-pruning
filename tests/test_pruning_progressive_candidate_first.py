@@ -2113,3 +2113,79 @@ def test_fixed_control_fits_after_a_moving_checkpoint(progressive, tmp_path, mon
     with pytest.raises(RuntimeError, match="Not enough checkpoint space"):
         progressive.measure_arm(tmp_path, tmp_path, plan, stage, None, "candidate", cut={"pack": "signed.pt"})
     assert limits == [progressive.MIN_FREE_FIXED, progressive.MIN_FREE]
+
+
+@pytest.mark.parametrize("event", ["late_checkpoint", "io_retry", "retry_resume", "exhausted", "safety_stop", "deadline"])
+def test_compact_control_recovers_only_a_local_timeout(progressive, tmp_path, monkeypatch, event):
+    stage = progressive.Stage(start=1115500, cuts=4, target=23760)
+    source = str(tmp_path / "parent")
+    plan = {"work": "progressive_v3", "cycle": 410, "source": source, "parent": source,
+            "continuous_compact_recovery": True, "max_loss": .69, "min_top1": .835}
+    work = tmp_path / "work"
+    work.mkdir()
+    label = "control_410"
+    name = progressive.arm_name(tmp_path, plan, label, moving=False)
+    run = tmp_path / name
+    endpoint = stage.end
+    tip = run / "ckpt" / f"step_{endpoint:08d}"
+    metrics = {step: {"loss": .63, "top1": .837} for step in stage.window}
+    compute = SimpleNamespace(checkpoint=lambda: 7200, occupied_seconds=0)
+    clock = work / f"{label}_io_retry_clock.json"
+    receipt = work / f"progressive_{label}.json"
+    launches = []
+    if event == "retry_resume":
+        progressive.record(clock, {"occupied_seconds": 10})
+        compute.occupied_seconds = 110
+
+    def train(name_arg, root, source, selection, start, steps, *, training_options, **kwargs):
+        assert (name_arg, root, source, selection, start) == (name, tmp_path, Path(plan["source"]), None, stage.start)
+        assert training_options["staged_endpoint"] == endpoint
+        assert training_options["stop_at_stage"] is True
+        if tip.is_dir():
+            return tip
+        launches.append(training_options["timeout"]())
+        if event == "deadline":
+            raise progressive.DeadlineReached("calendar cutoff")
+        if event == "safety_stop":
+            run.mkdir()
+            (run / "metrics.jsonl").write_text(json.dumps({"kind": "safety_stop", "step": endpoint}) + "\n{")
+        if event in ("late_checkpoint", "retry_resume") or (event == "io_retry" and len(launches) == 2):
+            tip.mkdir(parents=True)
+            progressive.record(tip / "meta.json", {"step": endpoint})
+            for component in ("model", "optimizer", "scheduler", "collector", "halt"):
+                (tip / f"{component}.pt").touch()
+            if event != "late_checkpoint":
+                return tip
+        raise progressive.TrialTimeLimit("local allowance")
+
+    monkeypatch.setattr(progressive, "train", train)
+    monkeypatch.setattr(progressive, "holdout", lambda _: metrics)
+
+    def measure():
+        return progressive.arm_receipt(
+            receipt, lambda: progressive.measure_arm(tmp_path, work, plan, stage, compute, label, control_end=endpoint),
+            plan, stage, False, endpoint=endpoint,
+        )
+
+    if event == "deadline":
+        with pytest.raises(progressive.DeadlineReached, match="calendar cutoff"):
+            measure()
+        assert not receipt.exists() and not clock.exists() and len(launches) == 1
+    elif event == "exhausted":
+        for _ in range(2):
+            with pytest.raises(progressive.ResourceUnavailable, match="within its retry allowance"):
+                measure()
+        assert not receipt.exists() and clock.exists() and len(launches) == 2
+    elif event == "safety_stop":
+        observed = measure()
+        assert observed["passed"] is False and "safety stop recorded" in observed["reason"]
+        assert not clock.exists() and len(launches) == 1
+    else:
+        observed = measure()
+        assert observed["passed"] and observed["checkpoint"] == str(tip) and observed["endpoint"] == endpoint
+        assert observed["window"] == [metrics[step] for step in stage.window]
+        assert clock.exists() == (event in ("io_retry", "retry_resume"))
+        assert len(launches) == (2 if event == "io_retry" else 1)
+        if event == "retry_resume":
+            assert not (work / f"{label}_clock.json").exists()
+            assert launches == [pytest.approx(.65 * (endpoint - stage.start) + 360 - 100)]
