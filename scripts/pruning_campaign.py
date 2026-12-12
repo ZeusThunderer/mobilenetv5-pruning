@@ -537,6 +537,7 @@ def ensure_training(
     full_resolution_after: int | None = None,
     recovery_weight_average_every: int | None = None,
     fixed_recovery_average_start: int | None = None,
+    recovery_average_new_fraction: float | None = None,
     moving_recovery_average_offset: int | None = None,
     deterministic_recovery_holdout: bool = False,
     deterministic_recovery_holdout_start: int | None = None,
@@ -625,6 +626,11 @@ def ensure_training(
         if averaged_recovery_lr is not None:
             options.update({"optim.averaged_recovery_switch_step": fixed_recovery_average_start,
                             "optim.averaged_recovery_lr": averaged_recovery_lr})
+    if recovery_average_new_fraction is not None:
+        if (fixed_recovery_average_start is None or type(recovery_average_new_fraction) not in (int, float)
+                or not 0 < recovery_average_new_fraction <= 1):
+            raise ValueError("A custom recovery weight fraction in (0, 1] requires a fixed-mask evaluation anchor")
+        options["train.recovery_average_new_fraction"] = recovery_average_new_fraction
     if averaged_recovery_margin_weight is not None:
         if (type(averaged_recovery_margin_weight) not in (int, float) or not 0 < averaged_recovery_margin_weight <= 1
                 or (fixed_recovery_average_start is None and (moving_budget is None or bounded_cut is None))

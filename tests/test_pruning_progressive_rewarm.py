@@ -97,10 +97,11 @@ def test_refresh_receipt_requires_verified_qualifying_measurements(refresh):
         case.reanchor.can_reanchor(*case.inputs, case.deadline)
 
 
-@pytest.mark.parametrize("rescued", [False, True])
-def test_compact_pair_keeps_accepted_parent_and_reuses_the_verified_opening(refresh, monkeypatch, rescued):
+@pytest.mark.parametrize("rescue_attempt", [None, "compact", "compact_smooth"])
+def test_compact_pair_keeps_accepted_parent_and_reuses_the_verified_opening(refresh, monkeypatch, rescue_attempt):
     case = refresh
     rewarm, progressive = case.rewarm, case.progressive
+    rescued = rescue_attempt is not None
     _, work, state, original = case.inputs
     state["holdout"] = {"step": state["step"], "top1": .8358, "loss": .6289}
     plan = rewarm._refresh_plan(work, state, original)
@@ -132,16 +133,28 @@ def test_compact_pair_keeps_accepted_parent_and_reuses_the_verified_opening(refr
     monkeypatch.setattr(rewarm, "run_attempt", run_pair)
     monkeypatch.setattr(rewarm, "_paired_result", lambda root, work, state, plan, stage, pair, *, attempt: pair)
     if rescued:
-        tail_work = work / rewarm.COMPACT_DIRECTORY
+        if rescue_attempt == "compact_smooth":
+            prior = work / rewarm.recovery_directory("compact")
+            prior.mkdir()
+            window = [{"t": time.time(), "loss": .629, "top1": acc} for acc in (.8361, .8362, .8344)]
+            rejection = {"passed": False, "candidate": {"passed": False, "window": window}}
+            progressive.record(prior / "result.json", rejection)
+            assert rewarm.compact_tail_attempt(work, original) == rescue_attempt
+            window[-1]["top1"] = .8339
+            progressive.record(prior / "result.json", rejection)
+            assert rewarm.compact_tail_attempt(work, original) is None
+            window[-1]["top1"] = .8344
+            progressive.record(prior / "result.json", rejection)
+        tail_work = work / rewarm.recovery_directory(rescue_attempt)
         tail_work.mkdir()
-        tail_plan = {"end": 1099250, "attempt": "compact"}
+        tail_plan = {"end": 1099250, "attempt": rescue_attempt}
         tail_pair = {"passed": True, "net": 70960,
                      **{role: {"window": [{"t": time.time()}]} for role in ("candidate", "control")}}
         progressive.record(tail_work / "plan.json", tail_plan)
         progressive.record(tail_work / "result.json", tail_pair)
 
         def replay_tail(root, workspace, prior, plan, stage, rejected, *, attempt):
-            assert attempt == "compact" and rejected == {"passed": False, "net": 0} and stage.cuts == 8
+            assert attempt == rescue_attempt and rejected == {"passed": False, "net": 0} and stage.cuts == 8
             return tail_plan, tail_pair
 
         monkeypatch.setattr(rewarm, "run_rescue", lambda *a, **k: replay_tail(*a[:-1], **k))

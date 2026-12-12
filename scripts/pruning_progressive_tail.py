@@ -112,7 +112,8 @@ def tail_run(plan, role):
     if plan.get("variant") == NEAR_MISS_TAIL_VARIANT:
         phase = plan.get("attempt")
         label = {0: "near_miss_primary", "allocation": "allocation_tail",
-                 "allocation_low_dropout": "allocation_low_dropout", "compact": "near_miss_compact"}.get(phase, "near_miss")
+                 "allocation_low_dropout": "allocation_low_dropout", "compact": "near_miss_compact",
+                 "compact_smooth": "near_miss_compact_smooth"}.get(phase, "near_miss")
         return f"fast_c{plan['cycle']:03d}_{plan['work']}_{label}_{role}"
     if plan.get("variant") == PAIRED_CE_VARIANT:
         label = "paired_ce_reserve" if plan.get("attempt") == 1 else "paired_ce"
@@ -150,6 +151,8 @@ def arm(root, work, plan, compute, role):
                "skip_fixed_mask_collection": True, "eval_relative": True, "deterministic_recovery_holdout": True,
                "train_img_size": 224, "model_drop_rate": plan.get("model_drop_rate", .2),
                "label_smoothing": 0., "timeout": time_left}
+    if "recovery_average_new_fraction" in plan:
+        options["recovery_average_new_fraction"] = plan["recovery_average_new_fraction"]
     if paired_ce:
         prefix = plan["prefix"][role]
         options.update(recovery_prefix=prefix, gate=RecoveryGate(end - prefix["start"], plan["max_loss"], plan["min_top1"]))
@@ -192,6 +195,7 @@ def verify_tail(tip, plan, role):
         inputs.update({"init.saved_mask_repair": None, "collector.enabled": False,
                        "train.eval_every": RECOVERY_INTERVAL, "train.eval_relative": True,
                        "train.recovery_weight_average_every": RECOVERY_INTERVAL,
+                       "train.recovery_average_new_fraction": plan.get("recovery_average_new_fraction"),
                        "train.averaged_recovery_margin_weight": None, "train.label_smoothing_switch": None,
                        "train.full_resolution_after": None, "optim.averaged_recovery_lr": None})
         if not (tip / "recovery_average.pt").is_file():

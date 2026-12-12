@@ -26,9 +26,11 @@ from pruning_progressive_reanchor import (
     _success,
 )
 from pruning_progressive_rescue import (
-    COMPACT_DIRECTORY,
+    COMPACT,
     candidate_source,
+    compact_tail_attempt,
     has_time,
+    recovery_directory,
     run_rescue,
 )
 from pruning_progressive_rescue import (
@@ -40,7 +42,6 @@ from sparsify.train.recovery import RECOVERY_INTERVAL
 DIRECTORY = "headroom_rewarm"
 ATTEMPT = "rewarm"
 PAIR = f"progressive_attempt_{ATTEMPT}.json"
-COMPACT = "compact"
 WITNESS = f"{DIRECTORY}/acceptance.json"
 
 
@@ -156,11 +157,14 @@ def can_rewarm(root, work, state, original, remaining):
         if attempt != COMPACT:
             return False
         _, _, plan, stage, _ = registered
-        directory = work / COMPACT_DIRECTORY
+        tail_attempt = compact_tail_attempt(work, plan)
+        if tail_attempt is None:
+            return False
+        directory = work / recovery_directory(tail_attempt)
         result = directory / "result.json"
         if result.is_file() and read(result)["passed"] is not True:
             return False
-        return (candidate_source(work, state, plan, stage, read(pair_path), COMPACT) is not None
+        return (candidate_source(work, state, plan, stage, read(pair_path), tail_attempt) is not None
                 and ((directory / "plan.json").is_file() or has_time(stage, remaining)))
     return registered is not None and ((work / DIRECTORY / "pair_plan.json").is_file()
                                        or remaining > stage_budget_seconds(registered[3]))
@@ -186,7 +190,10 @@ def run_rewarm(root, work, state, original, compute):
         return _success(work / WITNESS, refresh, measured, plan, pair, create=True)
     if attempt != COMPACT:
         return None
-    recovered = run_rescue(root, work, state, plan, stage, pair, compute, attempt=COMPACT)
+    tail_attempt = compact_tail_attempt(work, plan)
+    if tail_attempt is None:
+        return None
+    recovered = run_rescue(root, work, state, plan, stage, pair, compute, attempt=tail_attempt)
     if recovered is None:
         return None
     return _compact_acceptance(work, refresh, measured, plan, recovered, create=True)
@@ -194,7 +201,8 @@ def run_rewarm(root, work, state, original, compute):
 
 def _compact_acceptance(work, refresh, measured, plan, recovered, *, create=False):
     tail_plan, pair = recovered
-    paths = [work / COMPACT_DIRECTORY / name for name in ("plan.json", "result.json")]
+    directory = work / recovery_directory(tail_plan["attempt"])
+    paths = [directory / name for name in ("plan.json", "result.json")]
     if (any(path.stat().st_ctime_ns / 1e9 >= plan["deadline"] for path in paths)
             or any(not 0 < row["t"] < plan["deadline"] for role in ("candidate", "control") for row in pair[role]["window"])):
         raise ValueError("The compact recovery lacks timely acceptance evidence")
@@ -213,7 +221,10 @@ def replay_rewarm(root, work, state, original):
         raise ValueError("The rewarm pair lacks timely acceptance evidence")
     pair = read(pair_path)
     if attempt == COMPACT and pair["passed"] is False:
-        recovered = replay_rescue(root, work, state, plan, stage, pair, attempt=COMPACT)
+        tail_attempt = compact_tail_attempt(work, plan)
+        if tail_attempt is None:
+            raise ValueError("The rewarm pair lacks a qualifying compact recovery")
+        recovered = replay_rescue(root, work, state, plan, stage, pair, attempt=tail_attempt)
         return _compact_acceptance(work, refresh, measured, plan, recovered)
     pair = _paired_result(root, work, state, plan, stage, pair, attempt=attempt)
     return _success(path, refresh, measured, plan, pair)

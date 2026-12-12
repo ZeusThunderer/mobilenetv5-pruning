@@ -828,18 +828,24 @@ def test_averaged_recovery_margin_rejects_invalid_training_inputs(packed, overri
         build_state(cfg, model=TinyNet(), num_classes=2)
 
 
-def test_delayed_weight_average_interpolates_at_the_following_boundaries():
+@pytest.mark.parametrize(("fraction", "first", "last"), [(.5, 4., 5.5), (.25, 3.5, 4.375)])
+def test_delayed_weight_average_interpolates_at_the_following_boundaries(fraction, first, last):
     from sparsify.train.averaging import RecoveryWeightAverage
 
     parameter = nn.Parameter(torch.tensor([0.]))
-    average = RecoveryWeightAverage([parameter], 2, activation_step=3)
+    average = RecoveryWeightAverage([parameter], 2, activation_step=3, new_fraction=fraction)
     average.begin(0)
     observed = []
     with torch.no_grad():
         for step in range(1, 8):
             parameter.fill_(step)
             observed.append((average.update(step), parameter.item()))
-    assert observed == [(False, 1.), (False, 2.), (False, 3.), (False, 4.), (True, 4.), (False, 6.), (True, 5.5)]
+    assert observed == [(False, 1.), (False, 2.), (False, 3.), (False, 4.), (True, first), (False, 6.), (True, last)]
+    saved = average.state_dict()
+    assert saved.get("new_fraction") == (None if fraction == .5 else fraction)
+    RecoveryWeightAverage([parameter], 2, activation_step=3, new_fraction=fraction).load_state_dict(saved)
+    with pytest.raises(ValueError, match="Invalid saved recovery weight average"):
+        RecoveryWeightAverage([parameter], 2, activation_step=3, new_fraction=1 - fraction if fraction != .5 else .25).load_state_dict(saved)
 
 
 def test_fixed_mask_training_without_collection_keeps_weights_and_resume(packed, tmp_path):

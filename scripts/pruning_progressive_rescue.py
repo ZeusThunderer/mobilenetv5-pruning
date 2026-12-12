@@ -49,6 +49,8 @@ from sparsify.train.recovery import RECOVERY_INTERVAL
 
 DIRECTORY = "near_miss"
 PRIMARY_DIRECTORY = "near_miss_primary"
+COMPACT = "compact"
+COMPACT_SMOOTH = "compact_smooth"
 COMPACT_DIRECTORY = "near_miss_compact"
 TOP1_BAND = .001
 
@@ -78,10 +80,13 @@ def supports_primary(plan):
 
 
 def recovery_directory(attempt):
-    return {0: PRIMARY_DIRECTORY, "compact": COMPACT_DIRECTORY}.get(attempt, DIRECTORY)
+    return {0: PRIMARY_DIRECTORY, COMPACT: COMPACT_DIRECTORY,
+            COMPACT_SMOOTH: "near_miss_compact_smooth"}.get(attempt, DIRECTORY)
 
 
 def candidate_source(work, state, plan, stage, result, attempt):
+    if attempt == COMPACT_SMOOTH:
+        attempt = COMPACT
     if attempt == 0 and not supports_primary(plan):
         return None
     candidate = result["candidate"]
@@ -106,6 +111,27 @@ def candidate_source(work, state, plan, stage, result, attempt):
                        for row in observed)):
         return None
     return path, step
+
+
+def compact_tail_attempt(work, original):
+    receipt = work / COMPACT_DIRECTORY / "result.json"
+    if not receipt.is_file():
+        return COMPACT
+    data = read(receipt)
+    if data["passed"] is True:
+        return COMPACT
+    candidate = data.get("candidate", {})
+    window = candidate.get("window", [])
+    floor = original["min_top1"]
+    if (data["passed"] is False and "control" not in data and candidate.get("passed") is False
+            and len(window) == 3 and all(0 < row["loss"] <= original["max_loss"] for row in window)
+            and all(0 < row["t"] < original["deadline"] for row in window)
+            and all(1 >= row["top1"] >= floor for row in window[:2])
+            and floor - TOP1_BAND <= window[-1]["top1"] < floor
+            and max(row["loss"] for row in window) - min(row["loss"] for row in window) <= .003
+            and receipt.stat().st_ctime_ns / 1e9 < original["deadline"]):
+        return COMPACT_SMOOTH
+    return None
 
 
 def can_reopen(work, state, deadline, *, attempt=1):
@@ -165,6 +191,19 @@ def freeze(root, work, state, original, stage, result, *, attempt=1):
     frozen = work / "plan.json"
     registered = read(frozen) if frozen.is_file() else None
     plan = recovery_plan(root, original, stage, result, source, step, net, attempt, registered)
+    if attempt == COMPACT_SMOOTH:
+        if compact_tail_attempt(work.parent, original) != COMPACT_SMOOTH:
+            return None
+        prior = work.parent / COMPACT_DIRECTORY
+        prior_plan = read(prior / "plan.json")
+        expected = recovery_plan(root, original, stage, result, source, step, net, COMPACT, prior_plan)
+        candidate = read(prior / "result.json")["candidate"]
+        tip = root / tail_run(expected, "candidate") / "ckpt" / f"step_{expected['end']:08d}"
+        if (prior.resolve() != prior or prior_plan != expected or str(tip) != candidate["checkpoint"]
+                or (prior / "plan.json").stat().st_ctime_ns / 1e9 >= original["deadline"]
+                or verify_tail(tip, expected, "candidate") != candidate):
+            raise ValueError("The stronger compact average lacks a verified completed recovery near miss")
+        plan["rejected_compact_tail_sha256"] = recipe_digest(read(prior / "result.json"))
     if registered is not None:
         if registered != plan:
             raise ValueError("The registered near-miss recovery changed on resume")
@@ -182,8 +221,10 @@ def recovery_plan(root, original, stage, result, source, step, net, attempt, reg
             "start": step, "end": step + STEPS, "sources": {"candidate": str(source), "control": str(control)}}
     if attempt == 0:
         plan.update(attempt=0, lr=stage.floor_lr, primary_sha256=recipe_digest(result))
-    elif attempt == "compact":
+    elif attempt in (COMPACT, COMPACT_SMOOTH):
         plan.update(attempt=attempt, lr=stage.floor_lr, compact_sha256=recipe_digest(result), minimum_net=stage.minimum_net)
+        if attempt == COMPACT_SMOOTH:
+            plan["recovery_average_new_fraction"] = .25
     else:
         plan["reserve_sha256"] = recipe_digest(result)
     if supports_primary(original) and (registered is None or registered.get("skip_start_eval") is True):
@@ -365,18 +406,19 @@ def reference(root, work, state, original, stage, plan, compute):
 
 def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1):
     work = work / recovery_directory(attempt)
+    compact = attempt in (COMPACT, COMPACT_SMOOTH)
     if (work / "result.json").is_file():
         data = read(work / "result.json")
         if data["passed"]:
             return replay(root, work.parent, state, original, stage, result, attempt=attempt)
-        if attempt != "compact":
+        if not compact:
             retire_failed_recovery(root, work.parent, state, original, stage, result, attempt)
         return None
     if not (work / "plan.json").is_file():
         selected = candidate_source(work.parent, state, original, stage, result, attempt)
         if selected is None or not has_time(stage, compute.deadline - time.time()):
             return None
-        if attempt == "compact":
+        if compact:
             check_resources(root, minimum_free=MIN_FREE_FIXED)
         elif shutil.disk_usage(root).free < minimum_recovery_free(root, original, stage, selected[1]):
             return None
@@ -387,7 +429,7 @@ def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1
         candidate = arm(root, work, plan, compute, "candidate")
         if candidate["passed"]:
             prefix = Path(plan["sources"]["control"])
-            if attempt == "compact" and not prefix.is_dir():
+            if compact and not prefix.is_dir():
                 credit = checkpoint_credit(prefix.parents[1], FIXED_CHECKPOINT_BYTES)
                 check_resources(root, minimum_free=MIN_FREE_FIXED + FIXED_CHECKPOINT_BYTES - credit)
             reference(root, work, state, original, stage, plan, compute)
@@ -402,7 +444,7 @@ def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1
             raise
         data = {"passed": False, "reason": str(error)}
     record(work / "result.json", data)
-    if not data["passed"] and attempt != "compact":
+    if not data["passed"] and not compact:
         retire_failed_recovery(root, work.parent, state, original, stage, result, attempt)
     return (plan, data) if data["passed"] else None
 

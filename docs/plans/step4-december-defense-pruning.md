@@ -1062,7 +1062,19 @@ free with the continuation trainer running, enough to save the candidate
 and start the matched reference if the candidate qualifies.
 The first two strict continuation measurements at steps 1,098,750 and
 1,099,000 reached 83.61% and 83.62% top-1, with CE 0.628073 and 0.629432.
-The trainer continued toward its final observation at step 1,099,250.
+The last check returned 83.44% and CE 0.628727 at step 1,099,250. The
+controller preserved the rejected endpoint and skipped the control.
+C404 remained accepted.
+
+The narrow final miss and the 0.00136 CE range qualify one comparison with
+stronger weight interpolation. Both 750-update tails keep 75% of the
+previous anchor and 25% of the newly trained weights at each 250-step
+boundary. The candidate starts from the same 1,098,500 endpoint, and the
+no-cut prefix uses the original schedule to reach its matching start.
+The LR, mask, training recipe, and three absolute and paired checks remain
+the same. The controller checks the previous endpoint and freezes the
+changed fraction in the new plan. It opens the matched reference only
+after the candidate clears all three absolute measurements.
 
 The verified C404 parent cache contained all three expected files and
 matched their original identities. Windows C: had 7.39 GiB free, below

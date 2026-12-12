@@ -409,8 +409,9 @@ def test_primary_tail_gets_one_opportunity_without_interrupting_a_registered_res
     assert events == (["reserve", "primary tail"] if reserve_started else ["primary tail", "reserve"])
 
 
-@pytest.mark.parametrize("skip", [False, True])
-def test_primary_tail_cli_uses_its_verified_start_and_keeps_three_new_measurements(modules, tmp_path, monkeypatch, skip):
+@pytest.mark.parametrize(("skip", "fraction", "role"), [(False, None, "candidate"), (True, None, "candidate"),
+                                                        (True, .25, "candidate"), (True, .25, "control")])
+def test_tail_cli_uses_its_verified_start_and_keeps_three_new_measurements(modules, tmp_path, monkeypatch, skip, fraction, role):
     progressive, _, tail = modules
     campaign = importlib.import_module("pruning_campaign")
     trainer = importlib.import_module("train")
@@ -418,7 +419,7 @@ def test_primary_tail_cli_uses_its_verified_start_and_keeps_three_new_measuremen
     start = 1079000
     source = checkpoint(tmp_path / "source", start, progressive.record)
     plan = {"variant": tail.NEAR_MISS_TAIL_VARIANT, "attempt": 0, "work": "progressive_v3", "cycle": 399,
-            "parent": str(source), "sources": {"candidate": str(source)}, "start": start, "end": start + 750,
+            "parent": str(source), "sources": {role: str(source)}, "start": start, "end": start + 750,
             "lr": 1.9e-6, "max_loss": .69, "min_top1": .835}
     work = tmp_path / "work/near_miss_primary"
     work.mkdir(parents=True)
@@ -428,6 +429,8 @@ def test_primary_tail_cli_uses_its_verified_start_and_keeps_three_new_measuremen
     monkeypatch.setattr(tail, "check_resources", lambda *a, **k: None)
     monkeypatch.setattr(tail, "timed_phase", lambda *a: lambda: 60)
     monkeypatch.setattr(trainer, "configure_cuda_training", lambda: None)
+    if fraction is not None:
+        plan.update(attempt="compact_smooth", recovery_average_new_fraction=fraction)
     if skip:
         plan["skip_start_eval"] = True
         plan["stop_infeasible"] = True
@@ -435,15 +438,16 @@ def test_primary_tail_cli_uses_its_verified_start_and_keeps_three_new_measuremen
         row = {"step": start, "kind": "holdout", "top1": .8346, "loss": .6285}
         metrics.write_text(json.dumps(row) + "\n")
         with pytest.raises(ValueError, match="finite deterministic holdout"):
-            tail.arm(tmp_path, work, plan, None, "candidate")
+            tail.arm(tmp_path, work, plan, None, role)
         metrics.write_text(json.dumps({**row, "evaluator": "deterministic_eager"}) + "\n")
 
     def check_model(cfg, *args, **kwargs):
         assert cfg.train.eval_at_start is (not skip)
         assert cfg.train.steps == 750 and cfg.train.eval_every == 250
         assert cfg.train.fixed_recovery_average_start == start and cfg.train.deterministic_recovery_holdout
+        assert getattr(cfg.train, "recovery_average_new_fraction", None) == fraction
         assert cfg.optim.lr == 1.9e-6 and cfg.train.min_holdout_top1 == .82 and cfg.train.max_holdout_loss == .72
-        if skip:
+        if skip and role == "candidate":
             assert cfg.train.recovery.max_steps == 750 and cfg.train.recovery.stop_infeasible
         else:
             assert getattr(cfg.train, "recovery", None) is None
@@ -457,7 +461,7 @@ def test_primary_tail_cli_uses_its_verified_start_and_keeps_three_new_measuremen
     monkeypatch.setattr(trainer, "build_state", check_model)
     monkeypatch.setattr(campaign, "run_script", launch)
     with pytest.raises(InterruptedError, match="verified fixed-mask primary continuation"):
-        tail.arm(tmp_path, work, plan, None, "candidate")
+        tail.arm(tmp_path, work, plan, None, role)
 
 
 @pytest.mark.parametrize(("top1", "terminal"), [

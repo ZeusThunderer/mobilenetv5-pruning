@@ -147,6 +147,7 @@ def freeze_backbone_prefix(model, last_blocks):
 def configure_training(state):
     train_cfg = state.cfg.train
     average_every = getattr(train_cfg, "recovery_weight_average_every", None)
+    average_new_fraction = getattr(train_cfg, "recovery_average_new_fraction", None)
     activation_step = getattr(train_cfg, "fixed_recovery_average_start", None)
     moving_start = getattr(train_cfg, "moving_recovery_average_start", None)
     if moving_start is not None and (average_every is None or state.pruner is None or state.defroster is None):
@@ -156,6 +157,8 @@ def configure_training(state):
         or state.pruner is not None or state.defroster is not None or state.collector is not None
     ):
         raise ValueError("An explicit recovery average anchor requires an unchanged mask and no gradient collection")
+    if average_new_fraction is not None and activation_step is None:
+        raise ValueError("A custom recovery weight fraction requires an explicit fixed-mask averaging anchor")
     if average_every is not None and (
         type(average_every) is not int or average_every <= 0 or average_every != train_cfg.eval_every
         or getattr(train_cfg, "head_only", False) or getattr(train_cfg, "head_only_after", None) is not None
@@ -218,7 +221,8 @@ def configure_training(state):
     if type(rank_from_start) is not bool or rank_from_start and rank_temperature is None:
         raise ValueError("Rank training from the first update requires the bounded ranking penalty")
     state.recovery_average = (
-        RecoveryWeightAverage(state.model.parameters(), average_every, activation_step=activation_step)
+        RecoveryWeightAverage(state.model.parameters(), average_every, activation_step=activation_step,
+                              new_fraction=.5 if average_new_fraction is None else average_new_fraction)
         if average_every else None
     )
     state.precision = getattr(train_cfg, "precision", "bf16")

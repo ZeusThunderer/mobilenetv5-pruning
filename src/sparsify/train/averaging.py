@@ -4,10 +4,13 @@ import torch
 
 
 class RecoveryWeightAverage:
-    def __init__(self, parameters, interval, *, activation_step=None):
+    def __init__(self, parameters, interval, *, activation_step=None, new_fraction=.5):
+        if type(new_fraction) not in (int, float) or not 0 < new_fraction <= 1:
+            raise ValueError("Recovery weight average needs a new-weight fraction in (0, 1]")
         self.parameters = tuple(parameters)
         self.interval = interval
         self.activation_step = activation_step
+        self.new_fraction = new_fraction
         self.step = self.anchor_step = None
         self.anchors = None
 
@@ -35,7 +38,7 @@ class RecoveryWeightAverage:
             return False
         if step - self.anchor_step < self.interval:
             return False
-        torch._foreach_lerp_(self.parameters, self.anchors, .5)
+        torch._foreach_lerp_(self.parameters, self.anchors, 1 - self.new_fraction)
         torch._foreach_copy_(self.anchors, self.parameters)
         self.anchor_step = step
         return True
@@ -46,6 +49,8 @@ class RecoveryWeightAverage:
         saved = {"interval": self.interval, "step": self.step, "anchor_step": self.anchor_step, "anchors": anchors}
         if self.activation_step is not None:
             saved["activation_step"] = self.activation_step
+        if self.new_fraction != .5:
+            saved["new_fraction"] = self.new_fraction
         return saved
 
     def load_state_dict(self, saved):
@@ -53,6 +58,7 @@ class RecoveryWeightAverage:
         activation = self.activation_step
         dormant = step is None or activation is not None and type(step) is int and 0 <= step < activation
         if (saved["interval"] != self.interval or saved.get("activation_step") != activation
+                or saved.get("new_fraction", .5) != self.new_fraction
                 or dormant and (anchor is not None or tensors is not None)
                 or not dormant and (type(step) is not int or type(anchor) is not int
                                      or not 0 <= anchor <= step < anchor + self.interval
