@@ -987,6 +987,24 @@ It runs as `efficient-nn-c405-headroom-rewarm.service` with a 40-minute
 ceiling. The trainer loaded C404 from the verified native cache and logged
 its first 50 optimizer updates at step 1,097,300 and LR 7.5e-6 at 07:35
 Moscow time. The accepted cursor still advances only after a new matched cut.
+The compiled checks at +500 and +1,000 recovered from 83.27% to 83.44%
+top-1 as CE improved from 0.632919 to 0.629547. The decision window uses
+deterministic eager holdouts at +2,500, +2,750, and +3,000.
+
+A qualifying refresh can reopen this cycle once with the 15-cut,
+12,672-weight recipe and the 18% live stage 2 limit. The controller checks
+the refresh inputs, accepted mask, holdout window, and cutoff against the
+saved checkpoint before using it. It collects a fresh signed opening
+selection and trains the no-cut control from the same refreshed parent
+after the candidate qualifies. The control reuses the measured starting
+holdout and runs early checks every 500 steps. The new checkpoint still
+requires three absolute and paired holdouts and the physical net dose.
+The pair and its acceptance can resume without repeating an arm that has
+already written its verified result.
+The two rejected C395 `long_window` and `signed_floor` endpoints at step
+1,065,750 were also archived on Q: after per-file SHA-256 verification. The
+moves released 9.93 GiB. D: had 23.35 GiB free before the refresh checkpoint
+was written, enough for the subsequent signed candidate and its reference.
 
 A Windows D: probe confirmed that a cross-run hard link changes the source
 mask's `ctime` on creation and removal. This would invalidate an earlier

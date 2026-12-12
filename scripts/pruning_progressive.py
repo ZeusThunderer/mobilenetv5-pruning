@@ -443,7 +443,7 @@ def accepted_dose_followup(root, state, deadline):
 
 def control_source_holdout(plan, stage):
     source = Path(plan["source"])
-    if plan["source"] != plan["parent"] or source.name != f"step_{stage.start:08d}":
+    if (plan["source"] != plan["parent"] and "rewarm_sha256" not in plan) or source.name != f"step_{stage.start:08d}":
         return None
     run = source.parents[1]
     try:
@@ -1293,6 +1293,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
         proof["live_stage2_cut_fraction"] = actual_plan["live_stage2_cut_fraction"]
     if "allocation_tail_sha256" in actual_plan:
         proof["allocation_tail_sha256"] = actual_plan["allocation_tail_sha256"]
+    if "rewarm_sha256" in actual_plan:
+        proof["rewarm_sha256"] = actual_plan["rewarm_sha256"]
     if ce_extension is not None:
         proof["paired_ce_sha256"] = recipe_digest(ce_plan)
     reason = "progressive_fixed_mask_tail" if rescue is not None or ce_extension is not None else "progressive_paired_holdout"
@@ -1332,6 +1334,8 @@ def verify_incumbent_rejection(root, work, plan, state, stage, result):
 
 
 def reanchor_acceptance_reason(plan):
+    if "rewarm_sha256" in plan:
+        return "progressive_rewarm_pair"
     if "allocation_tail_sha256" in plan:
         return "progressive_stage2_allocation_recovery_pair"
     if "rejected_lower_rate_sha256" in plan:
@@ -1349,6 +1353,7 @@ def verify_reanchored_pending(work, stage_work, state, pending, original, proof,
     if (pending["reason"] != reanchor_acceptance_reason(plan) or proof.get("attempt") != 0 or proof.get("quality_streak") != 0
             or proof.get("live_stage2_cut_fraction") != plan.get("live_stage2_cut_fraction")
             or proof.get("allocation_tail_sha256") != plan.get("allocation_tail_sha256")
+            or proof.get("rewarm_sha256") != plan.get("rewarm_sha256")
             or any(key in proof for key in ("rescue_sha256", "paired_ce_sha256", "retained_wide_dose", "wide_dose_growth"))
             or proof["reanchor_sha256"] != result["reanchor_sha256"] or proof["decision_sha256"] != recipe_digest(result)
             or proof["registration_sha256"] != original["registration_sha256"] or asdict(stage) != proof["stage"]

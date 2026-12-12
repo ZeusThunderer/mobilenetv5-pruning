@@ -172,9 +172,13 @@ def _minimum_seconds(root, work, plan):
 
 def can_reanchor(root, work, state, original, deadline) -> bool:
     """Check whether a terminal ordinary stop can enter or resume the single recovery."""
+    from pruning_progressive_rewarm import can_rewarm, rewarm_ready
+
     plan = _admit(root, work, state, original, deadline)
     if plan is None:
         return False
+    if rewarm_ready(work):
+        return can_rewarm(root, work, state, original, deadline - time.time())
     directory = work / ATTEMPT
     probe_path = directory / "probe.json"
     if probe_path.is_file() and read(probe_path)["passed"] is False:
@@ -445,7 +449,12 @@ def _replay(root, work, state, original, plan):
 
 def replay_reanchor(root, work, state, original):
     """Rebuild a successful receipt without opening a new compute or acceptance window."""
-    return _replay(root, work, state, original, _plan(root, work, state, original, original["deadline"]))
+    from pruning_progressive_rewarm import WITNESS, replay_rewarm
+
+    plan = _plan(root, work, state, original, original["deadline"])
+    if (work / WITNESS).is_file():
+        return replay_rewarm(root, work, state, original)
+    return _replay(root, work, state, original, plan)
 
 
 def accepted_lower_rate_comparison(root, state, deadline):
@@ -543,9 +552,13 @@ def accepted_lower_rate_comparison(root, state, deadline):
 
 def run_reanchor(root, work, state, original, compute):
     """Resume or run the registered recovery once, returning only an independently verified pass."""
+    from pruning_progressive_rewarm import rewarm_ready, run_rewarm
+
     plan = _admit(root, work, state, original, compute.deadline)
     if plan is None:
         return None
+    if rewarm_ready(work):
+        return run_rewarm(root, work, state, original, compute)
     directory = work / ATTEMPT
     result_path, probe_path = directory / "result.json", directory / "probe.json"
     if result_path.is_file():
