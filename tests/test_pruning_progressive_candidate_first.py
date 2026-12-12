@@ -1113,9 +1113,17 @@ def test_candidate_dose_is_verified_during_control_with_serial_fallback(progress
     assert result["passed"] is (outcome != "paired_rejection")
 
 
-def test_prefetch_waits_for_dose_and_ends_before_checkpoint_write(progressive, tmp_path, monkeypatch):
+@pytest.mark.parametrize("cuts,checkpoint_every,dose_at,prefetch_at,stop_at", [
+    (4, 1250, 300, 550, 1050),
+    (4, 1000, 300, 550, 800),
+    (8, 1750, 300, 550, 1550),
+    (15, 2000, 750, 1050, 1800),
+])
+def test_prefetch_waits_for_dose_and_ends_before_checkpoint_write(
+    progressive, tmp_path, monkeypatch, cuts, checkpoint_every, dose_at, prefetch_at, stop_at,
+):
     worker = importlib.import_module("pruning_progressive_dose")
-    stage = progressive.Stage(start=1000, cuts=15, target=12672)
+    stage = progressive.Stage(start=1000, cuts=cuts, target=12672)
     candidate = tmp_path / "candidate" / "ckpt" / f"step_{stage.end:08d}"
     cache = tmp_path / "cache"
     dose = SimpleNamespace(returncode=None, stdout=StringIO("[133050, 133050]"))
@@ -1137,17 +1145,21 @@ def test_prefetch_waits_for_dose_and_ends_before_checkpoint_write(progressive, t
     monkeypatch.setattr(worker, "subprocess", SimpleNamespace(Popen=launch, TimeoutExpired=subprocess.TimeoutExpired,
                                                              PIPE=subprocess.PIPE))
     monkeypatch.setattr(worker.CandidateDoseVerification, "signature", lambda _: ("immutable",))
-    with worker.CandidateDoseVerification({"deadline": time.time() + 3600, "parent": str(tmp_path / "parent")},
-                                          {"live_weights": 60_000_000}, stage, candidate, prefetch_cache=cache) as verifier:
-        verifier.observe({"step": stage.start + 750})
-        verifier.observe({"step": stage.start + 1050})
+    plan = {"deadline": time.time() + 3600, "parent": str(tmp_path / "parent"), "checkpoint_every": checkpoint_every}
+    with worker.CandidateDoseVerification(plan, {"live_weights": 60_000_000}, stage, candidate, prefetch_cache=cache) as verifier:
+        verifier.observe({"step": stage.start + dose_at - 50})
+        assert not launches
+        verifier.observe({"step": stage.start + dose_at})
+        verifier.observe({"step": stage.start + prefetch_at})
         assert len(launches) == 1
         dose.returncode = 0
-        verifier.observe({"step": stage.start + 1100})
-        verifier.observe({"step": stage.start + 1150})
+        verifier.observe({"step": stage.start + prefetch_at + 50})
+        verifier.observe({"step": stage.start + prefetch_at + 100})
         assert len(launches) == 2
         assert launches[1][-3:] == ["--stage-branch", str(candidate), str(cache)]
-        verifier.observe({"step": stage.start + 1800})
+        verifier.observe({"step": stage.start + stop_at - 50})
+        assert not stops
+        verifier.observe({"step": stage.start + stop_at})
         assert stops == [signal.SIGINT, .25, "kill"]
         assert verifier.verified() == (133050, 133050)
     assert stops == [signal.SIGINT, .25, "kill"]

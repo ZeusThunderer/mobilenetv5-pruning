@@ -71,6 +71,16 @@ class CandidateDoseVerification:
     def __init__(self, plan, state, stage, checkpoint, *, prefetch_cache=None):
         self.deadline = plan["deadline"]
         self.start = stage.start
+        duration = stage.end - stage.start
+        # A compact control can be saving its terminal checkpoint at +1,250.
+        if duration <= 1750:
+            self.dose_window = (300, 650)
+            self.prefetch_window = (550, 900)
+            self.prefetch_stop = min(duration, plan.get("checkpoint_every", duration)) - 200
+        else:
+            self.dose_window = (750, 1500)
+            self.prefetch_window = (1050, 1450)
+            self.prefetch_stop = 1800
         self.checkpoint = checkpoint
         self.files = dose_files(checkpoint, plan["parent"])
         self.request = json.dumps({"plan": plan, "live_weights": state["live_weights"], "stage": asdict(stage),
@@ -98,7 +108,8 @@ class CandidateDoseVerification:
 
     def observe_dose(self, step):
         # Leave process startup and periodic checkpoint writes clear of the disk scan.
-        if (self.attempted or not self.start + 750 <= step < self.start + 1500
+        first, last = self.dose_window
+        if (self.attempted or not first <= step - self.start < last
                 or self.deadline - time.time() <= 180):
             return
         try:
@@ -112,11 +123,13 @@ class CandidateDoseVerification:
             return
 
     def observe_prefetch(self, step):
-        # Finish before the +2,000 save and leave the verification read isolated.
-        if step >= self.start + 1800 or self.deadline - time.time() <= 180:
+        # Stop well before the checkpoint write and leave the verification read isolated.
+        offset = step - self.start
+        if offset >= self.prefetch_stop or self.deadline - time.time() <= 180:
             self.stop_prefetch()
             return
-        if (self.prefetch_process is not None or not self.start + 1050 <= step < self.start + 1450
+        first, last = self.prefetch_window
+        if (self.prefetch_process is not None or not first <= offset < last
                 or self.process is not None and self.process.poll() is None):
             return
         try:

@@ -1221,6 +1221,12 @@ three-check window, four cuts of 25,344 can advance to 28,512 with
 28,512 preserves that ceiling and allows a later bounded trial at
 26,928 when the quality rule permits growth again. The controller
 continues to replay existing registrations and acceptance receipts.
+The compact paired control now starts background physical-dose verification
+at +300 updates and can start the verified checkpoint copy at +550 after the
+scan finishes. The copy stops 200 updates before the first registered save.
+For the four-cut schedule the old copy window extended across the terminal
+checkpoint write at +1,250. The copy still requires host memory and Windows
+drive headroom, and acceptance waits for the same verified physical counts.
 
 The rejected C395 42,240-dose checkpoints at 1,062,000 and 1,062,250
 moved to Q: after SHA-256 verification. The copy preserves their
