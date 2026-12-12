@@ -951,6 +951,11 @@ three qualifying losses and a verified signed dose. The candidate must pass
 three new deterministic holdouts before the controller trains the no-cut
 reference for the original 3,250 updates and the identical 750-update tail.
 The physical and paired acceptance thresholds still apply to the final endpoints.
+The service resumed at 07:12 Moscow time on December 12. It repeated the
+physical verification in 26.2 seconds and restored the allocation checkpoint
+in 36.5 seconds. The candidate trainer recorded the first 50 updates at
+1,100,550 with LR 1.9e-6. The deterministic continuation window starts at
+1,100,750.
 
 A Windows D: probe confirmed that a cross-run hard link changes the source
 mask's `ctime` on creation and removal. This would invalidate an earlier
@@ -970,6 +975,9 @@ SHA-256 witnesses and their configurations and metric logs. The verified
 archives released 7.72 GiB from D: before the allocation trial. The local
 archive receipts identify the moved checkpoints. D: had 17.29 GiB free
 against the 14.474 GiB needed for a fresh moving candidate and its reference.
+Before launching the allocation continuation, the rejected C395 `stage2_curvature`
+endpoint at step 1,065,750 was also moved to Q: after a per-file SHA-256
+comparison. This released another 4.96 GiB and left 17.29 GiB free on D:.
 
 A local C404 preview rehearsal rebuilt the eight-page report and ten-slide
 PDF and PPTX, and checked all 27 archive entries. The author and repository
