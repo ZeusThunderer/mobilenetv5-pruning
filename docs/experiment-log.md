@@ -26,11 +26,18 @@ C411 completed four cuts and all four returns in 308.6 seconds. Its
 ledger records 95,040 removals and 28,512 returns. The cut budgets, layer
 cap and stage-2 allocation matched the registered limits. The first
 strict check reached 83.52% top-1 and CE 0.629167 at step 1,117,500.
-The paired control and physical nonzero count are pending.
 
 C411 passed its three absolute checks at 83.52%, 83.59% and 83.54%
 and saved step 1,118,000. The same-parent control took 60.40 seconds to
 restore C410 on its ordinary buffered path and then resumed progress.
+All three pairs passed. The largest top-1 drop was 0.14 percentage
+points and the largest CE increase was 0.001202. The saved mask and
+physical count both confirmed 66,528 net removals. C411 reached
+2.573013× in 32 minutes and 14 seconds from the previous acceptance,
+or 123,830 accepted removals per calendar hour. The trailing six cycles
+averaged 30,998 per hour, against 720,092 per hour now needed for 20×.
+C412 started calibration from the accepted C411 checkpoint on the
+updated controller, at the same four cuts of 23,760.
 
 The native cache still held a verified, superseded 3.86 GiB bundle from
 C407. Under storage pressure, progressive continuation now retires older
