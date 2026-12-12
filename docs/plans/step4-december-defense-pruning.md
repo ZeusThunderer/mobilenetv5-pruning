@@ -831,6 +831,14 @@ accepted checkpoint. The same reserve worker advanced through five
 cuts and returns. At the observed checkpoint sizes the reserve pair
 now leaves about 14.53 GiB free, enough for a registered CE extension
 if its measured quality gap qualifies.
+The C405 reserve completed all 15 signed cuts and returns in 987.6
+seconds from first cut to last. It logged 95,040 removals and 28,515
+returns for 66,525 provisional net removals. The compiled holdout at
++1,750 measured 83.10% top-1 and CE 0.640284. At +2,000 it recovered
+to 83.34% and CE 0.634076. The complete 4.96 GiB reserve checkpoint
+took 60.1 seconds to write, and the same worker logged +2,050 and
++2,100 after the save. D: had 18.39 GiB free with that checkpoint
+present. The strict comparison starts at +2,750.
 The next measurable I/O opportunity is the ~80-second cold build and
 restore on acceptance-to-calibration handoff. The moving endpoint is
 already immutable during matched control. A speculative second native
