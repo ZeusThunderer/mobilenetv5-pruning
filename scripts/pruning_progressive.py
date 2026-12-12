@@ -29,6 +29,7 @@ from pruning_progressive_dose import CandidateDoseVerification
 from pruning_sustained import AVERAGED_QUALITY_STOP, committed_before, recipe_digest
 from pruning_sustained import read_receipt as read
 
+from sparsify.oscache import drop_page_cache
 from sparsify.train.branch_cache import promote_prefetched_branch_files
 from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
 from sparsify.train.recovery import (
@@ -847,11 +848,10 @@ def measure_arm(root, work, plan, stage, compute, label, *, cut=None, on_metric=
             "passed": recovery_window_passes(metrics, stage.end, plan["max_loss"], plan["min_top1"])}
 
 
-def physical_nonzeros(checkpoint, total):
-    """Count the actual Conv/Linear values and check that all stored mask bits remain zero."""
+def _read_physical_nonzeros(checkpoint, total):
+    """Count Conv/Linear nonzeros and return the validated masks for dose verification."""
     import torch
 
-    from sparsify.oscache import drop_page_cache
     from sparsify.train.checkpoint import enough_memory_for_parent_pages
 
     started = time.perf_counter()
@@ -874,9 +874,14 @@ def physical_nonzeros(checkpoint, total):
             raise ValueError("The saved checkpoint has nonzeros at frozen positions")
         count += int(torch.count_nonzero(nonzero))
     drop_page_cache(model_path)
-    drop_page_cache(mask_path)
     mode = "buffered" if buffered else "mapped"
     print(f"Verified physical nonzeros at {checkpoint.name} in {time.perf_counter() - started:.1f}s ({mode} reads)", flush=True)
+    return count, masks
+
+
+def physical_nonzeros(checkpoint, total):
+    count, _ = _read_physical_nonzeros(checkpoint, total)
+    drop_page_cache(checkpoint / "halt.pt")
     return count
 
 
@@ -904,11 +909,20 @@ def verify_dose(plan, state, stage, path, *, endpoint=None):
     elif any("live_stage2_cut_fraction" in cut for cut in cuts):
         raise ValueError("The progressive checkpoint has an unregistered stage 2 allocation")
     mask_net = sum(cut["pos_n"] for cut in cuts) - sum(row["restored"] for row in returns)
-    live = physical_nonzeros(path, plan["total"])
-    if not live or compression(run, end) != plan["total"] / live:
-        raise ValueError("The sparsity measurement disagrees with the saved model weights")
-    if not saved_mask_removals_match(Path(plan["parent"]), path, plan["total"], state["live_weights"], live, mask_net):
-        raise ValueError("The progressive mask dose disagrees with the saved checkpoint")
+    mask_path = path / "halt.pt"
+    before = mask_path.stat()
+    live, masks = _read_physical_nonzeros(path, plan["total"])
+    try:
+        if not live or compression(run, end) != plan["total"] / live:
+            raise ValueError("The sparsity measurement disagrees with the saved model weights")
+        if not saved_mask_removals_match(Path(plan["parent"]), path, plan["total"], state["live_weights"], live, mask_net,
+                                         candidate_masks=masks):
+            raise ValueError("The progressive mask dose disagrees with the saved checkpoint")
+        after = mask_path.stat()
+        if any(getattr(before, field) != getattr(after, field) for field in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")):
+            raise ValueError("The saved candidate mask changed during dose verification")
+    finally:
+        drop_page_cache(mask_path)
     return mask_net, state["live_weights"] - live
 
 

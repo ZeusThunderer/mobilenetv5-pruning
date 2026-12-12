@@ -933,6 +933,27 @@ of 0.004797253 and 0.004805893. The worker continued training after the second
 live cut. Its compiled +250 holdout was 83.51% top-1 and CE 0.629606. The
 deterministic decision window starts at +2,750.
 
+The allocation worker completed all 15 cuts and returns in 1,025.7 seconds
+from the opening cut. The signed ledger contains 190,080 removals and
+57,030 returns, a provisional 133,050 net. All 14 live cuts respected the
+18% limit, with 1,818–2,280 selected positions in stage 2 per cut. Their
+combined stage 2 share was 17.59%. The +2,000 compiled holdout measured
+83.48% top-1 and CE 0.632828. The complete checkpoint at step 1,099,250
+was followed by further optimizer updates on the same worker.
+
+A Windows D: probe confirmed that a cross-run hard link changes the source
+mask's `ctime` on creation and removal. This would invalidate an earlier
+physical-dose receipt and the same-parent branch cache. A synchronized copy
+from the native cache took 9.3–11.2 seconds for the mask file, compared with
+6.2–7.7 seconds for CPU serialization in the same probe. Checkpoint writes
+retain the existing path. The progressive dose check now counts stored
+nonzeros and validates the dose using one candidate mask read. On the
+rejected C405 small-dose checkpoint, both implementations reproduced exactly
+66,525 removals from the saved model and mask. The two warmed, interleaved
+passes took 9.38–9.53 seconds with one read and 10.87–11.36 seconds with the
+previous check. First-pass timings varied with the storage cache. Paired
+holdouts and the physical weight requirements use their existing gates.
+
 Two completed C395 diagnostic endpoints were archived on Q: with per-file
 SHA-256 witnesses and their configurations and metric logs. The verified
 archives released 7.72 GiB from D: before the allocation trial. The local

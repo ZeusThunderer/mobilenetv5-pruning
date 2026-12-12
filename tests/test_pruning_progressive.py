@@ -314,3 +314,45 @@ def test_saved_nonzeros_checks_the_physical_mask(progressive, tmp_path, monkeypa
     torch.save(weights, tmp_path / "model.pt")
     with pytest.raises(ValueError, match="nonzeros at frozen positions"):
         progressive.physical_nonzeros(tmp_path, 3)
+
+
+@pytest.mark.parametrize("replace_mask", [False, True])
+def test_dose_reuses_the_physically_checked_mask(progressive, tmp_path, monkeypatch, replace_mask):
+    deadline = importlib.import_module("pruning_deadline")
+    parent = tmp_path / "parent"
+    run = tmp_path / "candidate"
+    tip = run / "ckpt" / "step_00000250"
+    parent.mkdir()
+    tip.mkdir(parents=True)
+    torch.save({"masks": [torch.tensor([[False, True, False, False]])]}, parent / "halt.pt")
+    torch.save({"masks": [torch.tensor([[True, True, False, False]])]}, tip / "halt.pt")
+    torch.save({"linear.weight": torch.tensor([[0., 0., .5, .7]])}, tip / "model.pt")
+    events = [{"kind": "prune", "step": 0, "pos_n": 2, "neg_n": 0, "noise_floor": 1e-8, "layer_removed": {"linear.weight": 2}},
+              {"kind": "defrost", "step": 69, "restored": 1}]
+    (run / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in events))
+    monkeypatch.setattr(deadline, "recent_defrost_matches", lambda *a, **k: True)
+    monkeypatch.setattr(deadline, "carried_cuts_fit_budget", lambda *a, **k: True)
+    original = torch.load
+    reads = []
+
+    def observe(path, **options):
+        reads.append(path)
+        return original(path, **options)
+
+    def compression(*_):
+        if replace_mask:
+            path = tip / "halt.pt"
+            replacement = tip / "replacement.pt"
+            replacement.write_bytes(path.read_bytes())
+            replacement.replace(path)
+        return 2.
+
+    monkeypatch.setattr(torch, "load", observe)
+    monkeypatch.setattr(progressive, "compression", compression)
+    stage = SimpleNamespace(start=0, end=250, window=[250], target=2, cut_steps=[0], return_steps=[69])
+    if replace_mask:
+        with pytest.raises(ValueError, match="candidate mask changed"):
+            progressive.verify_dose({"parent": str(parent), "total": 4}, {"live_weights": 3}, stage, tip)
+    else:
+        assert progressive.verify_dose({"parent": str(parent), "total": 4}, {"live_weights": 3}, stage, tip) == (1, 1)
+    assert reads == [tip / "model.pt", tip / "halt.pt", parent / "halt.pt"]

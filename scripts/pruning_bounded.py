@@ -2229,13 +2229,14 @@ def control_reference(segments):
     return reference
 
 
-def saved_mask_removals_match(parent, candidate, total, before_live, after_live, expected):
+def saved_mask_removals_match(parent, candidate, total, before_live, after_live, expected, *, candidate_masks=None):
     """Verify the complete saved mask dose independently of trainable zeros."""
     import torch
 
     if not all((path / "halt.pt").is_file() for path in (parent, candidate)):
         return False
-    before, after = checkpoint_masks(parent), checkpoint_masks(candidate)
+    before = checkpoint_masks(parent)
+    after = checkpoint_masks(candidate) if candidate_masks is None else candidate_masks
     if (not before or len(before) != len(after) or sum(a.numel() for a in before) != total
             or any(a.dtype != torch.bool or b.dtype != torch.bool or a.shape != b.shape
                    for a, b in zip(before, after, strict=True))):
