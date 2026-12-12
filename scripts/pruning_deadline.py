@@ -188,7 +188,8 @@ def resolved_bounded_cut(cut, source, budget, target, *, train_img_size=None):
                                   prefer_agreeing_panels=cut.get("prefer_agreeing_panels", False),
                                   maximize_agreeing_panels=cut.get("maximize_agreeing_panels", False),
                                   pruning_config=cut.get("pruning_config"), activation_residual=cut.get("activation_residual", False),
-                                  first_row_cut_fraction_max=cut.get("first_row_cut_fraction_max"), train_img_size=train_img_size)
+                                  first_row_cut_fraction_max=cut.get("first_row_cut_fraction_max"), train_img_size=train_img_size,
+                                  max_layer_cut_fraction=cut.get("max_layer_cut_fraction"))
     return {**cut, "sha256": receipt["sha256"]}
 
 

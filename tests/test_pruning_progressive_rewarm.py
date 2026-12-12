@@ -2,6 +2,7 @@
 
 import hashlib
 import importlib
+import json
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -251,8 +252,8 @@ def test_batch_headroom_nonzero_receipt_requires_unchanged_model_and_mask(refres
         batch._verified_probe_nonzeros(tip, 10)
 
 
-@pytest.mark.parametrize("accumulated", [False, True])
-def test_batch_headroom_reserve_reuses_opening_pack_after_a_verified_narrow_miss(refresh, monkeypatch, accumulated):
+@pytest.mark.parametrize("last", ["reserve", "accumulated", "capped"])
+def test_batch_headroom_replays_each_successful_followup(refresh, monkeypatch, last):
     case = refresh
     progressive = case.progressive
     batch = importlib.import_module("pruning_progressive_batch_headroom")
@@ -300,20 +301,34 @@ def test_batch_headroom_reserve_reuses_opening_pack_after_a_verified_narrow_miss
     def run_pair(root, work, plan, state, stage, compute, attempt):
         launches.append(attempt)
         assert stage.start == start and stage.target == 25344
-        assert plan["reused_batch_wide_calibration_sha256"] == progressive.recipe_digest(manifest)
         assert plan["wide_rejection_sha256"] == progressive.recipe_digest(rejected)
+        selected_pack, selected_digest = pack, digest
         if attempt == batch.RESERVE_ATTEMPT:
             assert stage.cuts == 4 and "grad_accum_steps" not in plan
-        else:
-            assert attempt == batch.ACCUMULATED_ATTEMPT and stage.cuts == 8 and plan["grad_accum_steps"] == 2
+        elif attempt == batch.ACCUMULATED_ATTEMPT:
+            assert stage.cuts == 8 and plan["grad_accum_steps"] == 2
             assert plan["reserve_rejection_sha256"] == progressive.recipe_digest(rejections[reserve_name])
+        else:
+            assert attempt == batch.CAPPED_ATTEMPT and stage.cuts == 8 and "grad_accum_steps" not in plan
+            assert plan["accumulated_rejection_sha256"] == progressive.recipe_digest(rejections[accumulated_name])
+            assert plan["max_layer_cut_fraction"] == .12 and "reused_batch_wide_calibration_sha256" not in plan
+            selected_pack = work / f"calibration_{batch.CAPPED_ATTEMPT}/calibration.pt"
+            selected_pack.parent.mkdir()
+            selected_pack.write_bytes(b"new layer-capped selection")
+            selected_digest = hashlib.sha256(selected_pack.read_bytes()).hexdigest()
+            progressive.record(selected_pack.with_suffix(".json"), {**manifest, "max_layer_cut_fraction": .12,
+                                                                    "sha256": selected_digest})
+        if attempt != batch.CAPPED_ATTEMPT:
+            assert plan["reused_batch_wide_calibration_sha256"] == progressive.recipe_digest(manifest)
         run = root / progressive.arm_name(root, original, f"candidate_{attempt}", moving=True)
         run.mkdir()
         progressive.record(run / "config.json", {"init": {"ckpt": source}, "prune": {
-            "bounded_pack": str(pack), "bounded_digest": digest, "bounded_method": "curvature", "adaptive_cut_target": stage.target,
+            "bounded_pack": str(selected_pack), "bounded_digest": selected_digest, "bounded_method": "curvature",
+            "adaptive_cut_target": stage.target, "max_layer_cut_fraction": plan.get("max_layer_cut_fraction"),
         }})
         result = {"passed": True, "candidate": {"run": run.name}, "net": stage.nominal_net}
-        if accumulated and attempt == batch.RESERVE_ATTEMPT:
+        if (attempt == batch.RESERVE_ATTEMPT and last != "reserve"
+                or attempt == batch.ACCUMULATED_ATTEMPT and last == "capped"):
             reserve_end = stage.end + 500
             checkpoint = run / "ckpt" / f"step_{reserve_end:08d}"
             result = {"candidate": {"run": run.name, "checkpoint": str(checkpoint), "endpoint": reserve_end, "passed": False},
@@ -324,19 +339,26 @@ def test_batch_headroom_reserve_reuses_opening_pack_after_a_verified_narrow_miss
                 step: {"step": step, "top1": score, "loss": .628, "t": now, "evaluator": "deterministic_eager"}
                 for step, score in zip(range(reserve_end - 500, reserve_end + 1, 250), (.8346, .8348, .8347), strict=True)
             }
+            if attempt == batch.ACCUMULATED_ATTEMPT:
+                (run / "metrics.jsonl").write_text("".join(json.dumps({"kind": "prune", "step": step,
+                                                                       "layer_removed": {"tensor": 6000}}) + "\n"
+                                                             for step in stage.cut_steps))
         progressive.record(work / f"progressive_attempt_{attempt}.json", result)
         return result
 
     reserve_name = progressive.arm_name(root, original, f"candidate_{batch.RESERVE_ATTEMPT}", moving=True)
+    accumulated_name = progressive.arm_name(root, original, f"candidate_{batch.ACCUMULATED_ATTEMPT}", moving=True)
     monkeypatch.setattr(batch, "run_attempt", run_pair)
     monkeypatch.setattr(batch, "_paired_result", lambda *args, **kwargs: args[-1])
     args = (root, work, state, original)
     assert case.reanchor.can_reanchor(*args, case.deadline)
     measured = case.reanchor.run_reanchor(*args, case.compute)
-    expected_attempts = [batch.RESERVE_ATTEMPT, batch.ACCUMULATED_ATTEMPT] if accumulated else [batch.RESERVE_ATTEMPT]
+    expected_attempts = [batch.RESERVE_ATTEMPT, batch.ACCUMULATED_ATTEMPT, batch.CAPPED_ATTEMPT]
+    expected_attempts = expected_attempts[:["reserve", "accumulated", "capped"].index(last) + 1]
     assert launches == expected_attempts
-    assert measured[2]["net"] == (141928 if accumulated else 70964)
-    reason = "progressive_batch_accumulated_pair" if accumulated else "progressive_batch_headroom_reserve_pair"
+    assert measured[2]["net"] == (70964 if last == "reserve" else 141928)
+    reason = {"reserve": "progressive_batch_headroom_reserve_pair", "accumulated": "progressive_batch_accumulated_pair",
+              "capped": "progressive_layer_capped_pair"}[last]
     assert progressive.reanchor_acceptance_reason(measured[0]) == reason
     assert case.reanchor.replay_reanchor(*args) == measured
     holdouts[end - 250]["top1"] = .831

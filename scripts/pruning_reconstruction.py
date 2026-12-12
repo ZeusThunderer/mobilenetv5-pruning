@@ -33,7 +33,7 @@ from sparsify.train.state import aug_cfg, build_state
 
 
 def _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
-                     maximize_agreeing_panels, activation_residual=False):
+                     maximize_agreeing_panels, activation_residual=False, max_layer_cut_fraction=None):
     if type(minimize_signed_spend) is not bool or minimize_signed_spend and not curvature:
         raise ValueError("Minimum signed spend requires curvature ranking and a boolean setting")
     if (type(signed_spend_margin) not in (int, float) or not math.isfinite(signed_spend_margin)
@@ -58,6 +58,10 @@ def _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, pref
         options["maximize_agreeing_panels"] = True
     if activation_residual:
         options["activation_residual"] = True
+    if max_layer_cut_fraction is not None:
+        if type(max_layer_cut_fraction) not in (int, float) or not 0 < max_layer_cut_fraction < 1 or not activation_residual:
+            raise ValueError("A layer cut limit requires activation residual ranking and a fraction in (0, 1)")
+        options["max_layer_cut_fraction"] = max_layer_cut_fraction
     return options
 
 
@@ -142,9 +146,9 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
                 emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.,
                 prefer_agreeing_panels=False, panel_agreement=None, maximize_agreeing_panels=False,
                 activation_residual=False, measure_activation_energy=False, first_row_cut_fraction_max=None,
-                train_img_size=None, shared_calibration_origin=None, independent_panel=None):
+                train_img_size=None, shared_calibration_origin=None, independent_panel=None, max_layer_cut_fraction=None):
     ranking = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
-                               maximize_agreeing_panels, activation_residual)
+                               maximize_agreeing_panels, activation_residual, max_layer_cut_fraction)
     if prefer_agreeing_panels and panel_agreement is None:
         raise ValueError("Panel agreement preference requires observed training panels")
     if panel_agreement is not None and not curvature:
@@ -229,9 +233,10 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
 def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvature, row_cut_fraction=None,
                         emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.,
                         prefer_agreeing_panels=False, pruning_config=None, maximize_agreeing_panels=False,
-                        activation_residual=False, first_row_cut_fraction_max=None, train_img_size=None):
+                        activation_residual=False, first_row_cut_fraction_max=None, train_img_size=None,
+                        max_layer_cut_fraction=None):
     ranking = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
-                               maximize_agreeing_panels, activation_residual)
+                               maximize_agreeing_panels, activation_residual, max_layer_cut_fraction)
     receipt = json.loads(path.with_suffix(".json").read_text())
     expected = {"source": str(Path(source).resolve()), "budget": budget, "target": target, "risk_cap": risk_cap}
     if pruning_config is not None:
@@ -241,6 +246,7 @@ def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvat
             or receipt.get("block", False) != block or receipt.get("curvature", False) != curvature
             or receipt.get("row_cut_fraction") != row_cut_fraction
             or receipt.get("first_row_cut_fraction_max") != first_row_cut_fraction_max
+            or receipt.get("max_layer_cut_fraction") != max_layer_cut_fraction
             or receipt.get("train_img_size") != train_img_size
             or receipt.get("emphasize_signed_strength", False) != emphasize_signed_strength
             or receipt.get("minimize_signed_spend", False) is not ranking.get("minimize_signed_spend", False)
@@ -268,9 +274,10 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
                        model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None,
                        emphasize_signed_strength=False, baseline_output=None, minimize_signed_spend=False,
                        signed_spend_margin=0., prefer_agreeing_panels=False, maximize_agreeing_panels=False,
-                       activation_residual=False, first_row_cut_fraction_max=None, calibrated_allocation=False):
+                       activation_residual=False, first_row_cut_fraction_max=None, calibrated_allocation=False,
+                       max_layer_cut_fraction=None):
     ranking = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
-                               maximize_agreeing_panels, activation_residual)
+                               maximize_agreeing_panels, activation_residual, max_layer_cut_fraction)
     cfg = state.cfg
     restored = time.monotonic()
     autotune_headroom(3., cfg.device)
@@ -378,7 +385,7 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
         freeze_pack(state, layout, parent, *also, shared_calibration_origin=output, **options, **options_panel)
     if baseline_output is not None:
         if activation_residual:
-            comparison_options = ("activation_residual",)
+            comparison_options = ("activation_residual", "max_layer_cut_fraction")
         else:
             comparison_options = (("prefer_agreeing_panels", "maximize_agreeing_panels") if prefer_agreeing_panels
                                   else ("emphasize_signed_strength",))
@@ -392,10 +399,10 @@ def prepare_loaded(state, parent, output, budget, target, risk_cap, *, block, cu
                    row_cut_fraction=None, label_smoothing=None, emphasize_signed_strength=False,
                    minimize_signed_spend=False, signed_spend_margin=0., prefer_agreeing_panels=False,
                    pruning_config=None, maximize_agreeing_panels=False, activation_residual=False,
-                   first_row_cut_fraction_max=None):
+                   first_row_cut_fraction_max=None, max_layer_cut_fraction=None):
     """Calibrate on a restored training branch and leave its optimizer and fresh gradient window intact."""
     options = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
-                               maximize_agreeing_panels, activation_residual)
+                               maximize_agreeing_panels, activation_residual, max_layer_cut_fraction)
     if pruning_config is not None:
         options["pruning_config"] = Path(pruning_config).resolve()
     if first_row_cut_fraction_max is not None:
@@ -427,9 +434,9 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
             pruning_config=None, label_smoothing=None, row_cut_fraction=None, emphasize_signed_strength=False,
             baseline_output=None, minimize_signed_spend=False, signed_spend_margin=0., prefer_agreeing_panels=False,
             maximize_agreeing_panels=False, activation_residual=False, first_row_cut_fraction_max=None, train_img_size=None,
-            calibrated_allocation=False):
+            calibrated_allocation=False, max_layer_cut_fraction=None):
     options = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
-                               maximize_agreeing_panels, activation_residual)
+                               maximize_agreeing_panels, activation_residual, max_layer_cut_fraction)
     from train import load_training_checkpoint
 
     if curvature and not block:
@@ -516,6 +523,7 @@ if __name__ == "__main__":
                         help="Maximize agreeing victims within the signed spend margin")
     parser.add_argument("--activation-residual", action="store_true",
                         help="Rank the first cut by the estimated perturbation of layer outputs")
+    parser.add_argument("--max-layer-cut-fraction", type=float, help="Limit each tensor to this fraction of the cut target")
     parser.add_argument("--baseline-output", type=Path, help="Save the original curvature ranking from the same gradients")
     parser.add_argument("--also", nargs=4, metavar=("OUTPUT", "BUDGET", "TARGET", "RISK_CAP"),
                         help="Freeze another selection using exactly the same parent and training gradients")
@@ -525,7 +533,8 @@ if __name__ == "__main__":
         parser.error("--minimize-signed-spend requires --curvature")
     try:
         ranking = _ranking_options(args.minimize_signed_spend, args.curvature, args.signed_spend_margin,
-                                   args.prefer_agreeing_panels, args.maximize_agreeing_panels, args.activation_residual)
+                                   args.prefer_agreeing_panels, args.maximize_agreeing_panels, args.activation_residual,
+                                   args.max_layer_cut_fraction)
     except ValueError as exc:
         parser.error(str(exc))
     also = None

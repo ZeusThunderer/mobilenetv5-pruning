@@ -2113,7 +2113,7 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
                  emphasize_signed_strength=False, baseline_output=None, minimize_signed_spend=False, signed_spend_margin=0.,
                  prefer_agreeing_panels=False, maximize_agreeing_panels=False, filename="calibration.pt",
                  activation_residual=False, first_row_cut_fraction_max=None, train_img_size=None,
-                 calibrated_allocation=False, before_launch=None):
+                 calibrated_allocation=False, before_launch=None, max_layer_cut_fraction=None):
     path = directory / filename
     receipt = path.with_suffix(".json")
     if not receipt.exists():
@@ -2137,6 +2137,8 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
             options += ("--row-cut-fraction", row_cut_fraction)
         if first_row_cut_fraction_max is not None:
             options += ("--first-row-cut-fraction-max", first_row_cut_fraction_max)
+        if max_layer_cut_fraction is not None:
+            options += ("--max-layer-cut-fraction", max_layer_cut_fraction)
         if emphasize_signed_strength:
             options += ("--emphasize-signed-strength",)
         if minimize_signed_spend:
@@ -2169,6 +2171,7 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
             or data.get("train_img_size") != train_img_size
             or data.get("row_cut_fraction") != row_cut_fraction
             or data.get("first_row_cut_fraction_max") != first_row_cut_fraction_max
+            or data.get("max_layer_cut_fraction") != max_layer_cut_fraction
             or data.get("emphasize_signed_strength", False) != emphasize_signed_strength
             or data.get("minimize_signed_spend", False) != minimize_signed_spend
             or data.get("signed_spend_margin", 0.) != signed_spend_margin
@@ -2186,6 +2189,8 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
         cut["row_cut_fraction"] = row_cut_fraction
     if first_row_cut_fraction_max is not None:
         cut["first_row_cut_fraction_max"] = first_row_cut_fraction_max
+    if max_layer_cut_fraction is not None:
+        cut["max_layer_cut_fraction"] = max_layer_cut_fraction
     if emphasize_signed_strength:
         cut["emphasize_signed_strength"] = True
     if minimize_signed_spend:

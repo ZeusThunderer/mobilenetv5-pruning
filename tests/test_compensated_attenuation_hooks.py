@@ -494,6 +494,28 @@ def test_direct_stage2_quota_rejects_an_invalid_signed_spend_before_masking(monk
     assert not events and state.halt.n_pruned() == 0
 
 
+def test_direct_tensor_quota_checks_selected_indices_before_masking(monkeypatch):
+    state = make_state(enabled=False)
+    state.cfg.prune.max_layer_cut_fraction = .5
+    state.step = START + state.cfg.prune.every
+    state.pruner.history.append({"step": START, "pos_sum": .001})
+    state.model.weight.grad = torch.ones_like(state.model.weight)
+    state.collector.collect()
+    name = state.prunables[0].name
+    stats = {"pos_n": 1, "neg_n": 0, "pos_sum": .01, "cut_target": 2, "budget_pos": .05,
+             "max_layer_cut_fraction": .5, "layer_count_limit": 1, "layer_removed": {name: 1}}
+
+    def select(*args, **options):
+        assert options["max_layer_cut_fraction"] == .5
+        return {name: {"index": torch.tensor([0, 1])}}, stats
+
+    monkeypatch.setattr(reconstruction, "select_edits", select)
+    logger = SimpleNamespace(log=lambda *a, **k: pytest.fail("Selection must fail before logging a cut"))
+    with pytest.raises(ValueError, match="layer cut limit"):
+        hooks.prune_hook(logger, start=START)(state)
+    assert state.halt.n_pruned() == 0
+
+
 def test_empty_cohort_still_consumes_one_scheduled_slot(tmp_path, monkeypatch):
     def empty(*_args, **_kwargs):
         return {}, {"pos_n": 0, "neg_n": 0, "pos_sum": 0., "cut_target": 2, "budget_pos": 2.}

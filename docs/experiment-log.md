@@ -1,5 +1,25 @@
 # Experiment log
 
+## 2026-12-12 — Tensor concentration in the C407 wider cut
+
+Both eight-cut attempts started from the same fixed-mask warm checkpoint at
+step 1,105,000 and used the same first selection, eight 19,008-weight slots
+and LR 1.9e-6. In the effective-batch-128 attempt, the same two projection
+tensors supplied 50.55% of the 152,064 gross removals and 50.88% of the
+seven live-gradient cuts. In the batch-64 attempt those tensors supplied
+8.75% across all eight cuts. The batch-64 run missed the absolute holdout
+floor on two of its three strict checks. Its frozen opening alone removed
+6,337 weights from one tensor, despite more distributed live cuts.
+
+The next comparison can reuse the warm checkpoint and the batch-64 optimizer
+schedule if batch 128 fails the absolute gate with a verified concentrated
+dose. Its new opening calibration and live selections limit every tensor to
+12% of the scheduled cut size, or 2,280 weights at this dose. The exact
+minimum signed spend and curvature proposals both obey the limit. The live
+stage-2 quota and the existing signed, absolute and paired quality checks
+still apply. Acceptance binds the cap to the calibration, trainer config,
+cut ledger and later cycles.
+
 ## 2026-12-12 — Fixed-mask affine recovery from the C407 seed retrial
 
 C406 remains accepted at step 1,103,250 with 115,396,421 live weights,

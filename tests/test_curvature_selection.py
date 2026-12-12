@@ -153,6 +153,31 @@ def test_stage2_quota_larger_prefix_probes_keep_the_original_absolute_limit():
     assert stats["pos_wider_minimum_spend"] == pytest.approx(.027)
 
 
+@pytest.mark.parametrize(("budget", "expected"), [(.05, [0, 7, 10]), (.0105, [0, 6])])
+def test_tensor_and_stage_quotas_keep_exact_cheapest_signed_prefix(budget, expected):
+    scores = torch.tensor([.002, .003, .005, .0025, .004, .006, .007, .009, .010, .012, .013, .014])
+    curvature = torch.tensor([1., 9., 10., 4., 1., 1., 5., .1, 6., 4., .1, 5.])
+    stage2 = torch.arange(scores.numel()) < 6
+    stats = {}
+    chosen = curvature_selection.ranked_signed_prefix(
+        scores, curvature, 3, budget, stats=stats, stage2_quota=(stage2, 1), layer_quota=((3, 3, 3, 3), 1),
+        budget_window=(1, 0.), minimize_signed_spend=True, signed_spend_margin=.0045, use_carried_slack=True,
+    )
+    assert sorted(chosen.tolist()) == expected
+    assert stats["pos_min_target_spend"] == pytest.approx(.021)
+    assert torch.bincount(chosen // 3).max() == 1
+    assert stage2[chosen].sum() == 1
+
+
+def test_tensor_quota_cannot_overlap_part_of_a_stage_quota():
+    scores = torch.arange(1., 7.)
+    with pytest.raises(ValueError, match="whole layers"):
+        curvature_selection.ranked_signed_prefix(
+            scores, scores, 3, 20., stats={}, budget_window=(1, 0.), minimize_signed_spend=True,
+            stage2_quota=(torch.arange(6) < 4, 1), layer_quota=((3, 3), 1), use_carried_slack=True,
+        )
+
+
 @pytest.mark.parametrize(("slot", "spent", "expected"), [(2, .02734375, .00390625), (4, 0., .0234375)])
 def test_spend_margin_respects_earned_prefix_and_individual_cap(slot, spent, expected):
     score = torch.tensor([1., 2., 4., 6.]) / 1024

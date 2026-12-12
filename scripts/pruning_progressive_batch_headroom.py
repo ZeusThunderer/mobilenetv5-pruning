@@ -7,12 +7,13 @@ from pathlib import Path
 
 from fast_pruning import verify_control_anchor
 from pruning_bounded import observed_full_recovery
-from pruning_campaign import validate_training_inputs
+from pruning_campaign import complete_metric_lines, validate_training_inputs
 from pruning_pilot import complete_checkpoint, holdout
 from pruning_progressive import (
     CALIBRATION_SECONDS,
     COMPACT_CUTS,
     COMPACT_WIDTHS,
+    LAYER_CUT_FRACTION,
     SHORT_CUTS,
     SKIPPED_CONTROL,
     Stage,
@@ -48,6 +49,8 @@ RESERVE_ATTEMPT = "batch_reserve"
 RESERVE_PAIR = f"progressive_attempt_{RESERVE_ATTEMPT}.json"
 ACCUMULATED_ATTEMPT = "batch_accumulated"
 ACCUMULATED_PAIR = f"progressive_attempt_{ACCUMULATED_ATTEMPT}.json"
+CAPPED_ATTEMPT = "batch_layer_capped"
+CAPPED_PAIR = f"progressive_attempt_{CAPPED_ATTEMPT}.json"
 WITNESS = f"{DIRECTORY}/acceptance.json"
 
 
@@ -189,7 +192,16 @@ def can_batch_wide(work, original, remaining):
                 return False
             accumulated = work / ACCUMULATED_PAIR
             if accumulated.is_file():
-                return read(accumulated)["passed"] is True
+                measured = read(accumulated)
+                if measured["passed"] is True:
+                    return True
+                capped = work / CAPPED_PAIR
+                if capped.is_file():
+                    return read(capped)["passed"] is True
+                if _concentrated_rejection(work, original, measured) is None:
+                    return False
+                stage = Stage(original["stage"]["start"], COMPACT_CUTS, target)
+                return (work / DIRECTORY / "capped_plan.json").is_file() or remaining > _capped_time(stage)
             stage = Stage(original["stage"]["start"], COMPACT_CUTS, target)
             return (work / DIRECTORY / "accumulated_plan.json").is_file() or remaining > _accumulated_time(stage)
         stage = Stage(original["stage"]["start"], SHORT_CUTS, target)
@@ -270,6 +282,55 @@ def _accumulated_plan(root, work, state, original, plan, stage, result, probe):
     return retry, wider
 
 
+def _concentrated_rejection(work, original, result):
+    candidate = result["candidate"]
+    if (result["passed"] is not False or candidate.get("passed") is not False or result.get("control") != SKIPPED_CONTROL
+            or not candidate.get("checkpoint")):
+        return None
+    stage = Stage(**result["stage"])
+    root = work.parents[1]
+    run = root / arm_name(root, original, f"candidate_{ACCUMULATED_ATTEMPT}", moving=True)
+    endpoint = receipt_endpoint(stage, candidate)
+    source = run / "ckpt" / f"step_{endpoint:08d}"
+    if (stage.cuts != COMPACT_CUTS or candidate.get("run") != run.name or candidate["checkpoint"] != str(source)
+            or source.resolve() != source or endpoint not in range(stage.end, stage.end + 3 * RECOVERY_INTERVAL, RECOVERY_INTERVAL)):
+        raise ValueError("The concentrated rejection differs from its registered candidate")
+    rows = holdout(run, through_step=endpoint)
+    if not any(row.get("evaluator") == DETERMINISTIC_HOLDOUT and 0 < row.get("t", math.inf) < original["deadline"]
+               and row["top1"] < original["min_top1"]
+               for step, row in rows.items() if stage.window[0] <= step <= endpoint):
+        return None
+    cuts = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes()) if row["kind"] == "prune"]
+    limit = math.floor(LAYER_CUT_FRACTION * stage.target)
+    if ([cut["step"] for cut in cuts] != stage.cut_steps
+            or sum(max(cut["layer_removed"].values(), default=0) > limit for cut in cuts[1:]) < 3):
+        return None
+    return source, endpoint
+
+
+def _capped_time(stage):
+    return stage_budget_seconds(stage) + CALIBRATION_SECONDS + 2 * RECOVERY_INTERVAL
+
+
+def _capped_plan(root, work, state, original, plan, stage, result):
+    rejection = _concentrated_rejection(work, original, result)
+    if rejection is None:
+        return None
+    path = work / ACCUMULATED_PAIR
+    if (path.resolve() != path or path.stat().st_ctime_ns / 1e9 >= plan["deadline"]
+            or result != verify_decision(root, plan, state, stage, result["candidate"], SKIPPED_CONTROL)):
+        raise ValueError("The layer-capped pair lacks its verified accumulated rejection")
+    tip, endpoint = rejection
+    measured = (verify_rejected_dose(verify_dose, plan, state, stage, tip, endpoint=endpoint)
+                if "infeasible_at" in result["candidate"] else (result["mask_net"], result["net"]))
+    if min(measured) < stage.minimum_net:
+        return None
+    retry = {key: value for key, value in plan.items() if key not in ("reused_batch_wide_calibration_sha256", "grad_accum_steps")}
+    retry.update(accumulated_rejection_sha256=recipe_digest(result), max_layer_cut_fraction=LAYER_CUT_FRACTION)
+    retry["skip_moving_opening_sha256"] = moving_opening_digest(retry, stage)
+    return retry, stage
+
+
 def run_batch_wide(root, work, state, original, compute):
     if not (work / DIRECTORY / "result.json").is_file() or not can_batch_wide(work, original, compute.remaining_seconds):
         return None
@@ -299,13 +360,27 @@ def run_batch_wide(root, work, state, original, compute):
         return None
     _frozen(frozen, plan, create=True)
     result = read(path) if path.is_file() else run_attempt(root, work, plan, state, stage, compute, ACCUMULATED_ATTEMPT)
+    if result["passed"] is True:
+        return _acceptance(root, work, state, probe, observed, plan, stage, create=True)
+    capped = _capped_plan(root, work, state, original, plan, stage, result)
+    if capped is None:
+        return None
+    plan, stage = capped
+    frozen, path = work / DIRECTORY / "capped_plan.json", work / CAPPED_PAIR
+    if not frozen.is_file() and compute.remaining_seconds <= _capped_time(stage):
+        return None
+    _frozen(frozen, plan, create=True)
+    result = read(path) if path.is_file() else run_attempt(root, work, plan, state, stage, compute, CAPPED_ATTEMPT)
     return _acceptance(root, work, state, probe, observed, plan, stage, create=True) if result["passed"] is True else None
 
 
 def _acceptance(root, work, state, probe, observed, plan, stage, *, create=False):
-    pack = work / f"calibration_{ATTEMPT}/calibration.pt"
+    pack_attempt = CAPPED_ATTEMPT if "accumulated_rejection_sha256" in plan else ATTEMPT
+    pack = work / f"calibration_{pack_attempt}/calibration.pt"
     manifest_path = pack.with_suffix(".json")
-    if "reserve_rejection_sha256" in plan:
+    if pack_attempt == CAPPED_ATTEMPT:
+        attempt, filename = CAPPED_ATTEMPT, "capped_plan.json"
+    elif "reserve_rejection_sha256" in plan:
         attempt, filename = ACCUMULATED_ATTEMPT, "accumulated_plan.json"
     elif "wide_rejection_sha256" in plan:
         attempt, filename = RESERVE_ATTEMPT, "reserve_plan.json"
@@ -320,11 +395,13 @@ def _acceptance(root, work, state, probe, observed, plan, stage, *, create=False
     with pack.open("rb") as handle:
         digest = hashlib.file_digest(handle, "sha256").hexdigest()
     if (manifest.get("sha256") != digest or manifest.get("source") != plan["source"] or manifest.get("target") != stage.target
+            or manifest.get("max_layer_cut_fraction") != plan.get("max_layer_cut_fraction")
             or manifest.get("training_images") != 8000 or manifest.get("training_screen", {}).get("images") != 1024):
         raise ValueError("The wider cut calibration differs from its verified warm source")
     validate_training_inputs(root / result["candidate"]["run"], {
         "init.ckpt": plan["source"], "prune.bounded_pack": str(pack), "prune.bounded_digest": digest,
         "prune.bounded_method": "curvature", "prune.adaptive_cut_target": stage.target,
+        "prune.max_layer_cut_fraction": plan.get("max_layer_cut_fraction"),
     })
     witness = work / WITNESS
     acceptance = _success(witness, probe, observed, plan, result, create=create)
@@ -352,4 +429,11 @@ def replay_batch_wide(root, work, state, original):
             if accumulated is None:
                 raise ValueError("The accumulated batch pair lost its qualifying reserve rejection")
             plan, stage = accumulated
+            result = read(work / ACCUMULATED_PAIR)
+            if result["passed"] is not True:
+                _frozen(work / DIRECTORY / "accumulated_plan.json", plan)
+                capped = _capped_plan(root, work, state, original, plan, stage, result)
+                if capped is None:
+                    raise ValueError("The layer-capped pair lost its qualifying accumulated rejection")
+                plan, stage = capped
     return _acceptance(root, work, state, probe, observed, plan, stage)

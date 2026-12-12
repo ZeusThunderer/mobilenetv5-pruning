@@ -92,6 +92,7 @@ def loaded_calibration_digest(state, source, path, *, resume):
     prefer_panels = getattr(prune, "prefer_agreeing_panels", False)
     maximize_panels = getattr(prune, "maximize_agreeing_panels", False)
     activation_residual = getattr(prune, "activation_residual", False)
+    layer_fraction = getattr(prune, "max_layer_cut_fraction", None)
     pruning_config = getattr(prune, "loaded_pruning_config", None)
     if pruning_config is not None:
         pruning_config = Path(pruning_config).resolve()
@@ -122,6 +123,8 @@ def loaded_calibration_digest(state, source, path, *, resume):
             options["maximize_agreeing_panels"] = True
         if activation_residual:
             options["activation_residual"] = True
+        if layer_fraction is not None:
+            options["max_layer_cut_fraction"] = layer_fraction
         if pruning_config is not None:
             options["pruning_config"] = pruning_config
         gradients, selection = prepare_loaded(state, source.resolve(), path, *dose, block=True, curvature=curvature, **options)
@@ -131,7 +134,8 @@ def loaded_calibration_digest(state, source, path, *, resume):
                                   signed_spend_margin=spend_margin, prefer_agreeing_panels=prefer_panels,
                                   maximize_agreeing_panels=maximize_panels, pruning_config=pruning_config,
                                   activation_residual=activation_residual, first_row_cut_fraction_max=first_row_max,
-                                  train_img_size=getattr(cfg.aug, "train_img_size", None))
+                                  train_img_size=getattr(cfg.aug, "train_img_size", None),
+                                  **({"max_layer_cut_fraction": layer_fraction} if layer_fraction is not None else {}))
     if receipt["initial_cut"]["pos_n"] <= 0 or receipt["initial_cut"]["pos_sum"] <= 0:
         raise QualityStop("Loaded-state calibration has no eligible positive signed victim")
     if receipt["initial_cut"]["pos_n"] < getattr(prune, "loaded_opening_floor", 1):
@@ -140,7 +144,7 @@ def loaded_calibration_digest(state, source, path, *, resume):
 
 
 def verified_bounded_pack(state, source, path, digest):
-    from sparsify.pruning.reconstruction import BLOCK_METHODS
+    from sparsify.pruning.reconstruction import BLOCK_METHODS, layer_cut_limit_matches
 
     prune = state.cfg.prune
     with open(path, "rb") as f:
@@ -164,6 +168,10 @@ def verified_bounded_pack(state, source, path, digest):
         raise ValueError("Reconstruction calibration has a different training image size")
     if pack.get("row_cut_fraction") != getattr(prune, "row_cut_fraction", None):
         raise ValueError("Reconstruction calibration has a different row cut limit")
+    layer_fraction = getattr(prune, "max_layer_cut_fraction", None)
+    if (pack.get("max_layer_cut_fraction") != layer_fraction or layer_fraction is not None
+            and not layer_cut_limit_matches(pack["stats"], layer_fraction, prune.adaptive_cut_target, pack["edits"])):
+        raise ValueError("Reconstruction calibration has a different layer cut limit")
     first_row_max = getattr(prune, "first_row_cut_fraction_max", None)
     if pack.get("first_row_cut_fraction_max") != first_row_max:
         raise ValueError("Reconstruction calibration has a different adaptive first row limit")
@@ -296,6 +304,7 @@ def main() -> None:
     live_consensus = getattr(cfg.prune, "live_panel_consensus", False)
     consensus_energy_cap = getattr(cfg.prune, "live_panel_consensus_energy_cap", None)
     stage2_fraction = getattr(cfg.prune, "live_stage2_cut_fraction", None)
+    layer_fraction = getattr(cfg.prune, "max_layer_cut_fraction", None)
     if type(live_consensus) is not bool:
         raise ValueError("Live panel consensus must be boolean")
     if consensus_energy_cap is not None and (
@@ -307,7 +316,12 @@ def main() -> None:
         or repairs_recent is not True or live_consensus
     ):
         raise ValueError("A live stage 2 quota requires recent returns without panel consensus")
-    if live_consensus or stage2_fraction is not None:
+    if layer_fraction is not None and (
+        type(layer_fraction) not in (int, float) or not 0 < layer_fraction < 1
+        or repairs_recent is not True or live_consensus
+    ):
+        raise ValueError("A layer cut limit requires recent returns without panel consensus")
+    if live_consensus or stage2_fraction is not None or layer_fraction is not None:
         margin = getattr(cfg.prune, "signed_spend_margin", None)
         risk = getattr(cfg.prune, "bounded_risk_cap", None)
         interval = cfg.prune.every
@@ -323,7 +337,8 @@ def main() -> None:
                 or getattr(cfg.prune, "first_cut_only_spend_margin", False)
                 or panel_floor is not None or getattr(cfg.prune, "bounded_risk_backfill_caps", None) is not None
                 or getattr(cfg.prune, "rms_backfill_cap", None) is not None):
-            setting = "Live panel consensus" if live_consensus else "A live stage 2 quota"
+            setting = ("Live panel consensus" if live_consensus else "A live stage 2 quota" if stage2_fraction is not None
+                       else "A layer cut limit")
             raise ValueError(f"{setting} requires fresh carried activation curvature without score or risk backfill")
     if panel_floor is not None and (
         type(panel_floor) not in (int, float) or not 0 < panel_floor < cfg.prune.noise_floor
@@ -433,6 +448,9 @@ def main() -> None:
         if (previous_prune.get("live_stage2_cut_fraction") != stage2_fraction
                 or stage2_fraction is not None and previous_prune.get("noise_floor") != cfg.prune.noise_floor):
             raise ValueError("Live stage 2 quota settings changed on resume")
+        if (previous_prune.get("max_layer_cut_fraction") != layer_fraction
+                or layer_fraction is not None and previous_prune.get("noise_floor") != cfg.prune.noise_floor):
+            raise ValueError("Layer cut limit settings changed on resume")
         for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap", "loaded_calibration", "loaded_opening_floor",
                     "bounded_risk_backfill_caps",
                     "bounded_budget_carry", "bounded_budget_carry_multiplier", "bounded_carry_ceiling", "row_cut_fraction", "row_cut_fraction_max",

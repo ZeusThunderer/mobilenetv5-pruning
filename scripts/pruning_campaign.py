@@ -1030,13 +1030,16 @@ def ensure_training(
             raise ValueError("Recent-victim defrost requires bounded curvature")
         if repair_recent_defrost:
             options["defrost.repair_recent"] = True
-        stage2_fraction = bounded_cut.get("live_stage2_cut_fraction")
-        if stage2_fraction is not None:
+        for key in ("live_stage2_cut_fraction", "max_layer_cut_fraction"):
+            fraction = bounded_cut.get(key)
+            if fraction is None:
+                continue
             if (interval not in (64, 132) or not live_activation or consensus or panel_floor is not None or risk_caps is not None
-                    or not repair_recent_defrost or type(stage2_fraction) not in (int, float) or not 0 < stage2_fraction < 1):
-                raise ValueError("Stage 2 allocation requires 64- or 132-update live activation ranking with recent returns "
+                    or not repair_recent_defrost or type(fraction) not in (int, float) or not 0 < fraction < 1):
+                setting = "Stage 2 allocation" if key == "live_stage2_cut_fraction" else "A layer cut limit"
+                raise ValueError(f"{setting} requires 64- or 132-update live activation ranking with recent returns "
                                  "at the original score and risk limits")
-            options["prune.live_stage2_cut_fraction"] = stage2_fraction
+            options[f"prune.{key}"] = fraction
         postmask = bounded_cut.get("recent_postmask_gradients", False)
         if type(postmask) is not bool or postmask and not (long_ramp and repair_recent_defrost):
             raise ValueError("Post-mask return gradients require recent-victim defrost and the long ramp")
@@ -1191,6 +1194,7 @@ def ensure_training(
                 "prune.live_panel_consensus": False,
                 "prune.live_panel_consensus_energy_cap": None,
                 "prune.live_stage2_cut_fraction": None,
+                "prune.max_layer_cut_fraction": None,
                 "defrost.repair_recent": None,
                 "defrost.recent_postmask_gradients": False,
                 "defrost.recent_compensated_returns": False,

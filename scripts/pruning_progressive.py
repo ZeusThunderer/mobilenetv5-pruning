@@ -47,6 +47,7 @@ RETURN_RATIO = .30
 SIGNED_BUDGET = .05
 RISK_CAP = 3.200899072908214e-05
 SIGNED_MARGIN = .00436584
+LAYER_CUT_FRACTION = .12
 GIB = 2**30
 MOVING_CHECKPOINT_BYTES = 5 * GIB
 FIXED_CHECKPOINT_BYTES = math.ceil(3.862 * GIB)
@@ -587,8 +588,11 @@ def reused_control_holdout(plan, stage):
 
 
 def moving_opening_digest(plan, stage):
-    return recipe_digest((plan["cycle"], plan["parent"], plan["source"], asdict(stage), plan["control_source_holdout_sha256"],
-                          plan.get("live_stage2_cut_fraction")))
+    inputs = (plan["cycle"], plan["parent"], plan["source"], asdict(stage), plan["control_source_holdout_sha256"],
+              plan.get("live_stage2_cut_fraction"))
+    if "max_layer_cut_fraction" in plan:
+        inputs = (*inputs, ("max_layer_cut_fraction", plan["max_layer_cut_fraction"]))
+    return recipe_digest(inputs)
 
 
 def skips_moving_opening_holdout(plan, stage):
@@ -611,7 +615,7 @@ def registered_plan(root, work, state, settings, compute):
     existing = read(path) if path.is_file() else None
     headroom = incumbent_target = incumbent_cuts = incumbent_from_cycle = incumbent_lr = previous_comparison = None
     previous = None
-    stage2_fraction = None
+    stage2_fraction = layer_fraction = None
     width_deferred = False
     compact_width_growth = False
     interpolated_dose = False
@@ -636,6 +640,9 @@ def registered_plan(root, work, state, settings, compute):
         stage2_fraction = previous.get("live_stage2_cut_fraction")
         if stage2_fraction is not None and (version < 3 or not candidate_first or stage2_fraction != .18):
             raise ValueError("Unregistered progressive stage 2 allocation")
+        layer_fraction = previous.get("max_layer_cut_fraction")
+        if layer_fraction is not None and (version < 3 or not candidate_first or layer_fraction != LAYER_CUT_FRACTION):
+            raise ValueError("Unregistered progressive layer cut limit")
         grow_dose = candidate_first and (existing is None or "incumbent_target" in existing)
         grow_compact = candidate_first and (existing is None or existing.get("compact_width_growth") is True)
         interpolate = existing is None or existing.get("interpolated_dose") is True
@@ -705,6 +712,8 @@ def registered_plan(root, work, state, settings, compute):
         base["candidate_first"] = True
     if stage2_fraction is not None:
         base["live_stage2_cut_fraction"] = stage2_fraction
+    if layer_fraction is not None:
+        base["max_layer_cut_fraction"] = layer_fraction
     if wide_dose_growth and stage.cuts == 30:
         base["wide_dose_growth"] = True
     if compact_width_growth:
@@ -767,6 +776,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("stop_infeasible", False) is not base.get("stop_infeasible", False)
                 or plan.get("checkpoint_every") != base.get("checkpoint_every")
                 or plan.get("live_stage2_cut_fraction") != base.get("live_stage2_cut_fraction")
+                or plan.get("max_layer_cut_fraction") != base.get("max_layer_cut_fraction")
                 or plan.get("decision_holdout_only", False) is not base.get("decision_holdout_only", False)
                 or plan.get("training_seed") != base.get("training_seed")
                 or plan.get("early_control_holdout_every") != base.get("early_control_holdout_every")
@@ -904,13 +914,14 @@ def calibration(root, work, plan, stage, compute, label):
             raise ValueError("Shared calibration requires the registered reserve at the same dose")
         # Reconstruction depends on the parent and signed dose, with no input for cut count.
         directory = work / "calibration_0"
+    layer_options = {"max_layer_cut_fraction": plan["max_layer_cut_fraction"]} if "max_layer_cut_fraction" in plan else {}
     pack = activity(work, plan, label, prepare_pack, root, directory, plan["source"], dose, compute, remaining,
                     block=True, curvature=True, also=also, model_drop_rate=.2, train_img_size=224, label_smoothing=0.,
                     pruning_config=Path("configs/prune_moving.yaml"), row_cut_fraction=.005,
                     first_row_cut_fraction_max=.02, emphasize_signed_strength=True, minimize_signed_spend=True,
                     signed_spend_margin=SIGNED_MARGIN, activation_residual=True, calibrated_allocation=True,
                     before_launch=lambda: check_resources(root, minimum_free=minimum_arm_free(
-                        root, plan, stage, name, moving=True)))
+                        root, plan, stage, name, moving=True)), **layer_options)
     receipt = read(Path(pack["pack"]).with_suffix(".json"))
     if receipt["training_images"] != 8000 or receipt["training_screen"]["images"] != 1024:
         raise ValueError("Progressive calibration lacks the registered disjoint training panels")
@@ -1080,6 +1091,8 @@ def verify_dose(plan, state, stage, path, *, endpoint=None):
         verified_stage2_allocation,
     )
 
+    from sparsify.pruning.reconstruction import layer_cut_limit_matches
+
     if endpoint is None and plan.get("continuous_compact_recovery"):
         endpoint = int(path.name.removeprefix("step_"))
     end = stage.end if endpoint is None else endpoint
@@ -1097,6 +1110,11 @@ def verify_dose(plan, state, stage, path, *, endpoint=None):
         verified_stage2_allocation(rows, cuts, stage.start, stage.target, fraction, complete=True, interval=CUT_INTERVAL)
     elif any("live_stage2_cut_fraction" in cut for cut in cuts):
         raise ValueError("The progressive checkpoint has an unregistered stage 2 allocation")
+    if (fraction := plan.get("max_layer_cut_fraction")) is not None:
+        if any(not layer_cut_limit_matches(cut, fraction, stage.target) for cut in cuts):
+            raise ValueError("The progressive checkpoint exceeded its registered layer cut limit")
+    elif any("max_layer_cut_fraction" in cut for cut in cuts):
+        raise ValueError("The progressive checkpoint has an unregistered layer cut limit")
     mask_net = sum(cut["pos_n"] for cut in cuts) - sum(row["restored"] for row in returns)
     mask_path = path / "halt.pt"
     before = mask_path.stat()
@@ -1215,8 +1233,9 @@ def arm_inputs(plan, stage, name, *, moving):
     if moving and plan.get("continuous_compact_recovery"):
         inputs["train.recovery"] = {"min_steps": stage.end - stage.start, "max_steps": limit - stage.start,
                                     "max_loss": plan["max_loss"], "min_top1": plan["min_top1"], "stop_infeasible": True}
-    if "live_stage2_cut_fraction" in plan:
-        inputs["prune.live_stage2_cut_fraction"] = plan["live_stage2_cut_fraction"] if moving else None
+    for key in ("live_stage2_cut_fraction", "max_layer_cut_fraction"):
+        if key in plan:
+            inputs[f"prune.{key}"] = plan[key] if moving else None
     return inputs
 
 
@@ -1539,6 +1558,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
         proof["rescue_sha256"] = recipe_digest(rescue_plan)
     if "live_stage2_cut_fraction" in actual_plan:
         proof["live_stage2_cut_fraction"] = actual_plan["live_stage2_cut_fraction"]
+    if "max_layer_cut_fraction" in actual_plan:
+        proof["max_layer_cut_fraction"] = actual_plan["max_layer_cut_fraction"]
     if "training_seed" in actual_plan:
         proof["training_seed"] = actual_plan["training_seed"]
     if "grad_accum_steps" in actual_plan:
@@ -1592,6 +1613,8 @@ def verify_incumbent_rejection(root, work, plan, state, stage, result):
 
 def reanchor_acceptance_reason(plan):
     if plan.get("batch_headroom") is True:
+        if "accumulated_rejection_sha256" in plan:
+            return "progressive_layer_capped_pair"
         if "reserve_rejection_sha256" in plan:
             return "progressive_batch_accumulated_pair"
         if "wide_rejection_sha256" in plan:
@@ -1626,6 +1649,7 @@ def verify_reanchored_pending(work, stage_work, state, pending, original, proof,
             or proof.get("training_seed") != plan.get("training_seed")
             or proof.get("grad_accum_steps") != plan.get("grad_accum_steps")
             or proof.get("live_stage2_cut_fraction") != plan.get("live_stage2_cut_fraction")
+            or proof.get("max_layer_cut_fraction") != plan.get("max_layer_cut_fraction")
             or proof.get("allocation_tail_sha256") != plan.get("allocation_tail_sha256")
             or proof.get("rewarm_sha256") != plan.get("rewarm_sha256")
             or proof.get("compact_sha256") != plan.get("compact_sha256")
@@ -1662,6 +1686,10 @@ def verify_pending(work, state, pending, cutoff):
             or state.get("deadline_policy", {}).get("progressive", {}).get("live_stage2_cut_fraction")
             != plan.get("live_stage2_cut_fraction")):
         raise ValueError("Pending progressive checkpoint uses a different stage 2 allocation")
+    if (proof.get("max_layer_cut_fraction") != plan.get("max_layer_cut_fraction")
+            or state.get("deadline_policy", {}).get("progressive", {}).get("max_layer_cut_fraction")
+            != plan.get("max_layer_cut_fraction")):
+        raise ValueError("Pending progressive checkpoint uses a different layer cut limit")
     previous_work = state.get("deadline_policy", {}).get("progressive", {}).get("work")
     if (namespace in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4]) and plan["source"] != plan["parent"]
             or namespace == PROGRESSIVE_WORK[4] and previous_work != namespace):

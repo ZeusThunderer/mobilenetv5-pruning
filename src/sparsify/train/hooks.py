@@ -101,6 +101,7 @@ def prune_hook(logger, *, start=0, attenuation=False):
             from ..pruning.reconstruction import (
                 BLOCK_METHODS,
                 apply_edits,
+                layer_cut_limit_matches,
                 refresh_block_layout,
                 select_edits,
                 widen_row_cuts,
@@ -109,6 +110,7 @@ def prune_hook(logger, *, start=0, attenuation=False):
             consensus = getattr(state.cfg.prune, "live_panel_consensus", False)
             energy_cap = getattr(state.cfg.prune, "live_panel_consensus_energy_cap", None)
             stage2_fraction = getattr(state.cfg.prune, "live_stage2_cut_fraction", None)
+            layer_fraction = getattr(state.cfg.prune, "max_layer_cut_fraction", None)
             if stage2_fraction is not None and state.cfg.prune.every not in (64, 132):
                 raise ValueError("A live stage 2 quota requires 64- or 132-update cut intervals")
             compare_consensus = consensus and state.step - start in (64, 128)
@@ -141,6 +143,8 @@ def prune_hook(logger, *, start=0, attenuation=False):
                 ranking["live_panel_consensus_energy_cap"] = energy_cap
             if stage2_fraction is not None:
                 ranking["live_stage2_cut_fraction"] = stage2_fraction
+            if layer_fraction is not None:
+                ranking["max_layer_cut_fraction"] = layer_fraction
             if (carry_ceiling := getattr(state.cfg.prune, "bounded_carry_ceiling", None)) is not None:
                 ranking["carry_ceiling"] = carry_ceiling
             layout = state.channel_pairs
@@ -212,6 +216,8 @@ def prune_hook(logger, *, start=0, attenuation=False):
             if consensus and not check_panel_consensus(state, logger, st, screen=compare_consensus, energy_cap=energy_cap):
                 return
             budget_limit = st.get("pos_selection_cap", st["budget_pos"]) if window else None
+            if layer_fraction is not None and not layer_cut_limit_matches(st, layer_fraction, st["cut_target"], edits):
+                raise ValueError("Live curvature selection exceeded its layer cut limit")
             if stage2_fraction is not None:
                 interval = state.cfg.prune.every
                 target = state.cfg.prune.adaptive_cut_target
