@@ -466,6 +466,8 @@ def test_compact_repeat_omits_only_its_registered_moving_opening_holdout(progres
     monkeypatch.setattr(progressive, "control_source_holdout", lambda *a: row)
     plan, stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
     assert stage == replace(prior, start=prior.end)
+    assert plan["joint_reserve_calibration"] is True and "incumbent_target" not in plan
+    assert progressive.reserve_stage(stage, plan, control_passed=False).target == 12672
     assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
     options = progressive.training_options(stage, plan, cut={})
     inputs = progressive.arm_inputs(plan, stage, "candidate_0", moving=True)
@@ -477,7 +479,7 @@ def test_compact_repeat_omits_only_its_registered_moving_opening_holdout(progres
     assert "eval_at_start" not in progressive.training_options(stage, {**plan, "source": "other"}, cut={})
     assert "eval_at_start" not in progressive.training_options(stage, {**plan, "live_stage2_cut_fraction": .2}, cut={})
 
-    legacy = {key: value for key, value in plan.items() if key != "skip_moving_opening_sha256"}
+    legacy = {key: value for key, value in plan.items() if key not in {"skip_moving_opening_sha256", "joint_reserve_calibration"}}
     progressive.record(work / "progressive_plan.json", legacy)
     assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (legacy, stage)
     assert "eval_at_start" not in progressive.training_options(stage, legacy, cut={})
@@ -940,13 +942,20 @@ def test_same_dose_reserve_uses_the_frozen_calibration_pack(progressive, tmp_pat
 
 
 @pytest.mark.parametrize("interrupt", [False, True])
-def test_joint_progressive_calibration_reuses_the_independently_screened_reserve(progressive, tmp_path, monkeypatch, interrupt):
+@pytest.mark.parametrize("cuts,incumbent_target", [(4, None), (15, 12672)])
+def test_joint_progressive_calibration_reuses_the_independently_screened_reserve(
+    progressive, tmp_path, monkeypatch, interrupt, cuts, incumbent_target,
+):
     bounded = importlib.import_module("pruning_bounded")
-    stage = progressive.Stage(start=1073000, cuts=15, target=14256)
+    stage = progressive.Stage(start=1073000, cuts=cuts, target=25344 if cuts == 4 else 14256)
     source = str(tmp_path / "accepted")
-    plan = {"work": "progressive_v2", "cycle": 398, "parent": source, "source": source, "stage": asdict(stage),
-            "candidate_first": True, "incumbent_target": 12672, "joint_reserve_calibration": True}
+    plan = {"work": "progressive_v3" if cuts == 4 else "progressive_v2", "cycle": 398,
+            "parent": source, "source": source, "stage": asdict(stage),
+            "candidate_first": True, "joint_reserve_calibration": True}
+    if incumbent_target is not None:
+        plan["incumbent_target"] = incumbent_target
     reserve = progressive.reserve_stage(stage, plan, control_passed=False)
+    assert reserve.target == 12672
     monkeypatch.setattr(progressive, "timed_phase", lambda *a: lambda: 90)
     monkeypatch.setattr(progressive, "check_resources", lambda *a, **k: None)
     primary = tmp_path / "calibration_0/calibration.pt"

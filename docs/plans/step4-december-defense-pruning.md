@@ -1254,6 +1254,23 @@ evaluation. The +250 and +500 safety checks and three strict holdouts
 still run. Part of the opening latency can move to the first compiled
 periodic evaluation. Measure the effect over the complete cycle.
 
+C406 completed four cuts and four returns in 325.9 seconds. Its three
+strict top-1 checks were 83.51%, 83.57% and 83.35%, with CE between
+0.62671 and 0.62751. The controller rejected the candidate on the last
+top-1 check. A controlled service reload at 11:07 Moscow used the
+completed step 1,102,750 checkpoint and started after its GPU worker
+exited. The new controller verified 70,964 physical removals and proceeded
+to the 12,672-weight reserve from C405. The accepted checkpoint remains
+the C405 pair.
+
+For new direct compact plans the opening calibration now prepares the
+registered reserve from the same 8,000-image gradient pass. Each dose
+still has its own selection and training-screen result. A reserve that
+already has its frozen pack reopens it directly. C406 retained its frozen
+plan and spent 148.7 seconds on a separate reserve pass, including
+127.7 seconds of setup, restore and gradient collection. Measure the
+per-cycle cost of preparing both packs during routine acceptances.
+
 The rejected C395 42,240-dose checkpoints at 1,062,000 and 1,062,250
 moved to Q: after SHA-256 verification. The copy preserves their
 shared collector and latest-checkpoint pointer. It released 8.83 GiB

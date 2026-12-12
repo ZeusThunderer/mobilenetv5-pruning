@@ -610,8 +610,9 @@ def registered_plan(root, work, state, settings, compute):
             base["lower_lr_sha256"] = headroom["lower_lr_sha256"]
     if incumbent_target is not None:
         base["incumbent_target"] = incumbent_target
-        if existing is None or existing.get("joint_reserve_calibration") is True:
-            base["joint_reserve_calibration"] = True
+    compact_reserve = version in (3, 4) and candidate_first and source == parent and stage.cuts in COMPACT_WIDTHS and stage.target >= 4
+    if (incumbent_target is not None or compact_reserve) and (existing is None or existing.get("joint_reserve_calibration") is True):
+        base["joint_reserve_calibration"] = True
     if incumbent_lr is not None:
         base["incumbent_lr"] = incumbent_lr
     if previous_comparison is not None:
