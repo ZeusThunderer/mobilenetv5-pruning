@@ -124,9 +124,31 @@ removals per calendar hour. The trailing three averaged 116,020 per
 hour and the trailing six averaged 34,677 per hour.
 
 C413 registered the higher dose from the committed C411 and C412 pairs.
-The live calibration reads the C412 checkpoint and prepares 24,552 and
-23,760 as separate selections from the same training-gradient pass.
-The larger dose has not yet been applied or accepted.
+Calibration prepared 24,552 and 23,760 as separate selections from the
+same 8,000 labelled-image gradient pass. Both binary checksums matched
+their receipts. The disjoint 1,024-image training screen chose ordinary
+costs for the larger selection and calibrated costs for the reserve.
+The selected edits changed screen CE by +0.002844 and +0.000718
+respectively. The trainer restored the same source in 31.32 seconds.
+The signed ledger recorded all four cuts and returns over 326.2 seconds,
+with 98,208 gross cuts, 29,464 returns and 68,744 provisional net
+removals. The cut budgets, stage-two allocation and layer limits passed
+ledger checks. Acceptance still requires the strict holdouts and
+physical evidence. The first strict holdout reached 83.56% top-1 and
+0.629984 CE at step 1,120,000.
+
+C413 spent 52.7 seconds building and restoring for calibration, 80.0
+seconds on gradients, and 37.5 seconds on both selections and writes.
+The restore now exposes an optional progress event for fresh compact
+comparisons. The controller checks the event's worker, parent and step,
+then warms the same source's mask and optimizer during gradient
+collection and selection. The moving trainer uses the existing
+identity-checked mapped reader for files still fully resident at launch.
+The separate holder for the later matched control keeps its own timing.
+A missing or stale event, unavailable memory, or incomplete warming
+leaves the ordinary reader available. This preserves the separate pack
+production and calibration recipe. Moving-branch load time on the
+new path still needs a live measurement.
 
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 

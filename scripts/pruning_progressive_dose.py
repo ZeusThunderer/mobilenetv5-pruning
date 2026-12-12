@@ -27,17 +27,20 @@ def background_environment():
 
 
 class BranchPages:
-    """Keep the shared parent warm between a candidate and its matched control."""
+    """Keep an immutable branch source warm for its next reader."""
 
-    def __init__(self, source, cache, first, last, deadline):
+    def __init__(self, source, cache, deadline, *, window=None):
         self.source, self.cache = source, cache
-        self.first, self.last, self.deadline = first, last, deadline
+        self.deadline, self.window = deadline, window
         self.process = None
         self.attempted = False
 
     def observe(self, metric):
-        if (self.attempted or metric["kind"] != "train" or not self.first <= metric["step"] <= self.last
-                or self.deadline - time.time() <= 180):
+        if self.window is not None and metric["kind"] == "train" and self.window[0] <= metric["step"] <= self.window[1]:
+            self.start()
+
+    def start(self):
+        if self.attempted or self.deadline - time.time() <= 180:
             return
         try:
             if enough_background_memory():

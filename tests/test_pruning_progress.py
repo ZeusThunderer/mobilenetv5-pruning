@@ -140,3 +140,42 @@ def test_control_metric_reaches_the_registered_worker_callback(tmp_path, monkeyp
     finally:
         progress.ACTIVE_ARM.reset(context)
     assert steps == [4000]
+
+
+def test_calibration_reports_restore_from_the_live_worker(tmp_path, monkeypatch):
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    campaign = importlib.import_module("pruning_campaign")
+    progress = importlib.import_module("pruning_progress")
+    monkeypatch.chdir(tmp_path)
+    tool = tmp_path / "scripts" / "pruning_reconstruction.py"
+    tool.parent.mkdir()
+    tool.write_text(
+        'import json, os, sys, time\n'
+        'from pathlib import Path\n'
+        'assert "--report-restore" in sys.argv\n'
+        'output = Path(sys.argv[sys.argv.index("--output") + 1])\n'
+        'restore = output.with_suffix(".restore.json")\n'
+        'restore.write_text(json.dumps({"kind":"calibration_restored", "step":4000, "t":time.time(),\n'
+        '                               "pid":os.getpid(), "parent":"current_parent"}))\n'
+    )
+    output = tmp_path / "calibration.pt"
+    output.with_suffix(progress.CALIBRATION_RESTORE_SUFFIX).write_text(json.dumps(
+        {"kind": "calibration_restored", "step": 2000, "t": 1., "pid": 1, "parent": "old_parent"},
+    ))
+    observed = []
+
+    def wait(process, _seconds, check):
+        code = process.wait(timeout=5)
+        assert not check()
+        assert not check()
+        return code
+
+    monkeypatch.setattr(campaign, "wait_training", wait)
+    token = progress.ACTIVE_ARM.set(progress.ActiveArm(tmp_path / "status.json", "current_parent", "calibration_0",
+                                                      on_metric=observed.append))
+    try:
+        campaign.run_script("scripts/pruning_reconstruction.py", "--output", output, timeout=180.)
+    finally:
+        progress.ACTIVE_ARM.reset(token)
+    assert [(row["kind"], row["step"]) for row in observed] == [("calibration_restored", 4000)]

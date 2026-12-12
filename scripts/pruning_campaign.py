@@ -132,9 +132,11 @@ def wait_training(process, seconds, check_alarm):
 
 def run_script(path: str, *args: object, timeout: float | None = None) -> None:
     arguments = list(map(str, args))
-    command = [sys.executable, "-u", path, *arguments]
     training = path == "scripts/train.py"
     activity = ACTIVE_ARM.get()
+    if path == "scripts/pruning_reconstruction.py" and getattr(activity, "on_metric", None) is not None:
+        arguments.append("--report-restore")
+    command = [sys.executable, "-u", path, *arguments]
     native_cache = getattr(activity, "native_branch_cache", None)
     launch = {}
     if native_cache is not None and path in ("scripts/train.py", "scripts/pruning_reconstruction.py"):

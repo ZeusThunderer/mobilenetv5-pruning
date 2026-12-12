@@ -11,6 +11,7 @@ from pathlib import Path
 from statistics import median
 
 ACTIVE_ARM = ContextVar("bounded_pruning_active_arm", default=None)
+CALIBRATION_RESTORE_SUFFIX = ".restore.json"
 
 
 @dataclass(frozen=True)
@@ -44,7 +45,7 @@ class WorkerProgress:
         self.start = self.last = time.monotonic()
         self.intervals = []
         self.signature = ()
-        self.metrics = self.run = self.output = None
+        self.metrics = self.run = self.output = self.restore = None
         if script == "scripts/train.py" and (run := next((a[4:] for a in args if a.startswith("run=")), None)):
             self.run = Path("runs") / run
             self.metrics = self.run / "metrics.jsonl"
@@ -52,6 +53,8 @@ class WorkerProgress:
         else:
             if "--output" in args:
                 self.output = Path(args[args.index("--output") + 1])
+                if "--report-restore" in args:
+                    self.restore = self.output.with_suffix(CALIBRATION_RESTORE_SUFFIX)
             self.result["phase"] = "calibration"
         self.record_metric()
 
@@ -61,6 +64,8 @@ class WorkerProgress:
             watched += list((self.run / "ckpt").glob(".step_*.tmp/*"))
         elif self.output is not None:
             watched = [self.output, self.output.with_suffix(".partial")]
+            if self.restore is not None:
+                watched.append(self.restore)
         else:
             watched = []
         values = []
@@ -73,6 +78,17 @@ class WorkerProgress:
         return tuple(sorted(values))
 
     def last_metric(self):
+        if self.restore is not None:
+            try:
+                row = json.loads(self.restore.read_bytes())
+            except (FileNotFoundError, ValueError):
+                return None
+            if (isinstance(row, dict) and row.get("pid") == self.result["pid"]
+                    and row.get("parent") == self.result["parent"] and row.get("kind") == "calibration_restored"
+                    and type(row.get("step")) is int and type(row.get("t")) in (int, float)
+                    and row["t"] >= self.result["started_at"]):
+                return {key: row[key] for key in ("kind", "step", "t")}
+            return None
         if self.metrics is None:
             return None
         try:

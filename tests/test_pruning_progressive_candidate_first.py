@@ -1942,45 +1942,60 @@ def test_compact_pair_holds_shared_parent_only_until_control_restores(progressiv
     receipt = {"source": source, "files": {}}
 
     class Pages:
-        def __init__(self, path, cache, first, last, deadline):
-            assert (path, first, last, deadline) == (Path(source), stage.end - 200, stage.end - 50, plan["deadline"])
+        def __init__(self, path, cache, deadline, *, window=None):
+            assert (path, deadline) == (Path(source), plan["deadline"])
+            assert window in (None, (stage.end - 200, stage.end - 50))
+            self.arm = "candidate" if window is None else "control"
             self.closed = False
 
+        def start(self):
+            events.append(f"{self.arm}_warm")
+
         def observe(self, metric):
-            events.append("candidate")
+            if metric["kind"] == "train":
+                self.start()
 
         def ready(self):
-            events.append("resident")
+            events.append(f"{self.arm}_resident")
             return receipt
 
         def close(self):
             if not self.closed:
-                events.append("released")
+                events.append(f"{self.arm}_released")
                 self.closed = True
 
     def measure(root, work, plan, stage, compute, label, *, cut=None, on_metric=None, **options):
         if cut is not None:
+            assert options == {"resident_branch": receipt}
+            assert events == ["candidate_warm", "candidate_resident"]
+            on_metric({"kind": "init", "step": stage.start})
+            assert events[-1] == "candidate_released"
             on_metric({"kind": "train", "step": stage.end - 100})
             return {"passed": passed, "endpoint": stage.end}
         assert options == {"control_end": stage.end, "resident_branch": receipt}
-        assert events == ["candidate", "resident"]
+        assert events[-2:] == ["control_warm", "control_resident"]
         on_metric({"kind": "init", "step": stage.start})
-        assert events[-1] == "released"
+        assert events[-1] == "control_released"
         return {"passed": True, "endpoint": stage.end}
 
+    def calibrate(*_, on_metric):
+        on_metric({"kind": "calibration_restored", "step": stage.start})
+        return {"pack": "signed.pt"}
+
     monkeypatch.setattr(progressive, "BranchPages", Pages)
-    monkeypatch.setattr(progressive, "calibration", lambda *_: {"pack": "signed.pt"})
+    monkeypatch.setattr(progressive, "calibration", calibrate)
     monkeypatch.setattr(progressive, "measure_arm", measure)
     monkeypatch.setattr(progressive, "verify_decision", lambda *a, **kw: {"passed": passed})
 
     assert progressive.run_attempt(tmp_path, tmp_path, plan, {}, stage, None, 0) == {"passed": passed}
-    assert events == (["candidate", "resident", "released"] if passed else ["candidate", "released"])
+    assert events == ["candidate_warm", "candidate_resident", "candidate_released", "control_warm",
+                      *(["control_resident", "control_released"] if passed else ["control_released"])]
 
 
 def test_parent_page_holder_starts_once_on_late_training(progressive, tmp_path, monkeypatch):
     worker = importlib.import_module("pruning_progressive_dose")
     launches = []
-    holder = worker.BranchPages(tmp_path / "source", tmp_path / "cache", 1050, 1200, time.time() + 3600)
+    holder = worker.BranchPages(tmp_path / "source", tmp_path / "cache", time.time() + 3600, window=(1050, 1200))
     monkeypatch.setattr(worker, "enough_background_memory", lambda: True)
     monkeypatch.setattr(worker.subprocess, "Popen", lambda command, **options: launches.append((command, options)))
     holder.observe({"kind": "train", "step": 1000})

@@ -5,6 +5,7 @@ import json
 import math
 import os
 import random
+import sys
 import time
 from pathlib import Path
 from statistics import median
@@ -438,7 +439,7 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
             pruning_config=None, label_smoothing=None, row_cut_fraction=None, emphasize_signed_strength=False,
             baseline_output=None, minimize_signed_spend=False, signed_spend_margin=0., prefer_agreeing_panels=False,
             maximize_agreeing_panels=False, activation_residual=False, first_row_cut_fraction_max=None, train_img_size=None,
-            calibrated_allocation=False, max_layer_cut_fraction=None):
+            calibrated_allocation=False, max_layer_cut_fraction=None, report_restore=False):
     options = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
                                maximize_agreeing_panels, activation_residual, max_layer_cut_fraction)
     from train import load_training_checkpoint
@@ -495,6 +496,14 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
     state = build_state(cfg)
     load_training_checkpoint(state, parent, branch=True, fresh_gradients=True, adam_second_moments_only=True)
     restored = time.monotonic()
+    if report_restore:
+        from pruning_progress import CALIBRATION_RESTORE_SUFFIX
+
+        try:
+            record(output.with_suffix(CALIBRATION_RESTORE_SUFFIX), {"kind": "calibration_restored", "step": state.step,
+                                                                      "t": time.time(), "pid": os.getpid(), "parent": str(parent)})
+        except OSError as error:
+            print(f"Could not record calibration restore progress: {error}", file=sys.stderr, flush=True)
     gradients, selection = collect_and_freeze(state, parent, output, budget, target, risk_cap,
                                               block=block, curvature=curvature, also=also, model_drop_rate=model_drop_rate,
                                               pruning_config=pruning_config, label_smoothing=label_smoothing, **options)
@@ -532,6 +541,7 @@ if __name__ == "__main__":
     parser.add_argument("--also", nargs=4, metavar=("OUTPUT", "BUDGET", "TARGET", "RISK_CAP"),
                         help="Freeze another selection using exactly the same parent and training gradients")
     parser.add_argument("--train-img-size", type=int, help="Use this crop size when collecting training gradients")
+    parser.add_argument("--report-restore", action="store_true", help="Report the completed parent restore to the controller")
     args = parser.parse_args()
     if args.minimize_signed_spend and not args.curvature:
         parser.error("--minimize-signed-spend requires --curvature")
@@ -552,4 +562,5 @@ if __name__ == "__main__":
             pruning_config=args.pruning_config, label_smoothing=args.label_smoothing, row_cut_fraction=args.row_cut_fraction,
             emphasize_signed_strength=args.emphasize_signed_strength, baseline_output=args.baseline_output,
             first_row_cut_fraction_max=args.first_row_cut_fraction_max, train_img_size=args.train_img_size,
+            report_restore=args.report_restore,
             **({"calibrated_allocation": True} if args.calibrated_allocation else {}), **ranking)

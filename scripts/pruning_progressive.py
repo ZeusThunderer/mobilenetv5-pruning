@@ -1096,7 +1096,7 @@ def timed_phase(work, compute, label, seconds):
     return time_left
 
 
-def calibration(root, work, plan, stage, compute, label):
+def calibration(root, work, plan, stage, compute, label, *, on_metric=None):
     from pruning_bounded import prepare_pack
 
     dose = {"target": stage.target, "budget": SIGNED_BUDGET, "risk_cap": RISK_CAP}
@@ -1144,7 +1144,7 @@ def calibration(root, work, plan, stage, compute, label):
                     block=True, curvature=True, also=also, model_drop_rate=.2, train_img_size=224, label_smoothing=0.,
                     pruning_config=Path("configs/prune_moving.yaml"), row_cut_fraction=.005,
                     first_row_cut_fraction_max=.02, emphasize_signed_strength=True, minimize_signed_spend=True,
-                    signed_spend_margin=SIGNED_MARGIN, activation_residual=True, calibrated_allocation=True,
+                    signed_spend_margin=SIGNED_MARGIN, activation_residual=True, calibrated_allocation=True, on_metric=on_metric,
                     before_launch=lambda: check_resources(root, minimum_free=minimum_arm_free(
                         root, plan, stage, name, moving=True)), **layer_options)
     receipt = read(Path(pack["pack"]).with_suffix(".json"))
@@ -1562,15 +1562,30 @@ def arm_receipt(path, measure, plan, stage, moving, *, endpoint=None):
 
 def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_first=False):
     label = f"candidate_{attempt}"
-    pages = None
+    pages = initial_pages = None
+
+    def after_calibration_restore(metric):
+        if metric["kind"] == "calibration_restored" and metric["step"] == stage.start:
+            initial_pages.start()
+
+    def candidate_metric(metric):
+        if metric["kind"] == "init" or metric["step"] > stage.start:
+            initial_pages.close()
+        pages.observe(metric)
 
     def candidate():
+        calibration_options = {"on_metric": after_calibration_restore} if initial_pages is not None else {}
         try:
-            cut = calibration(root, work, plan, stage, compute, f"calibration_{attempt}")
+            cut = calibration(root, work, plan, stage, compute, f"calibration_{attempt}", **calibration_options)
         except (QualityStop, TrialTimeLimit) as error:
             return {"reason": str(error), "passed": False}
-        options = {"on_metric": pages.observe} if pages is not None else {}
-        return measure_arm(root, work, plan, stage, compute, label, cut=cut, **options)
+        if initial_pages is None:
+            return measure_arm(root, work, plan, stage, compute, label, cut=cut)
+        try:
+            return measure_arm(root, work, plan, stage, compute, label, cut=cut,
+                               on_metric=candidate_metric, resident_branch=initial_pages.ready())
+        finally:
+            initial_pages.close()
 
     def reference(on_metric=None, *, endpoint=None):
         key = comparison_control_key(plan, stage, endpoint or stage.end)
@@ -1597,9 +1612,11 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
         verification = None
         if (attempt == 0 and plan.get("four_cut_tail") is True and plan.get("candidate_first") is True
                 and plan["source"] == plan["parent"]):
+            source, cache = Path(plan["source"]), native_branch_cache(root)
+            initial_pages = BranchPages(source, cache, plan["deadline"])
             # Use late updates while avoiding the final row, which can remain current through evaluation.
-            pages = BranchPages(Path(plan["source"]), native_branch_cache(root), stage.end - 200,
-                                stage.end - 50, plan["deadline"])
+            pages = BranchPages(source, cache, plan["deadline"], window=(stage.end - 200, stage.end - 50))
+            stack.callback(initial_pages.close)
             stack.callback(pages.close)
         if control_first and not plan.get("candidate_first"):
             control = reference()
