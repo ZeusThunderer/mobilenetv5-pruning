@@ -39,6 +39,21 @@ Training sustained about 162–168 images per second in the recent arms.
 Avoiding a redundant full branch therefore has a larger effect on the
 schedule than speeding up individual tensor selections.
 
+The batch-128 warm-up finished with strict top-1 scores of 83.45%,
+83.60% and 83.55%. CE improved from 0.628170 to 0.626702. The first
+and last readings missed the registered warm-up screen, leaving C408
+accepted. The controller tried the queued rebound rule on the saved
+evidence and exited through its quality stop.
+
+A separate candidate-only screen averaged the saved C409 models at
+steps 1,114,500 and 1,114,750 in equal proportions, with the original
+cut mask and later optimizer state. The physical scan found 115,097,051
+live weights, retaining the provisional 99,795 removals. One strict
+BF16 evaluation on all 10,000 holdout images measured 83.38% top-1 and
+0.629759 CE. This fell 12 images below the 83.50% screen and took 157.5
+seconds including verification and checkpoint construction. The matched
+control remained unstarted. The accepted cursor stayed at C408.
+
 ## 2026-12-12 — Tensor concentration in the C407 wider cut
 
 Both eight-cut attempts started from the same fixed-mask warm checkpoint at
