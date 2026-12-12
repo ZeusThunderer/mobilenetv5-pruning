@@ -1076,6 +1076,14 @@ the same. The controller checks the previous endpoint and freezes the
 changed fraction in the new plan. It opens the matched reference only
 after the candidate clears all three absolute measurements.
 
+The campaign restarted at 08:41 Moscow. The candidate restored the
+1,098,500 endpoint in 45.1 seconds and logged its first optimizer updates
+at 08:43. The first strict check returned 83.54% top-1 and CE 0.628810 at
+1,098,750. The rejected C395 signed-floor comparison's intermediate
+checkpoint at step 1,065,250 was archived to Q: with per-file SHA-256
+verification after the new trainer began updating. This released 4.96 GiB
+and left 19.49 GiB free on D: before the next checkpoint.
+
 The verified C404 parent cache contained all three expected files and
 matched their original identities. Windows C: had 7.39 GiB free, below
 the 7.86 GiB required to cache a different fixed-mask checkpoint with its
