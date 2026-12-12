@@ -63,6 +63,17 @@ applied all 19,008 positive-wdw removals at step 1,105,000, with signed spend
 0.004677107 and zero negative-score removals. The batch is provisional
 until the returns and matched quality checks finish.
 
+All eight cuts and returns completed in 563.4 seconds from the opening cut
+to the final return. The recorded dose was 152,064 gross removals and
+45,616 returns, leaving 106,448 provisional net removals. The positive signed
+spend was 0.041610567 of the 0.05 budget. The cut and return schedule, stage 2
+allocation, and zero negative-score removal count passed a replay of the
+ledger checks. At the end of the moving mask the compiled holdout measured
+83.43% top-1 and 0.629313 CE. The deterministic recovery window begins at
+step 1,106,250. Its first result passed the absolute limits at 83.58% top-1
+and 0.629142 CE. Recovery and the matched control still determine whether
+the physical removals enter the accepted ledger.
+
 A compact cut can qualify at the nominal endpoint or either of its last
 two 250-update boundaries. The matching no-cut run now handles early
 holdouts every 500 updates with the original full optimizer schedule in
