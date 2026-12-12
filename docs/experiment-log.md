@@ -28,6 +28,10 @@ cap and stage-2 allocation matched the registered limits. The first
 strict check reached 83.52% top-1 and CE 0.629167 at step 1,117,500.
 The paired control and physical nonzero count are pending.
 
+C411 passed its three absolute checks at 83.52%, 83.59% and 83.54%
+and saved step 1,118,000. The same-parent control took 60.40 seconds to
+restore C410 on its ordinary buffered path and then resumed progress.
+
 The native cache still held a verified, superseded 3.86 GiB bundle from
 C407. Under storage pressure, progressive continuation now retires older
 managed copies for the registered accepted parent. It keeps an already
@@ -43,6 +47,22 @@ regions were held mapped and 79–80 ms after release. Mapped reads took
 same SHA-256 for each region. The production loader still uses its
 ordinary buffered reads for this BF16 branch. The small-slice result
 does not establish full-checkpoint restore time.
+
+Separate CPU readers deserialized the complete C410 model and Adam files
+and scanned their tensor bytes and metadata. For the model, buffered,
+unheld mapped and held mapped reads took 17.91, 6.30 and 0.72 seconds
+respectively. For Adam, the corresponding timings were 10.84, 36.22
+and 1.52 seconds, with the unheld mapped read run first. Each component's
+fingerprint matched in every mode. A low-priority helper warmed the full
+3.86 GiB bundle in 39.55 seconds on D: without creating a copy.
+
+The first ordinary four-cut candidate can now warm its accepted parent
+during the recovery window. A fresh matched control uses the mapped path
+only for components whose source identity and full page residency match
+at restore. It releases the holder after loading. Verified native files
+retain priority. Missing or reclaimed pages and recognized mapping
+compatibility failures use the buffered read. The live GPU qualification
+is pending.
 
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 

@@ -1,19 +1,21 @@
 """Verify and stage a moving endpoint while its matched control trains."""
 
 import json
+import mmap
 import os
 import signal
 import subprocess
 import sys
 import time
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout, suppress
 from dataclasses import asdict
 from pathlib import Path
+from select import select
 
 
-def enough_background_memory():
+def enough_background_memory(minimum_gib=9):
     lines = Path("/proc/meminfo").read_text().splitlines()
-    return next(int(line.split()[1]) for line in lines if line.startswith("MemAvailable:")) >= 9 * 2**20
+    return next(int(line.split()[1]) for line in lines if line.startswith("MemAvailable:")) >= minimum_gib * 2**20
 
 
 def background_command(*args):
@@ -22,6 +24,89 @@ def background_command(*args):
 
 def background_environment():
     return {**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}
+
+
+class BranchPages:
+    """Keep the shared parent warm between a candidate and its matched control."""
+
+    def __init__(self, source, cache, first, last, deadline):
+        self.source, self.cache = source, cache
+        self.first, self.last, self.deadline = first, last, deadline
+        self.process = None
+        self.attempted = False
+
+    def observe(self, metric):
+        if (self.attempted or not self.first <= metric["step"] <= self.last
+                or self.deadline - time.time() <= 180):
+            return
+        try:
+            if enough_background_memory():
+                self.attempted = True
+                expires = min(self.deadline, time.time() + 900.)
+                command = background_command("--hold-parent", str(self.source), str(self.cache), str(expires))
+                self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                                env=background_environment(), text=True)
+        except (OSError, ValueError, StopIteration):
+            pass
+
+    def ready(self):
+        process = self.process
+        try:
+            if process is not None and process.poll() is None and select([process.stdout], [], [], 0)[0]:
+                return json.loads(process.stdout.readline())
+        except (OSError, ValueError):
+            pass
+        self.close()
+        return None
+
+    def close(self):
+        process, self.process = self.process, None
+        if process is None:
+            return
+        with suppress(OSError):
+            process.stdin.close()
+        try:
+            try:
+                process.wait(timeout=.25)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=.25)
+        except subprocess.TimeoutExpired:
+            self.process = process
+        except OSError:
+            pass
+        with suppress(OSError):
+            process.stdout.close()
+
+
+def hold_branch_pages(source, cache, deadline):
+    from sparsify.train.branch_cache import (
+        FILES,
+        cached_branch_files,
+        windows_branch_identity,
+    )
+
+    source = source.resolve(strict=True)
+    origin = windows_branch_identity(source)
+    if not origin or cached_branch_files(source, cache, populate=False):
+        return 0
+    with ExitStack() as stack:
+        for name in FILES:
+            handle = stack.enter_context((source / name).open("rb"))
+            info = os.fstat(handle.fileno())
+            if [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns] != origin[name]:
+                return 0
+            mapping = stack.enter_context(mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ))
+            block = 64 * 2**20
+            for offset in range(0, len(mapping), block):
+                if time.time() >= deadline or select([sys.stdin], [], [], 0)[0] or not enough_background_memory(7):
+                    return 0
+                mapping[offset:offset + block:mmap.PAGESIZE]
+        if windows_branch_identity(source) != origin:
+            return 0
+        print(json.dumps({"source": str(source), "files": origin}), flush=True)
+        select([sys.stdin], [], [], max(0., deadline - time.time()))
+    return 0
 
 
 def dose_files(checkpoint, parent):
@@ -194,6 +279,8 @@ def stage_candidate(checkpoint, cache):
 if __name__ == "__main__":
     if sys.argv[1] == "--stage-branch":
         raise SystemExit(stage_candidate(Path(sys.argv[2]), Path(sys.argv[3])))
+    if sys.argv[1] == "--hold-parent":
+        raise SystemExit(hold_branch_pages(Path(sys.argv[2]), Path(sys.argv[3]), float(sys.argv[4])))
     from pruning_progressive import Stage, verify_dose
 
     request = json.loads(sys.argv[1])

@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -52,6 +53,34 @@ def _identity(info: os.stat_result) -> list[int]:
 
 def _identities(directory: Path) -> dict[str, list[int]]:
     return {name: _identity((directory / name).lstat()) for name in FILES}
+
+
+def windows_branch_identity(source: Path) -> dict[str, list[int]]:
+    try:
+        source = source.resolve(strict=True)
+        if source.is_relative_to(_WINDOWS_SOURCE) and _mount_type(source) in _WINDOWS_FS:
+            return _identities(source)
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def resident_branch_files(source: Path, receipt: dict) -> frozenset[str]:
+    """Use mapped reads only for unchanged components with resident file pages."""
+    try:
+        source = source.resolve(strict=True)
+        origin = windows_branch_identity(source)
+        if not origin or receipt != {"source": str(source), "files": origin}:
+            return frozenset()
+        counts = subprocess.check_output(
+            ["fincore", "--bytes", "--noheadings", "--output", "RES", *(source / name for name in FILES)],
+            text=True, timeout=5,
+        ).split()
+        if windows_branch_identity(source) != origin:
+            return frozenset()
+        return frozenset(name for name, count in zip(FILES, counts, strict=True) if int(count) >= origin[name][2])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return frozenset()
 
 
 def _key(source: str, origin: dict[str, list[int]]) -> str:

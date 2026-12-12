@@ -1,5 +1,6 @@
 import errno
 import importlib
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -99,22 +100,26 @@ def test_incomplete_windows_sample_is_retried_without_advancing_the_watchdog(tmp
     assert seen == [2000, 2050]
 
 
-@pytest.mark.parametrize("use_native_cache", [False, True])
-def test_control_metric_reaches_the_registered_worker_callback(tmp_path, monkeypatch, use_native_cache):
+@pytest.mark.parametrize("use_native_cache, use_resident", [(False, False), (True, False), (True, True)])
+def test_control_metric_reaches_the_registered_worker_callback(tmp_path, monkeypatch, use_native_cache, use_resident):
     scripts = Path(__file__).resolve().parents[1] / "scripts"
     monkeypatch.syspath_prepend(str(scripts))
     campaign = importlib.import_module("pruning_campaign")
     progress = importlib.import_module("pruning_progress")
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("SPARSIFY_PROGRESSIVE_BRANCH_CACHE", raising=False)
+    monkeypatch.delenv("SPARSIFY_RESIDENT_BRANCH_FILES", raising=False)
     cache = tmp_path / "cache" if use_native_cache else None
     expected_cache = str(cache) if cache else None
+    resident = {"source": "parent"} if use_resident else None
+    expected_resident = json.dumps(resident) if resident else None
     trainer = tmp_path / "scripts" / "train.py"
     trainer.parent.mkdir()
     trainer.write_text(
         'from pathlib import Path\n'
         'import os\n'
         f'assert os.environ.get("SPARSIFY_PROGRESSIVE_BRANCH_CACHE") == {expected_cache!r}\n'
+        f'assert os.environ.get("SPARSIFY_RESIDENT_BRANCH_FILES") == {expected_resident!r}\n'
         'run = Path("runs/test_control")\n'
         'run.mkdir(parents=True)\n'
         '(run / "metrics.jsonl").write_text(\'{"kind":"train","step":4000}\\n\')\n'
@@ -128,7 +133,8 @@ def test_control_metric_reaches_the_registered_worker_callback(tmp_path, monkeyp
 
     monkeypatch.setattr(campaign, "wait_training", wait)
     context = progress.ACTIVE_ARM.set(progress.ActiveArm(tmp_path / "status.json", "parent", "control",
-                                                        lambda row: steps.append(row["step"]), native_branch_cache=cache))
+                                                        lambda row: steps.append(row["step"]), native_branch_cache=cache,
+                                                        resident_branch=resident))
     try:
         campaign.run_script("scripts/train.py", "run=test_control", timeout=180.)
     finally:

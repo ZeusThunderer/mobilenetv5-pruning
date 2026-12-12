@@ -139,6 +139,8 @@ def run_script(path: str, *args: object, timeout: float | None = None) -> None:
     launch = {}
     if native_cache is not None and path in ("scripts/train.py", "scripts/pruning_reconstruction.py"):
         launch["env"] = {**os.environ, "SPARSIFY_PROGRESSIVE_BRANCH_CACHE": str(native_cache)}
+    if training and (resident := getattr(activity, "resident_branch", None)) is not None:
+        launch.setdefault("env", os.environ.copy())["SPARSIFY_RESIDENT_BRANCH_FILES"] = json.dumps(resident)
     deadline = ACTIVE_DEADLINE.get()
     calendar_limited = False
     if deadline is not None:

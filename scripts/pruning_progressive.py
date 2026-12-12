@@ -34,7 +34,11 @@ from pruning_compute import (
 )
 from pruning_pilot import checkpoint_masks, complete_checkpoint, holdout
 from pruning_progress import ACTIVE_ARM, ActiveArm
-from pruning_progressive_dose import CandidateDoseVerification, verify_rejected_dose
+from pruning_progressive_dose import (
+    BranchPages,
+    CandidateDoseVerification,
+    verify_rejected_dose,
+)
 from pruning_sustained import AVERAGED_QUALITY_STOP, committed_before, recipe_digest
 from pruning_sustained import read_receipt as read
 
@@ -1009,11 +1013,11 @@ def native_branch_cache(root):
     return (Path("runs/.progressive-branch-cache") / identity).resolve()
 
 
-def activity(work, plan, label, action, *args, on_metric=None, **kwargs):
+def activity(work, plan, label, action, *args, on_metric=None, resident_branch=None, **kwargs):
     activity_work = work.parent if "rejected_lower_rate_sha256" in plan else work
     cache = native_branch_cache(activity_work.resolve().parents[1]) if plan.get("candidate_first") is True else None
     token = ACTIVE_ARM.set(ActiveArm(activity_work / "progressive_activity.json", plan["parent"], label,
-                                    on_metric=on_metric, native_branch_cache=cache))
+                                    on_metric=on_metric, native_branch_cache=cache, resident_branch=resident_branch))
     try:
         return action(*args, **kwargs)
     finally:
@@ -1247,7 +1251,7 @@ def run_compact_control(run, work, compute, label, endpoint, allowance, launch):
                 return launch(require_saved_endpoint)
 
 
-def measure_arm(root, work, plan, stage, compute, label, *, cut=None, on_metric=None, control_end=None):
+def measure_arm(root, work, plan, stage, compute, label, *, cut=None, on_metric=None, control_end=None, resident_branch=None):
     moving = cut is not None
     name = arm_name(root, plan, label, moving=moving)
     limit = recovery_ceiling(stage, plan)
@@ -1263,7 +1267,7 @@ def measure_arm(root, work, plan, stage, compute, label, *, cut=None, on_metric=
     def launch(remaining):
         return activity(work, plan, label, train, name, root, Path(plan["source"]), None, stage.start, limit - stage.start,
                        moving_budget=SIGNED_BUDGET if cut else None, lr=stage.lr,
-                       training_options={**options, "timeout": remaining}, on_metric=on_metric,
+                       training_options={**options, "timeout": remaining}, on_metric=on_metric, resident_branch=resident_branch,
                        before_launch=lambda: check_resources(root, minimum_free=minimum_arm_free(
                            root, plan, stage, name, moving=moving)))
 
@@ -1542,13 +1546,15 @@ def arm_receipt(path, measure, plan, stage, moving, *, endpoint=None):
 
 def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_first=False):
     label = f"candidate_{attempt}"
+    pages = None
 
     def candidate():
         try:
             cut = calibration(root, work, plan, stage, compute, f"calibration_{attempt}")
         except (QualityStop, TrialTimeLimit) as error:
             return {"reason": str(error), "passed": False}
-        return measure_arm(root, work, plan, stage, compute, label, cut=cut)
+        options = {"on_metric": pages.observe} if pages is not None else {}
+        return measure_arm(root, work, plan, stage, compute, label, cut=cut, **options)
 
     def reference(on_metric=None, *, endpoint=None):
         key = comparison_control_key(plan, stage, endpoint or stage.end)
@@ -1556,6 +1562,14 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
         options = {"on_metric": on_metric} if on_metric is not None else {}
         if endpoint is not None:
             options["control_end"] = endpoint
+        if pages is not None and (resident := pages.ready()) is not None:
+            def after_load(metric):
+                if metric["kind"] == "init" or metric["step"] > stage.start:
+                    pages.close()
+                if on_metric is not None:
+                    on_metric(metric)
+
+            options.update(on_metric=after_load, resident_branch=resident)
         return arm_receipt(work / f"progressive_{name}.json",
                            lambda: measure_arm(root, work, plan, stage, compute, name, **options), plan, stage, False,
                            endpoint=endpoint)
@@ -1565,6 +1579,11 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
 
     with ExitStack() as stack:
         verification = None
+        if (attempt == 0 and plan.get("four_cut_tail") is True and plan.get("candidate_first") is True
+                and plan["source"] == plan["parent"]):
+            pages = BranchPages(Path(plan["source"]), native_branch_cache(root), stage.window[0],
+                                stage.end - RECOVERY_INTERVAL, plan["deadline"])
+            stack.callback(pages.close)
         if control_first and not plan.get("candidate_first"):
             control = reference()
             if control["passed"]:
@@ -1575,6 +1594,8 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
         else:
             moved = cut_arm()
             if plan.get("candidate_first") and not moved["passed"]:
+                if pages is not None:
+                    pages.close()
                 control = SKIPPED_CONTROL.copy()
             else:
                 if (plan.get("work") in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4])

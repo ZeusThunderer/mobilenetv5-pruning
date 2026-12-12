@@ -180,6 +180,20 @@ def test_accepted_replacement_reclaims_one_bundle_under_space_pressure(paths, mo
     assert branch_cache.cached_branch_files(replacement, cache, populate=False) == current
 
 
+def test_resident_branch_requires_matching_original_files_and_full_component_pages(paths, monkeypatch):
+    drive, _ = paths
+    source = parent(drive)
+    origin = branch_cache.windows_branch_identity(source)
+    receipt = {"source": str(source), "files": origin}
+    sizes = [origin[name][2] for name in branch_cache.FILES]
+    sizes[1] = 0
+    monkeypatch.setattr(branch_cache.subprocess, "check_output", lambda *_a, **_kw: "\n".join(map(str, sizes)))
+    assert branch_cache.resident_branch_files(source, receipt) == {branch_cache.FILES[0], branch_cache.FILES[2]}
+
+    (source / "optimizer.pt").write_bytes(b"changed checkpoint")
+    assert not branch_cache.resident_branch_files(source, receipt)
+
+
 def test_sha_reread_rejects_mismatch_and_discards_the_incomplete_stage(paths, monkeypatch):
     drive, cache = paths
     source = parent(drive)

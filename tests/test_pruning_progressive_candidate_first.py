@@ -1824,6 +1824,51 @@ def test_prefetch_waits_for_dose_and_ends_before_checkpoint_write(
     assert stops == [signal.SIGINT, .25, "kill"]
 
 
+@pytest.mark.parametrize("passed", [False, True])
+def test_compact_pair_holds_shared_parent_only_until_control_restores(progressive, tmp_path, monkeypatch, passed):
+    stage = progressive.Stage(start=1116750, cuts=4, target=23760)
+    source = str(tmp_path / "accepted")
+    plan = {"work": "progressive_v3", "cycle": 411, "four_cut_tail": True, "candidate_first": True,
+            "continuous_compact_recovery": True, "parent": source, "source": source, "deadline": time.time() + 3600}
+    events = []
+    receipt = {"source": source, "files": {}}
+
+    class Pages:
+        def __init__(self, path, cache, first, last, deadline):
+            assert (path, first, last, deadline) == (Path(source), stage.window[0], stage.window[-2], plan["deadline"])
+            self.closed = False
+
+        def observe(self, metric):
+            events.append("candidate")
+
+        def ready(self):
+            events.append("resident")
+            return receipt
+
+        def close(self):
+            if not self.closed:
+                events.append("released")
+                self.closed = True
+
+    def measure(root, work, plan, stage, compute, label, *, cut=None, on_metric=None, **options):
+        if cut is not None:
+            on_metric({"kind": "train", "step": stage.window[0]})
+            return {"passed": passed, "endpoint": stage.end}
+        assert options == {"control_end": stage.end, "resident_branch": receipt}
+        assert events == ["candidate", "resident"]
+        on_metric({"kind": "init", "step": stage.start})
+        assert events[-1] == "released"
+        return {"passed": True, "endpoint": stage.end}
+
+    monkeypatch.setattr(progressive, "BranchPages", Pages)
+    monkeypatch.setattr(progressive, "calibration", lambda *_: {"pack": "signed.pt"})
+    monkeypatch.setattr(progressive, "measure_arm", measure)
+    monkeypatch.setattr(progressive, "verify_decision", lambda *a, **kw: {"passed": passed})
+
+    assert progressive.run_attempt(tmp_path, tmp_path, plan, {}, stage, None, 0) == {"passed": passed}
+    assert events == (["candidate", "resident", "released"] if passed else ["candidate", "released"])
+
+
 @pytest.mark.parametrize("witness", [False, True])
 def test_promotes_only_the_published_checkpoint_after_cutoff_witness(progressive, tmp_path, monkeypatch, witness):
     deadline = time.time() + 3600

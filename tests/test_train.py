@@ -1169,8 +1169,9 @@ def test_matched_cuda_branch_keeps_reusable_parent_pages(tmp_path, monkeypatch, 
                        state.optimizer.state[state.model.c1.weight]["exp_avg"])
 
 
-@pytest.mark.parametrize("mode", ["branch", "rotated_cache", "rotated_during_load", "resume", "fixed_reference"])
-def test_native_branch_cache_keeps_exact_training_state(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("mode", ["branch", "rotated_cache", "rotated_during_load", "resume", "fixed_reference",
+                                  "resident_reference", "resident_legacy"])
+def test_branch_storage_keeps_exact_training_state(tmp_path, monkeypatch, mode):
     from sparsify.train import branch_cache
 
     cfg = load(ROOT / "configs/base.yaml", OVERRIDES)
@@ -1181,8 +1182,12 @@ def test_native_branch_cache_keeps_exact_training_state(tmp_path, monkeypatch, m
     original.scheduler.step()
     original.step = 1
     parent = checkpoint.save(original, tmp_path / "original")
-    if mode == "fixed_reference":
+    fixed_reference = mode in ("fixed_reference", "resident_reference", "resident_legacy")
+    if fixed_reference:
         cfg.prune.enabled = cfg.defrost.enabled = cfg.collector.enabled = False
+    if mode == "resident_legacy":
+        legacy = parent / "optimizer.pt"
+        torch.save(torch.load(legacy, weights_only=True), legacy, _use_new_zipfile_serialization=False)
 
     cache = tmp_path / "cache"
     cache.mkdir()
@@ -1198,18 +1203,28 @@ def test_native_branch_cache_keeps_exact_training_state(tmp_path, monkeypatch, m
 
     def cached(source, directory, *, populate):
         lookups.append((source, directory, populate))
-        return {} if mode == "fixed_reference" else native
+        return {} if fixed_reference else native
 
     baseline = build_state(cfg, model=TinyNet(), num_classes=2)
     checkpoint.load(baseline, parent, branch=mode != "resume")
     restored = build_state(cfg, model=TinyNet(), num_classes=2)
     monkeypatch.setenv("SPARSIFY_PROGRESSIVE_BRANCH_CACHE", str(cache))
     monkeypatch.setattr(branch_cache, "cached_branch_files", cached)
+    resident_names = frozenset(native) if mode in ("resident_reference", "resident_legacy") else frozenset()
+    if resident_names:
+        receipt = {"source": str(parent), "files": branch_cache._identities(parent)}
+        monkeypatch.setenv("SPARSIFY_RESIDENT_BRANCH_FILES", json.dumps(receipt))
+        monkeypatch.setattr(branch_cache, "windows_branch_identity", lambda _: receipt["files"])
+        monkeypatch.setattr(branch_cache.subprocess, "check_output",
+                            lambda *_a, **_kw: "\n".join(str(receipt["files"][name][2]) for name in branch_cache.FILES))
     attempts = []
+    mapped = set()
     load_tensor = torch.load
 
     def observe(path, **options):
         attempts.append(path)
+        if options.get("mmap"):
+            mapped.add(path.name)
         if mode == "rotated_during_load" and path == native["optimizer.pt"]:
             path.unlink()
             raise RuntimeError("The mapped storage file is gone")
@@ -1219,12 +1234,15 @@ def test_native_branch_cache_keeps_exact_training_state(tmp_path, monkeypatch, m
     checkpoint.load(restored, parent, branch=mode != "resume")
     if mode == "resume":
         assert not lookups and all(path.parent == parent for path in attempts)
-    elif mode == "fixed_reference":
+    elif fixed_reference:
         assert lookups == [(parent, cache, False)] and all(path.parent == parent for path in attempts)
     else:
         assert lookups == [(parent, cache, True)]
         assert set(native.values()) <= set(attempts)
         assert ((parent / "optimizer.pt") in attempts) is (mode in ("rotated_cache", "rotated_during_load"))
+    assert mapped == resident_names
+    if mode == "resident_legacy":
+        assert attempts.count(parent / "optimizer.pt") == 2
     assert restored.step == baseline.step
     for m, n in zip(restored.halt.masks, baseline.halt.masks, strict=True):
         assert torch.equal(m, n)

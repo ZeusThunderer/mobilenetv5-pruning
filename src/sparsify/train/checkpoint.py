@@ -337,6 +337,16 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
         native = cached_branch_files(path, Path(directory), populate=populate)
         if native:
             print(f"Using verified native checkpoint files for {path.name}", flush=True)
+    resident = frozenset()
+    if branch and not native and (receipt := os.environ.get("SPARSIFY_RESIDENT_BRANCH_FILES")):
+        from .branch_cache import resident_branch_files
+
+        try:
+            resident = resident_branch_files(path, json.loads(receipt))
+        except ValueError:
+            pass
+        if resident:
+            print(f"Using resident mapped checkpoint files for {path.name}: {', '.join(sorted(resident))}", flush=True)
     if hasattr(state, "_saved_collector"):
         del state._saved_collector
     if hasattr(state, "_saved_halt"):
@@ -357,15 +367,20 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
                     and _finished_collector(state, meta["step"]) is not None else None)
         second_moments = c == "optimizer" and adam_second_moments_only
         read_options = {"map_location": "cpu" if second_moments else device, "weights_only": second_moments,
-                        "mmap": second_moments or fp16}
+                        "mmap": second_moments or fp16 or f.name in resident}
         load_path = native.get(f.name, f)
         try:
             data = torch.load(load_path, **read_options)
         except (FileNotFoundError, RuntimeError) as error:
-            if load_path == f or isinstance(error, RuntimeError) and load_path.exists():
-                raise
-            load_path = f
-            data = torch.load(f, **read_options)
+            if (f.name in resident and isinstance(error, RuntimeError)
+                    and str(error).startswith(("mmap can only be used with files saved with", "unable to mmap "))):
+                print(f"Using buffered checkpoint reads for {f.name} after a mapping failure", flush=True)
+                data = torch.load(f, **{**read_options, "mmap": False})
+            else:
+                if load_path == f or isinstance(error, RuntimeError) and load_path.exists():
+                    raise
+                load_path = f
+                data = torch.load(f, **read_options)
         if second_moments:
             # Keep the original groups and bias-correction step. Adam's first
             # moment is never read by the calibration selector.
