@@ -210,6 +210,15 @@ The two doses share the matched control schedule. Publication uses the existing
 three strict quality checks. An interrupted intermediate run does not establish
 a quality ceiling.
 
+C409 completed 142,560 gross cuts and 42,765 returns, giving 99,795
+provisional net removals. Its first deterministic check at step 1,114,500
+measured 83.34% top-1 and 0.630736 CE, 28 minutes 40 seconds after C408
+acceptance. The top-1 miss of 0.16 percentage points exceeded the 0.10-point
+screen for a short fixed-mask recovery. The trainer saved its rejected
+endpoint. Controller `e339f0f` loaded at the retry boundary at 19:41 Moscow
+time and launched the 6,336-weight reserve from C408 with the prepared pack.
+At 19:43 it applied all 6,336 positive-wdw removals in its opening cut.
+
 Paired CE recovery now reads the same control receipt that created the rejected
 comparison. That receipt uses the registered seed and gradient accumulation
 count in its filename when set. Both new recovery branches inherit those
