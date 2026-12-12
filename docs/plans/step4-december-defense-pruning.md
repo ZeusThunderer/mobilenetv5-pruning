@@ -1133,6 +1133,23 @@ The earlier allocation-tail endpoint at 1,100,750 was also archived on
 Q: with per-file SHA-256 verification. Its rejection receipt stays on
 D:. The move left 18.32 GiB free before the low-rate retry.
 
+The low-rate trainer applied the same opening selection of 12,672
+positive weights at spend 0.0046312. Its compiled holdout at +250 was
+83.45% top-1 and CE 0.628012, compared with 83.42% and CE 0.630508 in
+the preceding same-source run at that update. The strict acceptance
+window starts at +1,250.
+
+The controller can reuse an exact mask comparison within one process.
+The key includes the device, inode, size, modification time and change
+time of both files. A read whose files change during comparison fails.
+The cached value is a Boolean equality result. On the files from
+accepted C404 and its earlier fixed-mask probe, the previous reader
+took 29.90 seconds for its first comparison and 2.23 seconds to repeat
+it. In a separate process with the updated reader, the first comparison
+took 3.37 seconds and the repeated comparison took 0.005 seconds.
+The regression rewrites a mask in place with the original size and
+modification time and verifies discovery of the changed bits.
+
 The verified C404 parent cache contained all three expected files and
 matched their original identities. Windows C: had 7.39 GiB free, below
 the 7.86 GiB required to cache a different fixed-mask checkpoint with its

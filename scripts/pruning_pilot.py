@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import time
+from functools import lru_cache
 from pathlib import Path
 
 from sparsify.train.recovery import paired_holdout_passes
@@ -77,13 +78,27 @@ def checkpoint_masks(checkpoint, *, mmap=True):
     return torch.load(checkpoint / "halt.pt", map_location="cpu", weights_only=True, mmap=mmap)["masks"]
 
 
-def same_checkpoint_masks(parent, control):
-    """Compare frozen positions. Trainable zeros can regrow under a fixed mask."""
+def _mask_identity(checkpoint):
+    info = (checkpoint / "halt.pt").stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@lru_cache(maxsize=32)
+def _compare_saved_masks(parent, control, identities):
     import torch
 
     before, after = checkpoint_masks(parent), checkpoint_masks(control)
-    return bool(before) and len(before) == len(after) and all(
+    same = bool(before) and len(before) == len(after) and all(
         a.dtype == b.dtype == torch.bool and torch.equal(a, b) for a, b in zip(before, after, strict=True))
+    if identities != (_mask_identity(parent), _mask_identity(control)):
+        raise ValueError("A saved mask changed during checkpoint comparison")
+    return same
+
+
+def same_checkpoint_masks(parent, control):
+    """Compare frozen positions. Trainable zeros can regrow under a fixed mask."""
+    parent, control = Path(parent).absolute(), Path(control).absolute()
+    return _compare_saved_masks(parent, control, (_mask_identity(parent), _mask_identity(control)))
 
 
 def saved_training_files(checkpoint):

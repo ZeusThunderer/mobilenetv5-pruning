@@ -4,6 +4,7 @@ import errno
 import hashlib
 import importlib
 import json
+import os
 import signal
 import subprocess
 import time
@@ -19,6 +20,36 @@ import pytest
 def progressive(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     return importlib.import_module("pruning_progressive")
+
+
+def test_repeated_frozen_mask_comparison_rechecks_an_edited_file(progressive, tmp_path, monkeypatch):
+    import torch
+
+    pilot = importlib.import_module("pruning_pilot")
+    parent, control = tmp_path / "parent", tmp_path / "control"
+    mask = torch.tensor([True, False])
+    for path in (parent, control):
+        path.mkdir()
+        torch.save({"masks": [mask]}, path / "halt.pt")
+    read = pilot.checkpoint_masks
+    reads = []
+
+    def count_reads(path):
+        reads.append(path)
+        return read(path)
+
+    monkeypatch.setattr(pilot, "checkpoint_masks", count_reads)
+    assert pilot.same_checkpoint_masks(parent, control)
+    assert pilot.same_checkpoint_masks(parent, control)
+    assert reads == [parent, control]
+    changed = control / "halt.pt"
+    saved = changed.stat()
+    torch.save({"masks": [~mask]}, changed)
+    os.utime(changed, ns=(saved.st_atime_ns, saved.st_mtime_ns))
+    assert (changed.stat().st_ino, changed.stat().st_size, changed.stat().st_mtime_ns) == (
+        saved.st_ino, saved.st_size, saved.st_mtime_ns)
+    assert not pilot.same_checkpoint_masks(parent, control)
+    assert reads == [parent, control, parent, control]
 
 
 def test_absolute_rejections_use_only_two_moving_arms_across_restarts(progressive, tmp_path, monkeypatch):
