@@ -218,6 +218,19 @@ screen for a short fixed-mask recovery. The trainer saved its rejected
 endpoint. Controller `e339f0f` loaded at the retry boundary at 19:41 Moscow
 time and launched the 6,336-weight reserve from C408 with the prepared pack.
 At 19:43 it applied all 6,336 positive-wdw removals in its opening cut.
+The reserve completed all cuts and returns for 66,525 provisional net removals.
+Its first strict check measured 83.21% top-1 and 0.629562 CE. Controller
+`63f3328` loaded at the retry boundary and began a 1,250-update fixed-mask
+headroom probe from C408 at 20:08 Moscow time.
+
+A completed ordinary 15-cut headroom probe at the LR floor can qualify a
+single higher-rate probe if all three strict readings reach 83.50%, the
+last reaches 83.55%, and CE stays within 0.631. The second probe starts from
+the same accepted mask and anneals from twice the floor rate to the floor.
+It can supply a new source only with three strict checks at or above 83.70%
+and final CE at or below 0.631. Pruning from that checkpoint then needs a
+fresh calibration and the existing paired acceptance. A previously frozen
+retry takes precedence.
 
 The compiled check at update +2,500 reached 83.44% in the accepted C408
 reserve and 83.67% in the C405 primary arm that missed its second strict

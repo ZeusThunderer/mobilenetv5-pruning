@@ -235,21 +235,25 @@ def test_headroom_recovery_cannot_widen_a_failed_short_stage(modules, tmp_path, 
 
 
 @pytest.mark.parametrize("mode", ["failed", "ordinary", "continuous", "narrow_miss", "alternate_rate", "alternate_near",
-                                  "alternate_two_early", "scheduled_alternate"])
+                                  "alternate_two_early", "scheduled_alternate", "ordinary_alternate"])
 def test_completed_reanchor_replays_the_same_pair_without_new_compute(modules, tmp_path, monkeypatch, mode):
     progressive, reanchor, _ = modules
     probe_passed = mode in ("ordinary", "continuous")
-    continuous = mode not in ("failed", "ordinary")
+    ordinary_alternate = mode == "ordinary_alternate"
+    scheduled_alternate = mode == "scheduled_alternate" or ordinary_alternate
+    continuous = mode not in ("failed", "ordinary", "ordinary_alternate")
     narrow_miss = mode == "narrow_miss"
     alternate_near = mode == "alternate_near"
     alternate_two_early = mode == "alternate_two_early"
-    alternate_rate = mode in ("alternate_rate", "alternate_near", "alternate_two_early", "scheduled_alternate")
+    alternate_rate = mode in ("alternate_rate", "alternate_near", "alternate_two_early") or scheduled_alternate
     work = tmp_path / "cycle_400/progressive_v3"
     work.mkdir(parents=True)
     deadline = time.time() + 18000
     prior = {"checkpoint": str(tmp_path / "accepted"), "step": 1081000, "cycle": 399, "live_weights": 115396421}
     retry = (progressive.Stage(start=prior["step"] + 1250, cuts=4, target=6336, lr=1.9e-6, floor_lr=1.9e-6)
              if continuous else progressive.Stage(start=prior["step"] + 1250, cuts=15, target=6336))
+    if ordinary_alternate:
+        retry = progressive.Stage(start=retry.start, cuts=retry.cuts, target=retry.target, lr=1.9e-6)
     original = {"cycle": 400, "work": "progressive_v3", "parent": prior["checkpoint"], "source": prior["checkpoint"],
                 "registration_sha256": "registered", "deadline": deadline, "total": 295889472,
                 "min_top1": .835, "max_loss": .69, "candidate_first": True, "checkpoint_every": 2000}
@@ -270,6 +274,11 @@ def test_completed_reanchor_replays_the_same_pair_without_new_compute(modules, t
         probe["window"] = [{"top1": top1, "loss": .624} for top1 in top1s]
         if alternate_rate:
             plan.update(lr=1.9e-6, average_from=prior["step"] + 500)
+            if ordinary_alternate:
+                plan.update(min_top1=.837, max_ce=.631)
+                probe["window"] = [{"step": step, "top1": top1, "loss": .629, "t": time.time(),
+                                    "evaluator": "deterministic_eager"} for step, top1 in
+                                   zip(progressive.holdout_window(plan["end"]), (.8356, .8361, .8364), strict=True)]
             probe["plan_sha256"] = progressive.recipe_digest(plan)
         directory = work / reanchor.ATTEMPT
         directory.mkdir()
@@ -280,6 +289,8 @@ def test_completed_reanchor_replays_the_same_pair_without_new_compute(modules, t
             window = [dict(row) for row in probe["window"]]
             window[index]["top1"] = top1
             assert not reanchor._compact_probe_retry(plan, {**probe, "window": window})
+            if ordinary_alternate:
+                assert reanchor._alternate_plan(plan, {**probe, "window": window}) is None
     selected = probe
     if alternate_rate:
         alt_dir = work / reanchor.ALTERNATE_RATE
@@ -288,13 +299,22 @@ def test_completed_reanchor_replays_the_same_pair_without_new_compute(modules, t
                     "reference_probe_sha256": progressive.recipe_digest(probe), "name": name}
         tip = tmp_path / name / "ckpt" / f"step_{plan['end']:08d}"
         top1s = (.8348 if alternate_near or alternate_two_early else .8351, .8349 if alternate_two_early else .8362, .8364)
+        if ordinary_alternate:
+            top1s = (.8370, .8372, .8371)
         selected = {"plan_sha256": progressive.recipe_digest(alt_plan), "checkpoint": str(tip),
                     "passed": not (alternate_near or alternate_two_early),
                     "window": [{"top1": top1, "loss": .624} for top1 in top1s]}
         if alternate_two_early:
             low_terminal = [*selected["window"][:2], {"top1": .8354, "loss": .624}]
             assert not reanchor._alternate_qualifies_as_source(plan, probe, {**selected, "window": low_terminal})
-        if mode != "scheduled_alternate":
+        if ordinary_alternate:
+            assert not reanchor._alternate_qualifies_as_source(plan, probe, {**selected, "passed": False})
+            assert reanchor._pending_alternate(tmp_path, work, plan, probe, 100) is None
+            fallback = directory / reanchor.FALLBACK_PLAN
+            progressive.record(fallback, {})
+            assert reanchor._pending_alternate(tmp_path, work, plan, probe, 18000) is None
+            fallback.unlink()
+        if not scheduled_alternate:
             alt_dir.mkdir()
             progressive.record(alt_dir / "plan.json", alt_plan)
             progressive.record(alt_dir / "result.json", selected)
@@ -312,7 +332,7 @@ def test_completed_reanchor_replays_the_same_pair_without_new_compute(modules, t
     attempts = []
 
     def run_probe(root, workspace, state, expected, compute):
-        if mode == "scheduled_alternate":
+        if scheduled_alternate:
             assert expected == alt_plan and progressive.read(alt_dir / "plan.json") == alt_plan
             attempts.append("alternate")
             progressive.record(alt_dir / "result.json", selected)
@@ -357,7 +377,7 @@ def test_completed_reanchor_replays_the_same_pair_without_new_compute(modules, t
         return
     assert completed[1] == retry and completed[2]["net"] == retry.nominal_net
     assert reanchor.run_reanchor(tmp_path, work, prior, original, SimpleNamespace(deadline=deadline, remaining_seconds=1)) == completed
-    if mode == "scheduled_alternate":
+    if scheduled_alternate:
         assert attempts == ["alternate", "pair"]
     else:
         assert attempts == (["pair"] if narrow_miss or alternate_rate else ["probe", "pair"])
@@ -365,7 +385,7 @@ def test_completed_reanchor_replays_the_same_pair_without_new_compute(modules, t
         assert progressive.read(directory / "result.json") == reanchor._failure(plan, probe)
         outcome = reanchor.ALTERNATE_RATE_RESULT if alternate_rate else reanchor.COMPACT_PROBE_RESULT
         assert progressive.read(directory / outcome)["passed"] is True
-    if continuous:
+    if continuous or ordinary_alternate:
         result = completed[2]
         proof = {"work": "progressive_v3", "stage": asdict(retry), "attempt": 0, "quality_streak": 0,
                  "registration_sha256": original["registration_sha256"], "reanchor_sha256": result["reanchor_sha256"],
@@ -375,8 +395,9 @@ def test_completed_reanchor_replays_the_same_pair_without_new_compute(modules, t
                    "live_weights": prior["live_weights"] - result["net"], "deadline_policy": {"progressive": proof}}
         monkeypatch.setattr(progressive, "committed_before", lambda *a, **k: True)
         assert progressive.verify_pending(work.parent, prior, pending, cutoff=deadline)
-        with pytest.raises(ValueError, match="disagrees with its reanchored pair"):
-            progressive.verify_pending(work.parent, prior, {**pending, "step": retry.end}, cutoff=deadline)
+        if continuous:
+            with pytest.raises(ValueError, match="disagrees with its reanchored pair"):
+                progressive.verify_pending(work.parent, prior, {**pending, "step": retry.end}, cutoff=deadline)
         if alternate_rate:
             progressive.record(alt_dir / "result.json", {**selected, "checkpoint": "changed"})
             with pytest.raises(ValueError, match="differs from its verified holdouts and mask"):

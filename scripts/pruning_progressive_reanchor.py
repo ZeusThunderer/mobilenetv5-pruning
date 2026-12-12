@@ -29,6 +29,7 @@ from pruning_progressive import (
     checkpoint_credit,
     comparison_control_key,
     control_source_holdout,
+    holdout_window,
     measure_arm,
     read,
     receipt_endpoint,
@@ -188,11 +189,22 @@ def _compact_probe_retry(plan, probe):
 
 def _alternate_plan(plan, baseline):
     window = baseline.get("window", [])
-    if (plan.get("compact_absolute_probe") is not True or baseline.get("passed") is not False
-            or baseline.get("plan_sha256") != recipe_digest(plan) or not baseline.get("checkpoint")
-            or len(window) != 3 or sum(row["top1"] < plan["min_top1"] for row in window) < 2
-            or not all(plan["min_top1"] - .003 <= row["top1"] <= 1 and 0 < row["loss"] <= plan["max_ce"] for row in window)):
+    if (baseline.get("passed") is not False or baseline.get("plan_sha256") != recipe_digest(plan)
+            or not baseline.get("checkpoint") or len(window) != 3):
         return None
+    floor = plan["min_top1"]
+    if plan.get("compact_absolute_probe") is True:
+        if (sum(row["top1"] < floor for row in window) < 2
+                or not all(floor - .003 <= row["top1"] <= 1 and 0 < row["loss"] <= plan["max_ce"] for row in window)):
+            return None
+    else:
+        retry = plan.get("retry_stage", {})
+        if (retry.get("cuts") != 15 or retry.get("lr") != retry.get("floor_lr") or retry.get("lr") != plan["lr"]
+                or [row.get("step") for row in window] != holdout_window(plan["end"])
+                or not any(row["top1"] < floor for row in window) or window[-1]["top1"] < floor - .0015
+                or not all(row.get("evaluator") == DETERMINISTIC_HOLDOUT and 0 < row.get("t", math.inf) < plan["deadline"]
+                           and floor - .002 <= row["top1"] <= 1 and 0 < row["loss"] <= plan["max_ce"] for row in window)):
+            return None
     name = f"fast_c{plan['cycle']:03d}_{plan['work']}_{ALTERNATE_RATE}"
     return {**plan, "lr": 2 * plan["lr"], "floor_lr": plan["lr"], "decay_from": plan["average_from"],
             "reference_probe_sha256": recipe_digest(baseline), "name": name}
@@ -201,6 +213,8 @@ def _alternate_plan(plan, baseline):
 def _alternate_qualifies_as_source(plan, baseline, result):
     if result.get("passed") is True or _compact_probe_retry(plan, result):
         return True
+    if plan.get("compact_absolute_probe") is not True:
+        return False
     window = result.get("window", [])
     floor = plan["min_top1"]
     return (result.get("passed") is False and len(window) == 3 and window[-1]["top1"] >= floor + .0005
@@ -260,6 +274,11 @@ def _minimum_seconds(root, work, plan, *, outcome="result.json"):
 
 
 def _pending_alternate(root, work, plan, probe, remaining):
+    directory = work / ATTEMPT
+    if (plan.get("compact_absolute_probe") is not True and not (work / ALTERNATE_RATE / "plan.json").is_file()
+            and ((work / PAIR_RECEIPT).is_file() or any((directory / name).is_file()
+                                                      for name in ("retry_plan.json", FALLBACK_PLAN, FALLBACK_RESULT)))):
+        return None
     alternate = _alternate_plan(plan, probe)
     if alternate is None or (work / ALTERNATE_RATE / "result.json").exists():
         return None
