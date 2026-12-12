@@ -54,6 +54,27 @@ BF16 evaluation on all 10,000 holdout images measured 83.38% top-1 and
 seconds including verification and checkpoint construction. The matched
 control remained unstarted. The accepted cursor stayed at C408.
 
+A second candidate-only screen applied the exact C409 mask to the accepted
+C408 weights in memory. All 99,795 removals remained physical. The 10,000-image
+deterministic holdout measured 83.44% top-1 and 0.634653 CE in 131.6 seconds,
+compared with the accepted model's 83.60% and 0.629729. The saved cut mask
+therefore reduced accuracy even with the accepted weights on its surviving
+coordinates. The projection had a higher CE than either saved sparse endpoint.
+
+The next comparison uses the completed batch-128 warm checkpoint at step
+1,113,500. Its last two strict checks reached at least 83.55% top-1, with one at 83.60%,
+and both CE readings stayed below 0.628. These late measurements permit one
+shorter comparison at approximately the incumbent total dose. Eight slots of
+11,880 with 30% returns schedule 66,528 net removals, three more than the
+15-slot incumbent. Each branch has 1,750 updates to its first eligible window
+and at most 2,250 updates. Both branches use batch 64. Fresh signed calibration,
+the 12% tensor cap and the live stage-2 limit still apply. The actual saved
+mask and three strict absolute and paired checks determine acceptance.
+Calibration ran while the CPU suite tested the new route. It used 8,000
+training images, selected all 11,880 opening weights at signed spend
+0.00452775, and produced a matching pack checksum. The calibrated opening
+changed CE by −0.001233 on its separate 1,024-image training screen.
+
 ## 2026-12-12 — Tensor concentration in the C407 wider cut
 
 Both eight-cut attempts started from the same fixed-mask warm checkpoint at

@@ -69,6 +69,8 @@ INCUMBENT = "batch128_incumbent"
 INCUMBENT_PAIR = f"progressive_attempt_{INCUMBENT}.json"
 INCUMBENT_ALLOWANCE = 2100
 INCUMBENT_REBOUND_SLACK = .0002
+INCUMBENT_COMPACT_TOP1_SLACK = .001
+INCUMBENT_COMPACT_MAX_CE = .628
 
 
 def probe_plan(state, original):
@@ -153,17 +155,53 @@ def _incumbent_probe_rebounds(probe, observed):
             and last["loss"] <= first["loss"])
 
 
+def _incumbent_pair_stage(stage, probe, observed):
+    if observed["passed"] is True or _incumbent_probe_rebounds(probe, observed):
+        return stage
+    window = observed.get("window", [])
+    if observed["passed"] is not False or len(window) != 3 or stage.cuts != 15 or stage.lr != stage.floor_lr:
+        return None
+    first, second, last = window
+    floor = probe["min_all_top1"]
+    if (round(floor - INCUMBENT_COMPACT_TOP1_SLACK, 4) <= first["top1"] <= 1
+            and all(floor <= row["top1"] <= 1 for row in (second, last))
+            and max(second["top1"], last["top1"]) >= probe["min_final_top1"]
+            and 0 < first["loss"] <= probe["max_ce"]
+            and 0 < last["loss"] <= second["loss"] <= INCUMBENT_COMPACT_MAX_CE):
+        # Preserve the total cut dose to the nearest achievable integer count.
+        return replace(stage, cuts=COMPACT_CUTS, target=round(stage.cuts * stage.target / COMPACT_CUTS))
+    return None
+
+
+def _incumbent_pair_seconds(stage):
+    return stage_budget_seconds(stage) + (2 * RECOVERY_INTERVAL if stage.cuts == COMPACT_CUTS else 0)
+
+
 def incumbent_probe_ready(work, stage, remaining):
     directory = work / INCUMBENT
     frozen, observed, pair = directory / "plan.json", directory / "probe.json", work / INCUMBENT_PAIR
     if pair.is_file():
         return read(pair)["passed"] is True
-    enough_for_pair = remaining > stage_budget_seconds(stage)
     if observed.is_file():
-        result = read(observed)
-        return (frozen.is_file() and (result["passed"] is True or _incumbent_probe_rebounds(read(frozen), result))
-                and ((directory / "retry_plan.json").is_file() or enough_for_pair))
+        retry = _incumbent_pair_stage(stage, read(frozen), read(observed)) if frozen.is_file() else None
+        return retry is not None and ((directory / "retry_plan.json").is_file() or remaining > _incumbent_pair_seconds(retry))
     return frozen.is_file() or remaining > stage_budget_seconds(stage) + INCUMBENT_ALLOWANCE
+
+
+def _incumbent_retry_plan(original, probe, observed, selected):
+    stage = replace(selected, start=probe["end"])
+    retry = _retry_plan(original, {**probe, "retry_stage": asdict(stage)}, observed)
+    retry.update(incumbent_batch128=True, rewarm_sha256=recipe_digest(observed), early_control_holdout_every=2 * RECOVERY_INTERVAL)
+    if _incumbent_probe_rebounds(probe, observed):
+        retry["incumbent_rebound"] = True
+    if stage.cuts == COMPACT_CUTS:
+        retry.update(incumbent_compact=True, continuous_compact_recovery=True)
+    initial = control_source_holdout(retry, stage)
+    if initial is None or initial != observed["window"][-1]:
+        raise ValueError("The incumbent cut lost the registered batch-128 opening measurement")
+    retry["control_source_holdout_sha256"] = recipe_digest(initial)
+    retry["skip_moving_opening_sha256"] = moving_opening_digest(retry, stage)
+    return retry, stage
 
 
 def run_incumbent_probe(root, work, state, original, stage, witness, compute=None):
@@ -210,25 +248,16 @@ def run_incumbent_probe(root, work, state, original, stage, witness, compute=Non
     else:
         observed = read(result_path)
         _frozen(plan_path, probe)
-    rebound = _incumbent_probe_rebounds(probe, observed)
-    if observed["passed"] is not True and not rebound:
+    selected = _incumbent_pair_stage(stage, probe, observed)
+    if selected is None:
         return None
     if any(path.resolve() != path or path.stat().st_ctime_ns / 1e9 >= probe["deadline"] for path in (plan_path, result_path)):
         raise ValueError("The incumbent batch-128 probe lacks timely fixed-mask evidence")
     if has_observation and _measure_probe(root, state, original, probe) != observed:
         raise ValueError("The incumbent batch-128 probe disagrees with its verified holdout or mask")
-    stage = replace(stage, start=end)
-    retry = _retry_plan(original, {**probe, "retry_stage": asdict(stage)}, observed)
-    retry.update(incumbent_batch128=True, rewarm_sha256=recipe_digest(observed), early_control_holdout_every=2 * RECOVERY_INTERVAL)
-    if rebound:
-        retry["incumbent_rebound"] = True
-    initial = control_source_holdout(retry, stage)
-    if initial is None or initial != observed["window"][-1]:
-        raise ValueError("The incumbent cut lost the registered batch-128 opening measurement")
-    retry["control_source_holdout_sha256"] = recipe_digest(initial)
-    retry["skip_moving_opening_sha256"] = moving_opening_digest(retry, stage)
+    retry, stage = _incumbent_retry_plan(original, probe, observed, selected)
     frozen, pair = directory / "retry_plan.json", work / INCUMBENT_PAIR
-    if compute is not None and not frozen.is_file() and compute.remaining_seconds <= stage_budget_seconds(stage):
+    if compute is not None and not frozen.is_file() and compute.remaining_seconds <= _incumbent_pair_seconds(stage):
         return None
     _frozen(frozen, retry, create=compute is not None)
     if not pair.is_file():

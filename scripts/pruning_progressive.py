@@ -1812,6 +1812,8 @@ def reanchor_acceptance_reason(plan):
         return "progressive_compact_recovery_pair"
     if "compact_sha256" in plan:
         return "progressive_compact_pair"
+    if plan.get("incumbent_compact") is True:
+        return "progressive_batch128_compact_incumbent_pair"
     if plan.get("incumbent_batch128") is True:
         return "progressive_batch128_incumbent_pair"
     if "rewarm_sha256" in plan:

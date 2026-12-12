@@ -19,11 +19,11 @@ def modules(monkeypatch):
     ))
 
 
-@pytest.mark.parametrize("probe_outcome", ["miss", "pass", "rebound", "insufficient_time"])
+@pytest.mark.parametrize("probe_outcome", ["miss", "pass", "rebound", "compact", "insufficient_time"])
 def test_batch128_incumbent_runs_one_same_size_batch64_pair_and_replays(modules, tmp_path, monkeypatch, probe_outcome):
     progressive, _, _ = modules
     batch = importlib.import_module("pruning_progressive_batch_headroom")
-    stage = progressive.Stage(start=1113000, cuts=15, target=6336)
+    stage = progressive.Stage(start=1113000, cuts=15, target=6336, lr=1.9e-6)
     state = {"checkpoint": str(tmp_path / "accepted"), "step": 1111750, "live_weights": 115196846}
     deadline = time.time() + 18000
     original = {"parent": state["checkpoint"], "cycle": 409, "work": "progressive_v3", "deadline": deadline,
@@ -34,6 +34,7 @@ def test_batch128_incumbent_runs_one_same_size_batch64_pair_and_replays(modules,
     started = []
     observed = {}
     probe_passes = probe_outcome in {"pass", "insufficient_time"}
+    compact = probe_outcome == "compact"
     monkeypatch.setattr(batch, "timed_phase", lambda *a: lambda: 2000)
     monkeypatch.setattr(batch, "check_resources", lambda *_a, **_kw: None)
 
@@ -46,20 +47,31 @@ def test_batch128_incumbent_runs_one_same_size_batch64_pair_and_replays(modules,
         assert training_options["deterministic_recovery_holdout_start"] == start + 1250
         before_launch()
         started.append("probe")
-        accuracy = (.8353, .8356, .8364) if probe_outcome == "rebound" else ((.836 if probe_passes else .8354),) * 3
+        losses = (.629, .629, .629)
+        if compact:
+            accuracy, losses = (.8345, .836, .8355), (.62817, .62684, .62670)
+        elif probe_outcome == "rebound":
+            accuracy = (.8353, .8356, .8364)
+        else:
+            accuracy = ((.836 if probe_passes else .8354),) * 3
         observed.update(plan_sha256=progressive.recipe_digest(probe), passed=probe_passes,
                         checkpoint=str(root / name / "ckpt" / f"step_{start + updates:08d}"),
-                        window=[{"step": start + step, "top1": top1, "loss": .629}
-                                for step, top1 in zip((1250, 1500, 1750), accuracy, strict=True)])
+                        window=[{"step": start + step, "top1": top1, "loss": loss}
+                                for step, top1, loss in zip((1250, 1500, 1750), accuracy, losses, strict=True)])
         if probe_outcome == "insufficient_time":
             compute.remaining_seconds = progressive.stage_budget_seconds(stage)
 
     def compare(root, work, plan, parent, retry, meter, attempt):
-        assert retry == progressive.Stage(1113500, stage.cuts, stage.target)
+        cuts, target = (8, 11880) if compact else (stage.cuts, stage.target)
+        assert retry == progressive.Stage(1113500, cuts, target, lr=stage.lr)
+        if compact:
+            assert batch._incumbent_pair_seconds(retry) < progressive.stage_budget_seconds(stage)
         assert parent == state and meter == compute and attempt == batch.INCUMBENT
         assert root == work == tmp_path and plan["source"] == observed["checkpoint"]
         assert "grad_accum_steps" not in plan and plan["fixed_recovery_grad_accum_steps"] == 2
         assert plan.get("incumbent_rebound", False) is (probe_outcome == "rebound")
+        assert plan.get("incumbent_compact", False) is compact
+        assert plan.get("continuous_compact_recovery", False) is compact
         assert (plan["max_loss"], plan["min_top1"], plan["max_layer_cut_fraction"], plan["live_stage2_cut_fraction"]) == (
             .69, .835, .12, .18)
         assert plan["control_source_holdout_sha256"] == progressive.recipe_digest(observed["window"][-1])
@@ -78,10 +90,11 @@ def test_batch128_incumbent_runs_one_same_size_batch64_pair_and_replays(modules,
     assert batch.incumbent_probe_ready(tmp_path, stage, compute.remaining_seconds)
     args = (tmp_path, tmp_path, state, original, stage, "verified-miss")
     result = batch.run_incumbent_probe(*args, compute)
-    if probe_outcome in {"pass", "rebound"}:
+    if probe_outcome in {"pass", "rebound", "compact"}:
         assert result == batch.run_incumbent_probe(*args)
-        assert started == ["probe", "pair"] and result[2]["net"] == stage.nominal_net
-        assert progressive.reanchor_acceptance_reason(result[0]) == "progressive_batch128_incumbent_pair"
+        assert started == ["probe", "pair"] and result[2]["net"] == (66528 if compact else stage.nominal_net)
+        reason = "progressive_batch128_compact_incumbent_pair" if compact else "progressive_batch128_incumbent_pair"
+        assert progressive.reanchor_acceptance_reason(result[0]) == reason
         assert progressive.skips_moving_opening_holdout(result[0], result[1])
     else:
         assert result is None and started == ["probe"]
@@ -100,6 +113,22 @@ def test_batch128_incumbent_rebound_requires_two_passing_tail_checks_and_flat_ce
     probe = batch.probe_plan({"step": 0, "checkpoint": "incumbent"}, {"deadline": time.time() + 18000})
     observed = {"passed": False, "window": [{"top1": acc, "loss": loss} for acc, loss in zip(top1, ce, strict=True)]}
     assert not batch._incumbent_probe_rebounds(probe, observed)
+
+
+@pytest.mark.parametrize(("top1", "ce"), [
+    ((.8344, .8360, .8355), (.629, .627, .626)),
+    ((.8345, .8360, .8354), (.629, .627, .626)),
+    ((.8345, .8359, .8355), (.629, .627, .626)),
+    ((.8345, .8360, .8355), (.629, .6281, .626)),
+    ((.8345, .8360, .8355), (.629, .626, .627)),
+])
+def test_batch128_compact_incumbent_requires_two_strict_checks_with_lower_loss(modules, top1, ce):
+    progressive, _, _ = modules
+    batch = importlib.import_module("pruning_progressive_batch_headroom")
+    stage = progressive.Stage(start=1113000, cuts=15, target=6336, lr=1.9e-6)
+    probe = batch.probe_plan({"step": 0, "checkpoint": "incumbent"}, {"deadline": time.time() + 18000})
+    observed = {"passed": False, "window": [{"top1": acc, "loss": loss} for acc, loss in zip(top1, ce, strict=True)]}
+    assert batch._incumbent_pair_stage(stage, probe, observed) is None
 
 
 @pytest.mark.parametrize("recovery", [
