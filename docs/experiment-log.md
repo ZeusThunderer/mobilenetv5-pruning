@@ -74,6 +74,23 @@ step 1,106,250. Its first result passed the absolute limits at 83.58% top-1
 and 0.629142 CE. Recovery and the matched control still determine whether
 the physical removals enter the accepted ledger.
 
+The next two strict scores were 83.48% and 83.41%, with CE 0.629950 and
+0.630715. The trainer saved a trend stop at step 1,106,750. The wider arm
+missed the absolute gate and skipped its no-cut control. A narrow, fully
+measured rejection can open one four-cut reserve at the same per-cut dose
+from the verified warm checkpoint. It reuses the original positive-wdw
+calibration after checking its digest and provenance. The reserve still
+requires the standard three strict candidate checks and the matched no-cut
+comparison.
+
+The saved wider checkpoint passed the physical nonzero and signed-dose
+checks. The controller reopened at 14:42 Moscow time and registered four
+cuts of 19,008 for 53,224 nominal net removals. The reserve applied the
+first 19,008 removals at 14:44 from the same warm checkpoint. Its opening
+mask digest and signed spend matched the wider arm's calibration, with no
+second training-gradient collection for calibration. C406 remains the
+accepted cursor during this comparison.
+
 A compact cut can qualify at the nominal endpoint or either of its last
 two 250-update boundaries. The matching no-cut run now handles early
 holdouts every 500 updates with the original full optimizer schedule in

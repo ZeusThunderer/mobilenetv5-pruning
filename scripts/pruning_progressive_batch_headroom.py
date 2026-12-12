@@ -2,7 +2,7 @@
 
 import hashlib
 import math
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from fast_pruning import verify_control_anchor
@@ -14,22 +14,37 @@ from pruning_progressive import (
     COMPACT_CUTS,
     COMPACT_WIDTHS,
     SHORT_CUTS,
+    SKIPPED_CONTROL,
     Stage,
+    arm_name,
     control_source_holdout,
     moving_opening_digest,
     physical_nonzeros,
     read,
+    receipt_endpoint,
     recipe_digest,
     run_attempt,
     stage_budget_seconds,
+    verify_decision,
+    verify_dose,
 )
-from pruning_progressive_reanchor import _frozen, _paired_result, _retry_plan, _success
+from pruning_progressive_dose import verify_rejected_dose
+from pruning_progressive_reanchor import (
+    _frozen,
+    _paired_result,
+    _reserve_calibration,
+    _retry_plan,
+    _success,
+)
 
+from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
 from sparsify.train.recovery import RECOVERY_INTERVAL
 
 DIRECTORY = "effective_batch_128"
 ATTEMPT = "batch_wide"
 PAIR = f"progressive_attempt_{ATTEMPT}.json"
+RESERVE_ATTEMPT = "batch_reserve"
+RESERVE_PAIR = f"progressive_attempt_{RESERVE_ATTEMPT}.json"
 WITNESS = f"{DIRECTORY}/acceptance.json"
 
 
@@ -130,10 +145,68 @@ def can_batch_wide(work, original, remaining):
         return False
     pair = work / PAIR
     if pair.is_file():
-        return read(pair)["passed"] is True
+        result = read(pair)
+        if result["passed"] is True:
+            return True
+        if _near_reserve_source(work, original, result) is None:
+            return False
+        reserve = work / RESERVE_PAIR
+        if reserve.is_file():
+            return read(reserve)["passed"] is True
+        stage = Stage(original["stage"]["start"], SHORT_CUTS, target)
+        return (work / DIRECTORY / "reserve_plan.json").is_file() or remaining > stage_budget_seconds(stage) + 2 * RECOVERY_INTERVAL
     stage = Stage(original["stage"]["start"], COMPACT_CUTS, target)
     needed = stage_budget_seconds(stage) + CALIBRATION_SECONDS + 2 * RECOVERY_INTERVAL
     return (work / DIRECTORY / "pair_plan.json").is_file() or remaining > needed
+
+
+def _near_reserve_source(work, original, result):
+    candidate = result["candidate"]
+    if (result["passed"] is not False or candidate.get("passed") is not False or result.get("control") != SKIPPED_CONTROL
+            or not candidate.get("checkpoint")):
+        return None
+    stage = Stage(**result["stage"])
+    root = work.parents[1]
+    run = root / arm_name(root, original, f"candidate_{ATTEMPT}", moving=True)
+    end = receipt_endpoint(stage, candidate)
+    source = run / "ckpt" / f"step_{end:08d}"
+    if (stage.cuts != COMPACT_CUTS or candidate.get("run") != run.name or candidate["checkpoint"] != str(source)
+            or source.resolve() != source or end not in range(stage.end, stage.end + 3 * RECOVERY_INTERVAL, RECOVERY_INTERVAL)):
+        raise ValueError("The wider rejection differs from its registered candidate")
+    measures = holdout(run, through_step=end)
+    steps = range(end - 2 * RECOVERY_INTERVAL, end + 1, RECOVERY_INTERVAL)
+    rows = [measures.get(step, {}) for step in steps]
+    floor = original["min_top1"]
+    if (all(row.get("evaluator") == DETERMINISTIC_HOLDOUT and 0 < row.get("t", math.inf) < original["deadline"]
+            and floor - .0015 <= row.get("top1", math.nan) <= 1 and 0 < row.get("loss", math.nan) <= .631 for row in rows)
+            and min(row["top1"] for row in rows) < floor <= max(row["top1"] for row in rows)):
+        return source, end
+    return None
+
+
+def _reserve_plan(root, work, state, original, plan, stage, result):
+    source = _near_reserve_source(work, original, result)
+    if source is None:
+        return None
+    rejected = work / PAIR
+    if (rejected.resolve() != rejected or rejected.stat().st_ctime_ns / 1e9 >= plan["deadline"]
+            or result != verify_decision(root, plan, state, stage, result["candidate"], SKIPPED_CONTROL)):
+        raise ValueError("The batch reserve lacks a timely, verified wider rejection")
+    tip, endpoint = source
+    if "infeasible_at" in result["candidate"]:
+        measured = verify_rejected_dose(verify_dose, plan, state, stage, tip, endpoint=endpoint)
+    else:
+        measured = result["mask_net"], result["net"]
+    if min(measured) < stage.minimum_net:
+        return None
+    pack = _reserve_calibration(work, plan, stage, label=f"calibration_{ATTEMPT}")
+    if pack is None:
+        raise ValueError("The batch reserve lost the shared warm calibration")
+    reserve = replace(stage, cuts=SHORT_CUTS)
+    retry = {**plan, "stage": asdict(reserve), "wide_rejection_sha256": recipe_digest(result),
+             "reused_batch_wide_calibration_sha256": pack}
+    retry["skip_moving_opening_sha256"] = moving_opening_digest(retry, reserve)
+    return retry, reserve
 
 
 def run_batch_wide(root, work, state, original, compute):
@@ -143,19 +216,31 @@ def run_batch_wide(root, work, state, original, compute):
     _frozen(work / DIRECTORY / "pair_plan.json", plan, create=True)
     path = work / PAIR
     result = read(path) if path.is_file() else run_attempt(root, work, plan, state, stage, compute, ATTEMPT)
-    if result["passed"] is not True:
+    if result["passed"] is True:
+        return _acceptance(root, work, state, probe, observed, plan, stage, create=True)
+    retry = _reserve_plan(root, work, state, original, plan, stage, result)
+    if retry is None:
         return None
-    return _acceptance(root, work, state, probe, observed, plan, stage, create=True)
+    plan, stage = retry
+    frozen, path = work / DIRECTORY / "reserve_plan.json", work / RESERVE_PAIR
+    if not frozen.is_file() and compute.remaining_seconds <= stage_budget_seconds(stage) + 2 * RECOVERY_INTERVAL:
+        return None
+    _frozen(frozen, plan, create=True)
+    result = read(path) if path.is_file() else run_attempt(root, work, plan, state, stage, compute, RESERVE_ATTEMPT)
+    return _acceptance(root, work, state, probe, observed, plan, stage, create=True) if result["passed"] is True else None
 
 
 def _acceptance(root, work, state, probe, observed, plan, stage, *, create=False):
     pack = work / f"calibration_{ATTEMPT}/calibration.pt"
     manifest_path = pack.with_suffix(".json")
-    trail = (work / PAIR, work / DIRECTORY / "pair_plan.json", pack, manifest_path)
+    reserve = "wide_rejection_sha256" in plan
+    attempt = RESERVE_ATTEMPT if reserve else ATTEMPT
+    trail = (work / (RESERVE_PAIR if reserve else PAIR),
+             work / DIRECTORY / ("reserve_plan.json" if reserve else "pair_plan.json"), pack, manifest_path)
     if any(not path.is_file() or path.resolve() != path or path.stat().st_ctime_ns / 1e9 >= plan["deadline"] for path in trail):
         raise ValueError("The wider pair lacks its timely registration and decision")
     _frozen(trail[1], plan)
-    result = _paired_result(root, work, state, plan, stage, read(trail[0]), attempt=ATTEMPT)
+    result = _paired_result(root, work, state, plan, stage, read(trail[0]), attempt=attempt)
     manifest = read(manifest_path)
     with pack.open("rb") as handle:
         digest = hashlib.file_digest(handle, "sha256").hexdigest()
@@ -177,4 +262,12 @@ def replay_batch_wide(root, work, state, original):
     registered = _registered(root, work, state, original)
     if registered is None:
         raise ValueError("The wider pair lacks its qualifying batch-128 probe")
-    return _acceptance(root, work, state, *registered)
+    probe, observed, plan, stage = registered
+    result = read(work / PAIR)
+    if result["passed"] is not True:
+        _frozen(work / DIRECTORY / "pair_plan.json", plan)
+        retry = _reserve_plan(root, work, state, original, plan, stage, result)
+        if retry is None:
+            raise ValueError("The accepted batch reserve lost its qualifying wider rejection")
+        plan, stage = retry
+    return _acceptance(root, work, state, probe, observed, plan, stage)

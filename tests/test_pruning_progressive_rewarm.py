@@ -218,6 +218,78 @@ def test_batch_headroom_rejects_a_passing_receipt_with_unqualified_top1(refresh,
     assert not batch.can_batch_wide(work, original, case.compute.remaining_seconds)
 
 
+def test_batch_headroom_reserve_reuses_opening_pack_after_a_verified_narrow_miss(refresh, monkeypatch):
+    case = refresh
+    progressive = case.progressive
+    batch = importlib.import_module("pruning_progressive_batch_headroom")
+    root, work, state, original = case.inputs
+    original = {**original, "stage": {**original["stage"], "cuts": 4}, "stop_infeasible": True}
+    trial = work / batch.DIRECTORY
+    trial.mkdir()
+    probe = batch.probe_plan(state, original)
+    start = probe["end"]
+    source = str(root / "warm/ckpt" / f"step_{start:08d}")
+    now = time.time()
+    opening = {"step": start, "top1": .836, "loss": .625, "t": now}
+    observed = {"plan_sha256": progressive.recipe_digest(probe), "checkpoint": source, "window": [opening] * 3, "passed": True}
+    progressive.record(trial / "plan.json", probe)
+    progressive.record(trial / "result.json", observed)
+    monkeypatch.setattr(batch, "_measure_probe", lambda *_: observed)
+    monkeypatch.setattr(batch, "control_source_holdout", lambda *_: opening)
+    _, _, plan, stage = batch._registered(root, work, state, original)
+    wide_name = progressive.arm_name(root, original, f"candidate_{batch.ATTEMPT}", moving=True)
+    end = stage.end + 500
+    tip = root / wide_name / "ckpt" / f"step_{end:08d}"
+    candidate = {"run": wide_name, "checkpoint": str(tip), "endpoint": end, "passed": False}
+    rejected = {"candidate": candidate, "control": progressive.SKIPPED_CONTROL, "passed": False,
+                "stage": asdict(stage), "mask_net": stage.nominal_net, "net": stage.nominal_net}
+    holdouts = {step: {"step": step, "top1": score, "loss": .628, "t": now, "evaluator": "deterministic_eager"}
+                for step, score in zip(range(end - 500, end + 1, 250), (.8351, .8348, .8352), strict=True)}
+    monkeypatch.setattr(batch, "holdout", lambda _, *, through_step: holdouts)
+    monkeypatch.setattr(batch, "verify_decision", lambda *_: rejected)
+    progressive.record(trial / "pair_plan.json", plan)
+    progressive.record(work / batch.PAIR, rejected)
+
+    calibration = work / f"calibration_{batch.ATTEMPT}"
+    calibration.mkdir()
+    pack = calibration / "calibration.pt"
+    pack.write_bytes(b"cut selection")
+    digest = hashlib.sha256(pack.read_bytes()).hexdigest()
+    manifest = {"source": source, "target": stage.target, "sha256": digest, "training_images": 8000,
+                "training_screen": {"images": 1024}, "budget": .05,
+                "initial_cut": {"pos_n": stage.target, "neg_n": 0, "pos_sum": .0047}}
+    progressive.record(pack.with_suffix(".json"), manifest)
+    launches = []
+
+    def run_pair(root, work, plan, state, stage, compute, attempt):
+        launches.append(attempt)
+        assert stage.start == start and stage.cuts == 4 and stage.target == 25344
+        assert plan["reused_batch_wide_calibration_sha256"] == progressive.recipe_digest(manifest)
+        assert plan["wide_rejection_sha256"] == progressive.recipe_digest(rejected)
+        run = root / "batch_reserve_candidate"
+        run.mkdir()
+        progressive.record(run / "config.json", {"init": {"ckpt": source}, "prune": {
+            "bounded_pack": str(pack), "bounded_digest": digest, "bounded_method": "curvature", "adaptive_cut_target": stage.target,
+        }})
+        result = {"passed": True, "candidate": {"run": run.name}, "net": stage.nominal_net}
+        progressive.record(work / batch.RESERVE_PAIR, result)
+        return result
+
+    monkeypatch.setattr(batch, "run_attempt", run_pair)
+    monkeypatch.setattr(batch, "_paired_result", lambda *args, **kwargs: args[-1])
+    args = (root, work, state, original)
+    assert case.reanchor.can_reanchor(*args, case.deadline)
+    measured = case.reanchor.run_reanchor(*args, case.compute)
+    assert launches == [batch.RESERVE_ATTEMPT]
+    assert measured[2]["net"] == 70964
+    assert progressive.reanchor_acceptance_reason(measured[0]) == "progressive_batch_headroom_reserve_pair"
+    assert case.reanchor.replay_reanchor(*args) == measured
+    holdouts[end - 250]["top1"] = .831
+    assert not batch.can_batch_wide(work, original, case.compute.remaining_seconds)
+    with pytest.raises(ValueError, match="qualifying wider rejection"):
+        case.reanchor.replay_reanchor(*args)
+
+
 def test_rejected_compact_run_records_the_single_matched_control_observation(refresh, monkeypatch):
     case = refresh
     root, work, state, original = case.inputs

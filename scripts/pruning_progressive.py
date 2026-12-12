@@ -865,7 +865,8 @@ def calibration(root, work, plan, stage, compute, label):
     directory = work / label
     reused = {"calibration_reanchor": ("reserve", "calibration_1"), "calibration_allocation": ("primary", "calibration_0"),
               "calibration_compact": ("primary", "calibration_0"),
-              "calibration_compact_warm_low": ("warm", "calibration_compact_warm")}.get(label)
+              "calibration_compact_warm_low": ("warm", "calibration_compact_warm"),
+              "calibration_batch_reserve": ("batch_wide", "calibration_batch_wide")}.get(label)
     if reused is not None and f"reused_{reused[0]}_calibration_sha256" in plan:
         role, source = reused
         directory = (work.parent if label == "calibration_allocation" else work) / source
@@ -1572,6 +1573,8 @@ def verify_incumbent_rejection(root, work, plan, state, stage, result):
 
 def reanchor_acceptance_reason(plan):
     if plan.get("batch_headroom") is True:
+        if "wide_rejection_sha256" in plan:
+            return "progressive_batch_headroom_reserve_pair"
         return "progressive_batch_headroom_wide_pair"
     if "seed_retrial" in plan:
         return "progressive_seed_retrial_pair"
