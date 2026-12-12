@@ -775,6 +775,32 @@ the accepted C403 checkpoint, with the same model, data, augmentation,
 seed and optimizer settings. The prefetch pilot identified that exact
 control process and the saved C404 endpoint. The control reported its
 first 100 updates and 164.09 images per second by 03:55:17.
+The C404 control's compiled +2,000 holdout measured 83.67% top-1 and
+CE 0.630567. The complete 3.86 GiB fixed-mask checkpoint took 47.3
+seconds to write. The same worker logged +2,050 and +2,100 after it.
+C404 accepted at 04:23:53 Moscow on December 12. It retained 133,050
+physical removals at 2.56175×, 83.58% top-1 and CE 0.628945. The worst
+paired top-1 change was −0.14 percentage points and the largest paired
+CE increase was 0.002512. C401–C404 averaged 125,062 accepted removals
+per calendar hour. Reaching 3× by cutoff requires about 105,720 per
+hour from C404.
+The final control checkpoint took 40.1 seconds to write. The service
+reloaded after both arms exited and the control receipt existed. The
+new controller repeated the 26.3-second physical scan before acceptance
+and promoted the existing verified copy at 04:23:53. The C405 calibrator
+used that exact copy and initialized from the published C404 checkpoint
+at 04:24:04. The new frozen plan retains 15 cuts of 12,672 and the
+6,336-weight reserve.
+C405's calibration reported 4.8 seconds for build and restore, 78.9
+for gradients and 40.9 for selection and writes. C404's cold start
+took 79.9, 78.3 and 41.2 seconds respectively. The observed build and
+restore time fell by 75.1 seconds and the full calibration by 74.8.
+The one-time C404 controller reload incurred the repeated physical scan
+and stays in that cycle's recorded 3,858.01-second calendar duration.
+C405 verified both calibration packs and applied the full positive
+12,672-weight opening cut at 1,097,250 with signed spend 0.00488964.
+Its compiled post-cut holdout measured 83.57% top-1 and CE 0.627910,
+and the same worker logged updates through 1,097,300.
 The next measurable I/O opportunity is the ~80-second cold build and
 restore on acceptance-to-calibration handoff. The moving endpoint is
 already immutable during matched control. A speculative second native
@@ -789,9 +815,8 @@ The speculative bundle uses its own lock. After the publication witness,
 the controller can move the verified bundle into the ordinary cache
 without recopying it. Busy locks, missing space and changed file
 identities leave the normal restore path available. The C404 controller
-process started before this change. Live qualification still needs a
-completed copy, comparable control throughput and an exact warm hit
-on a subsequent accepted checkpoint.
+process started before this change. The pilot staged its endpoint and
+measured control throughput before the service handoff.
 The C404 pilot completed the 3.86 GiB verified copy in 44.8 seconds
 after +1,050 control updates and after the 15.1-second physical scan.
 The same fixed-mask trainer measured a median of 163.12 images/s in
@@ -799,7 +824,8 @@ three preceding steady intervals, 163.02 in both fully overlapping
 intervals, and 163.21 in three subsequent intervals. The ordinary
 C403 cache and separate C404 copy both matched their source identities.
 Windows C: retained 6.93 GiB free with both present. C404 acceptance
-and a warm restore are still pending.
+then authorized the promotion. The ordinary cache retained the same
+04:03:47 verification manifest and the speculative directory was empty.
 
 C400 used 190 occupied seconds before the moving arm, 1,852 seconds
 from moving-arm launch to control launch and 1,805 seconds from control
