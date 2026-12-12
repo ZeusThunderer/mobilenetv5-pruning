@@ -767,6 +767,14 @@ for 30.29% of this cycle's cuts, compared with 20.17% in C403. At
 The 4.96 GiB checkpoint took 58.7 seconds to write, and the same
 worker logged +2,050 and +2,100 after the save. The strict comparison
 window begins at +2,750.
+C404 passed the three absolute deterministic holdouts at 83.62%,
+83.64% and 83.58% top-1, with endpoint CE 0.628945. Its final
+moving checkpoint took 38.4 seconds to write and reused 564.5 MiB
+of mask state. The matched control started at 03:53:32 Moscow from
+the accepted C403 checkpoint, with the same model, data, augmentation,
+seed and optimizer settings. The prefetch pilot identified that exact
+control process and the saved C404 endpoint. The control reported its
+first 100 updates and 164.09 images per second by 03:55:17.
 The next measurable I/O opportunity is the ~80-second cold build and
 restore on acceptance-to-calibration handoff. The moving endpoint is
 already immutable during matched control. A speculative second native
