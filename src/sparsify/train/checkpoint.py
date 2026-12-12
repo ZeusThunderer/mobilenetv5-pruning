@@ -333,7 +333,8 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
     if branch and (directory := os.environ.get("SPARSIFY_PROGRESSIVE_BRANCH_CACHE")):
         from .branch_cache import cached_branch_files
 
-        native = cached_branch_files(path, Path(directory))
+        populate = fresh_gradients or _obj(_obj(cfg, "prune"), "enabled") is not False
+        native = cached_branch_files(path, Path(directory), populate=populate)
         if native:
             print(f"Using verified native checkpoint files for {path.name}", flush=True)
     if hasattr(state, "_saved_collector"):

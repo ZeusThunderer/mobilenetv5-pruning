@@ -169,6 +169,13 @@ candidate checks reached 83.61%, 83.57% and 83.60%, with CE of 0.630894,
 0.630141 and 0.629729. The controller saved step 1,111,750 and started the
 matched no-cut arm from C407 at 18:42 Moscow time.
 
+Loading the C407 parent took 29.3 seconds in the moving reserve and 90.5
+seconds in the no-cut control. The control created a native checkpoint cache
+on its cold path. Free space on Windows C: fell from about 9.4 to 5.8 GiB
+during the copy. Fixed-mask branches now reuse an existing verified cache
+or read the original checkpoint directly. Calibration and moving cuts can
+still populate the cache for later branches.
+
 New ordinary, qualified batch-128 recoveries can retain a first top-1 miss
 of at most 0.10 percentage points for one extra interval. The candidate must
 still pass three consecutive strict checks. The no-cut control ends at the

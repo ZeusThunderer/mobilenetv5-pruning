@@ -188,16 +188,17 @@ def promote_prefetched_branch_files(source: Path, cache: Path) -> bool:
         return False
 
 
-def cached_branch_files(source: Path, cache: Path) -> dict[str, Path]:
+def cached_branch_files(source: Path, cache: Path, *, populate: bool = True) -> dict[str, Path]:
     """Return all three verified files or let the caller use the checkpoint itself.
 
-    The lock covers validation, publication and rotation. A caller opening a
-    returned path after another branch rotated it can retry the original file.
+    The lock covers validation, publication and rotation. For a one-off
+    branch, populate=False reuses existing copies without staging a miss.
+    A caller opening a rotated path can retry the original file.
     """
     try:
         source, cache = source.resolve(strict=True), cache.resolve()
         root = cache / _DIRECTORY
-        if not _supported_storage(source, root):
+        if not _supported_storage(source, root) or not populate and not root.is_dir():
             return {}
         root.mkdir(parents=True, mode=0o700, exist_ok=True)
         with _locked_cache(root):
@@ -210,6 +211,8 @@ def cached_branch_files(source: Path, cache: Path) -> dict[str, Path]:
                 if not _read_stage(stage, str(source), origin):
                     return {}
             else:
+                if not populate:
+                    return {}
                 _retire_stages(root, temporary_only=True)
                 if _available_space(root) < sum(value[2] for value in origin.values()) + _RESERVE:
                     return {}

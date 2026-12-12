@@ -56,6 +56,19 @@ def test_publishes_all_verified_components_and_reuses_canonical_alias(paths, tmp
     assert branch_cache.cached_branch_files(alias, cache) == files
 
 
+def test_read_only_lookup_reuses_a_verified_stage_and_skips_a_cold_copy(paths, monkeypatch):
+    drive, cache = paths
+    source = parent(drive)
+    assert branch_cache.cached_branch_files(source, cache, populate=False) == {}
+    assert not cache.exists()
+    saved = branch_cache.cached_branch_files(source, cache)
+    replacement = parent(drive, "step_00002000")
+    monkeypatch.setattr(branch_cache, "_copy_verified", lambda *a: pytest.fail("cold copy during a read-only lookup"))
+    assert branch_cache.cached_branch_files(replacement, cache, populate=False) == {}
+    assert branch_cache.cached_branch_files(source, cache, populate=False) == saved
+    assert all(path.is_file() for path in saved.values())
+
+
 def test_rotates_owned_stages_and_uses_changed_origin(paths):
     drive, cache = paths
     source = parent(drive)

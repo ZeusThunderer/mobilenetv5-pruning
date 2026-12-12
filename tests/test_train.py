@@ -1164,7 +1164,7 @@ def test_matched_cuda_branch_keeps_reusable_parent_pages(tmp_path, monkeypatch, 
                        state.optimizer.state[state.model.c1.weight]["exp_avg"])
 
 
-@pytest.mark.parametrize("mode", ["branch", "rotated_cache", "rotated_during_load", "resume"])
+@pytest.mark.parametrize("mode", ["branch", "rotated_cache", "rotated_during_load", "resume", "fixed_reference"])
 def test_native_branch_cache_keeps_exact_training_state(tmp_path, monkeypatch, mode):
     from sparsify.train import branch_cache
 
@@ -1176,6 +1176,8 @@ def test_native_branch_cache_keeps_exact_training_state(tmp_path, monkeypatch, m
     original.scheduler.step()
     original.step = 1
     parent = checkpoint.save(original, tmp_path / "original")
+    if mode == "fixed_reference":
+        cfg.prune.enabled = cfg.defrost.enabled = cfg.collector.enabled = False
 
     cache = tmp_path / "cache"
     cache.mkdir()
@@ -1189,9 +1191,9 @@ def test_native_branch_cache_keeps_exact_training_state(tmp_path, monkeypatch, m
         native["optimizer.pt"].unlink()
     lookups = []
 
-    def cached(source, directory):
-        lookups.append((source, directory))
-        return native
+    def cached(source, directory, *, populate):
+        lookups.append((source, directory, populate))
+        return {} if mode == "fixed_reference" else native
 
     baseline = build_state(cfg, model=TinyNet(), num_classes=2)
     checkpoint.load(baseline, parent, branch=mode != "resume")
@@ -1212,8 +1214,10 @@ def test_native_branch_cache_keeps_exact_training_state(tmp_path, monkeypatch, m
     checkpoint.load(restored, parent, branch=mode != "resume")
     if mode == "resume":
         assert not lookups and all(path.parent == parent for path in attempts)
+    elif mode == "fixed_reference":
+        assert lookups == [(parent, cache, False)] and all(path.parent == parent for path in attempts)
     else:
-        assert lookups == [(parent, cache)]
+        assert lookups == [(parent, cache, True)]
         assert set(native.values()) <= set(attempts)
         assert ((parent / "optimizer.pt") in attempts) is (mode in ("rotated_cache", "rotated_during_load"))
     assert restored.step == baseline.step
