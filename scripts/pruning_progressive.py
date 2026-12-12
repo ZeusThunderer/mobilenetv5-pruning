@@ -232,6 +232,33 @@ def measured_rejection(opening):
                 and (not opening["candidate"]["passed"] or opening["control"].get("checkpoint")))
 
 
+def compact_bracket_digest(plan, opening, decision):
+    """Record a measured upper miss and a same-schedule passing half-dose reserve."""
+    stage = Stage(**plan["stage"])
+    if (stage.cuts not in COMPACT_WIDTHS or stage.lr != stage.floor_lr or not plan.get("candidate_first")
+            or plan["source"] != plan["parent"] or "incumbent_target" in plan or "incumbent_cuts" in plan
+            or opening["passed"] or opening["control"] != SKIPPED_CONTROL or not decision["passed"]):
+        return None
+    reserve = reserve_stage(stage, plan, False)
+    original_digest = recipe_digest(plan)
+    candidate = opening["candidate"]
+    window = candidate.get("window", [])
+    paired = decision["paired"]
+    if (candidate["passed"] or not candidate.get("checkpoint") or opening["stage"] != asdict(stage)
+            or opening["plan_sha256"] != original_digest or min(opening["net"], opening["mask_net"]) < stage.minimum_net
+            or decision["stage"] != asdict(reserve) or decision["plan_sha256"] != original_digest
+            or [row["step"] for row in window] != stage.window or [row["step"] for row in paired] != reserve.window
+            or not all(row["passed"] and row["ce_gap"] <= .0025 for row in paired)):
+        return None
+    floor = plan["min_top1"]
+    if (not all(row.get("evaluator") == DETERMINISTIC_HOLDOUT and 0 < row["t"] < plan["deadline"]
+                and 0 < row["loss"] <= plan["max_loss"] and floor - .0015 <= row["top1"] <= 1 for row in window)
+            or sum(row["top1"] < floor for row in window) != 1
+            or max(row["loss"] for row in window) - min(row["loss"] for row in window) > .003):
+        return None
+    return recipe_digest((original_digest, opening, decision))
+
+
 def dose_ceiling(plan, state, attempt, opening=None, *, legacy=False):
     previous = state.get("deadline_policy", {}).get("progressive", {})
     ceiling = previous.get("dose_ceiling") if legacy else effective_dose_ceiling(previous)
@@ -400,6 +427,30 @@ def accepted_dose_followup(root, state, deadline):
     proof = state.get("deadline_policy", {}).get("progressive", {})
     namespace = proof.get("work")
     reason = state.get("reason")
+    if (namespace in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4]) and reason == "progressive_paired_holdout"
+            and proof.get("attempt") == 1 and proof.get("compact_bracket_sha256")):
+        cycle = root / f"cycle_{state['cycle']:03d}"
+        work = cycle / namespace
+        receipts = [work / name for name in ("progressive_plan.json", "progressive_attempt_0.json", "progressive_attempt_1.json")]
+        if not (cycle / "accepted.json").is_file() or not all(path.is_file() for path in receipts):
+            return None
+        original, opening, decision = map(read, receipts)
+        accepted = Stage(**proof["stage"])
+        if (original["work"] != namespace or original["cycle"] != state["cycle"] or original["deadline"] != deadline
+                or original["registration_sha256"] != proof["registration_sha256"] or original["parent"] != state["previous_checkpoint"]
+                or asdict(accepted) != decision["stage"] or accepted.end != state["step"] or decision["net"] != state["net_removed"]
+                or decision["candidate"]["checkpoint"] != state["checkpoint"] or recipe_digest(decision) != proof["decision_sha256"]
+                or compact_bracket_digest(original, opening, decision) != proof["compact_bracket_sha256"]
+                or read(cycle / "accepted.json") != state
+                or not committed_before(cycle, state, deadline, cutoff=deadline, filename=COMMIT, check_rename_time=True)):
+            return None
+        target = (accepted.target + opening["stage"]["target"]) // 2
+        if (ceiling := effective_dose_ceiling(proof)) is not None:
+            target = min(target, ceiling - 1)
+        if target < accepted.target + max(1, accepted.target // 8):
+            return None
+        incumbent = replace(accepted, start=state["step"])
+        return replace(incumbent, target=target), incumbent
     if reason == "progressive_lower_rate_recovery_pair":
         from pruning_progressive_reanchor import accepted_lower_rate_comparison
 
@@ -1338,6 +1389,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
             proof["dose_ceiling"] = ceiling
         if (ceiling := cut_ceiling(plan, state, attempt, opening)) is not None:
             proof["cut_ceiling"] = ceiling
+        if attempt == 1 and not recovered and (bracket := compact_bracket_digest(plan, opening, result)) is not None:
+            proof["compact_bracket_sha256"] = bracket
     if rescue is not None:
         proof["rescue_sha256"] = recipe_digest(rescue_plan)
     if "live_stage2_cut_fraction" in actual_plan:
@@ -1416,7 +1469,8 @@ def verify_reanchored_pending(work, stage_work, state, pending, original, proof,
             or proof.get("rewarm_sha256") != plan.get("rewarm_sha256")
             or proof.get("compact_sha256") != plan.get("compact_sha256")
             or proof.get("compact_tail_sha256") != plan.get("compact_tail_sha256")
-            or any(key in proof for key in ("rescue_sha256", "paired_ce_sha256", "retained_wide_dose", "wide_dose_growth"))
+            or any(key in proof for key in ("rescue_sha256", "paired_ce_sha256", "retained_wide_dose", "wide_dose_growth",
+                                           "compact_bracket_sha256"))
             or proof["reanchor_sha256"] != result["reanchor_sha256"] or proof["decision_sha256"] != recipe_digest(result)
             or proof["registration_sha256"] != original["registration_sha256"] or asdict(stage) != proof["stage"]
             or proof.get("dose_ceiling") not in allowed_ceilings or proof.get("cut_ceiling") != previous.get("cut_ceiling")
@@ -1556,6 +1610,10 @@ def verify_pending(work, state, pending, cutoff):
             raise ValueError("Pending progressive checkpoint disagrees with the rejected dose ceiling")
         if proof.get("cut_ceiling") != cut_ceiling(plan, state, proof["attempt"], initial):
             raise ValueError("Pending progressive checkpoint disagrees with the rejected cut ceiling")
+        if "compact_bracket_sha256" in proof:
+            bracket = None if initial is None or rescued or ce_extended else compact_bracket_digest(plan, initial, result)
+            if bracket is None or bracket != proof["compact_bracket_sha256"]:
+                raise ValueError("Pending progressive checkpoint disagrees with the compact dose bracket")
     return committed_before(work, pending, plan["deadline"], cutoff=cutoff, filename=COMMIT, check_rename_time=True)
 
 

@@ -1282,6 +1282,18 @@ floor. Wider probes use the 83.70% headroom threshold. A resumed probe
 uses the threshold in its frozen plan. Publication requires the standard
 absolute, matched and physical-dose gates for the fresh cut.
 
+A future direct compact pair can register one midpoint trial after an
+ordinary half-dose reserve passes. The previous full dose must have a
+physical-dose receipt and exactly one absolute top-1 miss at most 0.15
+percentage points below the floor, with CE varying by at most 0.003.
+The paired reserve must pass with CE gaps at most 0.0025. The accepted
+receipt binds both decisions. A 25,344 rejection and a 12,672 acceptance
+would register 19,008 and retain 12,672 as the in-cycle reserve. Midpoint
+eligibility is limited to direct paired reserve acceptances. C406's
+reserve reached 83.55% and then 83.47%. Its verified endpoint retained
+35,480 physical removals and opened the registered 750-update fixed-mask
+recovery at constant 1.9e-6 from step 1,102,500.
+
 The rejected C395 42,240-dose checkpoints at 1,062,000 and 1,062,250
 moved to Q: after SHA-256 verification. The copy preserves their
 shared collector and latest-checkpoint pointer. It released 8.83 GiB
