@@ -211,6 +211,12 @@ already verified in C413 and used the faster earlier dose for the next
 comparison. The live controller started calibration from that parent.
 It observed the calibration restore at step 1,121,000 and warmed the
 parent mask and optimizer in 26.9 seconds during gradient collection.
+The moving trainer then used both resident mapped files. Its parent
+restore took 5.77 seconds, compared with 31.32 seconds on the preceding
+C413 parent. This comparison uses two different accepted checkpoints.
+Both C414 calibration binaries matched their recorded SHA-256 values.
+The first cut removed all 23,760 requested positive-score weights. It
+spent 0.005556098 of the available 0.005556554 signed budget.
 
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
