@@ -28,7 +28,7 @@ def checkpoint(run, step, record, *, tracker=None):
     return path
 
 
-def registered_reserve(root, progressive, index, *, top1=.8348, attempt=1):
+def registered_reserve(root, progressive, index, *, top1=.8348, attempt=1, spaced_control=False):
     namespace = "progressive_v3" if attempt == 0 else "progressive_v2"
     work = root / "cycle_396" / namespace
     work.mkdir(parents=True)
@@ -41,6 +41,12 @@ def registered_reserve(root, progressive, index, *, top1=.8348, attempt=1):
                 "max_loss": .69, "min_top1": .835, "total": 295889472, "stage": asdict(primary),
                 "deadline": time.time() + 10000, "registration_sha256": "test", "candidate_first": True,
                 "checkpoint_every": 1250, "stop_infeasible": True, "decision_holdout_only": True}
+    if spaced_control:
+        row = {"step": primary.start, "kind": "holdout", "top1": .836, "loss": .63,
+               "t": time.time(), "evaluator": "deterministic_eager"}
+        (source.parents[1] / "metrics.jsonl").write_text(json.dumps(row) + "\n")
+        original.update(checkpoint_every=2000, early_control_holdout_every=500,
+                        control_source_holdout_sha256=progressive.recipe_digest(row))
     name = progressive.arm_name(root, original, f"candidate_{attempt}", moving=True)
     run = root / name
     rows = {s: {"step": s, "kind": "holdout", "top1": top1 if s == step else .836,
@@ -50,7 +56,7 @@ def registered_reserve(root, progressive, index, *, top1=.8348, attempt=1):
     )}
     moving = checkpoint(run, step, progressive.record, tracker=tracker)
     inputs = progressive.arm_inputs(original, stage, run.name, moving=True)
-    inputs.update({"train.ckpt_every": 1250, "train.deterministic_recovery_holdout": True})
+    inputs.update({"train.ckpt_every": original["checkpoint_every"], "train.deterministic_recovery_holdout": True})
     config = {}
     for key, value in inputs.items():
         group, field = key.split(".")
@@ -312,12 +318,15 @@ def test_short_near_miss_replays_only_the_deterministic_candidate_decision(modul
 
 
 @pytest.mark.parametrize("index", [0, 1, 2])
-def test_reference_cli_keeps_the_original_decay_at_every_rescue_boundary(modules, tmp_path, monkeypatch, index):
+@pytest.mark.parametrize("spaced", [False, True])
+def test_reference_cli_keeps_the_original_decay_at_every_rescue_boundary(modules, tmp_path, monkeypatch, index, spaced):
     progressive, rescue, _ = modules
     campaign = importlib.import_module("pruning_campaign")
     trainer = importlib.import_module("train")
     project = Path(__file__).resolve().parents[1]
-    work, state, original, stage, result = registered_reserve(tmp_path, progressive, index)
+    attempt = 0 if spaced else 1
+    work, state, original, stage, result = registered_reserve(tmp_path, progressive, index, attempt=attempt,
+                                                             spaced_control=spaced)
     monkeypatch.chdir(tmp_path)
     (tmp_path / "runs").mkdir()
     monkeypatch.setattr(campaign, "RUNS", tmp_path / "runs")
@@ -325,8 +334,8 @@ def test_reference_cli_keeps_the_original_decay_at_every_rescue_boundary(modules
     monkeypatch.setattr(rescue, "verify_dose", lambda *args, **kwargs: (stage.nominal_net, stage.nominal_net))
     monkeypatch.setattr(rescue, "check_resources", lambda *args, **kwargs: None)
     monkeypatch.setattr(rescue, "timed_phase", lambda *args: lambda: 60)
-    rescue_work = work / rescue.DIRECTORY
-    plan = rescue.freeze(tmp_path, rescue_work, state, original, stage, result)
+    rescue_work = work / (rescue.PRIMARY_DIRECTORY if spaced else rescue.DIRECTORY)
+    plan = rescue.freeze(tmp_path, rescue_work, state, original, stage, result, attempt=attempt)
 
     def check_model(cfg, *args, **kwargs):
         assert (cfg.optim.schedule, cfg.optim.recovery_start_step) == ("linear_tail_recovery", stage.fixed)
@@ -335,6 +344,7 @@ def test_reference_cli_keeps_the_original_decay_at_every_rescue_boundary(modules
         assert getattr(cfg.train, "staged_endpoint", None) == (plan["start"] if index < 2 else None)
         assert not cfg.prune.enabled and not cfg.defrost.enabled and not cfg.collector.enabled
         assert cfg.train.deterministic_recovery_holdout_start == stage.window[0]
+        assert getattr(cfg.train, "early_holdout_every", None) == (500 if spaced and index == 2 else None)
         raise InterruptedError("verified exact no-cut schedule")
 
     def launch(script, flag, config, *args, **kwargs):

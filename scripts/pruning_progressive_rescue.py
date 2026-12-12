@@ -31,6 +31,7 @@ from pruning_progressive import (
     training_options,
     verify_arm,
     verify_dose,
+    verify_early_control_holdouts,
 )
 from pruning_progressive_tail import (
     NEAR_MISS_TAIL_VARIANT,
@@ -180,9 +181,12 @@ def verify_prefix(root, state, original, stage, plan):
     run, step = path.parents[1], plan["start"]
     inputs = arm_inputs(original, stage, run.name, moving=False)
     inputs.update({"collector.enabled": False, "train.staged_endpoint": step if step < stage.end else None})
+    if step < stage.end:
+        inputs["train.early_holdout_every"] = None
     validate_training_inputs(run, inputs)
     steps = [s for s in stage.window if s <= step]
     metrics = holdout(run)
+    verify_early_control_holdouts(metrics, stage, inputs["train.early_holdout_every"])
     if (complete_checkpoint(run, step).resolve() != path or verify_control_anchor(root, state, path) != step
             or not (path / "recovery_average.pt").is_file()
             or not observed_full_recovery(run, stage.average_from, steps, deterministic_holdout=True)
@@ -201,6 +205,7 @@ def reference(root, work, state, original, stage, plan, compute):
         options = training_options(stage, original, cut=None)
         if step < stage.end:
             options.pop("checkpoint_every")
+            options.pop("early_holdout_every", None)
             options.update(staged_endpoint=step, stop_at_stage=True)
         else:
             options["checkpoint_every"] = checkpoint_interval(original, stage, run.name, moving=False)

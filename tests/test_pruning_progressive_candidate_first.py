@@ -269,18 +269,81 @@ def test_control_reuses_only_the_frozen_accepted_source_holdout(progressive, tmp
     row = {"top1": .8356, "loss": .6264, "step": stage.start, "t": time.time(), "evaluator": "deterministic_eager"}
     plan = {"cycle": 401, "source": str(source), "parent": str(source), "min_top1": .835, "max_loss": .69,
             "deadline": time.time() + 6000, "decision_holdout_only": True,
-            "control_source_holdout_sha256": progressive.recipe_digest(row)}
+            "control_source_holdout_sha256": progressive.recipe_digest(row), "early_control_holdout_every": 500}
     monkeypatch.setattr(progressive, "complete_checkpoint", lambda *a: source)
     monkeypatch.setattr(progressive, "holdout", lambda *a, **k: {stage.start: row})
     control = progressive.training_options(stage, plan, cut=None)
     assert control["eval_at_start"] is False and control["deterministic_recovery_holdout_start"] == stage.window[0]
+    assert control["early_holdout_every"] == 500
     assert progressive.arm_inputs(plan, stage, "control", moving=False)["train.eval_at_start"] is False
+    assert progressive.arm_inputs(plan, stage, "control", moving=False)["train.early_holdout_every"] == 500
     assert "eval_at_start" not in progressive.training_options(stage, plan, cut={})
+    assert "early_holdout_every" not in progressive.training_options(stage, plan, cut={})
     assert "train.eval_at_start" not in progressive.arm_inputs(plan, stage, "candidate", moving=True)
     assert "eval_at_start" not in progressive.training_options(stage, {"decision_holdout_only": True}, cut=None)
     row["top1"] = .837
     with pytest.raises(ValueError, match="accepted initial holdout"):
         progressive.arm_inputs(plan, stage, "control", moving=False)
+
+
+def test_qualified_early_control_schedule_freezes_and_preserves_legacy_replay(progressive, tmp_path, monkeypatch,
+                                                                      warm_reserve_history):
+    state, settings, compute = warm_reserve_history
+    row = {"step": state["step"], "top1": .836, "loss": .626, "t": time.time(), "evaluator": "deterministic_eager"}
+    state["holdout"] = row
+    work = tmp_path / "cycle_400/progressive_v3"
+    work.mkdir(parents=True)
+    monkeypatch.setattr(progressive, "control_source_holdout", lambda *a: row)
+    plan, stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
+    assert plan["early_control_holdout_every"] == 500
+    assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
+    path = work / "progressive_plan.json"
+    progressive.record(path, {**plan, "early_control_holdout_every": 1000})
+    with pytest.raises(ValueError, match="changed on resume"):
+        progressive.registered_plan(tmp_path, work, state, settings, compute)
+    legacy = {key: value for key, value in plan.items() if key != "early_control_holdout_every"}
+    progressive.record(path, legacy)
+    assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (legacy, stage)
+    assert "early_holdout_every" not in progressive.training_options(stage, legacy, cut=None)
+
+
+@pytest.mark.parametrize("fault", [None, "missing early", "extra early", "wrong evaluator", "missing strict"])
+def test_early_control_cadence_replays_its_safety_and_decision_holdouts(progressive, tmp_path, monkeypatch, fault):
+    stage = progressive.Stage(start=1_097_250, cuts=15, target=12672)
+    plan = {"source": str(tmp_path / "parent"), "parent": str(tmp_path / "parent"), "work": "progressive_v3",
+            "early_control_holdout_every": 500, "decision_holdout_only": True, "min_top1": .835, "max_loss": .69}
+    run = tmp_path / "control"
+    tip = run / "ckpt" / f"step_{stage.end:08d}"
+    tip.mkdir(parents=True)
+    inputs = progressive.arm_inputs(plan, stage, run.name, moving=False)
+    config = {}
+    for key, value in inputs.items():
+        section, field = key.split(".", 1)
+        config.setdefault(section, {})[field] = value
+    progressive.record(run / "config.json", config)
+    early = {step: {"step": step, "top1": .836, "loss": .626}
+             for step in range(stage.start+500, stage.window[0], 500)}
+    window = {step: {"step": step, "top1": .836, "loss": .625, "evaluator": "deterministic_eager"}
+              for step in stage.window}
+    metrics = {**early, **window}
+    if fault == "missing early":
+        metrics.pop(stage.start+500)
+    elif fault == "extra early":
+        metrics[stage.start+250] = {"step": stage.start+250, "top1": .836, "loss": .626}
+    elif fault == "wrong evaluator":
+        metrics[stage.start+500]["evaluator"] = "deterministic_eager"
+    elif fault == "missing strict":
+        metrics.pop(stage.window[0])
+    receipt = {"run": run.name, "checkpoint": str(tip), "window": list(window.values()), "passed": True}
+    monkeypatch.setattr(progressive, "complete_checkpoint", lambda *a: tip)
+    monkeypatch.setattr(progressive, "holdout", lambda *a: metrics)
+    monkeypatch.setattr(importlib.import_module("pruning_bounded"), "observed_full_recovery", lambda *a, **k: True)
+    if fault is None:
+        assert progressive.verify_arm(tmp_path, plan, stage, receipt, moving=False) == (metrics, config)
+    else:
+        reason = "deterministic holdout window" if fault == "missing strict" else "registered early holdouts"
+        with pytest.raises(ValueError, match=reason):
+            progressive.verify_arm(tmp_path, plan, stage, receipt, moving=False)
 
 
 @pytest.mark.parametrize(("widened", "paired_miss"), [(False, False), (True, False), (True, True)])

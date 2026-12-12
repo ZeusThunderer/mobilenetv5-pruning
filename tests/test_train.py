@@ -4,6 +4,7 @@ import json
 import math
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1381,6 +1382,207 @@ def test_deterministic_recovery_holdout_starts_after_average_anchor(packed, tmp_
     assert [(row["step"], row["kind"], row["evaluator"]) for row in rows if "evaluator" in row] == [
         (step, "holdout", "deterministic_eager") for step in steps if step >= first_eager
     ]
+
+
+def _early_holdout_control(start):
+    cfg = load(ROOT / "configs/base.yaml", [
+        *OVERRIDES, "prune.enabled=false", "defrost.enabled=false", "collector.enabled=false",
+        "train.steps=3250", "train.ckpt_every=2000", "train.eval_every=250", "train.eval_relative=true",
+        "train.max_holdout_loss=.72", "train.min_holdout_top1=.82", "train.early_holdout_every=500",
+        "train.recovery_weight_average_every=250", "train.deterministic_recovery_holdout=true",
+        f"train.fixed_recovery_average_start={start+2250}", f"train.deterministic_recovery_holdout_start={start+2750}",
+    ])
+    return build_state(cfg, model=TinyNet(), num_classes=2)
+
+
+def test_spaced_control_holdouts_keep_checkpoint_and_strict_cadences_after_resume(tmp_path, monkeypatch):
+    from sparsify.train import hooks
+
+    start = 1_097_250
+    good = {"top1": .84, "top5": .96, "loss": .63}
+    monkeypatch.setattr(hooks, "evaluate", lambda *_: good)
+    monkeypatch.setattr(hooks, "evaluate_deterministic_holdout", lambda *_: good)
+    state = _early_holdout_control(start)
+
+    def run_checks(state, through):
+        with closing(Logger(tmp_path, tensorboard=False)) as logger:
+            built = standard_hooks(state, logger, tmp_path, {"holdout": list}, start=start)
+            evaluation = next(h for h in built if h.name == "eval")
+            assert evaluation.every == 250 and evaluation.due(start + 2250)
+            for step in range(state.step + 250, start + through + 1, 250):
+                state.step = step
+                for hook in built:
+                    if hook.due(step):
+                        hook.fn(state)
+
+    state.step = start
+    run_checks(state, 2000)
+    resumed = _early_holdout_control(start)
+    checkpoint.load(resumed, checkpoint.exists(tmp_path, start + 2000))
+    run_checks(resumed, 3250)
+    rows = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
+    assert [(row["step"] - start, row.get("evaluator")) for row in rows if row["kind"] == "holdout"] == [
+        (500, None), (1000, None), (1500, None), (2000, None), (2500, None),
+        (2750, "deterministic_eager"), (3000, "deterministic_eager"), (3250, "deterministic_eager"),
+    ]
+
+
+@pytest.mark.parametrize("offset, metric, value", [(500, "loss", .73), (2000, "top1", .81), (2750, "loss", math.nan)])
+def test_spaced_control_holdout_safety_saves_and_stops(tmp_path, monkeypatch, offset, metric, value):
+    from sparsify.train import hooks
+
+    start = 1250
+    state = _early_holdout_control(start)
+    bad = {"top1": .84, "top5": .96, "loss": .63, metric: value}
+    monkeypatch.setattr(hooks, "evaluate", lambda *_: bad)
+    monkeypatch.setattr(hooks, "evaluate_deterministic_holdout", lambda *_: bad)
+    with closing(Logger(tmp_path, tensorboard=False)) as logger:
+        evaluation = next(h for h in standard_hooks(state, logger, tmp_path, {"holdout": list}, start=start)
+                          if h.name == "eval")
+        state.step = start + 250
+        evaluation.fn(state)
+        assert not state.stop and checkpoint.exists(tmp_path, state.step) is None
+        state.step = start + offset
+        evaluation.fn(state)
+    assert state.stop and checkpoint.exists(tmp_path, start + offset) is not None
+    rows = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
+    assert [row["step"] for row in rows if row["kind"] == "safety_stop"] == [start + offset]
+
+
+def test_explicit_untracked_evaluation_is_allowed_at_a_skipped_control_step(tmp_path, monkeypatch):
+    from sparsify.train import hooks
+
+    state = _early_holdout_control(0)
+    monkeypatch.setattr(hooks, "evaluate", lambda *_: {"top1": .84, "top5": .96, "loss": .63})
+    with closing(Logger(tmp_path, tensorboard=False)) as logger:
+        evaluation = next(h for h in standard_hooks(state, logger, tmp_path, {"holdout": list}) if h.name == "eval")
+        state.step = 250
+        evaluation.fn(state, track=False)
+    rows = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
+    assert [row["kind"] for row in rows] == ["holdout", "sparsity"]
+
+
+@pytest.mark.parametrize("key,value", [
+    ("early_holdout_every", 500.0), ("early_holdout_every", 250), ("eval_at_start", True), ("eval_relative", False),
+    ("ckpt_every", 750), ("patience", 1), ("save_best", True), ("max_holdout_loss", .73),
+    ("staged_endpoint", 2750), ("deterministic_recovery_holdout_start", 2500),
+])
+def test_spaced_control_holdouts_reject_unqualified_settings(tmp_path, key, value):
+    state = _early_holdout_control(0)
+    setattr(state.cfg.train, key, value)
+    with closing(Logger(tmp_path, tensorboard=False)) as logger, pytest.raises(ValueError, match="Spaced early holdouts"):
+        standard_hooks(state, logger, tmp_path, {"holdout": list})
+
+
+@pytest.mark.parametrize("prior,requested", [(None, 500), (500, None), (500, 500.0)])
+def test_direct_resume_rejects_changed_early_holdout_cadence(tmp_path, monkeypatch, prior, requested):
+    configuration = to_dict(_early_holdout_control(0).cfg)
+    configuration["run"] = "control"
+    configuration["train"]["early_holdout_every"] = prior
+    run = tmp_path / "runs" / "control"
+    run.mkdir(parents=True)
+    config = run / "config.json"
+    config.write_text(json.dumps(configuration))
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["train", "--config", str(config), "--resume", "latest", "--set",
+                                      f"train.early_holdout_every={json.dumps(requested)}"])
+    with pytest.raises(ValueError, match="Early holdout cadence changed on resume"):
+        importlib.import_module("train").main()
+
+
+def test_spaced_control_cli_matches_full_cadence_at_all_strict_holdouts(tmp_path, monkeypatch):
+    import numpy as np
+
+    from sparsify.data.memmap import paths
+    from sparsify.train import hooks
+
+    start = 13
+    images = torch.zeros(2, 3, 8, 8, dtype=torch.uint8)
+    labels = torch.arange(2)
+    images[labels, labels] = 255
+    image_path, label_path = paths(tmp_path, "holdout", 8, .875)
+    images.permute(0, 2, 3, 1).contiguous().numpy().tofile(image_path)
+    np.save(label_path, labels.numpy())
+
+    class TinyClassifier(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.dropout = nn.Dropout(.2)
+            self.classifier = nn.Linear(3, 2)
+            with torch.no_grad():
+                self.classifier.weight.copy_(torch.tensor([[2., -2., 0.], [-2., 2., 0.]]))
+                self.classifier.bias.zero_()
+
+        def forward(self, inputs):
+            return self.classifier(self.dropout(inputs.mean((-1, -2))))
+
+    def make_state(cfg):
+        state = build_state(cfg, model=TinyClassifier(), num_classes=2)
+        state.gpu_train = lambda x, y: (x.float().div(255), y)
+        return state
+
+    def loader(_root, _augmentation, batch_size, seed, _workers, **_options):
+        dataset = SeededDataset(TensorDataset(images.repeat(64, 1, 1, 1), labels.repeat(64)), seed)
+        sampler = EpochSampler(len(dataset), seed)
+        return DataLoader(dataset, batch_size=batch_size, sampler=sampler), sampler
+
+    cfg = _early_holdout_control(start).cfg
+    cfg.data.root, cfg.data.eval_splits, cfg.data.eval_batch_size = str(tmp_path), ["holdout"], 2
+    cfg.aug.img_size, cfg.aug.eval_crop_pct = 8, .875
+    parent = make_state(cfg)
+    parent.step = start
+    source = checkpoint.save(parent, tmp_path / "parent")
+    config = tmp_path / "control.json"
+    config.write_text(json.dumps(to_dict(cfg)))
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    monkeypatch.chdir(tmp_path)
+    entry = importlib.import_module("train")
+    monkeypatch.setattr(entry, "build_state", make_state)
+    monkeypatch.setattr(entry, "train_loader", loader)
+    monkeypatch.setattr(entry, "Logger", lambda folder: Logger(folder, tensorboard=False))
+    strict_logits = []
+    evaluate = hooks.evaluate_deterministic_holdout
+
+    def record_logits(model, batches, **options):
+        with model.register_forward_hook(lambda _model, _inputs, output: strict_logits.append(output.clone())):
+            return evaluate(model, batches, **options)
+
+    monkeypatch.setattr(hooks, "evaluate_deterministic_holdout", record_logits)
+
+    def run(name, every):
+        strict_logits.clear()
+        monkeypatch.setattr(sys, "argv", ["train.py", "--config", str(config), "--init", str(source), "--set",
+                                          f"run={name}", f"train.early_holdout_every={json.dumps(every)}"])
+        entry.main()
+        run_dir = tmp_path / "runs" / name
+        end = checkpoint.resolve(run_dir, "latest")
+        assert end.name == f"step_{start+3250:08d}"
+        state = make_state(cfg)
+        checkpoint.load(state, end)
+        rows = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text().splitlines()]
+        metrics = [(row["step"], row["top1"], row["top5"], row["loss"]) for row in rows
+                   if row.get("evaluator") == "deterministic_eager"]
+        assert [row["step"] - start for row in rows if row["kind"] == "recovery_weight_average"] == [
+            2500, 2750, 3000, 3250,
+        ]
+        return state, metrics, torch.stack(strict_logits)
+
+    full, full_metrics, full_logits = run("normal", None)
+    spaced, spaced_metrics, spaced_logits = run("spaced", 500)
+    assert [row[0] - start for row in full_metrics] == [2750, 3000, 3250]
+    assert full_metrics == spaced_metrics and torch.equal(full_logits, spaced_logits)
+    for wanted, actual in zip(full.model.parameters(), spaced.model.parameters(), strict=True):
+        assert torch.equal(actual, wanted)
+        for key in ("step", "exp_avg", "exp_avg_sq"):
+            assert torch.equal(spaced.optimizer.state[actual][key], full.optimizer.state[wanted][key])
+    assert spaced.scheduler.state_dict() == full.scheduler.state_dict()
+    for key, wanted in full.recovery_average.state_dict().items():
+        actual = spaced.recovery_average.state_dict()[key]
+        if key == "anchors" and wanted is not None:
+            assert all(torch.equal(x, y) for x, y in zip(actual, wanted, strict=True))
+        else:
+            assert actual == wanted
 
 
 def test_deterministic_holdout_restores_training_settings_on_error(monkeypatch):

@@ -844,6 +844,21 @@ the first evaluation's warm-up still required. Evaluation and weight
 averaging share the registered 250-update cadence. Any change would
 need its own registered early-control schedule and unchanged strict
 decision checkpoints. The current controls retain their cadence.
+The five completed routine C400–C404 controls supplied 50 early
+holdouts with worst top-1 83.40% and worst CE 0.631045. None reached
+the 82% or 0.72 early safety limits. The new frozen policy applies to
+direct 15-cut controls that can reuse their exact accepted deterministic
+starting holdout. It evaluates compiled holdout at +500, +1,000,
++1,500, +2,000 and +2,500. The first compiled warm-up moves to +500.
+This keeps a holdout at the periodic save and bounds early check spacing
+at 500 updates. Averaging remains on the 250-step grid and all three
+strict decision checks stay at +2,750, +3,000 and +3,250. Earlier frozen
+plans and truncated near-miss prefixes keep their 250-step cadence.
+The measured C400–C404 timings project a saving of about 64 seconds per
+control once first-evaluation warm-up is included. This is a replay
+estimate pending the first live run of the new schedule. A normal CPU
+trainer comparison matched the strict logits and metrics, final model
+and optimizer tensors, scheduler state and averaging events exactly.
 
 C400's two fixed-control checkpoint writes took 47.8 and 43.9 seconds.
 Each checkpoint includes about 564.5 MiB of masks and defrost protection

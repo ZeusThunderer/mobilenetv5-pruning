@@ -565,6 +565,9 @@ def registered_plan(root, work, state, settings, compute):
                 source_holdout = control_source_holdout(base, stage)
                 if source_holdout is not None and source_holdout == state.get("holdout"):
                     base["control_source_holdout_sha256"] = recipe_digest(source_holdout)
+            if (version in (3, 4) and source == parent and stage.cuts == 15 and "control_source_holdout_sha256" in base
+                    and (existing is None or "early_control_holdout_every" in existing)):
+                base["early_control_holdout_every"] = 2 * RECOVERY_INTERVAL
             if existing is None:
                 base["checkpoint_every"] = CHECKPOINT_EVERY
             elif (type(interval := existing.get("checkpoint_every")) is int
@@ -577,6 +580,8 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("stop_infeasible", False) is not base.get("stop_infeasible", False)
                 or plan.get("checkpoint_every") != base.get("checkpoint_every")
                 or plan.get("decision_holdout_only", False) is not base.get("decision_holdout_only", False)
+                or plan.get("early_control_holdout_every") != base.get("early_control_holdout_every")
+                or ("early_control_holdout_every" in plan and type(plan["early_control_holdout_every"]) is not int)
                 or plan.get("incumbent_target") != base.get("incumbent_target")
                 or plan.get("incumbent_lr") != base.get("incumbent_lr")
                 or plan.get("previous_comparison_sha256") != base.get("previous_comparison_sha256")
@@ -638,6 +643,8 @@ def training_options(stage, plan, *, cut):
         options.update(fixed_recovery_average_start=stage.average_from, skip_fixed_mask_collection=True)
         if reused_control_holdout(plan, stage):
             options["eval_at_start"] = False
+        if "early_control_holdout_every" in plan:
+            options["early_holdout_every"] = plan["early_control_holdout_every"]
     return options
 
 
@@ -871,6 +878,7 @@ def verify_arm(root, plan, stage, receipt, *, moving):
         inputs["train.ckpt_every"] = checkpoint_interval(plan, stage, run.name, moving=moving)
     validate_training_inputs(run, inputs)
     metrics = holdout(run)
+    verify_early_control_holdouts(metrics, stage, inputs["train.early_holdout_every"])
     if early is not None:
         decision = read(tip / "meta.json").get("tracker", {}).get(RECOVERY_DECISION)
         expected = progressive_gate(stage, plan).decision(metrics, stage.start, early, RECOVERY_INTERVAL)
@@ -886,6 +894,17 @@ def verify_arm(root, plan, stage, receipt, *, moving):
     return metrics, read(run / "config.json")
 
 
+def verify_early_control_holdouts(metrics, stage, interval):
+    if interval is None:
+        return
+    if type(interval) is not int or interval != 2 * RECOVERY_INTERVAL:
+        raise ValueError("Invalid registered early control holdout interval")
+    observed = [step for step in sorted(metrics) if stage.start < step < stage.window[0]]
+    expected = list(range(stage.start + interval, stage.window[0], interval))
+    if observed != expected or any(metrics[step].get("evaluator") is not None for step in observed):
+        raise ValueError("The progressive control differs from its registered early holdouts")
+
+
 def arm_inputs(plan, stage, name, *, moving):
     decision_only = plan.get("decision_holdout_only") and not archival_control(plan, stage, name, moving=moving)
     inputs = {
@@ -898,6 +917,7 @@ def arm_inputs(plan, stage, name, *, moving):
         "train.moving_recovery_average_start": stage.average_from if moving else None,
         "train.fixed_recovery_average_start": None if moving else stage.average_from,
         "train.deterministic_recovery_holdout_start": stage.window[0] if decision_only else None,
+        "train.early_holdout_every": None if moving else plan.get("early_control_holdout_every"),
     }
     if not moving and reused_control_holdout(plan, stage):
         inputs["train.eval_at_start"] = False

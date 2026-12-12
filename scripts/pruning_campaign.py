@@ -540,6 +540,7 @@ def ensure_training(
     moving_recovery_average_offset: int | None = None,
     deterministic_recovery_holdout: bool = False,
     deterministic_recovery_holdout_start: int | None = None,
+    early_holdout_every: int | None = None,
     averaged_recovery_lr: float | None = None,
     averaged_recovery_margin_weight: float | None = None,
     averaged_recovery_rank_temperature: float | None = None,
@@ -1079,6 +1080,12 @@ def ensure_training(
                 or (deterministic_recovery_holdout_start - (end - steps)) % recovery_weight_average_every):
             raise ValueError("Deterministic recovery must start on a scheduled holdout after weight averaging begins")
         options["train.deterministic_recovery_holdout_start"] = deterministic_recovery_holdout_start
+    if early_holdout_every is not None:
+        if (type(early_holdout_every) is not int or early_holdout_every != 2 * RECOVERY_INTERVAL
+                or not eval_relative or eval_at_start is not False or fixed_recovery_average_start is None
+                or deterministic_recovery_holdout_start is None or recovery_prefix is not None or gate is not None):
+            raise ValueError("Early holdout cadence requires a direct fixed-mask comparison with deterministic decision holdouts")
+        options["train.early_holdout_every"] = early_holdout_every
     if attenuation:
         if selection is None or steps != 2000:
             raise ValueError(
@@ -1114,6 +1121,7 @@ def ensure_training(
                 "train.fixed_recovery_average_start": None,
                 "train.moving_recovery_average_start": None,
                 "train.deterministic_recovery_holdout": False,
+                "train.early_holdout_every": None,
                 "train.deterministic_recovery_holdout_start": None,
                 "train.averaged_recovery_margin_weight": None,
                 "train.averaged_recovery_rank_temperature": None,

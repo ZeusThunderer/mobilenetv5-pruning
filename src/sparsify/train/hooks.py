@@ -391,7 +391,8 @@ def _bounded_net_guard(logger, cuts, prune, defrost, target, minimum, *, exact_r
 def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bool = False, patience: int = 0,
               min_delta: float = 0.0, metric: str = "top1", max_holdout_loss=None, min_holdout_top1=None,
               guard_at_start: bool = True, recovery: RecoveryGate | None = None, start: int = 0, every: int = 0,
-              prepare_compiled_eval: bool = False, deterministic_holdout_start: int | None = None):
+              prepare_compiled_eval: bool = False, deterministic_holdout_start: int | None = None,
+              early_holdout_every: int | None = None):
     """Evaluate every split in `evals` (name → batches factory; the first one is the primary, normally holdout).
 
     Logs top-1/top-5/loss per split, `gap` = train10pc − holdout top-1, density. With `track=True` (periodic
@@ -414,6 +415,9 @@ def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bo
 
     def fn(state, track: bool = True):
         nonlocal prepare_compiled_eval
+        if (track and early_holdout_every is not None and deterministic_holdout_start is not None
+                and state.step < deterministic_holdout_start and (state.step - start) % early_holdout_every):
+            return
         if prepare_compiled_eval:
             autotune_headroom(3.0, str(state.device))
             prepare_compiled_eval = False
@@ -541,6 +545,24 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
                     or (witness_start - phase) % every):
                 raise ValueError("Deterministic recovery must start on a holdout after weight averaging begins")
             deterministic_start = witness_start
+    early_holdout_every = getattr(c.train, "early_holdout_every", None)
+    if early_holdout_every is not None:
+        t = c.train
+        checkpoint_every = t.ckpt_every
+        steps = getattr(t, "steps", None)
+        if (type(early_holdout_every) is not int or early_holdout_every != 2 * RECOVERY_INTERVAL
+                or t.eval_every != RECOVERY_INTERVAL or not evals or set(evals) != {"holdout"}
+                or any(component is not None for component in (state.pruner, state.defroster, state.collector))
+                or any(getattr(c.init, key, None) is not None for key in ("damage", "selection", "saved_mask_repair"))
+                or recovery is not None or recovery_prefix is not None or witness_start is None
+                or getattr(t, "fixed_recovery_average_start", None) is None
+                or getattr(t, "eval_relative", False) is not True or getattr(t, "eval_at_start", True) is not False
+                or getattr(t, "save_best", False) or getattr(t, "patience", 0)
+                or (getattr(t, "max_holdout_loss", None), getattr(t, "min_holdout_top1", None)) != (.72, .82)
+                or type(checkpoint_every) is not int or checkpoint_every <= 0 or checkpoint_every % early_holdout_every
+                or getattr(t, "checkpoint_offset", None) is not None or getattr(t, "staged_endpoint", None) is not None
+                or type(steps) is not int or witness_start != start + steps - 2 * RECOVERY_INTERVAL):
+            raise ValueError("Spaced early holdouts require a direct fixed-mask control with the original holdout guards")
     hooks = []
     first_bounded_prune = None
     prune = defrost = None
@@ -616,6 +638,7 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
                                                   metric=getattr(t, "track", "top1"), recovery=recovery,
                                                   start=recovery_start, every=t.eval_every,
                                                   deterministic_holdout_start=deterministic_start,
+                                                  early_holdout_every=early_holdout_every,
                                                   prepare_compiled_eval=getattr(getattr(c, "model", None), "compile", False)), phase, "eval"))
     hooks.append(Hook(c.train.ckpt_every, ckpt_hook(run_dir, c.train.keep_last), phase, "ckpt"))
     prefix_offset = getattr(c.train, "checkpoint_offset", None)

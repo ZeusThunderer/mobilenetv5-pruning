@@ -509,6 +509,10 @@ def main() -> None:
                 or previous_train.get("deterministic_recovery_holdout_start")
                 != getattr(cfg.train, "deterministic_recovery_holdout_start", None)):
             raise ValueError("Deterministic recovery holdout changed on resume")
+        previous_early_holdout = previous_train.get("early_holdout_every")
+        early_holdout = getattr(cfg.train, "early_holdout_every", None)
+        if type(previous_early_holdout) is not type(early_holdout) or previous_early_holdout != early_holdout:
+            raise ValueError("Early holdout cadence changed on resume")
         if previous_train.get("averaged_recovery_margin_weight") != getattr(cfg.train, "averaged_recovery_margin_weight", None):
             raise ValueError("Averaged recovery margin weight changed on resume")
         if previous_train.get("averaged_recovery_rank_temperature") != getattr(cfg.train, "averaged_recovery_rank_temperature", None):
