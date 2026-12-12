@@ -1138,6 +1138,20 @@ positive weights at spend 0.0046312. Its compiled holdout at +250 was
 83.45% top-1 and CE 0.628012, compared with 83.42% and CE 0.630508 in
 the preceding same-source run at that update. The strict acceptance
 window starts at +1,250.
+The low-rate arm completed all eight cuts and returns. Its first strict
+result at +1,250 was 83.46% top-1 and CE 0.629655. The preceding
+higher-rate run measured 83.48% and CE 0.630495 at the same endpoint.
+Both fell short of the top-1 floor and C404 stayed accepted.
+
+The low-rate comparison now runs one fixed-mask control to the rejected
+arm's first strict endpoint. The control restores the same warm source,
+uses the same 1.9e-6 rate and optimization schedule, and checks inputs
+and masks before recording a paired result. It stops at +1,250. The
+receipt records the candidate-minus-control top-1 and CE gaps.
+Publication still requires three matched measurements and a
+quality-qualified candidate.
+The low-rate candidate's saved checkpoint verified 70,960 physical
+removals before the fixed-mask controller launched at 09:37.
 
 The controller can reuse an exact mask comparison within one process.
 The key includes the device, inode, size, modification time and change

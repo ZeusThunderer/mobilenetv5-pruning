@@ -97,6 +97,43 @@ def test_refresh_receipt_requires_verified_qualifying_measurements(refresh):
         case.reanchor.can_reanchor(*case.inputs, case.deadline)
 
 
+def test_rejected_compact_run_records_the_single_matched_control_observation(refresh, monkeypatch):
+    case = refresh
+    root, work, state, original = case.inputs
+    rewarm, progressive = case.rewarm, case.progressive
+    stage = progressive.Stage(start=1098500, cuts=8, target=12672, lr=1.9e-6, floor_lr=1.9e-6)
+    step = stage.window[0]
+    candidate = root / "candidate/ckpt" / f"step_{step:08d}"
+    control = rewarm.reference_checkpoint(root, original, stage, step)
+    decision = {"passed": False, "candidate": {"passed": False}}
+    low = work / rewarm.WARM_LOW
+    low.mkdir()
+    progressive.record(low / "result.json", decision)
+    now = time.time()
+    rows = {path.parents[1]: {step: {"step": step, "top1": acc, "loss": ce, "t": now,
+                                    "evaluator": rewarm.DETERMINISTIC_HOLDOUT}}
+            for path, acc, ce in ((candidate, .8346, .62965), (control, .8358, .6271))}
+    monkeypatch.setattr(rewarm, "candidate_source", lambda *a: (candidate, step))
+    monkeypatch.setattr(rewarm, "verify_arm", lambda *a, **k: None)
+    monkeypatch.setattr(rewarm, "verify_dose", lambda *a, **k: (70960, 70960))
+    monkeypatch.setattr(rewarm, "holdout", rows.__getitem__)
+    launched = []
+
+    def reference(archive, directory, parent, plan, recipe, registered, compute):
+        assert archive == root and parent == state and plan == original and recipe == stage
+        assert registered["sources"] == {"candidate": str(candidate), "control": str(control)}
+        assert registered["start"] == step and registered["physical_net"] == 70960
+        launched.append(directory)
+
+    monkeypatch.setattr(rewarm, "reference", reference)
+    for _ in range(2):
+        rewarm._probe_warm_low_control(root, work, state, original, stage, decision, case.compute)
+    trial = work / rewarm.WARM_LOW_CONTROL
+    assert launched == [trial]
+    recorded = progressive.read(trial / "result.json")
+    assert recorded["top1_gap"] == pytest.approx(-.0012) and recorded["ce_gap"] == pytest.approx(.00255)
+
+
 @pytest.mark.parametrize("rescue_attempt", [None, "compact", "compact_smooth", "compact_warm", "compact_warm_low"])
 def test_compact_pair_keeps_accepted_parent_and_reuses_the_verified_opening(refresh, monkeypatch, rescue_attempt):
     case = refresh
