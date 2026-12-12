@@ -117,6 +117,7 @@ def tail_run(plan, role):
                  "allocation_low_dropout": "allocation_low_dropout", "compact": "near_miss_compact",
                  "compact_smooth": "near_miss_compact_smooth", "compact_four": "near_miss_compact_four",
                  "batch128_incumbent_fixed_tail": "batch128_incumbent_fixed_tail",
+                 "batch128_incumbent_four_fixed_tail": "batch128_incumbent_four_fixed_tail",
                  LAYER_CAPPED_CADENCE: "near_miss_layer_capped_cadence"}.get(phase, "near_miss")
         return f"fast_c{plan['cycle']:03d}_{plan['work']}_{label}_{role}"
     if plan.get("variant") == PAIRED_CE_VARIANT:

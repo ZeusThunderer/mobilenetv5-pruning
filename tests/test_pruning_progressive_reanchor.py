@@ -193,20 +193,22 @@ def test_batch128_four_cut_replays_warm_source_and_terminal_same_mask_miss(modul
 
 
 @pytest.mark.parametrize("candidate_passed", [False, True])
-def test_batch128_compact_tail_runs_only_a_passing_candidates_matched_control(modules, tmp_path, monkeypatch, candidate_passed):
+@pytest.mark.parametrize("four", [False, True])
+def test_batch128_compact_tail_runs_only_a_passing_candidates_matched_control(modules, tmp_path, monkeypatch, candidate_passed, four):
     progressive, _, _ = modules
     batch = importlib.import_module("pruning_progressive_batch_headroom")
     work = tmp_path / "cycle_409/progressive_v3"
-    tail_dir = work / batch.INCUMBENT_TAIL
+    attempt = batch.INCUMBENT_FOUR if four else batch.INCUMBENT
+    tail_dir = work / (batch.INCUMBENT_FOUR_TAIL if four else batch.INCUMBENT_TAIL)
     tail_dir.mkdir(parents=True)
-    stage = progressive.Stage(start=1113500, cuts=8, target=11880, lr=1.9e-6)
+    stage = progressive.Stage(start=1113500, cuts=4 if four else 8, target=23760 if four else 11880, lr=1.9e-6)
     start, end = stage.end + 250, stage.end + 1000
     rows = {step: {"step": step, "t": time.time(), "top1": .836, "loss": .63}
             for step in (start - 500, start - 250, start, start + 250, start + 500, end)}
     state = {"live_weights": 115196846}
     reference = tmp_path / "control_prefix" / "ckpt" / f"step_{start:08d}"
     masked = tmp_path / "moving" / "ckpt" / f"step_{start:08d}"
-    plan = {"variant": batch.NEAR_MISS_TAIL_VARIANT, "attempt": batch.INCUMBENT_TAIL, "work": "progressive_v3", "cycle": 409,
+    plan = {"variant": batch.NEAR_MISS_TAIL_VARIANT, "attempt": tail_dir.name, "work": "progressive_v3", "cycle": 409,
             "start": start, "end": start + 1000, "first_check_top1_slack": .001, "deadline": time.time() + 18000,
             "sources": {"candidate": str(masked), "control": str(reference)}}
     progressive.record(tail_dir / "plan.json", plan)
@@ -242,16 +244,43 @@ def test_batch128_compact_tail_runs_only_a_passing_candidates_matched_control(mo
     monkeypatch.setattr(batch, "arm", fit)
     monkeypatch.setattr(batch, "pair_result", pair)
     args = (tmp_path, work, state, {}, stage, {})
-    result = batch._incumbent_tail_pair(*args, SimpleNamespace())
-    assert result == batch._incumbent_tail_pair(*args, None)
+    result = batch._incumbent_tail_pair(*args, SimpleNamespace(), attempt)
+    assert result == batch._incumbent_tail_pair(*args, None, attempt)
     if candidate_passed:
         assert result[1]["recovery_end"] == end and launches == ["prefix", "control"]
     else:
         assert result is None and not launches
 
 
+@pytest.mark.parametrize(("scores", "eligible"), [
+    ((.8361, .8356, .8348), True),
+    ((.8348, .8361, .8356), False),
+    ((.8361, .8349, .8348), False),
+    ((.8361, .8356, .8344), False),
+])
+def test_four_cut_fixed_tail_requires_two_passing_checks_and_a_close_last_miss(modules, tmp_path, monkeypatch, scores, eligible):
+    progressive, _, _ = modules
+    batch = importlib.import_module("pruning_progressive_batch_headroom")
+    stage = progressive.Stage(start=1113500, cuts=4, target=23760, lr=1.9e-6)
+    retry = {"cycle": 409, "work": "progressive_v3", "incumbent_compact": True, "continuous_compact_recovery": True,
+             "fixed_recovery_grad_accum_steps": 2, "max_layer_cut_fraction": .12, "deadline": time.time() + 18000,
+             "min_top1": .835}
+    run = tmp_path / progressive.arm_name(tmp_path, retry, f"candidate_{batch.INCUMBENT_FOUR}", moving=True)
+    checkpoint = run / "ckpt" / f"step_{stage.end:08d}"
+    decision = {"passed": False, "control": progressive.SKIPPED_CONTROL,
+                "candidate": {"run": run.name, "checkpoint": str(checkpoint), "endpoint": stage.end, "passed": False}}
+    rows = {step: {"step": step, "t": time.time(), "top1": top1, "loss": .628, "evaluator": "deterministic_eager"}
+            for step, top1 in zip(stage.window, scores, strict=True)}
+    monkeypatch.setattr(batch, "holdout", lambda path: rows if path == run else {})
+    source = batch._incumbent_tail_source(tmp_path, retry, stage, decision, batch.INCUMBENT_FOUR)
+    assert (source is not None) is eligible
+    if source is not None:
+        assert source == (checkpoint, stage.end, list(rows.values()))
+
+
 @pytest.mark.parametrize("recovery", [
     "reanchor", "space_pending", "lower_rate", "allocation", "allocation_tail", "rewarm", "compact", "compact_tail", "four_tail",
+    "incumbent_four_tail",
 ])
 def test_exhausted_ordinary_pair_publishes_one_reanchored_pair_and_replays_its_proof(
     modules, tmp_path, monkeypatch, recovery,
@@ -259,7 +288,9 @@ def test_exhausted_ordinary_pair_publishes_one_reanchored_pair_and_replays_its_p
     progressive, reanchor, publisher = modules
     lower_rate_fallback = recovery == "lower_rate"
     allocation = recovery in {"allocation", "allocation_tail"}
-    compact_tail = recovery in {"compact_tail", "four_tail"}
+    incumbent_four = recovery == "incumbent_four_tail"
+    four_tail = recovery == "four_tail" or incumbent_four
+    compact_tail = recovery == "compact_tail" or four_tail
     compact = recovery == "compact" or compact_tail
     stage = progressive.Stage(start=1081000, cuts=15, target=12672, lr=3.75e-6)
     deadline = time.time() + 18000
@@ -293,9 +324,11 @@ def test_exhausted_ordinary_pair_publishes_one_reanchored_pair_and_replays_its_p
         retry = progressive.Stage(start=stage.start, cuts=8, target=stage.target, lr=stage.lr)
         retry_plan.update(source=state["checkpoint"], stage=asdict(retry), live_stage2_cut_fraction=.18,
                           compact_sha256="verified-refresh-rejection")
-    if recovery == "four_tail":
+    if four_tail:
         retry = progressive.Stage(start=stage.start + 2500, cuts=4, target=25344, lr=1.9e-6, floor_lr=1.9e-6)
         retry_plan.update(source=str(tmp_path / "verified-warm-parent"), stage=asdict(retry), rewarm_sha256="verified-warm-parent")
+    if incumbent_four:
+        retry_plan.update(incumbent_batch128=True, incumbent_compact=True, incumbent_four_rejection_sha256="verified-incumbent-miss")
     recovery_result = {"passed": True, "candidate": {"checkpoint": str(tmp_path / "winner")},
                        "net": retry.nominal_net, "reanchor_sha256": "verified-reanchor-chain"}
     if recovery == "allocation_tail":
@@ -303,7 +336,8 @@ def test_exhausted_ordinary_pair_publishes_one_reanchored_pair_and_replays_its_p
         recovery_result["recovery_end"] = retry.end + 750
     if compact_tail:
         retry_plan["compact_tail_sha256"] = "verified-compact-tail"
-        recovery_result["recovery_end"] = retry.window[1 if recovery == "four_tail" else 0] + 750
+        moving_end = retry.end if incumbent_four else retry.window[1 if four_tail else 0]
+        recovery_result["recovery_end"] = moving_end + 750
     failed = {"passed": False, "candidate": {"passed": False, "checkpoint": "verified-rejection"},
               "control": progressive.SKIPPED_CONTROL}
     settings = {"progressive_pruning": request}
@@ -351,6 +385,8 @@ def test_exhausted_ordinary_pair_publishes_one_reanchored_pair_and_replays_its_p
         reason = "progressive_rewarm_pair"
     if compact:
         reason = "progressive_compact_recovery_pair" if compact_tail else "progressive_compact_pair"
+    if incumbent_four:
+        reason = "progressive_batch128_four_cut_incumbent_recovery_pair"
     assert pending["step"] == recovery_result.get("recovery_end", retry.end) and pending["reason"] == reason
     proof = pending["deadline_policy"]["progressive"]
     assert proof["cut_ceiling"] == 30 and proof["dose_ceiling"] == 14256 and proof["quality_streak"] == 0
@@ -359,8 +395,8 @@ def test_exhausted_ordinary_pair_publishes_one_reanchored_pair_and_replays_its_p
     progressive.record(work / "progressive_plan.json", original)
     monkeypatch.setattr(reanchor, "replay_reanchor", lambda *a: (retry_plan, retry, recovery_result))
     assert progressive.verify_pending(cycle, state, pending, cutoff=deadline)
-    if recovery == "four_tail":
-        assert pending["step"] == retry.start + 1750
+    if four_tail:
+        assert pending["step"] == retry.start + (2000 if incumbent_four else 1750)
         assert proof["rewarm_sha256"] == retry_plan["rewarm_sha256"]
         successor = progressive.next_stage(proof, pending["step"], version=3, grow_dose=True)
         assert successor == progressive.Stage(start=pending["step"], cuts=4, target=25344, lr=1.9e-6, floor_lr=1.9e-6)

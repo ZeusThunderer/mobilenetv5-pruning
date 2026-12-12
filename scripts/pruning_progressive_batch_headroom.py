@@ -91,6 +91,7 @@ INCUMBENT_TAIL_BUDGET = 4800
 INCUMBENT_TAIL_CONTROL_BUDGET = 3400
 INCUMBENT_FOUR = "batch128_incumbent_four"
 INCUMBENT_FOUR_PAIR = f"progressive_attempt_{INCUMBENT_FOUR}.json"
+INCUMBENT_FOUR_TAIL = "batch128_incumbent_four_fixed_tail"
 
 
 def probe_plan(state, original):
@@ -210,17 +211,19 @@ def incumbent_probe_ready(work, stage, remaining):
     return frozen.is_file() or remaining > stage_budget_seconds(stage) + INCUMBENT_ALLOWANCE
 
 
-def _incumbent_tail_source(root, retry, stage, rejection):
+def _incumbent_tail_source(root, retry, stage, rejection, attempt=INCUMBENT):
+    four = attempt == INCUMBENT_FOUR
     candidate = rejection["candidate"]
     if (retry.get("incumbent_compact") is not True or retry.get("continuous_compact_recovery") is not True
             or retry.get("fixed_recovery_grad_accum_steps") != CAPPED_RECOVERY_ACCUMULATION
             or retry.get("max_layer_cut_fraction") != LAYER_CUT_FRACTION
-            or stage.cuts != COMPACT_CUTS or stage.lr != stage.floor_lr or rejection["passed"] is not False
+            or stage.cuts != (SHORT_CUTS if four else COMPACT_CUTS)
+            or stage.lr != stage.floor_lr or rejection["passed"] is not False
             or candidate["passed"] is not False or rejection["control"] != SKIPPED_CONTROL
             or not candidate.get("checkpoint")):
         return None
     step = receipt_endpoint(stage, candidate)
-    run = root / arm_name(root, retry, f"candidate_{INCUMBENT}", moving=True)
+    run = root / arm_name(root, retry, f"candidate_{attempt}", moving=True)
     tip = run / "ckpt" / f"step_{step:08d}"
     if (step not in range(stage.end, recovery_ceiling(stage, retry) + 1, RECOVERY_INTERVAL)
             or candidate["checkpoint"] != str(tip) or candidate["run"] != run.name):
@@ -232,33 +235,39 @@ def _incumbent_tail_source(root, retry, stage, rejection):
                and round(floor - INCUMBENT_COMPACT_TOP1_SLACK, 4) <= row.get("top1", math.nan) <= 1
                and 0 < row.get("loss", math.nan) <= .631 for row in window):
         return None
-    if not any(row["top1"] >= floor for row in window):
+    scores = [row["top1"] for row in window]
+    if four and not (min(scores[:2]) >= floor and round(floor - .0005, 4) <= scores[-1] < floor):
+        return None
+    if not four and not any(score >= floor for score in scores):
         return None
     return tip, step, window
 
 
-def _incumbent_tail_ready(work, directory, rejection, remaining):
-    tail = work / INCUMBENT_TAIL
+def _incumbent_tail_ready(work, directory, rejection, remaining, attempt=INCUMBENT):
+    four = attempt == INCUMBENT_FOUR
+    tail = work / (INCUMBENT_FOUR_TAIL if four else INCUMBENT_TAIL)
     result, candidate = tail / "result.json", tail / "candidate.json"
     if result.is_file():
         return read(result)["passed"] is True
     if candidate.is_file():
         return (read(candidate)["passed"] is True
                 and ((tail / "control_prefix.json").is_file() or remaining > INCUMBENT_TAIL_CONTROL_BUDGET))
-    retry_path = directory / "retry_plan.json"
+    retry_path = directory / ("four_plan.json" if four else "retry_plan.json")
     if not retry_path.is_file() or (remaining <= INCUMBENT_TAIL_BUDGET and not (tail / "plan.json").is_file()):
         return False
     retry = read(retry_path)
-    return _incumbent_tail_source(work.parents[1], retry, Stage(**retry["stage"]), rejection) is not None
+    return _incumbent_tail_source(work.parents[1], retry, Stage(**retry["stage"]), rejection, attempt) is not None
 
 
-def _incumbent_tail_plan(root, work, state, retry, stage, rejection):
-    selected = _incumbent_tail_source(root, retry, stage, rejection)
+def _incumbent_tail_plan(root, work, state, retry, stage, rejection, attempt=INCUMBENT):
+    four = attempt == INCUMBENT_FOUR
+    selected = _incumbent_tail_source(root, retry, stage, rejection, attempt)
     if selected is None:
         return None
     tip, step, window = selected
     candidate = rejection["candidate"]
-    evidence = (work / INCUMBENT_PAIR, work / INCUMBENT / "retry_plan.json", work / f"progressive_candidate_{INCUMBENT}.json")
+    evidence = (work / f"progressive_attempt_{attempt}.json", work / INCUMBENT / ("four_plan.json" if four else "retry_plan.json"),
+                work / f"progressive_candidate_{attempt}.json")
     if (any(not path.is_file() or path.resolve() != path or path.stat().st_ctime_ns / 1e9 >= retry["deadline"] for path in evidence)
             or candidate != read(evidence[2]) or complete_checkpoint(tip.parents[1], step).resolve() != tip
             or verify_decision(root, retry, state, stage, candidate, SKIPPED_CONTROL) != rejection):
@@ -268,13 +277,14 @@ def _incumbent_tail_plan(root, work, state, retry, stage, rejection):
         raise ValueError("The compact tail requires a physically verified incumbent dose")
     key = comparison_control_key(retry, stage, step)
     control = root / arm_name(root, retry, f"control_{key}", moving=False) / "ckpt" / tip.name
-    frozen = work / INCUMBENT_TAIL / "plan.json"
+    directory = INCUMBENT_FOUR_TAIL if four else INCUMBENT_TAIL
+    frozen = work / directory / "plan.json"
     # The first diagnostic used the original compact arm label. Retain its identity on adoption.
-    attempt = "compact" if frozen.is_file() and read(frozen).get("attempt") == "compact" else INCUMBENT_TAIL
-    plan = {"variant": NEAR_MISS_TAIL_VARIANT, "attempt": attempt, "work": retry["work"], "parent": retry["parent"],
+    label = "compact" if not four and frozen.is_file() and read(frozen).get("attempt") == "compact" else directory
+    plan = {"variant": NEAR_MISS_TAIL_VARIANT, "attempt": label, "work": retry["work"], "parent": retry["parent"],
             "cycle": retry["cycle"], "deadline": retry["deadline"], "start": step, "end": step + 4 * RECOVERY_INTERVAL,
             "net": net, "minimum_net": math.ceil(.98 * net), "total": retry["total"], "max_loss": retry["max_loss"],
-            "min_top1": retry["min_top1"], "lr": stage.floor_lr, "grad_accum_steps": CAPPED_RECOVERY_ACCUMULATION,
+            "min_top1": retry["min_top1"], "lr": stage.floor_lr, "grad_accum_steps": 1 if four else CAPPED_RECOVERY_ACCUMULATION,
             "training_seed": retry["training_seed"], "sources": {"candidate": str(tip), "control": str(control)},
             "skip_start_eval": True, "stop_infeasible": True, "first_check_top1_slack": INCUMBENT_COMPACT_TOP1_SLACK,
             "original_comparison_sha256": recipe_digest(rejection), "original_recipe_sha256": recipe_digest(retry),
@@ -291,14 +301,14 @@ def _verify_incumbent_tail_arm(root, plan, role, measured, receipt):
         raise ValueError(f"The compact {role} tail differs from its timely fixed-mask receipt")
 
 
-def _incumbent_tail_pair(root, work, state, retry, stage, rejection, compute):
-    directory = work / INCUMBENT_TAIL
+def _incumbent_tail_pair(root, work, state, retry, stage, rejection, compute, attempt=INCUMBENT):
+    directory = work / (INCUMBENT_FOUR_TAIL if attempt == INCUMBENT_FOUR else INCUMBENT_TAIL)
     frozen, candidate_path, result_path = (directory / name for name in ("plan.json", "candidate.json", "result.json"))
     if compute is None and not result_path.is_file():
         return None
     if compute is None and not all(path.is_file() for path in (frozen, candidate_path)):
         raise ValueError("The compact tail is missing its frozen plan or candidate")
-    registered = _incumbent_tail_plan(root, work, state, retry, stage, rejection)
+    registered = _incumbent_tail_plan(root, work, state, retry, stage, rejection, attempt)
     if registered is None:
         return None
     plan, label = registered
@@ -360,6 +370,26 @@ def _incumbent_tail_pair(root, work, state, retry, stage, rejection, compute):
     return plan, {**result, "recovery_end": endpoint}
 
 
+def _recover_incumbent_mask(root, work, state, probe, observed, retry, stage, rejection, compute, attempt=INCUMBENT):
+    directory = work / INCUMBENT
+    if compute is not None and not _incumbent_tail_ready(work, directory, rejection, compute.remaining_seconds, attempt):
+        return None
+    try:
+        recovered = _incumbent_tail_pair(root, work, state, retry, stage, rejection, compute, attempt)
+    except (QualityStop, TrialTimeLimit) as error:
+        if compute is None:
+            raise
+        tail_dir = work / (INCUMBENT_FOUR_TAIL if attempt == INCUMBENT_FOUR else INCUMBENT_TAIL)
+        record(tail_dir / "result.json", {"passed": False, "reason": str(error)})
+        return None
+    if recovered is None:
+        return None
+    tail, result = recovered
+    _verify_calibration(root, work, retry, stage, attempt, rejection["candidate"]["run"])
+    return _verified_acceptance(directory / "acceptance.json", probe, observed,
+                                {**retry, "compact_tail_sha256": recipe_digest(tail)}, result, create=compute is not None)
+
+
 def _incumbent_four_stage(stage):
     return replace(stage, cuts=SHORT_CUTS, target=stage.target * COMPACT_CUTS // SHORT_CUTS)
 
@@ -367,7 +397,8 @@ def _incumbent_four_stage(stage):
 def _incumbent_four_ready(work, directory, remaining):
     decision = work / INCUMBENT_FOUR_PAIR
     if decision.is_file():
-        return read(decision)["passed"] is True
+        result = read(decision)
+        return result["passed"] is True or _incumbent_tail_ready(work, directory, result, remaining, INCUMBENT_FOUR)
     tail_candidate = work / INCUMBENT_TAIL / "candidate.json"
     retry = directory / "retry_plan.json"
     if not tail_candidate.is_file() or read(tail_candidate)["passed"] is not False or not retry.is_file():
@@ -415,7 +446,7 @@ def _run_incumbent_four(root, work, state, probe, observed, retry, stage, reject
     _frozen(frozen, plan, create=compute is not None)
     result = read(pair) if pair.is_file() else run_attempt(root, work, plan, state, stage, compute, INCUMBENT_FOUR)
     if result["passed"] is not True:
-        return None
+        return _recover_incumbent_mask(root, work, state, probe, observed, plan, stage, result, compute, INCUMBENT_FOUR)
     return _acceptance(root, work, state, probe, observed, plan, stage, create=compute is not None)
 
 
@@ -497,20 +528,10 @@ def run_incumbent_probe(root, work, state, original, stage, witness, compute=Non
         run_attempt(root, work, retry, state, stage, compute, INCUMBENT)
     rejection = read(pair)
     if not rejection["passed"]:
-        recovered = None
-        if compute is None:
-            recovered = _incumbent_tail_pair(root, work, state, retry, stage, rejection, compute)
-        elif _incumbent_tail_ready(work, directory, rejection, compute.remaining_seconds):
-            try:
-                recovered = _incumbent_tail_pair(root, work, state, retry, stage, rejection, compute)
-            except (QualityStop, TrialTimeLimit) as error:
-                record(work / INCUMBENT_TAIL / "result.json", {"passed": False, "reason": str(error)})
+        recovered = _recover_incumbent_mask(root, work, state, probe, observed, retry, stage, rejection, compute)
         if recovered is None:
             return _run_incumbent_four(root, work, state, probe, observed, retry, stage, rejection, compute)
-        tail, result = recovered
-        _verify_calibration(root, work, retry, stage, INCUMBENT, rejection["candidate"]["run"])
-        return _verified_acceptance(directory / "acceptance.json", probe, observed,
-                                    {**retry, "compact_tail_sha256": recipe_digest(tail)}, result, create=compute is not None)
+        return recovered
     return _acceptance(root, work, state, probe, observed, retry, stage, create=compute is not None)
 
 

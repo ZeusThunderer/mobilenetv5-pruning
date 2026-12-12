@@ -132,6 +132,24 @@ The first strict four-cut check reached 83.61% top-1 and CE 0.628841
 source reached 83.27% and CE 0.628538 after 740.8 seconds. These are
 first-check timings within each arm. The second strict four-cut check
 reached 83.56% and CE 0.627714.
+The third reached 83.48% and CE 0.628221, two images below the 83.50%
+floor. It belonged to every remaining eligible window. The trainer
+saved step 1,114,750 and skipped the matched control. C408 remained
+accepted. The saved four-cut checkpoint independently verified 66,528
+physical and scheduled net removals.
+
+A single fixed-mask tail preserves this dose and uses batch 64 and LR
+1.9e-6 from step 1,114,750. C405 passed the same type of recovery after
+a seven-image four-cut miss. Admission requires the first two strict
+checks to pass and the last to miss by at most five images. The recovery
+uses the original strict floor, with a 750-update minimum and one extra
+interval for a close first check. A passing candidate gets the original
+no-cut prefix and its matched fixed-mask tail. Both reuse the frozen
+schedule and verified mask evidence on restart.
+The first two strict batch-64 checks reached 83.65% and 83.67%, with CE of
+0.626489 and 0.627893. The normal launcher verified admission from the saved
+quality stop, and the unattended service queued behind the candidate on the
+shared GPU lock.
 
 New ordinary compact stages also evaluate the preliminary no-cut holdouts
 every 500 updates when the accepted source holdout is available. The strict
