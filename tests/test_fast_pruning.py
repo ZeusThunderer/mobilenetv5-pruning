@@ -289,6 +289,31 @@ def test_fast_campaign_exhaustion_retains_accepted_cursor(campaign_files):
     assert budgets == [(0.0125, 400000), (0.00625, 400000), (0.003125, 400000)]
 
 
+def test_controller_reload_waits_for_the_accepted_checkpoint_boundary(campaign_files, monkeypatch):
+    fast, source, root, _, _, calls = campaign_files
+    marker = root / "controller-reload"
+    cleanup = fast.cleanup_cycle
+    monkeypatch.setenv("SPARSIFY_CONTROLLER_GENERATION", "first")
+
+    def request_after_acceptance(directory, chosen, milestone):
+        cleanup(directory, chosen, milestone)
+        assert Path(json.loads((root / "accepted.json").read_text())["checkpoint"]).is_dir()
+        marker.write_text("second\n")
+
+    monkeypatch.setattr(fast, "cleanup_cycle", request_after_acceptance)
+    assert fast.run_campaign(source, root, 2) == fast.CONTROLLER_RELOAD_EXIT
+    first = json.loads((root / "accepted.json").read_text())
+    assert first["cycle"] == 1 and not (root / "cycle_002").exists()
+    status = json.loads((root / "status.json").read_text())
+    assert status["state"] == "running" and status["controller_generation"] == "first"
+    count = len(calls)
+    monkeypatch.setenv("SPARSIFY_CONTROLLER_GENERATION", "second")
+    assert fast.run_campaign(source, root, 2) == 0
+    assert json.loads((root / "accepted.json").read_text())["cycle"] == 2
+    assert json.loads((root / "status.json").read_text())["controller_generation"] == "second"
+    assert all(name.startswith("fast_c002_") for name, _ in calls[count:])
+
+
 def test_fast_campaign_continues_and_retains_first_twentyfold_checkpoint(
     campaign_files, monkeypatch
 ):

@@ -60,6 +60,7 @@ MAX_RECOVERY_CEILING = 2000
 RECOVERY_INTERVAL_SECONDS = 150
 PROFILE_OFFSETS = {"baseline": 2000, "early": 1250, "low": 0}
 PROFILE_BUDGET = 0.003848676770925521
+CONTROLLER_RELOAD_EXIT = 22
 
 
 class QualityStop(RuntimeError):
@@ -79,6 +80,10 @@ class ComputeStop(RuntimeError):
     """The remaining allocation cannot cover another attempt."""
 
 
+class ControllerReload(RuntimeError):
+    """A verified release was requested at the next checkpoint boundary."""
+
+
 class InvalidPendingAcceptance(RuntimeError):
     """A staged acceptance disagrees with its checkpoint or campaign."""
 
@@ -87,6 +92,17 @@ def record(path: Path, value: dict) -> None:
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(value, indent=2))
     temporary.replace(path)
+
+
+def controller_reload_requested(root: Path) -> bool:
+    loaded = os.environ.get("SPARSIFY_CONTROLLER_GENERATION")
+    if loaded is None:
+        return False
+    try:
+        requested = (root / "controller-reload").read_text().strip()
+    except OSError:
+        return False
+    return bool(requested and requested != loaded)
 
 
 def twentyfold_checkpoint(root: Path, accepted: dict) -> Path | None:
@@ -1335,6 +1351,8 @@ def campaign(
         }
     milestone = twentyfold_checkpoint(root, state)
     for cycle in range(state["cycle"] + 1, cycles + 1):
+        if controller_reload_requested(root):
+            raise ControllerReload(f"Reloading the controller at accepted cycle {state['cycle']}")
         source = Path(state["checkpoint"])
         step = state["step"]
         work = root / f"cycle_{cycle:03d}"
@@ -1779,6 +1797,8 @@ def run_campaign(
     with (RUNS / ".fast_pruning.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         identity = {"pid": os.getpid(), "started": time.time()}
+        if generation := os.environ.get("SPARSIFY_CONTROLLER_GENERATION"):
+            identity["controller_generation"] = generation
         deadline = getattr(compute, "deadline", None)
         if deadline is not None:
             identity["deadline"] = deadline
@@ -1807,6 +1827,10 @@ def run_campaign(
             record(status, {**identity, "state": "compute_limit", "reason": str(exc)})
             print(exc, flush=True)
             return 0
+        except ControllerReload as exc:
+            record(status, {**identity, "state": "running", "reason": str(exc)})
+            print(exc, flush=True)
+            return CONTROLLER_RELOAD_EXIT
         except QualityStop as exc:
             record(status, {**identity, "state": "quality_stop", "reason": str(exc)})
             print(exc, flush=True)

@@ -2,6 +2,11 @@
 set -euo pipefail
 source scripts/env.sh
 
+campaign_dir=/mnt/d/efficient-nn-runs/week_moving_production
+controller_generation() {
+    cat "$campaign_dir/controller-reload" 2>/dev/null || true
+}
+
 child_pid=
 run_child() {
     local result=0
@@ -27,12 +32,23 @@ exec 9>>runs/cadence189_inputs/gpu0.lock
 while true; do
     run_child flock 9
     if mountpoint -q /mnt/d; then
+        SPARSIFY_CONTROLLER_GENERATION=$(controller_generation)
+        export SPARSIFY_CONTROLLER_GENERATION
         result=0
         run_child .venv/bin/python -u scripts/pruning_week.py \
             --resume-only \
             --mode moving \
             --comparison /mnt/d/efficient-nn-runs/week_reanchor_196k_b0045/comparison.json \
-            --out /mnt/d/efficient-nn-runs/week_moving_production || result=$?
+            --out "$campaign_dir" || result=$?
+        if [[ $result == 22 ]]; then
+            continue
+        fi
+        if [[ $result == 20 ]]; then
+            requested=$(controller_generation)
+            if [[ -n "$requested" && "$requested" != "$SPARSIFY_CONTROLLER_GENERATION" ]]; then
+                continue
+            fi
+        fi
         # EX_TEMPFAIL indicates that GPU memory or disk space is temporarily low.
         if [[ $result != 75 ]]; then exit "$result"; fi
     else

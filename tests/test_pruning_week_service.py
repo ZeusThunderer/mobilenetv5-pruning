@@ -68,6 +68,36 @@ def test_resource_wait_releases_gpu_lock_and_terminal_result_exits(tmp_path):
     assert (tmp_path / "waited").exists()
 
 
+@pytest.mark.parametrize("first_exit", [20, 21, 22])
+def test_controller_reloads_once_when_a_new_generation_is_requested(tmp_path, first_exit):
+    original = Path(__file__).resolve().parents[1] / "scripts/pruning_week_unattended.sh"
+    launcher = tmp_path / "launcher.sh"
+    root = tmp_path / "campaign"
+    launcher.write_text(original.read_text().replace("/mnt/d/efficient-nn-runs/week_moving_production", shlex.quote(str(root))))
+    for directory in ("campaign", "scripts", "runs/cadence189_inputs", ".venv/bin", "bin"):
+        (tmp_path / directory).mkdir(parents=True)
+    (tmp_path / "scripts/env.sh").touch()
+    (root / "controller-reload").write_text("first\n")
+    commands = {
+        "bin/mountpoint": "exit 0",
+        ".venv/bin/python": (
+            "if flock -n runs/cadence189_inputs/gpu0.lock true; then exit 99; fi\n"
+            'printf "%s\\n" "$SPARSIFY_CONTROLLER_GENERATION" >> calls\n'
+            'if [[ "$SPARSIFY_CONTROLLER_GENERATION" == first ]]; then\n'
+            f"    printf 'second\\n' > campaign/controller-reload\n    exit {first_exit}\n"
+            "fi\nexit 20"
+        ),
+    }
+    for name, script in commands.items():
+        path = tmp_path / name
+        path.write_text(f"#!/bin/bash\n{script}\n")
+        path.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}/bin:{os.environ['PATH']}"}
+    result = subprocess.run(["bash", launcher], cwd=tmp_path, env=env, timeout=10, check=False)
+    assert result.returncode == (21 if first_exit == 21 else 20)
+    assert (tmp_path / "calls").read_text().splitlines() == (["first"] if first_exit == 21 else ["first", "second"])
+
+
 def test_launcher_waits_for_controller_checkpoint_on_stop(tmp_path):
     root = Path(__file__).resolve().parents[1]
     launcher = root / "scripts/pruning_week_unattended.sh"

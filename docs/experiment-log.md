@@ -125,6 +125,13 @@ For the C407 schedule this removes five preliminary evaluations. The
 deterministic measurements and optimizer schedule still follow the same
 steps. Saved prefix plans retain their original cadence on replay.
 
+The unattended launcher can read a new release token from `controller-reload`
+in the campaign directory. Publication and checkpoint rotation finish before
+the controller yields to that release. A terminal quality result also lets
+the launcher try a newly requested release once through its normal restart
+checks. The launcher retains the 5070 Ti lease across the handoff. The
+campaign status records the controller token for subsequent verification.
+
 ## 2026-12-12 — Fixed-mask affine recovery from the C407 seed retrial
 
 C406 remains accepted at step 1,103,250 with 115,396,421 live weights,
