@@ -1060,7 +1060,8 @@ def minimum_arm_free(root, plan, stage, name, *, moving):
     credit = checkpoint_credit(root / name, MOVING_CHECKPOINT_BYTES if moving else FIXED_CHECKPOINT_BYTES)
     if not moving:
         return MIN_FREE_FIXED - credit
-    control = root / arm_name(root, plan, f"control_{stage.control_key}", moving=False)
+    control_key = comparison_control_key(plan, stage, stage.end)
+    control = root / arm_name(root, plan, f"control_{control_key}", moving=False)
     if "incumbent_cuts" in plan and stage.cuts > plan["incumbent_cuts"]:
         return WIDENED_MIN_FREE - credit - checkpoint_credit(control, FIXED_CHECKPOINT_BYTES)
     try:

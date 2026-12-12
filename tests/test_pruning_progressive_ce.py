@@ -65,15 +65,18 @@ def test_paired_ce_reuses_masks_and_replays_or_rotates_terminal_outputs(modules,
     plan = {"work": "progressive_v2", "parent": state["checkpoint"], "cycle": 396, "deadline": time.time() + 3600,
             "max_loss": .69, "min_top1": .835, "total": 295889472, "candidate_first": True, "stage": asdict(opening),
             "registration_sha256": "test"}
+    settings_from_pair = {"training_seed": 7, "grad_accum_steps": 2} if updates == 500 else {}
+    plan.update(settings_from_pair)
     stage = progressive.reserve_stage(opening, plan, True) if attempt else opening
-    source_config = {"data": {"eval_splits": ["holdout"]}, "seed": 0, "model": {"drop_rate": .2},
+    control_key = progressive.comparison_control_key(plan, stage, stage.end)
+    source_config = {"data": {"eval_splits": ["holdout"]}, "seed": plan.get("training_seed", 0), "model": {"drop_rate": .2},
                      "aug": {"train_img_size": 224, "smoothing": 0.}}
     left = rows(stage.window, [.626, .624 if updates == 250 else .626, .624])
     right = rows(stage.window, [.62] * 3)
     _, paired = study.matched_window({r["step"]: r for r in left}, {r["step"]: r for r in right}, stage.end)
     result = {"passed": False, "paired": paired, "plan_sha256": progressive.recipe_digest(plan), "stage": asdict(stage),
               "mask_net": stage.nominal_net, "net": stage.nominal_net}
-    for role, window, name in (("candidate", left, f"candidate_{attempt}"), ("control", right, f"control_{stage.control_key}")):
+    for role, window, name in (("candidate", left, f"candidate_{attempt}"), ("control", right, f"control_{control_key}")):
         run = tmp_path / name
         tip = save_checkpoint(run, stage.end, progressive.record)
         progressive.record(run / "config.json", source_config)
@@ -99,6 +102,7 @@ def test_paired_ce_reuses_masks_and_replays_or_rotates_terminal_outputs(modules,
         prefix = training_options["recovery_prefix"]
         assert prefix == {"start": stage.window[0], "holdout": result[role]["window"]}
         assert training_options["deterministic_recovery_holdout"] and training_options["skip_fixed_mask_collection"]
+        assert {key: training_options[key] for key in settings_from_pair} == settings_from_pair
         gate = training_options["gate"]
         assert gate.min_steps == updates + 500 and gate.max_steps is None
         assert str(source) == result[role]["checkpoint"]
@@ -111,6 +115,8 @@ def test_paired_ce_reuses_masks_and_replays_or_rotates_terminal_outputs(modules,
                       "deterministic_recovery_holdout": True, "recovery_prefix": prefix,
                       "recovery": {"min_steps": gate.min_steps, "max_loss": gate.max_loss, "min_top1": gate.min_top1},
                   }}
+        if settings_from_pair:
+            config["train"]["grad_accum_steps"] = settings_from_pair["grad_accum_steps"]
         progressive.record(run / "config.json", config)
         current = range(start + 250, start + steps + 1, 250)
         candidate_loss = .627 if reject else .624
@@ -162,7 +168,7 @@ def test_paired_ce_reuses_masks_and_replays_or_rotates_terminal_outputs(modules,
 
     proof = {"work": "progressive_v2", "attempt": attempt, "stage": asdict(stage), "quality_streak": 0,
              "registration_sha256": plan["registration_sha256"], "decision_sha256": progressive.recipe_digest(accepted),
-             "paired_ce_sha256": progressive.recipe_digest(accepted_plan)}
+             "paired_ce_sha256": progressive.recipe_digest(accepted_plan), **settings_from_pair}
     pending = {"deadline_policy": {"progressive": proof}, "checkpoint": accepted["candidate"]["checkpoint"],
                "step": end, "net_removed": accepted["net"], "live_weights": accepted["live_weights"]}
     monkeypatch.setattr(progressive, "committed_before", lambda *a, **k: True)

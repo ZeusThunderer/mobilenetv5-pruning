@@ -1881,11 +1881,15 @@ def test_cleanup_retires_only_witnessed_superseded_calibration_packs(progressive
     assert progressive.retire_progressive_calibrations(tmp_path, state) == 0
 
 
-def test_v2_reserves_disk_for_a_fresh_pair(progressive, tmp_path, monkeypatch):
+@pytest.mark.parametrize("seed", [None, 7])
+def test_v2_reserves_disk_for_a_fresh_pair(progressive, tmp_path, monkeypatch, seed):
     stage = progressive.Stage(start=1062500, cuts=15, target=25344)
     plan = {"work": "progressive_v2", "cycle": 395, "candidate_first": True, "source": str(tmp_path / "accepted")}
+    if seed is not None:
+        plan.update(training_seed=seed, grad_accum_steps=2)
     moving = progressive.arm_name(tmp_path, plan, "candidate_0", moving=True)
-    control = progressive.arm_name(tmp_path, plan, f"control_{stage.control_key}", moving=False)
+    control_key = progressive.comparison_control_key(plan, stage, stage.end)
+    control = progressive.arm_name(tmp_path, plan, f"control_{control_key}", moving=False)
     both_fresh = progressive.MOVING_CHECKPOINT_BYTES + progressive.MIN_FREE_FIXED
     assert progressive.minimum_arm_free(tmp_path, plan, stage, moving, moving=True) == both_fresh
     credit = progressive.GIB

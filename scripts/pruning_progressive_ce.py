@@ -14,6 +14,7 @@ from pruning_progressive import (
     PAIRED_CE_WORK,
     QualityStop,
     Stage,
+    comparison_control_key,
     read,
     recipe_digest,
     record,
@@ -80,8 +81,9 @@ def freeze(root, work, state, original, stage, result, *, attempt=0):
     if (not steps or result["plan_sha256"] != recipe_digest(original)
             or result["stage"] != asdict(stage) or original["parent"] != state["checkpoint"]):
         raise ValueError("The paired CE continuation does not match the rejected comparison")
+    control_key = comparison_control_key(original, stage, stage.end)
     receipts = {"candidate": work.parent / f"progressive_candidate_{attempt}.json",
-                "control": work.parent / f"progressive_control_{stage.control_key}.json"}
+                "control": work.parent / f"progressive_control_{control_key}.json"}
     if (any(read(path) != result[role] for role, path in receipts.items())
             or verify_decision(root, original, state, stage, result["candidate"], result["control"]) != result):
         raise ValueError("The original paired CE comparison failed evidence replay")
@@ -100,8 +102,12 @@ def freeze(root, work, state, original, stage, result, *, attempt=0):
     if attempt == 1:
         plan["attempt"] = 1
     frozen = work / "plan.json"
-    if frozen.is_file():
-        if read(frozen) != plan:
+    registered = read(frozen) if frozen.is_file() else None
+    for key in ("training_seed", "grad_accum_steps"):
+        if key in original and (registered is None or key in registered):
+            plan[key] = original[key]
+    if registered is not None:
+        if registered != plan:
             raise ValueError("The saved paired CE continuation changed on resume")
     else:
         work.mkdir(exist_ok=True)
