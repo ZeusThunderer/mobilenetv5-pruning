@@ -1597,8 +1597,9 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
         verification = None
         if (attempt == 0 and plan.get("four_cut_tail") is True and plan.get("candidate_first") is True
                 and plan["source"] == plan["parent"]):
-            pages = BranchPages(Path(plan["source"]), native_branch_cache(root), stage.window[0],
-                                stage.end - RECOVERY_INTERVAL, plan["deadline"])
+            # Use late updates while avoiding the final row, which can remain current through evaluation.
+            pages = BranchPages(Path(plan["source"]), native_branch_cache(root), stage.end - 200,
+                                stage.end - 50, plan["deadline"])
             stack.callback(pages.close)
         if control_first and not plan.get("candidate_first"):
             control = reference()

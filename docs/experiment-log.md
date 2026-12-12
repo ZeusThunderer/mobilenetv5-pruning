@@ -77,6 +77,16 @@ for that file and restored the branch in 52.37 seconds, compared with
 60.40 seconds for C411 on a different parent. The helper exited after
 restore. These timings do not isolate the mapped path's effect.
 
+For subsequent compact candidates, the parent read starts between +1,050
+and +1,200 updates on the four-cut schedule instead of starting in the
+first strict window. It warms only the mask and optimizer, with the
+optimizer read last. The helper checks a 45-second read budget between
+chunks and keeps the existing deadline, memory and residency checks.
+In C412 the corresponding training metrics spanned about 79 seconds,
+and the final holdout took 51.3 seconds before the checkpoint write began.
+The shorter, later read needs a live measurement of optimizer residency
+at control startup and of the complete pair's elapsed time.
+
 The regular promotion rule kept the dose at 23,760 after C410 and C411.
 C410's worst matched top-1 difference was −0.21 percentage points, and
 C411's middle candidate reading was 83.54%. A new four-cut follow-up can
@@ -97,6 +107,26 @@ bounds this exploratory step. A registration replay from C411 proposed
 plan replayed byte-for-byte. The new comparison proceeds to the incumbent
 after a measured opening miss and records the failed dose as a ceiling
 if the reserve is accepted. Both arms use the existing acceptance checks.
+
+C412's first paired check reached 83.57% for the candidate and 83.49%
+for the no-cut control, with a CE gap of +0.002049. Growth replays each
+arm's recorded quality result and requires the candidate to pass the
+absolute gate. The no-cut arm supplies the matched reference even when
+its own absolute result is below the candidate's floor. The paired
+margin still determines whether the candidate qualifies for growth.
+
+C412 was accepted at 01:23:46 Moscow time after all three matched checks
+and physical verification. The top-1 gaps were +0.08, +0.11, and −0.14
+percentage points. The CE gaps were +0.002049, +0.001332, and +0.001520.
+It retained 66,528 net removals at 2.574503× and 83.52% final top-1.
+From C411 acceptance this took about 33 minutes, or 121,203 accepted
+removals per calendar hour. The trailing three averaged 116,020 per
+hour and the trailing six averaged 34,677 per hour.
+
+C413 registered the higher dose from the committed C411 and C412 pairs.
+The live calibration reads the C412 checkpoint and prepares 24,552 and
+23,760 as separate selections from the same training-gradient pass.
+The larger dose has not yet been applied or accepted.
 
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 

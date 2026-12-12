@@ -36,7 +36,7 @@ class BranchPages:
         self.attempted = False
 
     def observe(self, metric):
-        if (self.attempted or not self.first <= metric["step"] <= self.last
+        if (self.attempted or metric["kind"] != "train" or not self.first <= metric["step"] <= self.last
                 or self.deadline - time.time() <= 180):
             return
         try:
@@ -81,7 +81,6 @@ class BranchPages:
 
 def hold_branch_pages(source, cache, deadline):
     from sparsify.train.branch_cache import (
-        FILES,
         cached_branch_files,
         windows_branch_identity,
     )
@@ -90,8 +89,11 @@ def hold_branch_pages(source, cache, deadline):
     origin = windows_branch_identity(source)
     if not origin or cached_branch_files(source, cache, populate=False):
         return 0
+    started = time.monotonic()
+    read_until = started + 45.
     with ExitStack() as stack:
-        for name in FILES:
+        # Give the largest component the most recent page-cache references.
+        for name in ("halt.pt", "optimizer.pt"):
             handle = stack.enter_context((source / name).open("rb"))
             info = os.fstat(handle.fileno())
             if [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns] != origin[name]:
@@ -99,11 +101,14 @@ def hold_branch_pages(source, cache, deadline):
             mapping = stack.enter_context(mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ))
             block = 64 * 2**20
             for offset in range(0, len(mapping), block):
-                if time.time() >= deadline or select([sys.stdin], [], [], 0)[0] or not enough_background_memory(7):
+                # Bound optional reads independently of the lease so they yield to the candidate save.
+                if (time.monotonic() >= read_until or time.time() >= deadline or select([sys.stdin], [], [], 0)[0]
+                        or not enough_background_memory(7)):
                     return 0
                 mapping[offset:offset + block:mmap.PAGESIZE]
         if windows_branch_identity(source) != origin:
             return 0
+        print(f"Warmed parent mask and optimizer at {source.name} in {time.monotonic() - started:.1f}s", file=sys.stderr, flush=True)
         print(json.dumps({"source": str(source), "files": origin}), flush=True)
         select([sys.stdin], [], [], max(0., deadline - time.time()))
     return 0

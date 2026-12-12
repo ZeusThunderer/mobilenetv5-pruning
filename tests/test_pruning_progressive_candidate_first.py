@@ -757,7 +757,7 @@ def test_two_direct_compact_pairs_bracket_one_small_dose_probe(progressive, tmp_
                        "loss": .63, "evaluator": "deterministic_eager"} for step in progressive.holdout_window(endpoint)]
             (run / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in window))
             receipt = {"plan_sha256": digest, "run": name, "checkpoint": str(run / "ckpt" / f"step_{endpoint:08d}"),
-                       "passed": not (rejected and moving), "window": window,
+                       "passed": top1 >= plan["min_top1"], "window": window,
                        "stage": asdict(current) if moving else label.removeprefix("control_")}
             if not rejected:
                 receipt["endpoint"] = endpoint
@@ -765,9 +765,10 @@ def test_two_direct_compact_pairs_bracket_one_small_dose_probe(progressive, tmp_
             return receipt
 
         candidate = arm("candidate_0", .8335 if rejected else .8352, moving=True)
+        reference_top1 = .8349 if streak and cycle == 411 else .8362
         control = progressive.SKIPPED_CONTROL if rejected else arm(
-            f"control_{progressive.comparison_control_key(plan, current, endpoint)}", .8362, moving=False)
-        paired = [] if rejected else [{"step": step, "ce_gap": 0., "top1_gap": .8352 - .8362, "passed": True}
+            f"control_{progressive.comparison_control_key(plan, current, endpoint)}", reference_top1, moving=False)
+        paired = [] if rejected else [{"step": step, "ce_gap": 0., "top1_gap": .8352 - reference_top1, "passed": True}
                                      for step in progressive.holdout_window(endpoint)]
         result = {"plan_sha256": digest, "stage": asdict(current), "candidate": candidate, "control": control,
                   "paired": paired, "net": current.nominal_net, "mask_net": current.nominal_net, "passed": not rejected}
@@ -1942,7 +1943,7 @@ def test_compact_pair_holds_shared_parent_only_until_control_restores(progressiv
 
     class Pages:
         def __init__(self, path, cache, first, last, deadline):
-            assert (path, first, last, deadline) == (Path(source), stage.window[0], stage.window[-2], plan["deadline"])
+            assert (path, first, last, deadline) == (Path(source), stage.end - 200, stage.end - 50, plan["deadline"])
             self.closed = False
 
         def observe(self, metric):
@@ -1959,7 +1960,7 @@ def test_compact_pair_holds_shared_parent_only_until_control_restores(progressiv
 
     def measure(root, work, plan, stage, compute, label, *, cut=None, on_metric=None, **options):
         if cut is not None:
-            on_metric({"kind": "train", "step": stage.window[0]})
+            on_metric({"kind": "train", "step": stage.end - 100})
             return {"passed": passed, "endpoint": stage.end}
         assert options == {"control_end": stage.end, "resident_branch": receipt}
         assert events == ["candidate", "resident"]
@@ -1974,6 +1975,48 @@ def test_compact_pair_holds_shared_parent_only_until_control_restores(progressiv
 
     assert progressive.run_attempt(tmp_path, tmp_path, plan, {}, stage, None, 0) == {"passed": passed}
     assert events == (["candidate", "resident", "released"] if passed else ["candidate", "released"])
+
+
+def test_parent_page_holder_starts_once_on_late_training(progressive, tmp_path, monkeypatch):
+    worker = importlib.import_module("pruning_progressive_dose")
+    launches = []
+    holder = worker.BranchPages(tmp_path / "source", tmp_path / "cache", 1050, 1200, time.time() + 3600)
+    monkeypatch.setattr(worker, "enough_background_memory", lambda: True)
+    monkeypatch.setattr(worker.subprocess, "Popen", lambda command, **options: launches.append((command, options)))
+    holder.observe({"kind": "train", "step": 1000})
+    holder.observe({"kind": "holdout", "step": 1050})
+    holder.observe({"kind": "train", "step": 1250})
+    assert not launches
+    holder.observe({"kind": "train", "step": 1150})
+    holder.observe({"kind": "train", "step": 1200})
+    (command, options), = launches
+    assert command[-4:-1] == ["--hold-parent", str(holder.source), str(holder.cache)]
+    assert options["env"]["CUDA_VISIBLE_DEVICES"] == ""
+
+
+def test_parent_page_holder_prioritizes_mask_then_optimizer(progressive, tmp_path, monkeypatch, capsys):
+    worker = importlib.import_module("pruning_progressive_dose")
+    branch_cache = importlib.import_module("sparsify.train.branch_cache")
+    source = tmp_path / "source"
+    source.mkdir()
+    for name in branch_cache.FILES:
+        (source / name).write_bytes(b"component")
+    identity = branch_cache._identities(source)
+    monkeypatch.setattr(branch_cache, "windows_branch_identity", lambda _: identity)
+    monkeypatch.setattr(branch_cache, "cached_branch_files", lambda *a, **kw: {})
+    monkeypatch.setattr(worker, "select", lambda *_: ([], [], []))
+    monkeypatch.setattr(worker, "enough_background_memory", lambda _: True)
+    mapped = []
+    mmap_file = worker.mmap.mmap
+
+    def observe(fd, *args, **kwargs):
+        mapped.append(Path(os.readlink(f"/proc/self/fd/{fd}")).name)
+        return mmap_file(fd, *args, **kwargs)
+
+    monkeypatch.setattr(worker.mmap, "mmap", observe)
+    assert worker.hold_branch_pages(source, tmp_path / "cache", time.time() + 3600) == 0
+    assert mapped == ["halt.pt", "optimizer.pt"]
+    assert json.loads(capsys.readouterr().out) == {"source": str(source), "files": identity}
 
 
 @pytest.mark.parametrize("witness", [False, True])

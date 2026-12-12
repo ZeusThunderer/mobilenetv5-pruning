@@ -69,16 +69,17 @@ def committed_compact_pair(root, state, deadline):
             or min(result["net"], result["mask_net"]) < stage.minimum_net or result["endpoint"] != end
             or candidate != read(work / "progressive_candidate_0.json")
             or control != read(work / f"progressive_control_{control_key}.json")
-            or candidate["checkpoint"] != state["checkpoint"] or candidate["window"][-1] != state["holdout"]
+            or candidate["passed"] is not True or candidate["checkpoint"] != state["checkpoint"]
+            or candidate["window"][-1] != state["holdout"]
             or read(cycle / "accepted.json") != state
             or not committed_before(cycle, state, deadline, cutoff=deadline, filename=COMMIT, check_rename_time=True)):
         return None
     for arm, name in ((candidate, expected_candidate), (control, expected_control)):
-        if (arm["run"] != name or arm["endpoint"] != end or not arm["passed"]
+        if (arm["run"] != name or arm["endpoint"] != end
                 or arm["checkpoint"] != str(root / name / "ckpt" / f"step_{end:08d}")
                 or not measured_window(root, name, end, state["accepted_at"], arm["window"])
-                or not recovery_window_passes({row["step"]: row for row in arm["window"]}, end,
-                                              plan["max_loss"], plan["min_top1"])):
+                or arm["passed"] is not recovery_window_passes({row["step"]: row for row in arm["window"]}, end,
+                                                               plan["max_loss"], plan["min_top1"])):
             return None
     paired, rows = matched_window({row["step"]: row for row in candidate["window"]},
                                  {row["step"]: row for row in control["window"]}, end)
