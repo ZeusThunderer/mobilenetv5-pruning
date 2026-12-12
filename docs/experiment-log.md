@@ -11,14 +11,37 @@ seven live-gradient cuts. In the batch-64 attempt those tensors supplied
 floor on two of its three strict checks. Its frozen opening alone removed
 6,337 weights from one tensor, despite more distributed live cuts.
 
+The batch-128 run recorded three strict top-1 scores of 83.46%, 83.48% and
+83.44%, with CE of 0.628257, 0.627467 and 0.628131. The trainer stopped at
+step 1,106,750. The eight cuts and returns left 106,448 provisional net
+removals in the ledger. The absolute gate still requires 83.50% on every
+strict check.
+
 The next comparison can reuse the warm checkpoint and the batch-64 optimizer
-schedule if batch 128 fails the absolute gate with a verified concentrated
-dose. Its new opening calibration and live selections limit every tensor to
-12% of the scheduled cut size, or 2,280 weights at this dose. The exact
-minimum signed spend and curvature proposals both obey the limit. The live
+schedule after verifying the rejected batch-128 dose. Its new opening
+calibration and live selections limit every tensor to 12% of the scheduled
+cut size, or 2,280 weights at this dose. This requires at least 4,621 new
+coordinates in the opening selection. The minimum signed spend calculation
+and curvature proposals both obey the limit. The live
 stage-2 quota and the existing signed, absolute and paired quality checks
 still apply. Acceptance binds the cap to the calibration, trainer config,
 cut ledger and later cycles.
+
+At 15:31 Moscow time the controller reopened after the rejected branch
+saved its checkpoint. The physical mask check confirmed 106,448 removals
+in the rejected branch and admitted the layer-capped comparison. Its new
+8,000-image calibration finished at 15:35. It selected all 19,008 eligible
+weights across 178 tensors, with a maximum of 2,280 in any tensor and signed
+spend of 0.004666588. The calibration checksum matched the saved pack. The
+coordinate audit found 12,943 selections that were absent from the earlier
+opening. The trainer started from the same warm checkpoint at batch 64
+and applied the full calibrated selection at step 1,105,000.
+
+The first live-gradient cut at step 1,105,132 also applied all 19,008
+removals. It used 202 tensors with a maximum of 928 weights in one tensor.
+It passed the stage-2 screen at 3,421 weights. Signed spend was 0.005288322,
+and the live selector took 0.715 seconds. The absolute and matched holdout
+checks still determine whether the candidate enters the accepted ledger.
 
 ## 2026-12-12 — Fixed-mask affine recovery from the C407 seed retrial
 
