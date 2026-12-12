@@ -218,6 +218,29 @@ Both C414 calibration binaries matched their recorded SHA-256 values.
 The first cut removed all 23,760 requested positive-score weights. It
 spent 0.005556098 of the available 0.005556554 signed budget.
 
+C414 completed its four primary cuts and returns in 327.9 seconds from
+the first cut to the last return. The signed ledger recorded 95,040
+gross cuts, 28,512 returns and 66,528 provisional net removals. Its
+first three strict checks reached 83.45%, 83.35% and 83.48% top-1. The
+last result made every remaining three-check window infeasible and the
+trainer stopped at +1,250. The C413 acceptance remained current. C414
+then started the registered 11,880-weight reserve from the same C413
+parent using its precomputed calibration. Its first cut removed all
+11,880 positive-score weights. The reserve restored that same parent in
+59.95 seconds on the ordinary path, versus 5.77 seconds after overlapping
+the primary restore with calibration. The two restores were measured at
+different times in the same cycle.
+
+A requested RMSNorm evaluation audit now runs after the exact terminal
+checkpoint of a fixed-mask BF16 CUDA control has been saved. It replays
+the authoritative 10,000-image deterministic holdout from the same
+resident weights, then measures an eager no-grad variant that skips the
+gradient-only hook on dense channels-last tensors. It compares all raw
+BF16 logits, batch sizes, labels and the exact aggregate metrics. Four
+short runs in opposite orders on the warmed model supplement the full-pass
+timings. The audit writes its own receipt and the ordinary evaluator
+continues to supply the metrics used by the controller.
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1

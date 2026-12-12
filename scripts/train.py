@@ -809,6 +809,18 @@ def main() -> None:
                if torch.cuda.is_available() and state.device.type == "cuda" else 0)
         print(f"peak host RSS: main {me:.2f} GiB, largest child {kids:.2f} GiB | peak GPU alloc {gpu:.2f} GiB")
 
+    if (trained_cleanly and not state.stop and state.step == max_steps and deterministic_holdout
+            and state.device.type == "cuda" and state.precision == "bf16" and state.pruner is state.defroster is None
+            and "holdout" in evals):
+        try:
+            from sparsify.train.evaluate_audit import REQUEST, run_requested_audit
+
+            if (run_dir / REQUEST).is_file() and checkpoint.exists(run_dir, state.step) is not None:
+                run_requested_audit(run_dir, state.model, evals["holdout"], parent=getattr(cfg.init, "ckpt", None), step=state.step)
+        except Exception as error:  # noqa: BLE001
+            # A diagnostic failure cannot invalidate a committed control.
+            print(f"Optional evaluation audit failed after checkpointing: {error}", file=sys.stderr, flush=True)
+
 
 if __name__ == "__main__":
     main()
