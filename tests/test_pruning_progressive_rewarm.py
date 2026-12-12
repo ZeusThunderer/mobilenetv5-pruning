@@ -218,6 +218,39 @@ def test_batch_headroom_rejects_a_passing_receipt_with_unqualified_top1(refresh,
     assert not batch.can_batch_wide(work, original, case.compute.remaining_seconds)
 
 
+def test_batch_headroom_nonzero_receipt_requires_unchanged_model_and_mask(refresh, monkeypatch):
+    batch = importlib.import_module("pruning_progressive_batch_headroom")
+    root, *_ = refresh.inputs
+    tip = root / "warm/ckpt/step_00001750"
+    tip.mkdir(parents=True)
+    model, mask = tip / "model.pt", tip / "halt.pt"
+    model.write_bytes(b"model")
+    mask.write_bytes(b"mask")
+    scans = []
+
+    def scan(checkpoint, total):
+        assert checkpoint == tip and total == 10
+        scans.append(1)
+        return 10 - len(scans)
+
+    monkeypatch.setattr(batch, "physical_nonzeros", scan)
+    assert batch._verified_probe_nonzeros(tip, 10) == batch._verified_probe_nonzeros(tip, 10) == 9
+    model.write_bytes(b"changed model")
+    assert batch._verified_probe_nonzeros(tip, 10) == batch._verified_probe_nonzeros(tip, 10) == 8
+    mask.write_bytes(b"changed mask")
+    assert batch._verified_probe_nonzeros(tip, 10) == batch._verified_probe_nonzeros(tip, 10) == 7
+    assert len(scans) == 3
+
+    def changing_scan(checkpoint, total):
+        mask.write_bytes(b"changed during verification")
+        return 8
+
+    monkeypatch.setattr(batch, "physical_nonzeros", changing_scan)
+    model.write_bytes(b"another model")
+    with pytest.raises(ValueError, match="changed during physical verification"):
+        batch._verified_probe_nonzeros(tip, 10)
+
+
 @pytest.mark.parametrize("accumulated", [False, True])
 def test_batch_headroom_reserve_reuses_opening_pack_after_a_verified_narrow_miss(refresh, monkeypatch, accumulated):
     case = refresh

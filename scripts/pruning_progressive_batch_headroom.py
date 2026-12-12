@@ -23,12 +23,13 @@ from pruning_progressive import (
     read,
     receipt_endpoint,
     recipe_digest,
+    record,
     run_attempt,
     stage_budget_seconds,
     verify_decision,
     verify_dose,
 )
-from pruning_progressive_dose import verify_rejected_dose
+from pruning_progressive_dose import file_identities, verify_rejected_dose
 from pruning_progressive_reanchor import (
     _frozen,
     _paired_result,
@@ -58,6 +59,33 @@ def probe_plan(state, original):
             "max_ce": .631}
 
 
+def _verified_probe_nonzeros(checkpoint, total):
+    files = (checkpoint / "model.pt", checkpoint / "halt.pt")
+    try:
+        identity = file_identities(files)
+    except FileNotFoundError:
+        return physical_nonzeros(checkpoint, total)
+    receipt = checkpoint.parents[1] / f"physical_nonzeros_{checkpoint.name}.json"
+    digest = recipe_digest({"checkpoint": str(checkpoint), "total": total, "files": identity})
+    try:
+        saved = read(receipt) if receipt.resolve() == receipt else None
+    except (OSError, ValueError):
+        saved = None
+    if isinstance(saved, dict) and saved.get("inputs_sha256") == digest:
+        count = saved.get("nonzeros")
+        if type(count) is int and 0 < count <= total and file_identities(files) == identity:
+            return count
+    count = physical_nonzeros(checkpoint, total)
+    if file_identities(files) != identity:
+        raise ValueError("The batch-128 checkpoint changed during physical verification")
+    if receipt.resolve() == receipt:
+        try:
+            record(receipt, {"inputs_sha256": digest, "nonzeros": count})
+        except OSError:
+            pass
+    return count
+
+
 def _measure_probe(root, state, original, probe):
     run = root / f"fast_c{original['cycle']:03d}_{original['work']}_{DIRECTORY}"
     start, end = probe["start"], probe["end"]
@@ -81,7 +109,7 @@ def _measure_probe(root, state, original, probe):
     if (tip.resolve() != tip or not (tip / "recovery_average.pt").is_file()
             or verify_control_anchor(root, state, tip) != end
             or not observed_full_recovery(run, average_from, steps, deterministic_holdout=True)
-            or physical_nonzeros(tip, original["total"]) != state["live_weights"]):
+            or _verified_probe_nonzeros(tip, original["total"]) != state["live_weights"]):
         raise ValueError("The batch-128 probe changed its registered mask, recovery cadence or nonzero count")
     measures = holdout(run)
     window = [measures[step] for step in steps]

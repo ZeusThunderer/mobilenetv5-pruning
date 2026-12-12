@@ -109,6 +109,18 @@ two 64-image microbatches. At 15:01 the first scheduled cut applied all
 spend of 0.004677107. The planned net dose is 106,448. The absolute and
 matched gates still determine acceptance.
 
+At update +250 the compiled holdout reached 83.38% top-1 and 0.628655 CE.
+The earlier eight-cut run with batch 64 measured 83.51% and 0.626891 at
+the same update. The median sampled update time from +100 through +250
+was 0.784 seconds with batch 128 and 0.401 seconds with batch 64.
+
+Reopening the batch-headroom comparison repeated full physical nonzero
+scans of the same warm checkpoint. Those scans took 23.4 and 23.7 seconds
+in two recent controller processes. The verification now records the count
+against the model and mask file identities. A change to either file forces
+a new scan. Mask lineage, the training recipe and the holdout evidence are
+still verified for every replay.
+
 A compact cut can qualify at the nominal endpoint or either of its last
 two 250-update boundaries. The matching no-cut run now handles early
 holdouts every 500 updates with the original full optimizer schedule in
