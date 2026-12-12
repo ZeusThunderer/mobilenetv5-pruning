@@ -165,6 +165,11 @@ still pass three consecutive strict checks. The no-cut control ends at the
 same step as the passing candidate and uses the same paired limits. A worse
 first miss or a later failing check stops when the planned window cannot pass.
 
+A close, rejected primary batch-128 recovery and its original moving
+checkpoint remain available while the reserve fits within the existing
+wide-stage disk budget. A started rotation still completes, and acceptance
+rotates the superseded checkpoints through the regular cleanup.
+
 ## 2026-12-12 — Fixed-mask affine recovery from the C407 seed retrial
 
 C406 remains accepted at step 1,103,250 with 115,396,421 live weights,

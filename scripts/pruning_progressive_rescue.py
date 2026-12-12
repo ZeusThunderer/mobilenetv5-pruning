@@ -21,6 +21,7 @@ from pruning_progressive import (
     MIN_FREE_FIXED,
     PROGRESSIVE_WORK,
     SKIPPED_CONTROL,
+    WIDENED_MIN_FREE,
     QualityStop,
     Stage,
     accepted_capped_recovery,
@@ -413,7 +414,34 @@ def retire_failed_rescue_pair(root, work, state, original, stage, result):
     return True
 
 
+def keep_failed_primary_recovery(root, work, original):
+    """Keep a close full-dose recovery available while the reserve has space."""
+    if original.get("max_layer_cut_fraction") != LAYER_CUT_FRACTION or shutil.disk_usage(root).free < WIDENED_MIN_FREE:
+        return False
+    tail = work / PRIMARY_DIRECTORY
+    frozen, receipt = tail / "plan.json", tail / "result.json"
+    if (not frozen.is_file() or not receipt.is_file() or (tail / "rejected_candidate_rotation.json").exists()
+            or (work / "progressive_rejected_rotation.json").exists()):
+        return False
+    plan, result = read(frozen), read(receipt)
+    candidate = result.get("candidate", {})
+    if (result.get("passed") is not False or candidate.get("passed") is not False
+            or plan.get("parent") != original["parent"] or plan.get("cycle") != original["cycle"]
+            or plan.get("grad_accum_steps") != CAPPED_RECOVERY_ACCUMULATION):
+        return False
+    rows = candidate.get("window", [])
+    floor = plan["min_top1"]
+    if (not rows or not any(row["top1"] < floor for row in rows)
+            or not all(floor - TOP1_BAND <= row["top1"] <= 1 and 0 < row["loss"] <= plan["max_loss"] for row in rows)):
+        return False
+    step = candidate.get("infeasible_at", plan["end"])
+    tip = root / tail_run(plan, "candidate") / "ckpt" / f"step_{step:08d}"
+    return candidate.get("checkpoint") == str(tip) and (tip / "meta.json").is_file()
+
+
 def retire_failed_recovery(root, work, state, original, stage, result, attempt):
+    if attempt == 0 and keep_failed_primary_recovery(root, work, original):
+        return
     if not retire_failed_rescue_candidate(root, work, state, original, stage, result, attempt=attempt) and attempt == 1:
         retire_failed_rescue_pair(root, work, state, original, stage, result)
 

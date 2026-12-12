@@ -152,6 +152,34 @@ def test_unstarted_recovery_can_reuse_a_committed_parent_after_legacy_stage_regi
     assert rescue.recovery_plan(*args, legacy, accepted_parent=parent) == legacy
 
 
+@pytest.mark.parametrize("condition", ["headroom", "low_disk", "started_rotation", "large_miss"])
+def test_close_primary_recovery_is_retained_only_with_space_for_reserve(modules, tmp_path, monkeypatch, condition):
+    progressive, rescue, _ = modules
+    work, parent, original, stage, outcome = registered_reserve(tmp_path, progressive, 0, attempt=0)
+    original.update(max_layer_cut_fraction=.12, fixed_recovery_grad_accum_steps=2)
+    source = Path(outcome["candidate"]["checkpoint"])
+    step = outcome["candidate"]["infeasible_at"]
+    plan = rescue.recovery_plan(tmp_path, original, stage, outcome, source, step, stage.nominal_net, 0, None)
+    recovery = work / rescue.PRIMARY_DIRECTORY
+    recovery.mkdir()
+    progressive.record(recovery / "plan.json", plan)
+    tip = checkpoint(tmp_path / rescue.tail_run(plan, "candidate"), step + 500, progressive.record)
+    result = {"candidate": {"checkpoint": str(tip), "infeasible_at": step + 500, "passed": False,
+                            "window": [{"step": step + 250, "top1": .8354, "loss": .63},
+                                       {"step": step + 500, "top1": .8339 if condition == "large_miss" else .8344,
+                                        "loss": .6297}]}, "passed": False}
+    progressive.record(recovery / "result.json", result)
+    if condition == "started_rotation":
+        (recovery / "rejected_candidate_rotation.json").touch()
+    free = rescue.WIDENED_MIN_FREE - (condition == "low_disk")
+    monkeypatch.setattr(rescue.shutil, "disk_usage", lambda _: SimpleNamespace(free=free))
+    retired = []
+    monkeypatch.setattr(rescue, "retire_failed_rescue_candidate", lambda *a, **k: retired.append(k["attempt"]))
+    assert rescue.keep_failed_primary_recovery(tmp_path, work, original) is (condition == "headroom")
+    rescue.retire_failed_recovery(tmp_path, work, parent, original, stage, outcome, 0)
+    assert retired == ([] if condition == "headroom" else [0])
+
+
 @pytest.mark.parametrize("index", [0, 1, 2])
 def test_near_miss_freezes_the_verified_reserve_at_its_actual_step(modules, tmp_path, monkeypatch, index):
     progressive, rescue, _ = modules

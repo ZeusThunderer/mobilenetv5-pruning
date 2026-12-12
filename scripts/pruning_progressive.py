@@ -1459,7 +1459,10 @@ def rotate_rejected_primary(root, work, plan, state, result):
 
 
 def reclaim_failed_primary_recovery(root, work, plan, state, stage, result):
-    from pruning_progressive_rescue import retire_failed_rescue_candidate
+    from pruning_progressive_rescue import (
+        keep_failed_primary_recovery,
+        retire_failed_rescue_candidate,
+    )
 
     if (result["passed"] or result["candidate"]["passed"] or result["control"] != SKIPPED_CONTROL
             or not result["candidate"].get("checkpoint") or (work.parent / "accepted.json").exists()):
@@ -1469,6 +1472,8 @@ def reclaim_failed_primary_recovery(root, work, plan, state, stage, result):
     except FileNotFoundError:
         return False
     if current["cycle"] != state["cycle"] or current["checkpoint"] != state["checkpoint"]:
+        return False
+    if keep_failed_primary_recovery(root, work, plan):
         return False
     if not retire_failed_rescue_candidate(root, work, state, plan, stage, result, attempt=0):
         return False

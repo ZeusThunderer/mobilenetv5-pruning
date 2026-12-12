@@ -1678,6 +1678,10 @@ def test_failed_primary_recovery_releases_only_verified_rejections(progressive, 
     assert not progressive.reclaim_failed_primary_recovery(tmp_path, work, plan, state, stage, result)
     assert checkpoint.is_dir() and not checked
     verified[0] = True
+    with monkeypatch.context() as changes:
+        changes.setattr(rescue, "keep_failed_primary_recovery", lambda *a: True)
+        assert not progressive.reclaim_failed_primary_recovery(tmp_path, work, plan, state, stage, result)
+    assert checkpoint.is_dir() and not checked
     assert progressive.reclaim_failed_primary_recovery(tmp_path, work, plan, state, stage, result)
     assert not checkpoint.exists() and metrics.is_file() and parent.is_dir()
     assert progressive.reclaim_failed_primary_recovery(tmp_path, work, plan, state, stage, result)
