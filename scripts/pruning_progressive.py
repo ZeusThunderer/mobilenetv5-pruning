@@ -922,6 +922,9 @@ def registered_plan(root, work, state, settings, compute):
             for key in ("stop_infeasible", "decision_holdout_only"):
                 if existing is None or existing.get(key) is True:
                     base[key] = True
+            if (base.get("continuous_compact_recovery") is True and base.get("stop_infeasible") is True
+                    and (existing is None or existing.get("continue_feasible_window") is True)):
+                base["continue_feasible_window"] = True
             if base.get("decision_holdout_only") and (existing is None or "control_source_holdout_sha256" in existing):
                 source_holdout = control_source_holdout(base, stage)
                 if source_holdout is not None and source_holdout == state.get("holdout"):
@@ -959,6 +962,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("skip_moving_opening_sha256") != base.get("skip_moving_opening_sha256")
                 or plan.get("joint_reserve_calibration") is not base.get("joint_reserve_calibration")
                 or plan.get("continuous_compact_recovery") is not base.get("continuous_compact_recovery")
+                or plan.get("continue_feasible_window") is not base.get("continue_feasible_window")
                 or plan.get("incumbent_cuts") != base.get("incumbent_cuts")
                 or plan.get("compact_width_growth") is not base.get("compact_width_growth")
                 or plan.get("bind_control_schedule") is not base.get("bind_control_schedule")
@@ -999,7 +1003,8 @@ def activity(work, plan, label, action, *args, on_metric=None, **kwargs):
 def progressive_gate(stage, plan):
     steps = stage.end - stage.start
     return RecoveryGate(steps, plan["max_loss"], plan["min_top1"], max_steps=recovery_ceiling(stage, plan) - stage.start,
-                        stop_infeasible=plan.get("stop_infeasible", False))
+                        stop_infeasible=plan.get("stop_infeasible", False),
+                        continue_feasible_window=plan.get("continue_feasible_window", False))
 
 
 def training_options(stage, plan, *, cut):
@@ -1414,6 +1419,8 @@ def arm_inputs(plan, stage, name, *, moving):
     if moving and plan.get("continuous_compact_recovery"):
         inputs["train.recovery"] = {"min_steps": stage.end - stage.start, "max_steps": limit - stage.start,
                                     "max_loss": plan["max_loss"], "min_top1": plan["min_top1"], "stop_infeasible": True}
+        if plan.get("continue_feasible_window") is True:
+            inputs["train.recovery"]["continue_feasible_window"] = True
     for key in ("live_stage2_cut_fraction", "max_layer_cut_fraction"):
         if key in plan:
             inputs[f"prune.{key}"] = plan[key] if moving else None
@@ -1895,6 +1902,9 @@ def verify_pending(work, state, pending, cutoff):
     if "bind_control_schedule" in plan and (plan["bind_control_schedule"] is not True
             or plan.get("compact_width_growth") is not True or "incumbent_cuts" not in plan):
         raise ValueError("The registered control schedule key requires a compact width comparison")
+    if "continue_feasible_window" in plan and (plan["continue_feasible_window"] is not True
+            or plan.get("continuous_compact_recovery") is not True or plan.get("stop_infeasible") is not True):
+        raise ValueError("A feasible-window policy requires the registered continuous compact schedule")
     if "reanchor_sha256" in proof:
         return verify_reanchored_pending(work, stage_work, state, pending, plan, proof, cutoff)
     if proof.get("training_seed") != plan.get("training_seed"):

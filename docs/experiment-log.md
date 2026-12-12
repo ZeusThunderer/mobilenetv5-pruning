@@ -80,6 +80,16 @@ from the first cut through the last return. The earlier C409 reserve took
 retained 66,528 provisional net removals, with 4.44 seconds recorded for
 live selection. Acceptance still requires the physical and paired checks.
 
+The compact candidate's four strict scores were 83.27%, 83.46%, 83.50%
+and 83.44%. The last result made the remaining window infeasible at step
+1,115,500. Its CE was 0.628299, and the last three scores were within six
+images of the absolute floor. The saved checkpoint independently verified
+66,528 physical and scheduled net removals. One fixed-mask recovery started
+from that checkpoint at 1.9e-6 with two 64-image microbatches. It has a
+750-update minimum and one extra interval for a first check within 0.10
+percentage points of the floor. A passing candidate would still require
+the no-cut prefix and identical fixed-mask recovery comparison.
+
 New ordinary compact stages also evaluate the preliminary no-cut holdouts
 every 500 updates when the accepted source holdout is available. The strict
 250-update decision window stays registered at the original steps. This
@@ -99,6 +109,13 @@ A passing half-dose reserve may also finish at any of its registered
 extended endpoints. The existing midpoint-dose follow-up checks its
 measured endpoint, accepted checkpoint, dose and matched holdout results
 before it registers a new comparison.
+
+New continuous compact registrations also keep a recovery window open while
+the measured strict checks still leave a complete three-check window possible
+within the registered ceiling. A regression reproduces an early accuracy dip
+that the old trend stopped even though the same trajectory could pass at the
+ceiling. The controller still stops immediately when a below-floor sample
+appears in every remaining window. Existing trials keep their frozen rule.
 
 ## 2026-12-12 — Tensor concentration in the C407 wider cut
 

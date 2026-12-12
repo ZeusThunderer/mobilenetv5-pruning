@@ -354,13 +354,14 @@ def test_direct_acceptance_follows_through_on_its_qualified_dose(progressive, tm
         progressive.verify_pending(followup.parent, state, {"deadline_policy": {"progressive": {"work": namespace}}}, None)
 
 
-@pytest.mark.parametrize("cuts,offset,rejected,seed,accumulation", [
-    (4, 0, False, None, None), (4, 250, False, None, None), (4, 500, False, None, None),
-    (4, 0, True, None, None), (4, 500, True, None, None), (8, 250, False, None, None),
-    (4, 250, False, 1, None), (4, 250, False, None, 2),
+@pytest.mark.parametrize("cuts,offset,rejected,seed,accumulation,feasible_window", [
+    (4, 0, False, None, None, False), (4, 250, False, None, None, False), (4, 500, False, None, None, False),
+    (4, 0, True, None, None, False), (4, 500, True, None, None, False), (8, 250, False, None, None, False),
+    (4, 250, False, 1, None, False), (4, 250, False, None, 2, False),
+    (8, 500, False, 0, None, True), (8, 250, True, 0, None, True),
 ])
 def test_continuous_compact_matches_oneshot_control_at_saved_endpoint(
-    progressive, tmp_path, monkeypatch, cuts, offset, rejected, seed, accumulation,
+    progressive, tmp_path, monkeypatch, cuts, offset, rejected, seed, accumulation, feasible_window,
 ):
     campaign = importlib.import_module("pruning_campaign")
     fast = importlib.import_module("fast_pruning")
@@ -378,6 +379,8 @@ def test_continuous_compact_matches_oneshot_control_at_saved_endpoint(
             "continuous_compact_recovery": True, "stop_infeasible": True, "decision_holdout_only": True,
             "checkpoint_every": stage.end - stage.start, "min_top1": .835, "max_loss": .69, "deadline": time.time() + 10000,
             "total": 295889472}
+    if feasible_window:
+        plan["continue_feasible_window"] = True
     if seed is not None:
         plan["training_seed"] = seed
     if accumulation is not None:
@@ -404,6 +407,7 @@ def test_continuous_compact_matches_oneshot_control_at_saved_endpoint(
         assert config["optim"]["recovery_decay_steps"] == limit - stage.fixed
         if moving:
             assert training.get("staged_endpoint") is None and training["recovery"]["min_steps"] == stage.end - stage.start
+            assert training["recovery"].get("continue_feasible_window", False) is feasible_window
         else:
             assert training.get("staged_endpoint") == (endpoint if endpoint < limit else None)
             assert ("--stop-at-stage" in args) is (endpoint < limit)
@@ -481,7 +485,7 @@ def test_continuous_compact_matches_oneshot_control_at_saved_endpoint(
         if seed is not None:
             assert control_key != progressive.control_key_at(stage, endpoint)
             control_config = tmp_path / result["control"]["run"] / "config.json"
-            progressive.record(control_config, {**progressive.read(control_config), "seed": 0})
+            progressive.record(control_config, {**progressive.read(control_config), "seed": seed + 1})
             with pytest.raises(campaign.TrainingInputsError, match="Training inputs differ for seed"):
                 progressive.verify_pending(cycle, state, pending, cutoff=plan["deadline"])
 
@@ -913,6 +917,7 @@ def test_compact_repeat_uses_the_registered_opening_holdout_and_spaced_control(p
     assert stage == replace(prior, start=prior.end)
     assert plan["joint_reserve_calibration"] is True and "incumbent_target" not in plan
     assert plan["continuous_compact_recovery"] is True and plan["early_control_holdout_every"] == 500
+    assert plan["continue_feasible_window"] is True
     assert progressive.reserve_stage(stage, plan, control_passed=False).target == 12672
     assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
     options = progressive.training_options(stage, plan, cut={})
@@ -921,6 +926,7 @@ def test_compact_repeat_uses_the_registered_opening_holdout_and_spaced_control(p
     assert inputs["train.eval_every"] == 250
     assert options["deterministic_recovery_holdout_start"] == stage.window[0]
     assert options["gate"].min_top1 == settings["min_top1"] and options["gate"].max_loss == settings["max_loss"]
+    assert options["gate"].continue_feasible_window is True
     assert "early_holdout_every" not in options
     control = progressive.training_options(stage, plan, cut=None)
     assert control["early_holdout_every"] == 500 and control["eval_at_start"] is False
@@ -930,7 +936,8 @@ def test_compact_repeat_uses_the_registered_opening_holdout_and_spaced_control(p
     assert "eval_at_start" not in progressive.training_options(stage, {**plan, "live_stage2_cut_fraction": .2}, cut={})
 
     legacy = {key: value for key, value in plan.items()
-              if key not in {"skip_moving_opening_sha256", "joint_reserve_calibration", "early_control_holdout_every"}}
+              if key not in {"skip_moving_opening_sha256", "joint_reserve_calibration", "early_control_holdout_every",
+                             "continue_feasible_window"}}
     progressive.record(work / "progressive_plan.json", legacy)
     assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (legacy, stage)
     assert "eval_at_start" not in progressive.training_options(stage, legacy, cut={})

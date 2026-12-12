@@ -46,6 +46,25 @@ def test_dynamic_recovery_keeps_pre_lookahead_windows_eligible():
     assert gate.decision(curve([0.7] * 4), 170000, 170750, every=250) is None
 
 
+def test_compact_recovery_checks_feasible_windows_after_an_earlier_accuracy_dip():
+    start = 170000
+    gate = RecoveryGate(1750, .69, .835, max_steps=2250, stop_infeasible=True, continue_feasible_window=True)
+    legacy = RecoveryGate(1750, .69, .835, max_steps=2250, stop_infeasible=True)
+    margins = [.836] * 5 + [.8362, .8347, .8351, .8352, .8356]
+    history = curve([.628] * len(margins), margins, start=start)
+    assert gate.decision(history, start, start + 1500, 250) is None
+    assert legacy.decision(history, start, start + 1750, 250)["status"] == "trend_stop"
+    assert gate.decision(history, start, start + 1750, 250)["status"] == "continue"
+    assert gate.decision(history, start, start + 2000, 250)["status"] == "continue"
+    assert gate.decision(history, start, start + 2250, 250)["status"] == "passed"
+
+    history[start + 2000]["top1"] = .8349
+    assert gate.decision(history, start, start + 2000, 250) == {
+        "offset": 2000, "status": "trend_stop", "censored": False, "infeasible_step": start + 2000,
+    }
+    assert gate.decision(history, start, start + 2250, 250)["status"] == "ceiling"
+
+
 def test_absolute_pass_keeps_training_until_the_frozen_paired_window_also_passes():
     start = 170000
     current = curve([.68] * 6, start=start)

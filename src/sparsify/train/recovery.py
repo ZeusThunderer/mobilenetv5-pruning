@@ -90,6 +90,7 @@ class RecoveryGate:
     stop_infeasible: bool = False
     paired_holdout: list[dict] | None = None
     first_check_top1_slack: float | None = None
+    continue_feasible_window: bool = False
 
     @property
     def fixed_three_check_window(self) -> bool:
@@ -118,6 +119,12 @@ class RecoveryGate:
             raise ValueError("First-check top-1 slack requires one extra fixed recovery check")
         if type(self.min_steps) is not int or self.min_steps <= 0:
             raise ValueError("Recovery requires a positive minimum number of steps")
+        if type(self.continue_feasible_window) is not bool or self.continue_feasible_window and (
+            not self.stop_infeasible or self.max_steps != self.min_steps + 2 * RECOVERY_INTERVAL
+            or self.trend_offset != 0 or self.window_trial or self.paired_holdout is not None
+            or self.first_check_top1_slack is not None
+        ):
+            raise ValueError("Continuing a feasible window requires a fixed two-interval extension")
         if any(not isinstance(value, (float, int)) or isinstance(value, bool) or not math.isfinite(value)
                for value in (self.max_loss, self.min_top1)):
             raise ValueError("Recovery requires finite mean loss and top-1 limits")
@@ -221,6 +228,11 @@ class RecoveryGate:
                 if row is not None and sample in reference and not paired_holdout_passes(row, reference[sample]):
                     return {"offset": offset, "status": "trend_stop", "censored": False, "infeasible_step": sample,
                             "paired_holdout_passed": False}
+        if self.continue_feasible_window:
+            if offset < self.min_steps:
+                return None
+            stopped = step >= end
+            return {"offset": offset, "status": "ceiling" if stopped else "continue", "censored": stopped}
         if (self.fixed_three_check_window or self.first_check_top1_slack is not None) and step == end:
             return {"offset": offset, "status": "ceiling", "censored": True}
         if self.paired_holdout is not None and self._absolute_passes(results, start, step, every):
