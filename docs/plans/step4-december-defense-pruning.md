@@ -734,6 +734,10 @@ from the accepted C402 checkpoint. Its seed, augmentation, data, model
 and optimizer settings match the moving arm. It logged the first 50
 optimizer updates at 02:51:16. The accepted cursor remains at C402 while
 the matched control runs.
+The C403 control reached 83.68% top-1 and CE 0.62844 at +2,000 on
+the compiled holdout. Its complete 3.86 GiB fixed-mask checkpoint took
+46.2 seconds to write, and the same worker logged +2,050 and +2,100
+after the save. The three strict paired checks begin at +2,750.
 
 C400 used 190 occupied seconds before the moving arm, 1,852 seconds
 from moving-arm launch to control launch and 1,805 seconds from control
@@ -743,6 +747,15 @@ holdouts. During a 40-second C401 sample, seven readings on the RTX
 5070 Ti showed 96–99% SM utilization and one showed 13%. These timings
 prioritize shortening the paired path while retaining its decision
 evidence. The sample gives no evidence of a sustained loader stall.
+The recorded C399–C403 fixed arms supplied 47 early compiled holdouts,
+including the C399 prefix and tail. The lowest top-1 was 83.32% and the
+highest CE was 0.63384. None crossed the early training guards of 82%
+or 0.72. Early holdouts took about 168–170 seconds in C401 and C402.
+Five fewer early checks could save about 64 seconds per cycle, with
+the first evaluation's warm-up still required. Evaluation and weight
+averaging share the registered 250-update cadence. Any change would
+need its own registered early-control schedule and unchanged strict
+decision checkpoints. The current controls retain their cadence.
 
 C400's two fixed-control checkpoint writes took 47.8 and 43.9 seconds.
 Each checkpoint includes about 564.5 MiB of masks and defrost protection
