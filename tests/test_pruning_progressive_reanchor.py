@@ -197,6 +197,7 @@ def test_batch128_four_cut_replays_warm_source_and_terminal_same_mask_miss(modul
 def test_batch128_compact_tail_runs_only_a_passing_candidates_matched_control(modules, tmp_path, monkeypatch, candidate_passed, four):
     progressive, _, _ = modules
     batch = importlib.import_module("pruning_progressive_batch_headroom")
+    rescue = importlib.import_module("pruning_progressive_rescue")
     work = tmp_path / "cycle_409/progressive_v3"
     attempt = batch.INCUMBENT_FOUR if four else batch.INCUMBENT
     tail_dir = work / (batch.INCUMBENT_FOUR_TAIL if four else batch.INCUMBENT_TAIL)
@@ -237,10 +238,11 @@ def test_batch128_compact_tail_runs_only_a_passing_candidates_matched_control(mo
 
     monkeypatch.setattr(batch, "_incumbent_tail_plan", lambda *_: (plan, "control_frozen"))
     monkeypatch.setattr(batch, "_verify_incumbent_tail_arm", lambda *_: None)
-    monkeypatch.setattr(batch, "check_resources", lambda *_a, **_kw: None)
-    monkeypatch.setattr(batch, "measure_arm", prefix)
-    monkeypatch.setattr(batch, "verify_control_anchor", lambda *_: start)
-    monkeypatch.setattr(batch, "verify_arm", lambda *_a, **_kw: (rows, config))
+    monkeypatch.setattr(rescue, "check_resources", lambda *_a, **_kw: None)
+    monkeypatch.setattr(rescue, "comparison_control_key", lambda *_: "frozen")
+    monkeypatch.setattr(rescue, "measure_arm", prefix)
+    monkeypatch.setattr(rescue, "verify_control_anchor", lambda *_: start)
+    monkeypatch.setattr(rescue, "verify_arm", lambda *_a, **_kw: (rows, config))
     monkeypatch.setattr(batch, "arm", fit)
     monkeypatch.setattr(batch, "pair_result", pair)
     args = (tmp_path, work, state, {}, stage, {})

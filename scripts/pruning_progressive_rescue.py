@@ -10,7 +10,7 @@ from pathlib import Path
 from fast_pruning import train, verify_control_anchor
 from pruning_bounded import observed_full_recovery
 from pruning_campaign import TrialTimeLimit, check_resources, validate_training_inputs
-from pruning_compute import CHECKPOINT_GRACE_SECONDS
+from pruning_compute import CHECKPOINT_GRACE_SECONDS, DeadlineReached
 from pruning_pilot import complete_checkpoint, holdout
 from pruning_progressive import (
     CAPPED_RECOVERY_ACCUMULATION,
@@ -20,6 +20,7 @@ from pruning_progressive import (
     LAYER_CUT_FRACTION,
     MIN_FREE_FIXED,
     PROGRESSIVE_WORK,
+    SHORT_CUTS,
     SKIPPED_CONTROL,
     WIDENED_MIN_FREE,
     QualityStop,
@@ -34,14 +35,19 @@ from pruning_progressive import (
     checkpoint_interval,
     comparison_control_key,
     control_source_holdout,
+    holdout_window,
+    measure_arm,
     read,
+    receipt_endpoint,
     recipe_digest,
     record,
+    recovery_ceiling,
     reload_before_pruning_retry,
     reserve_stage,
     timed_phase,
     training_options,
     verify_arm,
+    verify_decision,
     verify_dose,
     verify_early_control_holdouts,
     verify_incumbent_rejection,
@@ -72,7 +78,15 @@ COMPACT_DIRECTORY = "near_miss_compact"
 TOP1_BAND = .001
 
 
+def timely_receipt(path, deadline):
+    return path.is_file() and path.resolve() == path and path.stat().st_ctime_ns / 1e9 < deadline
+
+
 def reference_checkpoint(root, original, stage, step):
+    if original.get("four_cut_tail") is True:
+        key = comparison_control_key(original, stage, step)
+        name = arm_name(root, original, f"control_{key}", moving=False)
+        return root / name / "ckpt" / f"step_{step:08d}"
     uses_registered_key = "capped_rejection_sha256" in original or "fixed_recovery_grad_accum_steps" in original
     key = comparison_control_key(original, stage, stage.end) if uses_registered_key else stage.control_key
     if step == stage.end:
@@ -105,7 +119,10 @@ def recovery_directory(attempt):
 
 
 def candidate_source(work, state, plan, stage, result, attempt):
-    if plan.get("continuous_compact_recovery"):
+    continuous = plan.get("continuous_compact_recovery") is True
+    if continuous and (plan.get("four_cut_tail") is not True or attempt not in (0, 1)
+            or not supports_primary(plan) or plan["source"] != plan["parent"] or stage.cuts != SHORT_CUTS
+            or stage.lr != stage.floor_lr or plan.get("grad_accum_steps", 1) != 1):
         return None
     after_headroom = attempt == AFTER_HEADROOM
     if after_headroom:
@@ -123,14 +140,26 @@ def candidate_source(work, state, plan, stage, result, attempt):
             or result["plan_sha256"] != recipe_digest(plan) or plan["parent"] != state["checkpoint"]
             or candidate != read(work / f"progressive_candidate_{attempt}.json")):
         return None
-    step = candidate.get("infeasible_at", stage.end)
+    step = receipt_endpoint(stage, candidate) if continuous else candidate.get("infeasible_at", stage.end)
     path = Path(candidate["checkpoint"])
     root = work.parents[1]
     name = arm_name(root, plan, f"candidate_{attempt}", moving=True)
-    if (step not in stage.window or path != root / name / "ckpt" / f"step_{step:08d}"
+    endpoints = range(stage.end, recovery_ceiling(stage, plan) + 1, RECOVERY_INTERVAL) if continuous else stage.window
+    if (step not in endpoints or path != root / name / "ckpt" / f"step_{step:08d}"
             or not (path / "recovery_average.pt").is_file()):
         return None
     metrics = holdout(path.parents[1])
+    if continuous:
+        if result.get("endpoint") != step or candidate.get("run") != name:
+            return None
+        rows = [metrics.get(at, {}) for at in holdout_window(step)]
+        floor = plan["min_top1"]
+        if (all(row.get("evaluator") == DETERMINISTIC_HOLDOUT and 0 < row.get("t", math.inf) < plan["deadline"]
+                and 0 < row.get("loss", math.nan) <= min(plan["max_loss"], .631) for row in rows)
+                and all(floor <= row.get("top1", math.nan) <= 1 for row in rows[:2])
+                and round(floor - .0005, 4) <= rows[-1].get("top1", math.nan) < floor):
+            return path, step
+        return None
     observed = [metrics[s] for s in stage.window if s <= step and s in metrics]
     band = .002 if after_headroom else TOP1_BAND
     if (len(observed) != sum(s <= step for s in stage.window)
@@ -175,9 +204,12 @@ def compact_tail_attempt(work, original):
 def can_reopen(work, state, deadline, *, attempt=1):
     tail = work / (PRIMARY_DIRECTORY if attempt == 0 else DIRECTORY)
     decision = work / f"progressive_attempt_{attempt}.json"
-    if (tail / "result.json").exists() or not decision.is_file():
+    if not decision.is_file():
         return False
     plan = read(work / "progressive_plan.json")
+    finished = tail / "result.json"
+    if finished.is_file() and (plan.get("four_cut_tail") is not True or read(finished)["passed"] is not True):
+        return False
     result = read(decision)
     stage = Stage(**plan["stage"])
     frozen = (tail / "plan.json").is_file()
@@ -185,7 +217,8 @@ def can_reopen(work, state, deadline, *, attempt=1):
         stage = reserve_stage(stage, plan, False)
     else:
         reserve = work / "progressive_attempt_1.json"
-        if not supports_primary(plan) or not reserve.is_file() or read(reserve)["passed"]:
+        if (not supports_primary(plan) or reserve.is_file() and read(reserve)["passed"]
+                or not reserve.is_file() and plan.get("four_cut_tail") is not True):
             return False
     if plan.get("candidate_first") is not True or plan["deadline"] != deadline:
         return False
@@ -222,15 +255,28 @@ def freeze(root, work, state, original, stage, result, *, attempt=1, headroom_wi
     if selected is None:
         return None
     source, step = selected
-    verify_arm(root, original, stage, result["candidate"], moving=True)
+    continuous = original.get("four_cut_tail") is True
+    if continuous:
+        receipts = tuple(work.parent / name for name in ("progressive_plan.json", f"progressive_candidate_{attempt}.json",
+                                                         f"progressive_attempt_{attempt}.json"))
+        if (not all(timely_receipt(path, original["deadline"]) for path in receipts)
+                or read(receipts[0]) != original or read(receipts[2]) != result
+                or verify_decision(root, original, state, stage, result["candidate"], SKIPPED_CONTROL) != result):
+            raise ValueError("The four-cut recovery lost its timely signed-cut decision")
+    else:
+        verify_arm(root, original, stage, result["candidate"], moving=True)
     mask_net, net = verify_rejected_dose(verify_dose, original, state, stage, source, endpoint=step)
     if min(mask_net, net) < stage.minimum_net:
         return None
-    if step == stage.end and (result["mask_net"], result["net"]) != (mask_net, net):
+    if continuous and mask_net > stage.nominal_net:
+        raise ValueError("The four-cut recovery exceeded its registered signed dose")
+    reported_dose = "infeasible_at" not in result["candidate"] if continuous else step == stage.end
+    if reported_dose and (result["mask_net"], result["net"]) != (mask_net, net):
         raise ValueError("The rejected candidate differs from its verified signed dose")
     frozen = work / "plan.json"
     registered = read(frozen) if frozen.is_file() else None
-    plan = recovery_plan(root, original, stage, result, source, step, net, attempt, registered, accepted_parent=state)
+    plan = recovery_plan(root, original, stage, result, source, step, net, attempt, registered,
+                         accepted_parent=state, mask_net=mask_net)
     if headroom_witness:
         plan["headroom_witness"] = headroom_witness
     if attempt == COMPACT_SMOOTH:
@@ -249,6 +295,8 @@ def freeze(root, work, state, original, stage, result, *, attempt=1, headroom_wi
     if registered is not None:
         if registered != plan:
             raise ValueError("The registered near-miss recovery changed on resume")
+        if continuous and not timely_receipt(frozen, original["deadline"]):
+            raise ValueError("The four-cut recovery plan missed its cutoff witness")
     else:
         work.mkdir(exist_ok=True)
         record(frozen, plan)
@@ -273,12 +321,18 @@ def capped_recovery_parent_digest(root, original, state):
     return None
 
 
-def recovery_plan(root, original, stage, result, source, step, net, attempt, registered, *, accepted_parent=None):
+def recovery_plan(root, original, stage, result, source, step, net, attempt, registered, *, accepted_parent=None, mask_net=None):
     control = reference_checkpoint(root, original, stage, step)
     plan = {"variant": NEAR_MISS_TAIL_VARIANT, "work": original["work"], "parent": original["parent"],
             "cycle": original["cycle"], "deadline": original["deadline"], "total": original["total"],
             "max_loss": original["max_loss"], "min_top1": original["min_top1"], "net": net, "lr": stage.lr,
             "start": step, "end": step + STEPS, "sources": {"candidate": str(source), "control": str(control)}}
+    if original.get("four_cut_tail") is True:
+        receipt_key = "primary_sha256" if attempt == 0 else "reserve_sha256"
+        return {**plan, receipt_key: recipe_digest(result), "attempt": attempt, "end": step + STEPS + RECOVERY_INTERVAL,
+                "lr": stage.floor_lr, "grad_accum_steps": 1, "training_seed": original.get("training_seed", 0),
+                "mask_net": mask_net, "minimum_net": stage.minimum_net, "skip_start_eval": True, "stop_infeasible": True,
+                "first_check_top1_slack": TOP1_BAND}
     if attempt == 0:
         plan.update(attempt=0, lr=stage.floor_lr, primary_sha256=recipe_digest(result))
     elif attempt == AFTER_HEADROOM:
@@ -382,20 +436,27 @@ def failed_recovery_registration(root, work, state, original, stage, result, att
         return None
     plan = read(frozen)
     moving = result["candidate"]
-    step = moving.get("infeasible_at", stage.end)
+    continuous = original.get("four_cut_tail") is True
+    step = receipt_endpoint(stage, moving) if continuous else moving.get("infeasible_at", stage.end)
+    endpoints = range(stage.end, recovery_ceiling(stage, original) + 1, RECOVERY_INTERVAL) if continuous else stage.window
+    reported_dose = "infeasible_at" not in moving if continuous else step == stage.end
+    net = plan.get("net")
+    mask_net = plan.get("mask_net") if continuous else net
     source = root / arm_name(root, original, f"candidate_{attempt}", moving=True) / "ckpt" / f"step_{step:08d}"
     primary = Stage(**original["stage"])
     expected_stage = primary if attempt == 0 else reserve_stage(primary, original, False)
-    if (stage != expected_stage or step not in stage.window or original.get("candidate_first") is not True
+    if (stage != expected_stage or step not in endpoints or original.get("candidate_first") is not True
             or original.get("parent") != state["checkpoint"] or result.get("control") != SKIPPED_CONTROL
             or result.get("passed") is not False or moving.get("passed") is not False
             or result.get("stage") != asdict(stage) or result.get("plan_sha256") != recipe_digest(original)
             or read(work / "progressive_plan.json") != original
             or read(work / f"progressive_attempt_{attempt}.json") != result
             or read(work / f"progressive_candidate_{attempt}.json") != moving or moving.get("checkpoint") != str(source)
-            or type(net := plan.get("net")) is not int or not stage.minimum_net <= net <= stage.nominal_net
-            or step == stage.end and (result.get("mask_net"), result.get("net")) != (net, net)
-            or plan != recovery_plan(root, original, stage, result, source, step, net, attempt, plan, accepted_parent=state)):
+            or type(net) is not int or net < stage.minimum_net
+            or type(mask_net) is not int or not stage.minimum_net <= mask_net <= stage.nominal_net
+            or reported_dose and (result.get("mask_net"), result.get("net")) != (mask_net, net)
+            or plan != recovery_plan(root, original, stage, result, source, step, net, attempt, plan,
+                                     accepted_parent=state, mask_net=mask_net)):
         raise ValueError("The rejected near-miss candidate differs from its frozen recovery")
     return tail, plan, outcome
 
@@ -434,9 +495,9 @@ def retire_failed_rescue_candidate(root, work, state, original, stage, result, *
     return True
 
 
-def retire_failed_rescue_pair(root, work, state, original, stage, result):
-    """Retire a reserve near-miss pair's terminal outputs and its private reference prefix."""
-    registration = failed_recovery_registration(root, work, state, original, stage, result, 1, paired=True)
+def retire_failed_rescue_pair(root, work, state, original, stage, result, *, attempt=1):
+    """Retire a failed pair's terminal outputs and any private reference prefix."""
+    registration = failed_recovery_registration(root, work, state, original, stage, result, attempt, paired=True)
     if registration is None:
         return False
     tail, plan, outcome = registration
@@ -454,7 +515,7 @@ def retire_failed_rescue_pair(root, work, state, original, stage, result):
     opening = read(work / "progressive_attempt_0.json")["candidate"]
     if opening.get("checkpoint"):
         primary_stage = Stage(**original["stage"])
-        primary_step = opening.get("infeasible_at", primary_stage.end)
+        primary_step = receipt_endpoint(primary_stage, opening) if original.get("four_cut_tail") is True else opening.get("infeasible_at", primary_stage.end)
         protected.add(reference_checkpoint(root, original, primary_stage, primary_step).parent.resolve())
     prefix = Path(plan["sources"]["control"])
     if (prefix.resolve() != prefix or any(not isinstance(outcome[role], dict) or outcome[role].get("checkpoint") != str(tip)
@@ -472,7 +533,10 @@ def retire_failed_rescue_pair(root, work, state, original, stage, result):
     else:
         if not all(tip.is_dir() for tip in (*tips.values(), prefix)):
             return False
-        verify_prefix(root, state, original, stage, plan)
+        if original.get("four_cut_tail") is True:
+            continuous_reference(root, tail, state, original, stage, plan, None)
+        else:
+            verify_prefix(root, state, original, stage, plan)
         candidate = verify_tail(tips["candidate"], plan, "candidate")
         control = verify_tail(tips["control"], {**plan, "end": end}, "control")
         if pair_result(plan, state, candidate, control) != outcome:
@@ -515,8 +579,9 @@ def keep_failed_primary_recovery(root, work, original):
 def retire_failed_recovery(root, work, state, original, stage, result, attempt):
     if attempt == 0 and keep_failed_primary_recovery(root, work, original):
         return
-    if not retire_failed_rescue_candidate(root, work, state, original, stage, result, attempt=attempt) and attempt == 1:
-        retire_failed_rescue_pair(root, work, state, original, stage, result)
+    if (not retire_failed_rescue_candidate(root, work, state, original, stage, result, attempt=attempt)
+            and (attempt == 1 or original.get("four_cut_tail") is True)):
+        retire_failed_rescue_pair(root, work, state, original, stage, result, attempt=attempt)
 
 
 def verify_prefix(root, state, original, stage, plan):
@@ -541,7 +606,36 @@ def verify_prefix(root, state, original, stage, plan):
         raise ValueError("The near-miss prefix used different training settings")
 
 
+def continuous_reference(root, work, state, original, stage, plan, compute):
+    prefix_path = work / "control_prefix.json"
+    checkpoint = Path(plan["sources"]["control"])
+    step = plan["start"]
+    if not prefix_path.is_file() and compute is not None:
+        if not checkpoint.is_dir():
+            check_resources(root, minimum_free=MIN_FREE_FIXED + FIXED_CHECKPOINT_BYTES)
+        key = comparison_control_key(original, stage, step)
+        prefix = measure_arm(root, work.parent, original, stage, compute, f"control_{key}", control_end=step)
+        if not prefix.get("checkpoint"):
+            raise QualityStop(prefix["reason"])
+        record(prefix_path, prefix)
+    else:
+        prefix = read(prefix_path)
+    if (prefix.get("checkpoint") != str(checkpoint) or not timely_receipt(prefix_path, plan["deadline"])
+            or verify_control_anchor(root, state, checkpoint) != step):
+        raise ValueError("The compact control prefix lost its registered checkpoint or its accepted mask")
+    metrics, config = verify_arm(root, original, stage, prefix, moving=False)
+    moving = read(Path(plan["sources"]["candidate"]).parents[1] / "config.json")
+    if (any(not 0 < metrics[at]["t"] < plan["deadline"] for at in holdout_window(step))
+            or any(config[key] != moving[key] for key in ("seed", "data", "aug", "model", "optim"))
+            or config["train"].get("grad_accum_steps", 1) != moving["train"].get("grad_accum_steps", 1)
+            or config["collector"]["enabled"] is not False):
+        raise ValueError("The compact control prefix differs from the original moving schedule")
+
+
 def reference(root, work, state, original, stage, plan, compute):
+    if original.get("four_cut_tail") is True:
+        continuous_reference(root, work, state, original, stage, plan, compute)
+        return
     path = Path(plan["sources"]["control"])
     run, step = path.parents[1], plan["start"]
     if not path.exists():
@@ -596,6 +690,10 @@ def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1
                 check_resources(root, minimum_free=MIN_FREE_FIXED + FIXED_CHECKPOINT_BYTES - credit)
             reference(root, work, state, original, stage, plan, compute)
             control = arm(root, work, {**plan, "end": paired_tail_endpoint(plan, candidate)}, compute, "control")
+            if original.get("four_cut_tail") is True and any(
+                not 0 < row["t"] < plan["deadline"] for measured in (candidate, control) for row in measured["window"]
+            ):
+                raise ValueError("The four-cut recovery was measured outside its deadline")
             data = pair_result(plan, state, candidate, control)
         else:
             data = {"candidate": candidate, "passed": False}
@@ -605,7 +703,10 @@ def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1
         if "safety stop recorded" not in str(error):
             raise
         data = {"passed": False, "reason": str(error)}
-    record(work / "result.json", data)
+    result_path = work / "result.json"
+    record(result_path, data)
+    if data["passed"] and original.get("four_cut_tail") is True and not timely_receipt(result_path, plan["deadline"]):
+        raise DeadlineReached("The four-cut recovery decision missed the cutoff witness")
     if not data["passed"]:
         reload_before_pruning_retry(root, original)
         if not retain:
@@ -620,12 +721,18 @@ def replay(root, work, state, original, stage, result, *, attempt=1, headroom_wi
     plan = freeze(root, work, state, original, stage, result, attempt=attempt, headroom_witness=headroom_witness)
     if plan is None:
         raise ValueError("Near-miss acceptance lacks a qualifying candidate checkpoint")
-    verify_prefix(root, state, original, stage, plan)
-    saved = read(work / "result.json")
+    if original.get("four_cut_tail") is True:
+        continuous_reference(root, work, state, original, stage, plan, None)
+    else:
+        verify_prefix(root, state, original, stage, plan)
+    result_path = work / "result.json"
+    saved = read(result_path)
     end = paired_tail_endpoint(plan, saved["candidate"])
     candidate = verify_tail(complete_checkpoint(root / tail_run(plan, "candidate"), end).resolve(), plan, "candidate")
     control = verify_tail(complete_checkpoint(root / tail_run(plan, "control"), end).resolve(), {**plan, "end": end}, "control")
     data = pair_result(plan, state, candidate, control)
-    if not data["passed"] or data != saved:
+    if (not data["passed"] or data != saved or original.get("four_cut_tail") is True
+            and (not timely_receipt(result_path, plan["deadline"])
+                 or any(not 0 < row["t"] < plan["deadline"] for measured in (candidate, control) for row in measured["window"]))):
         raise ValueError("Near-miss acceptance disagrees with the verified fixed-mask pair")
     return plan, data

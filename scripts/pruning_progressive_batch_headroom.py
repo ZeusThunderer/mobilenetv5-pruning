@@ -33,7 +33,6 @@ from pruning_progressive import (
     comparison_control_key,
     control_source_holdout,
     holdout_window,
-    measure_arm,
     moving_opening_digest,
     physical_nonzeros,
     read,
@@ -44,7 +43,6 @@ from pruning_progressive import (
     run_attempt,
     stage_budget_seconds,
     timed_phase,
-    verify_arm,
     verify_decision,
     verify_dose,
 )
@@ -302,6 +300,8 @@ def _verify_incumbent_tail_arm(root, plan, role, measured, receipt):
 
 
 def _incumbent_tail_pair(root, work, state, retry, stage, rejection, compute, attempt=INCUMBENT):
+    from pruning_progressive_rescue import continuous_reference
+
     directory = work / (INCUMBENT_FOUR_TAIL if attempt == INCUMBENT_FOUR else INCUMBENT_TAIL)
     frozen, candidate_path, result_path = (directory / name for name in ("plan.json", "candidate.json", "result.json"))
     if compute is None and not result_path.is_file():
@@ -311,7 +311,7 @@ def _incumbent_tail_pair(root, work, state, retry, stage, rejection, compute, at
     registered = _incumbent_tail_plan(root, work, state, retry, stage, rejection, attempt)
     if registered is None:
         return None
-    plan, label = registered
+    plan, _ = registered
     if not frozen.is_file():
         check_resources(root, minimum_free=MIN_FREE_FIXED + 2 * FIXED_CHECKPOINT_BYTES)
         directory.mkdir(exist_ok=True)
@@ -325,29 +325,7 @@ def _incumbent_tail_pair(root, work, state, retry, stage, rejection, compute, at
     if candidate["passed"] is not True:
         return None
 
-    prefix_path = directory / "control_prefix.json"
-    if not prefix_path.is_file() and compute is not None:
-        reference = Path(plan["sources"]["control"])
-        if not reference.is_dir():
-            check_resources(root, minimum_free=MIN_FREE_FIXED + FIXED_CHECKPOINT_BYTES)
-        prefix = measure_arm(root, work, retry, stage, compute, label, control_end=plan["start"])
-        if not prefix.get("checkpoint"):
-            raise QualityStop(prefix["reason"])
-        record(prefix_path, prefix)
-    else:
-        prefix = read(prefix_path)
-    reference = Path(plan["sources"]["control"])
-    if (prefix.get("checkpoint") != str(reference) or prefix_path.resolve() != prefix_path
-            or prefix_path.stat().st_ctime_ns / 1e9 >= plan["deadline"]
-            or verify_control_anchor(root, state, reference) != plan["start"]):
-        raise ValueError("The compact control prefix lost its registered checkpoint or its accepted mask")
-    metrics, config = verify_arm(root, retry, stage, prefix, moving=False)
-    moving = read(Path(plan["sources"]["candidate"]).parents[1] / "config.json")
-    if (any(not 0 < metrics[at]["t"] < plan["deadline"] for at in holdout_window(plan["start"]))
-            or any(config[key] != moving[key] for key in ("seed", "data", "aug", "model", "optim"))
-            or config["train"].get("grad_accum_steps", 1) != moving["train"].get("grad_accum_steps", 1)
-            or config["collector"]["enabled"] is not False):
-        raise ValueError("The compact control prefix differs from the original moving schedule")
+    continuous_reference(root, directory, state, retry, stage, plan, compute)
 
     endpoint = paired_tail_endpoint(plan, candidate)
     control_plan = {**plan, "end": endpoint}

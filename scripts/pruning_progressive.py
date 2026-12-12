@@ -59,6 +59,7 @@ LAYER_CUT_FRACTION = .12
 LAYER_CAPPED_CADENCE = "batch_layer_capped_cadence"
 CAPPED_RECOVERY_ACCUMULATION = 2
 CAPPED_RECOVERY_ACCEPTANCE = "progressive_layer_capped_cadence_recovery_pair"
+FOUR_CUT_RECOVERY_ACCEPTANCE = "progressive_batch128_four_cut_incumbent_recovery_pair"
 GIB = 2**30
 MOVING_CHECKPOINT_BYTES = 5 * GIB
 FIXED_CHECKPOINT_BYTES = math.ceil(3.862 * GIB)
@@ -415,6 +416,18 @@ def launch_authorized(state, settings, stop, deadline, *, root=None):
 def stage_budget_seconds(stage):
     # Allow for two children at half a second per update, plus their setup and cleanup.
     return stage.end - stage.start + 480 + CHECKPOINT_GRACE_SECONDS
+
+
+def can_register_four_cut_tail(plan, state):
+    prior = state.get("deadline_policy", {}).get("progressive", {})
+    return (plan.get("work") in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4])
+            and plan.get("candidate_first") is True and plan.get("continuous_compact_recovery") is True
+            and plan.get("continue_feasible_window") is True and plan.get("decision_holdout_only") is True
+            and plan.get("max_layer_cut_fraction") == LAYER_CUT_FRACTION and plan.get("live_stage2_cut_fraction") == .18
+            and plan.get("grad_accum_steps", 1) == 1 and plan["source"] == plan["parent"] == state["checkpoint"]
+            and prior.get("registration_sha256") == plan["registration_sha256"]
+            and (prior.get("four_cut_tail") is True or (state.get("reason") == FOUR_CUT_RECOVERY_ACCEPTANCE
+                 and prior.get("stage", {}).get("cuts") == SHORT_CUTS and "compact_tail_sha256" in prior)))
 
 
 def historical_dose_reserve(root, state, stage, registration, deadline, *, allow_recovered=False):
@@ -929,6 +942,8 @@ def registered_plan(root, work, state, settings, compute):
                 source_holdout = control_source_holdout(base, stage)
                 if source_holdout is not None and source_holdout == state.get("holdout"):
                     base["control_source_holdout_sha256"] = recipe_digest(source_holdout)
+            if (existing is None or existing.get("four_cut_tail") is True) and can_register_four_cut_tail(base, state):
+                base["four_cut_tail"] = True
             if (version in (3, 4) and source == parent and stage.cuts in (*COMPACT_WIDTHS, 15) and "control_source_holdout_sha256" in base
                     and (existing is None or "early_control_holdout_every" in existing)):
                 base["early_control_holdout_every"] = 2 * RECOVERY_INTERVAL
@@ -963,6 +978,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("joint_reserve_calibration") is not base.get("joint_reserve_calibration")
                 or plan.get("continuous_compact_recovery") is not base.get("continuous_compact_recovery")
                 or plan.get("continue_feasible_window") is not base.get("continue_feasible_window")
+                or plan.get("four_cut_tail") is not base.get("four_cut_tail")
                 or plan.get("incumbent_cuts") != base.get("incumbent_cuts")
                 or plan.get("compact_width_growth") is not base.get("compact_width_growth")
                 or plan.get("bind_control_schedule") is not base.get("bind_control_schedule")
@@ -1565,6 +1581,11 @@ def primary_attempt(root, work, plan, state, stage, compute, measured=None):
             return result
         control = result["control"]
         if plan.get("candidate_first"):
+            if measured is None and plan.get("four_cut_tail") is True:
+                from pruning_progressive_rescue import candidate_source
+
+                if not (work / PRIMARY_DIRECTORY / "result.json").is_file() and candidate_source(work, state, plan, stage, result, 0):
+                    return result
             if (measured is None and not plan.get("continuous_compact_recovery") and result["candidate"].get("passed")
                     and not (work / PAIRED_CE_WORK / "result.json").is_file()):
                 from pruning_progressive_ce import can_start_extension
@@ -1763,6 +1784,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
             proof["compact_bracket_sha256"] = bracket
     if rescue is not None:
         proof["rescue_sha256"] = recipe_digest(rescue_plan)
+    if plan.get("four_cut_tail") is True:
+        proof["four_cut_tail"] = True
     if "live_stage2_cut_fraction" in actual_plan:
         proof["live_stage2_cut_fraction"] = actual_plan["live_stage2_cut_fraction"]
     if "max_layer_cut_fraction" in actual_plan:
@@ -1841,7 +1864,7 @@ def reanchor_acceptance_reason(plan):
         return "progressive_continuous_retrial_pair"
     if "incumbent_four_rejection_sha256" in plan:
         if "compact_tail_sha256" in plan:
-            return "progressive_batch128_four_cut_incumbent_recovery_pair"
+            return FOUR_CUT_RECOVERY_ACCEPTANCE
         return "progressive_batch128_four_cut_incumbent_pair"
     if "compact_tail_sha256" in plan:
         if plan.get("incumbent_compact") is True:
@@ -1911,6 +1934,9 @@ def verify_pending(work, state, pending, cutoff):
     if "continue_feasible_window" in plan and (plan["continue_feasible_window"] is not True
             or plan.get("continuous_compact_recovery") is not True or plan.get("stop_infeasible") is not True):
         raise ValueError("A feasible-window policy requires the registered continuous compact schedule")
+    if (proof.get("four_cut_tail") is not plan.get("four_cut_tail") or "four_cut_tail" in plan
+            and (plan["four_cut_tail"] is not True or not can_register_four_cut_tail(plan, state))):
+        raise ValueError("The four-cut recovery policy lacks its accepted predecessor")
     if "reanchor_sha256" in proof:
         return verify_reanchored_pending(work, stage_work, state, pending, plan, proof, cutoff)
     if proof.get("training_seed") != plan.get("training_seed"):

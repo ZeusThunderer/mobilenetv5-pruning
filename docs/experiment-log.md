@@ -146,10 +146,26 @@ uses the original strict floor, with a 750-update minimum and one extra
 interval for a close first check. A passing candidate gets the original
 no-cut prefix and its matched fixed-mask tail. Both reuse the frozen
 schedule and verified mask evidence on restart.
-The first two strict batch-64 checks reached 83.65% and 83.67%, with CE of
-0.626489 and 0.627893. The normal launcher verified admission from the saved
-quality stop, and the unattended service queued behind the candidate on the
-shared GPU lock.
+The three strict batch-64 checks reached 83.65%, 83.67% and 83.52%, with
+CE of 0.626489, 0.627893 and 0.628625. The candidate passed the absolute
+gate at step 1,115,500 with the same mask. The unattended service resumed
+from the saved quality stop, replayed the evidence, and started the no-cut
+prefix from the original warm source. Its three strict readings were
+83.44%, 83.40% and 83.42%. The saved prefix preserved the accepted mask,
+and the controller started the 750-update control tail at the same
+endpoint as the candidate's tail.
+
+New ordinary compact registrations can use the same direct four-cut
+recovery after a verified matched incumbent recovery. An eight-cut
+registration carries the policy to an eligible four-cut reserve. Each
+actual four-cut stage needs two passing strict checks and a final miss
+of at most five images. The controller tries the fixed mask before
+repeating the cuts. It replays the signed and physical dose at the
+actual endpoint, including an early rejection whose decision omitted
+the dose. A passing candidate uses the original no-cut schedule through
+that endpoint and a matched tail. A verified failed pair releases its
+private tail checkpoints and retains the reusable control prefix.
+Existing frozen plans retain their registered path.
 
 New ordinary compact stages also evaluate the preliminary no-cut holdouts
 every 500 updates when the accepted source holdout is available. The strict

@@ -267,6 +267,106 @@ def test_near_miss_freezes_the_verified_reserve_at_its_actual_step(modules, tmp_
     assert rescue.freeze(tmp_path, work / rescue.DIRECTORY, state, original, stage, result) == plan
 
 
+@pytest.mark.parametrize(("attempt", "offset", "top1", "expected"), [
+    (0, 0, .8348, True),
+    (1, 250, .8345, True),
+    (1, 500, .8348, True),
+    (0, 0, .8344, False),
+])
+def test_ordinary_four_cut_recovery_binds_the_actual_rejected_endpoint(modules, tmp_path, monkeypatch, attempt, offset, top1, expected):
+    progressive, rescue, _ = modules
+    work = tmp_path / "cycle_410/progressive_v3"
+    work.mkdir(parents=True)
+    primary = progressive.Stage(start=1115500, cuts=8 if attempt else 4, target=23760, lr=1.9e-6)
+    parent = checkpoint(tmp_path / "accepted", primary.start, progressive.record)
+    previous = {"work": "progressive_v3", "registration_sha256": "registered", "four_cut_tail": True}
+    state = {"cycle": 409, "step": primary.start, "checkpoint": str(parent), "live_weights": 115130318,
+             "deadline_policy": {"progressive": previous}}
+    original = {"work": "progressive_v3", "cycle": 410, "stage": asdict(primary), "source": str(parent), "parent": str(parent),
+                "deadline": time.time() + 18000, "registration_sha256": "registered", "candidate_first": True,
+                "min_top1": .835, "max_loss": .69, "total": 295889472, "checkpoint_every": 1250,
+                "continuous_compact_recovery": True, "stop_infeasible": True, "continue_feasible_window": True,
+                "decision_holdout_only": True, "four_cut_tail": True, "fixed_recovery_grad_accum_steps": 2,
+                "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12, "training_seed": 0}
+    if attempt:
+        original.update(incumbent_cuts=4, compact_width_growth=True, bind_control_schedule=True)
+    stage = progressive.reserve_stage(primary, original, False) if attempt else primary
+    endpoint = stage.end + offset
+    run = tmp_path / progressive.arm_name(tmp_path, original, f"candidate_{attempt}", moving=True)
+    rows = {step: {"step": step, "t": time.time(), "kind": "holdout", "loss": .628, "evaluator": "deterministic_eager",
+                   "top1": .8348 if step < endpoint - 500 else .836 if step < endpoint else top1}
+            for step in range(stage.window[0], endpoint + 1, 250)}
+    gate = progressive.progressive_gate(stage, original)
+    decision = gate.decision(rows, stage.start, endpoint, 250)
+    tip = checkpoint(run, endpoint, progressive.record, tracker={RECOVERY_DECISION: decision})
+    inputs = progressive.arm_inputs(original, stage, run.name, moving=True)
+    inputs.update({"train.ckpt_every": progressive.recovery_ceiling(stage, original) - stage.start,
+                   "train.deterministic_recovery_holdout": True})
+    config = {}
+    for key, value in inputs.items():
+        group, _, field = key.partition(".")
+        if field:
+            config.setdefault(group, {})[field] = value
+        else:
+            config[group] = value
+    progressive.record(run / "config.json", config)
+    events = [event for row in rows.values() for event in ({"step": row["step"], "kind": "recovery_weight_average"}, row)]
+    (run / "metrics.jsonl").write_text("".join(json.dumps(event) + "\n" for event in events))
+    identity = {"plan_sha256": progressive.recipe_digest(original), "stage": asdict(stage)}
+    candidate = {**identity, "run": run.name, "checkpoint": str(tip), "endpoint": endpoint, "passed": False}
+    if offset < 500:
+        candidate["infeasible_at"] = endpoint
+    else:
+        candidate["window"] = [rows[step] for step in progressive.holdout_window(endpoint)]
+    physical_net = stage.nominal_net - 1 if not attempt else stage.nominal_net
+    monkeypatch.setattr(progressive, "verify_dose", lambda *_a, **_kw: (stage.nominal_net, physical_net))
+    monkeypatch.setattr(rescue, "verify_dose", progressive.verify_dose)
+    monkeypatch.setattr(rescue.shutil, "disk_usage", lambda _: SimpleNamespace(free=24 * 2**30))
+    result = progressive.verify_decision(tmp_path, original, state, stage, candidate, progressive.SKIPPED_CONTROL)
+    assert result["net"] == (stage.nominal_net if offset == 500 else 0)
+    progressive.record(work / "progressive_plan.json", original)
+    progressive.record(work / f"progressive_candidate_{attempt}.json", candidate)
+    progressive.record(work / f"progressive_attempt_{attempt}.json", result)
+
+    assert rescue.can_reopen(work, state, original["deadline"], attempt=attempt) is expected
+    if not attempt and expected:
+        rotations = []
+        with monkeypatch.context() as tight_space:
+            tight_space.setattr(rescue.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
+            tight_space.setattr(progressive, "run_attempt", lambda *_a, **_kw: result)
+            tight_space.setattr(progressive, "rotate_rejected_primary", lambda *_: rotations.append(True))
+            assert progressive.primary_attempt(tmp_path, work, original, state, stage, None) == result
+            assert not rotations
+    directory = work / rescue.recovery_directory(attempt)
+    plan = rescue.freeze(tmp_path, directory, state, original, stage, result, attempt=attempt)
+    assert (plan is not None) is expected
+    if plan is not None:
+        assert plan["start"] == endpoint and plan["end"] == endpoint + 1000 and plan["grad_accum_steps"] == 1
+        assert plan["net"] == physical_net and plan["mask_net"] == stage.nominal_net and plan["minimum_net"] == stage.minimum_net
+        key = progressive.comparison_control_key(original, stage, endpoint)
+        assert Path(plan["sources"]["control"]).parents[1].name.endswith(f"control_{key}")
+        assert rescue.freeze(tmp_path, directory, state, original, stage, result, attempt=attempt) == plan
+        assert rescue.candidate_source(work, state, {**original, "four_cut_tail": False}, stage, result, attempt) is None
+        if not attempt:
+            progressive.record(tmp_path / "accepted.json", state)
+            end = endpoint + 750
+            prefix = Path(plan["sources"]["control"])
+            assert checkpoint(prefix.parents[1], endpoint, progressive.record) == prefix
+            tips = {role: checkpoint(tmp_path / rescue.tail_run(plan, role), end, progressive.record)
+                    for role in ("candidate", "control")}
+            arms = {role: {"checkpoint": str(cp), "passed": True, "window": [{"step": end}]} for role, cp in tips.items()}
+            pair = {**arms, "passed": False, "paired": [], "plan_sha256": progressive.recipe_digest(plan),
+                    "live_weights": state["live_weights"] - physical_net, "net": physical_net}
+            progressive.record(directory / "result.json", pair)
+            monkeypatch.setattr(rescue, "continuous_reference", lambda *_: None)
+            monkeypatch.setattr(rescue, "verify_tail", lambda path, _plan, role: arms[role])
+            monkeypatch.setattr(rescue, "pair_result", lambda *_: pair)
+            rescue.retire_failed_recovery(tmp_path, work, state, original, stage, result, attempt)
+            assert (directory / "rejected_pair_rotation.json").is_file()
+            assert prefix.is_dir() and tip.is_dir() and parent.is_dir()
+            assert not any(cp.exists() for cp in tips.values())
+
+
 @pytest.mark.parametrize("candidate_passed", [False, True])
 @pytest.mark.parametrize("attempt", [0, 1, "compact", "compact_four"])
 def test_near_miss_uses_the_control_only_after_absolute_pass_and_replays_its_receipt(
