@@ -909,6 +909,14 @@ def calibration(root, work, plan, stage, compute, label):
     if label == "calibration_0" and plan.get("joint_reserve_calibration"):
         reserve = reserve_stage(stage, plan, control_passed=False)
         also = work / "calibration_1", {**dose, "target": reserve.target}
+    if "joint_cadence_target" in plan:
+        from pruning_progressive_batch_headroom import CADENCE_ATTEMPT, CAPPED_ATTEMPT
+
+        if label == f"calibration_{CAPPED_ATTEMPT}":
+            target = plan["joint_cadence_target"]
+            if type(target) is not int or not 1 < target < stage.target or stage.cuts != COMPACT_CUTS:
+                raise ValueError("Joint cadence calibration requires the registered lower cut target")
+            also = work / f"calibration_{CADENCE_ATTEMPT}", {**dose, "target": target}
     if label == "calibration_1" and plan.get("shared_reserve_calibration"):
         if stage.cuts != plan.get("incumbent_cuts") or stage.target != plan["stage"]["target"]:
             raise ValueError("Shared calibration requires the registered reserve at the same dose")

@@ -319,6 +319,7 @@ def test_batch_headroom_replays_each_successful_followup(refresh, monkeypatch, l
                 assert attempt == batch.CAPPED_ATTEMPT and stage.cuts == 8
             assert plan["accumulated_rejection_sha256"] == progressive.recipe_digest(rejections[accumulated_name])
             assert plan["max_layer_cut_fraction"] == .12 and "reused_batch_wide_calibration_sha256" not in plan
+            assert plan["joint_cadence_target"] == 12672
             selected_pack = work / f"calibration_{attempt}/calibration.pt"
             selected_pack.parent.mkdir()
             selected_pack.write_bytes(f"new layer-capped selection at {stage.target}".encode())

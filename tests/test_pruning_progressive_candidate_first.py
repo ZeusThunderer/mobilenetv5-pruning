@@ -1226,6 +1226,46 @@ def test_same_dose_reserve_uses_the_frozen_calibration_pack(progressive, tmp_pat
         progressive.calibration(tmp_path, tmp_path, plan, incompatible, None, "calibration_1")
 
 
+def test_joint_layer_capped_calibration_reuses_the_fifteen_cut_opening(progressive, tmp_path, monkeypatch):
+    batch = importlib.import_module("pruning_progressive_batch_headroom")
+    bounded = importlib.import_module("pruning_bounded")
+    stage = progressive.Stage(start=1105000, cuts=8, target=19008)
+    reserve = replace(stage, cuts=15, target=12672)
+    source = str(tmp_path / "warm")
+    plan = {"work": "progressive_v3", "cycle": 407, "parent": source, "source": source, "stage": asdict(stage),
+            "candidate_first": True, "joint_cadence_target": reserve.target, "max_layer_cut_fraction": .12}
+    primary = tmp_path / f"calibration_{batch.CAPPED_ATTEMPT}/calibration.pt"
+    secondary = tmp_path / f"calibration_{batch.CADENCE_ATTEMPT}/calibration.pt"
+    monkeypatch.setattr(progressive, "timed_phase", lambda *a: lambda: 90)
+    monkeypatch.setattr(progressive, "check_resources", lambda *a, **k: None)
+    launches = []
+
+    def run_script(script, flag, parent, output_flag, path, *args, timeout):
+        launches.append(path)
+        assert path == primary and parent == source and "--calibrated-allocation" in args
+        assert args[args.index("--max-layer-cut-fraction") + 1] == .12
+        assert args[args.index("--also") + 1:] == (secondary, progressive.SIGNED_BUDGET, reserve.target, progressive.RISK_CAP)
+        for output, target in ((primary, stage.target), (secondary, reserve.target)):
+            output.write_bytes(b"frozen capped selection")
+            progressive.record(output.with_suffix(".json"), {
+                "source": source, "target": target, "budget": progressive.SIGNED_BUDGET, "risk_cap": progressive.RISK_CAP,
+                "block": True, "curvature": True, "model_drop_rate": .2, "label_smoothing": 0., "train_img_size": 224,
+                "row_cut_fraction": .005, "first_row_cut_fraction_max": .02, "max_layer_cut_fraction": .12,
+                "emphasize_signed_strength": True, "minimize_signed_spend": True, "signed_spend_margin": progressive.SIGNED_MARGIN,
+                "activation_residual": True, "layer_costs": {}, "training_images": 8000, "training_screen": {"images": 1024},
+                "pruning_config": str(Path("configs/prune_moving.yaml").resolve()), "sha256": output.parent.name,
+                "initial_cut": {"pos_n": target, "pos_sum": .004},
+            })
+
+    monkeypatch.setattr(bounded, "run_script", run_script)
+    first = progressive.calibration(tmp_path, tmp_path, plan, stage, None, primary.parent.name)
+    reserve_plan = {**plan, "stage": asdict(reserve)}
+    second = progressive.calibration(tmp_path, tmp_path, reserve_plan, reserve, None, secondary.parent.name)
+    assert (first["pack"], second["pack"]) == (str(primary), str(secondary))
+    assert first["sha256"] != second["sha256"] and first["max_layer_cut_fraction"] == second["max_layer_cut_fraction"] == .12
+    assert launches == [primary]
+
+
 @pytest.mark.parametrize("interrupt", [False, True])
 @pytest.mark.parametrize("cuts,incumbent_target", [(4, None), (15, 12672)])
 def test_joint_progressive_calibration_reuses_the_independently_screened_reserve(

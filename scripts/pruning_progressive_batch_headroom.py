@@ -341,6 +341,9 @@ def _capped_plan(root, work, state, original, plan, stage, result):
         return None
     retry = {key: value for key, value in plan.items() if key not in ("reused_batch_wide_calibration_sha256", "grad_accum_steps")}
     retry.update(accumulated_rejection_sha256=recipe_digest(result), max_layer_cut_fraction=LAYER_CUT_FRACTION)
+    frozen = work / DIRECTORY / "capped_plan.json"
+    if not frozen.is_file() or "joint_cadence_target" in read(frozen):
+        retry["joint_cadence_target"] = original["stage"]["target"]
     retry["skip_moving_opening_sha256"] = moving_opening_digest(retry, stage)
     return retry, stage
 

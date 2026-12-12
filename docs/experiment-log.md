@@ -80,6 +80,13 @@ At 15:58 Moscow time the controller verified the rejected checkpoint's
 started from step 1,105,000 on batch 64. Each slot targets 12,672 weights
 with at most 1,520 removals per tensor.
 
+Both capped openings used the same warm checkpoint and the same 8,000
+training images. Separate gradient passes took 78.7 and 90.9 seconds. Fresh
+capped registrations now prepare both doses from one gradient pass. Each
+selection still has its own training screen and signed-dose receipt. The
+reserve reuses its verified pack only if the moving comparison qualifies
+it. Previously frozen registrations retain their saved calibration paths.
+
 ## 2026-12-12 — Fixed-mask affine recovery from the C407 seed retrial
 
 C406 remains accepted at step 1,103,250 with 115,396,421 live weights,
