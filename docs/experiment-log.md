@@ -90,6 +90,33 @@ from that checkpoint at 1.9e-6 with two 64-image microbatches. It has a
 percentage points of the floor. A passing candidate would still require
 the no-cut prefix and identical fixed-mask recovery comparison.
 
+The batch-128 recovery reached 83.53% and 83.46% top-1 at +250 and +500
+updates. CE fell from 0.628337 to 0.626427. The second accuracy check made
+every remaining three-check window infeasible. The trainer saved its
+fixed-mask endpoint, and no control ran. C408 remained accepted.
+
+The frozen recovery can now resume through the controller if a candidate
+passes. Before starting its fixed-mask control, the controller replays the
+original signed dose and measures an unchanged-mask prefix with the
+original schedule. Both tails finish at the same candidate-selected
+endpoint. Replay verifies the mask, strict holdouts, matched quality and
+cutoff receipts before normal publication.
+
+After the verified fixed-mask miss, one new comparison consolidates the
+eight cuts into four cuts of 23,760 with 30% returns. It uses the same
+warmed source and nominal 66,528 net removals. Each branch has 1,250 updates
+to its first eligible window and at most 1,750 updates. The wider cuts
+require a fresh signed calibration, the same tensor and stage-2 caps,
+and the original strict absolute and paired gates. Only a passing
+candidate advances to its exact same-endpoint control. Its shorter
+schedule has a distinct control identifier, including when its last
+eligible endpoint matches the preceding eight-cut branch's first endpoint.
+Calibration used 8,000 labeled training images and selected all 23,760
+opening weights with positive signed spend 0.004775. The disjoint
+1,024-image training screen chose the opening selection that reduced CE by
+0.002827, and the saved pack checksum matched its manifest. Restore,
+gradients, selection and write took about 156 seconds in total.
+
 New ordinary compact stages also evaluate the preliminary no-cut holdouts
 every 500 updates when the accepted source holdout is available. The strict
 250-update decision window stays registered at the original steps. This

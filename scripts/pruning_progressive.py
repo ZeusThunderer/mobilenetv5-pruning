@@ -1840,7 +1840,11 @@ def reanchor_acceptance_reason(plan):
     if "continuous_retrial" in plan:
         return "progressive_continuous_retrial_pair"
     if "compact_tail_sha256" in plan:
+        if plan.get("incumbent_compact") is True:
+            return "progressive_batch128_compact_incumbent_recovery_pair"
         return "progressive_compact_recovery_pair"
+    if "incumbent_four_rejection_sha256" in plan:
+        return "progressive_batch128_four_cut_incumbent_pair"
     if "compact_sha256" in plan:
         return "progressive_compact_pair"
     if plan.get("incumbent_compact") is True:

@@ -131,6 +131,125 @@ def test_batch128_compact_incumbent_requires_two_strict_checks_with_lower_loss(m
     assert batch._incumbent_pair_stage(stage, probe, observed) is None
 
 
+def test_batch128_four_cut_replays_warm_source_and_terminal_same_mask_miss(modules, tmp_path, monkeypatch):
+    progressive, _, _ = modules
+    batch = importlib.import_module("pruning_progressive_batch_headroom")
+    work = tmp_path / "cycle_409/progressive_v3"
+    incumbent = work / batch.INCUMBENT
+    tail_dir = work / batch.INCUMBENT_TAIL
+    incumbent.mkdir(parents=True)
+    tail_dir.mkdir()
+    stage = progressive.Stage(start=1113500, cuts=8, target=11880, lr=1.9e-6)
+    deadline = time.time() + 18000
+    state = {"checkpoint": str(tmp_path / "accepted"), "step": 1111750, "live_weights": 115196846}
+    probe, observed = {"end": stage.start}, {"checkpoint": str(tmp_path / "warm")}
+    retry = {"work": "progressive_v3", "cycle": 409, "parent": state["checkpoint"], "source": observed["checkpoint"],
+             "deadline": deadline, "stage": asdict(stage), "control_source_holdout_sha256": "strict-opening",
+             "incumbent_batch128": True, "incumbent_compact": True, "continuous_compact_recovery": True,
+             "max_layer_cut_fraction": .12, "live_stage2_cut_fraction": .18, "min_top1": .835, "max_loss": .69}
+    rejection = {"candidate": {"run": "original"}, "passed": False}
+    tail = {"deadline": deadline, "sources": {"candidate": "eight-cut"}}
+    candidate_path = tail_dir / "candidate.json"
+    failed = {"passed": False, "checkpoint": "eight-cut-restored", "window": [{"top1": .8353}, {"top1": .8346}]}
+    progressive.record(incumbent / "retry_plan.json", retry)
+    progressive.record(work / batch.INCUMBENT_PAIR, rejection)
+    progressive.record(tail_dir / "plan.json", tail)
+    progressive.record(candidate_path, failed)
+    compute = SimpleNamespace(remaining_seconds=18000)
+    launches = []
+
+    def check_tail(root, plan, role, candidate, receipt):
+        assert (root, plan, role, candidate, receipt) == (tmp_path, tail, "candidate", failed, candidate_path)
+
+    def compare(root, work_dir, plan, parent, selected, meter, attempt):
+        assert (root, work_dir, parent, meter, attempt) == (tmp_path, work, state, compute, batch.INCUMBENT_FOUR)
+        assert batch.incumbent_probe_ready(work, stage, 600)
+        assert (selected.start, selected.cuts, selected.target, selected.nominal_net) == (stage.start, 4, 23760, 66528)
+        assert plan["source"] == observed["checkpoint"] and plan["incumbent_four_rejection_sha256"] == progressive.recipe_digest((tail, failed))
+        assert plan["bind_control_schedule"] and plan["continue_feasible_window"]
+        assert tuple(plan[key] for key in ("max_layer_cut_fraction", "live_stage2_cut_fraction", "min_top1", "max_loss")) == (.12, .18, .835, .69)
+        assert progressive.comparison_control_key(plan, selected, stage.end) != progressive.comparison_control_key(retry, stage, stage.end)
+        result = {"passed": True, "net": selected.nominal_net, "candidate": {"run": "four-cut"}}
+        launches.append(attempt)
+        progressive.record(work / batch.INCUMBENT_FOUR_PAIR, result)
+        return result
+
+    monkeypatch.setattr(batch, "_incumbent_tail_plan", lambda *_: (tail, "control"))
+    monkeypatch.setattr(batch, "_verify_incumbent_tail_arm", check_tail)
+    monkeypatch.setattr(batch, "_verify_calibration", lambda *_: None)
+    monkeypatch.setattr(batch, "run_attempt", compare)
+    monkeypatch.setattr(batch, "_paired_result", lambda *_a, **_kw: _a[-1])
+    assert batch.incumbent_probe_ready(work, stage, compute.remaining_seconds)
+    assert not batch.incumbent_probe_ready(work, stage, 600)
+    args = (tmp_path, work, state, probe, observed, retry, stage, rejection)
+    result = batch._run_incumbent_four(*args, compute)
+    assert result == batch._run_incumbent_four(*args, None)
+    assert launches == [batch.INCUMBENT_FOUR] and progressive.read(incumbent / "retry_plan.json") == retry
+    assert progressive.reanchor_acceptance_reason(result[0]) == "progressive_batch128_four_cut_incumbent_pair"
+    frozen = incumbent / "four_plan.json"
+    progressive.record(frozen, {**progressive.read(frozen), "min_top1": .834})
+    with pytest.raises(ValueError, match="reanchor evidence changed"):
+        batch._run_incumbent_four(*args, None)
+
+
+@pytest.mark.parametrize("candidate_passed", [False, True])
+def test_batch128_compact_tail_runs_only_a_passing_candidates_matched_control(modules, tmp_path, monkeypatch, candidate_passed):
+    progressive, _, _ = modules
+    batch = importlib.import_module("pruning_progressive_batch_headroom")
+    work = tmp_path / "cycle_409/progressive_v3"
+    tail_dir = work / batch.INCUMBENT_TAIL
+    tail_dir.mkdir(parents=True)
+    stage = progressive.Stage(start=1113500, cuts=8, target=11880, lr=1.9e-6)
+    start, end = stage.end + 250, stage.end + 1000
+    rows = {step: {"step": step, "t": time.time(), "top1": .836, "loss": .63}
+            for step in (start - 500, start - 250, start, start + 250, start + 500, end)}
+    state = {"live_weights": 115196846}
+    reference = tmp_path / "control_prefix" / "ckpt" / f"step_{start:08d}"
+    masked = tmp_path / "moving" / "ckpt" / f"step_{start:08d}"
+    plan = {"variant": batch.NEAR_MISS_TAIL_VARIANT, "attempt": batch.INCUMBENT_TAIL, "work": "progressive_v3", "cycle": 409,
+            "start": start, "end": start + 1000, "first_check_top1_slack": .001, "deadline": time.time() + 18000,
+            "sources": {"candidate": str(masked), "control": str(reference)}}
+    progressive.record(tail_dir / "plan.json", plan)
+    config = {"seed": 0, "data": {}, "aug": {}, "model": {}, "optim": {}, "train": {}, "collector": {"enabled": False}}
+    masked.parents[1].mkdir()
+    progressive.record(masked.parents[1] / "config.json", config)
+    candidate = {"checkpoint": str(tmp_path / "tail_candidate" / "ckpt" / f"step_{end:08d}"), "passed": candidate_passed,
+                 "window": [rows[step] for step in (start + 250, start + 500, end)]}
+    control = {**candidate, "checkpoint": str(tmp_path / "tail_control" / "ckpt" / f"step_{end:08d}")}
+    progressive.record(tail_dir / "candidate.json", candidate)
+    launches = []
+
+    def prefix(root, directory, retry, selected, compute, label, *, control_end):
+        assert (root, directory, selected, label, control_end) == (tmp_path, work, stage, "control_frozen", start)
+        launches.append("prefix")
+        return {"checkpoint": str(reference), "passed": False}
+
+    def fit(root, directory, tail, compute, role):
+        assert (root, directory, tail, role) == (tmp_path, tail_dir, {**plan, "end": end}, "control")
+        launches.append(role)
+        return control
+
+    def pair(tail, parent, moving, fixed):
+        assert (tail, parent, moving, fixed) == (plan, state, candidate, control)
+        return {"passed": True, "net": 66528, "candidate": candidate, "control": control}
+
+    monkeypatch.setattr(batch, "_incumbent_tail_plan", lambda *_: (plan, "control_frozen"))
+    monkeypatch.setattr(batch, "_verify_incumbent_tail_arm", lambda *_: None)
+    monkeypatch.setattr(batch, "check_resources", lambda *_a, **_kw: None)
+    monkeypatch.setattr(batch, "measure_arm", prefix)
+    monkeypatch.setattr(batch, "verify_control_anchor", lambda *_: start)
+    monkeypatch.setattr(batch, "verify_arm", lambda *_a, **_kw: (rows, config))
+    monkeypatch.setattr(batch, "arm", fit)
+    monkeypatch.setattr(batch, "pair_result", pair)
+    args = (tmp_path, work, state, {}, stage, {})
+    result = batch._incumbent_tail_pair(*args, SimpleNamespace())
+    assert result == batch._incumbent_tail_pair(*args, None)
+    if candidate_passed:
+        assert result[1]["recovery_end"] == end and launches == ["prefix", "control"]
+    else:
+        assert result is None and not launches
+
+
 @pytest.mark.parametrize("recovery", [
     "reanchor", "space_pending", "lower_rate", "allocation", "allocation_tail", "rewarm", "compact", "compact_tail", "four_tail",
 ])
