@@ -52,6 +52,7 @@ DIRECTORY = "near_miss"
 PRIMARY_DIRECTORY = "near_miss_primary"
 COMPACT = "compact"
 COMPACT_SMOOTH = "compact_smooth"
+COMPACT_FOUR = "compact_four"
 COMPACT_DIRECTORY = "near_miss_compact"
 TOP1_BAND = .001
 
@@ -82,7 +83,7 @@ def supports_primary(plan):
 
 def recovery_directory(attempt):
     return {0: PRIMARY_DIRECTORY, COMPACT: COMPACT_DIRECTORY,
-            COMPACT_SMOOTH: "near_miss_compact_smooth"}.get(attempt, DIRECTORY)
+            COMPACT_SMOOTH: "near_miss_compact_smooth", COMPACT_FOUR: "near_miss_compact_four"}.get(attempt, DIRECTORY)
 
 
 def candidate_source(work, state, plan, stage, result, attempt):
@@ -222,7 +223,7 @@ def recovery_plan(root, original, stage, result, source, step, net, attempt, reg
             "start": step, "end": step + STEPS, "sources": {"candidate": str(source), "control": str(control)}}
     if attempt == 0:
         plan.update(attempt=0, lr=stage.floor_lr, primary_sha256=recipe_digest(result))
-    elif attempt in (COMPACT, COMPACT_SMOOTH):
+    elif attempt in (COMPACT, COMPACT_SMOOTH, COMPACT_FOUR):
         plan.update(attempt=attempt, lr=stage.floor_lr, compact_sha256=recipe_digest(result), minimum_net=stage.minimum_net)
         if attempt == COMPACT_SMOOTH:
             plan["recovery_average_new_fraction"] = .25
@@ -407,7 +408,7 @@ def reference(root, work, state, original, stage, plan, compute):
 
 def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1):
     work = work / recovery_directory(attempt)
-    compact = attempt in (COMPACT, COMPACT_SMOOTH)
+    compact = attempt in (COMPACT, COMPACT_SMOOTH, COMPACT_FOUR)
     if (work / "result.json").is_file():
         data = read(work / "result.json")
         if data["passed"]:

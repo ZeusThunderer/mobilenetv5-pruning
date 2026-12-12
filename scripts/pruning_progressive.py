@@ -614,7 +614,7 @@ def registered_plan(root, work, state, settings, compute):
                     and (existing is None or "early_control_holdout_every" in existing)):
                 base["early_control_holdout_every"] = 2 * RECOVERY_INTERVAL
             if existing is None:
-                base["checkpoint_every"] = CHECKPOINT_EVERY
+                base["checkpoint_every"] = min(CHECKPOINT_EVERY, stage.end - stage.start)
             elif (type(interval := existing.get("checkpoint_every")) is int
                   and interval in (*HISTORICAL_CHECKPOINT_INTERVALS, CHECKPOINT_EVERY)):
                 base["checkpoint_every"] = interval

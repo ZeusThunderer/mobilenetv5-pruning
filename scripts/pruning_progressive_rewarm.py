@@ -33,6 +33,7 @@ from pruning_progressive_reanchor import (
 )
 from pruning_progressive_rescue import (
     COMPACT,
+    COMPACT_FOUR,
     COMPACT_SMOOTH,
     candidate_source,
     compact_tail_attempt,
@@ -59,7 +60,6 @@ WITNESS = f"{DIRECTORY}/acceptance.json"
 WARM_COMPACT = "compact_warm"
 WARM_LOW = "compact_warm_low"
 WARM_LOW_CONTROL = "compact_warm_low_control"
-SHORT_ATTEMPT = "compact_four"
 
 
 def _warm_compact_rejection(work, plan):
@@ -270,7 +270,7 @@ def _run_warm_compact(root, work, state, original, plan, stage, pair, refresh, m
         if not verdict["passed"]:
             if compute is not None:
                 _probe_warm_low_control(root, work, state, retry, warmed, verdict, compute)
-            attempt = SHORT_ATTEMPT
+            attempt = COMPACT_FOUR
             if (compute is not None and not (work / attempt / "plan.json").is_file()
                     and compute.remaining_seconds <= stage_budget_seconds(warmed)):
                 return None
@@ -280,7 +280,11 @@ def _run_warm_compact(root, work, state, original, plan, stage, pair, refresh, m
             retry, warmed = short
             verdict = _warm_decision(root, work, state, retry, warmed, attempt, compute)
             if not verdict["passed"]:
-                return None
+                if compute is None:
+                    recovered = replay_rescue(root, work, state, retry, warmed, verdict, attempt=attempt)
+                else:
+                    recovered = run_rescue(root, work, state, retry, warmed, verdict, compute, attempt=attempt)
+                return _compact_acceptance(work, refresh, measured, retry, recovered, create=compute is not None) if recovered else None
     verdict = _paired_result(root, work, state, retry, warmed, verdict, attempt=attempt)
     return _success(work / WITNESS, refresh, measured, retry, verdict, create=compute is not None)
 
@@ -420,11 +424,19 @@ def can_rewarm(root, work, state, original, remaining):
                 low_stage = Stage(**low_plan["stage"])
                 if _warm_low_control_source(work, state, low_plan, low_stage, low_verdict, remaining) is not None:
                     return True
-                short = work / SHORT_ATTEMPT
+                short = work / COMPACT_FOUR
                 short_result = short / "result.json"
+                if short_result.is_file() and (rejected := read(short_result))["passed"] is False:
+                    tail = work / recovery_directory(COMPACT_FOUR)
+                    result = tail / "result.json"
+                    if result.is_file() and read(result)["passed"] is not True:
+                        return False
+                    plan = read(short / "plan.json")
+                    stage = Stage(**plan["stage"])
+                    return (candidate_source(work, state, plan, stage, rejected, COMPACT_FOUR) is not None
+                            and ((tail / "plan.json").is_file() or has_time(stage, remaining)))
                 return (_short_control_evidence(work, low_plan) is not None
-                        and ((short / "plan.json").is_file() or remaining > stage_budget_seconds(low_stage))
-                        and (not short_result.is_file() or read(short_result)["passed"] is True))
+                        and ((short / "plan.json").is_file() or remaining > stage_budget_seconds(low_stage)))
             return (_warm_low_source(work, state, warm, warm_stage, read(decision)) is not None
                     and ((low / "plan.json").is_file() or remaining > stage_budget_seconds(warm_stage)))
         return (candidate_source(work, state, plan, stage, read(pair_path), tail_attempt) is not None

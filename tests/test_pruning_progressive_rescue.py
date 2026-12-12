@@ -29,10 +29,11 @@ def checkpoint(run, step, record, *, tracker=None):
 
 
 def registered_reserve(root, progressive, index, *, top1=.8348, attempt=1, spaced_control=False, separate_reserve=False):
-    namespace = "progressive_v3" if attempt in (0, "compact") or separate_reserve else "progressive_v2"
+    compact = attempt in ("compact", "compact_four")
+    namespace = "progressive_v3" if attempt == 0 or compact or separate_reserve else "progressive_v2"
     work = root / "cycle_396" / namespace
     work.mkdir(parents=True)
-    primary = progressive.Stage(start=1066500, cuts=8 if attempt == "compact" else 15, target=25344)
+    primary = progressive.Stage(start=1066500, cuts={"compact": 8, "compact_four": 4}.get(attempt, 15), target=25344)
     source = checkpoint(root / "accepted", primary.start, progressive.record)
     state = {"cycle": 395, "step": primary.start, "checkpoint": str(source), "live_weights": 116650425}
     original = {"cycle": 396, "work": namespace, "source": str(source), "parent": str(source),
@@ -41,13 +42,13 @@ def registered_reserve(root, progressive, index, *, top1=.8348, attempt=1, space
                 "checkpoint_every": 1250, "stop_infeasible": True, "decision_holdout_only": True}
     if separate_reserve:
         original.update(incumbent_target=primary.target // 2, incumbent_lr=2 * primary.lr)
-    stage = primary if attempt in (0, "compact") else progressive.reserve_stage(primary, original, False)
+    stage = primary if attempt == 0 or compact else progressive.reserve_stage(primary, original, False)
     step = stage.window[index]
     if spaced_control:
         row = {"step": primary.start, "kind": "holdout", "top1": .836, "loss": .63,
                "t": time.time(), "evaluator": "deterministic_eager"}
         (source.parents[1] / "metrics.jsonl").write_text(json.dumps(row) + "\n")
-        original.update(checkpoint_every=2000, early_control_holdout_every=500,
+        original.update(checkpoint_every=min(2000, stage.end - stage.start), early_control_holdout_every=500,
                         control_source_holdout_sha256=progressive.recipe_digest(row))
     name = progressive.arm_name(root, original, f"candidate_{attempt}", moving=True)
     run = root / name
@@ -119,11 +120,12 @@ def test_near_miss_freezes_the_verified_reserve_at_its_actual_step(modules, tmp_
 
 
 @pytest.mark.parametrize("candidate_passed", [False, True])
-@pytest.mark.parametrize("attempt", [0, 1, "compact"])
+@pytest.mark.parametrize("attempt", [0, 1, "compact", "compact_four"])
 def test_near_miss_uses_the_control_only_after_absolute_pass_and_replays_its_receipt(
     modules, tmp_path, monkeypatch, candidate_passed, attempt,
 ):
     progressive, rescue, tail = modules
+    compact = attempt in ("compact", "compact_four")
     work, state, original, stage, result = registered_reserve(tmp_path, progressive, 1, attempt=attempt)
     compute = SimpleNamespace(deadline=original["deadline"])
     monkeypatch.setattr(rescue.shutil, "disk_usage", lambda _: SimpleNamespace(free=24 * 2**30))
@@ -135,9 +137,9 @@ def test_near_miss_uses_the_control_only_after_absolute_pass_and_replays_its_rec
     results = {}
 
     def arm(root, work_dir, plan, budget, role):
-        assert plan["lr"] == (stage.floor_lr if attempt in (0, "compact") else stage.lr)
+        assert plan["lr"] == (stage.floor_lr if attempt == 0 or compact else stage.lr)
         assert ("near_miss_primary" in rescue.tail_run(plan, role)) == (attempt == 0)
-        assert ("near_miss_compact" in rescue.tail_run(plan, role)) == (attempt == "compact")
+        assert ("near_miss_compact" in rescue.tail_run(plan, role)) == compact
         events.append(role)
         cp = checkpoint(root / rescue.tail_run(plan, role), plan["end"], progressive.record)
         progressive.record(cp.parents[1] / "config.json", {k: {} for k in ("seed", "data", "aug", "model", "optim")})
@@ -153,16 +155,16 @@ def test_near_miss_uses_the_control_only_after_absolute_pass_and_replays_its_rec
     if attempt == 0:
         assert not rescue.can_reopen(work, state, original["deadline"], attempt=0)
         progressive.record(work / "progressive_attempt_1.json", {"passed": False})
-    if attempt != "compact":
+    if not compact:
         assert rescue.can_reopen(work, state, original["deadline"], attempt=attempt)
     accepted = rescue.run_rescue(tmp_path, work, state, original, stage, result, compute, attempt=attempt)
     assert bool(accepted) == candidate_passed
     assert events == (["candidate", "prefix", "control"] if candidate_passed else ["candidate"])
-    if attempt != "compact":
+    if not compact:
         assert not rescue.can_reopen(work, state, original["deadline"], attempt=attempt)
     assert rescue.run_rescue(tmp_path, work, state, original, stage, result, compute, attempt=attempt) == accepted
     assert events == (["candidate", "prefix", "control"] if candidate_passed else ["candidate"])
-    if attempt == "compact":
+    if compact:
         assert space == ([rescue.MIN_FREE_FIXED, rescue.MIN_FREE_FIXED + rescue.FIXED_CHECKPOINT_BYTES]
                          if candidate_passed else [rescue.MIN_FREE_FIXED])
         if candidate_passed:
@@ -515,13 +517,12 @@ def test_short_near_miss_replays_only_the_deterministic_candidate_decision(modul
 
 
 @pytest.mark.parametrize("index", [0, 1, 2])
-@pytest.mark.parametrize("spaced", [False, True])
-def test_reference_cli_keeps_the_original_decay_at_every_rescue_boundary(modules, tmp_path, monkeypatch, index, spaced):
+@pytest.mark.parametrize("attempt,spaced", [(1, False), (0, True), ("compact_four", True)])
+def test_reference_cli_keeps_the_original_decay_at_every_rescue_boundary(modules, tmp_path, monkeypatch, index, attempt, spaced):
     progressive, rescue, _ = modules
     campaign = importlib.import_module("pruning_campaign")
     trainer = importlib.import_module("train")
     project = Path(__file__).resolve().parents[1]
-    attempt = 0 if spaced else 1
     work, state, original, stage, result = registered_reserve(tmp_path, progressive, index, attempt=attempt,
                                                              spaced_control=spaced)
     monkeypatch.chdir(tmp_path)
@@ -531,7 +532,7 @@ def test_reference_cli_keeps_the_original_decay_at_every_rescue_boundary(modules
     monkeypatch.setattr(rescue, "verify_dose", lambda *args, **kwargs: (stage.nominal_net, stage.nominal_net))
     monkeypatch.setattr(rescue, "check_resources", lambda *args, **kwargs: None)
     monkeypatch.setattr(rescue, "timed_phase", lambda *args: lambda: 60)
-    rescue_work = work / (rescue.PRIMARY_DIRECTORY if spaced else rescue.DIRECTORY)
+    rescue_work = work / rescue.recovery_directory(attempt)
     plan = rescue.freeze(tmp_path, rescue_work, state, original, stage, result, attempt=attempt)
 
     def check_model(cfg, *args, **kwargs):

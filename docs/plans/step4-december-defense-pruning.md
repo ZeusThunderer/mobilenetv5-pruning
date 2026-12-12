@@ -1179,6 +1179,22 @@ all 25,344 opening positions with positive wdw. On the disjoint
 −0.005376 and calibrated allocation by −0.001403, so the calibrator
 selected ordinary allocation. The worker applied it at step 1,099,750
 with signed spend 0.0059852 and zero negative cuts.
+The four full cuts and returns finished in 330.8 seconds and recorded
+70,964 net positions. The compared eight-cut run took 574.4 seconds
+for 70,960 net positions. The live stage 2 share was 17.996% over the
+three post-opening cuts. The compiled holdout at +500 reached 83.52%
+top-1 and CE 0.625691.
+The first strict measurement reached 83.51% and CE 0.626051. The
+second returned 83.43% and CE 0.624570 at step 1,100,750. The
+controller recorded a seven-image near miss and saved the fixed mask.
+One continuation starts from that checkpoint and uses 750 updates
+at 1.9e-6 to collect a fresh three-measurement window. A qualifying
+candidate opens a no-cut prefix to the same step, followed by the
+same 750 updates. The continuation retains the 70,964-position dose
+and requires the same absolute and paired gates.
+New successor cycles cap the checkpoint interval at their actual
+duration. Four- and eight-cut cycles can therefore retain their
+qualified geometry and terminal save on the next launch.
 
 Reopening the four-cut comparison took two physical scans of unchanged
 rejected candidates, at 28.0 and 26.0 seconds. A completed scan of a

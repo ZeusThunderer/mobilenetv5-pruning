@@ -367,8 +367,9 @@ def test_accepted_lower_rate_recovery_can_bracket_the_mild_failure(progressive, 
             progressive.verify_pending(work.parent, state, pending, cutoff=deadline)
 
 
-def test_qualified_stage2_allocation_survives_the_next_registration(progressive, tmp_path, monkeypatch):
-    stage = progressive.Stage(start=1097250, cuts=15, target=12672, lr=3.75e-6)
+@pytest.mark.parametrize("cuts,checkpoint_every", [(4, 1250), (8, 1750), (15, 2000)])
+def test_qualified_stage2_allocation_survives_the_next_registration(progressive, tmp_path, monkeypatch, cuts, checkpoint_every):
+    stage = progressive.Stage(start=1097250, cuts=cuts, target=12672, lr=3.75e-6)
     request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
     state = {"cycle": 405, "step": stage.end, "checkpoint": str(tmp_path / "accepted"),
              "reason": "progressive_stage2_allocation_pair", "accepted_at": time.time() - 10,
@@ -382,6 +383,7 @@ def test_qualified_stage2_allocation_survives_the_next_registration(progressive,
     monkeypatch.setattr(progressive, "historical_dose_reserve", lambda *a, **k: None)
     plan, next_stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
     assert next_stage == replace(stage, start=stage.end) and plan["live_stage2_cut_fraction"] == .18
+    assert plan["checkpoint_every"] == checkpoint_every
     assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, next_stage)
     progressive.record(work / "progressive_plan.json", {**plan, "live_stage2_cut_fraction": .19})
     with pytest.raises(ValueError, match="changed on resume"):
