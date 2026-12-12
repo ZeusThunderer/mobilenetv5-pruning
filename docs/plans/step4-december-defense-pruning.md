@@ -758,6 +758,15 @@ selection and writes. The moving arm then reused the native copy, made
 its full 12,672-weight opening cut at 1,094,000 with signed spend
 0.00466926, and logged optimizer updates through step 1,094,050. Its
 compiled post-cut holdout was 83.61% top-1 with CE 0.625775.
+C404 completed its 15 cuts and returns with the registered positive
+signed budgets. It logged 190,080 removals and 57,030 returns for
+133,050 provisional net removals. The cut span was 987.7 seconds,
+compared with 987.9–993.5 seconds in C400–C403. `blocks.2` accounted
+for 30.29% of this cycle's cuts, compared with 20.17% in C403. At
++2,000 the compiled holdout measured 83.57% top-1 and CE 0.632295.
+The 4.96 GiB checkpoint took 58.7 seconds to write, and the same
+worker logged +2,050 and +2,100 after the save. The strict comparison
+window begins at +2,750.
 The next measurable I/O opportunity is the ~80-second cold build and
 restore on acceptance-to-calibration handoff. The moving endpoint is
 already immutable during matched control. A speculative second native
