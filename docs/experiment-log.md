@@ -102,6 +102,15 @@ when exactly one strict check misses by at most 0.10 percentage points.
 The new candidate tail must clear all three absolute checks before the
 controller spends GPU time on the no-cut prefix and matching recovery.
 
+At update +2,750 the 15-slot arm measured 83.42% top-1 and 0.630029 CE
+on the first strict check. The original window could no longer pass, so
+the trainer stopped at step 1,107,750. This was an 0.08 percentage point
+accuracy miss at the full provisional dose.
+The saved weights and mask confirmed 133,050 removals relative to C406.
+The recovery arm restored step 1,107,750 at 16:30 Moscow time, kept the
+mask fixed, and used two 64-image microbatches at LR 1.9e-6. Its decision
+checks are at steps 1,108,000, 1,108,250 and 1,108,500.
+
 ## 2026-12-12 — Fixed-mask affine recovery from the C407 seed retrial
 
 C406 remains accepted at step 1,103,250 with 115,396,421 live weights,
