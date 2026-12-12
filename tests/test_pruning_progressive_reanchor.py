@@ -167,6 +167,32 @@ def test_restart_reopens_only_the_registered_exhausted_pair(modules, tmp_path, m
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("cuts, retry_cuts", [(8, 8), (15, 15), (30, 15)])
+def test_headroom_recovery_cannot_widen_a_failed_short_stage(modules, tmp_path, monkeypatch, cuts, retry_cuts):
+    progressive, reanchor, _ = modules
+    deadline = time.time() + 18000
+    prior = progressive.Stage(start=1094000, cuts=min(cuts, 15), target=12672, lr=3.75e-6)
+    state = {"cycle": 405, "step": prior.end, "checkpoint": str(tmp_path / "accepted"),
+             "deadline_policy": {"progressive": {"work": "progressive_v3", "registration_sha256": "registered",
+                                                "stage": asdict(prior)}}}
+    stage = progressive.Stage(start=state["step"], cuts=cuts, target=12672, lr=prior.lr)
+    original = {"cycle": 406, "work": "progressive_v3", "registration_sha256": "registered", "candidate_first": True,
+                "source": state["checkpoint"], "parent": state["checkpoint"], "stage": asdict(stage), "deadline": deadline}
+    accepted = tmp_path / "cycle_405"
+    work = tmp_path / "cycle_406/progressive_v3"
+    accepted.mkdir()
+    work.mkdir(parents=True)
+    progressive.record(accepted / "accepted.json", state)
+    progressive.record(work / "progressive_plan.json", original)
+    monkeypatch.setattr(reanchor, "committed_before", lambda *a, **k: True)
+    monkeypatch.setattr(reanchor, "_rejections", lambda *a: ["primary-rejected", "reserve-rejected"])
+    monkeypatch.setattr(reanchor, "_near_miss_failures", lambda *a: {})
+    planned = reanchor._plan(tmp_path, work, state, original, deadline)
+    retry = progressive.Stage(**planned["retry_stage"])
+    assert retry.start == stage.start + reanchor.DIRECT_UPDATES
+    assert (retry.cuts, retry.target, retry.lr) == (retry_cuts, 6336, prior.lr)
+
+
 @pytest.mark.parametrize("probe_passed", [False, True])
 def test_completed_reanchor_replays_the_same_pair_without_new_compute(modules, tmp_path, monkeypatch, probe_passed):
     progressive, reanchor, _ = modules

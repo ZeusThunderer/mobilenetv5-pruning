@@ -109,7 +109,7 @@ def _plan(root, work, state, original, deadline):
     incumbent = Stage(**previous["stage"])
     reserve = reserve_stage(stage, original, False)
     end = stage.start + DIRECT_UPDATES
-    retry = Stage(end, 15, min(incumbent.target, reserve.target), lr=incumbent.lr, floor_lr=incumbent.floor_lr)
+    retry = Stage(end, min(15, stage.cuts), min(incumbent.target, reserve.target), lr=incumbent.lr, floor_lr=incumbent.floor_lr)
     if (type(retry.target) is not int or retry.target < 2 or not 0 < retry.floor_lr <= retry.lr < math.inf
             or not 0 < stage.floor_lr <= stage.lr < math.inf):
         raise ValueError("Reanchoring requires a valid accepted dose and learning rate")

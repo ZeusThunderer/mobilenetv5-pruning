@@ -1026,7 +1026,9 @@ the three averaged decision holdouts occur at +1,250, +1,500 and +1,750.
 A qualifying candidate opens a no-cut control on the same 1,750-update
 schedule. The nominal physical removal is 70,960. Acceptance requires all
 existing absolute and paired gates. An accepted short cycle preserves the
-eight-cut schedule for its successor.
+eight-cut schedule for its successor. If a later eight-cut cycle exhausts
+its regular attempts and qualifies for a warm retry, that retry keeps at
+most eight cuts. The existing warm retry for a 30-cut stage keeps 15 cuts.
 The campaign resumed at 08:02 Moscow on December 12. The opening selection
 removed 12,672 positive signed positions at spend 0.004890. The next two
 live selections each filled the same count with zero negative removals and
