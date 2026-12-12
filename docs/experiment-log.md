@@ -169,6 +169,13 @@ candidate checks reached 83.61%, 83.57% and 83.60%, with CE of 0.630894,
 0.630141 and 0.629729. The controller saved step 1,111,750 and started the
 matched no-cut arm from C407 at 18:42 Moscow time.
 
+The paired decision accepted C408 at 19:12 Moscow time. Candidate top-1
+differed from the control by +0.06, +0.03 and −0.02 percentage points. The CE
+gaps were +0.000815, −0.000765 and −0.001188. The accepted checkpoint has
+115,196,846 live weights, 2.56856× compression and 83.60% holdout top-1.
+The cycle took 1 hour 47 minutes 40 seconds and accepted about 37,000 net
+removals per elapsed hour.
+
 Loading the C407 parent took 29.3 seconds in the moving reserve and 90.5
 seconds in the no-cut control. The control created a native checkpoint cache
 on its cold path. Free space on Windows C: fell from about 9.4 to 5.8 GiB
@@ -194,11 +201,14 @@ the failed upper arm was a strict first-check miss of at most 0.10 percentage
 points with a physically verified cut. The half-dose candidate must clear the
 absolute floor by at least 0.05 percentage points at each check, with paired
 CE gap at most 0.0025 and paired top-1 drop at most 0.15 percentage points.
-For C408 this would try 9,504 per cut, nominally 99,795 net removals, and keep
-6,336 as a reserve at the same cadence. The two doses share opening gradient
-calibration and the matched control schedule. Publication uses the existing
-three strict quality checks. An interrupted intermediate run does not
-establish a quality ceiling.
+C408 qualified C409 to try 9,504 per cut, nominally 99,795 net removals, and
+keep 6,336 as a reserve at the same cadence. Controller `9a836db` loaded at the
+C408 boundary and launched one shared calibration for both doses at 19:12
+Moscow time. The calibration collected gradients on 8,000 training images
+in 78.6 seconds and emitted two packs. The moving candidate started at 19:15.
+The two doses share the matched control schedule. Publication uses the existing
+three strict quality checks. An interrupted intermediate run does not establish
+a quality ceiling.
 
 ## 2026-12-12 — Fixed-mask affine recovery from the C407 seed retrial
 
