@@ -1060,6 +1060,18 @@ at 08:27 Moscow, with LR 1.9e-6. The rejected C395 diagnostic reference at
 step 1,065,750 was verified on Q: and released 3.86 GiB. D: had 18.39 GiB
 free with the continuation trainer running, enough to save the candidate
 and start the matched reference if the candidate qualifies.
+The first two strict continuation measurements at steps 1,098,750 and
+1,099,000 reached 83.61% and 83.62% top-1, with CE 0.628073 and 0.629432.
+The trainer continued toward its final observation at step 1,099,250.
+
+The verified C404 parent cache contained all three expected files and
+matched their original identities. Windows C: had 7.39 GiB free, below
+the 7.86 GiB required to cache a different fixed-mask checkpoint with its
+existing reserve. The cache keeps the current verified copy until the
+replacement is copied, checked, published, and rechecked against its
+source. An abandoned temporary copy can still be cleaned before the space
+check. Tests exercise insufficient space, a copy error, and a changed
+source with a usable incumbent cache.
 
 A Windows D: probe confirmed that a cross-run hard link changes the source
 mask's `ctime` on creation and removal. This would invalidate an earlier

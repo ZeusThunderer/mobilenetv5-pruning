@@ -108,6 +108,38 @@ def test_keeps_a_stage_with_unrecognized_files_during_rotation(paths):
     assert extra.read_bytes() == b"keep"
 
 
+@pytest.mark.parametrize("failure", ["low-space", "copy-error", "changed-origin"])
+def test_keeps_the_verified_parent_when_its_replacement_cannot_publish(paths, monkeypatch, failure):
+    drive, cache = paths
+    source = parent(drive)
+    previous = branch_cache.cached_branch_files(source, cache)
+    replacement = parent(drive, "step_00002000")
+    orphan = cache / branch_cache._DIRECTORY / ".copy-a1b2c3d4"
+    orphan.mkdir(mode=0o700)
+    if failure == "low-space":
+        monkeypatch.setattr(branch_cache, "_available_space", lambda _: branch_cache._RESERVE)
+    elif failure == "copy-error":
+        def copy(*_):
+            raise OSError(errno.ENOSPC, "replacement could not be written")
+
+        monkeypatch.setattr(branch_cache, "_copy_verified", copy)
+    else:
+        copy = branch_cache._copy_verified
+
+        def copy_then_change_origin(src, dest, expected):
+            result = copy(src, dest, expected)
+            if src.name == "halt.pt":
+                (replacement / "model.pt").write_bytes(b"new origin")
+            return result
+
+        monkeypatch.setattr(branch_cache, "_copy_verified", copy_then_change_origin)
+
+    assert branch_cache.cached_branch_files(replacement, cache) == {}
+    assert branch_cache.cached_branch_files(source, cache) == previous
+    assert all(value.read_bytes() == (source / key).read_bytes() for key, value in previous.items())
+    assert not orphan.exists()
+
+
 def test_sha_reread_rejects_mismatch_and_discards_the_incomplete_stage(paths, monkeypatch):
     drive, cache = paths
     source = parent(drive)

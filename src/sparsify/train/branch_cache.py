@@ -115,7 +115,7 @@ def _sync_directory(path: Path) -> None:
         os.close(fd)
 
 
-def _retire_stages(root: Path, *, keep: Path | None = None) -> None:
+def _retire_stages(root: Path, *, keep: Path | None = None, temporary_only: bool = False) -> None:
     for entry in root.iterdir():
         if entry == keep:
             continue
@@ -124,7 +124,7 @@ def _retire_stages(root: Path, *, keep: Path | None = None) -> None:
             if stat.S_ISDIR(info.st_mode) and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700:
                 # The flock guarantees no live publisher owns this staging directory.
                 shutil.rmtree(entry)
-        elif re.fullmatch(r"[a-f0-9]{64}", entry.name) and _read_stage(entry):
+        elif not temporary_only and re.fullmatch(r"[a-f0-9]{64}", entry.name) and _read_stage(entry):
             shutil.rmtree(entry)
 
 
@@ -210,7 +210,7 @@ def cached_branch_files(source: Path, cache: Path) -> dict[str, Path]:
                 if not _read_stage(stage, str(source), origin):
                     return {}
             else:
-                _retire_stages(root)
+                _retire_stages(root, temporary_only=True)
                 if _available_space(root) < sum(value[2] for value in origin.values()) + _RESERVE:
                     return {}
                 with tempfile.TemporaryDirectory(prefix=".copy-", dir=root) as temporary:
@@ -228,6 +228,10 @@ def cached_branch_files(source: Path, cache: Path) -> dict[str, Path]:
                     _sync_directory(pending)
                     pending.rename(stage)
                     _sync_directory(root)
+                if _identities(source) != origin or not _read_stage(stage, str(source), origin):
+                    return {}
+                _retire_stages(root, keep=stage)
+                _sync_directory(root)
             return {name: stage / name for name in FILES} if _identities(source) == origin else {}
     except (OSError, ValueError):
         return {}
