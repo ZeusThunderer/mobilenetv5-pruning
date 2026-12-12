@@ -14,6 +14,7 @@ from pruning_pilot import complete_checkpoint, holdout
 from pruning_profile_study import matched_window
 from pruning_progressive import (
     COMMIT,
+    COMPACT_WIDTHS,
     FIXED_CHECKPOINT_BYTES,
     MIN_FREE,
     MIN_FREE_FIXED,
@@ -115,12 +116,17 @@ def _plan(root, work, state, original, deadline):
         raise ValueError("Reanchoring requires a valid accepted dose and learning rate")
     rejections = _rejections(root, work, original, stage)
     failures = _near_miss_failures(work, state, original, (stage, reserve), rejections)
-    return {"progressive_plan_sha256": recipe_digest(original), "accepted_sha256": recipe_digest(state),
+    plan = {"progressive_plan_sha256": recipe_digest(original), "accepted_sha256": recipe_digest(state),
             "registration_sha256": original["registration_sha256"],
             "cycle": original["cycle"], "work": namespace, "parent": original["parent"], "deadline": deadline,
             "candidate_first": True, "start": stage.start, "end": end, "average_from": stage.start + 2 * RECOVERY_INTERVAL,
             "lr": stage.floor_lr, "min_top1": MIN_TOP1, "max_ce": MAX_CE, "rejections": rejections,
             "near_miss_failures": failures, "retry_stage": asdict(retry)}
+    frozen = work / ATTEMPT / "plan.json"
+    if (stage.cuts in COMPACT_WIDTHS and stage.lr == stage.floor_lr
+            and (not frozen.is_file() or read(frozen).get("compact_absolute_probe") is True)):
+        plan.update(compact_absolute_probe=True, min_top1=original["min_top1"])
+    return plan
 
 
 def _admit(root, work, state, original, deadline):

@@ -191,17 +191,19 @@ def test_restart_reopens_only_the_registered_exhausted_pair(modules, tmp_path, m
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("cuts, retry_cuts", [(8, 8), (15, 15), (30, 15)])
-def test_headroom_recovery_cannot_widen_a_failed_short_stage(modules, tmp_path, monkeypatch, cuts, retry_cuts):
+@pytest.mark.parametrize("cuts, retry_cuts, lr", [(4, 4, 1.9e-6), (8, 8, 1.9e-6), (8, 8, 3.75e-6),
+                                                 (15, 15, 3.75e-6), (30, 15, 3.75e-6)])
+def test_headroom_recovery_cannot_widen_a_failed_short_stage(modules, tmp_path, monkeypatch, cuts, retry_cuts, lr):
     progressive, reanchor, _ = modules
     deadline = time.time() + 18000
-    prior = progressive.Stage(start=1094000, cuts=min(cuts, 15), target=12672, lr=3.75e-6)
+    prior = progressive.Stage(start=1094000, cuts=min(cuts, 15), target=12672, lr=lr, floor_lr=1.9e-6)
     state = {"cycle": 405, "step": prior.end, "checkpoint": str(tmp_path / "accepted"),
              "deadline_policy": {"progressive": {"work": "progressive_v3", "registration_sha256": "registered",
                                                 "stage": asdict(prior)}}}
-    stage = progressive.Stage(start=state["step"], cuts=cuts, target=12672, lr=prior.lr)
+    stage = progressive.Stage(start=state["step"], cuts=cuts, target=12672, lr=prior.lr, floor_lr=prior.floor_lr)
     original = {"cycle": 406, "work": "progressive_v3", "registration_sha256": "registered", "candidate_first": True,
-                "source": state["checkpoint"], "parent": state["checkpoint"], "stage": asdict(stage), "deadline": deadline}
+                "source": state["checkpoint"], "parent": state["checkpoint"], "stage": asdict(stage), "deadline": deadline,
+                "min_top1": .835, "max_loss": .69}
     accepted = tmp_path / "cycle_405"
     work = tmp_path / "cycle_406/progressive_v3"
     accepted.mkdir()
@@ -215,6 +217,21 @@ def test_headroom_recovery_cannot_widen_a_failed_short_stage(modules, tmp_path, 
     retry = progressive.Stage(**planned["retry_stage"])
     assert retry.start == stage.start + reanchor.DIRECT_UPDATES
     assert (retry.cuts, retry.target, retry.lr) == (retry_cuts, 6336, prior.lr)
+    assert planned["max_ce"] == reanchor.MAX_CE
+    if lr == prior.floor_lr:
+        assert planned["compact_absolute_probe"] is True and planned["min_top1"] == original["min_top1"]
+        pair = reanchor._retry_plan(original, planned, {"checkpoint": "probe"})
+        assert progressive.progressive_gate(retry, pair).min_top1 == original["min_top1"]
+        frozen = work / reanchor.ATTEMPT / "plan.json"
+        frozen.parent.mkdir()
+        progressive.record(frozen, planned)
+        assert reanchor._plan(tmp_path, work, state, original, deadline) == planned
+        legacy = {key: value for key, value in planned.items() if key != "compact_absolute_probe"}
+        legacy["min_top1"] = reanchor.MIN_TOP1
+        progressive.record(frozen, legacy)
+        assert reanchor._plan(tmp_path, work, state, original, deadline) == legacy
+    else:
+        assert planned["min_top1"] == reanchor.MIN_TOP1 and "compact_absolute_probe" not in planned
 
 
 @pytest.mark.parametrize("probe_passed", [False, True])

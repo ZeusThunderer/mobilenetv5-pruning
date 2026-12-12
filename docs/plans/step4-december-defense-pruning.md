@@ -1271,6 +1271,17 @@ plan and spent 148.7 seconds on a separate reserve pass, including
 127.7 seconds of setup, restore and gradient collection. Measure the
 per-cycle cost of preparing both packs during routine acceptances.
 
+A new constant-rate compact reanchor can open one matched reserve
+comparison when its same-mask probe passes the registered absolute
+top-1 floor on all three observations and ends at CE at most 0.631.
+The probe still requires two measured moving-arm rejections and the
+terminal evidence from any eligible near-miss recoveries. For context,
+C405's completed no-cut tail measured 83.63%, 83.74% and 83.56%, with
+terminal CE about 0.62513. That window cleared the campaign's absolute
+floor. Wider probes use the 83.70% headroom threshold. A resumed probe
+uses the threshold in its frozen plan. Publication requires the standard
+absolute, matched and physical-dose gates for the fresh cut.
+
 The rejected C395 42,240-dose checkpoints at 1,062,000 and 1,062,250
 moved to Q: after SHA-256 verification. The copy preserves their
 shared collector and latest-checkpoint pointer. It released 8.83 GiB
