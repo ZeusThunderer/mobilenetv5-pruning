@@ -24,9 +24,12 @@ from pruning_progressive import (
     Stage,
     activity,
     arm_name,
+    arm_receipt,
+    calibration,
     checkpoint_credit,
     control_key_at,
     control_source_holdout,
+    measure_arm,
     read,
     receipt_endpoint,
     recipe_digest,
@@ -38,6 +41,7 @@ from pruning_progressive import (
     timed_phase,
     verify_decision,
     verify_dose,
+    verify_incumbent_rejection,
 )
 from pruning_progressive_headroom import (
     DIRECT_ALLOWANCE,
@@ -67,6 +71,7 @@ FALLBACK_RESULT = "fallback_result.json"
 COMPACT_PROBE_RESULT = "compact_probe_retry.json"
 ALTERNATE_RATE = "alternate_rate_probe"
 ALTERNATE_RATE_RESULT = "alternate_rate_retry.json"
+DIRECT_RETRIAL = "continuous_retrial"
 
 
 def _near_miss_failures(work, state, original, recipes, rejections):
@@ -201,7 +206,7 @@ def _alternate_qualifies_as_source(plan, baseline, result):
                     for row, reference in zip(window[:2], baseline["window"][:2], strict=True)))
 
 
-def _alternate_probe(root, work, state, plan, baseline):
+def _alternate_probe(root, work, state, plan, baseline, *, require_qualified=True):
     directory = work / ALTERNATE_RATE
     result_path = directory / "result.json"
     expected = _alternate_plan(plan, baseline)
@@ -212,10 +217,11 @@ def _alternate_probe(root, work, state, plan, baseline):
             or any(path.resolve() != path or path.stat().st_ctime_ns / 1e9 >= plan["deadline"] for path in (plan_path, result_path))):
         raise ValueError("The alternate-rate probe differs from its fixed-mask comparison plan")
     result = read(result_path)
-    if result.get("passed") is False and not _alternate_qualifies_as_source(plan, baseline, result):
+    if result.get("passed") is False and (not result.get("checkpoint")
+                                         or require_qualified and not _alternate_qualifies_as_source(plan, baseline, result)):
         return None
     verified = _measure_probe(root, state, expected)
-    if verified != result or not _alternate_qualifies_as_source(plan, baseline, verified):
+    if verified != result or require_qualified and not _alternate_qualifies_as_source(plan, baseline, verified):
         raise ValueError("The alternate-rate probe differs from its verified holdouts and mask")
     return verified
 
@@ -276,6 +282,14 @@ def can_reanchor(root, work, state, original, deadline) -> bool:
     if probe.get("passed") is False and outcome is None:
         if _pending_alternate(root, work, plan, probe, deadline - time.time()) is not None:
             return True
+        direct = work / DIRECT_RETRIAL
+        saved = direct / "result.json"
+        if (work / ALTERNATE_RATE / "result.json").is_file() and (not saved.is_file() or read(saved)["passed"] is True):
+            measured = _verified_probe(root, state, plan, probe_path)
+            proposed = _direct_retrial_plan(root, work, state, original, plan, measured)
+            if proposed is not None and ((direct / "plan.json").is_file()
+                                         or deadline - time.time() > stage_budget_seconds(Stage(**proposed["stage"])) + 2 * RECOVERY_INTERVAL):
+                return True
         retry = _fallback_from_receipts(root, work, state, original, plan)
         if retry is None:
             return False
@@ -433,6 +447,122 @@ def _reserve_calibration(work, original, reserve, *, label="calibration_1"):
         return recipe_digest(manifest) if hashlib.file_digest(handle, "sha256").hexdigest() == manifest.get("sha256") else None
 
 
+def _direct_retrial_plan(root, work, state, original, probe_plan, baseline):
+    if probe_plan.get("compact_absolute_probe") is not True:
+        return None
+    stage = Stage(**original["stage"])
+    if (original.get("continuous_compact_recovery") is True or original.get("stop_infeasible") is not True
+            or original.get("decision_holdout_only") is not True or original["source"] != original["parent"]
+            or original["parent"] != state["checkpoint"] or stage.cuts not in COMPACT_WIDTHS or stage.lr != stage.floor_lr
+            or baseline.get("passed") is not False or _compact_probe_retry(probe_plan, baseline)):
+        return None
+    alternate = _alternate_probe(root, work, state, probe_plan, baseline, require_qualified=False)
+    if alternate is None or _alternate_qualifies_as_source(probe_plan, baseline, alternate):
+        return None
+    opening = read(work / "progressive_attempt_0.json")
+    candidate = opening["candidate"]
+    step = stage.window[0]
+    if (opening["passed"] or candidate["passed"] or candidate.get("infeasible_at") != step
+            or opening["plan_sha256"] != recipe_digest(original) or opening["control"] != SKIPPED_CONTROL):
+        return None
+    verify_incumbent_rejection(root, work, original, state, stage, opening)
+    run = root / arm_name(root, original, "candidate_0", moving=True)
+    if candidate["run"] != run.name:
+        return None
+    observed, fixed = holdout(run).get(step, {}), baseline["window"][0]
+    if (fixed["step"] != step or fixed["top1"] >= original["min_top1"]
+            or not original["min_top1"] - .001 <= observed.get("top1", 0.) < original["min_top1"]
+            or observed["top1"] < fixed["top1"] or observed.get("loss", math.inf) - fixed["loss"] > .0025
+            or observed.get("evaluator") != DETERMINISTIC_HOLDOUT or not 0 < observed.get("t", math.inf) < original["deadline"]):
+        return None
+    fixed_config = read(Path(baseline["checkpoint"]).parents[1] / "config.json")
+    validate_training_inputs(run, {**{key: fixed_config[key] for key in ("seed", "data", "aug", "model")},
+                                   "init.ckpt": original["parent"], "optim.lr": probe_plan["lr"], "optim.min_lr_ratio": 1.,
+                                   "train.moving_recovery_average_start": probe_plan["average_from"]})
+    pack = _reserve_calibration(work, original, stage, label="calibration_0")
+    if pack is None:
+        return None
+    proof = {"original_plan_sha256": recipe_digest(original), "original_rejection_sha256": recipe_digest(opening),
+             "baseline_probe_sha256": recipe_digest(baseline), "alternate_probe_sha256": recipe_digest(alternate),
+             "reused_calibration_sha256": pack}
+    return {**{key: value for key, value in original.items() if key != "joint_reserve_calibration"},
+            "continuous_compact_recovery": True, DIRECT_RETRIAL: proof}
+
+
+def _direct_retrial_decision(root, work, state, plan, stage, candidate, control):
+    sha = recipe_digest(plan)
+    name = arm_name(root, plan, f"candidate_{DIRECT_RETRIAL}", moving=True)
+    if (candidate.get("run") != name or candidate.get("plan_sha256") != sha or candidate.get("stage") != asdict(stage)):
+        raise ValueError("The continuous retrial candidate differs from its registered arm")
+    if candidate.get("checkpoint"):
+        calibration_dir = work / "calibration_0"
+        pack = read(calibration_dir / "calibration.json")
+        validate_training_inputs(root / name, {"prune.bounded_pack": str(calibration_dir / "calibration.pt"),
+                                               "prune.bounded_digest": pack["sha256"], "prune.bounded_method": "curvature",
+                                               "prune.adaptive_cut_target": stage.target})
+    if control != SKIPPED_CONTROL:
+        key = control_key_at(stage, receipt_endpoint(stage, candidate))
+        name = arm_name(root, plan, f"control_{key}", moving=False)
+        if control.get("plan_sha256") != sha or control.get("stage") != key or control.get("run") != name:
+            raise ValueError("The continuous retrial control differs from its registered endpoint")
+    return verify_decision(root, plan, state, stage, candidate, control)
+
+
+def _finish_direct_retrial(root, work, state, plan, probe_plan, baseline, *, create=False):
+    directory = work / DIRECT_RETRIAL
+    paths = [directory / name for name in ("plan.json", "candidate.json", "control.json", "result.json")]
+    if (directory.resolve() != directory or any(not path.is_file() or path.resolve() != path
+                                               or path.stat().st_ctime_ns / 1e9 >= plan["deadline"] for path in paths)):
+        raise ValueError("The continuous retrial lacks its verified pre-cutoff files")
+    _frozen(paths[0], plan)
+    stage = Stage(**plan["stage"])
+    candidate, control = read(paths[1]), read(paths[2])
+    windows = (candidate.get("window", []), control.get("window", []))
+    if any(len(window) != 3 or any(not 0 < row.get("t", math.inf) < plan["deadline"] for row in window) for window in windows):
+        raise ValueError("The continuous retrial lacks three timely holdouts per arm")
+    result = _direct_retrial_decision(root, work, state, plan, stage, candidate, control)
+    if result["passed"] is not True or result != read(paths[3]):
+        raise ValueError("The continuous retrial differs from its verified paired result")
+    witness = directory / "acceptance.json"
+    accepted = _success(witness, probe_plan, baseline, plan, result, create=create)
+    if witness.resolve() != witness or witness.stat().st_ctime_ns / 1e9 >= plan["deadline"]:
+        raise ValueError("The continuous retrial acceptance witness missed its deadline")
+    return accepted
+
+
+def _run_direct_retrial(root, work, state, original, probe_plan, baseline, compute):
+    directory = work / DIRECT_RETRIAL
+    saved = directory / "result.json"
+    if saved.is_file() and read(saved)["passed"] is False:
+        return None
+    plan = _direct_retrial_plan(root, work, state, original, probe_plan, baseline)
+    if plan is None:
+        return None
+    stage = Stage(**plan["stage"])
+    if not saved.is_file():
+        if (not (directory / "plan.json").is_file()
+                and compute.remaining_seconds <= stage_budget_seconds(stage) + 2 * RECOVERY_INTERVAL):
+            return None
+        directory.mkdir(exist_ok=True)
+        _frozen(directory / "plan.json", plan, create=True)
+        cut = calibration(root, work, original, stage, compute, "calibration_0")
+        label = f"candidate_{DIRECT_RETRIAL}"
+        candidate = arm_receipt(directory / "candidate.json", lambda: measure_arm(root, directory, plan, stage, compute, label, cut=cut),
+                                plan, stage, True)
+        control = SKIPPED_CONTROL.copy()
+        if candidate["passed"]:
+            endpoint = receipt_endpoint(stage, candidate)
+            control_label = f"control_{control_key_at(stage, endpoint)}"
+            control = arm_receipt(directory / "control.json", lambda: measure_arm(root, directory, plan, stage, compute, control_label,
+                                                                                 control_end=endpoint),
+                                  plan, stage, False, endpoint=endpoint)
+        result = _direct_retrial_decision(root, work, state, plan, stage, candidate, control)
+        record(saved, result)
+        if not result["passed"]:
+            return None
+    return _finish_direct_retrial(root, work, state, plan, probe_plan, baseline, create=True)
+
+
 def _fallback_plan(work, state, original, plan, probe):
     """Change only the reserve learning rate after a measured, failed warm-up."""
     if set(plan.get("near_miss_failures", {})) != {PRIMARY_TAIL, RESERVE_TAIL}:
@@ -578,6 +708,12 @@ def replay_reanchor(root, work, state, original):
     plan = _plan(root, work, state, original, original["deadline"])
     if (work / WITNESS).is_file():
         return replay_rewarm(root, work, state, original)
+    if (work / DIRECT_RETRIAL / "acceptance.json").is_file():
+        baseline = _verified_probe(root, state, plan, work / ATTEMPT / "probe.json")
+        direct = _direct_retrial_plan(root, work, state, original, plan, baseline)
+        if direct is None:
+            raise ValueError("The accepted continuous retrial lost its verified prerequisites")
+        return _finish_direct_retrial(root, work, state, direct, plan, baseline)
     return _replay(root, work, state, original, plan)
 
 
@@ -711,6 +847,9 @@ def run_reanchor(root, work, state, original, compute):
         _run_probe(root, work, state, alternate, compute)
         outcome, selected = _selected_probe(root, work, state, plan, probe)
     if outcome is None:
+        direct = _run_direct_retrial(root, work, state, original, plan, probe, compute)
+        if direct is not None:
+            return direct
         retry_plan = _fallback_from_receipts(root, work, state, original, plan, measured_probe=probe)
         if retry_plan is None:
             return None

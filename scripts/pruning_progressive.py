@@ -1555,6 +1555,8 @@ def verify_incumbent_rejection(root, work, plan, state, stage, result):
 
 
 def reanchor_acceptance_reason(plan):
+    if "continuous_retrial" in plan:
+        return "progressive_continuous_retrial_pair"
     if "compact_tail_sha256" in plan:
         return "progressive_compact_recovery_pair"
     if "compact_sha256" in plan:

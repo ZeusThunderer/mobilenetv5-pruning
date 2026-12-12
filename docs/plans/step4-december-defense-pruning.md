@@ -1384,6 +1384,17 @@ early checks miss by at most two images each, each improves by at least
 ten images over the corresponding constant-rate check, and the final
 check reaches 83.55% with all three CEs at most 0.631.
 
+C407's alternate-rate probe measured 83.48%, 83.49% and 83.47%. Its
+first two checks improved by 0.13 percentage points over the constant-rate
+probe. Both fixed-mask probes finished below the absolute floor. At the
+first strict check the original 12,672-dose candidate remained above the
+constant-rate probe in top-1 and within +0.0025 CE. That evidence admits
+one same-parent trial using its verified opening calibration and the
+continuous compact schedule. Before publishing, the controller verifies
+both rejected probes, the opening selection digest, the final physical
+nonzero count and the three matched strict holdout checks. The C407
+retrial applied its first 12,672 positive-wdw cuts at step 1,103,250.
+
 The rejected C395 42,240-dose checkpoints at 1,062,000 and 1,062,250
 moved to Q: after SHA-256 verification. The copy preserves their
 shared collector and latest-checkpoint pointer. It released 8.83 GiB

@@ -386,6 +386,108 @@ def test_completed_reanchor_replays_the_same_pair_without_new_compute(modules, t
         reanchor.replay_reanchor(tmp_path, work, prior, original)
 
 
+def test_continuous_retrial_publishes_only_the_verified_pair_and_pack(modules, tmp_path, monkeypatch):
+    progressive, reanchor, _ = modules
+    work = tmp_path / "cycle_407/progressive_v3"
+    probe_dir = work / reanchor.ATTEMPT
+    probe_dir.mkdir(parents=True)
+    alternate_dir = work / reanchor.ALTERNATE_RATE
+    alternate_dir.mkdir()
+    deadline = time.time() + 18000
+    stage = progressive.Stage(start=1103250, cuts=4, target=12672, lr=1.9e-6, floor_lr=1.9e-6)
+    parent = str(tmp_path / "accepted" / "ckpt" / "step_01103250")
+    state = {"checkpoint": parent, "step": stage.start, "cycle": 406, "live_weights": 115396421}
+    original = {"cycle": 407, "work": "progressive_v3", "parent": parent, "source": parent, "stage": asdict(stage),
+                "registration_sha256": "registered", "deadline": deadline, "total": 295889472, "candidate_first": True,
+                "decision_holdout_only": True, "stop_infeasible": True, "checkpoint_every": 1250,
+                "min_top1": .835, "max_loss": .69, "joint_reserve_calibration": True, "live_stage2_cut_fraction": .18}
+    probe_plan = {"compact_absolute_probe": True, "min_top1": .835, "max_ce": .631, "lr": 1.9e-6,
+                  "average_from": stage.average_from, "retry_stage": asdict(stage), "deadline": deadline}
+    fixed_run = tmp_path / "fixed_probe"
+    fixed_run.mkdir()
+    common = {"seed": 7, "data": {"eval_splits": ["holdout"]}, "aug": {}, "model": {}}
+    progressive.record(fixed_run / "config.json", common)
+    baseline = {"checkpoint": str(fixed_run / "ckpt" / f"step_{stage.end:08d}"), "passed": False,
+                "window": [{"step": step, "top1": top1, "loss": .623} for step, top1 in zip(stage.window, (.8335, .8336, .8348), strict=True)]}
+    alternate = {"checkpoint": "alternate", "passed": False,
+                 "window": [{"top1": top1, "loss": .624} for top1 in (.8348, .8349, .8347)]}
+    progressive.record(alternate_dir / "result.json", alternate)
+    progressive.record(work / "progressive_plan.json", original)
+    progressive.record(probe_dir / "plan.json", probe_plan)
+    progressive.record(probe_dir / "probe.json", baseline)
+    progressive.record(probe_dir / "result.json", reanchor._failure(probe_plan, baseline))
+    first_run = tmp_path / progressive.arm_name(tmp_path, original, "candidate_0", moving=True)
+    first_run.mkdir()
+    progressive.record(first_run / "config.json", {**common, "init": {"ckpt": parent},
+                                                    "optim": {"lr": stage.lr, "min_lr_ratio": 1.},
+                                                    "train": {"moving_recovery_average_start": stage.average_from}})
+    step = stage.window[0]
+    first = {"kind": "holdout", "step": step, "top1": .8346, "loss": .625, "evaluator": "deterministic_eager", "t": time.time()}
+    (first_run / "metrics.jsonl").write_text(json.dumps(first) + "\n")
+    arm = {"run": first_run.name, "passed": False, "infeasible_at": step, "checkpoint": str(first_run / "ckpt" / f"step_{step:08d}")}
+    opening = {"candidate": arm, "passed": False, "stage": asdict(stage), "control": progressive.SKIPPED_CONTROL,
+               "plan_sha256": progressive.recipe_digest(original)}
+    progressive.record(work / "progressive_candidate_0.json", arm)
+    progressive.record(work / "progressive_attempt_0.json", opening)
+    progressive.record(work / "progressive_rejected_rotation.json", {"checkpoint": arm["checkpoint"],
+                                                                      "result_sha256": progressive.recipe_digest(opening)})
+    monkeypatch.setattr(reanchor, "_admit", lambda *a: probe_plan)
+    monkeypatch.setattr(reanchor, "_plan", lambda *a: probe_plan)
+    monkeypatch.setattr(reanchor, "_measure_probe", lambda *a: baseline)
+    monkeypatch.setattr(reanchor, "_alternate_probe", lambda *a, require_qualified=True: None if require_qualified else alternate)
+    monkeypatch.setattr(reanchor, "_reserve_calibration", lambda *a, **k: "verified-pack-manifest")
+    plan = reanchor._direct_retrial_plan(tmp_path, work, state, original, probe_plan, baseline)
+    assert plan["continuous_compact_recovery"] and "joint_reserve_calibration" not in plan
+    assert plan[reanchor.DIRECT_RETRIAL]["reused_calibration_sha256"] == "verified-pack-manifest"
+    endpoint = stage.end + 250
+    key = progressive.control_key_at(stage, endpoint)
+    candidate_name = progressive.arm_name(tmp_path, plan, "candidate_continuous_retrial", moving=True)
+    control_name = progressive.arm_name(tmp_path, plan, f"control_{key}", moving=False)
+    calibration = work / "calibration_0"
+    calibration.mkdir()
+    progressive.record(calibration / "calibration.json", {"sha256": "pack-file"})
+    (tmp_path / candidate_name).mkdir()
+    config = {"prune": {"bounded_pack": str(calibration / "calibration.pt"), "bounded_digest": "pack-file",
+                        "bounded_method": "curvature", "adaptive_cut_target": stage.target}}
+    progressive.record(tmp_path / candidate_name / "config.json", config)
+    identity = {"plan_sha256": progressive.recipe_digest(plan), "endpoint": endpoint, "passed": True}
+    window = [{"step": step, "t": time.time()} for step in progressive.holdout_window(endpoint)]
+    candidate = {**identity, "run": candidate_name, "stage": asdict(stage),
+                 "checkpoint": str(tmp_path / candidate_name / "ckpt" / f"step_{endpoint:08d}"), "window": window}
+    control = {**identity, "run": control_name, "stage": key, "window": window}
+    decision = {**identity, "candidate": candidate, "control": control, "net": stage.nominal_net}
+    directory = work / reanchor.DIRECT_RETRIAL
+    directory.mkdir()
+    for name, value in (("plan", plan), ("candidate", candidate), ("control", control), ("result", decision)):
+        progressive.record(directory / f"{name}.json", value)
+
+    def verify_pair(root, actual, parent_state, recipe, moved, reference):
+        assert (root, actual, parent_state, recipe, moved, reference) == (tmp_path, plan, state, stage, candidate, control)
+        return decision
+
+    monkeypatch.setattr(reanchor, "verify_decision", verify_pair)
+    assert reanchor.can_reanchor(tmp_path, work, state, original, deadline)
+    completed = reanchor.run_reanchor(tmp_path, work, state, original, SimpleNamespace(deadline=deadline, remaining_seconds=18000))
+    result = completed[2]
+    proof = {"work": "progressive_v3", "stage": asdict(stage), "attempt": 0, "quality_streak": 0,
+             "registration_sha256": original["registration_sha256"], "reanchor_sha256": result["reanchor_sha256"],
+             "decision_sha256": progressive.recipe_digest(result), "live_stage2_cut_fraction": .18}
+    pending = {"reason": "progressive_continuous_retrial_pair", "previous_checkpoint": parent,
+               "checkpoint": candidate["checkpoint"], "step": endpoint, "net_removed": stage.nominal_net,
+               "live_weights": state["live_weights"] - stage.nominal_net, "deadline_policy": {"progressive": proof}}
+    monkeypatch.setattr(progressive, "committed_before", lambda *a, **k: True)
+    assert progressive.verify_pending(work.parent, state, pending, cutoff=deadline)
+    late_control = {**control, "window": [*window[:2], {**window[-1], "t": deadline}]}
+    progressive.record(directory / "control.json", late_control)
+    with pytest.raises(ValueError, match="lacks three timely holdouts"):
+        progressive.verify_pending(work.parent, state, pending, cutoff=deadline)
+    progressive.record(directory / "control.json", control)
+    config["prune"]["bounded_digest"] = "different-pack"
+    progressive.record(tmp_path / candidate_name / "config.json", config)
+    with pytest.raises(RuntimeError, match="prune.bounded_digest"):
+        progressive.verify_pending(work.parent, state, pending, cutoff=deadline)
+
+
 @pytest.fixture
 def failed_probe(modules, tmp_path, monkeypatch):
     progressive, reanchor, _ = modules
