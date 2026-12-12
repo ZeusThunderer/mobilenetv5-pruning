@@ -354,10 +354,14 @@ def test_direct_acceptance_follows_through_on_its_qualified_dose(progressive, tm
         progressive.verify_pending(followup.parent, state, {"deadline_policy": {"progressive": {"work": namespace}}}, None)
 
 
-@pytest.mark.parametrize("cuts,offset,rejected,seed", [(4, 0, False, None), (4, 250, False, None), (4, 500, False, None),
-                                                        (4, 0, True, None), (4, 500, True, None), (8, 250, False, None),
-                                                        (4, 250, False, 1)])
-def test_continuous_compact_matches_oneshot_control_at_saved_endpoint(progressive, tmp_path, monkeypatch, cuts, offset, rejected, seed):
+@pytest.mark.parametrize("cuts,offset,rejected,seed,accumulation", [
+    (4, 0, False, None, None), (4, 250, False, None, None), (4, 500, False, None, None),
+    (4, 0, True, None, None), (4, 500, True, None, None), (8, 250, False, None, None),
+    (4, 250, False, 1, None), (4, 250, False, None, 2),
+])
+def test_continuous_compact_matches_oneshot_control_at_saved_endpoint(
+    progressive, tmp_path, monkeypatch, cuts, offset, rejected, seed, accumulation,
+):
     campaign = importlib.import_module("pruning_campaign")
     fast = importlib.import_module("fast_pruning")
     config_io = importlib.import_module("sparsify.train.config")
@@ -376,6 +380,8 @@ def test_continuous_compact_matches_oneshot_control_at_saved_endpoint(progressiv
             "total": 295889472}
     if seed is not None:
         plan["training_seed"] = seed
+    if accumulation is not None:
+        plan["grad_accum_steps"] = accumulation
     state = {"checkpoint": source, "step": stage.start, "live_weights": 115396421,
              "deadline_policy": {"progressive": {"work": "progressive_v3"}}}
     if cuts == 8:
@@ -393,6 +399,7 @@ def test_continuous_compact_matches_oneshot_control_at_saved_endpoint(progressiv
         config["init"]["ckpt"] = str(args[args.index("--init") + 1])
         moving = config["prune"]["enabled"]
         training = config["train"]
+        assert training.get("grad_accum_steps") == accumulation
         assert training["steps"] == limit - stage.start and training["ckpt_every"] == limit - stage.start
         assert config["optim"]["recovery_decay_steps"] == limit - stage.fixed
         if moving:
@@ -451,16 +458,24 @@ def test_continuous_compact_matches_oneshot_control_at_saved_endpoint(progressiv
     else:
         assert result["net"] == stage.nominal_net and result["control"]["endpoint"] == endpoint
         assert [row["step"] for row in result["paired"]] == progressive.holdout_window(endpoint)
-        control_key = progressive.control_key_at(stage, endpoint, training_seed=seed)
+        control_key = progressive.control_key_at(stage, endpoint, training_seed=seed, grad_accum_steps=accumulation)
         assert (work / f"progressive_control_{control_key}.json").is_file()
         proof = {"work": "progressive_v3", "stage": asdict(stage), "attempt": 0, "registration_sha256": "continuous",
                  "decision_sha256": progressive.recipe_digest(result), "quality_streak": 2 if cuts == 8 else 1}
         if seed is not None:
             proof["training_seed"] = seed
+        if accumulation is not None:
+            proof["grad_accum_steps"] = accumulation
         pending = {"step": endpoint, "checkpoint": result["candidate"]["checkpoint"], "net_removed": result["net"],
                    "live_weights": state["live_weights"] - result["net"], "deadline_policy": {"progressive": proof}}
         monkeypatch.setattr(progressive, "committed_before", lambda *a, **k: True)
         assert progressive.verify_pending(cycle, state, pending, cutoff=plan["deadline"])
+        if accumulation is not None:
+            assert control_key != progressive.control_key_at(stage, endpoint, training_seed=seed)
+            proof["grad_accum_steps"] = 1
+            with pytest.raises(ValueError, match="different gradient accumulation count"):
+                progressive.verify_pending(cycle, state, pending, cutoff=plan["deadline"])
+            proof["grad_accum_steps"] = accumulation
         with pytest.raises(ValueError, match="disagrees with its paired decision"):
             progressive.verify_pending(cycle, state, {**pending, "step": endpoint - 250}, cutoff=plan["deadline"])
         if seed is not None:

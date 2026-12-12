@@ -27,7 +27,7 @@ from pruning_progressive import (
     arm_receipt,
     calibration,
     checkpoint_credit,
-    control_key_at,
+    comparison_control_key,
     control_source_holdout,
     measure_arm,
     read,
@@ -401,7 +401,8 @@ def _run_probe(root, work, state, plan, compute):
 
 def _retry_plan(original, plan, probe, *, frozen=None, alternate=False):
     fields = ("parent", "registration_sha256", "cycle", "deadline", "total", "max_loss", "min_top1", "candidate_first",
-              "work", "stop_infeasible", "decision_holdout_only", "checkpoint_every", "live_stage2_cut_fraction", "training_seed")
+              "work", "stop_infeasible", "decision_holdout_only", "checkpoint_every", "live_stage2_cut_fraction", "training_seed",
+              "grad_accum_steps")
     retry = {**{field: original[field] for field in fields if field in original}, "source": probe["checkpoint"],
              "stage": plan["retry_stage"], "reanchor_plan_sha256": recipe_digest(plan), "reanchor_probe_sha256": recipe_digest(probe)}
     stage = Stage(**retry["stage"])
@@ -548,7 +549,7 @@ def _direct_retrial_decision(root, work, state, plan, stage, candidate, control)
                                                "prune.bounded_digest": pack["sha256"], "prune.bounded_method": "curvature",
                                                "prune.adaptive_cut_target": stage.target})
     if control != SKIPPED_CONTROL:
-        key = control_key_at(stage, receipt_endpoint(stage, candidate), training_seed=plan.get("training_seed"))
+        key = comparison_control_key(plan, stage, receipt_endpoint(stage, candidate))
         name = arm_name(root, plan, f"control_{key}", moving=False)
         if control.get("plan_sha256") != sha or control.get("stage") != key or control.get("run") != name:
             raise ValueError("The continuous retrial control differs from its registered endpoint")
@@ -600,7 +601,7 @@ def _run_direct_retrial(root, work, state, original, probe_plan, baseline, compu
         control = SKIPPED_CONTROL.copy()
         if candidate["passed"]:
             endpoint = receipt_endpoint(stage, candidate)
-            key = control_key_at(stage, endpoint, training_seed=plan.get("training_seed"))
+            key = comparison_control_key(plan, stage, endpoint)
             control_label = f"control_{key}"
             control = arm_receipt(directory / "control.json", lambda: measure_arm(root, directory, plan, stage, compute, control_label,
                                                                                  control_end=endpoint),
@@ -688,7 +689,7 @@ def _paired_arms(root, work, plan, stage, *, attempt=ATTEMPT):
     endpoint = receipt_endpoint(stage, candidate) if plan.get("continuous_compact_recovery") else stage.end
     if type(endpoint) is not int or endpoint < stage.end or endpoint not in recovery_steps(stage, plan):
         raise ValueError("Reanchor acceptance uses an unregistered recovery endpoint")
-    control_key = control_key_at(stage, endpoint, training_seed=plan.get("training_seed"))
+    control_key = comparison_control_key(plan, stage, endpoint)
     control = read(work / f"progressive_control_{control_key}.json")
     sha = recipe_digest(plan)
     arms = ((candidate, f"candidate_{attempt}", asdict(stage), True),

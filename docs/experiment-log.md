@@ -91,6 +91,24 @@ mask digest and signed spend matched the wider arm's calibration, with no
 second training-gradient collection for calibration. C406 remains the
 accepted cursor during this comparison.
 
+The reserve completed all four cuts and returns in 307.9 seconds. It had
+53,224 provisional net removals and spent 0.020619900 of the signed budget.
+Its strict scores were 83.46%, 83.48% and 83.36%, and each CE was at most
+0.628692. It reached a trend stop at step 1,106,250 without a no-cut control.
+Both cut schedules had switched from the warm checkpoint's effective batch
+of 128 to 64. One further paired trial keeps 128 in both branches through
+two 64-image microbatches per update. It repeats the eight-cut, 19,008 dose
+schedule from the same warm checkpoint and the same opening pack. The
+controller binds the accumulation count in the saved plan, training inputs,
+control receipt, pending acceptance and any continuation.
+
+The campaign reopened at 14:59 Moscow time after verifying the saved
+reserve and its physical dose. The active training configuration specifies
+two 64-image microbatches. At 15:01 the first scheduled cut applied all
+19,008 positive-wdw removals, with the original opening digest and signed
+spend of 0.004677107. The planned net dose is 106,448. The absolute and
+matched gates still determine acceptance.
+
 A compact cut can qualify at the nominal endpoint or either of its last
 two 250-update boundaries. The matching no-cut run now handles early
 holdouts every 500 updates with the original full optimizer schedule in

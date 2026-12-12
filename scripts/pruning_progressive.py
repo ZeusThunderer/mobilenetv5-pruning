@@ -179,11 +179,17 @@ def receipt_endpoint(stage, receipt):
     return receipt.get("endpoint", receipt.get("infeasible_at", stage.end))
 
 
-def control_key_at(stage, end, *, training_seed=None):
+def control_key_at(stage, end, *, training_seed=None, grad_accum_steps=None):
     schedule = (stage.start, end, stage.lr, stage.floor_lr)
     if training_seed is not None:
         schedule = (*schedule, training_seed)
+    if grad_accum_steps is not None:
+        schedule = (*schedule, ("grad_accum_steps", grad_accum_steps))
     return recipe_digest(schedule)[:10]
+
+
+def comparison_control_key(plan, stage, end):
+    return control_key_at(stage, end, training_seed=plan.get("training_seed"), grad_accum_steps=plan.get("grad_accum_steps"))
 
 
 def retry_stage(stage, control_passed, *, candidate_first=False):
@@ -690,6 +696,11 @@ def registered_plan(root, work, state, settings, compute):
         if type(seed) is not int or not 0 <= seed < 2**32:
             raise ValueError("The accepted predecessor has an invalid training seed")
         base["training_seed"] = seed
+    if previous is not None and "grad_accum_steps" in previous and (existing is None or "grad_accum_steps" in existing):
+        accumulation = previous["grad_accum_steps"]
+        if type(accumulation) is not int or accumulation < 1:
+            raise ValueError("The accepted predecessor has an invalid gradient accumulation count")
+        base["grad_accum_steps"] = accumulation
     if candidate_first:
         base["candidate_first"] = True
     if stage2_fraction is not None:
@@ -816,6 +827,8 @@ def training_options(stage, plan, *, cut):
                "recovery_weight_average_every": RECOVERY_INTERVAL, "deterministic_recovery_holdout": True}
     if "training_seed" in plan:
         options["training_seed"] = plan["training_seed"]
+    if "grad_accum_steps" in plan:
+        options["grad_accum_steps"] = plan["grad_accum_steps"]
     if plan.get("decision_holdout_only"):
         options["deterministic_recovery_holdout_start"] = stage.window[0]
     if cut is not None:
@@ -866,7 +879,8 @@ def calibration(root, work, plan, stage, compute, label):
     reused = {"calibration_reanchor": ("reserve", "calibration_1"), "calibration_allocation": ("primary", "calibration_0"),
               "calibration_compact": ("primary", "calibration_0"),
               "calibration_compact_warm_low": ("warm", "calibration_compact_warm"),
-              "calibration_batch_reserve": ("batch_wide", "calibration_batch_wide")}.get(label)
+              "calibration_batch_reserve": ("batch_wide", "calibration_batch_wide"),
+              "calibration_batch_accumulated": ("batch_wide", "calibration_batch_wide")}.get(label)
     if reused is not None and f"reused_{reused[0]}_calibration_sha256" in plan:
         role, source = reused
         directory = (work.parent if label == "calibration_allocation" else work) / source
@@ -982,7 +996,7 @@ def measure_arm(root, work, plan, stage, compute, label, *, cut=None, on_metric=
     name = arm_name(root, plan, label, moving=moving)
     limit = recovery_ceiling(stage, plan)
     planned_end = limit if moving else control_end or stage.end
-    allowance = .65 * (planned_end - stage.start) + 360
+    allowance = .65 * (planned_end - stage.start) * plan.get("grad_accum_steps", 1) + 360
     remaining = timed_phase(work, compute, label, allowance)
     options = {**training_options(stage, plan, cut=cut), "timeout": remaining,
                "checkpoint_every": checkpoint_interval(plan, stage, name, moving=moving)}
@@ -1193,6 +1207,8 @@ def arm_inputs(plan, stage, name, *, moving):
     }
     if "training_seed" in plan:
         inputs["seed"] = plan["training_seed"]
+    if "grad_accum_steps" in plan:
+        inputs["train.grad_accum_steps"] = plan["grad_accum_steps"]
     skip_opening = skips_moving_opening_holdout(plan, stage) if moving else reused_control_holdout(plan, stage)
     if skip_opening:
         inputs["train.eval_at_start"] = False
@@ -1215,9 +1231,10 @@ def verify_decision(root, plan, state, stage, moved, control, *, dose_verificati
     endpoint = receipt_endpoint(stage, moved) if continuous else stage.end
     if control_config is not None and verify_control_anchor(root, state, Path(control["checkpoint"])) != endpoint:
         raise ValueError("The progressive control differs from the accepted mask or pre-registered endpoint")
-    if candidate_config is not None and control_config is not None and any(
-        candidate_config[key] != control_config[key] for key in ("seed", "data", "aug", "model", "optim")
-    ):
+    if candidate_config is not None and control_config is not None and (
+            any(candidate_config[key] != control_config[key] for key in ("seed", "data", "aug", "model", "optim"))
+            or candidate_config.get("train", {}).get("grad_accum_steps", 1)
+            != control_config.get("train", {}).get("grad_accum_steps", 1)):
         raise ValueError("The progressive pair used different training settings")
     paired, window = matched_window(candidate_metrics, control_metrics, endpoint)
     mask_net, net = 0, 0
@@ -1240,7 +1257,7 @@ def verify_decision(root, plan, state, stage, moved, control, *, dose_verificati
 
 def arm_receipt(path, measure, plan, stage, moving, *, endpoint=None):
     identity = {"plan_sha256": recipe_digest(plan),
-                "stage": asdict(stage) if moving else control_key_at(stage, endpoint or stage.end, training_seed=plan.get("training_seed"))}
+                "stage": asdict(stage) if moving else comparison_control_key(plan, stage, endpoint or stage.end)}
     if path.is_file():
         receipt = read(path)
         if any(receipt.get(key) != value for key, value in identity.items()):
@@ -1262,7 +1279,7 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
         return measure_arm(root, work, plan, stage, compute, label, cut=cut)
 
     def reference(on_metric=None, *, endpoint=None):
-        key = control_key_at(stage, endpoint or stage.end, training_seed=plan.get("training_seed"))
+        key = comparison_control_key(plan, stage, endpoint or stage.end)
         name = f"control_{key}"
         options = {"on_metric": on_metric} if on_metric is not None else {}
         if endpoint is not None:
@@ -1524,6 +1541,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
         proof["live_stage2_cut_fraction"] = actual_plan["live_stage2_cut_fraction"]
     if "training_seed" in actual_plan:
         proof["training_seed"] = actual_plan["training_seed"]
+    if "grad_accum_steps" in actual_plan:
+        proof["grad_accum_steps"] = actual_plan["grad_accum_steps"]
     if "allocation_tail_sha256" in actual_plan:
         proof["allocation_tail_sha256"] = actual_plan["allocation_tail_sha256"]
     if "rewarm_sha256" in actual_plan:
@@ -1558,7 +1577,7 @@ def run_cycle(root, cycle_work, state, settings, compute):
 
 def verify_incumbent_rejection(root, work, plan, state, stage, result):
     candidate, control = result["candidate"], result["control"]
-    control_key = control_key_at(stage, result.get("endpoint", stage.end), training_seed=plan.get("training_seed"))
+    control_key = comparison_control_key(plan, stage, result.get("endpoint", stage.end))
     if (result["stage"] != asdict(stage) or candidate != read(work / "progressive_candidate_0.json")
             or control != SKIPPED_CONTROL and control != read(work / f"progressive_control_{control_key}.json")):
         raise ValueError("The primary stage rejection differs from its measured arms")
@@ -1573,6 +1592,8 @@ def verify_incumbent_rejection(root, work, plan, state, stage, result):
 
 def reanchor_acceptance_reason(plan):
     if plan.get("batch_headroom") is True:
+        if "reserve_rejection_sha256" in plan:
+            return "progressive_batch_accumulated_pair"
         if "wide_rejection_sha256" in plan:
             return "progressive_batch_headroom_reserve_pair"
         return "progressive_batch_headroom_wide_pair"
@@ -1603,6 +1624,7 @@ def verify_reanchored_pending(work, stage_work, state, pending, original, proof,
     allowed_ceilings = (effective_dose_ceiling(previous), previous.get("dose_ceiling"))
     if (pending["reason"] != reanchor_acceptance_reason(plan) or proof.get("attempt") != 0 or proof.get("quality_streak") != 0
             or proof.get("training_seed") != plan.get("training_seed")
+            or proof.get("grad_accum_steps") != plan.get("grad_accum_steps")
             or proof.get("live_stage2_cut_fraction") != plan.get("live_stage2_cut_fraction")
             or proof.get("allocation_tail_sha256") != plan.get("allocation_tail_sha256")
             or proof.get("rewarm_sha256") != plan.get("rewarm_sha256")
@@ -1634,6 +1656,8 @@ def verify_pending(work, state, pending, cutoff):
         return verify_reanchored_pending(work, stage_work, state, pending, plan, proof, cutoff)
     if proof.get("training_seed") != plan.get("training_seed"):
         raise ValueError("Pending progressive checkpoint uses a different training seed")
+    if proof.get("grad_accum_steps") != plan.get("grad_accum_steps"):
+        raise ValueError("Pending progressive checkpoint uses a different gradient accumulation count")
     if (proof.get("live_stage2_cut_fraction") != plan.get("live_stage2_cut_fraction")
             or state.get("deadline_policy", {}).get("progressive", {}).get("live_stage2_cut_fraction")
             != plan.get("live_stage2_cut_fraction")):
@@ -1750,7 +1774,7 @@ def verify_pending(work, state, pending, cutoff):
         raise ValueError("Pending progressive checkpoint disagrees with its paired decision")
     if not (rescued or ce_extended):
         candidate = read(stage_work / f"progressive_candidate_{proof['attempt']}.json")
-        control_key = control_key_at(stage, endpoint, training_seed=plan.get("training_seed"))
+        control_key = comparison_control_key(plan, stage, endpoint)
         control = read(stage_work / f"progressive_control_{control_key}.json")
         if verify_decision(work.parent, plan, state, stage, candidate, control) != result:
             raise ValueError("Pending progressive checkpoint disagrees with the verified training and control evidence")

@@ -218,7 +218,8 @@ def test_batch_headroom_rejects_a_passing_receipt_with_unqualified_top1(refresh,
     assert not batch.can_batch_wide(work, original, case.compute.remaining_seconds)
 
 
-def test_batch_headroom_reserve_reuses_opening_pack_after_a_verified_narrow_miss(refresh, monkeypatch):
+@pytest.mark.parametrize("accumulated", [False, True])
+def test_batch_headroom_reserve_reuses_opening_pack_after_a_verified_narrow_miss(refresh, monkeypatch, accumulated):
     case = refresh
     progressive = case.progressive
     batch = importlib.import_module("pruning_progressive_batch_headroom")
@@ -245,8 +246,10 @@ def test_batch_headroom_reserve_reuses_opening_pack_after_a_verified_narrow_miss
                 "stage": asdict(stage), "mask_net": stage.nominal_net, "net": stage.nominal_net}
     holdouts = {step: {"step": step, "top1": score, "loss": .628, "t": now, "evaluator": "deterministic_eager"}
                 for step, score in zip(range(end - 500, end + 1, 250), (.8351, .8348, .8352), strict=True)}
-    monkeypatch.setattr(batch, "holdout", lambda _, *, through_step: holdouts)
-    monkeypatch.setattr(batch, "verify_decision", lambda *_: rejected)
+    arm_holdouts = {wide_name: holdouts}
+    rejections = {wide_name: rejected}
+    monkeypatch.setattr(batch, "holdout", lambda run, *, through_step: arm_holdouts[run.name])
+    monkeypatch.setattr(batch, "verify_decision", lambda root, plan, state, stage, candidate, control: rejections[candidate["run"]])
     progressive.record(trial / "pair_plan.json", plan)
     progressive.record(work / batch.PAIR, rejected)
 
@@ -263,26 +266,45 @@ def test_batch_headroom_reserve_reuses_opening_pack_after_a_verified_narrow_miss
 
     def run_pair(root, work, plan, state, stage, compute, attempt):
         launches.append(attempt)
-        assert stage.start == start and stage.cuts == 4 and stage.target == 25344
+        assert stage.start == start and stage.target == 25344
         assert plan["reused_batch_wide_calibration_sha256"] == progressive.recipe_digest(manifest)
         assert plan["wide_rejection_sha256"] == progressive.recipe_digest(rejected)
-        run = root / "batch_reserve_candidate"
+        if attempt == batch.RESERVE_ATTEMPT:
+            assert stage.cuts == 4 and "grad_accum_steps" not in plan
+        else:
+            assert attempt == batch.ACCUMULATED_ATTEMPT and stage.cuts == 8 and plan["grad_accum_steps"] == 2
+            assert plan["reserve_rejection_sha256"] == progressive.recipe_digest(rejections[reserve_name])
+        run = root / progressive.arm_name(root, original, f"candidate_{attempt}", moving=True)
         run.mkdir()
         progressive.record(run / "config.json", {"init": {"ckpt": source}, "prune": {
             "bounded_pack": str(pack), "bounded_digest": digest, "bounded_method": "curvature", "adaptive_cut_target": stage.target,
         }})
         result = {"passed": True, "candidate": {"run": run.name}, "net": stage.nominal_net}
-        progressive.record(work / batch.RESERVE_PAIR, result)
+        if accumulated and attempt == batch.RESERVE_ATTEMPT:
+            reserve_end = stage.end + 500
+            checkpoint = run / "ckpt" / f"step_{reserve_end:08d}"
+            result = {"candidate": {"run": run.name, "checkpoint": str(checkpoint), "endpoint": reserve_end, "passed": False},
+                      "control": progressive.SKIPPED_CONTROL, "passed": False, "stage": asdict(stage),
+                      "net": stage.nominal_net, "mask_net": stage.nominal_net}
+            rejections[run.name] = result
+            arm_holdouts[run.name] = {
+                step: {"step": step, "top1": score, "loss": .628, "t": now, "evaluator": "deterministic_eager"}
+                for step, score in zip(range(reserve_end - 500, reserve_end + 1, 250), (.8346, .8348, .8347), strict=True)
+            }
+        progressive.record(work / f"progressive_attempt_{attempt}.json", result)
         return result
 
+    reserve_name = progressive.arm_name(root, original, f"candidate_{batch.RESERVE_ATTEMPT}", moving=True)
     monkeypatch.setattr(batch, "run_attempt", run_pair)
     monkeypatch.setattr(batch, "_paired_result", lambda *args, **kwargs: args[-1])
     args = (root, work, state, original)
     assert case.reanchor.can_reanchor(*args, case.deadline)
     measured = case.reanchor.run_reanchor(*args, case.compute)
-    assert launches == [batch.RESERVE_ATTEMPT]
-    assert measured[2]["net"] == 70964
-    assert progressive.reanchor_acceptance_reason(measured[0]) == "progressive_batch_headroom_reserve_pair"
+    expected_attempts = [batch.RESERVE_ATTEMPT, batch.ACCUMULATED_ATTEMPT] if accumulated else [batch.RESERVE_ATTEMPT]
+    assert launches == expected_attempts
+    assert measured[2]["net"] == (141928 if accumulated else 70964)
+    reason = "progressive_batch_accumulated_pair" if accumulated else "progressive_batch_headroom_reserve_pair"
+    assert progressive.reanchor_acceptance_reason(measured[0]) == reason
     assert case.reanchor.replay_reanchor(*args) == measured
     holdouts[end - 250]["top1"] = .831
     assert not batch.can_batch_wide(work, original, case.compute.remaining_seconds)
