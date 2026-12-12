@@ -624,6 +624,82 @@ def test_capped_half_dose_bracket_replays_a_rotated_moving_miss(progressive, tmp
         progressive.verify_pending(following.parent, state, pending, cutoff=deadline)
 
 
+@pytest.mark.parametrize(("prior_top1", "ceiling", "streak", "target", "cuts"), [
+    (.8357, 9504, 0, 7128, 15), (.8354, 9504, 0, 6336, 15), (.8357, 7128, 0, 6732, 15),
+    (.8357, 6800, 0, 6336, 15), (.8357, None, 0, 6336, 15), (.8361, 9504, 2, 6336, 30),
+])
+def test_repeated_capped_pairs_can_grow_without_a_new_large_dose_trial(
+        progressive, tmp_path, monkeypatch, prior_top1, ceiling, streak, target, cuts):
+    now = time.time()
+    deadline = now + 10000
+    request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
+    policy = {"work": "progressive_v3", "registration_sha256": progressive.recipe_digest(request),
+              "max_layer_cut_fraction": .12, "live_stage2_cut_fraction": .18, "training_seed": 0}
+    stage = progressive.Stage(start=1108500, cuts=15, target=6336, lr=1.9e-6)
+    start = {"checkpoint": str(tmp_path / "c407"), "live_weights": 115263371}
+
+    def commit_pair(cycle, parent, stage, top1, accepted_at, upper, quality_streak):
+        path = tmp_path / f"cycle_{cycle:03d}"
+        work = path / policy["work"]
+        work.mkdir(parents=True)
+        plan = {**policy, "cycle": cycle, "parent": parent["checkpoint"], "source": parent["checkpoint"],
+                "stage": asdict(replace(stage, target=upper)),
+                "deadline": deadline, "candidate_first": True, "min_top1": .835, "max_loss": .69, "total": 295889472}
+        attempt = int(upper != stage.target)
+        if attempt:
+            plan["incumbent_target"] = stage.target
+        window = [{"step": step, "t": accepted_at - 10, "evaluator": "deterministic_eager", "top1": top1, "loss": .63}
+                  for step in stage.window]
+        checkpoint = str(tmp_path / f"c{cycle}")
+        result = {"passed": True, "plan_sha256": progressive.recipe_digest(plan), "stage": asdict(stage),
+                  "net": stage.nominal_net, "mask_net": stage.nominal_net,
+                  "candidate": {"checkpoint": checkpoint, "passed": True, "window": window},
+                  "paired": [{"step": step, "ce_gap": .001, "top1_gap": 0., "passed": True} for step in stage.window]}
+        pair_proof = {**policy, "attempt": attempt, "stage": asdict(stage), "dose_ceiling": ceiling,
+                      "quality_streak": quality_streak,
+                      "decision_sha256": progressive.recipe_digest(result)}
+        state = {"cycle": cycle, "checkpoint": checkpoint, "previous_checkpoint": parent["checkpoint"], "step": stage.end,
+                 "accepted_at": accepted_at, "reason": "progressive_paired_holdout", "net_removed": stage.nominal_net,
+                 "holdout": window[-1], "live_weights": parent["live_weights"] - stage.nominal_net,
+                 "deadline_policy": {"progressive": pair_proof}}
+        progressive.record(work / "progressive_plan.json", plan)
+        progressive.record(work / f"progressive_attempt_{attempt}.json", result)
+        progressive.record(path / "accepted.json", state)
+        progressive.record(path / progressive.COMMIT, {"at": accepted_at + 1, "receipt_sha256": progressive.recipe_digest(state)})
+        return state
+
+    prior = commit_pair(408, start, stage, prior_top1, now - 60, stage.target if streak else 12672, max(0, streak - 1))
+    stage = replace(stage, start=stage.end)
+    state = commit_pair(409, prior, stage, .8361 if streak else .8357, now - 10, stage.target if streak else 9504, streak)
+    settings = {"mode": "moving", "prunable_weights": 295889472, "max_loss": .69, "min_top1": .835,
+                "progressive_pruning": request}
+    compute = SimpleNamespace(deadline=deadline, remaining_seconds=10000, checkpoint=lambda: 10000)
+    work = tmp_path / "cycle_410/progressive_v3"
+    work.mkdir(parents=True)
+    monkeypatch.setattr(progressive.shutil, "disk_usage", lambda *_: SimpleNamespace(free=100 * progressive.GIB))
+    plan, grown = progressive.registered_plan(tmp_path, work, state, settings, compute)
+    incumbent = replace(stage, start=stage.end)
+    assert grown == replace(incumbent, target=target, cuts=cuts)
+    assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, grown)
+    if target > incumbent.target:
+        assert plan["previous_comparison_sha256"] == progressive.recipe_digest(state)
+        assert progressive.reserve_stage(grown, plan, False) == incumbent
+        assert progressive.accepted_dose_followup(tmp_path, state, deadline, quality=(.836, .69, 295889472)) is None
+        late = tmp_path / "late_registration" / policy["work"]
+        late.mkdir(parents=True)
+        compute.remaining_seconds = 4500
+        late_plan, late_stage = progressive.registered_plan(tmp_path, late, state, settings, compute)
+        assert late_stage == incumbent and "previous_comparison_sha256" not in late_plan
+        assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, grown)
+        (tmp_path / "cycle_408" / progressive.COMMIT).unlink()
+        assert progressive.accepted_dose_followup(tmp_path, state, deadline) is None
+        pending = {"deadline_policy": {"progressive": policy}}
+        with pytest.raises(ValueError, match="witnessed comparison"):
+            progressive.verify_pending(work.parent, state, pending, cutoff=deadline)
+    else:
+        assert "previous_comparison_sha256" not in plan
+
+
 @pytest.mark.parametrize(("ceiling", "remaining", "target"), [(None, 10000, 11088), (10000, 10000, 9999), (None, 4500, 6336)])
 def test_accepted_lower_rate_recovery_can_bracket_the_mild_failure(progressive, tmp_path, monkeypatch, ceiling, remaining, target):
     reanchor = importlib.import_module("pruning_progressive_reanchor")

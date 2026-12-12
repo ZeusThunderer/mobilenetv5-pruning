@@ -219,6 +219,19 @@ endpoint. Controller `e339f0f` loaded at the retry boundary at 19:41 Moscow
 time and launched the 6,336-weight reserve from C408 with the prepared pack.
 At 19:43 it applied all 6,336 positive-wdw removals in its opening cut.
 
+The compiled check at update +2,500 reached 83.44% in the accepted C408
+reserve and 83.67% in the C405 primary arm that missed its second strict
+check. The existing deterministic window remains the basis for comparisons.
+
+After two consecutive committed 15-cut pairs at the same dose and training
+settings, the controller can raise the next dose by 12.5% within the verified
+rejection ceiling. Both candidates must pass each strict check by at least
+0.05 percentage points, with paired CE gaps at most 0.0025 and paired top-1
+drops at most 0.15 percentage points. Near a ceiling the controller can use a
+smaller step. It keeps the accepted dose as reserve and shares calibration
+and the matched control schedule. For a qualified repeat at 6,336, the next
+ordinary trial would use 7,128 per cut and target 74,850 net removals.
+
 Paired CE recovery now reads the same control receipt that created the rejected
 comparison. That receipt uses the registered seed and gradient accumulation
 count in its filename when set. Both new recovery branches inherit those

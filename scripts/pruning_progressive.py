@@ -279,6 +279,15 @@ def measured_rejection(opening):
                 and (not opening["candidate"]["passed"] or opening["control"].get("checkpoint")))
 
 
+def capped_pair_has_headroom(plan, state, stage, decision):
+    window, paired = decision["candidate"]["window"], decision["paired"]
+    floor = plan["min_top1"]
+    return ([row["step"] for row in window] == [row["step"] for row in paired] == stage.window
+            and all(row["passed"] and row["ce_gap"] <= .0025 and row["top1_gap"] >= -.0015 for row in paired)
+            and all(row["evaluator"] == DETERMINISTIC_HOLDOUT and floor + .0005 <= row["top1"] <= 1
+                    and 0 < row["loss"] <= plan["max_loss"] and 0 < row["t"] <= state["accepted_at"] for row in window))
+
+
 def compact_bracket_digest(plan, opening, decision):
     """Record a measured upper miss and a same-schedule passing half-dose reserve."""
     stage = Stage(**plan["stage"])
@@ -476,7 +485,7 @@ def lower_rate_dose_retrial(root, state, deadline):
     return replace(primary, start=state["step"], lr=primary.lr / 2), stage
 
 
-def accepted_dose_followup(root, state, deadline):
+def witnessed_dose_followup(root, state, deadline):
     """Carry a witnessed dose or bracket a mild failure with the qualified reserve."""
     proof = state.get("deadline_policy", {}).get("progressive", {})
     namespace = proof.get("work")
@@ -580,6 +589,81 @@ def accepted_dose_followup(root, state, deadline):
             or not committed_before(earlier_work, earlier, deadline, cutoff=deadline, filename=COMMIT, check_rename_time=True)):
         return None
     return replace(reserve, start=start), None
+
+
+def committed_capped_incumbent(root, state, deadline):
+    """Replay the recorded decision after rotation has removed the no-cut checkpoint."""
+    proof = state.get("deadline_policy", {}).get("progressive", {})
+    namespace, attempt = proof.get("work"), proof.get("attempt")
+    if (state.get("reason") != "progressive_paired_holdout" or namespace not in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4])
+            or proof.get("max_layer_cut_fraction") != LAYER_CUT_FRACTION or type(attempt) is not int or attempt not in (0, 1)):
+        return None
+    stage = Stage(**proof["stage"])
+    if stage.cuts != 15:
+        return None
+    cycle = root / f"cycle_{state['cycle']:03d}"
+    work = cycle / namespace
+    plan = read(work / "progressive_plan.json")
+    decision = read(work / f"progressive_attempt_{attempt}.json")
+    parent = state["previous_checkpoint"]
+    opening = Stage(**plan["stage"])
+    expected = reserve_stage(opening, plan, False) if attempt == 1 else opening
+    if (stage != expected or stage.end != state["step"] or plan["source"] != parent or plan["parent"] != parent
+            or plan["cycle"] != state["cycle"] or plan["deadline"] != deadline or plan.get("candidate_first") is not True
+            or any(plan.get(key) != proof.get(key) for key in ("work", "registration_sha256", "max_layer_cut_fraction",
+                                                             "live_stage2_cut_fraction", "training_seed", "grad_accum_steps"))
+            or not decision["passed"] or not decision["candidate"]["passed"] or decision["stage"] != asdict(stage)
+            or decision["plan_sha256"] != recipe_digest(plan) or recipe_digest(decision) != proof["decision_sha256"]
+            or decision["candidate"]["checkpoint"] != state["checkpoint"] or decision["net"] != state["net_removed"]
+            or min(decision["net"], decision["mask_net"]) < stage.minimum_net
+            or not capped_pair_has_headroom(plan, state, stage, decision)
+            or decision["candidate"]["window"][-1] != state["holdout"] or read(cycle / "accepted.json") != state
+            or not committed_before(cycle, state, deadline, cutoff=deadline, filename=COMMIT, check_rename_time=True)):
+        return None
+    return stage, plan
+
+
+def repeated_dose_followup(root, state, deadline, *, quality=None):
+    """Grow a repeated 15-cut incumbent after two consecutive well-qualified pairs."""
+    try:
+        measured = committed_capped_incumbent(root, state, deadline)
+        if measured is None:
+            return None
+        stage, plan = measured
+        if quality is not None and quality != (plan["min_top1"], plan["max_loss"], plan["total"]):
+            return None
+        proof = state["deadline_policy"]["progressive"]
+        incumbent = replace(stage, start=state["step"])
+        version = 3 if proof["work"] == PROGRESSIVE_WORK[3] else 4
+        ceiling = effective_dose_ceiling(proof)
+        if (type(ceiling) is not int or ceiling <= stage.target
+                or next_stage(proof, incumbent.start, version=version, grow_dose=True, interpolate_dose=True) != incumbent):
+            return None
+        target = growth_target(stage.target, ceiling, interpolate=True)
+        if target <= stage.target:
+            return None
+        prior_cycle = state["cycle"] - 1
+        prior = read(root / f"cycle_{prior_cycle:03d}" / "accepted.json")
+        if (prior["cycle"] != prior_cycle or prior["checkpoint"] != state["previous_checkpoint"]
+                or prior["step"] != stage.start or not 0 < prior["accepted_at"] < state["accepted_at"]
+                or prior["live_weights"] - state["live_weights"] != state["net_removed"]):
+            return None
+        measured_prior = committed_capped_incumbent(root, prior, deadline)
+        if measured_prior is None:
+            return None
+        prior_stage, prior_plan = measured_prior
+        if (replace(prior_stage, start=stage.start) != stage or any(
+            plan.get(key) != prior_plan.get(key) for key in ("work", "registration_sha256", "live_stage2_cut_fraction",
+                                                            "training_seed", "grad_accum_steps", "max_loss", "min_top1", "total")
+        )):
+            return None
+    except (FileNotFoundError, KeyError, TypeError, ValueError):
+        return None
+    return replace(incumbent, target=target), incumbent
+
+
+def accepted_dose_followup(root, state, deadline, *, quality=None):
+    return witnessed_dose_followup(root, state, deadline) or repeated_dose_followup(root, state, deadline, quality=quality)
 
 
 def control_source_holdout(plan, stage):
@@ -705,14 +789,17 @@ def registered_plan(root, work, state, settings, compute):
                                            grow_compact=grow_compact, interpolate_dose=interpolate)
         followup = None
         if version != 1 and candidate_first and (existing is None or "previous_comparison_sha256" in existing):
-            followup = accepted_dose_followup(root, state, compute.deadline)
-            near_deadline_comparison = (state.get("reason") == "progressive_lower_rate_recovery_pair"
-                                        or previous.get("attempt") == 1 and previous.get("max_layer_cut_fraction") == LAYER_CUT_FRACTION
-                                        and not previous.get("compact_bracket_sha256"))
-            if (followup is not None and existing is None and near_deadline_comparison
-                    and compute.remaining_seconds <= 3 * stage_budget_seconds(followup[0]) / 2):
-                # The wider dose and the incumbent share the same control and opening gradient pass.
-                followup = None
+            quality = settings["min_top1"], settings["max_loss"], settings["prunable_weights"]
+            followup = accepted_dose_followup(root, state, compute.deadline, quality=quality)
+            if followup is not None and existing is None:
+                proposed, reserve = followup
+                needs_reserve_time = (state.get("reason") == "progressive_lower_rate_recovery_pair"
+                                      or previous.get("max_layer_cut_fraction") == LAYER_CUT_FRACTION
+                                      and not previous.get("compact_bracket_sha256")
+                                      and reserve is not None and proposed.target > reserve.target)
+                if needs_reserve_time and compute.remaining_seconds <= 3 * stage_budget_seconds(proposed) / 2:
+                    # The wider dose and the incumbent share the same control and opening gradient pass.
+                    followup = None
         retrial = None
         if (followup is None and version == 3 and candidate_first
                 and (existing is None or "incumbent_lr" in existing and "incumbent_from_cycle" not in existing)
@@ -1834,7 +1921,8 @@ def verify_pending(work, state, pending, cutoff):
             raise ValueError("The carried dose differs from the witnessed acceptance")
     if "previous_comparison_sha256" in plan:
         previous = state.get("deadline_policy", {}).get("progressive", {})
-        followup = accepted_dose_followup(work.parent, state, plan["deadline"])
+        quality = plan["min_top1"], plan["max_loss"], plan["total"]
+        followup = accepted_dose_followup(work.parent, state, plan["deadline"], quality=quality)
         if (previous.get("work") != namespace or previous.get("registration_sha256") != plan["registration_sha256"]
                 or plan["source"] != state["checkpoint"] or plan["previous_comparison_sha256"] != recipe_digest(state)
                 or followup is None or followup[0] != stage

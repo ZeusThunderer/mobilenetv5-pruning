@@ -29,6 +29,7 @@ from pruning_progressive import (
     archival_control,
     arm_inputs,
     arm_name,
+    capped_pair_has_headroom,
     checkpoint_credit,
     checkpoint_interval,
     comparison_control_key,
@@ -304,14 +305,10 @@ def qualified_capped_dose_bracket(root, work, state, original, opening, decision
             or original.get("continuous_compact_recovery") or opening["passed"] or opening["control"] != SKIPPED_CONTROL):
         return False
     reserve = reserve_stage(upper, original, False)
-    window, paired = decision["candidate"]["window"], decision["paired"]
     floor = original["min_top1"]
-    if (decision["stage"] != asdict(reserve) or [row["step"] for row in window] != reserve.window
-            or [row["step"] for row in paired] != reserve.window
-            or not all(row["passed"] and row["ce_gap"] <= .0025 and row["top1_gap"] >= -.0015 for row in paired)
-            or not all(row["evaluator"] == DETERMINISTIC_HOLDOUT and floor + .0005 <= row["top1"] <= 1
-                       and 0 < row["loss"] <= original["max_loss"] and 0 < row["t"] <= state["accepted_at"] for row in window)):
+    if decision["stage"] != asdict(reserve) or not capped_pair_has_headroom(original, state, reserve, decision):
         return False
+    window = decision["candidate"]["window"]
     prior_cycle = root / f"cycle_{state['cycle'] - 1:03d}"
     rotation = work / "progressive_rejected_rotation.json"
     frozen = work / PRIMARY_DIRECTORY / "plan.json"
