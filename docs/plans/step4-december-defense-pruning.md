@@ -1048,6 +1048,18 @@ now allows a single 750-update continuation of that verified fixed mask at
 reference to step 1,098,500, followed by the same 750-update continuation.
 The final endpoint is step 1,099,250. The accepted cursor still requires
 three new absolute holdouts, their matched pairs and the physical dose.
+The saved early endpoint verified 70,960 physical removals. During the
+restart, a concurrent historical archive competed for storage access. The
+physical verification and trainer restore took 87.7 and 248.7 seconds,
+respectively. Archiving paused during the end of the restore and resumed
+after the trainer logged the source checkpoint. Schedule future historical
+archive work outside the critical restore when both can use the same host
+storage bandwidth.
+The continuation logged its first 50 optimizer updates at step 1,098,550
+at 08:27 Moscow, with LR 1.9e-6. The rejected C395 diagnostic reference at
+step 1,065,750 was verified on Q: and released 3.86 GiB. D: had 18.39 GiB
+free with the continuation trainer running, enough to save the candidate
+and start the matched reference if the candidate qualifies.
 
 A Windows D: probe confirmed that a cross-run hard link changes the source
 mask's `ctime` on creation and removal. This would invalidate an earlier
