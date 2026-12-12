@@ -19,13 +19,13 @@ def modules(monkeypatch):
     ))
 
 
-@pytest.mark.parametrize("rescue_space_pending, lower_rate_fallback, allocation", [
-    (False, False, False), (True, False, False), (False, True, False), (False, False, True),
-])
+@pytest.mark.parametrize("recovery", ["reanchor", "space_pending", "lower_rate", "allocation", "allocation_tail"])
 def test_exhausted_ordinary_pair_publishes_one_reanchored_pair_and_replays_its_proof(
-    modules, tmp_path, monkeypatch, rescue_space_pending, lower_rate_fallback, allocation,
+    modules, tmp_path, monkeypatch, recovery,
 ):
     progressive, reanchor, publisher = modules
+    lower_rate_fallback = recovery == "lower_rate"
+    allocation = recovery in {"allocation", "allocation_tail"}
     stage = progressive.Stage(start=1081000, cuts=15, target=12672, lr=3.75e-6)
     deadline = time.time() + 18000
     request = {"version": 3, "candidate_first": True, "initial_cycle": 398, "baseline_calendar_rate": 100000}
@@ -52,6 +52,9 @@ def test_exhausted_ordinary_pair_publishes_one_reanchored_pair_and_replays_its_p
                           rejected_lower_rate_sha256="verified-rejected-lower-dose")
     recovery_result = {"passed": True, "candidate": {"checkpoint": str(tmp_path / "winner")},
                        "net": retry.nominal_net, "reanchor_sha256": "verified-reanchor-chain"}
+    if recovery == "allocation_tail":
+        retry_plan["allocation_tail_sha256"] = "verified-allocation-tail"
+        recovery_result["recovery_end"] = retry.end + 750
     failed = {"passed": False, "candidate": {"passed": False, "checkpoint": "verified-rejection"},
               "control": progressive.SKIPPED_CONTROL}
     settings = {"progressive_pruning": request}
@@ -63,7 +66,7 @@ def test_exhausted_ordinary_pair_publishes_one_reanchored_pair_and_replays_its_p
     rescue = importlib.import_module("pruning_progressive_rescue")
     monkeypatch.setattr(rescue, "run_rescue", lambda *a, attempt=1: calls.append(f"tail-{attempt}"))
     required = 17 * 2**30
-    monkeypatch.setattr(rescue, "pending_rescue_space", lambda *a, **k: required if rescue_space_pending else None)
+    monkeypatch.setattr(rescue, "pending_rescue_space", lambda *a, **k: required if recovery == "space_pending" else None)
     monkeypatch.setattr(reanchor, "run_reanchor", lambda *a: calls.append("reanchor") or (retry_plan, retry, recovery_result))
     monkeypatch.setattr(progressive, "pace_evidence", lambda *a: [])
     monkeypatch.setattr(publisher, "recent", lambda *a: [])
@@ -76,7 +79,7 @@ def test_exhausted_ordinary_pair_publishes_one_reanchored_pair_and_replays_its_p
                 "accepted_at": time.time() - 1}
 
     monkeypatch.setattr(publisher, "publish", publish)
-    if rescue_space_pending:
+    if recovery == "space_pending":
         resource_unavailable = importlib.import_module("pruning_campaign").ResourceUnavailable
 
         def wait_for_space(root, *, minimum_free):
@@ -93,7 +96,9 @@ def test_exhausted_ordinary_pair_publishes_one_reanchored_pair_and_replays_its_p
     reason = "progressive_lower_rate_recovery_pair" if lower_rate_fallback else "progressive_reanchored_pair"
     if allocation:
         reason = "progressive_stage2_allocation_pair"
-    assert pending["step"] == retry.end and pending["reason"] == reason
+    if recovery == "allocation_tail":
+        reason = "progressive_stage2_allocation_recovery_pair"
+    assert pending["step"] == recovery_result.get("recovery_end", retry.end) and pending["reason"] == reason
     proof = pending["deadline_policy"]["progressive"]
     assert proof["cut_ceiling"] == 30 and proof["dose_ceiling"] == 14256 and proof["quality_streak"] == 0
     assert proof["reanchor_sha256"] == recovery_result["reanchor_sha256"]
@@ -106,6 +111,14 @@ def test_exhausted_ordinary_pair_publishes_one_reanchored_pair_and_replays_its_p
     if lower_rate_fallback:
         with pytest.raises(ValueError, match="reanchored pair"):
             progressive.verify_pending(cycle, state, {**pending, "reason": "progressive_reanchored_pair"}, cutoff=deadline)
+    if recovery == "allocation_tail":
+        assert proof["allocation_tail_sha256"] == retry_plan["allocation_tail_sha256"]
+        with pytest.raises(ValueError, match="reanchored pair"):
+            progressive.verify_pending(cycle, state, {**pending, "step": retry.end}, cutoff=deadline)
+        proof["allocation_tail_sha256"] = "changed"
+        with pytest.raises(ValueError, match="reanchored pair"):
+            progressive.verify_pending(cycle, state, pending, cutoff=deadline)
+        proof["allocation_tail_sha256"] = retry_plan["allocation_tail_sha256"]
     if allocation:
         proof["live_stage2_cut_fraction"] = .19
         with pytest.raises(ValueError, match="reanchored pair"):

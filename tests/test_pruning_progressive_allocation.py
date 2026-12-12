@@ -171,7 +171,10 @@ def test_allocation_does_not_repeat_a_failed_pair_or_accept_changed_calibration(
 
     def reject(root, work, plan, state, stage, compute, attempt):
         calls.append(attempt)
-        progressive.record(work / allocation.PAIR, {"passed": False, "reason": "stage 2 did not fill"})
+        progressive.record(work / allocation.PAIR, {
+            "passed": False, "plan_sha256": progressive.recipe_digest(plan), "stage": asdict(stage),
+            "candidate": {"passed": False, "reason": "stage 2 did not fill"}, "control": progressive.SKIPPED_CONTROL,
+        })
 
     monkeypatch.setattr(allocation, "run_attempt", reject)
     assert allocation.run_allocation(*case.inputs, case.compute) is None

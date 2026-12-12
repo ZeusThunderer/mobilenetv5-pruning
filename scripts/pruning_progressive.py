@@ -1265,6 +1265,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
     if ce_extension is not None:
         endpoint = ce_plan["end"]
     actual_plan = plan if reanchor is None else reanchor[0]
+    if reanchor is not None:
+        endpoint = result.get("recovery_end", endpoint)
     request = settings["progressive_pruning"]
     now = time.time()
     windows = pace_evidence(root, state, request, result["net"], now, plan["deadline"], plan["total"])
@@ -1289,6 +1291,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
         proof["rescue_sha256"] = recipe_digest(rescue_plan)
     if "live_stage2_cut_fraction" in actual_plan:
         proof["live_stage2_cut_fraction"] = actual_plan["live_stage2_cut_fraction"]
+    if "allocation_tail_sha256" in actual_plan:
+        proof["allocation_tail_sha256"] = actual_plan["allocation_tail_sha256"]
     if ce_extension is not None:
         proof["paired_ce_sha256"] = recipe_digest(ce_plan)
     reason = "progressive_fixed_mask_tail" if rescue is not None or ce_extension is not None else "progressive_paired_holdout"
@@ -1328,6 +1332,8 @@ def verify_incumbent_rejection(root, work, plan, state, stage, result):
 
 
 def reanchor_acceptance_reason(plan):
+    if "allocation_tail_sha256" in plan:
+        return "progressive_stage2_allocation_recovery_pair"
     if "rejected_lower_rate_sha256" in plan:
         return "progressive_stage2_allocation_pair"
     if "failed_reanchor_sha256" in plan:
@@ -1342,12 +1348,13 @@ def verify_reanchored_pending(work, stage_work, state, pending, original, proof,
     previous = state.get("deadline_policy", {}).get("progressive", {})
     if (pending["reason"] != reanchor_acceptance_reason(plan) or proof.get("attempt") != 0 or proof.get("quality_streak") != 0
             or proof.get("live_stage2_cut_fraction") != plan.get("live_stage2_cut_fraction")
+            or proof.get("allocation_tail_sha256") != plan.get("allocation_tail_sha256")
             or any(key in proof for key in ("rescue_sha256", "paired_ce_sha256", "retained_wide_dose", "wide_dose_growth"))
             or proof["reanchor_sha256"] != result["reanchor_sha256"] or proof["decision_sha256"] != recipe_digest(result)
             or proof["registration_sha256"] != original["registration_sha256"] or asdict(stage) != proof["stage"]
             or proof.get("dose_ceiling") != previous.get("dose_ceiling") or proof.get("cut_ceiling") != previous.get("cut_ceiling")
             or not result["passed"] or plan["parent"] != state["checkpoint"] or pending["previous_checkpoint"] != state["checkpoint"]
-            or result["candidate"]["checkpoint"] != pending["checkpoint"] or stage.end != pending["step"]
+            or result["candidate"]["checkpoint"] != pending["checkpoint"] or result.get("recovery_end", stage.end) != pending["step"]
             or result["net"] != pending["net_removed"] or state["live_weights"] - pending["live_weights"] != result["net"]):
         raise ValueError("Pending progressive checkpoint disagrees with its reanchored pair")
     return committed_before(work, pending, original["deadline"], cutoff=cutoff, filename=COMMIT, check_rename_time=True)

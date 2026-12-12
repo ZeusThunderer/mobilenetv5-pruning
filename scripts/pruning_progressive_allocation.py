@@ -30,6 +30,7 @@ ATTEMPT = "allocation"
 RESULT = "result.json"
 PAIR = f"progressive_attempt_{ATTEMPT}.json"
 STAGE2_CAP = .18
+TAIL_ACCEPTANCE = "allocation_tail/acceptance.json"
 
 
 def stage2_fraction(run, stage):
@@ -115,13 +116,38 @@ def registered_plan(root, work, state, original, reanchor, probe, fallback):
     return expected
 
 
+def allocation_rejection(trial, reanchor, probe, plan):
+    paths = (trial / RESULT, trial / PAIR)
+    outcome, decision = (read(path) for path in paths)
+    expected = {**_failure(reanchor, probe), "retry_plan_sha256": recipe_digest(plan), "decision_sha256": recipe_digest(decision)}
+    if (outcome != expected or decision["passed"] is not False or decision["plan_sha256"] != recipe_digest(plan)
+            or any(path.stat().st_ctime_ns / 1e9 >= plan["deadline"] for path in paths)):
+        raise ValueError("The rejected allocation differs from its measured decision")
+    return decision
+
+
 def can_allocate(root, work, state, original, reanchor, fallback, remaining):
     trial = work / ATTEMPT
-    if (trial / RESULT).is_file() and read(trial / RESULT)["passed"] is not True:
-        return False
     probe = read(work / "reanchor/probe.json")
     plan = registered_plan(root, work, state, original, reanchor, probe, fallback)
-    return plan is not None and ((trial / "plan.json").is_file() or remaining > stage_budget_seconds(Stage(**plan["stage"])))
+    if plan is None:
+        return False
+    stage = Stage(**plan["stage"])
+    if (trial / RESULT).is_file() and read(trial / RESULT)["passed"] is not True:
+        from pruning_progressive_allocation_tail import can_allocation_tail
+
+        decision = allocation_rejection(trial, reanchor, probe, plan)
+        return can_allocation_tail(root, work, state, plan, stage, decision, remaining)
+    return (trial / "plan.json").is_file() or remaining > stage_budget_seconds(stage)
+
+
+def allocation_tail_acceptance(work, reanchor, probe, plan, tail, *, create=False):
+    tail_plan, result = tail
+    path = work / TAIL_ACCEPTANCE
+    if not create and (not path.is_file() or path.stat().st_ctime_ns / 1e9 >= plan["deadline"]):
+        raise ValueError("The allocation recovery lacks a timely acceptance witness")
+    return _success(path, reanchor, probe, {**plan, "allocation_tail_sha256": recipe_digest(tail_plan)},
+                    {**result, "recovery_end": tail_plan["end"]}, create=create)
 
 
 def replay_allocation(root, work, state, original, reanchor, probe, fallback):
@@ -130,16 +156,22 @@ def replay_allocation(root, work, state, original, reanchor, probe, fallback):
     if (plan is None or not (trial / RESULT).is_file() or (trial / RESULT).stat().st_ctime_ns / 1e9 >= original["deadline"]):
         raise ValueError("Stage 2 allocation lacks a verifiable result before the cutoff")
     stage = Stage(**plan["stage"])
+    if read(trial / RESULT)["passed"] is not True:
+        from pruning_progressive_allocation_tail import replay_allocation_tail
+
+        decision = allocation_rejection(trial, reanchor, probe, plan)
+        tail = replay_allocation_tail(root, work, state, plan, stage, decision)
+        if tail is None:
+            raise ValueError("The allocation recovery did not pass the registered comparison")
+        return allocation_tail_acceptance(work, reanchor, probe, plan, tail)
     result = _paired_result(root, trial, state, plan, stage, read(trial / PAIR), attempt=ATTEMPT)
     return _success(trial / RESULT, reanchor, probe, plan, result)
 
 
 def run_allocation(root, work, state, original, reanchor, probe, fallback, compute):
     trial = work / ATTEMPT
-    if (trial / RESULT).is_file():
-        if read(trial / RESULT)["passed"] is True:
-            return replay_allocation(root, work, state, original, reanchor, probe, fallback)
-        return None
+    if (trial / RESULT).is_file() and read(trial / RESULT)["passed"] is True:
+        return replay_allocation(root, work, state, original, reanchor, probe, fallback)
     plan = registered_plan(root, work, state, original, reanchor, probe, fallback)
     if plan is None:
         return None
@@ -154,8 +186,12 @@ def run_allocation(root, work, state, original, reanchor, probe, fallback, compu
         run_attempt(root, trial, plan, state, stage, compute, ATTEMPT)
     result = read(trial / PAIR)
     if result["passed"] is not True:
+        from pruning_progressive_allocation_tail import run_allocation_tail
+
         _frozen(trial / RESULT, {**_failure(reanchor, probe), "retry_plan_sha256": recipe_digest(plan),
                                 "decision_sha256": recipe_digest(result)}, create=True)
-        return None
+        decision = allocation_rejection(trial, reanchor, probe, plan)
+        tail = run_allocation_tail(root, work, state, plan, stage, decision, compute)
+        return allocation_tail_acceptance(work, reanchor, probe, plan, tail, create=True) if tail is not None else None
     result = _paired_result(root, trial, state, plan, stage, result, attempt=ATTEMPT)
     return _success(trial / RESULT, reanchor, probe, plan, result, create=True)

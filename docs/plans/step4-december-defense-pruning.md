@@ -941,6 +941,17 @@ combined stage 2 share was 17.59%. The +2,000 compiled holdout measured
 83.48% top-1 and CE 0.632828. The complete checkpoint at step 1,099,250
 was followed by further optimizer updates on the same worker.
 
+The final allocation checkpoint at step 1,100,500 retained 133,050 physically
+verified removals. Its deterministic window measured 83.50%, 83.55%, and
+83.47% top-1 with CE 0.629123, 0.628939, and 0.628995. The last measurement
+missed the floor by three images. C404 remains accepted. The controller now
+allows one 750-update fixed-mask continuation at 1.9e-6 from this kind of
+rejected endpoint. Admission requires exactly one narrow top-1 miss, all
+three qualifying losses and a verified signed dose. The candidate must pass
+three new deterministic holdouts before the controller trains the no-cut
+reference for the original 3,250 updates and the identical 750-update tail.
+The physical and paired acceptance thresholds still apply to the final endpoints.
+
 A Windows D: probe confirmed that a cross-run hard link changes the source
 mask's `ctime` on creation and removal. This would invalidate an earlier
 physical-dose receipt and the same-parent branch cache. A synchronized copy
