@@ -98,8 +98,8 @@ def test_refresh_receipt_requires_verified_qualifying_measurements(refresh):
         case.reanchor.can_reanchor(*case.inputs, case.deadline)
 
 
-@pytest.mark.parametrize("passed", [False, True])
-def test_batch_headroom_runs_one_wider_pair_and_replays_its_receipt(refresh, monkeypatch, passed):
+@pytest.mark.parametrize(("passed", "full_headroom"), [(False, True), (True, True), (True, False)])
+def test_batch_headroom_runs_one_wider_pair_and_replays_its_receipt(refresh, monkeypatch, passed, full_headroom):
     case = refresh
     batch = importlib.import_module("pruning_progressive_batch_headroom")
     root, work, state, original = case.inputs
@@ -110,8 +110,10 @@ def test_batch_headroom_runs_one_wider_pair_and_replays_its_receipt(refresh, mon
     end = probe["end"]
     tip = root / batch.DIRECTORY / "ckpt" / f"step_{end:08d}"
     now = time.time()
-    rows = [{"step": step, "top1": .836, "loss": .625, "t": now} for step in (end - 500, end - 250, end)]
-    observed = {"plan_sha256": case.progressive.recipe_digest(probe), "checkpoint": str(tip), "window": rows, "passed": True}
+    measured_top1 = (.836, .836, .836) if full_headroom else (.8353, .8352, .8355)
+    rows = [{"step": step, "top1": top1, "loss": .625, "t": now}
+            for step, top1 in zip((end - 500, end - 250, end), measured_top1, strict=True)]
+    observed = {"plan_sha256": case.progressive.recipe_digest(probe), "checkpoint": str(tip), "window": rows, "passed": full_headroom}
     case.progressive.record(trial / "plan.json", probe)
     case.progressive.record(trial / "result.json", observed)
     monkeypatch.setattr(batch, "_measure_probe", lambda *_: observed)
@@ -121,8 +123,8 @@ def test_batch_headroom_runs_one_wider_pair_and_replays_its_receipt(refresh, mon
     def run_pair(root, work, plan, state, stage, compute, attempt):
         launches.append(stage)
         assert plan["source"] == str(tip) and plan["parent"] == state["checkpoint"]
-        assert stage.start == end and stage.cuts == 8 and stage.target == 25344
-        assert stage.lr == stage.floor_lr == 1.9e-6 and stage.nominal_net == 141928
+        assert stage.start == end and stage.cuts == 8 and stage.target == (25344 if full_headroom else 19008)
+        assert stage.lr == stage.floor_lr == 1.9e-6 and stage.nominal_net == (141928 if full_headroom else 106448)
         assert case.progressive.skips_moving_opening_holdout(plan, stage)
         assert plan["candidate_first"] and plan["training_seed"] == 0 and plan["continuous_compact_recovery"]
         assert "joint_reserve_calibration" not in plan and "incumbent_target" not in plan
@@ -141,7 +143,7 @@ def test_batch_headroom_runs_one_wider_pair_and_replays_its_receipt(refresh, mon
         case.progressive.record(run / "config.json", {"init": {"ckpt": str(tip)}, "prune": {
             "bounded_pack": str(pack), "bounded_digest": digest, "bounded_method": "curvature", "adaptive_cut_target": stage.target,
         }})
-        case.progressive.record(work / batch.PAIR, {"passed": passed, "net": 141928, "plan": case.progressive.recipe_digest(plan),
+        case.progressive.record(work / batch.PAIR, {"passed": passed, "net": stage.nominal_net, "plan": case.progressive.recipe_digest(plan),
                                                    "candidate": {"run": run.name}})
         raise InterruptedError("after the durable batch pair")
 
@@ -209,6 +211,11 @@ def test_batch_headroom_rejects_a_passing_receipt_with_unqualified_top1(refresh,
     monkeypatch.setattr(batch, "holdout", lambda _: window)
     with pytest.raises(ValueError, match="verified measurements"):
         batch.run_batch_wide(root, work, state, original, case.compute)
+    window[end - 250]["top1"] = .8349
+    case.progressive.record(trial / "result.json", {
+        "plan_sha256": case.progressive.recipe_digest(probe), "checkpoint": str(tip), "window": list(window.values()), "passed": False,
+    })
+    assert not batch.can_batch_wide(work, original, case.compute.remaining_seconds)
 
 
 def test_rejected_compact_run_records_the_single_matched_control_observation(refresh, monkeypatch):

@@ -39,14 +39,18 @@ resume.
 The compiled holdouts at +500 and +1,000 updates measured 83.55% and 83.48%
 top-1, with CE 0.628412 and 0.626718. The first deterministic holdout at
 +1,250 measured 83.53% and 0.626612. It missed the wider trial's 83.55%
-headroom threshold by two images.
+headroom threshold by two images. The second strict check reached 83.56%
+with CE 0.625784.
 
-A qualified warm checkpoint opens one comparison at eight cuts of 25,344
-weights for the current 12,672-weight incumbent. The proposed net count
-after returns is 141,928. The optimizer uses the compact constant 1.9e-6
-schedule in the candidate and the no-cut control. Both start from the same
-warm checkpoint. The controller replays the warm training configuration,
-physical mask, calibration digest and paired holdouts before publishing.
+A qualified warm checkpoint opens one eight-cut comparison. The full
+headroom gate admits 25,344 weights per cut for the current 12,672-weight
+incumbent, or 141,928 net after returns. A window that misses the full gate
+can admit 19,008 per cut, or 106,448 net, when every check still reaches the
+ordinary 83.50% floor, the final check reaches 83.55% and all losses stay
+at or below 0.631. The candidate and no-cut control start from the same
+warm checkpoint and use the compact constant 1.9e-6 schedule. The
+controller replays the warm training configuration, physical mask,
+calibration digest and paired holdouts before publishing either dose.
 It resumes an interrupted comparison with its saved plan and preserves a
 completed rejection. The larger dose still needs live qualification.
 

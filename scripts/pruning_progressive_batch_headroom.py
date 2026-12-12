@@ -13,6 +13,7 @@ from pruning_progressive import (
     CALIBRATION_SECONDS,
     COMPACT_CUTS,
     COMPACT_WIDTHS,
+    SHORT_CUTS,
     Stage,
     control_source_holdout,
     moving_opening_digest,
@@ -75,10 +76,28 @@ def _measure_probe(root, state, original, probe):
     return {"plan_sha256": recipe_digest(probe), "checkpoint": str(tip), "window": window, "passed": passed}
 
 
+def _cut_target(original, observed):
+    incumbent = Stage(**original["stage"])
+    if observed["passed"] is True:
+        return 2 * incumbent.target
+    rows = observed.get("window", [])
+    # A stable window at the ordinary floor supports increasing the number of
+    # cuts and a smaller increase in dose. The final comparison has the same gates.
+    if (observed["passed"] is False and incumbent.cuts == SHORT_CUTS and len(rows) == 3
+            and all(original["min_top1"] <= row["top1"] <= 1 and 0 < row["loss"] <= .631 for row in rows)
+            and rows[-1]["top1"] >= .8355):
+        return incumbent.target + incumbent.target // 2
+    return None
+
+
 def _registered(root, work, state, original):
     trial = work / DIRECTORY
     frozen, result_path = trial / "plan.json", trial / "result.json"
-    if not result_path.is_file() or read(result_path)["passed"] is not True:
+    if not result_path.is_file():
+        return None
+    declared = read(result_path)
+    target = _cut_target(original, declared)
+    if target is None:
         return None
     incumbent = Stage(**original["stage"])
     probe = probe_plan(state, original)
@@ -88,9 +107,9 @@ def _registered(root, work, state, original):
                    for path in (frozen, result_path)) or read(frozen) != probe):
         raise ValueError("The batch-128 probe lacks its original compact-stage registration or timely inputs")
     observed = _measure_probe(root, state, original, probe)
-    if observed != read(result_path) or observed["passed"] is not True:
+    if observed != declared:
         raise ValueError("The batch-128 probe differs from its verified measurements")
-    stage = Stage(probe["end"], COMPACT_CUTS, 2 * incumbent.target, lr=probe["floor"], floor_lr=probe["floor"])
+    stage = Stage(probe["end"], COMPACT_CUTS, target, lr=probe["floor"], floor_lr=probe["floor"])
     plan = _retry_plan(original, {**probe, "retry_stage": asdict(stage)}, observed)
     plan.update(training_seed=probe["training_seed"], rewarm_sha256=recipe_digest(observed), batch_headroom=True,
                 continuous_compact_recovery=True)
@@ -104,12 +123,15 @@ def _registered(root, work, state, original):
 
 def can_batch_wide(work, original, remaining):
     result = work / DIRECTORY / "result.json"
-    if not result.is_file() or read(result)["passed"] is not True:
+    if not result.is_file():
+        return False
+    target = _cut_target(original, read(result))
+    if target is None:
         return False
     pair = work / PAIR
     if pair.is_file():
         return read(pair)["passed"] is True
-    stage = Stage(original["stage"]["start"], COMPACT_CUTS, 2 * original["stage"]["target"])
+    stage = Stage(original["stage"]["start"], COMPACT_CUTS, target)
     needed = stage_budget_seconds(stage) + CALIBRATION_SECONDS + 2 * RECOVERY_INTERVAL
     return (work / DIRECTORY / "pair_plan.json").is_file() or remaining > needed
 
