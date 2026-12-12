@@ -554,19 +554,32 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
         t = c.train
         checkpoint_every = t.ckpt_every
         steps = getattr(t, "steps", None)
+        staged_end = getattr(t, "staged_endpoint", None)
+        average_start = getattr(t, "fixed_recovery_average_start", None)
+        every = RECOVERY_INTERVAL
+        end = start + steps if type(steps) is int else None
+        decision_end = witness_start + 2 * every if type(witness_start) is int else None
+        direct_window = staged_end is None and end == decision_end
+        # A compact candidate may use the last two intervals of its frozen LR
+        # schedule. Its reference keeps that schedule at either staged endpoint.
+        compact_window = (
+            end is not None and decision_end == end - 2 * every
+            and c.optim.schedule == "linear_tail_recovery"
+            and average_start == witness_start - every == getattr(c.optim, "recovery_start_step", None)
+            and (staged_end is None or type(staged_end) is int and staged_end in (decision_end, end - every))
+        )
         if (type(early_holdout_every) is not int or early_holdout_every != 2 * RECOVERY_INTERVAL
                 or t.eval_every != RECOVERY_INTERVAL or not evals or set(evals) != {"holdout"}
                 or any(component is not None for component in (state.pruner, state.defroster, state.collector))
                 or any(getattr(c.init, key, None) is not None for key in ("damage", "selection", "saved_mask_repair"))
                 or recovery is not None or recovery_prefix is not None or witness_start is None
-                or getattr(t, "fixed_recovery_average_start", None) is None
+                or average_start is None
                 or getattr(t, "eval_relative", False) is not True or getattr(t, "eval_at_start", True) is not False
                 or getattr(t, "save_best", False) or getattr(t, "patience", 0)
                 or (getattr(t, "max_holdout_loss", None), getattr(t, "min_holdout_top1", None)) != (.72, .82)
                 or type(steps) is not int or type(checkpoint_every) is not int or checkpoint_every <= 0
                 or (checkpoint_every < steps and checkpoint_every % early_holdout_every)
-                or getattr(t, "checkpoint_offset", None) is not None or getattr(t, "staged_endpoint", None) is not None
-                or witness_start != start + steps - 2 * RECOVERY_INTERVAL):
+                or getattr(t, "checkpoint_offset", None) is not None or not (direct_window or compact_window)):
             raise ValueError("Spaced early holdouts require a direct fixed-mask control with the original holdout guards")
     hooks = []
     first_bounded_prune = None

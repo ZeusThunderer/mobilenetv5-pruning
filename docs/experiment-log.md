@@ -36,8 +36,10 @@ absolute and paired checks after that cut. The recovery launcher now pins
 the accumulation count in its saved configuration and validates it on
 resume.
 
-A preliminary compiled holdout at +500 updates measured 83.55% top-1 and
-0.628412 CE. It precedes the three deterministic qualification checks.
+The compiled holdouts at +500 and +1,000 updates measured 83.55% and 83.48%
+top-1, with CE 0.628412 and 0.626718. The first deterministic holdout at
++1,250 measured 83.53% and 0.626612. It missed the wider trial's 83.55%
+headroom threshold by two images.
 
 A qualified warm checkpoint opens one comparison at eight cuts of 25,344
 weights for the current 12,672-weight incumbent. The proposed net count
@@ -47,6 +49,21 @@ warm checkpoint. The controller replays the warm training configuration,
 physical mask, calibration digest and paired holdouts before publishing.
 It resumes an interrupted comparison with its saved plan and preserves a
 completed rejection. The larger dose still needs live qualification.
+
+A compact cut can qualify at the nominal endpoint or either of its last
+two 250-update boundaries. The matching no-cut run now handles early
+holdouts every 500 updates with the original full optimizer schedule in
+all three cases. Its last three checks remain deterministic. The staged
+control regression compares every saved weight, Adam moment, scheduler
+state and holdout against an uninterrupted run at both early endpoints.
+
+Each of the five consecutive accepted C400–C404 comparisons removed 133,050
+weights net. The median wall spans in their training logs were 16.94 minutes for
+the first cut through the last return, 12.78 minutes of candidate recovery
+after the last return and 28.45 minutes in the no-cut control after startup.
+Candidate and control holdout evaluation took 5.86 and 5.49 minutes within
+those runs. The eight-cut recipe targets a shorter matched training schedule
+and more removals per update. Its realized rate is still pending.
 
 ## 2026-12-09 — C386 continuation and frozen-gradient audit
 
