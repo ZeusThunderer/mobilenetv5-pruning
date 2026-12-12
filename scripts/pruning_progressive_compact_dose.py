@@ -37,7 +37,7 @@ def measured_window(root, run, end, accepted_at, rows):
                     and 0 <= row["top1"] <= 1 and 0 < row["loss"] < math.inf for row in rows))
 
 
-def committed_compact_pair(root, state, deadline):
+def committed_compact_pair(root, state, deadline, *, growth_margins=True):
     proof = state["deadline_policy"]["progressive"]
     namespace = proof["work"]
     if (namespace not in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4])
@@ -83,7 +83,9 @@ def committed_compact_pair(root, state, deadline):
             return None
     paired, rows = matched_window({row["step"]: row for row in candidate["window"]},
                                  {row["step"]: row for row in control["window"]}, end)
-    if not paired or rows != result["paired"] or any(row["ce_gap"] > .0025 or row["top1_gap"] < -.0025 for row in rows):
+    if not paired or rows != result["paired"]:
+        return None
+    if growth_margins and any(row["ce_gap"] > .0025 or row["top1_gap"] < -.0025 for row in rows):
         return None
     return stage, plan
 
@@ -165,3 +167,44 @@ def repeated_compact_dose_followup(root, state, deadline, *, quality):
         return None
     incumbent = replace(stage, start=state["step"])
     return replace(incumbent, target=target), incumbent
+
+
+def slower_compact_probe_fallback(root, state, deadline, *, quality):
+    """Keep the accepted weights and return to the proven dose after a slow extended probe."""
+    try:
+        proof = state["deadline_policy"]["progressive"]
+        stage = Stage(**proof["stage"])
+        if (proof.get("four_cut_tail") is not True or proof["attempt"] != 0 or stage.cuts != SHORT_CUTS
+                or state["step"] <= stage.end):
+            return None
+        cycle = state["cycle"]
+        origin = read(root / f"cycle_{cycle:03d}" / proof["work"] / "progressive_plan.json")
+        if origin.get("four_cut_dose_probe") is not True:
+            return None
+        if committed_compact_pair(root, state, deadline, growth_margins=False) != (stage, origin):
+            return None
+        parent = read(root / f"cycle_{cycle - 1:03d}" / "accepted.json")
+        if (parent["cycle"] != cycle - 1 or origin.get("previous_comparison_sha256") != recipe_digest(parent)
+                or state["live_weights"] != parent["live_weights"] - state["net_removed"]):
+            return None
+        comparison = repeated_compact_dose_followup(root, parent, deadline, quality=quality)
+        if comparison is None or comparison[0] != stage or origin.get("incumbent_target") != comparison[1].target:
+            return None
+        earlier = read(root / f"cycle_{cycle - 2:03d}" / "accepted.json")
+        for incumbent in (parent, earlier):
+            measured = Stage(**incumbent["deadline_policy"]["progressive"]["stage"])
+            if incumbent["step"] != measured.end:
+                return None
+        if state["wall_start"] != parent["accepted_at"] or parent["wall_start"] != earlier["accepted_at"]:
+            return None
+        rates = []
+        for accepted in (state, parent, earlier):
+            seconds = accepted["accepted_at"] - accepted["wall_start"]
+            if not 0 < seconds < math.inf or not 0 < accepted["net_removed"] <= quality[2]:
+                return None
+            rates.append(accepted["net_removed"] / seconds)
+        if rates[0] < .95 * min(rates[1:]):
+            return replace(comparison[1], start=state["step"])
+    except RECEIPT_ERRORS:
+        pass
+    return None

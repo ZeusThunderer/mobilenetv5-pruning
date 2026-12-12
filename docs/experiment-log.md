@@ -150,6 +150,44 @@ leaves the ordinary reader available. This preserves the separate pack
 production and calibration recipe. Moving-branch load time on the
 new path still needs a live measurement.
 
+C411 and C412 spent 323.1 and 323.5 seconds on their six strict
+holdouts. This was 16.7% and 16.4% of their elapsed time between
+acceptances. The early no-cut holdout took 53.45 and 53.28 seconds. It
+is the only holdout safety check before the first strict control check.
+It stops and saves on nonfinite metrics, CE above 0.72, or top-1 below
+82%. The first compiled holdout in C408 took 53.42 seconds, while its
+four subsequent compiled holdouts took 12.86–12.91 seconds with the
+same guard. The early check remains on the registered 500-update cadence.
+
+A four-pass CPU replay on the accepted C412 checkpoint checked eight
+holdout images. All 368 RMSNorm hook calls in each pass received dense
+channels-last inputs with no storage offset. The ordinary hook preserved
+their strides. Skipping its gradient-only work under `no_grad` preserved
+every output logit bit and all scored metrics. On the repeated passes,
+elapsed time went from 3.94 to 3.32 seconds. This CPU sample does not
+measure a CUDA speedup. Production retains the original evaluator
+pending CUDA BF16 parity at the production batch size and hardware timing.
+
+C413 reached 83.56%, 83.45%, 83.50% and 83.52% on strict checks at +750,
++1,000, +1,250 and +1,500 updates. The second check missed the absolute
+floor. The two subsequent checks kept a three-check window feasible
+at the registered +1,750 endpoint. The last check reached 83.56% at
+0.632242 CE. The candidate passed the absolute window at that endpoint
+and the matched no-cut control started from the accepted C412 parent.
+It restored the parent in 57.81 seconds. The helper had finished warming
+the source at 01:39:00, more than eight minutes before this restore.
+
+A four-cut dose probe can now keep a verified accepted checkpoint while
+returning to the previous dose for the next cut schedule. It does so when
+the probe needed an extended strict window and delivered over 5% fewer
+accepted weights per elapsed hour than each of its two preceding direct
+incumbent cycles at their base endpoints. It replays the original
+comparison, all strict metrics, the commit receipts and the elapsed
+acceptance boundaries. The next plan binds the preceding accepted receipt
+and holds growth in dose and number of cuts for four accepted cycles.
+Existing plans replay with their original schedules. The quality checks
+and the physical acceptance rule still decide which checkpoint advances.
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1

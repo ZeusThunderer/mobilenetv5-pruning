@@ -263,6 +263,15 @@ def effective_dose_ceiling(previous):
     return ceiling
 
 
+def dose_pace_review_after(state):
+    review = state.get("deadline_policy", {}).get("progressive", {}).get("dose_pace_review_after")
+    if review is None:
+        return None
+    if type(review) is not int or not state["cycle"] <= review <= state["cycle"] + 4:
+        raise ValueError("Invalid compact dose pace review cycle")
+    return review if review > state["cycle"] else None
+
+
 def next_stage(previous, start, *, version, grow_dose=False, grow_wide=False, grow_compact=False, interpolate_dose=False):
     prior = Stage(**previous["stage"])
     if version == 1:
@@ -796,6 +805,8 @@ def registered_plan(root, work, state, settings, compute):
     compact_width_growth = False
     interpolated_dose = False
     four_cut_dose_probe = False
+    slower_dose_probe = None
+    pace_review = None
     wide_dose_growth = version != 1 and candidate_first and (existing is None or existing.get("wide_dose_growth") is True)
     if state["cycle"] == request["initial_cycle"]:
         if str(parent) != request["initial_checkpoint"]:
@@ -829,14 +840,26 @@ def registered_plan(root, work, state, settings, compute):
                 or layer_fraction != LAYER_CUT_FRACTION or not candidate_first or version < 3
             ):
                 raise ValueError("Unregistered progressive fixed-mask recovery accumulation")
-        grow_dose = candidate_first and (existing is None or "incumbent_target" in existing)
-        grow_compact = candidate_first and (existing is None or existing.get("compact_width_growth") is True)
+        quality = settings["min_top1"], settings["max_loss"], settings["prunable_weights"]
+        fallback = None
+        if version >= 3 and candidate_first and (existing is None or "dose_pace_review_after" in existing):
+            pace_review = dose_pace_review_after(state)
+        if (pace_review is None and version >= 3 and candidate_first
+                and (existing is None or "slower_dose_probe_sha256" in existing)):
+            from pruning_progressive_compact_dose import slower_compact_probe_fallback
+
+            if (fallback := slower_compact_probe_fallback(root, state, compute.deadline, quality=quality)) is not None:
+                slower_dose_probe, pace_review = recipe_digest(state), state["cycle"] + 4
+        grow_dose = pace_review is None and candidate_first and (existing is None or "incumbent_target" in existing)
+        grow_compact = pace_review is None and candidate_first and (existing is None or existing.get("compact_width_growth") is True)
         interpolate = existing is None or existing.get("interpolated_dose") is True
-        source, stage = parent, next_stage(previous, start, version=version, grow_dose=grow_dose, grow_wide=wide_dose_growth,
-                                           grow_compact=grow_compact, interpolate_dose=interpolate)
+        source, stage = parent, fallback or next_stage(
+            previous, start, version=version, grow_dose=grow_dose, grow_wide=wide_dose_growth,
+            grow_compact=grow_compact, interpolate_dose=interpolate,
+        )
         followup = None
-        if version != 1 and candidate_first and (existing is None or "previous_comparison_sha256" in existing):
-            quality = settings["min_top1"], settings["max_loss"], settings["prunable_weights"]
+        if (pace_review is None and version != 1 and candidate_first
+                and (existing is None or "previous_comparison_sha256" in existing)):
             if existing is None or existing.get("four_cut_dose_probe") is not True:
                 followup = accepted_dose_followup(root, state, compute.deadline, quality=quality)
             if followup is None and (existing is None or existing.get("four_cut_dose_probe") is True):
@@ -857,7 +880,7 @@ def registered_plan(root, work, state, settings, compute):
                     followup = None
                     four_cut_dose_probe = False
         retrial = None
-        if (followup is None and version == 3 and candidate_first
+        if (pace_review is None and followup is None and version == 3 and candidate_first
                 and (existing is None or "incumbent_lr" in existing and "incumbent_from_cycle" not in existing)
                 and (existing is None or "previous_comparison_sha256" not in existing)):
             retrial = lower_rate_dose_retrial(root, state, compute.deadline)
@@ -925,6 +948,10 @@ def registered_plan(root, work, state, settings, compute):
         base["interpolated_dose"] = True
     if four_cut_dose_probe:
         base["four_cut_dose_probe"] = True
+    if slower_dose_probe is not None:
+        base["slower_dose_probe_sha256"] = slower_dose_probe
+    if pace_review is not None:
+        base["dose_pace_review_after"] = pace_review
     if headroom is not None:
         base["headroom_sha256"] = headroom["receipt_sha256"]
         if version == 4:
@@ -1003,6 +1030,9 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("continue_feasible_window") is not base.get("continue_feasible_window")
                 or plan.get("four_cut_tail") is not base.get("four_cut_tail")
                 or plan.get("four_cut_dose_probe") is not base.get("four_cut_dose_probe")
+                or plan.get("slower_dose_probe_sha256") != base.get("slower_dose_probe_sha256")
+                or plan.get("dose_pace_review_after") != base.get("dose_pace_review_after")
+                or "dose_pace_review_after" in plan and type(plan["dose_pace_review_after"]) is not int
                 or plan.get("incumbent_cuts") != base.get("incumbent_cuts")
                 or plan.get("compact_width_growth") is not base.get("compact_width_growth")
                 or plan.get("bind_control_schedule") is not base.get("bind_control_schedule")
@@ -1893,6 +1923,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
         proof["rescue_sha256"] = recipe_digest(rescue_plan)
     if plan.get("four_cut_tail") is True:
         proof["four_cut_tail"] = True
+    if "dose_pace_review_after" in plan:
+        proof["dose_pace_review_after"] = plan["dose_pace_review_after"]
     if "live_stage2_cut_fraction" in actual_plan:
         proof["live_stage2_cut_fraction"] = actual_plan["live_stage2_cut_fraction"]
     if "max_layer_cut_fraction" in actual_plan:
@@ -2056,6 +2088,20 @@ def verify_pending(work, state, pending, cutoff):
         four_cut_followup = repeated_compact_dose_followup(work.parent, state, plan["deadline"], quality=quality)
         if four_cut_followup != (trial, reserve_stage(trial, plan, False)):
             raise ValueError("The four-cut dose probe differs from its witnessed comparison")
+    if "slower_dose_probe_sha256" in plan:
+        from pruning_progressive_compact_dose import slower_compact_probe_fallback
+
+        quality = plan["min_top1"], plan["max_loss"], plan["total"]
+        if (plan["slower_dose_probe_sha256"] != recipe_digest(state) or plan.get("four_cut_tail") is not True
+                or slower_compact_probe_fallback(work.parent, state, plan["deadline"], quality=quality) != Stage(**plan["stage"])):
+            raise ValueError("The slower dose probe does not qualify its registered incumbent")
+    pace_review = state["cycle"] + 4 if "slower_dose_probe_sha256" in plan else dose_pace_review_after(state)
+    if (plan.get("dose_pace_review_after") != pace_review or proof.get("dose_pace_review_after") != pace_review
+            or any("dose_pace_review_after" in record and type(record["dose_pace_review_after"]) is not int
+                   for record in (plan, proof))
+            or pace_review is not None and (plan.get("four_cut_tail") is not True
+                                             or any(key in plan for key in ("incumbent_target", "incumbent_cuts")))):
+        raise ValueError("The compact dose pace review changed on acceptance")
     if "reanchor_sha256" in proof:
         return verify_reanchored_pending(work, stage_work, state, pending, plan, proof, cutoff)
     if proof.get("training_seed") != plan.get("training_seed"):
