@@ -1044,6 +1044,26 @@ control uses the same source, seed, optimizer schedule and terminal
 window to measure how much accuracy variation is present with the
 accepted mask. [Stage 3 result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/stage3_opening/result.json) · [Control plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/stage3_no_cut_at_rejection/plan.json)
 
+The exact no-cut control completed the same three strict holdouts at
+83.40%, 83.37% and 83.51%, with CE 0.629713, 0.627259 and 0.629093.
+It verified the accepted mask at step 1,124,750 after 698 occupied
+seconds. Both branches missed the 83.50% floor on two checks. The
+stage 3 candidate was ahead by 0.11 and 0.02 percentage points at the
+first two checks and behind by 0.18 at the endpoint. Its largest CE
+increase over the control was 0.002229. All paired relative checks
+passed. The absolute gate still rules out acceptance, and the control
+shows that the recovery schedule can miss the gate with the original
+mask. [Matched control result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/stage3_no_cut_at_rejection/result.json)
+
+A diagnostic replays the same stage 3 opening and seed for 1,000
+updates. It averages a separate copy of the parameters at the original
+250-step cadence and restores the raw model after each shadow holdout.
+The raw trajectory keeps the same AdamW schedule, and the same three
+strict holdouts measure both versions. The shadow rows have their own
+metric name and cannot update the accepted cursor. This tests whether
+interpolating the training parameters between AdamW updates accounts
+for some of the accuracy loss. [Diagnostic registration](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/stage3_shadow_evaluation/plan.json)
+
 The controller can resume the registered stage 3 experiment from its
 original clock or replay a passing pair before publication. It checks
 the derived pack against the archived FP32 edits and reconstruction
