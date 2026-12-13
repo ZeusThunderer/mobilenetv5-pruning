@@ -990,6 +990,49 @@ nonzeros. The control service acquired the GPU lock and returned
 its expected quality-stop exit without starting a cut.
 [Bridge result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/protected_batch128_headroom/result.json)
 
+The incumbent batch-128 probe now checks the strict prefix while the
+trainer is running. It asks for a checkpoint as soon as the observed
+rows rule out every registered qualifying window, including the narrow
+rebound and the 15-cut compact continuation. It records the failing
+prefix as a terminal quality rejection so a restart can reuse the result.
+At the C416 observation the remaining two scheduled checks would have
+required 500 optimizer updates and two deterministic evaluations.
+
+A shared replay tested the archived 28,512, 23,760 and 14,256 protected
+openings on two disjoint 1,024-image training panels. It reused their
+signed packs and spent 85 seconds. The paired changes in correct
+predictions were −6/+4, −3/+2 and −6/+1 at those doses. Each opening
+reduced the mean near-boundary margin on the first panel. The
+single-opening screen required a gain in correct predictions and
+near-boundary margin on both panels, so none supplied a single-opening
+recovery trial. [Archived opening comparison](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/protected_opening_audit.json)
+
+A short recovery reuses the saved seed-1 C416 checkpoint at step
+1,125,000. The signed ledger and physical scan both count 66,528 net
+removals from C415. The recovery keeps that mask and tests a constant
+7.5e-6 learning rate with global gradient norm capped at 128. The
+higher learning rate tests a recovery mechanism motivated by learning
+rate rewinding and the C383 absolute recovery at 7.5e-6. The candidate
+gets at most 750 updates and must pass all three strict checks. A pass
+opens the matched no-cut prefix and identical clipped recovery.
+[Renda, Frankle and Carbin](https://arxiv.org/abs/2003.02389) · [Frozen recovery plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/protected_clipped_tail/plan.json)
+
+The clipped recovery reached 83.35% and CE 0.635439 at +250.
+The first strict check triggered the registered stop and saved a
+checkpoint at step 1,125,250. The branch occupied 316 seconds and
+the matched control was skipped.
+[Clipped recovery result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/protected_clipped_tail/result.json)
+
+A layer comparison reused the 23,760-weight signed pack and two new
+disjoint training panels of 2,048 images each. Stage 3 attention had
+9,057 selected weights, other stage 3 tensors had 8,965, and other
+stages had 5,738. The full opening changed correct counts by +4 and
+−2. Keeping only the 18,022 stage 3 positions changed them by +4 and
++1, with near-boundary margin changes of +0.02692 and +0.00962. Its CE
+changes were +0.001526 and −0.000158. Neither alternative omission
+gained correct predictions on both panels. The comparison took
+149 occupied seconds. [Layer comparison](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/protected_opening_layer_audit.json)
+
 New protected four-cut plans bind the fixed control's known endpoint
 and evaluation schedule to its comparison key. The control keeps the
 same safety-check steps, guard thresholds, averaging updates and LR

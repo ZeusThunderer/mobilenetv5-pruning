@@ -1,6 +1,7 @@
 import errno
 import importlib
 import json
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -152,6 +153,49 @@ def test_control_metric_reaches_the_registered_worker_callback(tmp_path, monkeyp
         if pace is not None:
             campaign.PACE_INTERRUPT.reset(pace)
     assert steps == [4000]
+
+
+def test_impossible_quality_window_requests_a_graceful_checkpoint(tmp_path, monkeypatch):
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    campaign = importlib.import_module("pruning_campaign")
+    progress = importlib.import_module("pruning_progress")
+    monkeypatch.chdir(tmp_path)
+    trainer = Path("scripts/train.py")
+    trainer.parent.mkdir()
+    trainer.write_text(
+        'import signal\n'
+        'from pathlib import Path\n'
+        'run = Path("runs/headroom")\n'
+        'run.mkdir(parents=True)\n'
+        'def stop(*args):\n'
+        '    (run / "checkpoint").write_text("saved")\n'
+        '    raise SystemExit(0)\n'
+        'signal.signal(signal.SIGTERM, stop)\n'
+        '(run / "metrics.jsonl").write_text(\'{"kind":"holdout","step":1250}\\n\')\n'
+        'signal.pause()\n'
+    )
+
+    def wait(process, _seconds, check, *, interval=None):
+        until = time.monotonic() + 5.
+        while not Path("runs/headroom/metrics.jsonl").is_file() and time.monotonic() < until:
+            time.sleep(.02)
+        check()
+        return process.wait(timeout=5.)
+
+    def reject(_row):
+        raise campaign.EarlyQualityStop("Window cannot qualify")
+
+    monkeypatch.setattr(campaign, "wait_training", wait)
+    status = Path("activity.json")
+    context = progress.ACTIVE_ARM.set(progress.ActiveArm(status, "accepted", "probe", on_metric=reject))
+    try:
+        with pytest.raises(campaign.EarlyQualityStop, match="Window cannot qualify"):
+            campaign.run_script("scripts/train.py", "run=headroom", timeout=180.)
+    finally:
+        progress.ACTIVE_ARM.reset(context)
+    assert Path("runs/headroom/checkpoint").read_text() == "saved"
+    assert json.loads(status.read_text())["state"] == "finished"
 
 
 def test_calibration_reports_restore_from_the_live_worker(tmp_path, monkeypatch):

@@ -250,11 +250,11 @@ def test_compact_challenger_admission_requires_a_verified_pair_and_unchanged_pac
             progressive.run_cycle(root, work.parent, state, settings, None)
 
 
-@pytest.mark.parametrize("probe_outcome", ["miss", "pass", "rebound", "compact", "insufficient_time"])
+@pytest.mark.parametrize("probe_outcome", ["miss", "pass", "rebound", "compact", "insufficient_time", "early_stop"])
 def test_batch128_incumbent_runs_one_same_size_batch64_pair_and_replays(modules, tmp_path, monkeypatch, probe_outcome):
     progressive, _, _ = modules
     batch = importlib.import_module("pruning_progressive_batch_headroom")
-    stage = progressive.Stage(start=1113000, cuts=15, target=6336, lr=1.9e-6)
+    stage = progressive.Stage(start=1113000, cuts=4 if probe_outcome == "early_stop" else 15, target=6336, lr=1.9e-6)
     state = {"checkpoint": str(tmp_path / "accepted"), "step": 1111750, "live_weights": 115196846}
     deadline = time.time() + 18000
     original = {"parent": state["checkpoint"], "cycle": 409, "work": "progressive_v3", "deadline": deadline,
@@ -270,12 +270,13 @@ def test_batch128_incumbent_runs_one_same_size_batch64_pair_and_replays(modules,
     monkeypatch.setattr(batch, "check_resources", lambda *_a, **_kw: None)
 
     def train_probe(work, probe, label, train, name, root, source, selection, start, updates, *, lr, training_options,
-                    before_launch):
+                    before_launch, on_metric, watch_terminal_from):
         assert work == root == tmp_path and train is batch.train and label == name
         assert source == Path(state["checkpoint"]) and selection is None
         assert probe["prior_recovery_sha256"] == "verified-miss" and (start, updates, lr) == (state["step"], 1750, 3.8e-6)
         assert training_options["grad_accum_steps"] == 2 and training_options["linear_tail_lr"] == (start + 500, 1.9e-6)
         assert training_options["deterministic_recovery_holdout_start"] == start + 1250
+        assert watch_terminal_from == start + 1200
         before_launch()
         started.append("probe")
         losses = (.629, .629, .629)
@@ -283,12 +284,22 @@ def test_batch128_incumbent_runs_one_same_size_batch64_pair_and_replays(modules,
             accuracy, losses = (.8345, .836, .8355), (.62817, .62684, .62670)
         elif probe_outcome == "rebound":
             accuracy = (.8353, .8356, .8364)
+        elif probe_outcome == "early_stop":
+            accuracy = (.8349, .836, .836)
         else:
             accuracy = ((.836 if probe_passes else .8354),) * 3
         observed.update(plan_sha256=progressive.recipe_digest(probe), passed=probe_passes,
                         checkpoint=str(root / name / "ckpt" / f"step_{start + updates:08d}"),
                         window=[{"step": start + step, "top1": top1, "loss": loss}
                                 for step, top1, loss in zip((1250, 1500, 1750), accuracy, losses, strict=True)])
+        run = root / name
+        run.mkdir()
+        with (run / "metrics.jsonl").open("w") as stream:
+            for row in observed["window"][:2]:
+                stream.write(json.dumps({**row, "kind": "holdout", "evaluator": batch.DETERMINISTIC_HOLDOUT,
+                                         "t": time.time()}) + "\n")
+                stream.flush()
+                on_metric(row)
         if probe_outcome == "insufficient_time":
             compute.remaining_seconds = progressive.stage_budget_seconds(stage)
 
@@ -330,6 +341,11 @@ def test_batch128_incumbent_runs_one_same_size_batch64_pair_and_replays(modules,
     else:
         assert result is None and started == ["probe"]
         assert not batch.incumbent_probe_ready(tmp_path, stage, compute.remaining_seconds)
+    if probe_outcome == "early_stop":
+        terminal = progressive.read(tmp_path / batch.INCUMBENT / "probe.json")
+        assert terminal["passed"] is False and "window cannot qualify" in terminal["reason"]
+        assert [row["top1"] for row in terminal["window"]] == [.8349]
+        assert batch.run_incumbent_probe(*args, compute) is None and started == ["probe"]
 
 
 @pytest.mark.parametrize(("top1", "ce"), [

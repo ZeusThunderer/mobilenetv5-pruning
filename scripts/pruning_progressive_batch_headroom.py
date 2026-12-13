@@ -9,6 +9,7 @@ from pathlib import Path
 from fast_pruning import QualityStop, train, verify_control_anchor
 from pruning_bounded import observed_full_recovery
 from pruning_campaign import (
+    EarlyQualityStop,
     TrialTimeLimit,
     check_resources,
     complete_metric_lines,
@@ -157,9 +158,13 @@ def _measure_probe(root, state, original, probe):
     if not all(0 < row["t"] < probe["deadline"] and 0 <= row["top1"] <= 1
                and 0 < row["loss"] < math.inf for row in window):
         raise ValueError("The batch-128 probe has an invalid holdout window")
-    passed = (min(row["top1"] for row in window) >= probe["min_all_top1"] and window[-1]["top1"] >= probe["min_final_top1"]
-              and max(row["loss"] for row in window) <= probe["max_ce"])
-    return {"plan_sha256": recipe_digest(probe), "checkpoint": str(tip), "window": window, "passed": passed}
+    return {"plan_sha256": recipe_digest(probe), "checkpoint": str(tip), "window": window,
+            "passed": _probe_window_passes(probe, window)}
+
+
+def _probe_window_passes(probe, window):
+    return (min(row["top1"] for row in window) >= probe["min_all_top1"] and window[-1]["top1"] >= probe["min_final_top1"]
+            and max(row["loss"] for row in window) <= probe["max_ce"])
 
 
 def _incumbent_probe_rebounds(probe, observed):
@@ -190,6 +195,24 @@ def _incumbent_pair_stage(stage, probe, observed):
         # Preserve the total cut dose to the nearest achievable integer count.
         return replace(stage, cuts=COMPACT_CUTS, target=round(stage.cuts * stage.target / COMPACT_CUTS))
     return None
+
+
+def _infeasible_probe_prefix(run, stage, probe):
+    if not (run / "metrics.jsonl").is_file():
+        return []
+    metrics = holdout(run)
+    window = []
+    for step in (probe["end"] - 2 * RECOVERY_INTERVAL, probe["end"] - RECOVERY_INTERVAL):
+        row = metrics.get(step, {})
+        if (row.get("evaluator") != DETERMINISTIC_HOLDOUT or not 0 < row.get("t", math.inf) < probe["deadline"]
+                or not 0 <= row.get("top1", math.nan) <= 1 or not 0 < row.get("loss", math.nan) < math.inf):
+            break
+        window.append(row)
+    if not window:
+        return []
+    best = [*window, *([{"top1": 1., "loss": math.nextafter(0., 1.)}] * (3 - len(window)))]
+    optimistic = {"window": best, "passed": _probe_window_passes(probe, best)}
+    return window if _incumbent_pair_stage(stage, probe, optimistic) is None else []
 
 
 def _incumbent_pair_seconds(stage):
@@ -474,10 +497,20 @@ def run_incumbent_probe(root, work, state, original, stage, witness, compute=Non
             time_left()
             check_resources(root, minimum_free=MIN_FREE_FIXED)
 
+        def stop_infeasible(metric=None):
+            if ((metric is None or metric["step"] >= end - 2 * RECOVERY_INTERVAL)
+                    and _infeasible_probe_prefix(root / name, stage, probe)):
+                raise EarlyQualityStop("The strict batch-128 headroom window cannot qualify")
+
         try:
+            stop_infeasible()
             activity(work, probe, name, train, name, root, Path(probe["parent"]), None, start, end - start, lr=probe["lr"],
-                     training_options=options, before_launch=before_launch)
+                     training_options=options, before_launch=before_launch, on_metric=stop_infeasible,
+                     watch_terminal_from=end - 2 * RECOVERY_INTERVAL - 50)
             observed = _measure_probe(root, state, original, probe)
+        except EarlyQualityStop as error:
+            observed = {"plan_sha256": recipe_digest(probe), "passed": False, "reason": str(error),
+                        "window": _infeasible_probe_prefix(root / name, stage, probe)}
         except (QualityStop, TrialTimeLimit) as error:
             observed = {"plan_sha256": recipe_digest(probe), "passed": False, "reason": str(error)}
         except RuntimeError as error:

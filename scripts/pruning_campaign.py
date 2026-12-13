@@ -93,6 +93,10 @@ class PaceInterrupt(RuntimeError):
     """A regular branch yielded its GPU to a persisted pace comparison."""
 
 
+class EarlyQualityStop(RuntimeError):
+    """A completed measurement made the registered quality window impossible."""
+
+
 class ServiceStop(KeyboardInterrupt):
     """The launcher requested a checkpoint before shutting down."""
 
@@ -158,6 +162,7 @@ def run_script(path: str, *args: object, timeout: float | None = None) -> None:
             subprocess.run(command, check=True, **launch)
         else:
             with subprocess.Popen(command, start_new_session=True, **launch) as process:
+                progress = None
                 try:
                     grace = CHECKPOINT_GRACE_SECONDS if calendar_limited or training else 20
                     if timeout is not None:
@@ -189,6 +194,11 @@ def run_script(path: str, *args: object, timeout: float | None = None) -> None:
                     raise TrialTimeLimit("Comparison time allowance exhausted") from exc
                 except ServiceStop:
                     stop_worker(process, CHECKPOINT_GRACE_SECONDS if training else 20., training=training)
+                    raise
+                except EarlyQualityStop:
+                    stop_worker(process, grace, training=training)
+                    if progress is not None:
+                        progress.finished(process.returncode)
                     raise
                 except (WorkerStalled, OSError):
                     stop_worker(process, grace, training=training)
