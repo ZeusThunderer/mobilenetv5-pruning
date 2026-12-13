@@ -675,6 +675,31 @@ trial allows 3,000 updates and averages weights from +2,250. Three strict
 measurements at +2,500, +2,750 and +3,000 must reach 83.55%, 83.55% and
 83.60% respectively, with CE at most 0.631 throughout. [Low-dropout plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/low_dropout_headroom/plan.json)
 
+The first strict low-dropout observation at +2,500 reached 83.36% top-1
+and CE 0.627957. This was 19 images below the 83.55% warm-up floor, so
+the three-check window could no longer qualify. The trainer received a
+graceful stop to avoid spending the remaining updates on a rejected
+source. It saved step 1,124,586. The saved checkpoint independently
+retained the accepted C414 mask and all 114,845,358 physical nonzeros.
+C414 stayed accepted. [Verified stop](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/low_dropout_headroom/stopped.json)
+
+One screen on the saved four-cut mask uses the exact midpoint between
+the accepted C414 parameters and the rejected C415 endpoint, with the
+C415 mask reapplied and its buffers retained. The screen checks whether
+that fixed interpolation restores top-1 while retaining all 93,140 net
+removals. A single strict holdout must reach 83.50% top-1 and CE at most
+0.690 before spending time on a matched recovery. No new cuts are needed
+for this screen.
+
+The midpoint retained 93,140 net removals and had no newly active
+positions relative to C414. Its strict BF16 evaluation over all 10,000
+holdout images reached 83.31% top-1 and CE 0.631535 in 236 occupied
+seconds. It missed the top-1 screen by 19 images, so no matched branch
+started. C414 stays the best verified checkpoint at 2.576416× and
+83.56% top-1. The last six accepted cycles delivered 37,074 net removals
+per calendar hour. At 08:09 Moscow time about 132 hours remained, and
+20× required about 759,000 accepted removals per hour. [Midpoint result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/compact_challenger/parent_anchor_screen/result.json)
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1
