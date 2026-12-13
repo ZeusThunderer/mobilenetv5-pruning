@@ -910,6 +910,28 @@ cache conditions and do not isolate the copy's effect. The reserve's
 four cuts and returns took 329.4 seconds and left 39,916 net mask
 removals ahead of the strict holdout. [C416 reserve metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c416_progressive_v3_candidate_1/metrics.jsonl)
 
+The reserve's strict readings were 83.53%, 83.57% and 83.47%. The
+last reading was three images below the absolute floor and ended the
+moving run. The controller saved step 1,125,000, reloaded, and
+independently verified 39,916 net mask and physical removals. It started
+the registered fixed-mask recovery from that step, at the same
+1.9e-6 learning rate. The new restore measurements recorded 40.91
+seconds in total, including 33.80 seconds reading the AdamW state.
+The first two strict observations during recovery reached 83.57% and
+83.63% top-1 with CE 0.628235 and 0.627934.
+[Recovery plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/near_miss/plan.json) · [Recovery metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c416_progressive_v3_near_miss_candidate/metrics.jsonl)
+
+New protected four-cut plans bind the fixed control's known endpoint
+and evaluation schedule to its comparison key. The control keeps the
+same safety-check steps, guard thresholds, averaging updates and LR
+ceiling. When the endpoint extends, the one or two observations before
+its final three use the existing compiled holdout evaluator. Acceptance
+uses the deterministic terminal window. The CPU CLI replay matched the
+previous schedule's endpoint logits, weights, AdamW state and recovery
+averages for staged and full controls. The estimated saving is about
+26 seconds per converted observation using the warm C415 timings. GPU
+timings for a new registered control remain to be measured.
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1

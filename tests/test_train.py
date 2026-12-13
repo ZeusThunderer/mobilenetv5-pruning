@@ -1790,12 +1790,21 @@ def test_spaced_control_holdouts_keep_checkpoint_and_strict_cadences_after_resum
     ]
 
 
-@pytest.mark.parametrize("offset, metric, value", [(500, "loss", .73), (2000, "top1", .81), (2750, "loss", math.nan)])
-def test_spaced_control_holdout_safety_saves_and_stops(tmp_path, monkeypatch, offset, metric, value):
+@pytest.mark.parametrize("offset, metric, value, extended", [
+    (500, "loss", .73, False), (2000, "top1", .81, False), (2750, "loss", math.nan, False), (1000, "top1", .81, True),
+])
+def test_spaced_control_holdout_safety_saves_and_stops(tmp_path, monkeypatch, offset, metric, value, extended):
     from sparsify.train import hooks
 
     start = 1250
     state = _early_holdout_control(start)
+    if extended:
+        train_cfg, optim = state.cfg.train, state.cfg.optim
+        train_cfg.steps = train_cfg.ckpt_every = 1750
+        train_cfg.fixed_recovery_average_start = optim.recovery_start_step = start + 500
+        train_cfg.early_holdout_until_step = start + 750
+        train_cfg.deterministic_recovery_holdout_start = start + 1250
+        optim.schedule, optim.recovery_decay_steps = "linear_tail_recovery", 1250
     bad = {"top1": .84, "top5": .96, "loss": .63, metric: value}
     monkeypatch.setattr(hooks, "evaluate", lambda *_: bad)
     monkeypatch.setattr(hooks, "evaluate_deterministic_holdout", lambda *_: bad)
@@ -1854,7 +1863,8 @@ def test_direct_resume_rejects_changed_early_holdout_cadence(tmp_path, monkeypat
         importlib.import_module("train").main()
 
 
-def test_spaced_control_cli_matches_full_cadence_at_all_strict_holdouts(tmp_path, monkeypatch):
+@pytest.mark.parametrize("control_endpoint", [None, 1500, 1750])
+def test_spaced_control_cli_matches_full_cadence_at_all_strict_holdouts(tmp_path, monkeypatch, control_endpoint):
     import numpy as np
 
     from sparsify.data.memmap import paths
@@ -1893,8 +1903,18 @@ def test_spaced_control_cli_matches_full_cadence_at_all_strict_holdouts(tmp_path
     cfg = _early_holdout_control(start).cfg
     cfg.data.root, cfg.data.eval_splits, cfg.data.eval_batch_size = str(tmp_path), ["holdout"], 2
     cfg.aug.img_size, cfg.aug.eval_crop_pct = 8, .875
+    terminal = control_endpoint or cfg.train.steps
+    staged = control_endpoint == 1500
+    if control_endpoint is not None:
+        cfg.train.steps = cfg.train.ckpt_every = 1750
+        cfg.train.keep_last = 2 if staged else 1
+        if staged:
+            cfg.train.staged_endpoint = start + terminal
+        cfg.train.fixed_recovery_average_start = cfg.optim.recovery_start_step = start + 500
+        cfg.train.deterministic_recovery_holdout_start = start + 750
+        cfg.optim.schedule, cfg.optim.recovery_decay_steps, cfg.optim.min_lr_ratio = "linear_tail_recovery", 1250, 1.
     parent = make_state(cfg)
-    parent.step = start
+    parent.step = parent.scheduler.last_epoch = start
     source = checkpoint.save(parent, tmp_path / "parent")
     config = tmp_path / "control.json"
     config.write_text(json.dumps(to_dict(cfg)))
@@ -1913,28 +1933,39 @@ def test_spaced_control_cli_matches_full_cadence_at_all_strict_holdouts(tmp_path
 
     monkeypatch.setattr(hooks, "evaluate_deterministic_holdout", record_logits)
 
-    def run(name, every):
+    def run(name, every, *, terminal_only=False):
         strict_logits.clear()
-        monkeypatch.setattr(sys, "argv", ["train.py", "--config", str(config), "--init", str(source), "--set",
-                                          f"run={name}", f"train.early_holdout_every={json.dumps(every)}"])
+        argv = ["train.py", "--config", str(config), "--init", str(source)]
+        if staged:
+            argv.append("--stop-at-stage")
+        argv.extend(("--set", f"run={name}", f"train.early_holdout_every={json.dumps(every)}"))
+        if terminal_only:
+            argv.extend((f"train.early_holdout_until_step={start+750}",
+                         f"train.deterministic_recovery_holdout_start={start+terminal-500}"))
+        monkeypatch.setattr(sys, "argv", argv)
         entry.main()
         run_dir = tmp_path / "runs" / name
         end = checkpoint.resolve(run_dir, "latest")
-        assert end.name == f"step_{start+3250:08d}"
+        assert end.name == f"step_{start+terminal:08d}"
         state = make_state(cfg)
         checkpoint.load(state, end)
         rows = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text().splitlines()]
         metrics = [(row["step"], row["top1"], row["top5"], row["loss"]) for row in rows
                    if row.get("evaluator") == "deterministic_eager"]
-        assert [row["step"] - start for row in rows if row["kind"] == "recovery_weight_average"] == [
-            2500, 2750, 3000, 3250,
-        ]
+        assert [row["step"] for row in rows if row["kind"] == "recovery_weight_average"] == list(
+            range(cfg.train.fixed_recovery_average_start + 250, start + terminal + 1, 250))
+        if control_endpoint is not None:
+            checks = [row for row in rows if row["kind"] == "holdout"]
+            assert [row["step"] - start for row in checks] == list(range(500, terminal + 1, 250))
+        if terminal_only:
+            assert all(row.get("evaluator") is None for row in checks[:-3])
+            assert len(metrics) == 3
         return state, metrics, torch.stack(strict_logits)
 
-    full, full_metrics, full_logits = run("normal", None)
-    spaced, spaced_metrics, spaced_logits = run("spaced", 500)
-    assert [row[0] - start for row in full_metrics] == [2750, 3000, 3250]
-    assert full_metrics == spaced_metrics and torch.equal(full_logits, spaced_logits)
+    full, full_metrics, full_logits = run("normal", 500 if control_endpoint is not None else None)
+    spaced, spaced_metrics, spaced_logits = run("spaced", 500, terminal_only=control_endpoint is not None)
+    assert [row[0] - start for row in spaced_metrics] == list(range(terminal - 500, terminal + 1, 250))
+    assert full_metrics[-3:] == spaced_metrics and torch.equal(full_logits[-3:], spaced_logits)
     for wanted, actual in zip(full.model.parameters(), spaced.model.parameters(), strict=True):
         assert torch.equal(actual, wanted)
         for key in ("step", "exp_avg", "exp_avg_sq"):

@@ -404,7 +404,8 @@ def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bo
               min_delta: float = 0.0, metric: str = "top1", max_holdout_loss=None, min_holdout_top1=None,
               guard_at_start: bool = True, recovery: RecoveryGate | None = None, start: int = 0, every: int = 0,
               prepare_compiled_eval: bool = False, deterministic_holdout_start: int | None = None,
-              early_holdout_every: int | None = None, rmsnorm_bypass: bool = False):
+              early_holdout_every: int | None = None, early_holdout_until_step: int | None = None,
+              rmsnorm_bypass: bool = False):
     """Evaluate every split in `evals` (name → batches factory; the first one is the primary, normally holdout).
 
     Logs top-1/top-5/loss per split, `gap` = train10pc − holdout top-1, density. With `track=True` (periodic
@@ -424,11 +425,12 @@ def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bo
         raise ValueError("Dynamic recovery requires holdout every 250 steps")
     primary = next(iter(evals))
     better = (lambda v, best: v >= best + min_delta) if metric == "top1" else (lambda v, best: v <= best - min_delta)
+    early_until = deterministic_holdout_start if early_holdout_until_step is None else early_holdout_until_step
 
     def fn(state, track: bool = True):
         nonlocal prepare_compiled_eval
-        if (track and early_holdout_every is not None and deterministic_holdout_start is not None
-                and state.step < deterministic_holdout_start and (state.step - start) % early_holdout_every):
+        if (track and early_holdout_every is not None and early_until is not None
+                and state.step < early_until and (state.step - start) % early_holdout_every):
             return
         if prepare_compiled_eval:
             autotune_headroom(3.0, str(state.device))
@@ -562,6 +564,9 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
                 raise ValueError("Deterministic recovery must start on a holdout after weight averaging begins")
             deterministic_start = witness_start
     early_holdout_every = getattr(c.train, "early_holdout_every", None)
+    early_holdout_until = getattr(c.train, "early_holdout_until_step", None)
+    if early_holdout_until is not None and early_holdout_every is None:
+        raise ValueError("An explicit early holdout boundary requires an early cadence")
     if early_holdout_every is not None:
         t = c.train
         checkpoint_every = t.ckpt_every
@@ -570,7 +575,8 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
         average_start = getattr(t, "fixed_recovery_average_start", None)
         every = RECOVERY_INTERVAL
         end = start + steps if type(steps) is int else None
-        decision_end = witness_start + 2 * every if type(witness_start) is int else None
+        cadence_boundary = witness_start if early_holdout_until is None else early_holdout_until
+        decision_end = cadence_boundary + 2 * every if type(cadence_boundary) is int else None
         decay_start = getattr(c.optim, "recovery_start_step", None)
         keep_last = getattr(t, "keep_last", None)
         staged_direct = (
@@ -586,9 +592,16 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
         compact_window = (
             end is not None and decision_end == end - 2 * every
             and c.optim.schedule == "linear_tail_recovery"
-            and average_start == witness_start - every == decay_start
+            and average_start == cadence_boundary - every == decay_start
             and (staged_end is None or type(staged_end) is int and staged_end in (decision_end, end - every))
         )
+        if early_holdout_until is not None and (
+            not compact_window or average_start != start + 2 * every
+            or getattr(c.optim, "recovery_decay_steps", None) != end - decay_start
+            or type(witness_start) is not int or witness_start not in (cadence_boundary + every, cadence_boundary + 2 * every)
+            or witness_start + 2 * every != (end if staged_end is None else staged_end)
+        ):
+            raise ValueError("Extended control safety checks require the frozen four-cut cadence and its terminal window")
         if (type(early_holdout_every) is not int or early_holdout_every != 2 * RECOVERY_INTERVAL
                 or t.eval_every != RECOVERY_INTERVAL or not evals or set(evals) != {"holdout"}
                 or any(component is not None for component in (state.pruner, state.defroster, state.collector))
@@ -679,6 +692,7 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
                                                   start=recovery_start, every=t.eval_every,
                                                   deterministic_holdout_start=deterministic_start,
                                                   early_holdout_every=early_holdout_every,
+                                                  early_holdout_until_step=early_holdout_until,
                                                   rmsnorm_bypass=rmsnorm_bypass,
                                                   prepare_compiled_eval=getattr(getattr(c, "model", None), "compile", False)), phase, "eval"))
     hooks.append(Hook(c.train.ckpt_every, ckpt_hook(run_dir, c.train.keep_last), phase, "ckpt"))

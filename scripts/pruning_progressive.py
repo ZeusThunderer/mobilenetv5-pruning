@@ -242,6 +242,9 @@ def comparison_control_key(plan, stage, end):
     recovery_schedule = None
     if plan.get("bind_control_schedule") is True:
         recovery_schedule = (stage.fixed, stage.average_from, stage.window[0], recovery_ceiling(stage, plan))
+    if plan.get("control_strict_window_only") is True:
+        recovery_schedule = (stage.fixed, stage.average_from, stage.window[0], recovery_ceiling(stage, plan),
+                             holdout_window(end)[0], plan["early_control_holdout_every"])
     return control_key_at(stage, end, training_seed=plan.get("training_seed"), grad_accum_steps=plan.get("grad_accum_steps"),
                           recovery_schedule=recovery_schedule)
 
@@ -1082,6 +1085,10 @@ def registered_plan(root, work, state, settings, compute):
                     and "control_source_holdout_sha256" in base
                     and (existing is None or "early_control_holdout_every" in existing)):
                 base["early_control_holdout_every"] = 2 * RECOVERY_INTERVAL
+            if (pruning_policy and base.get("continuous_compact_recovery") is True
+                    and "early_control_holdout_every" in base
+                    and (existing is None or existing.get("control_strict_window_only") is True)):
+                base["control_strict_window_only"] = True
             if (version in (3, 4) and previous is not None and previous["attempt"] == 0 and source == parent
                     and (stage.cuts in COMPACT_WIDTHS or continuous_opening) and "control_source_holdout_sha256" in base
                     and stage == replace(Stage(**previous["stage"]), start=start)
@@ -1098,6 +1105,7 @@ def registered_plan(root, work, state, settings, compute):
         if (any(plan.get(key) != value for key, value in base.items())
                 or protected_pruning_policy(plan) != pruning_policy
                 or plan.get("retire_expired_collector") is not base.get("retire_expired_collector")
+                or plan.get("control_strict_window_only") is not base.get("control_strict_window_only")
                 or plan.get("candidate_first", False) is not candidate_first or plan.get("work") != base.get("work")
                 or plan.get("stop_infeasible", False) is not base.get("stop_infeasible", False)
                 or plan.get("checkpoint_every") != base.get("checkpoint_every")
@@ -1168,7 +1176,13 @@ def progressive_gate(stage, plan):
                         continue_feasible_window=plan.get("continue_feasible_window", False))
 
 
-def training_options(stage, plan, *, cut):
+def control_strict_start(plan, stage, endpoint):
+    if plan.get("control_strict_window_only") is True and endpoint is not None:
+        return holdout_window(endpoint)[0]
+    return stage.window[0]
+
+
+def training_options(stage, plan, *, cut, control_end=None):
     options = {"eval_relative": True, "checkpoint_every": plan.get("checkpoint_every", LEGACY_CHECKPOINT_EVERY),
                "linear_tail_lr": (stage.fixed, stage.floor_lr),
                "train_img_size": 224, "model_drop_rate": .2, "label_smoothing": 0.,
@@ -1178,7 +1192,10 @@ def training_options(stage, plan, *, cut):
     if "grad_accum_steps" in plan:
         options["grad_accum_steps"] = plan["grad_accum_steps"]
     if plan.get("decision_holdout_only"):
-        options["deterministic_recovery_holdout_start"] = stage.window[0]
+        start = stage.window[0] if cut is not None else control_strict_start(plan, stage, control_end)
+        options["deterministic_recovery_holdout_start"] = start
+        if start > stage.window[0]:
+            options["early_holdout_until_step"] = stage.window[0]
     if cut is not None:
         if stage.cuts == OPENING_ONLY_CUTS or plan.get("retire_expired_collector") is True:
             cut = {**cut, "retire_expired_collector": True}
@@ -1400,7 +1417,7 @@ def measure_arm(root, work, plan, stage, compute, label, *, cut=None, on_metric=
     limit = recovery_ceiling(stage, plan)
     planned_end = limit if moving else control_end or stage.end
     allowance = .65 * (planned_end - stage.start) * plan.get("grad_accum_steps", 1) + 360
-    options = {**training_options(stage, plan, cut=cut),
+    options = {**training_options(stage, plan, cut=cut, control_end=None if moving else planned_end),
                "checkpoint_every": checkpoint_interval(plan, stage, name, moving=moving)}
     if not moving and planned_end < limit:
         options.pop("checkpoint_every")
@@ -1562,7 +1579,7 @@ def verify_arm(root, plan, stage, receipt, *, moving):
     tip = complete_checkpoint(run, endpoint).resolve()
     if str(tip) != receipt["checkpoint"] or tip.parents[2] != root:
         raise ValueError("The progressive arm differs from its saved checkpoint")
-    inputs = arm_inputs(plan, stage, run.name, moving=moving)
+    inputs = arm_inputs(plan, stage, run.name, moving=moving, endpoint=endpoint)
     if continuous and not moving:
         inputs["train.staged_endpoint"] = endpoint if endpoint < limit else None
     if "checkpoint_every" in plan:
@@ -1574,7 +1591,17 @@ def verify_arm(root, plan, stage, receipt, *, moving):
     verify_early_control_holdouts(metrics, stage, inputs["train.early_holdout_every"])
     if continuous:
         observed = range(stage.window[0], endpoint + 1, RECOVERY_INTERVAL)
-        if not observed_full_recovery(run, stage.average_from, observed, moving=moving, deterministic_holdout=True):
+        prefix = inputs.get("train.early_holdout_until_step")
+        verifier_options = {}
+        if prefix is not None:
+            strict_start = inputs["train.deterministic_recovery_holdout_start"]
+            if any(not .82 <= metrics.get(step, {}).get("top1", math.nan) <= 1
+                   or not 0 <= metrics.get(step, {}).get("loss", math.nan) <= .72
+                   for step in range(prefix, strict_start, RECOVERY_INTERVAL)):
+                raise ValueError("The matched control lacks its compiled safety checks")
+            verifier_options["deterministic_start"] = strict_start
+        if not observed_full_recovery(run, stage.average_from, observed, moving=moving, deterministic_holdout=True,
+                                      **verifier_options):
             raise ValueError("The continuous compact arm lacks its deterministic holdouts")
         if moving:
             decision = read(tip / "meta.json").get("tracker", {}).get(RECOVERY_DECISION)
@@ -1615,7 +1642,7 @@ def verify_early_control_holdouts(metrics, stage, interval):
         raise ValueError("The progressive control differs from its registered early holdouts")
 
 
-def arm_inputs(plan, stage, name, *, moving):
+def arm_inputs(plan, stage, name, *, moving, endpoint=None):
     decision_only = plan.get("decision_holdout_only") and not archival_control(plan, stage, name, moving=moving)
     limit = recovery_ceiling(stage, plan)
     inputs = {
@@ -1627,7 +1654,9 @@ def arm_inputs(plan, stage, name, *, moving):
         "train.steps": limit - stage.start,
         "train.moving_recovery_average_start": stage.average_from if moving else None,
         "train.fixed_recovery_average_start": None if moving else stage.average_from,
-        "train.deterministic_recovery_holdout_start": stage.window[0] if decision_only else None,
+        "train.deterministic_recovery_holdout_start": (
+            (stage.window[0] if moving else control_strict_start(plan, stage, endpoint)) if decision_only else None
+        ),
         "train.early_holdout_every": None if moving else plan.get("early_control_holdout_every"),
     }
     if "training_seed" in plan:
@@ -1640,6 +1669,12 @@ def arm_inputs(plan, stage, name, *, moving):
         inputs["prune.exclude_groups"] = plan["exclude_groups"]
     if moving and plan.get("retire_expired_collector") is True:
         inputs["train.retire_expired_collector"] = True
+    if not moving and plan.get("control_strict_window_only") is True:
+        inputs["train.early_holdout_until_step"] = (
+            stage.window[0] if inputs["train.deterministic_recovery_holdout_start"] > stage.window[0] else None
+        )
+        inputs.update({"collector.enabled": False, "train.eval_relative": True, "train.eval_at_start": False,
+                       "train.max_holdout_loss": .72, "train.min_holdout_top1": .82})
     skip_opening = skips_moving_opening_holdout(plan, stage) if moving else reused_control_holdout(plan, stage)
     if skip_opening:
         inputs["train.eval_at_start"] = False
@@ -2297,6 +2332,13 @@ def verify_pending(work, state, pending, cutoff):
     if "bind_control_schedule" in plan and (plan["bind_control_schedule"] is not True
             or plan.get("compact_width_growth") is not True or "incumbent_cuts" not in plan):
         raise ValueError("The registered control schedule key requires a compact width comparison")
+    if "control_strict_window_only" in plan and (
+        plan["control_strict_window_only"] is not True or not protected_pruning_policy(plan)
+        or plan["stage"]["cuts"] != SHORT_CUTS or plan.get("continuous_compact_recovery") is not True
+        or plan.get("decision_holdout_only") is not True or plan.get("early_control_holdout_every") != 2 * RECOVERY_INTERVAL
+        or not plan.get("control_source_holdout_sha256")
+    ):
+        raise ValueError("A terminal-only strict control requires its protected four-cut schedule")
     if "continue_feasible_window" in plan and (plan["continue_feasible_window"] is not True
             or plan.get("continuous_compact_recovery") is not True or plan.get("stop_infeasible") is not True):
         raise ValueError("A feasible-window policy requires the registered continuous compact schedule")

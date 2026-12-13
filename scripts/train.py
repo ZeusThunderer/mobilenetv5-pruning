@@ -384,6 +384,8 @@ def main() -> None:
     init = Path(cfg.init.ckpt) if cfg.init.ckpt else None
     start = None
     staged_endpoint = getattr(cfg.train, "staged_endpoint", None)
+    if staged_endpoint is not None and not a.stop_at_stage and getattr(cfg.train, "early_holdout_until_step", None) is not None:
+        raise ValueError("An endpoint-bound control must stop at its registered stage")
     resume_path = None
     if a.stop_at_stage or staged_endpoint is not None:
         every = RECOVERY_INTERVAL
@@ -545,7 +547,8 @@ def main() -> None:
             raise ValueError("Deterministic recovery holdout changed on resume")
         previous_early_holdout = previous_train.get("early_holdout_every")
         early_holdout = getattr(cfg.train, "early_holdout_every", None)
-        if type(previous_early_holdout) is not type(early_holdout) or previous_early_holdout != early_holdout:
+        if (type(previous_early_holdout) is not type(early_holdout) or previous_early_holdout != early_holdout
+                or previous_train.get("early_holdout_until_step") != getattr(cfg.train, "early_holdout_until_step", None)):
             raise ValueError("Early holdout cadence changed on resume")
         if previous_train.get("averaged_recovery_margin_weight") != getattr(cfg.train, "averaged_recovery_margin_weight", None):
             raise ValueError("Averaged recovery margin weight changed on resume")

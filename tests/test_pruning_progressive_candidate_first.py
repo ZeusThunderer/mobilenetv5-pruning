@@ -22,7 +22,7 @@ def progressive(monkeypatch):
     return importlib.import_module("pruning_progressive")
 
 
-def test_protected_continuation_keeps_four_cuts_and_binds_the_exclusions(progressive, tmp_path):
+def test_protected_continuation_keeps_four_cuts_and_binds_the_exclusions(progressive, tmp_path, monkeypatch):
     prior = progressive.Stage(start=1122000, cuts=4, target=28512, lr=1.9e-6)
     request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
     policy = {"pruning_config": str(progressive.PROTECTED_PRUNING_CONFIG),
@@ -33,6 +33,10 @@ def test_protected_continuation_keeps_four_cuts_and_binds_the_exclusions(progres
     parent = tmp_path / "accepted/ckpt/step_01123750"
     state = {"cycle": 415, "step": 1123750, "accepted_at": time.time() - 10, "checkpoint": str(parent),
              "deadline_policy": {"progressive": proof}}
+    row = {"step": state["step"], "t": state["accepted_at"] - 30, "top1": .836, "loss": .631,
+           "evaluator": "deterministic_eager"}
+    state["holdout"] = row
+    monkeypatch.setattr(progressive, "control_source_holdout", lambda *a: row)
     settings = {"mode": "moving", "prunable_weights": 295889472, "max_loss": .69, "min_top1": .835,
                 "progressive_pruning": request}
     compute = SimpleNamespace(deadline=time.time() + 10000, remaining_seconds=10000, checkpoint=lambda: 10000)
@@ -44,8 +48,9 @@ def test_protected_continuation_keeps_four_cuts_and_binds_the_exclusions(progres
     assert progressive.reserve_stage(stage, plan, False).cuts == prior.cuts
     assert progressive.protected_pruning_policy(plan) == policy
     assert plan["retire_expired_collector"] is True
+    assert plan["control_strict_window_only"] is True
     assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
-    legacy = {key: value for key, value in plan.items() if key != "retire_expired_collector"}
+    legacy = {key: value for key, value in plan.items() if key not in ("retire_expired_collector", "control_strict_window_only")}
     progressive.record(work / "progressive_plan.json", legacy)
     assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (legacy, stage)
     progressive.record(work / "progressive_plan.json", {**plan, "exclude_groups": ["stem"]})
@@ -1308,6 +1313,58 @@ def test_early_control_cadence_replays_its_safety_and_decision_holdouts(progress
     else:
         reason = "deterministic holdout window" if fault == "missing strict" else "registered early holdouts"
         with pytest.raises(ValueError, match=reason):
+            progressive.verify_arm(tmp_path, plan, stage, receipt, moving=False)
+
+
+@pytest.mark.parametrize("extension", [0, 250, 500])
+def test_extended_control_replays_every_safety_check_and_its_terminal_window(progressive, tmp_path, monkeypatch, extension):
+    stage = progressive.Stage(start=1_123_750, cuts=4, target=28512)
+    endpoint = stage.end + extension
+    plan = {"source": str(tmp_path / "parent"), "parent": str(tmp_path / "parent"), "work": "progressive_v3",
+            "early_control_holdout_every": 500, "decision_holdout_only": True, "continuous_compact_recovery": True,
+            "control_strict_window_only": True, "min_top1": .835, "max_loss": .69}
+    old = {key: value for key, value in plan.items() if key != "control_strict_window_only"}
+    key = progressive.comparison_control_key(plan, stage, endpoint)
+    assert key != progressive.comparison_control_key(old, stage, endpoint)
+    assert key == progressive.comparison_control_key(plan, replace(stage, target=14256), endpoint)
+    run = tmp_path / f"control_{key}"
+    tip = run / "ckpt" / f"step_{endpoint:08d}"
+    tip.mkdir(parents=True)
+    monkeypatch.setattr(progressive, "complete_checkpoint", lambda *a: tip)
+    monkeypatch.setattr(progressive, "reused_control_holdout", lambda *a: True)
+    options = progressive.training_options(stage, plan, cut=None, control_end=endpoint)
+    strict = progressive.holdout_window(endpoint)
+    assert options["deterministic_recovery_holdout_start"] == strict[0]
+    assert options.get("early_holdout_until_step") == (stage.window[0] if extension else None)
+    inputs = progressive.arm_inputs(plan, stage, run.name, moving=False, endpoint=endpoint)
+    inputs["train.staged_endpoint"] = endpoint if extension < 500 else None
+    config = {"train": {"deterministic_recovery_holdout": True}}
+    for key, value in inputs.items():
+        section, field = key.split(".", 1)
+        config.setdefault(section, {})[field] = value
+    progressive.record(run / "config.json", config)
+    schedule = range(stage.start + 500, endpoint + 1, 250)
+    rows = {step: {"kind": "holdout", "step": step, "top1": .836, "loss": .627} for step in schedule}
+    for step in strict:
+        rows[step]["evaluator"] = "deterministic_eager"
+
+    def write_metrics():
+        averages = [{"kind": "recovery_weight_average", "step": step} for step in schedule if step > stage.average_from]
+        (run / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in [*averages, *rows.values()]))
+    write_metrics()
+    receipt = {"run": run.name, "checkpoint": str(tip), "endpoint": endpoint,
+               "window": [rows[step] for step in strict], "passed": True}
+    assert progressive.verify_arm(tmp_path, plan, stage, receipt, moving=False)[1] == config
+    if extension:
+        safety = rows[stage.window[0]]
+        safety["evaluator"] = "deterministic_eager"
+        write_metrics()
+        with pytest.raises(ValueError, match="lacks its deterministic holdouts"):
+            progressive.verify_arm(tmp_path, plan, stage, receipt, moving=False)
+        del safety["evaluator"]
+        safety["loss"] = .73
+        write_metrics()
+        with pytest.raises(ValueError, match="lacks its compiled safety checks"):
             progressive.verify_arm(tmp_path, plan, stage, receipt, moving=False)
 
 

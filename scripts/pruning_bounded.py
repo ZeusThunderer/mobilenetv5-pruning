@@ -2378,7 +2378,8 @@ def observed_feature_recovery(run, stage, blocks, steps, *, backbone_blocks=None
             and set(steps) <= averaged)
 
 
-def observed_full_recovery(run, stage, steps, *, moving=False, deterministic_holdout=False, sam_radius=None):
+def observed_full_recovery(run, stage, steps, *, moving=False, deterministic_holdout=False, sam_radius=None,
+                           deterministic_start=None):
     training = read(run / "config.json")["train"]
     rows = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes())]
     averaged = {row["step"] for row in rows if row["kind"] == "recovery_weight_average"}
@@ -2389,7 +2390,10 @@ def observed_full_recovery(run, stage, steps, *, moving=False, deterministic_hol
             and (sam_radius is None or any(row["kind"] == "fixed_recovery_sam" and row.get("radius") == sam_radius
                                            for row in rows))
             and training.get("deterministic_recovery_holdout", False) is deterministic_holdout
-            and (not deterministic_holdout or all(evaluators.get(step) == DETERMINISTIC_HOLDOUT for step in steps))
+            and (not deterministic_holdout or all(
+                step in evaluators and evaluators[step] == (
+                    DETERMINISTIC_HOLDOUT if deterministic_start is None or step >= deterministic_start else None
+                ) for step in steps))
             and all(training.get(key) is None for key in ("head_only_after", "fixed_tail_blocks", "averaged_fixed_tail_blocks",
                                                           "averaged_fixed_backbone_blocks"))
             and not training.get("head_only", False)
