@@ -514,6 +514,23 @@ and no loss of correct predictions in both panels. Neither passed. The
 complete shared run took 247 seconds. No recovery or production control ran
 for either proposal. [Wide-opening screen](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/wide_opening_screen/screen.json)
 
+A separate C414 calibration tested ranking by the derivative of a smooth
+classification margin on 4,096 training images. The comparison used an
+FP32 classifier on BF16 backbone features for that derivative. The ranker
+preferred CE-eligible coordinates where deletion also improved the smooth
+margin to first order. Both arms used the same positive CE gradient, row
+and layer limits, risk cap and 0.038179 signed-spend ceiling. The two
+95,040-weight selections shared 92,698 positions. The margin ranker
+increased the number of favored coordinates from 47,824 to 50,152.
+
+On two fresh training panels, the margin-ranked arm reduced CE relative
+to the ordinary arm. It changed FP32 correct counts by −2 and +2, compared
+with +1 and +6 for the ordinary arm. Neither arm met the registered
+two-panel margin and accuracy screen. The complete comparison used 336
+seconds. The experimental ranker and its regression test are archived
+with the measurements. The production selector does not use this rule.
+[Margin-ranking screen](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/margin_ranked_screen/screen.json)
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1
