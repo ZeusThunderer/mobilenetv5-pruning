@@ -151,6 +151,8 @@ def test_stage2_quota_larger_prefix_probes_keep_the_original_absolute_limit():
     assert (stats["pos_larger_target"], stats["pos_wider_target"]) == (4, 5)
     assert stats["pos_larger_minimum_spend"] == pytest.approx(.019)
     assert stats["pos_wider_minimum_spend"] == pytest.approx(.027)
+    assert stats["pos_sixty_percent_target"] == 5
+    assert stats["pos_sixty_percent_minimum_spend"] == pytest.approx(.027)
 
 
 @pytest.mark.parametrize(("budget", "expected"), [(.05, [0, 7, 10]), (.0105, [0, 6])])
@@ -274,7 +276,7 @@ def test_signed_affordability_reports_the_full_and_half_frontiers(target, minimu
 
 
 def test_live_signed_probe_measures_larger_count_without_cutting_it():
-    scores = torch.tensor([.003, .001, .007, .005, .006, .002, .004])
+    scores = torch.tensor([.003, .001, .007, .005, .006, .002, .004, .008])
     stats = {}
     selected = curvature_selection.ranked_signed_prefix(scores, scores, 5, .05, stats=stats,
                                                          budget_window=(2, 0.), minimize_signed_spend=True,
@@ -284,6 +286,8 @@ def test_live_signed_probe_measures_larger_count_without_cutting_it():
     assert stats["pos_larger_minimum_spend"] == pytest.approx(.021)
     assert stats["pos_wider_target"] == 7
     assert stats["pos_wider_minimum_spend"] == pytest.approx(.028)
+    assert stats["pos_sixty_percent_target"] == 8
+    assert stats["pos_sixty_percent_minimum_spend"] == pytest.approx(.036)
 
 
 def test_wider_live_offer_still_spends_only_the_carried_prefix():

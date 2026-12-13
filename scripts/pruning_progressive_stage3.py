@@ -248,7 +248,7 @@ def small_dose_headroom(top1, gaps, floor):
             and ce[1] <= .0025 and .0025 < ce[2] <= .003 and gaps[-1]["ce_gap"] <= .0025)
 
 
-def stage3_dose_probe(root, state, deadline, *, quality, bracket=False):
+def stage3_dose_probe(root, state, deadline, *, quality, bracket=False, sixty_percent=False):
     """Qualify a larger dose using a committed pair and its observed signed capacity."""
     from pruning_progressive_compact_dose import committed_compact_pair
 
@@ -276,6 +276,21 @@ def stage3_dose_probe(root, state, deadline, *, quality, bracket=False):
         standard = len(gaps) == 3 and all(row["ce_gap"] <= .0025 and row["top1_gap"] >= -.0025 for row in gaps)
         if (decision.get("stage2_scope_ok") is not True or min(decision["stage2_net"], decision["stage2_mask_net"]) <= 0):
             return None
+        incumbent = replace(prior, start=state["step"])
+        old_target = original.get("incumbent_target")
+        if (sixty_percent and state["step"] == prior.end and "stage3_dose_predecessor_sha256" in original
+                and type(old_target) is int and 0 < 6 * old_target <= 5 * prior.target
+                and len(window) == len(gaps) == 3 and window[0] >= quality[0] + .0005
+                and window[1] >= quality[0] + .0012 and observations[-1]["top1"] >= quality[0] + .0015
+                and all(row["ce_gap"] <= .0015 and row["top1_gap"] >= -.0015 for row in gaps)):
+            target = (8 * prior.target + 4) // 5
+            if (ceiling is None or target < ceiling) and all(
+                row.get("pos_sixty_percent_target") == target
+                and type(spend := row.get("pos_sixty_percent_minimum_spend")) in (int, float)
+                and 0 < row["pos_min_target_spend"] <= spend <= .85 * min(row["pos_selection_cap"], SIGNED_BUDGET)
+                for row in rows[1:]
+            ):
+                return replace(incumbent, target=target), incumbent, recipe_digest((state, original, rows, target))
         full_step = standard or one_elevated_ce_gap(observations, gaps, quality[0])
         if not full_step and not (bracket and small_dose_headroom(window, gaps, quality[0])):
             return None
@@ -298,7 +313,6 @@ def stage3_dose_probe(root, state, deadline, *, quality, bracket=False):
                         or not 0 < row["pos_min_target_spend"] <= spend <= min(row["pos_selection_cap"], SIGNED_BUDGET)):
                     break
             else:
-                incumbent = replace(prior, start=state["step"])
                 evidence = (state, original, rows)
                 if target != observed_target:
                     # Each new victim has positive cost, so a feasible longer prefix bounds this one.
@@ -355,7 +369,9 @@ def slower_dose_reserve(root, state, deadline, *, quality):
         if "stage3_dose_predecessor_sha256" not in original:
             return None
         baseline = read(root / f"cycle_{state['cycle'] - 1:03d}" / "accepted.json")
-        witness = stage3_dose_probe(root, baseline, deadline, quality=quality, bracket=original.get("stage3_dose_bracket") is True)
+        witness = stage3_dose_probe(root, baseline, deadline, quality=quality,
+                                    bracket=original.get("stage3_dose_bracket") is True,
+                                    sixty_percent=original.get("stage3_sixty_percent_dose") is True)
         if (witness is None or baseline["cycle"] != state["cycle"] - 1 or baseline["checkpoint"] != state["previous_checkpoint"]
                 or state["live_weights"] != baseline["live_weights"] - state["net_removed"]):
             return None

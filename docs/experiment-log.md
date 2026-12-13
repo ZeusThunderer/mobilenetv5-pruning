@@ -1490,6 +1490,32 @@ and reproduced the recorded 949 physical and mask removals. In
 comparison, C423 charged about 17 minutes from control launch through
 acceptance. This early rejection has not yet been observed in production.
 
+C424 accepted 240,216 net removals at 2.598213× and 83.79% holdout top-1.
+The saved model and mask each retained 3,242 Stage 2 removals. The largest
+paired CE increase was 0.000763 and the largest top-1 drop was 0.15 points.
+The cycle delivered 373,370 removals per occupied hour, 38.8% above C423.
+All seven post-opening signed screens measured a feasible 60,053-weight
+prefix under the current per-cut limits. The reported minimum spends were
+0.003255 to 0.004360 against caps of 0.006078 to 0.006675.
+Controller `66b19ef` then registered C425 at the same dose and width with
+Stage 2 open at +132 and +264. Its reserve keeps only +132. The new
+retention precheck is frozen in the C425 plan.
+[C424 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_424/accepted.json) · [C425 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_425/progressive_v3/progressive_plan.json)
+
+Protected rolling runs now record the signed minimum for a 60% dose increase
+with the current layer and Stage 2 quotas. With the optional policy enabled,
+the next cycle can try that dose after accepting a previous increase of at
+least 20% at its first endpoint. The offer needs every live prefix within
+85% of its signed selection cap, no conflict with a measured
+dose ceiling, a minimum 0.05-point, median 0.12-point, and terminal 0.15-point
+top-1 margin, and paired gaps of at most 0.0015 CE and 0.15 top-1 points.
+It keeps the current width and scope and the incumbent dose as the reserve.
+The paired acceptance checks and measured throughput rollback remain in effect.
+A verified shortfall at the opening sets a dose ceiling if the reserve passes.
+A CPU replay with 320,000 scores and both quotas selected the same 42,895
+coordinates in the same order and preserved the 12 previous statistics.
+No live 60% dose comparison has been accepted yet.
+
 The protected controller can now use one shorter signed schedule after
 both registered arms have measured rejections and the existing recovery
 paths have been exhausted. It halves the reserve's cut count at the

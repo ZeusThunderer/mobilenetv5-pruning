@@ -164,7 +164,7 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
 
     When supplied, ``stats`` receives exact minimum signed costs for the full
     target and half target in this candidate pool. Missing capacity is ``None``.
-    Live minimum-spend windows also measure a 20% larger target when the pool supports it.
+    Live minimum-spend windows also measure 20%, 40%, and 60% larger targets when the pool supports them.
     """
     if (score.ndim != 1 or score.dtype != torch.float32 or curvature.shape != score.shape
             or curvature.device != score.device or not curvature.is_floating_point()):
@@ -252,7 +252,7 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
         stats["pos_min_target_spend"] = cheapest_spend
         if use_carried_slack:
             probes, measured = [], []
-            for name, numerator in (("larger", 6), ("wider", 7)):
+            for name, numerator in (("larger", 6), ("wider", 7), ("sixty_percent", 8)):
                 probe_target = (numerator * target + 4) // 5
                 if 0 < target < probe_target <= available:
                     probes.append((name, probe_target))

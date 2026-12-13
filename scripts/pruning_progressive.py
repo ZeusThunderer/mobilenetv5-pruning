@@ -1071,6 +1071,7 @@ def registered_plan(root, work, state, settings, compute):
     slower_stage3_width = None
     stage3_dose_predecessor = slower_stage3_dose = None
     stage3_dose_bracket = False
+    stage3_sixty_percent_dose = False
     stage3_predecessor = None
     stage2_second_cut = False
     stage2_inherited = ()
@@ -1159,6 +1160,8 @@ def registered_plan(root, work, state, settings, compute):
                 stage2_second_cut = True
         prior_cuts = previous["stage"]["cuts"]
         same_scope = stage2_second_cut is (previous.get("stage2_second_cut") is True)
+        offer_sixty_percent = (settings.get("progressive_stage3_sixty_percent_dose") is True if existing is None
+                               else existing.get("stage3_sixty_percent_dose") is True)
         max_width = STAGE3_PAIRED_CUTS
         if existing is not None and existing.get("stage3_width_growth") is True:
             max_width = existing["stage"]["cuts"]
@@ -1185,7 +1188,8 @@ def registered_plan(root, work, state, settings, compute):
                     and settings.get("progressive_stage3_observed_dose") is True):
                 from pruning_progressive_stage3 import stage3_dose_probe
 
-                increase = stage3_dose_probe(root, state, compute.deadline, quality=quality)
+                increase = stage3_dose_probe(root, state, compute.deadline, quality=quality,
+                                             sixty_percent=offer_sixty_percent)
                 if increase is not None and 5 * increase[0].target >= 7 * wider.target:
                     # A measured 40% dose increase adds no recovery steps.
                     wider = None
@@ -1215,18 +1219,22 @@ def registered_plan(root, work, state, settings, compute):
                 scope_proposal = proposal
         offer_dose = (settings.get("progressive_stage3_observed_dose") is True if existing is None
                       else "stage3_dose_predecessor_sha256" in existing)
-        if protected_growth and offer_dose and not (scope_proposal and scope_proposal[2]):
+        scope_has_priority = scope_proposal is not None and scope_proposal[2]
+        if protected_growth and offer_dose and (not scope_has_priority or offer_sixty_percent):
             from pruning_progressive_stage3 import stage3_dose_probe
 
             bracket = (settings.get("progressive_stage3_bracket_dose") is True if existing is None
                        else existing.get("stage3_dose_bracket") is True)
-            proposal = stage3_dose_probe(root, state, compute.deadline, quality=quality, bracket=bracket)
-            if proposal is not None and (existing is not None or (
+            proposal = stage3_dose_probe(root, state, compute.deadline, quality=quality, bracket=bracket,
+                                         sixty_percent=offer_sixty_percent)
+            sixty_percent_selected = proposal is not None and 5 * proposal[0].target >= 8 * proposal[1].target
+            if proposal is not None and (not scope_has_priority or sixty_percent_selected) and (existing is not None or (
                 compute.remaining_seconds > 2 * stage_budget_seconds(proposal[0])
                 and shutil.disk_usage(root).free >= WIDENED_MIN_FREE
             )):
                 fallback, reserve, stage3_dose_predecessor = proposal
                 stage3_dose_bracket = bracket
+                stage3_sixty_percent_dose = sixty_percent_selected
                 incumbent_target = reserve.target
         if scope_proposal is not None and stage3_dose_predecessor is None:
             fallback, stage2_scope_predecessor, _ = scope_proposal
@@ -1338,6 +1346,8 @@ def registered_plan(root, work, state, settings, compute):
         base["stage3_dose_predecessor_sha256"] = stage3_dose_predecessor
     if stage3_dose_bracket:
         base["stage3_dose_bracket"] = True
+    if stage3_sixty_percent_dose:
+        base["stage3_sixty_percent_dose"] = True
     if slower_stage3_dose is not None:
         base["slower_stage3_dose_sha256"] = slower_stage3_dose
     if stage2_second_cut:
@@ -1468,6 +1478,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("stage3_paired_predecessor_sha256") != base.get("stage3_paired_predecessor_sha256")
                 or plan.get("stage3_dose_predecessor_sha256") != base.get("stage3_dose_predecessor_sha256")
                 or plan.get("stage3_dose_bracket") is not base.get("stage3_dose_bracket")
+                or plan.get("stage3_sixty_percent_dose") is not base.get("stage3_sixty_percent_dose")
                 or plan.get("slower_stage3_dose_sha256") != base.get("slower_stage3_dose_sha256")
                 or plan.get("stage2_second_cut") is not base.get("stage2_second_cut")
                 or plan.get("stage2_control_precheck") is not base.get("stage2_control_precheck")
@@ -1793,7 +1804,10 @@ def signed_width_shortfall(root, plan, stage, run):
         if len(stops) != 1 or [row["step"] for row in cuts] != stage.cut_steps[:len(cuts)]:
             return None
         stop, = stops
-        first_cut = 1 if scope_trial or dose_trial else STAGE3_WIDTH_RESERVES.get(stage.cuts)
+        if width_or_dose and dose_trial and plan.get("stage3_sixty_percent_dose") is True:
+            first_cut = 0
+        else:
+            first_cut = 1 if scope_trial or dose_trial else STAGE3_WIDTH_RESERVES.get(stage.cuts)
         if first_cut is None:
             return None
         earliest = stage.cut_steps[first_cut]
@@ -3097,11 +3111,16 @@ def verify_pending(work, state, pending, cutoff):
     bracket = plan.get("stage3_dose_bracket") is True
     if "stage3_dose_bracket" in plan and (not bracket or not stage2_dose_reserve(plan)):
         raise ValueError("A protected dose bracket requires its measured same-scope comparison")
+    sixty_percent = plan.get("stage3_sixty_percent_dose") is True
+    if "stage3_sixty_percent_dose" in plan and (not sixty_percent or not stage2_dose_reserve(plan)
+            or 5 * stage.target < 8 * scoped_reserve.target):
+        raise ValueError("A sixty-percent dose increase requires its measured same-scope reserve")
     if "stage3_dose_predecessor_sha256" in plan:
         from pruning_progressive_stage3 import stage3_dose_probe
 
         quality = plan["min_top1"], plan["max_loss"], plan["total"]
-        proposal = stage3_dose_probe(work.parent, state, plan["deadline"], quality=quality, bracket=bracket)
+        proposal = stage3_dose_probe(work.parent, state, plan["deadline"], quality=quality, bracket=bracket,
+                                     sixty_percent=sixty_percent)
         if (plan.get("stage2_second_cut") is not True or not stage2_dose_reserve(plan) or width_review_after(state) is not None
                 or proposal != (stage, scoped_reserve, plan["stage3_dose_predecessor_sha256"])
                 or any(key in plan for key in ("stage3_width_growth", "incumbent_cuts", "incumbent_lr", "interpolated_dose",
