@@ -316,6 +316,16 @@ The second strict holdout took 38.62 seconds and reached 83.39% top-1
 with CE 0.629727. The registered recovery window could no longer fit
 three passing checks, so the trainer stopped at step 1,123,250.
 
+The saved fixed-mask tip qualifies for one more 750-update recovery.
+It uses the same learning rate and a 0.25 contribution from each new
+weight average. The candidate must pass all three strict checks before
+the controller reconstructs the original no-cut prefix, its 500
+matching recovery updates, and the same 750-update continuation. The
+frozen plan binds the earlier rejected tip and both control segments.
+The continuation restarted at 03:32 Moscow time and recorded 83.41%
+top-1 and CE 0.630036 on its first strict check at 1,123,500. That
+check made the three-check window infeasible. No new model was accepted.
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1

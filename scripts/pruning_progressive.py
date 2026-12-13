@@ -421,10 +421,12 @@ def launch_authorized(state, settings, stop, deadline, *, root=None):
             return True
         if version >= 3 and (work / "progressive_plan.json").is_file():
             from pruning_progressive_reanchor import can_reanchor
+            from pruning_progressive_rescue_ema import can_reopen_ema
 
             original = read(work / "progressive_plan.json")
             return (original.get("registration_sha256") == recipe_digest(request)
                     and (can_reopen_late_reserve(root, work, state, original, deadline)
+                         or can_reopen_ema(root, work, state, original, deadline)
                          or can_reanchor(root, work, state, original, deadline)))
         return False
     if (stop["reason"] != previous_stop
@@ -1915,6 +1917,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
         run_rescue,
         supports_primary,
     )
+    from pruning_progressive_rescue_ema import ATTEMPT as LATE_RESERVE_EMA
+    from pruning_progressive_rescue_ema import run_ema
     from pruning_progressive_tail import LATE_RESERVE, paired_tail_endpoint
 
     version = settings.get("progressive_pruning", {}).get("version", 1)
@@ -1986,6 +1990,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
             else:
                 if candidate_first and result["candidate"].get("checkpoint") and result["control"] == SKIPPED_CONTROL:
                     rescue = run_rescue(root, work, state, plan, stage, result, compute, attempt=LATE_RESERVE)
+                    if rescue is None:
+                        rescue = run_ema(root, work, state, plan, stage, result, compute)
                 if rescue is None:
                     raise QualityStop(PROGRESSIVE_STOPS[version])
     endpoint = result.get("endpoint", stage.end)
@@ -2023,6 +2029,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
         proof["rescue_sha256"] = recipe_digest(rescue_plan)
         if rescue_plan.get("attempt") == LATE_RESERVE:
             proof["late_reserve_rescue"] = True
+        if rescue_plan.get("attempt") == LATE_RESERVE_EMA:
+            proof["late_reserve_ema"] = True
     if plan.get("four_cut_tail") is True:
         proof["four_cut_tail"] = True
     if "dose_pace_review_after" in plan:
@@ -2306,7 +2314,8 @@ def verify_pending(work, state, pending, cutoff):
     result = read(stage_work / f"progressive_attempt_{proof['attempt']}.json")
     endpoint = result.get("endpoint", stage.end)
     rescued = "rescue_sha256" in proof
-    if "late_reserve_rescue" in proof and (not rescued or proof["late_reserve_rescue"] is not True or proof["attempt"] != 1):
+    late_rescue = [key for key in ("late_reserve_rescue", "late_reserve_ema") if key in proof]
+    if late_rescue and (len(late_rescue) != 1 or not rescued or proof[late_rescue[0]] is not True or proof["attempt"] != 1):
         raise ValueError("The late reserve acceptance must follow the registered reserve rejection")
     ce_extended = "paired_ce_sha256" in proof
     if ce_extended:
@@ -2325,8 +2334,16 @@ def verify_pending(work, state, pending, cutoff):
         attempt = proof["attempt"]
         if (not plan.get("candidate_first") or result["passed"] or attempt == 0 and not supports_primary(plan)):
             raise ValueError("The near-miss acceptance does not follow a registered rejection")
-        recovery_attempt = LATE_RESERVE if proof.get("late_reserve_rescue") is True else attempt
-        rescue_plan, result = replay(work.parent, stage_work, state, plan, stage, result, attempt=recovery_attempt)
+        if proof.get("late_reserve_ema") is True:
+            from pruning_progressive_rescue_ema import replay_ema
+
+            replayed = replay_ema(work.parent, stage_work, state, plan, stage, result)
+            if replayed is None:
+                raise ValueError("The EMA acceptance lacks its measured passing result")
+            rescue_plan, result = replayed
+        else:
+            recovery_attempt = LATE_RESERVE if proof.get("late_reserve_rescue") is True else attempt
+            rescue_plan, result = replay(work.parent, stage_work, state, plan, stage, result, attempt=recovery_attempt)
         if recipe_digest(rescue_plan) != proof["rescue_sha256"] or result["live_weights"] != pending["live_weights"]:
             raise ValueError("Pending near-miss acceptance changed the verified fixed-mask pair")
         endpoint = paired_tail_endpoint(rescue_plan, result["candidate"])

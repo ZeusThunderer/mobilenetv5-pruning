@@ -118,6 +118,8 @@ def tail_run(plan, role):
                  "allocation_low_dropout": "allocation_low_dropout", "compact": "near_miss_compact",
                  "compact_smooth": "near_miss_compact_smooth", "compact_four": "near_miss_compact_four",
                  LATE_RESERVE: "near_miss_late_reserve",
+                 "late_reserve_ema": "near_miss_late_reserve_ema",
+                 "late_reserve_ema_prefix": "near_miss_late_reserve_ema_prefix",
                  "batch128_incumbent_fixed_tail": "batch128_incumbent_fixed_tail",
                  "batch128_incumbent_four_fixed_tail": "batch128_incumbent_four_fixed_tail",
                  LAYER_CAPPED_CADENCE: "near_miss_layer_capped_cadence"}.get(phase, "near_miss")

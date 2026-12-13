@@ -407,6 +407,43 @@ def test_ordinary_four_cut_recovery_binds_the_actual_rejected_endpoint(modules, 
 
 
 @pytest.mark.parametrize("candidate_passed", [False, True])
+def test_ema_recovery_runs_candidate_before_the_matched_control(modules, tmp_path, monkeypatch, candidate_passed):
+    progressive, _, _ = modules
+    ema = importlib.import_module("pruning_progressive_rescue_ema")
+    work = tmp_path / "cycle_414" / "progressive_v3"
+    work.mkdir(parents=True)
+    deadline = time.time() + 18000
+    compute = SimpleNamespace(deadline=deadline, remaining_seconds=18000)
+    stage = progressive.Stage(start=1121000, cuts=4, target=11880, lr=1.9e-6)
+    original = {"deadline": deadline}
+    plan = {"attempt": ema.ATTEMPT, "deadline": deadline, "start": 1123250, "end": 1124000}
+    monkeypatch.setattr(ema, "_plans", lambda *a: ({}, {}, plan))
+    monkeypatch.setattr(ema, "_enough_for_pair", lambda *a: True)
+    events = []
+
+    def arm(root, directory, plan, budget, role):
+        events.append(role)
+        passed = candidate_passed or role == "control"
+        return {"passed": passed,
+                "window": [{"step": step, "t": time.time(), "top1": .836 if passed else .834, "loss": .63,
+                            "evaluator": "deterministic_eager"}
+                           for step in range(plan["start"] + 250, plan["end"] + 1, 250)]}
+
+    monkeypatch.setattr(ema, "arm", arm)
+    monkeypatch.setattr(ema, "_matched_prefix", lambda *a, **k: events.append("prefix"))
+    monkeypatch.setattr(ema, "pair_result", lambda _plan, _state, candidate, control: {"candidate": candidate,
+                                                                                    "control": control, "passed": True})
+    result = ema.run_ema(tmp_path, work, {}, original, stage, {}, compute)
+    assert (result is not None) is candidate_passed
+    assert events == (["candidate", "prefix", "control"] if candidate_passed else ["candidate"])
+    terminal = progressive.read(work / ema.DIRECTORY / "result.json")
+    assert terminal["passed"] is candidate_passed
+    if not candidate_passed:
+        assert ema.run_ema(tmp_path, work, {}, original, stage, {}, compute) is None
+        assert events == ["candidate"]
+
+
+@pytest.mark.parametrize("candidate_passed", [False, True])
 @pytest.mark.parametrize("attempt", [0, 1, "compact", "compact_four"])
 def test_near_miss_uses_the_control_only_after_absolute_pass_and_replays_its_receipt(
     modules, tmp_path, monkeypatch, candidate_passed, attempt,
