@@ -2113,7 +2113,10 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
                  emphasize_signed_strength=False, baseline_output=None, minimize_signed_spend=False, signed_spend_margin=0.,
                  prefer_agreeing_panels=False, maximize_agreeing_panels=False, filename="calibration.pt",
                  activation_residual=False, first_row_cut_fraction_max=None, train_img_size=None,
-                 calibrated_allocation=False, before_launch=None, max_layer_cut_fraction=None, collect_stage2_live=False):
+                 calibrated_allocation=False, before_launch=None, max_layer_cut_fraction=None, collect_stage2_live=False,
+                 calibrate_stage2_costs=False):
+    if type(calibrate_stage2_costs) is not bool or calibrate_stage2_costs and not collect_stage2_live:
+        raise ValueError("Stage 2 cost calibration requires live Stage 2 collection")
     pruning = None
     if collect_stage2_live:
         from pruning_reconstruction import (
@@ -2123,6 +2126,7 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
             validate_stage2_live_joint_dose,
         )
 
+        from sparsify.pruning.stage2_costs import validate_stage2_costs
         from sparsify.train.config import load
 
         pruning = load(pruning_config).prune if pruning_config is not None else None
@@ -2131,8 +2135,10 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
     path = directory / filename
     receipt = path.with_suffix(".json")
 
-    def has_stage2_layout(data):
-        return "stage2_live_layout_layers" in data or "stage2_live_layout_sha256" in data
+    def matches_stage2(data):
+        has_layout = "stage2_live_layout_layers" in data or "stage2_live_layout_sha256" in data
+        return (has_layout == collect_stage2_live and ("stage2_layer_costs" in data) == calibrate_stage2_costs
+                and ("stage2_cost_probe" in data) == calibrate_stage2_costs)
 
     other_path = None
     if also:
@@ -2142,7 +2148,7 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
             validate_stage2_live_joint_dose(path, dose["budget"], dose["target"], dose["risk_cap"],
                                             (other_path, other_dose["budget"], other_dose["target"], other_dose["risk_cap"]))
         other_receipt = other_path.with_suffix(".json")
-        if other_receipt.exists() and has_stage2_layout(read(other_receipt)) != collect_stage2_live:
+        if other_receipt.exists() and not matches_stage2(read(other_receipt)):
             raise ValueError("Frozen reconstruction inputs do not match this branch")
 
     def matching_receipt(pack_path, requested_dose):
@@ -2162,13 +2168,17 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
                 or data.get("maximize_agreeing_panels", False) != maximize_agreeing_panels
                 or data.get("activation_residual", False) != activation_residual
                 or ("layer_costs" in data) != calibrated_allocation
-                or has_stage2_layout(data) != collect_stage2_live
+                or not matches_stage2(data)
                 or data.get("pruning_config") != (str(pruning_config.resolve()) if pruning_config is not None else None)
                 or any(data[k] != v for k, v in requested_dose.items())):
             raise ValueError("Frozen reconstruction inputs do not match this branch")
         if collect_stage2_live and (data.get("layer_prefix") != pruning.layer_prefix
                                    or data.get("exclude_groups") != pruning.exclude_groups):
             raise ValueError("The archived calibration has a different protected pruning scope")
+        if calibrate_stage2_costs:
+            validate_stage2_costs(data, enabled=True)
+            if stage2_live_layout_checksum(data) is None:
+                raise ValueError("Stage 2 layer costs require a verified layout")
         return data
 
     def shared_stage2_identity(data):
@@ -2229,6 +2239,8 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
             options += ("--calibrated-allocation",)
         if collect_stage2_live:
             options += ("--collect-stage2-live",)
+        if calibrate_stage2_costs:
+            options += ("--calibrate-stage2-costs",)
         if baseline_output is not None:
             options += ("--baseline-output", baseline_output)
         if other_path is not None and not other_receipt.exists():
@@ -2282,6 +2294,8 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
         cut["stage2_live_layout_layers"] = stage2_live_layout_count(data)
         if (layout_digest := stage2_live_layout_checksum(data)) is not None:
             cut["stage2_live_layout_sha256"] = layout_digest
+    if calibrate_stage2_costs:
+        cut["calibrate_stage2_costs"] = True
     return cut
 
 

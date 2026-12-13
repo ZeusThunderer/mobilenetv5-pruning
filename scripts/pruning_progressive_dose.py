@@ -287,10 +287,10 @@ if __name__ == "__main__":
         raise SystemExit(stage_candidate(Path(sys.argv[2]), Path(sys.argv[3])))
     if sys.argv[1] == "--hold-parent":
         raise SystemExit(hold_branch_pages(Path(sys.argv[2]), Path(sys.argv[3]), float(sys.argv[4])))
-    from pruning_progressive import Stage, verify_dose
+    from pruning_progressive import stage_from_record, verify_dose
 
     request = json.loads(sys.argv[1])
     with redirect_stdout(sys.stderr):
-        result = verify_dose(request["plan"], {"live_weights": request["live_weights"]}, Stage(**request["stage"]),
+        result = verify_dose(request["plan"], {"live_weights": request["live_weights"]}, stage_from_record(request["stage"]),
                              Path(request["checkpoint"]))
     print(json.dumps(result))

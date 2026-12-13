@@ -220,7 +220,11 @@ def row_cut_limits_match(cuts, cut):
 def carried_cuts_fit_budget(cuts, budget, target, risk_cap, *, carry_multiplier=None, signed_spend_margin=0.,
                            first_cut_only_spend_margin=False, risk_backfill_caps=(), carry_ceiling=.05):
     spends = []
+    targets = target if isinstance(target, list) else [target] * len(cuts)
+    if len(targets) != len(cuts):
+        return False
     for slot, row in enumerate(cuts, 1):
+        target = targets[slot - 1]
         margin = 0. if first_cut_only_spend_margin and slot > 1 else signed_spend_margin
         expected = budget
         if row.get("signed_spend_margin", 0.) != margin:
@@ -382,15 +386,21 @@ def verified_stage2_allocation(events, cuts, anchor, target, fraction, *, comple
     if type(interval) is not int or interval <= 0:
         raise ValueError("Invalid stage 2 allocation interval")
     screens = [row for row in events if row["kind"] == "stage2_allocation_screen"]
-    steps = (anchor + interval, anchor + 2 * interval)
-    limit = stage2_cut_limit(target, fraction, maximum_count)
+    count = 3 if 3 * interval in positive_offsets else 2
+    steps = tuple(anchor + i * interval for i in range(1, count + 1))
+
+    def slot_target(row):
+        return target[(row["step"] - anchor) // interval] if isinstance(target, list) else target
+
     if [row["step"] for row in screens] != list(steps[:len(screens)]) or complete and len(screens) != len(steps):
         raise ValueError("Stage 2 cut allocation requires two full-count screens")
     for row in screens:
+        requested = slot_target(row)
+        limit = stage2_cut_limit(requested, fraction, maximum_count)
         count, allocated = row.get("selected_count"), row.get("stage2_count")
-        if (row.get("target_count"), row.get("stage2_limit")) != (target, limit) or any(type(v) is not int for v in (count, allocated)):
+        if (row.get("target_count"), row.get("stage2_limit")) != (requested, limit) or any(type(v) is not int for v in (count, allocated)):
             raise ValueError("Stage 2 cut allocation has invalid screen counts")
-        passed = (count == target and 0 <= allocated <= min(count, limit)
+        passed = (count == requested and 0 <= allocated <= min(count, limit)
                   and (row["step"] - anchor not in positive_offsets or allocated > 0))
         if row.get("passed") is not passed or complete and not passed:
             raise ValueError("Stage 2 cut allocation recorded the wrong outcome")
@@ -400,6 +410,7 @@ def verified_stage2_allocation(events, cuts, anchor, target, fraction, *, comple
             if "live_stage2_cut_fraction" in row:
                 raise ValueError("Stage 2 cut allocation changed the frozen opening")
             continue
+        limit = stage2_cut_limit(slot_target(row), fraction, maximum_count)
         count, allocated = row.get("pos_n"), row.get("stage2_count")
         if (row.get("live_stage2_cut_fraction"), row.get("stage2_limit")) != (fraction, limit) or (
                 any(type(v) is not int for v in (count, allocated)) or not 0 <= allocated <= min(count, limit)):

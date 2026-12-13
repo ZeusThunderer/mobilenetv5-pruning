@@ -28,8 +28,13 @@ from pruning_progress import ACTIVE_ARM, WorkerProgress, WorkerStalled
 from sparsify.models.params import GROUPS
 from sparsify.train.checkpoint_format import (
     CUT_INTERVAL,
+    DENSE_CADENCE,
+    DENSE_CUTS,
+    DENSE_INTERVAL,
+    DENSE_STAGE2_MAX_COUNT,
     PROTECTED_WIDE_CUTS,
     RETURN_OFFSET,
+    valid_dense_targets,
 )
 from sparsify.train.config import load
 from sparsify.train.recovery import (
@@ -376,14 +381,16 @@ def validate_training_inputs(run: Path, inputs: dict, *, staged_end: int | None 
     for key, expected in inputs.items():
         scope, _, field = key.partition(".")
         default = False if key in {"optim.clip_grad_before_collect", "prune.live_panel_consensus", "prune.bounded_single_opening",
-                                   "prune.enable_stage2_live",
+                                   "prune.enable_stage2_live", "prune.calibrate_stage2_costs", "train.cadence_repair",
                                    "defrost.recent_postmask_gradients", "defrost.recent_compensated_returns",
                                    "train.deterministic_recovery_holdout"} else None
         actual = config.get(scope, {}).get(field, default) if field else config.get(scope)
         if key in {"init.ckpt", "init.selection"} and actual and expected:
             actual, expected = Path(actual).resolve(), Path(expected).resolve()
-        if key == "prune.stage2_live_offsets" and field in config.get(scope, {}) and (
+        if key in {"prune.stage2_live_offsets", "prune.cadence_targets"} and field in config.get(scope, {}) and (
                 type(actual) is not list or any(type(offset) is not int for offset in actual)):
+            raise TrainingInputsError(f"Training inputs differ for {key} at {path}")
+        if key in {"prune.calibrate_stage2_costs", "train.cadence_repair"} and type(actual) is not bool:
             raise TrainingInputsError(f"Training inputs differ for {key} at {path}")
         if actual != expected:
             stage = inputs.get("train.staged_endpoint")
@@ -904,8 +911,9 @@ def ensure_training(
                         "defrost.return_step_divisor": defrost_return_step_divisor})
     single_opening = moving_cadence == 1
     stage3_pair = moving_cadence == 2
-    explicit_wide = moving_cadence in PROTECTED_WIDE_CUTS and moving_cadence not in BOUNDED_SCHEDULE
-    protected_cadence = (CUT_INTERVAL, RETURN_OFFSET, 8)
+    dense = moving_cadence == DENSE_CUTS
+    explicit_wide = dense or moving_cadence in PROTECTED_WIDE_CUTS and moving_cadence not in BOUNDED_SCHEDULE
+    protected_cadence = DENSE_CADENCE if dense else (CUT_INTERVAL, RETURN_OFFSET, 8)
     if single_opening:
         if (type(moving_cadence) is not int or moving_budget is None or bounded_cadence != (132, 69, 8)
                 or bounded_cut is None or bounded_cut.get("method") != "curvature"
@@ -950,6 +958,8 @@ def ensure_training(
                 or bounded_cut["method"] not in ("direct", "compensated", *BLOCK_METHODS)):
             raise ValueError("Bounded pruning requires a supported schedule of fresh positive cuts")
         interval, return_offset, protect_ticks = bounded_cadence or BOUNDED_SCHEDULE[moving_cadence]
+        if interval == DENSE_INTERVAL and not dense:
+            raise ValueError("The 102-update interval requires the protected ten-cut schedule")
         if bounded_cadence is not None and (linear_tail_lr is None or any(type(n) is not int for n in bounded_cadence)
                                              or not 0 < return_offset < interval or protect_ticks <= 0):
             raise ValueError("An explicit cut cadence requires a bounded linear recovery tail")
@@ -1115,7 +1125,7 @@ def ensure_training(
         protected_stage3 = (bounded_cut.get("layer_prefix") == "blocks.3." and bool(bounded_cut.get("sha256"))
                             and isinstance(excluded_groups, list) and all(group in excluded_groups for group in ("stem", "classifier")))
         four_cut = short_progressive and moving_cadence == 4 and archived_curvature
-        protected_wide = (type(moving_cadence) is int and moving_cadence in PROTECTED_WIDE_CUTS
+        protected_wide = (type(moving_cadence) is int and (dense or moving_cadence in PROTECTED_WIDE_CUTS)
                           and (interval, return_offset, protect_ticks) == protected_cadence and archived_curvature and protected_stage3)
         if explicit_wide and (not protected_wide or repair_recent_defrost is not True):
             raise ValueError("The extended Stage 3 schedule requires explicit protected archived curvature and recent-victim returns")
@@ -1129,10 +1139,10 @@ def ensure_training(
             fraction = bounded_cut.get(key)
             if fraction is None:
                 continue
-            if (interval not in (64, 132) or not live_activation or consensus or panel_floor is not None or risk_caps is not None
+            if (interval not in (64, DENSE_INTERVAL, CUT_INTERVAL) or not live_activation or consensus or panel_floor is not None or risk_caps is not None
                     or not repair_recent_defrost or type(fraction) not in (int, float) or not 0 < fraction < 1):
                 setting = "Stage 2 allocation" if key == "live_stage2_cut_fraction" else "A layer cut limit"
-                raise ValueError(f"{setting} requires 64- or 132-update live activation ranking with recent returns "
+                raise ValueError(f"{setting} requires 64- or 132-update live activation ranking or protected 102-update ranking with recent returns "
                                  "at the original score and risk limits")
             options[f"prune.{key}"] = fraction
         enable_stage2_live = bounded_cut.get("enable_stage2_live", False)
@@ -1140,9 +1150,14 @@ def ensure_training(
                 type(moving_cadence) is not int or not (stage3_pair or four_cut or protected_wide) or not protected_stage3
                 or bounded_cut.get("calibrated_allocation") is not True
                 or bounded_cut.get("live_stage2_cut_fraction") != .18 or bounded_cut.get("max_layer_cut_fraction") != .12):
-            raise ValueError("Live Stage 2 requires a protected archived 2-, 4-, 8- or 13-cut Stage 3 schedule and calibrated quotas")
+            raise ValueError("Live Stage 2 requires a protected archived 2-, 4-, 8-, 10- or 13-cut Stage 3 schedule and calibrated quotas")
         if enable_stage2_live:
             options["prune.enable_stage2_live"] = True
+        stage2_costs = bounded_cut.get("calibrate_stage2_costs", False)
+        if type(stage2_costs) is not bool or stage2_costs and not enable_stage2_live:
+            raise ValueError("Calibrated Stage 2 costs require live Stage 2")
+        if stage2_costs:
+            options["prune.calibrate_stage2_costs"] = True
         stage2_maximum = bounded_cut.get("live_stage2_max_count")
         if stage2_maximum is not None:
             if not enable_stage2_live or type(stage2_maximum) is not int or stage2_maximum <= 0:
@@ -1155,6 +1170,22 @@ def ensure_training(
             offsets = bounded_cut["stage2_live_offsets"]
             validate_stage2_live_offsets(offsets, enabled=enable_stage2_live, last_cut=last_cut)
             options["prune.stage2_live_offsets"] = offsets
+        if dense and (not offsets or stage2_maximum is None or stage2_maximum > DENSE_STAGE2_MAX_COUNT
+                      or moving_defrost_ratio not in (.30, .25) or gate is None):
+            raise ValueError("Ten protected cuts require explicit Stage 2 scope, quota, defrost ratio and recovery gate")
+        if "cadence_targets" in bounded_cut:
+            targets = bounded_cut["cadence_targets"]
+            if not dense or targets is None or not valid_dense_targets(targets, adaptive_cut_target):
+                raise ValueError("Invalid signed targets for the protected ten-cut schedule")
+            options["prune.cadence_targets"] = targets
+        repair = bounded_cut.get("cadence_repair", False)
+        if type(repair) is not bool or repair and (
+                not dense or not bounded_minimum_net or not deterministic_recovery_holdout
+                or (gate.min_top1, gate.max_loss) != (.835, .69)
+                or deterministic_recovery_holdout_start != anchor + 1250 or not gate.continue_feasible_window):
+            raise ValueError("Cadence repair requires a protected ten-cut candidate with a rolling holdout and net floor")
+        if repair:
+            options["train.cadence_repair"] = True
         early_stage2 = bounded_cut.get("stage2_early_mask_guard", False)
         if type(early_stage2) is not bool or early_stage2 and (offsets is None or len(offsets) < 2):
             raise ValueError("Early Stage 2 mask rejection requires added Stage 2 cuts")
@@ -1297,6 +1328,7 @@ def ensure_training(
                 "train.averaged_fixed_backbone_blocks": None,
                 "train.averaged_fixed_backbone_only": None,
                 "train.bounded_minimum_net": None,
+                "train.cadence_repair": False,
                 "train.retire_expired_collector": None,
                 "aug.train_img_size": None,
                 "prune.max_rms_wdw": None,
@@ -1338,6 +1370,8 @@ def ensure_training(
                 "prune.live_panel_consensus": False,
                 "prune.live_panel_consensus_energy_cap": None,
                 "prune.enable_stage2_live": False,
+                "prune.calibrate_stage2_costs": False,
+                "prune.cadence_targets": None,
                 "prune.stage2_live_offsets": None,
                 "prune.stage2_early_mask_guard": None,
                 "prune.live_stage2_cut_fraction": None,

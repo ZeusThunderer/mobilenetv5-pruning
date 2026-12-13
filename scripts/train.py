@@ -33,11 +33,16 @@ from sparsify.pruning.compensated_attenuation import (
 from sparsify.pruning.exchange import FixedDensityExchange
 from sparsify.pruning.reconstruction import BLOCK, INITIAL_LAYOUT_SAMPLES
 from sparsify.pruning.saved_mask_repair import apply_saved_repair, digest_file
+from sparsify.pruning.stage2_costs import validate_stage2_costs
 from sparsify.train import checkpoint
 from sparsify.train.checkpoint_format import (
     CUT_INTERVAL,
+    DENSE_INTERVAL,
+    DENSE_LAST_CUT,
+    DENSE_PROTECTION,
     PROTECTED_WIDE_CUT_OFFSETS,
     RETURN_OFFSET,
+    dense_schedule,
 )
 from sparsify.train.config import load, to_dict
 from sparsify.train.evaluate import autotune_headroom
@@ -218,6 +223,7 @@ def verified_bounded_pack(state, source, path, digest):
     ):
         raise ValueError("Live activation ranking requires the frozen first-cut method and carried budget")
     costs = pack.get("layer_costs")
+    validate_stage2_costs(pack, enabled=getattr(prune, "calibrate_stage2_costs", False), layout=pack.get("stage2_live_layout"))
     if (costs is not None) != getattr(prune, "calibrated_allocation", False) or costs is not None and (
         not getattr(prune, "live_activation_residual", False) or not isinstance(costs, dict)
         or costs.keys() != pack["layout"].keys()
@@ -309,6 +315,13 @@ def apply_bounded_opening(state, pack, digest, *, resume):
     enabled = getattr(state.cfg.prune, "enable_stage2_live", False)
     offsets = getattr(state.cfg.prune, "stage2_live_offsets", None)
     maximum = getattr(state.cfg.prune, "live_stage2_max_count", None)
+    weighted = getattr(state.cfg.prune, "calibrate_stage2_costs", False)
+    repair = getattr(state.cfg.train, "cadence_repair", False)
+    schedule = dense_schedule(vars(state.cfg.prune), vars(state.cfg.defrost))
+    if resume and (state.tracker.get("dense_schedule") != schedule
+                   or state.tracker.get("calibrate_stage2_costs", False) is not weighted
+                   or state.tracker.get("cadence_repair_enabled", False) is not repair):
+        raise ValueError("The checkpoint has a different ten-cut or Stage 2 calibration policy")
     if resume and state.tracker.get("bounded_stage2_live", False) is not enabled:
         raise ValueError("The checkpoint has a different live Stage 2 scope")
     if resume and state.tracker.get("bounded_stage2_live_offsets") != offsets:
@@ -321,8 +334,15 @@ def apply_bounded_opening(state, pack, digest, *, resume):
         state.reconstruction_layer_costs = pack["layer_costs"]
     apply_initial(state, state.channel_pairs, pack["edits"], pack["stats"], state.cfg.prune.bounded_method, digest,
                   resume=resume)
+    if schedule is not None:
+        state.tracker["dense_schedule"] = schedule
+    if repair:
+        state.tracker["cadence_repair_enabled"] = True
     if enabled:
         state.stage2_live_layout = pack["stage2_live_layout"]
+        state.stage2_layer_costs = pack["stage2_layer_costs"] if weighted else None
+        if weighted:
+            state.tracker["calibrate_stage2_costs"] = True
         state.stage2_live_slots = supplemental_slots
         state.tracker["bounded_stage2_live"] = True
         if offsets is not None:
@@ -355,7 +375,7 @@ def main() -> None:
             or not 0 < opening_floor <= getattr(cfg.prune, "adaptive_cut_target", 0)):
         raise ValueError("A signed opening floor requires a bounded loaded-state calibration")
     if type(carries_budget) is not bool or carries_budget and (
-            not pack_path or cfg.prune.bounded_method != "curvature" or cfg.prune.every not in (132, 64, 40)):
+            not pack_path or cfg.prune.bounded_method != "curvature" or cfg.prune.every not in (CUT_INTERVAL, DENSE_INTERVAL, 64, 40)):
         raise ValueError("Signed budget carry requires a supported bounded curvature cadence")
     rank_samples = getattr(cfg.prune, "reconstruction_rank_samples", None)
     if rank_samples is not None and (type(rank_samples) is not int or rank_samples <= INITIAL_LAYOUT_SAMPLES
@@ -379,6 +399,9 @@ def main() -> None:
     stage2_maximum = getattr(cfg.prune, "live_stage2_max_count", None)
     layer_fraction = getattr(cfg.prune, "max_layer_cut_fraction", None)
     enable_stage2_live = getattr(cfg.prune, "enable_stage2_live", False)
+    weighted = getattr(cfg.prune, "calibrate_stage2_costs", False)
+    if type(weighted) is not bool or weighted and not enable_stage2_live:
+        raise ValueError("Calibrated Stage 2 costs require live Stage 2")
     stage2_live_offsets = getattr(cfg.prune, "stage2_live_offsets", None)
     stage2_early_mask_guard = getattr(cfg.prune, "stage2_early_mask_guard", False)
     if hasattr(cfg.prune, "stage2_live_offsets"):
@@ -388,12 +411,18 @@ def main() -> None:
             or type(last_cut_offset) is not int or last_cut_offset != 0 or cfg.prune.every != 132
             or not cfg.defrost.enabled or cfg.defrost.offset != 69 or live_consensus):
         raise ValueError("A single bounded opening requires an archived cut at startup and its one scheduled return")
-    archived_stage3 = (getattr(cfg.prune, "layer_prefix", None) == "blocks.3." and cfg.prune.every == CUT_INTERVAL
+    dense = bool(pack_path) and cfg.prune.every == DENSE_INTERVAL and cfg.prune.enabled
+    if dense and dense_schedule(vars(cfg.prune), vars(cfg.defrost)) is None:
+        raise ValueError("Invalid protected ten-cut cadence, scope, return ratio or signed targets")
+    if not dense and hasattr(cfg.prune, "cadence_targets"):
+        raise ValueError("Per-event targets require the protected ten-cut schedule")
+    archived_stage3 = (getattr(cfg.prune, "layer_prefix", None) == "blocks.3." and cfg.prune.every in (CUT_INTERVAL, DENSE_INTERVAL)
                        and not loaded_calibration and not recent_postmask and not live_consensus)
     stage3_pair = archived_stage3 and last_cut_offset == CUT_INTERVAL
     excluded_groups = getattr(cfg.prune, "exclude_groups", None)
     protected_stage3 = (archived_stage3 and bool(getattr(cfg.prune, "bounded_digest", None)) and repairs_recent is True
-                        and cfg.defrost.offset == RETURN_OFFSET and cfg.defrost.protect_ticks == 8 and not compensate_returns
+                        and cfg.defrost.offset == RETURN_OFFSET and cfg.defrost.protect_ticks == (DENSE_PROTECTION if dense else 8)
+                        and not compensate_returns
                         and not getattr(cfg.prune, "compensated_attenuation", False) and isinstance(excluded_groups, list)
                         and all(group in excluded_groups for group in ("stem", "classifier")))
     if type(stage2_early_mask_guard) is not bool or stage2_early_mask_guard and (
@@ -402,10 +431,11 @@ def main() -> None:
     if (pack_path and cfg.prune.every == CUT_INTERVAL and last_cut_offset in PROTECTED_WIDE_CUT_OFFSETS[1:]
             and (not protected_stage3 or getattr(cfg.prune, "bounded_method", None) != "curvature" or not cfg.prune.enabled)):
         raise ValueError("The extended Stage 3 schedule requires explicit protected archived curvature and recent-victim returns")
+    valid_last = (DENSE_LAST_CUT,) if dense else (CUT_INTERVAL, 3 * CUT_INTERVAL, *PROTECTED_WIDE_CUT_OFFSETS)
     if type(enable_stage2_live) is not bool or enable_stage2_live and (
-            not protected_stage3 or last_cut_offset not in (CUT_INTERVAL, 3 * CUT_INTERVAL, *PROTECTED_WIDE_CUT_OFFSETS)
+            not protected_stage3 or last_cut_offset not in valid_last
             or getattr(cfg.prune, "calibrated_allocation", None) is not True or stage2_fraction != .18 or layer_fraction != .12):
-        raise ValueError("Live Stage 2 requires a protected archived 2-, 4-, 8- or 13-cut Stage 3 schedule and calibrated quotas")
+        raise ValueError("Live Stage 2 requires a protected archived 2-, 4-, 8-, 10- or 13-cut Stage 3 schedule and calibrated quotas")
     if stage2_maximum is not None and (not enable_stage2_live or type(stage2_maximum) is not int or stage2_maximum <= 0):
         raise ValueError("An absolute Stage 2 cut limit requires a positive integer and the live Stage 2 scope")
     if type(live_consensus) is not bool:
@@ -428,7 +458,7 @@ def main() -> None:
         margin = getattr(cfg.prune, "signed_spend_margin", None)
         risk = getattr(cfg.prune, "bounded_risk_cap", None)
         interval = cfg.prune.every
-        supported_intervals = (64,) if live_consensus else (64, 132)
+        supported_intervals = (64,) if live_consensus else (64, DENSE_INTERVAL, CUT_INTERVAL)
         if (not pack_path or not cfg.prune.enabled or not getattr(cfg.prune, "fresh_window", False)
                 or not carries_budget or cfg.prune.bounded_method != "curvature" or interval not in supported_intervals
                 or type(last_cut_offset) is not int or not (single_opening or stage3_pair) and last_cut_offset < 2 * interval
@@ -474,6 +504,15 @@ def main() -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     config_path = run_dir / "config.json"
     recovery = getattr(cfg.train, "recovery", None)
+    cadence_repair = getattr(cfg.train, "cadence_repair", False)
+    if type(cadence_repair) is not bool or cadence_repair and (
+            not dense or not deterministic_holdout or type(getattr(cfg.train, "bounded_minimum_net", None)) is not int
+            or cfg.train.bounded_minimum_net <= 0 or getattr(recovery, "continue_feasible_window", False) is not True
+            or (recovery.min_top1, recovery.max_loss) != (.835, .69)
+            or type(getattr(cfg.train, "collect_until_step", None)) is not int
+            or getattr(cfg.train, "deterministic_recovery_holdout_start", None)
+            != cfg.train.collect_until_step - DENSE_LAST_CUT - RETURN_OFFSET + 1250):
+        raise ValueError("Cadence repair requires a protected ten-cut candidate with a rolling holdout and net floor")
     recovery_prefix = getattr(cfg.train, "recovery_prefix", None)
     init = Path(cfg.init.ckpt) if cfg.init.ckpt else None
     start = None
@@ -545,6 +584,11 @@ def main() -> None:
         previous_config = json.loads(config_path.read_text())
         previous_train = previous_config["train"]
         previous_prune = previous_config.get("prune", {})
+        if (previous_train.get("cadence_repair", False) is not cadence_repair
+                or previous_prune.get("calibrate_stage2_costs", False) is not weighted
+                or previous_prune.get("cadence_targets") != getattr(cfg.prune, "cadence_targets", None)
+                or dense and previous_train.get("bounded_minimum_net") != getattr(cfg.train, "bounded_minimum_net", None)):
+            raise ValueError("Ten-cut schedule, repair or Stage 2 cost policy changed on resume")
         if previous_prune.get("compensated_attenuation_long_ramp", False) != long_ramp:
             raise ValueError("Compensated attenuation ramp schedule changed on resume")
         if (previous_prune.get("live_panel_consensus", False) != live_consensus
@@ -733,6 +777,9 @@ def main() -> None:
     state = build_state(cfg)
     if start is None:
         start = json.loads((init / "meta.json").read_text())["step"] if init else 0
+    if dense and (getattr(cfg.train, "collect_until_step", None) != start + DENSE_LAST_CUT + RETURN_OFFSET
+                  or getattr(cfg.train, "moving_recovery_average_start", None) != start + 1000):
+        raise ValueError("The ten-cut collector and averaged recovery must align to the verified checkpoint")
     repair_stats = None
     fresh_window = not a.resume and getattr(cfg.prune, "fresh_window", False)
     if fresh_window and (state.pruner is None or state.collector is None):

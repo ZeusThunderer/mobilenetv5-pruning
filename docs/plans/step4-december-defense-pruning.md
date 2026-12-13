@@ -2,6 +2,18 @@
 
 **Goal.** Maximize accepted unstructured compression of MobileNetV5-300M at the established ImageNet quality gates. The stretch target is 20×. Stop pruning at **20:00 Moscow time on December 18, 2026**, as authorized on December 11. The cutoff worker then evaluates the frozen model and rebuilds the defense materials. All times below are Moscow time. Use the local RTX 5070 Ti. The RTX 2070 is reserved. The earlier acceptance records retain their original deadlines.
 
+## December 13 protected cadence
+
+- [x] Replay C414–C417 and C419–C428, including failed time in the calendar rate.
+- [x] Register a ten-cut candidate, a single reserve and an exact matched control. Preserve in-flight registrations.
+- [x] Verify training-only Stage 2 costs, independent per-slot targets and the optional 25% return comparison.
+- [x] Test interrupted cuts, ordinary returns, one targeted late return, and pending acceptance replay.
+- [x] Require three deterministic checks with top-1 ≥ 83.50%, mean CE ≤ 0.69 and each CE ≤ 0.70. Every matched CE gap must be ≤ 0.005 and top-1 gap ≥ −0.005.
+- [ ] Verify the first real ten-cut pilot and its paired decision on the RTX 5070 Ti.
+- [ ] Measure two consecutive four-cycle windows after qualification and compare with the accepted baseline and the remaining time.
+
+See the [experiment log](../experiment-log.md) for the pilot settings, trigger conditions and calendar rates.
+
 ## Starting evidence and budget
 
 Cycle 386, step 1,031,750, has 120,691,995 nonzero Conv/Linear weights out of 295,889,472, or 2.45161× compression. Acceptance measured 83.74% top-1 and 0.62621 CE on 10,000 holdout images, against 84.30% dense top-1. Two independent BF16 evaluations of the identical release weights scored 83.66% and 83.60%. Preserve which evaluator produced each result. The public download passed SHA-256 verification. A fresh branch from it calibrated on 8,000 training images, removed 66,000 weights and completed one AdamW update. This verifies the starting point. [C386 checkpoint, recipe and measurement](https://github.com/ZeusThunderer/mobilenetv5-pruning/releases/tag/checkpoint-c386-step1031750)

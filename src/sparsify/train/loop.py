@@ -510,6 +510,10 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                         gnorm = torch.linalg.vector_norm(torch.stack(torch._foreach_norm(
                             [p.grad for p in state.model.parameters() if p.grad is not None])))
                 defroster = getattr(state, "defroster", None)
+                if getattr(defroster, "cadence_repair", None) is not None:
+                    from ..pruning.cadence_repair import accumulate_repair
+
+                    accumulate_repair(state)
                 restored = defroster.before_optimizer(state.halt) if defroster is not None else ()
                 if scaler is None:
                     state.optimizer.step()

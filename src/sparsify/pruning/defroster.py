@@ -47,6 +47,7 @@ class Defroster:
     return_step_divisor: int = 1
     returned_updates: dict[int, torch.Tensor] = field(default_factory=dict, repr=False)
     _update_cache: tuple | None = field(default=None, init=False, repr=False)
+    cadence_repair: dict | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
         if (type(self.restore_fraction) not in (int, float) or not 0 < self.restore_fraction <= .5
@@ -65,6 +66,7 @@ class Defroster:
         self._update_cache = None
 
     def clear_returned_updates(self):
+        self.cadence_repair = None
         self.returned_updates = {}
         self._update_cache = None
 
@@ -311,6 +313,8 @@ class Defroster:
             result["recent_gradient_prefix"] = self.recent_gradient_prefix
         if self.recent_compensation is not None:
             result["recent_compensation"] = self.recent_compensation
+        if self.cadence_repair is not None:
+            result["cadence_repair"] = self.cadence_repair
         if self.returned_updates:
             result["returned_updates"] = self.returned_updates
         return result
@@ -319,6 +323,7 @@ class Defroster:
         for key in ("ratio", "protect_ticks", "history"):
             if key in d:
                 setattr(self, key, d[key])
+        self.cadence_repair = d.get("cadence_repair")
         self.pending_recent = d.get("pending_recent")
         self.recent_gradient_prefix = d.get("recent_gradient_prefix")
         self.recent_compensation = d.get("recent_compensation")

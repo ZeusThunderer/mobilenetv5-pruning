@@ -1,5 +1,69 @@
 # Experiment log
 
+## 2026-12-13 — Protected ten-cut pilot and bounded fallback
+
+C428 is the pre-pilot reference at step 1,144,250. Its 112,824,969 physical
+nonzeros give 2.622553× compression. It retained 288,256 deletions and
+finished at 83.70% holdout top-1 and 0.638789 CE. The CE change from C424
+was +0.010520. The last four endpoint losses averaged 0.636255.
+
+A CPU replay recomputed all three paired decisions from each of 14 archived
+cycles. All 42 checks agreed. C414–C417 used the opening-only, protected
+classifier, signed repair and fixed-mask tail receipts. C419–C428 used
+their progressive candidate and control windows. These are historical
+measurements, including time lost to unsuccessful attempts.
+
+| Accepted cycles | Calendar hours | Net removals per hour |
+| --- | ---: | ---: |
+| 414–417 | 12.044 | 11,570 |
+| 419–428 | 6.094 | 304,371 |
+| 425–428 | 2.563 | 412,389 |
+
+The C429 primary at 8 × 60,329 missed the first strict top-1 threshold
+at 83.43%. Its 8 × 51,474 reserve reached 83.60%, 83.57% and 83.50%
+at offsets 1,500 to 2,000. The legacy registration owns this cycle until
+the paired decision. The new controller reads the accepted parent at the
+next cycle boundary.
+
+The opt-in `progressive_dense_cadence` controller registers one ten-cut
+candidate and one distinct reserve. The first target is 48,263 per event.
+The interval is 102 updates. Each return follows its cut by 69 updates,
+with 30% returned and 11 protection ticks. The final return at +987 leaves
+the fixed mask and averaging boundary at +1,000. The nominal net is
+337,840 and the minimum is 331,084. The first deterministic window ends
+at +1,750. A rolling window may finish at +2,000 or +2,250. The no-cut
+control can be shared only at the identical registered endpoint and schedule.
+
+The new calibration estimates costs on Stage 2 layers from the training
+panel. Only Stage 3 is eligible at opening. Stage 2 may contribute at
++102 and +204 under the 18% and 7,721 limits. The per-layer cap is 12%.
+One first holdout in [83.40%, 83.50%) at CE ≤ 0.69 may trigger a small
+additional return. It uses 32 fresh training gradients for masked victims
+of the last Stage 3 cut. The signed benefit must be positive, the 98%
+minimum must survive and three later holdouts must qualify. Verification
+compares the recorded return, mask and physical model counts.
+
+The controller compares two consecutive four-cycle calendar windows after
+the pilot. Each must exceed the reference rate by at least 5% for a
+sustained speedup claim. At the C428 reference of 442,702 per hour,
+the pilot needs about 43.6 minutes per nominal successful cycle on average
+including all retries. A separate pace calculation tracks the 20× target.
+Keep the latest and previous accepted checkpoints and the matched control.
+
+Later proposals use the preceding passing arm's measured 20%, 40% and
+60% larger signed prefixes for each live slot. Every edit still requires
+fresh positive FP32 wdw. Scope and 25% return comparisons each reserve
+4,500 seconds against a shared 5% study budget. Promotion requires
+matching controls and at least 5% more net removals per occupied hour.
+A failed primary cannot start an unbounded rescue search. Failure of both
+registered arms leaves the accepted checkpoint in place and records a
+quality stop. The official validation split stays sealed until the cutoff.
+
+[Controller](../scripts/pruning_dense_cadence.py) ·
+[Decision tests](../tests/test_dense_controller.py) ·
+[Trainer replay](../tests/test_dense_cadence_trainer.py) ·
+[Late return tests](../tests/test_cadence_repair.py)
+
 ## 2026-12-13 — C410 matched acceptance and control restart
 
 C410 was accepted at 00:18:36 Moscow time at step 1,116,750. The saved

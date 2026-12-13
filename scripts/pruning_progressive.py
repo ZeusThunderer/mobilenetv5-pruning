@@ -55,6 +55,7 @@ from sparsify.train.branch_cache import (
 from sparsify.train.checkpoint_format import PROTECTED_WIDE_CUTS
 from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
 from sparsify.train.recovery import (
+    RAW_LOSS_LIMIT,
     RECOVERY_DECISION,
     RECOVERY_INTERVAL,
     RecoveryGate,
@@ -212,8 +213,20 @@ class Stage:
     floor_lr: float = 1.9e-6
 
     @property
+    def interval(self):
+        return CUT_INTERVAL
+
+    @property
+    def targets(self):
+        return [self.target] * self.cuts
+
+    @property
+    def ratio(self):
+        return RETURN_RATIO
+
+    @property
     def nominal_net(self):
-        return (self.target - round(RETURN_RATIO * self.target)) * self.cuts
+        return sum(n - round(self.ratio * n) for n in self.targets)
 
     @property
     def minimum_net(self):
@@ -221,7 +234,7 @@ class Stage:
 
     @property
     def cut_steps(self):
-        return [self.start + n * CUT_INTERVAL for n in range(self.cuts)]
+        return [self.start + n * self.interval for n in range(self.cuts)]
 
     @property
     def return_steps(self):
@@ -229,20 +242,20 @@ class Stage:
 
     @property
     def fixed(self):
-        if self.cuts in RECOVERY_WIDTHS:
-            final_return = (self.cuts - 1) * CUT_INTERVAL + RETURN_OFFSET
+        if self.cuts in RECOVERY_WIDTHS or self.cuts == 10:
+            final_return = (self.cuts - 1) * self.interval + RETURN_OFFSET
             return self.start + (final_return // RECOVERY_INTERVAL + 1) * RECOVERY_INTERVAL
         return self.start + 2000 * (self.cuts // 15)
 
     @property
     def average_from(self):
-        if self.cuts in RECOVERY_WIDTHS:
+        if self.cuts in RECOVERY_WIDTHS or self.cuts == 10:
             return self.fixed
         return self.fixed + RECOVERY_INTERVAL
 
     @property
     def end(self):
-        if self.cuts in RECOVERY_WIDTHS:
+        if self.cuts in RECOVERY_WIDTHS or self.cuts == 10:
             return self.fixed + 3 * RECOVERY_INTERVAL
         return self.fixed + 1250
 
@@ -253,6 +266,36 @@ class Stage:
     @property
     def control_key(self):
         return control_key_at(self, self.end)
+
+
+@dataclass(frozen=True)
+class TenCutStage(Stage):
+    """Keep legacy stages and their serialized identities unchanged."""
+
+    counts: list[int] | None = None
+    return_fraction: float = RETURN_RATIO
+
+    def __post_init__(self):
+        if (self.cuts != 10 or self.return_fraction not in (.25, RETURN_RATIO)
+                or len(self.targets) != 10 or self.targets[0] != self.target
+                or any(type(n) is not int or n <= 0 for n in self.targets)):
+            raise ValueError("Invalid ten-cut cadence targets or return fraction")
+
+    @property
+    def interval(self):
+        return 102
+
+    @property
+    def targets(self):
+        return super().targets if self.counts is None else self.counts
+
+    @property
+    def ratio(self):
+        return self.return_fraction
+
+
+def stage_from_record(record):
+    return (TenCutStage if record["cuts"] == 10 else Stage)(**record)
 
 
 def holdout_window(end):
@@ -304,6 +347,8 @@ def retry_stage(stage, control_passed, *, candidate_first=False):
 
 
 def reserve_stage(stage, plan, control_passed):
+    if "cadence_policy" in plan:
+        return stage_from_record(plan["cadence_policy"]["reserve"]["stage"])
     cuts = plan.get("incumbent_cuts")
     target = plan.get("incumbent_target")
     lr = plan.get("incumbent_lr", stage.lr)
@@ -442,6 +487,8 @@ def stage2_offsets(plan, attempt=0):
     if plan.get("stage2_second_cut") is not True:
         return ()
     offsets = tuple(plan.get("stage2_live_offsets", STAGE2_OPEN_OFFSETS))
+    if "cadence_policy" in plan and attempt == 1:
+        return tuple(plan["cadence_policy"]["reserve"]["offsets"])
     if attempt == 0 or attempt == 1 and same_scope_reserve(plan):
         return offsets
     if attempt == 1:
@@ -985,9 +1032,12 @@ def control_source_holdout(plan, stage):
         row = holdout(run, through_step=stage.start).get(stage.start)
     except (FileNotFoundError, RuntimeError):
         return None
+    # The cadence parent has already passed its three-check mean loss gate.
+    # This identity check applies the separate individual loss bound.
+    limit = RAW_LOSS_LIMIT if "cadence_policy" in plan else plan["max_loss"]
     if (row is not None and row.get("evaluator") == DETERMINISTIC_HOLDOUT and 0 < row.get("t", math.inf) < plan["deadline"]
             and plan["min_top1"] <= row.get("top1", math.nan) <= 1
-            and 0 < row.get("loss", math.nan) <= plan["max_loss"]):
+            and 0 < row.get("loss", math.nan) <= limit):
         return row
     return None
 
@@ -1607,8 +1657,8 @@ def training_options(stage, plan, *, cut, control_end=None):
         if stage.cuts == OPENING_ONLY_CUTS or plan.get("retire_expired_collector") is True:
             cut = {**cut, "retire_expired_collector": True}
         options.update(gate=progressive_gate(stage, plan), adaptive_cut_target=stage.target,
-                       moving_cadence=stage.cuts, moving_defrost_ratio=RETURN_RATIO,
-                       bounded_cadence=(CUT_INTERVAL, RETURN_OFFSET, PROTECTION_TICKS), bounded_cut=cut,
+                       moving_cadence=stage.cuts, moving_defrost_ratio=stage.ratio,
+                       bounded_cadence=(stage.interval, RETURN_OFFSET, 11 if stage.cuts == 10 else PROTECTION_TICKS), bounded_cut=cut,
                        bounded_minimum_net=stage.minimum_net, moving_recovery_average_offset=stage.average_from - stage.start)
         if skips_moving_opening_holdout(plan, stage):
             options["eval_at_start"] = False
@@ -1692,11 +1742,14 @@ def calibration(root, work, plan, stage, compute, label, *, on_metric=None):
             also = work / f"calibration_{CADENCE_ATTEMPT}", {**dose, "target": target}
     if label == "calibration_1" and plan.get("shared_reserve_calibration"):
         reserve_cuts = plan.get("incumbent_cuts", plan["stage"]["cuts"] if plan.get("stage2_second_cut") is True else None)
-        if stage.cuts != reserve_cuts or stage.target != plan["stage"]["target"]:
+        if (stage.cuts != reserve_cuts and not plan.get("cadence_policy")) or stage.target != plan["stage"]["target"]:
             raise ValueError("Shared calibration requires the registered reserve at the same dose")
         # Reconstruction depends on the parent and signed dose, with no input for cut count.
         directory = work / "calibration_0"
     layer_options = {"max_layer_cut_fraction": plan["max_layer_cut_fraction"]} if "max_layer_cut_fraction" in plan else {}
+    cadence = plan.get("cadence_policy")
+    if cadence and any(cadence[key]["calibrated"] for key in ("primary", "reserve")):
+        layer_options["calibrate_stage2_costs"] = True
     if plan.get("stage2_second_cut") is True or (label == "calibration_protected_width_fallback"
                                                 and plan.get("fallback_calibration_has_stage2") is True):
         layer_options["collect_stage2_live"] = True
@@ -1728,6 +1781,16 @@ def calibration(root, work, plan, stage, compute, label, *, on_metric=None):
             pack["stage2_live_offsets"] = list(offsets)
             if plan.get("stage2_early_mask_guard") is True:
                 pack["stage2_early_mask_guard"] = True
+    if cadence:
+        arm = cadence["primary" if label == "calibration_0" else "reserve"]
+        if not arm["calibrated"]:
+            pack.pop("calibrate_stage2_costs", None)
+        if stage.cuts == 10:
+            pack["stage2_live_offsets"] = list(offsets)
+            if stage.counts is not None:
+                pack["cadence_targets"] = stage.counts
+            if arm["repair"]:
+                pack["cadence_repair"] = True
     return {**pack, "method": "curvature", "budget_carry": True, "row_cut_fraction_max": .02, "carry_multiplier": 2.,
             "refresh_reconstruction": True, "limit_compensation": True, "project_compensation": True,
             "localize_compensation": True, "repair_recent_defrost": True, "live_activation_residual": True}
@@ -1853,13 +1916,13 @@ def signed_width_shortfall(root, plan, stage, run):
 
     from sparsify.train.hooks import STAGE2_MASK_SHORTFALL, stage2_mask_shortfall
 
-    dose_trial = stage2_dose_reserve(plan)
+    dose_trial = stage2_dose_reserve(plan) or "cadence_policy" in plan
     offsets = stage2_arm_offsets(plan, run)
     maximum_count = stage2_max_count(plan, stage2_arm_attempt(plan, run))
     scope_trial = len(stage2_offsets(plan)) > 1 and bool(offsets)
     width_or_dose = ((dose_trial or plan.get("stage3_width_growth") is True)
                      and run == arm_name(root, plan, "candidate_0", moving=True))
-    if not (scope_trial or width_or_dose) or stage.cuts not in STAGE3_COMPACT_WIDTHS:
+    if not (scope_trial or width_or_dose or "cadence_policy" in plan) or stage.cuts not in (*STAGE3_COMPACT_WIDTHS, 10):
         return None
     try:
         rows = [row for _, row in complete_metric_lines((root / run / "metrics.jsonl").read_bytes())]
@@ -1869,7 +1932,7 @@ def signed_width_shortfall(root, plan, stage, run):
         if len(stops) != 1 or [row["step"] for row in cuts] != stage.cut_steps[:len(cuts)]:
             return None
         stop, = stops
-        if width_or_dose and dose_trial and plan.get("stage3_sixty_percent_dose") is True:
+        if "cadence_policy" in plan or width_or_dose and dose_trial and plan.get("stage3_sixty_percent_dose") is True:
             first_cut = 0
         else:
             first_cut = 1 if scope_trial or dose_trial else STAGE3_WIDTH_RESERVES.get(stage.cuts)
@@ -1879,30 +1942,30 @@ def signed_width_shortfall(root, plan, stage, run):
         if not earliest <= stop["step"] <= stage.fixed or any(row["step"] > stop["step"] for row in cuts):
             return None
         if stop["kind"] == "stage2_allocation_screen":
-            screens = verified_stage2_allocation(rows, cuts, stage.start, stage.target, plan["live_stage2_cut_fraction"],
-                                                 interval=CUT_INTERVAL, positive_offsets=offsets[1:], maximum_count=maximum_count)
+            screens = verified_stage2_allocation(rows, cuts, stage.start, stage.targets, plan["live_stage2_cut_fraction"],
+                                                 interval=stage.interval, positive_offsets=offsets[1:], maximum_count=maximum_count)
             return stop if len(cuts) == stage.cut_steps.index(stop["step"]) and screens[-1] == stop else None
         if stop["kind"] == STAGE2_MASK_SHORTFALL:
             if plan.get("stage2_early_mask_guard") is not True or len(offsets) < 2:
                 return None
             returns = [row for row in rows if row["kind"] == "defrost"]
-            verified_stage2_allocation(rows, cuts, stage.start, stage.target, plan["live_stage2_cut_fraction"],
-                                       complete=True, interval=CUT_INTERVAL, positive_offsets=offsets[1:], maximum_count=maximum_count)
+            verified_stage2_allocation(rows, cuts, stage.start, stage.targets, plan["live_stage2_cut_fraction"],
+                                       complete=True, interval=stage.interval, positive_offsets=offsets[1:], maximum_count=maximum_count)
             expected = stage2_mask_shortfall(cuts, returns, stage.start, offsets)
             if (expected is not None and all(stop.get(key) == value for key, value in expected.items())
-                    and not any(cut["neg_n"] or not 0 < cut["pos_n"] <= stage.target for cut in cuts)
-                    and recent_defrost_matches(returns, cuts, RETURN_RATIO, RETURN_OFFSET)):
+                    and not any(cut["neg_n"] or not 0 < cut["pos_n"] <= stage.targets[i] for i, cut in enumerate(cuts))
+                    and recent_defrost_matches(returns, cuts, stage.ratio, RETURN_OFFSET)):
                 return stop
             return None
         counts = [row["pos_n"] for row in cuts]
-        if any(type(n) is not int or not 0 <= n <= stage.target for n in counts) or any(row["neg_n"] != 0 for row in cuts):
+        if any(type(n) is not int or not 0 <= n <= stage.targets[i] for i, n in enumerate(counts)) or any(row["neg_n"] != 0 for row in cuts):
             return None
-        counts.extend([stage.target] * (stage.cuts - len(cuts)))
-        maximum = sum(n - round(RETURN_RATIO * n) for n in counts)
+        counts.extend(stage.targets[len(cuts):])
+        maximum = sum(n - round(stage.ratio * n) for n in counts)
         if maximum < stage.minimum_net and (stop.get("maximum_net"), stop.get("minimum_net")) == (maximum, stage.minimum_net):
             if maximum_count is not None:
-                verified_stage2_allocation(rows, cuts, stage.start, stage.target, plan["live_stage2_cut_fraction"],
-                                           interval=CUT_INTERVAL, positive_offsets=offsets[1:], maximum_count=maximum_count)
+                verified_stage2_allocation(rows, cuts, stage.start, stage.targets, plan["live_stage2_cut_fraction"],
+                                           interval=stage.interval, positive_offsets=offsets[1:], maximum_count=maximum_count)
             return stop
     except (OSError, KeyError, TypeError, ValueError):
         pass
@@ -2035,20 +2098,21 @@ def stage2_retention(plan, stage, moved, *, keep_parent_cached=False):
     parent_live, parent_halted = stage2_checkpoint_counts(Path(plan["parent"]), **parent_options)
     candidate_live, candidate_halted = stage2_checkpoint_counts(checkpoint)
     minimum = 1
-    if len(stage2_arm_offsets(plan, moved["run"])) > 1:
-        # Even if the first eligible cut retained every Stage 2 victim, the added slot must contribute.
-        earliest = stage.start + CUT_INTERVAL
+    # Even full retention in all prior slots must leave a contribution from the last.
+    for offset in stage2_arm_offsets(plan, moved["run"])[:-1]:
+        earliest = stage.start + offset
+        slot_target = stage.targets[offset // stage.interval]
         metrics_path = checkpoint.parents[1] / "metrics.jsonl"
         first_cut = next((row for _, row in complete_metric_lines(metrics_path.read_bytes())
                           if row["kind"] == "prune" and row["step"] == earliest), {})
         first_budget = first_cut.get("stage2_count")
-        if type(first_budget) is not int or not 0 <= first_budget <= stage.target:
+        if type(first_budget) is not int or not 0 <= first_budget <= slot_target:
             raise ValueError("The added Stage 2 scope lacks the first eligible cut's signed count")
         maximum = stage2_max_count(plan, stage2_arm_attempt(plan, moved["run"]))
         if maximum is not None:
             from sparsify.pruning.reconstruction import stage2_cut_limit
 
-            limit = stage2_cut_limit(stage.target, plan["live_stage2_cut_fraction"], maximum)
+            limit = stage2_cut_limit(slot_target, plan["live_stage2_cut_fraction"], maximum)
             if first_cut.get("stage2_limit") != limit or first_budget > limit:
                 raise ValueError("The first live Stage 2 cut differs from the frozen absolute quota")
         minimum += first_budget
@@ -2103,9 +2167,12 @@ def verify_dose(plan, state, stage, path, *, endpoint=None):
         protected = protected_pruning_slots(scoped, stage2_live=True) if live_stage2 else protected_pruning_slots(scoped)
     if any(cut["layer_removed"].get(name, 0) for cut in cuts for name in protected):
         raise ValueError("A signed cut changed a protected pruning group")
+    ratio = stage.ratio if isinstance(stage, TenCutStage) else RETURN_RATIO
+    target = stage.targets if isinstance(stage, TenCutStage) else stage.target
     if ([cut["step"] for cut in cuts] != stage.cut_steps or [row["step"] for row in returns] != stage.return_steps
-            or not recent_defrost_matches(returns, cuts, RETURN_RATIO, RETURN_OFFSET)
-            or not carried_cuts_fit_budget(cuts, SIGNED_BUDGET, stage.target, RISK_CAP, carry_multiplier=2., signed_spend_margin=SIGNED_MARGIN)
+            or not recent_defrost_matches(returns, cuts, ratio, RETURN_OFFSET)
+            or not carried_cuts_fit_budget(cuts, SIGNED_BUDGET, target, RISK_CAP, carry_multiplier=2.,
+                                                signed_spend_margin=SIGNED_MARGIN)
             or any(cut["neg_n"] or cut["noise_floor"] != 1e-8 or sum(cut["layer_removed"].values()) != cut["pos_n"] for cut in cuts)):
         raise ValueError("The progressive checkpoint disagrees with its signed cuts, returns or layer accounting")
     if live_stage2 and any(not name.startswith(STAGE3_PREFIX) for cut in cuts
@@ -2116,8 +2183,8 @@ def verify_dose(plan, state, stage, path, *, endpoint=None):
         raise Stage2MaskScopeError("The added live cut removed no signed Stage 2 weights")
     if (fraction := plan.get("live_stage2_cut_fraction")) is not None:
         short_stage3 = stage.cuts in (OPENING_ONLY_CUTS, STAGE3_PAIRED_CUTS)
-        screens = verified_stage2_allocation(rows, cuts, stage.start, stage.target, fraction,
-                                             complete=not short_stage3, interval=CUT_INTERVAL,
+        screens = verified_stage2_allocation(rows, cuts, stage.start, stage.targets, fraction,
+                                             complete=not short_stage3, interval=stage.interval,
                                              positive_offsets=stage2_offsets_used[1:],
                                              maximum_count=stage2_max_count(plan, stage2_arm_attempt(plan, run.name)))
         if short_stage3 and len(screens) != stage.cuts - 1:
@@ -2125,11 +2192,22 @@ def verify_dose(plan, state, stage, path, *, endpoint=None):
     elif any("live_stage2_cut_fraction" in cut for cut in cuts):
         raise ValueError("The progressive checkpoint has an unregistered stage 2 allocation")
     if (fraction := plan.get("max_layer_cut_fraction")) is not None:
-        if any(not layer_cut_limit_matches(cut, fraction, stage.target) for cut in cuts):
+        if any(not layer_cut_limit_matches(cut, fraction, stage.targets[i]) for i, cut in enumerate(cuts)):
             raise ValueError("The progressive checkpoint exceeded its registered layer cut limit")
     elif any("max_layer_cut_fraction" in cut for cut in cuts):
         raise ValueError("The progressive checkpoint has an unregistered layer cut limit")
     mask_net = sum(cut["pos_n"] for cut in cuts) - sum(row["restored"] for row in returns)
+    if "cadence_policy" in plan:
+        from sparsify.pruning.cadence_repair import verified_repair_count
+
+        arm = plan["cadence_policy"]["primary" if stage2_arm_attempt(plan, run.name) == 0 else "reserve"]
+        mask_net -= verified_repair_count(rows, enabled=arm["repair"], start=stage.start, endpoint=end,
+                                         ledger_before=mask_net, minimum_net=stage.minimum_net)
+        event = next((row for row in rows if row["kind"] == "cadence_repair"), None)
+        tracker = read(path / "meta.json").get("tracker") or {}
+        receipt = None if event is None else {k: v for k, v in event.items() if k not in ("kind", "t")}
+        if tracker.get("cadence_repair") != receipt:
+            raise ValueError("The saved repair differs from the verified return ledger")
     mask_path = path / "halt.pt"
     before = mask_path.stat()
     live, masks = _read_physical_nonzeros(path, plan["total"])
@@ -2278,6 +2356,17 @@ def arm_inputs(plan, stage, name, *, moving, endpoint=None):
             inputs["prune.live_stage2_max_count"] = maximum
         if len(offsets) > 1 and plan.get("stage2_early_mask_guard") is True:
             inputs["prune.stage2_early_mask_guard"] = True
+    if moving and "cadence_policy" in plan:
+        arm = plan["cadence_policy"]["primary" if stage2_arm_attempt(plan, name) == 0 else "reserve"]
+        inputs.update({"prune.every": stage.interval, "prune.until_offset": stage.cut_steps[-1] - stage.start,
+                       "prune.adaptive_cut_target": stage.target, "defrost.ratio": stage.ratio, "defrost.offset": RETURN_OFFSET,
+                       "defrost.every": stage.interval, "defrost.protect_ticks": 11 if stage.cuts == 10 else PROTECTION_TICKS,
+                       "defrost.until_offset": stage.return_steps[-1] - stage.start, "train.bounded_minimum_net": stage.minimum_net,
+                       "prune.cadence_targets": stage.targets if stage.cuts == 10 and stage.counts is not None else None,
+                       "prune.calibrate_stage2_costs": arm["calibrated"],
+                       "train.cadence_repair": arm["repair"]})
+        if stage.cuts == 10:
+            inputs["prune.stage2_live_offsets"] = list(stage2_arm_offsets(plan, name))
     if moving and plan.get("retire_expired_collector") is True:
         inputs["train.retire_expired_collector"] = True
     if not moving and plan.get("control_strict_window_only") is True:
@@ -2416,7 +2505,7 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
     candidate_started = None
     reserve_warming = False
     single_opening = stage.cuts == OPENING_ONLY_CUTS and plan.get("continuous_compact_recovery") is True
-    stage3_pair = stage.cuts in STAGE3_WIDTHS[1:] and plan.get("stage3_only") is True
+    stage3_pair = stage.cuts in (*STAGE3_WIDTHS[1:], 10) and plan.get("stage3_only") is True
     compact_pair = ((plan.get("four_cut_tail") is True or single_opening or stage3_pair) and plan.get("candidate_first") is True
                     and plan["source"] == plan["parent"])
     joint_reserve = (compact_pair and plan.get("joint_reserve_calibration") is True
@@ -2700,6 +2789,10 @@ def run_cycle(root, cycle_work, state, settings, compute):
     version = settings.get("progressive_pruning", {}).get("version", 1)
     work = cycle_work / PROGRESSIVE_WORK[version]
     work.mkdir(exist_ok=True)
+    from pruning_dense_cadence import cadence_enabled, run_cadence
+
+    if cadence_enabled(work, state, settings):
+        return run_cadence(root, cycle_work, work, state, settings, compute)
     plan, stage = registered_plan(root, work, state, settings, compute)
     if (version in (3, 4) and plan.get("candidate_first") is True and plan["source"] == plan["parent"]
             and reclaim_superseded_branch_files(Path(plan["source"]), native_branch_cache(root))):
@@ -3070,6 +3163,10 @@ def verify_pending(work, state, pending, cutoff):
         raise ValueError("Pending progressive checkpoint uses an unregistered work directory")
     stage_work = work / namespace
     plan = read(stage_work / "progressive_plan.json")
+    if "cadence_policy" in plan or "cadence_policy" in proof:
+        from pruning_dense_cadence import verify_cadence_pending
+
+        return verify_cadence_pending(work, state, pending, cutoff, plan)
     policy = protected_pruning_policy(plan)
     protected_widths = STAGE3_WIDTHS if policy.get("stage3_only") else (SHORT_CUTS,)
     if plan.get("work", "progressive") != namespace:

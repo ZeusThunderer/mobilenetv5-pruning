@@ -7,6 +7,7 @@ import os
 import random
 import sys
 import time
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
@@ -29,6 +30,7 @@ from sparsify.pruning.reconstruction import (
     select_edits,
     widen_row_cuts,
 )
+from sparsify.pruning.stage2_costs import probe_target, validate_stage2_costs
 from sparsify.train.config import load
 from sparsify.train.evaluate import (
     autotune_headroom,
@@ -161,6 +163,26 @@ def measure_layer_costs(state, layout, edits):
     return {name: min(4., max(.25, fractions.get(name, reference) / reference)) for name in layout}
 
 
+@torch.no_grad()
+def measure_stage2_costs(state, layout, target, risk_cap, row_fraction, options):
+    """Score proposed Stage 2 deletions on the same fresh gradient without applying any edits."""
+    slots = {i for i, item in enumerate(state.prunables) if item.name in layout}
+    if (not slots or not slots.issubset(state.pruner.exclude) or len(slots) != len(layout)
+            or any(not name.startswith(STAGE2_PREFIX) for name in layout)):
+        raise ValueError("Stage 2 cost probe requires a separate set of protected layers")
+    probe = copy(state)
+    probe.pruner = copy(state.pruner)
+    probe.pruner.exclude = tuple(i for i in range(len(state.prunables)) if i not in slots)
+    count = probe_target(target)
+    edits, stats = select_edits(probe, layout, count, risk_cap, block=True, curvature=True,
+                                row_cut_fraction=row_fraction, **options)
+    return {
+        "stage2_layer_costs": measure_layer_costs(probe, layout, edits),
+        "stage2_cost_probe": {"target": count, "selected": stats["pos_n"], "signed_spend": stats["pos_sum"],
+                              "layer_counts": {name: edit["index"].numel() for name, edit in edits.items()}},
+    }
+
+
 @dataclass(frozen=True)
 class TrainingPanelScore:
     loss: float
@@ -243,7 +265,7 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
                 prefer_agreeing_panels=False, panel_agreement=None, maximize_agreeing_panels=False,
                 activation_residual=False, measure_activation_energy=False, first_row_cut_fraction_max=None,
                 train_img_size=None, shared_calibration_origin=None, independent_panel=None, max_layer_cut_fraction=None,
-                stage2_live_layout=None):
+                stage2_live_layout=None, calibrate_stage2_costs=False):
     ranking = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
                                maximize_agreeing_panels, activation_residual, max_layer_cut_fraction)
     if prefer_agreeing_panels and panel_agreement is None:
@@ -319,13 +341,19 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
     if emphasize_signed_strength:
         identity["emphasize_signed_strength"] = True
     identity.update(ranking)
+    if calibrate_stage2_costs:
+        if stage2_live_layout is None or independent_panel is None or not activation_residual:
+            raise ValueError("Stage 2 cost calibration requires live Stage 2 inputs and calibrated allocation")
+        extra.update(measure_stage2_costs(state, stage2_live_layout, target, risk_cap, row_cut_fraction, options))
     if stage2_live_layout is not None:
+        stage2_live_layout = {name: gram.cpu() for name, gram in stage2_live_layout.items()}
         identity[STAGE2_LIVE_LAYOUT_LAYERS] = len(stage2_live_layout)
         identity[STAGE2_LIVE_LAYOUT_SHA256] = stage2_live_layout_digest(stage2_live_layout)
     payload = {**identity, **extra, "layout": {k: v.cpu() if block else tuple(x.cpu() for x in v) for k, v in layout.items()},
                "edits": {k: {field: x.cpu() for field, x in v.items()} for k, v in edits.items()}, "stats": stats}
     if stage2_live_layout is not None:
         payload["stage2_live_layout"] = stage2_live_layout
+    validate_stage2_costs(payload, enabled=calibrate_stage2_costs, layout=stage2_live_layout)
     tmp = output.with_suffix(".partial")
     torch.save(payload, tmp)
     with tmp.open("rb") as f:
@@ -369,6 +397,7 @@ def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvat
         raise ValueError("Frozen reconstruction receipt has an invalid checksum")
     stage2_live_layout_count(receipt)
     stage2_live_layout_checksum(receipt)
+    validate_stage2_costs(receipt, enabled=False)
     return receipt
 
 
@@ -385,7 +414,9 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
                        emphasize_signed_strength=False, baseline_output=None, minimize_signed_spend=False,
                        signed_spend_margin=0., prefer_agreeing_panels=False, maximize_agreeing_panels=False,
                        activation_residual=False, first_row_cut_fraction_max=None, calibrated_allocation=False,
-                       max_layer_cut_fraction=None, collect_stage2_live=False):
+                       max_layer_cut_fraction=None, collect_stage2_live=False, calibrate_stage2_costs=False):
+    if calibrate_stage2_costs and not collect_stage2_live:
+        raise ValueError("Stage 2 cost calibration requires live Stage 2 collection")
     ranking = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
                                maximize_agreeing_panels, activation_residual, max_layer_cut_fraction)
     cfg = state.cfg
@@ -488,8 +519,11 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
                        for name, gram in stage2_grams.items())
                 or not torch.stack([gram.isfinite().all() for gram in stage2_grams.values()]).all()):
             raise ValueError("Incomplete or invalid Stage 2 live reconstruction layout")
-        options["stage2_live_layout"] = {name: gram.cpu() for name, gram in stage2_grams.items()}
-        stage2_grams.clear()
+        if calibrate_stage2_costs:
+            options.update(stage2_live_layout=stage2_grams, calibrate_stage2_costs=True)
+        else:
+            options["stage2_live_layout"] = {name: gram.cpu() for name, gram in stage2_grams.items()}
+            stage2_grams.clear()
     if prefer_agreeing_panels:
         options["panel_agreement"] = panel_agreement
     if model_drop_rate is not None:
@@ -569,7 +603,8 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
             pruning_config=None, label_smoothing=None, row_cut_fraction=None, emphasize_signed_strength=False,
             baseline_output=None, minimize_signed_spend=False, signed_spend_margin=0., prefer_agreeing_panels=False,
             maximize_agreeing_panels=False, activation_residual=False, first_row_cut_fraction_max=None, train_img_size=None,
-            calibrated_allocation=False, max_layer_cut_fraction=None, report_restore=False, collect_stage2_live=False):
+            calibrated_allocation=False, max_layer_cut_fraction=None, report_restore=False, collect_stage2_live=False,
+            calibrate_stage2_costs=False):
     options = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
                                maximize_agreeing_panels, activation_residual, max_layer_cut_fraction)
     from train import load_training_checkpoint
@@ -591,6 +626,10 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
         options["baseline_output"] = baseline_output
     if calibrated_allocation:
         options["calibrated_allocation"] = True
+    if calibrate_stage2_costs:
+        if not collect_stage2_live:
+            raise ValueError("Stage 2 cost calibration requires live Stage 2 collection")
+        options["calibrate_stage2_costs"] = True
     started = time.monotonic()
     cfg = load(parent.parents[1] / "config.json")
     if pruning_config is not None:
@@ -657,6 +696,7 @@ def main():
     parser.add_argument("--target", type=int, required=True)
     parser.add_argument("--risk-cap", type=float, required=True)
     parser.add_argument("--calibrated-allocation", action="store_true", help="Calibrate layer costs on disjoint training panels")
+    parser.add_argument("--calibrate-stage2-costs", action="store_true", help="Estimate Stage 2 reconstruction costs from train")
     parser.add_argument("--collect-stage2-live", action="store_true", help="Save Stage 2 Grams for live cuts in a Stage 3 pack")
     parser.add_argument("--block", action="store_true", help="Fit all available survivors inside 64-input blocks")
     parser.add_argument("--curvature", action="store_true", help="Rank block candidates by discounted Adam curvature")
@@ -682,6 +722,8 @@ def main():
     parser.add_argument("--train-img-size", type=int, help="Use this crop size when collecting training gradients")
     parser.add_argument("--report-restore", action="store_true", help="Report the completed parent restore to the controller")
     args = parser.parse_args()
+    if args.calibrate_stage2_costs and not args.collect_stage2_live:
+        parser.error("--calibrate-stage2-costs requires --collect-stage2-live")
     if args.minimize_signed_spend and not args.curvature:
         parser.error("--minimize-signed-spend requires --curvature")
     try:
@@ -702,6 +744,7 @@ def main():
             emphasize_signed_strength=args.emphasize_signed_strength, baseline_output=args.baseline_output,
             first_row_cut_fraction_max=args.first_row_cut_fraction_max, train_img_size=args.train_img_size,
             report_restore=args.report_restore, collect_stage2_live=args.collect_stage2_live,
+            **({"calibrate_stage2_costs": True} if args.calibrate_stage2_costs else {}),
             **({"calibrated_allocation": True} if args.calibrated_allocation else {}), **ranking)
 
 

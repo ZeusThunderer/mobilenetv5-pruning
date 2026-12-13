@@ -10,6 +10,37 @@ CUT_INTERVAL = 132
 RETURN_OFFSET = 69
 PROTECTED_WIDE_CUTS = (8, 13)
 PROTECTED_WIDE_CUT_OFFSETS = tuple((width - 1) * CUT_INTERVAL for width in PROTECTED_WIDE_CUTS)
+DENSE_CUTS = 10
+DENSE_INTERVAL, DENSE_PROTECTION = 102, 11
+DENSE_CADENCE = (DENSE_INTERVAL, RETURN_OFFSET, DENSE_PROTECTION)
+DENSE_LAST_CUT = (DENSE_CUTS - 1) * DENSE_INTERVAL
+DENSE_STAGE2_OFFSETS = tuple(i * DENSE_INTERVAL for i in range(1, 4))
+DENSE_STAGE2_MAX_COUNT = 7721
+
+
+def valid_dense_targets(targets, opening):
+    return (type(opening) is int and opening > 0
+            and (targets is None or type(targets) is list and len(targets) == DENSE_CUTS and targets[0] == opening
+             and all(type(target) is int and target > 0 for target in targets)))
+
+
+def dense_schedule(prune, defrost):
+    """Return the ten-cut identity shared by training, resume and collector retirement."""
+    offsets, targets = prune.get("stage2_live_offsets"), prune.get("cadence_targets")
+    target, maximum = prune.get("adaptive_cut_target"), prune.get("live_stage2_max_count")
+    if (type(prune.get("every")) is not int or prune["every"] != DENSE_INTERVAL
+            or type(prune.get("until_offset")) is not int or prune["until_offset"] != DENSE_LAST_CUT
+            or prune.get("enable_stage2_live") is not True or prune.get("calibrated_allocation") is not True
+            or prune.get("live_stage2_cut_fraction") != .18 or prune.get("max_layer_cut_fraction") != .12
+            or type(maximum) is not int or not 0 < maximum <= DENSE_STAGE2_MAX_COUNT
+            or type(offsets) is not list or not offsets or tuple(offsets) != DENSE_STAGE2_OFFSETS[:len(offsets)]
+            or any(type(offset) is not int for offset in offsets)
+            or any(type(defrost.get(name)) is not int for name in ("every", "offset", "protect_ticks"))
+            or (defrost.get("every"), defrost.get("offset"), defrost.get("protect_ticks")) != DENSE_CADENCE
+            or defrost.get("ratio") not in (.30, .25) or not valid_dense_targets(targets, target)):
+        return None
+    return {"targets": targets.copy() if targets else [target] * DENSE_CUTS, "ratio": defrost["ratio"],
+            "stage2_live_offsets": offsets.copy(), "stage2_max_count": maximum}
 
 
 def expired_collector_receipt(recipe, meta):
@@ -27,15 +58,22 @@ def expired_collector_receipt(recipe, meta):
     excludes = prune.get("exclude_groups")
     stage3_wide = (stage3_scope and scheduled_cut in PROTECTED_WIDE_CUT_OFFSETS and defrost.get("protect_ticks") == 8
                     and isinstance(excludes, list) and all(group in excludes for group in ("stem", "classifier")))
+    interval = prune.get("every")
+    dense = interval == DENSE_INTERVAL
+    if dense and (single or not stage3_scope or not isinstance(excludes, list)
+                  or not all(group in excludes for group in ("stem", "classifier"))
+                  or dense_schedule(prune, defrost) is None):
+        return None
     last_cut = 0 if single else 3 * CUT_INTERVAL
-    if not single and (stage3_pair or stage3_wide):
+    if not single and (stage3_pair or stage3_wide or dense):
         last_cut = scheduled_cut
     last_return = last_cut + RETURN_OFFSET
     if (train.get("retire_expired_collector") is not True or collector.get("enabled") is not True
             or prune.get("enabled") is not True
             or prune.get("bounded_method") != "curvature" or not prune.get("bounded_pack")
             or prune.get("fresh_window") is not True or type(prune.get("until_offset")) is not int
-            or prune["until_offset"] != last_cut or prune.get("every") != CUT_INTERVAL or defrost.get("every") != CUT_INTERVAL
+            or prune["until_offset"] != last_cut or type(interval) is not int or interval not in (CUT_INTERVAL, DENSE_INTERVAL)
+            or defrost.get("every") != interval
             or defrost.get("enabled") is not True or defrost.get("repair_recent") is not True
             or defrost.get("offset") != RETURN_OFFSET or defrost.get("until_offset") != last_return
             or not single and (prune.get("loaded_calibration") or prune.get("compensated_attenuation")
@@ -60,7 +98,12 @@ def expired_collector_receipt(recipe, meta):
         return None
     receipt = {"version": 1, "cut_step": cut, "return_step": returned, "opening_sha256": digest}
     if not single:
-        receipt.update(version=2, cut_steps=list(range(start, cut + 1, CUT_INTERVAL)))
+        receipt.update(version=2, cut_steps=list(range(start, cut + 1, interval)))
+    if dense:
+        schedule = dense_schedule(prune, defrost)
+        if tracker.get("dense_schedule") != schedule:
+            return None
+        receipt["dense_schedule"] = schedule
     return receipt
 
 
