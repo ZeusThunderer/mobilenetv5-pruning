@@ -574,6 +574,55 @@ def test_single_opening_runs_only_its_return_and_starts_averaging_after_it(packe
     assert observed == [("return", start + 1), ("average", start + 2), ("average", start + 4)]
 
 
+def test_direct_no_cut_control_matches_the_checkpoint_handoff(packed, tmp_path):
+    start, boundary, end = 10, 18, 24
+    average_from = start + 2
+    common = [*OVERRIDES, f"data.root={packed}", "collector.enabled=false", "prune.enabled=false", "defrost.enabled=false",
+              "train.eval_every=2", "train.eval_relative=true", "train.recovery_weight_average_every=2"]
+
+    def build(anchor, *optim):
+        cfg = load(ROOT / "configs/base.yaml", [*common, f"train.fixed_recovery_average_start={anchor}", *optim])
+        return build_state(cfg, model=TinyNet(), num_classes=2)
+
+    def advance(state, limit):
+        loader, sampler = train_loader(packed, aug_cfg(state.cfg), 4, state.cfg.seed, workers=0)
+        rates, logits = [], []
+        state.optimizer.register_step_pre_hook(lambda optimizer, *_: rates.append([g["lr"] for g in optimizer.param_groups]))
+
+        def score(state):
+            if state.step > boundary:
+                with torch.no_grad():
+                    logits.append(state.model(torch.ones(1, 3, 16, 16)).detach().clone())
+
+        train(state, loader, sampler, limit, [Hook(2, score, start, "eval")])
+        return rates, logits
+
+    parent = build(average_from, "optim.schedule=constant")
+    parent.step = parent.scheduler.last_epoch = start
+    source = checkpoint.save(parent, tmp_path / "parent")
+
+    prefix = build(average_from, "optim.schedule=linear_tail_recovery", f"optim.recovery_start_step={average_from}",
+                   "optim.recovery_decay_steps=10", "optim.min_lr_ratio=1")
+    checkpoint.load(prefix, source, branch=True)
+    prefix_rates, _ = advance(prefix, boundary)
+    handoff = checkpoint.save(prefix, tmp_path / "prefix")
+
+    tail = build(boundary, "optim.schedule=constant")
+    checkpoint.load(tail, handoff, branch=True)
+    tail_rates, tail_logits = advance(tail, end)
+
+    direct = build(average_from, "optim.schedule=constant")
+    checkpoint.load(direct, source, branch=True)
+    direct_rates, direct_logits = advance(direct, end)
+    assert direct_rates == prefix_rates + tail_rates
+    assert torch.equal(torch.stack(direct_logits), torch.stack(tail_logits))
+    assert direct.scheduler.state_dict() == tail.scheduler.state_dict()
+    for wanted, actual in zip(tail.model.parameters(), direct.model.parameters(), strict=True):
+        assert torch.equal(actual, wanted)
+        for key in ("step", "exp_avg", "exp_avg_sq"):
+            assert torch.equal(direct.optimizer.state[actual][key], tail.optimizer.state[wanted][key])
+
+
 @pytest.mark.parametrize("cuts", [1, 2, 4])
 def test_bounded_checkpoint_retires_gradients_only_after_final_return(packed, tmp_path, monkeypatch, cuts):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
@@ -1745,6 +1794,32 @@ def test_spaced_control_accepts_a_terminal_only_checkpoint(tmp_path, steps, fixe
         hooks = standard_hooks(state, logger, tmp_path, {"holdout": list}, start=start)
     assert any(hook.name == "eval" and hook.due(start + steps) for hook in hooks)
     assert any(hook.name == "ckpt" and hook.due(start + steps) for hook in hooks)
+
+
+@pytest.mark.parametrize("extension", [0, 250, 500])
+def test_direct_near_miss_control_keeps_prefix_and_tail_holdout_schedule(tmp_path, monkeypatch, extension):
+    start = 1_122_000
+    state = _early_holdout_control(start)
+    cfg = state.cfg.train
+    strict = start + 500 + extension
+    end = strict + 500 + 750
+    cfg.steps = cfg.ckpt_every = end - start
+    cfg.fixed_recovery_average_start = start + 250
+    cfg.deterministic_recovery_holdout_start = strict
+    if extension:
+        cfg.early_holdout_until_step = start + 500
+    state.cfg.optim.schedule = "constant"
+    healthy = {"top1": .84, "top5": .96, "loss": .63}
+    monkeypatch.setattr("sparsify.train.hooks.evaluate", lambda *_: healthy)
+    monkeypatch.setattr("sparsify.train.hooks.evaluate_deterministic_holdout", lambda *_: healthy)
+    with closing(Logger(tmp_path, tensorboard=False)) as logger:
+        hooks = standard_hooks(state, logger, tmp_path, {"holdout": list}, start=start)
+        evaluation = next(h for h in hooks if h.name == "eval")
+        for state.step in range(start + 250, end + 1, 250):
+            evaluation.fn(state)
+    rows = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
+    measured = [(row["step"], row.get("evaluator")) for row in rows if row["kind"] == "holdout"]
+    assert measured == [(step, "deterministic_eager" if step >= strict else None) for step in range(start + 500, end + 1, 250)]
 
 
 @pytest.mark.parametrize("endpoint", [1000, 1250, 1500])

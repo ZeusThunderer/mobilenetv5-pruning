@@ -1163,6 +1163,40 @@ trajectory would include that row, so the trainer stopped and saved
 the candidate for fixed-mask recovery. C417 resumed that mask at
 step 1,126,250 with the wider crop. [C417 metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c417_progressive_v3_candidate_0/metrics.jsonl) · [Recovery plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_417/progressive_v3/near_miss_primary/plan.json)
 
+At step 1,127,000 the C417 fixed-mask candidate passed the absolute
+window at 83.56%, 83.58% and 83.54% top-1. The accepted cursor still
+requires the matched no-cut result. The control started from C416 and
+reported 72.79 seconds to restore its parent before training. The first
+two prefix holdouts measured 83.49% and 83.82% with the same mask. At
+the original candidate's three strict steps, the subsequent no-cut
+prefix gives candidate top-1 gaps of +0.09, −0.16 and −0.08 percentage
+points. All three paired CE and top-1 checks pass in replay. The
+original candidate still missed the absolute floor on its final row.
+[Recovery metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c417_progressive_v3_near_miss_primary_candidate/metrics.jsonl) · [Control metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c417_progressive_v3_control_08d41935f3/metrics.jsonl)
+
+In C417 the final prefix holdout preceded initialization of the
+separate control tail by 126.2 seconds. That initialization reported
+57.2 seconds of checkpoint loading. [Control tail metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c417_progressive_v3_near_miss_primary_control/metrics.jsonl)
+
+A read of C398–C417 found 19 registered near-miss plans, 18 terminal
+results and four completed fixed-mask controls. The four controls
+used distinct prefixes and none repeated an equivalent control. They
+took 83–88 seconds between the final prefix holdout and tail
+initialization, including the boundary checkpoint and the new load.
+The recorded reload alone took 17–18 seconds.
+
+New ordinary scoped stage 3 near-miss plans run the no-cut control
+from the accepted parent to the selected terminal step in one process.
+They retain the original in-place averaging anchor, constant effective
+LR, data order and both phases' holdout schedules. The final three
+holdouts use the same deterministic evaluator and paired thresholds.
+This avoids an intermediate checkpoint, disk reservation, reload and
+warm-up. The verifier rejects a terminal checkpoint with a safety stop,
+and the controller retries a timed-out control from its saved progress.
+CPU replay matched every optimizer-group LR, the
+terminal logits, model parameters and AdamW state exactly. The C417
+plan keeps its recorded split control and the GPU speedup is unmeasured.
+
 For the scoped stage 3 continuation, the controller can register a
 second cut at +132 after two ordinary accepted windows with quality
 headroom. The second return is at +201, before the existing +250

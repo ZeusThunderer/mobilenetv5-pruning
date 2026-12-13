@@ -38,6 +38,7 @@ from pruning_progressive import (
     compact_rescue_parent_ce,
     comparison_control_key,
     control_source_holdout,
+    control_strict_start,
     holdout_window,
     measure_arm,
     read,
@@ -104,8 +105,19 @@ def reference_checkpoint(root, original, stage, step):
     return root / name / "ckpt" / f"step_{step:08d}"
 
 
-def minimum_recovery_free(root, original, stage, step):
+def direct_control_allowed(original, stage, attempt, registered):
+    return (attempt in (0, 1) and original.get("four_cut_tail") is True and original.get("stage3_only") is True
+            and original.get("continuous_compact_recovery") is True and stage.lr == stage.floor_lr
+            and original.get("grad_accum_steps", 1) == 1 and "control_source_holdout_sha256" in original
+            and original.get("control_strict_window_only") is True
+            and original.get("early_control_holdout_every") == 2 * RECOVERY_INTERVAL
+            and (registered is None or "direct_control" in registered))
+
+
+def minimum_recovery_free(root, original, stage, step, *, attempt=None, registered=None):
     """Reserve space for both tails and charge for a prefix only if it still needs saving."""
+    if direct_control_allowed(original, stage, attempt, registered):
+        return MIN_FREE_FIXED + FIXED_CHECKPOINT_BYTES
     prefix = reference_checkpoint(root, original, stage, step)
     if (prefix / "recovery_average.pt").is_file():
         try:
@@ -260,7 +272,7 @@ def can_reopen(work, state, deadline, *, attempt=1):
     if selected is None or frozen:
         return selected is not None
     return (has_time(stage, deadline - time.time()) and (attempt != 0
-            or shutil.disk_usage(work).free >= minimum_recovery_free(work.parents[1], plan, stage, selected[1])))
+            or shutil.disk_usage(work).free >= minimum_recovery_free(work.parents[1], plan, stage, selected[1], attempt=attempt)))
 
 
 def has_time(stage, seconds):
@@ -300,7 +312,9 @@ def pending_rescue_space(root, work, state, original, stage, result, deadline, *
     if selected is None:
         return None
     source, step = selected
-    minimum = minimum_recovery_free(root, original, stage, step)
+    frozen = tail / "plan.json"
+    registered = read(frozen) if frozen.is_file() else None
+    minimum = minimum_recovery_free(root, original, stage, step, attempt=attempt, registered=registered)
     if shutil.disk_usage(root).free >= minimum:
         return None
     mask_net, net = verify_dose(original, state, stage, source, endpoint=step)
@@ -400,6 +414,11 @@ def recovery_plan(root, original, stage, result, source, step, net, attempt, reg
         plan["training_crop_scale"] = original["training_crop_scale"]
     if original.get("four_cut_tail") is True:
         receipt_key = "primary_sha256" if attempt == 0 else "reserve_sha256"
+        if direct_control_allowed(original, stage, attempt, registered):
+            plan["direct_control"] = {"start": stage.start, "average_from": stage.average_from,
+                                      "strict_from": control_strict_start(original, stage, step),
+                                      "early_until": stage.window[0]}
+            plan["sources"]["control"] = original["parent"]
         return {**plan, receipt_key: recipe_digest(result), "attempt": attempt, "end": step + STEPS + RECOVERY_INTERVAL,
                 "lr": stage.floor_lr, "grad_accum_steps": 1, "training_seed": original.get("training_seed", 0),
                 "mask_net": mask_net, "minimum_net": stage.minimum_net, "skip_start_eval": True, "stop_infeasible": True,
@@ -604,12 +623,8 @@ def retire_failed_rescue_pair(root, work, state, original, stage, result, *, att
     else:
         if not all(tip.is_dir() for tip in (*tips.values(), prefix)):
             return False
-        if original.get("four_cut_tail") is True:
-            continuous_reference(root, tail, state, original, stage, plan, None)
-        else:
-            verify_prefix(root, state, original, stage, plan)
         candidate = verify_tail(tips["candidate"], plan, "candidate")
-        control = verify_tail(tips["control"], {**plan, "end": end}, "control")
+        control = matched_rescue_control(root, tail, state, original, stage, plan, end, None)
         if pair_result(plan, state, candidate, control) != outcome:
             raise ValueError("The rejected near-miss pair differs from the verified fixed-mask pair")
         record(witness, proof)
@@ -729,6 +744,42 @@ def reference(root, work, state, original, stage, plan, compute):
     verify_prefix(root, state, original, stage, plan)
 
 
+def matched_rescue_control(root, work, state, original, stage, plan, end, compute):
+    terminal_plan = {**plan, "end": end}
+    run = root / tail_run(plan, "control")
+    direct = plan.get("direct_control")
+    if direct is not None:
+        if not reused_control_holdout(original, stage):
+            raise ValueError("The direct no-cut control lost the accepted opening holdout")
+        source = read(Path(plan["sources"]["candidate"]).parents[1] / "config.json")
+        original_opt = source["optim"]
+        if (original_opt["schedule"] != "linear_tail_recovery" or original_opt["min_lr_ratio"] != 1
+                or original_opt["warmup_steps"] > direct["start"]
+                or source["train"].get("moving_recovery_average_start") != direct["average_from"]
+                or source["train"].get("recovery_average_new_fraction") not in (None, .5)):
+            raise ValueError("The direct no-cut control requires the original constant LR and averaging")
+    elif compute is not None:
+        reference(root, work, state, original, stage, plan, compute)
+    elif original.get("four_cut_tail") is True:
+        continuous_reference(root, work, state, original, stage, plan, None)
+    else:
+        verify_prefix(root, state, original, stage, plan)
+    if compute is None:
+        control = verify_tail(complete_checkpoint(run, end).resolve(), terminal_plan, "control")
+    else:
+        control = arm(root, work, terminal_plan, compute, "control")
+    if direct is not None:
+        config = read(run / "config.json")
+        schedule_fields = {"schedule", "min_lr_ratio", "recovery_start_step", "recovery_decay_steps"}
+        if (verify_control_anchor(root, state, Path(control["checkpoint"])) != end
+                or any(config[key] != source[key] for key in ("seed", "data", "aug", "model"))
+                or any(config["optim"].get(key) != original_opt.get(key)
+                       for key in (original_opt.keys() | config["optim"].keys()) - schedule_fields)
+                or config["train"].get("grad_accum_steps", 1) != source["train"].get("grad_accum_steps", 1)):
+            raise ValueError("The direct no-cut control differs from the original optimizer or data stream")
+    return control
+
+
 def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1, headroom_witness=None):
     work = work / recovery_directory(attempt)
     compact = attempt in (COMPACT, COMPACT_SMOOTH, COMPACT_FOUR)
@@ -748,7 +799,7 @@ def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1
             return None
         if compact:
             check_resources(root, minimum_free=MIN_FREE_FIXED)
-        elif shutil.disk_usage(root).free < minimum_recovery_free(root, original, stage, selected[1]):
+        elif shutil.disk_usage(root).free < minimum_recovery_free(root, original, stage, selected[1], attempt=attempt):
             return None
     plan = freeze(root, work, state, original, stage, result, attempt=attempt, headroom_witness=headroom_witness)
     if plan is None:
@@ -760,8 +811,8 @@ def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1
             if compact and not prefix.is_dir():
                 credit = checkpoint_credit(prefix.parents[1], FIXED_CHECKPOINT_BYTES)
                 check_resources(root, minimum_free=MIN_FREE_FIXED + FIXED_CHECKPOINT_BYTES - credit)
-            reference(root, work, state, original, stage, plan, compute)
-            control = arm(root, work, {**plan, "end": paired_tail_endpoint(plan, candidate)}, compute, "control")
+            end = paired_tail_endpoint(plan, candidate)
+            control = matched_rescue_control(root, work, state, original, stage, plan, end, compute)
             if original.get("four_cut_tail") is True and any(
                 not 0 < row["t"] < plan["deadline"] for measured in (candidate, control) for row in measured["window"]
             ):
@@ -793,15 +844,11 @@ def replay(root, work, state, original, stage, result, *, attempt=1, headroom_wi
     plan = freeze(root, work, state, original, stage, result, attempt=attempt, headroom_witness=headroom_witness)
     if plan is None:
         raise ValueError("Near-miss acceptance lacks a qualifying candidate checkpoint")
-    if original.get("four_cut_tail") is True:
-        continuous_reference(root, work, state, original, stage, plan, None)
-    else:
-        verify_prefix(root, state, original, stage, plan)
     result_path = work / "result.json"
     saved = read(result_path)
     end = paired_tail_endpoint(plan, saved["candidate"])
     candidate = verify_tail(complete_checkpoint(root / tail_run(plan, "candidate"), end).resolve(), plan, "candidate")
-    control = verify_tail(complete_checkpoint(root / tail_run(plan, "control"), end).resolve(), {**plan, "end": end}, "control")
+    control = matched_rescue_control(root, work, state, original, stage, plan, end, None)
     data = pair_result(plan, state, candidate, control)
     if (not data["passed"] or data != saved or original.get("four_cut_tail") is True
             and (not timely_receipt(result_path, plan["deadline"])

@@ -596,7 +596,13 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
             and average_start == cadence_boundary - every == decay_start
             and (staged_end is None or type(staged_end) is int and staged_end in (decision_end, end - every))
         )
-        if early_holdout_until is not None and (
+        recovered_control = (
+            end is not None and staged_end is None and c.optim.schedule == "constant" and c.optim.warmup_steps <= start
+            and average_start in (start + every, start + 2 * every) and cadence_boundary == average_start + every
+            and witness_start in (cadence_boundary, cadence_boundary + every, cadence_boundary + 2 * every)
+            and end - witness_start in (5 * every, 6 * every)
+        )
+        if early_holdout_until is not None and not recovered_control and (
             not compact_window or average_start not in (start + every, start + 2 * every)
             or getattr(c.optim, "recovery_decay_steps", None) != end - decay_start
             or type(witness_start) is not int or witness_start not in (cadence_boundary + every, cadence_boundary + 2 * every)
@@ -614,7 +620,7 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
                 or (getattr(t, "max_holdout_loss", None), getattr(t, "min_holdout_top1", None)) != (.72, .82)
                 or type(steps) is not int or type(checkpoint_every) is not int or checkpoint_every <= 0
                 or (checkpoint_every < steps and checkpoint_every % early_holdout_every)
-                or getattr(t, "checkpoint_offset", None) is not None or not (direct_window or compact_window)):
+                or getattr(t, "checkpoint_offset", None) is not None or not (direct_window or compact_window or recovered_control)):
             raise ValueError("Spaced early holdouts require a direct fixed-mask control with the original holdout guards")
     hooks = []
     first_bounded_prune = None

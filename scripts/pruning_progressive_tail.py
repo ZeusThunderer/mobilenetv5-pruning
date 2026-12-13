@@ -25,11 +25,13 @@ from pruning_progressive import (
     Stage,
     activity,
     checkpoint_credit,
+    holdout_window,
     physical_nonzeros,
     read,
     recipe_digest,
     record,
     retry_stage,
+    run_compact_control,
     timed_phase,
     verify_decision,
 )
@@ -170,6 +172,9 @@ def paired_tail_endpoint(plan, candidate):
 def arm(root, work, plan, compute, role):
     start, end = plan["start"], plan["end"]
     parent = Path(plan["sources"][role])
+    direct = plan.get("direct_control") if role == "control" else None
+    train_start = start if direct is None else direct["start"]
+    average_from = start if direct is None else direct["average_from"]
     reserve = plan.get("variant") == RESERVE_TAIL_VARIANT
     near_miss = plan.get("variant") == NEAR_MISS_TAIL_VARIANT
     paired_ce = plan.get("variant") == PAIRED_CE_VARIANT
@@ -180,11 +185,12 @@ def arm(root, work, plan, compute, role):
     allowance = 1400 if end - start > STEPS and "first_check_top1_slack" in plan else 1100
     if plan.get("attempt") == LATE_RESERVE_BATCH128:
         allowance = BATCH128_TAIL_ALLOWANCE
-    time_left = timed_phase(work, compute, role, .7 * (end - start) + 360 if paired_ce else allowance)
-    options = {"fixed_recovery_average_start": start, "recovery_weight_average_every": RECOVERY_INTERVAL,
+    if direct is not None:
+        allowance = .65 * (end - train_start) + 360
+    options = {"fixed_recovery_average_start": average_from, "recovery_weight_average_every": RECOVERY_INTERVAL,
                "skip_fixed_mask_collection": True, "eval_relative": True, "deterministic_recovery_holdout": True,
                "train_img_size": 224, "model_drop_rate": plan.get("model_drop_rate", .2),
-               "label_smoothing": 0., "timeout": time_left}
+               "label_smoothing": 0.}
     if "recovery_average_new_fraction" in plan:
         options["recovery_average_new_fraction"] = plan["recovery_average_new_fraction"]
     for key in ("grad_accum_steps", "training_seed", "training_crop_scale"):
@@ -198,8 +204,12 @@ def arm(root, work, plan, compute, role):
     if gate := near_miss_candidate_gate(plan, role):
         options["gate"] = gate
     if plan.get("skip_start_eval") is True:
-        verify_start_holdout(plan, parent)
+        verify_start_holdout({**plan, "start": train_start}, parent)
         options["eval_at_start"] = False
+    if direct is not None:
+        options.update(deterministic_recovery_holdout_start=direct["strict_from"], early_holdout_every=2 * RECOVERY_INTERVAL)
+        if direct["early_until"] < direct["strict_from"]:
+            options["early_holdout_until_step"] = direct["early_until"]
 
     def before_launch():
         free = MIN_FREE_FIXED - checkpoint_credit(root / run, FIXED_CHECKPOINT_BYTES) if reserve or automatic else MIN_FREE
@@ -210,8 +220,14 @@ def arm(root, work, plan, compute, role):
     hints = {}
     if near_miss and (resident := resident_branch_hint(parent)) is not None:
         hints["resident_branch"] = resident
-    tip = activity(activity_work, plan, label, train, run, root, parent, None, start, end - start, lr=plan["lr"],
-                   training_options=options, before_launch=before_launch, **hints)
+    def launch(time_left):
+        return activity(activity_work, plan, label, train, run, root, parent, None, train_start, end - train_start,
+                        lr=plan["lr"], training_options={**options, "timeout": time_left}, before_launch=before_launch, **hints)
+
+    if direct is not None:
+        tip = run_compact_control(root / run, work, compute, role, end, allowance, launch)
+    else:
+        tip = launch(timed_phase(work, compute, role, .7 * (end - start) + 360 if paired_ce else allowance))
     return verify_tail(tip, plan, role)
 
 
@@ -219,6 +235,9 @@ def verify_tail(tip, plan, role):
     start, end = plan["start"], plan["end"]
     parent = Path(plan["sources"][role])
     run = tip.parents[1]
+    direct = plan.get("direct_control") if role == "control" else None
+    train_start = start if direct is None else direct["start"]
+    average_from = start if direct is None else direct["average_from"]
     stages = list(range(start + RECOVERY_INTERVAL, end + 1, RECOVERY_INTERVAL))
     gate = near_miss_candidate_gate(plan, role)
     step = end
@@ -231,7 +250,7 @@ def verify_tail(tip, plan, role):
         stages = [at for at in stages if at <= step]
     inputs = {"init.ckpt": str(parent), "init.damage": None, "init.selection": None,
               "prune.enabled": False, "defrost.enabled": False, "optim.lr": plan["lr"],
-              "optim.schedule": "constant", "data.eval_splits": ["holdout"], "train.steps": end - start,
+              "optim.schedule": "constant", "data.eval_splits": ["holdout"], "train.steps": end - train_start,
               "model.drop_rate": plan.get("model_drop_rate", .2), "aug.train_img_size": 224, "aug.smoothing": 0.}
     if plan.get("variant") in (RESERVE_TAIL_VARIANT, NEAR_MISS_TAIL_VARIANT, PAIRED_CE_VARIANT):
         inputs.update({"init.saved_mask_repair": None, "collector.enabled": False,
@@ -249,8 +268,13 @@ def verify_tail(tip, plan, role):
         source = read(parent.parents[1] / "config.json")
         inputs.update({key: source[key] for key in ("seed", "data", "aug", "model")})
     if plan.get("skip_start_eval") is True:
-        verify_start_holdout(plan, parent)
+        verify_start_holdout({**plan, "start": train_start}, parent)
         inputs["train.eval_at_start"] = False
+    if direct is not None:
+        strict_start = direct["strict_from"]
+        inputs.update({"train.deterministic_recovery_holdout_start": strict_start, "train.early_holdout_every": 2 * RECOVERY_INTERVAL,
+                       "train.early_holdout_until_step": direct["early_until"] if direct["early_until"] < strict_start else None,
+                       "train.max_holdout_loss": .72, "train.min_holdout_top1": .82})
     if "grad_accum_steps" in plan:
         inputs["train.grad_accum_steps"] = plan["grad_accum_steps"]
     if "training_seed" in plan:
@@ -265,10 +289,24 @@ def verify_tail(tip, plan, role):
         if gate.first_check_top1_slack is not None:
             inputs["train.recovery"]["first_check_top1_slack"] = gate.first_check_top1_slack
     validate_training_inputs(run, inputs)
-    if (complete_checkpoint(run, step).resolve() != tip or not same_checkpoint_masks(parent, tip)
-            or not observed_full_recovery(run, start, stages, deterministic_holdout=True)):
-        raise ValueError(f"The {role} tail differs from its fixed mask or deterministic schedule")
     metrics = holdout(run)
+    witnessed = stages
+    witness_options = {}
+    if direct is not None:
+        every = RECOVERY_INTERVAL
+        expected = [*range(train_start + 2 * every, direct["early_until"], 2 * every),
+                    *range(direct["early_until"], end + 1, every)]
+        if (sorted(metrics) != expected
+                or any(not .82 <= row["top1"] <= 1 or not 0 < row["loss"] <= .72 or not 0 < row["t"] < plan["deadline"]
+                       or row.get("evaluator") != (DETERMINISTIC_HOLDOUT if step >= strict_start else None)
+                       for step, row in metrics.items())):
+            raise ValueError("The direct no-cut control lacks its registered safety checks")
+        witnessed = [step for step in expected if step > average_from]
+        witness_options["deterministic_start"] = strict_start
+        stages = holdout_window(end)
+    if (complete_checkpoint(run, step).resolve() != tip or not same_checkpoint_masks(parent, tip)
+            or not observed_full_recovery(run, average_from, witnessed, deterministic_holdout=True, **witness_options)):
+        raise ValueError(f"The {role} tail differs from its fixed mask or deterministic schedule")
     if plan.get("variant") == PAIRED_CE_VARIANT:
         if any(metrics.get(row["step"]) != row for row in plan["prefix"][role]["holdout"]):
             raise ValueError(f"The {role} tail changed a retained deterministic holdout")

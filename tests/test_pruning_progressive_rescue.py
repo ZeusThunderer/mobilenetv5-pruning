@@ -28,6 +28,108 @@ def checkpoint(run, step, record, *, tracker=None):
     return path
 
 
+def test_scoped_near_miss_controls_use_one_frozen_trajectory(modules, tmp_path, monkeypatch):
+    progressive, rescue, tail = modules
+    stage = progressive.Stage(start=1125250, cuts=1, target=30639, lr=1.9e-6)
+    parent = checkpoint(tmp_path / "accepted", stage.start, progressive.record)
+    cut = checkpoint(tmp_path / "moving", stage.end, progressive.record)
+    original = {"work": "progressive_v3", "cycle": 417, "parent": str(parent), "source": str(parent),
+                "max_loss": .69, "min_top1": .835, "total": 295889472, "deadline": time.time() + 10000,
+                "four_cut_tail": True, "stage3_only": True, "continuous_compact_recovery": True,
+                "control_strict_window_only": True, "early_control_holdout_every": 500,
+                "training_seed": 1, "training_crop_scale": [.5, 1.], "control_source_holdout_sha256": "accepted"}
+    args = (tmp_path, original, stage, {}, cut, stage.end, stage.nominal_net, 0)
+    plan = rescue.recovery_plan(*args, None, mask_net=stage.nominal_net)
+    assert plan["direct_control"] == {"start": stage.start, "average_from": stage.average_from,
+                                      "strict_from": stage.window[0], "early_until": stage.window[0]}
+    assert plan["sources"]["control"] == str(parent)
+    legacy = rescue.recovery_plan(*args, {}, mask_net=stage.nominal_net)
+    assert "direct_control" not in legacy and legacy["sources"]["control"] != str(parent)
+    assert rescue.recovery_plan(*args, legacy, mask_net=stage.nominal_net) == legacy
+    assert rescue.recovery_plan(*args, plan, mask_net=stage.nominal_net) == plan
+    assert (rescue.minimum_recovery_free(tmp_path, original, stage, stage.end, attempt=0, registered=legacy)
+            == rescue.minimum_recovery_free(tmp_path, original, stage, stage.end, attempt=0) + rescue.FIXED_CHECKPOINT_BYTES)
+
+    config = {"seed": 1, "data": {}, "aug": {"scale": [.5, 1.]}, "model": {},
+              "optim": {"schedule": "linear_tail_recovery", "min_lr_ratio": 1., "lr": stage.lr, "warmup_steps": 500},
+              "train": {"moving_recovery_average_start": stage.average_from, "grad_accum_steps": 1}}
+    progressive.record(cut.parents[1] / "config.json", config)
+    end = stage.end + 750
+    tip = checkpoint(tmp_path / tail.tail_run(plan, "control"), end, progressive.record)
+    fixed = {**config, "optim": {**config["optim"], "schedule": "constant"}}
+    progressive.record(tip.parents[1] / "config.json", fixed)
+    monkeypatch.setattr(rescue, "reused_control_holdout", lambda *a: True)
+    monkeypatch.setattr(rescue, "verify_control_anchor", lambda *a: end)
+    monkeypatch.setattr(rescue, "reference", lambda *a: pytest.fail("launched a separate no-cut prefix"))
+    monkeypatch.setattr(tail, "run_compact_control", lambda _run, _work, _compute, _role, _end, _seconds, launch: launch(None))
+
+    def verify_source(plan, path):
+        assert (plan["start"], path) == (stage.start, parent)
+
+    monkeypatch.setattr(tail, "verify_start_holdout", verify_source)
+
+    def launch(_work, _plan, _label, _train, _run, _root, source, _selection, start, steps, *, lr, training_options,
+               before_launch, **_kwargs):
+        assert (source, start, steps, lr) == (parent, stage.start, end - stage.start, stage.lr)
+        assert training_options["fixed_recovery_average_start"] == stage.average_from
+        assert training_options["deterministic_recovery_holdout_start"] == stage.window[0]
+        assert training_options["early_holdout_every"] == 500
+        return tip
+
+    def verified(path, measured, role):
+        assert (path, measured["end"], role) == (tip, end, "control")
+        return {"checkpoint": str(path)}
+
+    monkeypatch.setattr(tail, "activity", launch)
+    monkeypatch.setattr(tail, "verify_tail", verified)
+    monkeypatch.setattr(rescue, "verify_tail", verified)
+    work = tmp_path / "cycle_417/progressive_v3/near_miss_primary"
+    state = {"checkpoint": str(parent), "step": stage.start}
+    live = rescue.matched_rescue_control(tmp_path, work, state, original, stage, plan, end, object())
+    assert rescue.matched_rescue_control(tmp_path, work, state, original, stage, plan, end, None) == live
+    fixed["optim"]["lr"] /= 2
+    progressive.record(tip.parents[1] / "config.json", fixed)
+    with pytest.raises(ValueError, match="original optimizer"):
+        rescue.matched_rescue_control(tmp_path, work, state, original, stage, plan, end, None)
+
+
+@pytest.mark.parametrize("failure", ["terminal loss", "terminal safety stop", "prefix cadence", None])
+def test_direct_rescue_replays_every_safety_check(modules, tmp_path, monkeypatch, failure):
+    progressive, _, tail = modules
+    start = 1125250
+    stage = progressive.Stage(start=start, cuts=1, target=30639, lr=1.9e-6)
+    end = stage.end + 750
+    parent = checkpoint(tmp_path / "accepted", start, progressive.record)
+    tip = checkpoint(tmp_path / "control", end, progressive.record)
+    run = tip.parents[1]
+    deadline = time.time() + 1000
+    plan = {"start": stage.end, "end": end, "lr": stage.lr, "deadline": deadline, "sources": {"control": str(parent)},
+            "max_loss": .69, "min_top1": .835, "variant": tail.NEAR_MISS_TAIL_VARIANT, "skip_start_eval": True,
+            "direct_control": {"start": start, "average_from": stage.average_from,
+                               "strict_from": stage.window[0], "early_until": stage.window[0]}}
+    rows = [{"kind": "holdout", "step": step, "t": deadline - 100, "loss": .63, "top1": .836,
+             "evaluator": "deterministic_eager"} for step in range(stage.window[0], end + 1, 250)]
+    if failure == "terminal loss":
+        rows[-1]["loss"] = .73
+    elif failure == "terminal safety stop":
+        rows.append({"kind": "safety_stop", "step": end})
+    elif failure == "prefix cadence":
+        rows.pop(0)
+    (run / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    monkeypatch.setattr(tail, "validate_training_inputs", lambda *a: None)
+    monkeypatch.setattr(tail, "verify_start_holdout", lambda *a: None)
+    monkeypatch.setattr(tail, "same_checkpoint_masks", lambda *a: True)
+    monkeypatch.setattr(tail, "observed_full_recovery", lambda *a, **k: True)
+    if failure == "terminal safety stop":
+        with pytest.raises(RuntimeError, match="safety stop recorded"):
+            tail.verify_tail(tip, plan, "control")
+    elif failure is not None:
+        with pytest.raises(ValueError, match="registered safety checks"):
+            tail.verify_tail(tip, plan, "control")
+    else:
+        assert tail.verify_tail(tip, plan, "control")["window"] == rows[-3:]
+
+
 def registered_reserve(root, progressive, index, *, top1=.8348, attempt=1, spaced_control=False, separate_reserve=False,
                        after_headroom=False):
     compact = attempt in ("compact", "compact_four")
