@@ -1178,6 +1178,15 @@ In C417 the final prefix holdout preceded initialization of the
 separate control tail by 126.2 seconds. That initialization reported
 57.2 seconds of checkpoint loading. [Control tail metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c417_progressive_v3_near_miss_primary_control/metrics.jsonl)
 
+At 14:09:14 Moscow time C417 was accepted with 21,447 physical
+removals, 2.579172× compression, and 83.54% top-1. The recovered
+candidate's three paired top-1 gaps were −0.09, −0.01 and +0.02
+percentage points. Its CE gaps were −0.001016, −0.000362 and −0.000535.
+It took 47.1 minutes between acceptances, or 27,321 accepted removals
+per calendar hour. The trailing six cycles averaged 20,638 per hour.
+About 794,000 per hour are required for 20× by the cutoff.
+[C417 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_417/accepted.json) · [Paired recovery](/mnt/d/efficient-nn-runs/week_moving_production/cycle_417/progressive_v3/near_miss_primary/result.json)
+
 A read of C398–C417 found 19 registered near-miss plans, 18 terminal
 results and four completed fixed-mask controls. The four controls
 used distinct prefixes and none repeated an equivalent control. They
@@ -1199,14 +1208,34 @@ plan keeps its recorded split control and the GPU speedup is unmeasured.
 
 For the scoped stage 3 continuation, the controller can register a
 second cut at +132 after two ordinary accepted windows with quality
-headroom. The second return is at +201, before the existing +250
-averaging anchor. The trial keeps the accepted per-cut target and
+headroom or one committed full-dose pair with sufficient headroom.
+That path replays the accepted decision, checks the same parent and
+recipe, and binds the pair to the width trial. It can use a qualifying
+fixed-mask recovery. The second return is at +201, before the existing
++250 averaging anchor. The trial keeps the accepted per-cut target and
 shares the opening calibration with the one-cut reserve. A paired
-control at the same endpoint also has the same schedule for either
-arm. Acceptance continues to require the fresh signed dose, protected
-mask checks and the three absolute and paired holdouts. This doubles
-the nominal retained dose at the same training horizon. The actual
-accepted speed and top-1 of the two-cut schedule are pending a GPU run.
+control at the same endpoint has the same schedule for either arm.
+Acceptance still requires the fresh signed dose, protected mask checks
+and three absolute and paired holdouts.
+
+At 14:09:20 the controller resumed C417 and registered C418 with two
+cuts of 30,639 and a one-cut reserve at the same target. This doubles
+the nominal retained dose from 21,447 to 42,894 at the same training
+horizon. Both cuts subsequently removed all 30,639 registered
+positive-score weights entirely in stage 3. The second cut filled its
+fresh gradient screen at +132. Each scheduled return restored 9,192
+recent victims, leaving 42,894 provisional net removals. Checkpoint
+and quality verification remain pending. [C418 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_418/progressive_v3/progressive_plan.json) · [C418 cut ledger](/mnt/d/efficient-nn-runs/week_moving_production/fast_c418_progressive_v3_candidate_0/metrics.jsonl)
+
+A read of the accepted C417 model counted 29,681,316 physical nonzeros
+outside stage 3, including 19,408,033 in stage 2. At 295,889,472 prunable
+weights, 20× allows at most 14,794,473 nonzeros. Even zeroing all of
+stage 3 would therefore give at most 9.969×. The combined stage 2 and
+stage 3 scope leaves 10,273,283 active weights elsewhere. These are
+arithmetic bounds at the current mask. C415 had already qualified
+79,819 physical removals with the stem and classifier protected,
+including live stage 2 cuts capped at 5,132 per later cut.
+[C417 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_417/accepted.json) · [C415 cut ledger](/mnt/d/efficient-nn-runs/week_moving_production/fast_c415_progressive_v3_candidate_keep_classifier_reserve/metrics.jsonl)
 
 The trainer also accepts the +250 average anchor for extended compact
 controls. Previously it accepted only +500 and could reject a registered

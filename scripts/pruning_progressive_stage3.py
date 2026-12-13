@@ -6,13 +6,23 @@ from dataclasses import asdict, replace
 
 import torch
 from pruning_progressive import (
+    COMMIT,
     OPENING_ONLY_CUTS,
+    PROGRESSIVE_WORK,
     RECOVERY_INTERVAL,
     STAGE3_PREFIX,
+    Stage,
+    committed_before,
+    holdout_window,
+    protected_pruning_policy,
     read,
     recipe_digest,
+    recovery_window_passes,
 )
 from pruning_progressive_rescue import timely_receipt
+
+from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
+from sparsify.train.recovery import RAW_LOSS_LIMIT
 
 DIRECTORY = "stage3_opening"
 ARM = "opening"
@@ -86,3 +96,72 @@ def verify_stage3_calibration(work, plan, calibration, pack_path):
 
 def stage3_cut_layers_match(cuts):
     return all(name.startswith(STAGE3_PREFIX) for row in cuts for name in row["layer_removed"])
+
+
+def accepted_width_pair(root, state, deadline, *, quality):
+    """Qualify a width trial from one committed full-dose, same-parent pair."""
+    from pruning_profile_study import matched_window
+    from pruning_progressive_tail import paired_tail_endpoint
+
+    proof = state.get("deadline_policy", {}).get("progressive", {})
+    namespace, reason = proof.get("work"), state.get("reason")
+    if (namespace not in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4]) or proof.get("stage3_only") is not True
+            or proof.get("attempt") != 0 or reason not in ("progressive_paired_holdout", "progressive_fixed_mask_tail")):
+        return None
+    cycle = root / f"cycle_{state['cycle']:03d}"
+    work = cycle / namespace
+    floor, max_loss, total = quality
+    try:
+        stage = Stage(**proof["stage"])
+        original = read(work / "progressive_plan.json")
+        if (stage.cuts != OPENING_ONLY_CUTS or stage.lr != stage.floor_lr or original["stage"] != asdict(stage)
+                or original["cycle"] != state["cycle"] or original["deadline"] != deadline
+                or original["source"] != original["parent"] or original["parent"] != state["previous_checkpoint"]
+                or original.get("candidate_first") is not True or original.get("continuous_compact_recovery") is not True
+                or (original["min_top1"], original["max_loss"], original["total"]) != quality
+                or protected_pruning_policy(original) != protected_pruning_policy(proof)
+                or any(original.get(key) != proof.get(key) for key in ("registration_sha256", "training_seed",
+                                                                       "grad_accum_steps", "max_layer_cut_fraction"))
+                or read(cycle / "accepted.json") != state
+                or not committed_before(cycle, state, deadline, cutoff=deadline, filename=COMMIT, check_rename_time=True)):
+            return None
+        opening = read(work / "progressive_attempt_0.json")
+        if opening["plan_sha256"] != recipe_digest(original) or opening["stage"] != asdict(stage):
+            return None
+        decision, measure = opening, original
+        if reason == "progressive_fixed_mask_tail":
+            measure = read(work / "near_miss_primary/plan.json")
+            decision = read(work / "near_miss_primary/result.json")
+            if (opening["passed"] or measure["attempt"] != 0 or measure["parent"] != original["parent"]
+                    or measure["sources"]["candidate"] != opening["candidate"]["checkpoint"]
+                    or measure["primary_sha256"] != recipe_digest(opening) or proof["rescue_sha256"] != recipe_digest(measure)
+                    or measure["lr"] != stage.lr or measure.get("training_seed") != original.get("training_seed", 0)
+                    or measure.get("grad_accum_steps", 1) != original.get("grad_accum_steps", 1)
+                    or measure.get("training_crop_scale") != original.get("training_crop_scale")):
+                return None
+        candidate, control = decision["candidate"], decision["control"]
+        net = decision["net"]
+        mask_net = measure["mask_net"] if reason == "progressive_fixed_mask_tail" else decision["mask_net"]
+        end = paired_tail_endpoint(measure, candidate) if reason == "progressive_fixed_mask_tail" else decision["endpoint"]
+        if (decision["passed"] is not True or candidate["passed"] is not True or end != state["step"]
+                or decision["plan_sha256"] != recipe_digest(measure) or recipe_digest(decision) != proof["decision_sha256"]
+                or candidate["checkpoint"] != state["checkpoint"] or control["checkpoint"] != proof["control_checkpoint"]
+                or net != state["net_removed"] or min(net, mask_net) < stage.minimum_net
+                or max(net, mask_net) > stage.nominal_net or not 0 < state["live_weights"] < total):
+            return None
+
+        left, right = (arm["window"][-3:] for arm in (candidate, control))
+        if ([row["step"] for row in left] != holdout_window(end) or [row["step"] for row in right] != holdout_window(end)
+                or left[-1] != state["holdout"] or not all(row["evaluator"] == DETERMINISTIC_HOLDOUT
+                   and 0 < row["loss"] <= RAW_LOSS_LIMIT and 0 < row["top1"] <= 1 and 0 < row["t"] < state["accepted_at"]
+                   for row in (*left, *right))):
+            return None
+        by_step = {row["step"]: row for row in left}
+        paired, gaps = matched_window(by_step, {row["step"]: row for row in right}, end)
+        if (not recovery_window_passes(by_step, end, max_loss, floor) or not paired or gaps != decision["paired"]
+                or sorted(row["top1"] for row in left)[1] < floor + .0005
+                or any(row["ce_gap"] > .0025 or row["top1_gap"] < -.003 for row in gaps)):
+            return None
+        return recipe_digest((state, decision))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None

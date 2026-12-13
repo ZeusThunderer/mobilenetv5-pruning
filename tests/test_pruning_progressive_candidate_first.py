@@ -22,6 +22,88 @@ def progressive(monkeypatch):
     return importlib.import_module("pruning_progressive")
 
 
+@pytest.mark.parametrize("recovered", [False, True])
+def test_committed_stage3_pair_can_admit_the_two_cut_trial(progressive, tmp_path, monkeypatch, recovered):
+    stage3 = importlib.import_module("pruning_progressive_stage3")
+    matched = importlib.import_module("pruning_profile_study").matched_window
+    now = time.time()
+    prior = progressive.Stage(start=1125250, cuts=1, target=30639, lr=1.9e-6)
+    request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
+    policy = {"stage3_only": True, "pruning_config": str(progressive.STAGE3_PRUNING_CONFIG),
+              "exclude_groups": list(progressive.PROTECTED_CUT_GROUPS), "training_crop_scale": [.5, 1.]}
+    proof = {**policy, "work": "progressive_v3", "registration_sha256": progressive.recipe_digest(request),
+             "stage": asdict(prior), "attempt": 0, "quality_streak": 0, "training_seed": 1,
+             "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12, "four_cut_tail": True}
+    parent = str(tmp_path / "previous/ckpt/step_01125250")
+    original = {**policy, "work": proof["work"], "cycle": 417, "deadline": now + 10000,
+                "parent": parent, "source": parent, "stage": asdict(prior), "candidate_first": True,
+                "registration_sha256": proof["registration_sha256"], "training_seed": 1,
+                "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12, "four_cut_tail": True,
+                "continuous_compact_recovery": True, "min_top1": .835, "max_loss": .69, "total": 295889472}
+    cycle = tmp_path / "cycle_417"
+    history = cycle / proof["work"]
+    rescue_path = history / "near_miss_primary"
+    rescue_path.mkdir(parents=True)
+    progressive.record(history / "progressive_plan.json", original)
+    end = prior.end + 750 if recovered else prior.end
+    candidate, control = (str(tmp_path / role / "ckpt" / f"step_{end:08d}") for role in ("candidate", "control"))
+    net = prior.nominal_net
+
+    def rows(top1, loss):
+        return [{"kind": "holdout", "step": step, "t": now - 60, "top1": accuracy, "loss": loss,
+                 "evaluator": "deterministic_eager"} for step, accuracy in zip(progressive.holdout_window(end), top1, strict=True)]
+
+    left, right = rows((.8356, .8358, .8354), .62845), rows((.8365, .8359, .8355), .6285)
+    passed, gaps = matched({row["step"]: row for row in left}, {row["step"]: row for row in right}, end)
+    assert passed
+    result = {"plan_sha256": progressive.recipe_digest(original), "stage": asdict(prior), "net": net, "mask_net": net,
+              "passed": True, "endpoint": end, "paired": gaps,
+              "candidate": {"checkpoint": candidate, "passed": True, "window": left},
+              "control": {"checkpoint": control, "passed": True, "window": right}}
+    decision_path = history / "progressive_attempt_0.json"
+    if recovered:
+        rejected = str(tmp_path / "rejected/ckpt" / f"step_{prior.end:08d}")
+        opening = {"passed": False, "plan_sha256": result["plan_sha256"], "stage": asdict(prior),
+                   "candidate": {"checkpoint": rejected, "passed": False}}
+        progressive.record(decision_path, opening)
+        measure = {"attempt": 0, "parent": parent, "primary_sha256": progressive.recipe_digest(opening),
+                   "sources": {"candidate": rejected}, "start": prior.end, "end": prior.end + 1000,
+                   "first_check_top1_slack": .001, "lr": prior.lr, "mask_net": net, "training_seed": 1,
+                   "training_crop_scale": [.5, 1.]}
+        proof["rescue_sha256"] = result["plan_sha256"] = progressive.recipe_digest(measure)
+        progressive.record(rescue_path / "plan.json", measure)
+        decision_path = rescue_path / "result.json"
+    progressive.record(decision_path, result)
+    proof.update(decision_sha256=progressive.recipe_digest(result), control_checkpoint=control)
+    state = {"cycle": 417, "accepted_at": now - 5, "step": end, "checkpoint": candidate, "previous_checkpoint": parent,
+             "holdout": left[-1], "live_weights": 114722645, "net_removed": net,
+             "reason": "progressive_fixed_mask_tail" if recovered else "progressive_paired_holdout",
+             "deadline_policy": {"progressive": proof}}
+    progressive.record(cycle / "accepted.json", state)
+    assert progressive.committed_before(cycle, state, original["deadline"], filename=progressive.COMMIT)
+    quality = (.835, .69, 295889472)
+    witness = stage3.accepted_width_pair(tmp_path, state, original["deadline"], quality=quality)
+    assert witness == progressive.recipe_digest((state, result))
+
+    work = tmp_path / "cycle_418/progressive_v3"
+    work.mkdir(parents=True)
+    monkeypatch.setattr(progressive, "control_source_holdout", lambda *a: state["holdout"])
+    monkeypatch.setattr(progressive.shutil, "disk_usage", lambda _root: SimpleNamespace(free=2 * progressive.WIDENED_MIN_FREE))
+    settings = {"mode": "moving", "min_top1": quality[0], "max_loss": quality[1], "prunable_weights": quality[2],
+                "progressive_pruning": request}
+    compute = SimpleNamespace(deadline=original["deadline"], remaining_seconds=10000, checkpoint=lambda: 10000)
+    plan, stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
+    reserve = progressive.reserve_stage(stage, plan, False)
+    assert plan["stage3_paired_predecessor_sha256"] == witness
+    assert stage.cuts == 2 and reserve.cuts == 1 and stage.target == reserve.target == prior.target
+    assert stage.fixed == reserve.fixed and stage.window == reserve.window
+    assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
+    progressive.record(decision_path, {**result, "plan_sha256": "unwitnessed"})
+    assert stage3.accepted_width_pair(tmp_path, state, original["deadline"], quality=quality) is None
+    with pytest.raises(ValueError, match="changed on resume"):
+        progressive.registered_plan(tmp_path, work, state, settings, compute)
+
+
 @pytest.mark.parametrize(("stage3", "wider_crop", "widen"),
                          [(False, False, False), (True, False, False), (True, True, False), (True, True, True)])
 def test_protected_continuation_keeps_its_schedule_and_scope(progressive, tmp_path, monkeypatch, stage3, wider_crop, widen):

@@ -367,10 +367,10 @@ def next_stage(previous, start, *, version, grow_dose=False, grow_wide=False, gr
     return replace(prior, start=start, cuts=cuts, target=target)
 
 
-def stage3_width_challenger(state):
+def stage3_width_challenger(state, *, measured_pair=False):
     previous = state.get("deadline_policy", {}).get("progressive", {})
-    if (previous.get("stage3_only") is not True or state.get("reason") != "progressive_paired_holdout"
-            or previous.get("attempt") != 0 or previous.get("quality_streak", 0) < 2
+    ordinary_streak = state.get("reason") == "progressive_paired_holdout" and previous.get("quality_streak", 0) >= 2
+    if (previous.get("stage3_only") is not True or not (ordinary_streak or measured_pair) or previous.get("attempt") != 0
             or "signed_repair_net" in previous or previous.get("grad_accum_steps", 1) != 1):
         return None
     stage = Stage(**previous["stage"])
@@ -938,6 +938,7 @@ def registered_plan(root, work, state, settings, compute):
     width_deferred = False
     compact_width_growth = False
     stage3_width_growth = False
+    stage3_predecessor = None
     interpolated_dose = False
     four_cut_dose_probe = False
     slower_dose_probe = None
@@ -997,11 +998,21 @@ def registered_plan(root, work, state, settings, compute):
             existing is None or existing.get("stage3_width_growth") is True
         ):
             wider = stage3_width_challenger(state)
+            witness = None
+            if wider is None and stage3_width_challenger(state, measured_pair=True) is not None and (
+                existing is None or "stage3_paired_predecessor_sha256" in existing
+            ):
+                from pruning_progressive_stage3 import accepted_width_pair
+
+                witness = accepted_width_pair(root, state, compute.deadline, quality=quality)
+                if witness is not None:
+                    wider = stage3_width_challenger(state, measured_pair=True)
             if wider is not None and (existing is not None or (
                 compute.remaining_seconds > 2 * stage_budget_seconds(wider)
                 and shutil.disk_usage(root).free >= WIDENED_MIN_FREE
             )):
                 stage3_width_growth = True
+                stage3_predecessor = witness
                 fallback = wider
         source, stage = parent, fallback or next_stage(
             previous, start, version=version, grow_dose=grow_dose, grow_wide=wide_dose_growth,
@@ -1101,6 +1112,8 @@ def registered_plan(root, work, state, settings, compute):
         base["compact_width_growth"] = True
     if stage3_width_growth:
         base["stage3_width_growth"] = True
+    if stage3_predecessor is not None:
+        base["stage3_paired_predecessor_sha256"] = stage3_predecessor
     if interpolated_dose:
         base["interpolated_dose"] = True
     if four_cut_dose_probe:
@@ -1209,6 +1222,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("incumbent_cuts") != base.get("incumbent_cuts")
                 or plan.get("compact_width_growth") is not base.get("compact_width_growth")
                 or plan.get("stage3_width_growth") is not base.get("stage3_width_growth")
+                or plan.get("stage3_paired_predecessor_sha256") != base.get("stage3_paired_predecessor_sha256")
                 or plan.get("bind_control_schedule") is not base.get("bind_control_schedule")
                 or plan.get("wide_dose_growth") is not base.get("wide_dose_growth")
                 or plan.get("interpolated_dose") is not base.get("interpolated_dose")
@@ -2541,6 +2555,15 @@ def verify_pending(work, state, pending, cutoff):
         verify_headroom_request(work.parent, state, {**plan, "warm_anchor": plan["source"]}, plan["deadline"])
     stage = Stage(**plan["stage"])
     previous = state.get("deadline_policy", {}).get("progressive", {})
+    stage3_pair = False
+    if "stage3_paired_predecessor_sha256" in plan:
+        from pruning_progressive_stage3 import accepted_width_pair
+
+        quality = plan["min_top1"], plan["max_loss"], plan["total"]
+        witness = accepted_width_pair(work.parent, state, plan["deadline"], quality=quality)
+        if plan.get("stage3_width_growth") is not True or witness is None or witness != plan["stage3_paired_predecessor_sha256"]:
+            raise ValueError("The stage 3 width comparison lost its committed paired predecessor")
+        stage3_pair = True
     if "stage3_width_growth" in plan:
         if (plan["stage3_width_growth"] is not True or policy.get("stage3_only") is not True
                 or namespace not in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4])
@@ -2548,7 +2571,7 @@ def verify_pending(work, state, pending, cutoff):
                 or plan["source"] != state["checkpoint"] or plan.get("candidate_first") is not True
                 or plan.get("continuous_compact_recovery") is not True
                 or plan.get("incumbent_cuts") != OPENING_ONLY_CUTS or plan.get("shared_reserve_calibration") is not True
-                or "joint_reserve_calibration" in plan or stage != stage3_width_challenger(state)):
+                or "joint_reserve_calibration" in plan or stage != stage3_width_challenger(state, measured_pair=stage3_pair)):
             raise ValueError("The stage 3 width comparison lacks its qualified one-cut predecessor and reserve")
     elif policy.get("stage3_only") is True and previous.get("stage", {}).get("cuts") != stage.cuts:
         raise ValueError("Stage 3 width changed without a registered comparison")
