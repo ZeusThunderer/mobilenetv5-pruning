@@ -817,6 +817,25 @@ after applying the same group exclusions. The trainer loaded that frozen
 pack and removed exactly 28,512 weights at step 1,122,000 with no
 classifier removals. [Reserve cut ledger](/mnt/d/efficient-nn-runs/week_moving_production/fast_c415_progressive_v3_candidate_keep_classifier_reserve/metrics.jsonl)
 
+All four slots removed exactly 28,512 weights and returned 8,554 each.
+The signed ledger records 79,832 net removals over 326.7 seconds from the
+opening through the last return, with zero classifier cuts. The compiled
+holdout at step 1,122,500 reached 83.37% top-1 and CE 0.632856.
+The first two strict observations reached 83.48% and 83.42% top-1 with CE
+0.631857 and 0.630769. Both fell below the 83.50% floor. The final
+three reached 83.53%, 83.51% and 83.56% with CE 0.630451, 0.630607
+and 0.631617. The candidate passed the strict absolute window at
+step 1,123,750 and started saving its checkpoint. The same-parent
+control and endpoint dose audit follow that save.
+[Reserve cut and holdout ledger](/mnt/d/efficient-nn-runs/week_moving_production/fast_c415_progressive_v3_candidate_keep_classifier_reserve/metrics.jsonl)
+
+Transparent NTFS compression recovered about 1.26 GiB on D: from the
+three finished fixed-mask diagnostic `halt.pt` files (SAM, backbone-only,
+and full-model). Each file retained its original path, logical size,
+modification time and SHA-256. D: had 15.84 GiB free before the reserve's
+terminal checkpoint, above the 14.47 GiB initial pair guard. The reserve
+and its accepted source were outside the compression operation.
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1
