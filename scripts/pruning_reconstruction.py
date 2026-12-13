@@ -526,7 +526,7 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
     train_cfg = getattr(cfg, "train", None)
     # Calibration collects full-model gradients at the accepted weights.
     # Discard the parent recovery settings together before building the collector.
-    for key in ("head_only", "recovery_affine", "averaged_recovery_rank_from_start"):
+    for key in ("head_only", "recovery_affine", "averaged_recovery_rank_from_start", "averaged_fixed_backbone_only"):
         if getattr(train_cfg, key, False):
             setattr(train_cfg, key, False)
     for key in ("head_only_after", "fixed_tail_blocks", "recovery_weight_average_every", "fixed_recovery_average_start",

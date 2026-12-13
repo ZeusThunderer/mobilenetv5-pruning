@@ -769,7 +769,8 @@ def test_averaged_feature_phase_switches_at_the_anchor_and_resumes(packed, tmp_p
         assert torch.equal(wanted, actual)
 
 
-def test_named_backbone_recovery_keeps_checkpointed_gradients_and_resumes(packed, tmp_path):
+@pytest.mark.parametrize("backbone_only", [False, True])
+def test_named_backbone_recovery_keeps_checkpointed_gradients_and_resumes(packed, tmp_path, backbone_only):
     from timm.models._manipulate import checkpoint_seq
 
     class CheckpointedBackbone(TinyBackbone):
@@ -787,9 +788,10 @@ def test_named_backbone_recovery_keeps_checkpointed_gradients_and_resumes(packed
         *OVERRIDES, f"data.root={packed}", "prune.enabled=false", "defrost.enabled=false", "collector.enabled=false",
         "train.eval_every=2", "train.recovery_weight_average_every=2", "train.fixed_recovery_average_start=4",
         "train.averaged_fixed_backbone_blocks=[[0,0],[1,0]]",
+        *(["train.averaged_fixed_backbone_only=true"] if backbone_only else []),
     ])
     original = CheckpointedBackbone().state_dict()
-    scope = ("blocks.0.0.", "blocks.1.0.", "msfa.", "classifier.")
+    scope = ("blocks.0.0.", "blocks.1.0.") if backbone_only else ("blocks.0.0.", "blocks.1.0.", "msfa.", "classifier.")
     expected = {name for name in original if name.startswith(scope)}
 
     def replay(end, run_dir, resume=None):
@@ -814,10 +816,15 @@ def test_named_backbone_recovery_keeps_checkpointed_gradients_and_resumes(packed
     assert gradients == [(step, set(original) if step < 4 else expected) for step in range(8)]
     assert [event["step"] for event in events] == [4]
     assert events[0]["configured_step"] == 4 and events[0]["backbone_blocks"] == [[0, 0], [1, 0]]
-    assert events[0]["trainable_parameters"] == 3234 and "last_blocks" not in events[0]
+    assert events[0]["trainable_parameters"] == sum(original[name].numel() for name in expected)
+    assert events[0].get("backbone_only", False) is backbone_only and "last_blocks" not in events[0]
     assert whole.model.grad_checkpointing
     for name, param in whole.model.named_parameters():
         assert whole.optimizer.state[param]["step"] == (8 if name in expected else 4)
+    if backbone_only:
+        prefix, _, _ = replay(4, tmp_path / "prefix")
+        for name, tensor in prefix.model.state_dict().items():
+            assert torch.equal(tensor, whole.model.state_dict()[name]) is (name not in expected)
 
     split, _, _ = replay(5, tmp_path / "split")
     stored = checkpoint.save(split, tmp_path / "saved")
@@ -836,6 +843,8 @@ def test_named_backbone_recovery_keeps_checkpointed_gradients_and_resumes(packed
     ["train.averaged_fixed_backbone_blocks=[[0,false]]"],
     ["train.averaged_fixed_backbone_blocks=[[-1,0]]"],
     ["train.averaged_fixed_backbone_blocks=[0,0]"],
+    ["train.averaged_fixed_backbone_only=true", "train.averaged_fixed_backbone_blocks=[]"],
+    ["train.averaged_fixed_backbone_only=true", "train.averaged_fixed_backbone_blocks=null"],
     ["train.fixed_recovery_average_start=null"],
     ["train.averaged_fixed_tail_blocks=0"],
     ["train.fixed_tail_blocks=0"],
@@ -848,7 +857,7 @@ def test_named_backbone_recovery_rejects_invalid_scope(overrides):
         "train.recovery_weight_average_every=2", "train.fixed_recovery_average_start=4",
         "train.averaged_fixed_backbone_blocks=[[0,0]]", *overrides,
     ])
-    with pytest.raises(ValueError, match="backbone|averaging|average anchor"):
+    with pytest.raises(ValueError, match="(?i)backbone|averaging|average anchor"):
         build_state(cfg, model=TinyBackbone(), num_classes=2)
 
 
@@ -866,10 +875,15 @@ def test_named_backbone_recovery_rejects_separate_training_forward():
         configure_training(state)
 
 
-@pytest.mark.parametrize(("prior", "requested", "changes"), [
-    ([[0, 0]], "[[0,1]]", True), (None, "[[0,0]]", True), (None, "null", False),
+@pytest.mark.parametrize(("prior", "requested", "prior_only", "requested_only", "error"), [
+    ([[0, 0]], "[[0,1]]", False, False, "blocks"),
+    (None, "[[0,0]]", False, False, "blocks"),
+    (None, "null", False, False, None),
+    ([[0, 0]], "[[0,0]]", True, False, "scope"),
+    ([[0, 0]], "[[0,0]]", False, True, "scope"),
 ])
-def test_named_backbone_recovery_resume_checks_config_identity(tmp_path, monkeypatch, prior, requested, changes):
+def test_named_backbone_recovery_resume_checks_config_identity(tmp_path, monkeypatch, prior, requested,
+                                                               prior_only, requested_only, error):
     import importlib
     import sys
 
@@ -879,21 +893,24 @@ def test_named_backbone_recovery_resume_checks_config_identity(tmp_path, monkeyp
     previous = to_dict(load(config, overrides))
     if prior is not None:
         previous["train"]["averaged_fixed_backbone_blocks"] = prior
+    if prior_only:
+        previous["train"]["averaged_fixed_backbone_only"] = True
     run = tmp_path / "runs" / "named"
     run.mkdir(parents=True)
     (run / "config.json").write_text(json.dumps(previous))
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "argv", ["train", "--config", str(config), "--resume", "latest",
-                                      "--set", *overrides, f"train.averaged_fixed_backbone_blocks={requested}"])
+                                      "--set", *overrides, f"train.averaged_fixed_backbone_blocks={requested}",
+                                      f"train.averaged_fixed_backbone_only={requested_only}"])
     entrypoint = importlib.import_module("train")
 
     def reached_model_setup(_):
         raise RuntimeError("model setup reached")
 
     monkeypatch.setattr(entrypoint, "build_state", reached_model_setup)
-    if changes:
-        with pytest.raises(ValueError, match="fixed backbone blocks changed on resume"):
+    if error:
+        with pytest.raises(ValueError, match=f"fixed backbone {error} changed on resume"):
             entrypoint.main()
     else:
         with pytest.raises(RuntimeError, match="model setup reached"):

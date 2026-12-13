@@ -562,6 +562,8 @@ def main() -> None:
             raise ValueError("Averaged fixed tail blocks changed on resume")
         if previous_train.get("averaged_fixed_backbone_blocks") != getattr(cfg.train, "averaged_fixed_backbone_blocks", None):
             raise ValueError("Averaged fixed backbone blocks changed on resume")
+        if previous_train.get("averaged_fixed_backbone_only", False) != getattr(cfg.train, "averaged_fixed_backbone_only", False):
+            raise ValueError("Averaged fixed backbone scope changed on resume")
         if previous_train.get("bounded_minimum_net") != getattr(cfg.train, "bounded_minimum_net", None):
             raise ValueError("Bounded minimum net removals changed on resume")
         for field in ("recovery_switch_step", "recovery_lr", "averaged_recovery_switch_step", "averaged_recovery_lr",

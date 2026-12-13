@@ -2358,13 +2358,14 @@ def ensure_shared_control(root, work, state, settings, compute, end, time_left, 
     return segments
 
 
-def observed_feature_recovery(run, stage, blocks, steps, *, backbone_blocks=None):
+def observed_feature_recovery(run, stage, blocks, steps, *, backbone_blocks=None, backbone_only=False):
     rows = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes())]
     transitions = [row for row in rows if row["kind"] == "fixed_feature_recovery"]
     averaged = {row["step"] for row in rows if row["kind"] == "recovery_weight_average"}
     scope_key, scope = ("last_blocks", blocks) if backbone_blocks is None else ("backbone_blocks", backbone_blocks)
     return (bool(transitions) and transitions[0]["step"] == stage
-            and all(row["configured_step"] == stage and row.get(scope_key) == scope for row in transitions)
+            and all(row["configured_step"] == stage and row.get(scope_key) == scope
+                    and row.get("backbone_only", False) is backbone_only for row in transitions)
             and set(steps) <= averaged)
 
 

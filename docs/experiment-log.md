@@ -700,6 +700,37 @@ started. C414 stays the best verified checkpoint at 2.576416× and
 per calendar hour. At 08:09 Moscow time about 132 hours remained, and
 20× required about 759,000 accepted removals per hour. [Midpoint result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/compact_challenger/parent_anchor_screen/result.json)
 
+A fixed-mask recovery from the four-cut checkpoint confines training and
+weight averaging to stage 3 blocks 2, 4, 6 and 8. The saved mask identifies
+5,919, 6,221, 5,309 and 5,309 newly halted positions in those blocks,
+respectively. Together they account for 22,758 of 93,140 net removals.
+The selected blocks contain 26,234,880 trainable parameters. The
+classifier, multiscale aggregation and all other blocks stay frozen.
+The optimizer retains its original groups for future branches and resumes.
+The trial keeps batch size 64, augmentation, labelled CE, the constant
+1.9e-6 learning rate and the existing 250-update averaging and holdout
+cadence. A failed strict top-1 check stops the branch as soon as the
+750-update qualifying window is out of reach. A pass starts one matched
+control from the accepted parent. [Selected-block plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/compact_challenger/backbone_only_tail/plan.json)
+
+After the cold compile, the selected-block trainer sustained about 428
+images/s versus about 163 in full-model recovery. The first strict check
+reached 83.30% top-1 and CE 0.632079, two more correct predictions than
+the full-model tail at the same offset and 20 below the acceptance floor.
+The trainer saved step 1,123,500 and stopped after 307 occupied seconds.
+The fixed mask was verified, and the matched control remained unstarted.
+C414 stays accepted. An independent checkpoint scan verified bitwise
+equality for all 269,941,032 parameters outside the selected blocks,
+changes in 20 tensors inside the blocks and all 93,140 physical removals.
+[Selected-block result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/compact_challenger/backbone_only_tail/result.json) · [Scope audit](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/compact_challenger/backbone_only_tail/scope_audit.json)
+
+One strict BF16 evaluation of the complete historical C393 checkpoint
+reached 83.60% top-1 and CE 0.631814. Its original compiled holdout had
+reported 83.69%. The strict result is four correct predictions above
+current C414 and five below the registered 83.65% alternate-start floor.
+C393 also has 2,381,637 more live weights. The screen rejected the old
+starting point. [Historical checkpoint comparison](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/historical_c393_strict/result.json)
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1

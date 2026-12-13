@@ -569,6 +569,7 @@ def ensure_training(
     fixed_tail_blocks: int | None = None,
     averaged_fixed_tail_blocks: int | None = None,
     averaged_fixed_backbone_blocks: list[list[int]] | None = None,
+    averaged_fixed_backbone_only: bool = False,
     bounded_minimum_net: int | None = None,
     saved_mask_repair: tuple[str, str] | None = None,
     guard_at_start: bool = False,
@@ -712,6 +713,10 @@ def ensure_training(
                 or head_only or head_only_after is not None):
             raise ValueError("Selected backbone recovery requires an exclusive fixed-mask averaging anchor")
         options["train.averaged_fixed_backbone_blocks"] = averaged_fixed_backbone_blocks
+    if type(averaged_fixed_backbone_only) is not bool or averaged_fixed_backbone_only and not averaged_fixed_backbone_blocks:
+        raise ValueError("Backbone-only recovery requires a nonempty selected block scope")
+    if averaged_fixed_backbone_only:
+        options["train.averaged_fixed_backbone_only"] = True
     if head_only_after is not None:
         if (head_only or moving_budget is not None or selection is not None or attenuation or lr is None
                 or step_lr is not None or recovery_schedule is not None):
@@ -1182,6 +1187,7 @@ def ensure_training(
                 "train.fixed_tail_blocks": None,
                 "train.averaged_fixed_tail_blocks": None,
                 "train.averaged_fixed_backbone_blocks": None,
+                "train.averaged_fixed_backbone_only": None,
                 "train.bounded_minimum_net": None,
                 "train.retire_expired_collector": None,
                 "aug.train_img_size": None,

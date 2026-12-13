@@ -109,7 +109,7 @@ def feature_tail_modules(model, last_blocks):
     return suffix, aggregation, head
 
 
-def named_backbone_modules(model, coordinates):
+def named_backbone_modules(model, coordinates, *, backbone_only=False):
     stages = getattr(model, "blocks", None)
     aggregation, head = getattr(model, "msfa", None), getattr(model, "classifier", None)
     if (not isinstance(stages, torch.nn.Sequential) or not len(stages)
@@ -127,6 +127,10 @@ def named_backbone_modules(model, coordinates):
         if (stage, block) in blocks:
             raise ValueError("Named backbone recovery coordinates must be unique")
         blocks[stage, block] = stages[stage][block]
+    if backbone_only:
+        if not blocks:
+            raise ValueError("Backbone-only recovery needs at least one trainable block")
+        return tuple(blocks.values())
     return (*blocks.values(), aggregation, head)
 
 
@@ -201,11 +205,15 @@ def configure_training(state):
             raise ValueError("Late feature recovery requires an exclusive fixed-mask averaging anchor")
         feature_tail_modules(state.model, feature_tail)
     backbone_blocks = getattr(train_cfg, "averaged_fixed_backbone_blocks", None)
+    backbone_only = getattr(train_cfg, "averaged_fixed_backbone_only", False)
+    if type(backbone_only) is not bool or backbone_only and backbone_blocks is None:
+        raise ValueError("Backbone-only recovery requires explicit selected blocks")
+    selected_modules = None
     if backbone_blocks is not None:
         if (getattr(train_cfg, "fixed_recovery_average_start", None) is None or head_only or feature_tail is not None
                 or getattr(state, "training_forward", None) is not None):
             raise ValueError("Named backbone recovery requires an exclusive explicit fixed-mask averaging anchor")
-        named_backbone_modules(state.model, backbone_blocks)
+        selected_modules = named_backbone_modules(state.model, backbone_blocks, backbone_only=backbone_only)
     margin_weight = getattr(train_cfg, "averaged_recovery_margin_weight", None)
     rank_temperature = getattr(train_cfg, "averaged_recovery_rank_temperature", None)
     rank_from_start = getattr(train_cfg, "averaged_recovery_rank_from_start", False)
@@ -227,6 +235,9 @@ def configure_training(state):
         parameters = state.model.parameters()
         if head_only:
             parameters = (parameter for parameter in parameters if parameter.requires_grad)
+        elif backbone_only:
+            trainable = {id(parameter) for module in selected_modules for parameter in module.parameters()}
+            parameters = (parameter for parameter in parameters if id(parameter) in trainable)
         state.recovery_average = RecoveryWeightAverage(
             parameters, average_every, activation_step=activation_step,
             new_fraction=.5 if average_new_fraction is None else average_new_fraction,
@@ -309,6 +320,7 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
         margin_start = 0
     feature_tail = getattr(cfg.train, "averaged_fixed_tail_blocks", None)
     backbone_blocks = getattr(cfg.train, "averaged_fixed_backbone_blocks", None)
+    backbone_only = getattr(cfg.train, "averaged_fixed_backbone_only", False)
 
     old = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
 
@@ -356,10 +368,14 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                         freeze_backbone_prefix(state.model, feature_tail)
                         scope = {"last_blocks": feature_tail}
                     else:
-                        _set_trainable_modules(state.model, named_backbone_modules(state.model, backbone_blocks))
+                        _set_trainable_modules(state.model, named_backbone_modules(
+                            state.model, backbone_blocks, backbone_only=backbone_only,
+                        ))
                         scope = {"backbone_blocks": backbone_blocks, "trainable_parameters": sum(
                             parameter.numel() for parameter in state.model.parameters() if parameter.requires_grad
                         )}
+                        if backbone_only:
+                            scope["backbone_only"] = True
                     if getattr(cfg.model, "compile", False):
                         state.fwd = compile_forward(state.model, cfg)
                     if logger is not None:
