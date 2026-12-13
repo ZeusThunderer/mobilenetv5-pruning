@@ -22,17 +22,21 @@ def progressive(monkeypatch):
     return importlib.import_module("pruning_progressive")
 
 
-def test_protected_continuation_keeps_four_cuts_and_binds_the_exclusions(progressive, tmp_path, monkeypatch):
-    prior = progressive.Stage(start=1122000, cuts=4, target=28512, lr=1.9e-6)
+@pytest.mark.parametrize("stage3", [False, True])
+def test_protected_continuation_keeps_its_schedule_and_scope(progressive, tmp_path, monkeypatch, stage3):
+    prior = progressive.Stage(start=1122000, cuts=1 if stage3 else 4, target=18022 if stage3 else 28512, lr=1.9e-6)
     request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
     policy = {"pruning_config": str(progressive.PROTECTED_PRUNING_CONFIG),
               "exclude_groups": list(progressive.PROTECTED_CUT_GROUPS)}
     proof = {**policy, "work": "progressive_v3", "registration_sha256": progressive.recipe_digest(request),
              "stage": asdict(prior), "attempt": 0, "quality_streak": 2, "training_seed": 0,
              "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12, "four_cut_tail": True}
+    if stage3:
+        proof["stage3_only"] = True
+        policy.update(stage3_only=True, pruning_config=str(progressive.STAGE3_PRUNING_CONFIG))
     parent = tmp_path / "accepted/ckpt/step_01123750"
     state = {"cycle": 415, "step": 1123750, "accepted_at": time.time() - 10, "checkpoint": str(parent),
-             "deadline_policy": {"progressive": proof}}
+             "live_weights": 114765539, "deadline_policy": {"progressive": proof}}
     row = {"step": state["step"], "t": state["accepted_at"] - 30, "top1": .836, "loss": .631,
            "evaluator": "deterministic_eager"}
     state["holdout"] = row
@@ -50,6 +54,36 @@ def test_protected_continuation_keeps_four_cuts_and_binds_the_exclusions(progres
     assert plan["retire_expired_collector"] is True
     assert plan["control_strict_window_only"] is True
     assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
+    if stage3:
+        assert progressive.arm_inputs(plan, stage, "candidate", moving=True)["prune.layer_prefix"] == "blocks.3."
+
+        def verify_arm(_root, _plan, _stage, receipt, *, moving):
+            return {row["step"]: row for row in receipt["window"]}, dict.fromkeys(("seed", "data", "aug", "model", "optim"))
+
+        def measure(_root, _work, _plan, recipe, _compute, label, **_kwargs):
+            rows = [{**row, "step": step} for step in recipe.window]
+            return {"passed": True, "window": rows, "endpoint": recipe.end,
+                    "checkpoint": str(tmp_path / label / "ckpt" / f"step_{recipe.end:08d}")}
+
+        monkeypatch.setattr(progressive, "calibration", lambda *_a, **_kw: {"pack": "signed.pt"})
+        monkeypatch.setattr(progressive, "measure_arm", measure)
+        monkeypatch.setattr(progressive, "verify_arm", verify_arm)
+        monkeypatch.setattr(progressive, "verify_control_anchor", lambda *_: stage.end)
+        monkeypatch.setattr(progressive, "verify_dose", lambda *_: (stage.nominal_net, stage.nominal_net))
+        monkeypatch.setattr(progressive, "committed_before", lambda *_a, **_kw: True)
+        result = progressive.run_attempt(tmp_path, work, plan, state, stage, compute, 0)
+        accepted = {**policy, "work": plan["work"], "stage": asdict(stage), "attempt": 0, "four_cut_tail": True,
+                    "training_seed": plan["training_seed"], "max_layer_cut_fraction": plan["max_layer_cut_fraction"],
+                    "live_stage2_cut_fraction": plan["live_stage2_cut_fraction"],
+                    "registration_sha256": plan["registration_sha256"],
+                    "quality_streak": progressive.quality_streak(plan, state, result, 0),
+                    "decision_sha256": progressive.recipe_digest(result)}
+        pending = {"deadline_policy": {"progressive": accepted}, "checkpoint": result["candidate"]["checkpoint"],
+                   "step": stage.end, "net_removed": result["net"], "live_weights": state["live_weights"] - result["net"]}
+        assert progressive.verify_pending(work.parent, state, pending, compute.deadline)
+        accepted.pop("stage3_only")
+        with pytest.raises(ValueError, match="pruning exclusions|different protected cut schedule"):
+            progressive.verify_pending(work.parent, state, pending, compute.deadline)
     legacy = {key: value for key, value in plan.items() if key not in ("retire_expired_collector", "control_strict_window_only")}
     progressive.record(work / "progressive_plan.json", legacy)
     assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (legacy, stage)

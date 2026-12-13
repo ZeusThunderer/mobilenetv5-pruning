@@ -1121,12 +1121,19 @@ def ensure_training(
                 pruning = load(path).prune
                 options.update({"prune.loaded_pruning_config": str(path), "prune.noise_floor": pruning.noise_floor,
                                 "prune.exclude_groups": pruning.exclude_groups})
+                if (prefix := getattr(pruning, "layer_prefix", None)) is not None:
+                    options["prune.layer_prefix"] = prefix
         if "exclude_groups" in bounded_cut:
             groups = bounded_cut["exclude_groups"]
             if (local_calibration or type(groups) is not list or any(type(group) is not str or group not in GROUPS for group in groups)
                     or len(groups) != len(set(groups))):
                 raise ValueError("Frozen calibration requires a valid excluded pruning group list")
             options["prune.exclude_groups"] = groups
+        if "layer_prefix" in bounded_cut:
+            prefix = bounded_cut["layer_prefix"]
+            if local_calibration or type(prefix) is not str or not prefix.endswith("."):
+                raise ValueError("Frozen calibration requires a valid pruning layer scope")
+            options["prune.layer_prefix"] = prefix
         if bounded_cut.get("budget_carry"):
             if bounded_cut["method"] != "curvature":
                 raise ValueError("Signed budget carry requires a bounded curvature branch")
@@ -1236,6 +1243,7 @@ def ensure_training(
                 "prune.loaded_calibration": None,
                 "prune.loaded_opening_floor": None,
                 "prune.loaded_pruning_config": None,
+                "prune.layer_prefix": None,
                 "prune.bounded_budget_carry": None,
                 "prune.bounded_budget_carry_multiplier": None,
                 "prune.bounded_carry_ceiling": None,

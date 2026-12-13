@@ -77,7 +77,7 @@ def test_measured_compensation_can_favor_one_layer(progressive):
 
 
 @pytest.mark.parametrize("moving", [False, True])
-@pytest.mark.parametrize("cuts, interval", [(15, None), (15, 1750), (15, 2000), (8, 1750), (4, 1250)])
+@pytest.mark.parametrize("cuts, interval", [(15, None), (15, 1750), (15, 2000), (8, 1750), (4, 1250), (1, 1000)])
 def test_real_cli_receives_a_matched_progressive_schedule(progressive, tmp_path, monkeypatch, moving, cuts, interval):
     campaign = importlib.import_module("pruning_campaign")
     trainer = importlib.import_module("train")
@@ -86,7 +86,7 @@ def test_real_cli_receives_a_matched_progressive_schedule(progressive, tmp_path,
     monkeypatch.setattr(campaign, "RUNS", tmp_path)
     monkeypatch.setattr(trainer, "configure_cuda_training", lambda: None)
     stage = progressive.Stage(start=1062500, cuts=cuts, target=25344 if cuts == 4 else 12672,
-                              lr=1.9e-6 if cuts == 4 else 7.5e-6)
+                              lr=1.9e-6 if cuts in (1, 4) else 7.5e-6)
     if cuts == 8:
         assert stage.return_steps[-1] == stage.start + 993
         assert stage.fixed == stage.average_from == stage.start + 1000
@@ -103,6 +103,8 @@ def test_real_cli_receives_a_matched_progressive_schedule(progressive, tmp_path,
     cut = {"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt", "budget_carry": True,
            "minimize_signed_spend": True, "signed_spend_margin": .004, "activation_residual": True,
            "live_activation_residual": True, "repair_recent_defrost": True, "calibrated_allocation": True} if moving else None
+    if moving and cuts == 1:
+        cut.update(layer_prefix=progressive.STAGE3_PREFIX, exclude_groups=list(progressive.PROTECTED_CUT_GROUPS))
     decision_only = interval is not None
     plan = {"max_loss": .69, "min_top1": .835, "decision_holdout_only": decision_only}
     if decision_only:
@@ -112,7 +114,7 @@ def test_real_cli_receives_a_matched_progressive_schedule(progressive, tmp_path,
     def check_model(cfg, *args, **kwargs):
         assert cfg.seed == 0 and cfg.data.eval_splits == ["holdout"]
         assert (cfg.optim.schedule, cfg.optim.recovery_start_step) == ("linear_tail_recovery", stage.fixed)
-        assert cfg.optim.recovery_decay_steps == (750 if cuts in (4, 8) else 1250)
+        assert cfg.optim.recovery_decay_steps == (750 if cuts in (1, 4, 8) else 1250)
         assert cfg.train.ckpt_every == (interval if decision_only else 1000)
         assert cfg.train.deterministic_recovery_holdout
         assert getattr(cfg.train, "deterministic_recovery_holdout_start", None) == (stage.window[0] if decision_only else None)
@@ -120,6 +122,14 @@ def test_real_cli_receives_a_matched_progressive_schedule(progressive, tmp_path,
         if moving:
             assert (cfg.prune.every, cfg.prune.until_offset, cfg.defrost.offset) == (132, 132 * (cuts - 1), 69)
             assert cfg.train.moving_recovery_average_start == stage.average_from
+            if cuts == 1:
+                from sparsify.models.params import pruning_exclusions
+
+                slots = [SimpleNamespace(name=name, group=group) for name, group in (
+                    ("blocks.2.0.weight", "pw"), ("blocks.3.0.weight", "pw"), ("classifier.weight", "classifier"),
+                )]
+                assert cfg.prune.layer_prefix == "blocks.3."
+                assert pruning_exclusions(slots, cfg.prune.exclude_groups, cfg.prune.layer_prefix) == (0, 2)
         else:
             assert cfg.train.fixed_recovery_average_start == stage.average_from
         raise InterruptedError("verified progressive training inputs")

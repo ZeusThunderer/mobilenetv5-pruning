@@ -1033,6 +1033,26 @@ changes were +0.001526 and −0.000158. Neither alternative omission
 gained correct predictions on both panels. The comparison took
 149 occupied seconds. [Layer comparison](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/protected_opening_layer_audit.json)
 
+The stage 3 trial applied one opening of 18,022 positive signed
+positions from the verified subset and returned 5,407 after 69 updates.
+Its strict holdouts reached 83.51%, 83.39% and 83.33%, with CE decreasing
+from 0.630245 to 0.629471. The pair remained ineligible at step
+1,124,750, and the candidate-first run stopped after 732 occupied
+seconds. The saved checkpoint independently verified 12,615 signed
+and physical removals. C415 remains accepted. A separate exact no-cut
+control uses the same source, seed, optimizer schedule and terminal
+window to measure how much accuracy variation is present with the
+accepted mask. [Stage 3 result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/stage3_opening/result.json) · [Control plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/stage3_no_cut_at_rejection/plan.json)
+
+The controller can resume the registered stage 3 experiment from its
+original clock or replay a passing pair before publication. It checks
+the derived pack against the archived FP32 edits and reconstruction
+tensors, binds the recorded opening hash, and checks all masks outside
+stage 3 against the accepted parent. A subsequent accepted stage 3
+plan carries that scope into fresh calibration, the trainer and pending
+acceptance verification. The ordinary and half-dose continuation both
+retain the one-cut schedule during this qualification.
+
 New protected four-cut plans bind the fixed control's known endpoint
 and evaluation schedule to its comparison key. The control keeps the
 same safety-check steps, guard thresholds, averaging updates and LR

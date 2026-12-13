@@ -165,6 +165,8 @@ def verified_bounded_pack(state, source, path, digest):
         raise ValueError("Reconstruction calibration has a different signed score floor")
     if "exclude_groups" in pack and pack["exclude_groups"] != getattr(prune, "exclude_groups", []):
         raise ValueError("Reconstruction calibration has different excluded pruning groups")
+    if pack.get("layer_prefix") != getattr(prune, "layer_prefix", None):
+        raise ValueError("Reconstruction calibration has a different pruning layer scope")
     if "label_smoothing" in pack and pack["label_smoothing"] != state.cfg.aug.smoothing:
         raise ValueError("Reconstruction calibration has a different label smoothing")
     if pack.get("train_img_size") != getattr(getattr(state.cfg, "aug", None), "train_img_size", None):

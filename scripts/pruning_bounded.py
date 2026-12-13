@@ -2188,9 +2188,15 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
     if "exclude_groups" in data:
         from sparsify.train.config import load
 
-        if pruning_config is None or data["exclude_groups"] != load(pruning_config).prune.exclude_groups:
+        pruning = load(pruning_config).prune if pruning_config is not None else None
+        if pruning is None or data["exclude_groups"] != pruning.exclude_groups:
             raise ValueError("The archived calibration has different excluded pruning groups")
         cut["exclude_groups"] = data["exclude_groups"]
+        prefix = getattr(pruning, "layer_prefix", None)
+        if data.get("layer_prefix") != prefix:
+            raise ValueError("The archived calibration has a different pruning layer scope")
+        if prefix is not None:
+            cut["layer_prefix"] = prefix
     if row_cut_fraction is not None:
         cut["row_cut_fraction"] = row_cut_fraction
     if first_row_cut_fraction_max is not None:

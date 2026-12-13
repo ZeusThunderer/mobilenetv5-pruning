@@ -32,6 +32,13 @@ from pruning_progressive import (
 )
 from pruning_progressive_dose import file_identities
 from pruning_progressive_rescue import timely_receipt
+from pruning_progressive_stage3 import ARM as STAGE3_ARM
+from pruning_progressive_stage3 import DIRECTORY as STAGE3_ATTEMPT
+from pruning_progressive_stage3 import (
+    stage3_challenger_plan,
+    stage3_cut_layers_match,
+    verify_stage3_calibration,
+)
 
 from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
 
@@ -44,6 +51,7 @@ CHALLENGER_REASONS = {
     PROTECTED_ATTEMPT: "progressive_protected_classifier_pair",
     NEW_STREAM_ATTEMPT: "progressive_protected_training_stream_pair",
     WARM_ATTEMPT: "progressive_protected_warm_pair",
+    STAGE3_ATTEMPT: "progressive_stage3_opening_pair",
 }
 PROTECTED_TARGET = 28_512
 RESULT = "result.json"
@@ -241,16 +249,45 @@ def run_warmed_challenger(root, work, state, original, compute):
     return verified_challenger(root, work, state, original, create=True, attempt=WARM_ATTEMPT)
 
 
+def stage3_pair_resumable(work, deadline):
+    directory = work / STAGE3_ATTEMPT
+    return (not (directory / RESULT).is_file()
+            and all(timely_receipt(directory / name, deadline) for name in (
+                "plan.json", "comparison_clock.json", f"calibration_{STAGE3_ARM}/calibration.json",
+                f"calibration_{STAGE3_ARM}/calibration.pt",
+            )))
+
+
+def resume_stage3_challenger(root, work, state, original, compute):
+    directory = work / STAGE3_ATTEMPT
+    plan, stage, _ = stage3_challenger_plan(work, state, original)
+    if read(directory / "plan.json") != plan:
+        raise ValueError("The stage 3 comparison changed after registration")
+    pack = directory / f"calibration_{STAGE3_ARM}/calibration.pt"
+    calibration = read(pack.with_suffix(".json"))
+    with pack.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != calibration["sha256"]:
+            raise ValueError("The stage 3 signed pack changed on resume")
+    verify_stage3_calibration(work, plan, calibration, pack)
+    result = run_attempt(root, directory, plan, state, stage, compute, STAGE3_ARM)
+    spent = charged_since(compute, read(directory / "comparison_clock.json"), compute.checkpoint())
+    record(directory / RESULT, {**result, "occupied_seconds": spent})
+    if not passed_challenger(work, plan["deadline"], attempt=STAGE3_ATTEMPT):
+        return None
+    return verified_challenger(root, work, state, original, create=True, attempt=STAGE3_ATTEMPT)
+
+
 def passed_challenger(work, deadline, *, attempt=ATTEMPT):
     result = work / attempt / RESULT
     observed = read(result) if timely_receipt(result, deadline) else None
     if not isinstance(observed, dict) or observed.get("passed") is not True:
         return False
-    if attempt in (NEW_STREAM_ATTEMPT, WARM_ATTEMPT):
+    if attempt in (NEW_STREAM_ATTEMPT, WARM_ATTEMPT, STAGE3_ATTEMPT):
         if not (observed.get("candidate", {}).get("checkpoint") and observed.get("control", {}).get("checkpoint")):
             return False
         stage = Stage(**observed["stage"])
-        decision = result.with_name(f"progressive_attempt_{attempt}.json")
+        arm = STAGE3_ARM if attempt == STAGE3_ATTEMPT else attempt
+        decision = result.with_name(f"progressive_attempt_{arm}.json")
         return (observed.get("mask_net") == stage.nominal_net and observed.get("net", 0) >= stage.minimum_net
                 and timely_receipt(decision, deadline)
                 and read(decision) == {key: value for key, value in observed.items() if key != "occupied_seconds"})
@@ -273,18 +310,21 @@ def verified_challenger(root, work, state, original, *, create=False, attempt=AT
     protected = attempt == PROTECTED_ATTEMPT
     comparison_inputs = None
     directory = work / attempt
+    arm = STAGE3_ARM if attempt == STAGE3_ATTEMPT else attempt
     deadline = original["deadline"]
     plan_path = directory / "plan.json"
     result_path = directory / RESULT
-    decision_path = directory / f"progressive_attempt_{attempt}.json"
-    candidate_path = directory / f"progressive_candidate_{attempt}.json"
-    calibration_path = directory / f"calibration_{attempt}" / "calibration.json"
+    decision_path = directory / f"progressive_attempt_{arm}.json"
+    candidate_path = directory / f"progressive_candidate_{arm}.json"
+    calibration_path = directory / f"calibration_{arm}" / "calibration.json"
     pack_path = calibration_path.with_suffix(".pt")
     if not all(timely_receipt(path, deadline) for path in (
         plan_path, result_path, decision_path, candidate_path, calibration_path, pack_path,
     )):
         raise ValueError("The compact challenger lacks its timely plan, calibration or measurements")
-    if attempt == WARM_ATTEMPT:
+    if attempt == STAGE3_ATTEMPT:
+        plan, stage, comparison_inputs = stage3_challenger_plan(work, state, original)
+    elif attempt == WARM_ATTEMPT:
         plan, stage, comparison_inputs = warmed_challenger_plan(root, work, state, original)
     elif attempt == NEW_STREAM_ATTEMPT:
         plan, stage, comparison_inputs = new_training_stream_plan(work, state, original)
@@ -313,18 +353,22 @@ def verified_challenger(root, work, state, original, *, create=False, attempt=AT
         raise ValueError("The compact challenger changed its signed opening")
     run = Path(result["candidate"]["checkpoint"]).parents[1]
     inputs = {"prune.bounded_pack": str(pack_path), "prune.bounded_digest": digest}
-    if attempt == WARM_ATTEMPT:
+    if attempt in (WARM_ATTEMPT, STAGE3_ATTEMPT):
         inputs["train.eval_at_start"] = True
     if protected_pruning_policy(plan):
         if (calibration.get("exclude_groups") != plan["exclude_groups"]
                 or calibration.get("pruning_config") != plan["pruning_config"]):
             raise ValueError("The protected reserve opening changed its pruning exclusions")
         inputs["prune.exclude_groups"] = plan["exclude_groups"]
-        rows = complete_metric_lines((run / "metrics.jsonl").read_bytes())
-        if [row["pos_n"] for _, row in rows if row["kind"] == "prune"] != [stage.target] * stage.cuts:
-            raise ValueError("The protected reserve did not realize all four full cuts")
+        cuts = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes()) if row["kind"] == "prune"]
+        if [row["pos_n"] for row in cuts] != [stage.target] * stage.cuts:
+            raise ValueError("The protected comparison did not realize all registered cuts")
+        if attempt == STAGE3_ATTEMPT:
+            verify_stage3_calibration(work, plan, calibration, pack_path)
+            if not stage3_cut_layers_match(cuts) or cuts[0].get("first_mask_sha256") != digest:
+                raise ValueError("The stage 3 opening differs from the verified signed subset")
     validate_training_inputs(run, inputs)
-    decision = _paired_result(root, directory, state, plan, stage, result, attempt=attempt)
+    decision = _paired_result(root, directory, state, plan, stage, result, attempt=arm)
     if protected_pruning_policy(plan) and (decision["mask_net"] != stage.nominal_net or decision["net"] < stage.minimum_net):
         raise ValueError("The protected reserve checkpoint did not retain the registered dose")
     proof = {"plan_sha256": recipe_digest(plan), "decision_sha256": recipe_digest(decision), "pack_sha256": digest,

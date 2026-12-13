@@ -250,6 +250,121 @@ def test_compact_challenger_admission_requires_a_verified_pair_and_unchanged_pac
             progressive.run_cycle(root, work.parent, state, settings, None)
 
 
+def test_stage3_adoption_replays_the_archived_subset_and_actual_opening(modules, tmp_path, monkeypatch):
+    import torch
+
+    progressive, reanchor, _ = modules
+    challenger = importlib.import_module("pruning_progressive_compact_challenger")
+    root = tmp_path.resolve()
+    work = root / "cycle_416/progressive_v3"
+    directory = work / challenger.STAGE3_ATTEMPT
+    directory.mkdir(parents=True)
+    state = {"cycle": 415, "step": 1123750, "checkpoint": str(root / "accepted"), "live_weights": 114765539}
+    old_stage = progressive.Stage(state["step"], 4, 6, lr=1.9e-6)
+    deadline = time.time() + 18000
+    request = {"version": 3}
+    policy = {"pruning_config": str(progressive.PROTECTED_PRUNING_CONFIG),
+              "exclude_groups": list(progressive.PROTECTED_CUT_GROUPS)}
+    original = {**policy, "source": state["checkpoint"], "parent": state["checkpoint"], "deadline": deadline,
+                "training_seed": 1, "work": "progressive_v3", "cycle": 416, "min_top1": .835, "max_loss": .69,
+                "continuous_compact_recovery": True, "stage": asdict(old_stage),
+                "registration_sha256": progressive.recipe_digest(request)}
+    references = [str(root / name) for name in ("reserve", "low_lr")]
+    monkeypatch.setattr(challenger, "new_training_stream_plan", lambda *_: (original.copy(), old_stage, references))
+    progressive.record(work / "progressive_plan.json", original)
+    new_stream = challenger.NEW_STREAM_ATTEMPT
+    archive = work / new_stream / f"calibration_{new_stream}" / "calibration.pt"
+    archive.parent.mkdir(parents=True)
+    names = ("blocks.3.0.weight", "blocks.3.1.weight", "blocks.2.0.weight")
+    metadata = {**policy, "source": state["checkpoint"], "budget": .05, "risk_cap": .000032,
+                "training_screen": {"images": 1024}, "layer_costs": dict.fromkeys(names, 1.)}
+    edit = {"index": torch.arange(2), "value": torch.ones(2), "wdw": torch.full((2,), .0001)}
+    source = {**metadata, "target": 6, "edits": dict.fromkeys(names, edit), "layout": dict.fromkeys(names, torch.eye(2))}
+    torch.save(source, archive)
+    parent_digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    progressive.record(archive.with_suffix(".json"), {**metadata, "target": 6, "sha256": parent_digest})
+    audit_plan = {"source": state["checkpoint"], "deadline": deadline, "split": "train", "indices_sha256": ["left", "right"],
+                  "pack_sha256": parent_digest}
+    effect = {"wrong_to_correct": 2, "correct_to_wrong": 1, "near_boundary_mean_margin_delta": .01}
+    dose = 4 * float(edit["wdw"][0])
+    audit = {"plan_sha256": progressive.recipe_digest(audit_plan),
+             "group_counts": {"stage3_attention": 2, "stage3_other": 2, "other_stages": 2},
+             "variants": {"without_other_stages": {"pos_n": 4, "pos_sum": dose, "panels": [effect, effect]}}}
+    progressive.record(work / "protected_opening_layer_audit_plan.json", audit_plan)
+    progressive.record(work / "protected_opening_layer_audit.json", audit)
+    plan, stage, sources = challenger.stage3_challenger_plan(work, state, original)
+    assert stage.cuts == 1 and stage.target == 4 and sources == references
+    progressive.record(directory / "plan.json", plan)
+    pack = directory / "calibration_opening/calibration.pt"
+    pack.parent.mkdir()
+    payload = {**source, "target": 4, "edits": {name: edit for name in names[:2]}, "stats": {"pos_sum": dose}}
+    run = root / "candidate_opening"
+    run.mkdir()
+
+    def save_pack():
+        torch.save(payload, pack)
+        digest = hashlib.sha256(pack.read_bytes()).hexdigest()
+        progressive.record(pack.with_suffix(".json"), {**metadata, "target": 4, "sha256": digest,
+                           "parent_pack_sha256": parent_digest, "stage3_opening_audit_sha256": plan["stage3_opening_audit_sha256"],
+                           "initial_cut": payload["stats"]})
+        progressive.record(run / "config.json", {"train": {"eval_at_start": True}, "prune": {
+            "exclude_groups": policy["exclude_groups"], "bounded_pack": str(pack), "bounded_digest": digest}})
+        record = {"kind": "prune", "step": stage.start, "pos_n": 4, "first_mask_sha256": digest,
+                  "layer_removed": dict.fromkeys(names[:2], 2)}
+        (run / "metrics.jsonl").write_text(json.dumps(record) + "\n")
+
+    save_pack()
+    end = stage.end
+    candidate = {"checkpoint": str(run / "ckpt" / f"step_{end:08d}"), "endpoint": end}
+    control = {"checkpoint": str(root / "control" / "ckpt" / f"step_{end:08d}")}
+    decision = {"candidate": candidate, "control": control, "stage": asdict(stage), "endpoint": end,
+                "mask_net": stage.nominal_net, "net": stage.nominal_net, "passed": True}
+    progressive.record(directory / "progressive_candidate_opening.json", candidate)
+    progressive.record(directory / "progressive_attempt_opening.json", decision)
+    progressive.record(directory / f"progressive_control_{progressive.comparison_control_key(plan, stage, end)}.json", control)
+    progressive.record(directory / "comparison_clock.json", {"occupied_seconds": 200.})
+    compute = SimpleNamespace(occupied_seconds=880., checkpoint=lambda: 9000.)
+    stop = {"state": "quality_stop", "reason": progressive.QUALITY_STOP_V3}
+    assert challenger.stage3_pair_resumable(work, deadline)
+    assert progressive.launch_authorized(state, {"progressive_pruning": request}, stop, deadline, root=root)
+
+    def measured_pair(_root, _work, _state, _plan, _stage, observed, *, attempt):
+        assert attempt == "opening" and observed == decision
+        return observed
+
+    monkeypatch.setattr(reanchor, "_paired_result", measured_pair)
+    resumed = []
+
+    def resume_pair(seen_root, seen_directory, seen_plan, seen_state, seen_stage, meter, label):
+        assert (seen_root, seen_directory, seen_plan, seen_state, seen_stage, meter, label) == (
+            root, directory, plan, state, stage, compute, "opening")
+        resumed.append(label)
+        return decision
+
+    monkeypatch.setattr(challenger, "run_attempt", resume_pair)
+    accept = partial(challenger.verified_challenger, root, work, state, original, attempt=challenger.STAGE3_ATTEMPT)
+    observed = challenger.resume_stage3_challenger(root, work, state, original, compute)
+    assert resumed == ["opening"] and not challenger.stage3_pair_resumable(work, deadline)
+    assert observed == accept() and observed[2]["comparison_inputs"] == references
+    reason = "progressive_stage3_opening_pair"
+    assert progressive.reanchor_acceptance_reason(plan) == reason
+    proof = {**policy, "stage3_only": True, "control_checkpoint": control["checkpoint"], "comparison_inputs": references,
+             "stage": asdict(stage), "attempt": 0, "quality_streak": 0, "training_seed": plan["training_seed"],
+             "registration_sha256": plan["registration_sha256"], "reanchor_sha256": observed[2]["reanchor_sha256"],
+             "decision_sha256": progressive.recipe_digest(observed[2])}
+    pending = {"reason": reason, "previous_checkpoint": state["checkpoint"], "checkpoint": candidate["checkpoint"],
+               "step": end, "net_removed": decision["net"], "live_weights": state["live_weights"] - decision["net"]}
+    monkeypatch.setattr(progressive, "committed_before", lambda *_a, **_kw: True)
+    assert progressive.verify_reanchored_pending(work.parent, work, state, pending, original, proof, deadline)
+    proof.pop("stage3_only")
+    with pytest.raises(ValueError, match="disagrees with its reanchored pair"):
+        progressive.verify_reanchored_pending(work.parent, work, state, pending, original, proof, deadline)
+    payload["edits"][names[0]] = {**edit, "value": torch.zeros(2)}
+    save_pack()
+    with pytest.raises(ValueError, match="changed archived coordinates"):
+        accept()
+
+
 @pytest.mark.parametrize("probe_outcome", ["miss", "pass", "rebound", "compact", "insufficient_time", "early_stop"])
 def test_batch128_incumbent_runs_one_same_size_batch64_pair_and_replays(modules, tmp_path, monkeypatch, probe_outcome):
     progressive, _, _ = modules

@@ -64,6 +64,8 @@ COMPACT_WIDTHS = (SHORT_CUTS, COMPACT_CUTS)
 OPENING_ONLY_CUTS = 1
 PROTECTED_CUT_GROUPS = ("stem", "classifier")
 PROTECTED_PRUNING_CONFIG = Path(__file__).resolve().parents[1] / "configs" / "prune_keep_classifier.yaml"
+STAGE3_PRUNING_CONFIG = PROTECTED_PRUNING_CONFIG.with_name("prune_stage3.yaml")
+STAGE3_PREFIX = "blocks.3."
 COMPACT_RESCUE_BASE_CE = .631
 COMPACT_RESCUE_PARENT_CE_SLACK = .00025
 RETURN_RATIO = .30
@@ -103,13 +105,28 @@ PROGRESSIVE_STOPS = {1: QUALITY_STOP_V1, 2: QUALITY_STOP_V2, 3: QUALITY_STOP_V3,
 def protected_pruning_policy(record):
     fields = ("pruning_config", "exclude_groups")
     policy = {key: record[key] for key in fields if key in record}
-    if policy and policy != {"pruning_config": str(PROTECTED_PRUNING_CONFIG), "exclude_groups": list(PROTECTED_CUT_GROUPS)}:
+    scope = record.get("stage3_only")
+    configs = {str(PROTECTED_PRUNING_CONFIG)}
+    if scope is True:
+        configs.add(str(STAGE3_PRUNING_CONFIG))
+    if (("stage3_only" in record and (scope is not True or not policy))
+            or policy and (policy.get("pruning_config") not in configs
+                           or policy.get("exclude_groups") != list(PROTECTED_CUT_GROUPS))):
         raise ValueError("The progressive pruning exclusions differ from the protected recipe")
+    if scope is True:
+        policy["stage3_only"] = True
+    return policy
+
+
+def continued_pruning_policy(previous):
+    policy = protected_pruning_policy(previous)
+    if policy.get("stage3_only") is True:
+        policy["pruning_config"] = str(STAGE3_PRUNING_CONFIG)
     return policy
 
 
 @cache
-def protected_pruning_slots():
+def protected_pruning_slots(stage3_only=False):
     import torch
 
     from sparsify.models.mnv5 import build_model
@@ -117,7 +134,8 @@ def protected_pruning_slots():
 
     with torch.device("meta"):
         slots = prunable(build_model(pretrained=False, grad_checkpointing=False))
-    return {item.name: index for index, item in enumerate(slots) if item.group in PROTECTED_CUT_GROUPS}
+    return {item.name: index for index, item in enumerate(slots)
+            if item.group in PROTECTED_CUT_GROUPS or stage3_only and not item.name.startswith(STAGE3_PREFIX)}
 
 
 def verify_headroom_request(root, state, request, deadline):
@@ -452,6 +470,7 @@ def launch_authorized(state, settings, stop, deadline, *, root=None):
             RESULT,
             WARM_ATTEMPT,
             passed_challenger,
+            stage3_pair_resumable,
             warm_pair_admitted,
         )
         from pruning_progressive_rescue import can_reopen, can_reopen_late_reserve
@@ -461,6 +480,8 @@ def launch_authorized(state, settings, stop, deadline, *, root=None):
         original = read(registered) if version >= 3 and registered.is_file() else None
         matching_registration = original is not None and original.get("registration_sha256") == recipe_digest(request)
         if matching_registration and any(passed_challenger(work, deadline, attempt=name) for name in CHALLENGER_REASONS):
+            return True
+        if matching_registration and stage3_pair_resumable(work, deadline):
             return True
         if matching_registration and warm_pair_admitted(work, deadline):
             return not (work / WARM_ATTEMPT / RESULT).is_file()
@@ -477,7 +498,7 @@ def launch_authorized(state, settings, stop, deadline, *, root=None):
                     or can_reopen_ema(root, work, state, original, deadline)
                     or can_reopen_batch(root, work, state, original, deadline)
                     or can_open(root, work, state, original, deadline)
-                    or can_reanchor(root, work, state, original, deadline))
+                    or original.get("stage3_only") is not True and can_reanchor(root, work, state, original, deadline))
         return False
     if (stop["reason"] != previous_stop
             or (request.get("initial_cycle"), request.get("initial_checkpoint")) != (state.get("cycle"), state.get("checkpoint"))):
@@ -907,9 +928,10 @@ def registered_plan(root, work, state, settings, compute):
         previous = state.get("deadline_policy", {}).get("progressive")
         if not previous or previous["registration_sha256"] != recipe_digest(request):
             raise ValueError("Progressive continuation lacks its accepted predecessor")
-        pruning_policy = protected_pruning_policy(previous)
-        if pruning_policy and (version < 3 or previous["stage"]["cuts"] != SHORT_CUTS):
-            raise ValueError("Protected pruning requires its accepted four-cut schedule")
+        pruning_policy = continued_pruning_policy(previous)
+        protected_cuts = OPENING_ONLY_CUTS if pruning_policy.get("stage3_only") else SHORT_CUTS
+        if pruning_policy and (version < 3 or previous["stage"]["cuts"] != protected_cuts):
+            raise ValueError("Protected pruning requires its accepted cut schedule")
         stage2_fraction = previous.get("live_stage2_cut_fraction")
         if stage2_fraction is not None and (version < 3 or not candidate_first or stage2_fraction != .18):
             raise ValueError("Unregistered progressive stage 2 allocation")
@@ -1300,6 +1322,8 @@ def calibration(root, work, plan, stage, compute, label, *, on_metric=None):
         raise ValueError("Progressive calibration lacks the registered disjoint training panels")
     if "exclude_groups" in plan and pack.get("exclude_groups") != plan["exclude_groups"]:
         raise ValueError("Progressive calibration has different excluded pruning groups")
+    if plan.get("stage3_only") is True and pack.get("layer_prefix") != STAGE3_PREFIX:
+        raise ValueError("Progressive calibration lost the accepted stage 3 scope")
     if (fraction := plan.get("live_stage2_cut_fraction")) is not None:
         pack["live_stage2_cut_fraction"] = fraction
     return {**pack, "method": "curvature", "budget_carry": True, "row_cut_fraction_max": .02, "carry_multiplier": 2.,
@@ -1524,7 +1548,8 @@ def verify_dose(plan, state, stage, path, *, endpoint=None):
     run = path.parents[1]
     rows = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes())]
     cuts, returns = ([row for row in rows if row["kind"] == kind] for kind in ("prune", "defrost"))
-    protected = protected_pruning_slots() if protected_pruning_policy(plan) else {}
+    scoped = plan.get("stage3_only") is True or "stage3_opening_audit_sha256" in plan
+    protected = protected_pruning_slots(scoped) if protected_pruning_policy(plan) else {}
     if any(cut["layer_removed"].get(name, 0) for cut in cuts for name in protected):
         raise ValueError("A signed cut changed a protected pruning group")
     if ([cut["step"] for cut in cuts] != stage.cut_steps or [row["step"] for row in returns] != stage.return_steps
@@ -1674,6 +1699,8 @@ def arm_inputs(plan, stage, name, *, moving, endpoint=None):
         inputs["prune.bounded_single_opening"] = True
     if moving and "exclude_groups" in plan:
         inputs["prune.exclude_groups"] = plan["exclude_groups"]
+    if moving and plan.get("stage3_only") is True:
+        inputs["prune.layer_prefix"] = STAGE3_PREFIX
     if moving and plan.get("retire_expired_collector") is True:
         inputs["train.retire_expired_collector"] = True
     if not moving and plan.get("control_strict_window_only") is True:
@@ -2030,7 +2057,9 @@ def run_cycle(root, cycle_work, state, settings, compute):
     from pruning_progressive_compact_challenger import (
         CHALLENGER_REASONS,
         passed_challenger,
+        resume_stage3_challenger,
         run_warmed_challenger,
+        stage3_pair_resumable,
         verified_challenger,
         warm_pair_admitted,
     )
@@ -2060,6 +2089,10 @@ def run_cycle(root, cycle_work, state, settings, compute):
         challenger = next((name for name in CHALLENGER_REASONS if passed_challenger(work, plan["deadline"], attempt=name)), None)
     if challenger is not None:
         reanchor = verified_challenger(root, work, state, plan, create=True, attempt=challenger)
+    elif version >= 3 and plan.get("deadline") is not None and stage3_pair_resumable(work, plan["deadline"]):
+        reanchor = resume_stage3_challenger(root, work, state, plan, compute)
+        if reanchor is None:
+            raise QualityStop(PROGRESSIVE_STOPS[version])
     elif version >= 3 and plan.get("deadline") is not None and warm_pair_admitted(work, plan["deadline"]):
         reanchor = run_warmed_challenger(root, work, state, plan, compute)
         if reanchor is None:
@@ -2114,6 +2147,7 @@ def run_cycle(root, cycle_work, state, settings, compute):
             reload_before_pruning_retry(root, plan)
             previous = state.get("deadline_policy", {}).get("progressive", {})
             if (version >= 3 and candidate_first and previous.get("work") == PROGRESSIVE_WORK[version]
+                    and plan.get("stage3_only") is not True
                     and plan.get("source") == state.get("checkpoint")):
                 from pruning_progressive_reanchor import run_reanchor
 
@@ -2189,6 +2223,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
     pruning_policy = protected_pruning_policy(actual_plan)
     if pruning_policy:
         proof.update(pruning_policy, control_checkpoint=result["control"]["checkpoint"])
+    if "stage3_opening_audit_sha256" in actual_plan:
+        proof["stage3_only"] = True
     if "training_seed" in actual_plan:
         proof["training_seed"] = actual_plan["training_seed"]
     if "grad_accum_steps" in actual_plan:
@@ -2255,9 +2291,12 @@ def reanchor_acceptance_reason(plan):
             CHALLENGER_REASONS,
             NEW_STREAM_ATTEMPT,
             PROTECTED_ATTEMPT,
+            STAGE3_ATTEMPT,
             WARM_ATTEMPT,
         )
 
+        if "stage3_opening_audit_sha256" in plan:
+            return CHALLENGER_REASONS[STAGE3_ATTEMPT]
         if "preceding_fixed_rejection_sha256" in plan:
             return CHALLENGER_REASONS[WARM_ATTEMPT if "rewarm_sha256" in plan else NEW_STREAM_ATTEMPT]
         if "measured_larger_rejection_sha256" in plan:
@@ -2323,8 +2362,11 @@ def verify_reanchored_pending(work, stage_work, state, pending, original, proof,
         plan, stage, result = replay(work.parent, stage_work, state, original)
     previous = state.get("deadline_policy", {}).get("progressive", {})
     allowed_ceilings = (effective_dose_ceiling(previous), previous.get("dose_ceiling"))
+    expected_policy = protected_pruning_policy(plan)
+    if "stage3_opening_audit_sha256" in plan:
+        expected_policy["stage3_only"] = True
     if (pending["reason"] != reanchor_acceptance_reason(plan) or proof.get("attempt") != 0 or proof.get("quality_streak") != 0
-            or protected_pruning_policy(proof) != protected_pruning_policy(plan)
+            or protected_pruning_policy(proof) != expected_policy
             or ("control_checkpoint" in proof or "comparison_inputs" in result)
             and proof.get("control_checkpoint") != result["control"]["checkpoint"]
             or proof.get("comparison_inputs") != result.get("comparison_inputs")
@@ -2359,14 +2401,16 @@ def verify_pending(work, state, pending, cutoff):
         raise ValueError("Pending progressive checkpoint uses an unregistered work directory")
     stage_work = work / namespace
     plan = read(stage_work / "progressive_plan.json")
+    policy = protected_pruning_policy(plan)
+    protected_cuts = OPENING_ONLY_CUTS if policy.get("stage3_only") else SHORT_CUTS
     if plan.get("work", "progressive") != namespace:
         raise ValueError("Pending progressive checkpoint disagrees with its registered work directory")
     if "bind_control_schedule" in plan and (plan["bind_control_schedule"] is not True
             or plan.get("compact_width_growth") is not True or "incumbent_cuts" not in plan):
         raise ValueError("The registered control schedule key requires a compact width comparison")
     if "control_strict_window_only" in plan and (
-        plan["control_strict_window_only"] is not True or not protected_pruning_policy(plan)
-        or plan["stage"]["cuts"] != SHORT_CUTS or plan.get("continuous_compact_recovery") is not True
+        plan["control_strict_window_only"] is not True or not policy
+        or plan["stage"]["cuts"] != protected_cuts or plan.get("continuous_compact_recovery") is not True
         or plan.get("decision_holdout_only") is not True or plan.get("early_control_holdout_every") != 2 * RECOVERY_INTERVAL
         or not plan.get("control_source_holdout_sha256")
     ):
@@ -2407,9 +2451,8 @@ def verify_pending(work, state, pending, cutoff):
         raise ValueError("The compact dose pace review changed on acceptance")
     if "reanchor_sha256" in proof:
         return verify_reanchored_pending(work, stage_work, state, pending, plan, proof, cutoff)
-    policy = protected_pruning_policy(plan)
-    previous_policy = protected_pruning_policy(state.get("deadline_policy", {}).get("progressive", {}))
-    if policy != previous_policy or policy != protected_pruning_policy(proof) or policy and plan["stage"]["cuts"] != SHORT_CUTS:
+    previous_policy = continued_pruning_policy(state.get("deadline_policy", {}).get("progressive", {}))
+    if policy != previous_policy or policy != protected_pruning_policy(proof) or policy and plan["stage"]["cuts"] != protected_cuts:
         raise ValueError("Pending progressive checkpoint uses a different protected cut schedule")
     if proof.get("training_seed") != plan.get("training_seed"):
         raise ValueError("Pending progressive checkpoint uses a different training seed")

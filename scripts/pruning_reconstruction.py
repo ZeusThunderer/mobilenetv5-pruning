@@ -251,6 +251,8 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
     if pruning_config is not None:
         identity["pruning_config"] = str(pruning_config)
         identity["exclude_groups"] = list(state.cfg.prune.exclude_groups)
+        if (layer_prefix := getattr(state.cfg.prune, "layer_prefix", None)) is not None:
+            identity["layer_prefix"] = layer_prefix
     if label_smoothing is not None:
         identity["label_smoothing"] = label_smoothing
     if train_img_size is not None:
@@ -512,6 +514,7 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
         pruning_config = pruning_config.resolve()
         pruning = load(pruning_config).prune
         cfg.prune.noise_floor, cfg.prune.exclude_groups = pruning.noise_floor, pruning.exclude_groups
+        cfg.prune.layer_prefix = getattr(pruning, "layer_prefix", None)
     if model_drop_rate is not None:
         if not 0 <= model_drop_rate < 1:
             raise ValueError("Invalid calibration classifier dropout")

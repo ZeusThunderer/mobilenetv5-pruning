@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import torch
 
 from ..data.transforms import AugCfg, GpuBatch
-from ..models.params import param_groups, prunable
+from ..models.params import param_groups, prunable, pruning_exclusions
 from ..pruning.collector import GradientsCollector
 from ..pruning.defroster import Defroster
 from ..pruning.halt import HaltWeights
@@ -194,8 +194,8 @@ def build_state(cfg, model: torch.nn.Module | None = None, num_classes: int = 10
         collector=GradientsCollector(params, cfg.collector.beta) if cfg.collector.enabled else None,
         halt=HaltWeights(params),
         pruner=SignedPruner(p.budget_pos, p.budget_neg, p.noise_floor, p.max_count,
-                            exclude=tuple(i for i, it in enumerate(items)
-                                          if it.group in (getattr(p, "exclude_groups", None) or ()))) if p.enabled else None,
+                            exclude=pruning_exclusions(items, getattr(p, "exclude_groups", None) or (),
+                                                       getattr(p, "layer_prefix", None))) if p.enabled else None,
         defroster=Defroster(d.ratio, d.protect_ticks, restore_fraction=getattr(d, "restore_fraction", .5),
                             return_step_divisor=getattr(d, "return_step_divisor", 1)) if d.enabled else None,
         gpu_train=GpuBatch(aug_cfg(cfg), num_classes, device=str(dev)),
