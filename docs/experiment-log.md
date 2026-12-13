@@ -1275,8 +1275,13 @@ physical stage 2 count and paired holdouts remain pending.
 
 C419 reached the first full recovery window with deterministic top-1 of
 83.74%, 83.80% and 83.69% and mean CE of 0.62985. This cleared the
-absolute window. The same-parent fixed-mask comparison determines
-whether the cycle is accepted.
+absolute window. The control finished at 83.55%, 83.55% and 83.63%.
+The paired top-1 gaps were +0.19, +0.25 and +0.06 percentage points,
+and the largest paired CE increase was 0.001102. C419 accepted at
+15:01:57 Moscow time with 42,894 physical removals, including 2,903 in
+stage 2. Compression reached 2.581102× at 83.69% top-1. The occupied
+rate was 97,810 removals per hour and the calendar rate was 97,477 per
+hour. [C419 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_419/accepted.json) · [C419 paired decision](/mnt/d/efficient-nn-runs/week_moving_production/cycle_419/progressive_v3/progressive_attempt_0.json)
 
 The next width comparison uses four cuts at +0, +132, +264 and +396
 with the accepted 30,639 per cut, 30% recent-victim return, crop, seed
@@ -1290,6 +1295,17 @@ and must verify at least 84,073. A rejected arm falls back to the
 registered two-cut schedule. An accepted four-cut checkpoint is kept
 even when its occupied-hour rate gains less than 5% over the committed
 two-cut baseline. The next cycle then returns to two cuts.
+
+After C419 accepted, controller `74bdb47` registered C420 from step
+1,129,000. Its two arms retained the verified second-cut stage 2 scope
+and used one shared calibration from 8,000 training images. The pack
+matched its recorded SHA-256. By 15:10:22 Moscow time the real trainer
+had logged the four cuts at 1,129,000, 1,129,132, 1,129,264 and
+1,129,396. Each removed 30,639 positive-score weights. Stage 2 supplied
+3,552 of the second cut and zero in the other three. All four returns
+restored 9,192 recent victims each, leaving 85,788 provisional removals.
+Physical checkpoint verification and the paired holdouts were still
+pending. [C420 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_420/progressive_v3/progressive_plan.json) · [C420 cut ledger](/mnt/d/efficient-nn-runs/week_moving_production/fast_c420_progressive_v3_candidate_0/metrics.jsonl)
 
 The trainer also accepts the +250 average anchor for extended compact
 controls. Previously it accepted only +500 and could reject a registered
