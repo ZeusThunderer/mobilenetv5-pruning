@@ -25,6 +25,7 @@ from pruning_compute import ACTIVE_DEADLINE, CHECKPOINT_GRACE_SECONDS, DeadlineR
 from pruning_pilot import GPU, check_recovery, complete_checkpoint, holdout
 from pruning_progress import ACTIVE_ARM, WorkerProgress, WorkerStalled
 
+from sparsify.models.params import GROUPS
 from sparsify.train.config import load
 from sparsify.train.recovery import (
     COMPLETE_STEP,
@@ -1107,6 +1108,12 @@ def ensure_training(
                 pruning = load(path).prune
                 options.update({"prune.loaded_pruning_config": str(path), "prune.noise_floor": pruning.noise_floor,
                                 "prune.exclude_groups": pruning.exclude_groups})
+        if "exclude_groups" in bounded_cut:
+            groups = bounded_cut["exclude_groups"]
+            if (local_calibration or type(groups) is not list or any(type(group) is not str or group not in GROUPS for group in groups)
+                    or len(groups) != len(set(groups))):
+                raise ValueError("Frozen calibration requires a valid excluded pruning group list")
+            options["prune.exclude_groups"] = groups
         if bounded_cut.get("budget_carry"):
             if bounded_cut["method"] != "curvature":
                 raise ValueError("Signed budget carry requires a bounded curvature branch")

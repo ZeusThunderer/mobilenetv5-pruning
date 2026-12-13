@@ -162,6 +162,8 @@ def verified_bounded_pack(state, source, path, digest):
         raise ValueError("Reconstruction calibration belongs to a different parent or dose")
     if "noise_floor" in pack["stats"] and pack["stats"]["noise_floor"] != prune.noise_floor:
         raise ValueError("Reconstruction calibration has a different signed score floor")
+    if "exclude_groups" in pack and pack["exclude_groups"] != getattr(prune, "exclude_groups", []):
+        raise ValueError("Reconstruction calibration has different excluded pruning groups")
     if "label_smoothing" in pack and pack["label_smoothing"] != state.cfg.aug.smoothing:
         raise ValueError("Reconstruction calibration has a different label smoothing")
     if pack.get("train_img_size") != getattr(getattr(state.cfg, "aug", None), "train_img_size", None):
@@ -468,6 +470,8 @@ def main() -> None:
             if previous_config.get("prune", {}).get(key) != getattr(cfg.prune, key, None):
                 raise ValueError(f"Bounded pruning {key} changed on resume")
         if pack_path:
+            if previous_prune.get("exclude_groups", []) != cfg.prune.exclude_groups:
+                raise ValueError("Bounded pruning groups changed on resume")
             for section, keys in (("prune", ("every", "until_offset")),
                                   ("defrost", ("every", "offset", "until_offset", "protect_ticks", "ratio")),
                                   ("train", ("collect_until_step",))):

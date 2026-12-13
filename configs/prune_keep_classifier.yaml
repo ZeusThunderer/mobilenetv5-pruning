@@ -1,0 +1,3 @@
+base: prune_moving.yaml
+prune:
+  exclude_groups: [stem, classifier]

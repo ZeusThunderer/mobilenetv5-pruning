@@ -754,6 +754,43 @@ mask and AdamW state. The live endpoint retained all 93,140 physical
 removals and all model values and 1,650 AdamW state tensors were finite.
 [SAM result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/compact_challenger/sam_tail/result.json) · [Checkpoint audit](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/compact_challenger/sam_tail/finite_audit.json)
 
+A single classifier fit tests whether supervised margin correction can
+recover top-1 on the saved four-cut C415 mask. The encoder is frozen and
+the classifier retains its 1,610,309 physical nonzeros. The fit caches
+48 augmented training examples per class and learns only a masked
+classifier update. The objective combines hard-label CE and a bounded
+top-1 margin term. The update's logit RMS is capped at 0.075 on the fit
+set. Two disjoint panels each use eight additional training examples per
+class. The selection excludes the earlier bias fit and both of its
+panels. Native BF16 replay must reproduce the unchanged classifier at
+each batch size. A gain of at least four correct classifications and a
+CE increase of at most 0.001 on each panel are required before one
+strict development holdout. The test only saves a small classifier file
+if both training screens pass. [Masked classifier plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/compact_challenger/margin_classifier_screen/plan.json)
+
+The fit used all 48,000 augmented training examples. Its two BF16 panels
+changed the correct counts by −15 and +4, with CE increases of 0.001835
+and 0.002581. The update reached the 0.075 RMS cap and failed the two-panel
+rule after 362 occupied seconds. It left the strict holdout and both
+source checkpoints untouched. [Masked classifier result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/compact_challenger/margin_classifier_screen/result.json)
+
+The original four-cut C415 mask removed 323 classifier connections at
+its opening and retained 1,246 new classifier zeros at the endpoint.
+Another four-cut candidate from the same C414 checkpoint excludes both
+the stem and classifier from the opening and live cut selections. It
+keeps the normal 33,264 target for each cut, 30% returns, FP32 signed
+gradient collection and the original quality gates. The trainer still
+updates all unfrozen parameters between cuts. The frozen pack records
+its effective list of excluded groups and propagates it to the live
+trainer. The verifier rejects a pack whose list differs from the active
+recipe. Legacy packs remain supported. [Protected-classifier plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/keep_classifier/plan.json)
+
+Calibration used 8,000 labelled training images and its separate
+1,024-image layer-allocation panel. The read-only stage saved the same
+two exclusions as the active trainer. The opening at step 1,122,000
+then removed all 33,264 scheduled weights with no classifier removals.
+[Frozen calibration](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/keep_classifier/calibration_keep_classifier/calibration.json) · [Live cut ledger](/mnt/d/efficient-nn-runs/week_moving_production/fast_c415_progressive_v3_candidate_keep_classifier/metrics.jsonl)
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1

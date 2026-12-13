@@ -1228,7 +1228,7 @@ def calibration(root, work, plan, stage, compute, label, *, on_metric=None):
     layer_options = {"max_layer_cut_fraction": plan["max_layer_cut_fraction"]} if "max_layer_cut_fraction" in plan else {}
     pack = activity(work, plan, label, prepare_pack, root, directory, plan["source"], dose, compute, remaining,
                     block=True, curvature=True, also=also, model_drop_rate=.2, train_img_size=224, label_smoothing=0.,
-                    pruning_config=Path("configs/prune_moving.yaml"), row_cut_fraction=.005,
+                    pruning_config=Path(plan.get("pruning_config", "configs/prune_moving.yaml")), row_cut_fraction=.005,
                     first_row_cut_fraction_max=.02, emphasize_signed_strength=True, minimize_signed_spend=True,
                     signed_spend_margin=SIGNED_MARGIN, activation_residual=True, calibrated_allocation=True, on_metric=on_metric,
                     before_launch=lambda: check_resources(root, minimum_free=minimum_arm_free(
@@ -1236,6 +1236,8 @@ def calibration(root, work, plan, stage, compute, label, *, on_metric=None):
     receipt = read(Path(pack["pack"]).with_suffix(".json"))
     if receipt["training_images"] != 8000 or receipt["training_screen"]["images"] != 1024:
         raise ValueError("Progressive calibration lacks the registered disjoint training panels")
+    if "exclude_groups" in plan and pack.get("exclude_groups") != plan["exclude_groups"]:
+        raise ValueError("Progressive calibration has different excluded pruning groups")
     if (fraction := plan.get("live_stage2_cut_fraction")) is not None:
         pack["live_stage2_cut_fraction"] = fraction
     return {**pack, "method": "curvature", "budget_carry": True, "row_cut_fraction_max": .02, "carry_multiplier": 2.,
@@ -1592,6 +1594,8 @@ def arm_inputs(plan, stage, name, *, moving):
         inputs["train.grad_accum_steps"] = plan["grad_accum_steps"]
     if moving and stage.cuts == OPENING_ONLY_CUTS:
         inputs["prune.bounded_single_opening"] = True
+    if moving and "exclude_groups" in plan:
+        inputs["prune.exclude_groups"] = plan["exclude_groups"]
     skip_opening = skips_moving_opening_holdout(plan, stage) if moving else reused_control_holdout(plan, stage)
     if skip_opening:
         inputs["train.eval_at_start"] = False

@@ -4882,6 +4882,11 @@ def test_loaded_calibration_keeps_the_receipt_digest_across_resume(
     assert digest == hashlib.sha256(path.read_bytes()).hexdigest()
     state.device = "cpu"
     assert trainer.verified_bounded_pack(state, source, path, digest)["target"] == 1
+    if pruning_config is not None:
+        state.cfg.prune.exclude_groups = ["stem", "classifier"]
+        with pytest.raises(ValueError, match="different excluded pruning groups"):
+            trainer.verified_bounded_pack(state, source, path, digest)
+        state.cfg.prune.exclude_groups = ["stem"]
     state.cfg.aug.train_img_size = 160
     with pytest.raises(ValueError, match="different training image size"):
         trainer.verified_bounded_pack(state, source, path, digest)

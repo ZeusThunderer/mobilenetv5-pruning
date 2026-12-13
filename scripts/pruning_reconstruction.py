@@ -250,6 +250,7 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
         identity["model_drop_rate"] = model_drop_rate
     if pruning_config is not None:
         identity["pruning_config"] = str(pruning_config)
+        identity["exclude_groups"] = list(state.cfg.prune.exclude_groups)
     if label_smoothing is not None:
         identity["label_smoothing"] = label_smoothing
     if train_img_size is not None:

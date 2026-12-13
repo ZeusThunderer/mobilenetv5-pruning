@@ -2185,6 +2185,12 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
     if data["initial_cut"]["pos_n"] <= 0 or data["initial_cut"]["pos_sum"] <= 0:
         raise QualityStop(f"No eligible signed victim in the frozen first cut at {receipt}")
     cut = {"pack": str(path), "sha256": data["sha256"], "risk_cap": dose["risk_cap"]}
+    if "exclude_groups" in data:
+        from sparsify.train.config import load
+
+        if pruning_config is None or data["exclude_groups"] != load(pruning_config).prune.exclude_groups:
+            raise ValueError("The archived calibration has different excluded pruning groups")
+        cut["exclude_groups"] = data["exclude_groups"]
     if row_cut_fraction is not None:
         cut["row_cut_fraction"] = row_cut_fraction
     if first_row_cut_fraction_max is not None:

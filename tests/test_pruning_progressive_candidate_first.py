@@ -1687,8 +1687,8 @@ def test_wide_dose_can_grow_and_retain_a_verified_same_width_reserve(progressive
         progressive.verify_pending(work.parent, state, pending, cutoff=compute.deadline)
 
 
-@pytest.mark.parametrize("cuts,lower_width", [(30, 15), (8, 4)])
-def test_same_dose_reserve_uses_the_frozen_calibration_pack(progressive, tmp_path, monkeypatch, cuts, lower_width):
+@pytest.mark.parametrize("cuts,lower_width,protected_head", [(30, 15, False), (8, 4, False), (8, 4, True)])
+def test_same_dose_reserve_uses_the_frozen_calibration_pack(progressive, tmp_path, monkeypatch, cuts, lower_width, protected_head):
     bounded = importlib.import_module("pruning_bounded")
     stage = progressive.Stage(start=1073000, cuts=cuts, target=14256)
     source = str(tmp_path / "accepted")
@@ -1697,6 +1697,10 @@ def test_same_dose_reserve_uses_the_frozen_calibration_pack(progressive, tmp_pat
             "incumbent_cuts": lower_width, "shared_reserve_calibration": True}
     if cuts == 8:
         plan["compact_width_growth"] = True
+    pruning_config = Path("configs/prune_keep_classifier.yaml" if protected_head else "configs/prune_moving.yaml")
+    groups = {"exclude_groups": ["stem", "classifier"]} if protected_head else {}
+    if protected_head:
+        plan.update(pruning_config=str(pruning_config), **groups)
     reserve = progressive.reserve_stage(stage, plan, control_passed=False)
     monkeypatch.setattr(progressive, "timed_phase", lambda *a: lambda: 90)
     monkeypatch.setattr(progressive, "check_resources", lambda *a, **k: None)
@@ -1704,6 +1708,7 @@ def test_same_dose_reserve_uses_the_frozen_calibration_pack(progressive, tmp_pat
 
     def run_script(script, flag, parent, output_flag, path, *args, **kwargs):
         assert (script, flag, parent, output_flag) == ("scripts/pruning_reconstruction.py", "--checkpoint", source, "--output")
+        assert args[args.index("--pruning-config") + 1] == pruning_config.resolve()
         launches.append(path)
         path.touch()
         progressive.record(path.with_suffix(".json"), {
@@ -1712,12 +1717,31 @@ def test_same_dose_reserve_uses_the_frozen_calibration_pack(progressive, tmp_pat
             "row_cut_fraction": .005, "first_row_cut_fraction_max": .02, "emphasize_signed_strength": True,
             "minimize_signed_spend": True, "signed_spend_margin": progressive.SIGNED_MARGIN, "activation_residual": True,
             "layer_costs": {}, "training_images": 8000, "training_screen": {"images": 1024},
-            "pruning_config": str(Path("configs/prune_moving.yaml").resolve()), "sha256": "frozen",
+            "pruning_config": str(pruning_config.resolve()), "sha256": "frozen", **groups,
             "initial_cut": {"pos_n": stage.target, "pos_sum": .004},
         })
 
     monkeypatch.setattr(bounded, "run_script", run_script)
     first = progressive.calibration(tmp_path, tmp_path, plan, stage, None, "calibration_0")
+    assert first.get("exclude_groups") == groups.get("exclude_groups")
+    if protected_head:
+        assert progressive.arm_inputs(plan, stage, "candidate_0", moving=True)["prune.exclude_groups"] == groups["exclude_groups"]
+        campaign = importlib.import_module("pruning_campaign")
+
+        class LaunchObserved(Exception):
+            pass
+
+        def verify_launch(script, *args, **kwargs):
+            assert script == "scripts/train.py"
+            assert "prune.exclude_groups=['stem', 'classifier']" in args
+            raise LaunchObserved
+
+        monkeypatch.setattr(campaign, "RUNS", tmp_path)
+        monkeypatch.setattr(campaign, "run_script", verify_launch)
+        options = progressive.training_options(stage, {**plan, "max_loss": .69, "min_top1": .835}, cut=first)
+        with pytest.raises(LaunchObserved):
+            campaign.ensure_training("candidate", Path(source), None, stage.end, stage.end - stage.start,
+                                     moving_budget=progressive.SIGNED_BUDGET, lr=stage.lr, **options)
     for _ in range(2):
         assert progressive.calibration(tmp_path, tmp_path, plan, reserve, None, "calibration_1") == first
     assert launches == [tmp_path / "calibration_0/calibration.pt"]
