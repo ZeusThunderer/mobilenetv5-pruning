@@ -1513,13 +1513,24 @@ nonzeros and 10,685 additional Stage 2 masked positions. The three strict
 candidate checks reached 83.53%, 83.56%, and 83.54% top-1. The matched
 control had started from C424. Its restore took 20.35 seconds, including
 5.39 seconds for mapped optimizer reads, compared with 58.34 seconds for
-the C424 control's buffered restore. C425 acceptance was pending.
+the C424 control's buffered restore.
 
 Under the live absolute Stage 2 quota used by the selector probe, the
 worst signed minimum across the seven live cuts was 52.3% of the offered
 cap for 51,474 weights and 70.5% for 60,053. The 68,632-weight probe
 reached 91.7% at +660 and missed the 85% margin for the larger increase.
 The higher doses still need matched quality qualification.
+
+C425 passed all three matched checks and accepted 240,216 net removals
+at 2.603705×, 83.54% endpoint top-1, and 0.633800 CE. The maximum paired
+CE gap was 0.004223 and the largest paired top-1 drop was 0.19 points.
+The saved model retains 10,685 Stage 2 removals versus 3,242 in C424.
+The occupied rate rose to 382,770 removals/hour, with 815,250/hour
+required for 20×. The paired CE gaps exceeded the admission margin for
+the next dose or width increase. After the controller reloaded at the
+acceptance boundary, C426 kept eight cuts of 42,895 and both +132 and
++264 Stage 2 slots. Its frozen plan enables the early Stage 2 mask check.
+[C425 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_425/accepted.json) · [C426 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_426/progressive_v3/progressive_plan.json)
 
 A future expanded Stage 2 arm can record the exact mask change at every
 return, including older weights restored by the Adam fallback. Once the
