@@ -2141,7 +2141,9 @@ def test_direct_resume_rejects_changed_early_holdout_cadence(tmp_path, monkeypat
         importlib.import_module("train").main()
 
 
-@pytest.mark.parametrize(("control_endpoint", "average_offset"), [(None, None), (1250, 250), (1500, 250), (1500, 500), (1750, 500)])
+@pytest.mark.parametrize(("control_endpoint", "average_offset"), [
+    (None, None), (1250, 250), (1500, 250), (1500, 500), (1750, 500), (2000, 1000), (2250, 1000),
+])
 def test_spaced_control_cli_matches_full_cadence_at_all_strict_holdouts(tmp_path, monkeypatch, control_endpoint, average_offset):
     import numpy as np
 
@@ -2234,7 +2236,9 @@ def test_spaced_control_cli_matches_full_cadence_at_all_strict_holdouts(tmp_path
             range(cfg.train.fixed_recovery_average_start + 250, start + terminal + 1, 250))
         if control_endpoint is not None:
             checks = [row for row in rows if row["kind"] == "holdout"]
-            assert [row["step"] - start for row in checks] == list(range(500, terminal + 1, 250))
+            boundary = average_offset + 250
+            expected = [*range(500, boundary, 500), *range(boundary, terminal + 1, 250)]
+            assert [row["step"] - start for row in checks] == expected
         if terminal_only:
             assert all(row.get("evaluator") is None for row in checks[:-3])
             assert len(metrics) == 3

@@ -1430,6 +1430,24 @@ pair. Controller `e4059d2` reloaded at acceptance, and C423 registered
 the same eight-cut schedule at 30,639 per cut from step 1,133,750.
 [C422 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_422/accepted.json) · [C423 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_423/progressive_v3/progressive_plan.json)
 
+For committed paired results that narrowly miss the larger-dose admission
+thresholds, the bracket can now try a 10% increase. This still requires the
+observed 20% signed prefix to fit on every live cut. The smaller trial needs
+at least 0.05 percentage points of absolute top-1 headroom at the weakest
+point and 0.10 at the median, a maximum paired top-1 drop of 0.15 points,
+median and terminal CE gaps no higher than 0.0025, and a maximum CE gap in
+(0.0025, 0.0030]. C422 meets these conditions and its archived ledger
+qualifies 33,703 against the 30,639 reserve. This was an offline replay.
+C423 keeps its frozen eight-cut recipe. Future trials retain the full
+paired acceptance checks and return to the proven dose if the measured
+occupied-hour rate gains less than 5%.
+
+The trainer now accepts the eight-cut averaging anchor at +1000 when
+a candidate needs an extended control at +2000 or +2250. The earlier
+guard admitted extended controls only at the two shorter anchors. The
+fixed control still evaluates the registered safety steps and uses the
+three deterministic checks at the candidate's actual endpoint.
+
 The protected controller can now use one shorter signed schedule after
 both registered arms have measured rejections and the existing recovery
 paths have been exhausted. It halves the reserve's cut count at the

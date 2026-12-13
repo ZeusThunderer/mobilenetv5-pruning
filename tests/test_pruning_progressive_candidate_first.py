@@ -230,12 +230,13 @@ def test_early_stage2_scope_rejections_certify_both_arms(tmp_path, progressive):
         assert progressive.signed_width_shortfall(tmp_path, legacy, stage, run) is None
 
 
-@pytest.mark.parametrize(("accuracy", "ce_peak", "ceiling", "target"), [
-    (.8354, .001, None, 36767), (.8361, .001, None, 42895), (.8361, .0034, None, 36767),
-    (.8361, .001, 36767, 33703), (.8361, .001, 33703, 32171),
+@pytest.mark.parametrize(("accuracy", "ce_peak", "ceiling", "target", "small"), [
+    (.8354, .001, None, 36767, False), (.8361, .001, None, 42895, False), (.8361, .0034, None, 36767, False),
+    (.8361, .001, 36767, 33703, False), (.8361, .001, 33703, 32171, False),
+    (.8356, .00268567, None, 33703, True),
 ])
 def test_observed_dose_probe_keeps_scope_and_reuses_the_control(
-    tmp_path, progressive, monkeypatch, accuracy, ce_peak, ceiling, target,
+    tmp_path, progressive, monkeypatch, accuracy, ce_peak, ceiling, target, small,
 ):
     stage3 = importlib.import_module("pruning_progressive_stage3")
     compact = importlib.import_module("pruning_progressive_compact_dose")
@@ -259,7 +260,9 @@ def test_observed_dose_probe_keeps_scope_and_reuses_the_control(
             for step in prior.cut_steps]
     metrics = parent.parents[1] / "metrics.jsonl"
     metrics.write_text("".join(json.dumps(row) + "\n" for row in rows))
-    window = [{"step": step, "top1": accuracy, "loss": .631, "evaluator": "deterministic_eager"} for step in prior.window]
+    accuracy_window = (.8368, accuracy, .8364) if small else (accuracy,) * 3
+    window = [{"step": step, "top1": top1, "loss": .631, "evaluator": "deterministic_eager"}
+              for step, top1 in zip(prior.window, accuracy_window, strict=True)]
     state = {"cycle": 421, "step": prior.end, "checkpoint": str(parent), "holdout": window[-1], "live_weights": 114500000,
              "accepted_at": time.time() - 10,
              "net_removed": prior.nominal_net, "cycle_compute_seconds": 2000, "reason": "progressive_paired_holdout",
@@ -268,17 +271,31 @@ def test_observed_dose_probe_keeps_scope_and_reuses_the_control(
     history = tmp_path / "cycle_421" / proof["work"]
     history.mkdir(parents=True)
     progressive.record(history.parent / "accepted.json", state)
-    paired = [{"ce_gap": gap, "top1_gap": 0.} for gap in (ce_peak, .0015, .001)]
-    progressive.record(history / "progressive_attempt_0.json", {"candidate": {"window": window}, "paired": paired,
-                                                                "stage2_scope_ok": True, "stage2_mask_net": 2700, "stage2_net": 2700})
+    gaps = ((.00086811, -.0003), (ce_peak, -.0009), (.00246672, .0002)) if small else (
+        (ce_peak, 0.), (.0015, 0.), (.001, 0.),
+    )
+    paired = [{"ce_gap": ce, "top1_gap": top1} for ce, top1 in gaps]
+    decision_file = history / "progressive_attempt_0.json"
+    previous_decision = {"candidate": {"window": window}, "paired": paired,
+                         "stage2_scope_ok": True, "stage2_mask_net": 2700, "stage2_net": 2700}
+    progressive.record(decision_file, previous_decision)
     monkeypatch.setattr(compact, "committed_compact_pair", lambda *_a, **_kw: (prior, original))
     monkeypatch.setattr(progressive, "control_source_holdout", lambda *a: state["holdout"])
     monkeypatch.setattr(progressive.shutil, "disk_usage", lambda _: SimpleNamespace(free=2 * progressive.WIDENED_MIN_FREE))
+    bracket = ceiling is not None or small
     options = {**original, "prunable_weights": quality[2], "mode": "moving", "progressive_pruning": request,
                "progressive_stage2_second_cut": True, "progressive_stage3_observed_dose": True,
-               "progressive_stage3_bracket_dose": ceiling is not None}
-    if ceiling is not None:
+               "progressive_stage3_bracket_dose": bracket}
+    if bracket:
         assert stage3.stage3_dose_probe(tmp_path, state, deadline, quality=quality) is None
+    if small:
+        for index, key, value in ((1, "ce_gap", .0031), (2, "ce_gap", .0026), (1, "top1_gap", -.0016)):
+            invalid = [dict(row) for row in paired]
+            invalid[index][key] = value
+            progressive.record(decision_file, {**previous_decision, "paired": invalid})
+            assert stage3.stage3_dose_probe(tmp_path, state, deadline, quality=quality, bracket=True) is None
+        progressive.record(decision_file, previous_decision)
+    if ceiling is not None:
         narrow = {**state, "deadline_policy": {"progressive": {
             **proof, "dose_ceiling": prior.target + math.ceil(prior.target / 20) + 1,
         }}}
@@ -290,7 +307,7 @@ def test_observed_dose_probe_keeps_scope_and_reuses_the_control(
     reserve = progressive.reserve_stage(stage, plan, False)
     assert stage.target == target and stage.cuts == reserve.cuts == prior.cuts and reserve.target == prior.target
     assert plan["joint_reserve_calibration"] and "shared_reserve_calibration" not in plan
-    assert plan.get("stage3_dose_bracket", False) is (ceiling is not None)
+    assert plan.get("stage3_dose_bracket", False) is bracket
     if ceiling is not None:
         assert target < ceiling
     assert progressive.comparison_control_key(plan, stage, stage.end) == progressive.comparison_control_key(plan, reserve, reserve.end)
@@ -342,7 +359,7 @@ def test_observed_dose_probe_keeps_scope_and_reuses_the_control(
 
     rows[-1]["pos_larger_minimum_spend"] = rows[-1]["pos_wider_minimum_spend"] = .006
     metrics.write_text("".join(json.dumps(row) + "\n" for row in rows))
-    assert stage3.stage3_dose_probe(tmp_path, state, deadline, quality=quality, bracket=ceiling is not None) is None
+    assert stage3.stage3_dose_probe(tmp_path, state, deadline, quality=quality, bracket=bracket) is None
     with pytest.raises(ValueError, match="changed on resume"):
         progressive.registered_plan(tmp_path, work, state, options, compute)
 
@@ -1986,9 +2003,10 @@ def test_early_control_cadence_replays_its_safety_and_decision_holdouts(progress
             progressive.verify_arm(tmp_path, plan, stage, receipt, moving=False)
 
 
+@pytest.mark.parametrize("cuts", [4, 8])
 @pytest.mark.parametrize("extension", [0, 250, 500])
-def test_extended_control_replays_every_safety_check_and_its_terminal_window(progressive, tmp_path, monkeypatch, extension):
-    stage = progressive.Stage(start=1_123_750, cuts=4, target=28512)
+def test_extended_control_replays_every_safety_check_and_its_terminal_window(progressive, tmp_path, monkeypatch, cuts, extension):
+    stage = progressive.Stage(start=1_123_750, cuts=cuts, target=28512)
     endpoint = stage.end + extension
     plan = {"source": str(tmp_path / "parent"), "parent": str(tmp_path / "parent"), "work": "progressive_v3",
             "early_control_holdout_every": 500, "decision_holdout_only": True, "continuous_compact_recovery": True,
@@ -2013,7 +2031,7 @@ def test_extended_control_replays_every_safety_check_and_its_terminal_window(pro
         section, field = key.split(".", 1)
         config.setdefault(section, {})[field] = value
     progressive.record(run / "config.json", config)
-    schedule = range(stage.start + 500, endpoint + 1, 250)
+    schedule = [*range(stage.start + 500, stage.window[0], 500), *range(stage.window[0], endpoint + 1, 250)]
     rows = {step: {"kind": "holdout", "step": step, "top1": .836, "loss": .627} for step in schedule}
     for step in strict:
         rows[step]["evaluator"] = "deterministic_eager"

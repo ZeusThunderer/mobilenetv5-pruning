@@ -232,6 +232,14 @@ def slower_width_reserve(root, state, deadline, *, quality):
     return None
 
 
+def small_dose_headroom(top1, gaps, floor):
+    """Qualify a 10% trial in the narrower band beyond ordinary dose admission."""
+    ce = sorted(row["ce_gap"] for row in gaps)
+    return (len(top1) == len(ce) == 3 and top1[0] >= floor + .0005 and top1[1] >= floor + .001
+            and min(row["top1_gap"] for row in gaps) >= -.0015
+            and ce[1] <= .0025 and .0025 < ce[2] <= .003 and gaps[-1]["ce_gap"] <= .0025)
+
+
 def stage3_dose_probe(root, state, deadline, *, quality, bracket=False):
     """Qualify a larger dose using a committed pair and its observed signed capacity."""
     from pruning_progressive_compact_dose import committed_compact_pair
@@ -260,14 +268,15 @@ def stage3_dose_probe(root, state, deadline, *, quality, bracket=False):
         standard = len(gaps) == 3 and all(row["ce_gap"] <= .0025 and row["top1_gap"] >= -.0025 for row in gaps)
         if (decision.get("stage2_scope_ok") is not True or min(decision["stage2_net"], decision["stage2_mask_net"]) <= 0):
             return None
-        if not standard and not one_elevated_ce_gap(observations, gaps, quality[0]):
+        full_step = standard or one_elevated_ce_gap(observations, gaps, quality[0])
+        if not full_step and not (bracket and small_dose_headroom(window, gaps, quality[0])):
             return None
         for kind, factor, slack in (("wider", 7, .0008), ("larger", 6, .0003)):
             observed_target = (factor * prior.target + 4) // 5
             if (window[1] < quality[0] + slack
                     or kind == "wider" and (not standard or window[0] < quality[0] + .0003)):
                 continue
-            target = observed_target
+            target = observed_target if full_step else (11 * prior.target + 9) // 10
             if ceiling is not None and target >= ceiling:
                 if not bracket or kind != "larger":
                     continue
