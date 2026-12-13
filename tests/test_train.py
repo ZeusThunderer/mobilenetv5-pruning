@@ -114,11 +114,11 @@ def test_frozen_opening_precedes_live_stage2_and_is_reused_on_resume(tmp_path, s
     opening = slots["blocks.3.weight"]
     assert torch.equal(candidate.prunables[opening].param, reserve.prunables[opening].param)
     assert all(state.halt.n_pruned() == 1 and state.halt.masks[opening].flatten()[0] for state in (candidate, reserve, legacy))
-    assert reserve.channel_pairs is legacy.channel_pairs is pack["layout"]
-    assert candidate.channel_pairs.keys() == pack["layout"].keys() | pack["stage2_live_layout"].keys()
-    assert candidate.reconstruction_layer_costs == {"blocks.3.weight": .75, "blocks.2.linear.weight": 1.,
-                                                    "blocks.2.pointwise.weight": 1.}
-    assert set(reserve.pruner.exclude) - set(candidate.pruner.exclude) == {slots[name] for name in pack["stage2_live_layout"]}
+    assert candidate.channel_pairs is reserve.channel_pairs is legacy.channel_pairs is pack["layout"]
+    assert candidate.reconstruction_layer_costs is pack["layer_costs"]
+    assert candidate.stage2_live_layout is pack["stage2_live_layout"]
+    assert candidate.stage2_live_slots == {slots[name] for name in pack["stage2_live_layout"]}
+    assert candidate.pruner.exclude == reserve.pruner.exclude
     for arm, enabled in ((candidate, True), (reserve, False)):
         saved = checkpoint.save(arm, tmp_path / str(enabled))
         resumed = build(enabled)
@@ -131,6 +131,79 @@ def test_frozen_opening_precedes_live_stage2_and_is_reused_on_resume(tmp_path, s
         checkpoint.load(switched, saved)
         with pytest.raises(ValueError, match="different live Stage 2 scope"):
             trainer.apply_bounded_opening(switched, pack, "frozen", resume=True)
+
+
+@pytest.mark.parametrize("cuts, resume", [(2, False), (2, True), (4, False)])
+def test_archived_curvature_exposes_stage2_only_during_the_second_cut(tmp_path, monkeypatch, stage2_live_opening, cuts, resume):
+    from sparsify.pruning import reconstruction
+
+    trainer, build, pack = stage2_live_opening
+    start = 1000
+    stage3 = "blocks.3.weight"
+    stage2 = "blocks.2.linear.weight"
+    live_names = pack["layout"].keys() | pack["stage2_live_layout"].keys()
+
+    def build_arm():
+        state = build(True)
+        state.cfg.prune.every = 132
+        state.cfg.prune.until_offset = (cuts - 1) * 132
+        state.cfg.prune.live_stage2_cut_fraction = .18
+        state.cfg.prune.adaptive_cut_target = 6
+        state.cfg.prune.bounded_risk_cap = .001
+        return state
+
+    state = build_arm()
+    state.step = start
+    trainer.apply_bounded_opening(state, pack, "frozen", resume=False)
+    if resume:
+        saved = checkpoint.save(state, tmp_path / "resume")
+        state = build_arm()
+        checkpoint.load(state, saved)
+        trainer.apply_bounded_opening(state, pack, "frozen", resume=True)
+    slots = {item.name: i for i, item in enumerate(state.prunables)}
+    base_exclusions = state.pruner.exclude
+    attempted = []
+
+    def select(state, layout, target, risk_cap, **ranking):
+        offset = state.step - start
+        live_stage2 = offset == 132
+        allowed = live_names if live_stage2 else pack["layout"].keys()
+        assert layout.keys() == allowed
+        assert {name for name, i in slots.items() if i not in state.pruner.exclude} == allowed
+        assert ranking["layer_costs"] == ({stage3: .75, **dict.fromkeys(pack["stage2_live_layout"], 1.)}
+                                          if live_stage2 else pack["layer_costs"])
+        if not attempted:
+            attempted.append("failed selection")
+            raise RuntimeError("selection failed")
+        attempted.append(offset)
+        layer_counts = {stage3: target - int(live_stage2)}
+        if live_stage2:
+            layer_counts[stage2] = 1
+        edits = {}
+        for name, count in layer_counts.items():
+            first = offset // 132 * 8 if name == stage3 else 0
+            indexes = torch.arange(first, first + count)
+            weights = state.prunables[slots[name]].param.detach().flatten()[indexes]
+            edits[name] = {"index": indexes, "value": weights, "wdw": torch.full_like(weights, .0001)}
+        return edits, {"cut_target": target, "pos_n": target, "neg_n": 0, "stage2_count": int(live_stage2),
+                       "live_stage2_cut_fraction": .18, "stage2_limit": 1,
+                       "pos_sum": math.fsum(edit["wdw"].double().sum().item() for edit in edits.values())}
+
+    monkeypatch.setattr(reconstruction, "select_edits", select)
+    with closing(Logger(tmp_path / "hooks", tensorboard=False)) as logger:
+        prune = next(hook for hook in standard_hooks(state, logger, tmp_path, start=start) if hook.name == "prune")
+        state.step = start + 132
+        state.collector.steps = 132
+        with pytest.raises(RuntimeError, match="selection failed"):
+            prune.fn(state)
+        assert state.pruner.exclude is base_exclusions
+        for offset in range(132, 529, 132):
+            state.step = start + offset
+            if prune.due(state.step):
+                prune.fn(state)
+                assert state.pruner.exclude is base_exclusions
+    assert attempted == ["failed selection", *range(132, cuts * 132, 132)]
+    assert state.halt.masks[slots[stage2]].count_nonzero().item() == 1
 
 
 @pytest.mark.parametrize("invalid", ["missing", "extra", "width", "dtype", "nonfinite", "opening"])

@@ -16,6 +16,7 @@ from ..pruning.compensated_attenuation import (
     recent_postmask_enabled,
 )
 from . import checkpoint
+from .checkpoint_format import CUT_INTERVAL
 from .evaluate import (
     AUDITED_RMSNORM_PATH,
     DETERMINISTIC_HOLDOUT,
@@ -84,7 +85,7 @@ def check_panel_consensus(state, logger, stats, *, screen, energy_cap=None):
 
 
 def prune_hook(logger, *, start=0, attenuation=False):
-    def fn(state):
+    def cut(state, *, stage2_layout=None):
         t0 = time.time()
         stage = None
         cap = getattr(state.cfg.prune, "max_rms_wdw", None)
@@ -137,7 +138,12 @@ def prune_hook(logger, *, start=0, attenuation=False):
                 ranking["signed_spend_margin"] = margin
             if getattr(state.cfg.prune, "live_activation_residual", False):
                 ranking["activation_residual"] = True
-            if (costs := getattr(state, "reconstruction_layer_costs", None)) is not None:
+            layout = state.channel_pairs
+            costs = getattr(state, "reconstruction_layer_costs", None)
+            if stage2_layout is not None:
+                layout = {**layout, **stage2_layout}
+                costs = {**costs, **dict.fromkeys(stage2_layout, 1.0)}
+            if costs is not None:
                 ranking["layer_costs"] = costs
             if consensus:
                 ranking.update(live_panel_consensus=True, compare_panel_consensus=compare_consensus)
@@ -149,7 +155,6 @@ def prune_hook(logger, *, start=0, attenuation=False):
                 ranking["max_layer_cut_fraction"] = layer_fraction
             if (carry_ceiling := getattr(state.cfg.prune, "bounded_carry_ceiling", None)) is not None:
                 ranking["carry_ceiling"] = carry_ceiling
-            layout = state.channel_pairs
             refresh = getattr(state.cfg.prune, "refresh_reconstruction", False)
             rank_samples = getattr(state.cfg.prune, "reconstruction_rank_samples", None)
             if rank_samples is not None:
@@ -292,6 +297,20 @@ def prune_hook(logger, *, start=0, attenuation=False):
                        planned_count=st["pos_n"], planned_signed_spend=st["pos_sum"])
         else:
             logger.log(state.step, "prune", **{k: v for k, v in st.items() if k != "step"})
+
+    def fn(state):
+        if state.step - start != CUT_INTERVAL or not getattr(state.cfg.prune, "enable_stage2_live", False):
+            return cut(state)
+        layout = getattr(state, "stage2_live_layout", None)
+        if not layout:
+            raise ValueError("The live Stage 2 cut requires the verified supplemental layout")
+        excluded = state.pruner.exclude
+        state.pruner.exclude = tuple(slot for slot in excluded if slot not in state.stage2_live_slots)
+        try:
+            return cut(state, stage2_layout=layout)
+        finally:
+            state.pruner.exclude = excluded
+
     return fn
 
 

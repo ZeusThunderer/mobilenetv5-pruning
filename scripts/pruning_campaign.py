@@ -1112,10 +1112,12 @@ def ensure_training(
         enable_stage2_live = bounded_cut.get("enable_stage2_live", False)
         excluded_groups = bounded_cut.get("exclude_groups")
         if type(enable_stage2_live) is not bool or enable_stage2_live and (
-                not stage3_pair or bounded_cut.get("calibrated_allocation") is not True
+                type(moving_cadence) is not int or not (stage3_pair or four_cut)
+                or bounded_cut.get("layer_prefix") != "blocks.3." or not bounded_cut.get("sha256")
+                or bounded_cut.get("calibrated_allocation") is not True
                 or bounded_cut.get("live_stage2_cut_fraction") != .18 or bounded_cut.get("max_layer_cut_fraction") != .12
                 or not isinstance(excluded_groups, list) or not all(group in excluded_groups for group in ("stem", "classifier"))):
-            raise ValueError("Live Stage 2 requires the protected archived two-cut Stage 3 schedule and calibrated quotas")
+            raise ValueError("Live Stage 2 requires a protected archived two- or four-cut Stage 3 schedule and calibrated quotas")
         if enable_stage2_live:
             options["prune.enable_stage2_live"] = True
         postmask = bounded_cut.get("recent_postmask_gradients", False)

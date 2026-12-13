@@ -153,7 +153,8 @@ def candidate_source(work, state, plan, stage, result, attempt):
                 or (work / DIRECTORY / "plan.json").exists()):
             return None
         attempt = 1
-    if attempt == 0 and plan.get("four_cut_dose_probe") is True:
+    if attempt == 0 and (plan.get("four_cut_dose_probe") is True
+                         or plan.get("stage3_width_growth") is True and stage.cuts == SHORT_CUTS):
         return None
     continuous = plan.get("continuous_compact_recovery") is True
     if continuous and (plan.get("four_cut_tail") is not True or attempt not in (0, 1)

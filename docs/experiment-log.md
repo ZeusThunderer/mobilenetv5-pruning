@@ -1273,6 +1273,24 @@ victims. This leaves 42,894 provisional total removals. The final
 physical stage 2 count and paired holdouts remain pending.
 [C419 calibration](/mnt/d/efficient-nn-runs/week_moving_production/cycle_419/progressive_v3/calibration_0/calibration.json) · [C419 cut ledger](/mnt/d/efficient-nn-runs/week_moving_production/fast_c419_progressive_v3_candidate_0/metrics.jsonl)
 
+C419 reached the first full recovery window with deterministic top-1 of
+83.74%, 83.80% and 83.69% and mean CE of 0.62985. This cleared the
+absolute window. The same-parent fixed-mask comparison determines
+whether the cycle is accepted.
+
+The next width comparison uses four cuts at +0, +132, +264 and +396
+with the accepted 30,639 per cut, 30% recent-victim return, crop, seed
+and learning rate. It needs a committed two-cut pair with median top-1
+at least 0.02 percentage points above the floor and the existing paired
+headroom thresholds. If the incumbent has verified stage 2 removals,
+both arms allow that scope only at +132. They share the opening pack.
+Each width gets its own no-cut control because the recovery average
+starts at a different step. The four-cut arm targets 85,788 net removals
+and must verify at least 84,073. A rejected arm falls back to the
+registered two-cut schedule. An accepted four-cut checkpoint is kept
+even when its occupied-hour rate gains less than 5% over the committed
+two-cut baseline. The next cycle then returns to two cuts.
+
 The trainer also accepts the +250 average anchor for extended compact
 controls. Previously it accepted only +500 and could reject a registered
 one-cut reference when the moving candidate qualified at a later endpoint.

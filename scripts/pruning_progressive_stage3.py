@@ -10,6 +10,8 @@ from pruning_progressive import (
     OPENING_ONLY_CUTS,
     PROGRESSIVE_WORK,
     RECOVERY_INTERVAL,
+    SHORT_CUTS,
+    STAGE3_PAIRED_CUTS,
     STAGE3_PREFIX,
     Stage,
     committed_before,
@@ -98,14 +100,15 @@ def stage3_cut_layers_match(cuts):
     return all(name.startswith(STAGE3_PREFIX) for row in cuts for name in row["layer_removed"])
 
 
-def accepted_width_pair(root, state, deadline, *, quality):
+def accepted_width_pair(root, state, deadline, *, quality, prior_cuts=OPENING_ONLY_CUTS):
     """Qualify a width trial from one committed full-dose, same-parent pair."""
     from pruning_profile_study import matched_window
     from pruning_progressive_tail import paired_tail_endpoint
 
     proof = state.get("deadline_policy", {}).get("progressive", {})
     namespace, reason = proof.get("work"), state.get("reason")
-    if (namespace not in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4]) or proof.get("stage3_only") is not True
+    if (prior_cuts not in (OPENING_ONLY_CUTS, STAGE3_PAIRED_CUTS)
+            or namespace not in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4]) or proof.get("stage3_only") is not True
             or proof.get("attempt") != 0 or reason not in ("progressive_paired_holdout", "progressive_fixed_mask_tail")):
         return None
     cycle = root / f"cycle_{state['cycle']:03d}"
@@ -114,7 +117,7 @@ def accepted_width_pair(root, state, deadline, *, quality):
     try:
         stage = Stage(**proof["stage"])
         original = read(work / "progressive_plan.json")
-        if (stage.cuts != OPENING_ONLY_CUTS or stage.lr != stage.floor_lr or original["stage"] != asdict(stage)
+        if (stage.cuts != prior_cuts or stage.lr != stage.floor_lr or original["stage"] != asdict(stage)
                 or original["cycle"] != state["cycle"] or original["deadline"] != deadline
                 or original["source"] != original["parent"] or original["parent"] != state["previous_checkpoint"]
                 or original.get("candidate_first") is not True or original.get("continuous_compact_recovery") is not True
@@ -140,6 +143,10 @@ def accepted_width_pair(root, state, deadline, *, quality):
                     or measure.get("training_crop_scale") != original.get("training_crop_scale")):
                 return None
         candidate, control = decision["candidate"], decision["control"]
+        if proof.get("stage2_second_cut") is True and (original.get("stage2_second_cut") is not True
+                or decision.get("stage2_scope_ok") is not True or decision.get("stage2_net", 0) <= 0
+                or decision.get("stage2_mask_net", 0) <= 0):
+            return None
         net = decision["net"]
         mask_net = measure["mask_net"] if reason == "progressive_fixed_mask_tail" else decision["mask_net"]
         end = paired_tail_endpoint(measure, candidate) if reason == "progressive_fixed_mask_tail" else decision["endpoint"]
@@ -158,10 +165,45 @@ def accepted_width_pair(root, state, deadline, *, quality):
             return None
         by_step = {row["step"]: row for row in left}
         paired, gaps = matched_window(by_step, {row["step"]: row for row in right}, end)
+        median_slack = .0002 if prior_cuts == STAGE3_PAIRED_CUTS else .0005
         if (not recovery_window_passes(by_step, end, max_loss, floor) or not paired or gaps != decision["paired"]
-                or sorted(row["top1"] for row in left)[1] < floor + .0005
+                or sorted(row["top1"] for row in left)[1] < floor + median_slack
                 or any(row["ce_gap"] > .0025 or row["top1_gap"] < -.003 for row in gaps)):
             return None
         return recipe_digest((state, decision))
     except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+def slower_width_reserve(root, state, deadline, *, quality):
+    """Keep the accepted four-cut checkpoint and return to two cuts if width did not improve pace."""
+    proof = state.get("deadline_policy", {}).get("progressive", {})
+    if (proof.get("stage3_only") is not True or proof.get("attempt") != 0
+            or proof.get("stage", {}).get("cuts") != SHORT_CUTS or state.get("reason") != "progressive_paired_holdout"):
+        return None
+    try:
+        from pruning_progressive_compact_dose import committed_compact_pair
+
+        pair = committed_compact_pair(root, state, deadline, growth_margins=False)
+        if pair is None:
+            return None
+        stage, original = pair
+        if (original.get("stage3_width_growth") is not True or original.get("incumbent_cuts") != STAGE3_PAIRED_CUTS
+                or (original["min_top1"], original["max_loss"], original["total"]) != quality):
+            return None
+        baseline = read(root / f"cycle_{state['cycle'] - 1:03d}" / "accepted.json")
+        before = Stage(**baseline["deadline_policy"]["progressive"]["stage"])
+        witness = accepted_width_pair(root, baseline, deadline, quality=quality, prior_cuts=STAGE3_PAIRED_CUTS)
+        if (witness is None or original.get("stage3_paired_predecessor_sha256") != witness
+                or baseline["cycle"] != state["cycle"] - 1 or baseline["checkpoint"] != state["previous_checkpoint"]
+                or baseline["step"] != stage.start or state["live_weights"] != baseline["live_weights"] - state["net_removed"]
+                or replace(before, start=stage.start, cuts=SHORT_CUTS) != stage):
+            return None
+        seconds, before_seconds = state["cycle_compute_seconds"], baseline["cycle_compute_seconds"]
+        if 0 < seconds < math.inf and 0 < before_seconds < math.inf and (
+            state["net_removed"] * before_seconds < 1.05 * baseline["net_removed"] * seconds
+        ):
+            return replace(before, start=state["step"]), recipe_digest((state, witness))
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        pass
+    return None

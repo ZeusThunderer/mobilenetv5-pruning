@@ -296,7 +296,7 @@ def stage2_live_slots(state, pack):
 
 
 def apply_bounded_opening(state, pack, digest, *, resume):
-    """Verify the original opening before exposing the Stage 2 live layout and slots."""
+    """Verify the original opening before registering the Stage 2 inputs for the live hook."""
     from sparsify.pruning.reconstruction import apply_initial
 
     enabled = getattr(state.cfg.prune, "enable_stage2_live", False)
@@ -309,10 +309,8 @@ def apply_bounded_opening(state, pack, digest, *, resume):
     apply_initial(state, state.channel_pairs, pack["edits"], pack["stats"], state.cfg.prune.bounded_method, digest,
                   resume=resume)
     if enabled:
-        supplemental = pack["stage2_live_layout"]
-        state.channel_pairs = {**state.channel_pairs, **supplemental}
-        state.reconstruction_layer_costs = {**state.reconstruction_layer_costs, **dict.fromkeys(supplemental, 1.0)}
-        state.pruner.exclude = tuple(i for i in state.pruner.exclude if i not in supplemental_slots)
+        state.stage2_live_layout = pack["stage2_live_layout"]
+        state.stage2_live_slots = supplemental_slots
         state.tracker["bounded_stage2_live"] = True
 
 
@@ -368,17 +366,19 @@ def main() -> None:
             or type(last_cut_offset) is not int or last_cut_offset != 0 or cfg.prune.every != 132
             or not cfg.defrost.enabled or cfg.defrost.offset != 69 or live_consensus):
         raise ValueError("A single bounded opening requires an archived cut at startup and its one scheduled return")
-    stage3_pair = (getattr(cfg.prune, "layer_prefix", None) == "blocks.3." and cfg.prune.every == 132
-                   and last_cut_offset == 132 and not loaded_calibration and not recent_postmask and not live_consensus)
+    archived_stage3 = (getattr(cfg.prune, "layer_prefix", None) == "blocks.3." and cfg.prune.every == 132
+                       and not loaded_calibration and not recent_postmask and not live_consensus)
+    stage3_pair = archived_stage3 and last_cut_offset == 132
     excluded_groups = getattr(cfg.prune, "exclude_groups", None)
     if type(enable_stage2_live) is not bool or enable_stage2_live and (
-            not stage3_pair or not getattr(cfg.prune, "bounded_digest", None) or repairs_recent is not True
+            not archived_stage3 or last_cut_offset not in (132, 396) or not getattr(cfg.prune, "bounded_digest", None)
+            or repairs_recent is not True
             or cfg.defrost.offset != 69 or cfg.defrost.protect_ticks != 8 or compensate_returns
             or getattr(cfg.prune, "compensated_attenuation", False)
             or getattr(cfg.prune, "calibrated_allocation", None) is not True
             or stage2_fraction != .18 or layer_fraction != .12
             or not isinstance(excluded_groups, list) or not all(group in excluded_groups for group in ("stem", "classifier"))):
-        raise ValueError("Live Stage 2 requires the protected archived two-cut Stage 3 schedule and calibrated quotas")
+        raise ValueError("Live Stage 2 requires a protected archived two- or four-cut Stage 3 schedule and calibrated quotas")
     if type(live_consensus) is not bool:
         raise ValueError("Live panel consensus must be boolean")
     if consensus_energy_cap is not None and (

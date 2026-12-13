@@ -399,7 +399,7 @@ def test_abrupt_training_passes_the_live_stage2_quota_to_the_worker(tmp_path, mo
                                **{**common, "bounded_cut": {**cut, "repair_recent_defrost": False}})
 
 
-@pytest.mark.parametrize("cuts, enable_stage2_live", [(1, False), (2, False), (2, True), (4, False)])
+@pytest.mark.parametrize("cuts, enable_stage2_live", [(1, False), (2, False), (2, True), (4, False), (4, True)])
 def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path, monkeypatch, runner, cuts, enable_stage2_live):
     from sparsify.train.recovery import RecoveryGate
 
@@ -412,17 +412,26 @@ def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path,
            "minimize_signed_spend": True, "signed_spend_margin": .004, "activation_residual": True,
            "live_activation_residual": True, "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12,
            "repair_recent_defrost": True, "retire_expired_collector": True}
-    if cuts == 2:
+    if cuts == 2 or enable_stage2_live:
         cut["layer_prefix"] = "blocks.3."
     if enable_stage2_live:
         cut.update(enable_stage2_live=True, calibrated_allocation=True, exclude_groups=["stem", "classifier"])
 
+    def worker_ready(cfg):
+        assert cfg.prune.enable_stage2_live and cfg.prune.until_offset == last_cut
+        raise InterruptedError("verified archived opening")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(trainer, "build_state", worker_ready)
+    monkeypatch.setattr(trainer, "configure_cuda_training", lambda: None)
+
     def launch(script, flag, config, *args):
         assert (script, flag, config) == ("scripts/train.py", "--config", "configs/prune_moving.yaml")
-        config = trainer.load(root / config, args[args.index("--set") + 1:])
+        path = root / config
+        config = trainer.load(path, args[args.index("--set") + 1:])
         assert (getattr(config.prune, "bounded_single_opening", False) is True) == (cuts == 1)
         assert config.prune.bounded_digest == "test"
-        if cuts == 2:
+        if cuts == 2 or enable_stage2_live:
             assert config.prune.layer_prefix == "blocks.3."
         assert getattr(config.prune, "enable_stage2_live", None) is (True if enable_stage2_live else None)
         assert (config.prune.every, config.prune.until_offset) == (132, last_cut)
@@ -433,6 +442,9 @@ def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path,
         assert config.train.retire_expired_collector is True
         assert config.optim.recovery_start_step == 170000 + average_offset
         assert config.train.recovery_weight_average_every == 250
+        if enable_stage2_live:
+            monkeypatch.setattr(sys, "argv", ["train", flag, str(path), *map(str, args)])
+            trainer.main()
         raise InterruptedError("verified archived opening")
 
     monkeypatch.setattr(runner, "run_script", launch)
@@ -451,6 +463,9 @@ def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path,
             with pytest.raises(ValueError, match="Live Stage 2 requires"):
                 runner.ensure_training("opening", tmp_path / "parent", None, 171250, 1250,
                                        bounded_cadence=(132, 69, 8), **{**opts, "bounded_cut": {**cut, **invalid_cut}})
+        with pytest.raises(ValueError, match="Live Stage 2 requires"):
+            runner.ensure_training("opening", tmp_path / "parent", None, 171250, 1250,
+                                   bounded_cadence=(132, 69, 8), **{**opts, "moving_cadence": 1})
 
 
 def test_postmask_return_launch_freezes_the_long_ramp_and_resumes_legacy_runs(tmp_path, monkeypatch, runner):
