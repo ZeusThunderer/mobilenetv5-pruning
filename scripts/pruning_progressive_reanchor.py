@@ -19,6 +19,7 @@ from pruning_progressive import (
     MIN_FREE,
     MIN_FREE_FIXED,
     MOVING_CHECKPOINT_BYTES,
+    OPENING_ONLY_CUTS,
     PROGRESSIVE_WORK,
     SKIPPED_CONTROL,
     Stage,
@@ -27,6 +28,7 @@ from pruning_progressive import (
     arm_receipt,
     calibration,
     checkpoint_credit,
+    compact_rescue_ce_limit,
     comparison_control_key,
     control_source_holdout,
     holdout_window,
@@ -37,6 +39,7 @@ from pruning_progressive import (
     record,
     recovery_steps,
     reserve_stage,
+    reused_control_holdout,
     run_attempt,
     stage_budget_seconds,
     timed_phase,
@@ -153,8 +156,15 @@ def _plan(root, work, state, original, deadline):
     if "training_seed" in original:
         plan["training_seed"] = original["training_seed"]
     frozen = work / ATTEMPT / "plan.json"
-    if (stage.cuts in COMPACT_WIDTHS and stage.lr == stage.floor_lr
-            and (not frozen.is_file() or read(frozen).get("compact_absolute_probe") is True)):
+    stored = read(frozen) if frozen.is_file() else None
+    if (stage.cuts == retry.cuts == OPENING_ONLY_CUTS and stage.lr == stage.floor_lr == retry.lr == retry.floor_lr
+            and original.get("continue_feasible_window") is True and original.get("four_cut_tail") is True
+            and (stored is None or stored.get("single_opening_probe") is True)
+            and reused_control_holdout(original, stage)):
+        plan.update(compact_absolute_probe=True, single_opening_probe=True, min_top1=original["min_top1"],
+                    max_ce=compact_rescue_ce_limit(original, state))
+    elif (stage.cuts in COMPACT_WIDTHS and stage.lr == stage.floor_lr
+            and (stored is None or stored.get("compact_absolute_probe") is True)):
         plan.update(compact_absolute_probe=True, min_top1=original["min_top1"])
     return plan
 
@@ -204,7 +214,7 @@ def _compact_probe_retry(plan, probe):
 
 def _alternate_plan(plan, baseline):
     window = baseline.get("window", [])
-    if (baseline.get("passed") is not False or baseline.get("plan_sha256") != recipe_digest(plan)
+    if (plan.get("single_opening_probe") is True or baseline.get("passed") is not False or baseline.get("plan_sha256") != recipe_digest(plan)
             or not baseline.get("checkpoint") or len(window) != 3):
         return None
     floor = plan["min_top1"]
@@ -540,11 +550,14 @@ def _retry_plan(original, plan, probe, *, frozen=None, alternate=False):
     compact = _compact_probe_retry(plan, probe)
     if frozen is not None and compact:
         retry["compact_probe_retry"] = True
+    single_opening = plan.get("single_opening_probe") is True and stage.cuts == OPENING_ONLY_CUTS
     if (frozen is not None and plan.get("compact_absolute_probe") is True and (probe.get("passed") is True or compact or alternate)
-            and stage.cuts in COMPACT_WIDTHS and stage.lr == stage.floor_lr
+            and (stage.cuts in COMPACT_WIDTHS or single_opening) and stage.lr == stage.floor_lr
             and retry.get("decision_holdout_only") is True and retry.get("stop_infeasible") is True
             and (not frozen.is_file() or read(frozen).get("continuous_compact_recovery") is True)):
         retry["continuous_compact_recovery"] = True
+        if single_opening and (not frozen.is_file() or read(frozen).get("continue_feasible_window") is True):
+            retry["continue_feasible_window"] = True
     return retry
 
 

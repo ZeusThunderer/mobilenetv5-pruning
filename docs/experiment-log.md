@@ -410,6 +410,21 @@ the +250 safety observation. A single-opening fixed control can use the
 first holdout is the strict +500 observation. The three strict checks
 and paired limits are preserved. C415's existing schedule remains frozen.
 
+C415's primary reached 83.44%, 83.46% and 83.43% at its strict checks.
+Its terminal CE reached 0.631383. All remaining eligible windows would
+have included the final miss, so the controller saved the rejection and
+started the registered 11,880-weight reserve from C414.
+
+If both single-opening candidates miss absolute quality and the ordinary
+short recovery does not qualify, a new fixed-mask warm-up can use
+the accepted parent's verified holdout to set its CE limit. For C415 this
+gives terminal CE ≤0.632089 and top-1 ≥83.50% at each of its three strict
+checks. The warm-up keeps the accepted mask. A qualifying warm-up leads to
+fresh signed calibration and a same-source paired retrial through the
+existing +1,500 recovery ceiling. The final candidate and paired gates
+remain the standard production gates. Existing reanchor plans replay
+with the parameters they recorded.
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1

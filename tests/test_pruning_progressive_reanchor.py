@@ -503,6 +503,64 @@ def test_headroom_recovery_cannot_widen_a_failed_short_stage(modules, tmp_path, 
         assert planned["min_top1"] == reanchor.MIN_TOP1 and "compact_absolute_probe" not in planned
 
 
+def test_single_opening_headroom_binds_parent_quality_and_replays_both_recovery_schedules(modules, tmp_path, monkeypatch):
+    progressive, reanchor, _ = modules
+    now = time.time()
+    prior = progressive.Stage(start=1121000, cuts=1, target=23760, lr=1.9e-6)
+    holder = tmp_path / "accepted" / "ckpt" / f"step_{prior.end:08d}"
+    row = {"step": prior.end, "top1": .8356, "loss": .6318386227607727, "t": now - 60, "evaluator": "deterministic_eager"}
+    state = {"cycle": 414, "step": prior.end, "checkpoint": str(holder), "holdout": row, "accepted_at": now - 40,
+             "deadline_policy": {"progressive": {"work": "progressive_v3", "registration_sha256": "registered",
+                                                "stage": asdict(prior)}}}
+    opening = progressive.Stage(start=prior.end, cuts=1, target=23760, lr=1.9e-6)
+    deadline = now + 18000
+    original = {"cycle": 415, "work": "progressive_v3", "registration_sha256": "registered", "candidate_first": True,
+                "source": str(holder), "parent": str(holder), "stage": asdict(opening), "deadline": deadline,
+                "total": 295889472, "min_top1": .835, "max_loss": .69, "stop_infeasible": True, "decision_holdout_only": True,
+                "continue_feasible_window": True, "four_cut_tail": True, "control_source_holdout_sha256": progressive.recipe_digest(row),
+                "compact_rescue_max_ce": row["loss"] + .00025}
+    accepted = tmp_path / "cycle_414"
+    work = tmp_path / "cycle_415" / "progressive_v3"
+    frozen = work / reanchor.ATTEMPT / "plan.json"
+    accepted.mkdir()
+    frozen.parent.mkdir(parents=True)
+    progressive.record(accepted / "accepted.json", state)
+    progressive.record(work / "progressive_plan.json", original)
+    monkeypatch.setattr(reanchor, "committed_before", lambda *a, **k: True)
+    monkeypatch.setattr(reanchor, "_rejections", lambda *a: ["primary-rejected", "reserve-rejected"])
+    monkeypatch.setattr(reanchor, "_near_miss_failures", lambda *a: {})
+    monkeypatch.setattr(progressive, "control_source_holdout", lambda *a: row)
+
+    planned = reanchor._plan(tmp_path, work, state, original, deadline)
+    assert planned["single_opening_probe"] is planned["compact_absolute_probe"] is True
+    assert planned["min_top1"] == .835 and planned["max_ce"] == original["compact_rescue_max_ce"]
+    assert progressive.Stage(**planned["retry_stage"]) == progressive.Stage(prior.end + 1250, 1, 11880, lr=1.9e-6)
+    probe = {"passed": True, "checkpoint": str(tmp_path / "warmed")}
+    retry_path = frozen.with_name("retry_plan.json")
+    retry = reanchor._retry_plan(original, planned, probe, frozen=retry_path)
+    stage = progressive.Stage(**retry["stage"])
+    gate = progressive.progressive_gate(stage, retry)
+    assert retry["parent"] == str(holder) and retry["source"] == probe["checkpoint"]
+    assert (gate.min_steps, gate.max_steps, gate.min_top1, gate.max_loss, gate.continue_feasible_window) == (1000, 1500, .835, .69, True)
+    progressive.record(frozen, planned)
+    progressive.record(retry_path, retry)
+    assert reanchor._plan(tmp_path, work, state, original, deadline) == planned
+    assert reanchor._retry_plan(original, planned, probe, frozen=retry_path) == retry
+    rejected = {**probe, "passed": False, "plan_sha256": progressive.recipe_digest(planned),
+                "window": [{"top1": .8344, "loss": .631}] * 3}
+    assert reanchor._alternate_plan(planned, rejected) is None
+    monkeypatch.setattr(progressive, "control_source_holdout", lambda *a: {**row, "loss": .633})
+    with pytest.raises(ValueError, match="lost its accepted initial holdout"):
+        reanchor._plan(tmp_path, work, state, original, deadline)
+
+    legacy = {key: value for key, value in planned.items() if key not in ("single_opening_probe", "compact_absolute_probe")}
+    legacy.update(min_top1=reanchor.MIN_TOP1, max_ce=reanchor.MAX_CE)
+    progressive.record(frozen, legacy)
+    assert reanchor._plan(tmp_path, work, state, original, deadline) == legacy
+    legacy_retry = reanchor._retry_plan(original, legacy, probe, frozen=retry_path)
+    assert "continuous_compact_recovery" not in legacy_retry and "continue_feasible_window" not in legacy_retry
+
+
 def test_rejected_reanchor_witness_requires_timely_bound_rejection(modules, tmp_path, monkeypatch):
     progressive, reanchor, _ = modules
     now = time.time()
