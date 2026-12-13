@@ -559,6 +559,25 @@ the improved linear estimate. Neither arm passed the two-panel screen.
 The comparison took 225 seconds and did not open a recovery branch.
 [Signed projection comparison](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/signed_opening_projection_screen/screen.json)
 
+After the opening screens, one fixed-mask continuation tested whether
+the C414 model could regain accuracy headroom before another cut. It
+starts from the verified C415 no-cut endpoint at step 1,123,250. It
+retains the constant 1.9e-6 learning rate, the label and augmentation
+recipe, and 250-update weight averaging. It accumulates two 64-image
+microbatches per update for 750 updates. This also changes the sampled
+training stream. The predeclared qualification requires all three
+strict top-1 observations to reach 83.55%, the final one to reach 83.60%,
+and each CE to be at most 0.631. The fixed mask does not advance the
+accepted cursor. [Continuation plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/batch128_headroom_continuation/plan.json)
+
+The batch-128 continuation reached 83.48% and 83.40% on strict checks at
++250 and +500. CE was 0.630638 and 0.630566. Both observations missed the
+production top-1 floor and made the registered headroom window infeasible.
+The trainer was stopped before the third check. It saved and exited at
+step 1,123,791, after 541 updates. The checkpoint verified the same mask
+lineage and all 114,845,358 physical nonzeros of C414. The accepted
+cursor remains at C414. [Verified stop](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/batch128_headroom_continuation/stopped.json)
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1
