@@ -1238,8 +1238,11 @@ including live stage 2 cuts capped at 5,132 per later cut.
 [C417 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_417/accepted.json) · [C415 cut ledger](/mnt/d/efficient-nn-runs/week_moving_production/fast_c415_progressive_v3_candidate_keep_classifier_reserve/metrics.jsonl)
 
 C418 passed its three absolute holdouts at 83.61%, 83.53% and 83.50%
-top-1. It saved the two-cut candidate and started the matched no-cut
-control. [C418 candidate](/mnt/d/efficient-nn-runs/week_moving_production/fast_c418_progressive_v3_candidate_0/metrics.jsonl) · [C418 control](/mnt/d/efficient-nn-runs/week_moving_production/fast_c418_progressive_v3_control_156f1a6e02/metrics.jsonl)
+top-1. The matched top-1 gaps were −0.03, +0.03 and −0.10 percentage
+points. At 14:35:33 Moscow time C418 was accepted with 42,894 physical
+removals and 2.580137× compression. It delivered 97,839 removals per
+calendar hour between acceptances. The required rate for 20× at that
+point was 796,485 per hour. [C418 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_418/accepted.json) · [C418 control](/mnt/d/efficient-nn-runs/week_moving_production/fast_c418_progressive_v3_control_156f1a6e02/metrics.jsonl)
 
 The next eligible scope trial keeps the accepted two-cut target, crop,
 seed and constant learning rate. The primary and reserve share one
@@ -1256,6 +1259,19 @@ absolute and paired holdouts. If only the reserve qualifies, the stage 2
 scope is disabled and can be reconsidered after two accepted windows
 with headroom. The CPU calibration regression reproduced the original
 stage 3 opening and training screen with the supplemental layouts.
+The new controller loaded after C418 and registered this trial as
+C419 from the accepted checkpoint at step 1,128,000, with 30,639
+weights per cut and a same-dose stage 3 reserve. [C419 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_419/progressive_v3/progressive_plan.json)
+
+C419 produced one shared calibration pack from 8,000 training images.
+The saved SHA-256 matched the manifest, with 116 stage 3 layout
+tensors and 102 supplemental stage 2 tensors. The real trainer removed
+30,639 positive-score weights in stage 3 at the opening. The second
+cut at +132 also removed 30,639, including 3,730 in stage 2 and zero
+outside the two allowed stages. Both returns restored 9,192 recent
+victims. This leaves 42,894 provisional total removals. The final
+physical stage 2 count and paired holdouts remain pending.
+[C419 calibration](/mnt/d/efficient-nn-runs/week_moving_production/cycle_419/progressive_v3/calibration_0/calibration.json) · [C419 cut ledger](/mnt/d/efficient-nn-runs/week_moving_production/fast_c419_progressive_v3_candidate_0/metrics.jsonl)
 
 The trainer also accepts the +250 average anchor for extended compact
 controls. Previously it accepted only +500 and could reject a registered
