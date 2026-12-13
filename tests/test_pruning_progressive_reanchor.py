@@ -19,6 +19,69 @@ def modules(monkeypatch):
     ))
 
 
+def test_compact_challenger_admission_requires_a_verified_pair_and_unchanged_pack(modules, tmp_path, monkeypatch):
+    progressive, reanchor, _ = modules
+    challenger = importlib.import_module("pruning_progressive_compact_challenger")
+    root = tmp_path.resolve()
+    work = root / "cycle_415" / "progressive_v3"
+    directory = work / challenger.ATTEMPT
+    directory.mkdir(parents=True)
+    state = {"cycle": 414, "step": 1_122_000, "checkpoint": str(root / "parent" / "step_01122000")}
+    stage = progressive.Stage(state["step"], 1, 23760, lr=1.9e-6)
+    deadline = time.time() + 18000
+    initial = {"step": state["step"], "top1": .8356, "loss": .631}
+    original = {"cycle": 415, "work": "progressive_v3", "parent": state["checkpoint"], "source": state["checkpoint"],
+                "deadline": deadline, "registration_sha256": "registered", "total": 295889472,
+                "max_loss": .69, "min_top1": .835, "training_seed": 0, "candidate_first": True,
+                "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12, "four_cut_tail": True,
+                "stop_infeasible": True, "decision_holdout_only": True, "continue_feasible_window": True,
+                "continuous_compact_recovery": True, "stage": asdict(stage),
+                "control_source_holdout_sha256": progressive.recipe_digest(initial)}
+    monkeypatch.setattr(challenger, "control_source_holdout", lambda *_: initial)
+    monkeypatch.setattr(reanchor, "_admit", lambda *_: original)
+    for number in (0, 1):
+        progressive.record(work / f"progressive_attempt_{number}.json", {
+            "plan_sha256": progressive.recipe_digest(original), "passed": False,
+            "candidate": {"checkpoint": f"rejected-{number}", "passed": False}})
+    plan, retry = challenger.challenger_plan(work, state, original)
+    assert retry == progressive.Stage(state["step"], 4, 33264, lr=stage.lr)
+    assert retry.nominal_net == 93140
+    progressive.record(directory / "plan.json", plan)
+    result_path = directory / challenger.RESULT
+    progressive.record(result_path, {"passed": False})
+    assert not challenger.passed_challenger(work, deadline)
+    pack = directory / f"calibration_{challenger.ATTEMPT}" / "calibration.pt"
+    pack.parent.mkdir()
+    pack.write_bytes(b"verified calibration")
+    digest = hashlib.sha256(pack.read_bytes()).hexdigest()
+    progressive.record(pack.with_suffix(".json"), {"sha256": digest, "source": plan["source"], "target": retry.target})
+    run = root / "fast_c415_progressive_v3_candidate_compact_challenger"
+    run.mkdir()
+    progressive.record(run / "config.json", {"prune": {"bounded_pack": str(pack), "bounded_digest": digest}})
+    end = retry.end
+    control_key = progressive.comparison_control_key(plan, retry, end)
+    candidate = {"checkpoint": str(run / "ckpt" / f"step_{end:08d}"), "endpoint": end, "passed": True}
+    decision = {"passed": True, "candidate": candidate, "net": 93140, "endpoint": end}
+    progressive.record(directory / f"progressive_candidate_{challenger.ATTEMPT}.json", candidate)
+    progressive.record(directory / f"progressive_control_{control_key}.json", {"passed": True})
+    progressive.record(directory / f"progressive_attempt_{challenger.ATTEMPT}.json", decision)
+    progressive.record(result_path, {**decision, "occupied_seconds": 1300.})
+
+    def verified_pair(seen_root, seen_work, parent, seen_plan, seen_stage, seen_result, *, attempt):
+        assert (seen_root, seen_work, parent, seen_plan, seen_stage, seen_result, attempt) == (
+            root, directory, state, plan, retry, decision, challenger.ATTEMPT)
+        return decision
+
+    monkeypatch.setattr(reanchor, "_paired_result", verified_pair)
+    assert reanchor.can_reanchor(root, work, state, original, deadline)
+    accepted = reanchor.run_reanchor(root, work, state, original, SimpleNamespace(deadline=deadline))
+    assert accepted[:2] == (plan, retry) and accepted[2]["net"] == retry.nominal_net
+    assert reanchor.replay_reanchor(root, work, state, original) == accepted
+    pack.write_bytes(b"changed calibration")
+    with pytest.raises(ValueError, match="changed its signed opening"):
+        reanchor.replay_reanchor(root, work, state, original)
+
+
 @pytest.mark.parametrize("probe_outcome", ["miss", "pass", "rebound", "compact", "insufficient_time"])
 def test_batch128_incumbent_runs_one_same_size_batch64_pair_and_replays(modules, tmp_path, monkeypatch, probe_outcome):
     progressive, _, _ = modules

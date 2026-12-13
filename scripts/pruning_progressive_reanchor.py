@@ -547,11 +547,14 @@ def _run_incumbent_probe(root, work, state, original, plan, probe, compute=None)
 def can_reanchor(root, work, state, original, deadline) -> bool:
     """Check whether a terminal ordinary stop can enter or resume the single recovery."""
     from pruning_progressive_batch_headroom import can_batch_wide, incumbent_probe_ready
+    from pruning_progressive_compact_challenger import passed_challenger
     from pruning_progressive_rewarm import can_rewarm, followup_attempt
 
     plan = _admit(root, work, state, original, deadline)
     if plan is None:
         return False
+    if passed_challenger(work, deadline):
+        return True
     if can_batch_wide(work, original, deadline - time.time()):
         return True
     if followup_attempt(work, original) is not None:
@@ -1102,8 +1105,14 @@ def replay_reanchor(root, work, state, original):
     """Rebuild a successful receipt without opening a new compute or acceptance window."""
     from pruning_progressive_batch_headroom import INCUMBENT, replay_batch_wide
     from pruning_progressive_batch_headroom import WITNESS as BATCH_WITNESS
+    from pruning_progressive_compact_challenger import (
+        adopted_challenger,
+        verified_challenger,
+    )
     from pruning_progressive_rewarm import WITNESS, replay_rewarm
 
+    if adopted_challenger(work):
+        return verified_challenger(root, work, state, original)
     plan = _plan(root, work, state, original, original["deadline"])
     reserves = [work / recovery_directory(attempt) / "result.json"
                 for attempt in (SINGLE_OPENING_RESERVE, CLIPPED_SINGLE_OPENING_RESERVE)]
@@ -1235,11 +1244,17 @@ def accepted_lower_rate_comparison(root, state, deadline):
 def run_reanchor(root, work, state, original, compute):
     """Resume or run the registered recovery once, returning only an independently verified pass."""
     from pruning_progressive_batch_headroom import run_batch_wide
+    from pruning_progressive_compact_challenger import (
+        passed_challenger,
+        verified_challenger,
+    )
     from pruning_progressive_rewarm import followup_attempt, run_rewarm
 
     plan = _admit(root, work, state, original, compute.deadline)
     if plan is None:
         return None
+    if passed_challenger(work, compute.deadline):
+        return verified_challenger(root, work, state, original, create=True)
     if (wide := run_batch_wide(root, work, state, original, compute)) is not None:
         return wide
     if followup_attempt(work, original) is not None:

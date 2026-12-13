@@ -588,6 +588,25 @@ requires at least two net gains per panel and an increase of no more than
 0.001 CE on each. It rejected this calibration after 197 occupied seconds.
 The checkpoint and saved masks were left intact. [Classifier bias screen](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/classifier_bias_headroom_screen/result.json)
 
+After the fixed-mask and opening screens, one candidate-first trial
+registered four cuts of 33,264 from accepted C414. This is 40% above the
+earlier four-cut dose. All three live selections in C414's preceding
+four-cut trial recorded enough signed budget for 33,264. The new trial
+keeps the registered signed, row, layer, stage-two and return limits. It
+targets 93,140 net removals, with a physical and signed acceptance floor
+of 91,278. The earlier C415 warm-up used a different scheduler
+configuration. The controller will run the exact no-cut control if the
+moving candidate passes. A completed pass can advance the accepted
+cursor after the controller replays the original calibration, training
+and paired dose and quality evidence. [Compact challenger plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/compact_challenger/plan.json)
+
+The worker completed all four positive cuts and returned 9,979 weights
+after each cut. The three live cuts each used 5,987 stage-two positions
+under the registered cap. The span from the opening cut to the last
+return was 332.8 seconds and left 93,140 provisional mask removals. The
+three strict quality observations and the physical checkpoint audit are
+separate from this cut-phase measurement.
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1
