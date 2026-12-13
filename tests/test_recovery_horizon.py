@@ -46,6 +46,21 @@ def test_dynamic_recovery_keeps_pre_lookahead_windows_eligible():
     assert gate.decision(curve([0.7] * 4), 170000, 170750, every=250) is None
 
 
+def test_fixed_ceiling_saves_a_failed_final_window_without_the_opening_holdout():
+    start = 170000
+    gate = RecoveryGate(1000, .69, .835, max_steps=1000, stop_infeasible=True)
+    history = curve([.628] * 5, [.836, .836, .836, .836, .834], start=start)
+    del history[start]
+
+    assert gate.decision(history, start, start + 750, 250) is None
+    assert gate.decision(history, start, start + 1000, 250) == {
+        "offset": 1000, "status": "ceiling", "censored": True,
+    }
+    del history[start + 750]
+    with pytest.raises(ValueError, match="requires five consecutive holdout evaluations"):
+        gate.decision(history, start, start + 1000, 250)
+
+
 def test_compact_recovery_checks_feasible_windows_after_an_earlier_accuracy_dip():
     start = 170000
     gate = RecoveryGate(1750, .69, .835, max_steps=2250, stop_infeasible=True, continue_feasible_window=True)

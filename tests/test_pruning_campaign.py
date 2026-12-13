@@ -312,20 +312,24 @@ def test_guarded_gradient_clip_is_frozen_in_training_inputs(tmp_path, monkeypatc
     def launch(script, *args):
         assert "optim.clip_grad=128" in args
         assert "optim.clip_grad_before_collect=True" in args
+        assert "aug.scale=[0.5, 1.0]" in args
         config = holdout_training_config(run, source, selection)
         config["optim"] = {"clip_grad": 128, "clip_grad_before_collect": True}
+        config["aug"] = {"scale": [.5, 1.]}
         (run / "config.json").write_text(json.dumps(config))
         (run / "metrics.jsonl").write_text('{"kind": "holdout", "step": 172000}\n')
         save_checkpoint(run, 172000)
 
     monkeypatch.setattr(runner, "run_script", launch)
     args = ("cut", source, selection, 172000, 2000)
-    assert runner.ensure_training(*args, grad_clip=128).is_dir()
-    assert runner.ensure_training(*args, grad_clip=128).is_dir()
+    assert runner.ensure_training(*args, grad_clip=128, training_crop_scale=[.5, 1.]).is_dir()
+    assert runner.ensure_training(*args, grad_clip=128, training_crop_scale=[.5, 1.]).is_dir()
     with pytest.raises(RuntimeError, match="optim.clip_grad"):
-        runner.ensure_training(*args, grad_clip=64)
+        runner.ensure_training(*args, grad_clip=64, training_crop_scale=[.5, 1.])
     with pytest.raises(RuntimeError, match="optim.clip_grad_before_collect"):
-        runner.ensure_training(*args)
+        runner.ensure_training(*args, training_crop_scale=[.5, 1.])
+    with pytest.raises(RuntimeError, match="aug.scale"):
+        runner.ensure_training(*args, grad_clip=128, training_crop_scale=[.4, 1.])
 
 
 def test_split_bounded_training_launches_with_the_exact_staggered_offsets(tmp_path, monkeypatch, runner):

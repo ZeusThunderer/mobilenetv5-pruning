@@ -257,6 +257,9 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
         identity["label_smoothing"] = label_smoothing
     if train_img_size is not None:
         identity["train_img_size"] = train_img_size
+    crop_scale = getattr(getattr(getattr(state, "cfg", None), "aug", None), "scale", None)
+    if crop_scale is not None and tuple(crop_scale) != (.08, 1.):
+        identity["training_crop_scale"] = list(crop_scale)
     if row_cut_fraction is not None:
         identity["row_cut_fraction"] = row_cut_fraction
     if first_row_cut_fraction_max is not None:

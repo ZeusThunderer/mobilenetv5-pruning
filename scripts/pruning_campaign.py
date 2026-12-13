@@ -561,6 +561,7 @@ def ensure_training(
     label_smoothing: float | None = None,
     label_smoothing_switch: dict | None = None,
     train_img_size: int | None = None,
+    training_crop_scale: list[float] | None = None,
     full_resolution_after: int | None = None,
     recovery_weight_average_every: int | None = None,
     fixed_recovery_average_start: int | None = None,
@@ -637,6 +638,12 @@ def ensure_training(
         if type(train_img_size) is not int or train_img_size <= 0:
             raise ValueError("Training image size must be a positive integer")
         options["aug.train_img_size"] = train_img_size
+    if training_crop_scale is not None:
+        if (not isinstance(training_crop_scale, list) or len(training_crop_scale) != 2
+                or any(type(value) not in (int, float) for value in training_crop_scale)
+                or not 0 < training_crop_scale[0] <= training_crop_scale[1] <= 1):
+            raise ValueError("Training crop areas must be an ordered pair in (0, 1]")
+        options["aug.scale"] = training_crop_scale
     if full_resolution_after is not None:
         if type(full_resolution_after) is not int or full_resolution_after <= 0 or train_img_size is None:
             raise ValueError("Full-resolution recovery requires a positive step and an initial training crop")

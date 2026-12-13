@@ -22,8 +22,8 @@ def progressive(monkeypatch):
     return importlib.import_module("pruning_progressive")
 
 
-@pytest.mark.parametrize("stage3", [False, True])
-def test_protected_continuation_keeps_its_schedule_and_scope(progressive, tmp_path, monkeypatch, stage3):
+@pytest.mark.parametrize(("stage3", "wider_crop"), [(False, False), (True, False), (True, True)])
+def test_protected_continuation_keeps_its_schedule_and_scope(progressive, tmp_path, monkeypatch, stage3, wider_crop):
     prior = progressive.Stage(start=1122000, cuts=1 if stage3 else 4, target=18022 if stage3 else 28512, lr=1.9e-6)
     request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
     policy = {"pruning_config": str(progressive.PROTECTED_PRUNING_CONFIG),
@@ -34,6 +34,8 @@ def test_protected_continuation_keeps_its_schedule_and_scope(progressive, tmp_pa
     if stage3:
         proof["stage3_only"] = True
         policy.update(stage3_only=True, pruning_config=str(progressive.STAGE3_PRUNING_CONFIG))
+    if wider_crop:
+        proof["training_crop_scale"] = policy["training_crop_scale"] = [.5, 1.]
     parent = tmp_path / "accepted/ckpt/step_01123750"
     state = {"cycle": 415, "step": 1123750, "accepted_at": time.time() - 10, "checkpoint": str(parent),
              "live_weights": 114765539, "deadline_policy": {"progressive": proof}}
@@ -54,6 +56,14 @@ def test_protected_continuation_keeps_its_schedule_and_scope(progressive, tmp_pa
     assert plan["retire_expired_collector"] is True
     assert plan["control_strict_window_only"] is True
     assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
+    if wider_crop:
+        ordinary = {key: value for key, value in plan.items() if key != "training_crop_scale"}
+        assert progressive.comparison_control_key(plan, stage, stage.end) != progressive.comparison_control_key(
+            ordinary, stage, stage.end,
+        )
+        assert progressive.training_options(stage, plan, cut=None)["training_crop_scale"] == [.5, 1.]
+        for moving in (False, True):
+            assert progressive.arm_inputs(plan, stage, "arm", moving=moving)["aug.scale"] == [.5, 1.]
     if stage3:
         assert progressive.arm_inputs(plan, stage, "candidate", moving=True)["prune.layer_prefix"] == "blocks.3."
 

@@ -187,7 +187,7 @@ def arm(root, work, plan, compute, role):
                "label_smoothing": 0., "timeout": time_left}
     if "recovery_average_new_fraction" in plan:
         options["recovery_average_new_fraction"] = plan["recovery_average_new_fraction"]
-    for key in ("grad_accum_steps", "training_seed"):
+    for key in ("grad_accum_steps", "training_seed", "training_crop_scale"):
         if key in plan:
             options[key] = plan[key]
     if "gradient_clip" in plan:
@@ -255,6 +255,8 @@ def verify_tail(tip, plan, role):
         inputs["train.grad_accum_steps"] = plan["grad_accum_steps"]
     if "training_seed" in plan:
         inputs["seed"] = plan["training_seed"]
+    if "training_crop_scale" in plan:
+        inputs["aug.scale"] = plan["training_crop_scale"]
     if "gradient_clip" in plan:
         inputs.update({"optim.clip_grad": plan["gradient_clip"], "optim.clip_grad_before_collect": True})
     if gate is not None:

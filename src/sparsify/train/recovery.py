@@ -243,6 +243,13 @@ class RecoveryGate:
             return None
         steps = range(step - 4 * every, step + every, every)
         if not all(s in results for s in steps):
+            terminal = range(step - 2 * every, step + every, every)
+            # At a fixed ceiling the final window decides acceptance. The
+            # omitted opening evaluation is only needed to project another one.
+            if self.stop_infeasible and step == end and all(
+                s in results and all(math.isfinite(results[s][key]) for key in ("loss", "top1")) for s in terminal
+            ):
+                return {"offset": offset, "status": "ceiling", "censored": True}
             raise ValueError("Dynamic recovery requires five consecutive holdout evaluations")
         losses = [results[s]["loss"] for s in steps]
         top1s = [results[s]["top1"] for s in steps]

@@ -103,6 +103,8 @@ def freeze(root, work, state, original, stage, result, *, attempt=0):
         plan["attempt"] = 1
     frozen = work / "plan.json"
     registered = read(frozen) if frozen.is_file() else None
+    if "training_crop_scale" in original:
+        plan["training_crop_scale"] = original["training_crop_scale"]
     for key in ("training_seed", "grad_accum_steps"):
         if key in original and (registered is None or key in registered):
             plan[key] = original[key]

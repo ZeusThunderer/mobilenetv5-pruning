@@ -4836,7 +4836,7 @@ def test_loaded_calibration_keeps_the_receipt_digest_across_resume(
     source.mkdir(parents=True)
     config = source.parents[1] / "config.json"
     policy.record(config, {"data": {"root": str(tmp_path), "batch_size": 4}, "optim": {"betas": [.9, .999]},
-                           "aug": {"mixup": 0, "cutmix": 0, "re_prob": 0, "smoothing": .1},
+                           "aug": {"mixup": 0, "cutmix": 0, "re_prob": 0, "smoothing": .1, "scale": [.5, 1.]},
                            "model": {"drop_rate": 0., "drop_path_rate": 0., "grad_checkpointing": False, "compile": False},
                            "prune": {"bounded_method": "curvature" if row_cap else "block", "bounded_risk_cap": 1.,
                                      "budget_pos": .02, "row_cut_fraction": row_cap, "noise_floor": 0. if override_pruning else 1e-8,
@@ -4895,7 +4895,12 @@ def test_loaded_calibration_keeps_the_receipt_digest_across_resume(
         deadline.resolved_bounded_cut(cut, str(source), .01, 1)
     assert digest == hashlib.sha256(path.read_bytes()).hexdigest()
     state.device = "cpu"
-    assert trainer.verified_bounded_pack(state, source, path, digest)["target"] == 1
+    pack = trainer.verified_bounded_pack(state, source, path, digest)
+    assert pack["target"] == 1 and pack["training_crop_scale"] == [.5, 1.]
+    state.cfg.aug.scale = [.08, 1.]
+    with pytest.raises(ValueError, match="different training crop area"):
+        trainer.verified_bounded_pack(state, source, path, digest)
+    state.cfg.aug.scale = [.5, 1.]
     if pruning_config is not None:
         state.cfg.prune.exclude_groups = ["stem", "classifier"]
         with pytest.raises(ValueError, match="different excluded pruning groups"):

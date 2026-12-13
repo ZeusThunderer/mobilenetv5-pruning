@@ -396,6 +396,8 @@ def recovery_plan(root, original, stage, result, source, step, net, attempt, reg
             "cycle": original["cycle"], "deadline": original["deadline"], "total": original["total"],
             "max_loss": original["max_loss"], "min_top1": original["min_top1"], "net": net, "lr": stage.lr,
             "start": step, "end": step + STEPS, "sources": {"candidate": str(source), "control": str(control)}}
+    if "training_crop_scale" in original:
+        plan["training_crop_scale"] = original["training_crop_scale"]
     if original.get("four_cut_tail") is True:
         receipt_key = "primary_sha256" if attempt == 0 else "reserve_sha256"
         return {**plan, receipt_key: recipe_digest(result), "attempt": attempt, "end": step + STEPS + RECOVERY_INTERVAL,

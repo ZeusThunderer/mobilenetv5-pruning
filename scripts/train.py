@@ -171,6 +171,8 @@ def verified_bounded_pack(state, source, path, digest):
         raise ValueError("Reconstruction calibration has a different label smoothing")
     if pack.get("train_img_size") != getattr(getattr(state.cfg, "aug", None), "train_img_size", None):
         raise ValueError("Reconstruction calibration has a different training image size")
+    if "training_crop_scale" in pack and pack["training_crop_scale"] != list(state.cfg.aug.scale):
+        raise ValueError("Reconstruction calibration has a different training crop area")
     if pack.get("row_cut_fraction") != getattr(prune, "row_cut_fraction", None):
         raise ValueError("Reconstruction calibration has a different row cut limit")
     layer_fraction = getattr(prune, "max_layer_cut_fraction", None)

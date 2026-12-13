@@ -103,13 +103,14 @@ PROGRESSIVE_STOPS = {1: QUALITY_STOP_V1, 2: QUALITY_STOP_V2, 3: QUALITY_STOP_V3,
 
 
 def protected_pruning_policy(record):
-    fields = ("pruning_config", "exclude_groups")
+    fields = ("pruning_config", "exclude_groups", "training_crop_scale")
     policy = {key: record[key] for key in fields if key in record}
     scope = record.get("stage3_only")
     configs = {str(PROTECTED_PRUNING_CONFIG)}
     if scope is True:
         configs.add(str(STAGE3_PRUNING_CONFIG))
     if (("stage3_only" in record and (scope is not True or not policy))
+            or ("training_crop_scale" in record and scope is not True)
             or policy and (policy.get("pruning_config") not in configs
                            or policy.get("exclude_groups") != list(PROTECTED_CUT_GROUPS))):
         raise ValueError("The progressive pruning exclusions differ from the protected recipe")
@@ -245,7 +246,7 @@ def receipt_endpoint(stage, receipt):
     return receipt.get("endpoint", receipt.get("infeasible_at", stage.end))
 
 
-def control_key_at(stage, end, *, training_seed=None, grad_accum_steps=None, recovery_schedule=None):
+def control_key_at(stage, end, *, training_seed=None, grad_accum_steps=None, recovery_schedule=None, training_crop_scale=None):
     schedule = (stage.start, end, stage.lr, stage.floor_lr)
     if training_seed is not None:
         schedule = (*schedule, training_seed)
@@ -253,6 +254,8 @@ def control_key_at(stage, end, *, training_seed=None, grad_accum_steps=None, rec
         schedule = (*schedule, ("grad_accum_steps", grad_accum_steps))
     if recovery_schedule is not None:
         schedule = (*schedule, ("recovery_schedule", recovery_schedule))
+    if training_crop_scale is not None:
+        schedule = (*schedule, ("training_crop_scale", training_crop_scale))
     return recipe_digest(schedule)[:10]
 
 
@@ -264,7 +267,7 @@ def comparison_control_key(plan, stage, end):
         recovery_schedule = (stage.fixed, stage.average_from, stage.window[0], recovery_ceiling(stage, plan),
                              holdout_window(end)[0], plan["early_control_holdout_every"])
     return control_key_at(stage, end, training_seed=plan.get("training_seed"), grad_accum_steps=plan.get("grad_accum_steps"),
-                          recovery_schedule=recovery_schedule)
+                          recovery_schedule=recovery_schedule, training_crop_scale=plan.get("training_crop_scale"))
 
 
 def retry_stage(stage, control_passed, *, candidate_first=False):
@@ -1220,6 +1223,8 @@ def training_options(stage, plan, *, cut, control_end=None):
         options["training_seed"] = plan["training_seed"]
     if "grad_accum_steps" in plan:
         options["grad_accum_steps"] = plan["grad_accum_steps"]
+    if "training_crop_scale" in plan:
+        options["training_crop_scale"] = plan["training_crop_scale"]
     if plan.get("decision_holdout_only"):
         start = stage.window[0] if cut is not None else control_strict_start(plan, stage, control_end)
         options["deterministic_recovery_holdout_start"] = start
@@ -1268,6 +1273,9 @@ def timed_phase(work, compute, label, seconds):
 def calibration(root, work, plan, stage, compute, label, *, on_metric=None):
     from pruning_bounded import prepare_pack
 
+    crop_scale = plan.get("training_crop_scale")
+    if crop_scale is not None and read(Path(plan["source"]).parents[1] / "config.json")["aug"]["scale"] != crop_scale:
+        raise ValueError("The calibration source has a different training crop area")
     dose = {"target": stage.target, "budget": SIGNED_BUDGET, "risk_cap": RISK_CAP}
     remaining = timed_phase(work, compute, label, CALIBRATION_SECONDS)
     name = arm_name(root, plan, label.replace("calibration_", "candidate_", 1), moving=True)
@@ -1324,6 +1332,8 @@ def calibration(root, work, plan, stage, compute, label, *, on_metric=None):
         raise ValueError("Progressive calibration has different excluded pruning groups")
     if plan.get("stage3_only") is True and pack.get("layer_prefix") != STAGE3_PREFIX:
         raise ValueError("Progressive calibration lost the accepted stage 3 scope")
+    if receipt.get("training_crop_scale") != crop_scale:
+        raise ValueError("Progressive calibration used a different training crop area")
     if (fraction := plan.get("live_stage2_cut_fraction")) is not None:
         pack["live_stage2_cut_fraction"] = fraction
     return {**pack, "method": "curvature", "budget_carry": True, "row_cut_fraction_max": .02, "carry_multiplier": 2.,
@@ -1697,6 +1707,8 @@ def arm_inputs(plan, stage, name, *, moving, endpoint=None):
         inputs["seed"] = plan["training_seed"]
     if "grad_accum_steps" in plan:
         inputs["train.grad_accum_steps"] = plan["grad_accum_steps"]
+    if "training_crop_scale" in plan:
+        inputs["aug.scale"] = plan["training_crop_scale"]
     if moving and stage.cuts == OPENING_ONLY_CUTS:
         inputs["prune.bounded_single_opening"] = True
     if moving and "exclude_groups" in plan:

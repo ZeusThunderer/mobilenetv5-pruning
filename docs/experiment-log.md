@@ -1088,10 +1088,31 @@ missed the headroom floor and the worker saved step 1,124,539 after
 114,765,539 physical nonzeros. Both checks are above the ordinary
 83.50% pruning floor. [Wider-crop result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/wider_training_crops/result.json)
 
+A fresh FP32 gradient over 8,000 training images supplied 36,044
+positive signed stage 3 cuts with signed spend 0.009544. The wider-crop
+trainer applied the full dose and returned 10,813 weights at +69. The
+strict top-1 checks were 83.53% and 83.39%, with CE 0.628548 and
+0.629730. The second check ended the trial at step 1,124,500 after
+718 occupied seconds. The saved model verified 25,231 signed and
+physical removals. C415 remains accepted. [Larger wider-crop cut](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/wider_stage3_cut/result.json)
+
+A classifier-only midpoint between that checkpoint and accepted C382
+kept the same 25,231 removals. It measured 82.97% and CE 0.630860
+over the strict holdout in 58 occupied seconds. A new fixed-mask
+continuation uses 2,000 augmented training images to select useful
+returns among the newly frozen positions. The return budget is at most
+15% of the verified cut, or 3,784 weights. It retains the wider crop
+and stops if a strict holdout makes the three-check recovery window
+infeasible. [Classifier screen](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/wider_stage3_classifier_rewind/result.json)
+
 The progressive verifier now rejects completed arms that change the
 ordinary 0.5 recovery interpolation fraction. This keeps such runs
 out of the ordinary paired decision. The separate registered recovery
-paths continue to verify their own averaging recipes.
+paths continue to verify their own averaging recipes. A registered
+wider crop follows the stage 3 candidate and matched control through
+training, calibration verification and fixed-mask recovery. An arm
+with a complete final quality window can now save its rejection at a
+fixed ceiling when the opening evaluation was skipped.
 
 The controller can resume the registered stage 3 experiment from its
 original clock or replay a passing pair before publication. It checks
