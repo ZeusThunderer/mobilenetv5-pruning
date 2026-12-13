@@ -639,6 +639,42 @@ BF16 CE by 0.003004 and 0.002622 relative to the ordinary return. Correct
 counts changed by −5 and +1. The screen rejected the correction after
 283 occupied seconds. [Direct return comparison](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/direct_return_screen/result.json)
 
+A fixed-mask headroom trial kept C414, its optimizer, the 64-image batch,
+the 1.9e-6 learning rate and the augmented hard-label CE objective. It
+scored 32 training images per class with a BF16 backbone and FP32
+classifier. It selected the six images per class closest to a
+classification decision and replaced eight positions per training batch
+with this 6,000-image set. The selected indices are distinct and excluded
+from the original 750-update sample window and all earlier screening
+panels. Qualification requires strict top-1 of at least 83.55% at each
+check, at least 83.60% at the end and CE of at most 0.631 at each check.
+The accepted checkpoint stays at C414 during the trial.
+[Boundary-example plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/boundary_examples_headroom/plan.json)
+
+The selected set held 1,735 incorrect predictions out of 6,000. Its
+median absolute margin was 1.215 logits. The first strict holdout at +250
+reached 83.39% top-1 and CE 0.630013. It missed the headroom floor and
+the trainer stopped at that check. The saved checkpoint had the same
+mask and exactly 114,845,358 physical nonzeros. Selection, training and
+verification used 452 occupied seconds. [Boundary-example result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/boundary_examples_headroom/result.json)
+
+A deterministic evaluation compared the BF16 and FP32 classifier on
+identical BF16 features across the complete 10,000-image tuning holdout.
+The BF16 comparisons reproduced both checkpoints' recorded top-1,
+top-5 and CE. The FP32 classifier eliminated all score ties at the
+maximum. C414 gained three correct predictions and moved from 83.56% to
+83.59% top-1. The four-cut C415 checkpoint lost six and moved from 83.47%
+to 83.41%. The comparison occupied 126 seconds. [Classifier precision comparison](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/direct_head_precision/result.json)
+
+A longer fixed-mask recovery from accepted C414 keeps batch size 64,
+plain labelled CE, augmentation and a constant 1.9e-6 learning rate,
+with classifier dropout reduced from 0.2 to 0.1. The nearby C405
+comparison gained six correct predictions with that dropout change on
+its saved mask, while still missing its acceptance window. The C414
+trial allows 3,000 updates and averages weights from +2,250. Three strict
+measurements at +2,500, +2,750 and +3,000 must reach 83.55%, 83.55% and
+83.60% respectively, with CE at most 0.631 throughout. [Low-dropout plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/low_dropout_headroom/plan.json)
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1
