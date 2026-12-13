@@ -3701,10 +3701,11 @@ def test_expanded_stage2_scope_uses_a_same_dose_reserve_and_replays(tmp_path, pr
     assert "stage2_scope_predecessor_sha256" not in followup
 
 
-@pytest.mark.parametrize("dose_growth", [True, False])
-def test_committed_stage2_scope_reserve_can_qualify_the_next_growth(tmp_path, progressive, monkeypatch, dose_growth):
+@pytest.mark.parametrize("growth", ["reserve_dose", "reserve_width", "fixed_scope_repeat"])
+def test_committed_stage2_scope_can_qualify_the_next_growth(tmp_path, progressive, monkeypatch, growth):
     stage3 = importlib.import_module("pruning_progressive_stage3")
     compact = importlib.import_module("pruning_progressive_compact_dose")
+    matched = importlib.import_module("pruning_profile_study").matched_window
     now = time.time()
     deadline = now + 20000
     quality = (.835, .69, 295889472)
@@ -3717,15 +3718,17 @@ def test_committed_stage2_scope_reserve_can_qualify_the_next_growth(tmp_path, pr
               "candidate_first": True, "continuous_compact_recovery": True,
               "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12}
 
-    def publish(plan, stage, attempt, parent_live, seconds, *, rejected=None):
+    def publish(plan, stage, attempt, parent_live, seconds, *, rejected=None, top1=(.837,) * 3, ce_gap=0.):
         cycle = plan["cycle"]
         directory = tmp_path / f"cycle_{cycle}" / plan["work"]
         directory.mkdir(parents=True, exist_ok=True)
         progressive.record(directory / "progressive_plan.json", plan)
         end = stage.end
         key = progressive.comparison_control_key(plan, stage, end)
-        window = [{"kind": "holdout", "step": step, "top1": .837, "top5": .966, "loss": .628,
-                   "t": now - 60, "evaluator": "deterministic_eager"} for step in stage.window]
+        window = [{"kind": "holdout", "step": step, "top1": accuracy, "top5": .966, "loss": .628,
+                   "t": now - 60, "evaluator": "deterministic_eager"}
+                  for step, accuracy in zip(stage.window, top1, strict=True)]
+        control_window = [{**row, "top1": max(row["top1"], .837), "loss": row["loss"] - ce_gap} for row in window]
         witnesses = []
         for label in (f"candidate_{attempt}", f"control_{key}"):
             moving = label.startswith("candidate")
@@ -3736,16 +3739,23 @@ def test_committed_stage2_scope_reserve_can_qualify_the_next_growth(tmp_path, pr
                      "pos_min_target_spend": .001, "pos_selection_cap": .005, "pos_larger_target": (6 * stage.target + 4) // 5,
                      "pos_larger_minimum_spend": .0015, "pos_wider_target": (7 * stage.target + 4) // 5,
                      "pos_wider_minimum_spend": .002} for step in stage.cut_steps] if moving else []
-            (run / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in (*cuts, *window)))
-            receipt = {"run": name, "checkpoint": str(run / "ckpt" / f"step_{end:08d}"), "window": window,
+            if moving:
+                for row in cuts[1:]:
+                    row["stage2_limit"] = math.floor(.18 * stage.target)
+            observed = window if moving else control_window
+            (run / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in (*cuts, *observed)))
+            receipt = {"run": name, "checkpoint": str(run / "ckpt" / f"step_{end:08d}"), "window": observed,
                        "passed": True, "endpoint": end}
             progressive.record(directory / f"progressive_{label}.json", receipt)
             witnesses.append(receipt)
         moved, control = witnesses
+        passing, gaps = matched({row["step"]: row for row in window},
+                                {row["step"]: row for row in control_window}, end)
+        assert passing
         result = {"candidate": moved, "control": control, "passed": True, "endpoint": end, "stage": asdict(stage),
                   "plan_sha256": progressive.recipe_digest(plan), "net": stage.nominal_net, "mask_net": stage.nominal_net,
                   "stage2_scope_ok": True, "stage2_net": 3200, "stage2_mask_net": 3200,
-                  "paired": [{"step": step, "ce_gap": 0., "top1_gap": 0., "passed": True} for step in stage.window]}
+                  "paired": gaps}
         progressive.record(directory / f"progressive_attempt_{attempt}.json", result)
         proof = {**policy, "work": plan["work"], "stage": asdict(stage), "attempt": attempt, "stage2_second_cut": True,
                  "four_cut_tail": True, "quality_streak": 0, "registration_sha256": plan["registration_sha256"],
@@ -3754,6 +3764,8 @@ def test_committed_stage2_scope_reserve_can_qualify_the_next_growth(tmp_path, pr
         if rejected is not None:
             progressive.record(directory / "progressive_attempt_0.json", rejected)
             proof["scope_reserve_rejection_sha256"] = progressive.recipe_digest(rejected)
+        if plan.get("stage2_live_offsets") and attempt == 0:
+            proof["stage2_live_offsets"] = plan["stage2_live_offsets"]
         state = {"cycle": cycle, "step": end, "checkpoint": moved["checkpoint"], "previous_checkpoint": plan["parent"],
                  "reason": "progressive_paired_holdout", "accepted_at": now - 40 + cycle - 424, "holdout": window[-1],
                  "cycle_compute_seconds": seconds, "net_removed": stage.nominal_net,
@@ -3765,6 +3777,40 @@ def test_committed_stage2_scope_reserve_can_qualify_the_next_growth(tmp_path, pr
     stage = progressive.Stage(start=1135500, cuts=8, target=42895, lr=1.9e-6)
     initial = str(tmp_path / "parent/ckpt" / f"step_{stage.start:08d}")
     plan = {**common, "cycle": 424, "parent": initial, "source": initial, "stage": asdict(stage)}
+    if growth == "fixed_scope_repeat":
+        plan["stage2_live_offsets"] = [132, 264]
+        earlier, _ = publish(plan, stage, 0, 115_000_000, 2200, top1=(.8353, .8356, .8354), ce_gap=.0042)
+        stage = replace(stage, start=stage.end)
+        plan = {**plan, "cycle": 425, "parent": earlier["checkpoint"], "source": earlier["checkpoint"], "stage": asdict(stage)}
+        state, _ = publish(plan, stage, 0, earlier["live_weights"], 2200, top1=(.8351, .8356, .8356), ce_gap=.0042)
+        assert stage3.stage3_dose_probe(tmp_path, state, deadline, quality=quality) is None
+
+        ledger = Path(earlier["checkpoint"]).parents[1] / "metrics.jsonl"
+        original = ledger.read_text()
+        rows = [json.loads(line) for line in original.splitlines()]
+        rows[1]["pos_larger_minimum_spend"] = .0034
+        ledger.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        assert stage3.stage3_dose_probe(tmp_path, state, deadline, quality=quality, fixed_stage2=True) is None
+        ledger.write_text(original)
+
+        next_stage, incumbent, witness = stage3.stage3_dose_probe(tmp_path, state, deadline, quality=quality, fixed_stage2=True)
+        assert (next_stage.cuts, next_stage.target, incumbent.target) == (8, 51474, 42895)
+        settings = {"mode": "moving", "min_top1": quality[0], "max_loss": quality[1], "prunable_weights": quality[2],
+                    "progressive_pruning": request, "progressive_stage2_second_cut": True,
+                    "progressive_stage3_observed_dose": True, "progressive_stage3_fixed_stage2_dose": True}
+        compute = SimpleNamespace(deadline=deadline, remaining_seconds=20000, checkpoint=lambda: 20000)
+        monkeypatch.setattr(progressive.shutil, "disk_usage", lambda _: SimpleNamespace(free=2 * progressive.WIDENED_MIN_FREE))
+        next_work = tmp_path / "cycle_426" / plan["work"]
+        next_work.mkdir(parents=True)
+        frozen, promoted = progressive.registered_plan(tmp_path, next_work, state, settings, compute)
+        assert promoted == next_stage and frozen["stage3_dose_predecessor_sha256"] == witness
+        assert frozen["live_stage2_max_count"] == 7721
+        assert progressive.reserve_stage(promoted, frozen, False) == incumbent
+        disabled = {**settings, "progressive_stage3_fixed_stage2_dose": False}
+        assert progressive.registered_plan(tmp_path, next_work, state, disabled, compute) == (frozen, promoted)
+        return
+
+    dose_growth = growth == "reserve_dose"
     ordinary, _ = publish(plan, stage, 0, 115_000_000, 2000)
     stage, scope_witness, _ = stage3.stage2_scope_probe(tmp_path, ordinary, deadline, quality=quality)
     scope = {**common, "cycle": 425, "parent": ordinary["checkpoint"], "source": ordinary["checkpoint"],

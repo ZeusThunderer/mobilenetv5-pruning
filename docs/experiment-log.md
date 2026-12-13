@@ -1570,6 +1570,15 @@ pair offers 51,474 weights per cut with a 7,721-weight Stage 2 cap and the
 42,895 reserve. C426 keeps its frozen plan. Production qualification of
 the larger capped dose is pending.
 
+Two consecutive primary arms accepted at the same dose, width, learning
+rate, and expanded Stage 2 quota can also qualify the capped comparison.
+The earlier pair must meet the existing margins. The latest pair can have
+one holdout at 83.51% if its median is at least 83.55% and its endpoint at
+least 83.54%. Both pairs must meet the same matched CE and top-1 limits,
+leave positive Stage 2 retention, and show signed capacity for the larger
+cut. The new comparison and its reserve still face the usual acceptance
+checks. The frozen plan binds the two committed pairs to the dose proposal.
+
 A same-dose reserve after a measured Stage 2 scope rejection can now
 qualify the next dose or width increase from its own committed candidate,
 matched control, and signed ledger. The accepted receipt binds the failed

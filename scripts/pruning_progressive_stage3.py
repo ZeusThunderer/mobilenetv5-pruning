@@ -264,6 +264,63 @@ def small_dose_headroom(top1, gaps, floor):
             and ce[1] <= .0025 and .0025 < ce[2] <= .003 and gaps[-1]["ce_gap"] <= .0025)
 
 
+def signed_dose_capacity(rows, kind, target, margin):
+    return all(row.get(f"pos_{kind}_target") == target
+               and type(spend := row.get(f"pos_{kind}_minimum_spend")) in (int, float)
+               and 0 < row["pos_min_target_spend"] <= spend <= margin * min(row["pos_selection_cap"], SIGNED_BUDGET)
+               for row in rows)
+
+
+def repeated_fixed_scope_witness(root, state, deadline, stage, plan, limit, quality):
+    """Use a directly accepted identical Stage 2 scope to substantiate a marginal repeat."""
+    from pruning_progressive_compact_dose import committed_compact_pair
+
+    from sparsify.pruning.reconstruction import stage2_cut_limit
+
+    proof = state["deadline_policy"]["progressive"]
+    if proof["attempt"] != 0:
+        return None
+    previous_cycle = state["cycle"] - 1
+    earlier = read(root / f"cycle_{previous_cycle:03d}" / "accepted.json")
+    earlier_proof = earlier["deadline_policy"]["progressive"]
+    if (earlier["cycle"] != previous_cycle or earlier["checkpoint"] != state["previous_checkpoint"]
+            or earlier["step"] != stage.start or not 0 < earlier["accepted_at"] < state["accepted_at"]
+            or earlier["live_weights"] - state["live_weights"] != state["net_removed"]
+            or earlier_proof.get("attempt") != 0 or earlier_proof.get("stage3_only") is not True
+            or stage2_offsets(earlier_proof) != stage2_offsets(proof)):
+        return None
+    pair = committed_compact_pair(root, earlier, deadline, growth_margins=False, expected_cuts=stage.cuts)
+    if pair is None:
+        return None
+    earlier_stage, earlier_plan = pair
+    if (earlier["step"] != earlier_stage.end or replace(earlier_stage, start=stage.start) != stage
+            or (earlier_plan["min_top1"], earlier_plan["max_loss"], earlier_plan["total"]) != quality
+            or stage2_offsets(earlier_plan) != stage2_offsets(plan) or stage2_offsets(plan) != stage2_offsets(proof)
+            or protected_pruning_policy(earlier_plan) != protected_pruning_policy(plan)
+            or any(earlier_plan.get(key) != plan.get(key) for key in (
+                "training_seed", "grad_accum_steps", "max_layer_cut_fraction", "live_stage2_cut_fraction",
+                "registration_sha256", "early_control_holdout_every", "control_strict_window_only",
+            )) or stage2_cut_limit(earlier_stage.target, earlier_plan["live_stage2_cut_fraction"],
+                                  earlier_proof.get("live_stage2_max_count")) != limit):
+        return None
+    work = root / f"cycle_{previous_cycle:03d}" / earlier_proof["work"]
+    decision = read(work / "progressive_attempt_0.json")
+    window = sorted(row["top1"] for row in decision["candidate"]["window"])
+    gaps = decision["paired"]
+    if (decision.get("stage2_scope_ok") is not True or min(decision["stage2_net"], decision["stage2_mask_net"]) <= 0
+            or len(window) != 3 or len(gaps) != 3 or window[0] < quality[0] + .0002 or window[1] < quality[0] + .0003
+            or any(row["ce_gap"] > .0045 or row["top1_gap"] < -.0025 for row in gaps)):
+        return None
+    run = Path(earlier["checkpoint"]).parents[1]
+    cuts = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes()) if row["kind"] == "prune"]
+    if ([row["step"] for row in cuts] != earlier_stage.cut_steps
+            or any(row["pos_n"] != stage.target or row["neg_n"] or row["risk_cap"] != RISK_CAP for row in cuts)
+            or any(row.get("stage2_limit") != limit for row in cuts[1:])
+            or not signed_dose_capacity(cuts[1:], "larger", (6 * stage.target + 4) // 5, .65)):
+        return None
+    return recipe_digest((earlier, earlier_plan, decision, cuts))
+
+
 def stage3_dose_probe(root, state, deadline, *, quality, bracket=False, sixty_percent=False, allow_scope_reserve=False,
                       fixed_stage2=False):
     """Qualify a larger dose using a committed pair and its observed signed capacity."""
@@ -308,17 +365,19 @@ def stage3_dose_probe(root, state, deadline, *, quality, bracket=False, sixty_pe
                 and window[1] >= quality[0] + .0012 and observations[-1]["top1"] >= quality[0] + .0015
                 and all(row["ce_gap"] <= .0015 and row["top1_gap"] >= -.0015 for row in gaps)):
             target = (8 * prior.target + 4) // 5
-            if (ceiling is None or target < ceiling) and all(
-                row.get("pos_sixty_percent_target") == target
-                and type(spend := row.get("pos_sixty_percent_minimum_spend")) in (int, float)
-                and 0 < row["pos_min_target_spend"] <= spend <= .85 * min(row["pos_selection_cap"], SIGNED_BUDGET)
-                for row in rows[1:]
-            ):
+            if (ceiling is None or target < ceiling) and signed_dose_capacity(rows[1:], "sixty_percent", target, .85):
                 return replace(incumbent, target=target), incumbent, recipe_digest((state, original, rows, target))
         full_step = standard or one_elevated_ce_gap(observations, gaps, quality[0])
-        fixed_scope_headroom = (fixed_stage2 and not full_step and len(stage2_offsets(proof)) > 1 and state["step"] == prior.end
-                                and len(window) == len(gaps) == 3 and window[0] >= quality[0] + .0002
-                                and all(row["ce_gap"] <= .0045 and row["top1_gap"] >= -.0025 for row in gaps))
+        fixed_scope_pair = (fixed_stage2 and not full_step and len(stage2_offsets(proof)) > 1 and state["step"] == prior.end
+                            and len(window) == len(gaps) == 3
+                            and all(row["ce_gap"] <= .0045 and row["top1_gap"] >= -.0025 for row in gaps))
+        repeat_witness = None
+        fixed_scope_headroom = fixed_scope_pair and window[0] >= quality[0] + .0002
+        if (fixed_scope_pair and not fixed_scope_headroom
+                and window[0] >= quality[0] + .0001 and window[1] >= quality[0] + .0005
+                and observations[-1]["top1"] >= quality[0] + .0004):
+            repeat_witness = repeated_fixed_scope_witness(root, state, deadline, prior, original, limit, quality)
+            fixed_scope_headroom = repeat_witness is not None
         if not (full_step or fixed_scope_headroom or bracket and small_dose_headroom(window, gaps, quality[0])):
             return None
         for kind, factor, slack in (("wider", 7, .0008), ("larger", 6, .0003)):
@@ -335,18 +394,15 @@ def stage3_dose_probe(root, state, deadline, *, quality, bracket=False, sixty_pe
                     continue
                 target = prior.target + increment
             spend_margin = .65 if fixed_scope_headroom else 1.
-            for row in rows[1:]:
-                spend = row.get(f"pos_{kind}_minimum_spend")
-                if (row.get(f"pos_{kind}_target") != observed_target or type(spend) not in (int, float)
-                        or not 0 < row["pos_min_target_spend"] <= spend <= spend_margin * min(row["pos_selection_cap"], SIGNED_BUDGET)):
-                    break
-            else:
+            if signed_dose_capacity(rows[1:], kind, observed_target, spend_margin):
                 evidence = (state, original, rows)
                 if target != observed_target:
                     # Each new victim has positive cost, so a feasible longer prefix bounds this one.
                     evidence += (ceiling, target)
                 if fixed_stage2:
                     evidence += (limit,)
+                if repeat_witness is not None:
+                    evidence += (repeat_witness,)
                 return replace(incumbent, target=target), incumbent, recipe_digest(evidence)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         pass
