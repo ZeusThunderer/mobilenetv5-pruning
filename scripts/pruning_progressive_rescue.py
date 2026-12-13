@@ -23,6 +23,7 @@ from pruning_progressive import (
     PROGRESSIVE_WORK,
     SHORT_CUTS,
     SKIPPED_CONTROL,
+    STAGE3_PAIRED_CUTS,
     WIDENED_MIN_FREE,
     QualityStop,
     Stage,
@@ -68,6 +69,7 @@ from pruning_progressive_tail import (
     arm,
     pair_result,
     paired_tail_endpoint,
+    stage2_tail_binding,
     tail_run,
     verify_tail,
 )
@@ -154,11 +156,14 @@ def candidate_source(work, state, plan, stage, result, attempt):
             return None
         attempt = 1
     if attempt == 0 and (plan.get("four_cut_dose_probe") is True
-                         or plan.get("stage3_width_growth") is True and stage.cuts == SHORT_CUTS):
+                         or plan.get("stage3_width_growth") is True and stage.cuts >= SHORT_CUTS):
         return None
     continuous = plan.get("continuous_compact_recovery") is True
+    paired_width_reserve = (attempt == 1 and stage.cuts == STAGE3_PAIRED_CUTS and plan.get("stage3_width_growth") is True
+                            and plan.get("incumbent_cuts") == stage.cuts)
     if continuous and (plan.get("four_cut_tail") is not True or attempt not in (0, 1)
-            or not supports_primary(plan) or plan["source"] != plan["parent"] or stage.cuts not in (OPENING_ONLY_CUTS, SHORT_CUTS)
+            or not supports_primary(plan) or plan["source"] != plan["parent"]
+            or stage.cuts not in (OPENING_ONLY_CUTS, SHORT_CUTS) and not paired_width_reserve
             or stage.lr != stage.floor_lr or plan.get("grad_accum_steps", 1) != 1):
         return None
     after_headroom = attempt == AFTER_HEADROOM
@@ -413,6 +418,8 @@ def recovery_plan(root, original, stage, result, source, step, net, attempt, reg
             "start": step, "end": step + STEPS, "sources": {"candidate": str(source), "control": str(control)}}
     if "training_crop_scale" in original:
         plan["training_crop_scale"] = original["training_crop_scale"]
+    if original.get("stage2_second_cut") is True:
+        plan.update(stage2_tail_binding(original, result["candidate"]))
     if original.get("four_cut_tail") is True:
         receipt_key = "primary_sha256" if attempt == 0 else "reserve_sha256"
         if direct_control_allowed(original, stage, attempt, registered):
@@ -519,13 +526,14 @@ def failed_recovery_registration(root, work, state, original, stage, result, att
             or not accepted.is_file() or read(accepted) != state or not frozen.is_file() or not receipt.is_file()
             or any((work.parent / name).exists() for name in ("accepted.json", COMMIT))):
         return None
-    outcome = read(receipt)
+    plan, outcome = read(frozen), read(receipt)
     failed = outcome.get("candidate")
     keys = {"candidate", "passed", "control", "paired", "live_weights", "net", "plan_sha256"} if paired else {"candidate", "passed"}
+    if paired and plan.get("stage2_live") is True:
+        keys.update(("stage2_net", "stage2_mask_net"))
     if (set(outcome) != keys or outcome["passed"] is not False or not isinstance(failed, dict)
             or failed.get("passed") is not paired or not failed.get("checkpoint")):
         return None
-    plan = read(frozen)
     moving = result["candidate"]
     continuous = original.get("four_cut_tail") is True
     step = receipt_endpoint(stage, moving) if continuous else moving.get("infeasible_at", stage.end)

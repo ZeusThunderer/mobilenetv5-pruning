@@ -24,7 +24,8 @@ def progressive(monkeypatch):
 
 
 @pytest.mark.parametrize(("cuts", "recovered", "stage2_live"), [(1, False, False), (1, True, False),
-                                                               (2, False, False), (2, False, True)])
+                                                               (2, False, False), (2, False, True),
+                                                               (4, False, False), (4, False, True)])
 def test_committed_stage3_pair_can_admit_a_wider_trial(progressive, tmp_path, monkeypatch, cuts, recovered, stage2_live):
     stage3 = importlib.import_module("pruning_progressive_stage3")
     matched = importlib.import_module("pruning_profile_study").matched_window
@@ -99,24 +100,26 @@ def test_committed_stage3_pair_can_admit_a_wider_trial(progressive, tmp_path, mo
     monkeypatch.setattr(progressive.shutil, "disk_usage", lambda _root: SimpleNamespace(free=2 * progressive.WIDENED_MIN_FREE))
     settings = {"mode": "moving", "min_top1": quality[0], "max_loss": quality[1], "prunable_weights": quality[2],
                 "progressive_pruning": request, "progressive_stage3_four_cut": cuts == 2,
-                "progressive_stage2_second_cut": stage2_live}
+                "progressive_stage3_eight_cut": cuts == 4, "progressive_stage2_second_cut": stage2_live}
     compute = SimpleNamespace(deadline=original["deadline"], remaining_seconds=10000, checkpoint=lambda: 10000)
     plan, stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
     reserve = progressive.reserve_stage(stage, plan, False)
     assert plan["stage3_paired_predecessor_sha256"] == witness
+    assert "compact_width_growth" not in plan
+    assert "bind_control_schedule" not in plan
     assert stage.cuts == 2 * cuts and reserve.cuts == cuts and stage.target == reserve.target == prior.target
     for arm in (0, 1):
         name = f"fast_c418_{plan['work']}_candidate_{arm}"
         assert progressive.stage2_second_cut_arm(plan, name) is stage2_live
         assert progressive.stage2_second_cut_result(plan, state, arm) is (True if stage2_live else None)
-    if cuts == 2:
+    if cuts >= 2:
         assert stage.fixed != reserve.fixed and stage.window != reserve.window
         assert progressive.comparison_control_key(plan, stage, stage.end) != progressive.comparison_control_key(plan, reserve, stage.end)
     else:
         assert stage.fixed == reserve.fixed and stage.window == reserve.window
-    settings["progressive_stage3_four_cut"] = False
+    settings["progressive_stage3_four_cut"] = settings["progressive_stage3_eight_cut"] = False
     assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
-    if cuts == 2:
+    if cuts >= 2:
         compact_dose = importlib.import_module("pruning_progressive_compact_dose")
         candidate_name = progressive.arm_name(tmp_path, plan, "candidate_0", moving=True)
         control_key = progressive.comparison_control_key(plan, stage, stage.end)
@@ -142,7 +145,7 @@ def test_committed_stage3_pair_can_admit_a_wider_trial(progressive, tmp_path, mo
             assert progressive.verify_pending(work.parent, state, pending, compute.deadline)
         monkeypatch.setattr(compact_dose, "committed_compact_pair", lambda *_a, **_kw: (stage, plan))
         wider_proof = {**proof, "stage": asdict(stage)}
-        wider_state = {**state, "cycle": 418, "step": stage.end + 750, "checkpoint": str(tmp_path / "wider"),
+        wider_state = {**state, "cycle": 418, "step": stage.end + 250, "checkpoint": str(tmp_path / "wider"),
                        "previous_checkpoint": state["checkpoint"], "cycle_compute_seconds": 3200.,
                        "live_weights": state["live_weights"] - stage.nominal_net, "net_removed": stage.nominal_net,
                        "deadline_policy": {"progressive": wider_proof}}
@@ -154,23 +157,29 @@ def test_committed_stage3_pair_can_admit_a_wider_trial(progressive, tmp_path, mo
         assert narrowed_stage == replace(prior, start=wider_state["step"])
         assert narrowed_plan["parent"] == wider_state["checkpoint"]
         assert narrowed_plan.get("stage2_second_cut", False) is stage2_live
-        assert progressive.cut_ceiling(narrowed_plan, wider_state, 0) == 4
+        assert progressive.cut_ceiling(narrowed_plan, wider_state, 0) == 2 * cuts
         assert progressive.registered_plan(tmp_path, narrower_work, wider_state, settings, compute) == (narrowed_plan, narrowed_stage)
+        if stage2_live:
+            reserve_proof = {**proof, "attempt": 1, "stage": asdict(reserve)}
+            reserve_state = {**wider_state, "step": reserve.end, "net_removed": reserve.nominal_net,
+                             "deadline_policy": {"progressive": reserve_proof}}
+            assert progressive.stage2_second_cut_stage(reserve_state) == replace(reserve, start=reserve.end)
     progressive.record(decision_path, {**result, "plan_sha256": "unwitnessed"})
     assert stage3.accepted_width_pair(tmp_path, state, original["deadline"], quality=quality, prior_cuts=cuts) is None
     with pytest.raises(ValueError, match="changed on resume"):
         progressive.registered_plan(tmp_path, work, state, settings, compute)
 
 
-@pytest.mark.parametrize("allocation_screen", [False, True])
-def test_early_four_cut_rejection_caps_width_only_with_verified_signed_evidence(progressive, tmp_path, allocation_screen):
-    stage = progressive.Stage(start=1129000, cuts=4, target=30639, lr=1.9e-6)
-    plan = {"cycle": 420, "work": "progressive_v3", "stage3_width_growth": True, "incumbent_cuts": 2,
+@pytest.mark.parametrize(("width", "allocation_screen"), [(4, False), (4, True), (8, False)])
+def test_early_wider_rejection_caps_width_only_with_verified_signed_evidence(progressive, tmp_path, width, allocation_screen):
+    stage = progressive.Stage(start=1129000, cuts=width, target=30639, lr=1.9e-6)
+    incumbent = width // 2
+    plan = {"cycle": 420, "work": "progressive_v3", "stage3_width_growth": True, "incumbent_cuts": incumbent,
             "live_stage2_cut_fraction": .18, "stage": asdict(stage)}
     name = progressive.arm_name(tmp_path, plan, "candidate_0", moving=True)
     metrics = tmp_path / name / "metrics.jsonl"
     metrics.parent.mkdir()
-    rows = [{"kind": "prune", "step": step, "pos_n": stage.target, "neg_n": 0} for step in stage.cut_steps[:2]]
+    rows = [{"kind": "prune", "step": step, "pos_n": stage.target, "neg_n": 0} for step in stage.cut_steps[:incumbent]]
     if allocation_screen:
         quota = math.floor(stage.target * .18)
         rows[1].update(live_stage2_cut_fraction=.18, stage2_limit=quota, stage2_count=0)
@@ -178,9 +187,9 @@ def test_early_four_cut_rejection_caps_width_only_with_verified_signed_evidence(
                      "selected_count": stage.target, "stage2_count": 0, "stage2_limit": quota, "passed": True})
         stop = {**rows[-1], "step": stage.cut_steps[2], "selected_count": stage.target - 1, "passed": False}
     else:
-        rows.append({**rows[1], "step": stage.cut_steps[2], "pos_n": 20000})
-        maximum = 3 * (stage.target - round(.3 * stage.target)) + 14000
-        stop = {"kind": "bounded_net_shortfall", "step": stage.cut_steps[2], "maximum_net": maximum,
+        rows.append({**rows[1], "step": stage.cut_steps[incumbent], "pos_n": 20000})
+        maximum = (width - 1) * (stage.target - round(.3 * stage.target)) + 14000
+        stop = {"kind": "bounded_net_shortfall", "step": stage.cut_steps[incumbent], "maximum_net": maximum,
                 "minimum_net": stage.minimum_net}
     metrics.write_text("".join(json.dumps(row) + "\n" for row in (*rows, stop)))
     assert progressive.signed_width_shortfall(tmp_path, plan, stage, name) == stop
@@ -188,10 +197,33 @@ def test_early_four_cut_rejection_caps_width_only_with_verified_signed_evidence(
     rejected = {**timed_out, "signed_shortfall": stop}
     assert progressive.verify_arm(tmp_path, plan, stage, rejected, moving=True) == ({}, None)
     assert progressive.cut_ceiling(plan, {}, 1, {"candidate": timed_out}) is None
-    assert progressive.cut_ceiling(plan, {}, 1, {"candidate": rejected}) == 4
+    assert progressive.cut_ceiling(plan, {}, 1, {"candidate": rejected}) == width
     metrics.write_text("".join(json.dumps(row) + "\n" for row in rows))
     with pytest.raises(ValueError, match="signed selection evidence"):
         progressive.verify_arm(tmp_path, plan, stage, rejected, moving=True)
+
+
+def test_unmeasured_width_failure_cools_down_without_a_quality_ceiling(progressive):
+    stage = progressive.Stage(start=1129000, cuts=4, target=30639, lr=1.9e-6)
+    plan = {"stage3_width_growth": True, "defer_unmeasured_width_retry": True,
+            "incumbent_cuts": 4, "stage": asdict(replace(stage, cuts=8))}
+    state = {"cycle": 420, "step": stage.end}
+    timeout = {"candidate": {"passed": False}}
+    measured = {"candidate": {"passed": False, "checkpoint": "candidate"}}
+    assert progressive.next_width_review(plan, state, 1, timeout) == 424
+    assert progressive.next_width_review(plan, state, 1, measured) is None
+    assert progressive.cut_ceiling(plan, state, 1, timeout) is None
+    assert progressive.cut_ceiling(plan, state, 1, measured) == 8
+    proof = {"stage3_only": True, "attempt": 0, "stage": asdict(stage), "max_layer_cut_fraction": .12,
+             "stage3_width_review_after": 424}
+    state.update(cycle=421, deadline_policy={"progressive": proof})
+    assert progressive.stage3_width_challenger(state, measured_pair=True, max_width=8) is None
+    assert progressive.next_width_review({}, state, 0, None) == 424
+    state["cycle"] = 423
+    assert progressive.stage3_width_challenger(state, measured_pair=True, max_width=8) is None
+    assert progressive.next_width_review({}, state, 0, None) is None
+    state["cycle"] = 424
+    assert progressive.stage3_width_challenger(state, measured_pair=True, max_width=8).cuts == 8
 
 
 def test_second_cut_scope_trial_uses_one_opening_pack_and_same_dose_reserve(progressive, tmp_path, monkeypatch):

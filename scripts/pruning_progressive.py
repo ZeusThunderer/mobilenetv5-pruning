@@ -63,7 +63,7 @@ SHORT_CUTS = 4
 COMPACT_WIDTHS = (SHORT_CUTS, COMPACT_CUTS)
 OPENING_ONLY_CUTS = 1
 STAGE3_PAIRED_CUTS = 2
-STAGE3_WIDTHS = (OPENING_ONLY_CUTS, STAGE3_PAIRED_CUTS, SHORT_CUTS)
+STAGE3_WIDTHS = (OPENING_ONLY_CUTS, STAGE3_PAIRED_CUTS, *COMPACT_WIDTHS)
 RECOVERY_WIDTHS = (*COMPACT_WIDTHS, OPENING_ONLY_CUTS, STAGE3_PAIRED_CUTS)
 PROTECTED_CUT_GROUPS = ("stem", "classifier")
 PROTECTED_PRUNING_CONFIG = Path(__file__).resolve().parents[1] / "configs" / "prune_keep_classifier.yaml"
@@ -386,17 +386,17 @@ def next_stage(previous, start, *, version, grow_dose=False, grow_wide=False, gr
     return replace(prior, start=start, cuts=cuts, target=target)
 
 
-def stage3_width_challenger(state, *, measured_pair=False, allow_four=False):
+def stage3_width_challenger(state, *, measured_pair=False, max_width=STAGE3_PAIRED_CUTS):
     previous = state.get("deadline_policy", {}).get("progressive", {})
     ordinary_streak = state.get("reason") == "progressive_paired_holdout" and previous.get("quality_streak", 0) >= 2
     if (previous.get("stage3_only") is not True or not (ordinary_streak or measured_pair) or previous.get("attempt") != 0
-            or "signed_repair_net" in previous or previous.get("grad_accum_steps", 1) != 1):
+            or "signed_repair_net" in previous or previous.get("grad_accum_steps", 1) != 1
+            or width_review_after(state) is not None):
         return None
     stage = Stage(**previous["stage"])
     ceiling = previous.get("cut_ceiling")
     width = 2 * stage.cuts
-    allowed = STAGE3_WIDTHS[1:] if allow_four else (STAGE3_PAIRED_CUTS,)
-    if (width not in allowed or stage.lr != stage.floor_lr
+    if (width not in STAGE3_WIDTHS[1:] or width > max_width or stage.lr != stage.floor_lr
             or previous.get("max_layer_cut_fraction") != LAYER_CUT_FRACTION
             or ceiling is not None and ceiling <= width):
         return None
@@ -405,7 +405,8 @@ def stage3_width_challenger(state, *, measured_pair=False, allow_four=False):
 
 def stage2_second_cut_stage(state):
     previous = state.get("deadline_policy", {}).get("progressive", {})
-    if (previous.get("stage3_only") is not True or previous.get("attempt") != 0
+    if (previous.get("stage3_only") is not True
+            or previous.get("attempt") != 0 and previous.get("stage2_second_cut") is not True
             or state.get("reason") != "progressive_paired_holdout" or previous.get("grad_accum_steps", 1) != 1
             or previous.get("max_layer_cut_fraction") != LAYER_CUT_FRACTION
             or previous.get("live_stage2_cut_fraction") != .18
@@ -425,7 +426,7 @@ def stage2_second_cut_arm(plan, name):
 
 
 def stage2_width_reserve(plan):
-    return plan.get("stage3_width_growth") is True and plan.get("incumbent_cuts") == STAGE3_PAIRED_CUTS
+    return plan.get("stage3_width_growth") is True and plan.get("incumbent_cuts") in (STAGE3_PAIRED_CUTS, SHORT_CUTS)
 
 
 def stage2_second_cut_result(plan, state, attempt):
@@ -442,6 +443,22 @@ def measured_rejection(opening):
     candidate = opening["candidate"]
     return bool(candidate.get("signed_shortfall") or candidate.get("checkpoint")
                 and (not candidate["passed"] or opening["control"].get("checkpoint")))
+
+
+def width_review_after(state):
+    review = state.get("deadline_policy", {}).get("progressive", {}).get("stage3_width_review_after")
+    if review is None:
+        return None
+    if type(review) is not int or not state["cycle"] <= review <= state["cycle"] + 3:
+        raise ValueError("Invalid protected width review cycle")
+    return review if review > state["cycle"] else None
+
+
+def next_width_review(plan, state, attempt, opening):
+    if plan.get("defer_unmeasured_width_retry") is True and attempt == 1 and not measured_rejection(opening):
+        return state["cycle"] + 4
+    review = width_review_after(state)
+    return review if review is not None and review > state["cycle"] + 1 else None
 
 
 def capped_pair_has_headroom(plan, state, stage, decision):
@@ -511,7 +528,8 @@ def retains_wide_reserve(plan, attempt):
 def cut_ceiling(plan, state, attempt, opening=None):
     previous = state.get("deadline_policy", {}).get("progressive", {}).get("cut_ceiling")
     if "slower_stage3_width_sha256" in plan:
-        return SHORT_CUTS if previous is None else min(previous, SHORT_CUTS)
+        width = 2 * plan["stage"]["cuts"]
+        return width if previous is None else min(previous, width)
     if attempt == 1 and "incumbent_cuts" in plan and measured_rejection(opening):
         return plan["stage"]["cuts"] if previous is None else min(previous, plan["stage"]["cuts"])
     return previous
@@ -1057,7 +1075,7 @@ def registered_plan(root, work, state, settings, compute):
         interpolate = existing is None or existing.get("interpolated_dose") is True
         offer_stage2 = (settings.get("progressive_stage2_second_cut") is True if existing is None
                         else existing.get("stage2_second_cut") is True)
-        if (pruning_policy.get("stage3_only") is True and previous["stage"]["cuts"] == SHORT_CUTS
+        if (pruning_policy.get("stage3_only") is True and previous["stage"]["cuts"] in COMPACT_WIDTHS
                 and (existing is None or "slower_stage3_width_sha256" in existing)):
             from pruning_progressive_stage3 import slower_width_reserve
 
@@ -1074,14 +1092,19 @@ def registered_plan(root, work, state, settings, compute):
                 stage2_second_cut = True
         prior_cuts = previous["stage"]["cuts"]
         same_scope = stage2_second_cut is (previous.get("stage2_second_cut") is True)
-        allow_four = (settings.get("progressive_stage3_four_cut") is True if existing is None
-                      else existing.get("stage3_width_growth") is True and existing["stage"]["cuts"] == SHORT_CUTS)
-        if version in (3, 4) and candidate_first and pace_review is None and same_scope and (
-            existing is None or existing.get("stage3_width_growth") is True
+        max_width = STAGE3_PAIRED_CUTS
+        if existing is not None and existing.get("stage3_width_growth") is True:
+            max_width = existing["stage"]["cuts"]
+        elif settings.get("progressive_stage3_eight_cut") is True:
+            max_width = COMPACT_CUTS
+        elif settings.get("progressive_stage3_four_cut") is True:
+            max_width = SHORT_CUTS
+        if version in (3, 4) and candidate_first and pace_review is None and slower_stage3_width is None and same_scope and (
+                existing is None or existing.get("stage3_width_growth") is True
         ):
             wider = stage3_width_challenger(state)
             witness = None
-            measured = stage3_width_challenger(state, measured_pair=True, allow_four=allow_four)
+            measured = stage3_width_challenger(state, measured_pair=True, max_width=max_width)
             if wider is None and measured is not None and (existing is None or "stage3_paired_predecessor_sha256" in existing):
                 from pruning_progressive_stage3 import accepted_width_pair
 
@@ -1140,7 +1163,7 @@ def registered_plan(root, work, state, settings, compute):
             incumbent_target = previous["stage"]["target"]
             interpolated_dose = stage.target < growth_target(incumbent_target, None)
         if version != 1 and candidate_first and stage.cuts > previous["stage"]["cuts"]:
-            compact_width_growth = stage.cuts == COMPACT_CUTS
+            compact_width_growth = stage.cuts == COMPACT_CUTS and not stage3_width_growth
             if stage3_width_growth:
                 incumbent_cuts = previous["stage"]["cuts"]
             elif existing is None:
@@ -1193,6 +1216,8 @@ def registered_plan(root, work, state, settings, compute):
         base["compact_width_growth"] = True
     if stage3_width_growth:
         base["stage3_width_growth"] = True
+        if existing is None or existing.get("defer_unmeasured_width_retry") is True:
+            base["defer_unmeasured_width_retry"] = True
     if slower_stage3_width is not None:
         base["slower_stage3_width_sha256"] = slower_stage3_width
     if stage3_predecessor is not None:
@@ -1307,6 +1332,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("incumbent_cuts") != base.get("incumbent_cuts")
                 or plan.get("compact_width_growth") is not base.get("compact_width_growth")
                 or plan.get("stage3_width_growth") is not base.get("stage3_width_growth")
+                or plan.get("defer_unmeasured_width_retry") is not base.get("defer_unmeasured_width_retry")
                 or plan.get("slower_stage3_width_sha256") != base.get("slower_stage3_width_sha256")
                 or plan.get("stage3_paired_predecessor_sha256") != base.get("stage3_paired_predecessor_sha256")
                 or plan.get("stage2_second_cut") is not base.get("stage2_second_cut")
@@ -1605,7 +1631,7 @@ def signed_width_shortfall(root, plan, stage, run):
     """Qualify a four-cut rejection that ends before a recovery checkpoint can exist."""
     from pruning_deadline import verified_stage2_allocation
 
-    if (plan.get("stage3_width_growth") is not True or stage.cuts != SHORT_CUTS
+    if (plan.get("stage3_width_growth") is not True or stage.cuts not in COMPACT_WIDTHS
             or run != arm_name(root, plan, "candidate_0", moving=True)):
         return None
     try:
@@ -1616,7 +1642,7 @@ def signed_width_shortfall(root, plan, stage, run):
         if len(stops) != 1 or [row["step"] for row in cuts] != stage.cut_steps[:len(cuts)]:
             return None
         stop, = stops
-        if not stage.cut_steps[2] <= stop["step"] <= stage.fixed or any(row["step"] > stop["step"] for row in cuts):
+        if not stage.cut_steps[stage.cuts // 2] <= stop["step"] <= stage.fixed or any(row["step"] > stop["step"] for row in cuts):
             return None
         if stop["kind"] == "stage2_allocation_screen":
             screens = verified_stage2_allocation(rows, cuts, stage.start, stage.target, plan["live_stage2_cut_fraction"],
@@ -2448,6 +2474,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
             proof["dose_ceiling"] = ceiling
         if (ceiling := cut_ceiling(plan, state, attempt, opening)) is not None:
             proof["cut_ceiling"] = ceiling
+        if (review := next_width_review(plan, state, attempt, opening)) is not None:
+            proof["stage3_width_review_after"] = review
         if attempt == 1 and not recovered and (bracket := compact_bracket_digest(plan, opening, result)) is not None:
             proof["compact_bracket_sha256"] = bracket
     if rescue is not None:
@@ -2771,13 +2799,16 @@ def verify_pending(work, state, pending, cutoff):
                 or plan["source"] != state["checkpoint"] or plan.get("candidate_first") is not True
                 or plan.get("continuous_compact_recovery") is not True
                 or plan.get("incumbent_cuts") != stage.cuts // 2 or plan.get("shared_reserve_calibration") is not True
-                or stage.cuts == SHORT_CUTS and not stage3_pair
+                or stage.cuts in COMPACT_WIDTHS and not stage3_pair
                 or (plan.get("stage2_second_cut") is True) != (previous.get("stage2_second_cut") is True)
                 or "joint_reserve_calibration" in plan
-                or stage != stage3_width_challenger(state, measured_pair=stage3_pair, allow_four=stage.cuts == SHORT_CUTS)):
+                or stage != stage3_width_challenger(state, measured_pair=stage3_pair, max_width=stage.cuts)):
             raise ValueError("The stage 3 width comparison lacks its qualified predecessor and reserve")
     elif policy.get("stage3_only") is True and previous.get("stage", {}).get("cuts") != stage.cuts and slower_width is None:
         raise ValueError("Stage 3 width changed without a registered comparison")
+    if "defer_unmeasured_width_retry" in plan and (plan["defer_unmeasured_width_retry"] is not True
+            or plan.get("stage3_width_growth") is not True):
+        raise ValueError("A protected width review requires its frozen width comparison")
     if "compact_width_growth" in plan:
         version = 3 if namespace == PROGRESSIVE_WORK[3] else 4
         if (plan["compact_width_growth"] is not True or namespace not in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4])
@@ -2922,6 +2953,8 @@ def verify_pending(work, state, pending, cutoff):
             raise ValueError("Pending progressive checkpoint disagrees with the rejected dose ceiling")
         if proof.get("cut_ceiling") != cut_ceiling(plan, state, proof["attempt"], initial):
             raise ValueError("Pending progressive checkpoint disagrees with the rejected cut ceiling")
+        if proof.get("stage3_width_review_after") != next_width_review(plan, state, proof["attempt"], initial):
+            raise ValueError("Pending progressive checkpoint disagrees with the protected width review cycle")
         if "compact_bracket_sha256" in proof:
             bracket = None if initial is None or rescued or ce_extended else compact_bracket_digest(plan, initial, result)
             if bracket is None or bracket != proof["compact_bracket_sha256"]:

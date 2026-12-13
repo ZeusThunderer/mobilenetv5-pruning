@@ -19,10 +19,14 @@ def expired_collector_receipt(recipe, meta):
     single = prune.get("bounded_single_opening")
     if single is not None and type(single) is not bool:
         return None
-    stage3_pair = prune.get("layer_prefix") == "blocks.3." and prune.get("until_offset") == CUT_INTERVAL
+    stage3_scope = prune.get("layer_prefix") == "blocks.3."
+    stage3_pair = stage3_scope and prune.get("until_offset") == CUT_INTERVAL
+    excludes = prune.get("exclude_groups")
+    stage3_eight = (stage3_scope and prune.get("until_offset") == 7 * CUT_INTERVAL and defrost.get("protect_ticks") == 8
+                    and isinstance(excludes, list) and all(group in excludes for group in ("stem", "classifier")))
     last_cut = 0
     if not single:
-        last_cut = CUT_INTERVAL if stage3_pair else 3 * CUT_INTERVAL
+        last_cut = CUT_INTERVAL if stage3_pair else (7 if stage3_eight else 3) * CUT_INTERVAL
     last_return = last_cut + RETURN_OFFSET
     if (train.get("retire_expired_collector") is not True or collector.get("enabled") is not True
             or prune.get("enabled") is not True

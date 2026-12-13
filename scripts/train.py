@@ -371,14 +371,14 @@ def main() -> None:
     stage3_pair = archived_stage3 and last_cut_offset == 132
     excluded_groups = getattr(cfg.prune, "exclude_groups", None)
     if type(enable_stage2_live) is not bool or enable_stage2_live and (
-            not archived_stage3 or last_cut_offset not in (132, 396) or not getattr(cfg.prune, "bounded_digest", None)
+            not archived_stage3 or last_cut_offset not in (132, 396, 924) or not getattr(cfg.prune, "bounded_digest", None)
             or repairs_recent is not True
             or cfg.defrost.offset != 69 or cfg.defrost.protect_ticks != 8 or compensate_returns
             or getattr(cfg.prune, "compensated_attenuation", False)
             or getattr(cfg.prune, "calibrated_allocation", None) is not True
             or stage2_fraction != .18 or layer_fraction != .12
             or not isinstance(excluded_groups, list) or not all(group in excluded_groups for group in ("stem", "classifier"))):
-        raise ValueError("Live Stage 2 requires a protected archived two- or four-cut Stage 3 schedule and calibrated quotas")
+        raise ValueError("Live Stage 2 requires a protected archived 2-, 4- or 8-cut Stage 3 schedule and calibrated quotas")
     if type(live_consensus) is not bool:
         raise ValueError("Live panel consensus must be boolean")
     if consensus_energy_cap is not None and (

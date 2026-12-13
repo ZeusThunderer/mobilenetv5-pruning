@@ -37,7 +37,7 @@ def measured_window(root, run, end, accepted_at, rows):
                     and 0 <= row["top1"] <= 1 and 0 < row["loss"] < math.inf for row in rows))
 
 
-def committed_compact_pair(root, state, deadline, *, growth_margins=True):
+def committed_compact_pair(root, state, deadline, *, growth_margins=True, expected_cuts=SHORT_CUTS):
     proof = state["deadline_policy"]["progressive"]
     namespace = proof["work"]
     if (namespace not in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4])
@@ -45,7 +45,7 @@ def committed_compact_pair(root, state, deadline, *, growth_margins=True):
             or proof.get("four_cut_tail") is not True or proof.get("max_layer_cut_fraction") != LAYER_CUT_FRACTION):
         return None
     stage = Stage(**proof["stage"])
-    if stage.cuts != SHORT_CUTS or stage.lr != stage.floor_lr:
+    if stage.cuts != expected_cuts or stage.lr != stage.floor_lr:
         return None
     cycle = root / f"cycle_{state['cycle']:03d}"
     work = cycle / namespace

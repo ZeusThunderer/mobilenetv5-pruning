@@ -32,6 +32,8 @@ from pruning_progressive import (
     record,
     retry_stage,
     run_compact_control,
+    stage2_checkpoint_counts,
+    stage2_second_cut_arm,
     timed_phase,
     verify_decision,
 )
@@ -63,6 +65,19 @@ BATCH128_TAIL_ALLOWANCE = 2100
 PAIRED_CE_VARIANT = "progressive_paired_ce"
 
 
+def stage2_tail_binding(original, candidate):
+    """Carry the moving arm's effective Stage 2 scope into its fixed-mask plan."""
+    if original.get("stage2_second_cut") is not True:
+        return {}
+    checkpoint = candidate.get("checkpoint")
+    if not checkpoint:
+        raise ValueError("The Stage 2 recovery plan needs its moving checkpoint")
+    run = Path(checkpoint).parent.parent.name
+    if candidate.get("run", run) != run:
+        raise ValueError("The fixed-mask source differs from its moving arm")
+    return {"stage2_live": True} if stage2_second_cut_arm(original, run) else {}
+
+
 def freeze(root, work, state, deadline):
     primary = work.parent
     original_plan = read(primary / "progressive_plan.json")
@@ -76,7 +91,7 @@ def freeze(root, work, state, deadline):
             "lr": stage.floor_lr, "deadline": deadline, "total": original_plan["total"], "net": trial["net"],
             "max_loss": original_plan["max_loss"], "min_top1": original_plan["min_top1"],
             "sources": {role: trial[role]["checkpoint"] for role in ("candidate", "control")},
-            "comparison_sha256": recipe_digest(trial)}
+            "comparison_sha256": recipe_digest(trial), **stage2_tail_binding(original_plan, trial["candidate"])}
     path = work / "plan.json"
     if path.is_file():
         if read(path) != plan:
@@ -112,7 +127,7 @@ def reserve_tail_plan(root, work, state, deadline):
             "max_loss": original["max_loss"], "min_top1": original["min_top1"],
             "sources": {"candidate": candidate["checkpoint"], "control": control["source"]},
             "control_checkpoint": control["checkpoint"], "headroom_sha256": control["receipt_sha256"],
-            "comparison_sha256": recipe_digest(trial)}
+            "comparison_sha256": recipe_digest(trial), **stage2_tail_binding(original, candidate)}
     if (work / "plan.json").exists() and read(work / "plan.json") != plan:
         raise ValueError("The saved reserve continuation has different evidence")
     return plan, stage
@@ -337,11 +352,23 @@ def pair_result(plan, state, candidate, control):
         raise ValueError("The control checkpoint does not match the candidate recovery endpoint")
     paired, window = matched_window({row["step"]: row for row in candidate["window"]},
                                     {row["step"]: row for row in control["window"]}, end)
-    live = physical_nonzeros(Path(candidate["checkpoint"]), plan["total"])
+    checkpoint = Path(candidate["checkpoint"])
+    live = physical_nonzeros(checkpoint, plan["total"])
     net = state["live_weights"] - live
     minimum = max(plan.get("minimum_net", 0), math.ceil(.98 * plan["net"]))
-    return {"plan_sha256": recipe_digest(plan), "candidate": candidate, "control": control, "paired": window,
-            "live_weights": live, "net": net, "passed": candidate["passed"] and paired and net >= minimum}
+    result = {"plan_sha256": recipe_digest(plan), "candidate": candidate, "control": control, "paired": window,
+              "live_weights": live, "net": net, "passed": candidate["passed"] and paired and net >= minimum}
+    if plan.get("stage2_live") is True:
+        parent = Path(plan["parent"])
+        if parent != Path(state["checkpoint"]):
+            raise ValueError("The fixed-mask Stage 2 pair used a different accepted parent")
+        parent_live, parent_halted = stage2_checkpoint_counts(parent)
+        candidate_live, candidate_halted = stage2_checkpoint_counts(checkpoint)
+        stage2_net = parent_live - candidate_live
+        stage2_mask_net = candidate_halted - parent_halted
+        result.update(stage2_net=stage2_net, stage2_mask_net=stage2_mask_net)
+        result["passed"] = result["passed"] and min(stage2_net, stage2_mask_net) > 0
+    return result
 
 
 def replay_tail(root, work, state, deadline):

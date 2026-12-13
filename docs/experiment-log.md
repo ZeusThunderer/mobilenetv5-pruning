@@ -1307,6 +1307,26 @@ restored 9,192 recent victims each, leaving 85,788 provisional removals.
 Physical checkpoint verification and the paired holdouts were still
 pending. [C420 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_420/progressive_v3/progressive_plan.json) · [C420 cut ledger](/mnt/d/efficient-nn-runs/week_moving_production/fast_c420_progressive_v3_candidate_0/metrics.jsonl)
 
+C420's first strict observation at +750 was 83.47%. Recovery continued
+within the registered ceiling. The window at +1000, +1250 and +1500
+reached 83.79%, 83.70% and 83.70% top-1 and qualified for its no-cut
+comparison. The candidate saved step 1,130,500 and the fixed-mask
+control started from the accepted C419 parent. [C420 recovered candidate](/mnt/d/efficient-nn-runs/week_moving_production/cycle_420/progressive_v3/progressive_candidate_0.json)
+
+The next protected width probe offers eight cuts only after a committed
+four-cut pair qualifies with the existing paired headroom limits and
+the measured width review allows it. It keeps the 30,639 per-cut target
+and the verified stage 2 exposure at +132. The four-cut reserve uses the
+same scope and opening pack. Eight cuts target 171,576 net removals and
+require at least 168,145. The last return is at +993, the recovery
+average starts at +1000 and the first complete window ends at +1750.
+Each width has a separate no-cut control. An accepted eight-cut model
+is retained even if the occupied-hour rate gains less than 5%. The next
+cycle then returns to four cuts. A verified rejection caps that width.
+An unmeasured interruption defers the width trial for three accepted
+cycles. A restored branch with stage 2 must again show positive physical
+and mask removals in that stage before being accepted.
+
 The trainer also accepts the +250 average anchor for extended compact
 controls. Previously it accepted only +500 and could reject a registered
 one-cut reference when the moving candidate qualified at a later endpoint.

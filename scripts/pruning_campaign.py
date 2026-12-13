@@ -1091,10 +1091,16 @@ def ensure_training(
         if repair_recent_defrost:
             options["defrost.repair_recent"] = True
         retire_collector = bounded_cut.get("retire_expired_collector", False)
-        four_cut = (short_progressive and moving_cadence == 4 and bounded_cut["method"] == "curvature"
-                    and not local_calibration and not compensated_attenuation and not bounded_cut.get("recent_postmask_gradients"))
+        archived_curvature = (bounded_cut["method"] == "curvature" and not local_calibration and not compensated_attenuation
+                              and not bounded_cut.get("recent_postmask_gradients"))
+        excluded_groups = bounded_cut.get("exclude_groups")
+        protected_stage3 = (bounded_cut.get("layer_prefix") == "blocks.3." and bool(bounded_cut.get("sha256"))
+                            and isinstance(excluded_groups, list) and all(group in excluded_groups for group in ("stem", "classifier")))
+        four_cut = short_progressive and moving_cadence == 4 and archived_curvature
+        eight_cut = (type(moving_cadence) is int and moving_cadence == 8 and (interval, return_offset, protect_ticks) == (132, 69, 8)
+                     and archived_curvature and protected_stage3)
         if type(retire_collector) is not bool or retire_collector and (
-            not (single_opening or stage3_pair or four_cut) or not repair_recent_defrost
+            not (single_opening or stage3_pair or four_cut or eight_cut) or not repair_recent_defrost
         ):
             raise ValueError("An expired gradient collector requires archived curvature and a bounded recent-return schedule")
         if retire_collector:
@@ -1110,14 +1116,11 @@ def ensure_training(
                                  "at the original score and risk limits")
             options[f"prune.{key}"] = fraction
         enable_stage2_live = bounded_cut.get("enable_stage2_live", False)
-        excluded_groups = bounded_cut.get("exclude_groups")
         if type(enable_stage2_live) is not bool or enable_stage2_live and (
-                type(moving_cadence) is not int or not (stage3_pair or four_cut)
-                or bounded_cut.get("layer_prefix") != "blocks.3." or not bounded_cut.get("sha256")
+                type(moving_cadence) is not int or not (stage3_pair or four_cut or eight_cut) or not protected_stage3
                 or bounded_cut.get("calibrated_allocation") is not True
-                or bounded_cut.get("live_stage2_cut_fraction") != .18 or bounded_cut.get("max_layer_cut_fraction") != .12
-                or not isinstance(excluded_groups, list) or not all(group in excluded_groups for group in ("stem", "classifier"))):
-            raise ValueError("Live Stage 2 requires a protected archived two- or four-cut Stage 3 schedule and calibrated quotas")
+                or bounded_cut.get("live_stage2_cut_fraction") != .18 or bounded_cut.get("max_layer_cut_fraction") != .12):
+            raise ValueError("Live Stage 2 requires a protected archived 2-, 4- or 8-cut Stage 3 schedule and calibrated quotas")
         if enable_stage2_live:
             options["prune.enable_stage2_live"] = True
         postmask = bounded_cut.get("recent_postmask_gradients", False)
