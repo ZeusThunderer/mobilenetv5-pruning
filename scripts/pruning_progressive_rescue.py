@@ -59,6 +59,7 @@ from pruning_progressive import (
 from pruning_progressive_dose import verify_rejected_dose
 from pruning_progressive_headroom import _rotated_rejection
 from pruning_progressive_tail import (
+    CLIPPED_SINGLE_OPENING_RESERVE,
     LATE_RESERVE,
     NEAR_MISS_TAIL_VARIANT,
     SINGLE_OPENING_RESERVE,
@@ -82,6 +83,7 @@ COMPACT_SMOOTH = "compact_smooth"
 COMPACT_FOUR = "compact_four"
 COMPACT_DIRECTORY = "near_miss_compact"
 TOP1_BAND = .001
+SINGLE_OPENING_GRADIENT_CAP = 128.
 
 
 def timely_receipt(path, deadline):
@@ -123,12 +125,13 @@ def recovery_directory(attempt):
             COMPACT_SMOOTH: "near_miss_compact_smooth", COMPACT_FOUR: "near_miss_compact_four",
             LATE_RESERVE: "near_miss_late_reserve",
             SINGLE_OPENING_RESERVE: "near_miss_single_opening_reserve",
+            CLIPPED_SINGLE_OPENING_RESERVE: "near_miss_clipped_single_opening_reserve",
             LAYER_CAPPED_CADENCE: "near_miss_layer_capped_cadence"}.get(attempt, DIRECTORY)
 
 
 def candidate_source(work, state, plan, stage, result, attempt):
     late_reserve = attempt == LATE_RESERVE
-    single_opening_reserve = attempt == SINGLE_OPENING_RESERVE
+    single_opening_reserve = attempt in (SINGLE_OPENING_RESERVE, CLIPPED_SINGLE_OPENING_RESERVE)
     if single_opening_reserve:
         if stage.cuts != OPENING_ONLY_CUTS or plan.get("continuous_compact_recovery") is not True:
             return None
@@ -305,7 +308,7 @@ def pending_rescue_space(root, work, state, original, stage, result, deadline, *
 
 
 def freeze(root, work, state, original, stage, result, *, attempt=1, headroom_witness=None):
-    if (attempt in (AFTER_HEADROOM, SINGLE_OPENING_RESERVE)) != bool(headroom_witness):
+    if (attempt in (AFTER_HEADROOM, SINGLE_OPENING_RESERVE, CLIPPED_SINGLE_OPENING_RESERVE)) != bool(headroom_witness):
         raise ValueError("The additional fixed-mask trial requires its exhausted headroom evidence")
     selected = candidate_source(work.parent, state, original, stage, result, attempt)
     if selected is None:
@@ -318,7 +321,7 @@ def freeze(root, work, state, original, stage, result, *, attempt=1, headroom_wi
         if late_witness is None:
             return None
     if continuous:
-        receipt_attempt = 1 if attempt in (LATE_RESERVE, SINGLE_OPENING_RESERVE) else attempt
+        receipt_attempt = 1 if attempt in (LATE_RESERVE, SINGLE_OPENING_RESERVE, CLIPPED_SINGLE_OPENING_RESERVE) else attempt
         receipts = tuple(work.parent / name for name in ("progressive_plan.json", f"progressive_candidate_{receipt_attempt}.json",
                                                          f"progressive_attempt_{receipt_attempt}.json"))
         if (not all(timely_receipt(path, original["deadline"]) for path in receipts)
@@ -341,6 +344,8 @@ def freeze(root, work, state, original, stage, result, *, attempt=1, headroom_wi
                          accepted_parent=state, mask_net=mask_net)
     if headroom_witness:
         plan["headroom_witness"] = headroom_witness
+    if attempt == CLIPPED_SINGLE_OPENING_RESERVE:
+        plan["gradient_clip"] = SINGLE_OPENING_GRADIENT_CAP
     if late_witness is not None:
         plan["rejected_reanchor_sha256"] = late_witness
     if attempt == COMPACT_SMOOTH:
@@ -725,7 +730,8 @@ def reference(root, work, state, original, stage, plan, compute):
 def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1, headroom_witness=None):
     work = work / recovery_directory(attempt)
     compact = attempt in (COMPACT, COMPACT_SMOOTH, COMPACT_FOUR)
-    retain = compact or attempt in (LAYER_CAPPED_CADENCE, AFTER_HEADROOM, LATE_RESERVE, SINGLE_OPENING_RESERVE)
+    retain = compact or attempt in (LAYER_CAPPED_CADENCE, AFTER_HEADROOM, LATE_RESERVE, SINGLE_OPENING_RESERVE,
+                                    CLIPPED_SINGLE_OPENING_RESERVE)
     if (work / "result.json").is_file():
         data = read(work / "result.json")
         if data["passed"]:

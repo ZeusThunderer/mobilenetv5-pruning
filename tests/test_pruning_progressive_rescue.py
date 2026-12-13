@@ -819,7 +819,7 @@ def test_primary_tail_gets_one_opportunity_without_interrupting_a_registered_res
 
 @pytest.mark.parametrize(("skip", "fraction", "role"), [(False, None, "candidate"), (True, None, "candidate"),
                                                         (True, .25, "candidate"), (True, .25, "control")])
-@pytest.mark.parametrize("cadence", [False, True, "batch128"])
+@pytest.mark.parametrize("cadence", [False, True, "batch128", "clip"])
 def test_tail_cli_uses_its_verified_start_and_keeps_three_new_measurements(
     modules, tmp_path, monkeypatch, skip, fraction, role, cadence,
 ):
@@ -829,6 +829,8 @@ def test_tail_cli_uses_its_verified_start_and_keeps_three_new_measurements(
     project = Path(__file__).resolve().parents[1]
     start = 1079000
     batch_recovery = cadence == "batch128"
+    larger_batch = cadence is True or batch_recovery
+    clipped = cadence == "clip"
     steps = 1500 if batch_recovery else 750
     source = checkpoint(tmp_path / "source", start, progressive.record)
     plan = {"variant": tail.NEAR_MISS_TAIL_VARIANT, "attempt": 0, "work": "progressive_v3", "cycle": 399,
@@ -852,6 +854,8 @@ def test_tail_cli_uses_its_verified_start_and_keeps_three_new_measurements(
         plan.update(attempt=progressive.LAYER_CAPPED_CADENCE, grad_accum_steps=2, training_seed=7)
     if batch_recovery:
         plan.update(attempt=tail.LATE_RESERVE_BATCH128, grad_accum_steps=2, training_seed=7)
+    if clipped:
+        plan.update(attempt=tail.CLIPPED_SINGLE_OPENING_RESERVE, gradient_clip=128.)
     if skip:
         plan["skip_start_eval"] = True
         if not batch_recovery:
@@ -868,9 +872,11 @@ def test_tail_cli_uses_its_verified_start_and_keeps_three_new_measurements(
         assert cfg.train.steps == steps and cfg.train.eval_every == 250
         assert cfg.train.fixed_recovery_average_start == start and cfg.train.deterministic_recovery_holdout
         assert getattr(cfg.train, "recovery_average_new_fraction", None) == fraction
-        assert getattr(cfg.train, "grad_accum_steps", 1) == (2 if cadence else 1)
-        if cadence:
+        assert getattr(cfg.train, "grad_accum_steps", 1) == (2 if larger_batch else 1)
+        if larger_batch:
             assert cfg.seed == 7
+        assert cfg.optim.clip_grad == (128. if clipped else None)
+        assert getattr(cfg.optim, "clip_grad_before_collect", False) is clipped
         assert cfg.optim.lr == 1.9e-6 and cfg.train.min_holdout_top1 == .82 and cfg.train.max_holdout_loss == .72
         if skip and role == "candidate" and not batch_recovery:
             assert cfg.train.recovery.max_steps == 750 and cfg.train.recovery.stop_infeasible

@@ -459,6 +459,30 @@ gate. A passing candidate triggers its exact original no-cut prefix from
 C414 and a matched continuation. The existing warm-up and ordinary
 near-miss receipts remain replayable.
 
+The saved-reserve recovery measured 83.43% and 83.44% at +250 and +500,
+with CE 0.629894 and 0.630643. The second strict observation excluded its
+remaining window. Its logged gradient norm at update 1,123,050 was
+1,095.83, compared with 31.07 in the fixed-mask warm-up at the same
+update. Two C414 trajectories had norms of 154.57 and 343.34 at that
+update. The logged norm represents one update, and the loss beside it
+averages 50 updates.
+
+A training-only replay of the first 50 updates from the same C415
+checkpoint registered a norm of 190.23 at that update. The stem
+convolution weights contributed 71.36% of its squared norm. One selected
+coordinate in `blocks.2.20.pw_exp.conv.weight` changed by about 1.31e-6;
+its AdamW second moment grew from 0.00673 to 0.63940. The replay confirmed
+the affected update with a different spike amplitude. The adjacent
+batch at 1,123,100 had a slightly larger proportion of exactly black
+pixels after CPU augmentation, so those pixels alone did not identify
+the sampled outlier.
+
+The verified replay admits one recovery from the same saved reserve
+with the existing global clipping implementation capped at 128. The
+same cap applies to the matched recovery continuation if the candidate
+passes. The reference prefix still follows the original no-cut recipe.
+The trial keeps the existing three-check absolute and paired gates.
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1

@@ -53,6 +53,7 @@ RESERVE_TAIL_VARIANT = "v2_reserve"
 NEAR_MISS_TAIL_VARIANT = "progressive_near_miss"
 LATE_RESERVE = "late_reserve"
 SINGLE_OPENING_RESERVE = "single_opening_reserve"
+CLIPPED_SINGLE_OPENING_RESERVE = "clipped_single_opening_reserve"
 LATE_RESERVE_BATCH128 = "late_reserve_batch128"
 BATCH128_TAIL_ALLOWANCE = 2100
 PAIRED_CE_VARIANT = "progressive_paired_ce"
@@ -122,6 +123,7 @@ def tail_run(plan, role):
                  "compact_smooth": "near_miss_compact_smooth", "compact_four": "near_miss_compact_four",
                  LATE_RESERVE: "near_miss_late_reserve",
                  SINGLE_OPENING_RESERVE: "near_miss_single_opening_reserve",
+                 CLIPPED_SINGLE_OPENING_RESERVE: "near_miss_clipped_single_opening_reserve",
                  "late_reserve_ema": "near_miss_late_reserve_ema",
                  "late_reserve_ema_prefix": "near_miss_late_reserve_ema_prefix",
                  LATE_RESERVE_BATCH128: "near_miss_late_reserve_batch128",
@@ -185,6 +187,8 @@ def arm(root, work, plan, compute, role):
     for key in ("grad_accum_steps", "training_seed"):
         if key in plan:
             options[key] = plan[key]
+    if "gradient_clip" in plan:
+        options["grad_clip"] = plan["gradient_clip"]
     if paired_ce:
         prefix = plan["prefix"][role]
         options.update(recovery_prefix=prefix, gate=RecoveryGate(end - prefix["start"], plan["max_loss"], plan["min_top1"]))
@@ -245,6 +249,8 @@ def verify_tail(tip, plan, role):
         inputs["train.grad_accum_steps"] = plan["grad_accum_steps"]
     if "training_seed" in plan:
         inputs["seed"] = plan["training_seed"]
+    if "gradient_clip" in plan:
+        inputs.update({"optim.clip_grad": plan["gradient_clip"], "optim.clip_grad_before_collect": True})
     if gate is not None:
         inputs["train.recovery"] = {"min_steps": STEPS, "max_steps": gate.max_steps, "max_loss": plan["max_loss"],
                                     "min_top1": plan["min_top1"], "stop_infeasible": True}

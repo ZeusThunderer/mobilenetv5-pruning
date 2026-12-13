@@ -9,7 +9,12 @@ from dataclasses import asdict
 from pathlib import Path
 
 from fast_pruning import QualityStop, train
-from pruning_campaign import TrialTimeLimit, check_resources, validate_training_inputs
+from pruning_campaign import (
+    TrialTimeLimit,
+    check_resources,
+    complete_metric_lines,
+    validate_training_inputs,
+)
 from pruning_pilot import complete_checkpoint, holdout
 from pruning_profile_study import matched_window
 from pruning_progressive import (
@@ -48,6 +53,7 @@ from pruning_progressive import (
     verify_dose,
     verify_incumbent_rejection,
 )
+from pruning_progressive_dose import file_identities
 from pruning_progressive_headroom import (
     DIRECT_ALLOWANCE,
     DIRECT_UPDATES,
@@ -61,6 +67,7 @@ from pruning_progressive_headroom import (
 )
 from pruning_progressive_rescue import (
     AFTER_HEADROOM,
+    SINGLE_OPENING_GRADIENT_CAP,
     candidate_source,
     has_time,
     minimum_recovery_free,
@@ -71,8 +78,10 @@ from pruning_progressive_rescue import (
 )
 from pruning_progressive_rescue import DIRECTORY as RESERVE_TAIL
 from pruning_progressive_rescue import PRIMARY_DIRECTORY as PRIMARY_TAIL
+from pruning_progressive_rescue import freeze as freeze_rescue
 from pruning_progressive_rescue import replay as replay_rescue
 from pruning_progressive_tail import (
+    CLIPPED_SINGLE_OPENING_RESERVE,
     NEAR_MISS_TAIL_VARIANT,
     SINGLE_OPENING_RESERVE,
     paired_tail_endpoint,
@@ -94,6 +103,7 @@ ALTERNATE_RATE = "alternate_rate_probe"
 ALTERNATE_RATE_RESULT = "alternate_rate_retry.json"
 DIRECT_RETRIAL = "continuous_retrial"
 SEED_RETRIAL = "seed_retrial"
+SINGLE_OPENING_GRADIENT_PROBE = "single_opening_reserve_gradient_probe.json"
 
 
 def _near_miss_failures(work, state, original, recipes, rejections):
@@ -385,27 +395,107 @@ def _single_opening_reserve_trial(work, state, original, plan, probe):
     return stage, decision, selected[1], recipe_digest(terminal)
 
 
-def _single_opening_reserve_ready(root, work, state, original, plan, probe):
+def _update_norm(run, step, deadline):
+    rows = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes())
+            if row["kind"] == "train" and row["step"] == step and 0 < row.get("t", math.inf) < deadline]
+    norm = rows[0].get("grad_norm") if len(rows) == 1 else None
+    return norm if type(norm) in (float, int) else math.nan
+
+
+def _single_opening_clip_witness(root, work, state, original, plan, probe, trial, rejected):
     directory = work / recovery_directory(SINGLE_OPENING_RESERVE)
-    result = directory / "result.json"
-    if result.is_file() and read(result)["passed"] is not True or not probe.get("checkpoint"):
-        return False
-    probe = _verified_probe(root, state, plan, work / ATTEMPT / "probe.json")
+    replay_path = work / SINGLE_OPENING_GRADIENT_PROBE
+    deadline = plan["deadline"]
+    candidate = rejected.get("candidate", {})
+    if (rejected.get("passed") is not False or candidate.get("passed") is not False or "control" in rejected
+            or not candidate.get("checkpoint") or not all(timely_receipt(path, deadline) for path in
+                (replay_path, directory / "plan.json", directory / "result.json"))):
+        return None
+    stage, decision, _, warm_witness = trial
+    prior = freeze_rescue(root, directory, state, original, stage, decision, attempt=SINGLE_OPENING_RESERVE,
+                          headroom_witness=warm_witness)
+    if prior is None:
+        return None
+    tip = Path(candidate["checkpoint"])
+    run = root / tail_run(prior, "candidate")
+    if tip.parents[1] != run or verify_tail(tip, prior, "candidate") != candidate:
+        raise ValueError("The clipping comparison lost its measured unclipped recovery")
+    rows = candidate["window"]
+    if (not rows or any(not 0 < row["t"] < deadline or row["top1"] < round(plan["min_top1"] - .001, 4) for row in rows)
+            or rows[-1]["loss"] > state["holdout"]["loss"]):
+        return None
+
+    evidence = read(replay_path)
+    config = read(run / "config.json")
+    warm = Path(probe["checkpoint"]).parents[1]
+    reference = read(warm / "config.json")
+    step = evidence.get("step")
+    accumulation = config["train"].get("grad_accum_steps", 1)
+    execution = {"seed": config["seed"], "device": config["device"], "batch_size": config["data"]["batch_size"],
+                 "grad_accum_steps": accumulation, "precision": config["train"].get("precision", "bf16"),
+                 "compile": config["model"]["compile"]}
+    if (evidence.get("checkpoint") != prior["sources"]["candidate"] or evidence.get("config_sha256") != recipe_digest(config)
+            or type(step) is not int or not prior["start"] < step <= rows[-1]["step"]
+            or any(config[key] != reference[key] for key in ("seed", "data", "aug", "model", "optim"))
+            or reference["train"].get("grad_accum_steps", 1) != accumulation or evidence.get("replay_execution") != execution
+            or config["optim"].get("clip_grad") is not None):
+        return None
+    components = ("model.pt", "optimizer.pt", "halt.pt")
+    source = Path(prior["sources"]["candidate"])
+    identities = file_identities(source / name for name in components)
+    initialized = evidence.get("replay_initialized_at", math.nan)
+    recorded = evidence.get("source_files")
+    # A WSL remount can give the same Windows files a different Linux device number.
+    if (not isinstance(recorded, dict) or set(recorded) != set(components)
+            or type(initialized) not in (int, float) or not 0 < initialized < deadline
+            or any(not isinstance(recorded[name], list) or recorded[name][1:] != list(identity[1:])
+                   or max(identity[-2:]) >= initialized * 1e9
+                   for name, identity in zip(components, identities, strict=True))):
+        return None
+    logged = _update_norm(run, step, deadline)
+    no_cut = _update_norm(warm, step, deadline)
+    replayed = evidence.get("global_pre_update_norm", math.nan)
+    if (not 0 < no_cut < SINGLE_OPENING_GRADIENT_CAP or not 4 * SINGLE_OPENING_GRADIENT_CAP <= logged < math.inf
+            or type(replayed) not in (int, float) or not SINGLE_OPENING_GRADIENT_CAP < replayed < math.inf):
+        return None
+    return recipe_digest((warm_witness, prior, rejected, evidence, logged, no_cut))
+
+
+def _single_opening_followup(root, work, state, original, plan, probe):
     trial = _single_opening_reserve_trial(work, state, original, plan, probe)
     if trial is None:
+        return None
+    stage, decision, step, witness = trial
+    result = work / recovery_directory(SINGLE_OPENING_RESERVE) / "result.json"
+    if result.is_file() and (rejected := read(result)).get("passed") is not True:
+        clipped = _single_opening_clip_witness(root, work, state, original, plan, probe, trial, rejected)
+        return (stage, decision, step, clipped, CLIPPED_SINGLE_OPENING_RESERVE) if clipped is not None else None
+    return stage, decision, step, witness, SINGLE_OPENING_RESERVE
+
+
+def _single_opening_reserve_ready(root, work, state, original, plan, probe):
+    if not probe.get("checkpoint"):
         return False
-    stage, _, step, _ = trial
+    probe = _verified_probe(root, state, plan, work / ATTEMPT / "probe.json")
+    trial = _single_opening_followup(root, work, state, original, plan, probe)
+    if trial is None:
+        return False
+    stage, _, step, _, attempt = trial
+    directory = work / recovery_directory(attempt)
+    result = directory / "result.json"
+    if result.is_file() and read(result)["passed"] is not True:
+        return False
     return ((directory / "plan.json").is_file() or has_time(stage, plan["deadline"] - time.time())
             and shutil.disk_usage(root).free >= minimum_recovery_free(root, original, stage, step))
 
 
 def _recover_single_opening_reserve(root, work, state, original, plan, probe, compute=None):
-    trial = _single_opening_reserve_trial(work, state, original, plan, probe)
+    trial = _single_opening_followup(root, work, state, original, plan, probe)
     if trial is None:
         return None
-    stage, decision, _, witness = trial
+    stage, decision, _, witness, attempt = trial
     args = (root, work, state, original, stage, decision)
-    options = {"attempt": SINGLE_OPENING_RESERVE, "headroom_witness": witness}
+    options = {"attempt": attempt, "headroom_witness": witness}
     result = replay_rescue(*args, **options) if compute is None else run_rescue(*args, compute, **options)
     if result is None:
         return None
@@ -1015,8 +1105,9 @@ def replay_reanchor(root, work, state, original):
     from pruning_progressive_rewarm import WITNESS, replay_rewarm
 
     plan = _plan(root, work, state, original, original["deadline"])
-    reserve = work / recovery_directory(SINGLE_OPENING_RESERVE) / "result.json"
-    if reserve.is_file() and read(reserve)["passed"] is True:
+    reserves = [work / recovery_directory(attempt) / "result.json"
+                for attempt in (SINGLE_OPENING_RESERVE, CLIPPED_SINGLE_OPENING_RESERVE)]
+    if any(path.is_file() and read(path)["passed"] is True for path in reserves):
         probe = _verified_probe(root, state, plan, work / ATTEMPT / "probe.json")
         result = _recover_single_opening_reserve(root, work, state, original, plan, probe)
         if result is None:

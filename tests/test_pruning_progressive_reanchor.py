@@ -561,7 +561,8 @@ def test_single_opening_headroom_binds_parent_quality_and_replays_both_recovery_
     assert "continuous_compact_recovery" not in legacy_retry and "continue_feasible_window" not in legacy_retry
 
 
-def test_terminal_single_opening_probe_reopens_one_saved_reserve_and_replays_it(modules, tmp_path, monkeypatch):
+@pytest.mark.parametrize("clipped", [False, True])
+def test_terminal_single_opening_probe_reopens_one_saved_reserve_and_replays_it(modules, tmp_path, monkeypatch, clipped):
     progressive, reanchor, _ = modules
     work = tmp_path / "cycle_415" / "progressive_v3"
     directory = work / reanchor.ATTEMPT
@@ -569,12 +570,13 @@ def test_terminal_single_opening_probe_reopens_one_saved_reserve_and_replays_it(
     deadline = time.time() + 18000
     stage = progressive.Stage(start=1122000, cuts=1, target=23760, lr=1.9e-6)
     parent = str(tmp_path / "accepted")
-    state = {"checkpoint": parent, "step": stage.start, "cycle": 414}
+    state = {"checkpoint": parent, "step": stage.start, "cycle": 414, "holdout": {"loss": .6318}}
     original = {"stage": asdict(stage), "cycle": 415, "parent": parent, "source": parent, "deadline": deadline,
                 "work": "progressive_v3", "registration_sha256": "registered", "candidate_first": True}
     plan = {"single_opening_probe": True, "compact_absolute_probe": True, "min_top1": .835, "max_ce": .6321,
             "deadline": deadline}
-    probe = {"passed": False, "checkpoint": str(tmp_path / "probe"), "plan_sha256": progressive.recipe_digest(plan),
+    warm = tmp_path / "warm"
+    probe = {"passed": False, "checkpoint": str(warm / "ckpt" / "step_01123250"), "plan_sha256": progressive.recipe_digest(plan),
              "window": [{"top1": value, "loss": .63} for value in (.8349, .8348, .8353)]}
     rejected = {"passed": False, "candidate": {"checkpoint": str(tmp_path / "reserve")}}
     terminal = reanchor._failure(plan, probe)
@@ -602,8 +604,53 @@ def test_terminal_single_opening_probe_reopens_one_saved_reserve_and_replays_it(
         return Path(rejected["candidate"]["checkpoint"]), reserve.end
 
     monkeypatch.setattr(reanchor, "candidate_source", candidate_source)
-    tail = work / reanchor.recovery_directory(reanchor.SINGLE_OPENING_RESERVE)
-    tail.mkdir()
+    tail_attempt = reanchor.SINGLE_OPENING_RESERVE
+    plain = work / reanchor.recovery_directory(tail_attempt)
+    plain.mkdir()
+    if clipped:
+        prior = {"variant": reanchor.NEAR_MISS_TAIL_VARIANT, "attempt": tail_attempt, "cycle": 415, "work": "progressive_v3",
+                 "start": reserve.end, "sources": {"candidate": rejected["candidate"]["checkpoint"]}}
+        past_run = tmp_path / reanchor.tail_run(prior, "candidate")
+        checkpoint = past_run / "ckpt" / f"step_{reserve.end + 500:08d}"
+        candidate = {"passed": False, "checkpoint": str(checkpoint), "window": [
+            {"step": reserve.end + offset, "top1": value, "loss": .6306, "t": time.time()}
+            for offset, value in ((250, .8343), (500, .8344))]}
+        failed = {"passed": False, "candidate": candidate}
+        progressive.record(plain / "plan.json", prior)
+        progressive.record(plain / "result.json", failed)
+        configs = {"seed": 0, "device": "cuda", "train": {}, "data": {"batch_size": 64}, "aug": {},
+                   "model": {"compile": True}, "optim": {"clip_grad": None}}
+        update = reserve.end + 50
+        warm.mkdir()
+        past_run.mkdir()
+        for folder, norm in ((warm, 31.), (past_run, 1095.)):
+            progressive.record(folder / "config.json", configs)
+            row = {"kind": "train", "step": update, "t": time.time(), "grad_norm": norm}
+            (folder / "metrics.jsonl").write_text(json.dumps(row) + "\n")
+        monkeypatch.setattr(reanchor, "verify_tail", lambda path, recorded, role: candidate)
+        monkeypatch.setattr(reanchor, "freeze_rescue", lambda *a, **k: prior)
+        source = Path(rejected["candidate"]["checkpoint"])
+        source.mkdir()
+        names = ("model.pt", "optimizer.pt", "halt.pt")
+        for name in names:
+            (source / name).touch()
+        identities = dict(zip(names, map(list, reanchor.file_identities(source / name for name in names)), strict=True))
+        evidence = {"step": update, "checkpoint": rejected["candidate"]["checkpoint"],
+                    "global_pre_update_norm": 190., "config_sha256": progressive.recipe_digest(configs),
+                    "source_files": identities, "replay_initialized_at": time.time() + 1,
+                    "replay_execution": {"seed": 0, "device": "cuda", "batch_size": 64, "grad_accum_steps": 1,
+                                         "precision": "bf16", "compile": True}}
+        witness_path = work / reanchor.SINGLE_OPENING_GRADIENT_PROBE
+        assert not reanchor.can_reanchor(tmp_path, work, state, original, deadline)
+        progressive.record(witness_path, {**evidence, "global_pre_update_norm": 100.})
+        assert not reanchor.can_reanchor(tmp_path, work, state, original, deadline)
+        progressive.record(witness_path, {**evidence, "source_files": {}})
+        assert not reanchor.can_reanchor(tmp_path, work, state, original, deadline)
+        progressive.record(witness_path, evidence)
+        witness = progressive.recipe_digest((witness, prior, failed, evidence, 1095., 31.))
+        tail_attempt = reanchor.CLIPPED_SINGLE_OPENING_RESERVE
+    tail = work / reanchor.recovery_directory(tail_attempt)
+    tail.mkdir(exist_ok=True)
     assert reanchor.can_reanchor(tmp_path, work, state, original, deadline)
     recovery = {"start": reserve.end, "end": reserve.end + 750}
     data = {"candidate": {"checkpoint": "verified-winner"}, "net": reserve.nominal_net, "passed": True}
@@ -611,7 +658,7 @@ def test_terminal_single_opening_probe_reopens_one_saved_reserve_and_replays_it(
 
     def attempt(root, folder, accepted, registered, recipe, decision, *meter, **options):
         assert (root, folder, accepted, registered, recipe, decision) == (tmp_path, work, state, original, reserve, rejected)
-        assert options == {"attempt": reanchor.SINGLE_OPENING_RESERVE, "headroom_witness": witness}
+        assert options == {"attempt": tail_attempt, "headroom_witness": witness}
         calls.append(meter)
         if meter:
             progressive.record(tail / "result.json", data)
@@ -628,6 +675,7 @@ def test_terminal_single_opening_probe_reopens_one_saved_reserve_and_replays_it(
     progressive.record(directory / "result.json", {**terminal, "probe_sha256": "changed"})
     with pytest.raises(ValueError, match="original terminal warm-up rejection"):
         reanchor.replay_reanchor(tmp_path, work, state, original)
+    progressive.record(directory / "result.json", terminal)
     progressive.record(tail / "result.json", {"passed": False})
     assert not reanchor.can_reanchor(tmp_path, work, state, original, deadline)
 
