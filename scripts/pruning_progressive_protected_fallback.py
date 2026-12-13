@@ -11,6 +11,7 @@ from pruning_progressive import (
     RISK_CAP,
     SIGNED_BUDGET,
     SKIPPED_CONTROL,
+    SKIPPED_STAGE2_CONTROL,
     STAGE3_PREFIX,
     STAGE3_WIDTH_RESERVES,
     STAGE3_WIDTHS,
@@ -131,7 +132,8 @@ def verify_failed_protected_pair(root, work, state, original, primary, incumbent
     candidate, control = result["candidate"], result["control"]
     control_key = comparison_control_key(original, stage, result["endpoint"])
     if (candidate != read(work / "progressive_candidate_1.json")
-            or control != SKIPPED_CONTROL and control != read(work / f"progressive_control_{control_key}.json")
+            or control not in (SKIPPED_CONTROL, SKIPPED_STAGE2_CONTROL)
+            and control != read(work / f"progressive_control_{control_key}.json")
             or verify_decision(root, original, state, stage, candidate, control) != result):
         raise ValueError("The protected fallback lost its measured reserve rejection")
 

@@ -39,6 +39,8 @@ from pruning_progress import ACTIVE_ARM, ActiveArm
 from pruning_progressive_dose import (
     BranchPages,
     CandidateDoseVerification,
+    dose_files,
+    file_identities,
     verify_rejected_dose,
 )
 from pruning_sustained import AVERAGED_QUALITY_STOP, committed_before, recipe_digest
@@ -106,6 +108,7 @@ CHECKPOINT_EVERY = 2000
 COMMIT = "progressive_acceptance_commit.json"
 PAIRED_CE_WORK = "paired_ce"
 SKIPPED_CONTROL = {"passed": False, "skipped": True, "reason": "The moving arm did not pass the absolute gate"}
+SKIPPED_STAGE2_CONTROL = {"passed": False, "skipped": True, "reason": "The moving arm retained too few Stage 2 removals"}
 QUALITY_STOP_V1 = "Progressive pruning exhausted its registered attempts. The accepted checkpoint is retained."
 QUALITY_STOP_V2 = "Progressive pruning v2 exhausted its registered attempts. The accepted checkpoint is retained."
 QUALITY_STOP_V3 = "Progressive pruning after headroom recovery exhausted its registered attempts."
@@ -480,8 +483,9 @@ def measured_rejection(opening):
     if opening is None:
         return False
     candidate = opening["candidate"]
+    control = opening.get("control", {})
     return bool(candidate.get("signed_shortfall") or candidate.get("checkpoint")
-                and (not candidate["passed"] or opening["control"].get("checkpoint")))
+                and (not candidate["passed"] or control.get("checkpoint") or control == SKIPPED_STAGE2_CONTROL))
 
 
 def width_review_after(state):
@@ -1338,6 +1342,10 @@ def registered_plan(root, work, state, settings, compute):
         base["slower_stage3_dose_sha256"] = slower_stage3_dose
     if stage2_second_cut:
         base["stage2_second_cut"] = True
+        precheck = (settings.get("progressive_stage2_control_precheck") is True if existing is None
+                    else existing.get("stage2_control_precheck") is True)
+        if precheck:
+            base["stage2_control_precheck"] = True
         if stage3_dose_predecessor is None:
             base["shared_reserve_calibration"] = True
     if stage2_scope_predecessor is not None:
@@ -1462,6 +1470,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("stage3_dose_bracket") is not base.get("stage3_dose_bracket")
                 or plan.get("slower_stage3_dose_sha256") != base.get("slower_stage3_dose_sha256")
                 or plan.get("stage2_second_cut") is not base.get("stage2_second_cut")
+                or plan.get("stage2_control_precheck") is not base.get("stage2_control_precheck")
                 or plan.get("stage2_live_offsets") != base.get("stage2_live_offsets")
                 or plan.get("stage2_reserve_offsets") != base.get("stage2_reserve_offsets")
                 or plan.get("stage2_scope_predecessor_sha256") != base.get("stage2_scope_predecessor_sha256")
@@ -1898,7 +1907,7 @@ def physical_nonzeros(checkpoint, total):
     return count
 
 
-def stage2_checkpoint_counts(checkpoint):
+def stage2_checkpoint_counts(checkpoint, *, keep_cached=False):
     import torch
 
     masks = checkpoint_masks(checkpoint)
@@ -1909,9 +1918,61 @@ def stage2_checkpoint_counts(checkpoint):
         raise ValueError("The stage 2 comparison lost its physical tensor inventory")
     live = sum(int(torch.count_nonzero(weights[name])) for _, name in selected)
     halted = sum(int(torch.count_nonzero(masks[index])) for index, _ in selected)
-    drop_page_cache(checkpoint / "model.pt")
-    drop_page_cache(checkpoint / "halt.pt")
+    if not keep_cached:
+        drop_page_cache(checkpoint / "model.pt")
+        drop_page_cache(checkpoint / "halt.pt")
     return live, halted
+
+
+@dataclass(frozen=True)
+class Stage2Retention:
+    net: int
+    mask_net: int
+    minimum: int
+
+    @property
+    def passed(self):
+        return min(self.net, self.mask_net) >= self.minimum
+
+
+def stage2_retention(plan, stage, moved, *, keep_parent_cached=False):
+    checkpoint = Path(moved["checkpoint"])
+    parent_options = {"keep_cached": True} if keep_parent_cached else {}
+    parent_live, parent_halted = stage2_checkpoint_counts(Path(plan["parent"]), **parent_options)
+    candidate_live, candidate_halted = stage2_checkpoint_counts(checkpoint)
+    minimum = 1
+    if len(stage2_arm_offsets(plan, moved["run"])) > 1:
+        # Even if the first eligible cut retained every Stage 2 victim, the added slot must contribute.
+        earliest = stage.start + CUT_INTERVAL
+        metrics_path = checkpoint.parents[1] / "metrics.jsonl"
+        first_budget = next((row.get("stage2_count") for _, row in complete_metric_lines(metrics_path.read_bytes())
+                             if row["kind"] == "prune" and row["step"] == earliest), None)
+        if type(first_budget) is not int or not 0 <= first_budget <= stage.target:
+            raise ValueError("The added Stage 2 scope lacks the first eligible cut's signed count")
+        minimum += first_budget
+    return Stage2Retention(parent_live - candidate_live, candidate_halted - parent_halted, minimum)
+
+
+def checked_stage2_retention(plan, stage, moved, snapshot=None, *, keep_parent_cached=False):
+    parent = Path(plan["parent"])
+    files = (*dose_files(Path(moved["checkpoint"]), parent), parent / "model.pt")
+    identity = file_identities(files)
+    if snapshot is not None:
+        measured, before = snapshot
+    else:
+        before = identity
+        measured = stage2_retention(plan, stage, moved, keep_parent_cached=keep_parent_cached)
+        identity = file_identities(files)
+    if before != identity:
+        raise ValueError("A checkpoint or its cut ledger changed during Stage 2 retention verification")
+    return measured, identity
+
+
+def stage2_precheck_allowed(plan, moved):
+    return (plan.get("stage2_control_precheck") is True and plan.get("candidate_first") is True
+            and plan.get("continuous_compact_recovery") is True and moved["passed"] is True
+            and bool(moved.get("checkpoint")) and "infeasible_at" not in moved
+            and stage2_second_cut_arm(plan, moved.get("run")))
 
 
 def verify_dose(plan, state, stage, path, *, endpoint=None):
@@ -2131,15 +2192,26 @@ def arm_inputs(plan, stage, name, *, moving, endpoint=None):
     return inputs
 
 
-def verify_decision(root, plan, state, stage, moved, control, *, dose_verification=None):
+def verify_decision(root, plan, state, stage, moved, control, *, dose_verification=None, stage2_precheck=None):
     from pruning_profile_study import matched_window
 
-    if control.get("skipped") and (control != SKIPPED_CONTROL or plan.get("candidate_first") is not True or moved["passed"]):
+    stage2_rejection = control == SKIPPED_STAGE2_CONTROL
+    if stage2_rejection:
+        if not stage2_precheck_allowed(plan, moved):
+            raise ValueError("Skipping control for Stage 2 retention requires a registered absolute pass")
+    elif control.get("skipped") and (control != SKIPPED_CONTROL or plan.get("candidate_first") is not True or moved["passed"]):
         raise ValueError("A progressive control may be skipped only after a registered absolute rejection")
     candidate_metrics, candidate_config = verify_arm(root, plan, stage, moved, moving=True)
-    control_metrics, control_config = verify_arm(root, plan, stage, control, moving=False)
     continuous = plan.get("continuous_compact_recovery") is True
     endpoint = receipt_endpoint(stage, moved) if continuous else stage.end
+    if stage2_rejection:
+        retention, _ = checked_stage2_retention(plan, stage, moved, stage2_precheck)
+        if retention.passed:
+            raise ValueError("The skipped control's candidate retained the required Stage 2 weights")
+        return {"plan_sha256": recipe_digest(plan), "stage": asdict(stage), "candidate": moved, "control": control,
+                "paired": [], "mask_net": 0, "net": 0, "passed": False, "endpoint": endpoint,
+                "stage2_net": retention.net, "stage2_mask_net": retention.mask_net, "stage2_scope_ok": False}
+    control_metrics, control_config = verify_arm(root, plan, stage, control, moving=False)
     if control_config is not None and verify_control_anchor(root, state, Path(control["checkpoint"])) != endpoint:
         raise ValueError("The progressive control differs from the accepted mask or pre-registered endpoint")
     if candidate_config is not None and control_config is not None and (
@@ -2150,7 +2222,7 @@ def verify_decision(root, plan, state, stage, moved, control, *, dose_verificati
     paired, window = matched_window(candidate_metrics, control_metrics, endpoint)
     mask_net, net = 0, 0
     stage2_live = stage2_second_cut_arm(plan, moved.get("run"))
-    stage2_net = stage2_mask_net = 0
+    retention = Stage2Retention(0, 0, 1)
     stage2_scope_ok = True
     if moved.get("checkpoint") and "infeasible_at" not in moved:
         verified = dose_verification.verified() if dose_verification is not None else None
@@ -2167,23 +2239,18 @@ def verify_decision(root, plan, state, stage, moved, control, *, dose_verificati
                 raise
             stage2_scope_ok = False
         if stage2_live and moved["passed"] and paired and min(mask_net, net) >= stage.minimum_net:
-            parent_live, parent_halted = stage2_checkpoint_counts(Path(plan["parent"]))
-            candidate_live, candidate_halted = stage2_checkpoint_counts(checkpoint)
-            stage2_net = parent_live - candidate_live
-            stage2_mask_net = candidate_halted - parent_halted
+            if stage2_precheck is None:
+                retention = stage2_retention(plan, stage, moved)
+            else:
+                retention, _ = checked_stage2_retention(plan, stage, moved, stage2_precheck)
     result = {"plan_sha256": recipe_digest(plan), "stage": asdict(stage), "candidate": moved, "control": control,
               "paired": window, "mask_net": mask_net, "net": net,
               "passed": moved["passed"] and paired and min(mask_net, net) >= stage.minimum_net}
     if stage2_live:
         if result["passed"] and len(stage2_arm_offsets(plan, moved["run"])) > 1:
-            # Even if the first eligible cut retained every Stage 2 victim, the added slot must contribute.
-            earliest = stage.start + CUT_INTERVAL
-            metrics_path = Path(moved["checkpoint"]).parents[1] / "metrics.jsonl"
-            first_budget = next(row["stage2_count"] for _, row in complete_metric_lines(metrics_path.read_bytes())
-                                if row["kind"] == "prune" and row["step"] == earliest)
-            stage2_scope_ok = stage2_scope_ok and min(stage2_net, stage2_mask_net) > first_budget
-        result.update(stage2_net=stage2_net, stage2_mask_net=stage2_mask_net, stage2_scope_ok=stage2_scope_ok)
-        result["passed"] = result["passed"] and stage2_scope_ok and min(stage2_net, stage2_mask_net) > 0
+            stage2_scope_ok = stage2_scope_ok and retention.passed
+        result.update(stage2_net=retention.net, stage2_mask_net=retention.mask_net, stage2_scope_ok=stage2_scope_ok)
+        result["passed"] = result["passed"] and stage2_scope_ok and retention.passed
     if continuous:
         result["endpoint"] = endpoint
     return result
@@ -2315,8 +2382,9 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
     def cut_arm():
         return arm_receipt(work / f"progressive_{label}.json", candidate, plan, stage, True)
 
+    path = work / f"progressive_attempt_{attempt}.json"
     with ExitStack() as stack:
-        verification = None
+        verification = stage2_precheck = None
         if compact_pair and (attempt == 0 or single_opening and attempt == "opening"):
             source, cache = Path(plan["source"]), native_branch_cache(root)
             initial_pages = BranchPages(source, cache, plan["deadline"])
@@ -2335,17 +2403,31 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
                     pages.close()
                 control = SKIPPED_CONTROL.copy()
             else:
-                if (plan.get("work") in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4])
-                        and plan.get("candidate_first") and moved.get("checkpoint") and "live_weights" in state):
-                    cache = native_branch_cache(root) if plan.get("source") == plan["parent"] else None
-                    verification = stack.enter_context(CandidateDoseVerification(
-                        plan, state, stage, Path(moved["checkpoint"]), prefetch_cache=cache,
-                    ))
                 endpoint = receipt_endpoint(stage, moved) if plan.get("continuous_compact_recovery") else None
-                control = reference(verification.observe if verification is not None else None, endpoint=endpoint)
+                control = None
+                if stage2_precheck_allowed(plan, moved):
+                    key = comparison_control_key(plan, stage, endpoint)
+                    if path.is_file():
+                        if read(path)["control"] == SKIPPED_STAGE2_CONTROL:
+                            control = SKIPPED_STAGE2_CONTROL.copy()
+                    elif not any((work / f"control_{key}{suffix}").is_file() for suffix in (
+                        "_clock.json", "_io_retry_clock.json",
+                    )) and not (work / f"progressive_control_{key}.json").is_file():
+                        stage2_precheck = checked_stage2_retention(plan, stage, moved, keep_parent_cached=True)
+                        if not stage2_precheck[0].passed:
+                            control = SKIPPED_STAGE2_CONTROL.copy()
+                if control is None:
+                    if (plan.get("work") in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4])
+                            and plan.get("candidate_first") and moved.get("checkpoint") and "live_weights" in state):
+                        cache = native_branch_cache(root) if plan.get("source") == plan["parent"] else None
+                        verification = stack.enter_context(CandidateDoseVerification(
+                            plan, state, stage, Path(moved["checkpoint"]), prefetch_cache=cache,
+                        ))
+                    control = reference(verification.observe if verification is not None else None, endpoint=endpoint)
         options = {"dose_verification": verification} if verification is not None else {}
+        if stage2_precheck is not None:
+            options["stage2_precheck"] = stage2_precheck
         result = verify_decision(root, plan, state, stage, moved, control, **options)
-    path = work / f"progressive_attempt_{attempt}.json"
     if path.is_file() and read(path) != result:
         raise ValueError("The progressive paired decision changed on replay")
     if not path.is_file():
@@ -2727,7 +2809,8 @@ def verify_incumbent_rejection(root, work, plan, state, stage, result):
     candidate, control = result["candidate"], result["control"]
     control_key = comparison_control_key(plan, stage, result.get("endpoint", stage.end))
     if (result["stage"] != asdict(stage) or candidate != read(work / "progressive_candidate_0.json")
-            or control != SKIPPED_CONTROL and control != read(work / f"progressive_control_{control_key}.json")):
+            or control not in (SKIPPED_CONTROL, SKIPPED_STAGE2_CONTROL)
+            and control != read(work / f"progressive_control_{control_key}.json")):
         raise ValueError("The primary stage rejection differs from its measured arms")
     rotation = work / "progressive_rejected_rotation.json"
     if rotation.is_file():
@@ -2989,6 +3072,9 @@ def verify_pending(work, state, pending, cutoff):
             or not stage2_width_reserve(plan) and ("incumbent_cuts" in plan or "stage3_width_growth" in plan)
             or not stage2_dose_reserve(plan) and "incumbent_target" in plan or "incumbent_lr" in plan):
         raise ValueError("The stage 2 comparison lacks its qualified predecessor and reserve")
+    if "stage2_control_precheck" in plan and (plan["stage2_control_precheck"] is not True
+            or plan.get("stage2_second_cut") is not True):
+        raise ValueError("A Stage 2 control precheck requires its registered live scope")
     previous_offsets = stage2_offsets(previous)
     scope_witness = plan.get("stage2_scope_predecessor_sha256")
     if scope_witness is not None:
@@ -3116,12 +3202,14 @@ def verify_pending(work, state, pending, cutoff):
     if proof["attempt"] == 1:
         initial = read(stage_work / "progressive_attempt_0.json")
         first_control = initial["control"]
-        control_skipped = first_control == SKIPPED_CONTROL
+        stage2_rejection = first_control == SKIPPED_STAGE2_CONTROL
+        control_skipped = first_control == SKIPPED_CONTROL or stage2_rejection
         if (initial["passed"] or initial["plan_sha256"] != recipe_digest(plan)
                 or first_control.get("skipped") and (not control_skipped or plan.get("candidate_first") is not True
-                                                     or initial["candidate"]["passed"]
-                                                     or initial["stage"] != asdict(stage)
-                                                     or initial["candidate"] != read(stage_work / "progressive_candidate_0.json"))):
+                    or initial["candidate"]["passed"] is not stage2_rejection
+                    or stage2_rejection and not stage2_precheck_allowed(plan, initial["candidate"])
+                    or initial["stage"] != asdict(stage)
+                    or initial["candidate"] != read(stage_work / "progressive_candidate_0.json"))):
             raise ValueError("Pending progressive retry does not follow a registered rejection")
         if ("incumbent_cuts" in plan or "incumbent_from_cycle" in plan or "incumbent_lr" in plan or "stage2_second_cut" in plan
                 or "previous_comparison_sha256" in plan and "incumbent_target" in plan

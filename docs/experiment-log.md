@@ -1477,6 +1477,19 @@ same accepted parent preserves that registration and produces the
 thirteen-cut plan when only the width comparison is offered.
 [C423 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_423/accepted.json) · [C424 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_424/progressive_v3/progressive_plan.json)
 
+A candidate with passing absolute holdouts can now be checked for
+Stage 2 retention before starting its matched control. Both the exact
+physical and mask deltas must reach the registered threshold. With an
+added Stage 2 slot, the threshold is one more than the first slot's
+gross cut. A measured miss records a distinct rejection and proceeds
+to the existing reserve. Passing candidates reuse the scan during
+final verification and still run the full matching and dose checks.
+The precheck preserves the parent cache for the upcoming branch.
+A Stage 2-only CPU scan on the C422 and C423 checkpoints took 14 seconds
+and reproduced the recorded 949 physical and mask removals. In
+comparison, C423 charged about 17 minutes from control launch through
+acceptance. This early rejection has not yet been observed in production.
+
 The protected controller can now use one shorter signed schedule after
 both registered arms have measured rejections and the existing recovery
 paths have been exhausted. It halves the reserve's cut count at the

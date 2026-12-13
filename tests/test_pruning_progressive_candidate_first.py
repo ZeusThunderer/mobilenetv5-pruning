@@ -417,9 +417,11 @@ def test_unmeasured_width_failure_cools_down_without_a_quality_ceiling(progressi
     assert progressive.stage3_width_challenger(state, measured_pair=True, max_width=8).cuts == 8
 
 
-@pytest.mark.parametrize(("width", "joint_dose", "fallback_width"), [(4, False, 2), (2, False, 1), (8, True, 4)])
+@pytest.mark.parametrize(("width", "joint_dose", "fallback_width", "retention_failure"), [
+    (4, False, 2, False), (2, False, 1, False), (8, True, 4, False), (8, True, 4, True),
+])
 def test_protected_fallback_reuses_the_incumbent_opening_and_replays(
-        progressive, tmp_path, monkeypatch, width, joint_dose, fallback_width):
+        progressive, tmp_path, monkeypatch, width, joint_dose, fallback_width, retention_failure):
     fallback = importlib.import_module("pruning_progressive_protected_fallback")
     bounded = importlib.import_module("pruning_bounded")
     namespace = "progressive_v3"
@@ -446,14 +448,18 @@ def test_protected_fallback_reuses_the_incumbent_opening_and_replays(
         original.update(incumbent_target=30639, joint_reserve_calibration=True, stage3_dose_predecessor_sha256="measured")
     else:
         original["shared_reserve_calibration"] = True
+    if retention_failure:
+        original["stage2_control_precheck"] = True
     progressive.record(work / "progressive_plan.json", original)
     incumbent = progressive.reserve_stage(primary, original, False)
     decisions = []
     for attempt, stage in enumerate((primary, incumbent)):
         name = progressive.arm_name(tmp_path, original, f"candidate_{attempt}", moving=True)
-        candidate = {"run": name, "passed": False, "checkpoint": str(tmp_path / name / "ckpt" / f"step_{stage.end:08d}")}
+        candidate = {"run": name, "passed": retention_failure,
+                     "checkpoint": str(tmp_path / name / "ckpt" / f"step_{stage.end:08d}")}
+        skipped_control = progressive.SKIPPED_STAGE2_CONTROL if retention_failure else progressive.SKIPPED_CONTROL
         decision = {"plan_sha256": progressive.recipe_digest(original), "stage": asdict(stage), "candidate": candidate,
-                    "control": progressive.SKIPPED_CONTROL, "passed": False, "endpoint": stage.end}
+                    "control": skipped_control, "passed": False, "endpoint": stage.end}
         progressive.record(work / f"progressive_candidate_{attempt}.json", candidate)
         progressive.record(work / f"progressive_attempt_{attempt}.json", decision)
         decisions.append(decision)
@@ -477,6 +483,7 @@ def test_protected_fallback_reuses_the_incumbent_opening_and_replays(
     assert stage == replace(incumbent, cuts=fallback_width)
     assert derived["fallback_calibration"] == label and derived["fallback_calibration_has_stage2"] is True
     assert "stage2_second_cut" not in derived
+    assert "stage2_control_precheck" not in derived
     assert progressive.comparison_control_key(derived, stage, stage.end) != progressive.comparison_control_key(
         original, incumbent, stage.end,
     )
@@ -3566,3 +3573,113 @@ def test_expanded_stage2_scope_uses_a_same_dose_reserve_and_replays(tmp_path, pr
     assert progressive.stage2_offsets(followup, 0) == (132, 264)
     assert progressive.stage2_offsets(followup, 1) == (132,)
     assert "stage2_scope_predecessor_sha256" not in followup
+
+
+@pytest.mark.parametrize(("expanded", "primary_counts", "reference_started", "skipped"), [
+    (False, (994, 0), False, True),
+    (True, (994, 5), False, True),
+    (True, (995, 6), False, True),
+    (True, (994, 6), False, False),
+    (True, (994, 5), True, False),
+])
+def test_stage2_retention_can_skip_a_new_control_and_replay_the_reserve(
+    tmp_path, progressive, monkeypatch, expanded, primary_counts, reference_started, skipped,
+):
+    prior = progressive.Stage(start=1129000, cuts=8, target=30639, lr=1.9e-6)
+    request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
+    policy = {"stage3_only": True, "pruning_config": str(progressive.STAGE3_PRUNING_CONFIG),
+              "exclude_groups": list(progressive.PROTECTED_CUT_GROUPS), "training_crop_scale": [.5, 1.]}
+    proof = {**policy, "registration_sha256": progressive.recipe_digest(request), "stage2_second_cut": True,
+             "four_cut_tail": True, "stage": asdict(prior), "work": "progressive_v3", "attempt": 0, "quality_streak": 0,
+             "training_seed": 1, "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12}
+    if expanded:
+        proof["stage2_live_offsets"] = [132, 264]
+    deadline = time.time() + 20000
+    parent = tmp_path / "accepted/ckpt" / f"step_{prior.end:08d}"
+    parent.mkdir(parents=True)
+    for name in ("model.pt", "halt.pt"):
+        (parent / name).touch()
+    state = {"cycle": 421, "step": prior.end, "checkpoint": str(parent), "live_weights": 114500000,
+             "accepted_at": time.time() - 10, "net_removed": prior.nominal_net, "cycle_compute_seconds": 2000,
+             "reason": "progressive_paired_holdout", "deadline_policy": {"progressive": proof},
+             "holdout": {"step": prior.end, "top1": .8365, "loss": .631}}
+    monkeypatch.setattr(progressive, "control_source_holdout", lambda *a: state["holdout"])
+    monkeypatch.setattr(progressive.shutil, "disk_usage", lambda _: SimpleNamespace(free=2 * progressive.WIDENED_MIN_FREE))
+    settings = {"min_top1": .835, "max_loss": .69, "prunable_weights": 295889472,
+                "mode": "moving", "progressive_pruning": request, "progressive_stage2_second_cut": True,
+                "progressive_stage2_control_precheck": True}
+    compute = SimpleNamespace(deadline=deadline, remaining_seconds=20000, checkpoint=lambda: 20000)
+    work = tmp_path / "cycle_422" / proof["work"]
+    work.mkdir(parents=True)
+    plan, stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
+    assert plan["stage2_control_precheck"] is True
+    assert progressive.registered_plan(tmp_path, work, state, {**settings, "progressive_stage2_control_precheck": False},
+                                       compute) == (plan, stage)
+    reserve = progressive.reserve_stage(stage, plan, False)
+    control_key = progressive.comparison_control_key(plan, stage, stage.end)
+    if reference_started:
+        (work / f"control_{control_key}_clock.json").write_text("{}")
+    launches = []
+    scans = []
+
+    def measure(root, _work, plan, recipe, _compute, label, *, cut=None, **_kwargs):
+        run = progressive.arm_name(root, plan, label, moving=cut is not None)
+        checkpoint = root / run / "ckpt" / f"step_{recipe.end:08d}"
+        checkpoint.mkdir(parents=True)
+        for name in ("model.pt", "halt.pt"):
+            (checkpoint / name).touch()
+        cut_row = {"kind": "prune", "step": recipe.start + 132, "stage2_count": 5}
+        (checkpoint.parents[1] / "metrics.jsonl").write_text(json.dumps(cut_row) + "\n")
+        launches.append(label)
+        return {"passed": True, "run": run, "checkpoint": str(checkpoint), "endpoint": recipe.end,
+                "window": [{"step": step, "top1": .8365, "loss": .631} for step in recipe.window]}
+
+    def counts(checkpoint, *, keep_cached=False):
+        assert not keep_cached or checkpoint == parent
+        scans.append(checkpoint)
+        if checkpoint == parent:
+            return 1000, 0
+        if checkpoint.parents[1].name.endswith("candidate_0"):
+            return primary_counts
+        return 994, 6
+
+    monkeypatch.setattr(progressive, "measure_arm", measure)
+    monkeypatch.setattr(progressive, "calibration", lambda *_a, **_kw: {"pack": "signed.pt"})
+    monkeypatch.setattr(progressive, "verify_arm", lambda _r, _p, _s, receipt, **_kw: (
+        {row["step"]: row for row in receipt.get("window", [])}, None,
+    ))
+    monkeypatch.setattr(progressive, "verify_dose", lambda *_a, **_kw: (stage.nominal_net, stage.nominal_net))
+    monkeypatch.setattr(progressive, "stage2_checkpoint_counts", counts)
+    first = progressive.run_attempt(tmp_path, work, plan, state, stage, compute, 0)
+    assert (first["control"] == progressive.SKIPPED_STAGE2_CONTROL) is skipped
+    assert launches == (["candidate_0"] if skipped else ["candidate_0", f"control_{control_key}"])
+    assert scans == [parent, Path(first["candidate"]["checkpoint"])]
+    assert first["passed"] is (not skipped and not reference_started)
+    if not skipped:
+        if first["passed"]:
+            snapshot = progressive.checked_stage2_retention(plan, stage, first["candidate"])
+            (parent / "model.pt").write_bytes(b"changed")
+            with pytest.raises(ValueError, match="changed during Stage 2 retention verification"):
+                progressive.checked_stage2_retention(plan, stage, first["candidate"], snapshot)
+        return
+
+    assert first["candidate"]["passed"] and first["stage2_scope_ok"] is False
+    assert progressive.measured_rejection(first)
+    assert not (work / f"progressive_control_{control_key}.json").exists()
+    assert progressive.run_attempt(tmp_path, work, plan, state, stage, compute, 0) == first
+    progressive.verify_incumbent_rejection(tmp_path, work, plan, state, stage, first)
+    retry = progressive.run_attempt(tmp_path, work, plan, state, reserve, compute, 1)
+    assert retry["passed"]
+    assert launches == ["candidate_0", "candidate_1", f"control_{control_key}"]
+    accepted = {**proof, "attempt": 1, "stage": asdict(reserve), "stage2_second_cut": expanded,
+                "decision_sha256": progressive.recipe_digest(retry), "quality_streak": 0,
+                "control_checkpoint": retry["control"]["checkpoint"]}
+    accepted.pop("stage2_live_offsets", None)
+    pending = {"deadline_policy": {"progressive": accepted}, "checkpoint": retry["candidate"]["checkpoint"],
+               "step": reserve.end, "net_removed": retry["net"], "live_weights": state["live_weights"] - retry["net"]}
+    monkeypatch.setattr(progressive, "committed_before", lambda directory, *_a, **_kw: directory == work.parent)
+    assert progressive.verify_pending(work.parent, state, pending, cutoff=deadline)
+    rotated = work / "progressive_rejected_rotation.json"
+    progressive.record(rotated, {"result_sha256": progressive.recipe_digest(first), "checkpoint": first["candidate"]["checkpoint"]})
+    Path(first["candidate"]["checkpoint"], "model.pt").unlink()
+    assert progressive.verify_pending(work.parent, state, pending, cutoff=deadline)
