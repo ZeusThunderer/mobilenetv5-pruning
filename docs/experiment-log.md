@@ -607,6 +607,27 @@ return was 332.8 seconds and left 93,140 provisional mask removals. The
 three strict quality observations and the physical checkpoint audit are
 separate from this cut-phase measurement.
 
+The strict observations reached 83.36%, 83.21% and 83.47%, with CE
+0.633465, 0.632846 and 0.631703. The third check put the rest of the
+registered window out of reach, and the controller skipped the no-cut
+comparison. The saved checkpoint independently verified 93,140 physical
+and signed removals. The branch occupied 1,016 seconds, and C414 remained
+the accepted model. [Verified four-cut rejection](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/compact_challenger/verified_rejection.json)
+
+The last check recovered 26 correct predictions and fell three images
+short of the top-1 floor. One further fixed-mask tail can test that
+endpoint without repeating the cuts. It retains batch size 64, learning
+rate 1.9e-6 and 250-update averaging. The candidate must pass all three
+strict observations in the 750-update window. The trainer can stop as
+soon as one of them makes the full window infeasible. A candidate pass
+triggers the matched no-cut prefix and fixed-mask tail. [Tail plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/compact_challenger/fixed_tail/plan.json)
+
+The fixed-mask tail reached 83.28% top-1 and 0.632109 CE at +250.
+It saved the checkpoint and stopped after 317 occupied seconds because
+that observation made the three-check window infeasible. The final
+checkpoint preserved the same mask and still had exactly 93,140 fewer
+physical nonzeros than accepted C414. No matched control ran. [Fixed-mask tail result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/compact_challenger/fixed_tail/result.json)
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1
