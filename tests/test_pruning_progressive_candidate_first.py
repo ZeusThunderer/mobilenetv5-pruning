@@ -22,6 +22,33 @@ def progressive(monkeypatch):
     return importlib.import_module("pruning_progressive")
 
 
+def test_protected_continuation_keeps_four_cuts_and_binds_the_exclusions(progressive, tmp_path):
+    prior = progressive.Stage(start=1122000, cuts=4, target=28512, lr=1.9e-6)
+    request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
+    policy = {"pruning_config": str(progressive.PROTECTED_PRUNING_CONFIG),
+              "exclude_groups": list(progressive.PROTECTED_CUT_GROUPS)}
+    proof = {**policy, "work": "progressive_v3", "registration_sha256": progressive.recipe_digest(request),
+             "stage": asdict(prior), "attempt": 0, "quality_streak": 2, "training_seed": 0,
+             "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12, "four_cut_tail": True}
+    parent = tmp_path / "accepted/ckpt/step_01123750"
+    state = {"cycle": 415, "step": 1123750, "accepted_at": time.time() - 10, "checkpoint": str(parent),
+             "deadline_policy": {"progressive": proof}}
+    settings = {"mode": "moving", "prunable_weights": 295889472, "max_loss": .69, "min_top1": .835,
+                "progressive_pruning": request}
+    compute = SimpleNamespace(deadline=time.time() + 10000, remaining_seconds=10000, checkpoint=lambda: 10000)
+    work = tmp_path / "cycle_416/progressive_v3"
+    work.mkdir(parents=True)
+
+    plan, stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
+    assert stage.cuts == prior.cuts and stage.start == state["step"]
+    assert progressive.reserve_stage(stage, plan, False).cuts == prior.cuts
+    assert progressive.protected_pruning_policy(plan) == policy
+    assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
+    progressive.record(work / "progressive_plan.json", {**plan, "exclude_groups": ["stem"]})
+    with pytest.raises(ValueError, match="registered progressive stage changed|pruning exclusions"):
+        progressive.registered_plan(tmp_path, work, state, settings, compute)
+
+
 def test_repeated_frozen_mask_comparison_rechecks_an_edited_file(progressive, tmp_path, monkeypatch):
     import torch
 

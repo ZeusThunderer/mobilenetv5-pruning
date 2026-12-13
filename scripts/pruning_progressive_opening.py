@@ -33,7 +33,7 @@ PARENT_FIELDS = (
 
 def _plan(root, work, state, original):
     audit_path = work / AUDIT
-    if not audit_path.is_file():
+    if "exclude_groups" in original or not audit_path.is_file():
         return None
     deadline = original["deadline"]
     batch = work / BATCH_DIRECTORY

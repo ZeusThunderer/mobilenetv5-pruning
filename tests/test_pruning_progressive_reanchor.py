@@ -5,6 +5,7 @@ import importlib
 import json
 import time
 from dataclasses import asdict
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,12 +20,14 @@ def modules(monkeypatch):
     ))
 
 
-def test_compact_challenger_admission_requires_a_verified_pair_and_unchanged_pack(modules, tmp_path, monkeypatch):
+@pytest.mark.parametrize("protected", [False, True])
+def test_compact_challenger_admission_requires_a_verified_pair_and_unchanged_pack(modules, tmp_path, monkeypatch, protected):
     progressive, reanchor, _ = modules
     challenger = importlib.import_module("pruning_progressive_compact_challenger")
     root = tmp_path.resolve()
     work = root / "cycle_415" / "progressive_v3"
-    directory = work / challenger.ATTEMPT
+    attempt = challenger.PROTECTED_ATTEMPT if protected else challenger.ATTEMPT
+    directory = work / attempt
     directory.mkdir(parents=True)
     state = {"cycle": 414, "step": 1_122_000, "checkpoint": str(root / "parent" / "step_01122000")}
     stage = progressive.Stage(state["step"], 1, 23760, lr=1.9e-6)
@@ -46,40 +49,87 @@ def test_compact_challenger_admission_requires_a_verified_pair_and_unchanged_pac
     plan, retry = challenger.challenger_plan(work, state, original)
     assert retry == progressive.Stage(state["step"], 4, 33264, lr=stage.lr)
     assert retry.nominal_net == 93140
+    policy = {}
+    if protected:
+        old = work / challenger.ATTEMPT
+        old.mkdir()
+        progressive.record(old / "plan.json", plan)
+        larger = work / "keep_classifier"
+        larger.mkdir()
+        policy = {"pruning_config": str(challenger.PROTECTED_PRUNING_CONFIG),
+                  "exclude_groups": list(challenger.PROTECTED_CUT_GROUPS)}
+        large_plan = {**plan, **policy}
+        progressive.record(larger / "plan.json", large_plan)
+        large_run = root / progressive.arm_name(root, large_plan, "candidate_keep_classifier", moving=True)
+        progressive.record(larger / "result.json", {
+            "plan_sha256": progressive.recipe_digest(large_plan), "passed": False, "qualified_exact_dose": False,
+            "candidate": {"passed": False, "checkpoint": str(large_run / "ckpt" / f"step_{retry.end:08d}")},
+            "verification": challenger.exact_protected_dose(retry),
+        })
+        monkeypatch.setattr(challenger, "holdout", lambda run: {
+            step: {"evaluator": "deterministic_eager", "top1": .834 if run == large_run else .832}
+            for step in retry.window
+        })
+        plan, retry = challenger.protected_reserve_plan(root, work, state, original)
+        assert retry.target == 28512 and retry.nominal_net == 79832
     progressive.record(directory / "plan.json", plan)
     result_path = directory / challenger.RESULT
     progressive.record(result_path, {"passed": False})
-    assert not challenger.passed_challenger(work, deadline)
-    pack = directory / f"calibration_{challenger.ATTEMPT}" / "calibration.pt"
+    assert not challenger.passed_challenger(work, deadline, attempt=attempt)
+    pack = directory / f"calibration_{attempt}" / "calibration.pt"
     pack.parent.mkdir()
     pack.write_bytes(b"verified calibration")
     digest = hashlib.sha256(pack.read_bytes()).hexdigest()
-    progressive.record(pack.with_suffix(".json"), {"sha256": digest, "source": plan["source"], "target": retry.target})
-    run = root / "fast_c415_progressive_v3_candidate_compact_challenger"
+    progressive.record(pack.with_suffix(".json"),
+                       {"sha256": digest, "source": plan["source"], "target": retry.target, **policy})
+    run = root / f"fast_c415_progressive_v3_candidate_{attempt}"
     run.mkdir()
-    progressive.record(run / "config.json", {"prune": {"bounded_pack": str(pack), "bounded_digest": digest}})
+    prune = {"bounded_pack": str(pack), "bounded_digest": digest}
+    if protected:
+        prune["exclude_groups"] = policy["exclude_groups"]
+        rows = [{"kind": "prune", "pos_n": retry.target, "step": step} for step in retry.cut_steps]
+        (run / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    progressive.record(run / "config.json", {"prune": prune})
     end = retry.end
     control_key = progressive.comparison_control_key(plan, retry, end)
     candidate = {"checkpoint": str(run / "ckpt" / f"step_{end:08d}"), "endpoint": end, "passed": True}
-    decision = {"passed": True, "candidate": candidate, "net": 93140, "endpoint": end}
-    progressive.record(directory / f"progressive_candidate_{challenger.ATTEMPT}.json", candidate)
+    decision = {"passed": True, "candidate": candidate, "net": retry.nominal_net, "endpoint": end}
+    audit = {}
+    if protected:
+        decision["mask_net"] = retry.nominal_net
+        audit = {"qualified_exact_dose": True, "verification": challenger.exact_protected_dose(retry)}
+    progressive.record(directory / f"progressive_candidate_{attempt}.json", candidate)
+    progressive.record(directory / f"progressive_attempt_{attempt}.json", decision)
+    progressive.record(result_path, {**decision, "occupied_seconds": 1300., **audit})
+    if protected:
+        with pytest.raises(ValueError, match="matched control"):
+            challenger.verified_challenger(root, work, state, original, create=True, attempt=attempt)
     progressive.record(directory / f"progressive_control_{control_key}.json", {"passed": True})
-    progressive.record(directory / f"progressive_attempt_{challenger.ATTEMPT}.json", decision)
-    progressive.record(result_path, {**decision, "occupied_seconds": 1300.})
 
-    def verified_pair(seen_root, seen_work, parent, seen_plan, seen_stage, seen_result, *, attempt):
-        assert (seen_root, seen_work, parent, seen_plan, seen_stage, seen_result, attempt) == (
-            root, directory, state, plan, retry, decision, challenger.ATTEMPT)
+    def verified_pair(seen_root, seen_work, parent, seen_plan, seen_stage, seen_result, **kwargs):
+        assert (seen_root, seen_work, parent, seen_plan, seen_stage, seen_result, kwargs) == (
+            root, directory, state, plan, retry, decision, {"attempt": attempt})
         return decision
 
     monkeypatch.setattr(reanchor, "_paired_result", verified_pair)
-    assert reanchor.can_reanchor(root, work, state, original, deadline)
-    accepted = reanchor.run_reanchor(root, work, state, original, SimpleNamespace(deadline=deadline))
+    if protected:
+        accepted = challenger.verified_challenger(root, work, state, original, create=True, attempt=attempt)
+        replay = partial(challenger.verified_challenger, root, work, state, original, attempt=attempt)
+    else:
+        assert reanchor.can_reanchor(root, work, state, original, deadline)
+        accepted = reanchor.run_reanchor(root, work, state, original, SimpleNamespace(deadline=deadline))
+        replay = partial(reanchor.replay_reanchor, root, work, state, original)
     assert accepted[:2] == (plan, retry) and accepted[2]["net"] == retry.nominal_net
-    assert reanchor.replay_reanchor(root, work, state, original) == accepted
+    assert replay() == accepted
+    if protected:
+        progressive.record(result_path, {**decision, **audit, "occupied_seconds": 1300., "qualified_exact_dose": False})
+        assert not challenger.passed_challenger(work, deadline, attempt=attempt)
+        with pytest.raises(ValueError, match="exact four-cut dose"):
+            replay()
+        progressive.record(result_path, {**decision, **audit, "occupied_seconds": 1300.})
     pack.write_bytes(b"changed calibration")
     with pytest.raises(ValueError, match="changed its signed opening"):
-        reanchor.replay_reanchor(root, work, state, original)
+        replay()
 
 
 @pytest.mark.parametrize("probe_outcome", ["miss", "pass", "rebound", "compact", "insufficient_time"])

@@ -183,7 +183,8 @@ def _plan(root, work, state, original, deadline):
 
 def _admit(root, work, state, original, deadline):
     directory = work / ATTEMPT
-    if original.get("deadline") != deadline or any((work.parent / name).exists() for name in ("accepted.json", COMMIT)):
+    if ("exclude_groups" in original or original.get("deadline") != deadline
+            or any((work.parent / name).exists() for name in ("accepted.json", COMMIT))):
         return None
     try:
         settings = read(root / "settings.json")

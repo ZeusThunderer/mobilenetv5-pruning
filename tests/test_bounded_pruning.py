@@ -24,6 +24,20 @@ def policy(monkeypatch):
     return importlib.import_module("pruning_bounded")
 
 
+def test_saved_mask_dose_rejects_a_protected_change_even_with_matching_totals(policy, tmp_path):
+    source, candidate = tmp_path / "parent", tmp_path / "candidate"
+    for path in (source, candidate):
+        path.mkdir()
+    before = [torch.tensor([False, True]), torch.tensor([False, False])]
+    torch.save({"masks": before}, source / "halt.pt")
+    (candidate / "halt.pt").touch()
+    changed = [torch.tensor([True, True]), before[1]]
+    permitted = [before[0], torch.tensor([True, False])]
+    assert policy.saved_mask_removals_match(source, candidate, 4, 3, 2, 1, candidate_masks=changed)
+    assert not policy.saved_mask_removals_match(source, candidate, 4, 3, 2, 1, candidate_masks=changed, protected_slots=(0,))
+    assert policy.saved_mask_removals_match(source, candidate, 4, 3, 2, 1, candidate_masks=permitted, protected_slots=(0,))
+
+
 def test_retry_halves_the_realized_count_and_signed_spend(policy):
     events = [{"pos_n": n, "pos_sum": s, "pos_rms_ceiling": None} for n, s in [(297038, .00599), (276682, .00598)]]
     dose = policy.smaller_dose(events, {"target": 605889, "budget": .006, "risk_cap": .000025})

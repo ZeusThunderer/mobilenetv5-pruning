@@ -3,16 +3,21 @@
 import hashlib
 import math
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from pruning_campaign import validate_training_inputs
 from pruning_progressive import (
     OPENING_ONLY_CUTS,
+    PROTECTED_CUT_GROUPS,
+    PROTECTED_PRUNING_CONFIG,
     SHORT_CUTS,
     Stage,
+    arm_name,
     comparison_control_key,
+    complete_metric_lines,
     control_source_holdout,
+    holdout,
     read,
     receipt_endpoint,
     recipe_digest,
@@ -20,7 +25,11 @@ from pruning_progressive import (
 )
 from pruning_progressive_rescue import timely_receipt
 
+from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
+
 ATTEMPT = "compact_challenger"
+PROTECTED_ATTEMPT = "keep_classifier_reserve"
+PROTECTED_TARGET = 28_512
 RESULT = "result.json"
 ACCEPTANCE = "acceptance.json"
 
@@ -58,36 +67,77 @@ def challenger_plan(work, state, original):
     return plan, stage
 
 
-def passed_challenger(work, deadline):
-    result = work / ATTEMPT / RESULT
+def exact_protected_dose(stage):
+    return {"mask_net": stage.nominal_net, "physical_net": stage.nominal_net, "exact_dose": True,
+            "classifier_mask_unchanged": True, "cut_counts": [stage.target] * stage.cuts}
+
+
+def protected_reserve_plan(root, work, state, original):
+    plan, stage = challenger_plan(work, state, original)
+    larger = work / "keep_classifier"
+    previous = work / ATTEMPT / "plan.json"
+    if not all(timely_receipt(path, plan["deadline"]) for path in (previous, larger / "plan.json", larger / RESULT)):
+        raise ValueError("The protected reserve lacks its measured larger-dose comparison")
+    if read(previous) != plan:
+        raise ValueError("The protected reserve changed the original compact challenger")
+    plan.update(pruning_config=str(PROTECTED_PRUNING_CONFIG), exclude_groups=list(PROTECTED_CUT_GROUPS))
+    rejected = read(larger / RESULT)
+    if (read(larger / "plan.json") != plan or rejected["plan_sha256"] != recipe_digest(plan)
+            or rejected.get("passed") is not False or rejected.get("qualified_exact_dose") is not False
+            or rejected["candidate"]["passed"] is not False or rejected["verification"] != exact_protected_dose(stage)):
+        raise ValueError("The larger protected dose lacks its verified quality rejection")
+    original_rows = holdout(root / arm_name(root, plan, f"candidate_{ATTEMPT}", moving=True))
+    protected_run = root / arm_name(root, plan, "candidate_keep_classifier", moving=True)
+    if Path(rejected["candidate"]["checkpoint"]).parents[1] != protected_run:
+        raise ValueError("The larger protected rejection came from a different run")
+    protected_rows = holdout(protected_run)
+    gains = [step for step in stage.window if all(
+        rows.get(step, {}).get("evaluator") == DETERMINISTIC_HOLDOUT for rows in (original_rows, protected_rows)
+    ) and protected_rows[step]["top1"] - original_rows[step]["top1"] >= .001]
+    if len(gains) < 2:
+        raise ValueError("The protected reserve lacks two matched larger-dose accuracy improvements")
+    stage = replace(stage, target=PROTECTED_TARGET)
+    plan.update(stage=asdict(stage), measured_larger_rejection_sha256=recipe_digest(rejected), improved_strict_steps=gains)
+    return plan, stage
+
+
+def passed_challenger(work, deadline, *, attempt=ATTEMPT):
+    result = work / attempt / RESULT
     observed = read(result) if timely_receipt(result, deadline) else None
-    return isinstance(observed, dict) and observed.get("passed") is True
+    return (isinstance(observed, dict) and observed.get("passed") is True
+            and (attempt != PROTECTED_ATTEMPT or observed.get("qualified_exact_dose") is True))
 
 
-def adopted_challenger(work):
-    return (work / ATTEMPT / ACCEPTANCE).is_file()
+def adopted_challenger(work, *, attempt=ATTEMPT):
+    return (work / attempt / ACCEPTANCE).is_file()
 
 
-def verified_challenger(root, work, state, original, *, create=False):
+def verified_challenger(root, work, state, original, *, create=False, attempt=ATTEMPT):
     from pruning_progressive_reanchor import _paired_result
 
-    directory = work / ATTEMPT
+    if attempt not in (ATTEMPT, PROTECTED_ATTEMPT):
+        raise ValueError("Unknown compact challenger")
+    protected = attempt == PROTECTED_ATTEMPT
+    directory = work / attempt
     deadline = original["deadline"]
     plan_path = directory / "plan.json"
     result_path = directory / RESULT
-    decision_path = directory / f"progressive_attempt_{ATTEMPT}.json"
-    candidate_path = directory / f"progressive_candidate_{ATTEMPT}.json"
-    calibration_path = directory / f"calibration_{ATTEMPT}" / "calibration.json"
+    decision_path = directory / f"progressive_attempt_{attempt}.json"
+    candidate_path = directory / f"progressive_candidate_{attempt}.json"
+    calibration_path = directory / f"calibration_{attempt}" / "calibration.json"
     pack_path = calibration_path.with_suffix(".pt")
     if not all(timely_receipt(path, deadline) for path in (
         plan_path, result_path, decision_path, candidate_path, calibration_path, pack_path,
     )):
         raise ValueError("The compact challenger lacks its timely plan, calibration or measurements")
-    plan, stage = challenger_plan(work, state, original)
+    plan, stage = protected_reserve_plan(root, work, state, original) if protected else challenger_plan(work, state, original)
     if read(plan_path) != plan:
         raise ValueError("The compact challenger plan differs from its registered inputs")
     result, expected = read(result_path), read(decision_path)
     spent = result.pop("occupied_seconds", None)
+    if protected and (result.pop("qualified_exact_dose", None) is not True
+                      or result.pop("verification", None) != exact_protected_dose(stage)):
+        raise ValueError("The protected reserve did not verify its exact four-cut dose")
     if result != expected or type(spent) not in (int, float) or not 0 < spent < math.inf or result["passed"] is not True:
         raise ValueError("The compact challenger result differs from the measured pair")
     endpoint = receipt_endpoint(stage, result["candidate"])
@@ -99,9 +149,20 @@ def verified_challenger(root, work, state, original, *, create=False):
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     if calibration["sha256"] != digest or calibration["source"] != plan["source"] or calibration["target"] != stage.target:
         raise ValueError("The compact challenger changed its signed opening")
-    validate_training_inputs(Path(result["candidate"]["checkpoint"]).parents[1],
-                             {"prune.bounded_pack": str(pack_path), "prune.bounded_digest": digest})
-    decision = _paired_result(root, directory, state, plan, stage, result, attempt=ATTEMPT)
+    run = Path(result["candidate"]["checkpoint"]).parents[1]
+    inputs = {"prune.bounded_pack": str(pack_path), "prune.bounded_digest": digest}
+    if protected:
+        if (calibration.get("exclude_groups") != plan["exclude_groups"]
+                or calibration.get("pruning_config") != plan["pruning_config"]):
+            raise ValueError("The protected reserve opening changed its pruning exclusions")
+        inputs["prune.exclude_groups"] = plan["exclude_groups"]
+        rows = complete_metric_lines((run / "metrics.jsonl").read_bytes())
+        if [row["pos_n"] for _, row in rows if row["kind"] == "prune"] != [stage.target] * stage.cuts:
+            raise ValueError("The protected reserve did not realize all four full cuts")
+    validate_training_inputs(run, inputs)
+    decision = _paired_result(root, directory, state, plan, stage, result, attempt=attempt)
+    if protected and (decision["mask_net"] != stage.nominal_net or decision["net"] != stage.nominal_net):
+        raise ValueError("The protected reserve checkpoint did not retain the exact dose")
     proof = {"plan_sha256": recipe_digest(plan), "decision_sha256": recipe_digest(decision), "pack_sha256": digest,
              "result_sha256": recipe_digest(read(result_path)), "passed": True}
     witness = directory / ACCEPTANCE

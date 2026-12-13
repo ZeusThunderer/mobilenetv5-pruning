@@ -836,6 +836,21 @@ modification time and SHA-256. D: had 15.84 GiB free before the reserve's
 terminal checkpoint, above the 14.47 GiB initial pair guard. The reserve
 and its accepted source were outside the compression operation.
 
+After the control started, the three rejected fixed-mask diagnostic
+endpoints were moved to Q:. Each archive stores the checkpoint, training
+config, metrics, and diagnostic plan and result. The copied files passed
+per-file SHA-256 checks before the old copies were released. Local
+receipts identify the source, archive and manifest. This recovered
+10.33 GiB and left 21.20 GiB on D: before the control's final save.
+[SAM archive receipt](/mnt/d/efficient-nn-runs/week_moving_production/fast_c415_progressive_v3_compact_challenger_sam_tail/checkpoint_archive.step_01123500.json)
+
+The controller can replay a passing protected reserve through the ordinary
+acceptance path. It checks the frozen opening, the matched control, exact
+signed and physical removals, and unchanged stem and classifier masks.
+Subsequent registered cycles retain the two exclusions and four cut slots.
+Dose growth within those slots still depends on the existing quality
+streak.
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1

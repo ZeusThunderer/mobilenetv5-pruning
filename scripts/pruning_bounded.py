@@ -2240,7 +2240,8 @@ def control_reference(segments):
     return reference
 
 
-def saved_mask_removals_match(parent, candidate, total, before_live, after_live, expected, *, candidate_masks=None):
+def saved_mask_removals_match(parent, candidate, total, before_live, after_live, expected, *, candidate_masks=None,
+                              protected_slots=()):
     """Verify the complete saved mask dose independently of trainable zeros."""
     import torch
 
@@ -2251,6 +2252,8 @@ def saved_mask_removals_match(parent, candidate, total, before_live, after_live,
     if (not before or len(before) != len(after) or sum(a.numel() for a in before) != total
             or any(a.dtype != torch.bool or b.dtype != torch.bool or a.shape != b.shape
                    for a, b in zip(before, after, strict=True))):
+        return False
+    if any(not 0 <= slot < len(before) or not torch.equal(before[slot], after[slot]) for slot in protected_slots):
         return False
     halted_before, halted_after = (sum(int(torch.count_nonzero(mask)) for mask in masks) for masks in (before, after))
     return (halted_after - halted_before == expected

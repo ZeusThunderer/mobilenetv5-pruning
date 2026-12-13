@@ -8,6 +8,7 @@ import shutil
 import time
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, replace
+from functools import cache
 from pathlib import Path
 
 from fast_pruning import (
@@ -61,6 +62,8 @@ COMPACT_CUTS = 8
 SHORT_CUTS = 4
 COMPACT_WIDTHS = (SHORT_CUTS, COMPACT_CUTS)
 OPENING_ONLY_CUTS = 1
+PROTECTED_CUT_GROUPS = ("stem", "classifier")
+PROTECTED_PRUNING_CONFIG = Path(__file__).resolve().parents[1] / "configs" / "prune_keep_classifier.yaml"
 COMPACT_RESCUE_BASE_CE = .631
 COMPACT_RESCUE_PARENT_CE_SLACK = .00025
 RETURN_RATIO = .30
@@ -95,6 +98,26 @@ QUALITY_STOP_V3 = "Progressive pruning after headroom recovery exhausted its reg
 QUALITY_STOP_V4 = "Progressive pruning at the lower learning rate exhausted its registered attempts."
 PROGRESSIVE_WORK = {1: "progressive", 2: "progressive_v2", 3: "progressive_v3", 4: "progressive_v4"}
 PROGRESSIVE_STOPS = {1: QUALITY_STOP_V1, 2: QUALITY_STOP_V2, 3: QUALITY_STOP_V3, 4: QUALITY_STOP_V4}
+
+
+def protected_pruning_policy(record):
+    fields = ("pruning_config", "exclude_groups")
+    policy = {key: record[key] for key in fields if key in record}
+    if policy and policy != {"pruning_config": str(PROTECTED_PRUNING_CONFIG), "exclude_groups": list(PROTECTED_CUT_GROUPS)}:
+        raise ValueError("The progressive pruning exclusions differ from the protected recipe")
+    return policy
+
+
+@cache
+def protected_pruning_slots():
+    import torch
+
+    from sparsify.models.mnv5 import build_model
+    from sparsify.models.params import prunable
+
+    with torch.device("meta"):
+        slots = prunable(build_model(pretrained=False, grad_checkpointing=False))
+    return {item.name: index for index, item in enumerate(slots) if item.group in PROTECTED_CUT_GROUPS}
 
 
 def verify_headroom_request(root, state, request, deadline):
@@ -428,6 +451,10 @@ def launch_authorized(state, settings, stop, deadline, *, root=None):
                 or version >= 3 and can_reopen(work, state, deadline, attempt=0)):
             return True
         if version >= 3 and (work / "progressive_plan.json").is_file():
+            from pruning_progressive_compact_challenger import (
+                PROTECTED_ATTEMPT,
+                passed_challenger,
+            )
             from pruning_progressive_opening import can_open
             from pruning_progressive_reanchor import can_reanchor
             from pruning_progressive_rescue_batch import can_reopen_batch
@@ -435,7 +462,8 @@ def launch_authorized(state, settings, stop, deadline, *, root=None):
 
             original = read(work / "progressive_plan.json")
             return (original.get("registration_sha256") == recipe_digest(request)
-                    and (can_reopen_late_reserve(root, work, state, original, deadline)
+                    and (passed_challenger(work, deadline, attempt=PROTECTED_ATTEMPT)
+                         or can_reopen_late_reserve(root, work, state, original, deadline)
                          or can_reopen_ema(root, work, state, original, deadline)
                          or can_reopen_batch(root, work, state, original, deadline)
                          or can_open(root, work, state, original, deadline)
@@ -843,6 +871,7 @@ def registered_plan(root, work, state, settings, compute):
     existing = read(path) if path.is_file() else None
     headroom = incumbent_target = incumbent_cuts = incumbent_from_cycle = incumbent_lr = previous_comparison = None
     previous = None
+    pruning_policy = {}
     stage2_fraction = layer_fraction = fixed_recovery_accumulation = None
     width_deferred = False
     compact_width_growth = False
@@ -868,6 +897,9 @@ def registered_plan(root, work, state, settings, compute):
         previous = state.get("deadline_policy", {}).get("progressive")
         if not previous or previous["registration_sha256"] != recipe_digest(request):
             raise ValueError("Progressive continuation lacks its accepted predecessor")
+        pruning_policy = protected_pruning_policy(previous)
+        if pruning_policy and (version < 3 or previous["stage"]["cuts"] != SHORT_CUTS):
+            raise ValueError("Protected pruning requires its accepted four-cut schedule")
         stage2_fraction = previous.get("live_stage2_cut_fraction")
         if stage2_fraction is not None and (version < 3 or not candidate_first or stage2_fraction != .18):
             raise ValueError("Unregistered progressive stage 2 allocation")
@@ -887,21 +919,22 @@ def registered_plan(root, work, state, settings, compute):
         fallback = None
         if version >= 3 and candidate_first and (existing is None or "dose_pace_review_after" in existing):
             pace_review = registered_pace_review(state, existing)
-        if (pace_review is None and version >= 3 and candidate_first
+        if (not pruning_policy and pace_review is None and version >= 3 and candidate_first
                 and (existing is None or "slower_dose_probe_sha256" in existing)):
             from pruning_progressive_compact_dose import slower_compact_probe_fallback
 
             if (fallback := slower_compact_probe_fallback(root, state, compute.deadline, quality=quality)) is not None:
                 slower_dose_probe, pace_review = recipe_digest(state), state["cycle"] + 4
         grow_dose = pace_review is None and candidate_first and (existing is None or "incumbent_target" in existing)
-        grow_compact = pace_review is None and candidate_first and (existing is None or existing.get("compact_width_growth") is True)
+        grow_compact = (not pruning_policy and pace_review is None and candidate_first
+                        and (existing is None or existing.get("compact_width_growth") is True))
         interpolate = existing is None or existing.get("interpolated_dose") is True
         source, stage = parent, fallback or next_stage(
             previous, start, version=version, grow_dose=grow_dose, grow_wide=wide_dose_growth,
             grow_compact=grow_compact, interpolate_dose=interpolate,
         )
         followup = None
-        if (pace_review is None and version != 1 and candidate_first
+        if (not pruning_policy and pace_review is None and version != 1 and candidate_first
                 and (existing is None or "previous_comparison_sha256" in existing)):
             if existing is None or existing.get("four_cut_dose_probe") is not True:
                 followup = accepted_dose_followup(root, state, compute.deadline, quality=quality)
@@ -923,7 +956,7 @@ def registered_plan(root, work, state, settings, compute):
                     followup = None
                     four_cut_dose_probe = False
         retrial = None
-        if (pace_review is None and followup is None and version == 3 and candidate_first
+        if (not pruning_policy and pace_review is None and followup is None and version == 3 and candidate_first
                 and (existing is None or "incumbent_lr" in existing and "incumbent_from_cycle" not in existing)
                 and (existing is None or "previous_comparison_sha256" not in existing)):
             retrial = lower_rate_dose_retrial(root, state, compute.deadline)
@@ -977,6 +1010,7 @@ def registered_plan(root, work, state, settings, compute):
         base["grad_accum_steps"] = accumulation
     if candidate_first:
         base["candidate_first"] = True
+    base.update(pruning_policy)
     if stage2_fraction is not None:
         base["live_stage2_cut_fraction"] = stage2_fraction
     if layer_fraction is not None:
@@ -1060,6 +1094,7 @@ def registered_plan(root, work, state, settings, compute):
     if existing is not None:
         plan = existing
         if (any(plan.get(key) != value for key, value in base.items())
+                or protected_pruning_policy(plan) != pruning_policy
                 or plan.get("candidate_first", False) is not candidate_first or plan.get("work") != base.get("work")
                 or plan.get("stop_infeasible", False) is not base.get("stop_infeasible", False)
                 or plan.get("checkpoint_every") != base.get("checkpoint_every")
@@ -1462,6 +1497,9 @@ def verify_dose(plan, state, stage, path, *, endpoint=None):
     run = path.parents[1]
     rows = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes())]
     cuts, returns = ([row for row in rows if row["kind"] == kind] for kind in ("prune", "defrost"))
+    protected = protected_pruning_slots() if protected_pruning_policy(plan) else {}
+    if any(cut["layer_removed"].get(name, 0) for cut in cuts for name in protected):
+        raise ValueError("A signed cut changed a protected pruning group")
     if ([cut["step"] for cut in cuts] != stage.cut_steps or [row["step"] for row in returns] != stage.return_steps
             or not recent_defrost_matches(returns, cuts, RETURN_RATIO, RETURN_OFFSET)
             or not carried_cuts_fit_budget(cuts, SIGNED_BUDGET, stage.target, RISK_CAP, carry_multiplier=2., signed_spend_margin=SIGNED_MARGIN)
@@ -1487,8 +1525,9 @@ def verify_dose(plan, state, stage, path, *, endpoint=None):
     try:
         if not live or compression(run, end) != plan["total"] / live:
             raise ValueError("The sparsity measurement disagrees with the saved model weights")
+        options = {"protected_slots": tuple(protected.values())} if protected else {}
         if not saved_mask_removals_match(Path(plan["parent"]), path, plan["total"], state["live_weights"], live, mask_net,
-                                         candidate_masks=masks):
+                                         candidate_masks=masks, **options):
             raise ValueError("The progressive mask dose disagrees with the saved checkpoint")
         after = mask_path.stat()
         if any(getattr(before, field) != getattr(after, field) for field in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")):
@@ -1941,6 +1980,11 @@ def reload_before_pruning_retry(root, plan):
 
 def run_cycle(root, cycle_work, state, settings, compute):
     from pruning_deadline import publish, recent
+    from pruning_progressive_compact_challenger import (
+        PROTECTED_ATTEMPT,
+        passed_challenger,
+        verified_challenger,
+    )
     from pruning_progressive_rescue import (
         PRIMARY_DIRECTORY,
         pending_rescue_space,
@@ -1961,13 +2005,19 @@ def run_cycle(root, cycle_work, state, settings, compute):
             and reclaim_superseded_branch_files(Path(plan["source"]), native_branch_cache(root))):
         print(f"Reclaimed superseded native branch files before cycle {plan['cycle']}", flush=True)
     opening_stage = stage
-    opening = result = primary_attempt(root, work, plan, state, stage, compute)
+    reanchor = None
+    if version >= 3 and plan.get("deadline") is not None and passed_challenger(work, plan["deadline"], attempt=PROTECTED_ATTEMPT):
+        reanchor = verified_challenger(root, work, state, plan, create=True, attempt=PROTECTED_ATTEMPT)
+        _, stage, result = reanchor
+        opening = result
+    else:
+        opening = result = primary_attempt(root, work, plan, state, stage, compute)
     candidate_first = plan.get("candidate_first", False)
     primary_supported = supports_primary(plan)
     reserve_started = any((work / name).is_file() for name in ("calibration_1_clock.json", "candidate_1_clock.json",
                                                              "progressive_attempt_1.json"))
     primary_tried = False
-    rescue = ce_extension = reanchor = None
+    rescue = ce_extension = None
     for attempt in (0, 1):
         if attempt == 1:
             reload_before_pruning_retry(root, plan)
@@ -2079,6 +2129,7 @@ def run_cycle(root, cycle_work, state, settings, compute):
         proof["live_stage2_cut_fraction"] = actual_plan["live_stage2_cut_fraction"]
     if "max_layer_cut_fraction" in actual_plan:
         proof["max_layer_cut_fraction"] = actual_plan["max_layer_cut_fraction"]
+    proof.update(protected_pruning_policy(actual_plan))
     if "training_seed" in actual_plan:
         proof["training_seed"] = actual_plan["training_seed"]
     if "grad_accum_steps" in actual_plan:
@@ -2138,6 +2189,8 @@ def verify_incumbent_rejection(root, work, plan, state, stage, result):
 
 
 def reanchor_acceptance_reason(plan):
+    if "measured_larger_rejection_sha256" in plan and protected_pruning_policy(plan):
+        return "progressive_protected_classifier_pair"
     if "opening_audit_sha256" in plan:
         return "progressive_opening_only_pair"
     if plan.get("batch_headroom") is True:
@@ -2184,14 +2237,22 @@ def reanchor_acceptance_reason(plan):
 
 
 def verify_reanchored_pending(work, stage_work, state, pending, original, proof, cutoff):
+    from pruning_progressive_compact_challenger import (
+        PROTECTED_ATTEMPT,
+        verified_challenger,
+    )
     from pruning_progressive_opening import replay_opening
     from pruning_progressive_reanchor import replay_reanchor
 
     replay = replay_opening if "opening_audit_sha256" in proof else replay_reanchor
-    plan, stage, result = replay(work.parent, stage_work, state, original)
+    if pending["reason"] == "progressive_protected_classifier_pair":
+        plan, stage, result = verified_challenger(work.parent, stage_work, state, original, attempt=PROTECTED_ATTEMPT)
+    else:
+        plan, stage, result = replay(work.parent, stage_work, state, original)
     previous = state.get("deadline_policy", {}).get("progressive", {})
     allowed_ceilings = (effective_dose_ceiling(previous), previous.get("dose_ceiling"))
     if (pending["reason"] != reanchor_acceptance_reason(plan) or proof.get("attempt") != 0 or proof.get("quality_streak") != 0
+            or protected_pruning_policy(proof) != protected_pruning_policy(plan)
             or proof.get("training_seed") != plan.get("training_seed")
             or proof.get("grad_accum_steps") != plan.get("grad_accum_steps")
             or proof.get("fixed_recovery_grad_accum_steps") != plan.get("fixed_recovery_grad_accum_steps")
@@ -2264,6 +2325,10 @@ def verify_pending(work, state, pending, cutoff):
         raise ValueError("The compact dose pace review changed on acceptance")
     if "reanchor_sha256" in proof:
         return verify_reanchored_pending(work, stage_work, state, pending, plan, proof, cutoff)
+    policy = protected_pruning_policy(plan)
+    previous_policy = protected_pruning_policy(state.get("deadline_policy", {}).get("progressive", {}))
+    if policy != previous_policy or policy != protected_pruning_policy(proof) or policy and plan["stage"]["cuts"] != SHORT_CUTS:
+        raise ValueError("Pending progressive checkpoint uses a different protected cut schedule")
     if proof.get("training_seed") != plan.get("training_seed"):
         raise ValueError("Pending progressive checkpoint uses a different training seed")
     if proof.get("grad_accum_steps") != plan.get("grad_accum_steps"):
