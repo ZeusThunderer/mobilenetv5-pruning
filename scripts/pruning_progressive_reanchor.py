@@ -63,6 +63,7 @@ from pruning_progressive_rescue import (
     recovery_directory,
     recovery_plan,
     run_rescue,
+    timely_receipt,
 )
 from pruning_progressive_rescue import DIRECTORY as RESERVE_TAIL
 from pruning_progressive_rescue import PRIMARY_DIRECTORY as PRIMARY_TAIL
@@ -841,6 +842,65 @@ def _paired_result(root, work, state, plan, stage, expected, *, attempt=ATTEMPT)
     if result != expected or result["passed"] is not True:
         raise ValueError("The reanchored candidate and control did not pass the registered comparison")
     return result
+
+
+def rejected_reanchor_witness(root, work, state, original):
+    """Replay a measured rejection from the ordinary reanchor after its baseline passed."""
+    directory = work / ATTEMPT
+    plan_path, probe_path, retry_path, result_path = (
+        directory / name for name in ("plan.json", "probe.json", "retry_plan.json", "result.json")
+    )
+    decision_path, candidate_path = work / PAIR_RECEIPT, work / CANDIDATE_RECEIPT
+    deadline = original["deadline"]
+    if not all(timely_receipt(path, deadline) for path in (
+        plan_path, probe_path, retry_path, result_path, decision_path, candidate_path,
+    )):
+        return None
+
+    terminal = read(result_path)
+    decision = read(decision_path)
+    candidate = read(candidate_path)
+    control = decision["control"]
+    if (terminal["passed"] is not False or decision["passed"] is not False or read(probe_path)["passed"] is not True
+            or not candidate.get("checkpoint") or "reason" in candidate or not Path(candidate["checkpoint"]).is_dir()
+            or control != SKIPPED_CONTROL and (not control.get("checkpoint") or "reason" in control
+                                               or not Path(control["checkpoint"]).is_dir())):
+        return None
+
+    plan = _plan(root, work, state, original, deadline)
+    _frozen(plan_path, plan)
+    probe = _verified_probe(root, state, plan, probe_path)
+    retry = _retry_plan(original, plan, probe, frozen=retry_path)
+    _frozen(retry_path, retry)
+    _frozen(result_path, {**_failure(plan, probe), "decision_sha256": recipe_digest(decision)})
+
+    stage = Stage(**retry["stage"])
+    endpoint = receipt_endpoint(stage, candidate)
+    if endpoint not in recovery_steps(stage, retry):
+        return None
+    if control == SKIPPED_CONTROL:
+        name = arm_name(root, retry, f"candidate_{ATTEMPT}", moving=True)
+        checkpoint = root / name / "ckpt" / f"step_{endpoint:08d}"
+        if (candidate["passed"] is not False or candidate.get("run") != name or candidate["checkpoint"] != str(checkpoint)
+                or candidate.get("plan_sha256") != recipe_digest(retry) or candidate.get("stage") != asdict(stage)):
+            raise ValueError("The reanchor rejection differs from its registered candidate")
+        metrics = holdout(checkpoint.parents[1], through_step=endpoint)
+        rows = (metrics.get(step, {}) for step in recovery_steps(stage, retry) if step <= endpoint)
+        if not all(row.get("evaluator") == DETERMINISTIC_HOLDOUT and 0 < row.get("t", math.inf) < deadline
+                   and 0 <= row.get("top1", math.nan) <= 1 and 0 < row.get("loss", math.nan) < math.inf for row in rows):
+            return None
+    else:
+        key = comparison_control_key(retry, stage, endpoint)
+        if not timely_receipt(work / f"progressive_control_{key}.json", deadline):
+            return None
+        candidate, control = _paired_arms(root, work, retry, stage)
+        if candidate["passed"] is not True or all(row["passed"] for row in decision["paired"]):
+            return None
+
+    verified = verify_decision(root, retry, state, stage, candidate, control)
+    if verified != decision:
+        raise ValueError("The reanchor rejection differs from its verified holdouts and checkpoints")
+    return recipe_digest(terminal)
 
 
 def _success(path, plan, probe, retry_plan, result, *, create=False):

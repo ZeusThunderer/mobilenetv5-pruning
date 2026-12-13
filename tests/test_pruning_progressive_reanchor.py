@@ -503,6 +503,89 @@ def test_headroom_recovery_cannot_widen_a_failed_short_stage(modules, tmp_path, 
         assert planned["min_top1"] == reanchor.MIN_TOP1 and "compact_absolute_probe" not in planned
 
 
+def test_rejected_reanchor_witness_requires_timely_bound_rejection(modules, tmp_path, monkeypatch):
+    progressive, reanchor, _ = modules
+    now = time.time()
+    deadline = now + 18000
+    prior = progressive.Stage(start=1120000, cuts=4, target=23760, lr=1.9e-6)
+    parent = str(tmp_path / "accepted")
+    state = {"cycle": 413, "step": prior.end, "checkpoint": parent, "deadline_policy": {"progressive": {
+        "work": "progressive_v3", "registration_sha256": "registered", "stage": asdict(prior),
+    }}}
+    opening = progressive.Stage(start=state["step"], cuts=4, target=23760, lr=1.9e-6)
+    original = {"cycle": 414, "work": "progressive_v3", "registration_sha256": "registered", "candidate_first": True,
+                "source": parent, "parent": parent, "stage": asdict(opening), "deadline": deadline,
+                "min_top1": .835, "max_loss": .69, "stop_infeasible": True, "decision_holdout_only": True}
+    accepted = tmp_path / "cycle_413"
+    work = tmp_path / "cycle_414/progressive_v3"
+    directory = work / reanchor.ATTEMPT
+    accepted.mkdir()
+    directory.mkdir(parents=True)
+    progressive.record(accepted / "accepted.json", state)
+    progressive.record(work / "progressive_plan.json", original)
+    monkeypatch.setattr(reanchor, "committed_before", lambda *a, **k: True)
+    monkeypatch.setattr(reanchor, "_rejections", lambda *a: ["primary-rejected", "reserve-rejected"])
+    monkeypatch.setattr(reanchor, "_near_miss_failures", lambda *a: {})
+
+    plan = reanchor._plan(tmp_path, work, state, original, deadline)
+    probe = {"passed": True, "checkpoint": str(tmp_path / "probe")}
+    monkeypatch.setattr(reanchor, "_measure_probe", lambda *a: probe)
+    retry_path = directory / "retry_plan.json"
+    retry = reanchor._retry_plan(original, plan, probe, frozen=retry_path)
+    for path, receipt in ((directory / "plan.json", plan), (directory / "probe.json", probe), (retry_path, retry)):
+        progressive.record(path, receipt)
+
+    stage = progressive.Stage(**retry["stage"])
+    name = progressive.arm_name(tmp_path, retry, "candidate_reanchor", moving=True)
+    run = tmp_path / name
+    checkpoint = run / "ckpt" / f"step_{stage.end:08d}"
+    checkpoint.mkdir(parents=True)
+    for component in ("model", "optimizer", "scheduler", "collector", "halt"):
+        (checkpoint / f"{component}.pt").touch()
+    config = {}
+    for key, value in progressive.arm_inputs(retry, stage, name, moving=True).items():
+        section, field = key.split(".", 1)
+        config.setdefault(section, {})[field] = value
+    config["train"]["deterministic_recovery_holdout"] = True
+    progressive.record(run / "config.json", config)
+
+    observations = {step: {"kind": "holdout", "step": step, "t": now, "evaluator": "deterministic_eager",
+                           "loss": .63, "top1": .834 if step == stage.end else .836} for step in stage.window}
+    metrics_path = run / "metrics.jsonl"
+
+    def write_metrics():
+        rows = [*observations.values(), *({"kind": "recovery_weight_average", "step": step} for step in observations)]
+        metrics_path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    write_metrics()
+    gate = progressive.progressive_gate(stage, retry).decision(observations, stage.start, stage.end, 250)
+    assert gate["status"] == "trend_stop"
+    progressive.record(checkpoint / "meta.json", {"step": stage.end, "tracker": {progressive.RECOVERY_DECISION: gate}})
+    candidate = {"run": name, "checkpoint": str(checkpoint), "endpoint": stage.end, "infeasible_at": stage.end,
+                 "passed": False, "plan_sha256": progressive.recipe_digest(retry), "stage": asdict(stage)}
+    control = progressive.SKIPPED_CONTROL
+    decision = progressive.verify_decision(tmp_path, retry, state, stage, candidate, control)
+    progressive.record(work / reanchor.CANDIDATE_RECEIPT, candidate)
+    progressive.record(work / reanchor.PAIR_RECEIPT, decision)
+    args = (tmp_path, work, state, original)
+    assert reanchor.rejected_reanchor_witness(*args) is None
+
+    terminal = {**reanchor._failure(plan, probe), "decision_sha256": progressive.recipe_digest(decision)}
+    result_path = directory / "result.json"
+    progressive.record(result_path, terminal)
+    assert reanchor.rejected_reanchor_witness(*args) == progressive.recipe_digest(terminal)
+
+    observations[stage.end]["t"] = deadline
+    write_metrics()
+    assert reanchor.rejected_reanchor_witness(*args) is None
+    observations[stage.end]["t"] = now
+    write_metrics()
+
+    progressive.record(result_path, {**terminal, "decision_sha256": "changed"})
+    with pytest.raises(ValueError, match="reanchor evidence changed"):
+        reanchor.rejected_reanchor_witness(*args)
+
+
 @pytest.mark.parametrize("mode", ["failed", "ordinary", "continuous", "narrow_miss", "alternate_rate", "alternate_near",
                                   "alternate_two_early", "scheduled_alternate", "ordinary_alternate", "ordinary_recovering"])
 def test_completed_reanchor_replays_the_same_pair_without_new_compute(modules, tmp_path, monkeypatch, mode):

@@ -51,6 +51,7 @@ TAIL_DIRECTORY = "progressive/dec11_tail"
 RESERVE_TAIL_DIRECTORY = "progressive_v2/reserve_tail"
 RESERVE_TAIL_VARIANT = "v2_reserve"
 NEAR_MISS_TAIL_VARIANT = "progressive_near_miss"
+LATE_RESERVE = "late_reserve"
 PAIRED_CE_VARIANT = "progressive_paired_ce"
 
 
@@ -116,6 +117,7 @@ def tail_run(plan, role):
                  "after_headroom": "near_miss_after_headroom",
                  "allocation_low_dropout": "allocation_low_dropout", "compact": "near_miss_compact",
                  "compact_smooth": "near_miss_compact_smooth", "compact_four": "near_miss_compact_four",
+                 LATE_RESERVE: "near_miss_late_reserve",
                  "batch128_incumbent_fixed_tail": "batch128_incumbent_fixed_tail",
                  "batch128_incumbent_four_fixed_tail": "batch128_incumbent_four_fixed_tail",
                  LAYER_CAPPED_CADENCE: "near_miss_layer_capped_cadence"}.get(phase, "near_miss")

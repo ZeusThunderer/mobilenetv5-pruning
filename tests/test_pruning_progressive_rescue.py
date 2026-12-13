@@ -276,6 +276,7 @@ def test_near_miss_freezes_the_verified_reserve_at_its_actual_step(modules, tmp_
     (1, 500, .8347, .6324541997909546, True, True),
     (1, 500, .8347, .63251, True, False),
     (1, 500, .8344, .6324541997909546, True, False),
+    (1, 500, .8347, .6324541997909546, "late", True),
 ])
 def test_ordinary_four_cut_recovery_binds_the_actual_rejected_endpoint(modules, tmp_path, monkeypatch, attempt,
                                                                       offset, top1, loss, relative_ce, expected):
@@ -301,8 +302,10 @@ def test_ordinary_four_cut_recovery_binds_the_actual_rejected_endpoint(modules, 
         state.update(holdout=prior, accepted_at=time.time() - 120)
         (parent.parents[1] / "metrics.jsonl").write_text(json.dumps(prior) + "\n")
         original["control_source_holdout_sha256"] = progressive.recipe_digest(prior)
-        original["compact_rescue_max_ce"] = progressive.compact_rescue_parent_ce(original, state)
-        assert original["compact_rescue_max_ce"] == prior["loss"] + .00025
+        ceiling = progressive.compact_rescue_parent_ce(original, state)
+        assert ceiling == prior["loss"] + .00025
+        if relative_ce is True:
+            original["compact_rescue_max_ce"] = ceiling
     stage = progressive.reserve_stage(primary, original, False) if attempt else primary
     endpoint = stage.end + offset
     run = tmp_path / progressive.arm_name(tmp_path, original, f"candidate_{attempt}", moving=True)
@@ -342,6 +345,27 @@ def test_ordinary_four_cut_recovery_binds_the_actual_rejected_endpoint(modules, 
     progressive.record(work / "progressive_plan.json", original)
     progressive.record(work / f"progressive_candidate_{attempt}.json", candidate)
     progressive.record(work / f"progressive_attempt_{attempt}.json", result)
+
+    if relative_ce == "late":
+        reanchor = importlib.import_module("pruning_progressive_reanchor")
+        directory = work / rescue.recovery_directory(rescue.LATE_RESERVE)
+        assert not rescue.can_reopen(work, state, original["deadline"], attempt=attempt)
+        assert not rescue.can_reopen_late_reserve(tmp_path, work, state, original, original["deadline"])
+        assert rescue.freeze(tmp_path, directory, state, original, stage, result, attempt=rescue.LATE_RESERVE) is None
+        monkeypatch.setattr(reanchor, "rejected_reanchor_witness", lambda *_: "verified failed reanchor")
+        assert rescue.can_reopen_late_reserve(tmp_path, work, state, original, original["deadline"])
+        plan = rescue.freeze(tmp_path, directory, state, original, stage, result, attempt=rescue.LATE_RESERVE)
+        assert plan["reserve_sha256"] == progressive.recipe_digest(result)
+        assert plan["net"] == physical_net and plan["start"] == endpoint and plan["end"] == endpoint + 1000
+        assert "near_miss_late_reserve_candidate" in rescue.tail_run(plan, "candidate")
+        assert not (work / rescue.DIRECTORY).exists() and progressive.read(work / "progressive_plan.json") == original
+        assert rescue.freeze(tmp_path, directory, state, original, stage, result, attempt=rescue.LATE_RESERVE) == plan
+        progressive.record(directory / "result.json", {"passed": False})
+        assert not rescue.can_reopen_late_reserve(tmp_path, work, state, original, original["deadline"])
+        monkeypatch.setattr(reanchor, "rejected_reanchor_witness", lambda *_: "different reanchor outcome")
+        with pytest.raises(ValueError, match="registered near-miss recovery changed"):
+            rescue.freeze(tmp_path, directory, state, original, stage, result, attempt=rescue.LATE_RESERVE)
+        return
 
     assert rescue.can_reopen(work, state, original["deadline"], attempt=attempt) is expected
     if not attempt and expected:

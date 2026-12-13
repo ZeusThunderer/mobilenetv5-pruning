@@ -34,6 +34,7 @@ from pruning_progressive import (
     checkpoint_credit,
     checkpoint_interval,
     compact_rescue_ce_limit,
+    compact_rescue_parent_ce,
     comparison_control_key,
     control_source_holdout,
     holdout_window,
@@ -45,6 +46,7 @@ from pruning_progressive import (
     recovery_ceiling,
     reload_before_pruning_retry,
     reserve_stage,
+    reused_control_holdout,
     timed_phase,
     training_options,
     verify_arm,
@@ -56,6 +58,7 @@ from pruning_progressive import (
 from pruning_progressive_dose import verify_rejected_dose
 from pruning_progressive_headroom import _rotated_rejection
 from pruning_progressive_tail import (
+    LATE_RESERVE,
     NEAR_MISS_TAIL_VARIANT,
     STEPS,
     arm,
@@ -116,10 +119,17 @@ def supports_primary(plan):
 def recovery_directory(attempt):
     return {0: PRIMARY_DIRECTORY, AFTER_HEADROOM: "near_miss_after_headroom", COMPACT: COMPACT_DIRECTORY,
             COMPACT_SMOOTH: "near_miss_compact_smooth", COMPACT_FOUR: "near_miss_compact_four",
+            LATE_RESERVE: "near_miss_late_reserve",
             LAYER_CAPPED_CADENCE: "near_miss_layer_capped_cadence"}.get(attempt, DIRECTORY)
 
 
 def candidate_source(work, state, plan, stage, result, attempt):
+    late_reserve = attempt == LATE_RESERVE
+    if late_reserve:
+        if (plan.get("continuous_compact_recovery") is not True or "compact_rescue_max_ce" in plan
+                or (work / DIRECTORY / "plan.json").exists()):
+            return None
+        attempt = 1
     if attempt == 0 and plan.get("four_cut_dose_probe") is True:
         return None
     continuous = plan.get("continuous_compact_recovery") is True
@@ -157,8 +167,10 @@ def candidate_source(work, state, plan, stage, result, attempt):
             return None
         rows = [metrics.get(at, {}) for at in holdout_window(step)]
         floor = plan["min_top1"]
-        max_ce = compact_rescue_ce_limit(plan, state)
-        if (all(row.get("evaluator") == DETERMINISTIC_HOLDOUT and 0 < row.get("t", math.inf) < plan["deadline"]
+        max_ce = compact_rescue_parent_ce(plan, state) if late_reserve else compact_rescue_ce_limit(plan, state)
+        if (max_ce is not None
+                and (not late_reserve or any(row.get("loss", 0.) > compact_rescue_ce_limit(plan, state) for row in rows))
+                and all(row.get("evaluator") == DETERMINISTIC_HOLDOUT and 0 < row.get("t", math.inf) < plan["deadline"]
                 and 0 < row.get("loss", math.nan) <= max_ce for row in rows)
                 and all(floor <= row.get("top1", math.nan) <= 1 for row in rows[:2])
                 and round(floor - .0005, 4) <= rows[-1].get("top1", math.nan) < floor):
@@ -237,6 +249,31 @@ def has_time(stage, seconds):
     return seconds > .50 * (stage.end - stage.start) + 2 * 750 + CHECKPOINT_GRACE_SECONDS
 
 
+def late_reserve_witness(root, work, state, original):
+    from pruning_progressive_reanchor import rejected_reanchor_witness
+
+    if not reused_control_holdout(original, Stage(**original["stage"])):
+        return None
+    rejection = rejected_reanchor_witness(root, work, state, original)
+    if rejection is not None:
+        return recipe_digest((rejection, original["control_source_holdout_sha256"], compact_rescue_parent_ce(original, state)))
+    return None
+
+
+def can_reopen_late_reserve(root, work, state, original, deadline):
+    result_path = work / "progressive_attempt_1.json"
+    directory = work / recovery_directory(LATE_RESERVE)
+    terminal = directory / "result.json"
+    if (original.get("deadline") != deadline or original.get("candidate_first") is not True or not result_path.is_file()
+            or terminal.is_file() and read(terminal)["passed"] is not True):
+        return False
+    stage = reserve_stage(Stage(**original["stage"]), original, False)
+    selected = candidate_source(work, state, original, stage, read(result_path), LATE_RESERVE)
+    return (selected is not None and ((directory / "plan.json").is_file() or has_time(stage, deadline - time.time())
+            and shutil.disk_usage(root).free >= minimum_recovery_free(root, original, stage, selected[1]))
+            and late_reserve_witness(root, work, state, original) is not None)
+
+
 def pending_rescue_space(root, work, state, original, stage, result, deadline, *, attempt):
     tail = work / (PRIMARY_DIRECTORY if attempt == 0 else DIRECTORY)
     if (tail / "result.json").is_file() or not has_time(stage, deadline - time.time()):
@@ -260,9 +297,15 @@ def freeze(root, work, state, original, stage, result, *, attempt=1, headroom_wi
         return None
     source, step = selected
     continuous = original.get("four_cut_tail") is True
+    late_witness = None
+    if attempt == LATE_RESERVE:
+        late_witness = late_reserve_witness(root, work.parent, state, original)
+        if late_witness is None:
+            return None
     if continuous:
-        receipts = tuple(work.parent / name for name in ("progressive_plan.json", f"progressive_candidate_{attempt}.json",
-                                                         f"progressive_attempt_{attempt}.json"))
+        receipt_attempt = 1 if attempt == LATE_RESERVE else attempt
+        receipts = tuple(work.parent / name for name in ("progressive_plan.json", f"progressive_candidate_{receipt_attempt}.json",
+                                                         f"progressive_attempt_{receipt_attempt}.json"))
         if (not all(timely_receipt(path, original["deadline"]) for path in receipts)
                 or read(receipts[0]) != original or read(receipts[2]) != result
                 or verify_decision(root, original, state, stage, result["candidate"], SKIPPED_CONTROL) != result):
@@ -283,6 +326,8 @@ def freeze(root, work, state, original, stage, result, *, attempt=1, headroom_wi
                          accepted_parent=state, mask_net=mask_net)
     if headroom_witness:
         plan["headroom_witness"] = headroom_witness
+    if late_witness is not None:
+        plan["rejected_reanchor_sha256"] = late_witness
     if attempt == COMPACT_SMOOTH:
         if compact_tail_attempt(work.parent, original) != COMPACT_SMOOTH:
             return None
@@ -665,7 +710,7 @@ def reference(root, work, state, original, stage, plan, compute):
 def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1, headroom_witness=None):
     work = work / recovery_directory(attempt)
     compact = attempt in (COMPACT, COMPACT_SMOOTH, COMPACT_FOUR)
-    retain = compact or attempt in (LAYER_CAPPED_CADENCE, AFTER_HEADROOM)
+    retain = compact or attempt in (LAYER_CAPPED_CADENCE, AFTER_HEADROOM, LATE_RESERVE)
     if (work / "result.json").is_file():
         data = read(work / "result.json")
         if data["passed"]:

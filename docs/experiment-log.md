@@ -297,6 +297,25 @@ the forward path in its metric row. The same deterministic settings and
 quality thresholds apply. Compiled evaluations and the official
 ImageNet validation use their existing paths.
 
+C414's four-cut retry after the fixed-mask warm-up reached 83.36%,
+83.27% and 83.32% at its strict checks and stopped on the recovery trend.
+It did not launch a paired control. The earlier saved reserve retained
+33,264 verified removals and finished three images below the top-1
+floor. Its worst CE of 0.632454 falls within 0.00025 of C413's CE of
+0.632242. This saved reserve can enter one fixed-mask recovery after
+the measured reanchor rejection. The new receipt binds the original
+reserve and reanchor decisions, and the final acceptance still
+requires the original three strict holdouts and the same-parent
+paired control.
+
+The controller reopened C414 automatically at 03:19 Moscow time and
+restored the saved reserve at step 1,122,750. Its first strict holdout
+at step 1,123,000 reached 83.55% top-1 and CE 0.629804. The metric row
+recorded the audited forward and a 46.42-second elapsed time.
+The second strict holdout took 38.62 seconds and reached 83.39% top-1
+with CE 0.629727. The registered recovery window could no longer fit
+three passing checks, so the trainer stopped at step 1,123,250.
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1
