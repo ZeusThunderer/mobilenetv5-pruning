@@ -278,6 +278,17 @@ the live run and accepted C413 parent. There were 698 seconds before the
 worker's soft timeout when the request was set, with two more training
 intervals, two strict checks and the terminal save remaining.
 
+The fixed-mask C414 probe passed with three deterministic top-1 results
+of 83.61%, 83.50% and 83.57% and final CE of 0.630761. Its checkpoint
+was saved at 03:00:15 Moscow time before the one-shot audit. The original
+path reproduced the terminal metrics exactly. Both full passes produced
+the same raw BF16 logit digest over 10,000 images, the same label digest,
+and identical scored metrics. On the RTX 5070 Ti the original path took
+51.41 seconds and the bypass took 38.65 seconds, a 24.8% reduction. The
+four warmed 512-image runs took 2.635, 1.986, 1.986 and 2.636 seconds in
+original, bypass, bypass, original order. This measures inference on one
+saved checkpoint. The ordinary evaluator still supplies production gates.
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1
