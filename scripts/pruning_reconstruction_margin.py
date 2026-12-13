@@ -4,6 +4,7 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,8 +13,14 @@ from types import SimpleNamespace
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from pruning_campaign import complete_metric_lines
-from pruning_reconstruction import compare_training_panel, score_training_panel
+from pruning_reconstruction import (
+    TRAIN_PANEL_MARGIN_RADIUS,
+    TrainingPanelScore,
+    compare_training_panel,
+    score_training_panel,
+)
 from train import configure_cuda_training, verified_bounded_pack
 
 from sparsify.data.packed import PackedImageNet
@@ -84,7 +91,7 @@ def _verify_opening(arm, step):
         raise ValueError(f"Archived pack does not match the recorded opening at {arm.run}")
 
 
-def _panel_indices(arms, step):
+def _panel_indices(arms, step, panel_size):
     labels = PackedImageNet(arms[0].config.data.root, "train").labels
     original = shuffled_subset(labels, 10, step)
     calibration, screen = original[:GRADIENT_IMAGES], original[GRADIENT_IMAGES:GRADIENT_IMAGES + PANEL_SIZE]
@@ -99,8 +106,8 @@ def _panel_indices(arms, step):
                 or panel["calibration_indices_sha256"] != calibration_sha or panel["indices_sha256"] != screen_sha):
             raise ValueError(f"Archived training panels differ from the calibration receipt at {arm.run}")
     eligible = np.setdiff1d(np.arange(len(labels)), calibration + screen)
-    indices = np.random.default_rng(step).choice(eligible, 2 * PANEL_SIZE, replace=False).tolist()
-    return (indices[:PANEL_SIZE], indices[PANEL_SIZE:]), {"gradient_sha256": calibration_sha, "screen_sha256": screen_sha}
+    indices = np.random.default_rng(step).choice(eligible, 2 * panel_size, replace=False).tolist()
+    return (indices[:panel_size], indices[panel_size:]), {"gradient_sha256": calibration_sha, "screen_sha256": screen_sha}
 
 
 def _state(arm, meta):
@@ -119,7 +126,53 @@ def _state(arm, meta):
 
 
 @torch.no_grad()
-def _score_opening(state, arm, panels, baselines):
+def _score_panel(state, batches, compare_fp32_head):
+    if not compare_fp32_head:
+        return {"bf16": score_training_panel(state, batches, deterministic=True)}
+
+    classifier = state.model.classifier
+    if classifier.weight.dtype != torch.float32:
+        raise ValueError("The precision audit requires FP32 classifier parameters")
+    precise_logits = []
+
+    def observe_head(module, inputs, _output):
+        features, = inputs
+        with torch.autocast(features.device.type, enabled=False):
+            precise_logits.append(F.linear(features.float(), module.weight, module.bias))
+
+    with classifier.register_forward_hook(observe_head):
+        bf16 = score_training_panel(state, batches, deterministic=True)
+    if len(precise_logits) != len(batches):
+        raise ValueError("Expected one classifier call per training panel batch")
+
+    scores = torch.cat(precise_logits)
+    labels = bf16.labels.to(scores.device)
+    leaders = scores.topk(2).indices
+    correct = leaders[:, 0] == labels
+    rival = torch.where(correct, leaders[:, 1], leaders[:, 0])
+    margin = (scores.gather(1, labels[:, None]) - scores.gather(1, rival[:, None])).flatten()
+    ce = float(F.cross_entropy(scores, labels, label_smoothing=state.cfg.aug.smoothing))
+    if not math.isfinite(ce) or not torch.isfinite(margin).all():
+        raise ValueError("Nonfinite FP32 classifier score in the training panel")
+    return {"bf16": bf16, "fp32_head": TrainingPanelScore(ce, bf16.labels, correct.cpu(), margin.cpu())}
+
+
+def _standard_error(values):
+    return float(values.double().std()) / math.sqrt(values.numel()) if values.numel() > 1 else None
+
+
+def _panel_comparison(baseline, measured):
+    report = {"ce": measured.loss, "delta_ce": measured.loss - baseline.loss,
+              "correct": int(measured.correct.sum()), "mean_margin": float(measured.margin.mean()),
+              **compare_training_panel(baseline, measured)}
+    near_boundary = baseline.margin.abs() <= TRAIN_PANEL_MARGIN_RADIUS
+    report["accuracy_delta_se"] = _standard_error(measured.correct.float() - baseline.correct.float())
+    report["near_boundary_margin_delta_se"] = _standard_error((measured.margin - baseline.margin)[near_boundary])
+    return report
+
+
+@torch.no_grad()
+def _score_opening(state, arm, panels, baselines, compare_fp32_head):
     started = time.monotonic()
     state.cfg = arm.config
     prune = arm.config.prune
@@ -147,10 +200,12 @@ def _score_opening(state, arm, panels, baselines):
         measured = []
         for panel, baseline in zip(panels, baselines, strict=True):
             started = time.monotonic()
-            score = score_training_panel(state, panel, deterministic=True)
-            measured.append({"ce": score.loss, "delta_ce": score.loss - baseline.loss,
-                             "correct": int(score.correct.sum()), "mean_margin": float(score.margin.mean()),
-                             "seconds": time.monotonic() - started, **compare_training_panel(baseline, score)})
+            scores = _score_panel(state, panel, compare_fp32_head)
+            report = _panel_comparison(baseline["bf16"], scores["bf16"])
+            if compare_fp32_head:
+                report["fp32_head"] = _panel_comparison(baseline["fp32_head"], scores["fp32_head"])
+            report["seconds"] = time.monotonic() - started
+            measured.append(report)
     finally:
         for name, (rows, weights, masks) in saved.items():
             weight, mask = tensors[name]
@@ -163,7 +218,7 @@ def _score_opening(state, arm, panels, baselines):
             "apply_seconds": apply_seconds, "panels": measured}
 
 
-def audit(run_paths):
+def audit(run_paths, *, panel_size=PANEL_SIZE, compare_fp32_head=False):
     started = time.monotonic()
     arms = [_opening(path) for path in run_paths]
     anchor = arms[0]
@@ -185,7 +240,7 @@ def audit(run_paths):
         raise ValueError("Expected the exact common checkpoint after its scheduled returns")
     for arm in arms:
         _verify_opening(arm, step)
-    indices, original = _panel_indices(arms, step)
+    indices, original = _panel_indices(arms, step, panel_size)
     panels = [list(list_loader(anchor.config.data.root, panel, aug_cfg(anchor.config), step,
                               batch_size=anchor.config.data.batch_size, workers=2, augment=False, split="train"))
               for panel in indices]
@@ -198,12 +253,19 @@ def audit(run_paths):
     baselines, reports = [], []
     for panel_ids, batches in zip(indices, panels, strict=True):
         before_score = time.monotonic()
-        score = score_training_panel(state, batches, deterministic=True)
-        baselines.append(score)
-        reports.append({"images": len(panel_ids), "indices_sha256": _indices_sha(panel_ids), "indices": panel_ids,
-                        "baseline_ce": score.loss, "baseline_correct": int(score.correct.sum()),
-                        "baseline_mean_margin": float(score.margin.mean()), "baseline_seconds": time.monotonic() - before_score})
-    measured = [_score_opening(state, arm, panels, baselines) for arm in arms]
+        scores = _score_panel(state, batches, compare_fp32_head)
+        baselines.append(scores)
+        score = scores["bf16"]
+        report = {"images": len(panel_ids), "indices_sha256": _indices_sha(panel_ids), "indices": panel_ids,
+                  "baseline_ce": score.loss, "baseline_correct": int(score.correct.sum()),
+                  "baseline_mean_margin": float(score.margin.mean()), "baseline_ties": int((score.margin == 0).sum()),
+                  "baseline_seconds": time.monotonic() - before_score}
+        if compare_fp32_head:
+            head = scores["fp32_head"]
+            report["fp32_head"] = {"baseline_ce": head.loss, "baseline_correct": int(head.correct.sum()),
+                                   "baseline_mean_margin": float(head.margin.mean()), "baseline_ties": int((head.margin == 0).sum())}
+        reports.append(report)
+    measured = [_score_opening(state, arm, panels, baselines, compare_fp32_head) for arm in arms]
     if source_files != {name: _file_identity(source / name) for name in source_files}:
         raise ValueError("The common source checkpoint changed during the audit")
     return {"source": str(source), "source_step": step, "source_files": source_files, "source_meta_sha256": _sha(metadata),
@@ -217,9 +279,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run", type=Path, action="append", required=True, help="Existing candidate run directory; repeat for each pack")
     parser.add_argument("--output", type=Path, required=True, help="New JSON report path")
+    parser.add_argument("--panel-size", type=int, default=PANEL_SIZE, help="Images per independent training panel")
+    parser.add_argument("--compare-fp32-head", action="store_true", help="Also score an FP32 classifier on the same features")
     args = parser.parse_args()
     if len(args.run) < 2:
         parser.error("pass --run at least twice to compare openings")
+    if args.panel_size < 1:
+        parser.error("--panel-size must be positive")
     output = args.output.resolve()
     with LOCK.open("r") as lease:
         try:
@@ -230,7 +296,7 @@ def main():
             parser.error(f"output already exists: {output}")
         if not torch.cuda.is_available() or torch.cuda.get_device_name(0) != AUDITED_RMSNORM_DEVICE:
             parser.error(f"expected the campaign's {AUDITED_RMSNORM_DEVICE} at CUDA device 0")
-        report = audit(args.run)
+        report = audit(args.run, panel_size=args.panel_size, compare_fp32_head=args.compare_fp32_head)
         output.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=output.parent) as staging:
             path = Path(staging) / "report.json"

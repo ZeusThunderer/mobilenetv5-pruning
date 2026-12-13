@@ -483,6 +483,24 @@ same cap applies to the matched recovery continuation if the candidate
 passes. The reference prefix still follows the original no-cut recipe.
 The trial keeps the existing three-check absolute and paired gates.
 
+The clipped C415 continuation reached strict top-1 of 83.46% and 83.42%
+at +250 and +500, with CE 0.629355 and 0.630315. The latter observation
+made the remaining window infeasible. The controller saved the rejection
+without launching a no-cut control. C414 remains accepted at 2.576416×.
+
+A training-only replay scored both archived openings and their common
+C414 parent on two previously unused panels of 2,048 images each. The
+same BF16 backbone features went to the usual classifier and to an FP32
+classifier. On the parent, the FP32 calculation resolved all 43 and 36
+true-class ties with the best rival. The 23,760 opening changed the FP32
+correct counts by +2 and 0, with near-boundary margin changes −0.01147
+and +0.01347. The 11,880 opening changed the counts by −2 and +4, with
+margin changes −0.00179 and +0.00826. All four margin changes were within
+one paired standard error of zero. The two panels give different results
+for both openings. The replay occupied the RTX 5070 Ti for 111 seconds.
+The production acceptance evaluator continues to use its deterministic
+BF16 path. [Training replay](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/opening-margin-precision-audit.json)
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1
