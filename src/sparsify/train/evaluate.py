@@ -46,10 +46,11 @@ def autotune_headroom(gb: float = 4.0, device: str = "cuda") -> None:
 
 @torch.no_grad()
 def evaluate(model: torch.nn.Module, batches, *, amp: bool = True, per_sample: bool = False,
-             smoothing: float = 0.0, amp_dtype: torch.dtype = torch.bfloat16) -> dict:
+             smoothing: float = 0.0, amp_dtype: torch.dtype = torch.bfloat16, score_observer=None) -> dict:
     """`batches` yields (uint8 NCHW, labels) on the model's device. Returns top-1/top-5/mean loss
     (+ per-sample loss vector, for true-utility measurements). `smoothing` > 0: the loss is label-smoothed CE
-    (the training objective's loss term, for measurements that must match the gradients' objective)."""
+    (the training objective's loss term, for measurements that must match the gradients' objective).
+    A score observer may read each batch's logits, targets and ranked predictions."""
     was_training = model.training
     model.eval()
     n, c1, c5, loss_sum, losses, ces = 0, 0, 0, 0.0, [], []
@@ -72,6 +73,8 @@ def evaluate(model: torch.nn.Module, batches, *, amp: bool = True, per_sample: b
             logits = model(x)
         loss = F.cross_entropy(logits.float(), y, reduction="none", label_smoothing=smoothing)
         top5 = logits.topk(min(5, logits.shape[1]), dim=1).indices
+        if score_observer is not None:
+            score_observer(logits, y, top5)
         batch_loss = loss.sum()
         if amp and amp_dtype == torch.float16 and not math.isfinite(float(batch_loss)):
             raise FloatingPointError("FP16 holdout forward pass produced non-finite loss")

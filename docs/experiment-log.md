@@ -337,6 +337,15 @@ The campaign resumed at 03:41 Moscow time and recorded training from
 step 1,122,750. After startup, its first three complete 50-update
 intervals processed about 165 images per second.
 
+Both C414 opening cuts reduced CE on the original independent training
+screen. The 23,760-weight opening reduced it by 0.004567 and the
+11,880-weight opening by 0.003008. Both later missed the strict holdout
+top-1 window. The calibration receipt now includes paired prediction
+flips and the true-class margin change for both opening proposals.
+Selection uses the existing count and CE comparison. A standalone
+replay can check same-parent archived openings on two further disjoint
+training panels with the original gradient and screen images excluded.
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1

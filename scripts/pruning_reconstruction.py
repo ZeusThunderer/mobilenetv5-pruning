@@ -7,6 +7,7 @@ import os
 import random
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from statistics import median
 
@@ -28,9 +29,15 @@ from sparsify.pruning.reconstruction import (
     widen_row_cuts,
 )
 from sparsify.train.config import load
-from sparsify.train.evaluate import autotune_headroom, evaluate
+from sparsify.train.evaluate import (
+    autotune_headroom,
+    evaluate,
+    evaluate_deterministic_holdout,
+)
 from sparsify.train.loop import soft_ce
 from sparsify.train.state import aug_cfg, build_state
+
+TRAIN_PANEL_MARGIN_RADIUS = .25
 
 
 def _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
@@ -103,15 +110,54 @@ def measure_layer_costs(state, layout, edits):
     return {name: min(4., max(.25, fractions.get(name, reference) / reference)) for name in layout}
 
 
+@dataclass(frozen=True)
+class TrainingPanelScore:
+    loss: float
+    labels: torch.Tensor
+    correct: torch.Tensor
+    margin: torch.Tensor
+
+
 @torch.no_grad()
-def score_training_panel(state, batches):
+def score_training_panel(state, batches, *, deterministic=False):
     cfg = state.cfg
-    return evaluate(state.model, ((x.to(state.device), y.to(state.device)) for x, y in batches),
-                    smoothing=cfg.aug.smoothing)["loss"]
+    labels, correct, margins = [], [], []
+
+    def observe(logits, target, leaders):
+        matches = leaders[:, 0] == target
+        rival = torch.where(matches, leaders[:, 1], leaders[:, 0])
+        target_scores = logits.gather(1, target[:, None]).flatten().float()
+        rival_scores = logits.gather(1, rival[:, None]).flatten().float()
+        labels.append(target)
+        correct.append(matches)
+        margins.append(target_scores - rival_scores)
+
+    evaluator = evaluate_deterministic_holdout if deterministic else evaluate
+    result = evaluator(state.model, ((x.to(state.device), y.to(state.device)) for x, y in batches),
+                       smoothing=cfg.aug.smoothing, score_observer=observe)
+    score = TrainingPanelScore(result["loss"], torch.cat(labels).cpu(), torch.cat(correct).cpu(), torch.cat(margins).cpu())
+    if not math.isfinite(score.loss) or not torch.isfinite(score.margin).all():
+        raise ValueError("Nonfinite classification score in the independent training panel")
+    return score
+
+
+def compare_training_panel(baseline, edited):
+    """Measure paired decision changes on a fixed, labelled training panel."""
+    if not torch.equal(baseline.labels, edited.labels):
+        raise ValueError("The reconstruction comparison changed its training labels")
+    margin_delta = edited.margin - baseline.margin
+    near_boundary = baseline.margin.abs() <= TRAIN_PANEL_MARGIN_RADIUS
+    return {"correct_to_wrong": int((baseline.correct & ~edited.correct).sum()),
+            "wrong_to_correct": int((~baseline.correct & edited.correct).sum()),
+            "mean_margin_delta": float(margin_delta.mean()), "near_boundary_images": int(near_boundary.sum()),
+            "near_boundary_mean_margin_delta": float(margin_delta[near_boundary].mean()) if near_boundary.any() else None,
+            "baseline_ties": int((baseline.margin == 0).sum()), "edited_ties": int((edited.margin == 0).sum())}
 
 
 @torch.no_grad()
 def compare_train_cut(state, layout, indices, batches, baseline, original, calibrated):
+    if baseline.labels.numel() != len(indices):
+        raise ValueError("The scored training panel is incomplete")
     weights = {item.name: (matrix(item.param), matrix(mask))
                for item, mask in zip(state.prunables, state.halt.masks, strict=True)}
     measurements = []
@@ -128,15 +174,15 @@ def compare_train_cut(state, layout, indices, batches, baseline, original, calib
             for name, (rows, values, masks) in saved.items():
                 weight, mask = weights[name]
                 weight[rows], mask[rows] = values, masks
-    if not all(map(math.isfinite, (baseline, *measurements))):
-        raise ValueError("Nonfinite classification loss in the independent training panel")
     counts = [stats["pos_n"] for _, stats in (original, calibrated)]
     minimum = math.ceil(.98 * original[1]["requested_cut_target"])
-    choose_calibrated = ((counts[1] >= minimum and (counts[0] < minimum or measurements[1] <= measurements[0]))
+    choose_calibrated = ((counts[1] >= minimum and (counts[0] < minimum or measurements[1].loss <= measurements[0].loss))
                          or counts[0] < minimum and counts[1] > counts[0])
     return {"images": len(indices), "indices_sha256": hashlib.sha256(json.dumps(indices).encode()).hexdigest(),
-            "baseline_ce": baseline, "ordinary_delta_ce": measurements[0] - baseline,
-            "calibrated_delta_ce": measurements[1] - baseline, "ordinary_count": counts[0],
+            "baseline_ce": baseline.loss, "ordinary_delta_ce": measurements[0].loss - baseline.loss,
+            "calibrated_delta_ce": measurements[1].loss - baseline.loss, "ordinary_count": counts[0],
+            "ordinary_decision_changes": compare_training_panel(baseline, measurements[0]),
+            "calibrated_decision_changes": compare_training_panel(baseline, measurements[1]),
             "calibrated_count": counts[1], "calibrated_selected": choose_calibrated}
 
 
@@ -381,8 +427,6 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
         panel_loader = grads.list_loader(cfg.data.root, screen, aug_cfg(cfg), seed, cfg.data.batch_size, 2, augment=False)
         batches = list(panel_loader)
         baseline = score_training_panel(state, batches)
-        if not math.isfinite(baseline):
-            raise ValueError("Nonfinite classification loss in the independent training panel")
         calibration_hash = hashlib.sha256(json.dumps(indices).encode()).hexdigest()
         options_panel["independent_panel"] = (screen, batches, baseline, calibration_hash)
     # Publish the other dose first, with its origin in the same atomic receipt.

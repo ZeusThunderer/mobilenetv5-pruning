@@ -4386,6 +4386,8 @@ def test_joint_calibration_records_the_origin_without_changing_the_selection(pol
 
     def loader(root, indices, *args, **kwargs):
         panels.append(tuple(indices))
+        if kwargs.get("augment") is False:
+            return [(torch.ones(len(indices), 4), torch.zeros(len(indices), dtype=torch.long))]
         return [images]
 
     def collect(model, forward, parameters, loader, loss, *, dropout_seed):
@@ -4399,7 +4401,9 @@ def test_joint_calibration_records_the_origin_without_changing_the_selection(pol
     def evaluate(model, batches, **kwargs):
         x, y = next(iter(batches))
         scores.append(torch.equal(model[0].weight, original))
-        return {"loss": float(torch.nn.functional.cross_entropy(model(x), y))}
+        logits = model(x)
+        kwargs["score_observer"](logits, y, logits.topk(min(5, logits.shape[1]), dim=1).indices)
+        return {"loss": float(torch.nn.functional.cross_entropy(logits, y))}
 
     monkeypatch.setattr(calibration.grads, "list_loader", loader)
     monkeypatch.setattr(calibration.grads, "grad_sums", collect)
@@ -4423,6 +4427,8 @@ def test_joint_calibration_records_the_origin_without_changing_the_selection(pol
         assert a["stats"] == b["stats"] and a["stats"]["pos_n"] == target
         if allocation:
             assert a["training_screen"] == b["training_screen"] and a["training_screen"]["images"] == 1024
+            screen = a["training_screen"]
+            assert set(screen["ordinary_decision_changes"]) == set(screen["calibrated_decision_changes"])
             assert a["layer_costs"] == b["layer_costs"]
         assert torch.equal(a["layout"]["0.weight"], b["layout"]["0.weight"])
         for key, value in a["edits"]["0.weight"].items():
