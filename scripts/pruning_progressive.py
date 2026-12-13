@@ -280,6 +280,8 @@ def comparison_control_key(plan, stage, end):
     if plan.get("control_strict_window_only") is True:
         recovery_schedule = (stage.fixed, stage.average_from, stage.window[0], recovery_ceiling(stage, plan),
                              holdout_window(end)[0], plan["early_control_holdout_every"])
+    if "protected_width_fallback_sha256" in plan:
+        recovery_schedule = (recovery_schedule, "protected_width_fallback", plan["protected_width_fallback_sha256"])
     return control_key_at(stage, end, training_seed=plan.get("training_seed"), grad_accum_steps=plan.get("grad_accum_steps"),
                           recovery_schedule=recovery_schedule, training_crop_scale=plan.get("training_crop_scale"))
 
@@ -611,6 +613,9 @@ def launch_authorized(state, settings, stop, deadline, *, root=None):
             return True
         if matching_registration:
             from pruning_progressive_opening import can_open
+            from pruning_progressive_protected_fallback import (
+                can_reopen_protected_fallback,
+            )
             from pruning_progressive_reanchor import can_reanchor
             from pruning_progressive_rescue_batch import can_reopen_batch
             from pruning_progressive_rescue_ema import can_reopen_ema
@@ -619,6 +624,9 @@ def launch_authorized(state, settings, stop, deadline, *, root=None):
                     or can_reopen_ema(root, work, state, original, deadline)
                     or can_reopen_batch(root, work, state, original, deadline)
                     or can_open(root, work, state, original, deadline)
+                    or original.get("stage3_only") is True
+                    and can_reopen_protected_fallback(work, state, original, deadline,
+                                                      enabled=settings.get("progressive_protected_width_fallback") is True)
                     or original.get("stage3_only") is not True and can_reanchor(root, work, state, original, deadline))
         return False
     if (stop["reason"] != previous_stop
@@ -1504,6 +1512,11 @@ def calibration(root, work, plan, stage, compute, label, *, on_metric=None):
               "calibration_compact_warm_low": ("warm", "calibration_compact_warm"),
               "calibration_batch_reserve": ("batch_wide", "calibration_batch_wide"),
               "calibration_batch_accumulated": ("batch_wide", "calibration_batch_wide")}.get(label)
+    if label == "calibration_protected_width_fallback":
+        if ("protected_width_fallback_sha256" not in plan or "reused_fallback_calibration_sha256" not in plan
+                or plan.get("fallback_calibration") not in ("calibration_0", "calibration_1")):
+            raise ValueError("The protected fallback requires its frozen opening pack")
+        reused = "fallback", plan["fallback_calibration"]
     if reused is not None and f"reused_{reused[0]}_calibration_sha256" in plan:
         role, source = reused
         directory = (work.parent if label == "calibration_allocation" else work) / source
@@ -1537,7 +1550,8 @@ def calibration(root, work, plan, stage, compute, label, *, on_metric=None):
         # Reconstruction depends on the parent and signed dose, with no input for cut count.
         directory = work / "calibration_0"
     layer_options = {"max_layer_cut_fraction": plan["max_layer_cut_fraction"]} if "max_layer_cut_fraction" in plan else {}
-    if plan.get("stage2_second_cut") is True:
+    if plan.get("stage2_second_cut") is True or (label == "calibration_protected_width_fallback"
+                                                and plan.get("fallback_calibration_has_stage2") is True):
         layer_options["collect_stage2_live"] = True
     pack = activity(work, plan, label, prepare_pack, root, directory, plan["source"], dose, compute, remaining,
                     block=True, curvature=True, also=also, model_drop_rate=.2, train_img_size=224, label_smoothing=0.,
@@ -2489,6 +2503,13 @@ def run_cycle(root, cycle_work, state, settings, compute):
                     from pruning_progressive_opening import run_opening
 
                     reanchor = run_opening(root, work, state, plan, compute)
+                if rescue is None and reanchor is None and plan.get("stage3_only") is True:
+                    from pruning_progressive_protected_fallback import (
+                        run_protected_fallback,
+                    )
+
+                    reanchor = run_protected_fallback(root, work, state, plan, compute,
+                                                     enabled=settings.get("progressive_protected_width_fallback") is True)
             if reanchor is not None:
                 _, stage, result = reanchor
                 attempt = 0
@@ -2568,6 +2589,11 @@ def run_cycle(root, cycle_work, state, settings, compute):
         proof["opening_audit_sha256"] = actual_plan["opening_audit_sha256"]
     if "signed_repair_net" in actual_plan:
         proof["signed_repair_net"] = actual_plan["signed_repair_net"]
+    if "protected_width_fallback_sha256" in actual_plan:
+        from pruning_progressive_protected_fallback import protected_width_review
+
+        proof.update(protected_width_fallback_sha256=actual_plan["protected_width_fallback_sha256"],
+                     stage3_width_review_after=protected_width_review(state), stage2_second_cut=False)
     if reanchor is None and (stage2_enabled := stage2_second_cut_result(plan, state, attempt)) is not None:
         proof["stage2_second_cut"] = stage2_enabled
     if ce_extension is not None:
@@ -2613,6 +2639,10 @@ def verify_incumbent_rejection(root, work, plan, state, stage, result):
 
 
 def reanchor_acceptance_reason(plan):
+    if "protected_width_fallback_sha256" in plan:
+        from pruning_progressive_protected_fallback import REASON
+
+        return REASON
     if protected_pruning_policy(plan):
         from pruning_progressive_compact_challenger import (
             CHALLENGER_REASONS,
@@ -2682,10 +2712,17 @@ def verify_reanchored_pending(work, stage_work, state, pending, original, proof,
         verified_challenger,
     )
     from pruning_progressive_opening import replay_opening
+    from pruning_progressive_protected_fallback import (
+        protected_width_review,
+        replay_protected_fallback,
+    )
     from pruning_progressive_reanchor import replay_reanchor
 
     challenger = next((name for name, reason in CHALLENGER_REASONS.items() if reason == pending["reason"]), None)
-    if challenger is not None:
+    protected_fallback = "protected_width_fallback_sha256" in proof
+    if protected_fallback:
+        plan, stage, result = replay_protected_fallback(work.parent, stage_work, state, original)
+    elif challenger is not None:
         plan, stage, result = verified_challenger(work.parent, stage_work, state, original, attempt=challenger)
     else:
         replay = replay_opening if "opening_audit_sha256" in proof else replay_reanchor
@@ -2712,6 +2749,9 @@ def verify_reanchored_pending(work, stage_work, state, pending, original, proof,
             or proof.get("cadence_tail_sha256") != plan.get("cadence_tail_sha256")
             or proof.get("opening_audit_sha256") != plan.get("opening_audit_sha256")
             or proof.get("signed_repair_net") != plan.get("signed_repair_net")
+            or proof.get("protected_width_fallback_sha256") != plan.get("protected_width_fallback_sha256")
+            or protected_fallback and (proof.get("stage2_second_cut") is not False
+                                       or proof.get("stage3_width_review_after") != protected_width_review(state))
             or any(key in proof for key in ("rescue_sha256", "paired_ce_sha256", "retained_wide_dose", "wide_dose_growth",
                                            "compact_bracket_sha256"))
             or proof["reanchor_sha256"] != result["reanchor_sha256"] or proof["decision_sha256"] != recipe_digest(result)

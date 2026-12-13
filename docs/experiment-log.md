@@ -1372,6 +1372,28 @@ intact. A fresh registration from the same artifacts qualifies eight
 cuts at 30,639. Holding width at four instead qualifies 36,767 against
 the 30,639 reserve. These replays exercised plan registration on CPU.
 
+On C421 the first strict observation at +750 was 83.42% top-1. The
+registered rolling window recovered to 83.56%, 83.51% and 83.58% at
++1000, +1250 and +1500. Its candidate saved step 1,132,000 and entered
+the matched no-cut comparison. C421 accepted at 16:11:43 Moscow time
+with 85,788 physical removals, including 2,539 in Stage 2. It reached
+2.584971× at 83.58% top-1 and 149,149 removals per occupied hour. The
+paired top-1 gaps were −0.02, −0.01 and +0.09 percentage points.
+Controller `2675463` then registered C422 with eight cuts at 30,639,
+a four-cut reserve at the same dose and one shared Stage 2 calibration.
+[C421 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_421/accepted.json) · [C422 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_422/progressive_v3/progressive_plan.json)
+
+The protected controller can now use one shorter signed schedule after
+both registered arms have measured rejections and the existing recovery
+paths have been exhausted. It halves the reserve's cut count at the
+same per-cut target and reuses the reserve's archived opening from the
+same accepted parent. The fallback keeps the Stage 3 scope and runs a
+fresh matched control only after passing the absolute gates. The frozen
+recipe binds both rejections and the reused opening, including the pack
+path and checksum recorded by the failed reserve's first cut. A restart can
+resume the trial or publish a saved pass. After a pass, two further
+accepted cycles precede the next width increase.
+
 The trainer also accepts the +250 average anchor for extended compact
 controls. Previously it accepted only +500 and could reject a registered
 one-cut reference when the moving candidate qualified at a later endpoint.

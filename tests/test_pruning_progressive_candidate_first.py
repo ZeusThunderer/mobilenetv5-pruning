@@ -329,6 +329,147 @@ def test_unmeasured_width_failure_cools_down_without_a_quality_ceiling(progressi
     assert progressive.stage3_width_challenger(state, measured_pair=True, max_width=8).cuts == 8
 
 
+@pytest.mark.parametrize(("width", "joint_dose", "fallback_width"), [(4, False, 2), (2, False, 1), (8, True, 4)])
+def test_protected_fallback_reuses_the_incumbent_opening_and_replays(
+        progressive, tmp_path, monkeypatch, width, joint_dose, fallback_width):
+    fallback = importlib.import_module("pruning_progressive_protected_fallback")
+    bounded = importlib.import_module("pruning_bounded")
+    namespace = "progressive_v3"
+    work = tmp_path / "cycle_421" / namespace
+    work.mkdir(parents=True)
+    parent = tmp_path / "accepted/ckpt/step_01130500"
+    parent.mkdir(parents=True)
+    crop = [.5, 1.]
+    progressive.record(parent.parents[1] / "config.json", {"aug": {"scale": crop}})
+    primary = progressive.Stage(start=1130500, cuts=width, target=42895 if joint_dose else 30639, lr=1.9e-6)
+    seed = 1
+    state = {"cycle": 420, "step": primary.start, "checkpoint": str(parent), "live_weights": 114500000}
+    deadline = time.time() + 10000
+    request = {"version": 3, "initial_cycle": 398, "candidate_first": True}
+    original = {"cycle": 421, "deadline": deadline, "work": namespace, "stage": asdict(primary),
+                "parent": str(parent), "source": str(parent), "registration_sha256": progressive.recipe_digest(request),
+                "total": 295889472, "min_top1": .835, "max_loss": .69, "stage3_only": True, "training_crop_scale": crop,
+                "pruning_config": str(progressive.STAGE3_PRUNING_CONFIG), "exclude_groups": list(progressive.PROTECTED_CUT_GROUPS),
+                "training_seed": seed, "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12,
+                "candidate_first": True, "continuous_compact_recovery": True, "control_strict_window_only": True,
+                "decision_holdout_only": True, "stop_infeasible": True, "continue_feasible_window": True,
+                "control_source_holdout_sha256": "source", "early_control_holdout_every": 500, "stage2_second_cut": True}
+    if joint_dose:
+        original.update(incumbent_target=30639, joint_reserve_calibration=True, stage3_dose_predecessor_sha256="measured")
+    else:
+        original["shared_reserve_calibration"] = True
+    progressive.record(work / "progressive_plan.json", original)
+    incumbent = progressive.reserve_stage(primary, original, False)
+    decisions = []
+    for attempt, stage in enumerate((primary, incumbent)):
+        name = progressive.arm_name(tmp_path, original, f"candidate_{attempt}", moving=True)
+        candidate = {"run": name, "passed": False, "checkpoint": str(tmp_path / name / "ckpt" / f"step_{stage.end:08d}")}
+        decision = {"plan_sha256": progressive.recipe_digest(original), "stage": asdict(stage), "candidate": candidate,
+                    "control": progressive.SKIPPED_CONTROL, "passed": False, "endpoint": stage.end}
+        progressive.record(work / f"progressive_candidate_{attempt}.json", candidate)
+        progressive.record(work / f"progressive_attempt_{attempt}.json", decision)
+        decisions.append(decision)
+    label = "calibration_1" if joint_dose else "calibration_0"
+    archive = work / label / "calibration.pt"
+    archive.parent.mkdir()
+    archive.touch()
+    manifest = {"source": str(parent), "target": incumbent.target, "budget": progressive.SIGNED_BUDGET,
+                "risk_cap": progressive.RISK_CAP, "layer_prefix": "blocks.3.", "training_crop_scale": crop,
+                "pruning_config": original["pruning_config"], "exclude_groups": original["exclude_groups"],
+                "training_images": 8000, "training_screen": {"images": 1024}, "sha256": "signed-pack",
+                "stage2_live_layout_layers": 102, "initial_cut": {"pos_n": incumbent.target, "neg_n": 0, "pos_sum": .006}}
+    progressive.record(archive.with_suffix(".json"), manifest)
+    incumbent_run = tmp_path / decisions[1]["candidate"]["run"]
+    incumbent_run.mkdir()
+    incumbent_config = {"prune": {"bounded_pack": str(archive), "bounded_digest": manifest["sha256"]}}
+    progressive.record(incumbent_run / "config.json", incumbent_config)
+    (incumbent_run / "metrics.jsonl").write_text(json.dumps({"kind": "prune", "first_mask_sha256": manifest["sha256"]}) + "\n")
+
+    derived, stage, *_ = fallback.protected_fallback_plan(work, state, original)
+    assert stage == replace(incumbent, cuts=fallback_width)
+    assert derived["fallback_calibration"] == label and derived["fallback_calibration_has_stage2"] is True
+    assert "stage2_second_cut" not in derived
+    assert progressive.comparison_control_key(derived, stage, stage.end) != progressive.comparison_control_key(
+        original, incumbent, stage.end,
+    )
+    assert fallback.can_reopen_protected_fallback(work, state, original, deadline, enabled=True)
+    assert not fallback.can_reopen_protected_fallback(work, state, original, deadline, enabled=False)
+    stop = {"state": "quality_stop", "reason": progressive.QUALITY_STOP_V3}
+    settings = {"progressive_pruning": request, "progressive_protected_width_fallback": True}
+    for module, name in (("pruning_progressive_rescue", "can_reopen"),
+                         ("pruning_progressive_rescue", "can_reopen_late_reserve"),
+                         ("pruning_progressive_ce", "can_reopen_reserve"),
+                         ("pruning_progressive_rescue_batch", "can_reopen_batch"),
+                         ("pruning_progressive_rescue_ema", "can_reopen_ema")):
+        monkeypatch.setattr(importlib.import_module(module), name, lambda *_a, **_kw: False)
+    assert progressive.launch_authorized(state, settings, stop, deadline, root=tmp_path)
+    assert not progressive.launch_authorized(
+        state, {**settings, "progressive_protected_width_fallback": False}, stop, deadline, root=tmp_path
+    )
+    compute = SimpleNamespace(deadline=deadline, remaining_seconds=10000, checkpoint=lambda: 10000)
+
+    def prepare(_root, directory, source, dose, _compute, _remaining, **options):
+        assert directory == archive.parent and source == str(parent) and dose["target"] == incumbent.target
+        assert options["collect_stage2_live"] is True and options["also"] is None
+        return {"pack": str(archive), "sha256": manifest["sha256"], "layer_prefix": manifest["layer_prefix"],
+                "exclude_groups": manifest["exclude_groups"]}
+
+    monkeypatch.setattr(bounded, "prepare_pack", prepare)
+    calibrated = progressive.calibration(tmp_path, work, derived, stage, compute, f"calibration_{fallback.ATTEMPT}")
+    assert calibrated["pack"] == str(archive) and "enable_stage2_live" not in calibrated
+
+    def reject_primary(_root, _work, plan, _state, stage, result):
+        assert plan == original and stage == primary and result == decisions[0]
+
+    monkeypatch.setattr(fallback, "verify_incumbent_rejection", reject_primary)
+    monkeypatch.setattr(fallback, "verify_decision", lambda *_a: decisions[1])
+    name = progressive.arm_name(tmp_path, derived, f"candidate_{fallback.ATTEMPT}", moving=True)
+    checkpoint = tmp_path / name / "ckpt" / f"step_{stage.end:08d}"
+    checkpoint.mkdir(parents=True)
+    progressive.record(checkpoint.parents[1] / "config.json",
+                       {"prune": {"bounded_pack": str(archive), "bounded_digest": manifest["sha256"]}})
+    (checkpoint.parents[1] / "metrics.jsonl").write_text(json.dumps({"kind": "prune", "first_mask_sha256": manifest["sha256"]}) + "\n")
+    control = tmp_path / "verified-control/ckpt" / f"step_{stage.end:08d}"
+    decision = {"passed": True, "net": stage.nominal_net, "candidate": {"checkpoint": str(checkpoint)},
+                "control": {"checkpoint": str(control)}, "endpoint": stage.end}
+
+    def run(_root, directory, plan, _state, recipe, _compute, attempt):
+        assert directory == work and plan == derived and recipe == stage and attempt == fallback.ATTEMPT
+        progressive.record(work / f"progressive_attempt_{attempt}.json", decision)
+        return decision
+
+    monkeypatch.setattr(fallback, "run_attempt", run)
+    monkeypatch.setattr(fallback, "_paired_result", lambda _r, _w, _s, _p, _stage, evidence, **_kw: evidence)
+    launched = fallback.run_protected_fallback(tmp_path, work, state, original, compute, enabled=True)
+    assert launched[:2] == (derived, stage) and launched[2]["net"] == stage.nominal_net
+    assert fallback.can_reopen_protected_fallback(work, state, original, deadline, enabled=False)
+    assert fallback.run_protected_fallback(tmp_path, work, state, original, compute, enabled=False) == launched
+    proof = {**progressive.protected_pruning_policy(derived), "work": namespace, "stage": asdict(stage),
+             "attempt": 0, "quality_streak": 0, "stage2_second_cut": False, "training_seed": seed,
+             "control_checkpoint": str(control), "registration_sha256": original["registration_sha256"],
+             "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12,
+             "reanchor_sha256": launched[2]["reanchor_sha256"], "decision_sha256": progressive.recipe_digest(launched[2]),
+             "protected_width_fallback_sha256": derived["protected_width_fallback_sha256"],
+             "stage3_width_review_after": fallback.protected_width_review(state)}
+    pending = {"deadline_policy": {"progressive": proof}, "reason": fallback.REASON, "checkpoint": str(checkpoint),
+               "previous_checkpoint": state["checkpoint"], "step": stage.end, "net_removed": stage.nominal_net,
+               "live_weights": state["live_weights"] - stage.nominal_net}
+    monkeypatch.setattr(progressive, "committed_before", lambda directory, *_a, **_kw: directory == work.parent)
+    assert progressive.verify_pending(work.parent, state, pending, deadline)
+    proof["stage2_second_cut"] = True
+    with pytest.raises(ValueError, match="reanchored pair"):
+        progressive.verify_pending(work.parent, state, pending, deadline)
+    progressive.record(incumbent_run / "config.json", {"prune": {**incumbent_config["prune"], "bounded_digest": "replaced"}})
+    assert fallback.protected_fallback_plan(work, state, original) is None
+    progressive.record(incumbent_run / "config.json", incumbent_config)
+    progressive.record(work / "progressive_attempt_1.json", {**decisions[1], "passed": True})
+    assert fallback.protected_fallback_plan(work, state, original) is None
+    with pytest.raises(ValueError, match="two measured rejections"):
+        fallback.replay_protected_fallback(tmp_path, work, state, original)
+    progressive.record(work / "progressive_attempt_1.json", {**decisions[1], "candidate": {"passed": False, "reason": "timeout"}})
+    assert fallback.protected_fallback_plan(work, state, original) is None
+
+
 def test_second_cut_scope_trial_uses_one_opening_pack_and_same_dose_reserve(progressive, tmp_path, monkeypatch):
     bounded = importlib.import_module("pruning_bounded")
     prior = progressive.Stage(start=1127000, cuts=2, target=30639, lr=1.9e-6)
