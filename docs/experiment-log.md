@@ -628,6 +628,17 @@ that observation made the three-check window infeasible. The final
 checkpoint preserved the same mask and still had exactly 93,140 fewer
 physical nonzeros than accepted C414. No matched control ran. [Fixed-mask tail result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/compact_challenger/fixed_tail/result.json)
 
+A replay applied the same checksummed opening and used the original
+69-update return schedule. Its compiled opening evaluation and gradient
+benefit differed slightly from the earlier trajectory. Both comparisons
+at the return used the same replayed weights, collector and 9,979
+restored positions. The optional survivor correction applied to 6,510
+blocks. The signed estimate charged 0.000856 against a benefit of 0.015000
+for those returns. On two distinct training panels the correction raised
+BF16 CE by 0.003004 and 0.002622 relative to the ordinary return. Correct
+counts changed by −5 and +1. The screen rejected the correction after
+283 occupied seconds. [Direct return comparison](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/direct_return_screen/result.json)
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1
