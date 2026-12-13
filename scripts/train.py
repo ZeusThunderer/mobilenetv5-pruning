@@ -46,6 +46,7 @@ from sparsify.train.hooks import (
     PANEL_CONSENSUS_STOP,
     STAGE2_ALLOCATION_STOP,
     BoundedNetShortfall,
+    Stage2MaskShortfall,
     stage_bounded_defrost,
     standard_hooks,
     validate_stage2_live_offsets,
@@ -373,6 +374,7 @@ def main() -> None:
     layer_fraction = getattr(cfg.prune, "max_layer_cut_fraction", None)
     enable_stage2_live = getattr(cfg.prune, "enable_stage2_live", False)
     stage2_live_offsets = getattr(cfg.prune, "stage2_live_offsets", None)
+    stage2_early_mask_guard = getattr(cfg.prune, "stage2_early_mask_guard", False)
     if hasattr(cfg.prune, "stage2_live_offsets"):
         validate_stage2_live_offsets(stage2_live_offsets, enabled=enable_stage2_live, last_cut=last_cut_offset)
     if type(single_opening) is not bool or single_opening and (
@@ -388,6 +390,9 @@ def main() -> None:
                         and cfg.defrost.offset == RETURN_OFFSET and cfg.defrost.protect_ticks == 8 and not compensate_returns
                         and not getattr(cfg.prune, "compensated_attenuation", False) and isinstance(excluded_groups, list)
                         and all(group in excluded_groups for group in ("stem", "classifier")))
+    if type(stage2_early_mask_guard) is not bool or stage2_early_mask_guard and (
+            not (protected_stage3 and enable_stage2_live and stage2_live_offsets and len(stage2_live_offsets) > 1)):
+        raise ValueError("Early Stage 2 mask rejection requires a protected schedule with added Stage 2 cuts")
     if (pack_path and cfg.prune.every == CUT_INTERVAL and last_cut_offset in PROTECTED_WIDE_CUT_OFFSETS[1:]
             and (not protected_stage3 or getattr(cfg.prune, "bounded_method", None) != "curvature" or not cfg.prune.enabled)):
         raise ValueError("The extended Stage 3 schedule requires explicit protected archived curvature and recent-victim returns")
@@ -547,6 +552,8 @@ def main() -> None:
                                          last_cut=last_cut_offset)
         if previous_prune.get("stage2_live_offsets") != stage2_live_offsets:
             raise ValueError("Live Stage 2 offsets changed on resume")
+        if previous_prune.get("stage2_early_mask_guard", False) is not stage2_early_mask_guard:
+            raise ValueError("Early Stage 2 mask rejection changed on resume")
         if (previous_prune.get("max_layer_cut_fraction") != layer_fraction
                 or layer_fraction is not None and previous_prune.get("noise_floor") != cfg.prune.noise_floor):
             raise ValueError("Layer cut limit settings changed on resume")
@@ -889,7 +896,8 @@ def main() -> None:
         trained_cleanly = True
     except BoundedNetShortfall as exc:
         # This guard runs after a complete cut or return, so its mask can still support a new branch.
-        save_after_error = getattr(cfg.prune, "bounded_budget_carry_multiplier", None) is not None
+        save_after_error = (not isinstance(exc, Stage2MaskShortfall)
+                            and getattr(cfg.prune, "bounded_budget_carry_multiplier", None) is not None)
         print(exc, file=sys.stderr, flush=True)
         raise SystemExit(os.EX_PROTOCOL) from exc
     finally:

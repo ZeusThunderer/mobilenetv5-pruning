@@ -445,11 +445,15 @@ def prepare_training(
     recovery_start: int | None = None, stop_at_stage: bool = False,
 ) -> tuple[Path | None, tuple[str | Path, ...]]:
     """Return a terminal checkpoint or prepare to resume an interrupted run."""
+    from sparsify.train.hooks import STAGE2_MASK_SHORTFALL
+
     metrics = run / "metrics.jsonl"
     if metrics.is_file():
         for _, row in complete_metric_lines(metrics.read_bytes()):
             if row["kind"] == "bounded_net_shortfall":
                 reason = f"Bounded cut cannot reach its frozen net minimum at {run}"
+            elif row["kind"] == STAGE2_MASK_SHORTFALL:
+                reason = f"Stage 2 mask cannot reach its frozen net minimum at {run}, step {row['step']}"
             elif row["kind"] == "panel_consensus_stop" or (
                     row["kind"] == "panel_consensus_screen" and row.get("passed") is False):
                 reason = f"Live training-panel consensus stopped at {run}, step {row['step']}"
@@ -1139,12 +1143,18 @@ def ensure_training(
             raise ValueError("Live Stage 2 requires a protected archived 2-, 4-, 8- or 13-cut Stage 3 schedule and calibrated quotas")
         if enable_stage2_live:
             options["prune.enable_stage2_live"] = True
+        offsets = None
         if "stage2_live_offsets" in bounded_cut:
             from sparsify.train.hooks import validate_stage2_live_offsets
 
             offsets = bounded_cut["stage2_live_offsets"]
             validate_stage2_live_offsets(offsets, enabled=enable_stage2_live, last_cut=last_cut)
             options["prune.stage2_live_offsets"] = offsets
+        early_stage2 = bounded_cut.get("stage2_early_mask_guard", False)
+        if type(early_stage2) is not bool or early_stage2 and (offsets is None or len(offsets) < 2):
+            raise ValueError("Early Stage 2 mask rejection requires added Stage 2 cuts")
+        if early_stage2:
+            options["prune.stage2_early_mask_guard"] = True
         postmask = bounded_cut.get("recent_postmask_gradients", False)
         if type(postmask) is not bool or postmask and not (long_ramp and repair_recent_defrost):
             raise ValueError("Post-mask return gradients require recent-victim defrost and the long ramp")
@@ -1324,6 +1334,7 @@ def ensure_training(
                 "prune.live_panel_consensus_energy_cap": None,
                 "prune.enable_stage2_live": False,
                 "prune.stage2_live_offsets": None,
+                "prune.stage2_early_mask_guard": None,
                 "prune.live_stage2_cut_fraction": None,
                 "prune.max_layer_cut_fraction": None,
                 "defrost.repair_recent": None,

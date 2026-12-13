@@ -1502,6 +1502,26 @@ Stage 2 open at +132 and +264. Its reserve keeps only +132. The new
 retention precheck is frozen in the C425 plan.
 [C424 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_424/accepted.json) · [C425 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_425/progressive_v3/progressive_plan.json)
 
+C425's two live Stage 2 cuts selected 6,889 and 7,721 signed-positive
+weights. The latter filled the 18% quota. The arm needs at least 6,890
+Stage 2 removals in both the final mask and saved weights. Its returns
+record aggregate counts, so the exact Stage 2 retention still needs the
+saved checkpoint.
+
+A future expanded Stage 2 arm can record the exact mask change at every
+return, including older weights restored by the Adam fallback. Once the
+last live Stage 2 cut has returned its selected weights, later Stage 3 cuts
+leave the Stage 2 mask alone and later returns only reduce its halted count.
+The net Stage 2 count at that point bounds its final mask count. If the bound
+falls below the same registered retention requirement, the worker records
+the measured shortfall and goes directly to the incumbent dose and scope
+without paying for the remaining recovery or writing a terminal model.
+The controller replays the cut and return evidence before treating this as
+a measured rejection. Survivors still need the physical and holdout checks.
+Using C424's timing as a reference, a definite failure after the +333 return
+would avoid about eleven minutes of updates and evaluations plus the checkpoint
+write. The production guard has not yet been exercised.
+
 Protected rolling runs now record the signed minimum for a 60% dose increase
 with the current layer and Stage 2 quotas. With the optional policy enabled,
 the next cycle can try that dose after accepting a previous increase of at

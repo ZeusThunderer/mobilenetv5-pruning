@@ -1362,6 +1362,10 @@ def registered_plan(root, work, state, settings, compute):
         base["stage2_scope_predecessor_sha256"] = stage2_scope_predecessor
     if stage2_scope_predecessor is not None or stage2_inherited == STAGE2_EXPANDED_OFFSETS:
         base["stage2_live_offsets"] = list(STAGE2_EXPANDED_OFFSETS)
+        early_mask = (settings.get("progressive_stage2_early_mask_guard") is True if existing is None
+                      else existing.get("stage2_early_mask_guard") is True)
+        if early_mask:
+            base["stage2_early_mask_guard"] = True
         if not stage3_width_growth and stage3_dose_predecessor is None:
             base["stage2_reserve_offsets"] = list(STAGE2_OPEN_OFFSETS)
     if interpolated_dose:
@@ -1483,6 +1487,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("stage2_second_cut") is not base.get("stage2_second_cut")
                 or plan.get("stage2_control_precheck") is not base.get("stage2_control_precheck")
                 or plan.get("stage2_live_offsets") != base.get("stage2_live_offsets")
+                or plan.get("stage2_early_mask_guard") is not base.get("stage2_early_mask_guard")
                 or plan.get("stage2_reserve_offsets") != base.get("stage2_reserve_offsets")
                 or plan.get("stage2_scope_predecessor_sha256") != base.get("stage2_scope_predecessor_sha256")
                 or plan.get("bind_control_schedule") is not base.get("bind_control_schedule")
@@ -1670,6 +1675,8 @@ def calibration(root, work, plan, stage, compute, label, *, on_metric=None):
         pack["enable_stage2_live"] = True
         if len(offsets) > 1:
             pack["stage2_live_offsets"] = list(offsets)
+            if plan.get("stage2_early_mask_guard") is True:
+                pack["stage2_early_mask_guard"] = True
     return {**pack, "method": "curvature", "budget_carry": True, "row_cut_fraction_max": .02, "carry_multiplier": 2.,
             "refresh_reconstruction": True, "limit_compensation": True, "project_compensation": True,
             "localize_compensation": True, "repair_recent_defrost": True, "live_activation_residual": True}
@@ -1787,7 +1794,9 @@ def run_compact_control(run, work, compute, label, endpoint, allowance, launch):
 
 def signed_width_shortfall(root, plan, stage, run):
     """Qualify an expanded signed schedule's rejection before a recovery checkpoint can exist."""
-    from pruning_deadline import verified_stage2_allocation
+    from pruning_deadline import recent_defrost_matches, verified_stage2_allocation
+
+    from sparsify.train.hooks import STAGE2_MASK_SHORTFALL, stage2_mask_shortfall
 
     dose_trial = stage2_dose_reserve(plan)
     offsets = stage2_arm_offsets(plan, run)
@@ -1799,7 +1808,7 @@ def signed_width_shortfall(root, plan, stage, run):
     try:
         rows = [row for _, row in complete_metric_lines((root / run / "metrics.jsonl").read_bytes())]
         cuts = [row for row in rows if row["kind"] == "prune"]
-        stops = [row for row in rows if row["kind"] == "bounded_net_shortfall"
+        stops = [row for row in rows if row["kind"] in ("bounded_net_shortfall", STAGE2_MASK_SHORTFALL)
                  or row["kind"] == "stage2_allocation_screen" and row.get("passed") is False]
         if len(stops) != 1 or [row["step"] for row in cuts] != stage.cut_steps[:len(cuts)]:
             return None
@@ -1817,6 +1826,18 @@ def signed_width_shortfall(root, plan, stage, run):
             screens = verified_stage2_allocation(rows, cuts, stage.start, stage.target, plan["live_stage2_cut_fraction"],
                                                  interval=CUT_INTERVAL, positive_offsets=offsets[1:])
             return stop if len(cuts) == stage.cut_steps.index(stop["step"]) and screens[-1] == stop else None
+        if stop["kind"] == STAGE2_MASK_SHORTFALL:
+            if plan.get("stage2_early_mask_guard") is not True or len(offsets) < 2:
+                return None
+            returns = [row for row in rows if row["kind"] == "defrost"]
+            verified_stage2_allocation(rows, cuts, stage.start, stage.target, plan["live_stage2_cut_fraction"],
+                                       complete=True, interval=CUT_INTERVAL, positive_offsets=offsets[1:])
+            expected = stage2_mask_shortfall(cuts, returns, stage.start, offsets)
+            if (expected is not None and all(stop.get(key) == value for key, value in expected.items())
+                    and not any(cut["neg_n"] or not 0 < cut["pos_n"] <= stage.target for cut in cuts)
+                    and recent_defrost_matches(returns, cuts, RETURN_RATIO, RETURN_OFFSET)):
+                return stop
+            return None
         counts = [row["pos_n"] for row in cuts]
         if any(type(n) is not int or not 0 <= n <= stage.target for n in counts) or any(row["neg_n"] != 0 for row in cuts):
             return None
@@ -2184,6 +2205,8 @@ def arm_inputs(plan, stage, name, *, moving, endpoint=None):
         offsets = stage2_arm_offsets(plan, name)
         inputs["prune.enable_stage2_live"] = bool(offsets)
         inputs["prune.stage2_live_offsets"] = list(offsets) if len(offsets) > 1 else None
+        if len(offsets) > 1 and plan.get("stage2_early_mask_guard") is True:
+            inputs["prune.stage2_early_mask_guard"] = True
     if moving and plan.get("retire_expired_collector") is True:
         inputs["train.retire_expired_collector"] = True
     if not moving and plan.get("control_strict_window_only") is True:
@@ -3108,6 +3131,8 @@ def verify_pending(work, state, pending, cutoff):
     if (plan.get("stage2_live_offsets") != expected_offsets or plan.get("stage2_reserve_offsets") != expected_reserve
             or scope_witness is not None and (expected_reserve is None or not plan.get("stage2_second_cut"))):
         raise ValueError("The Stage 2 trial changed its primary or reserve cut offsets")
+    if "stage2_early_mask_guard" in plan and (plan["stage2_early_mask_guard"] is not True or expected_offsets is None):
+        raise ValueError("Early Stage 2 mask rejection requires its registered added cuts")
     bracket = plan.get("stage3_dose_bracket") is True
     if "stage3_dose_bracket" in plan and (not bracket or not stage2_dose_reserve(plan)):
         raise ValueError("A protected dose bracket requires its measured same-scope comparison")

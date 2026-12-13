@@ -278,6 +278,41 @@ def test_sixty_percent_dose_records_a_measured_opening_shortfall(progressive, tm
     assert progressive.signed_width_shortfall(tmp_path, plan, stage, name) is None
 
 
+def test_stage2_mask_shortfall_replays_only_for_verified_expanded_arms(progressive, tmp_path):
+    from fast_pruning import QualityStop
+    from pruning_campaign import prepare_training
+
+    stage = progressive.Stage(start=1129000, cuts=8, target=100, lr=1.9e-6)
+    plan = {"cycle": 422, "work": "progressive_v3", "stage2_second_cut": True, "stage2_live_offsets": [132, 264],
+            "stage2_reserve_offsets": [132], "stage2_early_mask_guard": True, "live_stage2_cut_fraction": .18}
+    name = progressive.arm_name(tmp_path, plan, "candidate_0", moving=True)
+    run = tmp_path / name
+    run.mkdir()
+    rows = []
+    for index, step in enumerate(stage.cut_steps[:3]):
+        cut = {"kind": "prune", "step": step, "pos_n": 100, "neg_n": 0}
+        if index:
+            cut.update(stage2_count=14, stage2_limit=18, live_stage2_cut_fraction=.18)
+            rows.append({"kind": "stage2_allocation_screen", "step": step, "target_count": 100,
+                         "selected_count": 100, "stage2_count": 14, "stage2_limit": 18, "passed": True})
+        rows.extend((cut, {"kind": "defrost", "step": step + 69, "restored": 30, "stage2_restored": (0, 8, 7)[index],
+                           "target": 30, "recent_cut_step": step, "recent_gradient_steps": 69, "recent_restarted": 30,
+                           "recent_signed_benefit": 1.}))
+    stop = {"kind": "stage2_mask_shortfall", "step": stage.start + 333,
+            "maximum_stage2_mask_net": 13, "minimum_stage2_mask_net": 15, "t": time.time()}
+    metrics = run / "metrics.jsonl"
+    metrics.write_text("".join(json.dumps(row) + "\n" for row in (*rows, stop)))
+    with pytest.raises(QualityStop, match="Stage 2 mask"):
+        prepare_training(run, stage.start, stage.end)
+    assert progressive.signed_width_shortfall(tmp_path, plan, stage, name) == stop
+    assert progressive.verify_arm(tmp_path, plan, stage, {"passed": False, "run": name, "signed_shortfall": stop},
+                                  moving=True) == ({}, None)
+    assert progressive.signed_width_shortfall(tmp_path, {**plan, "stage2_early_mask_guard": False}, stage, name) is None
+    rows[-1]["stage2_restored"] = 5
+    metrics.write_text("".join(json.dumps(row) + "\n" for row in (*rows, stop)))
+    assert progressive.signed_width_shortfall(tmp_path, plan, stage, name) is None
+
+
 @pytest.mark.parametrize(("cuts", "accuracy", "ce_peak", "ceiling", "target", "small"), [
     (8, .8354, .001, None, 36767, False), (8, .8361, .001, None, 42895, False), (8, .8361, .0034, None, 36767, False),
     (8, .8361, .001, 36767, 33703, False), (8, .8361, .001, 33703, 32171, False),
@@ -3553,13 +3588,15 @@ def test_expanded_stage2_scope_uses_a_same_dose_reserve_and_replays(tmp_path, pr
     monkeypatch.setattr(stage3, "stage3_dose_probe", unexpected_dose)
     options = {"min_top1": quality[0], "max_loss": quality[1], "prunable_weights": quality[2],
                "mode": "moving", "progressive_pruning": request, "progressive_stage2_second_cut": True,
-               "progressive_stage3_observed_dose": True, "progressive_stage2_expand_scope": True}
+               "progressive_stage3_observed_dose": True, "progressive_stage2_expand_scope": True,
+               "progressive_stage2_early_mask_guard": True}
     compute = SimpleNamespace(deadline=deadline, remaining_seconds=20000, checkpoint=lambda: 20000)
     work = tmp_path / "cycle_422" / proof["work"]
     work.mkdir(parents=True)
     plan, stage = progressive.registered_plan(tmp_path, work, state, options, compute)
     assert stage == progressive.reserve_stage(stage, plan, False) == replace(prior, start=prior.end)
     assert plan["shared_reserve_calibration"] and plan["stage2_scope_predecessor_sha256"]
+    assert plan["stage2_early_mask_guard"] is True
     assert progressive.stage2_offsets(plan, 0) == (132, 264)
     assert progressive.stage2_offsets(plan, 1) == (132,)
     for arm, expected in ((0, [132, 264]), (1, None)):
@@ -3567,8 +3604,10 @@ def test_expanded_stage2_scope_uses_a_same_dose_reserve_and_replays(tmp_path, pr
         inputs = progressive.arm_inputs(plan, stage, run, moving=True)
         assert inputs["prune.enable_stage2_live"] is True
         assert inputs["prune.stage2_live_offsets"] == expected
+        assert inputs.get("prune.stage2_early_mask_guard", False) is (arm == 0)
         assert progressive.stage2_second_cut_result(plan, state, arm) is True
-    assert progressive.registered_plan(tmp_path, work, state, {**options, "progressive_stage2_expand_scope": False}, compute) == (plan, stage)
+    disabled = {**options, "progressive_stage2_expand_scope": False, "progressive_stage2_early_mask_guard": False}
+    assert progressive.registered_plan(tmp_path, work, state, disabled, compute) == (plan, stage)
 
     control_key = progressive.comparison_control_key(plan, stage, stage.end)
     window = {step: {**row, "step": step} for step, row in zip(stage.window, window.values(), strict=True)}

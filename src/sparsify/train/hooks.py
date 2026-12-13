@@ -31,10 +31,15 @@ from .recovery import COMPLETE_STEP, RECOVERY_DECISION, RECOVERY_INTERVAL, Recov
 
 PANEL_CONSENSUS_STOP = "panel_consensus_stop"
 STAGE2_ALLOCATION_STOP = "stage2_allocation_stop"
+STAGE2_MASK_SHORTFALL = "stage2_mask_shortfall"
 
 
 class BoundedNetShortfall(RuntimeError):
     """The remaining scheduled cuts cannot reach the branch's net removal floor."""
+
+
+class Stage2MaskShortfall(BoundedNetShortfall):
+    """The branch cannot retain enough Stage 2 removals after its last eligible cut."""
 
 
 def stage_bounded_defrost(state, edits, *, attenuated=False):
@@ -355,17 +360,69 @@ def compensated_attenuation_hook(logger):
     return fn
 
 
-def defrost_hook(logger, *, recent_offset=None, postmask=False, compensated=False):
+def stage2_mask_shortfall(cuts, returns, start, offsets):
+    """Use the completed mask edits as an upper bound after the last Stage 2 cut."""
+    if len(offsets) < 2 or not returns or len(returns) != len(cuts):
+        return None
+    last_step = start + (len(cuts) - 1) * CUT_INTERVAL + RETURN_OFFSET
+    if last_step < start + offsets[-1] + RETURN_OFFSET:
+        return None
+    removed = {}
+    restored = 0
+    for index, (cut, ret) in enumerate(zip(cuts, returns, strict=True)):
+        offset = index * CUT_INTERVAL
+        step = start + offset
+        count = cut.get("stage2_count", 0 if index == 0 else None)
+        gross = cut.get("pos_n")
+        stage2_restored = ret.get("stage2_restored")
+        if (cut.get("step") != step or ret.get("step") != step + RETURN_OFFSET or ret.get("recent_cut_step") != step
+                or type(count) is not int or type(gross) is not int or not 0 <= count <= gross
+                or (offset not in offsets and count != 0) or (offset in offsets[1:] and count == 0)
+                or type(ret.get("restored")) is not int or type(stage2_restored) is not int
+                or not 0 <= stage2_restored <= ret["restored"]):
+            return None
+        removed[offset] = count
+        restored += stage2_restored
+    minimum = removed[offsets[0]] + 1
+    maximum = sum(removed.values()) - restored
+    if maximum < minimum:
+        return {"step": last_step, "kind": STAGE2_MASK_SHORTFALL, "maximum_stage2_mask_net": maximum,
+                "minimum_stage2_mask_net": minimum}
+    return None
+
+
+def defrost_hook(logger, *, recent_offset=None, postmask=False, compensated=False, stage2_offsets=(), start=0):
+    def stage2_halted(state):
+        masks = [state.halt.masks[index] for index, item in enumerate(state.prunables) if item.name.startswith("blocks.2.")]
+        if not masks:
+            raise ValueError("Stage 2 retention requires its pruning mask inventory")
+        return int(torch.stack([torch.count_nonzero(mask) for mask in masks]).sum())
+
     def fn(state):
         if getattr(state, "compensated_attenuation", None) is not None:
             raise ValueError("Defrost would interrupt pending compensated attenuation")
         recent = ({"recent_cut_step": state.step - recent_offset, "recent_postmask_gradients": postmask,
                    "recent_compensated_returns": compensated}
                   if recent_offset is not None else {})
+        before = stage2_halted(state) if stage2_offsets else None
         st = state.defroster(state.halt, state.collector, state.optimizer, state.removed_since_defrost,
                              step=state.step, **recent)
         state.removed_since_defrost = 0
+        if before is not None:
+            restored = before - stage2_halted(state)
+            if not 0 <= restored <= st["restored"]:
+                raise ValueError("Stage 2 defrost changed its mask outside the recorded return count")
+            st["stage2_restored"] = restored
         logger.log(state.step, "defrost", **{k: v for k, v in st.items() if k != "step"})
+        if stage2_offsets and state.step >= start + stage2_offsets[-1] + RETURN_OFFSET:
+            cuts = _bounded_history(state.pruner.history, start, state.step)
+            returns = _bounded_history(state.defroster.history, start, state.step)
+            if cuts and returns and (stop := stage2_mask_shortfall(tuple(cuts.values()), tuple(returns.values()),
+                                                                   start, stage2_offsets)) is not None:
+                logger.log(state.step, STAGE2_MASK_SHORTFALL,
+                           maximum_stage2_mask_net=stop["maximum_stage2_mask_net"],
+                           minimum_stage2_mask_net=stop["minimum_stage2_mask_net"])
+                raise Stage2MaskShortfall("The frozen Stage 2 mask cannot retain the required removals")
     return fn
 
 
@@ -700,8 +757,9 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
     if state.defroster is not None:
         defrost_until = getattr(c.defrost, "until_offset", None)
         recent_offset = c.defrost.offset if getattr(c.defrost, "repair_recent", False) else None
+        stage2_offsets = c.prune.stage2_live_offsets if getattr(c.prune, "stage2_early_mask_guard", False) else ()
         return_victims = defrost_hook(logger, recent_offset=recent_offset, postmask=postmask,
-                                     compensated=compensate_returns)
+                                     compensated=compensate_returns, stage2_offsets=stage2_offsets, start=start)
         if defrost_until is None:
             defrost = Hook(c.defrost.every, return_victims, c.defrost.offset, "defrost")
         else:

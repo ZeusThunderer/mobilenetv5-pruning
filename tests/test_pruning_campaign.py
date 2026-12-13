@@ -426,11 +426,15 @@ def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path,
         cut.update(enable_stage2_live=True, calibrated_allocation=True)
     if offsets is not None:
         cut["stage2_live_offsets"] = offsets
+    early_stage2 = offsets is not None and len(offsets) > 1
+    if early_stage2:
+        cut["stage2_early_mask_guard"] = True
 
     def worker_ready(cfg):
         assert getattr(cfg.prune, "enable_stage2_live", False) is enable_stage2_live
         assert cfg.prune.until_offset == last_cut
         assert getattr(cfg.prune, "stage2_live_offsets", None) == offsets
+        assert getattr(cfg.prune, "stage2_early_mask_guard", False) is early_stage2
         raise InterruptedError("verified archived opening")
 
     monkeypatch.chdir(tmp_path)
@@ -447,6 +451,7 @@ def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path,
             assert config.prune.layer_prefix == "blocks.3."
         assert getattr(config.prune, "enable_stage2_live", None) is (True if enable_stage2_live else None)
         assert getattr(config.prune, "stage2_live_offsets", None) == offsets
+        assert getattr(config.prune, "stage2_early_mask_guard", False) is early_stage2
         assert (config.prune.every, config.prune.until_offset) == (132, last_cut)
         assert (config.prune.live_stage2_cut_fraction, config.prune.max_layer_cut_fraction) == (.18, .12)
         assert (config.defrost.every, config.defrost.offset, config.defrost.until_offset) == (132, 69, last_return)
@@ -473,11 +478,11 @@ def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path,
         runner.ensure_training("opening", source, None, 170000 + steps, steps,
                                bounded_cadence=(132, 69, 8), **opts)
     if offsets is not None:
-        omitted = {key: value for key, value in cut.items() if key != "stage2_live_offsets"}
+        omitted = {key: value for key, value in cut.items() if key not in ("stage2_live_offsets", "stage2_early_mask_guard")}
         with pytest.raises(runner.TrainingInputsError, match="prune.stage2_live_offsets"):
             runner.ensure_training("opening", source, None, 170000 + steps, steps,
                                    bounded_cadence=(132, 69, 8), **{**opts, "bounded_cut": omitted})
-        original = [arg for arg in sys.argv if not arg.startswith("prune.stage2_live_offsets=")]
+        original = [arg for arg in sys.argv if not arg.startswith(("prune.stage2_live_offsets=", "prune.stage2_early_mask_guard="))]
         monkeypatch.setattr(sys, "argv", [*original[:3], "--resume", "latest", *original[3:]])
         with pytest.raises(ValueError, match="Live Stage 2 offsets changed on resume"):
             trainer.main()
