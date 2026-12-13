@@ -37,6 +37,7 @@ from pruning_progressive_headroom import MIN_TOP1, verify_headroom_probe
 from pruning_sustained import committed_before
 from pruning_week import WEEK_SECONDS
 
+from sparsify.train.branch_cache import resident_branch_hint
 from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
 from sparsify.train.recovery import (
     COMPLETE_STEP,
@@ -54,6 +55,7 @@ NEAR_MISS_TAIL_VARIANT = "progressive_near_miss"
 LATE_RESERVE = "late_reserve"
 SINGLE_OPENING_RESERVE = "single_opening_reserve"
 CLIPPED_SINGLE_OPENING_RESERVE = "clipped_single_opening_reserve"
+PROTECTED_LOW_LR = "protected_low_lr"
 LATE_RESERVE_BATCH128 = "late_reserve_batch128"
 BATCH128_TAIL_ALLOWANCE = 2100
 PAIRED_CE_VARIANT = "progressive_paired_ce"
@@ -124,6 +126,7 @@ def tail_run(plan, role):
                  LATE_RESERVE: "near_miss_late_reserve",
                  SINGLE_OPENING_RESERVE: "near_miss_single_opening_reserve",
                  CLIPPED_SINGLE_OPENING_RESERVE: "near_miss_clipped_single_opening_reserve",
+                 PROTECTED_LOW_LR: "near_miss_protected_low_lr",
                  "late_reserve_ema": "near_miss_late_reserve_ema",
                  "late_reserve_ema_prefix": "near_miss_late_reserve_ema_prefix",
                  LATE_RESERVE_BATCH128: "near_miss_late_reserve_batch128",
@@ -204,8 +207,11 @@ def arm(root, work, plan, compute, role):
 
     label = run if automatic else "v2_reserve_tail_candidate" if reserve else f"dec11_tail_{role}"
     activity_work = work.parent if automatic else work
+    hints = {}
+    if near_miss and (resident := resident_branch_hint(parent)) is not None:
+        hints["resident_branch"] = resident
     tip = activity(activity_work, plan, label, train, run, root, parent, None, start, end - start, lr=plan["lr"],
-                   training_options=options, before_launch=before_launch)
+                   training_options=options, before_launch=before_launch, **hints)
     return verify_tail(tip, plan, role)
 
 

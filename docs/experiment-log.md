@@ -918,8 +918,35 @@ the registered fixed-mask recovery from that step, at the same
 1.9e-6 learning rate. The new restore measurements recorded 40.91
 seconds in total, including 33.80 seconds reading the AdamW state.
 The first two strict observations during recovery reached 83.57% and
-83.63% top-1 with CE 0.628235 and 0.627934.
+83.63% top-1 with CE 0.628235 and 0.627934. The third reached
+83.42% with CE 0.629500. The controller ended the recovery and recorded
+the failed terminal checkpoint's rotation.
 [Recovery plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/near_miss/plan.json) · [Recovery metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c416_progressive_v3_near_miss_candidate/metrics.jsonl)
+
+One reduced-rate fixed-mask retry starts from the original C416 reserve
+at step 1,125,000. It keeps all 39,916 verified removals, uses
+9.5e-7 LR and a 0.25 contribution from each new weight average, and
+runs at most 750 updates. All three strict observations must pass to
+open the old same-parent no-cut prefix and a matched continuation
+using the new LR and averaging fraction. [Reduced-rate plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/near_miss_protected_low_lr/plan.json)
+
+The reduced-rate retry restored the same source in 55.85 seconds,
+including 33.46 seconds for AdamW. It reached 83.40% top-1 and CE
+0.629274 at the first strict check and stopped after 250 updates.
+The comparator stayed deferred. On a bounded terminal save the
+writer can now keep reusable checkpoint pages under its existing memory
+guard. Fixed-mask retries offer the exact source identities to the
+reader, which chooses mapped reads only for fully resident components.
+The measured restore cost motivates this change. A live handoff with
+the new policy still needs timing.
+
+After both fixed-mask recoveries stopped, a fresh four-cut comparison
+started from accepted C415. It uses training seed 1 for both arms,
+23,760 positive signed weights per cut, 30% returns, the protected stem
+and classifier, and constant 1.9e-6 LR. Its registered net mask dose is
+66,528. Calibration used 8,000 labelled training images and prepared
+the protected 23,760-weight opening. The trainer loaded the frozen
+seed-1 recipe. [New training stream plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/new_training_stream/plan.json)
 
 New protected four-cut plans bind the fixed control's known endpoint
 and evaluation schedule to its comparison key. The control keeps the

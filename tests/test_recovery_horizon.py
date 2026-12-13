@@ -126,8 +126,18 @@ def test_training_hook_checkpoints_each_terminal_decision_on_its_actual_weight_s
     results = curve(losses, start=start)
     state = SimpleNamespace(
         tracker={"best": None}, fwd=None, model=None, prunables=[], stop=False,
-        cfg=SimpleNamespace(train=SimpleNamespace(keep_last=1)), removed_since_defrost=0,
+        cfg=SimpleNamespace(train=SimpleNamespace(keep_last=1), prune=SimpleNamespace(
+            bounded_pack="signed.pt" if mixed_evaluators else None,
+        )), removed_since_defrost=0,
     )
+    saved_hints = []
+    save = hooks.checkpoint.save
+
+    def observe_save(*args, **kwargs):
+        saved_hints.append(kwargs["cache_for_next_branch"])
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(hooks.checkpoint, "save", observe_save)
     monkeypatch.setattr(hooks, "evaluate", lambda *_: {**results[state.step], "top5": 0.96})
     monkeypatch.setattr(hooks, "evaluate_deterministic_holdout", hooks.evaluate)
     monkeypatch.setattr(hooks, "density", lambda _: {"compression": 1.1})
@@ -148,6 +158,7 @@ def test_training_hook_checkpoints_each_terminal_decision_on_its_actual_weight_s
     if stop_infeasible:
         assert meta["tracker"][RECOVERY_DECISION]["infeasible_step"] == start + terminal_steps
     assert len(list(endpoint.parent.glob("step_*"))) == 1
+    assert saved_hints == [mixed_evaluators]
 
 
 @pytest.fixture

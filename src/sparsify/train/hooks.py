@@ -507,7 +507,8 @@ def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bo
             tr["bad"] += 1
         logger.log(state.step, "tracker", best=tr["best"], best_step=tr["best_step"], bad=tr["bad"])
         if (recovered or recovery_terminal) and checkpoint.exists(run_dir, state.step) is None:
-            bounded_parent = recovered and bool(getattr(getattr(state.cfg, "prune", None), "bounded_pack", None))
+            # A bounded rejection can immediately seed a fixed-mask recovery.
+            bounded_parent = bool(getattr(getattr(state.cfg, "prune", None), "bounded_pack", None))
             checkpoint.save(state, run_dir, keep_last=state.cfg.train.keep_last, cache_for_next_branch=bounded_parent)
         if patience and tr["bad"] >= patience:
             print(f"early stop: no holdout {metric} improvement ≥ {min_delta} for {patience} evals "
