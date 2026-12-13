@@ -1128,6 +1128,14 @@ the measured net dose of 21,447 as its target after returns, which
 corresponds to 30,639 initial removals at the ordinary 30% return rate.
 [Matched signed-repair result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/wider_stage3_signed_repair_control/result.json)
 
+At 13:22 Moscow time the unattended controller replayed the pair
+and accepted C416 at step 1,125,250. The accepted model has 114,744,092
+physical nonzeros, 2.578690× compression and 83.55% top-1. The latest
+six accepted cycles averaged 24,481 removals per calendar hour. The
+current rate required for 20× is about 789,000 per hour. The controller
+rotated superseded checkpoints and started C417 calibration from the
+repaired C416 model at the same wider crop. [C416 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/accepted.json) · [C417 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_417/progressive_v3/progressive_plan.json)
+
 The progressive verifier now rejects completed arms that change the
 ordinary 0.5 recovery interpolation fraction. This keeps such runs
 out of the ordinary paired decision. The separate registered recovery
