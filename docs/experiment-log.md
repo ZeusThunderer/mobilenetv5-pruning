@@ -501,6 +501,19 @@ for both openings. The replay occupied the RTX 5070 Ti for 111 seconds.
 The production acceptance evaluator continues to use its deterministic
 BF16 path. [Training replay](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/opening-margin-precision-audit.json)
 
+A shared C414 calibration then produced two proposals of 95,040 positive
+removals with no negative removals and signed spend of about 0.03757 per
+proposal. Both kept the existing risk, per-row and per-layer limits. The
+screen used two new disjoint 2,048-image training panels and excluded the
+earlier gradient, calibration and precision-audit images. The ordinary
+allocation changed FP32 correct counts by 0 and +4. The calibrated allocation
+changed them by −2 and +2. Both reduced the mean FP32 near-boundary margin on
+the first panel, and the BF16 evaluation lost 13 and 8 correct predictions
+there. The predeclared screen required a positive near-boundary margin change
+and no loss of correct predictions in both panels. Neither passed. The
+complete shared run took 247 seconds. No recovery or production control ran
+for either proposal. [Wide-opening screen](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/wide_opening_screen/screen.json)
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1
