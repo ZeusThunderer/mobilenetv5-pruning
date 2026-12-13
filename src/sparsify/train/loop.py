@@ -169,13 +169,14 @@ def configure_training(state):
     if average_every is not None and (state.pruner is not None or state.defroster is not None):
         prune, defrost = state.cfg.prune, state.cfg.defrost
         last_cut = getattr(prune, "until_offset", None)
+        single_opening = getattr(prune, "bounded_single_opening", False) is True and last_cut == 0
         last_return = getattr(defrost, "until_offset", None)
         collect_until = getattr(train_cfg, "collect_until_step", None)
         if (state.pruner is None or state.defroster is None or state.collector is None
                 or not getattr(prune, "bounded_pack", None) or not getattr(prune, "bounded_method", None)
                 or not getattr(prune, "fresh_window", False) or not prune.budget_pos > 0 or prune.budget_neg
                 or type(prune.every) is not int or prune.every <= 0 or type(last_cut) is not int
-                or last_cut < prune.every or last_cut % prune.every or defrost.every != prune.every
+                or not single_opening and last_cut < prune.every or last_cut % prune.every or defrost.every != prune.every
                 or type(defrost.offset) is not int or not 0 < defrost.offset < prune.every
                 or type(last_return) is not int or last_return != last_cut + defrost.offset
                 or type(collect_until) is not int or collect_until < last_return
@@ -292,8 +293,13 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
             if state.pruner is not None:
                 prune = next((h for h in hooks if h.name == "prune"), None)
                 defrost = next((h for h in hooks if h.name == "defrost"), None)
+                opening_applied = (getattr(cfg.prune, "bounded_single_opening", False) is True
+                                   and getattr(cfg.prune, "until_offset", None) == 0
+                                   and state.tracker.get("bounded_initial") == {"sha256": cfg.prune.bounded_digest,
+                                                                                "method": cfg.prune.bounded_method})
                 if (prune is None or defrost is None or prune.until != collect_until - cfg.defrost.offset
-                        or not prune.due(prune.until) or defrost.until != collect_until or not defrost.due(defrost.until)):
+                        or not opening_applied and not prune.due(prune.until)
+                        or defrost.until != collect_until or not defrost.due(defrost.until)):
                     raise ValueError("Recovery averaging does not follow the bounded return and evaluation hooks")
         average.begin(state.step)
     margin_weight = getattr(cfg.train, "averaged_recovery_margin_weight", None)

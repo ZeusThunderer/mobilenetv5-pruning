@@ -60,6 +60,7 @@ CUT_INTERVAL, RETURN_OFFSET, PROTECTION_TICKS = 132, 69, 8
 COMPACT_CUTS = 8
 SHORT_CUTS = 4
 COMPACT_WIDTHS = (SHORT_CUTS, COMPACT_CUTS)
+OPENING_ONLY_CUTS = 1
 COMPACT_RESCUE_BASE_CE = .631
 COMPACT_RESCUE_PARENT_CE_SLACK = .00025
 RETURN_RATIO = .30
@@ -161,20 +162,20 @@ class Stage:
 
     @property
     def fixed(self):
-        if self.cuts in COMPACT_WIDTHS:
+        if self.cuts in (*COMPACT_WIDTHS, OPENING_ONLY_CUTS):
             final_return = (self.cuts - 1) * CUT_INTERVAL + RETURN_OFFSET
             return self.start + (final_return // RECOVERY_INTERVAL + 1) * RECOVERY_INTERVAL
         return self.start + 2000 * (self.cuts // 15)
 
     @property
     def average_from(self):
-        if self.cuts in COMPACT_WIDTHS:
+        if self.cuts in (*COMPACT_WIDTHS, OPENING_ONLY_CUTS):
             return self.fixed
         return self.fixed + RECOVERY_INTERVAL
 
     @property
     def end(self):
-        if self.cuts in COMPACT_WIDTHS:
+        if self.cuts in (*COMPACT_WIDTHS, OPENING_ONLY_CUTS):
             return self.fixed + 3 * RECOVERY_INTERVAL
         return self.fixed + 1250
 
@@ -279,7 +280,7 @@ def next_stage(previous, start, *, version, grow_dose=False, grow_wide=False, gr
     prior = Stage(**previous["stage"])
     if version == 1:
         return replace(prior, start=start, cuts=30)
-    if prior.cuts in COMPACT_WIDTHS:
+    if prior.cuts in (*COMPACT_WIDTHS, OPENING_ONLY_CUTS):
         cut_limit = previous.get("cut_ceiling")
         if (grow_compact and version in (3, 4) and prior.cuts == SHORT_CUTS and prior.lr == prior.floor_lr
                 and previous["attempt"] == 0 and previous.get("quality_streak", 0) >= 2
@@ -420,6 +421,7 @@ def launch_authorized(state, settings, stop, deadline, *, root=None):
                 or version >= 3 and can_reopen(work, state, deadline, attempt=0)):
             return True
         if version >= 3 and (work / "progressive_plan.json").is_file():
+            from pruning_progressive_opening import can_open
             from pruning_progressive_reanchor import can_reanchor
             from pruning_progressive_rescue_batch import can_reopen_batch
             from pruning_progressive_rescue_ema import can_reopen_ema
@@ -429,6 +431,7 @@ def launch_authorized(state, settings, stop, deadline, *, root=None):
                     and (can_reopen_late_reserve(root, work, state, original, deadline)
                          or can_reopen_ema(root, work, state, original, deadline)
                          or can_reopen_batch(root, work, state, original, deadline)
+                         or can_open(root, work, state, original, deadline)
                          or can_reanchor(root, work, state, original, deadline)))
         return False
     if (stop["reason"] != previous_stop
@@ -991,7 +994,8 @@ def registered_plan(root, work, state, settings, compute):
             base["lower_lr_sha256"] = headroom["lower_lr_sha256"]
     if incumbent_target is not None:
         base["incumbent_target"] = incumbent_target
-    compact_reserve = version in (3, 4) and candidate_first and source == parent and stage.cuts in COMPACT_WIDTHS and stage.target >= 4
+    compact_reserve = (version in (3, 4) and candidate_first and source == parent
+                       and stage.cuts in (*COMPACT_WIDTHS, OPENING_ONLY_CUTS) and stage.target >= 4)
     if (incumbent_target is not None or compact_reserve and incumbent_cuts is None) and (
             existing is None or existing.get("joint_reserve_calibration") is True):
         base["joint_reserve_calibration"] = True
@@ -1172,7 +1176,8 @@ def calibration(root, work, plan, stage, compute, label, *, on_metric=None):
     remaining = timed_phase(work, compute, label, CALIBRATION_SECONDS)
     name = arm_name(root, plan, label.replace("calibration_", "candidate_", 1), moving=True)
     directory = work / label
-    reused = {"calibration_reanchor": ("reserve", "calibration_1"), "calibration_allocation": ("primary", "calibration_0"),
+    reused = {"calibration_opening": ("primary", "calibration_0"),
+              "calibration_reanchor": ("reserve", "calibration_1"), "calibration_allocation": ("primary", "calibration_0"),
               "calibration_compact": ("primary", "calibration_0"),
               "calibration_compact_warm_low": ("warm", "calibration_compact_warm"),
               "calibration_batch_reserve": ("batch_wide", "calibration_batch_wide"),
@@ -1449,7 +1454,11 @@ def verify_dose(plan, state, stage, path, *, endpoint=None):
             or any(cut["neg_n"] or cut["noise_floor"] != 1e-8 or sum(cut["layer_removed"].values()) != cut["pos_n"] for cut in cuts)):
         raise ValueError("The progressive checkpoint disagrees with its signed cuts, returns or layer accounting")
     if (fraction := plan.get("live_stage2_cut_fraction")) is not None:
-        verified_stage2_allocation(rows, cuts, stage.start, stage.target, fraction, complete=True, interval=CUT_INTERVAL)
+        single_opening = stage.cuts == OPENING_ONLY_CUTS
+        screens = verified_stage2_allocation(rows, cuts, stage.start, stage.target, fraction,
+                                             complete=not single_opening, interval=CUT_INTERVAL)
+        if single_opening and screens:
+            raise ValueError("A single opening has no live stage 2 allocation screens")
     elif any("live_stage2_cut_fraction" in cut for cut in cuts):
         raise ValueError("The progressive checkpoint has an unregistered stage 2 allocation")
     if (fraction := plan.get("max_layer_cut_fraction")) is not None:
@@ -1569,6 +1578,8 @@ def arm_inputs(plan, stage, name, *, moving):
         inputs["seed"] = plan["training_seed"]
     if "grad_accum_steps" in plan:
         inputs["train.grad_accum_steps"] = plan["grad_accum_steps"]
+    if moving and stage.cuts == OPENING_ONLY_CUTS:
+        inputs["prune.bounded_single_opening"] = True
     skip_opening = skips_moving_opening_holdout(plan, stage) if moving else reused_control_holdout(plan, stage)
     if skip_opening:
         inputs["train.eval_at_start"] = False
@@ -1988,10 +1999,7 @@ def run_cycle(root, cycle_work, state, settings, compute):
                 if required:
                     check_resources(root, minimum_free=min(required))
                 reanchor = run_reanchor(root, work, state, plan, compute)
-            if reanchor is not None:
-                _, stage, result = reanchor
-                attempt = 0
-            else:
+            if reanchor is None:
                 if candidate_first and result["candidate"].get("checkpoint") and result["control"] == SKIPPED_CONTROL:
                     rescue = run_rescue(root, work, state, plan, stage, result, compute, attempt=LATE_RESERVE)
                     if rescue is None:
@@ -1999,7 +2007,14 @@ def run_cycle(root, cycle_work, state, settings, compute):
                     if rescue is None:
                         rescue = run_batch(root, work, state, plan, stage, result, compute)
                 if rescue is None:
-                    raise QualityStop(PROGRESSIVE_STOPS[version])
+                    from pruning_progressive_opening import run_opening
+
+                    reanchor = run_opening(root, work, state, plan, compute)
+            if reanchor is not None:
+                _, stage, result = reanchor
+                attempt = 0
+            elif rescue is None:
+                raise QualityStop(PROGRESSIVE_STOPS[version])
     endpoint = result.get("endpoint", stage.end)
     if rescue is not None:
         rescue_plan, result = rescue
@@ -2063,6 +2078,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
         proof["compact_tail_sha256"] = actual_plan["compact_tail_sha256"]
     if "cadence_tail_sha256" in actual_plan:
         proof["cadence_tail_sha256"] = actual_plan["cadence_tail_sha256"]
+    if "opening_audit_sha256" in actual_plan:
+        proof["opening_audit_sha256"] = actual_plan["opening_audit_sha256"]
     if ce_extension is not None:
         proof["paired_ce_sha256"] = recipe_digest(ce_plan)
     reason = "progressive_fixed_mask_tail" if rescue is not None or ce_extension is not None else "progressive_paired_holdout"
@@ -2103,6 +2120,8 @@ def verify_incumbent_rejection(root, work, plan, state, stage, result):
 
 
 def reanchor_acceptance_reason(plan):
+    if "opening_audit_sha256" in plan:
+        return "progressive_opening_only_pair"
     if plan.get("batch_headroom") is True:
         if "cadence_tail_sha256" in plan:
             return CAPPED_RECOVERY_ACCEPTANCE
@@ -2147,9 +2166,11 @@ def reanchor_acceptance_reason(plan):
 
 
 def verify_reanchored_pending(work, stage_work, state, pending, original, proof, cutoff):
+    from pruning_progressive_opening import replay_opening
     from pruning_progressive_reanchor import replay_reanchor
 
-    plan, stage, result = replay_reanchor(work.parent, stage_work, state, original)
+    replay = replay_opening if "opening_audit_sha256" in proof else replay_reanchor
+    plan, stage, result = replay(work.parent, stage_work, state, original)
     previous = state.get("deadline_policy", {}).get("progressive", {})
     allowed_ceilings = (effective_dose_ceiling(previous), previous.get("dose_ceiling"))
     if (pending["reason"] != reanchor_acceptance_reason(plan) or proof.get("attempt") != 0 or proof.get("quality_streak") != 0
@@ -2163,6 +2184,7 @@ def verify_reanchored_pending(work, stage_work, state, pending, original, proof,
             or proof.get("compact_sha256") != plan.get("compact_sha256")
             or proof.get("compact_tail_sha256") != plan.get("compact_tail_sha256")
             or proof.get("cadence_tail_sha256") != plan.get("cadence_tail_sha256")
+            or proof.get("opening_audit_sha256") != plan.get("opening_audit_sha256")
             or any(key in proof for key in ("rescue_sha256", "paired_ce_sha256", "retained_wide_dose", "wide_dose_growth",
                                            "compact_bracket_sha256"))
             or proof["reanchor_sha256"] != result["reanchor_sha256"] or proof["decision_sha256"] != recipe_digest(result)

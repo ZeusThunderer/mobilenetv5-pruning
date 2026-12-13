@@ -346,6 +346,27 @@ Selection uses the existing count and CE comparison. A standalone
 replay can check same-parent archived openings on two further disjoint
 training panels with the original gradient and screen images excluded.
 
+The batch-128 recovery finished at step 1,124,250 with 83.37%, 83.43%
+and 83.46% at its strict checks. C413 remains accepted. The archived
+openings were replayed on two previously unused 1,024-image training
+panels in 77 seconds on the RTX 5070 Ti. The 23,760-weight opening
+gained two and three correct predictions and increased mean true-class
+margin by 0.0821 and 0.0526 among images within 0.25 logits of a tie.
+The 11,880-weight opening gained one and lost two correct predictions.
+These observations support testing the larger opening by itself.
+
+The new candidate registers the same archived 23,760 deletions, returns
+7,128 of them at update 69, and recovers with a fixed mask. The existing
+signed, physical, and paired checks apply. The original frozen opening
+uses the recorded layer allocations. The stage-two cap governs live
+selections, and this trial schedules a single opening.
+[Training replay](/mnt/d/efficient-nn-runs/week_moving_production/cycle_414/progressive_v3/opening-margin-audit.json)
+
+The campaign resumed at 04:17 Moscow time. The opening at step
+1,121,000 recorded 23,760 positive signed removals with spend
+0.005556098. The scheduled return at 1,121,069 restored 7,128 weights.
+The provisional mask therefore retains 16,632 removals.
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1

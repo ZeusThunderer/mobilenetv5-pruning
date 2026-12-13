@@ -359,8 +359,9 @@ def validate_training_inputs(run: Path, inputs: dict, *, staged_end: int | None 
         raise TrainingInputsError(f"Training inputs are unavailable at {path}") from exc
     for key, expected in inputs.items():
         scope, _, field = key.partition(".")
-        default = False if key in {"optim.clip_grad_before_collect", "prune.live_panel_consensus", "defrost.recent_postmask_gradients",
-                                   "defrost.recent_compensated_returns", "train.deterministic_recovery_holdout"} else None
+        default = False if key in {"optim.clip_grad_before_collect", "prune.live_panel_consensus", "prune.bounded_single_opening",
+                                   "defrost.recent_postmask_gradients", "defrost.recent_compensated_returns",
+                                   "train.deterministic_recovery_holdout"} else None
         actual = config.get(scope, {}).get(field, default) if field else config.get(scope)
         if key in {"init.ckpt", "init.selection"} and actual and expected:
             actual, expected = Path(actual).resolve(), Path(expected).resolve()
@@ -858,6 +859,14 @@ def ensure_training(
             raise ValueError("A different return policy requires a bounded recent-victim return")
         options.update({"defrost.restore_fraction": defrost_restore_fraction,
                         "defrost.return_step_divisor": defrost_return_step_divisor})
+    single_opening = moving_cadence == 1
+    if single_opening:
+        if (type(moving_cadence) is not int or moving_budget is None or bounded_cadence != (132, 69, 8)
+                or bounded_cut is None or bounded_cut.get("method") != "curvature"
+                or bounded_cut.get("loaded_calibration") or not bounded_cut.get("sha256")
+                or bounded_cut.get("repair_recent_defrost") is not True or bounded_cut.get("compensated_attenuation")):
+            raise ValueError("A single opening requires archived curvature and one 69-update recent-victim return")
+        options["prune.bounded_single_opening"] = True
     if moving_budget is not None:
         if selection is not None or (steps != 2000 and gate is None) or attenuation:
             raise ValueError(
@@ -875,12 +884,12 @@ def ensure_training(
                 "prune.every": 132, "prune.until_offset": 1056, "prune.max_count": 830640,
                 "defrost.every": 132, "defrost.offset": 69, "defrost.protect_ticks": 8,
             })
-        elif moving_cadence != 4 and (bounded_cut is None or moving_cadence not in BOUNDED_SCHEDULE):
+        elif moving_cadence != 4 and not single_opening and (bounded_cut is None or moving_cadence not in BOUNDED_SCHEDULE):
             raise ValueError("Unsupported moving cadence")
     if bounded_cut is not None:
         from sparsify.pruning.reconstruction import BLOCK_METHODS
 
-        short_progressive = moving_cadence == 4 and bounded_cadence == (132, 69, 8)
+        short_progressive = moving_cadence in (1, 4) and bounded_cadence == (132, 69, 8)
         if ((moving_cadence not in BOUNDED_SCHEDULE and not short_progressive) or adaptive_cut_target is None or moving_negative_budget
                 or bounded_cut["method"] not in ("direct", "compensated", *BLOCK_METHODS)):
             raise ValueError("Bounded pruning requires a supported schedule of fresh positive cuts")
@@ -1174,6 +1183,7 @@ def ensure_training(
                 "prune.rms_backfill_cap": None,
                 "prune.adaptive_cut_target": None,
                 "prune.bounded_pack": None,
+                "prune.bounded_single_opening": False,
                 "prune.bounded_digest": None,
                 "prune.bounded_method": None,
                 "prune.bounded_risk_cap": None,

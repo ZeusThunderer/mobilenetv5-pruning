@@ -549,6 +549,30 @@ def test_bounded_weight_average_starts_after_final_return_and_resumes(packed, tm
         assert torch.equal(actual, wanted)
 
 
+def test_single_opening_runs_only_its_return_and_starts_averaging_after_it(packed):
+    start = 13
+    cfg = load(ROOT / "configs/base.yaml", [
+        *OVERRIDES, f"data.root={packed}", "prune.bounded_pack=frozen.pt", "prune.bounded_method=curvature",
+        "prune.bounded_digest=checked", "prune.bounded_single_opening=true", "prune.fresh_window=true",
+        "prune.budget_neg=0", "prune.until_offset=0", "defrost.until_offset=1",
+        f"train.collect_until_step={start + 1}", "train.eval_every=2", "train.eval_relative=true",
+        "train.recovery_weight_average_every=2", f"train.moving_recovery_average_start={start + 2}",
+    ])
+    state = build_state(cfg, model=TinyNet(), num_classes=2)
+    state.step = start
+    observed = []
+    loader, sampler = train_loader(packed, aug_cfg(cfg), 4, cfg.seed, workers=0)
+    hooks = [Hook(3, lambda _: pytest.fail("repeated the archived opening"), offset=start, name="prune", after=start, until=start),
+             Hook(3, lambda state: observed.append(("return", state.step)), offset=start + 1,
+                  name="defrost", after=start, until=start + 1),
+             Hook(2, lambda state: observed.append(("average", state.recovery_average.anchor_step)), offset=start, name="eval")]
+    with pytest.raises(ValueError, match="does not follow the bounded return"):
+        train(state, loader, sampler, start + 4, hooks)
+    state.tracker["bounded_initial"] = {"sha256": "checked", "method": "curvature"}
+    train(state, loader, sampler, start + 4, hooks)
+    assert observed == [("return", start + 1), ("average", start + 2), ("average", start + 4)]
+
+
 def test_fixed_control_reproduces_bounded_softplus_prefix(packed):
     base = ROOT / "configs/base.yaml"
     common = [*OVERRIDES, f"data.root={packed}", "aug.smoothing=0", "aug.mixup=0", "aug.cutmix=0",

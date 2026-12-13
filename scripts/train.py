@@ -300,11 +300,17 @@ def main() -> None:
     compensate_returns = recent_compensated_returns_enabled(cfg)
     long_ramp = attenuation_offsets(cfg) != OFFSETS
     last_cut_offset = getattr(cfg.prune, "until_offset", None)
+    single_opening = getattr(cfg.prune, "bounded_single_opening", False)
     panel_floor = getattr(cfg.prune, "live_panel_floor", None)
     live_consensus = getattr(cfg.prune, "live_panel_consensus", False)
     consensus_energy_cap = getattr(cfg.prune, "live_panel_consensus_energy_cap", None)
     stage2_fraction = getattr(cfg.prune, "live_stage2_cut_fraction", None)
     layer_fraction = getattr(cfg.prune, "max_layer_cut_fraction", None)
+    if type(single_opening) is not bool or single_opening and (
+            not pack_path or not cfg.prune.enabled or cfg.prune.bounded_method != "curvature"
+            or type(last_cut_offset) is not int or last_cut_offset != 0 or cfg.prune.every != 132
+            or not cfg.defrost.enabled or cfg.defrost.offset != 69 or live_consensus):
+        raise ValueError("A single bounded opening requires an archived cut at startup and its one scheduled return")
     if type(live_consensus) is not bool:
         raise ValueError("Live panel consensus must be boolean")
     if consensus_energy_cap is not None and (
@@ -328,7 +334,8 @@ def main() -> None:
         supported_intervals = (64,) if live_consensus else (64, 132)
         if (not pack_path or not cfg.prune.enabled or not getattr(cfg.prune, "fresh_window", False)
                 or not carries_budget or cfg.prune.bounded_method != "curvature" or interval not in supported_intervals
-                or type(last_cut_offset) is not int or last_cut_offset < 2 * interval or last_cut_offset % interval
+                or type(last_cut_offset) is not int or not single_opening and last_cut_offset < 2 * interval
+                or last_cut_offset % interval
                 or not cfg.collector.enabled or cfg.collector.beta != 0.
                 or not getattr(cfg.prune, "live_activation_residual", False)
                 or not getattr(cfg.prune, "minimize_signed_spend", False)

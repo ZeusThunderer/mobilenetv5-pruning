@@ -395,6 +395,41 @@ def test_abrupt_training_passes_the_live_stage2_quota_to_the_worker(tmp_path, mo
                                **{**common, "bounded_cut": {**cut, "repair_recent_defrost": False}})
 
 
+def test_archived_single_opening_registers_only_one_cut_and_return(tmp_path, monkeypatch, runner):
+    from sparsify.train.recovery import RecoveryGate
+
+    trainer = importlib.import_module("train")
+    root = Path(__file__).resolve().parents[1]
+    cut = {"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt", "budget_carry": True,
+           "minimize_signed_spend": True, "signed_spend_margin": .004, "activation_residual": True,
+           "live_activation_residual": True, "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12,
+           "repair_recent_defrost": True}
+
+    def launch(script, flag, config, *args):
+        assert (script, flag, config) == ("scripts/train.py", "--config", "configs/prune_moving.yaml")
+        config = trainer.load(root / config, args[args.index("--set") + 1:])
+        assert config.prune.bounded_single_opening is True
+        assert config.prune.bounded_digest == "test"
+        assert (config.prune.every, config.prune.until_offset) == (132, 0)
+        assert (config.prune.live_stage2_cut_fraction, config.prune.max_layer_cut_fraction) == (.18, .12)
+        assert (config.defrost.every, config.defrost.offset, config.defrost.until_offset) == (132, 69, 69)
+        assert config.defrost.protect_ticks == 8
+        assert config.collector.enabled and config.train.collect_until_step == 170069
+        assert config.optim.recovery_start_step == 170250
+        assert config.train.recovery_weight_average_every == 250
+        raise InterruptedError("verified archived opening")
+
+    monkeypatch.setattr(runner, "run_script", launch)
+    opts = {"gate": RecoveryGate(1000, .69, .835), "moving_cadence": 1, "moving_budget": .05, "adaptive_cut_target": 40,
+            "bounded_cut": cut, "lr": 3.75e-6, "linear_tail_lr": (170250, 1.9e-6), "recovery_weight_average_every": 250}
+    with pytest.raises(InterruptedError, match="verified archived opening"):
+        runner.ensure_training("opening", tmp_path / "parent", None, 171250, 1250,
+                               bounded_cadence=(132, 69, 8), **opts)
+    with pytest.raises(ValueError, match="single opening requires archived curvature"):
+        runner.ensure_training("opening", tmp_path / "parent", None, 171250, 1250,
+                               bounded_cadence=(132, 70, 8), **opts)
+
+
 def test_postmask_return_launch_freezes_the_long_ramp_and_resumes_legacy_runs(tmp_path, monkeypatch, runner):
     from sparsify.train.recovery import RecoveryGate
 
