@@ -3708,7 +3708,7 @@ def test_expanded_stage2_scope_uses_a_same_dose_reserve_and_replays(tmp_path, pr
     assert "stage2_scope_predecessor_sha256" not in followup
 
 
-@pytest.mark.parametrize("growth", ["reserve_dose", "reserve_width", "fixed_scope_repeat"])
+@pytest.mark.parametrize("growth", ["reserve_dose", "reserve_width", "fixed_scope_repeat", "fixed_scope_interpolation"])
 def test_committed_stage2_scope_can_qualify_the_next_growth(tmp_path, progressive, monkeypatch, growth):
     stage3 = importlib.import_module("pruning_progressive_stage3")
     compact = importlib.import_module("pruning_progressive_compact_dose")
@@ -3748,7 +3748,8 @@ def test_committed_stage2_scope_can_qualify_the_next_growth(tmp_path, progressiv
                      "pos_wider_minimum_spend": .002} for step in stage.cut_steps] if moving else []
             if moving:
                 for row in cuts[1:]:
-                    row["stage2_limit"] = math.floor(.18 * stage.target)
+                    row["stage2_limit"] = plan.get("live_stage2_max_count", math.floor(.18 * stage.target))
+                    row["layer_count_limit"] = math.floor(.12 * stage.target)
             observed = window if moving else control_window
             (run / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in (*cuts, *observed)))
             receipt = {"run": name, "checkpoint": str(run / "ckpt" / f"step_{end:08d}"), "window": observed,
@@ -3773,6 +3774,8 @@ def test_committed_stage2_scope_can_qualify_the_next_growth(tmp_path, progressiv
             proof["scope_reserve_rejection_sha256"] = progressive.recipe_digest(rejected)
         if plan.get("stage2_live_offsets") and attempt == 0:
             proof["stage2_live_offsets"] = plan["stage2_live_offsets"]
+        if "live_stage2_max_count" in plan:
+            proof["live_stage2_max_count"] = plan["live_stage2_max_count"]
         state = {"cycle": cycle, "step": end, "checkpoint": moved["checkpoint"], "previous_checkpoint": plan["parent"],
                  "reason": "progressive_paired_holdout", "accepted_at": now - 40 + cycle - 424, "holdout": window[-1],
                  "cycle_compute_seconds": seconds, "net_removed": stage.nominal_net,
@@ -3781,30 +3784,49 @@ def test_committed_stage2_scope_can_qualify_the_next_growth(tmp_path, progressiv
         assert progressive.committed_before(directory.parent, state, deadline, filename=progressive.COMMIT)
         return state, directory
 
-    stage = progressive.Stage(start=1135500, cuts=8, target=42895, lr=1.9e-6)
+    interpolate = growth == "fixed_scope_interpolation"
+    stage = progressive.Stage(start=1135500, cuts=8, target=51474 if interpolate else 42895, lr=1.9e-6)
     initial = str(tmp_path / "parent/ckpt" / f"step_{stage.start:08d}")
     plan = {**common, "cycle": 424, "parent": initial, "source": initial, "stage": asdict(stage)}
-    if growth == "fixed_scope_repeat":
+    if growth == "fixed_scope_repeat" or interpolate:
         plan["stage2_live_offsets"] = [132, 264]
+        if interpolate:
+            plan["live_stage2_max_count"] = 7721
         earlier, _ = publish(plan, stage, 0, 115_000_000, 2200, top1=(.8353, .8356, .8354), ce_gap=.0042)
         stage = replace(stage, start=stage.end)
         plan = {**plan, "cycle": 425, "parent": earlier["checkpoint"], "source": earlier["checkpoint"], "stage": asdict(stage)}
-        state, _ = publish(plan, stage, 0, earlier["live_weights"], 2200, top1=(.8351, .8356, .8356), ce_gap=.0042)
+        floor = .8353 if interpolate else .8351
+        state, _ = publish(plan, stage, 0, earlier["live_weights"], 2200, top1=(floor, .8356, .8356), ce_gap=.0042)
         assert stage3.stage3_dose_probe(tmp_path, state, deadline, quality=quality) is None
 
-        ledger = Path(earlier["checkpoint"]).parents[1] / "metrics.jsonl"
+        ledger = Path((state if interpolate else earlier)["checkpoint"]).parents[1] / "metrics.jsonl"
         original = ledger.read_text()
         rows = [json.loads(line) for line in original.splitlines()]
-        rows[1]["pos_larger_minimum_spend"] = .0034
-        ledger.write_text("".join(json.dumps(row) + "\n" for row in rows))
-        assert stage3.stage3_dose_probe(tmp_path, state, deadline, quality=quality, fixed_stage2=True) is None
-        ledger.write_text(original)
+        if interpolate:
+            limiting = rows[5]
+            limiting.update(pos_min_target_spend=.0037800817766875383, pos_larger_minimum_spend=.005362047753356691,
+                            pos_selection_cap=.008145921776687538)
+            ledger.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            assert stage3.stage3_dose_probe(tmp_path, state, deadline, quality=quality, fixed_stage2=True) is None
+            limiting["layer_count_limit"] += 1
+            ledger.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            assert stage3.stage3_dose_probe(tmp_path, state, deadline, quality=quality,
+                                            bracket=True, fixed_stage2=True) is None
+            limiting["layer_count_limit"] -= 1
+            ledger.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        else:
+            rows[1]["pos_larger_minimum_spend"] = .0034
+            ledger.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            assert stage3.stage3_dose_probe(tmp_path, state, deadline, quality=quality, fixed_stage2=True) is None
+            ledger.write_text(original)
 
-        next_stage, incumbent, witness = stage3.stage3_dose_probe(tmp_path, state, deadline, quality=quality, fixed_stage2=True)
-        assert (next_stage.cuts, next_stage.target, incumbent.target) == (8, 51474, 42895)
+        next_stage, incumbent, witness = stage3.stage3_dose_probe(tmp_path, state, deadline, quality=quality,
+                                                                 bracket=interpolate, fixed_stage2=True)
+        assert (next_stage.cuts, next_stage.target, incumbent.target) == ((8, 61331, 51474) if interpolate else (8, 51474, 42895))
         settings = {"mode": "moving", "min_top1": quality[0], "max_loss": quality[1], "prunable_weights": quality[2],
                     "progressive_pruning": request, "progressive_stage2_second_cut": True,
-                    "progressive_stage3_observed_dose": True, "progressive_stage3_fixed_stage2_dose": True}
+                    "progressive_stage3_observed_dose": True, "progressive_stage3_fixed_stage2_dose": True,
+                    "progressive_stage3_bracket_dose": interpolate}
         compute = SimpleNamespace(deadline=deadline, remaining_seconds=20000, checkpoint=lambda: 20000)
         monkeypatch.setattr(progressive.shutil, "disk_usage", lambda _: SimpleNamespace(free=2 * progressive.WIDENED_MIN_FREE))
         next_work = tmp_path / "cycle_426" / plan["work"]

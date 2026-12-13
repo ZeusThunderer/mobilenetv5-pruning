@@ -1606,6 +1606,23 @@ CPU tests compare the staged and synchronous payloads byte for byte,
 including on a safety stop and a failed staging flush. The effect on
 occupied time remains to be measured with the live control.
 
+C427 applied eight cuts of 51,474. The cut and return ledger retained
+288,256 additional masks, including 10,878 in Stage 2. Its candidate
+passed the three strict holdouts at 83.57%, 83.53%, and 83.51% top-1.
+The matched control then started from the accepted C426 checkpoint.
+
+The fixed-quota bracket can use an intermediate dose when the measured
+20% prefix exceeds its 65% spend ceiling. The smallest signed costs under
+one layer and Stage 2 quota form an ordered prefix, so the chord between
+the incumbent and the measured larger minimum bounds intermediate spend.
+The controller uses the strictest bound across all live cuts, keeps the
+existing dose ceiling and minimum 5% increment, and binds the calculation
+to the accepted evidence. On the C427 ledger, +660 limits the bounded
+count to 61,331 per cut, 19.15% above the current dose. This remains a
+capacity bound on the recorded gradient pools. A new comparison requires
+a committed pair with the existing quality margins and a fresh signed
+selection.
+
 A same-dose reserve after a measured Stage 2 scope rejection can now
 qualify the next dose or width increase from its own committed candidate,
 matched control, and signed ledger. The accepted receipt binds the failed

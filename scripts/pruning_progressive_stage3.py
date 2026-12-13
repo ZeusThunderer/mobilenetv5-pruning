@@ -271,6 +271,27 @@ def signed_dose_capacity(rows, kind, target, margin):
                for row in rows)
 
 
+def interpolated_fixed_dose(rows, incumbent, measured, target, layer_limit):
+    """Bound intermediate signed spend with the same absolute selection quotas."""
+    for row in rows:
+        low = row["pos_min_target_spend"]
+        high = row.get("pos_larger_minimum_spend")
+        observed_cap = row["pos_selection_cap"]
+        if (row.get("pos_larger_target") != measured or row.get("layer_count_limit") != layer_limit
+                or not all(type(value) in (int, float) and math.isfinite(value) for value in (low, high, observed_cap))
+                or not 0 < low < high):
+            return None
+        cap = .65 * min(observed_cap, SIGNED_BUDGET) - 1e-12
+        if cap <= low:
+            return None
+        if high > cap:
+            # With fixed caps the selector filters one sorted cost order.
+            # Its ascending marginal costs bound each prefix by this chord.
+            within_cap = incumbent + math.floor((measured - incumbent) * (cap - low) / (high - low))
+            target = min(target, within_cap)
+    return target if target - incumbent >= math.ceil(incumbent / 20) else None
+
+
 def repeated_fixed_scope_witness(root, state, deadline, stage, plan, limit, quality):
     """Use a directly accepted identical Stage 2 scope to substantiate a marginal repeat."""
     from pruning_progressive_compact_dose import committed_compact_pair
@@ -394,16 +415,24 @@ def stage3_dose_probe(root, state, deadline, *, quality, bracket=False, sixty_pe
                     continue
                 target = prior.target + increment
             spend_margin = .65 if fixed_scope_headroom else 1.
-            if signed_dose_capacity(rows[1:], kind, observed_target, spend_margin):
-                evidence = (state, original, rows)
-                if target != observed_target:
-                    # Each new victim has positive cost, so a feasible longer prefix bounds this one.
-                    evidence += (ceiling, target)
-                if fixed_stage2:
-                    evidence += (limit,)
-                if repeat_witness is not None:
-                    evidence += (repeat_witness,)
-                return replace(incumbent, target=target), incumbent, recipe_digest(evidence)
+            interpolated = not signed_dose_capacity(rows[1:], kind, observed_target, spend_margin)
+            if interpolated:
+                if not (bracket and fixed_scope_headroom and kind == "larger"):
+                    continue
+                layer_limit = math.floor(original["max_layer_cut_fraction"] * prior.target)
+                target = interpolated_fixed_dose(rows[1:], prior.target, observed_target, target, layer_limit)
+                if target is None:
+                    continue
+            evidence = (state, original, rows)
+            if target != observed_target:
+                evidence += (ceiling, target)
+            if fixed_stage2:
+                evidence += (limit,)
+            if repeat_witness is not None:
+                evidence += (repeat_witness,)
+            if interpolated:
+                evidence += ("fixed_quota_signed_chord_v1",)
+            return replace(incumbent, target=target), incumbent, recipe_digest(evidence)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         pass
     return None
