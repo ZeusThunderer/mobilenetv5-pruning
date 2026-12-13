@@ -846,10 +846,43 @@ receipts identify the source, archive and manifest. This recovered
 
 The controller can replay a passing protected reserve through the ordinary
 acceptance path. It checks the frozen opening, the matched control, exact
-signed and physical removals, and unchanged stem and classifier masks.
+signed mask removals, the registered physical dose floor, and unchanged
+stem and classifier masks.
 Subsequent registered cycles retain the two exclusions and four cut slots.
 Dose growth within those slots still depends on the existing quality
 streak.
+
+The control's last three top-1 observations were 83.59%, 83.52% and
+83.50%. The candidate passed all pairs with gaps of −0.06, −0.01 and
++0.06 percentage points and CE gaps of +0.000554, +0.000253 and −0.000666.
+The signed ledger and endpoint masks agree on 79,832 removals. The
+checkpoint has 79,819 fewer physical nonzeros. This leaves 13 fewer
+zeros outside the mask, and the measured physical dose exceeds the
+registered minimum of 78,236. The controller checks that floor and uses
+the measured count for acceptance and throughput. The matched comparison
+occupied 2,440 seconds. [Paired result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/keep_classifier_reserve/result.json)
+
+The standard controller replayed the pair and published C415 at step
+1,123,750 with 2.578208× compression and 83.56% holdout top-1. It used
+79,819 physical removals for the accepted count. The comparison averaged
+117,787 removals per occupied hour. With the earlier rejected trials
+included, C415 averaged 15,564 accepted removals per calendar hour.
+C416 registered four cuts of 28,512 from that checkpoint and retained
+the stem and classifier exclusions. The live opening removed all 28,512
+scheduled weights at step 1,123,750, with zero stem or classifier cuts.
+All four slots subsequently filled their targets and returned 8,554
+weights each. The first cut through the last return took 314.8 seconds
+and yielded 79,832 net mask removals before strict recovery evaluation.
+[C415 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/accepted.json) · [C416 cut ledger](/mnt/d/efficient-nn-runs/week_moving_production/fast_c416_progressive_v3_candidate_0/metrics.jsonl)
+
+A post-publication replay found that the previous rotation policy had
+already removed C414 and the matched C415 control from D:. The accepted
+C415 model and recorded comparison remain available. A separate C415
+rollback copy on Q: passed SHA-256 verification for all 17 files.
+The retention update records the matched control checkpoint and keeps it
+with the immediate rollback checkpoint during rotation. Older pairs
+remain eligible for cleanup.
+[C415 rollback manifest](/mnt/q/efficient-nn-checkpoint-archive/week_moving_production/fast_c415_progressive_v3_candidate_keep_classifier_reserve_step_01123750_accepted_rollback/archive.json)
 
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 

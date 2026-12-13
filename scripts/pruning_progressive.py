@@ -2129,7 +2129,9 @@ def run_cycle(root, cycle_work, state, settings, compute):
         proof["live_stage2_cut_fraction"] = actual_plan["live_stage2_cut_fraction"]
     if "max_layer_cut_fraction" in actual_plan:
         proof["max_layer_cut_fraction"] = actual_plan["max_layer_cut_fraction"]
-    proof.update(protected_pruning_policy(actual_plan))
+    pruning_policy = protected_pruning_policy(actual_plan)
+    if pruning_policy:
+        proof.update(pruning_policy, control_checkpoint=result["control"]["checkpoint"])
     if "training_seed" in actual_plan:
         proof["training_seed"] = actual_plan["training_seed"]
     if "grad_accum_steps" in actual_plan:
@@ -2253,6 +2255,7 @@ def verify_reanchored_pending(work, stage_work, state, pending, original, proof,
     allowed_ceilings = (effective_dose_ceiling(previous), previous.get("dose_ceiling"))
     if (pending["reason"] != reanchor_acceptance_reason(plan) or proof.get("attempt") != 0 or proof.get("quality_streak") != 0
             or protected_pruning_policy(proof) != protected_pruning_policy(plan)
+            or "control_checkpoint" in proof and proof["control_checkpoint"] != result["control"]["checkpoint"]
             or proof.get("training_seed") != plan.get("training_seed")
             or proof.get("grad_accum_steps") != plan.get("grad_accum_steps")
             or proof.get("fixed_recovery_grad_accum_steps") != plan.get("fixed_recovery_grad_accum_steps")
@@ -2475,6 +2478,8 @@ def verify_pending(work, state, pending, cutoff):
         control = read(stage_work / f"progressive_control_{control_key}.json")
         if verify_decision(work.parent, plan, state, stage, candidate, control) != result:
             raise ValueError("Pending progressive checkpoint disagrees with the verified training and control evidence")
+    if "control_checkpoint" in proof and proof["control_checkpoint"] != result["control"]["checkpoint"]:
+        raise ValueError("Pending progressive checkpoint changed its retained control")
     if namespace != PROGRESSIVE_WORK[1]:
         expected_streak = 0 if ce_extended or rescued else quality_streak(plan, state, result, proof["attempt"])
         if proof.get("quality_streak") != expected_streak:
@@ -2558,6 +2563,12 @@ def cleanup_progressive(root, state, milestone):
     if milestone is not None:
         keep.add(milestone.parent)
     policy = state.get("deadline_policy", {}).get("progressive", {})
+    if protected_pruning_policy(policy):
+        for value in (state.get("previous_checkpoint"), policy.get("control_checkpoint")):
+            if value is not None:
+                tip = Path(value)
+                if tip.parent.name == "ckpt" and tip.parent.parent.parent == root:
+                    keep.add(tip.parent)
     namespace = policy.get("work")
     if namespace in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4]):
         pattern = f"fast_c*_{namespace}_*/ckpt"

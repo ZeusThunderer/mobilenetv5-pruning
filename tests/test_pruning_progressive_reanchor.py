@@ -64,7 +64,7 @@ def test_compact_challenger_admission_requires_a_verified_pair_and_unchanged_pac
         progressive.record(larger / "result.json", {
             "plan_sha256": progressive.recipe_digest(large_plan), "passed": False, "qualified_exact_dose": False,
             "candidate": {"passed": False, "checkpoint": str(large_run / "ckpt" / f"step_{retry.end:08d}")},
-            "verification": challenger.exact_protected_dose(retry),
+            "verification": challenger.protected_dose_evidence(retry, retry.nominal_net),
         })
         monkeypatch.setattr(challenger, "holdout", lambda run: {
             step: {"evaluator": "deterministic_eager", "top1": .834 if run == large_run else .832}
@@ -96,8 +96,10 @@ def test_compact_challenger_admission_requires_a_verified_pair_and_unchanged_pac
     decision = {"passed": True, "candidate": candidate, "net": retry.nominal_net, "endpoint": end}
     audit = {}
     if protected:
+        decision["stage"] = asdict(retry)
+        decision["net"] = retry.nominal_net - 13
         decision["mask_net"] = retry.nominal_net
-        audit = {"qualified_exact_dose": True, "verification": challenger.exact_protected_dose(retry)}
+        audit = {"qualified_exact_dose": False, "verification": challenger.protected_dose_evidence(retry, decision["net"])}
     progressive.record(directory / f"progressive_candidate_{attempt}.json", candidate)
     progressive.record(directory / f"progressive_attempt_{attempt}.json", decision)
     progressive.record(result_path, {**decision, "occupied_seconds": 1300., **audit})
@@ -119,13 +121,19 @@ def test_compact_challenger_admission_requires_a_verified_pair_and_unchanged_pac
         assert reanchor.can_reanchor(root, work, state, original, deadline)
         accepted = reanchor.run_reanchor(root, work, state, original, SimpleNamespace(deadline=deadline))
         replay = partial(reanchor.replay_reanchor, root, work, state, original)
-    assert accepted[:2] == (plan, retry) and accepted[2]["net"] == retry.nominal_net
+    assert accepted[:2] == (plan, retry) and accepted[2]["net"] == decision["net"]
     assert replay() == accepted
     if protected:
-        progressive.record(result_path, {**decision, **audit, "occupied_seconds": 1300., "qualified_exact_dose": False})
+        assert challenger.passed_challenger(work, deadline, attempt=attempt)
+        progressive.record(result_path, {**decision, **audit, "occupied_seconds": 1300., "qualified_exact_dose": True})
         assert not challenger.passed_challenger(work, deadline, attempt=attempt)
-        with pytest.raises(ValueError, match="exact four-cut dose"):
+        with pytest.raises(ValueError, match="signed and physical dose"):
             replay()
+        assert not challenger.protected_dose_verified({**decision, **audit, "mask_net": retry.nominal_net - 1}, retry)
+        too_small = retry.minimum_net - 1
+        assert not challenger.protected_dose_verified({
+            **decision, **audit, "net": too_small, "verification": challenger.protected_dose_evidence(retry, too_small),
+        }, retry)
         progressive.record(result_path, {**decision, **audit, "occupied_seconds": 1300.})
     pack.write_bytes(b"changed calibration")
     with pytest.raises(ValueError, match="changed its signed opening"):

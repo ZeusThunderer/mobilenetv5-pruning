@@ -67,9 +67,18 @@ def challenger_plan(work, state, original):
     return plan, stage
 
 
-def exact_protected_dose(stage):
-    return {"mask_net": stage.nominal_net, "physical_net": stage.nominal_net, "exact_dose": True,
+def protected_dose_evidence(stage, physical_net):
+    return {"mask_net": stage.nominal_net, "physical_net": physical_net, "exact_dose": physical_net == stage.nominal_net,
             "classifier_mask_unchanged": True, "cut_counts": [stage.target] * stage.cuts}
+
+
+def protected_dose_verified(result, stage):
+    # Fine-tuning can change physical zeros outside the mask. Verify the signed
+    # schedule exactly and apply the registered minimum to the physical dose.
+    physical = result.get("net")
+    return (result.get("mask_net") == stage.nominal_net and type(physical) is int and physical >= stage.minimum_net
+            and result.get("verification") == protected_dose_evidence(stage, physical)
+            and result.get("qualified_exact_dose") is (physical == stage.nominal_net))
 
 
 def protected_reserve_plan(root, work, state, original):
@@ -84,7 +93,8 @@ def protected_reserve_plan(root, work, state, original):
     rejected = read(larger / RESULT)
     if (read(larger / "plan.json") != plan or rejected["plan_sha256"] != recipe_digest(plan)
             or rejected.get("passed") is not False or rejected.get("qualified_exact_dose") is not False
-            or rejected["candidate"]["passed"] is not False or rejected["verification"] != exact_protected_dose(stage)):
+            or rejected["candidate"]["passed"] is not False
+            or rejected["verification"] != protected_dose_evidence(stage, stage.nominal_net)):
         raise ValueError("The larger protected dose lacks its verified quality rejection")
     original_rows = holdout(root / arm_name(root, plan, f"candidate_{ATTEMPT}", moving=True))
     protected_run = root / arm_name(root, plan, "candidate_keep_classifier", moving=True)
@@ -104,8 +114,13 @@ def protected_reserve_plan(root, work, state, original):
 def passed_challenger(work, deadline, *, attempt=ATTEMPT):
     result = work / attempt / RESULT
     observed = read(result) if timely_receipt(result, deadline) else None
-    return (isinstance(observed, dict) and observed.get("passed") is True
-            and (attempt != PROTECTED_ATTEMPT or observed.get("qualified_exact_dose") is True))
+    if not isinstance(observed, dict) or observed.get("passed") is not True:
+        return False
+    if attempt != PROTECTED_ATTEMPT:
+        return True
+    stage = Stage(**observed["stage"])
+    return (stage.cuts == SHORT_CUTS and stage.target == PROTECTED_TARGET
+            and protected_dose_verified(observed, stage))
 
 
 def adopted_challenger(work, *, attempt=ATTEMPT):
@@ -135,9 +150,10 @@ def verified_challenger(root, work, state, original, *, create=False, attempt=AT
         raise ValueError("The compact challenger plan differs from its registered inputs")
     result, expected = read(result_path), read(decision_path)
     spent = result.pop("occupied_seconds", None)
-    if protected and (result.pop("qualified_exact_dose", None) is not True
-                      or result.pop("verification", None) != exact_protected_dose(stage)):
-        raise ValueError("The protected reserve did not verify its exact four-cut dose")
+    if protected:
+        if not protected_dose_verified(result, stage):
+            raise ValueError("The protected reserve did not verify its signed and physical dose")
+        del result["qualified_exact_dose"], result["verification"]
     if result != expected or type(spent) not in (int, float) or not 0 < spent < math.inf or result["passed"] is not True:
         raise ValueError("The compact challenger result differs from the measured pair")
     endpoint = receipt_endpoint(stage, result["candidate"])
@@ -161,8 +177,8 @@ def verified_challenger(root, work, state, original, *, create=False, attempt=AT
             raise ValueError("The protected reserve did not realize all four full cuts")
     validate_training_inputs(run, inputs)
     decision = _paired_result(root, directory, state, plan, stage, result, attempt=attempt)
-    if protected and (decision["mask_net"] != stage.nominal_net or decision["net"] != stage.nominal_net):
-        raise ValueError("The protected reserve checkpoint did not retain the exact dose")
+    if protected and (decision["mask_net"] != stage.nominal_net or decision["net"] < stage.minimum_net):
+        raise ValueError("The protected reserve checkpoint did not retain the registered dose")
     proof = {"plan_sha256": recipe_digest(plan), "decision_sha256": recipe_digest(decision), "pack_sha256": digest,
              "result_sha256": recipe_digest(read(result_path)), "passed": True}
     witness = directory / ACCEPTANCE

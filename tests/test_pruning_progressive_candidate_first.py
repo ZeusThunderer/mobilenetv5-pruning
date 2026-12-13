@@ -49,6 +49,24 @@ def test_protected_continuation_keeps_four_cuts_and_binds_the_exclusions(progres
         progressive.registered_plan(tmp_path, work, state, settings, compute)
 
 
+def test_protected_cleanup_keeps_the_latest_rollback_and_paired_control(progressive, tmp_path):
+    previous, current, matched, old_control = (
+        tmp_path / run / "ckpt" / "step_01125000" for run in (
+            "fast_c415_progressive_v3_candidate_0", "fast_c416_progressive_v3_candidate_0",
+            "fast_c416_progressive_v3_control_abcd", "fast_c415_progressive_v3_control_efgh",
+        )
+    )
+    for path in (previous, current, matched, old_control):
+        path.mkdir(parents=True)
+    policy = {"work": "progressive_v3", "pruning_config": str(progressive.PROTECTED_PRUNING_CONFIG),
+              "exclude_groups": list(progressive.PROTECTED_CUT_GROUPS), "control_checkpoint": str(matched)}
+    accepted = {"cycle": 416, "checkpoint": str(current), "previous_checkpoint": str(previous),
+                "deadline_policy": {"progressive": policy}}
+    progressive.cleanup_progressive(tmp_path, accepted, None)
+    assert previous.is_dir() and current.is_dir() and matched.is_dir()
+    assert not old_control.parent.exists()
+
+
 def test_repeated_frozen_mask_comparison_rechecks_an_edited_file(progressive, tmp_path, monkeypatch):
     import torch
 
