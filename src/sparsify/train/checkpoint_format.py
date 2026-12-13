@@ -19,7 +19,10 @@ def expired_collector_receipt(recipe, meta):
     single = prune.get("bounded_single_opening")
     if single is not None and type(single) is not bool:
         return None
-    last_cut = 0 if single else 3 * CUT_INTERVAL
+    stage3_pair = prune.get("layer_prefix") == "blocks.3." and prune.get("until_offset") == CUT_INTERVAL
+    last_cut = 0
+    if not single:
+        last_cut = CUT_INTERVAL if stage3_pair else 3 * CUT_INTERVAL
     last_return = last_cut + RETURN_OFFSET
     if (train.get("retire_expired_collector") is not True or collector.get("enabled") is not True
             or prune.get("enabled") is not True

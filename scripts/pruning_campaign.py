@@ -890,6 +890,7 @@ def ensure_training(
         options.update({"defrost.restore_fraction": defrost_restore_fraction,
                         "defrost.return_step_divisor": defrost_return_step_divisor})
     single_opening = moving_cadence == 1
+    stage3_pair = moving_cadence == 2
     if single_opening:
         if (type(moving_cadence) is not int or moving_budget is None or bounded_cadence != (132, 69, 8)
                 or bounded_cut is None or bounded_cut.get("method") != "curvature"
@@ -897,6 +898,12 @@ def ensure_training(
                 or bounded_cut.get("repair_recent_defrost") is not True or bounded_cut.get("compensated_attenuation")):
             raise ValueError("A single opening requires archived curvature and one 69-update recent-victim return")
         options["prune.bounded_single_opening"] = True
+    if stage3_pair and (type(moving_cadence) is not int or moving_budget is None or bounded_cadence != (132, 69, 8)
+                        or bounded_cut is None or bounded_cut.get("method") != "curvature"
+                        or bounded_cut.get("layer_prefix") != "blocks.3." or bounded_cut.get("loaded_calibration")
+                        or not bounded_cut.get("sha256") or bounded_cut.get("repair_recent_defrost") is not True
+                        or bounded_cut.get("compensated_attenuation") or bounded_cut.get("recent_postmask_gradients")):
+        raise ValueError("A two-cut stage 3 comparison requires scoped archived curvature and recent-victim returns")
     if moving_budget is not None:
         if selection is not None or (steps != 2000 and gate is None) or attenuation:
             raise ValueError(
@@ -914,12 +921,12 @@ def ensure_training(
                 "prune.every": 132, "prune.until_offset": 1056, "prune.max_count": 830640,
                 "defrost.every": 132, "defrost.offset": 69, "defrost.protect_ticks": 8,
             })
-        elif moving_cadence != 4 and not single_opening and (bounded_cut is None or moving_cadence not in BOUNDED_SCHEDULE):
+        elif moving_cadence not in (1, 2, 4) and (bounded_cut is None or moving_cadence not in BOUNDED_SCHEDULE):
             raise ValueError("Unsupported moving cadence")
     if bounded_cut is not None:
         from sparsify.pruning.reconstruction import BLOCK_METHODS
 
-        short_progressive = moving_cadence in (1, 4) and bounded_cadence == (132, 69, 8)
+        short_progressive = moving_cadence in (1, 2, 4) and bounded_cadence == (132, 69, 8)
         if ((moving_cadence not in BOUNDED_SCHEDULE and not short_progressive) or adaptive_cut_target is None or moving_negative_budget
                 or bounded_cut["method"] not in ("direct", "compensated", *BLOCK_METHODS)):
             raise ValueError("Bounded pruning requires a supported schedule of fresh positive cuts")
@@ -1085,7 +1092,9 @@ def ensure_training(
         retire_collector = bounded_cut.get("retire_expired_collector", False)
         four_cut = (short_progressive and moving_cadence == 4 and bounded_cut["method"] == "curvature"
                     and not local_calibration and not compensated_attenuation and not bounded_cut.get("recent_postmask_gradients"))
-        if type(retire_collector) is not bool or retire_collector and (not (single_opening or four_cut) or not repair_recent_defrost):
+        if type(retire_collector) is not bool or retire_collector and (
+            not (single_opening or stage3_pair or four_cut) or not repair_recent_defrost
+        ):
             raise ValueError("An expired gradient collector requires archived curvature and a bounded recent-return schedule")
         if retire_collector:
             options["train.retire_expired_collector"] = True

@@ -574,7 +574,7 @@ def test_single_opening_runs_only_its_return_and_starts_averaging_after_it(packe
     assert observed == [("return", start + 1), ("average", start + 2), ("average", start + 4)]
 
 
-@pytest.mark.parametrize("cuts", [1, 4])
+@pytest.mark.parametrize("cuts", [1, 2, 4])
 def test_bounded_checkpoint_retires_gradients_only_after_final_return(packed, tmp_path, monkeypatch, cuts):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     pilot = importlib.import_module("pruning_pilot")
@@ -590,10 +590,23 @@ def test_bounded_checkpoint_retires_gradients_only_after_final_return(packed, tm
                  f"defrost.until_offset={returned - start}", "defrost.repair_recent=true",
                  f"train.collect_until_step={returned}", "train.retire_expired_collector=true", "train.eval_every=2", "train.eval_relative=true",
                  "train.recovery_weight_average_every=2", f"train.moving_recovery_average_start={returned + 1}"]
+    if cuts == 2:
+        overrides.append("prune.layer_prefix=blocks.3.")
+
+    class ScopedTinyNet(TinyNet):
+        def __init__(self):
+            super().__init__()
+            self.blocks = nn.Sequential(nn.Identity(), nn.Identity(), nn.Identity(), nn.Sequential(self.pw))
+            del self.pw
+
+        def forward(self, x):
+            return self.classifier(torch.relu(self.blocks(self.dw(torch.relu(self.c1(x))))).mean((2, 3)))
+
+    model = ScopedTinyNet if cuts == 2 else TinyNet
 
     def build():
         torch.manual_seed(0)
-        return build_state(load(ROOT / "configs/base.yaml", overrides), model=TinyNet(), num_classes=2)
+        return build_state(load(ROOT / "configs/base.yaml", overrides), model=model(), num_classes=2)
 
     def apply_cut(state):
         slot = next(i for i, p in enumerate(state.halt.params) if p.ndim == 4 and p.shape[-2:] == (1, 1))
@@ -699,7 +712,7 @@ def test_bounded_checkpoint_retires_gradients_only_after_final_return(packed, tm
     pin = tmp_path / "benchmark-parent"
     benchmark.pin_checkpoint(compact, pin)
     fixed_cfg = load(ROOT / "configs/base.yaml", [*OVERRIDES, "collector.enabled=false", "prune.enabled=false", "defrost.enabled=false"])
-    fixed = build_state(fixed_cfg, model=TinyNet(), num_classes=2)
+    fixed = build_state(fixed_cfg, model=model(), num_classes=2)
     checkpoint.load(fixed, pin, branch=True)
     same_training_state(fresh, fixed)
 
@@ -1863,8 +1876,8 @@ def test_direct_resume_rejects_changed_early_holdout_cadence(tmp_path, monkeypat
         importlib.import_module("train").main()
 
 
-@pytest.mark.parametrize("control_endpoint", [None, 1500, 1750])
-def test_spaced_control_cli_matches_full_cadence_at_all_strict_holdouts(tmp_path, monkeypatch, control_endpoint):
+@pytest.mark.parametrize(("control_endpoint", "average_offset"), [(None, None), (1250, 250), (1500, 250), (1500, 500), (1750, 500)])
+def test_spaced_control_cli_matches_full_cadence_at_all_strict_holdouts(tmp_path, monkeypatch, control_endpoint, average_offset):
     import numpy as np
 
     from sparsify.data.memmap import paths
@@ -1904,14 +1917,14 @@ def test_spaced_control_cli_matches_full_cadence_at_all_strict_holdouts(tmp_path
     cfg.data.root, cfg.data.eval_splits, cfg.data.eval_batch_size = str(tmp_path), ["holdout"], 2
     cfg.aug.img_size, cfg.aug.eval_crop_pct = 8, .875
     terminal = control_endpoint or cfg.train.steps
-    staged = control_endpoint == 1500
+    staged = average_offset is not None and terminal < average_offset + 1250
     if control_endpoint is not None:
-        cfg.train.steps = cfg.train.ckpt_every = 1750
+        cfg.train.steps = cfg.train.ckpt_every = average_offset + 1250
         cfg.train.keep_last = 2 if staged else 1
         if staged:
             cfg.train.staged_endpoint = start + terminal
-        cfg.train.fixed_recovery_average_start = cfg.optim.recovery_start_step = start + 500
-        cfg.train.deterministic_recovery_holdout_start = start + 750
+        cfg.train.fixed_recovery_average_start = cfg.optim.recovery_start_step = start + average_offset
+        cfg.train.deterministic_recovery_holdout_start = start + average_offset + 250
         cfg.optim.schedule, cfg.optim.recovery_decay_steps, cfg.optim.min_lr_ratio = "linear_tail_recovery", 1250, 1.
     parent = make_state(cfg)
     parent.step = parent.scheduler.last_epoch = start
@@ -1940,7 +1953,7 @@ def test_spaced_control_cli_matches_full_cadence_at_all_strict_holdouts(tmp_path
             argv.append("--stop-at-stage")
         argv.extend(("--set", f"run={name}", f"train.early_holdout_every={json.dumps(every)}"))
         if terminal_only:
-            argv.extend((f"train.early_holdout_until_step={start+750}",
+            argv.extend((f"train.early_holdout_until_step={start+average_offset+250}",
                          f"train.deterministic_recovery_holdout_start={start+terminal-500}"))
         monkeypatch.setattr(sys, "argv", argv)
         entry.main()

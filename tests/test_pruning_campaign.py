@@ -399,7 +399,7 @@ def test_abrupt_training_passes_the_live_stage2_quota_to_the_worker(tmp_path, mo
                                **{**common, "bounded_cut": {**cut, "repair_recent_defrost": False}})
 
 
-@pytest.mark.parametrize("cuts", [1, 4])
+@pytest.mark.parametrize("cuts", [1, 2, 4])
 def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path, monkeypatch, runner, cuts):
     from sparsify.train.recovery import RecoveryGate
 
@@ -412,12 +412,16 @@ def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path,
            "minimize_signed_spend": True, "signed_spend_margin": .004, "activation_residual": True,
            "live_activation_residual": True, "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12,
            "repair_recent_defrost": True, "retire_expired_collector": True}
+    if cuts == 2:
+        cut["layer_prefix"] = "blocks.3."
 
     def launch(script, flag, config, *args):
         assert (script, flag, config) == ("scripts/train.py", "--config", "configs/prune_moving.yaml")
         config = trainer.load(root / config, args[args.index("--set") + 1:])
         assert (getattr(config.prune, "bounded_single_opening", False) is True) == (cuts == 1)
         assert config.prune.bounded_digest == "test"
+        if cuts == 2:
+            assert config.prune.layer_prefix == "blocks.3."
         assert (config.prune.every, config.prune.until_offset) == (132, last_cut)
         assert (config.prune.live_stage2_cut_fraction, config.prune.max_layer_cut_fraction) == (.18, .12)
         assert (config.defrost.every, config.defrost.offset, config.defrost.until_offset) == (132, 69, last_return)
@@ -435,7 +439,7 @@ def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path,
     with pytest.raises(InterruptedError, match="verified archived opening"):
         runner.ensure_training("opening", tmp_path / "parent", None, 171250, 1250,
                                bounded_cadence=(132, 69, 8), **opts)
-    with pytest.raises(ValueError, match="requires archived curvature|Bounded pruning requires"):
+    with pytest.raises(ValueError, match="requires (scoped )?archived curvature|Bounded pruning requires"):
         runner.ensure_training("opening", tmp_path / "parent", None, 171250, 1250,
                                bounded_cadence=(132, 70, 8), **opts)
 

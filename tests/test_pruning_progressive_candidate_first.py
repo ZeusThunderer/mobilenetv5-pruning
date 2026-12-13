@@ -22,8 +22,9 @@ def progressive(monkeypatch):
     return importlib.import_module("pruning_progressive")
 
 
-@pytest.mark.parametrize(("stage3", "wider_crop"), [(False, False), (True, False), (True, True)])
-def test_protected_continuation_keeps_its_schedule_and_scope(progressive, tmp_path, monkeypatch, stage3, wider_crop):
+@pytest.mark.parametrize(("stage3", "wider_crop", "widen"),
+                         [(False, False, False), (True, False, False), (True, True, False), (True, True, True)])
+def test_protected_continuation_keeps_its_schedule_and_scope(progressive, tmp_path, monkeypatch, stage3, wider_crop, widen):
     prior = progressive.Stage(start=1122000, cuts=1 if stage3 else 4, target=18022 if stage3 else 28512, lr=1.9e-6)
     request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
     policy = {"pruning_config": str(progressive.PROTECTED_PRUNING_CONFIG),
@@ -39,6 +40,9 @@ def test_protected_continuation_keeps_its_schedule_and_scope(progressive, tmp_pa
     parent = tmp_path / "accepted/ckpt/step_01123750"
     state = {"cycle": 415, "step": 1123750, "accepted_at": time.time() - 10, "checkpoint": str(parent),
              "live_weights": 114765539, "deadline_policy": {"progressive": proof}}
+    if widen:
+        state["reason"] = "progressive_paired_holdout"
+        monkeypatch.setattr(progressive.shutil, "disk_usage", lambda _root: SimpleNamespace(free=2 * progressive.WIDENED_MIN_FREE))
     row = {"step": state["step"], "t": state["accepted_at"] - 30, "top1": .836, "loss": .631,
            "evaluator": "deterministic_eager"}
     state["holdout"] = row
@@ -50,8 +54,15 @@ def test_protected_continuation_keeps_its_schedule_and_scope(progressive, tmp_pa
     work.mkdir(parents=True)
 
     plan, stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
-    assert stage.cuts == prior.cuts and stage.start == state["step"]
-    assert progressive.reserve_stage(stage, plan, False).cuts == prior.cuts
+    assert stage.cuts == (2 if widen else prior.cuts) and stage.start == state["step"]
+    reserve = progressive.reserve_stage(stage, plan, False)
+    assert reserve.cuts == prior.cuts
+    if widen:
+        assert stage.target == reserve.target == prior.target
+        assert stage.cut_steps == [stage.start, stage.start + 132] and stage.return_steps == [stage.start + 69, stage.start + 201]
+        assert stage.fixed == reserve.fixed and stage.window == reserve.window
+        assert plan["shared_reserve_calibration"] is True and "joint_reserve_calibration" not in plan
+        assert progressive.comparison_control_key(plan, stage, stage.end) == progressive.comparison_control_key(plan, reserve, reserve.end)
     assert progressive.protected_pruning_policy(plan) == policy
     assert plan["retire_expired_collector"] is True
     assert plan["control_strict_window_only"] is True
@@ -91,6 +102,15 @@ def test_protected_continuation_keeps_its_schedule_and_scope(progressive, tmp_pa
         pending = {"deadline_policy": {"progressive": accepted}, "checkpoint": result["candidate"]["checkpoint"],
                    "step": stage.end, "net_removed": result["net"], "live_weights": state["live_weights"] - result["net"]}
         assert progressive.verify_pending(work.parent, state, pending, compute.deadline)
+        if widen:
+            assert accepted["quality_streak"] == 0
+            monkeypatch.setitem(proof, "quality_streak", 1)
+            with pytest.raises(ValueError, match="qualified one-cut predecessor"):
+                progressive.verify_pending(work.parent, state, pending, compute.deadline)
+            monkeypatch.setitem(proof, "quality_streak", 2)
+            monkeypatch.setitem(proof, "cut_ceiling", 2)
+            assert progressive.stage3_width_challenger(state) is None
+            monkeypatch.delitem(proof, "cut_ceiling")
         accepted.pop("stage3_only")
         with pytest.raises(ValueError, match="pruning exclusions|different protected cut schedule"):
             progressive.verify_pending(work.parent, state, pending, compute.deadline)

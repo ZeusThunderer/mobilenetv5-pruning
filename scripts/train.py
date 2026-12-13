@@ -318,6 +318,8 @@ def main() -> None:
             or type(last_cut_offset) is not int or last_cut_offset != 0 or cfg.prune.every != 132
             or not cfg.defrost.enabled or cfg.defrost.offset != 69 or live_consensus):
         raise ValueError("A single bounded opening requires an archived cut at startup and its one scheduled return")
+    stage3_pair = (getattr(cfg.prune, "layer_prefix", None) == "blocks.3." and cfg.prune.every == 132
+                   and last_cut_offset == 132 and not loaded_calibration and not recent_postmask and not live_consensus)
     if type(live_consensus) is not bool:
         raise ValueError("Live panel consensus must be boolean")
     if consensus_energy_cap is not None and (
@@ -341,7 +343,7 @@ def main() -> None:
         supported_intervals = (64,) if live_consensus else (64, 132)
         if (not pack_path or not cfg.prune.enabled or not getattr(cfg.prune, "fresh_window", False)
                 or not carries_budget or cfg.prune.bounded_method != "curvature" or interval not in supported_intervals
-                or type(last_cut_offset) is not int or not single_opening and last_cut_offset < 2 * interval
+                or type(last_cut_offset) is not int or not (single_opening or stage3_pair) and last_cut_offset < 2 * interval
                 or last_cut_offset % interval
                 or not cfg.collector.enabled or cfg.collector.beta != 0.
                 or not getattr(cfg.prune, "live_activation_residual", False)

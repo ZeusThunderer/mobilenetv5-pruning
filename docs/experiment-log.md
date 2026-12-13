@@ -1154,6 +1154,32 @@ plan carries that scope into fresh calibration, the trainer and pending
 acceptance verification. The ordinary and half-dose continuation both
 retain the one-cut schedule during this qualification.
 
+The C417 opening removed 30,639 positive-score weights. Its return
+at +69 restored 9,192, leaving 21,447 provisional mask removals. The
+three strict candidate holdouts measured 83.58%, 83.66% and 83.49%
+top-1. The final row fell one image below the 83.50% floor on the
+10,000-image holdout. Every remaining window on the registered
+trajectory would include that row, so the trainer stopped and saved
+the candidate for fixed-mask recovery. C417 resumed that mask at
+step 1,126,250 with the wider crop. [C417 metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c417_progressive_v3_candidate_0/metrics.jsonl) · [Recovery plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_417/progressive_v3/near_miss_primary/plan.json)
+
+For the scoped stage 3 continuation, the controller can register a
+second cut at +132 after two ordinary accepted windows with quality
+headroom. The second return is at +201, before the existing +250
+averaging anchor. The trial keeps the accepted per-cut target and
+shares the opening calibration with the one-cut reserve. A paired
+control at the same endpoint also has the same schedule for either
+arm. Acceptance continues to require the fresh signed dose, protected
+mask checks and the three absolute and paired holdouts. This doubles
+the nominal retained dose at the same training horizon. The actual
+accepted speed and top-1 of the two-cut schedule are pending a GPU run.
+
+The trainer also accepts the +250 average anchor for extended compact
+controls. Previously it accepted only +500 and could reject a registered
+one-cut reference when the moving candidate qualified at a later endpoint.
+CPU CLI checks compare the extended controls' terminal logits, metrics,
+weights, AdamW state and recovery averages to the original evaluations.
+
 New protected four-cut plans bind the fixed control's known endpoint
 and evaluation schedule to its comparison key. The control keeps the
 same safety-check steps, guard thresholds, averaging updates and LR

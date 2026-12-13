@@ -597,12 +597,12 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
             and (staged_end is None or type(staged_end) is int and staged_end in (decision_end, end - every))
         )
         if early_holdout_until is not None and (
-            not compact_window or average_start != start + 2 * every
+            not compact_window or average_start not in (start + every, start + 2 * every)
             or getattr(c.optim, "recovery_decay_steps", None) != end - decay_start
             or type(witness_start) is not int or witness_start not in (cadence_boundary + every, cadence_boundary + 2 * every)
             or witness_start + 2 * every != (end if staged_end is None else staged_end)
         ):
-            raise ValueError("Extended control safety checks require the frozen four-cut cadence and its terminal window")
+            raise ValueError("Extended control safety checks require a registered compact cadence and its terminal window")
         if (type(early_holdout_every) is not int or early_holdout_every != 2 * RECOVERY_INTERVAL
                 or t.eval_every != RECOVERY_INTERVAL or not evals or set(evals) != {"holdout"}
                 or any(component is not None for component in (state.pruner, state.defroster, state.collector))
