@@ -19,7 +19,7 @@ from sparsify.train import checkpoint
 from sparsify.train.checkpoint_format import saved_collector_path
 from sparsify.train.config import load, to_dict
 from sparsify.train.event_probe import event_probe_hooks
-from sparsify.train.hooks import defrost_hook, standard_hooks
+from sparsify.train.hooks import defrost_hook, eval_hook, standard_hooks
 from sparsify.train.log import Logger
 from sparsify.train.loop import Hook, train
 from sparsify.train.state import apply_hparams, aug_cfg, build_state
@@ -1501,6 +1501,55 @@ def bounded_collector_state(progressive=False):
 def fixed_mask_state():
     cfg = load(ROOT / "configs/base.yaml", [*OVERRIDES, "prune.enabled=false", "defrost.enabled=false"])
     return build_state(cfg, model=TinyNet(), num_classes=2)
+
+
+@pytest.mark.parametrize("outcome", ["passed", "safety_stop", "flush_error"])
+def test_terminal_holdout_stages_exact_payload_and_can_fall_back(tmp_path, monkeypatch, outcome):
+    state = fixed_mask_state()
+    state.step = 4
+    state.model(torch.ones(1, 3, 32, 32)).square().sum().backward()
+    state.optimizer.step()
+    state.scheduler.step()
+    expected = checkpoint.save(state, tmp_path / "synchronous")
+    run = tmp_path / "staged"
+    run.mkdir()
+    logger = Logger(run, tensorboard=False)
+    synchronous_flush = checkpoint.drop_page_cache
+    attempts = []
+
+    def flush(file, sync=False):
+        if file.parent.name.startswith(".terminal_"):
+            attempts.append(file.name)
+            if outcome == "flush_error" and file.name == "optimizer.pt":
+                raise OSError("the staging flush failed")
+        synchronous_flush(file, sync=sync)
+
+    def evaluate(model, batches, **kwargs):
+        assert state._terminal_payload.step == state.step
+        assert checkpoint.exists(run, state.step) is None
+        return {"top1": .83 if outcome == "safety_stop" else .85, "top5": .95, "loss": .63}
+
+    monkeypatch.setattr(checkpoint, "enough_memory_for_parent_pages", lambda: True)
+    monkeypatch.setattr(checkpoint, "drop_page_cache", flush)
+    monkeypatch.setattr("sparsify.train.hooks.evaluate_deterministic_holdout", evaluate)
+    hook = eval_hook(logger, {"holdout": list}, run, deterministic_holdout_start=state.step,
+                     min_holdout_top1=.835, stage_checkpoint_at=state.step)
+    hook(state)
+    logger.close()
+    terminal = checkpoint.exists(run, state.step)
+    if outcome == "safety_stop":
+        assert terminal is not None and state.stop
+    else:
+        assert terminal is None and not state.stop
+        terminal = checkpoint.save(state, run)
+        assert json.loads((terminal / "meta.json").read_bytes())["tracker"]["best"] == .85
+    assert attempts == ["model.pt", "optimizer.pt"]
+    assert checkpoint.resolve(run) == terminal
+    assert not list((run / "ckpt").glob(".terminal_*")) and not hasattr(state, "_terminal_payload")
+    for name in checkpoint.COMPONENTS:
+        original = expected / f"{name}.pt"
+        if original.is_file():
+            assert (terminal / original.name).read_bytes() == original.read_bytes()
 
 
 @pytest.mark.parametrize("moving", [False, True])

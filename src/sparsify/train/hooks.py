@@ -499,7 +499,7 @@ def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bo
               guard_at_start: bool = True, recovery: RecoveryGate | None = None, start: int = 0, every: int = 0,
               prepare_compiled_eval: bool = False, deterministic_holdout_start: int | None = None,
               early_holdout_every: int | None = None, early_holdout_until_step: int | None = None,
-              rmsnorm_bypass: bool = False):
+              rmsnorm_bypass: bool = False, stage_checkpoint_at: int | None = None):
     """Evaluate every split in `evals` (name → batches factory; the first one is the primary, normally holdout).
 
     Logs top-1/top-5/loss per split, `gap` = train10pc − holdout top-1, density. With `track=True` (periodic
@@ -529,6 +529,8 @@ def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bo
         if prepare_compiled_eval:
             autotune_headroom(3.0, str(state.device))
             prepare_compiled_eval = False
+        if track and state.step == stage_checkpoint_at:
+            checkpoint.start_terminal_payload(state, run_dir)
         res = {}
         evaluate_options = {"amp_dtype": torch.float16} if getattr(state, "precision", "bf16") == "fp16" else {}
         for name, batches_fn in evals.items():
@@ -618,7 +620,8 @@ def ckpt_hook(run_dir: Path, keep_last: int):
     return fn
 
 
-def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, start: int = 0) -> list[Hook]:
+def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, start: int = 0,
+                   terminal_step: int | None = None) -> list[Hook]:
     """Build periodic hooks. Bounded mask updates use the original branch start."""
     c = state.cfg
     guarded = any(getattr(c.train, key, None) is not None for key in ("max_holdout_loss", "min_holdout_top1"))
@@ -787,6 +790,10 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
     if evals:
         t = c.train
         rmsnorm_bypass = deterministic and audited_rmsnorm_holdout_enabled(state, run_dir)
+        stage_checkpoint_at = None
+        if (early_holdout_every is not None and type(terminal_step) is int and terminal_step >= deterministic_start
+                and getattr(t, "save_final", False) and state.device.type == "cuda"):
+            stage_checkpoint_at = terminal_step
         hooks.append(Hook(t.eval_every, eval_hook(logger, evals, run_dir, save_best=getattr(t, "save_best", False),
                                                   patience=getattr(t, "patience", 0) or 0,
                                                   min_delta=getattr(t, "min_delta", 0.0),
@@ -798,7 +805,7 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
                                                   deterministic_holdout_start=deterministic_start,
                                                   early_holdout_every=early_holdout_every,
                                                   early_holdout_until_step=early_holdout_until,
-                                                  rmsnorm_bypass=rmsnorm_bypass,
+                                                  rmsnorm_bypass=rmsnorm_bypass, stage_checkpoint_at=stage_checkpoint_at,
                                                   prepare_compiled_eval=getattr(getattr(c, "model", None), "compile", False)), phase, "eval"))
     hooks.append(Hook(c.train.ckpt_every, ckpt_hook(run_dir, c.train.keep_last), phase, "ckpt"))
     prefix_offset = getattr(c.train, "checkpoint_offset", None)

@@ -865,7 +865,7 @@ def main() -> None:
         frequent_holdout = split == "holdout" and 0 < cfg.train.eval_every <= RECOVERY_INTERVAL
         mm = MemmapImages(cfg.data.root, split, cfg.aug.img_size, cfg.aug.eval_crop_pct, drop_cache=not frequent_holdout)
         evals[split] = lambda mm=mm: mm.batches(cfg.data.eval_batch_size, str(state.device))
-    hooks = standard_hooks(state, logger, run_dir, evals, start=start)
+    hooks = standard_hooks(state, logger, run_dir, evals, start=start, terminal_step=max_steps)
     if (probe_offsets := getattr(cfg.train, "event_probe_offsets", None)) is not None:
         hooks = event_probe_hooks(state, hooks, run_dir, start, probe_offsets, first_cut_applied=bool(pack_path))
     before_step = schedule.apply_due if schedule is not None else None
@@ -912,15 +912,19 @@ def main() -> None:
     finally:
         # A failed step can leave the mask or optimizer only partly updated.
         # The loop handles a graceful signal by returning after a completed step.
-        if ((trained_cleanly or save_after_error)
-                and cfg.train.save_final
-                and state.step > start and checkpoint.exists(run_dir, state.step) is None):
-            # The loop has already finished, so let its last consistent state commit.
-            stop_signal = signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            try:
-                checkpoint.save(state, run_dir, keep_last=cfg.train.keep_last)
-            finally:
-                signal.signal(signal.SIGTERM, stop_signal)
+        try:
+            if ((trained_cleanly or save_after_error)
+                    and cfg.train.save_final
+                    and state.step > start and checkpoint.exists(run_dir, state.step) is None):
+                # The loop has already finished, so let its last consistent state commit.
+                stop_signal = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                try:
+                    checkpoint.save(state, run_dir, keep_last=cfg.train.keep_last)
+                finally:
+                    signal.signal(signal.SIGTERM, stop_signal)
+        finally:
+            if getattr(state, "_terminal_payload", None) is not None:
+                checkpoint.discard_terminal_payload(state)
         logger.close()
         me = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
         kids = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 2**20

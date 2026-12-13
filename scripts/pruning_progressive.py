@@ -1806,6 +1806,8 @@ def minimum_arm_free(root, plan, stage, name, *, moving):
 
 def run_compact_control(run, work, compute, label, endpoint, allowance, launch):
     """Keep a matched control recoverable when checkpoint I/O exhausts its allowance."""
+    from sparsify.train.checkpoint import clear_stale_terminal_payloads
+
     retry = f"{label}_io_retry"
     exhausted = work / f"{retry}_exhausted.json"
     phase = retry if (work / f"{retry}_clock.json").is_file() else label
@@ -1815,6 +1817,8 @@ def run_compact_control(run, work, compute, label, endpoint, allowance, launch):
         raise ResourceUnavailable(timeout_reason)
 
     while True:
+        # The previous worker has exited. Reclaim private writes before the next space check.
+        clear_stale_terminal_payloads(run)
         # A safety stop may have landed just before a forced shutdown, without a saved checkpoint.
         metrics = run / "metrics.jsonl"
         if metrics.is_file() and any(row["kind"] == "safety_stop"

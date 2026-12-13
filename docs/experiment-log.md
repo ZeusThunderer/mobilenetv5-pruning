@@ -1579,6 +1579,33 @@ leave positive Stage 2 retention, and show signed capacity for the larger
 cut. The new comparison and its reserve still face the usual acceptance
 checks. The frozen plan binds the two committed pairs to the dose proposal.
 
+C426 accepted 240,216 net removals and retained 10,387 Stage 2 removals
+at 2.609221× and 83.56% top-1. Its largest paired CE increase was 0.003867,
+and its largest top-1 drop was 0.16 points. The committed C425 and C426
+pairs qualified C427 for eight cuts of 51,474 with the same 7,721-weight
+Stage 2 cap and the 42,895 reserve. C427 applied the first larger cut.
+[C426 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_426/accepted.json) · [C427 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_427/progressive_v3/progressive_plan.json)
+
+A grouped scan of the accepted C426 checkpoint counted 83,757,510
+Stage 3 nonzeros, 19,370,688 Stage 2 nonzeros, and 10,273,283 elsewhere.
+These counts sum to the accepted cursor's 113,401,481 live weights.
+With other groups fixed, zeroing Stage 3 alone would cap compression at
+9.9814×. Even if all of Stage 3 were removed, reaching 20× in the combined
+scope would require at least 14,849,498 more Stage 2 removals. C426's
+measured Stage 2 rate was about 16,300 per occupied hour, against about
+123,300 required for that lower bound by the cutoff.
+
+The final fixed-mask holdouts in C424–C426 took 38.6 seconds each. Saving
+the matched control and exiting then took 46–47 seconds. A qualifying
+CUDA control can now stage its model and AdamW components during the
+final holdout. The writer waits for the final update and the control
+publishes the full checkpoint only after evaluation, with the current
+tracker. A staging failure uses the synchronous writer. The control
+reclaims files from a killed writer before checking disk space on retry.
+CPU tests compare the staged and synchronous payloads byte for byte,
+including on a safety stop and a failed staging flush. The effect on
+occupied time remains to be measured with the live control.
+
 A same-dose reserve after a measured Stage 2 scope rejection can now
 qualify the next dose or width increase from its own committed candidate,
 matched control, and signed ledger. The accepted receipt binds the failed

@@ -6,9 +6,13 @@ being pickled, not the whole checkpoint.
 """
 import json
 import os
+import re
 import shutil
 import stat
+import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -36,6 +40,7 @@ from .config import to_dict
 
 COMPONENTS = ("model", "optimizer", "scheduler", "collector", "halt", "pruner", "defroster", "exchange", "scaler", "recovery_average")
 NEXT_BRANCH_COMPONENTS = frozenset(("model", "optimizer", "halt"))
+TERMINAL_PAYLOAD_COMPONENTS = ("model", "optimizer")
 CHECKPOINT_CACHE_MIN_AVAILABLE_KIB = 6 * 2**20
 ATTENUATION_SOURCE = "compensated_attenuation_source"
 ATTENUATION_OFFSETS = "compensated_attenuation_offsets"
@@ -171,6 +176,81 @@ def _same_halt_revision(current, saved):
     )
 
 
+class TerminalPayload:
+    """Write immutable terminal tensors while the fixed-mask holdout runs."""
+
+    def __init__(self, state, checkpoint_dir):
+        self.step = state.step
+        self.directory = tempfile.TemporaryDirectory(prefix=f".terminal_{self.step:08d}-", dir=checkpoint_dir)
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="terminal-checkpoint")
+        try:
+            components = {name: _obj(state, name).state_dict() for name in TERMINAL_PAYLOAD_COMPONENTS}
+            stream = ready = None
+            if state.device.type == "cuda":
+                stream = torch.cuda.Stream(device=state.device)
+                ready = torch.cuda.Event()
+                ready.record(torch.cuda.current_stream(state.device))
+            self.result = self.worker.submit(self.write, components, stream, ready)
+        except BaseException:
+            self.close()
+            raise
+
+    def write(self, components, stream, ready):
+        with torch.cuda.stream(stream) if stream is not None else nullcontext():
+            if stream is not None:
+                stream.wait_event(ready)
+            for name, state_dict in components.items():
+                file = Path(self.directory.name) / f"{name}.pt"
+                torch.save(state_dict, file)
+                drop_page_cache(file, sync=True)
+
+    def move_into(self, destination):
+        moved = []
+        try:
+            self.result.result()
+            for name in TERMINAL_PAYLOAD_COMPONENTS:
+                file = destination / f"{name}.pt"
+                os.replace(Path(self.directory.name) / file.name, file)
+                moved.append(file)
+        except (OSError, RuntimeError, ValueError) as error:
+            for file in moved:
+                file.unlink()
+            print(f"Saving terminal checkpoint synchronously after staging failed: {error}", flush=True)
+            return ()
+        return TERMINAL_PAYLOAD_COMPONENTS
+
+    def close(self):
+        self.worker.shutdown(wait=True)
+        self.directory.cleanup()
+
+
+def start_terminal_payload(state, run_dir):
+    if not enough_memory_for_parent_pages():
+        return
+    try:
+        step_dir = Path(run_dir) / "ckpt"
+        step_dir.mkdir(parents=True, exist_ok=True)
+        clear_stale_terminal_payloads(run_dir)
+        state._terminal_payload = TerminalPayload(state, step_dir)
+    except (OSError, RuntimeError, ValueError) as error:
+        print(f"Saving terminal checkpoint synchronously after staging failed: {error}", flush=True)
+
+
+def clear_stale_terminal_payloads(run_dir):
+    """Reclaim temporary output after the previous writer has exited."""
+    directory = Path(run_dir) / "ckpt"
+    if not directory.is_symlink():
+        for path in directory.glob(".terminal_*"):
+            if re.fullmatch(r"\.terminal_[0-9]{8,}-[a-z0-9_]{8}", path.name) and not path.is_symlink():
+                shutil.rmtree(path, ignore_errors=True)
+
+
+def discard_terminal_payload(state):
+    if (payload := _obj(state, "_terminal_payload")) is not None:
+        del state._terminal_payload
+        payload.close()
+
+
 def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, cache_for_next_branch=False) -> Path:
     attenuation = _obj(state, ATTENUATION_COMPONENT)
     reservation = pending_reservation(getattr(_obj(state, "pruner"), "history", ()))
@@ -208,8 +288,16 @@ def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, ca
             meta[EXPIRED_COLLECTOR] = expired
     shared_halt = False
     reusable = NEXT_BRANCH_COMPONENTS if cache_for_next_branch and enough_memory_for_parent_pages() else ()
+    payload = _obj(state, "_terminal_payload")
+    staged = ()
+    if payload is not None:
+        try:
+            if state.step == payload.step:
+                staged = payload.move_into(tmp)
+        finally:
+            discard_terminal_payload(state)
     for c in COMPONENTS:
-        if c == "collector" and EXPIRED_COLLECTOR in meta:
+        if c in staged or c == "collector" and EXPIRED_COLLECTOR in meta:
             continue
         obj = _obj(state, c)
         if obj is not None:
@@ -251,6 +339,8 @@ def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, ca
         state._saved_halt = halt, source, identity
     print(f"checkpoint {final} ({sum(f.stat().st_size for f in final.iterdir()) / 2**30:.2f} GiB, "
           f"{time.time() - t0:.1f} s)", flush=True)
+    if staged:
+        print(f"Staged terminal model and optimizer during holdout at {final}", flush=True)
     if shared_halt:
         print(f"Reused {source.stat().st_size / 2**20:.1f} MiB of unchanged mask state at {final}", flush=True)
     return final

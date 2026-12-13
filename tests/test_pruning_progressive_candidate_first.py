@@ -3535,6 +3535,11 @@ def test_compact_control_recovers_only_a_local_timeout(progressive, tmp_path, mo
     run = tmp_path / name
     endpoint = stage.end
     tip = run / "ckpt" / f"step_{endpoint:08d}"
+    stale = tip.parent / f".terminal_{endpoint:08d}-f5o6r7e8"
+    stale.mkdir(parents=True)
+    (stale / "model.pt").touch()
+    unrelated = tip.parent / ".terminal_notes"
+    unrelated.mkdir()
     metrics = {step: {"loss": .63, "top1": .837} for step in stage.window}
     compute = SimpleNamespace(checkpoint=lambda: 7200, occupied_seconds=0)
     clock = work / f"{label}_io_retry_clock.json"
@@ -3548,13 +3553,13 @@ def test_compact_control_recovers_only_a_local_timeout(progressive, tmp_path, mo
         assert (name_arg, root, source, selection, start) == (name, tmp_path, Path(plan["source"]), None, stage.start)
         assert training_options["staged_endpoint"] == endpoint
         assert training_options["stop_at_stage"] is True
+        assert not stale.exists() and unrelated.is_dir()
         if tip.is_dir():
             return tip
         launches.append(training_options["timeout"]())
         if event == "deadline":
             raise progressive.DeadlineReached("calendar cutoff")
         if event == "safety_stop":
-            run.mkdir()
             (run / "metrics.jsonl").write_text(json.dumps({"kind": "safety_stop", "step": endpoint}) + "\n{")
         if event in ("late_checkpoint", "retry_resume") or (event == "io_retry" and len(launches) == 2):
             tip.mkdir(parents=True)
@@ -3563,6 +3568,8 @@ def test_compact_control_recovers_only_a_local_timeout(progressive, tmp_path, mo
                 (tip / f"{component}.pt").touch()
             if event != "late_checkpoint":
                 return tip
+        if event == "io_retry":
+            stale.mkdir()
         raise progressive.TrialTimeLimit("local allowance")
 
     monkeypatch.setattr(progressive, "train", train)
