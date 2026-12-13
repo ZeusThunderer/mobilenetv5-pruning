@@ -50,6 +50,7 @@ from pruning_progressive import (
     reload_before_pruning_retry,
     reserve_stage,
     reused_control_holdout,
+    stage2_dose_reserve,
     timed_phase,
     training_options,
     verify_arm,
@@ -156,14 +157,16 @@ def candidate_source(work, state, plan, stage, result, attempt):
             return None
         attempt = 1
     if attempt == 0 and (plan.get("four_cut_dose_probe") is True
+                         or "stage3_dose_predecessor_sha256" in plan
                          or plan.get("stage3_width_growth") is True and stage.cuts >= SHORT_CUTS):
         return None
     continuous = plan.get("continuous_compact_recovery") is True
     paired_width_reserve = (attempt == 1 and stage.cuts == STAGE3_PAIRED_CUTS and plan.get("stage3_width_growth") is True
                             and plan.get("incumbent_cuts") == stage.cuts)
+    scoped_dose_reserve = attempt == 1 and plan.get("stage2_second_cut") is True and stage2_dose_reserve(plan)
     if continuous and (plan.get("four_cut_tail") is not True or attempt not in (0, 1)
             or not supports_primary(plan) or plan["source"] != plan["parent"]
-            or stage.cuts not in (OPENING_ONLY_CUTS, SHORT_CUTS) and not paired_width_reserve
+            or stage.cuts not in (OPENING_ONLY_CUTS, SHORT_CUTS) and not (paired_width_reserve or scoped_dose_reserve)
             or stage.lr != stage.floor_lr or plan.get("grad_accum_steps", 1) != 1):
         return None
     after_headroom = attempt == AFTER_HEADROOM

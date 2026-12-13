@@ -1313,6 +1313,23 @@ reached 83.79%, 83.70% and 83.70% top-1 and qualified for its no-cut
 comparison. The candidate saved step 1,130,500 and the fixed-mask
 control started from the accepted C419 parent. [C420 recovered candidate](/mnt/d/efficient-nn-runs/week_moving_production/cycle_420/progressive_v3/progressive_candidate_0.json)
 
+C420 accepted at 15:37:08 Moscow time with 85,788 physical net removals,
+including 2,745 in stage 2. Compression reached 2.583035× at 83.70%
+top-1. The occupied rate reached 146,651 removals per hour, 49.9%
+above C419. The paired CE gaps were +0.003379, +0.001568 and +0.001319.
+The paired top-1 gaps were +0.06, −0.11 and −0.14 percentage points.
+The first CE gap cleared the acceptance gate and exceeded the original
+0.0025 width-admission limit. After reloading controller `7edcb76`,
+C421 registered another four-cut cycle with the confirmed stage 2
+scope. Its fresh calibration used 8,000 training images and its
+real opening removed all 30,639 registered Stage 3 weights. C421 filled
+all four cuts and all four 9,192-weight returns for 85,788 provisional
+net removals. Stage 2 supplied 3,423 positions in the second cut. C421
+reused the opening holdout qualification and reached its first training
+row 81.0 seconds after initialization. C420 took 139.3 seconds over the
+same interval with its opening proxy evaluation.
+[C420 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_420/accepted.json) · [C421 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_421/progressive_v3/progressive_plan.json) · [C421 cut ledger](/mnt/d/efficient-nn-runs/week_moving_production/fast_c421_progressive_v3_candidate_0/metrics.jsonl)
+
 The next protected width probe offers eight cuts only after a committed
 four-cut pair qualifies with the existing paired headroom limits and
 the measured width review allows it. It keeps the 30,639 per-cut target
@@ -1326,6 +1343,34 @@ cycle then returns to four cuts. A verified rejection caps that width.
 An unmeasured interruption defers the width trial for three accepted
 cycles. A restored branch with stage 2 must again show positive physical
 and mask removals in that stage before being accepted.
+
+C420's live selections recorded the minimum signed spend for 36,767
+and 42,895 weights. All three live windows supported both counts under
+their realized signed caps. The 42,895-weight minima ranged from
+0.001356 to 0.001664, and the realized caps ranged from 0.005107 to
+0.005297. These are selection measurements on the earlier trajectory.
+
+The protected dose controller uses the live measurements of a committed
+same-scope four- or eight-cut pair to offer a 20% or 40% higher per-cut
+target. The larger increment needs the stronger absolute top-1 margin.
+The primary and reserve keep the same width, learning rate, crop and
+Stage 2 scope. They share the training-gradient collection and can
+reuse the exact no-cut control at the same endpoint. Each dose has its
+own screened opening and pack checksum. The incumbent opens directly
+from its already screened pack if the primary opening fails. The
+controller keeps an accepted checkpoint and returns to the preceding
+dose when the occupied-hour rate gains less than 5%.
+
+For four-to-eight admission and the smaller dose increment, one paired
+CE gap can reach 0.0035 if the median and terminal gaps stay within
+0.0020 and 0.0025, respectively. All three top-1 checks must have at
+least 0.07 percentage points of absolute headroom, with a median of
+at least 0.10 percentage points and no paired gap below −0.15 percentage
+points. The ordinary absolute and paired gates still decide acceptance.
+Replaying the committed C420 artifacts leaves the frozen C421 plan
+intact. A fresh registration from the same artifacts qualifies eight
+cuts at 30,639. Holding width at four instead qualifies 36,767 against
+the 30,639 reserve. These replays exercised plan registration on CPU.
 
 The trainer also accepts the +250 average anchor for extended compact
 controls. Previously it accepted only +500 and could reject a registered

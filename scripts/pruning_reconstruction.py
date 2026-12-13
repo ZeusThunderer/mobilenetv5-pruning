@@ -42,15 +42,25 @@ TRAIN_PANEL_MARGIN_RADIUS = .25
 STAGE2_PREFIX = "blocks.2."
 STAGE3_PREFIX = "blocks.3."
 STAGE2_LIVE_LAYOUT_LAYERS = "stage2_live_layout_layers"
+STAGE2_LIVE_LAYOUT_SHA256 = "stage2_live_layout_sha256"
 
 
 def validate_stage2_live_calibration(pruning, *, block, curvature, activation_residual, calibrated_allocation,
-                                    also, baseline_output):
+                                    baseline_output):
     if (getattr(pruning, "layer_prefix", None) != STAGE3_PREFIX
             or not {"stem", "classifier"}.issubset(getattr(pruning, "exclude_groups", ()) or ())
             or not (block and curvature and activation_residual and calibrated_allocation)
-            or also is not None or baseline_output is not None):
-        raise ValueError("Stage 2 live calibration requires one protected Stage 3 dose with calibrated block curvature")
+            or baseline_output is not None):
+        raise ValueError("Stage 2 live calibration requires protected Stage 3 doses with calibrated block curvature")
+
+
+def validate_stage2_live_joint_dose(output, budget, target, risk_cap, also):
+    other, other_budget, other_target, other_risk = also
+    if (output.with_suffix(".json").resolve() == other.with_suffix(".json").resolve()
+            or other_budget != budget or other_risk != risk_cap
+            or type(target) is not int or type(other_target) is not int
+            or min(target, other_target) < 1 or target == other_target):
+        raise ValueError("Stage 2 live joint calibration requires distinct outputs and targets at the same budget and risk")
 
 
 def stage2_live_layout_count(receipt):
@@ -60,6 +70,25 @@ def stage2_live_layout_count(receipt):
     if type(count) is not int or count < 1:
         raise ValueError("Frozen reconstruction receipt has an invalid Stage 2 live layout count")
     return count
+
+
+def stage2_live_layout_digest(layout):
+    """Hash the sorted layer names, tensor dimensions and little-endian FP32 Gram values."""
+    digest = hashlib.sha256()
+    for name, gram in sorted(layout.items()):
+        digest.update(json.dumps((name, tuple(gram.shape)), separators=(",", ":")).encode())
+        digest.update(memoryview(gram.contiguous().numpy().astype("<f4", copy=False)).cast("B"))
+    return digest.hexdigest()
+
+
+def stage2_live_layout_checksum(receipt):
+    if STAGE2_LIVE_LAYOUT_SHA256 not in receipt:
+        return None
+    digest = receipt[STAGE2_LIVE_LAYOUT_SHA256]
+    if (stage2_live_layout_count(receipt) is None or not isinstance(digest, str)
+            or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest)):
+        raise ValueError("Frozen reconstruction receipt has an invalid Stage 2 live layout checksum")
+    return digest
 
 
 def _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
@@ -292,6 +321,7 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
     identity.update(ranking)
     if stage2_live_layout is not None:
         identity[STAGE2_LIVE_LAYOUT_LAYERS] = len(stage2_live_layout)
+        identity[STAGE2_LIVE_LAYOUT_SHA256] = stage2_live_layout_digest(stage2_live_layout)
     payload = {**identity, **extra, "layout": {k: v.cpu() if block else tuple(x.cpu() for x in v) for k, v in layout.items()},
                "edits": {k: {field: x.cpu() for field, x in v.items()} for k, v in edits.items()}, "stats": stats}
     if stage2_live_layout is not None:
@@ -338,6 +368,7 @@ def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvat
     if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
         raise ValueError("Frozen reconstruction receipt has an invalid checksum")
     stage2_live_layout_count(receipt)
+    stage2_live_layout_checksum(receipt)
     return receipt
 
 
@@ -361,7 +392,9 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
     if collect_stage2_live:
         validate_stage2_live_calibration(cfg.prune if pruning_config is not None else None, block=block,
                                          curvature=curvature, activation_residual=activation_residual,
-                                         calibrated_allocation=calibrated_allocation, also=also, baseline_output=baseline_output)
+                                         calibrated_allocation=calibrated_allocation, baseline_output=baseline_output)
+        if also is not None:
+            validate_stage2_live_joint_dose(output, budget, target, risk_cap, also)
     restored = time.monotonic()
     autotune_headroom(3., cfg.device)
     labels = PackedImageNet(cfg.data.root, "train").labels
@@ -568,7 +601,9 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
     if collect_stage2_live:
         validate_stage2_live_calibration(cfg.prune if pruning_config is not None else None, block=block,
                                          curvature=curvature, activation_residual=activation_residual,
-                                         calibrated_allocation=calibrated_allocation, also=also, baseline_output=baseline_output)
+                                         calibrated_allocation=calibrated_allocation, baseline_output=baseline_output)
+        if also is not None:
+            validate_stage2_live_joint_dose(output, budget, target, risk_cap, also)
         options["collect_stage2_live"] = True
     if model_drop_rate is not None:
         if not 0 <= model_drop_rate < 1:
@@ -614,7 +649,7 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
           f"selection and write {selection:.1f}, packs {1 + (also is not None) + (baseline_output is not None)}", flush=True)
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -668,3 +703,7 @@ if __name__ == "__main__":
             first_row_cut_fraction_max=args.first_row_cut_fraction_max, train_img_size=args.train_img_size,
             report_restore=args.report_restore, collect_stage2_live=args.collect_stage2_live,
             **({"calibrated_allocation": True} if args.calibrated_allocation else {}), **ranking)
+
+
+if __name__ == "__main__":
+    main()

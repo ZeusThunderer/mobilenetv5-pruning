@@ -2117,18 +2117,80 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
     pruning = None
     if collect_stage2_live:
         from pruning_reconstruction import (
+            stage2_live_layout_checksum,
             stage2_live_layout_count,
             validate_stage2_live_calibration,
+            validate_stage2_live_joint_dose,
         )
 
         from sparsify.train.config import load
 
         pruning = load(pruning_config).prune if pruning_config is not None else None
         validate_stage2_live_calibration(pruning, block=block, curvature=curvature, activation_residual=activation_residual,
-                                         calibrated_allocation=calibrated_allocation, also=also, baseline_output=baseline_output)
+                                         calibrated_allocation=calibrated_allocation, baseline_output=baseline_output)
     path = directory / filename
     receipt = path.with_suffix(".json")
+
+    def has_stage2_layout(data):
+        return "stage2_live_layout_layers" in data or "stage2_live_layout_sha256" in data
+
+    other_path = None
+    if also:
+        other_dir, other_dose = also
+        other_path = other_dir / "calibration.pt"
+        if collect_stage2_live:
+            validate_stage2_live_joint_dose(path, dose["budget"], dose["target"], dose["risk_cap"],
+                                            (other_path, other_dose["budget"], other_dose["target"], other_dose["risk_cap"]))
+        other_receipt = other_path.with_suffix(".json")
+        if other_receipt.exists() and has_stage2_layout(read(other_receipt)) != collect_stage2_live:
+            raise ValueError("Frozen reconstruction inputs do not match this branch")
+
+    def matching_receipt(pack_path, requested_dose):
+        data = read(pack_path.with_suffix(".json"))
+        if (not pack_path.is_file() or data["source"] != source or data.get("block", False) != block
+                or data.get("curvature", False) != curvature
+                or data.get("model_drop_rate") != model_drop_rate
+                or data.get("label_smoothing") != label_smoothing
+                or data.get("train_img_size") != train_img_size
+                or data.get("row_cut_fraction") != row_cut_fraction
+                or data.get("first_row_cut_fraction_max") != first_row_cut_fraction_max
+                or data.get("max_layer_cut_fraction") != max_layer_cut_fraction
+                or data.get("emphasize_signed_strength", False) != emphasize_signed_strength
+                or data.get("minimize_signed_spend", False) != minimize_signed_spend
+                or data.get("signed_spend_margin", 0.) != signed_spend_margin
+                or data.get("prefer_agreeing_panels", False) != prefer_agreeing_panels
+                or data.get("maximize_agreeing_panels", False) != maximize_agreeing_panels
+                or data.get("activation_residual", False) != activation_residual
+                or ("layer_costs" in data) != calibrated_allocation
+                or has_stage2_layout(data) != collect_stage2_live
+                or data.get("pruning_config") != (str(pruning_config.resolve()) if pruning_config is not None else None)
+                or any(data[k] != v for k, v in requested_dose.items())):
+            raise ValueError("Frozen reconstruction inputs do not match this branch")
+        if collect_stage2_live and (data.get("layer_prefix") != pruning.layer_prefix
+                                   or data.get("exclude_groups") != pruning.exclude_groups):
+            raise ValueError("The archived calibration has a different protected pruning scope")
+        return data
+
+    def shared_stage2_identity(data):
+        screen = data.get("training_screen")
+        digest = stage2_live_layout_checksum(data)
+        if digest is None or data.get("training_images") != 8000 or not isinstance(screen, dict) or screen.get("images") != 1024:
+            raise ValueError("The shared Stage 2 calibration lacks a verified layout or its training panels")
+        panels = screen.get("calibration_indices_sha256"), screen.get("indices_sha256")
+        if not all(isinstance(panel, str) and len(panel) == 64 and all(c in "0123456789abcdef" for c in panel) for panel in panels):
+            raise ValueError("The shared Stage 2 calibration has invalid training panel checksums")
+        return stage2_live_layout_count(data), digest, panels, data.get("training_crop_scale"), screen.get("baseline_ce")
+
+    def shared_reserve_receipt():
+        reserve = matching_receipt(other_path, other_dose)
+        if reserve.get("shared_calibration_origin") != str(path.resolve()):
+            raise ValueError("The reserve did not use this shared Stage 2 calibration")
+        return reserve
+
     if not receipt.exists():
+        if collect_stage2_live and other_path is not None and other_receipt.exists():
+            shared_stage2_identity(shared_reserve_receipt())
+            raise QualityStop(f"The shared Stage 2 calibration saved the reserve before the primary at {receipt}")
         if before_launch is None:
             check_launch(root, compute, 0)
         else:
@@ -2169,35 +2231,17 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
             options += ("--collect-stage2-live",)
         if baseline_output is not None:
             options += ("--baseline-output", baseline_output)
-        if also:
-            other_dir, other_dose = also
-            other_path = other_dir / "calibration.pt"
-            if not other_path.with_suffix(".json").exists():
-                other_dir.mkdir(parents=True, exist_ok=True)
-                options += ("--also", other_path, other_dose["budget"], other_dose["target"], other_dose["risk_cap"])
+        if other_path is not None and not other_receipt.exists():
+            other_dir.mkdir(parents=True, exist_ok=True)
+            options += ("--also", other_path, other_dose["budget"], other_dose["target"], other_dose["risk_cap"])
         run_script("scripts/pruning_reconstruction.py", "--checkpoint", source, "--output", path, "--budget",
                    dose["budget"], "--target", dose["target"], "--risk-cap", dose["risk_cap"], *options, timeout=time_left())
-    data = read(receipt)
-    if (not path.is_file() or data["source"] != source or data.get("block", False) != block
-            or data.get("curvature", False) != curvature
-            or data.get("model_drop_rate") != model_drop_rate
-            or data.get("label_smoothing") != label_smoothing
-            or data.get("train_img_size") != train_img_size
-            or data.get("row_cut_fraction") != row_cut_fraction
-            or data.get("first_row_cut_fraction_max") != first_row_cut_fraction_max
-            or data.get("max_layer_cut_fraction") != max_layer_cut_fraction
-            or data.get("emphasize_signed_strength", False) != emphasize_signed_strength
-            or data.get("minimize_signed_spend", False) != minimize_signed_spend
-            or data.get("signed_spend_margin", 0.) != signed_spend_margin
-            or data.get("prefer_agreeing_panels", False) != prefer_agreeing_panels
-            or data.get("maximize_agreeing_panels", False) != maximize_agreeing_panels
-            or data.get("activation_residual", False) != activation_residual
-            or ("layer_costs" in data) != calibrated_allocation
-            or ("stage2_live_layout_layers" in data) != collect_stage2_live
-            or collect_stage2_live and "exclude_groups" not in data
-            or data.get("pruning_config") != (str(pruning_config.resolve()) if pruning_config is not None else None)
-            or any(data[k] != v for k, v in dose.items())):
-        raise ValueError("Frozen reconstruction inputs do not match this branch")
+    data = matching_receipt(path, dose)
+    if collect_stage2_live and other_path is not None:
+        if not other_receipt.is_file():
+            raise ValueError("The shared Stage 2 calibration lacks its reserve receipt")
+        if shared_stage2_identity(data) != shared_stage2_identity(shared_reserve_receipt()):
+            raise ValueError("The shared Stage 2 calibration has different layouts or training panels")
     if data["initial_cut"]["pos_n"] <= 0 or data["initial_cut"]["pos_sum"] <= 0:
         raise QualityStop(f"No eligible signed victim in the frozen first cut at {receipt}")
     cut = {"pack": str(path), "sha256": data["sha256"], "risk_cap": dose["risk_cap"]}
@@ -2236,6 +2280,8 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
         cut["calibrated_allocation"] = True
     if collect_stage2_live:
         cut["stage2_live_layout_layers"] = stage2_live_layout_count(data)
+        if (layout_digest := stage2_live_layout_checksum(data)) is not None:
+            cut["stage2_live_layout_sha256"] = layout_digest
     return cut
 
 

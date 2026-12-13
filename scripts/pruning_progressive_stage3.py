@@ -3,19 +3,24 @@
 import hashlib
 import math
 from dataclasses import asdict, replace
+from pathlib import Path
 
 import torch
+from pruning_campaign import complete_metric_lines
 from pruning_progressive import (
     COMMIT,
     COMPACT_WIDTHS,
     OPENING_ONLY_CUTS,
     PROGRESSIVE_WORK,
     RECOVERY_INTERVAL,
+    RISK_CAP,
     SHORT_CUTS,
+    SIGNED_BUDGET,
     STAGE3_PAIRED_CUTS,
     STAGE3_PREFIX,
     Stage,
     committed_before,
+    effective_dose_ceiling,
     holdout_window,
     protected_pruning_policy,
     read,
@@ -101,6 +106,15 @@ def stage3_cut_layers_match(cuts):
     return all(name.startswith(STAGE3_PREFIX) for row in cuts for name in row["layer_removed"])
 
 
+def one_elevated_ce_gap(window, gaps, floor):
+    """Keep enough absolute and paired headroom when one CE gap is above 0.0025."""
+    ce = sorted(row["ce_gap"] for row in gaps)
+    return (len(window) == len(ce) == 3 and ce[1] <= .002 and .0025 < ce[2] <= .0035
+            and gaps[-1]["ce_gap"] <= .0025 and min(row["top1_gap"] for row in gaps) >= -.0015
+            and min(row["top1"] for row in window) >= floor + .0007
+            and sorted(row["top1"] for row in window)[1] >= floor + .001)
+
+
 def accepted_width_pair(root, state, deadline, *, quality, prior_cuts=OPENING_ONLY_CUTS):
     """Qualify a width trial from one committed full-dose, same-parent pair."""
     from pruning_profile_study import matched_window
@@ -169,9 +183,12 @@ def accepted_width_pair(root, state, deadline, *, quality, prior_cuts=OPENING_ON
         by_step = {row["step"]: row for row in left}
         paired, gaps = matched_window(by_step, {row["step"]: row for row in right}, end)
         median_slack = .0002 if prior_cuts != OPENING_ONLY_CUTS else .0005
+        ce_headroom = all(row["ce_gap"] <= .0025 for row in gaps) or (
+            prior_cuts == SHORT_CUTS and one_elevated_ce_gap(left, gaps, floor)
+        )
         if (not recovery_window_passes(by_step, end, max_loss, floor) or not paired or gaps != decision["paired"]
                 or sorted(row["top1"] for row in left)[1] < floor + median_slack
-                or any(row["ce_gap"] > .0025 or row["top1_gap"] < -.003 for row in gaps)):
+                or not ce_headroom or any(row["top1_gap"] < -.003 for row in gaps)):
             return None
         return recipe_digest((state, decision))
     except (OSError, ValueError, KeyError, TypeError):
@@ -208,6 +225,87 @@ def slower_width_reserve(root, state, deadline, *, quality):
             state["net_removed"] * before_seconds < 1.05 * baseline["net_removed"] * seconds
         ):
             return replace(before, start=state["step"]), recipe_digest((state, witness))
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        pass
+    return None
+
+
+def stage3_dose_probe(root, state, deadline, *, quality):
+    """Bracket a larger dose using a committed pair and its observed signed capacity."""
+    from pruning_progressive_compact_dose import committed_compact_pair
+
+    proof = state.get("deadline_policy", {}).get("progressive", {})
+    cuts = proof.get("stage", {}).get("cuts")
+    if proof.get("stage2_second_cut") is not True or proof.get("stage3_only") is not True or cuts not in COMPACT_WIDTHS:
+        return None
+    try:
+        pair = committed_compact_pair(root, state, deadline, growth_margins=False, expected_cuts=cuts)
+        if pair is None:
+            return None
+        prior, original = pair
+        if (original["min_top1"], original["max_loss"], original["total"]) != quality:
+            return None
+        endpoint = Path(state["checkpoint"]).parents[1]
+        rows = [row for _, row in complete_metric_lines((endpoint / "metrics.jsonl").read_bytes()) if row["kind"] == "prune"]
+        if ([row["step"] for row in rows] != prior.cut_steps
+                or any(row["pos_n"] != prior.target or row["neg_n"] or row["risk_cap"] != RISK_CAP for row in rows)):
+            return None
+        ceiling = effective_dose_ceiling(proof)
+        decision = read(root / f"cycle_{state['cycle']:03d}" / proof["work"] / "progressive_attempt_0.json")
+        observations = decision["candidate"]["window"]
+        window = sorted(row["top1"] for row in observations)
+        gaps = decision["paired"]
+        standard = len(gaps) == 3 and all(row["ce_gap"] <= .0025 and row["top1_gap"] >= -.0025 for row in gaps)
+        if (decision.get("stage2_scope_ok") is not True or min(decision["stage2_net"], decision["stage2_mask_net"]) <= 0):
+            return None
+        if not standard and not one_elevated_ce_gap(observations, gaps, quality[0]):
+            return None
+        for kind, factor, slack in (("wider", 7, .0008), ("larger", 6, .0003)):
+            target = (factor * prior.target + 4) // 5
+            if (window[1] < quality[0] + slack or ceiling is not None and target >= ceiling
+                    or kind == "wider" and (not standard or window[0] < quality[0] + .0003)):
+                continue
+            for row in rows[1:]:
+                spend = row.get(f"pos_{kind}_minimum_spend")
+                if (row.get(f"pos_{kind}_target") != target or type(spend) not in (int, float)
+                        or not 0 < row["pos_min_target_spend"] <= spend <= min(row["pos_selection_cap"], SIGNED_BUDGET)):
+                    break
+            else:
+                incumbent = replace(prior, start=state["step"])
+                return replace(incumbent, target=target), incumbent, recipe_digest((state, original, rows))
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        pass
+    return None
+
+
+def slower_dose_reserve(root, state, deadline, *, quality):
+    """Retain the accepted weights when a larger signed dose loses throughput."""
+    from pruning_progressive_compact_dose import committed_compact_pair
+
+    proof = state.get("deadline_policy", {}).get("progressive", {})
+    cuts = proof.get("stage", {}).get("cuts")
+    if proof.get("stage2_second_cut") is not True or proof.get("stage3_only") is not True or cuts not in COMPACT_WIDTHS:
+        return None
+    try:
+        pair = committed_compact_pair(root, state, deadline, growth_margins=False, expected_cuts=cuts)
+        if pair is None:
+            return None
+        stage, original = pair
+        if "stage3_dose_predecessor_sha256" not in original:
+            return None
+        baseline = read(root / f"cycle_{state['cycle'] - 1:03d}" / "accepted.json")
+        witness = stage3_dose_probe(root, baseline, deadline, quality=quality)
+        if (witness is None or baseline["cycle"] != state["cycle"] - 1 or baseline["checkpoint"] != state["previous_checkpoint"]
+                or state["live_weights"] != baseline["live_weights"] - state["net_removed"]):
+            return None
+        offered, incumbent, digest = witness
+        if stage != offered or original.get("incumbent_target") != incumbent.target or original["stage3_dose_predecessor_sha256"] != digest:
+            return None
+        current_seconds, baseline_seconds = state["cycle_compute_seconds"], baseline["cycle_compute_seconds"]
+        if 0 < current_seconds < math.inf and 0 < baseline_seconds < math.inf and (
+            state["net_removed"] * baseline_seconds < 1.05 * baseline["net_removed"] * current_seconds
+        ):
+            return replace(incumbent, start=state["step"]), recipe_digest((state, digest))
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         pass
     return None

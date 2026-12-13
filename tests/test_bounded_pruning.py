@@ -4,6 +4,7 @@ import json
 import math
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -4450,13 +4451,15 @@ def test_joint_calibration_records_the_origin_without_changing_the_selection(pol
         assert torch.equal(original, state.model[0].weight) and state.halt.n_pruned() == 0
 
 
-def test_stage2_live_layout_reuses_calibration_without_changing_the_stage3_opening(policy, tmp_path, monkeypatch):
+@pytest.mark.parametrize("joint", [False, True])
+def test_stage2_live_layout_reuses_calibration_without_changing_the_stage3_opening(policy, tmp_path, monkeypatch, joint):
     from sparsify.models.params import pruning_exclusions
     from sparsify.train.config import load
 
     calibration = importlib.import_module("pruning_reconstruction")
+    trainer = importlib.import_module("train")
     pruning_config = tmp_path / "stage3.yaml"
-    pruning_config.write_text("prune: {layer_prefix: blocks.3., exclude_groups: [stem, classifier]}\n")
+    pruning_config.write_text("prune: {layer_prefix: blocks.3., exclude_groups: [stem, classifier], noise_floor: 1.0e-8}\n")
     pruning = load(pruning_config).prune
     state = tiny_state()
     stage3 = state.model[0]
@@ -4486,7 +4489,8 @@ def test_stage2_live_layout_reuses_calibration_without_changing_the_stage3_openi
     def loader(root, indices, *args, augment=True):
         panels.append((len(indices), indices[0], indices[-1]))
         if not augment:
-            return [(x.repeat(256, 1, 1, 1), torch.zeros(1024, dtype=torch.long))]
+            panel = (x * 255).round().to(torch.uint8).repeat(256, 1, 1, 1)
+            return [(panel, torch.zeros(1024, dtype=torch.long))]
         return [(x * factor, torch.zeros(4, dtype=torch.long)) for factor in range(1, 10)]
 
     def collect(model, forward, parameters, batches, loss, *, dropout_seed):
@@ -4499,24 +4503,35 @@ def test_stage2_live_layout_reuses_calibration_without_changing_the_stage3_openi
 
     monkeypatch.setattr(calibration.grads, "list_loader", loader)
     monkeypatch.setattr(calibration.grads, "grad_sums", collect)
-    source = tmp_path / "accepted"
+    source = tmp_path / "accepted" / "ckpt" / "step_00000042"
+    source.parents[1].mkdir()
+    policy.record(source.parents[1] / "config.json", {"model": {}, "prune": {}, "collector": {}, "aug": {}})
+    monkeypatch.setattr(calibration, "build_state", lambda cfg: state)
+    monkeypatch.setattr(trainer, "load_training_checkpoint", lambda *a, **k: None)
     options = {"block": True, "curvature": True, "calibrated_allocation": True, "activation_residual": True,
                "minimize_signed_spend": True, "signed_spend_margin": .001, "pruning_config": pruning_config}
-    dose = {"target": 1, "budget": .02, "risk_cap": 1.}
+    dose = {"target": 2, "budget": .02, "risk_cap": 1.}
+    reserve = tmp_path / "reserve"
+    reserve_dose = {**dose, "target": 1}
+    joint_options = {"also": (reserve, reserve_dose)} if joint else {}
     ordinary = tmp_path / "ordinary.pt"
     calibration.collect_and_freeze(state, source, ordinary, **dose, **options)
+    if joint:
+        independent_reserve = tmp_path / "ordinary_reserve.pt"
+        calibration.collect_and_freeze(state, source, independent_reserve, **reserve_dose, **options)
 
     def calibrate(*arguments, timeout):
         assert "--collect-stage2-live" in arguments
-        output = arguments[arguments.index("--output") + 1]
-        calibration.collect_and_freeze(state, source, output, **dose, **options, collect_stage2_live=True)
+        assert ("--also" in arguments) is joint
+        monkeypatch.setattr(sys, "argv", list(map(str, arguments)))
+        calibration.main()
 
     monkeypatch.setattr(policy, "check_launch", lambda *a: None)
     monkeypatch.setattr(policy, "run_script", calibrate)
     args = (tmp_path, tmp_path / "paired", str(source), dose, None, lambda: 90)
-    cut = policy.prepare_pack(*args, **options, collect_stage2_live=True)
-    assert policy.prepare_pack(*args, **options, collect_stage2_live=True) == cut
-    assert panels == [(8000, 0, 7999), (1024, 8000, 9023)] * 2 and passes == [42, 42]
+    cut = policy.prepare_pack(*args, **options, **joint_options, collect_stage2_live=True)
+    assert policy.prepare_pack(*args, **options, **joint_options, collect_stage2_live=True) == cut
+    assert panels == [(8000, 0, 7999), (1024, 8000, 9023)] * (2 + joint) and passes == [42] * (2 + joint)
     path = Path(cut["pack"])
     with path.open("rb") as f:
         assert cut["sha256"] == hashlib.file_digest(f, "sha256").hexdigest()
@@ -4527,6 +4542,8 @@ def test_stage2_live_layout_reuses_calibration_without_changing_the_stage3_openi
     gram = stage2_pack["stage2_live_layout"]["blocks.2.0.weight"]
     assert gram.dtype == torch.float32 and torch.equal(
         gram, calibration.block_gram(x.flatten(1)) * sum(i * i for i in range(1, 9)))
+    assert cut["stage2_live_layout_sha256"] == stage2_pack["stage2_live_layout_sha256"] == (
+        calibration.stage2_live_layout_digest(stage2_pack["stage2_live_layout"]))
     opening = "blocks.3.1.weight"
     assert stage2_pack["layout"].keys() == stage2_pack["edits"].keys() == stage2_pack["layer_costs"].keys() == {opening}
     for field in ("layer_costs", "training_screen", "stats"):
@@ -4539,9 +4556,43 @@ def test_stage2_live_layout_reuses_calibration_without_changing_the_stage3_openi
     with pytest.raises(ValueError, match="do not match"):
         policy.prepare_pack(tmp_path, tmp_path, str(source), dose, None, lambda: 90,
                             filename=ordinary.name, **options, collect_stage2_live=True)
-    with pytest.raises(ValueError, match="one protected Stage 3 dose"):
+    with pytest.raises(ValueError, match="distinct outputs and targets"):
         policy.prepare_pack(*args, **options, collect_stage2_live=True, also=(tmp_path / "other", dose))
     receipt = path.with_suffix(".json")
+    if joint:
+        reserve_args = (tmp_path, reserve, str(source), reserve_dose, None, lambda: 90)
+        reserve_cut = policy.prepare_pack(*reserve_args, **options, collect_stage2_live=True)
+        reserve_path = Path(reserve_cut["pack"])
+        with reserve_path.open("rb") as f:
+            assert reserve_cut["sha256"] == hashlib.file_digest(f, "sha256").hexdigest() != cut["sha256"]
+        reserve_pack = torch.load(reserve_path, weights_only=True)
+        reserve_baseline = torch.load(independent_reserve, weights_only=True)
+        assert reserve_pack["target"] == reserve_pack["stats"]["pos_n"] == 1 and stage2_pack["stats"]["pos_n"] == 2
+        assert reserve_pack["training_screen"] == reserve_baseline["training_screen"]
+        assert reserve_pack["layer_costs"] == reserve_baseline["layer_costs"]
+        assert torch.equal(reserve_pack["edits"][opening]["index"], reserve_baseline["edits"][opening]["index"])
+        assert torch.equal(reserve_pack["stage2_live_layout"]["blocks.2.0.weight"], gram)
+        assert reserve_cut["stage2_live_layout_sha256"] == cut["stage2_live_layout_sha256"]
+        reserve_receipt = reserve_path.with_suffix(".json")
+        reserve_manifest = policy.read(reserve_receipt)
+        assert reserve_manifest["shared_calibration_origin"] == str(path)
+        policy.record(reserve_receipt, {**reserve_manifest, "stage2_live_layout_sha256": "0" * 64})
+        with pytest.raises(ValueError, match="different layouts or training panels"):
+            policy.prepare_pack(*args, **options, **joint_options, collect_stage2_live=True)
+        policy.record(reserve_receipt, reserve_manifest)
+        primary_manifest = policy.read(receipt)
+        policy.record(receipt, {**primary_manifest, "initial_cut": {"pos_n": 0, "pos_sum": 0.}})
+        with pytest.raises(policy.QualityStop, match="No eligible signed victim"):
+            policy.prepare_pack(*args, **options, **joint_options, collect_stage2_live=True)
+        assert policy.prepare_pack(*reserve_args, **options, collect_stage2_live=True) == reserve_cut
+        receipt.unlink()
+        with pytest.raises(policy.QualityStop, match="saved the reserve before the primary"):
+            policy.prepare_pack(*args, **options, **joint_options, collect_stage2_live=True)
+        assert policy.prepare_pack(*reserve_args, **options, collect_stage2_live=True) == reserve_cut
+        with pytest.raises(ValueError, match="do not match"):
+            policy.prepare_pack(*reserve_args, **options)
+        assert passes == [42, 42, 42]
+        policy.record(receipt, primary_manifest)
     policy.record(receipt, {**policy.read(receipt), "stage2_live_layout_layers": True})
     with pytest.raises(ValueError, match="invalid Stage 2 live layout count"):
         policy.prepare_pack(*args, **options, collect_stage2_live=True)
