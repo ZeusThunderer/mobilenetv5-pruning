@@ -791,6 +791,32 @@ two exclusions as the active trainer. The opening at step 1,122,000
 then removed all 33,264 scheduled weights with no classifier removals.
 [Frozen calibration](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/keep_classifier/calibration_keep_classifier/calibration.json) · [Live cut ledger](/mnt/d/efficient-nn-runs/week_moving_production/fast_c415_progressive_v3_candidate_keep_classifier/metrics.jsonl)
 
+All four slots removed exactly 33,264 weights and each returned 9,979.
+The cut ledger reports zero classifier removals in every slot. It records
+93,140 net removals over 332.8 seconds from the opening through the last
+return, matching the original four-cut candidate's realized dose and time
+to the reported precision. The checkpoint audit and strict holdouts
+follow this cut-phase measurement.
+
+The strict window ended at 83.51%, 83.44% and 83.41% top-1 with CE
+0.631152, 0.630757 and 0.631025. The corresponding top-1 changes against
+the original four-cut candidate were +0.15, +0.23 and −0.06 percentage
+points. The last two measurements missed 83.50%, so the trainer stopped
+and skipped the no-cut control. The checkpoint independently verified all
+93,140 physical removals and an unchanged classifier mask. The full
+candidate occupied 1,070 seconds. C414 remained accepted. [Verified protected-classifier result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/keep_classifier/result.json)
+
+The gains in the first two strict observations qualify one intermediate
+protected-classifier dose between the previously accepted 23,760 and the
+rejected 33,264 per slot. The reserve schedules four cuts of 28,512, with
+30% returns and 79,832 nominal net removals. It preserves the signed
+schedule, absolute quality and matched no-cut checks. [Protected reserve plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/keep_classifier_reserve/plan.json)
+
+The reserve's 8,000-image calibration filled the 28,512-weight opening
+after applying the same group exclusions. The trainer loaded that frozen
+pack and removed exactly 28,512 weights at step 1,122,000 with no
+classifier removals. [Reserve cut ledger](/mnt/d/efficient-nn-runs/week_moving_production/fast_c415_progressive_v3_candidate_keep_classifier_reserve/metrics.jsonl)
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1
