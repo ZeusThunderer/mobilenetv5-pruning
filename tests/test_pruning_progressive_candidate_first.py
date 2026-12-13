@@ -1391,6 +1391,12 @@ def test_extended_control_replays_every_safety_check_and_its_terminal_window(pro
     receipt = {"run": run.name, "checkpoint": str(tip), "endpoint": endpoint,
                "window": [rows[step] for step in strict], "passed": True}
     assert progressive.verify_arm(tmp_path, plan, stage, receipt, moving=False)[1] == config
+    config["train"]["recovery_average_new_fraction"] = .25
+    progressive.record(run / "config.json", config)
+    with pytest.raises(ValueError, match="changed its registered weight averaging fraction"):
+        progressive.verify_arm(tmp_path, plan, stage, receipt, moving=False)
+    del config["train"]["recovery_average_new_fraction"]
+    progressive.record(run / "config.json", config)
     if extension:
         safety = rows[stage.window[0]]
         safety["evaluator"] = "deterministic_eager"

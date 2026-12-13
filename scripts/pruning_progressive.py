@@ -1647,8 +1647,7 @@ def verify_arm(root, plan, stage, receipt, *, moving):
         if ([metrics.get(step) for step in holdout_window(endpoint)] != receipt["window"]
                 or recovery_window_passes(metrics, endpoint, plan["max_loss"], plan["min_top1"]) != receipt["passed"]):
             raise ValueError("The continuous compact arm disagrees with its selected holdout window")
-        return metrics, read(run / "config.json")
-    if early is not None:
+    elif early is not None:
         decision = read(tip / "meta.json").get("tracker", {}).get(RECOVERY_DECISION)
         expected = progressive_gate(stage, plan).decision(metrics, stage.start, early, RECOVERY_INTERVAL)
         observed = [step for step in stage.window if step <= early]
@@ -1656,11 +1655,14 @@ def verify_arm(root, plan, stage, receipt, *, moving):
                 or not observed_full_recovery(run, stage.average_from, observed, moving=True, deterministic_holdout=True)):
             raise ValueError("The early rejection disagrees with its deterministic holdout evidence")
         return {}, None
-    if (not observed_full_recovery(run, stage.average_from, stage.window, moving=moving, deterministic_holdout=True)
+    elif (not observed_full_recovery(run, stage.average_from, stage.window, moving=moving, deterministic_holdout=True)
             or [metrics.get(step) for step in stage.window] != receipt["window"]
             or recovery_window_passes(metrics, stage.end, plan["max_loss"], plan["min_top1"]) != receipt["passed"]):
         raise ValueError("The progressive arm disagrees with its deterministic holdout window")
-    return metrics, read(run / "config.json")
+    config = read(run / "config.json")
+    if config["train"].get("recovery_average_new_fraction") not in (None, .5):
+        raise ValueError("The progressive arm changed its registered weight averaging fraction")
+    return metrics, config
 
 
 def verify_early_control_holdouts(metrics, stage, interval):

@@ -1064,6 +1064,35 @@ metric name and cannot update the accepted cursor. This tests whether
 interpolating the training parameters between AdamW updates accounts
 for some of the accuracy loss. [Diagnostic registration](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/stage3_shadow_evaluation/plan.json)
 
+Both versions reached 83.39% at the first strict check. Their CE was
+0.629016 for raw weights and 0.630470 for the shadow. The first check
+ruled out both registered windows, so the trainer saved at step
+1,124,404 and released the GPU without the remaining two pairs of
+holdouts. The checkpoint verified 12,615 signed and physical removals
+after about 572 occupied seconds. This test gives one comparison of
+the two weight versions. [Early-stop result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/stage3_shadow_evaluation/result.json)
+
+A fixed-mask probe from C415 repeats the exact control with the minimum
+random training crop area raised from 0.08 to 0.50. It retains RandAugment,
+the data seed, batch size, AdamW schedule and strict holdout evaluator.
+It stops after an infeasible prefix. The headroom gate requires at least
+83.55% at each of the three strict checks, 83.60% at the endpoint and CE
+at most 0.631 throughout. A pass supplies a source for fresh calibration
+and a same-recipe paired cut. [Wider-crop registration](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/wider_training_crops/plan.json)
+
+The wider-crop control measured 83.57% and 83.51%, respectively
+0.17 and 0.14 percentage points above the exact original control at
+the same updates. Its CE was 0.627641 and 0.628409. The second row
+missed the headroom floor and the worker saved step 1,124,539 after
+596 occupied seconds. The checkpoint has the C415 mask and all
+114,765,539 physical nonzeros. Both checks are above the ordinary
+83.50% pruning floor. [Wider-crop result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/wider_training_crops/result.json)
+
+The progressive verifier now rejects completed arms that change the
+ordinary 0.5 recovery interpolation fraction. This keeps such runs
+out of the ordinary paired decision. The separate registered recovery
+paths continue to verify their own averaging recipes.
+
 The controller can resume the registered stage 3 experiment from its
 original clock or replay a passing pair before publication. It checks
 the derived pack against the archived FP32 edits and reconstruction
