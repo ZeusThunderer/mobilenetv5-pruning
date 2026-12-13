@@ -2113,7 +2113,19 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
                  emphasize_signed_strength=False, baseline_output=None, minimize_signed_spend=False, signed_spend_margin=0.,
                  prefer_agreeing_panels=False, maximize_agreeing_panels=False, filename="calibration.pt",
                  activation_residual=False, first_row_cut_fraction_max=None, train_img_size=None,
-                 calibrated_allocation=False, before_launch=None, max_layer_cut_fraction=None):
+                 calibrated_allocation=False, before_launch=None, max_layer_cut_fraction=None, collect_stage2_live=False):
+    pruning = None
+    if collect_stage2_live:
+        from pruning_reconstruction import (
+            stage2_live_layout_count,
+            validate_stage2_live_calibration,
+        )
+
+        from sparsify.train.config import load
+
+        pruning = load(pruning_config).prune if pruning_config is not None else None
+        validate_stage2_live_calibration(pruning, block=block, curvature=curvature, activation_residual=activation_residual,
+                                         calibrated_allocation=calibrated_allocation, also=also, baseline_output=baseline_output)
     path = directory / filename
     receipt = path.with_suffix(".json")
     if not receipt.exists():
@@ -2153,6 +2165,8 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
             options += ("--activation-residual",)
         if calibrated_allocation:
             options += ("--calibrated-allocation",)
+        if collect_stage2_live:
+            options += ("--collect-stage2-live",)
         if baseline_output is not None:
             options += ("--baseline-output", baseline_output)
         if also:
@@ -2179,6 +2193,8 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
             or data.get("maximize_agreeing_panels", False) != maximize_agreeing_panels
             or data.get("activation_residual", False) != activation_residual
             or ("layer_costs" in data) != calibrated_allocation
+            or ("stage2_live_layout_layers" in data) != collect_stage2_live
+            or collect_stage2_live and "exclude_groups" not in data
             or data.get("pruning_config") != (str(pruning_config.resolve()) if pruning_config is not None else None)
             or any(data[k] != v for k, v in dose.items())):
         raise ValueError("Frozen reconstruction inputs do not match this branch")
@@ -2186,9 +2202,10 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
         raise QualityStop(f"No eligible signed victim in the frozen first cut at {receipt}")
     cut = {"pack": str(path), "sha256": data["sha256"], "risk_cap": dose["risk_cap"]}
     if "exclude_groups" in data:
-        from sparsify.train.config import load
+        if pruning is None and pruning_config is not None:
+            from sparsify.train.config import load
 
-        pruning = load(pruning_config).prune if pruning_config is not None else None
+            pruning = load(pruning_config).prune
         if pruning is None or data["exclude_groups"] != pruning.exclude_groups:
             raise ValueError("The archived calibration has different excluded pruning groups")
         cut["exclude_groups"] = data["exclude_groups"]
@@ -2217,6 +2234,8 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
         cut["activation_residual"] = True
     if calibrated_allocation:
         cut["calibrated_allocation"] = True
+    if collect_stage2_live:
+        cut["stage2_live_layout_layers"] = stage2_live_layout_count(data)
     return cut
 
 

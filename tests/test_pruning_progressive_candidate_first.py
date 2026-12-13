@@ -104,6 +104,89 @@ def test_committed_stage3_pair_can_admit_the_two_cut_trial(progressive, tmp_path
         progressive.registered_plan(tmp_path, work, state, settings, compute)
 
 
+def test_second_cut_scope_trial_uses_one_opening_pack_and_same_dose_reserve(progressive, tmp_path, monkeypatch):
+    bounded = importlib.import_module("pruning_bounded")
+    prior = progressive.Stage(start=1127000, cuts=2, target=30639, lr=1.9e-6)
+    request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
+    proof = {"stage3_only": True, "pruning_config": str(progressive.STAGE3_PRUNING_CONFIG),
+             "exclude_groups": list(progressive.PROTECTED_CUT_GROUPS), "training_crop_scale": [.5, 1.],
+             "stage": asdict(prior), "attempt": 0, "quality_streak": 0, "training_seed": 1,
+             "max_layer_cut_fraction": .12, "live_stage2_cut_fraction": .18, "four_cut_tail": True,
+             "work": "progressive_v3", "registration_sha256": progressive.recipe_digest(request)}
+    parent = tmp_path / "accepted/ckpt" / f"step_{prior.end:08d}"
+    parent.mkdir(parents=True)
+    row = {"step": prior.end, "top1": .836, "loss": .63, "evaluator": "deterministic_eager"}
+    progressive.record(parent.parents[1] / "config.json", {"aug": {"scale": [.5, 1.]}})
+    state = {"cycle": 418, "step": prior.end, "accepted_at": time.time() - 10, "checkpoint": str(parent),
+             "live_weights": 114679751, "net_removed": prior.nominal_net, "holdout": row,
+             "reason": "progressive_paired_holdout", "deadline_policy": {"progressive": proof}}
+    settings = {"mode": "moving", "min_top1": .835, "max_loss": .69, "prunable_weights": 295889472,
+                "progressive_pruning": request}
+    work = tmp_path / "cycle_419/progressive_v3"
+    work.mkdir(parents=True)
+    compute = SimpleNamespace(deadline=time.time() + 10000, remaining_seconds=10000, checkpoint=lambda: 10000)
+    monkeypatch.setattr(progressive, "control_source_holdout", lambda *a: row)
+    monkeypatch.setattr(progressive.shutil, "disk_usage", lambda _root: SimpleNamespace(free=2 * progressive.WIDENED_MIN_FREE))
+    plan, stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
+    assert "stage2_second_cut" not in plan
+    (work / "progressive_plan.json").unlink()
+    settings["progressive_stage2_second_cut"] = True
+    plan, stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
+    assert plan["stage2_second_cut"] is True and plan["shared_reserve_calibration"] is True
+    assert "joint_reserve_calibration" not in plan
+    assert stage == replace(prior, start=prior.end) == progressive.reserve_stage(stage, plan, False)
+    assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
+    assert progressive.stage2_second_cut_result(plan, state, 0) is True
+    assert progressive.stage2_second_cut_result(plan, state, 1) is False
+    assert progressive.stage2_second_cut_stage({**state, "deadline_policy": {"progressive": {**proof, "stage2_second_cut": False}}}) is None
+
+    pack = work / "calibration_0/calibration.pt"
+    pack.parent.mkdir()
+    progressive.record(pack.with_suffix(".json"), {"training_images": 8000, "training_screen": {"images": 1024},
+                                                   "training_crop_scale": [.5, 1.]})
+    observed = []
+
+    def prepare(_root, directory, source, dose, _compute, _remaining, **options):
+        observed.append((directory, source, dose["target"]))
+        assert options["collect_stage2_live"] is True and options["also"] is None
+        return {"pack": str(pack), "exclude_groups": proof["exclude_groups"], "layer_prefix": "blocks.3."}
+
+    monkeypatch.setattr(bounded, "prepare_pack", prepare)
+    monkeypatch.setattr(progressive, "activity", lambda _work, _plan, _label, fn, *a, **k: fn(*a, **k))
+    primary = progressive.calibration(tmp_path, work, plan, stage, compute, "calibration_0")
+    reserve = progressive.calibration(tmp_path, work, plan, stage, compute, "calibration_1")
+    assert observed == [(pack.parent, str(parent), prior.target)] * 2
+    assert primary == {**reserve, "enable_stage2_live": True}
+    for attempt in (0, 1):
+        run = progressive.arm_name(tmp_path, plan, f"candidate_{attempt}", moving=True)
+        assert progressive.arm_inputs(plan, stage, run, moving=True)["prune.enable_stage2_live"] is (attempt == 0)
+
+
+@pytest.mark.parametrize("before,after,passed", [((100, 30), (96, 34), True), ((100, 30), (100, 34), False),
+                                                 ((100, 30), (96, 30), False), (None, None, False)])
+def test_second_cut_scope_requires_physical_and_mask_removals_in_stage2(progressive, tmp_path, monkeypatch, before, after, passed):
+    stage = progressive.Stage(start=1128000, cuts=2, target=30639, lr=1.9e-6)
+    plan = {"cycle": 419, "work": "progressive_v3", "parent": str(tmp_path / "parent"), "stage2_second_cut": True,
+            "continuous_compact_recovery": True}
+    name = progressive.arm_name(tmp_path, plan, "candidate_0", moving=True)
+    candidate = {"checkpoint": str(tmp_path / name / "ckpt" / f"step_{stage.end:08d}"), "run": name, "passed": True}
+    metrics = {at: {"step": at, "loss": .63, "top1": .836} for at in stage.window}
+    monkeypatch.setattr(progressive, "verify_arm", lambda *a, **k: (metrics, None))
+
+    def dose(*_args):
+        if before is None:
+            raise progressive.Stage2MaskScopeError("The candidate changed a protected mask")
+        return stage.nominal_net, stage.nominal_net
+
+    monkeypatch.setattr(progressive, "verify_dose", dose)
+    monkeypatch.setattr(progressive, "stage2_checkpoint_counts", lambda path: before if path.name == "parent" else after)
+    result = progressive.verify_decision(tmp_path, plan, {}, stage, candidate, {"passed": True})
+    assert result["passed"] is passed
+    assert result["stage2_scope_ok"] is (before is not None)
+    if before is not None:
+        assert (result["stage2_net"], result["stage2_mask_net"]) == (before[0] - after[0], after[1] - before[1])
+
+
 @pytest.mark.parametrize(("stage3", "wider_crop", "widen"),
                          [(False, False, False), (True, False, False), (True, True, False), (True, True, True)])
 def test_protected_continuation_keeps_its_schedule_and_scope(progressive, tmp_path, monkeypatch, stage3, wider_crop, widen):

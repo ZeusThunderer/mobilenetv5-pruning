@@ -1237,6 +1237,26 @@ arithmetic bounds at the current mask. C415 had already qualified
 including live stage 2 cuts capped at 5,132 per later cut.
 [C417 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_417/accepted.json) · [C415 cut ledger](/mnt/d/efficient-nn-runs/week_moving_production/fast_c415_progressive_v3_candidate_keep_classifier_reserve/metrics.jsonl)
 
+C418 passed its three absolute holdouts at 83.61%, 83.53% and 83.50%
+top-1. It saved the two-cut candidate and started the matched no-cut
+control. [C418 candidate](/mnt/d/efficient-nn-runs/week_moving_production/fast_c418_progressive_v3_candidate_0/metrics.jsonl) · [C418 control](/mnt/d/efficient-nn-runs/week_moving_production/fast_c418_progressive_v3_control_156f1a6e02/metrics.jsonl)
+
+The next eligible scope trial keeps the accepted two-cut target, crop,
+seed and constant learning rate. The primary and reserve share one
+archived stage 3 opening, one 8,000-image gradient pass and the same
+independent training screen. The shared pack adds 102 stage 2 curvature
+matrices, about 22 MiB. Only the primary exposes those slots for the
+live cut at +132. Its stage 2 quota is 18% of the dose and its layer
+limit is 12%, as in the paired incumbent. The reserve runs two stage 3
+cuts and uses the same no-cut control at a matching endpoint.
+
+The stage 2 trial needs positive physical and mask removals in stage 2,
+unchanged masks outside the allowed stages, and the original three
+absolute and paired holdouts. If only the reserve qualifies, the stage 2
+scope is disabled and can be reconsidered after two accepted windows
+with headroom. The CPU calibration regression reproduced the original
+stage 3 opening and training screen with the supplemental layouts.
+
 The trainer also accepts the +250 average anchor for extended compact
 controls. Previously it accepted only +500 and could reject a registered
 one-cut reference when the moving candidate qualified at a later endpoint.

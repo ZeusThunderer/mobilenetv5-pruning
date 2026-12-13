@@ -19,6 +19,7 @@ from sparsify.data.packed import PackedImageNet
 from sparsify.diagnostics import grads
 from sparsify.pruning.block_reconstruction import fit_block_survivors
 from sparsify.pruning.reconstruction import (
+    BLOCK,
     INITIAL_LAYOUT_BATCHES,
     apply_edits,
     block_gram,
@@ -38,6 +39,27 @@ from sparsify.train.loop import soft_ce
 from sparsify.train.state import aug_cfg, build_state
 
 TRAIN_PANEL_MARGIN_RADIUS = .25
+STAGE2_PREFIX = "blocks.2."
+STAGE3_PREFIX = "blocks.3."
+STAGE2_LIVE_LAYOUT_LAYERS = "stage2_live_layout_layers"
+
+
+def validate_stage2_live_calibration(pruning, *, block, curvature, activation_residual, calibrated_allocation,
+                                    also, baseline_output):
+    if (getattr(pruning, "layer_prefix", None) != STAGE3_PREFIX
+            or not {"stem", "classifier"}.issubset(getattr(pruning, "exclude_groups", ()) or ())
+            or not (block and curvature and activation_residual and calibrated_allocation)
+            or also is not None or baseline_output is not None):
+        raise ValueError("Stage 2 live calibration requires one protected Stage 3 dose with calibrated block curvature")
+
+
+def stage2_live_layout_count(receipt):
+    if STAGE2_LIVE_LAYOUT_LAYERS not in receipt:
+        return None
+    count = receipt[STAGE2_LIVE_LAYOUT_LAYERS]
+    if type(count) is not int or count < 1:
+        raise ValueError("Frozen reconstruction receipt has an invalid Stage 2 live layout count")
+    return count
 
 
 def _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
@@ -191,7 +213,8 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
                 emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.,
                 prefer_agreeing_panels=False, panel_agreement=None, maximize_agreeing_panels=False,
                 activation_residual=False, measure_activation_energy=False, first_row_cut_fraction_max=None,
-                train_img_size=None, shared_calibration_origin=None, independent_panel=None, max_layer_cut_fraction=None):
+                train_img_size=None, shared_calibration_origin=None, independent_panel=None, max_layer_cut_fraction=None,
+                stage2_live_layout=None):
     ranking = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
                                maximize_agreeing_panels, activation_residual, max_layer_cut_fraction)
     if prefer_agreeing_panels and panel_agreement is None:
@@ -267,8 +290,12 @@ def freeze_pack(state, layout, parent, output, budget, target, risk_cap, *, bloc
     if emphasize_signed_strength:
         identity["emphasize_signed_strength"] = True
     identity.update(ranking)
+    if stage2_live_layout is not None:
+        identity[STAGE2_LIVE_LAYOUT_LAYERS] = len(stage2_live_layout)
     payload = {**identity, **extra, "layout": {k: v.cpu() if block else tuple(x.cpu() for x in v) for k, v in layout.items()},
                "edits": {k: {field: x.cpu() for field, x in v.items()} for k, v in edits.items()}, "stats": stats}
+    if stage2_live_layout is not None:
+        payload["stage2_live_layout"] = stage2_live_layout
     tmp = output.with_suffix(".partial")
     torch.save(payload, tmp)
     with tmp.open("rb") as f:
@@ -310,6 +337,7 @@ def calibration_receipt(path, source, budget, target, risk_cap, *, block, curvat
     digest = receipt.get("sha256")
     if not isinstance(digest, str) or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
         raise ValueError("Frozen reconstruction receipt has an invalid checksum")
+    stage2_live_layout_count(receipt)
     return receipt
 
 
@@ -326,10 +354,14 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
                        emphasize_signed_strength=False, baseline_output=None, minimize_signed_spend=False,
                        signed_spend_margin=0., prefer_agreeing_panels=False, maximize_agreeing_panels=False,
                        activation_residual=False, first_row_cut_fraction_max=None, calibrated_allocation=False,
-                       max_layer_cut_fraction=None):
+                       max_layer_cut_fraction=None, collect_stage2_live=False):
     ranking = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
                                maximize_agreeing_panels, activation_residual, max_layer_cut_fraction)
     cfg = state.cfg
+    if collect_stage2_live:
+        validate_stage2_live_calibration(cfg.prune if pruning_config is not None else None, block=block,
+                                         curvature=curvature, activation_residual=activation_residual,
+                                         calibrated_allocation=calibrated_allocation, also=also, baseline_output=baseline_output)
     restored = time.monotonic()
     autotune_headroom(3., cfg.device)
     labels = PackedImageNet(cfg.data.root, "train").labels
@@ -344,23 +376,29 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
     loader = grads.list_loader(cfg.data.root, indices, aug_cfg(cfg), seed, cfg.data.batch_size, 4)
     modules = dict(state.model.named_modules())
     grams, widths, handles = {}, {}, []
+    stage2_grams, stage2_widths = {}, {}
 
-    def collect(name):
+    def collect(name, destination):
         @torch.no_grad()
         def hook(module, inputs):
             batch = block_gram(sample_inputs(module, inputs))
-            if name in grams:
-                grams[name].add_(batch)
+            if name in destination:
+                destination[name].add_(batch)
             else:
-                grams[name] = batch
+                destination[name] = batch
         return hook
 
     for i, item in enumerate(state.prunables):
         mod = modules[item.name.removesuffix(".weight")]
-        if i not in state.pruner.exclude and (isinstance(mod, torch.nn.Linear)
+        if not (isinstance(mod, torch.nn.Linear)
                 or isinstance(mod, torch.nn.Conv2d) and mod.kernel_size == (1, 1) and mod.groups == 1):
+            continue
+        if collect_stage2_live and item.name.startswith(STAGE2_PREFIX) and item.group not in cfg.prune.exclude_groups:
+            stage2_widths[item.name] = item.param.shape[1]
+            handles.append(mod.register_forward_pre_hook(collect(item.name, stage2_grams)))
+        elif i not in state.pruner.exclude:
             widths[item.name] = item.param.shape[1]
-            handles.append(mod.register_forward_pre_hook(collect(item.name)))
+            handles.append(mod.register_forward_pre_hook(collect(item.name, grams)))
     calls = 0
 
     def forward(x):
@@ -410,6 +448,15 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
     layout = grams if block else {name: channel_pairs(g, widths[name]) for name, g in grams.items()}
     options = {"block": block, "curvature": curvature, "images": n, "unobserved": sorted(widths.keys() - layout.keys()),
                **ranking}
+    if collect_stage2_live:
+        if (not stage2_grams or stage2_grams.keys() != stage2_widths.keys()
+                or any(not name.startswith(STAGE3_PREFIX) for name in layout)
+                or any(gram.dtype != torch.float32 or gram.shape != (math.ceil(stage2_widths[name] / BLOCK), BLOCK, BLOCK)
+                       for name, gram in stage2_grams.items())
+                or not torch.stack([gram.isfinite().all() for gram in stage2_grams.values()]).all()):
+            raise ValueError("Incomplete or invalid Stage 2 live reconstruction layout")
+        options["stage2_live_layout"] = {name: gram.cpu() for name, gram in stage2_grams.items()}
+        stage2_grams.clear()
     if prefer_agreeing_panels:
         options["panel_agreement"] = panel_agreement
     if model_drop_rate is not None:
@@ -489,7 +536,7 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
             pruning_config=None, label_smoothing=None, row_cut_fraction=None, emphasize_signed_strength=False,
             baseline_output=None, minimize_signed_spend=False, signed_spend_margin=0., prefer_agreeing_panels=False,
             maximize_agreeing_panels=False, activation_residual=False, first_row_cut_fraction_max=None, train_img_size=None,
-            calibrated_allocation=False, max_layer_cut_fraction=None, report_restore=False):
+            calibrated_allocation=False, max_layer_cut_fraction=None, report_restore=False, collect_stage2_live=False):
     options = _ranking_options(minimize_signed_spend, curvature, signed_spend_margin, prefer_agreeing_panels,
                                maximize_agreeing_panels, activation_residual, max_layer_cut_fraction)
     from train import load_training_checkpoint
@@ -518,6 +565,11 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
         pruning = load(pruning_config).prune
         cfg.prune.noise_floor, cfg.prune.exclude_groups = pruning.noise_floor, pruning.exclude_groups
         cfg.prune.layer_prefix = getattr(pruning, "layer_prefix", None)
+    if collect_stage2_live:
+        validate_stage2_live_calibration(cfg.prune if pruning_config is not None else None, block=block,
+                                         curvature=curvature, activation_residual=activation_residual,
+                                         calibrated_allocation=calibrated_allocation, also=also, baseline_output=baseline_output)
+        options["collect_stage2_live"] = True
     if model_drop_rate is not None:
         if not 0 <= model_drop_rate < 1:
             raise ValueError("Invalid calibration classifier dropout")
@@ -570,6 +622,7 @@ if __name__ == "__main__":
     parser.add_argument("--target", type=int, required=True)
     parser.add_argument("--risk-cap", type=float, required=True)
     parser.add_argument("--calibrated-allocation", action="store_true", help="Calibrate layer costs on disjoint training panels")
+    parser.add_argument("--collect-stage2-live", action="store_true", help="Save Stage 2 Grams for live cuts in a Stage 3 pack")
     parser.add_argument("--block", action="store_true", help="Fit all available survivors inside 64-input blocks")
     parser.add_argument("--curvature", action="store_true", help="Rank block candidates by discounted Adam curvature")
     parser.add_argument("--model-drop-rate", type=float, help="Use the trial's classifier dropout during gradient collection")
@@ -613,5 +666,5 @@ if __name__ == "__main__":
             pruning_config=args.pruning_config, label_smoothing=args.label_smoothing, row_cut_fraction=args.row_cut_fraction,
             emphasize_signed_strength=args.emphasize_signed_strength, baseline_output=args.baseline_output,
             first_row_cut_fraction_max=args.first_row_cut_fraction_max, train_img_size=args.train_img_size,
-            report_restore=args.report_restore,
+            report_restore=args.report_restore, collect_stage2_live=args.collect_stage2_live,
             **({"calibrated_allocation": True} if args.calibrated_allocation else {}), **ranking)

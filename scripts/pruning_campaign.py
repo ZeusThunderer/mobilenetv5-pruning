@@ -371,6 +371,7 @@ def validate_training_inputs(run: Path, inputs: dict, *, staged_end: int | None 
     for key, expected in inputs.items():
         scope, _, field = key.partition(".")
         default = False if key in {"optim.clip_grad_before_collect", "prune.live_panel_consensus", "prune.bounded_single_opening",
+                                   "prune.enable_stage2_live",
                                    "defrost.recent_postmask_gradients", "defrost.recent_compensated_returns",
                                    "train.deterministic_recovery_holdout"} else None
         actual = config.get(scope, {}).get(field, default) if field else config.get(scope)
@@ -1108,6 +1109,15 @@ def ensure_training(
                 raise ValueError(f"{setting} requires 64- or 132-update live activation ranking with recent returns "
                                  "at the original score and risk limits")
             options[f"prune.{key}"] = fraction
+        enable_stage2_live = bounded_cut.get("enable_stage2_live", False)
+        excluded_groups = bounded_cut.get("exclude_groups")
+        if type(enable_stage2_live) is not bool or enable_stage2_live and (
+                not stage3_pair or bounded_cut.get("calibrated_allocation") is not True
+                or bounded_cut.get("live_stage2_cut_fraction") != .18 or bounded_cut.get("max_layer_cut_fraction") != .12
+                or not isinstance(excluded_groups, list) or not all(group in excluded_groups for group in ("stem", "classifier"))):
+            raise ValueError("Live Stage 2 requires the protected archived two-cut Stage 3 schedule and calibrated quotas")
+        if enable_stage2_live:
+            options["prune.enable_stage2_live"] = True
         postmask = bounded_cut.get("recent_postmask_gradients", False)
         if type(postmask) is not bool or postmask and not (long_ramp and repair_recent_defrost):
             raise ValueError("Post-mask return gradients require recent-victim defrost and the long ramp")
@@ -1285,6 +1295,7 @@ def ensure_training(
                 "prune.live_panel_floor": None,
                 "prune.live_panel_consensus": False,
                 "prune.live_panel_consensus_energy_cap": None,
+                "prune.enable_stage2_live": False,
                 "prune.live_stage2_cut_fraction": None,
                 "prune.max_layer_cut_fraction": None,
                 "defrost.repair_recent": None,

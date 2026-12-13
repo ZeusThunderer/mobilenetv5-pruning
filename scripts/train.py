@@ -31,7 +31,7 @@ from sparsify.pruning.compensated_attenuation import (
     recent_postmask_enabled,
 )
 from sparsify.pruning.exchange import FixedDensityExchange
-from sparsify.pruning.reconstruction import INITIAL_LAYOUT_SAMPLES
+from sparsify.pruning.reconstruction import BLOCK, INITIAL_LAYOUT_SAMPLES
 from sparsify.pruning.saved_mask_repair import apply_saved_repair, digest_file
 from sparsify.train import checkpoint
 from sparsify.train.config import load, to_dict
@@ -267,6 +267,55 @@ def verified_bounded_pack(state, source, path, digest):
     return pack
 
 
+def stage2_live_slots(state, pack):
+    """Verify the complete supplemental pointwise and linear inventory for the live cut."""
+    supplemental = pack.get("stage2_live_layout")
+    modules = dict(state.model.named_modules())
+    slots = {}
+    for i, item in enumerate(state.prunables):
+        if not item.name.startswith("blocks.2.") or item.group in state.cfg.prune.exclude_groups:
+            continue
+        module = modules[item.name.removesuffix(".weight")]
+        if isinstance(module, torch.nn.Linear) or (
+            isinstance(module, torch.nn.Conv2d) and module.kernel_size == (1, 1) and module.groups == 1
+        ):
+            slots[item.name] = i, math.ceil(item.param.shape[1] / BLOCK)
+    if (not slots or not isinstance(supplemental, dict) or supplemental.keys() != slots.keys()
+            or not all(name.startswith("blocks.3.") for name in pack["layout"])
+            or not pack["edits"].keys() <= pack["layout"].keys()
+            or not {i for i, _ in slots.values()} <= set(state.pruner.exclude)):
+        raise ValueError("Invalid supplemental Stage 2 reconstruction layer scope")
+    for name, (i, blocks) in slots.items():
+        gram = supplemental[name]
+        if (not isinstance(gram, torch.Tensor) or gram.dtype != torch.float32 or gram.layout != torch.strided
+                or gram.device != state.prunables[i].param.device or gram.shape != (blocks, BLOCK, BLOCK)):
+            raise ValueError(f"Invalid supplemental Stage 2 reconstruction geometry for {name}")
+    if not torch.stack([gram.isfinite().all() for gram in supplemental.values()]).all():
+        raise ValueError("Invalid supplemental Stage 2 reconstruction values")
+    return {i for i, _ in slots.values()}
+
+
+def apply_bounded_opening(state, pack, digest, *, resume):
+    """Verify the original opening before exposing the Stage 2 live layout and slots."""
+    from sparsify.pruning.reconstruction import apply_initial
+
+    enabled = getattr(state.cfg.prune, "enable_stage2_live", False)
+    if resume and state.tracker.get("bounded_stage2_live", False) is not enabled:
+        raise ValueError("The checkpoint has a different live Stage 2 scope")
+    supplemental_slots = stage2_live_slots(state, pack) if enabled else None
+    state.channel_pairs = pack["layout"]
+    if "layer_costs" in pack:
+        state.reconstruction_layer_costs = pack["layer_costs"]
+    apply_initial(state, state.channel_pairs, pack["edits"], pack["stats"], state.cfg.prune.bounded_method, digest,
+                  resume=resume)
+    if enabled:
+        supplemental = pack["stage2_live_layout"]
+        state.channel_pairs = {**state.channel_pairs, **supplemental}
+        state.reconstruction_layer_costs = {**state.reconstruction_layer_costs, **dict.fromkeys(supplemental, 1.0)}
+        state.pruner.exclude = tuple(i for i in state.pruner.exclude if i not in supplemental_slots)
+        state.tracker["bounded_stage2_live"] = True
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
@@ -313,6 +362,7 @@ def main() -> None:
     consensus_energy_cap = getattr(cfg.prune, "live_panel_consensus_energy_cap", None)
     stage2_fraction = getattr(cfg.prune, "live_stage2_cut_fraction", None)
     layer_fraction = getattr(cfg.prune, "max_layer_cut_fraction", None)
+    enable_stage2_live = getattr(cfg.prune, "enable_stage2_live", False)
     if type(single_opening) is not bool or single_opening and (
             not pack_path or not cfg.prune.enabled or cfg.prune.bounded_method != "curvature"
             or type(last_cut_offset) is not int or last_cut_offset != 0 or cfg.prune.every != 132
@@ -320,6 +370,15 @@ def main() -> None:
         raise ValueError("A single bounded opening requires an archived cut at startup and its one scheduled return")
     stage3_pair = (getattr(cfg.prune, "layer_prefix", None) == "blocks.3." and cfg.prune.every == 132
                    and last_cut_offset == 132 and not loaded_calibration and not recent_postmask and not live_consensus)
+    excluded_groups = getattr(cfg.prune, "exclude_groups", None)
+    if type(enable_stage2_live) is not bool or enable_stage2_live and (
+            not stage3_pair or not getattr(cfg.prune, "bounded_digest", None) or repairs_recent is not True
+            or cfg.defrost.offset != 69 or cfg.defrost.protect_ticks != 8 or compensate_returns
+            or getattr(cfg.prune, "compensated_attenuation", False)
+            or getattr(cfg.prune, "calibrated_allocation", None) is not True
+            or stage2_fraction != .18 or layer_fraction != .12
+            or not isinstance(excluded_groups, list) or not all(group in excluded_groups for group in ("stem", "classifier"))):
+        raise ValueError("Live Stage 2 requires the protected archived two-cut Stage 3 schedule and calibrated quotas")
     if type(live_consensus) is not bool:
         raise ValueError("Live panel consensus must be boolean")
     if consensus_energy_cap is not None and (
@@ -464,6 +523,7 @@ def main() -> None:
                 or live_consensus and previous_prune.get("noise_floor") != cfg.prune.noise_floor):
             raise ValueError("Live panel consensus settings changed on resume")
         if (previous_prune.get("live_stage2_cut_fraction") != stage2_fraction
+                or previous_prune.get("enable_stage2_live", False) is not enable_stage2_live
                 or stage2_fraction is not None and previous_prune.get("noise_floor") != cfg.prune.noise_floor):
             raise ValueError("Live stage 2 quota settings changed on resume")
         if (previous_prune.get("max_layer_cut_fraction") != layer_fraction
@@ -698,13 +758,7 @@ def main() -> None:
         elif "protection_every" in parent_tracker:
             state.tracker["protection_every"] = inherited_interval
     if pack_path:
-        from sparsify.pruning.reconstruction import apply_initial
-
-        state.channel_pairs = pack["layout"]
-        if "layer_costs" in pack:
-            state.reconstruction_layer_costs = pack["layer_costs"]
-        apply_initial(state, state.channel_pairs, pack["edits"], pack["stats"], cfg.prune.bounded_method, digest,
-                      resume=bool(a.resume))
+        apply_bounded_opening(state, pack, digest, resume=bool(a.resume))
         if panel_floor is not None or live_consensus:
             state.collector.configure_panels([i for i, item in enumerate(state.prunables)
                                              if item.name in state.channel_pairs and i not in state.pruner.exclude],

@@ -69,6 +69,94 @@ def _make(packed, run_dir):
     return state, loader, sampler, hooks, logger
 
 
+@pytest.fixture
+def stage2_live_opening(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    trainer = importlib.import_module("train")
+    stage3 = "blocks.3.weight"
+    stage2_linear = "blocks.2.linear.weight"
+    stage2_pointwise = "blocks.2.pointwise.weight"
+
+    def build(enabled=None):
+        cfg = load(ROOT / "configs/base.yaml", [*OVERRIDES, "prune.layer_prefix=blocks.3.",
+                                               "prune.exclude_groups=[stem, classifier]", "prune.bounded_method=curvature"])
+        if enabled is not None:
+            cfg.prune.enable_stage2_live = enabled
+        model = nn.ModuleDict({
+            "conv_stem": nn.Conv2d(8, 8, 1),
+            "blocks": nn.ModuleList([nn.Linear(8, 8), nn.Linear(8, 8), nn.ModuleDict({
+                "linear": nn.Linear(65, 8), "pointwise": nn.Conv2d(8, 8, 1),
+                "grouped": nn.Conv2d(8, 8, 1, groups=2), "spatial": nn.Conv2d(8, 8, 3),
+            }), nn.Linear(8, 8)]),
+            "classifier": nn.Linear(8, 8),
+        })
+        with torch.no_grad():
+            model["blocks"][3].weight.fill_(.25)
+        return build_state(cfg, model=model, num_classes=8)
+
+    wdw = torch.tensor([.0001])
+    pack = {"layout": {stage3: torch.eye(64)[None]}, "layer_costs": {stage3: .75},
+            "edits": {stage3: {"index": torch.tensor([0]), "value": torch.tensor([.25]), "wdw": wdw}},
+            "stats": {"pos_n": 1, "pos_sum": wdw.item(), "cut_target": 1}, "stage2_live_layout": {
+                stage2_linear: torch.eye(64)[None].repeat(2, 1, 1), stage2_pointwise: torch.eye(64)[None],
+            }}
+    return trainer, build, pack
+
+
+def test_frozen_opening_precedes_live_stage2_and_is_reused_on_resume(tmp_path, stage2_live_opening):
+    trainer, build, pack = stage2_live_opening
+    candidate, reserve, legacy = build(True), build(), build()
+    trainer.apply_bounded_opening(candidate, pack, "frozen", resume=False)
+    trainer.apply_bounded_opening(reserve, pack, "frozen", resume=False)
+    trainer.apply_bounded_opening(legacy, {key: value for key, value in pack.items() if key != "stage2_live_layout"},
+                                  "legacy", resume=False)
+    slots = {item.name: i for i, item in enumerate(candidate.prunables)}
+    opening = slots["blocks.3.weight"]
+    assert torch.equal(candidate.prunables[opening].param, reserve.prunables[opening].param)
+    assert all(state.halt.n_pruned() == 1 and state.halt.masks[opening].flatten()[0] for state in (candidate, reserve, legacy))
+    assert reserve.channel_pairs is legacy.channel_pairs is pack["layout"]
+    assert candidate.channel_pairs.keys() == pack["layout"].keys() | pack["stage2_live_layout"].keys()
+    assert candidate.reconstruction_layer_costs == {"blocks.3.weight": .75, "blocks.2.linear.weight": 1.,
+                                                    "blocks.2.pointwise.weight": 1.}
+    assert set(reserve.pruner.exclude) - set(candidate.pruner.exclude) == {slots[name] for name in pack["stage2_live_layout"]}
+    for arm, enabled in ((candidate, True), (reserve, False)):
+        saved = checkpoint.save(arm, tmp_path / str(enabled))
+        resumed = build(enabled)
+        checkpoint.load(resumed, saved)
+        trainer.apply_bounded_opening(resumed, pack, "frozen", resume=True)
+        assert resumed.pruner.exclude == arm.pruner.exclude
+        assert resumed.pruner.history == arm.pruner.history
+        assert resumed.halt.n_pruned() == 1
+        switched = build(not enabled)
+        checkpoint.load(switched, saved)
+        with pytest.raises(ValueError, match="different live Stage 2 scope"):
+            trainer.apply_bounded_opening(switched, pack, "frozen", resume=True)
+
+
+@pytest.mark.parametrize("invalid", ["missing", "extra", "width", "dtype", "nonfinite", "opening"])
+def test_invalid_live_stage2_layout_leaves_the_frozen_opening_unapplied(stage2_live_opening, invalid):
+    trainer, build, pack = stage2_live_opening
+    state = build(True)
+    supplemental = pack["stage2_live_layout"]
+    linear = "blocks.2.linear.weight"
+    if invalid == "missing":
+        del supplemental[linear]
+    elif invalid == "extra":
+        supplemental["blocks.2.grouped.weight"] = torch.eye(64)[None]
+    elif invalid == "width":
+        supplemental[linear] = supplemental[linear][:1]
+    elif invalid == "dtype":
+        supplemental[linear] = supplemental[linear].double()
+    elif invalid == "nonfinite":
+        supplemental[linear][0, 0, 0] = torch.inf
+    else:
+        pack["edits"][linear] = pack["edits"]["blocks.3.weight"]
+    with pytest.raises(ValueError, match="Invalid supplemental Stage 2 reconstruction"):
+        trainer.apply_bounded_opening(state, pack, "frozen", resume=False)
+    assert state.halt.n_pruned() == 0
+    assert state.pruner.history == []
+
+
 def test_event_probe_captures_the_values_on_both_sides_of_the_edit(tmp_path):
     state = build_state(load(ROOT / "configs/base.yaml", OVERRIDES), model=TinyNet(), num_classes=2)
     state.step = 3

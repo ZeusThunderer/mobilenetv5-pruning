@@ -4450,6 +4450,103 @@ def test_joint_calibration_records_the_origin_without_changing_the_selection(pol
         assert torch.equal(original, state.model[0].weight) and state.halt.n_pruned() == 0
 
 
+def test_stage2_live_layout_reuses_calibration_without_changing_the_stage3_opening(policy, tmp_path, monkeypatch):
+    from sparsify.models.params import pruning_exclusions
+    from sparsify.train.config import load
+
+    calibration = importlib.import_module("pruning_reconstruction")
+    pruning_config = tmp_path / "stage3.yaml"
+    pruning_config.write_text("prune: {layer_prefix: blocks.3., exclude_groups: [stem, classifier]}\n")
+    pruning = load(pruning_config).prune
+    state = tiny_state()
+    stage3 = state.model[0]
+    stage2 = nn.Sequential(nn.Conv2d(4, 4, 1, bias=False), nn.Conv2d(4, 4, 1, groups=2, bias=False))
+    state.model = nn.Sequential()
+    state.model.add_module("blocks", nn.Sequential(nn.Identity(), nn.Identity(), stage2, nn.Sequential(nn.Flatten(), stage3)))
+    with torch.no_grad():
+        stage2[0].weight.fill_(.25)
+        stage2[1].weight.fill_(.5)
+    state.prunables = prunable(state.model)
+    params = [item.param for item in state.prunables]
+    state.halt = HaltWeights(params)
+    state.collector = GradientsCollector(params, beta=0)
+    state.pruner.exclude = pruning_exclusions(state.prunables, pruning.exclude_groups, pruning.layer_prefix)
+    state.device, state.fwd = torch.device("cpu"), state.model
+    state.gpu_train = lambda x, y: (x, y)
+    state.cfg = SimpleNamespace(device="cpu", aug=SimpleNamespace(smoothing=0.), prune=pruning,
+                                data=SimpleNamespace(root=tmp_path, batch_size=4))
+    x = torch.arange(16, dtype=torch.float32).reshape(4, 4, 1, 1) / 16
+    panels = []
+    passes = []
+    monkeypatch.setattr(calibration, "autotune_headroom", lambda *a: None)
+    monkeypatch.setattr(calibration, "PackedImageNet", lambda *a: SimpleNamespace(labels=[]))
+    monkeypatch.setattr(calibration, "aug_cfg", lambda *a: None)
+    monkeypatch.setattr(calibration.grads, "shuffled_subset", lambda *a: list(range(9024)))
+
+    def loader(root, indices, *args, augment=True):
+        panels.append((len(indices), indices[0], indices[-1]))
+        if not augment:
+            return [(x.repeat(256, 1, 1, 1), torch.zeros(1024, dtype=torch.long))]
+        return [(x * factor, torch.zeros(4, dtype=torch.long)) for factor in range(1, 10)]
+
+    def collect(model, forward, parameters, batches, loss, *, dropout_seed):
+        passes.append(dropout_seed)
+        for images, _ in batches:
+            forward(images)
+        for weight in parameters:
+            weight.grad = torch.full_like(weight, .01 * 8000)
+        return 8000
+
+    monkeypatch.setattr(calibration.grads, "list_loader", loader)
+    monkeypatch.setattr(calibration.grads, "grad_sums", collect)
+    source = tmp_path / "accepted"
+    options = {"block": True, "curvature": True, "calibrated_allocation": True, "activation_residual": True,
+               "minimize_signed_spend": True, "signed_spend_margin": .001, "pruning_config": pruning_config}
+    dose = {"target": 1, "budget": .02, "risk_cap": 1.}
+    ordinary = tmp_path / "ordinary.pt"
+    calibration.collect_and_freeze(state, source, ordinary, **dose, **options)
+
+    def calibrate(*arguments, timeout):
+        assert "--collect-stage2-live" in arguments
+        output = arguments[arguments.index("--output") + 1]
+        calibration.collect_and_freeze(state, source, output, **dose, **options, collect_stage2_live=True)
+
+    monkeypatch.setattr(policy, "check_launch", lambda *a: None)
+    monkeypatch.setattr(policy, "run_script", calibrate)
+    args = (tmp_path, tmp_path / "paired", str(source), dose, None, lambda: 90)
+    cut = policy.prepare_pack(*args, **options, collect_stage2_live=True)
+    assert policy.prepare_pack(*args, **options, collect_stage2_live=True) == cut
+    assert panels == [(8000, 0, 7999), (1024, 8000, 9023)] * 2 and passes == [42, 42]
+    path = Path(cut["pack"])
+    with path.open("rb") as f:
+        assert cut["sha256"] == hashlib.file_digest(f, "sha256").hexdigest()
+    stage2_pack = torch.load(path, weights_only=True)
+    baseline = torch.load(ordinary, weights_only=True)
+    assert stage2_pack["stage2_live_layout_layers"] == cut["stage2_live_layout_layers"] == 1
+    assert stage2_pack["stage2_live_layout"].keys() == {"blocks.2.0.weight"}
+    gram = stage2_pack["stage2_live_layout"]["blocks.2.0.weight"]
+    assert gram.dtype == torch.float32 and torch.equal(
+        gram, calibration.block_gram(x.flatten(1)) * sum(i * i for i in range(1, 9)))
+    opening = "blocks.3.1.weight"
+    assert stage2_pack["layout"].keys() == stage2_pack["edits"].keys() == stage2_pack["layer_costs"].keys() == {opening}
+    for field in ("layer_costs", "training_screen", "stats"):
+        assert stage2_pack[field] == baseline[field]
+    assert torch.equal(stage2_pack["layout"][opening], baseline["layout"][opening])
+    for field, value in stage2_pack["edits"][opening].items():
+        assert torch.equal(value, baseline["edits"][opening][field])
+    with pytest.raises(ValueError, match="do not match"):
+        policy.prepare_pack(*args, **options)
+    with pytest.raises(ValueError, match="do not match"):
+        policy.prepare_pack(tmp_path, tmp_path, str(source), dose, None, lambda: 90,
+                            filename=ordinary.name, **options, collect_stage2_live=True)
+    with pytest.raises(ValueError, match="one protected Stage 3 dose"):
+        policy.prepare_pack(*args, **options, collect_stage2_live=True, also=(tmp_path / "other", dose))
+    receipt = path.with_suffix(".json")
+    policy.record(receipt, {**policy.read(receipt), "stage2_live_layout_layers": True})
+    with pytest.raises(ValueError, match="invalid Stage 2 live layout count"):
+        policy.prepare_pack(*args, **options, collect_stage2_live=True)
+
+
 def test_fresh_calibration_unfreezes_an_accepted_classifier_recovery(policy, tmp_path, monkeypatch):
     calibration = importlib.import_module("pruning_reconstruction")
     trainer = importlib.import_module("train")

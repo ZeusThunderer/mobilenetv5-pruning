@@ -399,8 +399,8 @@ def test_abrupt_training_passes_the_live_stage2_quota_to_the_worker(tmp_path, mo
                                **{**common, "bounded_cut": {**cut, "repair_recent_defrost": False}})
 
 
-@pytest.mark.parametrize("cuts", [1, 2, 4])
-def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path, monkeypatch, runner, cuts):
+@pytest.mark.parametrize("cuts, enable_stage2_live", [(1, False), (2, False), (2, True), (4, False)])
+def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path, monkeypatch, runner, cuts, enable_stage2_live):
     from sparsify.train.recovery import RecoveryGate
 
     trainer = importlib.import_module("train")
@@ -414,6 +414,8 @@ def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path,
            "repair_recent_defrost": True, "retire_expired_collector": True}
     if cuts == 2:
         cut["layer_prefix"] = "blocks.3."
+    if enable_stage2_live:
+        cut.update(enable_stage2_live=True, calibrated_allocation=True, exclude_groups=["stem", "classifier"])
 
     def launch(script, flag, config, *args):
         assert (script, flag, config) == ("scripts/train.py", "--config", "configs/prune_moving.yaml")
@@ -422,6 +424,7 @@ def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path,
         assert config.prune.bounded_digest == "test"
         if cuts == 2:
             assert config.prune.layer_prefix == "blocks.3."
+        assert getattr(config.prune, "enable_stage2_live", None) is (True if enable_stage2_live else None)
         assert (config.prune.every, config.prune.until_offset) == (132, last_cut)
         assert (config.prune.live_stage2_cut_fraction, config.prune.max_layer_cut_fraction) == (.18, .12)
         assert (config.defrost.every, config.defrost.offset, config.defrost.until_offset) == (132, 69, last_return)
@@ -442,6 +445,12 @@ def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path,
     with pytest.raises(ValueError, match="requires (scoped )?archived curvature|Bounded pruning requires"):
         runner.ensure_training("opening", tmp_path / "parent", None, 171250, 1250,
                                bounded_cadence=(132, 70, 8), **opts)
+    if enable_stage2_live:
+        for invalid_cut in ({"calibrated_allocation": False}, {"max_layer_cut_fraction": .13},
+                            {"live_stage2_cut_fraction": .17}, {"exclude_groups": ["stem"]}, {"enable_stage2_live": 1}):
+            with pytest.raises(ValueError, match="Live Stage 2 requires"):
+                runner.ensure_training("opening", tmp_path / "parent", None, 171250, 1250,
+                                       bounded_cadence=(132, 69, 8), **{**opts, "bounded_cut": {**cut, **invalid_cut}})
 
 
 def test_postmask_return_launch_freezes_the_long_ramp_and_resumes_legacy_runs(tmp_path, monkeypatch, runner):
