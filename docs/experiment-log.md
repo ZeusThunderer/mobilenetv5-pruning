@@ -531,6 +531,34 @@ seconds. The experimental ranker and its regression test are archived
 with the measurements. The production selector does not use this rule.
 [Margin-ranking screen](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/margin_ranked_screen/screen.json)
 
+The first frozen opening uses the ordinary survivor fit. The controller
+enables signed projection of survivor changes on the subsequent live
+cuts. To isolate the first fit, the same archived 95,040-weight C414 mask
+was applied with full, half and zero survivor compensation. One training
+panel replayed the previous accuracy loss and one panel was new. All
+three variants removed exactly 95,040 physical weights and preserved
+430 pre-existing unmasked numerical zeros in the affected rows.
+
+No scale improved the FP32 near-boundary margin on both panels. Half
+compensation reduced the first-panel BF16 loss from 13 correct predictions
+to eight, while zero compensation lost ten. The original signed mask
+was identical in all three replicas. The complete comparison used 103
+seconds. [Compensation comparison](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/opening_compensation_screen_retry/result.json)
+
+A shared calibration compared the ordinary fit with the live signed
+projection on an identical 95,040-weight opening and two new training
+panels. The projection adjusted 28,400 rows. The FP64 linear estimate of
+the survivor CE change moved from +0.010592 to −0.026906 at the same
+victim spend of 0.038751. The physical and signed removal counts agreed
+in both arms. With projection, the FP32 correct-count changes were +3
+and −3, compared with +2 and −4 under the ordinary fit. The projected
+first panel's BF16 change was zero compared with −4. The second panel
+still lost one BF16 correct prediction and its FP32 near-boundary margin
+fell by 0.03123. Actual FP32-head CE rose slightly on both panels, despite
+the improved linear estimate. Neither arm passed the two-panel screen.
+The comparison took 225 seconds and did not open a recovery branch.
+[Signed projection comparison](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/signed_opening_projection_screen/screen.json)
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1
