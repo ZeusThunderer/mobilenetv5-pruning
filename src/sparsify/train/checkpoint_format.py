@@ -8,6 +8,8 @@ RECENT_POSTMASK = "recent_postmask_gradients"
 EXPIRED_COLLECTOR = "expired_single_opening_collector"
 CUT_INTERVAL = 132
 RETURN_OFFSET = 69
+PROTECTED_WIDE_CUTS = (8, 13)
+PROTECTED_WIDE_CUT_OFFSETS = tuple((width - 1) * CUT_INTERVAL for width in PROTECTED_WIDE_CUTS)
 
 
 def expired_collector_receipt(recipe, meta):
@@ -20,13 +22,14 @@ def expired_collector_receipt(recipe, meta):
     if single is not None and type(single) is not bool:
         return None
     stage3_scope = prune.get("layer_prefix") == "blocks.3."
-    stage3_pair = stage3_scope and prune.get("until_offset") == CUT_INTERVAL
+    scheduled_cut = prune.get("until_offset")
+    stage3_pair = stage3_scope and scheduled_cut == CUT_INTERVAL
     excludes = prune.get("exclude_groups")
-    stage3_eight = (stage3_scope and prune.get("until_offset") == 7 * CUT_INTERVAL and defrost.get("protect_ticks") == 8
+    stage3_wide = (stage3_scope and scheduled_cut in PROTECTED_WIDE_CUT_OFFSETS and defrost.get("protect_ticks") == 8
                     and isinstance(excludes, list) and all(group in excludes for group in ("stem", "classifier")))
-    last_cut = 0
-    if not single:
-        last_cut = CUT_INTERVAL if stage3_pair else (7 if stage3_eight else 3) * CUT_INTERVAL
+    last_cut = 0 if single else 3 * CUT_INTERVAL
+    if not single and (stage3_pair or stage3_wide):
+        last_cut = scheduled_cut
     last_return = last_cut + RETURN_OFFSET
     if (train.get("retire_expired_collector") is not True or collector.get("enabled") is not True
             or prune.get("enabled") is not True

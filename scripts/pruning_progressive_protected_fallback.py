@@ -12,6 +12,7 @@ from pruning_progressive import (
     SIGNED_BUDGET,
     SKIPPED_CONTROL,
     STAGE3_PREFIX,
+    STAGE3_WIDTH_RESERVES,
     STAGE3_WIDTHS,
     Stage,
     arm_name,
@@ -75,7 +76,7 @@ def protected_fallback_plan(work, state, original):
             return None
     if incumbent.cuts not in STAGE3_WIDTHS[1:] or incumbent.lr != incumbent.floor_lr:
         return None
-    stage = replace(incumbent, cuts=incumbent.cuts // 2)
+    stage = replace(incumbent, cuts=STAGE3_WIDTH_RESERVES[incumbent.cuts])
 
     label = "calibration_0" if original.get("shared_reserve_calibration") is True else "calibration_1"
     pack_path = work / label / "calibration.pt"

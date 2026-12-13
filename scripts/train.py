@@ -34,6 +34,11 @@ from sparsify.pruning.exchange import FixedDensityExchange
 from sparsify.pruning.reconstruction import BLOCK, INITIAL_LAYOUT_SAMPLES
 from sparsify.pruning.saved_mask_repair import apply_saved_repair, digest_file
 from sparsify.train import checkpoint
+from sparsify.train.checkpoint_format import (
+    CUT_INTERVAL,
+    PROTECTED_WIDE_CUT_OFFSETS,
+    RETURN_OFFSET,
+)
 from sparsify.train.config import load, to_dict
 from sparsify.train.evaluate import autotune_headroom
 from sparsify.train.event_probe import event_probe_hooks
@@ -375,19 +380,21 @@ def main() -> None:
             or type(last_cut_offset) is not int or last_cut_offset != 0 or cfg.prune.every != 132
             or not cfg.defrost.enabled or cfg.defrost.offset != 69 or live_consensus):
         raise ValueError("A single bounded opening requires an archived cut at startup and its one scheduled return")
-    archived_stage3 = (getattr(cfg.prune, "layer_prefix", None) == "blocks.3." and cfg.prune.every == 132
+    archived_stage3 = (getattr(cfg.prune, "layer_prefix", None) == "blocks.3." and cfg.prune.every == CUT_INTERVAL
                        and not loaded_calibration and not recent_postmask and not live_consensus)
-    stage3_pair = archived_stage3 and last_cut_offset == 132
+    stage3_pair = archived_stage3 and last_cut_offset == CUT_INTERVAL
     excluded_groups = getattr(cfg.prune, "exclude_groups", None)
+    protected_stage3 = (archived_stage3 and bool(getattr(cfg.prune, "bounded_digest", None)) and repairs_recent is True
+                        and cfg.defrost.offset == RETURN_OFFSET and cfg.defrost.protect_ticks == 8 and not compensate_returns
+                        and not getattr(cfg.prune, "compensated_attenuation", False) and isinstance(excluded_groups, list)
+                        and all(group in excluded_groups for group in ("stem", "classifier")))
+    if (pack_path and cfg.prune.every == CUT_INTERVAL and last_cut_offset in PROTECTED_WIDE_CUT_OFFSETS[1:]
+            and (not protected_stage3 or getattr(cfg.prune, "bounded_method", None) != "curvature" or not cfg.prune.enabled)):
+        raise ValueError("The extended Stage 3 schedule requires explicit protected archived curvature and recent-victim returns")
     if type(enable_stage2_live) is not bool or enable_stage2_live and (
-            not archived_stage3 or last_cut_offset not in (132, 396, 924) or not getattr(cfg.prune, "bounded_digest", None)
-            or repairs_recent is not True
-            or cfg.defrost.offset != 69 or cfg.defrost.protect_ticks != 8 or compensate_returns
-            or getattr(cfg.prune, "compensated_attenuation", False)
-            or getattr(cfg.prune, "calibrated_allocation", None) is not True
-            or stage2_fraction != .18 or layer_fraction != .12
-            or not isinstance(excluded_groups, list) or not all(group in excluded_groups for group in ("stem", "classifier"))):
-        raise ValueError("Live Stage 2 requires a protected archived 2-, 4- or 8-cut Stage 3 schedule and calibrated quotas")
+            not protected_stage3 or last_cut_offset not in (CUT_INTERVAL, 3 * CUT_INTERVAL, *PROTECTED_WIDE_CUT_OFFSETS)
+            or getattr(cfg.prune, "calibrated_allocation", None) is not True or stage2_fraction != .18 or layer_fraction != .12):
+        raise ValueError("Live Stage 2 requires a protected archived 2-, 4-, 8- or 13-cut Stage 3 schedule and calibrated quotas")
     if type(live_consensus) is not bool:
         raise ValueError("Live panel consensus must be boolean")
     if consensus_energy_cap is not None and (

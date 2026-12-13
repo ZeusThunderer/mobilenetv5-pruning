@@ -25,7 +25,8 @@ def progressive(monkeypatch):
 
 @pytest.mark.parametrize(("cuts", "recovered", "stage2_live"), [(1, False, False), (1, True, False),
                                                                (2, False, False), (2, False, True),
-                                                               (4, False, False), (4, False, True)])
+                                                               (4, False, False), (4, False, True),
+                                                               (8, False, True)])
 def test_committed_stage3_pair_can_admit_a_wider_trial(progressive, tmp_path, monkeypatch, cuts, recovered, stage2_live):
     stage3 = importlib.import_module("pruning_progressive_stage3")
     matched = importlib.import_module("pruning_profile_study").matched_window
@@ -45,6 +46,8 @@ def test_committed_stage3_pair_can_admit_a_wider_trial(progressive, tmp_path, mo
                 "continuous_compact_recovery": True, "min_top1": .835, "max_loss": .69, "total": 295889472}
     if stage2_live:
         original["stage2_second_cut"] = proof["stage2_second_cut"] = True
+    if cuts == 8:
+        original["stage2_live_offsets"] = proof["stage2_live_offsets"] = [132, 264]
     cycle = tmp_path / "cycle_417"
     history = cycle / proof["work"]
     rescue_path = history / "near_miss_primary"
@@ -58,7 +61,7 @@ def test_committed_stage3_pair_can_admit_a_wider_trial(progressive, tmp_path, mo
         return [{"kind": "holdout", "step": step, "t": now - 60, "top1": accuracy, "loss": loss,
                  "evaluator": "deterministic_eager"} for step, accuracy in zip(progressive.holdout_window(end), top1, strict=True)]
 
-    accuracies = (.8356, .8358, .8354) if cuts == 1 else (.8361, .8353, .835)
+    accuracies = {1: (.8356, .8358, .8354), 8: (.8364, .8357, .8362)}.get(cuts, (.8361, .8353, .835))
     left, right = rows(accuracies, .62845), rows((.8365, .8359, .8355), .6285)
     passed, gaps = matched({row["step"]: row for row in left}, {row["step"]: row for row in right}, end)
     assert passed
@@ -100,14 +103,35 @@ def test_committed_stage3_pair_can_admit_a_wider_trial(progressive, tmp_path, mo
     monkeypatch.setattr(progressive.shutil, "disk_usage", lambda _root: SimpleNamespace(free=2 * progressive.WIDENED_MIN_FREE))
     settings = {"mode": "moving", "min_top1": quality[0], "max_loss": quality[1], "prunable_weights": quality[2],
                 "progressive_pruning": request, "progressive_stage3_four_cut": cuts == 2,
-                "progressive_stage3_eight_cut": cuts == 4, "progressive_stage2_second_cut": stage2_live}
+                "progressive_stage3_eight_cut": cuts == 4, "progressive_stage3_thirteen_cut": cuts == 8,
+                "progressive_stage2_second_cut": stage2_live}
     compute = SimpleNamespace(deadline=original["deadline"], remaining_seconds=10000, checkpoint=lambda: 10000)
     plan, stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
     reserve = progressive.reserve_stage(stage, plan, False)
     assert plan["stage3_paired_predecessor_sha256"] == witness
     assert "compact_width_growth" not in plan
     assert "bind_control_schedule" not in plan
-    assert stage.cuts == 2 * cuts and reserve.cuts == cuts and stage.target == reserve.target == prior.target
+    width = 13 if cuts == 8 else 2 * cuts
+    assert stage.cuts == width and reserve.cuts == cuts and stage.target == reserve.target == prior.target
+    if cuts == 8:
+        assert stage.fixed - stage.start == 1750
+        assert stage.end - stage.start == 2500
+        assert stage.nominal_net == 278811
+        assert plan["early_control_holdout_every"] == 500 and plan["control_strict_window_only"] is True
+        assert progressive.stage2_offsets(plan, 0) == progressive.stage2_offsets(plan, 1) == (132, 264)
+        with pytest.raises(ValueError, match="match the preceding cut schedule"):
+            progressive.reserve_stage(stage, {**plan, "incumbent_cuts": 6}, False)
+        assert progressive.stage3_width_challenger(state, max_width=13) is None
+        faster_dose = replace(reserve, target=42895)
+        other_work = tmp_path / "dose_preflight"
+        other_work.mkdir()
+        with monkeypatch.context() as prefer_dose:
+            prefer_dose.setattr(stage3, "stage3_dose_probe", lambda *_a, **_kw: (faster_dose, reserve, "signed-dose"))
+            alternative, dose = progressive.registered_plan(
+                tmp_path, other_work, state, {**settings, "progressive_stage3_observed_dose": True}, compute,
+            )
+        assert dose == faster_dose and "stage3_width_growth" not in alternative
+        assert progressive.reserve_stage(dose, alternative, False) == reserve
     for arm in (0, 1):
         name = f"fast_c418_{plan['work']}_candidate_{arm}"
         assert progressive.stage2_second_cut_arm(plan, name) is stage2_live
@@ -117,7 +141,8 @@ def test_committed_stage3_pair_can_admit_a_wider_trial(progressive, tmp_path, mo
         assert progressive.comparison_control_key(plan, stage, stage.end) != progressive.comparison_control_key(plan, reserve, stage.end)
     else:
         assert stage.fixed == reserve.fixed and stage.window == reserve.window
-    settings["progressive_stage3_four_cut"] = settings["progressive_stage3_eight_cut"] = False
+    for key in ("progressive_stage3_four_cut", "progressive_stage3_eight_cut", "progressive_stage3_thirteen_cut"):
+        settings[key] = False
     assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
     if cuts >= 2:
         compact_dose = importlib.import_module("pruning_progressive_compact_dose")
@@ -133,6 +158,11 @@ def test_committed_stage3_pair_can_admit_a_wider_trial(progressive, tmp_path, mo
                             lambda *_a, **_kw: ({row["step"]: row for row in estimates}, None))
         monkeypatch.setattr(progressive, "verify_dose", lambda *_a: (stage.nominal_net, stage.nominal_net))
         monkeypatch.setattr(progressive, "stage2_checkpoint_counts", lambda path: (5000, 0) if str(path) == candidate else (2400, 2600))
+        if cuts == 8:
+            metrics = tmp_path / candidate_name / "metrics.jsonl"
+            metrics.parent.mkdir()
+            first_stage2 = {"kind": "prune", "step": stage.start + 132, "stage2_count": 1500}
+            metrics.write_text(json.dumps(first_stage2) + "\n")
         decision = progressive.verify_decision(tmp_path, plan, state, stage, *arms)
         progressive.record(work / "progressive_attempt_0.json", decision)
         assert decision["passed"]
@@ -149,7 +179,7 @@ def test_committed_stage3_pair_can_admit_a_wider_trial(progressive, tmp_path, mo
                        "previous_checkpoint": state["checkpoint"], "cycle_compute_seconds": 3200.,
                        "live_weights": state["live_weights"] - stage.nominal_net, "net_removed": stage.nominal_net,
                        "deadline_policy": {"progressive": wider_proof}}
-        assert stage3.slower_width_reserve(tmp_path, {**wider_state, "cycle_compute_seconds": 2400.},
+        assert stage3.slower_width_reserve(tmp_path, {**wider_state, "cycle_compute_seconds": 2000.},
                                            compute.deadline, quality=quality) is None
         narrower_work = tmp_path / "cycle_419/progressive_v3"
         narrower_work.mkdir(parents=True)
@@ -157,7 +187,7 @@ def test_committed_stage3_pair_can_admit_a_wider_trial(progressive, tmp_path, mo
         assert narrowed_stage == replace(prior, start=wider_state["step"])
         assert narrowed_plan["parent"] == wider_state["checkpoint"]
         assert narrowed_plan.get("stage2_second_cut", False) is stage2_live
-        assert progressive.cut_ceiling(narrowed_plan, wider_state, 0) == 2 * cuts
+        assert progressive.cut_ceiling(narrowed_plan, wider_state, 0) == width
         assert progressive.registered_plan(tmp_path, narrower_work, wider_state, settings, compute) == (narrowed_plan, narrowed_stage)
         if stage2_live:
             reserve_proof = {**proof, "attempt": 1, "stage": asdict(reserve)}
@@ -173,10 +203,10 @@ def test_committed_stage3_pair_can_admit_a_wider_trial(progressive, tmp_path, mo
         progressive.registered_plan(tmp_path, work, state, settings, compute)
 
 
-@pytest.mark.parametrize(("width", "allocation_screen"), [(4, False), (4, True), (8, False)])
+@pytest.mark.parametrize(("width", "allocation_screen"), [(4, False), (4, True), (8, False), (13, False)])
 def test_early_wider_rejection_caps_width_only_with_verified_signed_evidence(progressive, tmp_path, width, allocation_screen):
     stage = progressive.Stage(start=1129000, cuts=width, target=30639, lr=1.9e-6)
-    incumbent = width // 2
+    incumbent = 8 if width == 13 else width // 2
     plan = {"cycle": 420, "work": "progressive_v3", "stage3_width_growth": True, "incumbent_cuts": incumbent,
             "live_stage2_cut_fraction": .18, "stage": asdict(stage)}
     name = progressive.arm_name(tmp_path, plan, "candidate_0", moving=True)
@@ -230,17 +260,17 @@ def test_early_stage2_scope_rejections_certify_both_arms(tmp_path, progressive):
         assert progressive.signed_width_shortfall(tmp_path, legacy, stage, run) is None
 
 
-@pytest.mark.parametrize(("accuracy", "ce_peak", "ceiling", "target", "small"), [
-    (.8354, .001, None, 36767, False), (.8361, .001, None, 42895, False), (.8361, .0034, None, 36767, False),
-    (.8361, .001, 36767, 33703, False), (.8361, .001, 33703, 32171, False),
-    (.8356, .00268567, None, 33703, True),
+@pytest.mark.parametrize(("cuts", "accuracy", "ce_peak", "ceiling", "target", "small"), [
+    (8, .8354, .001, None, 36767, False), (8, .8361, .001, None, 42895, False), (8, .8361, .0034, None, 36767, False),
+    (8, .8361, .001, 36767, 33703, False), (8, .8361, .001, 33703, 32171, False),
+    (8, .8356, .00268567, None, 33703, True), (13, .8356, .00268567, None, 33703, True),
 ])
 def test_observed_dose_probe_keeps_scope_and_reuses_the_control(
-    tmp_path, progressive, monkeypatch, accuracy, ce_peak, ceiling, target, small,
+    tmp_path, progressive, monkeypatch, cuts, accuracy, ce_peak, ceiling, target, small,
 ):
     stage3 = importlib.import_module("pruning_progressive_stage3")
     compact = importlib.import_module("pruning_progressive_compact_dose")
-    prior = progressive.Stage(start=1129000, cuts=8, target=30639, lr=1.9e-6)
+    prior = progressive.Stage(start=1129000, cuts=cuts, target=30639, lr=1.9e-6)
     request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
     registration = progressive.recipe_digest(request)
     policy = {"stage3_only": True, "pruning_config": str(progressive.STAGE3_PRUNING_CONFIG),
@@ -2003,7 +2033,7 @@ def test_early_control_cadence_replays_its_safety_and_decision_holdouts(progress
             progressive.verify_arm(tmp_path, plan, stage, receipt, moving=False)
 
 
-@pytest.mark.parametrize("cuts", [4, 8])
+@pytest.mark.parametrize("cuts", [4, 8, 13])
 @pytest.mark.parametrize("extension", [0, 250, 500])
 def test_extended_control_replays_every_safety_check_and_its_terminal_window(progressive, tmp_path, monkeypatch, cuts, extension):
     stage = progressive.Stage(start=1_123_750, cuts=cuts, target=28512)

@@ -17,7 +17,7 @@ from ..pruning.compensated_attenuation import (
     recent_postmask_enabled,
 )
 from . import checkpoint
-from .checkpoint_format import CUT_INTERVAL
+from .checkpoint_format import CUT_INTERVAL, PROTECTED_WIDE_CUT_OFFSETS, RETURN_OFFSET
 from .evaluate import (
     AUDITED_RMSNORM_PATH,
     DETERMINISTIC_HOLDOUT,
@@ -635,8 +635,11 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
             and witness_start in (cadence_boundary, cadence_boundary + every, cadence_boundary + 2 * every)
             and end - witness_start in (5 * every, 6 * every)
         )
+        compact_anchors = (start + every, start + 2 * every, *(
+            start + ((offset + RETURN_OFFSET) // every + 1) * every for offset in PROTECTED_WIDE_CUT_OFFSETS
+        ))
         if early_holdout_until is not None and not recovered_control and (
-            not compact_window or average_start not in (start + every, start + 2 * every, start + 4 * every)
+            not compact_window or average_start not in compact_anchors
             or getattr(c.optim, "recovery_decay_steps", None) != end - decay_start
             or type(witness_start) is not int or witness_start not in (cadence_boundary + every, cadence_boundary + 2 * every)
             or witness_start + 2 * every != (end if staged_end is None else staged_end)

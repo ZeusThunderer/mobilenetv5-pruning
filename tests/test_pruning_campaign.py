@@ -402,6 +402,7 @@ def test_abrupt_training_passes_the_live_stage2_quota_to_the_worker(tmp_path, mo
 @pytest.mark.parametrize("cuts, enable_stage2_live, offsets", [
     (1, False, None), (2, False, None), (2, True, None), (2, True, [132]), (4, False, None), (4, True, None),
     (4, True, [132, 264]), (8, False, None), (8, True, None), (8, True, [132, 264]),
+    (13, False, None), (13, True, [132, 264]),
 ])
 def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path, monkeypatch, runner, cuts, enable_stage2_live, offsets):
     from sparsify.train.recovery import RecoveryGate
@@ -411,15 +412,15 @@ def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path,
     last_cut = (cuts - 1) * 132
     last_return = last_cut + 69
     average_offset = (last_return // 250 + 1) * 250
-    steps = 1750 if cuts == 8 else 1250
+    steps = {8: 1750, 13: 2500}.get(cuts, 1250)
     source = tmp_path / "parent" / "ckpt" / "step_00170000"
     cut = {"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt", "budget_carry": True,
            "minimize_signed_spend": True, "signed_spend_margin": .004, "activation_residual": True,
            "live_activation_residual": True, "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12,
            "repair_recent_defrost": True, "retire_expired_collector": True}
-    if cuts in (2, 8) or enable_stage2_live:
+    if cuts in (2, 8, 13) or enable_stage2_live:
         cut["layer_prefix"] = "blocks.3."
-    if cuts == 8 or enable_stage2_live:
+    if cuts in (8, 13) or enable_stage2_live:
         cut["exclude_groups"] = ["stem", "classifier"]
     if enable_stage2_live:
         cut.update(enable_stage2_live=True, calibrated_allocation=True)
@@ -427,7 +428,8 @@ def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path,
         cut["stage2_live_offsets"] = offsets
 
     def worker_ready(cfg):
-        assert cfg.prune.enable_stage2_live and cfg.prune.until_offset == last_cut
+        assert getattr(cfg.prune, "enable_stage2_live", False) is enable_stage2_live
+        assert cfg.prune.until_offset == last_cut
         assert getattr(cfg.prune, "stage2_live_offsets", None) == offsets
         raise InterruptedError("verified archived opening")
 
@@ -441,7 +443,7 @@ def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path,
         config = trainer.load(path, args[args.index("--set") + 1:])
         assert (getattr(config.prune, "bounded_single_opening", False) is True) == (cuts == 1)
         assert config.prune.bounded_digest == "test"
-        if cuts in (2, 8) or enable_stage2_live:
+        if cuts in (2, 8, 13) or enable_stage2_live:
             assert config.prune.layer_prefix == "blocks.3."
         assert getattr(config.prune, "enable_stage2_live", None) is (True if enable_stage2_live else None)
         assert getattr(config.prune, "stage2_live_offsets", None) == offsets
@@ -456,7 +458,9 @@ def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path,
         assert config.train.recovery_weight_average_every == 250
         if cuts == 8:
             assert (last_cut, last_return, average_offset) == (924, 993, 1000)
-        if enable_stage2_live:
+        if cuts == 13:
+            assert (last_cut, last_return, average_offset) == (1584, 1653, 1750)
+        if enable_stage2_live or cuts == 13:
             monkeypatch.setattr(sys, "argv", ["train", flag, str(path), *map(str, args)])
             trainer.main()
         raise InterruptedError("verified archived opening")
@@ -477,17 +481,24 @@ def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path,
         monkeypatch.setattr(sys, "argv", [*original[:3], "--resume", "latest", *original[3:]])
         with pytest.raises(ValueError, match="Live Stage 2 offsets changed on resume"):
             trainer.main()
-    with pytest.raises(ValueError, match="requires (scoped )?archived curvature|Bounded pruning requires"):
+    with pytest.raises(ValueError, match="requires (scoped |explicit protected )?archived curvature|Bounded pruning requires"):
         runner.ensure_training("opening", source, None, 170000 + steps, steps,
                                bounded_cadence=(132, 70, 8), **opts)
     if cuts == 8:
         with pytest.raises(ValueError, match="An expired gradient collector requires"):
             runner.ensure_training("opening", source, None, 170000 + steps, steps, bounded_cadence=(132, 69, 8),
                                    **{**opts, "bounded_cut": {key: value for key, value in cut.items() if key != "layer_prefix"}})
+    if cuts == 13:
+        with pytest.raises(ValueError, match="requires explicit protected archived curvature"):
+            runner.ensure_training("opening", source, None, 170000 + steps, steps, **opts)
+        for invalid_cut in ({"layer_prefix": None}, {"exclude_groups": ["stem"]}, {"sha256": None}):
+            with pytest.raises(ValueError, match="requires explicit protected archived curvature"):
+                runner.ensure_training("opening", source, None, 170000 + steps, steps, bounded_cadence=(132, 69, 8),
+                                       **{**opts, "bounded_cut": {**cut, **invalid_cut}})
     if enable_stage2_live:
         for invalid_cut in ({"calibrated_allocation": False}, {"max_layer_cut_fraction": .13},
                             {"live_stage2_cut_fraction": .17}, {"exclude_groups": ["stem"]}, {"enable_stage2_live": 1}):
-            with pytest.raises(ValueError, match="Live Stage 2 requires|An expired gradient collector requires"):
+            with pytest.raises(ValueError, match="Live Stage 2 requires|An expired gradient collector requires|extended Stage 3 schedule requires"):
                 runner.ensure_training("opening", source, None, 170000 + steps, steps,
                                        bounded_cadence=(132, 69, 8), **{**opts, "bounded_cut": {**cut, **invalid_cut}})
         with pytest.raises(ValueError, match="Live Stage 2 requires"):
@@ -505,6 +516,48 @@ def test_archived_stage2_offsets_reject_unregistered_cuts_and_disabled_scope():
         validate_stage2_live_offsets([132, 264], enabled=False, last_cut=396)
     with pytest.raises(ValueError, match="registered cuts"):
         validate_stage2_live_offsets([132, 264], enabled=True, last_cut=132)
+
+
+@pytest.mark.parametrize("offset", [2500, 2750, 3000])
+def test_extended_protected_control_launches_on_the_frozen_schedule(tmp_path, monkeypatch, runner, offset):
+    trainer = importlib.import_module("train")
+    root = Path(__file__).resolve().parents[1]
+    start = 170000
+    end = start + 3000
+    source = tmp_path / "parent/ckpt/step_00170000"
+    source.mkdir(parents=True)
+    (source / "meta.json").write_text(json.dumps({"step": start}))
+    staged = offset < end - start
+    strict = start + offset - 500
+    boundary = start + 2000 if offset > 2500 else None
+
+    def worker_ready(cfg):
+        assert cfg.train.steps == 3000
+        assert cfg.optim.recovery_start_step == cfg.train.fixed_recovery_average_start == start + 1750
+        assert cfg.train.deterministic_recovery_holdout_start == strict
+        assert getattr(cfg.train, "early_holdout_until_step", None) == boundary
+        assert getattr(cfg.train, "staged_endpoint", None) == (start + offset if staged else None)
+        assert cfg.train.early_holdout_every == 500 and not cfg.train.eval_at_start
+        assert cfg.prune.enabled is cfg.defrost.enabled is cfg.collector.enabled is False
+        raise InterruptedError("verified protected control")
+
+    def launch(script, flag, config, *args):
+        assert (script, flag, config) == ("scripts/train.py", "--config", "configs/restart_control.yaml")
+        assert ("--stop-at-stage" in args) is staged
+        monkeypatch.setattr(sys, "argv", ["train", flag, str(root / config), *map(str, args)])
+        trainer.main()
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(trainer, "build_state", worker_ready)
+    monkeypatch.setattr(trainer, "configure_cuda_training", lambda: None)
+    monkeypatch.setattr(runner, "run_script", launch)
+    with pytest.raises(InterruptedError, match="verified protected control"):
+        runner.ensure_training("control", source, None, end, 3000, lr=1.9e-6,
+                               linear_tail_lr=(start + 1750, 1.9e-6), fixed_recovery_average_start=start + 1750,
+                               recovery_weight_average_every=250, deterministic_recovery_holdout=True,
+                               deterministic_recovery_holdout_start=strict, early_holdout_every=500, early_holdout_until_step=boundary,
+                               staged_endpoint=start + offset if staged else None, stop_at_stage=staged,
+                               skip_fixed_mask_collection=True, eval_relative=True, eval_at_start=False, max_recovery_loss=.72)
 
 
 def test_postmask_return_launch_freezes_the_long_ramp_and_resumes_legacy_runs(tmp_path, monkeypatch, runner):

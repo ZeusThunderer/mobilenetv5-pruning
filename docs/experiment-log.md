@@ -1448,6 +1448,35 @@ guard admitted extended controls only at the two shorter anchors. The
 fixed control still evaluates the registered safety steps and uses the
 three deterministic checks at the candidate's actual endpoint.
 
+The controller can register a thirteen-cut protected trial from a
+committed eight-cut pair. The trial keeps the dose, spacing, return policy
+and Stage 2 offsets. At 30,639 per cut, nominal net removals increase from
+171,576 to 278,811. The last return is at +1653, averaging starts at +1750
+and the first strict window ends at +2500. The optional later endpoints
+are +2750 and +3000. The protected eight-cut incumbent remains the reserve,
+with its own matched control. A measured quality rejection or an accepted
+trial delivering less than a 5% gain in occupied-hour rate retains the
+eight-cut schedule for the next cycle. An already qualified 40% dose
+increase takes precedence because it needs no additional recovery steps.
+
+Admission requires an ordinary committed eight-cut pair, at least
+0.05 percentage points of absolute top-1 headroom at the weakest point
+and 0.10 at the median, and paired gaps of at most 0.0025 CE and a drop
+of at most 0.15 top-1 percentage points. C422 missed this admission CE
+limit. Final acceptance for the longer trial uses the existing absolute
+and paired gates and verifies the physical mask and all 13 signed cuts.
+The projected rate is about 340,000 per hour at C422's update costs and
+first-window acceptance. This projection awaits a live qualification.
+
+C423 accepted 171,576 net removals at 2.592744× and 83.60% top-1,
+delivering 268,928 removals per occupied hour. Its committed pair meets
+the thirteen-cut admission thresholds. The signed screens also qualify
+42,895 per cut across the eight-cut schedule, so C424 registered that
+40% dose increase with the 30,639 reserve. An offline replay from the
+same accepted parent preserves that registration and produces the
+thirteen-cut plan when only the width comparison is offered.
+[C423 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_423/accepted.json) · [C424 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_424/progressive_v3/progressive_plan.json)
+
 The protected controller can now use one shorter signed schedule after
 both registered arms have measured rejections and the existing recovery
 paths have been exhausted. It halves the reserve's cut count at the

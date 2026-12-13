@@ -87,7 +87,7 @@ def stage2_live_opening(monkeypatch):
             "blocks": nn.ModuleList([nn.Linear(8, 8), nn.Linear(8, 8), nn.ModuleDict({
                 "linear": nn.Linear(65, 8), "pointwise": nn.Conv2d(8, 8, 1),
                 "grouped": nn.Conv2d(8, 8, 1, groups=2), "spatial": nn.Conv2d(8, 8, 3),
-            }), nn.Linear(8, 8)]),
+            }), nn.Linear(8, 16)]),
             "classifier": nn.Linear(8, 8),
         })
         with torch.no_grad():
@@ -136,6 +136,7 @@ def test_frozen_opening_precedes_live_stage2_and_is_reused_on_resume(tmp_path, s
 @pytest.mark.parametrize("cuts, resume, offsets, empty_added", [
     (2, False, None, False), (2, True, None, False), (4, False, None, False), (8, True, None, False),
     (4, True, [132, 264], False), (8, True, [132, 396, 924], False), (4, False, [132, 264], True),
+    (13, True, [132, 264], False),
 ])
 def test_archived_curvature_exposes_stage2_only_at_registered_offsets(
     tmp_path, monkeypatch, stage2_live_opening, cuts, resume, offsets, empty_added,
@@ -805,7 +806,7 @@ def test_direct_no_cut_control_matches_the_checkpoint_handoff(packed, tmp_path):
             assert torch.equal(direct.optimizer.state[actual][key], tail.optimizer.state[wanted][key])
 
 
-@pytest.mark.parametrize("cuts", [1, 2, 4, 8])
+@pytest.mark.parametrize("cuts", [1, 2, 4, 8, 13])
 def test_bounded_checkpoint_retires_gradients_only_after_final_return(packed, tmp_path, monkeypatch, cuts):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     pilot = importlib.import_module("pruning_pilot")
@@ -821,9 +822,9 @@ def test_bounded_checkpoint_retires_gradients_only_after_final_return(packed, tm
                  f"defrost.until_offset={returned - start}", "defrost.repair_recent=true",
                  f"train.collect_until_step={returned}", "train.retire_expired_collector=true", "train.eval_every=2", "train.eval_relative=true",
                  "train.recovery_weight_average_every=2", f"train.moving_recovery_average_start={returned + 1}"]
-    if cuts in (2, 8):
+    if cuts in (2, 8, 13):
         overrides.append("prune.layer_prefix=blocks.3.")
-    if cuts == 8:
+    if cuts in (8, 13):
         overrides.extend(("prune.exclude_groups=[stem, classifier]", "defrost.protect_ticks=8"))
 
     class ScopedTinyNet(TinyNet):
@@ -835,7 +836,7 @@ def test_bounded_checkpoint_retires_gradients_only_after_final_return(packed, tm
         def forward(self, x):
             return self.classifier(torch.relu(self.blocks(self.dw(torch.relu(self.c1(x))))).mean((2, 3)))
 
-    model = ScopedTinyNet if cuts in (2, 8) else TinyNet
+    model = ScopedTinyNet if cuts in (2, 8, 13) else TinyNet
 
     def build():
         torch.manual_seed(0)
@@ -906,7 +907,7 @@ def test_bounded_checkpoint_retires_gradients_only_after_final_return(packed, tm
     assert meta[checkpoint.EXPIRED_COLLECTOR] == expected
     assert not (compact / "collector.pt").exists()
     assert pilot.complete_checkpoint(run, resumed.step) == compact
-    if cuts == 8:
+    if cuts in (8, 13):
         from sparsify.train.checkpoint_format import expired_collector_receipt
 
         unscoped = to_dict(resumed.cfg)
@@ -2143,6 +2144,7 @@ def test_direct_resume_rejects_changed_early_holdout_cadence(tmp_path, monkeypat
 
 @pytest.mark.parametrize(("control_endpoint", "average_offset"), [
     (None, None), (1250, 250), (1500, 250), (1500, 500), (1750, 500), (2000, 1000), (2250, 1000),
+    (2750, 1750), (3000, 1750),
 ])
 def test_spaced_control_cli_matches_full_cadence_at_all_strict_holdouts(tmp_path, monkeypatch, control_endpoint, average_offset):
     import numpy as np
