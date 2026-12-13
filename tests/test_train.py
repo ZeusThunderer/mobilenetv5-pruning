@@ -1087,6 +1087,70 @@ def test_fixed_mask_training_without_collection_keeps_weights_and_resume(packed,
         assert torch.equal(actual, wanted)
 
 
+@pytest.mark.parametrize("nonfinite", [False, True])
+def test_fixed_mask_sam_uses_a_matched_second_pass_and_resumes(packed, tmp_path, nonfinite):
+    class ObservedNet(TinyNet):
+        def __init__(self):
+            super().__init__()
+            self.views = []
+            self.register_buffer("forward_count", torch.zeros((), dtype=torch.int64))
+
+        def forward(self, x):
+            self.forward_count.add_(1)
+            self.views.append((torch.rand(()).item(), self.c1.weight.detach().clone()))
+            logits = super().forward(x)
+            return logits * torch.nan if nonfinite and len(self.views) == 2 else logits
+
+    cfg = load(ROOT / "configs/base.yaml", [
+        *OVERRIDES, f"data.root={packed}", "prune.enabled=false", "defrost.enabled=false", "collector.enabled=false",
+        "train.eval_every=2", "train.recovery_weight_average_every=2", "train.fixed_recovery_average_start=0",
+        "train.fixed_recovery_sam_radius=0.05",
+    ])
+    original = ObservedNet().state_dict()
+
+    def replay(end, resume=None):
+        model = ObservedNet()
+        state = build_state(cfg, model=model, num_classes=2)
+        model.load_state_dict(original)
+        state.halt.masks[0][0, 0, 0, 0] = True
+        state.halt.apply()
+        if resume is not None:
+            checkpoint.load(state, resume)
+        loader, sampler = train_loader(packed, aug_cfg(cfg), 4, cfg.seed, workers=0)
+        start = state.step
+
+        def observe(current):
+            clean, perturbed = model.views[-2:]
+            assert clean[0] == perturbed[0]
+            assert clean[1][0, 0, 0, 0] == perturbed[1][0, 0, 0, 0] == 0
+            assert not torch.equal(clean[1], perturbed[1])
+            assert torch.equal(current.model.c1.weight, clean[1])
+
+        hooks = [Hook(2, lambda _: None, name="eval")]
+        if nonfinite:
+            clean = model.c1.weight.detach().clone()
+            with pytest.raises(FloatingPointError, match="perturbed SAM loss or gradients"):
+                train(state, loader, sampler, end, hooks, after_backward=observe)
+            assert state.step == 0 and not state.optimizer.state
+            assert torch.equal(model.c1.weight, clean) and model.forward_count == 1
+            return state
+        train(state, loader, sampler, end, hooks, after_backward=observe)
+        assert len(model.views) == 2 * (end - start)
+        assert model.forward_count == end
+        return state
+
+    whole = replay(4)
+    if nonfinite:
+        return
+    resumed = replay(4, checkpoint.save(replay(1), tmp_path / "sam"))
+    for wanted, actual in zip(whole.model.parameters(), resumed.model.parameters(), strict=True):
+        assert torch.equal(wanted, actual)
+        for key, value in whole.optimizer.state[wanted].items():
+            assert torch.equal(value, resumed.optimizer.state[actual][key])
+    for wanted, actual in zip(whole.halt.masks, resumed.halt.masks, strict=True):
+        assert torch.equal(wanted, actual)
+
+
 def test_masked_weights_are_zero_and_logged(packed, tmp_path):
     s, l, sa, h, lg = _make(packed, tmp_path)
     train(s, l, sa, 12, h, lg, 5)

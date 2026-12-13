@@ -531,7 +531,7 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
             setattr(train_cfg, key, False)
     for key in ("head_only_after", "fixed_tail_blocks", "recovery_weight_average_every", "fixed_recovery_average_start",
                 "moving_recovery_average_start", "averaged_fixed_tail_blocks", "averaged_fixed_backbone_blocks",
-                "averaged_recovery_margin_weight", "averaged_recovery_rank_temperature"):
+                "averaged_recovery_margin_weight", "averaged_recovery_rank_temperature", "fixed_recovery_sam_radius"):
         if getattr(train_cfg, key, None) is not None:
             setattr(train_cfg, key, None)
     optimizer = getattr(cfg, "optim", None)

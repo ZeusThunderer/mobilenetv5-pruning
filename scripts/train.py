@@ -530,6 +530,8 @@ def main() -> None:
             raise ValueError("Recovery weight averaging changed on resume")
         if previous_train.get("fixed_recovery_average_start") != getattr(cfg.train, "fixed_recovery_average_start", None):
             raise ValueError("Fixed recovery averaging anchor changed on resume")
+        if previous_train.get("fixed_recovery_sam_radius") != getattr(cfg.train, "fixed_recovery_sam_radius", None):
+            raise ValueError("Fixed-mask SAM radius changed on resume")
         if previous_train.get("moving_recovery_average_start") != getattr(cfg.train, "moving_recovery_average_start", None):
             raise ValueError("Moving recovery averaging anchor changed on resume")
         if (previous_train.get("deterministic_recovery_holdout", False) != deterministic_holdout
@@ -782,7 +784,7 @@ def main() -> None:
     trained_cleanly = False
     save_after_error = getattr(cfg.train, "save_on_error", True) and all(
         action is None for action in (recovery, schedule, exchange, attenuation, repair_path)
-    ) and not getattr(cfg.prune, "compensated_attenuation", False)
+    ) and not getattr(cfg.prune, "compensated_attenuation", False) and getattr(cfg.train, "fixed_recovery_sam_radius", None) is None
     try:
         if evals and not a.resume:
             if cfg.train.eval_at_start:

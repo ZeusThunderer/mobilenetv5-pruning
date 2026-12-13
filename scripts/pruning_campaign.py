@@ -553,6 +553,7 @@ def ensure_training(
     full_resolution_after: int | None = None,
     recovery_weight_average_every: int | None = None,
     fixed_recovery_average_start: int | None = None,
+    fixed_recovery_sam_radius: float | None = None,
     recovery_average_new_fraction: float | None = None,
     moving_recovery_average_offset: int | None = None,
     deterministic_recovery_holdout: bool = False,
@@ -656,6 +657,11 @@ def ensure_training(
                 or not 0 < recovery_average_new_fraction <= 1):
             raise ValueError("A custom recovery weight fraction in (0, 1] requires a fixed-mask evaluation anchor")
         options["train.recovery_average_new_fraction"] = recovery_average_new_fraction
+    if fixed_recovery_sam_radius is not None:
+        if (type(fixed_recovery_sam_radius) not in (int, float) or not 0 < fixed_recovery_sam_radius <= 1
+                or fixed_recovery_average_start is None):
+            raise ValueError("Fixed-mask SAM recovery requires an averaging anchor and a radius in (0, 1]")
+        options["train.fixed_recovery_sam_radius"] = fixed_recovery_sam_radius
     if averaged_recovery_margin_weight is not None:
         if (type(averaged_recovery_margin_weight) not in (int, float) or not 0 < averaged_recovery_margin_weight <= 1
                 or (fixed_recovery_average_start is None and (moving_budget is None or bounded_cut is None))
@@ -1171,6 +1177,7 @@ def ensure_training(
                 "train.staged_endpoint": None,
                 "train.recovery_weight_average_every": None,
                 "train.fixed_recovery_average_start": None,
+                "train.fixed_recovery_sam_radius": None,
                 "train.moving_recovery_average_start": None,
                 "train.deterministic_recovery_holdout": False,
                 "train.early_holdout_every": None,

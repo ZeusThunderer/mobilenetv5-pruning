@@ -731,6 +731,29 @@ current C414 and five below the registered 83.65% alternate-start floor.
 C393 also has 2,381,637 more live weights. The screen rejected the old
 starting point. [Historical checkpoint comparison](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/historical_c393_strict/result.json)
 
+The saved C383 crop comparison already tested a larger minimum random
+crop area and missed the first strict top-1 limit. C415 instead tests
+sharpness-aware minimization on its saved four-cut mask. Each update uses
+the same augmented images, labels and dropout randomness for two passes.
+It perturbs the live weights along the first gradient with an L2 radius
+of 0.05, then applies the second gradient to the original weights.
+The AdamW settings, 1.9e-6 learning rate, 64-image batch and 250-update
+averaging cadence remain those of the full-model C415 recovery. A miss in
+the three-check absolute window stops the branch before a matched control.
+[SAM method](https://arxiv.org/abs/2010.01412) · [C383 crop result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_383/larger_crop_screen/result.json) · [C415 SAM plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/compact_challenger/sam_tail/plan.json)
+
+SAM sustained about 81 images/s versus about 163 for ordinary full-model
+recovery. The first strict holdout reached 83.18% top-1 and CE 0.627940 at
++250, versus 83.28% and CE 0.632109 for ordinary recovery at the same
+offset. The branch stopped at that check after 411 occupied seconds and
+the control remained unstarted. C414 stays accepted. The initial live
+trial preceded the new nonfinite-gradient guard for the second pass. A
+separate CPU replay verifies that this guard stops before the optimizer
+update and that a valid interrupted run resumes with identical weights,
+mask and AdamW state. The live endpoint retained all 93,140 physical
+removals and all model values and 1,650 AdamW state tensors were finite.
+[SAM result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/compact_challenger/sam_tail/result.json) · [Checkpoint audit](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/compact_challenger/sam_tail/finite_audit.json)
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1

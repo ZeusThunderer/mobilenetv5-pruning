@@ -7,6 +7,7 @@ import math
 import signal
 import time
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import islice
 from types import SimpleNamespace
@@ -40,6 +41,38 @@ def soft_ce(logits: torch.Tensor, y: torch.Tensor, smoothing: float) -> torch.Te
     if y.dim() == 2:  # soft targets from mixup (smoothing already applied)
         return torch.sum(-y * torch.log_softmax(logits, -1), -1).mean()
     return torch.nn.functional.cross_entropy(logits, y, label_smoothing=smoothing)
+
+
+def _gradient_norm(gradients):
+    return torch.linalg.vector_norm(torch.stack(torch._foreach_norm(gradients)))
+
+
+@contextmanager
+def masked_sam_perturbation(state, radius):
+    """Use a gradient-directed perturbation on live weights and restore the exact model."""
+    with torch.no_grad():
+        for parameter, mask in zip(state.halt.params, state.halt.masks, strict=True):
+            if parameter.grad is not None:
+                parameter.grad.masked_fill_(mask, 0.)
+        parameters = [parameter for parameter in state.model.parameters() if parameter.grad is not None]
+        gradients = [parameter.grad for parameter in parameters]
+        norm = _gradient_norm(gradients)
+        if not torch.isfinite(norm):
+            raise FloatingPointError("The fixed-mask SAM gradient is nonfinite")
+        original = [parameter.detach().clone() for parameter in parameters]
+        buffers = tuple(state.model.buffers())
+        original_buffers = [buffer.detach().clone() for buffer in buffers]
+    try:
+        with torch.no_grad():
+            torch._foreach_mul_(gradients, radius / norm.clamp_min(1e-12))
+            torch._foreach_add_(parameters, gradients)
+        del gradients
+        yield
+    finally:
+        with torch.no_grad():
+            torch._foreach_copy_(parameters, original)
+            for buffer, saved in zip(buffers, original_buffers, strict=True):
+                buffer.copy_(saved)
 
 
 def averaged_recovery_loss(logits: torch.Tensor, labels: torch.Tensor, margin_weight: float,
@@ -251,6 +284,13 @@ def configure_training(state):
         raise ValueError("Gradient accumulation requires a positive integer number of microbatches")
     if type(state.fp16_max_retries) is not int or state.fp16_max_retries < 0:
         raise ValueError("FP16 overflow retries must be a nonnegative integer")
+    sam_radius = getattr(train_cfg, "fixed_recovery_sam_radius", None)
+    if sam_radius is not None and (
+        type(sam_radius) not in (int, float) or not 0 < sam_radius <= 1
+        or getattr(train_cfg, "fixed_recovery_average_start", None) is None
+        or state.precision != "bf16" or state.grad_accum_steps != 1 or margin_weight is not None
+    ):
+        raise ValueError("Fixed-mask SAM recovery requires a finite radius in (0, 1], BF16, one batch and plain CE")
     state.scaler = torch.amp.GradScaler(state.device.type, init_scale=1024) if state.precision == "fp16" else None
     return state
 
@@ -321,6 +361,8 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
     feature_tail = getattr(cfg.train, "averaged_fixed_tail_blocks", None)
     backbone_blocks = getattr(cfg.train, "averaged_fixed_backbone_blocks", None)
     backbone_only = getattr(cfg.train, "averaged_fixed_backbone_only", False)
+    sam_radius = getattr(cfg.train, "fixed_recovery_sam_radius", None)
+    report_sam = sam_radius is not None
 
     old = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
 
@@ -399,6 +441,10 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                     for micro_step, (x, y) in enumerate(microbatches):
                         seed_step(cfg.seed, state.step * accumulation + micro_step)
                         x, y = state.gpu_train(x, y)
+                        if sam_radius is not None:
+                            cpu_rng = torch.get_rng_state()
+                            if cuda:
+                                cuda_rng = torch.cuda.get_rng_state(state.device)
                         with torch.autocast(state.device.type, dtype=amp_dtype, enabled=cuda or scaler is not None):
                             logits = getattr(state, "training_forward", state.fwd)(x)
                         loss = (averaged_recovery_loss(logits, y, margin_weight, rank_temperature) if use_margin
@@ -412,6 +458,20 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                         if scaler is not None:
                             loss = scaler.scale(loss)
                         loss.backward()
+                        if sam_radius is not None:
+                            torch.set_rng_state(cpu_rng)
+                            if cuda:
+                                torch.cuda.set_rng_state(cuda_rng, state.device)
+                            with masked_sam_perturbation(state, sam_radius):
+                                state.optimizer.zero_grad(set_to_none=True)
+                                with torch.autocast(state.device.type, dtype=amp_dtype, enabled=cuda):
+                                    sharp_logits = getattr(state, "training_forward", state.fwd)(x)
+                                sharp_loss = soft_ce(sharp_logits, y, smoothing)
+                                sharp_loss.backward()
+                            sharp_norm = _gradient_norm([p.grad for p in state.model.parameters() if p.grad is not None])
+                            if not torch.isfinite(torch.stack((sharp_loss.detach(), sharp_norm))).all():
+                                raise FloatingPointError("The perturbed SAM loss or gradients are nonfinite")
+                            del sharp_logits, sharp_loss
                         if capture_batch and micro_step + 1 == accumulation:
                             reconstruction_inputs = x.detach()
                         del x, y, logits, loss
@@ -462,6 +522,10 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                 state.halt.apply()
                 state.scheduler.step()
                 state.step += 1
+                if report_sam:
+                    if logger is not None:
+                        logger.log(state.step, "fixed_recovery_sam", radius=sam_radius)
+                    report_sam = False
                 if (average is not None and state.step == average.activation_step
                         and (state.removed_since_defrost or getattr(state.defroster, "pending_recent", None) is not None)):
                     raise ValueError("Recovery averaging requires all scheduled returns to finish")
