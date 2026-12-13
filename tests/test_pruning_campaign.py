@@ -403,7 +403,7 @@ def test_archived_single_opening_registers_only_one_cut_and_return(tmp_path, mon
     cut = {"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt", "budget_carry": True,
            "minimize_signed_spend": True, "signed_spend_margin": .004, "activation_residual": True,
            "live_activation_residual": True, "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12,
-           "repair_recent_defrost": True}
+           "repair_recent_defrost": True, "retire_expired_collector": True}
 
     def launch(script, flag, config, *args):
         assert (script, flag, config) == ("scripts/train.py", "--config", "configs/prune_moving.yaml")
@@ -415,6 +415,7 @@ def test_archived_single_opening_registers_only_one_cut_and_return(tmp_path, mon
         assert (config.defrost.every, config.defrost.offset, config.defrost.until_offset) == (132, 69, 69)
         assert config.defrost.protect_ticks == 8
         assert config.collector.enabled and config.train.collect_until_step == 170069
+        assert config.train.retire_expired_collector is True
         assert config.optim.recovery_start_step == 170250
         assert config.train.recovery_weight_average_every == 250
         raise InterruptedError("verified archived opening")

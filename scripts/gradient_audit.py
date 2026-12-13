@@ -19,6 +19,7 @@ from sparsify.diagnostics import grads
 from sparsify.diagnostics.perturb import at, cohort_masks
 from sparsify.oscache import drop_page_cache
 from sparsify.pruning.collector import GradientsCollector
+from sparsify.train.checkpoint_format import saved_collector_path
 from sparsify.train.evaluate import autotune_headroom
 
 
@@ -93,10 +94,11 @@ def main():
         precision(fp32=False)
         measure_training_prefixes(a, out, ck)
         return
+    collector_path = saved_collector_path(ck)
     manifest = vars(a) | {'model_size': (ck / 'model.pt').stat().st_size,
                           'model_mtime_ns': (ck / 'model.pt').stat().st_mtime_ns,
                           'config': run_cfg(ck), 'schema': 1,
-                          'collector_mtime_ns': (ck / 'collector.pt').stat().st_mtime_ns}
+                          'collector_mtime_ns': collector_path.stat().st_mtime_ns}
     mp = out / 'manifest.json'
     if mp.exists() and json.loads(mp.read_text()) != manifest:
         raise ValueError('Different run manifest; choose a new output directory')
@@ -162,7 +164,7 @@ def main():
     collect('T', True)
     model.eval()
     dumps = {k: grads.load_dump(out / f'{k}.pt') for k in ('H', 'T', 'EMA')}
-    hist = torch.load(ck / 'collector.pt', map_location='cpu', mmap=True, weights_only=True)
+    hist = torch.load(collector_path, map_location='cpu', mmap=True, weights_only=True)
     dumps['historical'] = {'n': 1, 'sums': hist['grads']}
 
     def g(name, i):

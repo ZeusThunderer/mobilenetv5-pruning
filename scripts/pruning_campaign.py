@@ -1052,6 +1052,11 @@ def ensure_training(
             raise ValueError("Recent-victim defrost requires bounded curvature")
         if repair_recent_defrost:
             options["defrost.repair_recent"] = True
+        retire_collector = bounded_cut.get("retire_expired_collector", False)
+        if type(retire_collector) is not bool or retire_collector and (not single_opening or not repair_recent_defrost):
+            raise ValueError("An expired gradient collector requires one bounded opening and its recent-victim return")
+        if retire_collector:
+            options["train.retire_expired_collector"] = True
         for key in ("live_stage2_cut_fraction", "max_layer_cut_fraction"):
             fraction = bounded_cut.get(key)
             if fraction is None:
@@ -1178,6 +1183,7 @@ def ensure_training(
                 "train.averaged_fixed_tail_blocks": None,
                 "train.averaged_fixed_backbone_blocks": None,
                 "train.bounded_minimum_net": None,
+                "train.retire_expired_collector": None,
                 "aug.train_img_size": None,
                 "prune.max_rms_wdw": None,
                 "prune.rms_backfill_cap": None,

@@ -17,6 +17,7 @@ from sparsify.data.transforms import AugCfg, GpuBatch
 from sparsify.diagnostics import grads
 from sparsify.pruning.reconstruction import select_edits, widen_row_cuts
 from sparsify.train import checkpoint
+from sparsify.train.checkpoint_format import saved_collector_path
 from sparsify.train.config import load
 from sparsify.train.evaluate import autotune_headroom, evaluate
 from sparsify.train.state import build_state
@@ -221,7 +222,7 @@ def panel_curve(model, fwd, items, panel, device, direction):
 
 def frozen_live_window(model, fwd, items, old, cfg, device, step, workers):
     """Re-estimate the live arithmetic window at fixed weights using its actual training batches."""
-    collector = torch.load(old / "collector.pt", map_location="cpu", mmap=True, weights_only=True)
+    collector = torch.load(saved_collector_path(old), map_location="cpu", mmap=True, weights_only=True)
     halt = torch.load(old / "halt.pt", map_location="cpu", mmap=True, weights_only=True)
     count = collector["steps"]
     if collector["beta"] != 0 or count != cfg["prune"]["every"]:

@@ -10,6 +10,7 @@ import time
 from functools import lru_cache
 from pathlib import Path
 
+from sparsify.train.checkpoint_format import EXPIRED_COLLECTOR, verify_expired_collector
 from sparsify.train.recovery import paired_holdout_passes
 
 RUNS = Path("runs")
@@ -63,7 +64,13 @@ def complete_checkpoint(run, step, *, tag=None):
     meta = json.loads((path / "meta.json").read_text())
     config = run / "config.json"
     required = ("model", "optimizer", "scheduler", "collector", "halt")
-    if not (path / "collector.pt").is_file() and config.is_file():
+    if EXPIRED_COLLECTOR in meta:
+        try:
+            verify_expired_collector(path, json.loads(config.read_bytes()), meta)
+        except (FileNotFoundError, ValueError) as error:
+            raise IncompleteCheckpoint(f"Incomplete checkpoint: {path}") from error
+        required = ("model", "optimizer", "scheduler", "halt")
+    elif not (path / "collector.pt").is_file() and config.is_file():
         recipe = json.loads(config.read_text())
         if all(recipe.get(group, {}).get("enabled") is False for group in ("collector", "prune", "defrost")):
             required = ("model", "optimizer", "scheduler", "halt")
@@ -105,14 +112,19 @@ def saved_training_files(checkpoint):
     """List the saved training components and a config when it explains omitted state."""
     required = ("model.pt", "halt.pt", "optimizer.pt", "scheduler.pt", "meta.json")
     optional = {"collector.pt": "collector", "pruner.pt": "prune", "defroster.pt": "defrost"}
-    disabled = [name for name in optional if not (checkpoint / name).is_file()]
+    missing = [name for name in optional if not (checkpoint / name).is_file()]
     config = None
-    if disabled:
+    if missing:
         config = checkpoint.parents[1] / "config.json"
         settings = json.loads(config.read_bytes())
-        if any(settings.get(optional[name], {}).get("enabled") is not False for name in disabled):
+        expired = False
+        if "collector.pt" in missing and settings.get("collector", {}).get("enabled") is not False:
+            meta = json.loads((checkpoint / "meta.json").read_bytes())
+            expired = verify_expired_collector(checkpoint, settings, meta)
+        if any((name != "collector.pt" or not expired) and settings.get(optional[name], {}).get("enabled") is not False
+               for name in missing):
             raise ValueError(f"Checkpoint lacks an enabled training component: {checkpoint}")
-    return tuple(checkpoint / name for name in (*required, *optional) if name not in disabled), config
+    return tuple(checkpoint / name for name in (*required, *optional) if name not in missing), config
 
 
 def require_resources():

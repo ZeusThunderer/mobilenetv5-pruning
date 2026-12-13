@@ -1142,6 +1142,8 @@ def training_options(stage, plan, *, cut):
     if plan.get("decision_holdout_only"):
         options["deterministic_recovery_holdout_start"] = stage.window[0]
     if cut is not None:
+        if stage.cuts == OPENING_ONLY_CUTS:
+            cut = {**cut, "retire_expired_collector": True}
         options.update(gate=progressive_gate(stage, plan), adaptive_cut_target=stage.target,
                        moving_cadence=stage.cuts, moving_defrost_ratio=RETURN_RATIO,
                        bounded_cadence=(CUT_INTERVAL, RETURN_OFFSET, PROTECTION_TICKS), bounded_cut=cut,

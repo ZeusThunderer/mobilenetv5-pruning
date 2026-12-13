@@ -25,14 +25,20 @@ from ..pruning.compensated_attenuation import (
     recent_postmask_enabled,
 )
 from ..pruning.halt import HaltWeights
+from .checkpoint_format import (
+    ATTENUATION_COMPONENT,
+    EXPIRED_COLLECTOR,
+    RECENT_POSTMASK,
+    expired_collector_receipt,
+    verify_expired_collector,
+)
+from .config import to_dict
 
 COMPONENTS = ("model", "optimizer", "scheduler", "collector", "halt", "pruner", "defroster", "exchange", "scaler", "recovery_average")
 NEXT_BRANCH_COMPONENTS = frozenset(("model", "optimizer", "halt"))
 CHECKPOINT_CACHE_MIN_AVAILABLE_KIB = 6 * 2**20
-ATTENUATION_COMPONENT = "compensated_attenuation"
 ATTENUATION_SOURCE = "compensated_attenuation_source"
 ATTENUATION_OFFSETS = "compensated_attenuation_offsets"
-RECENT_POSTMASK = "recent_postmask_gradients"
 
 
 def _obj(state, name):
@@ -100,6 +106,15 @@ def _finished_collector(state, step):
                  or type(moving_average) is int and moving_average > until)):
         return collector, collector.revision, collector.beta, collector.steps
     return None
+
+
+def _single_return_finished(state, expired):
+    defroster = _obj(state, "defroster")
+    history = _obj(defroster, "history")
+    return bool(history and history[-1].get("step") == expired["return_step"]
+                and history[-1].get("recent_cut_step") == expired["cut_step"]
+                and history[-1].get("recent_gradient_steps") == expired["return_step"] - expired["cut_step"]
+                and all(_obj(defroster, key) is None for key in ("pending_recent", "recent_gradient_prefix", "recent_compensation")))
 
 
 def _file_identity(path):
@@ -173,9 +188,22 @@ def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, ca
     t0 = time.time()
     collector = _finished_collector(state, state.step)
     halt = _halt_revision(state, collector)
+    meta = {"step": state.step, "removed_since_defrost": state.removed_since_defrost, "tag": tag,
+            "tracker": getattr(state, "tracker", None)}
+    if postmask is not None:
+        meta[RECENT_POSTMASK] = postmask
+    config = Path(run_dir) / "config.json"
+    if (collector is not None and attenuation is None and _obj(_obj(cfg, "train"), "retire_expired_collector") is True
+            and config.is_file()):
+        expired = expired_collector_receipt(to_dict(cfg), meta)
+        if (expired is not None and _single_return_finished(state, expired)
+                and expired_collector_receipt(json.loads(config.read_bytes()), meta) == expired):
+            meta[EXPIRED_COLLECTOR] = expired
     shared_halt = False
     reusable = NEXT_BRANCH_COMPONENTS if cache_for_next_branch and enough_memory_for_parent_pages() else ()
     for c in COMPONENTS:
+        if c == "collector" and EXPIRED_COLLECTOR in meta:
+            continue
         obj = _obj(state, c)
         if obj is not None:
             file = tmp / f"{c}.pt"
@@ -192,10 +220,7 @@ def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, ca
                     os.fsync(handle.fileno())
             else:
                 drop_page_cache(file, sync=True)
-    meta = {"step": state.step, "removed_since_defrost": state.removed_since_defrost, "tag": tag,
-            "tracker": getattr(state, "tracker", None), "time": time.strftime("%Y-%m-%d %H:%M:%S")}
-    if postmask is not None:
-        meta[RECENT_POSTMASK] = postmask
+    meta["time"] = time.strftime("%Y-%m-%d %H:%M:%S")
     if source is not None:
         meta[ATTENUATION_SOURCE] = source
         if offsets != OFFSETS:
@@ -280,6 +305,18 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
         raise ValueError("Partial Adam state requires fresh-branch calibration")
     meta = json.loads((path / "meta.json").read_text())
     cfg = getattr(state, "cfg", None)
+    has_collector = _obj(state, "collector") is not None
+    expired = False
+    if EXPIRED_COLLECTOR in meta and (not branch or has_collector):
+        config = json.loads((path.parents[1] / "config.json").read_bytes())
+        expired = verify_expired_collector(path, config, meta)
+        if branch and not fresh_gradients:
+            raise ValueError("An expired gradient collector requires fresh gradients on a new branch")
+        if not branch and expired_collector_receipt(to_dict(cfg), meta) != meta[EXPIRED_COLLECTOR]:
+            raise ValueError("The expired gradient collector schedule changed on resume")
+    if (not branch and has_collector and _obj(_obj(cfg, "prune"), "bounded_single_opening") is True
+            and not expired and not (path / "collector.pt").is_file()):
+        raise ValueError("A single-opening resume requires saved gradients or a verified expired collector receipt")
     postmask = recent_postmask_enabled(cfg)
     compensate_returns = recent_compensated_returns_enabled(cfg)
     saved_postmask = meta.get(RECENT_POSTMASK)
@@ -358,7 +395,7 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
                 continue
             if obj is not None and not f.is_file():
                 raise ValueError("Recovery weight averaging requires its saved state on resume")
-        if c == "collector" and obj is not None and fresh_gradients:
+        if c == "collector" and obj is not None and (fresh_gradients or expired):
             obj.reset()
             continue
         if obj is None or not f.exists():
@@ -400,6 +437,8 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
     state.removed_since_defrost = meta["removed_since_defrost"]
     if not branch and meta.get("tracker") is not None and hasattr(state, "tracker"):
         state.tracker = meta["tracker"]
+    if expired and not branch and not _single_return_finished(state, meta[EXPIRED_COLLECTOR]):
+        raise ValueError("The expired gradient collector does not match the saved return history")
     reservation = pending_reservation(getattr(_obj(state, "pruner"), "history", ()))
     if branch and reservation is not None:
         raise ValueError("Cannot branch from a checkpoint with a pending attenuation reservation")

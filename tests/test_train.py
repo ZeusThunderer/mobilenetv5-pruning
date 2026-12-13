@@ -16,9 +16,10 @@ from torch.utils.data import DataLoader, TensorDataset
 from sparsify.data.loaders import train_loader
 from sparsify.data.seeding import EpochSampler, SeededDataset
 from sparsify.train import checkpoint
+from sparsify.train.checkpoint_format import saved_collector_path
 from sparsify.train.config import load, to_dict
 from sparsify.train.event_probe import event_probe_hooks
-from sparsify.train.hooks import standard_hooks
+from sparsify.train.hooks import defrost_hook, standard_hooks
 from sparsify.train.log import Logger
 from sparsify.train.loop import Hook, train
 from sparsify.train.state import apply_hparams, aug_cfg, build_state
@@ -571,6 +572,140 @@ def test_single_opening_runs_only_its_return_and_starts_averaging_after_it(packe
     state.tracker["bounded_initial"] = {"sha256": "checked", "method": "curvature"}
     train(state, loader, sampler, start + 4, hooks)
     assert observed == [("return", start + 1), ("average", start + 2), ("average", start + 4)]
+
+
+def test_single_opening_checkpoint_retires_gradients_only_after_return(packed, tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    pilot = importlib.import_module("pruning_pilot")
+    sustained = importlib.import_module("pruning_sustained")
+    start, offset, digest = 13, 69, "a" * 64
+    returned = start + offset
+    overrides = [*OVERRIDES, f"data.root={packed}", f"init.ckpt=parent/ckpt/step_{start:08d}",
+                 "collector.enabled=true", "collector.beta=0", "prune.every=132", "prune.budget_neg=0",
+                 "prune.bounded_pack=frozen.pt", "prune.bounded_method=curvature", f"prune.bounded_digest={digest}",
+                 "prune.bounded_single_opening=true", "prune.fresh_window=true", "prune.until_offset=0",
+                 "defrost.every=132", "defrost.offset=69", "defrost.until_offset=69", "defrost.repair_recent=true",
+                 f"train.collect_until_step={returned}", "train.retire_expired_collector=true", "train.eval_every=2", "train.eval_relative=true",
+                 "train.recovery_weight_average_every=2", f"train.moving_recovery_average_start={returned + 1}"]
+
+    def build():
+        torch.manual_seed(0)
+        return build_state(load(ROOT / "configs/base.yaml", overrides), model=TinyNet(), num_classes=2)
+
+    def open_mask(state):
+        state.step = start
+        slot = next(i for i, p in enumerate(state.halt.params) if p.ndim == 4 and p.shape[-2:] == (1, 1))
+        parameter = state.halt.params[slot]
+        indices = torch.arange(16)
+        state.defroster.stage_recent_victims(start, {slot: (indices, parameter.detach().flatten()[indices])})
+        masks = [None] * len(state.halt.params)
+        masks[slot] = torch.zeros_like(parameter, dtype=torch.bool)
+        masks[slot].flatten()[indices] = True
+        state.removed_since_defrost = state.halt.prune(masks)
+        state.tracker["bounded_initial"] = {"sha256": digest, "method": "curvature"}
+
+    def advance(state, end):
+        loader, sampler = train_loader(packed, aug_cfg(state.cfg), 4, state.cfg.seed, workers=0)
+        with closing(Logger(tmp_path / "logs", tensorboard=False)) as logger:
+            hooks = [Hook(132, lambda _: pytest.fail("repeated the opening"), start, "prune", after=start, until=start),
+                     Hook(132, defrost_hook(logger, recent_offset=offset), returned, "defrost", after=start, until=returned),
+                     Hook(2, lambda _: None, start, "eval")]
+            train(state, loader, sampler, end, hooks)
+
+    def same_training_state(a, b):
+        for expected, actual in zip(a.model.parameters(), b.model.parameters(), strict=True):
+            assert torch.equal(actual, expected)
+            for key in ("step", "exp_avg", "exp_avg_sq"):
+                assert torch.equal(b.optimizer.state[actual][key], a.optimizer.state[expected][key])
+        assert a.scheduler.state_dict() == b.scheduler.state_dict()
+        assert all(torch.equal(x, y) for x, y in zip(a.halt.masks + a.halt.protect, b.halt.masks + b.halt.protect, strict=True))
+
+    baseline, partial = build(), build()
+    open_mask(baseline)
+    open_mask(partial)
+    end = returned + 7
+    advance(baseline, end)
+    run = tmp_path / "moving"
+    run.mkdir()
+    config = run / "config.json"
+    config.write_text(json.dumps(to_dict(partial.cfg)))
+    advance(partial, returned - 2)
+    before = checkpoint.save(partial, run)
+    assert (before / "collector.pt").is_file()
+    resumed = build()
+    checkpoint.load(resumed, before)
+    assert resumed.collector.steps == offset - 2
+    assert all(value.dtype == torch.float32 for value in resumed.collector.grads)
+    advance(resumed, returned)
+    assert (checkpoint.save(resumed, run) / "collector.pt").is_file()
+    advance(resumed, returned + 3)
+    compact = checkpoint.save(resumed, run)
+    meta_path = compact / "meta.json"
+    meta = json.loads(meta_path.read_bytes())
+    assert meta[checkpoint.EXPIRED_COLLECTOR] == {"version": 1, "cut_step": start, "return_step": returned, "opening_sha256": digest}
+    assert not (compact / "collector.pt").exists()
+    assert pilot.complete_checkpoint(run, resumed.step) == compact
+    files = sustained.checkpoint_digest_files(compact)
+    assert config in files and "collector.pt" not in {file.name for file in files}
+    with pytest.raises(ValueError, match="gradient window ended"):
+        saved_collector_path(compact)
+
+    continued = build()
+    checkpoint.load(continued, compact)
+    assert continued.collector.steps == 0
+    advance(continued, end)
+    same_training_state(baseline, continued)
+    assert baseline.defroster.history == continued.defroster.history
+    assert all(torch.equal(x, y) for x, y in zip(baseline.recovery_average.anchors, continued.recovery_average.anchors, strict=True))
+    assert not (checkpoint.save(continued, run) / "collector.pt").exists()
+
+    legacy_run = tmp_path / "legacy"
+    legacy_run.mkdir()
+    legacy_recipe = to_dict(resumed.cfg)
+    legacy_recipe["train"].pop("retire_expired_collector")
+    (legacy_run / "config.json").write_text(json.dumps(legacy_recipe))
+    legacy = checkpoint.save(resumed, legacy_run)
+    assert (legacy / "collector.pt").is_file()
+    full_resume = build()
+    checkpoint.load(full_resume, legacy)
+    assert full_resume.collector.steps == offset
+    fresh, from_legacy = build(), build()
+    checkpoint.load(fresh, compact, branch=True, fresh_gradients=True)
+    checkpoint.load(from_legacy, legacy, branch=True, fresh_gradients=True)
+    same_training_state(fresh, from_legacy)
+    assert fresh.collector.steps == from_legacy.collector.steps == 0
+    with pytest.raises(ValueError, match="requires fresh gradients"):
+        checkpoint.load(build(), compact, branch=True)
+
+    benchmark = importlib.import_module("pruning_2070")
+    pin = tmp_path / "benchmark-parent"
+    benchmark.pin_checkpoint(compact, pin)
+    fixed_cfg = load(ROOT / "configs/base.yaml", [*OVERRIDES, "collector.enabled=false", "prune.enabled=false", "defrost.enabled=false"])
+    fixed = build_state(fixed_cfg, model=TinyNet(), num_classes=2)
+    checkpoint.load(fixed, pin, branch=True)
+    same_training_state(fresh, fixed)
+
+    defroster_path = compact / "defroster.pt"
+    original_return = defroster_path.read_bytes()
+    changed_return = torch.load(defroster_path, weights_only=True)
+    changed_return["history"][-1]["step"] -= 1
+    torch.save(changed_return, defroster_path)
+    with pytest.raises(ValueError, match="does not match the saved return history"):
+        checkpoint.load(build(), compact)
+    defroster_path.write_bytes(original_return)
+
+    meta[checkpoint.EXPIRED_COLLECTOR]["return_step"] += 1
+    meta_path.write_text(json.dumps(meta))
+    with pytest.raises(pilot.IncompleteCheckpoint, match="Incomplete checkpoint"):
+        pilot.complete_checkpoint(run, resumed.step)
+    with pytest.raises(ValueError, match="Invalid expired gradient collector receipt"):
+        sustained.checkpoint_digest_files(compact)
+    with pytest.raises(ValueError, match="Invalid expired gradient collector receipt"):
+        checkpoint.load(build(), compact)
+    meta.pop(checkpoint.EXPIRED_COLLECTOR)
+    meta_path.write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="requires saved gradients"):
+        checkpoint.load(build(), compact)
 
 
 def test_fixed_control_reproduces_bounded_softplus_prefix(packed):

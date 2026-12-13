@@ -425,6 +425,23 @@ existing +1,500 recovery ceiling. The final candidate and paired gates
 remain the standard production gates. Existing reanchor plans replay
 with the parameters they recorded.
 
+C415's reserve also missed absolute quality at 83.47%, 83.53% and
+83.46%, finishing with CE 0.630203. It saved the 4.96 GiB rejection in
+55.5 seconds. The controller reloaded at 05:09 Moscow time and began the
+registered fixed-mask warm-up from C414 with the 0.632089 terminal CE
+limit and the 83.50% floor.
+
+Single-opening runs registered by the updated controller can omit the
+gradient collector after the finalized +69 return. They keep the full
+FP32 window through that return and bind later omissions to the saved
+opening, return and configuration. C414 and the rejected C415 reserve
+each carried 1.102 GiB in that finished collector. No saved checkpoint
+was rewritten. A CPU replay matched uninterrupted weights, Adam state,
+masks and weight averaging across both pre-return and post-return
+resumes. Fresh branches and fixed-mask controls can read the smaller
+checkpoint, and checkpoint hashing includes the configuration that
+explains the omission.
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1

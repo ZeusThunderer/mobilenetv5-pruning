@@ -31,6 +31,7 @@ from sparsify.diagnostics import cohorts, grads, perturb
 from sparsify.models.mnv5 import build_model
 from sparsify.models.params import prunable
 from sparsify.oscache import drop_page_cache
+from sparsify.train.checkpoint_format import saved_collector_path
 from sparsify.train.evaluate import autotune_headroom, evaluate
 from sparsify.train.loop import soft_ce
 
@@ -318,7 +319,7 @@ def cmd_utility(a) -> None:
 # ---------------------------------------------------------------------------------------------------- linearity
 def cmd_export_ema(a) -> None:
     """The pruner's own gradient (collector EMA, mean gradient per weight) in the dump format (n = 1)."""
-    c = torch.load(Path(a.ckpt) / "collector.pt", map_location="cpu", mmap=True, weights_only=False)
+    c = torch.load(saved_collector_path(Path(a.ckpt)), map_location="cpu", mmap=True, weights_only=False)
     path = Path(a.out) / "grads" / "EMA.pt"
     path.parent.mkdir(parents=True, exist_ok=True)
     torch.save({"sums": [g.float() for g in c["grads"]], "n": 1}, path)
