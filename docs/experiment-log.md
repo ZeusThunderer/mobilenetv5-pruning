@@ -1381,6 +1381,8 @@ with 85,788 physical removals, including 2,539 in Stage 2. It reached
 paired top-1 gaps were −0.02, −0.01 and +0.09 percentage points.
 Controller `2675463` then registered C422 with eight cuts at 30,639,
 a four-cut reserve at the same dose and one shared Stage 2 calibration.
+The opening trainer applied all 30,639 positive-score Stage 3 removals
+at step 1,132,000 from the newly verified 8,000-image calibration.
 [C421 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_421/accepted.json) · [C422 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_422/progressive_v3/progressive_plan.json)
 
 The protected controller can now use one shorter signed schedule after
