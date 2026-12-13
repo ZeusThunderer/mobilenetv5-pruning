@@ -981,6 +981,15 @@ and signed mask dose against C415. An interrupted controller can
 replay its decision before publishing. The exact warm checkpoint
 and the preceding rejection inputs survive the acceptance rotation.
 
+The bridge's compiled holdouts at +500 and +1,000 reached 83.27%
+and 83.36%. Its first strict holdout at +1,250 reached 83.49% and CE
+0.629988, four correctly classified images short of the rebound gate.
+A graceful stop saved step 1,125,054 after 1,296 occupied seconds.
+The checkpoint retained the C415 mask and all 114,765,539 physical
+nonzeros. The control service acquired the GPU lock and returned
+its expected quality-stop exit without starting a cut.
+[Bridge result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/protected_batch128_headroom/result.json)
+
 New protected four-cut plans bind the fixed control's known endpoint
 and evaluation schedule to its comparison key. The control keeps the
 same safety-check steps, guard thresholds, averaging updates and LR
