@@ -442,6 +442,23 @@ resumes. Fresh branches and fixed-mask controls can read the smaller
 checkpoint, and checkpoint hashing includes the configuration that
 explains the omission.
 
+C415's no-cut warm-up measured strict top-1 of 83.49%, 83.48% and
+83.53% from the accepted C414 mask. Terminal CE reached 0.630198.
+The frozen warm-up was rejected because two strict top-1 observations
+fell below the 83.50% floor. The late rise leaves no eligible three-check
+window at that endpoint. The preceding 11,880-weight reserve retained a
+comparable terminal CE of 0.630203 on its pruned mask.
+
+One distinct fixed-mask recovery may start from the saved reserve once
+that warm-up rejection and the original signed dose have been verified.
+The three reserve observations must all be within five images of the
+minimum or above it, exactly two must miss, and terminal CE must improve
+on both the first strict observation and the accepted parent. The trial
+uses the original batch size, learning rate and existing short recovery
+gate. A passing candidate triggers its exact original no-cut prefix from
+C414 and a matched continuation. The existing warm-up and ordinary
+near-miss receipts remain replayable.
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1

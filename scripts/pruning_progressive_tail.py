@@ -52,6 +52,7 @@ RESERVE_TAIL_DIRECTORY = "progressive_v2/reserve_tail"
 RESERVE_TAIL_VARIANT = "v2_reserve"
 NEAR_MISS_TAIL_VARIANT = "progressive_near_miss"
 LATE_RESERVE = "late_reserve"
+SINGLE_OPENING_RESERVE = "single_opening_reserve"
 LATE_RESERVE_BATCH128 = "late_reserve_batch128"
 BATCH128_TAIL_ALLOWANCE = 2100
 PAIRED_CE_VARIANT = "progressive_paired_ce"
@@ -120,6 +121,7 @@ def tail_run(plan, role):
                  "allocation_low_dropout": "allocation_low_dropout", "compact": "near_miss_compact",
                  "compact_smooth": "near_miss_compact_smooth", "compact_four": "near_miss_compact_four",
                  LATE_RESERVE: "near_miss_late_reserve",
+                 SINGLE_OPENING_RESERVE: "near_miss_single_opening_reserve",
                  "late_reserve_ema": "near_miss_late_reserve_ema",
                  "late_reserve_ema_prefix": "near_miss_late_reserve_ema_prefix",
                  LATE_RESERVE_BATCH128: "near_miss_late_reserve_batch128",

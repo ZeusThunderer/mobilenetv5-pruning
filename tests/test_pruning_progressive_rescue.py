@@ -279,6 +279,8 @@ def test_near_miss_freezes_the_verified_reserve_at_its_actual_step(modules, tmp_
     (1, 500, .8347, .6324541997909546, "late", True, False),
     (0, 500, .8348, .628, False, True, True),
     (1, 500, .8344, .628, False, False, True),
+    (1, 0, .8346, .6302, "single_tail", True, True),
+    (1, 0, .8344, .6302, "single_tail", False, True),
 ])
 def test_short_recovery_binds_the_actual_rejected_endpoint(
     modules, tmp_path, monkeypatch, attempt, offset, top1, loss, relative_ce, expected, single_opening,
@@ -307,7 +309,7 @@ def test_short_recovery_binds_the_actual_rejected_endpoint(
         original["control_source_holdout_sha256"] = progressive.recipe_digest(prior)
         ceiling = progressive.compact_rescue_parent_ce(original, state)
         assert ceiling == prior["loss"] + .00025
-        if relative_ce is True:
+        if relative_ce is True or relative_ce == "single_tail":
             original["compact_rescue_max_ce"] = ceiling
     stage = progressive.reserve_stage(primary, original, False) if attempt else primary
     endpoint = stage.end + offset
@@ -315,6 +317,9 @@ def test_short_recovery_binds_the_actual_rejected_endpoint(
     rows = {step: {"step": step, "t": time.time(), "kind": "holdout", "loss": loss, "evaluator": "deterministic_eager",
                    "top1": .8348 if step < endpoint - 500 else .836 if step < endpoint else top1}
             for step in range(stage.window[0], endpoint + 1, 250)}
+    if relative_ce == "single_tail":
+        rows[stage.window[0]].update(top1=.8347, loss=.63065)
+        rows[stage.window[1]].update(top1=.8353, loss=.63066)
     if relative_ce:
         rows[endpoint]["forward_path"] = "mnv5_rmsnorm_no_grad_bf16_v1"
     gate = progressive.progressive_gate(stage, original)
@@ -348,6 +353,23 @@ def test_short_recovery_binds_the_actual_rejected_endpoint(
     progressive.record(work / "progressive_plan.json", original)
     progressive.record(work / f"progressive_candidate_{attempt}.json", candidate)
     progressive.record(work / f"progressive_attempt_{attempt}.json", result)
+
+    if relative_ce == "single_tail":
+        special = rescue.SINGLE_OPENING_RESERVE
+        directory = work / rescue.recovery_directory(special)
+        assert rescue.candidate_source(work, state, original, stage, result, 1) is None
+        assert not rescue.can_reopen(work, state, original["deadline"])
+        plan = rescue.freeze(tmp_path, directory, state, original, stage, result, attempt=special, headroom_witness="verified probe miss")
+        assert (plan is not None) is expected
+        if plan is not None:
+            assert plan["reserve_sha256"] == progressive.recipe_digest(result)
+            assert plan["headroom_witness"] == "verified probe miss"
+            assert plan["start"] == endpoint and plan["end"] == endpoint + 1000 and plan["net"] == physical_net
+            assert rescue.tail_run(plan, "candidate").endswith("near_miss_single_opening_reserve_candidate")
+            assert not (work / rescue.DIRECTORY).exists()
+            with pytest.raises(ValueError, match="registered near-miss recovery changed"):
+                rescue.freeze(tmp_path, directory, state, original, stage, result, attempt=special, headroom_witness="changed probe")
+        return
 
     if relative_ce == "late":
         reanchor = importlib.import_module("pruning_progressive_reanchor")

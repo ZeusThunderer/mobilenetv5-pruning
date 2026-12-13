@@ -561,6 +561,77 @@ def test_single_opening_headroom_binds_parent_quality_and_replays_both_recovery_
     assert "continuous_compact_recovery" not in legacy_retry and "continue_feasible_window" not in legacy_retry
 
 
+def test_terminal_single_opening_probe_reopens_one_saved_reserve_and_replays_it(modules, tmp_path, monkeypatch):
+    progressive, reanchor, _ = modules
+    work = tmp_path / "cycle_415" / "progressive_v3"
+    directory = work / reanchor.ATTEMPT
+    directory.mkdir(parents=True)
+    deadline = time.time() + 18000
+    stage = progressive.Stage(start=1122000, cuts=1, target=23760, lr=1.9e-6)
+    parent = str(tmp_path / "accepted")
+    state = {"checkpoint": parent, "step": stage.start, "cycle": 414}
+    original = {"stage": asdict(stage), "cycle": 415, "parent": parent, "source": parent, "deadline": deadline,
+                "work": "progressive_v3", "registration_sha256": "registered", "candidate_first": True}
+    plan = {"single_opening_probe": True, "compact_absolute_probe": True, "min_top1": .835, "max_ce": .6321,
+            "deadline": deadline}
+    probe = {"passed": False, "checkpoint": str(tmp_path / "probe"), "plan_sha256": progressive.recipe_digest(plan),
+             "window": [{"top1": value, "loss": .63} for value in (.8349, .8348, .8353)]}
+    rejected = {"passed": False, "candidate": {"checkpoint": str(tmp_path / "reserve")}}
+    terminal = reanchor._failure(plan, probe)
+    for path, data in ((directory / "plan.json", plan), (directory / "probe.json", probe),
+                       (directory / "result.json", terminal), (work / "progressive_attempt_1.json", rejected)):
+        progressive.record(path, data)
+
+    reserve = progressive.reserve_stage(stage, original, False)
+    witness = progressive.recipe_digest(terminal)
+    compute = SimpleNamespace(deadline=deadline, remaining_seconds=18000)
+    generation = importlib.import_module("pruning_progressive_batch_headroom")
+    monkeypatch.setattr(generation, "can_batch_wide", lambda *a: False)
+    monkeypatch.setattr(generation, "run_batch_wide", lambda *a: None)
+    monkeypatch.setattr(importlib.import_module("pruning_progressive_rewarm"), "followup_attempt", lambda *a: None)
+    monkeypatch.setattr(reanchor, "_admit", lambda *a: plan)
+    monkeypatch.setattr(reanchor, "_plan", lambda *a: plan)
+    monkeypatch.setattr(reanchor, "_verified_probe", lambda *a: probe)
+    monkeypatch.setattr(reanchor, "_minimum_seconds", lambda *a: 0)
+    monkeypatch.setattr(reanchor.shutil, "disk_usage", lambda *_: SimpleNamespace(free=24 * 2**30))
+    monkeypatch.setattr(reanchor, "minimum_recovery_free", lambda *a: 12 * 2**30)
+
+    def candidate_source(folder, accepted, registered, recipe, decision, attempt):
+        assert (folder, accepted, registered, recipe, decision, attempt) == (work, state, original, reserve, rejected,
+                                                                            reanchor.SINGLE_OPENING_RESERVE)
+        return Path(rejected["candidate"]["checkpoint"]), reserve.end
+
+    monkeypatch.setattr(reanchor, "candidate_source", candidate_source)
+    tail = work / reanchor.recovery_directory(reanchor.SINGLE_OPENING_RESERVE)
+    tail.mkdir()
+    assert reanchor.can_reanchor(tmp_path, work, state, original, deadline)
+    recovery = {"start": reserve.end, "end": reserve.end + 750}
+    data = {"candidate": {"checkpoint": "verified-winner"}, "net": reserve.nominal_net, "passed": True}
+    calls = []
+
+    def attempt(root, folder, accepted, registered, recipe, decision, *meter, **options):
+        assert (root, folder, accepted, registered, recipe, decision) == (tmp_path, work, state, original, reserve, rejected)
+        assert options == {"attempt": reanchor.SINGLE_OPENING_RESERVE, "headroom_witness": witness}
+        calls.append(meter)
+        if meter:
+            progressive.record(tail / "result.json", data)
+        return recovery, data
+
+    monkeypatch.setattr(reanchor, "run_rescue", attempt)
+    monkeypatch.setattr(reanchor, "replay_rescue", attempt)
+    result = reanchor.run_reanchor(tmp_path, work, state, original, compute)
+    assert result[1] == reserve and result[2]["net"] == reserve.nominal_net
+    assert result[2]["recovery_end"] == reserve.end + 750
+    assert progressive.reanchor_acceptance_reason(result[0]) == "progressive_after_headroom_recovery_pair"
+    assert reanchor.replay_reanchor(tmp_path, work, state, original) == result
+    assert calls == [(compute,), ()]
+    progressive.record(directory / "result.json", {**terminal, "probe_sha256": "changed"})
+    with pytest.raises(ValueError, match="original terminal warm-up rejection"):
+        reanchor.replay_reanchor(tmp_path, work, state, original)
+    progressive.record(tail / "result.json", {"passed": False})
+    assert not reanchor.can_reanchor(tmp_path, work, state, original, deadline)
+
+
 def test_rejected_reanchor_witness_requires_timely_bound_rejection(modules, tmp_path, monkeypatch):
     progressive, reanchor, _ = modules
     now = time.time()

@@ -38,6 +38,7 @@ from pruning_progressive import (
     recipe_digest,
     record,
     recovery_steps,
+    reload_before_pruning_retry,
     reserve_stage,
     reused_control_holdout,
     run_attempt,
@@ -73,6 +74,7 @@ from pruning_progressive_rescue import PRIMARY_DIRECTORY as PRIMARY_TAIL
 from pruning_progressive_rescue import replay as replay_rescue
 from pruning_progressive_tail import (
     NEAR_MISS_TAIL_VARIANT,
+    SINGLE_OPENING_RESERVE,
     paired_tail_endpoint,
     tail_run,
     verify_tail,
@@ -363,6 +365,56 @@ def _recover_after_headroom(root, work, state, original, plan, probe, compute=No
                           "reanchor_sha256": recipe_digest((witness, recovery, data))}
 
 
+def _single_opening_reserve_trial(work, state, original, plan, probe):
+    if (plan.get("single_opening_probe") is not True or probe.get("passed") is not False
+            or not probe.get("checkpoint") or _compact_probe_retry(plan, probe)):
+        return None
+    directory = work / ATTEMPT
+    paths = [directory / name for name in ("plan.json", "probe.json", "result.json")]
+    reserve = work / "progressive_attempt_1.json"
+    if not all(timely_receipt(path, plan["deadline"]) for path in (*paths, reserve)):
+        return None
+    terminal = _failure(plan, probe)
+    if [read(path) for path in paths] != [plan, probe, terminal]:
+        raise ValueError("The single-opening reserve requires the original terminal warm-up rejection")
+    stage = reserve_stage(Stage(**original["stage"]), original, False)
+    decision = read(reserve)
+    selected = candidate_source(work, state, original, stage, decision, SINGLE_OPENING_RESERVE)
+    if selected is None:
+        return None
+    return stage, decision, selected[1], recipe_digest(terminal)
+
+
+def _single_opening_reserve_ready(root, work, state, original, plan, probe):
+    directory = work / recovery_directory(SINGLE_OPENING_RESERVE)
+    result = directory / "result.json"
+    if result.is_file() and read(result)["passed"] is not True or not probe.get("checkpoint"):
+        return False
+    probe = _verified_probe(root, state, plan, work / ATTEMPT / "probe.json")
+    trial = _single_opening_reserve_trial(work, state, original, plan, probe)
+    if trial is None:
+        return False
+    stage, _, step, _ = trial
+    return ((directory / "plan.json").is_file() or has_time(stage, plan["deadline"] - time.time())
+            and shutil.disk_usage(root).free >= minimum_recovery_free(root, original, stage, step))
+
+
+def _recover_single_opening_reserve(root, work, state, original, plan, probe, compute=None):
+    trial = _single_opening_reserve_trial(work, state, original, plan, probe)
+    if trial is None:
+        return None
+    stage, decision, _, witness = trial
+    args = (root, work, state, original, stage, decision)
+    options = {"attempt": SINGLE_OPENING_RESERVE, "headroom_witness": witness}
+    result = replay_rescue(*args, **options) if compute is None else run_rescue(*args, compute, **options)
+    if result is None:
+        return None
+    recovery, data = result
+    retry = {**original, "after_headroom_recovery_sha256": recipe_digest(recovery)}
+    return retry, stage, {**data, "recovery_end": paired_tail_endpoint(recovery, data["candidate"]),
+                          "reanchor_sha256": recipe_digest((witness, recovery, data))}
+
+
 def _incumbent_probe_trial(root, work, state, original, plan, probe):
     directory = work / recovery_directory(AFTER_HEADROOM)
     frozen, receipt = directory / "plan.json", directory / "result.json"
@@ -421,6 +473,8 @@ def can_reanchor(root, work, state, original, deadline) -> bool:
         return False
     outcome, _ = _selected_probe(root, work, state, plan, probe)
     if probe.get("passed") is False and outcome is None:
+        if plan.get("single_opening_probe") is True:
+            return _single_opening_reserve_ready(root, work, state, original, plan, probe)
         if _pending_alternate(root, work, plan, probe, deadline - time.time()) is not None:
             return True
         if (work / ALTERNATE_RATE / "result.json").is_file():
@@ -961,6 +1015,13 @@ def replay_reanchor(root, work, state, original):
     from pruning_progressive_rewarm import WITNESS, replay_rewarm
 
     plan = _plan(root, work, state, original, original["deadline"])
+    reserve = work / recovery_directory(SINGLE_OPENING_RESERVE) / "result.json"
+    if reserve.is_file() and read(reserve)["passed"] is True:
+        probe = _verified_probe(root, state, plan, work / ATTEMPT / "probe.json")
+        result = _recover_single_opening_reserve(root, work, state, original, plan, probe)
+        if result is None:
+            raise ValueError("The accepted single-opening reserve lost its verified warm-up rejection")
+        return result
     if (work / BATCH_WITNESS).is_file():
         return replay_batch_wide(root, work, state, original)
     if (work / WITNESS).is_file():
@@ -1113,6 +1174,10 @@ def run_reanchor(root, work, state, original, compute):
     outcome, selected = _selected_probe(root, work, state, plan, probe)
     if probe["passed"] is not True:
         _frozen(result_path, _failure(plan, probe), create=True)
+    if plan.get("single_opening_probe") is True:
+        reload_before_pruning_retry(root, original)
+        if outcome is None:
+            return _recover_single_opening_reserve(root, work, state, original, plan, probe, compute)
     if outcome is None and (alternate := _pending_alternate(root, work, plan, probe, compute.remaining_seconds)) is not None:
         alternate_dir = work / ALTERNATE_RATE
         alternate_dir.mkdir(exist_ok=True)

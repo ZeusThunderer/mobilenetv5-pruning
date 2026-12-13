@@ -61,6 +61,7 @@ from pruning_progressive_headroom import _rotated_rejection
 from pruning_progressive_tail import (
     LATE_RESERVE,
     NEAR_MISS_TAIL_VARIANT,
+    SINGLE_OPENING_RESERVE,
     STEPS,
     arm,
     pair_result,
@@ -121,11 +122,17 @@ def recovery_directory(attempt):
     return {0: PRIMARY_DIRECTORY, AFTER_HEADROOM: "near_miss_after_headroom", COMPACT: COMPACT_DIRECTORY,
             COMPACT_SMOOTH: "near_miss_compact_smooth", COMPACT_FOUR: "near_miss_compact_four",
             LATE_RESERVE: "near_miss_late_reserve",
+            SINGLE_OPENING_RESERVE: "near_miss_single_opening_reserve",
             LAYER_CAPPED_CADENCE: "near_miss_layer_capped_cadence"}.get(attempt, DIRECTORY)
 
 
 def candidate_source(work, state, plan, stage, result, attempt):
     late_reserve = attempt == LATE_RESERVE
+    single_opening_reserve = attempt == SINGLE_OPENING_RESERVE
+    if single_opening_reserve:
+        if stage.cuts != OPENING_ONLY_CUTS or plan.get("continuous_compact_recovery") is not True:
+            return None
+        attempt = 1
     if late_reserve:
         if (stage.cuts != SHORT_CUTS or plan.get("continuous_compact_recovery") is not True or "compact_rescue_max_ce" in plan
                 or (work / DIRECTORY / "plan.json").exists()):
@@ -169,12 +176,19 @@ def candidate_source(work, state, plan, stage, result, attempt):
         rows = [metrics.get(at, {}) for at in holdout_window(step)]
         floor = plan["min_top1"]
         max_ce = compact_rescue_parent_ce(plan, state) if late_reserve else compact_rescue_ce_limit(plan, state)
-        if (max_ce is not None
-                and (not late_reserve or any(row.get("loss", 0.) > compact_rescue_ce_limit(plan, state) for row in rows))
-                and all(row.get("evaluator") == DETERMINISTIC_HOLDOUT and 0 < row.get("t", math.inf) < plan["deadline"]
-                and 0 < row.get("loss", math.nan) <= max_ce for row in rows)
-                and all(floor <= row.get("top1", math.nan) <= 1 for row in rows[:2])
-                and round(floor - .0005, 4) <= rows[-1].get("top1", math.nan) < floor):
+        if max_ce is None or not all(row.get("evaluator") == DETERMINISTIC_HOLDOUT
+                and 0 < row.get("t", math.inf) < plan["deadline"] and 0 < row.get("loss", math.nan) <= max_ce for row in rows):
+            return None
+        top1 = [row.get("top1", math.nan) for row in rows]
+        near_floor = round(floor - .0005, 4)
+        if single_opening_reserve:
+            parent_loss = state.get("holdout", {}).get("loss", math.nan)
+            if (all(near_floor <= value <= 1 for value in top1) and sum(value < floor for value in top1) == 2
+                    and 0 < parent_loss < math.inf
+                    and rows[-1]["loss"] < min(rows[0]["loss"], parent_loss)):
+                return path, step
+        elif ((not late_reserve or any(row["loss"] > compact_rescue_ce_limit(plan, state) for row in rows))
+                and all(floor <= value <= 1 for value in top1[:2]) and near_floor <= top1[-1] < floor):
             return path, step
         return None
     observed = [metrics[s] for s in stage.window if s <= step and s in metrics]
@@ -291,7 +305,7 @@ def pending_rescue_space(root, work, state, original, stage, result, deadline, *
 
 
 def freeze(root, work, state, original, stage, result, *, attempt=1, headroom_witness=None):
-    if (attempt == AFTER_HEADROOM) != bool(headroom_witness):
+    if (attempt in (AFTER_HEADROOM, SINGLE_OPENING_RESERVE)) != bool(headroom_witness):
         raise ValueError("The additional fixed-mask trial requires its exhausted headroom evidence")
     selected = candidate_source(work.parent, state, original, stage, result, attempt)
     if selected is None:
@@ -304,7 +318,7 @@ def freeze(root, work, state, original, stage, result, *, attempt=1, headroom_wi
         if late_witness is None:
             return None
     if continuous:
-        receipt_attempt = 1 if attempt == LATE_RESERVE else attempt
+        receipt_attempt = 1 if attempt in (LATE_RESERVE, SINGLE_OPENING_RESERVE) else attempt
         receipts = tuple(work.parent / name for name in ("progressive_plan.json", f"progressive_candidate_{receipt_attempt}.json",
                                                          f"progressive_attempt_{receipt_attempt}.json"))
         if (not all(timely_receipt(path, original["deadline"]) for path in receipts)
@@ -711,7 +725,7 @@ def reference(root, work, state, original, stage, plan, compute):
 def run_rescue(root, work, state, original, stage, result, compute, *, attempt=1, headroom_witness=None):
     work = work / recovery_directory(attempt)
     compact = attempt in (COMPACT, COMPACT_SMOOTH, COMPACT_FOUR)
-    retain = compact or attempt in (LAYER_CAPPED_CADENCE, AFTER_HEADROOM, LATE_RESERVE)
+    retain = compact or attempt in (LAYER_CAPPED_CADENCE, AFTER_HEADROOM, LATE_RESERVE, SINGLE_OPENING_RESERVE)
     if (work / "result.json").is_file():
         data = read(work / "result.json")
         if data["passed"]:
