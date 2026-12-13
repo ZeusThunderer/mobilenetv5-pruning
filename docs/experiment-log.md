@@ -1,5 +1,41 @@
 # Experiment log
 
+## 2026-12-13 — C429 accepted and C430 ten-cut pilot rejected
+
+The last legacy reserve passed all three pairs at 21:43 Moscow time.
+C429 retained 288,256 deletions, leaving 112,536,713 live weights at
+step 1,146,250 and 2.629271× compression. Final holdout top-1 was 83.50%
+with CE 0.638492. The worst paired differences were −0.13 percentage
+points for top-1 and +0.003421 for CE. The calendar rate was 278,195
+removals per hour including the failed primary. C427–C429 averaged
+370,791 per hour.
+
+The unattended service reloaded `5215ec9` on this acceptance. Both C430
+packs used the same 8,000 training images and separate 1,024-image screen.
+The ten-cut candidate recorded 48,263 positive selections in each slot
+and no negative selections. Both Stage 2 slots reached the cap of 7,721.
+Each of the ten scheduled returns restored 14,479 weights.
+
+| Offset from C429 | Deterministic top-1 | CE | Action |
+| ---: | ---: | ---: | --- |
+| 1,250 | 83.40% | 0.643499 | The one-time return restored 6,689 weights after evaluation. |
+| 1,500 | 83.39% | 0.643612 | Recovery continued. |
+| 1,750 | 83.32% | 0.642742 | No remaining window could qualify by +2,250. |
+
+The mask ledger and independent count of physical nonzeros at step
+1,148,000 both gave 331,151 net removals. **Zero were accepted.**
+The first attempt and joint calibration occupied 1,268 seconds. The
+controller skipped its no-cut control and started the single eight-cut
+reserve from C429, with 51,474 positive removals at the opening. The
+recovery measurements do not establish a causal effect of the additional
+return. This pilot provides no evidence of a sustained speedup.
+
+The next trigger is the reserve's absolute window. A pass requires the
+same-parent paired control and physical verification before publication.
+A rejection keeps C429 and records a quality stop. After a successful
+fallback, the controller holds the incumbent for two cycles before a
+lower-pressure ten-cut trial. The deadline remains December 18 at 20:00 MSK.
+
 ## 2026-12-13 — Protected ten-cut pilot and bounded fallback
 
 C428 is the pre-pilot reference at step 1,144,250. Its 112,824,969 physical
@@ -21,9 +57,8 @@ measurements, including time lost to unsuccessful attempts.
 
 The C429 primary at 8 × 60,329 missed the first strict top-1 threshold
 at 83.43%. Its 8 × 51,474 reserve reached 83.60%, 83.57% and 83.50%
-at offsets 1,500 to 2,000. The legacy registration owns this cycle until
-the paired decision. The new controller reads the accepted parent at the
-next cycle boundary.
+at offsets 1,500 to 2,000. The legacy registration covered this cycle
+through the paired decision.
 
 The opt-in `progressive_dense_cadence` controller registers one ten-cut
 candidate and one distinct reserve. The first target is 48,263 per event.

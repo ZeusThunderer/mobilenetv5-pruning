@@ -9,7 +9,8 @@
 - [x] Verify training-only Stage 2 costs, independent per-slot targets and the optional 25% return comparison.
 - [x] Test interrupted cuts, ordinary returns, one targeted late return, and pending acceptance replay.
 - [x] Require three deterministic checks with top-1 ≥ 83.50%, mean CE ≤ 0.69 and each CE ≤ 0.70. Every matched CE gap must be ≤ 0.005 and top-1 gap ≥ −0.005.
-- [ ] Verify the first real ten-cut pilot and its paired decision on the RTX 5070 Ti.
+- [x] Verify the first real ten-cut pilot on the RTX 5070 Ti. C430 failed the absolute gate and skipped its matched control. The rejected checkpoint's physical and mask counts agreed.
+- [ ] Qualify a ten-cut candidate against its matched control before promoting the higher rate.
 - [ ] Measure two consecutive four-cycle windows after qualification and compare with the accepted baseline and the remaining time.
 
 See the [experiment log](../experiment-log.md) for the pilot settings, trigger conditions and calendar rates.
