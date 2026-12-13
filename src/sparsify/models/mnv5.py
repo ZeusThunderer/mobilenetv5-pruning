@@ -13,17 +13,17 @@ from torch.utils.checkpoint import (
     create_selective_checkpoint_contexts,
 )
 
-_DEAD_PIXEL_EVAL_AUDIT = ContextVar("dead_pixel_eval_audit", default=None)
+_DEAD_PIXEL_EVAL_BYPASS = ContextVar("dead_pixel_eval_bypass", default=None)
 
 
 @contextmanager
-def bypass_dead_pixel_eval_for_audit():
+def bypass_dead_pixel_eval():
     counts = {"bypassed": 0}
-    token = _DEAD_PIXEL_EVAL_AUDIT.set(counts)
+    token = _DEAD_PIXEL_EVAL_BYPASS.set(counts)
     try:
         yield counts
     finally:
-        _DEAD_PIXEL_EVAL_AUDIT.reset(token)
+        _DEAD_PIXEL_EVAL_BYPASS.reset(token)
 
 
 def build_model(num_classes: int = 1000, pretrained: bool = True, drop_rate: float = 0.0,
@@ -93,7 +93,7 @@ class SelectiveCheckpointForward(torch.nn.Module):
 def _dead_pixel_prehook(mod, args):
     x = args[0]
     if (not torch.is_grad_enabled() and not torch.compiler.is_compiling()
-            and (counts := _DEAD_PIXEL_EVAL_AUDIT.get()) is not None
+            and (counts := _DEAD_PIXEL_EVAL_BYPASS.get()) is not None
             and x.ndim == 4 and x.storage_offset() == 0 and x.is_contiguous(memory_format=torch.channels_last)):
         counts["bypassed"] += 1
         return args

@@ -1,10 +1,35 @@
+import json
 import math
 
 import torch
 import torch.nn.functional as F
 
 DETERMINISTIC_HOLDOUT = "deterministic_eager"
+AUDITED_RMSNORM_PATH = "mnv5_rmsnorm_no_grad_bf16_v1"
+AUDITED_RMSNORM_DEVICE = "NVIDIA GeForce RTX 5070 Ti"
+HOLDOUT_OPT_IN = ".holdout-evaluation.json"
 _SCORE_BATCHES_PER_READ = 128
+
+
+def holdout_cuda_runtime(device_name):
+    return {"device": device_name, "torch": str(torch.__version__), "cuda": torch.version.cuda,
+            "cudnn": torch.backends.cudnn.version()}
+
+
+def audited_rmsnorm_holdout_enabled(state, run_dir):
+    """Use the qualified runtime and evaluation settings for this campaign only."""
+    try:
+        manifest = json.loads((run_dir.resolve().parent / HOLDOUT_OPT_IN).read_bytes())
+        if (not isinstance(manifest, dict) or manifest.get("implementation") != AUDITED_RMSNORM_PATH
+                or state.device.type != "cuda" or state.precision != "bf16"
+                or state.model.pretrained_cfg.get("architecture") != "mobilenetv5_300m"
+                or state.cfg.aug.img_size != 224 or state.cfg.aug.eval_crop_pct != 1.
+                or state.cfg.data.eval_batch_size != 128 or state.cfg.data.eval_splits != ["holdout"]):
+            return False
+        device_name = torch.cuda.get_device_name(state.device)
+        return device_name == AUDITED_RMSNORM_DEVICE and manifest.get("runtime") == holdout_cuda_runtime(device_name)
+    except (OSError, ValueError, RuntimeError, AttributeError):
+        return False
 
 
 def autotune_headroom(gb: float = 4.0, device: str = "cuda") -> None:
@@ -68,7 +93,7 @@ def evaluate(model: torch.nn.Module, batches, *, amp: bool = True, per_sample: b
     return out
 
 
-def evaluate_deterministic_holdout(model: torch.nn.Module, batches, **options) -> dict:
+def evaluate_deterministic_holdout(model: torch.nn.Module, batches, *, rmsnorm_bypass=False, **options) -> dict:
     """Run the eager model for a recovery decision with repeatable CUDA kernels."""
     from torch._inductor import config as inductor_config
 
@@ -84,6 +109,11 @@ def evaluate_deterministic_holdout(model: torch.nn.Module, batches, **options) -
         torch.backends.cuda.matmul.allow_tf32 = False
         torch.backends.cudnn.benchmark = False
         torch.backends.cudnn.deterministic = True
+        if rmsnorm_bypass:
+            from ..models.mnv5 import bypass_dead_pixel_eval
+
+            with bypass_dead_pixel_eval():
+                return evaluate(model, batches, **options)
         return evaluate(model, batches, **options)
     finally:
         torch.backends.cuda.matmul.allow_tf32 = matmul_tf32

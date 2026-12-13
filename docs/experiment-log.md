@@ -289,6 +289,14 @@ four warmed 512-image runs took 2.635, 1.986, 1.986 and 2.636 seconds in
 original, bypass, bypass, original order. This measures inference on one
 saved checkpoint. The ordinary evaluator still supplies production gates.
 
+New workers can opt in to the audited forward through a campaign
+manifest that records the audit digest and CUDA runtime. The opt-in is
+limited to MobileNetV5-300M, the RTX 5070 Ti, and deterministic BF16
+holdouts at 224 pixels, crop 1.0 and batch 128. Each such holdout records
+the forward path in its metric row. The same deterministic settings and
+quality thresholds apply. Compiled evaluations and the official
+ImageNet validation use their existing paths.
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1

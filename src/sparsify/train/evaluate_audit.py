@@ -8,7 +8,7 @@ from itertools import islice
 
 import torch
 
-from ..models.mnv5 import bypass_dead_pixel_eval_for_audit
+from ..models.mnv5 import bypass_dead_pixel_eval
 from .evaluate import DETERMINISTIC_HOLDOUT, evaluate_deterministic_holdout
 
 REQUEST = ".dead-pixel-eval-request.json"
@@ -28,7 +28,7 @@ def measure(model, batches, *, bypass):
             yield images, target
 
     capture = model.register_forward_hook(collect_logits)
-    scope = bypass_dead_pixel_eval_for_audit() if bypass else nullcontext({"bypassed": 0})
+    scope = bypass_dead_pixel_eval() if bypass else nullcontext({"bypassed": 0})
     try:
         with scope as counts:
             started = time.monotonic()

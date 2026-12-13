@@ -309,6 +309,8 @@ def test_ordinary_four_cut_recovery_binds_the_actual_rejected_endpoint(modules, 
     rows = {step: {"step": step, "t": time.time(), "kind": "holdout", "loss": loss, "evaluator": "deterministic_eager",
                    "top1": .8348 if step < endpoint - 500 else .836 if step < endpoint else top1}
             for step in range(stage.window[0], endpoint + 1, 250)}
+    if relative_ce:
+        rows[endpoint]["forward_path"] = "mnv5_rmsnorm_no_grad_bf16_v1"
     gate = progressive.progressive_gate(stage, original)
     decision = gate.decision(rows, stage.start, endpoint, 250)
     tip = checkpoint(run, endpoint, progressive.record, tracker={RECOVERY_DECISION: decision})

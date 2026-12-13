@@ -1030,12 +1030,15 @@ def test_compact_growth_retires_a_surpassed_ceiling_and_records_a_new_rejection(
     assert progressive.next_stage({**previous, "dose_ceiling": incumbent.target}, stage.end, **options).target == incumbent.target
 
 
-def test_control_reuses_only_the_frozen_accepted_source_holdout(progressive, tmp_path, monkeypatch):
+@pytest.mark.parametrize("audited", [False, True])
+def test_control_reuses_only_the_frozen_accepted_source_holdout(progressive, tmp_path, monkeypatch, audited):
     stage = progressive.Stage(start=1081000, cuts=15, target=12672)
     run = tmp_path / "accepted"
     source = run / "ckpt" / f"step_{stage.start:08d}"
     source.mkdir(parents=True)
     row = {"top1": .8356, "loss": .6264, "step": stage.start, "t": time.time(), "evaluator": "deterministic_eager"}
+    if audited:
+        row["forward_path"] = "mnv5_rmsnorm_no_grad_bf16_v1"
     plan = {"cycle": 401, "source": str(source), "parent": str(source), "min_top1": .835, "max_loss": .69,
             "deadline": time.time() + 6000, "decision_holdout_only": True,
             "control_source_holdout_sha256": progressive.recipe_digest(row), "early_control_holdout_every": 500}

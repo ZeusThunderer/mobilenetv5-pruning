@@ -17,7 +17,9 @@ from ..pruning.compensated_attenuation import (
 )
 from . import checkpoint
 from .evaluate import (
+    AUDITED_RMSNORM_PATH,
     DETERMINISTIC_HOLDOUT,
+    audited_rmsnorm_holdout_enabled,
     autotune_headroom,
     evaluate,
     evaluate_deterministic_holdout,
@@ -402,7 +404,7 @@ def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bo
               min_delta: float = 0.0, metric: str = "top1", max_holdout_loss=None, min_holdout_top1=None,
               guard_at_start: bool = True, recovery: RecoveryGate | None = None, start: int = 0, every: int = 0,
               prepare_compiled_eval: bool = False, deterministic_holdout_start: int | None = None,
-              early_holdout_every: int | None = None):
+              early_holdout_every: int | None = None, rmsnorm_bypass: bool = False):
     """Evaluate every split in `evals` (name → batches factory; the first one is the primary, normally holdout).
 
     Logs top-1/top-5/loss per split, `gap` = train10pc − holdout top-1, density. With `track=True` (periodic
@@ -438,9 +440,13 @@ def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bo
             eager = name == "holdout" and deterministic_holdout_start is not None and state.step >= deterministic_holdout_start
             evaluator = evaluate_deterministic_holdout if eager else evaluate
             model = state.model if eager else state.fwd
-            r = evaluator(model, batches_fn(), **evaluate_options)
+            fast = eager and rmsnorm_bypass
+            options = {**evaluate_options, "rmsnorm_bypass": True} if fast else evaluate_options
+            r = evaluator(model, batches_fn(), **options)
             res[name] = r
             evidence = {"evaluator": DETERMINISTIC_HOLDOUT} if eager else {}
+            if fast:
+                evidence["forward_path"] = AUDITED_RMSNORM_PATH
             logger.log(state.step, name, top1=r["top1"], top5=r["top5"], loss=r["loss"], sec=time.time() - t0, **evidence)
         if "train10pc" in res and "holdout" in res:
             logger.log(state.step, "gap", top1=res["train10pc"]["top1"] - res["holdout"]["top1"],
@@ -662,6 +668,7 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
                               name="bounded_net", after=start))
     if evals:
         t = c.train
+        rmsnorm_bypass = deterministic and audited_rmsnorm_holdout_enabled(state, run_dir)
         hooks.append(Hook(t.eval_every, eval_hook(logger, evals, run_dir, save_best=getattr(t, "save_best", False),
                                                   patience=getattr(t, "patience", 0) or 0,
                                                   min_delta=getattr(t, "min_delta", 0.0),
@@ -672,6 +679,7 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
                                                   start=recovery_start, every=t.eval_every,
                                                   deterministic_holdout_start=deterministic_start,
                                                   early_holdout_every=early_holdout_every,
+                                                  rmsnorm_bypass=rmsnorm_bypass,
                                                   prepare_compiled_eval=getattr(getattr(c, "model", None), "compile", False)), phase, "eval"))
     hooks.append(Hook(c.train.ckpt_every, ckpt_hook(run_dir, c.train.keep_last), phase, "ckpt"))
     prefix_offset = getattr(c.train, "checkpoint_offset", None)
