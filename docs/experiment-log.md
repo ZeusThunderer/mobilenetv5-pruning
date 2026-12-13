@@ -578,6 +578,16 @@ step 1,123,791, after 541 updates. The checkpoint verified the same mask
 lineage and all 114,845,358 physical nonzeros of C414. The accepted
 cursor remains at C414. [Verified stop](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/batch128_headroom_continuation/stopped.json)
 
+A separate C414 screen fitted only the 1,000 classifier biases on 24,000
+augmented training images with ground-truth labels. The offsets were
+bounded to ±0.15. Two disjoint 4,096-image training panels used the normal
+BF16 classifier to compare the original logits with the fitted biases.
+The fit gained two correct predictions on the first panel and one on the
+second. CE increased by 0.000483 and 0.002772. The registered screen
+requires at least two net gains per panel and an increase of no more than
+0.001 CE on each. It rejected this calibration after 197 occupied seconds.
+The checkpoint and saved masks were left intact. [Classifier bias screen](/mnt/d/efficient-nn-runs/week_moving_production/cycle_415/progressive_v3/classifier_bias_headroom_screen/result.json)
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1
