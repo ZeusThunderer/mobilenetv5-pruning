@@ -57,10 +57,11 @@ from sparsify.train.recovery import (
 from sparsify.train.state import aug_cfg, build_state
 
 
-def load_training_checkpoint(state, path, *, branch=False, fresh_gradients=False, adam_second_moments_only=False):
+def load_training_checkpoint(state, path, *, branch=False, fresh_gradients=False, adam_second_moments_only=False,
+                             component_timings=None):
     try:
         checkpoint.load(state, path, branch=branch, fresh_gradients=fresh_gradients,
-                        adam_second_moments_only=adam_second_moments_only)
+                        adam_second_moments_only=adam_second_moments_only, component_timings=component_timings)
     except OSError as exc:
         if exc.errno != errno.ENOMEM:
             raise
@@ -641,7 +642,8 @@ def main() -> None:
             raise ValueError("Resumed checkpoint differs from the saved mask repair plan")
     elif init:
         load_started = time.monotonic()
-        load_training_checkpoint(state, init, branch=True, fresh_gradients=fresh_window)
+        component_timings = {}
+        load_training_checkpoint(state, init, branch=True, fresh_gradients=fresh_window, component_timings=component_timings)
         load_seconds = time.monotonic() - load_started
         if repair_path is not None:
             repair_stats = apply_saved_repair(state, init, repair_path, repair_digest)
@@ -649,7 +651,8 @@ def main() -> None:
         state.collector.reset()
     logger = Logger(run_dir)
     if init and not a.resume:
-        logger.log(state.step, "init", ckpt=str(init), load_seconds=load_seconds, fresh_gradient_window=fresh_window)
+        logger.log(state.step, "init", ckpt=str(init), load_seconds=load_seconds,
+                   load_components=component_timings, fresh_gradient_window=fresh_window)
         if repair_stats is not None:
             logger.log(state.step, "saved_mask_repair", **repair_stats)
     if pack_path and (not init or not cfg.prune.enabled or not cfg.prune.fresh_window or cfg.init.damage

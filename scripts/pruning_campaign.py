@@ -1065,8 +1065,10 @@ def ensure_training(
         if repair_recent_defrost:
             options["defrost.repair_recent"] = True
         retire_collector = bounded_cut.get("retire_expired_collector", False)
-        if type(retire_collector) is not bool or retire_collector and (not single_opening or not repair_recent_defrost):
-            raise ValueError("An expired gradient collector requires one bounded opening and its recent-victim return")
+        four_cut = (short_progressive and moving_cadence == 4 and bounded_cut["method"] == "curvature"
+                    and not local_calibration and not compensated_attenuation and not bounded_cut.get("recent_postmask_gradients"))
+        if type(retire_collector) is not bool or retire_collector and (not (single_opening or four_cut) or not repair_recent_defrost):
+            raise ValueError("An expired gradient collector requires archived curvature and a bounded recent-return schedule")
         if retire_collector:
             options["train.retire_expired_collector"] = True
         for key in ("live_stage2_cut_fraction", "max_layer_cut_fraction"):

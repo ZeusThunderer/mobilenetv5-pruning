@@ -574,17 +574,20 @@ def test_single_opening_runs_only_its_return_and_starts_averaging_after_it(packe
     assert observed == [("return", start + 1), ("average", start + 2), ("average", start + 4)]
 
 
-def test_single_opening_checkpoint_retires_gradients_only_after_return(packed, tmp_path, monkeypatch):
+@pytest.mark.parametrize("cuts", [1, 4])
+def test_bounded_checkpoint_retires_gradients_only_after_final_return(packed, tmp_path, monkeypatch, cuts):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     pilot = importlib.import_module("pruning_pilot")
     sustained = importlib.import_module("pruning_sustained")
     start, offset, digest = 13, 69, "a" * 64
-    returned = start + offset
+    last_cut = start + (cuts - 1) * 132
+    returned = last_cut + offset
     overrides = [*OVERRIDES, f"data.root={packed}", f"init.ckpt=parent/ckpt/step_{start:08d}",
                  "collector.enabled=true", "collector.beta=0", "prune.every=132", "prune.budget_neg=0",
                  "prune.bounded_pack=frozen.pt", "prune.bounded_method=curvature", f"prune.bounded_digest={digest}",
-                 "prune.bounded_single_opening=true", "prune.fresh_window=true", "prune.until_offset=0",
-                 "defrost.every=132", "defrost.offset=69", "defrost.until_offset=69", "defrost.repair_recent=true",
+                 f"prune.bounded_single_opening={str(cuts == 1).lower()}", "prune.fresh_window=true",
+                 f"prune.until_offset={last_cut - start}", "defrost.every=132", "defrost.offset=69",
+                 f"defrost.until_offset={returned - start}", "defrost.repair_recent=true",
                  f"train.collect_until_step={returned}", "train.retire_expired_collector=true", "train.eval_every=2", "train.eval_relative=true",
                  "train.recovery_weight_average_every=2", f"train.moving_recovery_average_start={returned + 1}"]
 
@@ -592,23 +595,29 @@ def test_single_opening_checkpoint_retires_gradients_only_after_return(packed, t
         torch.manual_seed(0)
         return build_state(load(ROOT / "configs/base.yaml", overrides), model=TinyNet(), num_classes=2)
 
-    def open_mask(state):
-        state.step = start
+    def apply_cut(state):
         slot = next(i for i, p in enumerate(state.halt.params) if p.ndim == 4 and p.shape[-2:] == (1, 1))
         parameter = state.halt.params[slot]
-        indices = torch.arange(16)
-        state.defroster.stage_recent_victims(start, {slot: (indices, parameter.detach().flatten()[indices])})
+        indices = (~state.halt.masks[slot].flatten()).nonzero().flatten()[:16 if cuts == 1 else 4]
+        assert indices.numel()
+        state.defroster.stage_recent_victims(state.step, {slot: (indices, parameter.detach().flatten()[indices])})
         masks = [None] * len(state.halt.params)
         masks[slot] = torch.zeros_like(parameter, dtype=torch.bool)
         masks[slot].flatten()[indices] = True
         state.removed_since_defrost = state.halt.prune(masks)
+        state.pruner.history.append({"step": state.step})
+        state.collector.reset()
+
+    def open_mask(state):
+        state.step = start
+        apply_cut(state)
         state.tracker["bounded_initial"] = {"sha256": digest, "method": "curvature"}
 
     def advance(state, end):
         loader, sampler = train_loader(packed, aug_cfg(state.cfg), 4, state.cfg.seed, workers=0)
         with closing(Logger(tmp_path / "logs", tensorboard=False)) as logger:
-            hooks = [Hook(132, lambda _: pytest.fail("repeated the opening"), start, "prune", after=start, until=start),
-                     Hook(132, defrost_hook(logger, recent_offset=offset), returned, "defrost", after=start, until=returned),
+            hooks = [Hook(132, apply_cut, start, "prune", after=start, until=last_cut),
+                     Hook(132, defrost_hook(logger, recent_offset=offset), start + offset, "defrost", after=start, until=returned),
                      Hook(2, lambda _: None, start, "eval")]
             train(state, loader, sampler, end, hooks)
 
@@ -629,6 +638,9 @@ def test_single_opening_checkpoint_retires_gradients_only_after_return(packed, t
     run.mkdir()
     config = run / "config.json"
     config.write_text(json.dumps(to_dict(partial.cfg)))
+    if cuts > 1:
+        advance(partial, start + offset + 1)
+        assert (checkpoint.save(partial, run) / "collector.pt").is_file()
     advance(partial, returned - 2)
     before = checkpoint.save(partial, run)
     assert (before / "collector.pt").is_file()
@@ -642,7 +654,10 @@ def test_single_opening_checkpoint_retires_gradients_only_after_return(packed, t
     compact = checkpoint.save(resumed, run)
     meta_path = compact / "meta.json"
     meta = json.loads(meta_path.read_bytes())
-    assert meta[checkpoint.EXPIRED_COLLECTOR] == {"version": 1, "cut_step": start, "return_step": returned, "opening_sha256": digest}
+    expected = {"version": 1, "cut_step": last_cut, "return_step": returned, "opening_sha256": digest}
+    if cuts > 1:
+        expected.update(version=2, cut_steps=list(range(start, last_cut + 1, 132)))
+    assert meta[checkpoint.EXPIRED_COLLECTOR] == expected
     assert not (compact / "collector.pt").exists()
     assert pilot.complete_checkpoint(run, resumed.step) == compact
     files = sustained.checkpoint_digest_files(compact)
@@ -670,8 +685,11 @@ def test_single_opening_checkpoint_retires_gradients_only_after_return(packed, t
     checkpoint.load(full_resume, legacy)
     assert full_resume.collector.steps == offset
     fresh, from_legacy = build(), build()
-    checkpoint.load(fresh, compact, branch=True, fresh_gradients=True)
+    timings = {}
+    checkpoint.load(fresh, compact, branch=True, fresh_gradients=True, component_timings=timings)
     checkpoint.load(from_legacy, legacy, branch=True, fresh_gradients=True)
+    assert set(timings) == {"model", "optimizer", "halt"}
+    assert all(row["read_seconds"] >= 0 and row["apply_seconds"] >= 0 for row in timings.values())
     same_training_state(fresh, from_legacy)
     assert fresh.collector.steps == from_legacy.collector.steps == 0
     with pytest.raises(ValueError, match="requires fresh gradients"):
@@ -688,7 +706,7 @@ def test_single_opening_checkpoint_retires_gradients_only_after_return(packed, t
     defroster_path = compact / "defroster.pt"
     original_return = defroster_path.read_bytes()
     changed_return = torch.load(defroster_path, weights_only=True)
-    changed_return["history"][-1]["step"] -= 1
+    changed_return["history"][-cuts]["step"] -= 1
     torch.save(changed_return, defroster_path)
     with pytest.raises(ValueError, match="does not match the saved return history"):
         checkpoint.load(build(), compact)

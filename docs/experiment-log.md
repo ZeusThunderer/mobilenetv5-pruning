@@ -884,6 +884,32 @@ with the immediate rollback checkpoint during rotation. Older pairs
 remain eligible for cleanup.
 [C415 rollback manifest](/mnt/q/efficient-nn-checkpoint-archive/week_moving_production/fast_c415_progressive_v3_candidate_keep_classifier_reserve_step_01123750_accepted_rollback/archive.json)
 
+New protected four-cut plans can omit the FP32 collector after the
+last scheduled return. The receipt binds the frozen opening and checks
+all four saved cut and return records. Checkpoints before or at the last
+return keep the collector. The CPU replay matched uninterrupted weights,
+AdamW, masks, returns, and recovery averaging across both boundaries.
+The C415 collector occupies about 1.10 GiB. C416 uses its registered
+checkpoint layout. New branch-start metrics also record the host time and
+read mode for the model, optimizer and mask to locate the 144-second
+C416 restore delay.
+
+The C416 primary strict top-1 observations were 83.48%, 83.49%, 83.57%,
+and 83.42% at step 1,125,250. The last observation closed the remaining
+qualifying window and triggered a checkpoint save. Its CE was 0.630600.
+The calibration pass had already prepared the protected 14,256-weight
+reserve cut alongside the primary cut. [C416 primary metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c416_progressive_v3_candidate_0/metrics.jsonl)
+
+The controller saved the primary checkpoint and reloaded before the
+reserve. It reused the frozen calibration and restored C415 in
+58.37 seconds during the reserve launch, with the rollback copy already
+finished. The opening at step 1,123,750 removed all 14,256 scheduled
+weights and excluded the stem and classifier. The primary's 144-second
+restore overlapped the copy. The two measurements use different loader
+cache conditions and do not isolate the copy's effect. The reserve's
+four cuts and returns took 329.4 seconds and left 39,916 net mask
+removals ahead of the strict holdout. [C416 reserve metrics](/mnt/d/efficient-nn-runs/week_moving_production/fast_c416_progressive_v3_candidate_1/metrics.jsonl)
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1

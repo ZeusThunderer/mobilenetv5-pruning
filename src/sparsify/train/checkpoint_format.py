@@ -1,4 +1,4 @@
-"""Checkpoint layout and the receipt for an expired single-opening gradient window."""
+"""Checkpoint layout and receipts for completed bounded gradient windows."""
 
 import json
 from pathlib import Path
@@ -6,6 +6,8 @@ from pathlib import Path
 ATTENUATION_COMPONENT = "compensated_attenuation"
 RECENT_POSTMASK = "recent_postmask_gradients"
 EXPIRED_COLLECTOR = "expired_single_opening_collector"
+CUT_INTERVAL = 132
+RETURN_OFFSET = 69
 
 
 def expired_collector_receipt(recipe, meta):
@@ -14,13 +16,20 @@ def expired_collector_receipt(recipe, meta):
     prune, defrost, train, collector, init = (recipe.get(group) for group in ("prune", "defrost", "train", "collector", "init"))
     if not all(isinstance(group, dict) for group in (prune, defrost, train, collector, init)):
         return None
+    single = prune.get("bounded_single_opening")
+    if single is not None and type(single) is not bool:
+        return None
+    last_cut = 0 if single else 3 * CUT_INTERVAL
+    last_return = last_cut + RETURN_OFFSET
     if (train.get("retire_expired_collector") is not True or collector.get("enabled") is not True
-            or prune.get("bounded_single_opening") is not True or prune.get("enabled") is not True
+            or prune.get("enabled") is not True
             or prune.get("bounded_method") != "curvature" or not prune.get("bounded_pack")
             or prune.get("fresh_window") is not True or type(prune.get("until_offset")) is not int
-            or prune["until_offset"] != 0 or prune.get("every") != 132 or defrost.get("every") != 132
+            or prune["until_offset"] != last_cut or prune.get("every") != CUT_INTERVAL or defrost.get("every") != CUT_INTERVAL
             or defrost.get("enabled") is not True or defrost.get("repair_recent") is not True
-            or defrost.get("offset") != 69 or defrost.get("until_offset") != 69):
+            or defrost.get("offset") != RETURN_OFFSET or defrost.get("until_offset") != last_return
+            or not single and (prune.get("loaded_calibration") or prune.get("compensated_attenuation")
+                               or defrost.get("recent_postmask_gradients"))):
         return None
     source = init.get("ckpt")
     if not isinstance(source, str):
@@ -29,8 +38,8 @@ def expired_collector_receipt(recipe, meta):
     start = suffix.partition("_")[0]
     if prefix != "step" or not start.isdecimal():
         return None
-    cut = int(start)
-    returned = cut + 69
+    start = int(start)
+    cut, returned = start + last_cut, start + last_return
     digest = prune.get("bounded_digest")
     tracker, postmask = meta.get("tracker"), meta.get(RECENT_POSTMASK, {})
     if (type(meta.get("step")) is not int or meta["step"] <= returned or meta.get("removed_since_defrost") != 0
@@ -39,7 +48,10 @@ def expired_collector_receipt(recipe, meta):
             or not isinstance(postmask, dict) or postmask.get("pending_cut_step") is not None
             or ATTENUATION_COMPONENT in meta):
         return None
-    return {"version": 1, "cut_step": cut, "return_step": returned, "opening_sha256": digest}
+    receipt = {"version": 1, "cut_step": cut, "return_step": returned, "opening_sha256": digest}
+    if not single:
+        receipt.update(version=2, cut_steps=list(range(start, cut + 1, CUT_INTERVAL)))
+    return receipt
 
 
 def verify_expired_collector(path, recipe, meta):
@@ -59,5 +71,5 @@ def saved_collector_path(path):
     payload = path / "collector.pt"
     meta = path / "meta.json"
     if not payload.is_file() and meta.is_file() and EXPIRED_COLLECTOR in json.loads(meta.read_bytes()):
-        raise ValueError(f"The gradient window ended after the single return and was omitted from {path}")
+        raise ValueError(f"The gradient window ended after the final return and was omitted from {path}")
     return payload

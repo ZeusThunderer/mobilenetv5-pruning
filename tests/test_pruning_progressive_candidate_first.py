@@ -43,7 +43,11 @@ def test_protected_continuation_keeps_four_cuts_and_binds_the_exclusions(progres
     assert stage.cuts == prior.cuts and stage.start == state["step"]
     assert progressive.reserve_stage(stage, plan, False).cuts == prior.cuts
     assert progressive.protected_pruning_policy(plan) == policy
+    assert plan["retire_expired_collector"] is True
     assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
+    legacy = {key: value for key, value in plan.items() if key != "retire_expired_collector"}
+    progressive.record(work / "progressive_plan.json", legacy)
+    assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (legacy, stage)
     progressive.record(work / "progressive_plan.json", {**plan, "exclude_groups": ["stem"]})
     with pytest.raises(ValueError, match="registered progressive stage changed|pruning exclusions"):
         progressive.registered_plan(tmp_path, work, state, settings, compute)

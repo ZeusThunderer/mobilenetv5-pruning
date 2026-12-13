@@ -1011,6 +1011,8 @@ def registered_plan(root, work, state, settings, compute):
     if candidate_first:
         base["candidate_first"] = True
     base.update(pruning_policy)
+    if pruning_policy and (existing is None or existing.get("retire_expired_collector") is True):
+        base["retire_expired_collector"] = True
     if stage2_fraction is not None:
         base["live_stage2_cut_fraction"] = stage2_fraction
     if layer_fraction is not None:
@@ -1095,6 +1097,7 @@ def registered_plan(root, work, state, settings, compute):
         plan = existing
         if (any(plan.get(key) != value for key, value in base.items())
                 or protected_pruning_policy(plan) != pruning_policy
+                or plan.get("retire_expired_collector") is not base.get("retire_expired_collector")
                 or plan.get("candidate_first", False) is not candidate_first or plan.get("work") != base.get("work")
                 or plan.get("stop_infeasible", False) is not base.get("stop_infeasible", False)
                 or plan.get("checkpoint_every") != base.get("checkpoint_every")
@@ -1177,7 +1180,7 @@ def training_options(stage, plan, *, cut):
     if plan.get("decision_holdout_only"):
         options["deterministic_recovery_holdout_start"] = stage.window[0]
     if cut is not None:
-        if stage.cuts == OPENING_ONLY_CUTS:
+        if stage.cuts == OPENING_ONLY_CUTS or plan.get("retire_expired_collector") is True:
             cut = {**cut, "retire_expired_collector": True}
         options.update(gate=progressive_gate(stage, plan), adaptive_cut_target=stage.target,
                        moving_cadence=stage.cuts, moving_defrost_ratio=RETURN_RATIO,
@@ -1635,6 +1638,8 @@ def arm_inputs(plan, stage, name, *, moving):
         inputs["prune.bounded_single_opening"] = True
     if moving and "exclude_groups" in plan:
         inputs["prune.exclude_groups"] = plan["exclude_groups"]
+    if moving and plan.get("retire_expired_collector") is True:
+        inputs["train.retire_expired_collector"] = True
     skip_opening = skips_moving_opening_holdout(plan, stage) if moving else reused_control_holdout(plan, stage)
     if skip_opening:
         inputs["train.eval_at_start"] = False

@@ -108,13 +108,20 @@ def _finished_collector(state, step):
     return None
 
 
-def _single_return_finished(state, expired):
+def _bounded_returns_finished(state, expired):
     defroster = _obj(state, "defroster")
-    history = _obj(defroster, "history")
-    return bool(history and history[-1].get("step") == expired["return_step"]
-                and history[-1].get("recent_cut_step") == expired["cut_step"]
-                and history[-1].get("recent_gradient_steps") == expired["return_step"] - expired["cut_step"]
-                and all(_obj(defroster, key) is None for key in ("pending_recent", "recent_gradient_prefix", "recent_compensation")))
+    if not all(_obj(defroster, key) is None for key in ("pending_recent", "recent_gradient_prefix", "recent_compensation")):
+        return False
+    cuts = expired.get("cut_steps", [expired["cut_step"]])
+    offset = expired["return_step"] - expired["cut_step"]
+    history = _obj(defroster, "history") or []
+    returns = [(row.get("step"), row.get("recent_cut_step"), row.get("recent_gradient_steps")) for row in history[-len(cuts):]]
+    if returns != [(step + offset, step, offset) for step in cuts]:
+        return False
+    if expired["version"] == 2:
+        history = _obj(_obj(state, "pruner"), "history") or []
+        return [row.get("step") for row in history[-len(cuts):]] == cuts
+    return True
 
 
 def _file_identity(path):
@@ -196,7 +203,7 @@ def save(state, run_dir: Path, tag: str | None = None, keep_last: int = 3, *, ca
     if (collector is not None and attenuation is None and _obj(_obj(cfg, "train"), "retire_expired_collector") is True
             and config.is_file()):
         expired = expired_collector_receipt(to_dict(cfg), meta)
-        if (expired is not None and _single_return_finished(state, expired)
+        if (expired is not None and _bounded_returns_finished(state, expired)
                 and expired_collector_receipt(json.loads(config.read_bytes()), meta) == expired):
             meta[EXPIRED_COLLECTOR] = expired
     shared_halt = False
@@ -292,10 +299,11 @@ def resolve(run_dir: Path, which: str = "latest") -> Path:
 
 
 def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = False,
-         adam_second_moments_only: bool = False) -> None:
+         adam_second_moments_only: bool = False, component_timings: dict | None = None) -> None:
     """Restore every component + step. `branch=True` (start of a new run from another run's checkpoint) leaves
     the run-local bookkeeping alone: early-stop/best tracker. A branch can begin with an empty gradient window.
-    Adam second moments alone are for calibration that never steps the optimizer.
+    Adam second moments alone are for calibration that never steps the optimizer. Optional timings
+    measure host time reading and applying the model, optimizer and mask components.
     Always followed by `apply_hparams` (see state.py)."""
     from .state import apply_hparams
     path = Path(path)
@@ -314,9 +322,10 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
             raise ValueError("An expired gradient collector requires fresh gradients on a new branch")
         if not branch and expired_collector_receipt(to_dict(cfg), meta) != meta[EXPIRED_COLLECTOR]:
             raise ValueError("The expired gradient collector schedule changed on resume")
-    if (not branch and has_collector and _obj(_obj(cfg, "prune"), "bounded_single_opening") is True
-            and not expired and not (path / "collector.pt").is_file()):
-        raise ValueError("A single-opening resume requires saved gradients or a verified expired collector receipt")
+    required = (_obj(_obj(cfg, "prune"), "bounded_single_opening") is True
+                or _obj(_obj(cfg, "train"), "retire_expired_collector") is True)
+    if not branch and has_collector and required and not expired and not (path / "collector.pt").is_file():
+        raise ValueError("A bounded resume requires saved gradients or a verified expired collector receipt")
     postmask = recent_postmask_enabled(cfg)
     compensate_returns = recent_compensated_returns_enabled(cfg)
     saved_postmask = meta.get(RECENT_POSTMASK)
@@ -406,18 +415,21 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
         read_options = {"map_location": "cpu" if second_moments else device, "weights_only": second_moments,
                         "mmap": second_moments or fp16 or f.name in resident}
         load_path = native.get(f.name, f)
+        read_started = time.monotonic() if component_timings is not None and c in NEXT_BRANCH_COMPONENTS else None
         try:
             data = torch.load(load_path, **read_options)
         except (FileNotFoundError, RuntimeError) as error:
             if (f.name in resident and isinstance(error, RuntimeError)
                     and str(error).startswith(("mmap can only be used with files saved with", "unable to mmap "))):
                 print(f"Using buffered checkpoint reads for {f.name} after a mapping failure", flush=True)
-                data = torch.load(f, **{**read_options, "mmap": False})
+                read_options["mmap"] = False
+                data = torch.load(f, **read_options)
             else:
                 if load_path == f or isinstance(error, RuntimeError) and load_path.exists():
                     raise
                 load_path = f
                 data = torch.load(f, **read_options)
+        apply_started = time.monotonic() if read_started is not None else None
         if second_moments:
             # Keep the original groups and bias-correction step. Adam's first
             # moment is never read by the calibration selector.
@@ -425,6 +437,13 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
                              for index, moment in data["state"].items()}
         obj.load_state_dict(data)
         del data
+        if apply_started is not None:
+            component_timings[c] = {
+                "read_seconds": apply_started - read_started,
+                "apply_seconds": time.monotonic() - apply_started,
+                "mode": "mmap" if read_options["mmap"] else "buffered",
+                "source": "native_cache" if load_path != f else "checkpoint",
+            }
         if identity is not None and _file_identity(f) == identity:
             state._saved_collector = _finished_collector(state, meta["step"]), f, identity
         if c not in reusable:
@@ -437,7 +456,7 @@ def load(state, path: Path, *, branch: bool = False, fresh_gradients: bool = Fal
     state.removed_since_defrost = meta["removed_since_defrost"]
     if not branch and meta.get("tracker") is not None and hasattr(state, "tracker"):
         state.tracker = meta["tracker"]
-    if expired and not branch and not _single_return_finished(state, meta[EXPIRED_COLLECTOR]):
+    if expired and not branch and not _bounded_returns_finished(state, meta[EXPIRED_COLLECTOR]):
         raise ValueError("The expired gradient collector does not match the saved return history")
     reservation = pending_reservation(getattr(_obj(state, "pruner"), "history", ()))
     if branch and reservation is not None:
