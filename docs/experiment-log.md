@@ -1611,6 +1611,24 @@ C427 applied eight cuts of 51,474. The cut and return ledger retained
 passed the three strict holdouts at 83.57%, 83.53%, and 83.51% top-1.
 The matched control then started from the accepted C426 checkpoint.
 
+C427 accepted at 20:02 Moscow time with 113,113,225 physical nonzeros,
+2.615870× compression, and 83.51% endpoint top-1. The physical and mask
+deltas were both 288,256, including 10,878 each in Stage 2. The three
+paired CE gaps were +0.002093, +0.002881, and +0.002436. The top-1 gaps
+were +0.05, +0.13, and 0.00 percentage points. At 447,912 accepted
+removals per occupied hour, C427 improved on C426's 377,736 per hour
+by 18.6%. The trailing three calendar cycles averaged 402,066 per hour.
+
+Controller `c626610` loaded at the acceptance boundary. C428 kept the
+eight 51,474-weight cuts and both Stage 2 slots at the 7,721-weight cap.
+C427 exceeded the ordinary CE margin for growth, and its weakest top-1
+had only 0.01 points of headroom. The pair did not qualify a larger proposal.
+A second full-file audit of C427 competed with C428's initial reads
+from the mounted drive and was stopped. C427 already had a completed
+physical-count scan and a verified acceptance receipt. C428 reported its
+calibration restore 131.4 seconds after launch, versus 55.1 for C427.
+[C427 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_427/accepted.json) · [C428 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_428/progressive_v3/progressive_plan.json)
+
 The fixed-quota bracket can use an intermediate dose when the measured
 20% prefix exceeds its 65% spend ceiling. The smallest signed costs under
 one layer and Stage 2 quota form an ordered prefix, so the chord between
