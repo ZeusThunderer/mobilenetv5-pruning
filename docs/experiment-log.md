@@ -393,6 +393,23 @@ accepted C414 checkpoint with a single opening of 23,760 and a reserve of
 including a 1.10 GiB gradient collector. The control wrote 3.86 GiB in
 42.4 seconds.
 
+C415 loaded the accepted parent and built both calibration packs in one
+pass. Build and restore took 55.5 seconds, gradient collection took
+79.4 seconds, and selection and writing took 36.5 seconds. The trainer
+reused the prefetched parent optimizer and mask pages and restored the
+parent in 19.28 seconds. C414's cold candidate restore took 59.29 seconds.
+After the opening, C415's start observation took 61.90 seconds. C414's
+start observation took 61.85 seconds and its +250 observation took 12.67
+seconds. C415's scheduled return restored all 7,128 registered weights.
+
+A newly registered, constant-rate single-opening repeat may omit the
+post-cut start observation once the exact predecessor and its accepted
+holdout are bound to the registration. The candidate still measures
+the +250 safety observation. A single-opening fixed control can use the
+500-update early cadence already exercised in the C414 pair, so its
+first holdout is the strict +500 observation. The three strict checks
+and paired limits are preserved. C415's existing schedule remains frozen.
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1

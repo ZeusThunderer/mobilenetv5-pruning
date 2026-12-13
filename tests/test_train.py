@@ -1500,6 +1500,30 @@ def test_spaced_control_accepts_a_terminal_only_checkpoint(tmp_path, steps, fixe
     assert any(hook.name == "ckpt" and hook.due(start + steps) for hook in hooks)
 
 
+@pytest.mark.parametrize("endpoint", [1000, 1250, 1500])
+def test_spaced_single_opening_control_starts_holdouts_at_the_first_strict_check(tmp_path, monkeypatch, endpoint):
+    start = 1_122_000
+    state = _early_holdout_control(start)
+    state.step = start
+    train_cfg, optim = state.cfg.train, state.cfg.optim
+    train_cfg.steps = train_cfg.ckpt_every = 1500
+    train_cfg.staged_endpoint = start + endpoint if endpoint < train_cfg.steps else None
+    train_cfg.fixed_recovery_average_start = start + 250
+    train_cfg.deterministic_recovery_holdout_start = start + 500
+    optim.schedule, optim.recovery_start_step = "linear_tail_recovery", start + 250
+    good = {"top1": .84, "top5": .96, "loss": .63}
+    monkeypatch.setattr("sparsify.train.hooks.evaluate", lambda *_: pytest.fail("unexpected compiled holdout"))
+    monkeypatch.setattr("sparsify.train.hooks.evaluate_deterministic_holdout", lambda *_: good)
+
+    with closing(Logger(tmp_path, tensorboard=False)) as logger:
+        evaluation = next(h for h in standard_hooks(state, logger, tmp_path, {"holdout": list}, start=start) if h.name == "eval")
+        for state.step in range(start + 250, start + endpoint + 1, 250):
+            evaluation.fn(state)
+
+    rows = (json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines())
+    assert [row["step"] for row in rows if row["kind"] == "holdout"] == list(range(start + 500, start + endpoint + 1, 250))
+
+
 def test_spaced_control_holdouts_keep_checkpoint_and_strict_cadences_after_resume(tmp_path, monkeypatch):
     from sparsify.train import hooks
 

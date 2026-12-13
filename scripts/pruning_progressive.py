@@ -1041,11 +1041,13 @@ def registered_plan(root, work, state, settings, compute):
                 if ((existing is None or "compact_rescue_max_ce" in existing)
                         and (limit := compact_rescue_parent_ce(base, state)) is not None):
                     base["compact_rescue_max_ce"] = limit
-            if (version in (3, 4) and source == parent and stage.cuts in (*COMPACT_WIDTHS, 15) and "control_source_holdout_sha256" in base
+            continuous_opening = stage.cuts == OPENING_ONLY_CUTS and base.get("continue_feasible_window") is True
+            if (version in (3, 4) and source == parent and (stage.cuts in (*COMPACT_WIDTHS, 15) or continuous_opening)
+                    and "control_source_holdout_sha256" in base
                     and (existing is None or "early_control_holdout_every" in existing)):
                 base["early_control_holdout_every"] = 2 * RECOVERY_INTERVAL
             if (version in (3, 4) and previous is not None and previous["attempt"] == 0 and source == parent
-                    and stage.cuts in COMPACT_WIDTHS and "control_source_holdout_sha256" in base
+                    and (stage.cuts in COMPACT_WIDTHS or continuous_opening) and "control_source_holdout_sha256" in base
                     and stage == replace(Stage(**previous["stage"]), start=start)
                     and (existing is None or "skip_moving_opening_sha256" in existing)):
                 base["skip_moving_opening_sha256"] = moving_opening_digest(base, stage)

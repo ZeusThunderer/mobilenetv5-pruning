@@ -1136,9 +1136,11 @@ def test_new_compact_registrations_inherit_only_a_qualified_four_cut_recovery(pr
         assert "compact_rescue_max_ce" not in plan
 
 
-@pytest.mark.parametrize("cuts", [4, 8])
-def test_compact_repeat_uses_the_registered_opening_holdout_and_spaced_control(progressive, tmp_path, monkeypatch, cuts):
-    prior = progressive.Stage(start=1101500, cuts=cuts, target=25344, lr=1.9e-6, floor_lr=1.9e-6)
+@pytest.mark.parametrize(("cuts", "constant_lr"), [(4, True), (8, True), (1, True), (1, False)])
+def test_compact_repeat_uses_the_registered_opening_holdout_and_spaced_control(
+    progressive, tmp_path, monkeypatch, cuts, constant_lr,
+):
+    prior = progressive.Stage(start=1101500, cuts=cuts, target=25344, lr=1.9e-6 if constant_lr else 3.8e-6, floor_lr=1.9e-6)
     request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
     previous = {"work": "progressive_v3", "stage": asdict(prior), "attempt": 0, "quality_streak": 0,
                 "live_stage2_cut_fraction": .18, "registration_sha256": progressive.recipe_digest(request)}
@@ -1154,20 +1156,28 @@ def test_compact_repeat_uses_the_registered_opening_holdout_and_spaced_control(p
     plan, stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
     assert stage == replace(prior, start=prior.end)
     assert plan["joint_reserve_calibration"] is True and "incumbent_target" not in plan
-    assert plan["continuous_compact_recovery"] is True and plan["early_control_holdout_every"] == 500
-    assert plan["continue_feasible_window"] is True
+    assert plan.get("early_control_holdout_every") == (500 if constant_lr else None)
+    assert plan.get("continuous_compact_recovery", False) is constant_lr
+    assert plan.get("continue_feasible_window", False) is constant_lr
     assert progressive.reserve_stage(stage, plan, control_passed=False).target == 12672
     assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
     options = progressive.training_options(stage, plan, cut={})
     inputs = progressive.arm_inputs(plan, stage, "candidate_0", moving=True)
-    assert options["eval_at_start"] is inputs["train.eval_at_start"] is False
+    assert options.get("eval_at_start") == (False if constant_lr else None)
+    assert inputs.get("train.eval_at_start") == (False if constant_lr else None)
     assert inputs["train.eval_every"] == 250
     assert options["deterministic_recovery_holdout_start"] == stage.window[0]
     assert options["gate"].min_top1 == settings["min_top1"] and options["gate"].max_loss == settings["max_loss"]
-    assert options["gate"].continue_feasible_window is True
+    assert options["gate"].continue_feasible_window is constant_lr
+    if cuts == 1 and constant_lr:
+        rows = {step: {"loss": .63, "top1": top1} for step, top1 in zip(stage.window, [.8349, .8355, .8355], strict=True)}
+        assert options["gate"].decision(rows, stage.start, stage.end, 250)["status"] == "continue"
+        rows[stage.end + 250] = {"loss": .63, "top1": .8355}
+        assert options["gate"].decision(rows, stage.start, stage.end + 250, 250)["status"] == "passed"
     assert "early_holdout_every" not in options
     control = progressive.training_options(stage, plan, cut=None)
-    assert control["early_holdout_every"] == 500 and control["eval_at_start"] is False
+    assert control.get("early_holdout_every") == (500 if constant_lr else None)
+    assert control["eval_at_start"] is False
     assert control["deterministic_recovery_holdout_start"] == stage.window[0]
     assert "eval_at_start" not in progressive.training_options(replace(stage, target=12672), plan, cut={})
     assert "eval_at_start" not in progressive.training_options(stage, {**plan, "source": "other"}, cut={})
