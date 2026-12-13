@@ -367,6 +367,19 @@ The campaign resumed at 04:17 Moscow time. The opening at step
 0.005556098. The scheduled return at 1,121,069 restored 7,128 weights.
 The provisional mask therefore retains 16,632 removals.
 
+At steps 1,121,500, 1,121,750 and 1,122,000 the candidate reached
+83.52%, 83.57% and 83.56% on the full development holdout. The terminal
+checkpoint carries the original calibration SHA-256 in both its training
+configuration and its sole opening event. The paired fixed-mask control
+uses the original C413 parent and the candidate's three decision steps.
+
+Ordinary continuations with one opening now replay their registered
+checkpoint interval on resume. They can reuse prewarmed parent pages
+and qualify a near-miss recovery with the existing paired checks. The
+pace restriction measured on the four-opening schedule does not carry
+over to newly registered single openings. The next dose increase still
+requires a passing pair with the existing quality headroom.
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1

@@ -262,7 +262,7 @@ def effective_dose_ceiling(previous):
     """Retire a ceiling already surpassed by a qualified compact stage."""
     stage = previous.get("stage", {})
     ceiling = previous.get("dose_ceiling")
-    if ceiling is not None and stage.get("cuts") in COMPACT_WIDTHS and stage["target"] > ceiling:
+    if ceiling is not None and stage.get("cuts") in (*COMPACT_WIDTHS, OPENING_ONLY_CUTS) and stage["target"] > ceiling:
         return None
     return ceiling
 
@@ -274,6 +274,13 @@ def dose_pace_review_after(state):
     if type(review) is not int or not state["cycle"] <= review <= state["cycle"] + 4:
         raise ValueError("Invalid compact dose pace review cycle")
     return review if review > state["cycle"] else None
+
+
+def registered_pace_review(state, plan=None):
+    prior = state.get("deadline_policy", {}).get("progressive", {}).get("stage", {})
+    if prior.get("cuts") == OPENING_ONLY_CUTS and (plan is None or "dose_pace_review_after" not in plan):
+        return None
+    return dose_pace_review_after(state)
 
 
 def next_stage(previous, start, *, version, grow_dose=False, grow_wide=False, grow_compact=False, interpolate_dose=False):
@@ -361,7 +368,7 @@ def dose_ceiling(plan, state, attempt, opening=None, *, legacy=False):
     witnessed_reserve = ("incumbent_from_cycle" in plan or plan.get("wide_dose_growth") is True
                          or plan.get("interpolated_dose") is True or "incumbent_lr" in plan
                          or not legacy and "previous_comparison_sha256" in plan
-                         or not legacy and plan.get("stage", {}).get("cuts") in COMPACT_WIDTHS)
+                         or not legacy and plan.get("stage", {}).get("cuts") in (*COMPACT_WIDTHS, OPENING_ONLY_CUTS))
     if attempt == 1 and "incumbent_target" in plan and (not witnessed_reserve or measured_rejection(opening)):
         return min(ceiling, plan["stage"]["target"]) if ceiling is not None else plan["stage"]["target"]
     return ceiling
@@ -879,7 +886,7 @@ def registered_plan(root, work, state, settings, compute):
         quality = settings["min_top1"], settings["max_loss"], settings["prunable_weights"]
         fallback = None
         if version >= 3 and candidate_first and (existing is None or "dose_pace_review_after" in existing):
-            pace_review = dose_pace_review_after(state)
+            pace_review = registered_pace_review(state, existing)
         if (pace_review is None and version >= 3 and candidate_first
                 and (existing is None or "slower_dose_probe_sha256" in existing)):
             from pruning_progressive_compact_dose import slower_compact_probe_fallback
@@ -1042,10 +1049,11 @@ def registered_plan(root, work, state, settings, compute):
                     and stage == replace(Stage(**previous["stage"]), start=start)
                     and (existing is None or "skip_moving_opening_sha256" in existing)):
                 base["skip_moving_opening_sha256"] = moving_opening_digest(base, stage)
+            checkpoint_every = min(CHECKPOINT_EVERY, stage.end - stage.start)
             if existing is None:
-                base["checkpoint_every"] = min(CHECKPOINT_EVERY, stage.end - stage.start)
+                base["checkpoint_every"] = checkpoint_every
             elif (type(interval := existing.get("checkpoint_every")) is int
-                  and interval in (*HISTORICAL_CHECKPOINT_INTERVALS, CHECKPOINT_EVERY)):
+                  and interval in (*HISTORICAL_CHECKPOINT_INTERVALS, CHECKPOINT_EVERY, checkpoint_every)):
                 base["checkpoint_every"] = interval
     if existing is not None:
         plan = existing
@@ -1680,7 +1688,8 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
     warming_endpoint = None
     candidate_started = None
     reserve_warming = False
-    compact_pair = (plan.get("four_cut_tail") is True and plan.get("candidate_first") is True
+    single_opening = stage.cuts == OPENING_ONLY_CUTS and plan.get("continuous_compact_recovery") is True
+    compact_pair = ((plan.get("four_cut_tail") is True or single_opening) and plan.get("candidate_first") is True
                     and plan["source"] == plan["parent"])
     joint_reserve = (compact_pair and plan.get("joint_reserve_calibration") is True
                      and plan["source"] == state.get("checkpoint"))
@@ -1724,7 +1733,7 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
             return measure_arm(root, work, plan, stage, compute, label, cut=cut)
         try:
             candidate_started = time.time()
-            options = {"watch_terminal_from": stage.end - 200} if joint_reserve else {}
+            options = {"watch_terminal_from": stage.end - 200} if joint_reserve or single_opening else {}
             return measure_arm(root, work, plan, stage, compute, label, cut=cut,
                                on_metric=candidate_metric, resident_branch=initial_pages.ready(), **options)
         finally:
@@ -1755,7 +1764,7 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
 
     with ExitStack() as stack:
         verification = None
-        if attempt == 0 and compact_pair:
+        if compact_pair and (attempt == 0 or single_opening and attempt == "opening"):
             source, cache = Path(plan["source"]), native_branch_cache(root)
             initial_pages = BranchPages(source, cache, plan["deadline"])
             stack.callback(initial_pages.close)
@@ -2097,7 +2106,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
                        {"active": "progressive", "bounded": True, "progressive": proof})
     if not committed_before(cycle_work, accepted, plan["deadline"], filename=COMMIT, check_rename_time=True):
         raise DeadlineReached("The progressive acceptance missed the cutoff witness")
-    if (version in (3, 4) and reason in ("progressive_paired_holdout", "progressive_lower_rate_recovery_pair", "progressive_stage2_allocation_pair")
+    if (version in (3, 4) and reason in ("progressive_paired_holdout", "progressive_lower_rate_recovery_pair",
+                                       "progressive_stage2_allocation_pair", "progressive_opening_only_pair")
             and actual_plan["source"] == actual_plan["parent"]
             and promote_prefetched_branch_files(Path(accepted["checkpoint"]), native_branch_cache(root))):
         print(f"Promoted prefetched branch files for {accepted['checkpoint']}", flush=True)
@@ -2237,7 +2247,7 @@ def verify_pending(work, state, pending, cutoff):
         if (plan["slower_dose_probe_sha256"] != recipe_digest(state) or plan.get("four_cut_tail") is not True
                 or slower_compact_probe_fallback(work.parent, state, plan["deadline"], quality=quality) != Stage(**plan["stage"])):
             raise ValueError("The slower dose probe does not qualify its registered incumbent")
-    pace_review = state["cycle"] + 4 if "slower_dose_probe_sha256" in plan else dose_pace_review_after(state)
+    pace_review = state["cycle"] + 4 if "slower_dose_probe_sha256" in plan else registered_pace_review(state, plan)
     if (plan.get("dose_pace_review_after") != pace_review or proof.get("dose_pace_review_after") != pace_review
             or any("dose_pace_review_after" in record and type(record["dose_pace_review_after"]) is not int
                    for record in (plan, proof))

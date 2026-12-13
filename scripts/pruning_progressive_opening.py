@@ -2,7 +2,9 @@
 
 import time
 from dataclasses import asdict, replace
+from pathlib import Path
 
+from pruning_campaign import complete_metric_lines
 from pruning_progressive import (
     OPENING_ONLY_CUTS,
     Stage,
@@ -90,6 +92,21 @@ def can_open(root, work, state, original, deadline):
            or deadline - time.time() > stage_budget_seconds(trial[1]) + 500)
 
 
+def verify_opening_pack(work, plan, candidate):
+    if not candidate.get("checkpoint"):
+        return
+    calibration = work / "calibration_0" / "calibration.json"
+    pack = read(calibration)
+    run = Path(candidate["checkpoint"]).parents[1]
+    config = read(run / "config.json")["prune"]
+    cuts = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes()) if row["kind"] == "prune"]
+    if (recipe_digest(pack) != plan["reused_primary_calibration_sha256"]
+            or config.get("bounded_pack") != str(calibration.with_suffix(".pt"))
+            or config.get("bounded_digest") != pack["sha256"] or len(cuts) != 1
+            or cuts[0].get("first_mask_sha256") != pack["sha256"]):
+        raise ValueError("The measured opening differs from the audited signed calibration")
+
+
 def _finish(directory, plan, stage, decision, *, create=False):
     receipt = {"plan_sha256": recipe_digest(plan), "decision_sha256": recipe_digest(decision), "passed": decision["passed"]}
     _frozen(directory / "result.json", receipt, plan["deadline"], create=create)
@@ -113,6 +130,7 @@ def run_opening(root, work, state, original, compute):
     directory.mkdir(exist_ok=True)
     _frozen(frozen, plan, plan["deadline"], create=True)
     decision = run_attempt(root, work, plan, state, stage, compute, ATTEMPT)
+    verify_opening_pack(work, plan, decision["candidate"])
     return _finish(directory, plan, stage, decision, create=True)
 
 
@@ -127,4 +145,5 @@ def replay_opening(root, work, state, original):
     if not timely_receipt(decision_path, plan["deadline"]):
         raise ValueError("The accepted opening missed its cutoff witness")
     decision = _paired_result(root, work, plan, state, stage, read(decision_path), attempt=ATTEMPT)
+    verify_opening_pack(work, plan, decision["candidate"])
     return _finish(directory, plan, stage, decision)

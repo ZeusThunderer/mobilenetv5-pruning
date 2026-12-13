@@ -19,6 +19,7 @@ from pruning_progressive import (
     LAYER_CAPPED_CADENCE,
     LAYER_CUT_FRACTION,
     MIN_FREE_FIXED,
+    OPENING_ONLY_CUTS,
     PROGRESSIVE_WORK,
     SHORT_CUTS,
     SKIPPED_CONTROL,
@@ -126,7 +127,7 @@ def recovery_directory(attempt):
 def candidate_source(work, state, plan, stage, result, attempt):
     late_reserve = attempt == LATE_RESERVE
     if late_reserve:
-        if (plan.get("continuous_compact_recovery") is not True or "compact_rescue_max_ce" in plan
+        if (stage.cuts != SHORT_CUTS or plan.get("continuous_compact_recovery") is not True or "compact_rescue_max_ce" in plan
                 or (work / DIRECTORY / "plan.json").exists()):
             return None
         attempt = 1
@@ -134,7 +135,7 @@ def candidate_source(work, state, plan, stage, result, attempt):
         return None
     continuous = plan.get("continuous_compact_recovery") is True
     if continuous and (plan.get("four_cut_tail") is not True or attempt not in (0, 1)
-            or not supports_primary(plan) or plan["source"] != plan["parent"] or stage.cuts != SHORT_CUTS
+            or not supports_primary(plan) or plan["source"] != plan["parent"] or stage.cuts not in (OPENING_ONLY_CUTS, SHORT_CUTS)
             or stage.lr != stage.floor_lr or plan.get("grad_accum_steps", 1) != 1):
         return None
     after_headroom = attempt == AFTER_HEADROOM

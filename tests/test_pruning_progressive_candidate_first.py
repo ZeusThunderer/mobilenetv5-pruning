@@ -995,12 +995,15 @@ def test_fixed_mask_batch_qualification_crosses_a_verified_legacy_cycle(progress
     assert progressive.accepted_capped_recovery(tmp_path, state, policy, now + 60) is (legacy_parent == "verified")
 
 
-def test_compact_growth_retires_a_surpassed_ceiling_and_records_a_new_rejection(progressive, tmp_path):
-    prior = progressive.Stage(start=1100000, cuts=4, target=25344, lr=1.9e-6, floor_lr=1.9e-6)
+@pytest.mark.parametrize("cuts", [4, 1])
+def test_compact_growth_retires_a_surpassed_ceiling_and_records_a_new_rejection(progressive, tmp_path, cuts):
+    prior = progressive.Stage(start=1100000, cuts=cuts, target=25344, lr=1.9e-6, floor_lr=1.9e-6)
     request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
     previous = {"work": "progressive_v3", "stage": asdict(prior), "attempt": 0, "quality_streak": 0,
                 "live_stage2_cut_fraction": .18, "dose_ceiling": 14256,
                 "registration_sha256": progressive.recipe_digest(request)}
+    if cuts == 1:
+        previous["dose_pace_review_after"] = 409
     state = {"cycle": 406, "step": prior.end, "checkpoint": str(tmp_path / "accepted"),
              "accepted_at": time.time() - 10, "deadline_policy": {"progressive": previous}}
     settings = {"mode": "moving", "prunable_weights": 295889472, "max_loss": .69, "min_top1": .835,
@@ -1017,6 +1020,9 @@ def test_compact_growth_retires_a_surpassed_ceiling_and_records_a_new_rejection(
     plan, stage = progressive.registered_plan(tmp_path, work, state, settings, compute)
     assert stage == replace(incumbent, target=28512)
     assert plan["live_stage2_cut_fraction"] == .18 and plan["joint_reserve_calibration"] is True
+    assert "dose_pace_review_after" not in plan
+    if cuts == 1:
+        assert progressive.registered_pace_review(state, {"dose_pace_review_after": 409}) == 409
     assert progressive.reserve_stage(stage, plan, control_passed=False) == incumbent
     assert progressive.registered_plan(tmp_path, work, state, settings, compute) == (plan, stage)
     assert progressive.dose_ceiling(plan, state, 0) is None
@@ -1056,6 +1062,33 @@ def test_control_reuses_only_the_frozen_accepted_source_holdout(progressive, tmp
     row["top1"] = .837
     with pytest.raises(ValueError, match="accepted initial holdout"):
         progressive.arm_inputs(plan, stage, "control", moving=False)
+
+
+@pytest.mark.parametrize("mismatch", [None, "pack", "digest", "log"])
+def test_audited_opening_replay_requires_its_frozen_pack_identity(progressive, tmp_path, mismatch):
+    opening = importlib.import_module("pruning_progressive_opening")
+    work = tmp_path / "cycle_414" / "progressive_v3"
+    calibration = work / "calibration_0" / "calibration.json"
+    calibration.parent.mkdir(parents=True)
+    receipt = {"sha256": "a" * 64}
+    progressive.record(calibration, receipt)
+    plan = {"reused_primary_calibration_sha256": progressive.recipe_digest(receipt)}
+    run = tmp_path / "candidate"
+    run.mkdir()
+    pack_path = calibration.with_suffix(".pt")
+    progressive.record(run / "config.json", {"prune": {
+        "bounded_pack": str(tmp_path / "other.pt" if mismatch == "pack" else pack_path),
+        "bounded_digest": "b" * 64 if mismatch == "digest" else receipt["sha256"],
+    }})
+    (run / "metrics.jsonl").write_text(json.dumps({
+        "kind": "prune", "first_mask_sha256": "b" * 64 if mismatch == "log" else receipt["sha256"],
+    }) + "\n")
+    candidate = {"checkpoint": str(run / "ckpt" / "step_01122000")}
+    if mismatch is None:
+        opening.verify_opening_pack(work, plan, candidate)
+    else:
+        with pytest.raises(ValueError, match="differs from the audited signed calibration"):
+            opening.verify_opening_pack(work, plan, candidate)
 
 
 @pytest.mark.parametrize("higher_parent_ce", [False, True])
@@ -2001,12 +2034,16 @@ def test_prefetch_waits_for_dose_and_ends_before_checkpoint_write(
 
 
 @pytest.mark.parametrize("outcome", ["base", "extended", "shifted", "missed shift", "infeasible", "last check missed"])
-def test_compact_pair_holds_shared_parent_only_for_the_feasible_control(progressive, tmp_path, monkeypatch, outcome):
-    stage = progressive.Stage(start=1116750, cuts=4, target=23760)
+@pytest.mark.parametrize("single_opening", [False, True])
+def test_compact_pair_holds_shared_parent_only_for_the_feasible_control(progressive, tmp_path, monkeypatch, outcome, single_opening):
+    stage = progressive.Stage(start=1116750, cuts=1 if single_opening else 4, target=23760)
     source = str(tmp_path / "accepted")
-    plan = {"work": "progressive_v3", "cycle": 411, "four_cut_tail": True, "candidate_first": True,
+    attempt = "opening" if single_opening else 0
+    plan = {"work": "progressive_v3", "cycle": 411, "candidate_first": True,
             "continuous_compact_recovery": True, "parent": source, "source": source,
             "max_loss": .69, "min_top1": .835, "deadline": time.time() + 3600}
+    if not single_opening:
+        plan["four_cut_tail"] = True
     events = []
     receipt = {"source": source, "files": {}}
     observations = {}
@@ -2033,7 +2070,7 @@ def test_compact_pair_holds_shared_parent_only_for_the_feasible_control(progress
                 self.closed = True
 
     def holdout(run, *, through_step):
-        assert run.name.endswith("_candidate_0")
+        assert run.name.endswith(f"_candidate_{attempt}")
         return {step: row for step, row in observations.items() if step <= through_step}
 
     def observed(step, top1, loss=.631):
@@ -2041,7 +2078,10 @@ def test_compact_pair_holds_shared_parent_only_for_the_feasible_control(progress
 
     def measure(root, work, plan, stage, compute, label, *, cut=None, on_metric=None, **options):
         if cut is not None:
-            assert options == {"resident_branch": receipt}
+            expected = {"resident_branch": receipt}
+            if single_opening:
+                expected["watch_terminal_from"] = stage.end - 200
+            assert options == expected
             assert events == ["candidate_warm", "candidate_resident"]
             on_metric({"kind": "train", "step": stage.end - 100, "t": time.time() - 10})
             assert events[-1] == "candidate_resident"
@@ -2085,7 +2125,7 @@ def test_compact_pair_holds_shared_parent_only_for_the_feasible_control(progress
     monkeypatch.setattr(progressive, "measure_arm", measure)
     monkeypatch.setattr(progressive, "verify_decision", lambda *a, **kw: {"passed": passed})
 
-    assert progressive.run_attempt(tmp_path, tmp_path, plan, {}, stage, None, 0) == {"passed": passed}
+    assert progressive.run_attempt(tmp_path, tmp_path, plan, {}, stage, None, attempt) == {"passed": passed}
     expected = ["candidate_warm", "candidate_resident", "candidate_released"]
     if outcome == "shifted":
         expected.extend(["control_warm", "control_released"])

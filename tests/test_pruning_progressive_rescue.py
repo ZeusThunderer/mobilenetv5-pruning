@@ -267,23 +267,26 @@ def test_near_miss_freezes_the_verified_reserve_at_its_actual_step(modules, tmp_
     assert rescue.freeze(tmp_path, work / rescue.DIRECTORY, state, original, stage, result) == plan
 
 
-@pytest.mark.parametrize(("attempt", "offset", "top1", "loss", "relative_ce", "expected"), [
-    (0, 0, .8348, .628, False, True),
-    (1, 250, .8345, .628, False, True),
-    (1, 500, .8348, .628, False, True),
-    (0, 0, .8344, .628, False, False),
-    (1, 500, .8347, .6324541997909546, False, False),
-    (1, 500, .8347, .6324541997909546, True, True),
-    (1, 500, .8347, .63251, True, False),
-    (1, 500, .8344, .6324541997909546, True, False),
-    (1, 500, .8347, .6324541997909546, "late", True),
+@pytest.mark.parametrize(("attempt", "offset", "top1", "loss", "relative_ce", "expected", "single_opening"), [
+    (0, 0, .8348, .628, False, True, False),
+    (1, 250, .8345, .628, False, True, False),
+    (1, 500, .8348, .628, False, True, False),
+    (0, 0, .8344, .628, False, False, False),
+    (1, 500, .8347, .6324541997909546, False, False, False),
+    (1, 500, .8347, .6324541997909546, True, True, False),
+    (1, 500, .8347, .63251, True, False, False),
+    (1, 500, .8344, .6324541997909546, True, False, False),
+    (1, 500, .8347, .6324541997909546, "late", True, False),
+    (0, 500, .8348, .628, False, True, True),
+    (1, 500, .8344, .628, False, False, True),
 ])
-def test_ordinary_four_cut_recovery_binds_the_actual_rejected_endpoint(modules, tmp_path, monkeypatch, attempt,
-                                                                      offset, top1, loss, relative_ce, expected):
+def test_short_recovery_binds_the_actual_rejected_endpoint(
+    modules, tmp_path, monkeypatch, attempt, offset, top1, loss, relative_ce, expected, single_opening,
+):
     progressive, rescue, _ = modules
     work = tmp_path / "cycle_410/progressive_v3"
     work.mkdir(parents=True)
-    primary = progressive.Stage(start=1115500, cuts=8 if attempt else 4, target=23760, lr=1.9e-6)
+    primary = progressive.Stage(start=1115500, cuts=1 if single_opening else 8 if attempt else 4, target=23760, lr=1.9e-6)
     parent = checkpoint(tmp_path / "accepted", primary.start, progressive.record)
     previous = {"work": "progressive_v3", "registration_sha256": "registered", "four_cut_tail": True}
     state = {"cycle": 409, "step": primary.start, "checkpoint": str(parent), "live_weights": 115130318,
@@ -294,7 +297,7 @@ def test_ordinary_four_cut_recovery_binds_the_actual_rejected_endpoint(modules, 
                 "continuous_compact_recovery": True, "stop_infeasible": True, "continue_feasible_window": True,
                 "decision_holdout_only": True, "four_cut_tail": True, "fixed_recovery_grad_accum_steps": 2,
                 "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12, "training_seed": 0}
-    if attempt:
+    if attempt and not single_opening:
         original.update(incumbent_cuts=4, compact_width_growth=True, bind_control_schedule=True)
     if relative_ce:
         prior = {"step": primary.start, "t": time.time() - 180, "kind": "holdout", "evaluator": "deterministic_eager",
@@ -341,7 +344,7 @@ def test_ordinary_four_cut_recovery_binds_the_actual_rejected_endpoint(modules, 
     monkeypatch.setattr(rescue, "verify_dose", progressive.verify_dose)
     monkeypatch.setattr(rescue.shutil, "disk_usage", lambda _: SimpleNamespace(free=24 * 2**30))
     result = progressive.verify_decision(tmp_path, original, state, stage, candidate, progressive.SKIPPED_CONTROL)
-    assert result["net"] == (stage.nominal_net if offset == 500 else 0)
+    assert result["net"] == (physical_net if offset == 500 else 0)
     progressive.record(work / "progressive_plan.json", original)
     progressive.record(work / f"progressive_candidate_{attempt}.json", candidate)
     progressive.record(work / f"progressive_attempt_{attempt}.json", result)
