@@ -122,6 +122,38 @@ def test_protected_cleanup_keeps_the_latest_rollback_and_paired_control(progress
     assert not old_control.parent.exists()
 
 
+def test_signed_repair_control_matches_the_effective_schedule(progressive):
+    signed = importlib.import_module("pruning_progressive_signed_repair")
+    start = 1_124_500
+    train = {"fixed_recovery_average_start": start, "deterministic_recovery_holdout": True,
+             "recovery_weight_average_every": 250, "eval_every": 250}
+    optim = {"lr": 1.9e-6, "warmup_steps": 500, "schedule": "constant", "min_lr_ratio": .01}
+    candidate = {"seed": 1, "data": {}, "aug": {"scale": [.5, 1.]}, "model": {}, "optim": optim, "train": train}
+    control = {**candidate,
+               "optim": {**optim, "schedule": "linear_tail_recovery", "min_lr_ratio": 1.,
+                         "recovery_start_step": start - 500, "recovery_decay_steps": 1250},
+               "train": {**train, "fixed_recovery_average_start": start - 500, "staged_endpoint": start + 250}}
+    signed.verify_matched_schedules(candidate, control, start, start + 750)
+    for different in ({**control, "seed": 0}, {**control, "optim": {**control["optim"], "min_lr_ratio": .99}}):
+        with pytest.raises(ValueError, match="different optimizer or data settings"):
+            signed.verify_matched_schedules(candidate, different, start, start + 750)
+    control["train"]["fixed_recovery_average_start"] -= 250
+    with pytest.raises(ValueError, match="different averaging or update cadences"):
+        signed.verify_matched_schedules(candidate, control, start, start + 750)
+
+
+def test_signed_repair_continuation_uses_the_retained_net(progressive):
+    prior = progressive.Stage(start=1123750, cuts=1, target=36044)
+    proof = {"stage": asdict(prior), "stage3_only": True, "signed_repair_net": 21447}
+    stage = progressive.next_stage(proof, 1125250, version=3, grow_dose=True)
+    assert stage.start == 1125250 and stage.cuts == prior.cuts
+    assert stage.nominal_net == 21447 and stage.target < prior.target
+    with pytest.raises(ValueError, match="lacks its verified effective dose"):
+        progressive.next_stage({**proof, "signed_repair_net": prior.nominal_net}, 1125250, version=3)
+    with pytest.raises(ValueError, match="requires its recorded paired recovery"):
+        progressive.verify_pending(Path("cycle_416"), {}, {"deadline_policy": {"progressive": proof}}, None)
+
+
 def test_repeated_frozen_mask_comparison_rechecks_an_edited_file(progressive, tmp_path, monkeypatch):
     import torch
 

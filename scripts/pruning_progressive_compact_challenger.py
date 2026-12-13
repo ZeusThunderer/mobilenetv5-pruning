@@ -32,6 +32,12 @@ from pruning_progressive import (
 )
 from pruning_progressive_dose import file_identities
 from pruning_progressive_rescue import timely_receipt
+from pruning_progressive_signed_repair import DIRECTORY as SIGNED_REPAIR_ATTEMPT
+from pruning_progressive_signed_repair import REASON as SIGNED_REPAIR_REASON
+from pruning_progressive_signed_repair import (
+    passed_signed_repair,
+    verified_signed_repair,
+)
 from pruning_progressive_stage3 import ARM as STAGE3_ARM
 from pruning_progressive_stage3 import DIRECTORY as STAGE3_ATTEMPT
 from pruning_progressive_stage3 import (
@@ -52,6 +58,7 @@ CHALLENGER_REASONS = {
     NEW_STREAM_ATTEMPT: "progressive_protected_training_stream_pair",
     WARM_ATTEMPT: "progressive_protected_warm_pair",
     STAGE3_ATTEMPT: "progressive_stage3_opening_pair",
+    SIGNED_REPAIR_ATTEMPT: SIGNED_REPAIR_REASON,
 }
 PROTECTED_TARGET = 28_512
 RESULT = "result.json"
@@ -278,6 +285,8 @@ def resume_stage3_challenger(root, work, state, original, compute):
 
 
 def passed_challenger(work, deadline, *, attempt=ATTEMPT):
+    if attempt == SIGNED_REPAIR_ATTEMPT:
+        return passed_signed_repair(work, deadline)
     result = work / attempt / RESULT
     observed = read(result) if timely_receipt(result, deadline) else None
     if not isinstance(observed, dict) or observed.get("passed") is not True:
@@ -305,6 +314,8 @@ def adopted_challenger(work, *, attempt=ATTEMPT):
 def verified_challenger(root, work, state, original, *, create=False, attempt=ATTEMPT):
     from pruning_progressive_reanchor import _paired_result
 
+    if attempt == SIGNED_REPAIR_ATTEMPT:
+        return verified_signed_repair(root, work, state, original, create=create)
     if attempt != ATTEMPT and attempt not in CHALLENGER_REASONS:
         raise ValueError("Unknown compact challenger")
     protected = attempt == PROTECTED_ATTEMPT

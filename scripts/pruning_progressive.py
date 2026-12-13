@@ -334,6 +334,12 @@ def next_stage(previous, start, *, version, grow_dose=False, grow_wide=False, gr
     prior = Stage(**previous["stage"])
     if version == 1:
         return replace(prior, start=start, cuts=30)
+    if "signed_repair_net" in previous:
+        net = previous["signed_repair_net"]
+        if (previous.get("stage3_only") is not True or prior.cuts != OPENING_ONLY_CUTS
+                or type(net) is not int or not 0 < net < prior.nominal_net):
+            raise ValueError("The signed-repair continuation lacks its verified effective dose")
+        return replace(prior, start=start, target=round(net / (1 - RETURN_RATIO)))
     if prior.cuts in (*COMPACT_WIDTHS, OPENING_ONLY_CUTS):
         cut_limit = previous.get("cut_ceiling")
         if (grow_compact and version in (3, 4) and prior.cuts == SHORT_CUTS and prior.lr == prior.floor_lr
@@ -2257,6 +2263,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
         proof["cadence_tail_sha256"] = actual_plan["cadence_tail_sha256"]
     if "opening_audit_sha256" in actual_plan:
         proof["opening_audit_sha256"] = actual_plan["opening_audit_sha256"]
+    if "signed_repair_net" in actual_plan:
+        proof["signed_repair_net"] = actual_plan["signed_repair_net"]
     if ce_extension is not None:
         proof["paired_ce_sha256"] = recipe_digest(ce_plan)
     reason = "progressive_fixed_mask_tail" if rescue is not None or ce_extension is not None else "progressive_paired_holdout"
@@ -2305,10 +2313,13 @@ def reanchor_acceptance_reason(plan):
             CHALLENGER_REASONS,
             NEW_STREAM_ATTEMPT,
             PROTECTED_ATTEMPT,
+            SIGNED_REPAIR_ATTEMPT,
             STAGE3_ATTEMPT,
             WARM_ATTEMPT,
         )
 
+        if "signed_repair_pair_sha256" in plan:
+            return CHALLENGER_REASONS[SIGNED_REPAIR_ATTEMPT]
         if "stage3_opening_audit_sha256" in plan:
             return CHALLENGER_REASONS[STAGE3_ATTEMPT]
         if "preceding_fixed_rejection_sha256" in plan:
@@ -2395,6 +2406,7 @@ def verify_reanchored_pending(work, stage_work, state, pending, original, proof,
             or proof.get("compact_tail_sha256") != plan.get("compact_tail_sha256")
             or proof.get("cadence_tail_sha256") != plan.get("cadence_tail_sha256")
             or proof.get("opening_audit_sha256") != plan.get("opening_audit_sha256")
+            or proof.get("signed_repair_net") != plan.get("signed_repair_net")
             or any(key in proof for key in ("rescue_sha256", "paired_ce_sha256", "retained_wide_dose", "wide_dose_growth",
                                            "compact_bracket_sha256"))
             or proof["reanchor_sha256"] != result["reanchor_sha256"] or proof["decision_sha256"] != recipe_digest(result)
@@ -2410,6 +2422,8 @@ def verify_reanchored_pending(work, stage_work, state, pending, original, proof,
 
 def verify_pending(work, state, pending, cutoff):
     proof = pending["deadline_policy"]["progressive"]
+    if "signed_repair_net" in proof and "reanchor_sha256" not in proof:
+        raise ValueError("A signed-repair dose requires its recorded paired recovery")
     namespace = proof.get("work", "progressive")
     if namespace not in PROGRESSIVE_WORK.values():
         raise ValueError("Pending progressive checkpoint uses an unregistered work directory")

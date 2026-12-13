@@ -1105,6 +1105,29 @@ returns among the newly frozen positions. The return budget is at most
 and stops if a strict holdout makes the three-check recovery window
 infeasible. [Classifier screen](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/wider_stage3_classifier_rewind/result.json)
 
+The signed repair returned 3,784 newly halted weights. The wider-crop
+recovery measured 83.64%, 83.63% and 83.55% top-1 with CE 0.628563,
+0.628073 and 0.628552. The checkpoint at step 1,125,250 kept the
+verified repaired mask and 21,447 physical removals. The absolute gate
+passed. [Signed repair](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/wider_stage3_signed_repair/result.json)
+
+The paired control resumes the wider-crop no-cut run at saved step
+1,124,539. The archive retains the exact in-place averaging anchor at
+1,124,500, the start of the repair's recovery. The control schedule
+has a floor ratio of 1.0, which gives the same effective constant
+1.9e-6 learning rate. The data stream, augmentation, optimizer settings
+and three strict holdout steps agree. The controller replays the
+saved repair and paired checks before publication. [Control registration](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/wider_stage3_signed_repair_control/plan.json)
+
+The paired control finished at 83.50%, 83.53% and 83.47%. All three
+relative checks passed. The candidate led by 0.14, 0.10 and 0.08
+percentage points. Its largest CE increase over the control was
+0.000937. Retained checkpoint component identities bind the archived
+resume state to the original control. The next ordinary opening uses
+the measured net dose of 21,447 as its target after returns, which
+corresponds to 30,639 initial removals at the ordinary 30% return rate.
+[Matched signed-repair result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/wider_stage3_signed_repair_control/result.json)
+
 The progressive verifier now rejects completed arms that change the
 ordinary 0.5 recovery interpolation fraction. This keeps such runs
 out of the ordinary paired decision. The separate registered recovery
