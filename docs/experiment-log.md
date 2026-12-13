@@ -1420,6 +1420,16 @@ less than 5% above the accepted dose ends this search.
 The frozen plan records the bracket policy and binds the evidence to the
 ceiling and selected dose.
 
+C422 accepted at 16:50 Moscow time with 171,576 net removals, including
+3,895 in Stage 2, at 2.588852× and 83.64% top-1. All three paired checks
+passed. The largest CE gap was +0.002686 and the largest paired top-1
+drop was 0.09 percentage points. The cycle delivered 267,153 accepted
+removals per occupied hour, 79% above C421. The tighter growth checks
+admit neither a dose increase nor an additional Stage 2 slot from this
+pair. Controller `e4059d2` reloaded at acceptance, and C423 registered
+the same eight-cut schedule at 30,639 per cut from step 1,133,750.
+[C422 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_422/accepted.json) · [C423 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_423/progressive_v3/progressive_plan.json)
+
 The protected controller can now use one shorter signed schedule after
 both registered arms have measured rejections and the existing recovery
 paths have been exhausted. It halves the reserve's cut count at the
