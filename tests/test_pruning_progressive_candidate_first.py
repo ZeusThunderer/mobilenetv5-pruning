@@ -3654,6 +3654,106 @@ def test_expanded_stage2_scope_uses_a_same_dose_reserve_and_replays(tmp_path, pr
     assert "stage2_scope_predecessor_sha256" not in followup
 
 
+@pytest.mark.parametrize("dose_growth", [True, False])
+def test_committed_stage2_scope_reserve_can_qualify_the_next_growth(tmp_path, progressive, monkeypatch, dose_growth):
+    stage3 = importlib.import_module("pruning_progressive_stage3")
+    compact = importlib.import_module("pruning_progressive_compact_dose")
+    now = time.time()
+    deadline = now + 20000
+    quality = (.835, .69, 295889472)
+    request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
+    policy = {"stage3_only": True, "pruning_config": str(progressive.STAGE3_PRUNING_CONFIG),
+              "exclude_groups": list(progressive.PROTECTED_CUT_GROUPS), "training_crop_scale": [.5, 1.]}
+    common = {**policy, "registration_sha256": progressive.recipe_digest(request), "deadline": deadline,
+              "min_top1": quality[0], "max_loss": quality[1], "total": quality[2], "work": "progressive_v3",
+              "stage2_second_cut": True, "four_cut_tail": True, "training_seed": 1,
+              "candidate_first": True, "continuous_compact_recovery": True,
+              "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12}
+
+    def publish(plan, stage, attempt, parent_live, seconds, *, rejected=None):
+        cycle = plan["cycle"]
+        directory = tmp_path / f"cycle_{cycle}" / plan["work"]
+        directory.mkdir(parents=True, exist_ok=True)
+        progressive.record(directory / "progressive_plan.json", plan)
+        end = stage.end
+        key = progressive.comparison_control_key(plan, stage, end)
+        window = [{"kind": "holdout", "step": step, "top1": .837, "top5": .966, "loss": .628,
+                   "t": now - 60, "evaluator": "deterministic_eager"} for step in stage.window]
+        witnesses = []
+        for label in (f"candidate_{attempt}", f"control_{key}"):
+            moving = label.startswith("candidate")
+            name = progressive.arm_name(tmp_path, plan, label, moving=moving)
+            run = tmp_path / name
+            run.mkdir(exist_ok=True)
+            cuts = [{"kind": "prune", "step": step, "pos_n": stage.target, "neg_n": 0, "risk_cap": progressive.RISK_CAP,
+                     "pos_min_target_spend": .001, "pos_selection_cap": .005, "pos_larger_target": (6 * stage.target + 4) // 5,
+                     "pos_larger_minimum_spend": .0015, "pos_wider_target": (7 * stage.target + 4) // 5,
+                     "pos_wider_minimum_spend": .002} for step in stage.cut_steps] if moving else []
+            (run / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in (*cuts, *window)))
+            receipt = {"run": name, "checkpoint": str(run / "ckpt" / f"step_{end:08d}"), "window": window,
+                       "passed": True, "endpoint": end}
+            progressive.record(directory / f"progressive_{label}.json", receipt)
+            witnesses.append(receipt)
+        moved, control = witnesses
+        result = {"candidate": moved, "control": control, "passed": True, "endpoint": end, "stage": asdict(stage),
+                  "plan_sha256": progressive.recipe_digest(plan), "net": stage.nominal_net, "mask_net": stage.nominal_net,
+                  "stage2_scope_ok": True, "stage2_net": 3200, "stage2_mask_net": 3200,
+                  "paired": [{"step": step, "ce_gap": 0., "top1_gap": 0., "passed": True} for step in stage.window]}
+        progressive.record(directory / f"progressive_attempt_{attempt}.json", result)
+        proof = {**policy, "work": plan["work"], "stage": asdict(stage), "attempt": attempt, "stage2_second_cut": True,
+                 "four_cut_tail": True, "quality_streak": 0, "registration_sha256": plan["registration_sha256"],
+                 "training_seed": 1, "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12,
+                 "decision_sha256": progressive.recipe_digest(result), "control_checkpoint": control["checkpoint"]}
+        if rejected is not None:
+            progressive.record(directory / "progressive_attempt_0.json", rejected)
+            proof["scope_reserve_rejection_sha256"] = progressive.recipe_digest(rejected)
+        state = {"cycle": cycle, "step": end, "checkpoint": moved["checkpoint"], "previous_checkpoint": plan["parent"],
+                 "reason": "progressive_paired_holdout", "accepted_at": now - 40 + cycle - 424, "holdout": window[-1],
+                 "cycle_compute_seconds": seconds, "net_removed": stage.nominal_net,
+                 "live_weights": parent_live - stage.nominal_net, "deadline_policy": {"progressive": proof}}
+        progressive.record(directory.parent / "accepted.json", state)
+        assert progressive.committed_before(directory.parent, state, deadline, filename=progressive.COMMIT)
+        return state, directory
+
+    stage = progressive.Stage(start=1135500, cuts=8, target=42895, lr=1.9e-6)
+    initial = str(tmp_path / "parent/ckpt" / f"step_{stage.start:08d}")
+    plan = {**common, "cycle": 424, "parent": initial, "source": initial, "stage": asdict(stage)}
+    ordinary, _ = publish(plan, stage, 0, 115_000_000, 2000)
+    stage, scope_witness, _ = stage3.stage2_scope_probe(tmp_path, ordinary, deadline, quality=quality)
+    scope = {**common, "cycle": 425, "parent": ordinary["checkpoint"], "source": ordinary["checkpoint"],
+             "stage": asdict(stage), "stage2_scope_predecessor_sha256": scope_witness, "shared_reserve_calibration": True,
+             "stage2_live_offsets": [132, 264], "stage2_reserve_offsets": [132]}
+    rejected = {"stage": asdict(stage), "plan_sha256": progressive.recipe_digest(scope), "passed": False,
+                "candidate": {"passed": False, "checkpoint": str(tmp_path / "deleted")}, "control": progressive.SKIPPED_CONTROL}
+    state, work = publish(scope, stage, 1, ordinary["live_weights"], 5000, rejected=rejected)
+    with pytest.raises(FileNotFoundError):
+        Path(rejected["candidate"]["checkpoint"]).stat()
+    assert compact.committed_compact_pair(tmp_path, state, deadline, expected_cuts=8) is None
+    assert compact.committed_compact_pair(tmp_path, state, deadline, expected_cuts=8, allow_scope_reserve=True) == (stage, scope)
+    assert stage3.stage2_scope_probe(tmp_path, state, deadline, quality=quality) is None
+    progressive.record(work / "progressive_attempt_0.json", {**rejected, "changed": True})
+    assert compact.committed_compact_pair(tmp_path, state, deadline, expected_cuts=8, allow_scope_reserve=True) is None
+    progressive.record(work / "progressive_attempt_0.json", rejected)
+
+    settings = {"mode": "moving", "min_top1": quality[0], "max_loss": quality[1], "prunable_weights": quality[2],
+                "progressive_pruning": request, "progressive_stage3_thirteen_cut": True, "progressive_stage2_second_cut": True,
+                "progressive_stage3_observed_dose": dose_growth, "progressive_stage3_use_scope_reserve": True}
+    compute = SimpleNamespace(deadline=deadline, remaining_seconds=20000, checkpoint=lambda: 20000)
+    monkeypatch.setattr(progressive.shutil, "disk_usage", lambda _: SimpleNamespace(free=2 * progressive.WIDENED_MIN_FREE))
+    next_work = tmp_path / "cycle_426" / scope["work"]
+    next_work.mkdir(parents=True)
+    plan, promoted = progressive.registered_plan(tmp_path, next_work, state, settings, compute)
+    assert plan["use_stage2_scope_reserve"] is True
+    assert (promoted.cuts, promoted.target) == ((8, 60053) if dose_growth else (13, 42895))
+    assert progressive.stage2_offsets(plan) == progressive.stage2_offsets(plan, 1) == (132,)
+    assert progressive.registered_plan(tmp_path, next_work, state, {**settings, "progressive_stage3_use_scope_reserve": False},
+                                       compute) == (plan, promoted)
+
+    outcome, _ = publish(plan, promoted, 0, state["live_weights"], 3500)
+    slower = stage3.slower_dose_reserve if dose_growth else stage3.slower_width_reserve
+    assert slower(tmp_path, outcome, deadline, quality=quality)[0] == replace(stage, start=outcome["step"])
+
+
 @pytest.mark.parametrize(("expanded", "primary_counts", "reference_started", "skipped"), [
     (False, (994, 0), False, True),
     (True, (994, 5), False, True),
@@ -3671,8 +3771,6 @@ def test_stage2_retention_can_skip_a_new_control_and_replay_the_reserve(
     proof = {**policy, "registration_sha256": progressive.recipe_digest(request), "stage2_second_cut": True,
              "four_cut_tail": True, "stage": asdict(prior), "work": "progressive_v3", "attempt": 0, "quality_streak": 0,
              "training_seed": 1, "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12}
-    if expanded:
-        proof["stage2_live_offsets"] = [132, 264]
     deadline = time.time() + 20000
     parent = tmp_path / "accepted/ckpt" / f"step_{prior.end:08d}"
     parent.mkdir(parents=True)
@@ -3686,7 +3784,12 @@ def test_stage2_retention_can_skip_a_new_control_and_replay_the_reserve(
     monkeypatch.setattr(progressive.shutil, "disk_usage", lambda _: SimpleNamespace(free=2 * progressive.WIDENED_MIN_FREE))
     settings = {"min_top1": .835, "max_loss": .69, "prunable_weights": 295889472,
                 "mode": "moving", "progressive_pruning": request, "progressive_stage2_second_cut": True,
-                "progressive_stage2_control_precheck": True}
+                "progressive_stage2_control_precheck": True, "progressive_stage2_expand_scope": expanded}
+    if expanded:
+        stage3 = importlib.import_module("pruning_progressive_stage3")
+        monkeypatch.setattr(stage3, "stage2_scope_probe", lambda *_a, **_kw: (
+            replace(prior, start=prior.end), "scope-witness", False,
+        ))
     compute = SimpleNamespace(deadline=deadline, remaining_seconds=20000, checkpoint=lambda: 20000)
     work = tmp_path / "cycle_422" / proof["work"]
     work.mkdir(parents=True)
@@ -3758,6 +3861,13 @@ def test_stage2_retention_can_skip_a_new_control_and_replay_the_reserve(
                "step": reserve.end, "net_removed": retry["net"], "live_weights": state["live_weights"] - retry["net"]}
     monkeypatch.setattr(progressive, "committed_before", lambda directory, *_a, **_kw: directory == work.parent)
     assert progressive.verify_pending(work.parent, state, pending, cutoff=deadline)
+    if expanded:
+        pending["reason"] = "progressive_paired_holdout"
+        accepted["scope_reserve_rejection_sha256"] = "changed"
+        with pytest.raises(ValueError, match="lost its measured primary rejection"):
+            progressive.verify_pending(work.parent, state, pending, cutoff=deadline)
+        accepted["scope_reserve_rejection_sha256"] = progressive.recipe_digest(first)
+        assert progressive.verify_pending(work.parent, state, pending, cutoff=deadline)
     rotated = work / "progressive_rejected_rotation.json"
     progressive.record(rotated, {"result_sha256": progressive.recipe_digest(first), "checkpoint": first["candidate"]["checkpoint"]})
     Path(first["candidate"]["checkpoint"], "model.pt").unlink()

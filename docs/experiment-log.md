@@ -1508,6 +1508,19 @@ Stage 2 removals in both the final mask and saved weights. Its returns
 record aggregate counts, so the exact Stage 2 retention still needs the
 saved checkpoint.
 
+A CPU scan of C425's saved candidate reproduced 10,685 fewer Stage 2
+nonzeros and 10,685 additional Stage 2 masked positions. The three strict
+candidate checks reached 83.53%, 83.56%, and 83.54% top-1. The matched
+control had started from C424. Its restore took 20.35 seconds, including
+5.39 seconds for mapped optimizer reads, compared with 58.34 seconds for
+the C424 control's buffered restore. C425 acceptance was pending.
+
+Under the live absolute Stage 2 quota used by the selector probe, the
+worst signed minimum across the seven live cuts was 52.3% of the offered
+cap for 51,474 weights and 70.5% for 60,053. The 68,632-weight probe
+reached 91.7% at +660 and missed the 85% margin for the larger increase.
+The higher doses still need matched quality qualification.
+
 A future expanded Stage 2 arm can record the exact mask change at every
 return, including older weights restored by the Adam fallback. Once the
 last live Stage 2 cut has returned its selected weights, later Stage 3 cuts
@@ -1521,6 +1534,19 @@ a measured rejection. Survivors still need the physical and holdout checks.
 Using C424's timing as a reference, a definite failure after the +333 return
 would avoid about eleven minutes of updates and evaluations plus the checkpoint
 write. The production guard has not yet been exercised.
+
+A same-dose reserve after a measured Stage 2 scope rejection can now
+qualify the next dose or width increase from its own committed candidate,
+matched control, and signed ledger. The accepted receipt binds the failed
+scope arm before its checkpoint is rotated. The next comparison keeps
+the proven one-slot Stage 2 scope and applies the ordinary headroom,
+signed-capacity and fallback rules. Eligibility requires a measured primary
+rejection and a passing reserve at the same dose and width.
+For the 5% rate check, the new comparison is measured
+against the ordinary cycle before the scope trial. Its measured duration
+excludes the failed scope arm. The CPU replay used the C424–C426 recipe
+shapes, including a rotated primary, and exercised dose and width offers
+and their throughput rollback. Production qualification is pending.
 
 Protected rolling runs now record the signed minimum for a 60% dose increase
 with the current layer and Stage 2 quotas. With the optional policy enabled,

@@ -11,13 +11,19 @@ from pruning_progressive import (
     PROGRESSIVE_WORK,
     SHORT_CUTS,
     SKIPPED_CONTROL,
+    STAGE2_EXPANDED_OFFSETS,
+    STAGE2_OPEN_OFFSETS,
     Stage,
     arm_name,
     comparison_control_key,
     effective_dose_ceiling,
     growth_target,
     holdout_window,
+    measured_rejection,
+    protected_pruning_policy,
     recovery_ceiling,
+    reserve_stage,
+    stage2_offsets,
 )
 from pruning_sustained import committed_before, recipe_digest
 from pruning_sustained import read_receipt as read
@@ -37,11 +43,13 @@ def measured_window(root, run, end, accepted_at, rows):
                     and 0 <= row["top1"] <= 1 and 0 < row["loss"] < math.inf for row in rows))
 
 
-def committed_compact_pair(root, state, deadline, *, growth_margins=True, expected_cuts=SHORT_CUTS):
+def committed_compact_pair(root, state, deadline, *, growth_margins=True, expected_cuts=SHORT_CUTS,
+                           allow_scope_reserve=False):
     proof = state["deadline_policy"]["progressive"]
     namespace = proof["work"]
+    attempt = proof["attempt"]
     if (namespace not in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4])
-            or state["reason"] != "progressive_paired_holdout" or proof["attempt"] != 0
+            or state["reason"] != "progressive_paired_holdout" or attempt != 0 and not (allow_scope_reserve and attempt == 1)
             or proof.get("four_cut_tail") is not True or proof.get("max_layer_cut_fraction") != LAYER_CUT_FRACTION):
         return None
     stage = Stage(**proof["stage"])
@@ -50,10 +58,10 @@ def committed_compact_pair(root, state, deadline, *, growth_margins=True, expect
     cycle = root / f"cycle_{state['cycle']:03d}"
     work = cycle / namespace
     plan = read(work / "progressive_plan.json")
-    result = read(work / "progressive_attempt_0.json")
+    result = read(work / f"progressive_attempt_{attempt}.json")
     end = state["step"]
     candidate, control = result["candidate"], result["control"]
-    expected_candidate = arm_name(root, plan, "candidate_0", moving=True)
+    expected_candidate = arm_name(root, plan, f"candidate_{attempt}", moving=True)
     control_key = comparison_control_key(plan, stage, end)
     expected_control = arm_name(root, plan, f"control_{control_key}", moving=False)
     digest = recipe_digest(plan)
@@ -67,13 +75,32 @@ def committed_compact_pair(root, state, deadline, *, growth_margins=True, expect
             or result["stage"] != plan["stage"] or result["plan_sha256"] != digest or not result["passed"]
             or recipe_digest(result) != proof["decision_sha256"] or result["net"] != state["net_removed"]
             or min(result["net"], result["mask_net"]) < stage.minimum_net or result["endpoint"] != end
-            or candidate != read(work / "progressive_candidate_0.json")
+            or candidate != read(work / f"progressive_candidate_{attempt}.json")
             or control != read(work / f"progressive_control_{control_key}.json")
             or candidate["passed"] is not True or candidate["checkpoint"] != state["checkpoint"]
             or candidate["window"][-1] != state["holdout"]
             or read(cycle / "accepted.json") != state
             or not committed_before(cycle, state, deadline, cutoff=deadline, filename=COMMIT, check_rename_time=True)):
         return None
+    if attempt == 1:
+        from pruning_progressive_stage3 import preceding_scope_pair
+
+        opening = read(work / "progressive_attempt_0.json")
+        if (not plan.get("stage2_scope_predecessor_sha256") or plan.get("stage3_only") is not True
+                or plan.get("shared_reserve_calibration") is not True
+                or protected_pruning_policy(plan) != protected_pruning_policy(proof)
+                or any(plan.get(key) != proof.get(key) for key in ("training_seed", "grad_accum_steps"))
+                or proof.get("stage2_second_cut") is not True or stage2_offsets(proof) != STAGE2_OPEN_OFFSETS
+                or stage2_offsets(plan) != STAGE2_EXPANDED_OFFSETS or stage2_offsets(plan, 1) != STAGE2_OPEN_OFFSETS
+                or any(key in plan for key in ("incumbent_target", "incumbent_cuts", "incumbent_lr"))
+                or opening.get("passed") is not False or opening.get("plan_sha256") != digest
+                or opening.get("stage") != asdict(stage) or not measured_rejection(opening)
+                or proof.get("scope_reserve_rejection_sha256") != recipe_digest(opening)
+                or reserve_stage(stage, plan, opening["control"]["passed"]) != stage
+                or control["checkpoint"] != proof.get("control_checkpoint") or result.get("stage2_scope_ok") is not True
+                or min(result["stage2_net"], result["stage2_mask_net"]) <= 0
+                or preceding_scope_pair(root, state, deadline) is None):
+            return None
     for arm, name in ((candidate, expected_candidate), (control, expected_control)):
         if (arm["run"] != name or arm["endpoint"] != end
                 or arm["checkpoint"] != str(root / name / "ckpt" / f"step_{end:08d}")

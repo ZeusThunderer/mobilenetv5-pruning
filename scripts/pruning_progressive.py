@@ -401,10 +401,13 @@ def next_stage(previous, start, *, version, grow_dose=False, grow_wide=False, gr
     return replace(prior, start=start, cuts=cuts, target=target)
 
 
-def stage3_width_challenger(state, *, measured_pair=False, max_width=STAGE3_PAIRED_CUTS):
+def stage3_width_challenger(state, *, measured_pair=False, max_width=STAGE3_PAIRED_CUTS, allow_scope_reserve=False):
     previous = state.get("deadline_policy", {}).get("progressive", {})
     ordinary_streak = state.get("reason") == "progressive_paired_holdout" and previous.get("quality_streak", 0) >= 2
-    if (previous.get("stage3_only") is not True or not (ordinary_streak or measured_pair) or previous.get("attempt") != 0
+    scope_reserve = (allow_scope_reserve and measured_pair and previous.get("attempt") == 1
+                     and previous.get("scope_reserve_rejection_sha256") is not None)
+    if (previous.get("stage3_only") is not True or not (ordinary_streak or measured_pair)
+            or previous.get("attempt") != 0 and not scope_reserve
             or "signed_repair_net" in previous or previous.get("grad_accum_steps", 1) != 1
             or width_review_after(state) is not None):
         return None
@@ -1072,6 +1075,7 @@ def registered_plan(root, work, state, settings, compute):
     stage3_dose_predecessor = slower_stage3_dose = None
     stage3_dose_bracket = False
     stage3_sixty_percent_dose = False
+    use_stage2_scope_reserve = False
     stage3_predecessor = None
     stage2_second_cut = False
     stage2_inherited = ()
@@ -1160,6 +1164,9 @@ def registered_plan(root, work, state, settings, compute):
                 stage2_second_cut = True
         prior_cuts = previous["stage"]["cuts"]
         same_scope = stage2_second_cut is (previous.get("stage2_second_cut") is True)
+        offer_scope_reserve = (previous.get("attempt") == 1 and "scope_reserve_rejection_sha256" in previous
+                               and (settings.get("progressive_stage3_use_scope_reserve") is True if existing is None
+                                    else existing.get("use_stage2_scope_reserve") is True))
         offer_sixty_percent = (settings.get("progressive_stage3_sixty_percent_dose") is True if existing is None
                                else existing.get("stage3_sixty_percent_dose") is True)
         max_width = STAGE3_PAIRED_CUTS
@@ -1177,11 +1184,13 @@ def registered_plan(root, work, state, settings, compute):
         )):
             wider = stage3_width_challenger(state)
             witness = None
-            measured = stage3_width_challenger(state, measured_pair=True, max_width=max_width)
+            measured = stage3_width_challenger(state, measured_pair=True, max_width=max_width,
+                                                allow_scope_reserve=offer_scope_reserve)
             if wider is None and measured is not None and (existing is None or "stage3_paired_predecessor_sha256" in existing):
                 from pruning_progressive_stage3 import accepted_width_pair
 
-                witness = accepted_width_pair(root, state, compute.deadline, quality=quality, prior_cuts=prior_cuts)
+                witness = accepted_width_pair(root, state, compute.deadline, quality=quality, prior_cuts=prior_cuts,
+                                              allow_scope_reserve=offer_scope_reserve)
                 if witness is not None:
                     wider = measured
             if (wider is not None and wider.cuts == EXTENDED_STAGE3_CUTS and existing is None
@@ -1189,7 +1198,7 @@ def registered_plan(root, work, state, settings, compute):
                 from pruning_progressive_stage3 import stage3_dose_probe
 
                 increase = stage3_dose_probe(root, state, compute.deadline, quality=quality,
-                                             sixty_percent=offer_sixty_percent)
+                                             sixty_percent=offer_sixty_percent, allow_scope_reserve=offer_scope_reserve)
                 if increase is not None and 5 * increase[0].target >= 7 * wider.target:
                     # A measured 40% dose increase adds no recovery steps.
                     wider = None
@@ -1199,6 +1208,7 @@ def registered_plan(root, work, state, settings, compute):
             )):
                 stage3_width_growth = True
                 stage3_predecessor = witness
+                use_stage2_scope_reserve = offer_scope_reserve
                 fallback = wider
         if stage2_second_cut:
             stage2_inherited = stage2_offsets(previous)
@@ -1226,7 +1236,7 @@ def registered_plan(root, work, state, settings, compute):
             bracket = (settings.get("progressive_stage3_bracket_dose") is True if existing is None
                        else existing.get("stage3_dose_bracket") is True)
             proposal = stage3_dose_probe(root, state, compute.deadline, quality=quality, bracket=bracket,
-                                         sixty_percent=offer_sixty_percent)
+                                         sixty_percent=offer_sixty_percent, allow_scope_reserve=offer_scope_reserve)
             sixty_percent_selected = proposal is not None and 5 * proposal[0].target >= 8 * proposal[1].target
             if proposal is not None and (not scope_has_priority or sixty_percent_selected) and (existing is not None or (
                 compute.remaining_seconds > 2 * stage_budget_seconds(proposal[0])
@@ -1235,6 +1245,7 @@ def registered_plan(root, work, state, settings, compute):
                 fallback, reserve, stage3_dose_predecessor = proposal
                 stage3_dose_bracket = bracket
                 stage3_sixty_percent_dose = sixty_percent_selected
+                use_stage2_scope_reserve = offer_scope_reserve
                 incumbent_target = reserve.target
         if scope_proposal is not None and stage3_dose_predecessor is None:
             fallback, stage2_scope_predecessor, _ = scope_proposal
@@ -1348,6 +1359,8 @@ def registered_plan(root, work, state, settings, compute):
         base["stage3_dose_bracket"] = True
     if stage3_sixty_percent_dose:
         base["stage3_sixty_percent_dose"] = True
+    if use_stage2_scope_reserve:
+        base["use_stage2_scope_reserve"] = True
     if slower_stage3_dose is not None:
         base["slower_stage3_dose_sha256"] = slower_stage3_dose
     if stage2_second_cut:
@@ -1483,6 +1496,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("stage3_dose_predecessor_sha256") != base.get("stage3_dose_predecessor_sha256")
                 or plan.get("stage3_dose_bracket") is not base.get("stage3_dose_bracket")
                 or plan.get("stage3_sixty_percent_dose") is not base.get("stage3_sixty_percent_dose")
+                or plan.get("use_stage2_scope_reserve") is not base.get("use_stage2_scope_reserve")
                 or plan.get("slower_stage3_dose_sha256") != base.get("slower_stage3_dose_sha256")
                 or plan.get("stage2_second_cut") is not base.get("stage2_second_cut")
                 or plan.get("stage2_control_precheck") is not base.get("stage2_control_precheck")
@@ -2752,6 +2766,9 @@ def run_cycle(root, cycle_work, state, settings, compute):
         proof["work"] = PROGRESSIVE_WORK[version]
         recovered = any(value is not None for value in (ce_extension, rescue, reanchor))
         proof["quality_streak"] = 0 if recovered else quality_streak(plan, state, result, attempt)
+        if (attempt == 1 and not recovered and plan.get("stage2_scope_predecessor_sha256")
+                and measured_rejection(opening)):
+            proof["scope_reserve_rejection_sha256"] = recipe_digest(opening)
         if plan.get("wide_dose_growth") is True and reanchor is None:
             proof["wide_dose_growth"] = True
         if retains_wide_reserve(plan, attempt):
@@ -3140,12 +3157,17 @@ def verify_pending(work, state, pending, cutoff):
     if "stage3_sixty_percent_dose" in plan and (not sixty_percent or not stage2_dose_reserve(plan)
             or 5 * stage.target < 8 * scoped_reserve.target):
         raise ValueError("A sixty-percent dose increase requires its measured same-scope reserve")
+    use_scope_reserve = plan.get("use_stage2_scope_reserve") is True
+    if "use_stage2_scope_reserve" in plan and (not use_scope_reserve or previous.get("attempt") != 1
+            or "scope_reserve_rejection_sha256" not in previous or not (
+                stage2_dose_reserve(plan) or "stage3_paired_predecessor_sha256" in plan)):
+        raise ValueError("A Stage 2 scope reserve can only justify a measured dose or width increase")
     if "stage3_dose_predecessor_sha256" in plan:
         from pruning_progressive_stage3 import stage3_dose_probe
 
         quality = plan["min_top1"], plan["max_loss"], plan["total"]
         proposal = stage3_dose_probe(work.parent, state, plan["deadline"], quality=quality, bracket=bracket,
-                                     sixty_percent=sixty_percent)
+                                     sixty_percent=sixty_percent, allow_scope_reserve=use_scope_reserve)
         if (plan.get("stage2_second_cut") is not True or not stage2_dose_reserve(plan) or width_review_after(state) is not None
                 or proposal != (stage, scoped_reserve, plan["stage3_dose_predecessor_sha256"])
                 or any(key in plan for key in ("stage3_width_growth", "incumbent_cuts", "incumbent_lr", "interpolated_dose",
@@ -3157,7 +3179,8 @@ def verify_pending(work, state, pending, cutoff):
 
         quality = plan["min_top1"], plan["max_loss"], plan["total"]
         incumbent_width = STAGE3_WIDTH_RESERVES.get(stage.cuts)
-        witness = accepted_width_pair(work.parent, state, plan["deadline"], quality=quality, prior_cuts=incumbent_width)
+        witness = accepted_width_pair(work.parent, state, plan["deadline"], quality=quality, prior_cuts=incumbent_width,
+                                       allow_scope_reserve=use_scope_reserve)
         if plan.get("stage3_width_growth") is not True or witness is None or witness != plan["stage3_paired_predecessor_sha256"]:
             raise ValueError("The stage 3 width comparison lost its committed paired predecessor")
         stage3_pair = True
@@ -3172,7 +3195,8 @@ def verify_pending(work, state, pending, cutoff):
                 or stage.cuts in STAGE3_COMPACT_WIDTHS and not stage3_pair
                 or (plan.get("stage2_second_cut") is True) != (previous.get("stage2_second_cut") is True)
                 or "joint_reserve_calibration" in plan
-                or stage != stage3_width_challenger(state, measured_pair=stage3_pair, max_width=stage.cuts)):
+                or stage != stage3_width_challenger(state, measured_pair=stage3_pair, max_width=stage.cuts,
+                                                    allow_scope_reserve=use_scope_reserve)):
             raise ValueError("The stage 3 width comparison lacks its qualified predecessor and reserve")
     elif policy.get("stage3_only") is True and previous.get("stage", {}).get("cuts") != stage.cuts and slower_width is None:
         raise ValueError("Stage 3 width changed without a registered comparison")
@@ -3260,6 +3284,10 @@ def verify_pending(work, state, pending, cutoff):
                 or retains_wide_reserve(plan, 1) or interpolated):
             verify_incumbent_rejection(work.parent, stage_work, plan, state, stage, initial)
         stage = reserve_stage(stage, plan, first_control["passed"])
+    if "scope_reserve_rejection_sha256" in proof and (initial is None or not plan.get("stage2_scope_predecessor_sha256")
+            or not measured_rejection(initial) or proof["scope_reserve_rejection_sha256"] != recipe_digest(initial)
+            or pending.get("reason") != "progressive_paired_holdout"):
+        raise ValueError("The accepted Stage 2 scope reserve lost its measured primary rejection")
     result = read(stage_work / f"progressive_attempt_{proof['attempt']}.json")
     endpoint = result.get("endpoint", stage.end)
     rescued = "rescue_sha256" in proof

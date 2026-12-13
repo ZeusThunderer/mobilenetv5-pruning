@@ -119,22 +119,30 @@ def one_elevated_ce_gap(window, gaps, floor):
             and sorted(row["top1"] for row in window)[1] >= floor + .001)
 
 
-def accepted_width_pair(root, state, deadline, *, quality, prior_cuts=OPENING_ONLY_CUTS):
+def accepted_width_pair(root, state, deadline, *, quality, prior_cuts=OPENING_ONLY_CUTS, allow_scope_reserve=False):
     """Qualify a width trial from one committed full-dose, same-parent pair."""
     from pruning_profile_study import matched_window
     from pruning_progressive_tail import paired_tail_endpoint
 
     proof = state.get("deadline_policy", {}).get("progressive", {})
     namespace, reason = proof.get("work"), state.get("reason")
+    attempt = proof.get("attempt")
+    scope_reserve = allow_scope_reserve and attempt == 1 and reason == "progressive_paired_holdout"
     if (prior_cuts not in (OPENING_ONLY_CUTS, STAGE3_PAIRED_CUTS, SHORT_CUTS, COMPACT_CUTS)
             or namespace not in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4]) or proof.get("stage3_only") is not True
-            or proof.get("attempt") != 0 or reason not in ("progressive_paired_holdout", "progressive_fixed_mask_tail")
+            or attempt != 0 and not scope_reserve or reason not in ("progressive_paired_holdout", "progressive_fixed_mask_tail")
             or prior_cuts == COMPACT_CUTS and reason != "progressive_paired_holdout"):
         return None
     cycle = root / f"cycle_{state['cycle']:03d}"
     work = cycle / namespace
     floor, max_loss, total = quality
     try:
+        if scope_reserve:
+            from pruning_progressive_compact_dose import committed_compact_pair
+
+            if committed_compact_pair(root, state, deadline, growth_margins=False, expected_cuts=prior_cuts,
+                                      allow_scope_reserve=True) is None:
+                return None
         stage = Stage(**proof["stage"])
         original = read(work / "progressive_plan.json")
         if (stage.cuts != prior_cuts or stage.lr != stage.floor_lr or original["stage"] != asdict(stage)
@@ -148,7 +156,7 @@ def accepted_width_pair(root, state, deadline, *, quality, prior_cuts=OPENING_ON
                 or read(cycle / "accepted.json") != state
                 or not committed_before(cycle, state, deadline, cutoff=deadline, filename=COMMIT, check_rename_time=True)):
             return None
-        opening = read(work / "progressive_attempt_0.json")
+        opening = read(work / f"progressive_attempt_{attempt}.json")
         if opening["plan_sha256"] != recipe_digest(original) or opening["stage"] != asdict(stage):
             return None
         decision, measure = opening, original
@@ -224,17 +232,23 @@ def slower_width_reserve(root, state, deadline, *, quality):
             return None
         baseline = read(root / f"cycle_{state['cycle'] - 1:03d}" / "accepted.json")
         before = Stage(**baseline["deadline_policy"]["progressive"]["stage"])
-        witness = accepted_width_pair(root, baseline, deadline, quality=quality, prior_cuts=incumbent_width)
+        witness = accepted_width_pair(root, baseline, deadline, quality=quality, prior_cuts=incumbent_width,
+                                       allow_scope_reserve=original.get("use_stage2_scope_reserve") is True)
         if (witness is None or original.get("stage3_paired_predecessor_sha256") != witness
                 or baseline["cycle"] != state["cycle"] - 1 or baseline["checkpoint"] != state["previous_checkpoint"]
                 or baseline["step"] != stage.start or state["live_weights"] != baseline["live_weights"] - state["net_removed"]
                 or replace(before, start=stage.start, cuts=cuts) != stage):
             return None
-        seconds, before_seconds = state["cycle_compute_seconds"], baseline["cycle_compute_seconds"]
+        scope_reserve = original.get("use_stage2_scope_reserve") is True
+        pace = preceding_scope_pair(root, baseline, deadline) if scope_reserve else baseline
+        if pace is None:
+            return None
+        seconds, before_seconds = state["cycle_compute_seconds"], pace["cycle_compute_seconds"]
         if 0 < seconds < math.inf and 0 < before_seconds < math.inf and (
-            state["net_removed"] * before_seconds < 1.05 * baseline["net_removed"] * seconds
+            state["net_removed"] * before_seconds < 1.05 * pace["net_removed"] * seconds
         ):
-            return replace(before, start=state["step"]), recipe_digest((state, witness))
+            evidence = (state, witness, pace) if scope_reserve else (state, witness)
+            return replace(before, start=state["step"]), recipe_digest(evidence)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         pass
     return None
@@ -248,7 +262,7 @@ def small_dose_headroom(top1, gaps, floor):
             and ce[1] <= .0025 and .0025 < ce[2] <= .003 and gaps[-1]["ce_gap"] <= .0025)
 
 
-def stage3_dose_probe(root, state, deadline, *, quality, bracket=False, sixty_percent=False):
+def stage3_dose_probe(root, state, deadline, *, quality, bracket=False, sixty_percent=False, allow_scope_reserve=False):
     """Qualify a larger dose using a committed pair and its observed signed capacity."""
     from pruning_progressive_compact_dose import committed_compact_pair
 
@@ -257,7 +271,8 @@ def stage3_dose_probe(root, state, deadline, *, quality, bracket=False, sixty_pe
     if proof.get("stage2_second_cut") is not True or proof.get("stage3_only") is not True or cuts not in STAGE3_COMPACT_WIDTHS:
         return None
     try:
-        pair = committed_compact_pair(root, state, deadline, growth_margins=False, expected_cuts=cuts)
+        pair = committed_compact_pair(root, state, deadline, growth_margins=False, expected_cuts=cuts,
+                                      allow_scope_reserve=allow_scope_reserve)
         if pair is None:
             return None
         prior, original = pair
@@ -269,7 +284,7 @@ def stage3_dose_probe(root, state, deadline, *, quality, bracket=False, sixty_pe
                 or any(row["pos_n"] != prior.target or row["neg_n"] or row["risk_cap"] != RISK_CAP for row in rows)):
             return None
         ceiling = effective_dose_ceiling(proof)
-        decision = read(root / f"cycle_{state['cycle']:03d}" / proof["work"] / "progressive_attempt_0.json")
+        decision = read(root / f"cycle_{state['cycle']:03d}" / proof["work"] / f"progressive_attempt_{proof['attempt']}.json")
         observations = decision["candidate"]["window"]
         window = sorted(row["top1"] for row in observations)
         gaps = decision["paired"]
@@ -353,6 +368,22 @@ def stage2_scope_probe(root, state, deadline, *, quality):
         return None
 
 
+def preceding_scope_pair(root, reserve, deadline):
+    """Use the committed incumbent before the scope trial as the pace baseline."""
+    proof = reserve["deadline_policy"]["progressive"]
+    cycle = reserve["cycle"]
+    plan = read(root / f"cycle_{cycle:03d}" / proof["work"] / "progressive_plan.json")
+    ordinary = read(root / f"cycle_{cycle - 1:03d}" / "accepted.json")
+    if (ordinary["cycle"] != cycle - 1 or ordinary["checkpoint"] != reserve["previous_checkpoint"]
+            or reserve["live_weights"] != ordinary["live_weights"] - reserve["net_removed"]):
+        return None
+    quality = plan["min_top1"], plan["max_loss"], plan["total"]
+    proposal = stage2_scope_probe(root, ordinary, deadline, quality=quality)
+    if proposal is not None and proposal[:2] == (Stage(**proof["stage"]), plan.get("stage2_scope_predecessor_sha256")):
+        return ordinary
+    return None
+
+
 def slower_dose_reserve(root, state, deadline, *, quality):
     """Retain the accepted weights when a larger signed dose loses throughput."""
     from pruning_progressive_compact_dose import committed_compact_pair
@@ -371,18 +402,24 @@ def slower_dose_reserve(root, state, deadline, *, quality):
         baseline = read(root / f"cycle_{state['cycle'] - 1:03d}" / "accepted.json")
         witness = stage3_dose_probe(root, baseline, deadline, quality=quality,
                                     bracket=original.get("stage3_dose_bracket") is True,
-                                    sixty_percent=original.get("stage3_sixty_percent_dose") is True)
+                                    sixty_percent=original.get("stage3_sixty_percent_dose") is True,
+                                    allow_scope_reserve=original.get("use_stage2_scope_reserve") is True)
         if (witness is None or baseline["cycle"] != state["cycle"] - 1 or baseline["checkpoint"] != state["previous_checkpoint"]
                 or state["live_weights"] != baseline["live_weights"] - state["net_removed"]):
             return None
         offered, incumbent, digest = witness
         if stage != offered or original.get("incumbent_target") != incumbent.target or original["stage3_dose_predecessor_sha256"] != digest:
             return None
-        current_seconds, baseline_seconds = state["cycle_compute_seconds"], baseline["cycle_compute_seconds"]
+        scope_reserve = original.get("use_stage2_scope_reserve") is True
+        pace = preceding_scope_pair(root, baseline, deadline) if scope_reserve else baseline
+        if pace is None:
+            return None
+        current_seconds, baseline_seconds = state["cycle_compute_seconds"], pace["cycle_compute_seconds"]
         if 0 < current_seconds < math.inf and 0 < baseline_seconds < math.inf and (
-            state["net_removed"] * baseline_seconds < 1.05 * baseline["net_removed"] * current_seconds
+            state["net_removed"] * baseline_seconds < 1.05 * pace["net_removed"] * current_seconds
         ):
-            return replace(incumbent, start=state["step"]), recipe_digest((state, digest))
+            evidence = (state, digest, pace) if scope_reserve else (state, digest)
+            return replace(incumbent, start=state["step"]), recipe_digest(evidence)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         pass
     return None
