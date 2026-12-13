@@ -380,6 +380,19 @@ pace restriction measured on the four-opening schedule does not carry
 over to newly registered single openings. The next dose increase still
 requires a passing pair with the existing quality headroom.
 
+C414 was accepted at 04:41:17 Moscow time. The three top-1 differences
+against the same-parent control were +0.11, −0.03 and +0.08 percentage
+points. The CE gaps were −0.000167, +0.000773 and +0.000865. The physical
+count and the signed ledger both confirmed 16,632 net removals. The
+checkpoint reached 2.576416×, 83.56% holdout top-1 and CE 0.631839. The
+successful replay took about 24 minutes. Including the earlier rejected
+trials, C414 took 2 hours and 35 minutes from C413 and averaged 6,451
+accepted removals per calendar hour. C415 started under `35b7a74` from the
+accepted C414 checkpoint with a single opening of 23,760 and a reserve of
+11,880. The moving candidate wrote a 4.96 GiB checkpoint in 60.3 seconds,
+including a 1.10 GiB gradient collector. The control wrote 3.86 GiB in
+42.4 seconds.
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1
