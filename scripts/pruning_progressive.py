@@ -447,30 +447,32 @@ def launch_authorized(state, settings, stop, deadline, *, root=None):
     current_stop = PROGRESSIVE_STOPS[version] if version != 1 else None
     if root is not None and current_stop is not None and stop["reason"] == current_stop:
         from pruning_progressive_ce import can_reopen_reserve
+        from pruning_progressive_compact_challenger import (
+            CHALLENGER_REASONS,
+            passed_challenger,
+        )
         from pruning_progressive_rescue import can_reopen, can_reopen_late_reserve
 
         work = root / f"cycle_{state['cycle'] + 1:03d}" / PROGRESSIVE_WORK[version]
+        registered = work / "progressive_plan.json"
+        original = read(registered) if version >= 3 and registered.is_file() else None
+        matching_registration = original is not None and original.get("registration_sha256") == recipe_digest(request)
+        if matching_registration and any(passed_challenger(work, deadline, attempt=name) for name in CHALLENGER_REASONS):
+            return True
         if (can_reopen(work, state, deadline) or can_reopen_reserve(work, state, deadline)
                 or version >= 3 and can_reopen(work, state, deadline, attempt=0)):
             return True
-        if version >= 3 and (work / "progressive_plan.json").is_file():
-            from pruning_progressive_compact_challenger import (
-                PROTECTED_ATTEMPT,
-                passed_challenger,
-            )
+        if matching_registration:
             from pruning_progressive_opening import can_open
             from pruning_progressive_reanchor import can_reanchor
             from pruning_progressive_rescue_batch import can_reopen_batch
             from pruning_progressive_rescue_ema import can_reopen_ema
 
-            original = read(work / "progressive_plan.json")
-            return (original.get("registration_sha256") == recipe_digest(request)
-                    and (passed_challenger(work, deadline, attempt=PROTECTED_ATTEMPT)
-                         or can_reopen_late_reserve(root, work, state, original, deadline)
-                         or can_reopen_ema(root, work, state, original, deadline)
-                         or can_reopen_batch(root, work, state, original, deadline)
-                         or can_open(root, work, state, original, deadline)
-                         or can_reanchor(root, work, state, original, deadline)))
+            return (can_reopen_late_reserve(root, work, state, original, deadline)
+                    or can_reopen_ema(root, work, state, original, deadline)
+                    or can_reopen_batch(root, work, state, original, deadline)
+                    or can_open(root, work, state, original, deadline)
+                    or can_reanchor(root, work, state, original, deadline))
         return False
     if (stop["reason"] != previous_stop
             or (request.get("initial_cycle"), request.get("initial_checkpoint")) != (state.get("cycle"), state.get("checkpoint"))):
@@ -2021,7 +2023,7 @@ def reload_before_pruning_retry(root, plan):
 def run_cycle(root, cycle_work, state, settings, compute):
     from pruning_deadline import publish, recent
     from pruning_progressive_compact_challenger import (
-        PROTECTED_ATTEMPT,
+        CHALLENGER_REASONS,
         passed_challenger,
         verified_challenger,
     )
@@ -2046,8 +2048,11 @@ def run_cycle(root, cycle_work, state, settings, compute):
         print(f"Reclaimed superseded native branch files before cycle {plan['cycle']}", flush=True)
     opening_stage = stage
     reanchor = None
-    if version >= 3 and plan.get("deadline") is not None and passed_challenger(work, plan["deadline"], attempt=PROTECTED_ATTEMPT):
-        reanchor = verified_challenger(root, work, state, plan, create=True, attempt=PROTECTED_ATTEMPT)
+    challenger = None
+    if version >= 3 and plan.get("deadline") is not None:
+        challenger = next((name for name in CHALLENGER_REASONS if passed_challenger(work, plan["deadline"], attempt=name)), None)
+    if challenger is not None:
+        reanchor = verified_challenger(root, work, state, plan, create=True, attempt=challenger)
         _, stage, result = reanchor
         opening = result
     else:
@@ -2195,6 +2200,8 @@ def run_cycle(root, cycle_work, state, settings, compute):
     reason = "progressive_fixed_mask_tail" if rescue is not None or ce_extension is not None else "progressive_paired_holdout"
     if reanchor is not None:
         proof["reanchor_sha256"] = result["reanchor_sha256"]
+        if "comparison_inputs" in result:
+            proof["comparison_inputs"] = result["comparison_inputs"]
         reason = reanchor_acceptance_reason(reanchor[0])
     picked = {"checkpoint": result["candidate"]["checkpoint"], "step": endpoint, "budget_per_cut": SIGNED_BUDGET,
               "cut_cadence": stage.cuts, "reason": reason, "recovery": {
@@ -2231,8 +2238,17 @@ def verify_incumbent_rejection(root, work, plan, state, stage, result):
 
 
 def reanchor_acceptance_reason(plan):
-    if "measured_larger_rejection_sha256" in plan and protected_pruning_policy(plan):
-        return "progressive_protected_classifier_pair"
+    if protected_pruning_policy(plan):
+        from pruning_progressive_compact_challenger import (
+            CHALLENGER_REASONS,
+            NEW_STREAM_ATTEMPT,
+            PROTECTED_ATTEMPT,
+        )
+
+        if "preceding_fixed_rejection_sha256" in plan:
+            return CHALLENGER_REASONS[NEW_STREAM_ATTEMPT]
+        if "measured_larger_rejection_sha256" in plan:
+            return CHALLENGER_REASONS[PROTECTED_ATTEMPT]
     if "opening_audit_sha256" in plan:
         return "progressive_opening_only_pair"
     if plan.get("batch_headroom") is True:
@@ -2280,22 +2296,25 @@ def reanchor_acceptance_reason(plan):
 
 def verify_reanchored_pending(work, stage_work, state, pending, original, proof, cutoff):
     from pruning_progressive_compact_challenger import (
-        PROTECTED_ATTEMPT,
+        CHALLENGER_REASONS,
         verified_challenger,
     )
     from pruning_progressive_opening import replay_opening
     from pruning_progressive_reanchor import replay_reanchor
 
-    replay = replay_opening if "opening_audit_sha256" in proof else replay_reanchor
-    if pending["reason"] == "progressive_protected_classifier_pair":
-        plan, stage, result = verified_challenger(work.parent, stage_work, state, original, attempt=PROTECTED_ATTEMPT)
+    challenger = next((name for name, reason in CHALLENGER_REASONS.items() if reason == pending["reason"]), None)
+    if challenger is not None:
+        plan, stage, result = verified_challenger(work.parent, stage_work, state, original, attempt=challenger)
     else:
+        replay = replay_opening if "opening_audit_sha256" in proof else replay_reanchor
         plan, stage, result = replay(work.parent, stage_work, state, original)
     previous = state.get("deadline_policy", {}).get("progressive", {})
     allowed_ceilings = (effective_dose_ceiling(previous), previous.get("dose_ceiling"))
     if (pending["reason"] != reanchor_acceptance_reason(plan) or proof.get("attempt") != 0 or proof.get("quality_streak") != 0
             or protected_pruning_policy(proof) != protected_pruning_policy(plan)
-            or "control_checkpoint" in proof and proof["control_checkpoint"] != result["control"]["checkpoint"]
+            or ("control_checkpoint" in proof or "comparison_inputs" in result)
+            and proof.get("control_checkpoint") != result["control"]["checkpoint"]
+            or proof.get("comparison_inputs") != result.get("comparison_inputs")
             or proof.get("training_seed") != plan.get("training_seed")
             or proof.get("grad_accum_steps") != plan.get("grad_accum_steps")
             or proof.get("fixed_recovery_grad_accum_steps") != plan.get("fixed_recovery_grad_accum_steps")
@@ -2611,7 +2630,7 @@ def cleanup_progressive(root, state, milestone):
         keep.add(milestone.parent)
     policy = state.get("deadline_policy", {}).get("progressive", {})
     if protected_pruning_policy(policy):
-        for value in (state.get("previous_checkpoint"), policy.get("control_checkpoint")):
+        for value in (state.get("previous_checkpoint"), policy.get("control_checkpoint"), *policy.get("comparison_inputs", [])):
             if value is not None:
                 tip = Path(value)
                 if tip.parent.name == "ckpt" and tip.parent.parent.parent == root:

@@ -948,6 +948,22 @@ and classifier, and constant 1.9e-6 LR. Its registered net mask dose is
 the protected 23,760-weight opening. The trainer loaded the frozen
 seed-1 recipe. [New training stream plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/new_training_stream/plan.json)
 
+All four cuts removed 23,760 positive signed weights each and all four
+returns restored 7,128. The training ledger reported 66,528 provisional
+net removals. The three strict top-1 measurements were 83.36%, 83.37%
+and 83.37%, with CE 0.631459, 0.630211 and 0.630897. The absolute gate
+ended the arm at step 1,125,000 after 1,005 occupied seconds and skipped
+the matched control. C415 remains the accepted checkpoint. The terminal
+checkpoint was 3.86 GiB and recorded the complete four-cut schedule
+in its expired-collector marker. [Terminal result](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/new_training_stream/result.json)
+
+The controller can replay a separately measured protected training-stream
+pair before reopening the normal cycle. It verifies the timed rejection
+that authorized the attempt, the signed opening, every cut and the paired
+holdout window. The accepted receipt binds the checkpoint inputs needed
+to replay the decision through an interruption and the following rotation.
+The C416 rejection does not activate this path.
+
 New protected four-cut plans bind the fixed control's known endpoint
 and evaluation schedule to its comparison key. The control keeps the
 same safety-check steps, guard thresholds, averaging updates and LR

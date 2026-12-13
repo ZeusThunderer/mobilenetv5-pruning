@@ -59,20 +59,22 @@ def test_protected_continuation_keeps_four_cuts_and_binds_the_exclusions(progres
 
 
 def test_protected_cleanup_keeps_the_latest_rollback_and_paired_control(progressive, tmp_path):
-    previous, current, matched, old_control = (
+    previous, current, matched, rejected, reserve, old_control = (
         tmp_path / run / "ckpt" / "step_01125000" for run in (
             "fast_c415_progressive_v3_candidate_0", "fast_c416_progressive_v3_candidate_0",
-            "fast_c416_progressive_v3_control_abcd", "fast_c415_progressive_v3_control_efgh",
+            "fast_c416_progressive_v3_control_abcd", "fast_c416_progressive_v3_near_miss_protected_low_lr_candidate",
+            "fast_c416_progressive_v3_candidate_1", "fast_c415_progressive_v3_control_efgh",
         )
     )
-    for path in (previous, current, matched, old_control):
+    for path in (previous, current, matched, rejected, reserve, old_control):
         path.mkdir(parents=True)
     policy = {"work": "progressive_v3", "pruning_config": str(progressive.PROTECTED_PRUNING_CONFIG),
-              "exclude_groups": list(progressive.PROTECTED_CUT_GROUPS), "control_checkpoint": str(matched)}
+              "exclude_groups": list(progressive.PROTECTED_CUT_GROUPS), "control_checkpoint": str(matched),
+              "comparison_inputs": [str(reserve), str(rejected)]}
     accepted = {"cycle": 416, "checkpoint": str(current), "previous_checkpoint": str(previous),
                 "deadline_policy": {"progressive": policy}}
     progressive.cleanup_progressive(tmp_path, accepted, None)
-    assert previous.is_dir() and current.is_dir() and matched.is_dir()
+    assert previous.is_dir() and current.is_dir() and matched.is_dir() and reserve.is_dir() and rejected.is_dir()
     assert not old_control.parent.exists()
 
 

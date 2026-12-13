@@ -20,16 +20,19 @@ def modules(monkeypatch):
     ))
 
 
-@pytest.mark.parametrize("protected", [False, True])
-def test_compact_challenger_admission_requires_a_verified_pair_and_unchanged_pack(modules, tmp_path, monkeypatch, protected):
+@pytest.mark.parametrize("attempt", ["compact_challenger", "keep_classifier_reserve", "new_training_stream"])
+def test_compact_challenger_admission_requires_a_verified_pair_and_unchanged_pack(modules, tmp_path, monkeypatch, attempt):
     progressive, reanchor, _ = modules
     challenger = importlib.import_module("pruning_progressive_compact_challenger")
     root = tmp_path.resolve()
     work = root / "cycle_415" / "progressive_v3"
-    attempt = challenger.PROTECTED_ATTEMPT if protected else challenger.ATTEMPT
+    reserve = attempt == challenger.PROTECTED_ATTEMPT
+    new_stream = attempt == challenger.NEW_STREAM_ATTEMPT
+    protected = reserve or new_stream
     directory = work / attempt
     directory.mkdir(parents=True)
-    state = {"cycle": 414, "step": 1_122_000, "checkpoint": str(root / "parent" / "step_01122000")}
+    state = {"cycle": 414, "step": 1_122_000, "checkpoint": str(root / "parent" / "step_01122000"),
+             "live_weights": 114765539}
     stage = progressive.Stage(state["step"], 1, 23760, lr=1.9e-6)
     deadline = time.time() + 18000
     initial = {"step": state["step"], "top1": .8356, "loss": .631}
@@ -51,13 +54,14 @@ def test_compact_challenger_admission_requires_a_verified_pair_and_unchanged_pac
     assert retry.nominal_net == 93140
     policy = {}
     if protected:
+        policy = {"pruning_config": str(challenger.PROTECTED_PRUNING_CONFIG),
+                  "exclude_groups": list(challenger.PROTECTED_CUT_GROUPS)}
+    if reserve:
         old = work / challenger.ATTEMPT
         old.mkdir()
         progressive.record(old / "plan.json", plan)
         larger = work / "keep_classifier"
         larger.mkdir()
-        policy = {"pruning_config": str(challenger.PROTECTED_PRUNING_CONFIG),
-                  "exclude_groups": list(challenger.PROTECTED_CUT_GROUPS)}
         large_plan = {**plan, **policy}
         progressive.record(larger / "plan.json", large_plan)
         large_run = root / progressive.arm_name(root, large_plan, "candidate_keep_classifier", moving=True)
@@ -72,6 +76,26 @@ def test_compact_challenger_admission_requires_a_verified_pair_and_unchanged_pac
         })
         plan, retry = challenger.protected_reserve_plan(root, work, state, original)
         assert retry.target == 28512 and retry.nominal_net == 79832
+    if new_stream:
+        tail = importlib.import_module("pruning_progressive_tail")
+        original.update(policy, stage=asdict(progressive.Stage(stage.start, 4, 28512, lr=stage.lr)),
+                        early_control_holdout_every=500)
+        previous = work / "near_miss_protected_low_lr"
+        previous.mkdir()
+        source, tip = (str(root / name / "ckpt" / "step_01123250") for name in ("reserve", "low_lr"))
+        start = state["step"] + 1250
+        failed = {"checkpoint": tip, "passed": False, "infeasible_at": start + 250}
+        failed_plan = {key: original[key] for key in ("cycle", "work", "parent", "deadline",
+                                                      "min_top1", "max_loss", "training_seed")}
+        failed_plan.update(variant=tail.NEAR_MISS_TAIL_VARIANT, attempt="protected_low_lr", lr=stage.lr / 2,
+                           start=start, sources={"candidate": source})
+        progressive.record(previous / "plan.json", failed_plan)
+        progressive.record(previous / "result.json", {"candidate": failed, "passed": False})
+        monkeypatch.setattr(tail, "verify_tail", lambda path, recipe, role: failed
+                            if (path, recipe, role) == (Path(tip), failed_plan, "candidate") else None)
+        plan, retry, inputs = challenger.new_training_stream_plan(work, state, original)
+        assert inputs == [source, tip]
+        assert retry.target == 23760 and retry.nominal_net == 66528 and plan["training_seed"] == 1
     progressive.record(directory / "plan.json", plan)
     result_path = directory / challenger.RESULT
     progressive.record(result_path, {"passed": False})
@@ -94,12 +118,17 @@ def test_compact_challenger_admission_requires_a_verified_pair_and_unchanged_pac
     control_key = progressive.comparison_control_key(plan, retry, end)
     candidate = {"checkpoint": str(run / "ckpt" / f"step_{end:08d}"), "endpoint": end, "passed": True}
     decision = {"passed": True, "candidate": candidate, "net": retry.nominal_net, "endpoint": end}
+    if new_stream:
+        progressive.record(result_path, {**decision, "occupied_seconds": 1300.})
+        assert not challenger.passed_challenger(work, deadline, attempt=attempt)
+        decision["control"] = {"checkpoint": str(root / "matched_control"), "passed": True}
     audit = {}
     if protected:
         decision["stage"] = asdict(retry)
         decision["net"] = retry.nominal_net - 13
         decision["mask_net"] = retry.nominal_net
-        audit = {"qualified_exact_dose": False, "verification": challenger.protected_dose_evidence(retry, decision["net"])}
+        if reserve:
+            audit = {"qualified_exact_dose": False, "verification": challenger.protected_dose_evidence(retry, decision["net"])}
     progressive.record(directory / f"progressive_candidate_{attempt}.json", candidate)
     progressive.record(directory / f"progressive_attempt_{attempt}.json", decision)
     progressive.record(result_path, {**decision, "occupied_seconds": 1300., **audit})
@@ -123,7 +152,35 @@ def test_compact_challenger_admission_requires_a_verified_pair_and_unchanged_pac
         replay = partial(reanchor.replay_reanchor, root, work, state, original)
     assert accepted[:2] == (plan, retry) and accepted[2]["net"] == decision["net"]
     assert replay() == accepted
-    if protected:
+    if new_stream:
+        assert accepted[2]["comparison_inputs"] == inputs
+        reason = "progressive_protected_training_stream_pair"
+        assert progressive.reanchor_acceptance_reason(plan) == reason
+        assert challenger.passed_challenger(work, deadline, attempt=attempt)
+        pending = {"reason": reason, "previous_checkpoint": state["checkpoint"], "checkpoint": candidate["checkpoint"],
+                   "step": end, "net_removed": decision["net"], "live_weights": state["live_weights"] - decision["net"]}
+        proof = {**policy, "comparison_inputs": inputs, "control_checkpoint": decision["control"]["checkpoint"],
+                 "attempt": 0, "quality_streak": 0, "training_seed": plan["training_seed"],
+                 "registration_sha256": original["registration_sha256"], "stage": asdict(retry),
+                 "live_stage2_cut_fraction": plan["live_stage2_cut_fraction"],
+                 "max_layer_cut_fraction": plan["max_layer_cut_fraction"],
+                 "reanchor_sha256": accepted[2]["reanchor_sha256"], "decision_sha256": progressive.recipe_digest(accepted[2])}
+        monkeypatch.setattr(progressive, "committed_before", lambda *args, **kwargs: True)
+        assert progressive.verify_reanchored_pending(work.parent, work, state, pending, original, proof, deadline)
+        with pytest.raises(ValueError, match="disagrees with its reanchored pair"):
+            progressive.verify_reanchored_pending(work.parent, work, state, pending, original,
+                                                  {**proof, "comparison_inputs": [tip]}, deadline)
+        request = {"version": 3}
+        stop = {"state": "quality_stop", "reason": progressive.QUALITY_STOP_V3}
+        progressive.record(work / "progressive_plan.json", {
+            **original, "registration_sha256": progressive.recipe_digest(request),
+        })
+        assert progressive.launch_authorized(state, {"progressive_pruning": request}, stop, deadline, root=root)
+        progressive.record(previous / "result.json", {"candidate": {**failed, "infeasible_at": start + 500}, "passed": False})
+        with pytest.raises(ValueError, match="early fixed-mask stop"):
+            replay()
+        progressive.record(previous / "result.json", {"candidate": failed, "passed": False})
+    if reserve:
         assert challenger.passed_challenger(work, deadline, attempt=attempt)
         progressive.record(result_path, {**decision, **audit, "occupied_seconds": 1300., "qualified_exact_dose": True})
         assert not challenger.passed_challenger(work, deadline, attempt=attempt)

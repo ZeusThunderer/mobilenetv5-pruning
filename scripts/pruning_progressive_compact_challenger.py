@@ -11,6 +11,7 @@ from pruning_progressive import (
     OPENING_ONLY_CUTS,
     PROTECTED_CUT_GROUPS,
     PROTECTED_PRUNING_CONFIG,
+    RECOVERY_INTERVAL,
     SHORT_CUTS,
     Stage,
     arm_name,
@@ -18,6 +19,7 @@ from pruning_progressive import (
     complete_metric_lines,
     control_source_holdout,
     holdout,
+    protected_pruning_policy,
     read,
     receipt_endpoint,
     recipe_digest,
@@ -29,6 +31,11 @@ from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
 
 ATTEMPT = "compact_challenger"
 PROTECTED_ATTEMPT = "keep_classifier_reserve"
+NEW_STREAM_ATTEMPT = "new_training_stream"
+CHALLENGER_REASONS = {
+    PROTECTED_ATTEMPT: "progressive_protected_classifier_pair",
+    NEW_STREAM_ATTEMPT: "progressive_protected_training_stream_pair",
+}
 PROTECTED_TARGET = 28_512
 RESULT = "result.json"
 ACCEPTANCE = "acceptance.json"
@@ -111,11 +118,52 @@ def protected_reserve_plan(root, work, state, original):
     return plan, stage
 
 
+def new_training_stream_plan(work, state, original):
+    from pruning_progressive_tail import NEAR_MISS_TAIL_VARIANT, verify_tail
+
+    baseline = Stage(**original["stage"])
+    deadline = original["deadline"]
+    if (original["cycle"] != state["cycle"] + 1 or original["work"] != "progressive_v3"
+            or original["parent"] != original["source"] or original["parent"] != state["checkpoint"]
+            or not protected_pruning_policy(original) or original.get("four_cut_tail") is not True
+            or baseline.start != state["step"] or baseline.cuts != SHORT_CUTS
+            or original.get("early_control_holdout_every") != 2 * RECOVERY_INTERVAL):
+        raise ValueError("The new training stream requires the protected four-cut cadence")
+    previous = work / "near_miss_protected_low_lr"
+    plan_path, result_path = previous / "plan.json", previous / RESULT
+    if not all(timely_receipt(path, deadline) for path in (plan_path, result_path)):
+        raise ValueError("The lower-rate retry has no timely terminal receipt")
+    failed_plan, failure = read(plan_path), read(result_path)
+    if (failed_plan.get("variant") != NEAR_MISS_TAIL_VARIANT or failed_plan.get("attempt") != "protected_low_lr"
+            or failed_plan.get("lr") != baseline.floor_lr / 2
+            or any(failed_plan.get(key) != original[key] for key in ("cycle", "work", "parent", "deadline",
+                                                                   "min_top1", "max_loss", "training_seed"))):
+        raise ValueError("The lower-rate retry differs from the protected stage")
+    failed = failure["candidate"]
+    tip = Path(failed["checkpoint"])
+    if (failure["passed"] is not False or failure.get("control") is not None or failed["passed"] is not False
+            or failed.get("infeasible_at") != failed_plan["start"] + RECOVERY_INTERVAL
+            or verify_tail(tip, failed_plan, "candidate") != failed):
+        raise ValueError("The new training stream requires the verified early fixed-mask stop")
+    stage = replace(baseline, target=5 * baseline.target // 6)
+    plan = {key: value for key, value in original.items()
+            if key not in ("joint_reserve_calibration", "skip_moving_opening_sha256", "clock", "wall_start")}
+    plan.update(stage=asdict(stage), training_seed=(original["training_seed"] + 1) % 2**32,
+                preceding_fixed_rejection_sha256=recipe_digest((failed_plan, failure)),
+                original_plan_sha256=recipe_digest(original), retire_expired_collector=True, control_strict_window_only=True)
+    return plan, stage, [failed_plan["sources"]["candidate"], str(tip)]
+
+
 def passed_challenger(work, deadline, *, attempt=ATTEMPT):
     result = work / attempt / RESULT
     observed = read(result) if timely_receipt(result, deadline) else None
     if not isinstance(observed, dict) or observed.get("passed") is not True:
         return False
+    if attempt == NEW_STREAM_ATTEMPT:
+        decision = result.with_name(f"progressive_attempt_{attempt}.json")
+        return (bool(observed.get("candidate", {}).get("checkpoint") and observed.get("control", {}).get("checkpoint"))
+                and timely_receipt(decision, deadline)
+                and read(decision) == {key: value for key, value in observed.items() if key != "occupied_seconds"})
     if attempt != PROTECTED_ATTEMPT:
         return True
     stage = Stage(**observed["stage"])
@@ -130,9 +178,10 @@ def adopted_challenger(work, *, attempt=ATTEMPT):
 def verified_challenger(root, work, state, original, *, create=False, attempt=ATTEMPT):
     from pruning_progressive_reanchor import _paired_result
 
-    if attempt not in (ATTEMPT, PROTECTED_ATTEMPT):
+    if attempt != ATTEMPT and attempt not in CHALLENGER_REASONS:
         raise ValueError("Unknown compact challenger")
     protected = attempt == PROTECTED_ATTEMPT
+    comparison_inputs = None
     directory = work / attempt
     deadline = original["deadline"]
     plan_path = directory / "plan.json"
@@ -145,7 +194,12 @@ def verified_challenger(root, work, state, original, *, create=False, attempt=AT
         plan_path, result_path, decision_path, candidate_path, calibration_path, pack_path,
     )):
         raise ValueError("The compact challenger lacks its timely plan, calibration or measurements")
-    plan, stage = protected_reserve_plan(root, work, state, original) if protected else challenger_plan(work, state, original)
+    if attempt == NEW_STREAM_ATTEMPT:
+        plan, stage, comparison_inputs = new_training_stream_plan(work, state, original)
+    elif protected:
+        plan, stage = protected_reserve_plan(root, work, state, original)
+    else:
+        plan, stage = challenger_plan(work, state, original)
     if read(plan_path) != plan:
         raise ValueError("The compact challenger plan differs from its registered inputs")
     result, expected = read(result_path), read(decision_path)
@@ -167,7 +221,7 @@ def verified_challenger(root, work, state, original, *, create=False, attempt=AT
         raise ValueError("The compact challenger changed its signed opening")
     run = Path(result["candidate"]["checkpoint"]).parents[1]
     inputs = {"prune.bounded_pack": str(pack_path), "prune.bounded_digest": digest}
-    if protected:
+    if protected_pruning_policy(plan):
         if (calibration.get("exclude_groups") != plan["exclude_groups"]
                 or calibration.get("pruning_config") != plan["pruning_config"]):
             raise ValueError("The protected reserve opening changed its pruning exclusions")
@@ -177,7 +231,7 @@ def verified_challenger(root, work, state, original, *, create=False, attempt=AT
             raise ValueError("The protected reserve did not realize all four full cuts")
     validate_training_inputs(run, inputs)
     decision = _paired_result(root, directory, state, plan, stage, result, attempt=attempt)
-    if protected and (decision["mask_net"] != stage.nominal_net or decision["net"] < stage.minimum_net):
+    if protected_pruning_policy(plan) and (decision["mask_net"] != stage.nominal_net or decision["net"] < stage.minimum_net):
         raise ValueError("The protected reserve checkpoint did not retain the registered dose")
     proof = {"plan_sha256": recipe_digest(plan), "decision_sha256": recipe_digest(decision), "pack_sha256": digest,
              "result_sha256": recipe_digest(read(result_path)), "passed": True}
@@ -188,4 +242,7 @@ def verified_challenger(root, work, state, original, *, create=False, attempt=AT
         record(witness, proof)
     if not timely_receipt(witness, deadline) or read(witness) != proof:
         raise ValueError("The compact challenger acceptance witness is incomplete or changed")
-    return plan, stage, {**decision, "reanchor_sha256": recipe_digest(proof)}
+    accepted = {**decision, "reanchor_sha256": recipe_digest(proof)}
+    if comparison_inputs is not None:
+        accepted["comparison_inputs"] = comparison_inputs
+    return plan, stage, accepted
