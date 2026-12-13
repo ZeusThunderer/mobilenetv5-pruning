@@ -375,12 +375,15 @@ def verified_live_panel_consensus(events, cuts, anchor, *, complete=False, energ
     return screens
 
 
-def verified_stage2_allocation(events, cuts, anchor, target, fraction, *, complete=False, interval=64, positive_offsets=()):
+def verified_stage2_allocation(events, cuts, anchor, target, fraction, *, complete=False, interval=64, positive_offsets=(),
+                               maximum_count=None):
+    from sparsify.pruning.reconstruction import stage2_cut_limit
+
     if type(interval) is not int or interval <= 0:
         raise ValueError("Invalid stage 2 allocation interval")
     screens = [row for row in events if row["kind"] == "stage2_allocation_screen"]
     steps = (anchor + interval, anchor + 2 * interval)
-    limit = math.floor(target * fraction)
+    limit = stage2_cut_limit(target, fraction, maximum_count)
     if [row["step"] for row in screens] != list(steps[:len(screens)]) or complete and len(screens) != len(steps):
         raise ValueError("Stage 2 cut allocation requires two full-count screens")
     for row in screens:

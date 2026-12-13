@@ -23,6 +23,7 @@ from pruning_progressive import (
     protected_pruning_policy,
     recovery_ceiling,
     reserve_stage,
+    stage2_max_count,
     stage2_offsets,
 )
 from pruning_sustained import committed_before, recipe_digest
@@ -71,6 +72,7 @@ def committed_compact_pair(root, state, deadline, *, growth_margins=True, expect
             or plan.get("candidate_first") is not True or plan.get("four_cut_tail") is not True
             or plan.get("continuous_compact_recovery") is not True or plan.get("max_layer_cut_fraction") != LAYER_CUT_FRACTION
             or plan.get("grad_accum_steps", 1) != 1 or plan.get("live_stage2_cut_fraction") != .18
+            or proof.get("live_stage2_max_count") != stage2_max_count(plan, attempt)
             or end not in range(stage.end, recovery_ceiling(stage, plan) + 1, RECOVERY_INTERVAL)
             or result["stage"] != plan["stage"] or result["plan_sha256"] != digest or not result["passed"]
             or recipe_digest(result) != proof["decision_sha256"] or result["net"] != state["net_removed"]

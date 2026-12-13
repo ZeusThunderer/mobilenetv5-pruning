@@ -308,10 +308,13 @@ def apply_bounded_opening(state, pack, digest, *, resume):
 
     enabled = getattr(state.cfg.prune, "enable_stage2_live", False)
     offsets = getattr(state.cfg.prune, "stage2_live_offsets", None)
+    maximum = getattr(state.cfg.prune, "live_stage2_max_count", None)
     if resume and state.tracker.get("bounded_stage2_live", False) is not enabled:
         raise ValueError("The checkpoint has a different live Stage 2 scope")
     if resume and state.tracker.get("bounded_stage2_live_offsets") != offsets:
         raise ValueError("The checkpoint has different live Stage 2 offsets")
+    if resume and state.tracker.get("bounded_stage2_max_count") != maximum:
+        raise ValueError("The checkpoint has a different absolute Stage 2 cut limit")
     supplemental_slots = stage2_live_slots(state, pack) if enabled else None
     state.channel_pairs = pack["layout"]
     if "layer_costs" in pack:
@@ -324,6 +327,8 @@ def apply_bounded_opening(state, pack, digest, *, resume):
         state.tracker["bounded_stage2_live"] = True
         if offsets is not None:
             state.tracker["bounded_stage2_live_offsets"] = offsets.copy()
+        if maximum is not None:
+            state.tracker["bounded_stage2_max_count"] = maximum
 
 
 def main() -> None:
@@ -371,6 +376,7 @@ def main() -> None:
     live_consensus = getattr(cfg.prune, "live_panel_consensus", False)
     consensus_energy_cap = getattr(cfg.prune, "live_panel_consensus_energy_cap", None)
     stage2_fraction = getattr(cfg.prune, "live_stage2_cut_fraction", None)
+    stage2_maximum = getattr(cfg.prune, "live_stage2_max_count", None)
     layer_fraction = getattr(cfg.prune, "max_layer_cut_fraction", None)
     enable_stage2_live = getattr(cfg.prune, "enable_stage2_live", False)
     stage2_live_offsets = getattr(cfg.prune, "stage2_live_offsets", None)
@@ -400,6 +406,8 @@ def main() -> None:
             not protected_stage3 or last_cut_offset not in (CUT_INTERVAL, 3 * CUT_INTERVAL, *PROTECTED_WIDE_CUT_OFFSETS)
             or getattr(cfg.prune, "calibrated_allocation", None) is not True or stage2_fraction != .18 or layer_fraction != .12):
         raise ValueError("Live Stage 2 requires a protected archived 2-, 4-, 8- or 13-cut Stage 3 schedule and calibrated quotas")
+    if stage2_maximum is not None and (not enable_stage2_live or type(stage2_maximum) is not int or stage2_maximum <= 0):
+        raise ValueError("An absolute Stage 2 cut limit requires a positive integer and the live Stage 2 scope")
     if type(live_consensus) is not bool:
         raise ValueError("Live panel consensus must be boolean")
     if consensus_energy_cap is not None and (
@@ -544,6 +552,7 @@ def main() -> None:
                 or live_consensus and previous_prune.get("noise_floor") != cfg.prune.noise_floor):
             raise ValueError("Live panel consensus settings changed on resume")
         if (previous_prune.get("live_stage2_cut_fraction") != stage2_fraction
+                or previous_prune.get("live_stage2_max_count") != stage2_maximum
                 or previous_prune.get("enable_stage2_live", False) is not enable_stage2_live
                 or stage2_fraction is not None and previous_prune.get("noise_floor") != cfg.prune.noise_floor):
             raise ValueError("Live stage 2 quota settings changed on resume")

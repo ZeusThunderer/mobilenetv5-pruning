@@ -155,6 +155,27 @@ def test_stage2_quota_larger_prefix_probes_keep_the_original_absolute_limit():
     assert stats["pos_sixty_percent_minimum_spend"] == pytest.approx(.027)
 
 
+def test_curvature_selection_keeps_the_absolute_stage2_quota_when_the_total_dose_rises():
+    names = ("blocks.2.linear.weight", "blocks.3.linear.weight")
+    params = [torch.nn.Parameter(torch.ones((1, 16))) for _ in names]
+    optimizer = torch.optim.Adam(params)
+    for parameter in params:
+        optimizer.state[parameter].update(step=torch.tensor(1.), exp_avg_sq=torch.full_like(parameter, 1e-8))
+    gradients = [torch.full_like(params[0], .0001), torch.full_like(params[1], .0005)]
+    state = SimpleNamespace(halt=HaltWeights(params), optimizer=optimizer, pruner=SignedPruner(.05),
+                            collector=SimpleNamespace(grads=gradients),
+                            prunables=[SimpleNamespace(name=name, group="backbone", param=param)
+                                       for name, param in zip(names, params, strict=True)])
+    gram = torch.eye(reconstruction.BLOCK).unsqueeze(0)
+    options = {"block": True, "curvature": True, "minimize_signed_spend": True, "signed_spend_margin": .001,
+               "activation_residual": True, "budget_window": (2, 0.), "live_stage2_cut_fraction": .5}
+    layout = dict.fromkeys(names, gram)
+    for maximum, expected in ((None, 5), (3, 3)):
+        edits, stats = reconstruction.select_edits(state, layout, 10, 1., live_stage2_max_count=maximum, **options)
+        assert stats["pos_n"] == 10 and stats["stage2_limit"] == stats["stage2_count"] == expected
+        assert edits[names[0]]["index"].numel() == expected
+
+
 @pytest.mark.parametrize(("budget", "expected"), [(.05, [0, 7, 10]), (.0105, [0, 6])])
 def test_tensor_and_stage_quotas_keep_exact_cheapest_signed_prefix(budget, expected):
     scores = torch.tensor([.002, .003, .005, .0025, .004, .006, .007, .009, .010, .012, .013, .014])

@@ -122,12 +122,14 @@ def prune_hook(logger, *, start=0, attenuation=False):
                 layer_cut_limit_matches,
                 refresh_block_layout,
                 select_edits,
+                stage2_cut_limit,
                 widen_row_cuts,
             )
 
             consensus = getattr(state.cfg.prune, "live_panel_consensus", False)
             energy_cap = getattr(state.cfg.prune, "live_panel_consensus_energy_cap", None)
             stage2_fraction = getattr(state.cfg.prune, "live_stage2_cut_fraction", None)
+            stage2_maximum = getattr(state.cfg.prune, "live_stage2_max_count", None)
             layer_fraction = getattr(state.cfg.prune, "max_layer_cut_fraction", None)
             if stage2_fraction is not None and state.cfg.prune.every not in (64, 132):
                 raise ValueError("A live stage 2 quota requires 64- or 132-update cut intervals")
@@ -166,6 +168,8 @@ def prune_hook(logger, *, start=0, attenuation=False):
                 ranking["live_panel_consensus_energy_cap"] = energy_cap
             if stage2_fraction is not None:
                 ranking["live_stage2_cut_fraction"] = stage2_fraction
+            if stage2_maximum is not None:
+                ranking["live_stage2_max_count"] = stage2_maximum
             if layer_fraction is not None:
                 ranking["max_layer_cut_fraction"] = layer_fraction
             if (carry_ceiling := getattr(state.cfg.prune, "bounded_carry_ceiling", None)) is not None:
@@ -243,7 +247,7 @@ def prune_hook(logger, *, start=0, attenuation=False):
             if stage2_fraction is not None:
                 interval = state.cfg.prune.every
                 target = state.cfg.prune.adaptive_cut_target
-                quota = math.floor(stage2_fraction * target)
+                quota = stage2_cut_limit(target, stage2_fraction, stage2_maximum)
                 limit = state.pruner.budget_pos if budget_limit is None else budget_limit
                 if st["neg_n"] or st["pos_n"] > 0 and not 0 < st["pos_sum"] <= limit:
                     raise ValueError("Live stage 2 selection differs from the verified signed budget")

@@ -133,13 +133,13 @@ def test_frozen_opening_precedes_live_stage2_and_is_reused_on_resume(tmp_path, s
             trainer.apply_bounded_opening(switched, pack, "frozen", resume=True)
 
 
-@pytest.mark.parametrize("cuts, resume, offsets, empty_added", [
-    (2, False, None, False), (2, True, None, False), (4, False, None, False), (8, True, None, False),
-    (4, True, [132, 264], False), (8, True, [132, 396, 924], False), (4, False, [132, 264], True),
-    (13, True, [132, 264], False),
+@pytest.mark.parametrize("cuts, resume, offsets, empty_added, maximum", [
+    (2, False, None, False, None), (2, True, None, False, None), (4, False, None, False, None), (8, True, None, False, None),
+    (4, True, [132, 264], False, None), (8, True, [132, 396, 924], False, None), (4, False, [132, 264], True, None),
+    (13, True, [132, 264], False, None), (4, True, [132, 264], False, 1),
 ])
 def test_archived_curvature_exposes_stage2_only_at_registered_offsets(
-    tmp_path, monkeypatch, stage2_live_opening, cuts, resume, offsets, empty_added,
+    tmp_path, monkeypatch, stage2_live_opening, cuts, resume, offsets, empty_added, maximum,
 ):
     from sparsify.pruning import reconstruction
 
@@ -155,10 +155,12 @@ def test_archived_curvature_exposes_stage2_only_at_registered_offsets(
         state.cfg.prune.every = 132
         state.cfg.prune.until_offset = (cuts - 1) * 132
         state.cfg.prune.live_stage2_cut_fraction = .18
-        state.cfg.prune.adaptive_cut_target = 6
+        state.cfg.prune.adaptive_cut_target = 6 if maximum is None else 12
         state.cfg.prune.bounded_risk_cap = .001
         if offsets is not None:
             state.cfg.prune.stage2_live_offsets = offsets.copy()
+        if maximum is not None:
+            state.cfg.prune.live_stage2_max_count = maximum
         return state
 
     state = build_arm()
@@ -171,6 +173,12 @@ def test_archived_curvature_exposes_stage2_only_at_registered_offsets(
             changed.cfg.prune.stage2_live_offsets.pop()
             checkpoint.load(changed, saved)
             with pytest.raises(ValueError, match="different live Stage 2 offsets"):
+                trainer.apply_bounded_opening(changed, pack, "frozen", resume=True)
+        if maximum is not None:
+            changed = build_arm()
+            changed.cfg.prune.live_stage2_max_count += 1
+            checkpoint.load(changed, saved)
+            with pytest.raises(ValueError, match="different absolute Stage 2 cut limit"):
                 trainer.apply_bounded_opening(changed, pack, "frozen", resume=True)
         state = build_arm()
         checkpoint.load(state, saved)
@@ -187,6 +195,7 @@ def test_archived_curvature_exposes_stage2_only_at_registered_offsets(
         assert {name for name, i in slots.items() if i not in state.pruner.exclude} == allowed
         assert ranking["layer_costs"] == ({stage3: .75, **dict.fromkeys(pack["stage2_live_layout"], 1.)}
                                           if live_stage2 else pack["layer_costs"])
+        assert ranking.get("live_stage2_max_count") == maximum
         if not attempted:
             attempted.append("failed selection")
             raise RuntimeError("selection failed")
@@ -197,10 +206,10 @@ def test_archived_curvature_exposes_stage2_only_at_registered_offsets(
             layer_counts[stage2] = 1
         edits = {}
         for name, count in layer_counts.items():
-            first = offset // 132 * 8 if name == stage3 else offset // 132 - 1
+            first = offset // 132 * (target + 2) if name == stage3 else offset // 132 - 1
             indexes = torch.arange(first, first + count)
             weights = state.prunables[slots[name]].param.detach().flatten()[indexes]
-            edits[name] = {"index": indexes, "value": weights, "wdw": torch.full_like(weights, .0001)}
+            edits[name] = {"index": indexes, "value": weights, "wdw": torch.full_like(weights, .00005 if maximum else .0001)}
         return edits, {"cut_target": target, "pos_n": target, "neg_n": 0, "stage2_count": int(selected_stage2),
                        "live_stage2_cut_fraction": .18, "stage2_limit": 1,
                        "pos_sum": math.fsum(edit["wdw"].double().sum().item() for edit in edits.values())}

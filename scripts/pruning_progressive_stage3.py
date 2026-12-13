@@ -29,6 +29,7 @@ from pruning_progressive import (
     read,
     recipe_digest,
     recovery_window_passes,
+    stage2_max_count,
     stage2_offsets,
 )
 from pruning_progressive_rescue import timely_receipt
@@ -151,6 +152,7 @@ def accepted_width_pair(root, state, deadline, *, quality, prior_cuts=OPENING_ON
                 or original.get("candidate_first") is not True or original.get("continuous_compact_recovery") is not True
                 or (original["min_top1"], original["max_loss"], original["total"]) != quality
                 or protected_pruning_policy(original) != protected_pruning_policy(proof)
+                or proof.get("live_stage2_max_count") != stage2_max_count(original, attempt)
                 or any(original.get(key) != proof.get(key) for key in ("registration_sha256", "training_seed",
                                                                        "grad_accum_steps", "max_layer_cut_fraction"))
                 or read(cycle / "accepted.json") != state
@@ -262,9 +264,12 @@ def small_dose_headroom(top1, gaps, floor):
             and ce[1] <= .0025 and .0025 < ce[2] <= .003 and gaps[-1]["ce_gap"] <= .0025)
 
 
-def stage3_dose_probe(root, state, deadline, *, quality, bracket=False, sixty_percent=False, allow_scope_reserve=False):
+def stage3_dose_probe(root, state, deadline, *, quality, bracket=False, sixty_percent=False, allow_scope_reserve=False,
+                      fixed_stage2=False):
     """Qualify a larger dose using a committed pair and its observed signed capacity."""
     from pruning_progressive_compact_dose import committed_compact_pair
+
+    from sparsify.pruning.reconstruction import stage2_cut_limit
 
     proof = state.get("deadline_policy", {}).get("progressive", {})
     cuts = proof.get("stage", {}).get("cuts")
@@ -283,6 +288,10 @@ def stage3_dose_probe(root, state, deadline, *, quality, bracket=False, sixty_pe
         if ([row["step"] for row in rows] != prior.cut_steps
                 or any(row["pos_n"] != prior.target or row["neg_n"] or row["risk_cap"] != RISK_CAP for row in rows)):
             return None
+        if fixed_stage2:
+            limit = stage2_cut_limit(prior.target, original["live_stage2_cut_fraction"], proof.get("live_stage2_max_count"))
+            if limit <= 0 or any(row.get("stage2_limit") != limit for row in rows[1:]):
+                return None
         ceiling = effective_dose_ceiling(proof)
         decision = read(root / f"cycle_{state['cycle']:03d}" / proof["work"] / f"progressive_attempt_{proof['attempt']}.json")
         observations = decision["candidate"]["window"]
@@ -307,14 +316,17 @@ def stage3_dose_probe(root, state, deadline, *, quality, bracket=False, sixty_pe
             ):
                 return replace(incumbent, target=target), incumbent, recipe_digest((state, original, rows, target))
         full_step = standard or one_elevated_ce_gap(observations, gaps, quality[0])
-        if not full_step and not (bracket and small_dose_headroom(window, gaps, quality[0])):
+        fixed_scope_headroom = (fixed_stage2 and not full_step and len(stage2_offsets(proof)) > 1 and state["step"] == prior.end
+                                and len(window) == len(gaps) == 3 and window[0] >= quality[0] + .0002
+                                and all(row["ce_gap"] <= .0045 and row["top1_gap"] >= -.0025 for row in gaps))
+        if not (full_step or fixed_scope_headroom or bracket and small_dose_headroom(window, gaps, quality[0])):
             return None
         for kind, factor, slack in (("wider", 7, .0008), ("larger", 6, .0003)):
             observed_target = (factor * prior.target + 4) // 5
             if (window[1] < quality[0] + slack
                     or kind == "wider" and (not standard or window[0] < quality[0] + .0003)):
                 continue
-            target = observed_target if full_step else (11 * prior.target + 9) // 10
+            target = observed_target if full_step or fixed_scope_headroom else (11 * prior.target + 9) // 10
             if ceiling is not None and target >= ceiling:
                 if not bracket or kind != "larger":
                     continue
@@ -322,16 +334,19 @@ def stage3_dose_probe(root, state, deadline, *, quality, bracket=False, sixty_pe
                 if increment < math.ceil(prior.target / 20):
                     continue
                 target = prior.target + increment
+            spend_margin = .65 if fixed_scope_headroom else 1.
             for row in rows[1:]:
                 spend = row.get(f"pos_{kind}_minimum_spend")
                 if (row.get(f"pos_{kind}_target") != observed_target or type(spend) not in (int, float)
-                        or not 0 < row["pos_min_target_spend"] <= spend <= min(row["pos_selection_cap"], SIGNED_BUDGET)):
+                        or not 0 < row["pos_min_target_spend"] <= spend <= spend_margin * min(row["pos_selection_cap"], SIGNED_BUDGET)):
                     break
             else:
                 evidence = (state, original, rows)
                 if target != observed_target:
                     # Each new victim has positive cost, so a feasible longer prefix bounds this one.
                     evidence += (ceiling, target)
+                if fixed_stage2:
+                    evidence += (limit,)
                 return replace(incumbent, target=target), incumbent, recipe_digest(evidence)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         pass
@@ -403,7 +418,8 @@ def slower_dose_reserve(root, state, deadline, *, quality):
         witness = stage3_dose_probe(root, baseline, deadline, quality=quality,
                                     bracket=original.get("stage3_dose_bracket") is True,
                                     sixty_percent=original.get("stage3_sixty_percent_dose") is True,
-                                    allow_scope_reserve=original.get("use_stage2_scope_reserve") is True)
+                                    allow_scope_reserve=original.get("use_stage2_scope_reserve") is True,
+                                    fixed_stage2=original.get("stage3_fixed_stage2_dose") is True)
         if (witness is None or baseline["cycle"] != state["cycle"] - 1 or baseline["checkpoint"] != state["previous_checkpoint"]
                 or state["live_weights"] != baseline["live_weights"] - state["net_removed"]):
             return None

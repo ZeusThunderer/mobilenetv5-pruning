@@ -1544,7 +1544,31 @@ The controller replays the cut and return evidence before treating this as
 a measured rejection. Survivors still need the physical and holdout checks.
 Using C424's timing as a reference, a definite failure after the +333 return
 would avoid about eleven minutes of updates and evaluations plus the checkpoint
-write. The production guard has not yet been exercised.
+write. The early rejection still awaits a live failure case.
+
+C426 recorded both Stage 2 cuts at their 7,721-weight cap. At +333 the
+return history showed 5,055 Stage 2 weights restored, leaving 10,387
+additionally masked against the required 7,722. The early check let the
+candidate continue to its strict recovery window.
+
+A protected dose trial can now adopt the accepted predecessor's absolute
+Stage 2 quota. The candidate can increase its Stage 3 allocation while
+keeping Stage 2 selection bounded by the count used in the signed prefix
+screen. Its reserve retains the previous configuration and can
+reuse the exact same-endpoint control. The cap follows the winning arm
+into subsequent cycles and is checked in training, resume, signed-event
+replay, and checkpoint acceptance.
+
+For an expanded Stage 2 pair accepted at its first endpoint, the capped
+comparison can try a 20% dose increase when every matched CE gap is at most
+0.0045, the paired top-1 drop stays within 0.25 points, and the weakest
+absolute holdout exceeds the floor by at least 0.02 points. Each observed
+20%-larger signed prefix must use at most 65% of its available cap. The
+existing paired acceptance, minimum removal, Stage 2 retention and rate
+checks still govern the trial. A dry registration from the committed C425
+pair offers 51,474 weights per cut with a 7,721-weight Stage 2 cap and the
+42,895 reserve. C426 keeps its frozen plan. Production qualification of
+the larger capped dose is pending.
 
 A same-dose reserve after a measured Stage 2 scope rejection can now
 qualify the next dose or width increase from its own committed candidate,

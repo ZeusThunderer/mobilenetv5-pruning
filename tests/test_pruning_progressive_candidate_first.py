@@ -278,13 +278,17 @@ def test_sixty_percent_dose_records_a_measured_opening_shortfall(progressive, tm
     assert progressive.signed_width_shortfall(tmp_path, plan, stage, name) is None
 
 
-def test_stage2_mask_shortfall_replays_only_for_verified_expanded_arms(progressive, tmp_path):
+@pytest.mark.parametrize("maximum", [None, 14])
+def test_stage2_mask_shortfall_replays_only_for_verified_expanded_arms(progressive, tmp_path, maximum):
     from fast_pruning import QualityStop
     from pruning_campaign import prepare_training
 
     stage = progressive.Stage(start=1129000, cuts=8, target=100, lr=1.9e-6)
     plan = {"cycle": 422, "work": "progressive_v3", "stage2_second_cut": True, "stage2_live_offsets": [132, 264],
             "stage2_reserve_offsets": [132], "stage2_early_mask_guard": True, "live_stage2_cut_fraction": .18}
+    limit = 18 if maximum is None else maximum
+    if maximum is not None:
+        plan["live_stage2_max_count"] = maximum
     name = progressive.arm_name(tmp_path, plan, "candidate_0", moving=True)
     run = tmp_path / name
     run.mkdir()
@@ -292,9 +296,9 @@ def test_stage2_mask_shortfall_replays_only_for_verified_expanded_arms(progressi
     for index, step in enumerate(stage.cut_steps[:3]):
         cut = {"kind": "prune", "step": step, "pos_n": 100, "neg_n": 0}
         if index:
-            cut.update(stage2_count=14, stage2_limit=18, live_stage2_cut_fraction=.18)
+            cut.update(stage2_count=14, stage2_limit=limit, live_stage2_cut_fraction=.18)
             rows.append({"kind": "stage2_allocation_screen", "step": step, "target_count": 100,
-                         "selected_count": 100, "stage2_count": 14, "stage2_limit": 18, "passed": True})
+                         "selected_count": 100, "stage2_count": 14, "stage2_limit": limit, "passed": True})
         rows.extend((cut, {"kind": "defrost", "step": step + 69, "restored": 30, "stage2_restored": (0, 8, 7)[index],
                            "target": 30, "recent_cut_step": step, "recent_gradient_steps": 69, "recent_restarted": 30,
                            "recent_signed_benefit": 1.}))
@@ -313,14 +317,15 @@ def test_stage2_mask_shortfall_replays_only_for_verified_expanded_arms(progressi
     assert progressive.signed_width_shortfall(tmp_path, plan, stage, name) is None
 
 
-@pytest.mark.parametrize(("cuts", "accuracy", "ce_peak", "ceiling", "target", "small"), [
-    (8, .8354, .001, None, 36767, False), (8, .8361, .001, None, 42895, False), (8, .8361, .0034, None, 36767, False),
-    (8, .8361, .001, 36767, 33703, False), (8, .8361, .001, 33703, 32171, False),
-    (8, .8356, .00268567, None, 33703, True), (13, .8356, .00268567, None, 33703, True),
-    (8, .837, .001, None, 49023, False),
+@pytest.mark.parametrize(("cuts", "accuracy", "ce_peak", "ceiling", "target", "small", "fixed_stage2"), [
+    (8, .8354, .001, None, 36767, False, False), (8, .8361, .001, None, 42895, False, False),
+    (8, .8361, .0034, None, 36767, False, False), (8, .8361, .001, 36767, 33703, False, False),
+    (8, .8361, .001, 33703, 32171, False, False), (8, .8356, .00268567, None, 33703, True, False),
+    (13, .8356, .00268567, None, 33703, True, False), (8, .837, .001, None, 49023, False, False),
+    (8, .8354, .004223, None, 36767, False, True),
 ])
 def test_observed_dose_probe_keeps_scope_and_reuses_the_control(
-    tmp_path, progressive, monkeypatch, cuts, accuracy, ce_peak, ceiling, target, small,
+    tmp_path, progressive, monkeypatch, cuts, accuracy, ce_peak, ceiling, target, small, fixed_stage2,
 ):
     stage3 = importlib.import_module("pruning_progressive_stage3")
     compact = importlib.import_module("pruning_progressive_compact_dose")
@@ -352,6 +357,13 @@ def test_observed_dose_probe_keeps_scope_and_reuses_the_control(
              "net_removed": prior.nominal_net, "cycle_compute_seconds": 2000, "reason": "progressive_paired_holdout",
              "deadline_policy": {"progressive": proof}}
     original = {"min_top1": quality[0], "max_loss": quality[1], "total": quality[2]}
+    limit = math.floor(.18 * prior.target)
+    if fixed_stage2:
+        proof["stage2_live_offsets"] = [132, 264]
+        original.update(live_stage2_cut_fraction=.18, stage2_live_offsets=[132, 264])
+        for row in rows[1:]:
+            row["stage2_limit"] = limit
+        metrics.write_text("".join(json.dumps(row) + "\n" for row in rows))
     sixty_percent = target == 49023
     if sixty_percent:
         original.update(incumbent_target=25000, stage3_dose_predecessor_sha256="prior-dose")
@@ -364,6 +376,8 @@ def test_observed_dose_probe_keeps_scope_and_reuses_the_control(
     gaps = ((.00086811, -.0003), (ce_peak, -.0009), (.00246672, .0002)) if small else (
         (ce_peak, 0.), (.0015, 0.), (.001, 0.),
     )
+    if fixed_stage2:
+        gaps = ((.002997, -.0019), (ce_peak, -.0003), (.003827, -.0007))
     paired = [{"ce_gap": ce, "top1_gap": top1} for ce, top1 in gaps]
     decision_file = history / "progressive_attempt_0.json"
     previous_decision = {"candidate": {"window": window}, "paired": paired,
@@ -375,7 +389,15 @@ def test_observed_dose_probe_keeps_scope_and_reuses_the_control(
     bracket = ceiling is not None or small
     options = {**original, "prunable_weights": quality[2], "mode": "moving", "progressive_pruning": request,
                "progressive_stage2_second_cut": True, "progressive_stage3_observed_dose": True,
-               "progressive_stage3_bracket_dose": bracket, "progressive_stage3_sixty_percent_dose": sixty_percent}
+               "progressive_stage3_bracket_dose": bracket, "progressive_stage3_sixty_percent_dose": sixty_percent,
+               "progressive_stage3_fixed_stage2_dose": fixed_stage2}
+    if fixed_stage2:
+        assert stage3.stage3_dose_probe(tmp_path, state, deadline, quality=quality) is None
+        rows[-1]["stage2_limit"] = limit + 1
+        metrics.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        assert stage3.stage3_dose_probe(tmp_path, state, deadline, quality=quality, fixed_stage2=True) is None
+        rows[-1]["stage2_limit"] = limit
+        metrics.write_text("".join(json.dumps(row) + "\n" for row in rows))
     if sixty_percent:
         monkeypatch.setattr(stage3, "stage2_scope_probe", lambda *_a, **_kw: (
             replace(prior, start=state["step"]), "same-dose-scope", True,
@@ -410,6 +432,10 @@ def test_observed_dose_probe_keeps_scope_and_reuses_the_control(
     assert plan["joint_reserve_calibration"] and "shared_reserve_calibration" not in plan
     assert plan.get("stage3_dose_bracket", False) is bracket
     assert plan.get("stage3_sixty_percent_dose", False) is sixty_percent
+    assert plan.get("stage3_fixed_stage2_dose", False) is fixed_stage2
+    if fixed_stage2:
+        assert plan["live_stage2_max_count"] == limit
+        assert progressive.stage2_max_count(plan, 0) == limit and progressive.stage2_max_count(plan, 1) is None
     if ceiling is not None:
         assert target < ceiling
     assert progressive.comparison_control_key(plan, stage, stage.end) == progressive.comparison_control_key(plan, reserve, reserve.end)
@@ -417,7 +443,7 @@ def test_observed_dose_probe_keeps_scope_and_reuses_the_control(
         assert progressive.stage2_second_cut_arm(plan, f"fast_c422_{proof['work']}_candidate_{arm}")
         assert progressive.stage2_second_cut_result(plan, state, arm)
     disabled = {**options, "progressive_stage3_observed_dose": False, "progressive_stage3_bracket_dose": False,
-                "progressive_stage3_sixty_percent_dose": False}
+                "progressive_stage3_sixty_percent_dose": False, "progressive_stage3_fixed_stage2_dose": False}
     assert progressive.registered_plan(tmp_path, work, state, disabled, compute) == (plan, stage)
 
     control_key = progressive.comparison_control_key(plan, stage, stage.end)
@@ -429,6 +455,11 @@ def test_observed_dose_probe_keeps_scope_and_reuses_the_control(
                    "passed": True, "window": list(window.values()), "endpoint": stage.end}
         progressive.record(work / f"progressive_{label}.json", receipt)
         receipts.append(receipt)
+        if fixed_stage2 and label == "candidate_0":
+            run_path = tmp_path / run
+            run_path.mkdir()
+            cut = {"kind": "prune", "step": stage.start + 132, "stage2_count": 2200, "stage2_limit": limit}
+            (run_path / "metrics.jsonl").write_text(json.dumps(cut) + "\n")
     monkeypatch.setattr(progressive, "verify_arm", lambda *_a, **_kw: (window, None))
     monkeypatch.setattr(progressive, "verify_dose", lambda *_a: (stage.nominal_net, stage.nominal_net))
     monkeypatch.setattr(progressive, "stage2_checkpoint_counts", lambda path: (5000, 0) if path == parent else (2300, 2700))
@@ -437,10 +468,22 @@ def test_observed_dose_probe_keeps_scope_and_reuses_the_control(
     accepted = {**proof, "stage": asdict(stage), "decision_sha256": progressive.recipe_digest(decision),
                 "quality_streak": progressive.quality_streak(plan, state, decision, 0),
                 "control_checkpoint": receipts[1]["checkpoint"]}
+    if fixed_stage2:
+        accepted["live_stage2_max_count"] = limit
     pending = {"deadline_policy": {"progressive": accepted}, "checkpoint": receipts[0]["checkpoint"], "step": stage.end,
                "net_removed": decision["net"], "live_weights": state["live_weights"] - decision["net"]}
     monkeypatch.setattr(progressive, "committed_before", lambda directory, *_a, **_kw: directory == work.parent)
+    if fixed_stage2:
+        accepted["live_stage2_max_count"] += 1
+        with pytest.raises(ValueError, match="different live Stage 2 scope"):
+            progressive.verify_pending(work.parent, state, pending, compute.deadline)
+        accepted["live_stage2_max_count"] = limit
     assert progressive.verify_pending(work.parent, state, pending, compute.deadline)
+    if fixed_stage2:
+        cut["stage2_limit"] += 1
+        (run_path / "metrics.jsonl").write_text(json.dumps(cut) + "\n")
+        with pytest.raises(ValueError, match="differs from the frozen absolute quota"):
+            progressive.stage2_retention(plan, stage, receipts[0])
 
     def verify_pair(_root, accepted, _deadline, **_kwargs):
         return (prior, original) if accepted["cycle"] == 421 else (stage, plan)
@@ -450,6 +493,8 @@ def test_observed_dose_probe_keeps_scope_and_reuses_the_control(
                    "checkpoint": str(tmp_path / "wider"), "live_weights": state["live_weights"] - stage.nominal_net,
                    "net_removed": stage.nominal_net, "cycle_compute_seconds": 3400 if sixty_percent else 3000,
                    "deadline_policy": {"progressive": {**proof, "stage": asdict(stage)}}}
+    if fixed_stage2:
+        wider_state["deadline_policy"]["progressive"]["live_stage2_max_count"] = limit
     slower, digest = stage3.slower_dose_reserve(tmp_path, wider_state, deadline, quality=quality)
     assert slower == replace(prior, start=wider_state["step"])
     followup_work = tmp_path / "cycle_423" / proof["work"]
@@ -458,6 +503,8 @@ def test_observed_dose_probe_keeps_scope_and_reuses_the_control(
     assert rolled_back == slower and followup["parent"] == wider_state["checkpoint"]
     assert followup["slower_stage3_dose_sha256"] == digest
     assert progressive.dose_ceiling(followup, wider_state, 0) == target
+    if fixed_stage2:
+        assert followup["live_stage2_max_count"] == limit
     assert stage3.slower_dose_reserve(tmp_path, {**wider_state, "cycle_compute_seconds": 2000}, deadline, quality=quality) is None
 
     rows[-1]["pos_larger_minimum_spend"] = rows[-1]["pos_wider_minimum_spend"] = .006

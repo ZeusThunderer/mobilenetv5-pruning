@@ -429,12 +429,14 @@ def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path,
     early_stage2 = offsets is not None and len(offsets) > 1
     if early_stage2:
         cut["stage2_early_mask_guard"] = True
+        cut["live_stage2_max_count"] = 3
 
     def worker_ready(cfg):
         assert getattr(cfg.prune, "enable_stage2_live", False) is enable_stage2_live
         assert cfg.prune.until_offset == last_cut
         assert getattr(cfg.prune, "stage2_live_offsets", None) == offsets
         assert getattr(cfg.prune, "stage2_early_mask_guard", False) is early_stage2
+        assert getattr(cfg.prune, "live_stage2_max_count", None) == (3 if early_stage2 else None)
         raise InterruptedError("verified archived opening")
 
     monkeypatch.chdir(tmp_path)

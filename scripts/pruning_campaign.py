@@ -1143,6 +1143,11 @@ def ensure_training(
             raise ValueError("Live Stage 2 requires a protected archived 2-, 4-, 8- or 13-cut Stage 3 schedule and calibrated quotas")
         if enable_stage2_live:
             options["prune.enable_stage2_live"] = True
+        stage2_maximum = bounded_cut.get("live_stage2_max_count")
+        if stage2_maximum is not None:
+            if not enable_stage2_live or type(stage2_maximum) is not int or stage2_maximum <= 0:
+                raise ValueError("An absolute Stage 2 cut limit requires a positive integer and the live Stage 2 scope")
+            options["prune.live_stage2_max_count"] = stage2_maximum
         offsets = None
         if "stage2_live_offsets" in bounded_cut:
             from sparsify.train.hooks import validate_stage2_live_offsets
@@ -1336,6 +1341,7 @@ def ensure_training(
                 "prune.stage2_live_offsets": None,
                 "prune.stage2_early_mask_guard": None,
                 "prune.live_stage2_cut_fraction": None,
+                "prune.live_stage2_max_count": None,
                 "prune.max_layer_cut_fraction": None,
                 "defrost.repair_recent": None,
                 "defrost.recent_postmask_gradients": False,

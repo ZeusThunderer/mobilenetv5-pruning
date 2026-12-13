@@ -163,12 +163,21 @@ def layer_cut_limit_matches(stats, fraction, target, edits=None):
             and (edits is None or counts == {name: edit["index"].numel() for name, edit in edits.items()}))
 
 
+def stage2_cut_limit(target, fraction, maximum=None):
+    fractional_limit = math.floor(target * fraction)
+    if maximum is None:
+        return fractional_limit
+    if type(maximum) is not int or maximum <= 0:
+        raise ValueError("An absolute Stage 2 cut limit must be a positive integer")
+    return min(fractional_limit, maximum)
+
+
 def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=None, row_cut_fraction=None, carry_multiplier=1.5,
                            emphasize_signed_strength=False, minimize_signed_spend=False, signed_spend_margin=0.,
                            panel_agreement=None, prefer_agreeing_panels=False, maximize_agreeing_panels=False,
                            activation_residual=False, live_panel_floor=None, carry_ceiling=.05,
                            live_panel_consensus=False, compare_panel_consensus=False,
-                           live_panel_consensus_energy_cap=None, live_stage2_cut_fraction=None, layer_costs=None,
+                           live_panel_consensus_energy_cap=None, live_stage2_cut_fraction=None, live_stage2_max_count=None, layer_costs=None,
                            max_layer_cut_fraction=None):
     from .curvature_selection import (
         budget_with_carry,
@@ -266,7 +275,7 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
     if compare_panel_consensus:
         stats.update(baseline_count=0, baseline_agreeing=0)
     if live_stage2_cut_fraction is not None:
-        stage2_limit = math.floor(live_stage2_cut_fraction * target)
+        stage2_limit = stage2_cut_limit(target, live_stage2_cut_fraction, live_stage2_max_count)
         stage2_available = sum(size for candidate, size in zip(candidates, capacity, strict=True)
                                if candidate[0].startswith("blocks.2."))
         stats.update(live_stage2_cut_fraction=live_stage2_cut_fraction, stage2_count=0, stage2_limit=stage2_limit,
@@ -339,7 +348,7 @@ def select_edits(state, layout, target, risk_cap, *, block=False, curvature=Fals
                  signed_spend_margin=0., panel_agreement=None, prefer_agreeing_panels=False, maximize_agreeing_panels=False,
                  activation_residual=False, live_panel_floor=None, carry_ceiling=.05, live_panel_consensus=False,
                  compare_panel_consensus=False, live_panel_consensus_energy_cap=None, live_stage2_cut_fraction=None,
-                 layer_costs=None, max_layer_cut_fraction=None):
+                 live_stage2_max_count=None, layer_costs=None, max_layer_cut_fraction=None):
     pruner, halt = state.pruner, state.halt
     if live_panel_floor is not None and (
         not curvature or type(live_panel_floor) not in (int, float) or not 0 < live_panel_floor < pruner.noise_floor
@@ -392,6 +401,8 @@ def select_edits(state, layout, target, risk_cap, *, block=False, curvature=Fals
         or not activation_residual or budget_window is None or live_panel_floor is not None or live_panel_consensus
     ):
         raise ValueError("A live stage 2 quota requires carried activation ranking without panel selection or backfill")
+    if live_stage2_max_count is not None and live_stage2_cut_fraction is None:
+        raise ValueError("An absolute Stage 2 cut limit requires its fractional quota")
     if layer_costs is not None and not activation_residual:
         raise ValueError("Calibrated layer costs require activation-residual ranking")
     if max_layer_cut_fraction is not None and (
@@ -411,7 +422,8 @@ def select_edits(state, layout, target, risk_cap, *, block=False, curvature=Fals
                                       live_panel_floor=live_panel_floor, carry_ceiling=carry_ceiling,
                                       live_panel_consensus=live_panel_consensus, compare_panel_consensus=compare_panel_consensus,
                                       live_panel_consensus_energy_cap=live_panel_consensus_energy_cap,
-                                      live_stage2_cut_fraction=live_stage2_cut_fraction, layer_costs=layer_costs,
+                                      live_stage2_cut_fraction=live_stage2_cut_fraction, live_stage2_max_count=live_stage2_max_count,
+                                      layer_costs=layer_costs,
                                       max_layer_cut_fraction=max_layer_cut_fraction)
     if budget_window is not None:
         raise ValueError("Signed budget carry requires curvature ranking")
