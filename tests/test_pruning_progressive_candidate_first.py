@@ -206,6 +206,30 @@ def test_early_wider_rejection_caps_width_only_with_verified_signed_evidence(pro
         progressive.verify_arm(tmp_path, plan, stage, rejected, moving=True)
 
 
+def test_early_stage2_scope_rejections_certify_both_arms(tmp_path, progressive):
+    stage = progressive.Stage(start=1129000, cuts=4, target=30639, lr=1.9e-6)
+    plan = {"cycle": 422, "work": "progressive_v3", "stage2_second_cut": True, "stage2_live_offsets": [132, 264],
+            "stage2_reserve_offsets": [132], "live_stage2_cut_fraction": .18}
+    quota = math.floor(stage.target * .18)
+    first, second, third, _ = stage.cut_steps
+    opening = {"kind": "prune", "step": first, "pos_n": stage.target, "neg_n": 0}
+    screen = {"kind": "stage2_allocation_screen", "step": second, "target_count": stage.target,
+              "selected_count": stage.target, "stage2_count": 1, "stage2_limit": quota, "passed": True}
+    second_cut = {**opening, "step": second, "stage2_count": 1, "stage2_limit": quota, "live_stage2_cut_fraction": .18}
+    missing_stage2 = {**screen, "step": third, "stage2_count": 0, "passed": False}
+    partial_target = {**screen, "selected_count": stage.target - 1, "passed": False}
+    logs = [(opening, screen, second_cut, missing_stage2), (opening, partial_target)]
+    for arm, rows in enumerate(logs):
+        run = progressive.arm_name(tmp_path, plan, f"candidate_{arm}", moving=True)
+        path = tmp_path / run / "metrics.jsonl"
+        path.parent.mkdir()
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        assert progressive.signed_width_shortfall(tmp_path, plan, stage, run) == rows[-1]
+        assert progressive.measured_rejection({"candidate": {"signed_shortfall": rows[-1]}})
+        legacy = {key: value for key, value in plan.items() if not key.endswith("_offsets")}
+        assert progressive.signed_width_shortfall(tmp_path, legacy, stage, run) is None
+
+
 @pytest.mark.parametrize(("accuracy", "ce_peak", "target"), [(.8354, .001, 36767), (.8361, .001, 42895),
                                                           (.8361, .0034, 36767)])
 def test_observed_dose_probe_keeps_scope_and_reuses_the_control(tmp_path, progressive, monkeypatch, accuracy, ce_peak, target):
@@ -3378,3 +3402,102 @@ def test_compact_control_recovers_only_a_local_timeout(progressive, tmp_path, mo
         if event == "retry_resume":
             assert not (work / f"{label}_clock.json").exists()
             assert launches == [pytest.approx(.65 * (endpoint - stage.start) + 360 - 100)]
+
+
+def test_expanded_stage2_scope_uses_a_same_dose_reserve_and_replays(tmp_path, progressive, monkeypatch):
+    stage3 = importlib.import_module("pruning_progressive_stage3")
+    compact = importlib.import_module("pruning_progressive_compact_dose")
+    prior = progressive.Stage(start=1129000, cuts=8, target=36767, lr=1.9e-6)
+    request = {"version": 3, "candidate_first": True, "initial_cycle": 398}
+    policy = {"stage3_only": True, "pruning_config": str(progressive.STAGE3_PRUNING_CONFIG),
+              "exclude_groups": list(progressive.PROTECTED_CUT_GROUPS), "training_crop_scale": [.5, 1.]}
+    proof = {**policy, "registration_sha256": progressive.recipe_digest(request), "stage2_second_cut": True,
+             "four_cut_tail": True, "stage": asdict(prior), "work": "progressive_v3", "attempt": 0, "quality_streak": 0,
+             "training_seed": 1, "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12}
+    quality = (.835, .69, 295889472)
+    deadline = time.time() + 20000
+    parent = tmp_path / "accepted/ckpt" / f"step_{prior.end:08d}"
+    window = {step: {"step": step, "top1": .8362, "loss": .631, "evaluator": "deterministic_eager"}
+              for step in prior.window}
+    state = {"cycle": 421, "step": prior.end, "checkpoint": str(parent), "holdout": window[prior.end], "live_weights": 114500000,
+             "accepted_at": time.time() - 10, "net_removed": prior.nominal_net, "cycle_compute_seconds": 2000,
+             "reason": "progressive_paired_holdout", "deadline_policy": {"progressive": proof}}
+    original = {"min_top1": quality[0], "max_loss": quality[1], "total": quality[2], "stage2_second_cut": True,
+                "stage3_dose_predecessor_sha256": "verified"}
+    history = tmp_path / "cycle_421" / proof["work"]
+    history.mkdir(parents=True)
+    progressive.record(history / "progressive_attempt_0.json",
+                       {"candidate": {"window": list(window.values())},
+                        "paired": [{"ce_gap": .0004, "top1_gap": 0.}] * 3,
+                        "stage2_scope_ok": True, "stage2_mask_net": 2700, "stage2_net": 2700})
+    monkeypatch.setattr(compact, "committed_compact_pair", lambda *_a, **_kw: (prior, original))
+    monkeypatch.setattr(progressive, "control_source_holdout", lambda *a: state["holdout"])
+    monkeypatch.setattr(progressive.shutil, "disk_usage", lambda _: SimpleNamespace(free=2 * progressive.WIDENED_MIN_FREE))
+    monkeypatch.setattr(stage3, "slower_dose_reserve", lambda *_a, **_kw: None)
+
+    def unexpected_dose(*_args, **_kwargs):
+        pytest.fail("A qualified scope trial follows the just-accepted increase in dose")
+
+    monkeypatch.setattr(stage3, "stage3_dose_probe", unexpected_dose)
+    options = {"min_top1": quality[0], "max_loss": quality[1], "prunable_weights": quality[2],
+               "mode": "moving", "progressive_pruning": request, "progressive_stage2_second_cut": True,
+               "progressive_stage3_observed_dose": True, "progressive_stage2_expand_scope": True}
+    compute = SimpleNamespace(deadline=deadline, remaining_seconds=20000, checkpoint=lambda: 20000)
+    work = tmp_path / "cycle_422" / proof["work"]
+    work.mkdir(parents=True)
+    plan, stage = progressive.registered_plan(tmp_path, work, state, options, compute)
+    assert stage == progressive.reserve_stage(stage, plan, False) == replace(prior, start=prior.end)
+    assert plan["shared_reserve_calibration"] and plan["stage2_scope_predecessor_sha256"]
+    assert progressive.stage2_offsets(plan, 0) == (132, 264)
+    assert progressive.stage2_offsets(plan, 1) == (132,)
+    for arm, expected in ((0, [132, 264]), (1, None)):
+        run = progressive.arm_name(tmp_path, plan, f"candidate_{arm}", moving=True)
+        inputs = progressive.arm_inputs(plan, stage, run, moving=True)
+        assert inputs["prune.enable_stage2_live"] is True
+        assert inputs["prune.stage2_live_offsets"] == expected
+        assert progressive.stage2_second_cut_result(plan, state, arm) is True
+    assert progressive.registered_plan(tmp_path, work, state, {**options, "progressive_stage2_expand_scope": False}, compute) == (plan, stage)
+
+    control_key = progressive.comparison_control_key(plan, stage, stage.end)
+    window = {step: {**row, "step": step} for step, row in zip(stage.window, window.values(), strict=True)}
+    receipts = []
+    for label in ("candidate_0", f"control_{control_key}"):
+        run = progressive.arm_name(tmp_path, plan, label, moving=label == "candidate_0")
+        checkpoint = tmp_path / run / "ckpt" / f"step_{stage.end:08d}"
+        checkpoint.mkdir(parents=True)
+        receipt = {"run": run, "checkpoint": str(checkpoint), "passed": True, "window": list(window.values()),
+                   "endpoint": stage.end}
+        progressive.record(work / f"progressive_{label}.json", receipt)
+        receipts.append(receipt)
+    candidate_path = Path(receipts[0]["checkpoint"])
+    metrics_file = candidate_path.parents[1] / "metrics.jsonl"
+    metrics_file.write_text(json.dumps({"kind": "prune", "step": stage.start + 132, "stage2_count": 5000}) + "\n")
+    monkeypatch.setattr(progressive, "verify_arm", lambda *_a, **_kw: (window, None))
+    monkeypatch.setattr(progressive, "verify_dose", lambda *_a: (stage.nominal_net, stage.nominal_net))
+    monkeypatch.setattr(progressive, "stage2_checkpoint_counts", lambda path: (9000, 0) if path == parent else (4000, 6000))
+    rejected = progressive.verify_decision(tmp_path, plan, state, stage, *receipts)
+    assert not rejected["passed"] and not rejected["stage2_scope_ok"]
+    monkeypatch.setattr(progressive, "stage2_checkpoint_counts", lambda path: (9000, 0) if path == parent else (3999, 6000))
+    decision = progressive.verify_decision(tmp_path, plan, state, stage, *receipts)
+    assert decision["passed"] and decision["stage2_scope_ok"]
+    progressive.record(work / "progressive_attempt_0.json", decision)
+    accepted = {**proof, "stage": asdict(stage), "decision_sha256": progressive.recipe_digest(decision),
+                "stage2_live_offsets": [132, 264], "quality_streak": progressive.quality_streak(plan, state, decision, 0),
+                "control_checkpoint": receipts[1]["checkpoint"]}
+    pending = {"deadline_policy": {"progressive": accepted}, "checkpoint": receipts[0]["checkpoint"], "step": stage.end,
+               "net_removed": decision["net"], "live_weights": state["live_weights"] - decision["net"]}
+    monkeypatch.setattr(progressive, "committed_before", lambda directory, *_a, **_kw: directory == work.parent)
+    assert progressive.verify_pending(work.parent, state, pending, compute.deadline)
+    with pytest.raises(ValueError, match="different live Stage 2 scope"):
+        progressive.verify_pending(work.parent, state, {**pending, "deadline_policy": {"progressive": {
+            **accepted, "stage2_live_offsets": [132],
+        }}}, compute.deadline)
+
+    continuation_state = {**state, **pending, "cycle": 422, "holdout": window[stage.end]}
+    followup_work = tmp_path / "cycle_423" / proof["work"]
+    followup_work.mkdir(parents=True)
+    followup, _ = progressive.registered_plan(tmp_path, followup_work, continuation_state,
+                                               {**options, "progressive_stage3_observed_dose": False}, compute)
+    assert progressive.stage2_offsets(followup, 0) == (132, 264)
+    assert progressive.stage2_offsets(followup, 1) == (132,)
+    assert "stage2_scope_predecessor_sha256" not in followup

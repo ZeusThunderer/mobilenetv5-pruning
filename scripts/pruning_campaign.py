@@ -377,6 +377,9 @@ def validate_training_inputs(run: Path, inputs: dict, *, staged_end: int | None 
         actual = config.get(scope, {}).get(field, default) if field else config.get(scope)
         if key in {"init.ckpt", "init.selection"} and actual and expected:
             actual, expected = Path(actual).resolve(), Path(expected).resolve()
+        if key == "prune.stage2_live_offsets" and field in config.get(scope, {}) and (
+                type(actual) is not list or any(type(offset) is not int for offset in actual)):
+            raise TrainingInputsError(f"Training inputs differ for {key} at {path}")
         if actual != expected:
             stage = inputs.get("train.staged_endpoint")
             if (staged_end is not None and key == "train.recovery" and stage == config["train"].get("staged_endpoint")
@@ -446,7 +449,7 @@ def prepare_training(
                     row["kind"] == "panel_consensus_screen" and row.get("passed") is False):
                 reason = f"Live training-panel consensus stopped at {run}, step {row['step']}"
             elif row["kind"] == "stage2_allocation_screen" and row.get("passed") is False:
-                reason = f"Stage 2 cut allocation did not fill its target at {run}, step {row['step']}"
+                reason = f"Stage 2 cut allocation failed at {run}, step {row['step']}"
             else:
                 continue
             from fast_pruning import QualityStop
@@ -1123,6 +1126,12 @@ def ensure_training(
             raise ValueError("Live Stage 2 requires a protected archived 2-, 4- or 8-cut Stage 3 schedule and calibrated quotas")
         if enable_stage2_live:
             options["prune.enable_stage2_live"] = True
+        if "stage2_live_offsets" in bounded_cut:
+            from sparsify.train.hooks import validate_stage2_live_offsets
+
+            offsets = bounded_cut["stage2_live_offsets"]
+            validate_stage2_live_offsets(offsets, enabled=enable_stage2_live, last_cut=last_cut)
+            options["prune.stage2_live_offsets"] = offsets
         postmask = bounded_cut.get("recent_postmask_gradients", False)
         if type(postmask) is not bool or postmask and not (long_ramp and repair_recent_defrost):
             raise ValueError("Post-mask return gradients require recent-victim defrost and the long ramp")
@@ -1301,6 +1310,7 @@ def ensure_training(
                 "prune.live_panel_consensus": False,
                 "prune.live_panel_consensus_energy_cap": None,
                 "prune.enable_stage2_live": False,
+                "prune.stage2_live_offsets": None,
                 "prune.live_stage2_cut_fraction": None,
                 "prune.max_layer_cut_fraction": None,
                 "defrost.repair_recent": None,

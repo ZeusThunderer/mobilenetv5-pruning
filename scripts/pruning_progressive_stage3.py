@@ -16,6 +16,7 @@ from pruning_progressive import (
     RISK_CAP,
     SHORT_CUTS,
     SIGNED_BUDGET,
+    STAGE2_OPEN_OFFSETS,
     STAGE3_PAIRED_CUTS,
     STAGE3_PREFIX,
     Stage,
@@ -26,6 +27,7 @@ from pruning_progressive import (
     read,
     recipe_digest,
     recovery_window_passes,
+    stage2_offsets,
 )
 from pruning_progressive_rescue import timely_receipt
 
@@ -276,6 +278,36 @@ def stage3_dose_probe(root, state, deadline, *, quality):
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         pass
     return None
+
+
+def stage2_scope_probe(root, state, deadline, *, quality):
+    """Admit one additional live Stage 2 slot at the last accepted width and dose."""
+    from pruning_progressive_compact_dose import committed_compact_pair
+
+    proof = state.get("deadline_policy", {}).get("progressive", {})
+    cuts = proof.get("stage", {}).get("cuts")
+    if proof.get("stage3_only") is not True or stage2_offsets(proof) != STAGE2_OPEN_OFFSETS or cuts not in COMPACT_WIDTHS:
+        return None
+    try:
+        pair = committed_compact_pair(root, state, deadline, growth_margins=False, expected_cuts=cuts)
+        if pair is None:
+            return None
+        stage, original = pair
+        if ((original["min_top1"], original["max_loss"], original["total"]) != quality
+                or stage2_offsets(original) != STAGE2_OPEN_OFFSETS):
+            return None
+        decision = read(root / f"cycle_{state['cycle']:03d}" / proof["work"] / "progressive_attempt_0.json")
+        observations = decision["candidate"]["window"]
+        gaps = decision["paired"]
+        standard = len(gaps) == 3 and all(row["ce_gap"] <= .0025 and row["top1_gap"] >= -.0025 for row in gaps)
+        if (decision.get("stage2_scope_ok") is not True or min(decision["stage2_net"], decision["stage2_mask_net"]) <= 0
+                or sorted(row["top1"] for row in observations)[1] < quality[0] + .0003
+                or not standard and not one_elevated_ce_gap(observations, gaps, quality[0])):
+            return None
+        return (replace(stage, start=state["step"]), recipe_digest((state, original, decision)),
+                "stage3_dose_predecessor_sha256" in original)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        return None
 
 
 def slower_dose_reserve(root, state, deadline, *, quality):

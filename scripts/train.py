@@ -43,6 +43,7 @@ from sparsify.train.hooks import (
     BoundedNetShortfall,
     stage_bounded_defrost,
     standard_hooks,
+    validate_stage2_live_offsets,
 )
 from sparsify.train.log import Logger
 from sparsify.train.loop import Hook, train
@@ -300,8 +301,11 @@ def apply_bounded_opening(state, pack, digest, *, resume):
     from sparsify.pruning.reconstruction import apply_initial
 
     enabled = getattr(state.cfg.prune, "enable_stage2_live", False)
+    offsets = getattr(state.cfg.prune, "stage2_live_offsets", None)
     if resume and state.tracker.get("bounded_stage2_live", False) is not enabled:
         raise ValueError("The checkpoint has a different live Stage 2 scope")
+    if resume and state.tracker.get("bounded_stage2_live_offsets") != offsets:
+        raise ValueError("The checkpoint has different live Stage 2 offsets")
     supplemental_slots = stage2_live_slots(state, pack) if enabled else None
     state.channel_pairs = pack["layout"]
     if "layer_costs" in pack:
@@ -312,6 +316,8 @@ def apply_bounded_opening(state, pack, digest, *, resume):
         state.stage2_live_layout = pack["stage2_live_layout"]
         state.stage2_live_slots = supplemental_slots
         state.tracker["bounded_stage2_live"] = True
+        if offsets is not None:
+            state.tracker["bounded_stage2_live_offsets"] = offsets.copy()
 
 
 def main() -> None:
@@ -361,6 +367,9 @@ def main() -> None:
     stage2_fraction = getattr(cfg.prune, "live_stage2_cut_fraction", None)
     layer_fraction = getattr(cfg.prune, "max_layer_cut_fraction", None)
     enable_stage2_live = getattr(cfg.prune, "enable_stage2_live", False)
+    stage2_live_offsets = getattr(cfg.prune, "stage2_live_offsets", None)
+    if hasattr(cfg.prune, "stage2_live_offsets"):
+        validate_stage2_live_offsets(stage2_live_offsets, enabled=enable_stage2_live, last_cut=last_cut_offset)
     if type(single_opening) is not bool or single_opening and (
             not pack_path or not cfg.prune.enabled or cfg.prune.bounded_method != "curvature"
             or type(last_cut_offset) is not int or last_cut_offset != 0 or cfg.prune.every != 132
@@ -526,6 +535,11 @@ def main() -> None:
                 or previous_prune.get("enable_stage2_live", False) is not enable_stage2_live
                 or stage2_fraction is not None and previous_prune.get("noise_floor") != cfg.prune.noise_floor):
             raise ValueError("Live stage 2 quota settings changed on resume")
+        if "stage2_live_offsets" in previous_prune:
+            validate_stage2_live_offsets(previous_prune["stage2_live_offsets"], enabled=enable_stage2_live,
+                                         last_cut=last_cut_offset)
+        if previous_prune.get("stage2_live_offsets") != stage2_live_offsets:
+            raise ValueError("Live Stage 2 offsets changed on resume")
         if (previous_prune.get("max_layer_cut_fraction") != layer_fraction
                 or layer_fraction is not None and previous_prune.get("noise_floor") != cfg.prune.noise_floor):
             raise ValueError("Layer cut limit settings changed on resume")

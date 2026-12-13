@@ -1385,6 +1385,29 @@ The opening trainer applied all 30,639 positive-score Stage 3 removals
 at step 1,132,000 from the newly verified 8,000-image calibration.
 [C421 acceptance](/mnt/d/efficient-nn-runs/week_moving_production/cycle_421/accepted.json) · [C422 plan](/mnt/d/efficient-nn-runs/week_moving_production/cycle_422/progressive_v3/progressive_plan.json)
 
+C422 applied all eight cuts at their full target, for 245,112 gross removals
+before defrost. The +132 cut removed 5,273 signed Stage 2 weights. At +264,
+the same allocation screen reported zero Stage 2 weights because the live
+scope was closed. The accepted Stage 2 removals in C421 numbered 2,539.
+At 20×, the total live budget is 14.79M. With the earlier stages protected,
+the measured inventory requires about 14.88M more removals in Stage 2 even
+if Stage 3 is entirely removed.
+Opening one more slot at the 18% quota and current dose adds capacity for
+at most 5,515 Stage 2 weights per cycle before defrost.
+
+The controller can register a +264 Stage 2 comparison against the same
+width and dose with only +132 open. Both arms can reuse the signed opening
+and supplementary calibration. Their no-cut control is reusable at the
+same terminal step. Acceptance requires a positive signed Stage 2 cut at
+the added slot and more retained Stage 2 removals, both physically and in
+the mask, than the first slot could have supplied. A passing expanded arm
+retains its scope on subsequent cycles. A passing reserve falls back to
++132. An added slot with no signed Stage 2 removals stops the challenger
+at its allocation screen. Observed dose growth takes precedence when available, with a scope
+comparison eligible after the first measured dose increase. CPU replay
+from C421 confirmed that the 36,767 dose qualifies and the existing C422
+plan and trainer configuration replay exactly.
+
 The protected controller can now use one shorter signed schedule after
 both registered arms have measured rejections and the existing recovery
 paths have been exhausted. It halves the reserve's cut count at the

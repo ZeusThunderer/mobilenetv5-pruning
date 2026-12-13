@@ -133,8 +133,13 @@ def test_frozen_opening_precedes_live_stage2_and_is_reused_on_resume(tmp_path, s
             trainer.apply_bounded_opening(switched, pack, "frozen", resume=True)
 
 
-@pytest.mark.parametrize("cuts, resume", [(2, False), (2, True), (4, False), (8, True)])
-def test_archived_curvature_exposes_stage2_only_during_the_second_cut(tmp_path, monkeypatch, stage2_live_opening, cuts, resume):
+@pytest.mark.parametrize("cuts, resume, offsets, empty_added", [
+    (2, False, None, False), (2, True, None, False), (4, False, None, False), (8, True, None, False),
+    (4, True, [132, 264], False), (8, True, [132, 396, 924], False), (4, False, [132, 264], True),
+])
+def test_archived_curvature_exposes_stage2_only_at_registered_offsets(
+    tmp_path, monkeypatch, stage2_live_opening, cuts, resume, offsets, empty_added,
+):
     from sparsify.pruning import reconstruction
 
     trainer, build, pack = stage2_live_opening
@@ -142,6 +147,7 @@ def test_archived_curvature_exposes_stage2_only_during_the_second_cut(tmp_path, 
     stage3 = "blocks.3.weight"
     stage2 = "blocks.2.linear.weight"
     live_names = pack["layout"].keys() | pack["stage2_live_layout"].keys()
+    expected_offsets = [132] if offsets is None else offsets
 
     def build_arm():
         state = build(True)
@@ -150,6 +156,8 @@ def test_archived_curvature_exposes_stage2_only_during_the_second_cut(tmp_path, 
         state.cfg.prune.live_stage2_cut_fraction = .18
         state.cfg.prune.adaptive_cut_target = 6
         state.cfg.prune.bounded_risk_cap = .001
+        if offsets is not None:
+            state.cfg.prune.stage2_live_offsets = offsets.copy()
         return state
 
     state = build_arm()
@@ -157,6 +165,12 @@ def test_archived_curvature_exposes_stage2_only_during_the_second_cut(tmp_path, 
     trainer.apply_bounded_opening(state, pack, "frozen", resume=False)
     if resume:
         saved = checkpoint.save(state, tmp_path / "resume")
+        if offsets is not None:
+            changed = build_arm()
+            changed.cfg.prune.stage2_live_offsets.pop()
+            checkpoint.load(changed, saved)
+            with pytest.raises(ValueError, match="different live Stage 2 offsets"):
+                trainer.apply_bounded_opening(changed, pack, "frozen", resume=True)
         state = build_arm()
         checkpoint.load(state, saved)
         trainer.apply_bounded_opening(state, pack, "frozen", resume=True)
@@ -166,7 +180,7 @@ def test_archived_curvature_exposes_stage2_only_during_the_second_cut(tmp_path, 
 
     def select(state, layout, target, risk_cap, **ranking):
         offset = state.step - start
-        live_stage2 = offset == 132
+        live_stage2 = offset in expected_offsets
         allowed = live_names if live_stage2 else pack["layout"].keys()
         assert layout.keys() == allowed
         assert {name for name, i in slots.items() if i not in state.pruner.exclude} == allowed
@@ -176,16 +190,17 @@ def test_archived_curvature_exposes_stage2_only_during_the_second_cut(tmp_path, 
             attempted.append("failed selection")
             raise RuntimeError("selection failed")
         attempted.append(offset)
-        layer_counts = {stage3: target - int(live_stage2)}
-        if live_stage2:
+        selected_stage2 = live_stage2 and not (empty_added and offset == 264)
+        layer_counts = {stage3: target - int(selected_stage2)}
+        if selected_stage2:
             layer_counts[stage2] = 1
         edits = {}
         for name, count in layer_counts.items():
-            first = offset // 132 * 8 if name == stage3 else 0
+            first = offset // 132 * 8 if name == stage3 else offset // 132 - 1
             indexes = torch.arange(first, first + count)
             weights = state.prunables[slots[name]].param.detach().flatten()[indexes]
             edits[name] = {"index": indexes, "value": weights, "wdw": torch.full_like(weights, .0001)}
-        return edits, {"cut_target": target, "pos_n": target, "neg_n": 0, "stage2_count": int(live_stage2),
+        return edits, {"cut_target": target, "pos_n": target, "neg_n": 0, "stage2_count": int(selected_stage2),
                        "live_stage2_cut_fraction": .18, "stage2_limit": 1,
                        "pos_sum": math.fsum(edit["wdw"].double().sum().item() for edit in edits.values())}
 
@@ -202,8 +217,14 @@ def test_archived_curvature_exposes_stage2_only_during_the_second_cut(tmp_path, 
             if prune.due(state.step):
                 prune.fn(state)
                 assert state.pruner.exclude is base_exclusions
+                if empty_added and offset == 264:
+                    assert state.stop
+                    assert state.tracker[trainer.STAGE2_ALLOCATION_STOP] == start + 264
+                    assert state.halt.masks[slots[stage2]].count_nonzero().item() == 1
+                    assert state.pruner.history[-1]["step"] == start + 132
+                    return
     assert attempted == ["failed selection", *range(132, cuts * 132, 132)]
-    assert state.halt.masks[slots[stage2]].count_nonzero().item() == 1
+    assert state.halt.masks[slots[stage2]].count_nonzero().item() == len(expected_offsets)
 
 
 @pytest.mark.parametrize("invalid", ["missing", "extra", "width", "dtype", "nonfinite", "opening"])

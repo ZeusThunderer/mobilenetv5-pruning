@@ -399,8 +399,11 @@ def test_abrupt_training_passes_the_live_stage2_quota_to_the_worker(tmp_path, mo
                                **{**common, "bounded_cut": {**cut, "repair_recent_defrost": False}})
 
 
-@pytest.mark.parametrize("cuts, enable_stage2_live", [(1, False), (2, False), (2, True), (4, False), (4, True), (8, False), (8, True)])
-def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path, monkeypatch, runner, cuts, enable_stage2_live):
+@pytest.mark.parametrize("cuts, enable_stage2_live, offsets", [
+    (1, False, None), (2, False, None), (2, True, None), (2, True, [132]), (4, False, None), (4, True, None),
+    (4, True, [132, 264]), (8, False, None), (8, True, None), (8, True, [132, 264]),
+])
+def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path, monkeypatch, runner, cuts, enable_stage2_live, offsets):
     from sparsify.train.recovery import RecoveryGate
 
     trainer = importlib.import_module("train")
@@ -420,9 +423,12 @@ def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path,
         cut["exclude_groups"] = ["stem", "classifier"]
     if enable_stage2_live:
         cut.update(enable_stage2_live=True, calibrated_allocation=True)
+    if offsets is not None:
+        cut["stage2_live_offsets"] = offsets
 
     def worker_ready(cfg):
         assert cfg.prune.enable_stage2_live and cfg.prune.until_offset == last_cut
+        assert getattr(cfg.prune, "stage2_live_offsets", None) == offsets
         raise InterruptedError("verified archived opening")
 
     monkeypatch.chdir(tmp_path)
@@ -438,6 +444,7 @@ def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path,
         if cuts in (2, 8) or enable_stage2_live:
             assert config.prune.layer_prefix == "blocks.3."
         assert getattr(config.prune, "enable_stage2_live", None) is (True if enable_stage2_live else None)
+        assert getattr(config.prune, "stage2_live_offsets", None) == offsets
         assert (config.prune.every, config.prune.until_offset) == (132, last_cut)
         assert (config.prune.live_stage2_cut_fraction, config.prune.max_layer_cut_fraction) == (.18, .12)
         assert (config.defrost.every, config.defrost.offset, config.defrost.until_offset) == (132, 69, last_return)
@@ -461,6 +468,15 @@ def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path,
     with pytest.raises(InterruptedError, match="verified archived opening"):
         runner.ensure_training("opening", source, None, 170000 + steps, steps,
                                bounded_cadence=(132, 69, 8), **opts)
+    if offsets is not None:
+        omitted = {key: value for key, value in cut.items() if key != "stage2_live_offsets"}
+        with pytest.raises(runner.TrainingInputsError, match="prune.stage2_live_offsets"):
+            runner.ensure_training("opening", source, None, 170000 + steps, steps,
+                                   bounded_cadence=(132, 69, 8), **{**opts, "bounded_cut": omitted})
+        original = [arg for arg in sys.argv if not arg.startswith("prune.stage2_live_offsets=")]
+        monkeypatch.setattr(sys, "argv", [*original[:3], "--resume", "latest", *original[3:]])
+        with pytest.raises(ValueError, match="Live Stage 2 offsets changed on resume"):
+            trainer.main()
     with pytest.raises(ValueError, match="requires (scoped )?archived curvature|Bounded pruning requires"):
         runner.ensure_training("opening", source, None, 170000 + steps, steps,
                                bounded_cadence=(132, 70, 8), **opts)
@@ -477,6 +493,18 @@ def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path,
         with pytest.raises(ValueError, match="Live Stage 2 requires"):
             runner.ensure_training("opening", source, None, 170000 + steps, steps,
                                    bounded_cadence=(132, 69, 8), **{**opts, "moving_cadence": 1})
+
+
+def test_archived_stage2_offsets_reject_unregistered_cuts_and_disabled_scope():
+    from sparsify.train.hooks import validate_stage2_live_offsets
+
+    for offsets in (None, (), [], [264], [132, 132], [132, 396, 264], [132, 265], [132, 528], [132., 264], [132, True]):
+        with pytest.raises(ValueError, match="Stage 2 live offsets must start"):
+            validate_stage2_live_offsets(offsets, enabled=True, last_cut=396)
+    with pytest.raises(ValueError, match="Stage 2 live offsets require live Stage 2"):
+        validate_stage2_live_offsets([132, 264], enabled=False, last_cut=396)
+    with pytest.raises(ValueError, match="registered cuts"):
+        validate_stage2_live_offsets([132, 264], enabled=True, last_cut=132)
 
 
 def test_postmask_return_launch_freezes_the_long_ramp_and_resumes_legacy_runs(tmp_path, monkeypatch, runner):

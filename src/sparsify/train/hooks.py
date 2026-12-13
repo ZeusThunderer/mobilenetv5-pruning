@@ -1,6 +1,7 @@
 """Standard hooks: prune tick, defrost tick, holdout eval, density stats, checkpoint."""
 import math
 import time
+from itertools import pairwise
 from pathlib import Path
 
 import torch
@@ -82,6 +83,15 @@ def check_panel_consensus(state, logger, stats, *, screen, energy_cap=None):
         logger.log(state.step, PANEL_CONSENSUS_STOP, passed=False, consensus_count=count,
                    consensus_agreeing=agreeing, **evidence)
     return reason is None
+
+
+def validate_stage2_live_offsets(offsets, *, enabled, last_cut):
+    if enabled is not True:
+        raise ValueError("Stage 2 live offsets require live Stage 2")
+    if (type(offsets) is not list or not offsets or offsets[0] != CUT_INTERVAL or type(last_cut) is not int
+            or any(type(offset) is not int or not CUT_INTERVAL <= offset <= last_cut or offset % CUT_INTERVAL for offset in offsets)
+            or any(left >= right for left, right in pairwise(offsets))):
+        raise ValueError("Stage 2 live offsets must start at +132 and strictly increase along the registered cuts")
 
 
 def prune_hook(logger, *, start=0, attenuation=False):
@@ -237,7 +247,9 @@ def prune_hook(logger, *, start=0, attenuation=False):
                                 and type(st.get("stage2_count")) is int and st["stage2_count"] == allocated
                                 and allocated <= min(quota, st["pos_n"]))
                 if state.step - start in (interval, 2 * interval):
-                    passed = within_quota and st["pos_n"] == target
+                    added_slots = getattr(state.cfg.prune, "stage2_live_offsets", ())[1:]
+                    passed = (within_quota and st["pos_n"] == target
+                              and (state.step - start not in added_slots or allocated > 0))
                     logger.log(state.step, "stage2_allocation_screen", target_count=target, selected_count=st["pos_n"],
                                stage2_count=st.get("stage2_count"), stage2_limit=quota, passed=passed)
                     if not passed:
@@ -299,7 +311,9 @@ def prune_hook(logger, *, start=0, attenuation=False):
             logger.log(state.step, "prune", **{k: v for k, v in st.items() if k != "step"})
 
     def fn(state):
-        if state.step - start != CUT_INTERVAL or not getattr(state.cfg.prune, "enable_stage2_live", False):
+        prune = state.cfg.prune
+        if (not getattr(prune, "enable_stage2_live", False)
+                or state.step - start not in getattr(prune, "stage2_live_offsets", (CUT_INTERVAL,))):
             return cut(state)
         layout = getattr(state, "stage2_live_layout", None)
         if not layout:

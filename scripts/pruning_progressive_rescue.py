@@ -50,6 +50,7 @@ from pruning_progressive import (
     reload_before_pruning_retry,
     reserve_stage,
     reused_control_holdout,
+    stage2_arm_offsets,
     stage2_dose_reserve,
     timed_phase,
     training_options,
@@ -180,6 +181,8 @@ def candidate_source(work, state, plan, stage, result, attempt):
     if attempt == 0 and not supports_primary(plan):
         return None
     candidate = result["candidate"]
+    if len(stage2_arm_offsets(plan, candidate.get("run"))) > 1:
+        return None
     if (result["passed"] or candidate["passed"] or result["control"] != SKIPPED_CONTROL
             or not candidate.get("checkpoint") or result["stage"] != asdict(stage)
             or result["plan_sha256"] != recipe_digest(plan) or plan["parent"] != state["checkpoint"]

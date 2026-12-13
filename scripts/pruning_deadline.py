@@ -375,7 +375,7 @@ def verified_live_panel_consensus(events, cuts, anchor, *, complete=False, energ
     return screens
 
 
-def verified_stage2_allocation(events, cuts, anchor, target, fraction, *, complete=False, interval=64):
+def verified_stage2_allocation(events, cuts, anchor, target, fraction, *, complete=False, interval=64, positive_offsets=()):
     if type(interval) is not int or interval <= 0:
         raise ValueError("Invalid stage 2 allocation interval")
     screens = [row for row in events if row["kind"] == "stage2_allocation_screen"]
@@ -387,7 +387,8 @@ def verified_stage2_allocation(events, cuts, anchor, target, fraction, *, comple
         count, allocated = row.get("selected_count"), row.get("stage2_count")
         if (row.get("target_count"), row.get("stage2_limit")) != (target, limit) or any(type(v) is not int for v in (count, allocated)):
             raise ValueError("Stage 2 cut allocation has invalid screen counts")
-        passed = count == target and 0 <= allocated <= min(count, limit)
+        passed = (count == target and 0 <= allocated <= min(count, limit)
+                  and (row["step"] - anchor not in positive_offsets or allocated > 0))
         if row.get("passed") is not passed or complete and not passed:
             raise ValueError("Stage 2 cut allocation recorded the wrong outcome")
     screened = {row["step"]: row for row in screens}
