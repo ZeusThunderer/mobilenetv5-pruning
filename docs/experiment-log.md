@@ -1408,6 +1408,18 @@ comparison eligible after the first measured dose increase. CPU replay
 from C421 confirmed that the 36,767 dose qualifies and the existing C422
 plan and trainer configuration replay exactly.
 
+A measured dose rejection previously left a ceiling that could block both
+available increments indefinitely. For example, a 30,639 incumbent and
+a rejected 36,767 dose exclude both the 20% and 40% proposals. The controller
+can now use a midpoint below that ceiling when the observed 20% signed
+prefix fits at every live cut. The smaller prefix uses the same protected
+scope, the incumbent remains the reserve, and the same absolute and paired
+holdout gates decide acceptance. The controller can test 33,703, then
+32,171 if the first midpoint also receives a measured rejection. A midpoint
+less than 5% above the accepted dose ends this search.
+The frozen plan records the bracket policy and binds the evidence to the
+ceiling and selected dose.
+
 The protected controller can now use one shorter signed schedule after
 both registered arms have measured rejections and the existing recovery
 paths have been exhausted. It halves the reserve's cut count at the

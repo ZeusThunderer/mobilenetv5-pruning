@@ -230,9 +230,13 @@ def test_early_stage2_scope_rejections_certify_both_arms(tmp_path, progressive):
         assert progressive.signed_width_shortfall(tmp_path, legacy, stage, run) is None
 
 
-@pytest.mark.parametrize(("accuracy", "ce_peak", "target"), [(.8354, .001, 36767), (.8361, .001, 42895),
-                                                          (.8361, .0034, 36767)])
-def test_observed_dose_probe_keeps_scope_and_reuses_the_control(tmp_path, progressive, monkeypatch, accuracy, ce_peak, target):
+@pytest.mark.parametrize(("accuracy", "ce_peak", "ceiling", "target"), [
+    (.8354, .001, None, 36767), (.8361, .001, None, 42895), (.8361, .0034, None, 36767),
+    (.8361, .001, 36767, 33703), (.8361, .001, 33703, 32171),
+])
+def test_observed_dose_probe_keeps_scope_and_reuses_the_control(
+    tmp_path, progressive, monkeypatch, accuracy, ce_peak, ceiling, target,
+):
     stage3 = importlib.import_module("pruning_progressive_stage3")
     compact = importlib.import_module("pruning_progressive_compact_dose")
     prior = progressive.Stage(start=1129000, cuts=8, target=30639, lr=1.9e-6)
@@ -243,6 +247,8 @@ def test_observed_dose_probe_keeps_scope_and_reuses_the_control(tmp_path, progre
     proof = {**policy, "registration_sha256": registration, "stage2_second_cut": True, "four_cut_tail": True,
              "stage": asdict(prior), "work": "progressive_v3", "attempt": 0, "quality_streak": 0, "training_seed": 1,
              "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12}
+    if ceiling is not None:
+        proof["dose_ceiling"] = ceiling
     quality = (.835, .69, 295889472)
     deadline = time.time() + 20000
     parent = tmp_path / "accepted/ckpt" / f"step_{prior.end:08d}"
@@ -269,7 +275,14 @@ def test_observed_dose_probe_keeps_scope_and_reuses_the_control(tmp_path, progre
     monkeypatch.setattr(progressive, "control_source_holdout", lambda *a: state["holdout"])
     monkeypatch.setattr(progressive.shutil, "disk_usage", lambda _: SimpleNamespace(free=2 * progressive.WIDENED_MIN_FREE))
     options = {**original, "prunable_weights": quality[2], "mode": "moving", "progressive_pruning": request,
-               "progressive_stage2_second_cut": True, "progressive_stage3_observed_dose": True}
+               "progressive_stage2_second_cut": True, "progressive_stage3_observed_dose": True,
+               "progressive_stage3_bracket_dose": ceiling is not None}
+    if ceiling is not None:
+        assert stage3.stage3_dose_probe(tmp_path, state, deadline, quality=quality) is None
+        narrow = {**state, "deadline_policy": {"progressive": {
+            **proof, "dose_ceiling": prior.target + math.ceil(prior.target / 20) + 1,
+        }}}
+        assert stage3.stage3_dose_probe(tmp_path, narrow, deadline, quality=quality, bracket=True) is None
     compute = SimpleNamespace(deadline=deadline, remaining_seconds=20000, checkpoint=lambda: 20000)
     work = tmp_path / "cycle_422" / proof["work"]
     work.mkdir(parents=True)
@@ -277,11 +290,15 @@ def test_observed_dose_probe_keeps_scope_and_reuses_the_control(tmp_path, progre
     reserve = progressive.reserve_stage(stage, plan, False)
     assert stage.target == target and stage.cuts == reserve.cuts == prior.cuts and reserve.target == prior.target
     assert plan["joint_reserve_calibration"] and "shared_reserve_calibration" not in plan
+    assert plan.get("stage3_dose_bracket", False) is (ceiling is not None)
+    if ceiling is not None:
+        assert target < ceiling
     assert progressive.comparison_control_key(plan, stage, stage.end) == progressive.comparison_control_key(plan, reserve, reserve.end)
     for arm in (0, 1):
         assert progressive.stage2_second_cut_arm(plan, f"fast_c422_{proof['work']}_candidate_{arm}")
         assert progressive.stage2_second_cut_result(plan, state, arm)
-    assert progressive.registered_plan(tmp_path, work, state, {**options, "progressive_stage3_observed_dose": False}, compute) == (plan, stage)
+    disabled = {**options, "progressive_stage3_observed_dose": False, "progressive_stage3_bracket_dose": False}
+    assert progressive.registered_plan(tmp_path, work, state, disabled, compute) == (plan, stage)
 
     control_key = progressive.comparison_control_key(plan, stage, stage.end)
     window = {step: {**row, "step": step} for step, row in zip(stage.window, window, strict=True)}
@@ -321,11 +338,11 @@ def test_observed_dose_probe_keeps_scope_and_reuses_the_control(tmp_path, progre
     assert rolled_back == slower and followup["parent"] == wider_state["checkpoint"]
     assert followup["slower_stage3_dose_sha256"] == digest
     assert progressive.dose_ceiling(followup, wider_state, 0) == target
-    assert stage3.slower_dose_reserve(tmp_path, {**wider_state, "cycle_compute_seconds": 2050}, deadline, quality=quality) is None
+    assert stage3.slower_dose_reserve(tmp_path, {**wider_state, "cycle_compute_seconds": 2000}, deadline, quality=quality) is None
 
     rows[-1]["pos_larger_minimum_spend"] = rows[-1]["pos_wider_minimum_spend"] = .006
     metrics.write_text("".join(json.dumps(row) + "\n" for row in rows))
-    assert stage3.stage3_dose_probe(tmp_path, state, deadline, quality=quality) is None
+    assert stage3.stage3_dose_probe(tmp_path, state, deadline, quality=quality, bracket=ceiling is not None) is None
     with pytest.raises(ValueError, match="changed on resume"):
         progressive.registered_plan(tmp_path, work, state, options, compute)
 

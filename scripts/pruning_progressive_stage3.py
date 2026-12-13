@@ -232,8 +232,8 @@ def slower_width_reserve(root, state, deadline, *, quality):
     return None
 
 
-def stage3_dose_probe(root, state, deadline, *, quality):
-    """Bracket a larger dose using a committed pair and its observed signed capacity."""
+def stage3_dose_probe(root, state, deadline, *, quality, bracket=False):
+    """Qualify a larger dose using a committed pair and its observed signed capacity."""
     from pruning_progressive_compact_dose import committed_compact_pair
 
     proof = state.get("deadline_policy", {}).get("progressive", {})
@@ -263,18 +263,30 @@ def stage3_dose_probe(root, state, deadline, *, quality):
         if not standard and not one_elevated_ce_gap(observations, gaps, quality[0]):
             return None
         for kind, factor, slack in (("wider", 7, .0008), ("larger", 6, .0003)):
-            target = (factor * prior.target + 4) // 5
-            if (window[1] < quality[0] + slack or ceiling is not None and target >= ceiling
+            observed_target = (factor * prior.target + 4) // 5
+            if (window[1] < quality[0] + slack
                     or kind == "wider" and (not standard or window[0] < quality[0] + .0003)):
                 continue
+            target = observed_target
+            if ceiling is not None and target >= ceiling:
+                if not bracket or kind != "larger":
+                    continue
+                increment = (ceiling - prior.target) // 2
+                if increment < math.ceil(prior.target / 20):
+                    continue
+                target = prior.target + increment
             for row in rows[1:]:
                 spend = row.get(f"pos_{kind}_minimum_spend")
-                if (row.get(f"pos_{kind}_target") != target or type(spend) not in (int, float)
+                if (row.get(f"pos_{kind}_target") != observed_target or type(spend) not in (int, float)
                         or not 0 < row["pos_min_target_spend"] <= spend <= min(row["pos_selection_cap"], SIGNED_BUDGET)):
                     break
             else:
                 incumbent = replace(prior, start=state["step"])
-                return replace(incumbent, target=target), incumbent, recipe_digest((state, original, rows))
+                evidence = (state, original, rows)
+                if target != observed_target:
+                    # Each new victim has positive cost, so a feasible longer prefix bounds this one.
+                    evidence += (ceiling, target)
+                return replace(incumbent, target=target), incumbent, recipe_digest(evidence)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError):
         pass
     return None
@@ -326,7 +338,7 @@ def slower_dose_reserve(root, state, deadline, *, quality):
         if "stage3_dose_predecessor_sha256" not in original:
             return None
         baseline = read(root / f"cycle_{state['cycle'] - 1:03d}" / "accepted.json")
-        witness = stage3_dose_probe(root, baseline, deadline, quality=quality)
+        witness = stage3_dose_probe(root, baseline, deadline, quality=quality, bracket=original.get("stage3_dose_bracket") is True)
         if (witness is None or baseline["cycle"] != state["cycle"] - 1 or baseline["checkpoint"] != state["previous_checkpoint"]
                 or state["live_weights"] != baseline["live_weights"] - state["net_removed"]):
             return None

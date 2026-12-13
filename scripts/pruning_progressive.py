@@ -1057,6 +1057,7 @@ def registered_plan(root, work, state, settings, compute):
     stage3_width_growth = False
     slower_stage3_width = None
     stage3_dose_predecessor = slower_stage3_dose = None
+    stage3_dose_bracket = False
     stage3_predecessor = None
     stage2_second_cut = False
     stage2_inherited = ()
@@ -1193,12 +1194,15 @@ def registered_plan(root, work, state, settings, compute):
         if protected_growth and offer_dose and not (scope_proposal and scope_proposal[2]):
             from pruning_progressive_stage3 import stage3_dose_probe
 
-            proposal = stage3_dose_probe(root, state, compute.deadline, quality=quality)
+            bracket = (settings.get("progressive_stage3_bracket_dose") is True if existing is None
+                       else existing.get("stage3_dose_bracket") is True)
+            proposal = stage3_dose_probe(root, state, compute.deadline, quality=quality, bracket=bracket)
             if proposal is not None and (existing is not None or (
                 compute.remaining_seconds > 2 * stage_budget_seconds(proposal[0])
                 and shutil.disk_usage(root).free >= WIDENED_MIN_FREE
             )):
                 fallback, reserve, stage3_dose_predecessor = proposal
+                stage3_dose_bracket = bracket
                 incumbent_target = reserve.target
         if scope_proposal is not None and stage3_dose_predecessor is None:
             fallback, stage2_scope_predecessor, _ = scope_proposal
@@ -1308,6 +1312,8 @@ def registered_plan(root, work, state, settings, compute):
         base["stage3_paired_predecessor_sha256"] = stage3_predecessor
     if stage3_dose_predecessor is not None:
         base["stage3_dose_predecessor_sha256"] = stage3_dose_predecessor
+    if stage3_dose_bracket:
+        base["stage3_dose_bracket"] = True
     if slower_stage3_dose is not None:
         base["slower_stage3_dose_sha256"] = slower_stage3_dose
     if stage2_second_cut:
@@ -1433,6 +1439,7 @@ def registered_plan(root, work, state, settings, compute):
                 or plan.get("slower_stage3_width_sha256") != base.get("slower_stage3_width_sha256")
                 or plan.get("stage3_paired_predecessor_sha256") != base.get("stage3_paired_predecessor_sha256")
                 or plan.get("stage3_dose_predecessor_sha256") != base.get("stage3_dose_predecessor_sha256")
+                or plan.get("stage3_dose_bracket") is not base.get("stage3_dose_bracket")
                 or plan.get("slower_stage3_dose_sha256") != base.get("slower_stage3_dose_sha256")
                 or plan.get("stage2_second_cut") is not base.get("stage2_second_cut")
                 or plan.get("stage2_live_offsets") != base.get("stage2_live_offsets")
@@ -2976,11 +2983,14 @@ def verify_pending(work, state, pending, cutoff):
     if (plan.get("stage2_live_offsets") != expected_offsets or plan.get("stage2_reserve_offsets") != expected_reserve
             or scope_witness is not None and (expected_reserve is None or not plan.get("stage2_second_cut"))):
         raise ValueError("The Stage 2 trial changed its primary or reserve cut offsets")
+    bracket = plan.get("stage3_dose_bracket") is True
+    if "stage3_dose_bracket" in plan and (not bracket or not stage2_dose_reserve(plan)):
+        raise ValueError("A protected dose bracket requires its measured same-scope comparison")
     if "stage3_dose_predecessor_sha256" in plan:
         from pruning_progressive_stage3 import stage3_dose_probe
 
         quality = plan["min_top1"], plan["max_loss"], plan["total"]
-        proposal = stage3_dose_probe(work.parent, state, plan["deadline"], quality=quality)
+        proposal = stage3_dose_probe(work.parent, state, plan["deadline"], quality=quality, bracket=bracket)
         if (plan.get("stage2_second_cut") is not True or not stage2_dose_reserve(plan) or width_review_after(state) is not None
                 or proposal != (stage, scoped_reserve, plan["stage3_dose_predecessor_sha256"])
                 or any(key in plan for key in ("stage3_width_growth", "incumbent_cuts", "incumbent_lr", "interpolated_dose",
