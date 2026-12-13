@@ -449,7 +449,10 @@ def launch_authorized(state, settings, stop, deadline, *, root=None):
         from pruning_progressive_ce import can_reopen_reserve
         from pruning_progressive_compact_challenger import (
             CHALLENGER_REASONS,
+            RESULT,
+            WARM_ATTEMPT,
             passed_challenger,
+            warm_pair_admitted,
         )
         from pruning_progressive_rescue import can_reopen, can_reopen_late_reserve
 
@@ -459,6 +462,8 @@ def launch_authorized(state, settings, stop, deadline, *, root=None):
         matching_registration = original is not None and original.get("registration_sha256") == recipe_digest(request)
         if matching_registration and any(passed_challenger(work, deadline, attempt=name) for name in CHALLENGER_REASONS):
             return True
+        if matching_registration and warm_pair_admitted(work, deadline):
+            return not (work / WARM_ATTEMPT / RESULT).is_file()
         if (can_reopen(work, state, deadline) or can_reopen_reserve(work, state, deadline)
                 or version >= 3 and can_reopen(work, state, deadline, attempt=0)):
             return True
@@ -2025,7 +2030,9 @@ def run_cycle(root, cycle_work, state, settings, compute):
     from pruning_progressive_compact_challenger import (
         CHALLENGER_REASONS,
         passed_challenger,
+        run_warmed_challenger,
         verified_challenger,
+        warm_pair_admitted,
     )
     from pruning_progressive_rescue import (
         PRIMARY_DIRECTORY,
@@ -2053,6 +2060,11 @@ def run_cycle(root, cycle_work, state, settings, compute):
         challenger = next((name for name in CHALLENGER_REASONS if passed_challenger(work, plan["deadline"], attempt=name)), None)
     if challenger is not None:
         reanchor = verified_challenger(root, work, state, plan, create=True, attempt=challenger)
+    elif version >= 3 and plan.get("deadline") is not None and warm_pair_admitted(work, plan["deadline"]):
+        reanchor = run_warmed_challenger(root, work, state, plan, compute)
+        if reanchor is None:
+            raise QualityStop(PROGRESSIVE_STOPS[version])
+    if reanchor is not None:
         _, stage, result = reanchor
         opening = result
     else:
@@ -2243,10 +2255,11 @@ def reanchor_acceptance_reason(plan):
             CHALLENGER_REASONS,
             NEW_STREAM_ATTEMPT,
             PROTECTED_ATTEMPT,
+            WARM_ATTEMPT,
         )
 
         if "preceding_fixed_rejection_sha256" in plan:
-            return CHALLENGER_REASONS[NEW_STREAM_ATTEMPT]
+            return CHALLENGER_REASONS[WARM_ATTEMPT if "rewarm_sha256" in plan else NEW_STREAM_ATTEMPT]
         if "measured_larger_rejection_sha256" in plan:
             return CHALLENGER_REASONS[PROTECTED_ATTEMPT]
     if "opening_audit_sha256" in plan:

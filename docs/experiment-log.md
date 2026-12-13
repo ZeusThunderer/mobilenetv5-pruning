@@ -962,7 +962,24 @@ pair before reopening the normal cycle. It verifies the timed rejection
 that authorized the attempt, the signed opening, every cut and the paired
 holdout window. The accepted receipt binds the checkpoint inputs needed
 to replay the decision through an interruption and the following rotation.
-The C416 rejection does not activate this path.
+
+A batch-128 bridge starts again from accepted C415 with a fixed mask.
+It uses two batches of 64 images per update, a 1,750-update schedule,
+LR 3.8e-6 for 500 updates followed by decay to 1.9e-6, and the final
+three deterministic holdouts. The warm checkpoint must retain all
+114,765,539 physical nonzeros. Its strict window requires 83.55%
+throughout, 83.60% at the end and CE at most 0.631. The existing
+narrow rebound rule permits an initial 83.53% when the two remaining
+checks meet their floors and the terminal CE stays at or below the first CE.
+[Frozen probe](/mnt/d/efficient-nn-runs/week_moving_production/cycle_416/progressive_v3/protected_batch128_headroom/plan.json)
+
+A qualified bridge opens one candidate-first comparison at the same
+four-cut dose of 23,760 with fresh gradients. Both arms use seed 1
+and start from the exact warm checkpoint. The controller checks that
+the warm mask descends from C415 and verifies the final physical
+and signed mask dose against C415. An interrupted controller can
+replay its decision before publishing. The exact warm checkpoint
+and the preceding rejection inputs survive the acceptance rotation.
 
 New protected four-cut plans bind the fixed control's known endpoint
 and evaluation schedule to its comparison key. The control keeps the

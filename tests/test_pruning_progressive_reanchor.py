@@ -20,14 +20,15 @@ def modules(monkeypatch):
     ))
 
 
-@pytest.mark.parametrize("attempt", ["compact_challenger", "keep_classifier_reserve", "new_training_stream"])
+@pytest.mark.parametrize("attempt", ["compact_challenger", "keep_classifier_reserve", "new_training_stream", "protected_warm_pair"])
 def test_compact_challenger_admission_requires_a_verified_pair_and_unchanged_pack(modules, tmp_path, monkeypatch, attempt):
     progressive, reanchor, _ = modules
     challenger = importlib.import_module("pruning_progressive_compact_challenger")
     root = tmp_path.resolve()
     work = root / "cycle_415" / "progressive_v3"
     reserve = attempt == challenger.PROTECTED_ATTEMPT
-    new_stream = attempt == challenger.NEW_STREAM_ATTEMPT
+    warmed = attempt == challenger.WARM_ATTEMPT
+    new_stream = warmed or attempt == challenger.NEW_STREAM_ATTEMPT
     protected = reserve or new_stream
     directory = work / attempt
     directory.mkdir(parents=True)
@@ -96,6 +97,42 @@ def test_compact_challenger_admission_requires_a_verified_pair_and_unchanged_pac
         plan, retry, inputs = challenger.new_training_stream_plan(work, state, original)
         assert inputs == [source, tip]
         assert retry.target == 23760 and retry.nominal_net == 66528 and plan["training_seed"] == 1
+    if warmed:
+        batch = importlib.import_module("pruning_progressive_batch_headroom")
+        prior = work / challenger.NEW_STREAM_ATTEMPT
+        prior.mkdir()
+        rejected = {"passed": False, "candidate": {"passed": False, "checkpoint": str(root / "failed_stream")},
+                    "control": progressive.SKIPPED_CONTROL}
+        terminal = {**rejected, "occupied_seconds": 1000.}
+        progressive.record(prior / "plan.json", plan)
+        progressive.record(prior / "result.json", terminal)
+        monkeypatch.setattr(challenger, "verify_decision", lambda *_: rejected)
+        probe = {**batch.probe_plan(state, original), "name": f"fast_c415_progressive_v3_{challenger.HEADROOM}",
+                 "prior_recovery_sha256": progressive.recipe_digest(terminal)}
+        bridge = root / probe["name"] / "ckpt" / f"step_{probe['end']:08d}"
+        bridge.mkdir(parents=True)
+        for component in challenger.WARM_COMPONENTS:
+            (bridge / component).write_bytes(b"checkpoint")
+        row = {"step": probe["end"], "top1": .8362, "loss": .629}
+        measurement = {"checkpoint": str(bridge), "passed": True, "window": [row]}
+        headroom = work / challenger.HEADROOM
+        headroom.mkdir()
+        progressive.record(headroom / "plan.json", probe)
+        progressive.record(headroom / "result.json", {**measurement, "qualified_for_pair": True, "occupied_seconds": 1525.})
+        monkeypatch.setattr(batch, "_measure_probe", lambda *_: measurement)
+        plan, retry, actual_inputs = challenger.warmed_challenger_plan(root, work, state, original)
+        inputs.extend((rejected["candidate"]["checkpoint"], str(bridge)))
+        assert actual_inputs == inputs
+        assert (plan["source"], plan["parent"], retry.start, retry.target, plan["training_seed"]) == (
+            str(bridge), state["checkpoint"], probe["end"], 23760, 1)
+        assert plan["control_source_holdout_sha256"] == progressive.recipe_digest(row)
+        request = {"version": 3}
+        settings = {"progressive_pruning": request}
+        stop = {"state": "quality_stop", "reason": progressive.QUALITY_STOP_V3}
+        progressive.record(work / "progressive_plan.json", {
+            **original, "registration_sha256": progressive.recipe_digest(request),
+        })
+        assert progressive.launch_authorized(state, settings, stop, deadline, root=root)
     progressive.record(directory / "plan.json", plan)
     result_path = directory / challenger.RESULT
     progressive.record(result_path, {"passed": False})
@@ -113,7 +150,7 @@ def test_compact_challenger_admission_requires_a_verified_pair_and_unchanged_pac
         prune["exclude_groups"] = policy["exclude_groups"]
         rows = [{"kind": "prune", "pos_n": retry.target, "step": step} for step in retry.cut_steps]
         (run / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
-    progressive.record(run / "config.json", {"prune": prune})
+    progressive.record(run / "config.json", {"prune": prune, "train": {"eval_at_start": True}})
     end = retry.end
     control_key = progressive.comparison_control_key(plan, retry, end)
     candidate = {"checkpoint": str(run / "ckpt" / f"step_{end:08d}"), "endpoint": end, "passed": True}
@@ -154,7 +191,7 @@ def test_compact_challenger_admission_requires_a_verified_pair_and_unchanged_pac
     assert replay() == accepted
     if new_stream:
         assert accepted[2]["comparison_inputs"] == inputs
-        reason = "progressive_protected_training_stream_pair"
+        reason = "progressive_protected_warm_pair" if warmed else "progressive_protected_training_stream_pair"
         assert progressive.reanchor_acceptance_reason(plan) == reason
         assert challenger.passed_challenger(work, deadline, attempt=attempt)
         pending = {"reason": reason, "previous_checkpoint": state["checkpoint"], "checkpoint": candidate["checkpoint"],
@@ -165,6 +202,8 @@ def test_compact_challenger_admission_requires_a_verified_pair_and_unchanged_pac
                  "live_stage2_cut_fraction": plan["live_stage2_cut_fraction"],
                  "max_layer_cut_fraction": plan["max_layer_cut_fraction"],
                  "reanchor_sha256": accepted[2]["reanchor_sha256"], "decision_sha256": progressive.recipe_digest(accepted[2])}
+        if warmed:
+            proof["rewarm_sha256"] = plan["rewarm_sha256"]
         monkeypatch.setattr(progressive, "committed_before", lambda *args, **kwargs: True)
         assert progressive.verify_reanchored_pending(work.parent, work, state, pending, original, proof, deadline)
         with pytest.raises(ValueError, match="disagrees with its reanchored pair"):
@@ -195,6 +234,20 @@ def test_compact_challenger_admission_requires_a_verified_pair_and_unchanged_pac
     pack.write_bytes(b"changed calibration")
     with pytest.raises(ValueError, match="changed its signed opening"):
         replay()
+    if warmed:
+        (bridge / "optimizer.pt").write_bytes(b"replacement")
+        with pytest.raises(ValueError, match="differs from its registered inputs"):
+            replay()
+        underdose = {**decision, "mask_net": retry.nominal_net - 1}
+        progressive.record(directory / f"progressive_attempt_{attempt}.json", underdose)
+        progressive.record(result_path, {**underdose, "occupied_seconds": 1300.})
+        assert not progressive.launch_authorized(state, settings, stop, deadline, root=root)
+        assert challenger.run_warmed_challenger(root, work, state, original, None) is None
+        monkeypatch.setattr(progressive, "registered_plan", lambda *_: (original, stage))
+        monkeypatch.setattr(progressive, "reclaim_superseded_branch_files", lambda *_: False)
+        monkeypatch.setattr(progressive, "primary_attempt", lambda *_: pytest.fail("The rejected warm pair reopened the incumbent"))
+        with pytest.raises(progressive.QualityStop, match="exhausted its registered attempts"):
+            progressive.run_cycle(root, work.parent, state, settings, None)
 
 
 @pytest.mark.parametrize("probe_outcome", ["miss", "pass", "rebound", "compact", "insufficient_time"])

@@ -7,12 +7,14 @@ from dataclasses import asdict, replace
 from pathlib import Path
 
 from pruning_campaign import validate_training_inputs
+from pruning_compute import DeadlineReached, charged_since, meter_stamp
 from pruning_progressive import (
     OPENING_ONLY_CUTS,
     PROTECTED_CUT_GROUPS,
     PROTECTED_PRUNING_CONFIG,
     RECOVERY_INTERVAL,
     SHORT_CUTS,
+    SKIPPED_CONTROL,
     Stage,
     arm_name,
     comparison_control_key,
@@ -24,7 +26,11 @@ from pruning_progressive import (
     receipt_endpoint,
     recipe_digest,
     record,
+    run_attempt,
+    stage_budget_seconds,
+    verify_decision,
 )
+from pruning_progressive_dose import file_identities
 from pruning_progressive_rescue import timely_receipt
 
 from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
@@ -32,13 +38,17 @@ from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
 ATTEMPT = "compact_challenger"
 PROTECTED_ATTEMPT = "keep_classifier_reserve"
 NEW_STREAM_ATTEMPT = "new_training_stream"
+HEADROOM = "protected_batch128_headroom"
+WARM_ATTEMPT = "protected_warm_pair"
 CHALLENGER_REASONS = {
     PROTECTED_ATTEMPT: "progressive_protected_classifier_pair",
     NEW_STREAM_ATTEMPT: "progressive_protected_training_stream_pair",
+    WARM_ATTEMPT: "progressive_protected_warm_pair",
 }
 PROTECTED_TARGET = 28_512
 RESULT = "result.json"
 ACCEPTANCE = "acceptance.json"
+WARM_COMPONENTS = ("model.pt", "optimizer.pt", "scheduler.pt", "halt.pt", "recovery_average.pt", "meta.json")
 
 
 def challenger_plan(work, state, original):
@@ -154,14 +164,94 @@ def new_training_stream_plan(work, state, original):
     return plan, stage, [failed_plan["sources"]["candidate"], str(tip)]
 
 
+def warmed_challenger_plan(root, work, state, original):
+    from pruning_progressive_batch_headroom import (
+        _incumbent_pair_stage,
+        _measure_probe,
+        probe_plan,
+    )
+
+    plan, stage, inputs = new_training_stream_plan(work, state, original)
+    prior = work / NEW_STREAM_ATTEMPT
+    headroom = work / HEADROOM
+    prior_plan, prior_result, warm_plan, warm_result = (
+        prior / "plan.json", prior / RESULT, headroom / "plan.json", headroom / RESULT,
+    )
+    if not all(timely_receipt(path, plan["deadline"]) for path in (prior_plan, prior_result, warm_plan, warm_result)):
+        raise ValueError("The protected warm pair lacks timely rejection and headroom receipts")
+    if read(prior_plan) != plan:
+        raise ValueError("The preceding rejected training stream changed its registered plan")
+    rejected = read(prior_result)
+    decision = {key: value for key, value in rejected.items() if key != "occupied_seconds"}
+    candidate, control = decision["candidate"], decision["control"]
+    if (decision["passed"] is not False or candidate["passed"] is not False or control != SKIPPED_CONTROL
+            or decision != verify_decision(root, plan, state, stage, candidate, control)):
+        raise ValueError("The protected warm pair requires the verified training-stream quality rejection")
+    probe = {**probe_plan(state, original), "name": f"fast_c{plan['cycle']:03d}_{plan['work']}_{HEADROOM}",
+             "training_seed": original["training_seed"], "prior_recovery_sha256": recipe_digest(rejected)}
+    if read(warm_plan) != probe:
+        raise ValueError("The headroom plan differs from the accepted source and verified rejection")
+    reported = read(warm_result)
+    spent = reported.get("occupied_seconds")
+    observed = _measure_probe(root, state, original, probe)
+    if (type(spent) not in (int, float) or not 0 < spent < math.inf
+            or reported != {**observed, "qualified_for_pair": True, "occupied_seconds": spent}
+            or _incumbent_pair_stage(stage, probe, observed) != stage):
+        raise ValueError("The fixed-mask warm checkpoint did not qualify for the same protected cut")
+    stage = replace(stage, start=probe["end"])
+    source = Path(observed["checkpoint"])
+    # The Windows volume can have a different Linux device number after remount.
+    identities = [identity[1:] for identity in file_identities(source / name for name in WARM_COMPONENTS)]
+    plan.pop("compact_rescue_max_ce", None)
+    plan.update(source=str(source), stage=asdict(stage), rewarm_sha256=recipe_digest((probe, reported, identities)),
+                control_source_holdout_sha256=recipe_digest(observed["window"][-1]))
+    return plan, stage, [*inputs, candidate["checkpoint"], plan["source"]]
+
+
+def warm_pair_admitted(work, deadline):
+    probe = work / HEADROOM / RESULT
+    if not timely_receipt(probe, deadline):
+        return False
+    observed = read(probe)
+    return isinstance(observed, dict) and observed.get("qualified_for_pair") is True
+
+
+def run_warmed_challenger(root, work, state, original, compute):
+    directory = work / WARM_ATTEMPT
+    terminal = directory / RESULT
+    if terminal.is_file():
+        if not passed_challenger(work, original["deadline"], attempt=WARM_ATTEMPT):
+            return None
+        return verified_challenger(root, work, state, original, create=True, attempt=WARM_ATTEMPT)
+    plan, stage, _ = warmed_challenger_plan(root, work, state, original)
+    frozen, clock = directory / "plan.json", directory / "comparison_clock.json"
+    if not frozen.is_file():
+        if compute.remaining_seconds <= stage_budget_seconds(stage) + 2 * RECOVERY_INTERVAL:
+            raise DeadlineReached("The protected warm pair cannot finish before the cutoff")
+        directory.mkdir(exist_ok=True)
+        record(frozen, plan)
+    if read(frozen) != plan:
+        raise ValueError("The protected warm pair changed after registration")
+    if not clock.is_file():
+        record(clock, meter_stamp(compute, compute.checkpoint()))
+    result = run_attempt(root, directory, plan, state, stage, compute, WARM_ATTEMPT)
+    record(terminal, {**result, "occupied_seconds": charged_since(compute, read(clock), compute.checkpoint())})
+    if not passed_challenger(work, original["deadline"], attempt=WARM_ATTEMPT):
+        return None
+    return verified_challenger(root, work, state, original, create=True, attempt=WARM_ATTEMPT)
+
+
 def passed_challenger(work, deadline, *, attempt=ATTEMPT):
     result = work / attempt / RESULT
     observed = read(result) if timely_receipt(result, deadline) else None
     if not isinstance(observed, dict) or observed.get("passed") is not True:
         return False
-    if attempt == NEW_STREAM_ATTEMPT:
+    if attempt in (NEW_STREAM_ATTEMPT, WARM_ATTEMPT):
+        if not (observed.get("candidate", {}).get("checkpoint") and observed.get("control", {}).get("checkpoint")):
+            return False
+        stage = Stage(**observed["stage"])
         decision = result.with_name(f"progressive_attempt_{attempt}.json")
-        return (bool(observed.get("candidate", {}).get("checkpoint") and observed.get("control", {}).get("checkpoint"))
+        return (observed.get("mask_net") == stage.nominal_net and observed.get("net", 0) >= stage.minimum_net
                 and timely_receipt(decision, deadline)
                 and read(decision) == {key: value for key, value in observed.items() if key != "occupied_seconds"})
     if attempt != PROTECTED_ATTEMPT:
@@ -194,7 +284,9 @@ def verified_challenger(root, work, state, original, *, create=False, attempt=AT
         plan_path, result_path, decision_path, candidate_path, calibration_path, pack_path,
     )):
         raise ValueError("The compact challenger lacks its timely plan, calibration or measurements")
-    if attempt == NEW_STREAM_ATTEMPT:
+    if attempt == WARM_ATTEMPT:
+        plan, stage, comparison_inputs = warmed_challenger_plan(root, work, state, original)
+    elif attempt == NEW_STREAM_ATTEMPT:
         plan, stage, comparison_inputs = new_training_stream_plan(work, state, original)
     elif protected:
         plan, stage = protected_reserve_plan(root, work, state, original)
@@ -221,6 +313,8 @@ def verified_challenger(root, work, state, original, *, create=False, attempt=AT
         raise ValueError("The compact challenger changed its signed opening")
     run = Path(result["candidate"]["checkpoint"]).parents[1]
     inputs = {"prune.bounded_pack": str(pack_path), "prune.bounded_digest": digest}
+    if attempt == WARM_ATTEMPT:
+        inputs["train.eval_at_start"] = True
     if protected_pruning_policy(plan):
         if (calibration.get("exclude_groups") != plan["exclude_groups"]
                 or calibration.get("pruning_config") != plan["pruning_config"]):
