@@ -326,6 +326,17 @@ The continuation restarted at 03:32 Moscow time and recorded 83.41%
 top-1 and CE 0.630036 on its first strict check at 1,123,500. That
 check made the three-check window infeasible. No new model was accepted.
 
+The next recovery uses the original saved reserve at step 1,122,750.
+It keeps the 33,264-removal mask and learning rate of 1.9e-6 and runs
+1,500 updates with two 64-image microbatches per update. It trains
+through the full window and then scores the last three strict checks.
+A candidate pass opens the original C413 no-cut prefix and the same
+batch-128 recovery for the control. The new plan binds the measured
+EMA rejection and the original reserve evidence.
+The campaign resumed at 03:41 Moscow time and recorded training from
+step 1,122,750. After startup, its first three complete 50-update
+intervals processed about 165 images per second.
+
 ## 2026-12-12 — C409 recovery limit and batch-128 incumbent probe
 
 C408 remained the accepted checkpoint at 2.568555× with holdout top-1

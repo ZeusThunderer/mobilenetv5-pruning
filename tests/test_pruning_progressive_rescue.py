@@ -407,18 +407,24 @@ def test_ordinary_four_cut_recovery_binds_the_actual_rejected_endpoint(modules, 
 
 
 @pytest.mark.parametrize("candidate_passed", [False, True])
-def test_ema_recovery_runs_candidate_before_the_matched_control(modules, tmp_path, monkeypatch, candidate_passed):
+@pytest.mark.parametrize("batch128", [False, True])
+def test_saved_reserve_recovery_runs_candidate_before_the_matched_control(
+    modules, tmp_path, monkeypatch, candidate_passed, batch128,
+):
     progressive, _, _ = modules
     ema = importlib.import_module("pruning_progressive_rescue_ema")
+    runner = importlib.import_module("pruning_progressive_rescue_batch") if batch128 else ema
     work = tmp_path / "cycle_414" / "progressive_v3"
     work.mkdir(parents=True)
     deadline = time.time() + 18000
     compute = SimpleNamespace(deadline=deadline, remaining_seconds=18000)
     stage = progressive.Stage(start=1121000, cuts=4, target=11880, lr=1.9e-6)
     original = {"deadline": deadline}
-    plan = {"attempt": ema.ATTEMPT, "deadline": deadline, "start": 1123250, "end": 1124000}
-    monkeypatch.setattr(ema, "_plans", lambda *a: ({}, {}, plan))
-    monkeypatch.setattr(ema, "_enough_for_pair", lambda *a: True)
+    start, end = (1122750, 1124250) if batch128 else (1123250, 1124000)
+    plan = {"attempt": runner.ATTEMPT, "deadline": deadline, "start": start, "end": end}
+    plans = ({}, plan) if batch128 else ({}, {}, plan)
+    monkeypatch.setattr(runner, "_plan" if batch128 else "_plans", lambda *a: plans)
+    monkeypatch.setattr(runner, "_enough_for_pair", lambda *a: True)
     events = []
 
     def arm(root, directory, plan, budget, role):
@@ -430,16 +436,18 @@ def test_ema_recovery_runs_candidate_before_the_matched_control(modules, tmp_pat
                            for step in range(plan["start"] + 250, plan["end"] + 1, 250)]}
 
     monkeypatch.setattr(ema, "arm", arm)
-    monkeypatch.setattr(ema, "_matched_prefix", lambda *a, **k: events.append("prefix"))
-    monkeypatch.setattr(ema, "pair_result", lambda _plan, _state, candidate, control: {"candidate": candidate,
-                                                                                    "control": control, "passed": True})
-    result = ema.run_ema(tmp_path, work, {}, original, stage, {}, compute)
+    monkeypatch.setattr(runner, "continuous_reference" if batch128 else "_matched_prefix", lambda *a: events.append("prefix"))
+    monkeypatch.setattr(runner, "pair_result", lambda _plan, _state, candidate, control: {
+        "candidate": candidate, "control": control, "passed": True,
+    })
+    run = runner.run_batch if batch128 else runner.run_ema
+    result = run(tmp_path, work, {}, original, stage, {}, compute)
     assert (result is not None) is candidate_passed
     assert events == (["candidate", "prefix", "control"] if candidate_passed else ["candidate"])
-    terminal = progressive.read(work / ema.DIRECTORY / "result.json")
+    terminal = progressive.read(work / runner.DIRECTORY / "result.json")
     assert terminal["passed"] is candidate_passed
     if not candidate_passed:
-        assert ema.run_ema(tmp_path, work, {}, original, stage, {}, compute) is None
+        assert run(tmp_path, work, {}, original, stage, {}, compute) is None
         assert events == ["candidate"]
 
 
@@ -786,7 +794,7 @@ def test_primary_tail_gets_one_opportunity_without_interrupting_a_registered_res
 
 @pytest.mark.parametrize(("skip", "fraction", "role"), [(False, None, "candidate"), (True, None, "candidate"),
                                                         (True, .25, "candidate"), (True, .25, "control")])
-@pytest.mark.parametrize("cadence", [False, True])
+@pytest.mark.parametrize("cadence", [False, True, "batch128"])
 def test_tail_cli_uses_its_verified_start_and_keeps_three_new_measurements(
     modules, tmp_path, monkeypatch, skip, fraction, role, cadence,
 ):
@@ -795,9 +803,11 @@ def test_tail_cli_uses_its_verified_start_and_keeps_three_new_measurements(
     trainer = importlib.import_module("train")
     project = Path(__file__).resolve().parents[1]
     start = 1079000
+    batch_recovery = cadence == "batch128"
+    steps = 1500 if batch_recovery else 750
     source = checkpoint(tmp_path / "source", start, progressive.record)
     plan = {"variant": tail.NEAR_MISS_TAIL_VARIANT, "attempt": 0, "work": "progressive_v3", "cycle": 399,
-            "parent": str(source), "sources": {role: str(source)}, "start": start, "end": start + 750,
+            "parent": str(source), "sources": {role: str(source)}, "start": start, "end": start + steps,
             "lr": 1.9e-6, "max_loss": .69, "min_top1": .835}
     work = tmp_path / "work/near_miss_primary"
     work.mkdir(parents=True)
@@ -805,15 +815,22 @@ def test_tail_cli_uses_its_verified_start_and_keeps_three_new_measurements(
     (tmp_path / "runs").mkdir()
     monkeypatch.setattr(campaign, "RUNS", tmp_path / "runs")
     monkeypatch.setattr(tail, "check_resources", lambda *a, **k: None)
-    monkeypatch.setattr(tail, "timed_phase", lambda *a: lambda: 60)
+    def timed_phase(_work, _compute, _role, seconds):
+        assert seconds == (2100 if batch_recovery else 1100)
+        return lambda: 60
+
+    monkeypatch.setattr(tail, "timed_phase", timed_phase)
     monkeypatch.setattr(trainer, "configure_cuda_training", lambda: None)
     if fraction is not None:
         plan.update(attempt="compact_smooth", recovery_average_new_fraction=fraction)
-    if cadence:
+    if cadence is True:
         plan.update(attempt=progressive.LAYER_CAPPED_CADENCE, grad_accum_steps=2, training_seed=7)
+    if batch_recovery:
+        plan.update(attempt=tail.LATE_RESERVE_BATCH128, grad_accum_steps=2, training_seed=7)
     if skip:
         plan["skip_start_eval"] = True
-        plan["stop_infeasible"] = True
+        if not batch_recovery:
+            plan["stop_infeasible"] = True
         metrics = source.parents[1] / "metrics.jsonl"
         row = {"step": start, "kind": "holdout", "top1": .8346, "loss": .6285}
         metrics.write_text(json.dumps(row) + "\n")
@@ -823,14 +840,14 @@ def test_tail_cli_uses_its_verified_start_and_keeps_three_new_measurements(
 
     def check_model(cfg, *args, **kwargs):
         assert cfg.train.eval_at_start is (not skip)
-        assert cfg.train.steps == 750 and cfg.train.eval_every == 250
+        assert cfg.train.steps == steps and cfg.train.eval_every == 250
         assert cfg.train.fixed_recovery_average_start == start and cfg.train.deterministic_recovery_holdout
         assert getattr(cfg.train, "recovery_average_new_fraction", None) == fraction
         assert getattr(cfg.train, "grad_accum_steps", 1) == (2 if cadence else 1)
         if cadence:
             assert cfg.seed == 7
         assert cfg.optim.lr == 1.9e-6 and cfg.train.min_holdout_top1 == .82 and cfg.train.max_holdout_loss == .72
-        if skip and role == "candidate":
+        if skip and role == "candidate" and not batch_recovery:
             assert cfg.train.recovery.max_steps == 750 and cfg.train.recovery.stop_infeasible
         else:
             assert getattr(cfg.train, "recovery", None) is None

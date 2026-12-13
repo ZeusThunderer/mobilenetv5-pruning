@@ -52,6 +52,8 @@ RESERVE_TAIL_DIRECTORY = "progressive_v2/reserve_tail"
 RESERVE_TAIL_VARIANT = "v2_reserve"
 NEAR_MISS_TAIL_VARIANT = "progressive_near_miss"
 LATE_RESERVE = "late_reserve"
+LATE_RESERVE_BATCH128 = "late_reserve_batch128"
+BATCH128_TAIL_ALLOWANCE = 2100
 PAIRED_CE_VARIANT = "progressive_paired_ce"
 
 
@@ -120,6 +122,7 @@ def tail_run(plan, role):
                  LATE_RESERVE: "near_miss_late_reserve",
                  "late_reserve_ema": "near_miss_late_reserve_ema",
                  "late_reserve_ema_prefix": "near_miss_late_reserve_ema_prefix",
+                 LATE_RESERVE_BATCH128: "near_miss_late_reserve_batch128",
                  "batch128_incumbent_fixed_tail": "batch128_incumbent_fixed_tail",
                  "batch128_incumbent_four_fixed_tail": "batch128_incumbent_four_fixed_tail",
                  LAYER_CAPPED_CADENCE: "near_miss_layer_capped_cadence"}.get(phase, "near_miss")
@@ -168,6 +171,8 @@ def arm(root, work, plan, compute, role):
         raise ValueError("The reserve continuation must reuse its completed headroom control")
     run = tail_run(plan, role)
     allowance = 1400 if end - start > STEPS and "first_check_top1_slack" in plan else 1100
+    if plan.get("attempt") == LATE_RESERVE_BATCH128:
+        allowance = BATCH128_TAIL_ALLOWANCE
     time_left = timed_phase(work, compute, role, .7 * (end - start) + 360 if paired_ce else allowance)
     options = {"fixed_recovery_average_start": start, "recovery_weight_average_every": RECOVERY_INTERVAL,
                "skip_fixed_mask_collection": True, "eval_relative": True, "deterministic_recovery_holdout": True,
