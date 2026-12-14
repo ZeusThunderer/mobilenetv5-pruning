@@ -34,7 +34,7 @@ def _smallest_with_quota(values, count, tie_break=None, *, restricted, members, 
     return indices[_smallest(values[indices], count, pool_tie)]
 
 
-def _smallest_with_layer_quota(values, count, tie_break=None, *, layers, starts, layer_limit, restricted, stage_limit):
+def _smallest_with_layer_quota(values, count, tie_break=None, *, layers, starts, layer_limit, restricted, stage_limit, msfa_quota):
     if tie_break is None:
         order = values.argsort(stable=True)
     else:
@@ -49,6 +49,10 @@ def _smallest_with_layer_quota(values, count, tie_break=None, *, layers, starts,
     if restricted is not None:
         in_stage = restricted[order] & keep
         keep &= ~in_stage | (in_stage.cumsum(0) <= stage_limit)
+    if msfa_quota is not None:
+        members, limit = msfa_quota
+        in_msfa = members[order] & keep
+        keep &= ~in_msfa | (in_msfa.cumsum(0) <= limit)
     return order[keep][:count]
 
 
@@ -134,7 +138,7 @@ def live_reconstruction_spend_cap(offer, minimum_spend, *, signed_spend_margin=0
 def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget_window=None, carry_multiplier=1.5,
                          minimize_signed_spend=False, signed_spend_margin=0., maximize_agreement: torch.Tensor | None = None,
                          use_carried_slack=False, carry_ceiling=.05, agreement_energy_cap=None, stage2_quota=None,
-                         layer_quota=None):
+                         layer_quota=None, msfa_quota=None):
     """Return unique indices of at most target cost-positive pruning candidates.
 
     Spend is measured in the original signed-score units and accumulated in
@@ -206,6 +210,8 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
         available -= max(0, members.numel() - limit)
         stage_limit = limit
         smallest = partial(_smallest_with_quota, restricted=restricted, members=members, limit=limit)
+    if msfa_quota is not None and (restricted is None or layer_quota is None):
+        raise ValueError("MSFA requires disjoint stage and layer limits")
     if layer_quota is not None:
         if not isinstance(layer_quota, tuple) or len(layer_quota) != 2:
             raise ValueError("Layer quota requires candidate counts by layer and an absolute limit")
@@ -224,8 +230,15 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
                 raise ValueError("A combined stage quota must cover whole layers")
             stage_capacity = int(counts.clamp_max(layer_limit)[stage_layers].sum())
             available -= max(0, stage_capacity - stage_limit)
+        if msfa_quota is not None:
+            mask, limit = msfa_quota
+            if (not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool or mask.shape != score.shape
+                    or mask.device != score.device or type(limit) is not int or limit < 0
+                    or not torch.equal(mask, mask[starts][layers]) or torch.any(mask & restricted)):
+                raise ValueError("MSFA quota must cover disjoint whole layers")
+            available -= max(0, int(counts.clamp_max(layer_limit)[mask[starts]].sum()) - limit)
         smallest = partial(_smallest_with_layer_quota, layers=layers, starts=starts, layer_limit=layer_limit,
-                           restricted=restricted, stage_limit=stage_limit)
+                           restricted=restricted, stage_limit=stage_limit, msfa_quota=msfa_quota)
     count = min(target, available)
     half = target // 2
     if stats is not None:

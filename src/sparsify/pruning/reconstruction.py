@@ -6,6 +6,7 @@ from torch.nn.functional import pad
 
 from .adaptive import adaptive_masks
 from .block_reconstruction import fit_block_survivors, fit_block_survivors_and_solver
+from .stage2_costs import MSFA_FRACTION, MSFA_LAYERS
 
 BLOCK = 64
 BLOCK_METHODS = ("block", "curvature")
@@ -177,7 +178,7 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
                            panel_agreement=None, prefer_agreeing_panels=False, maximize_agreeing_panels=False,
                            activation_residual=False, live_panel_floor=None, carry_ceiling=.05,
                            live_panel_consensus=False, compare_panel_consensus=False,
-                           live_panel_consensus_energy_cap=None, live_stage2_cut_fraction=None, live_stage2_max_count=None, layer_costs=None,
+                           live_panel_consensus_energy_cap=None, live_stage2_cut_fraction=None, live_stage2_max_count=None, live_msfa_cut_fraction=None, layer_costs=None,
                            max_layer_cut_fraction=None):
     from .curvature_selection import (
         budget_with_carry,
@@ -280,6 +281,12 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
                                if candidate[0].startswith("blocks.2."))
         stats.update(live_stage2_cut_fraction=live_stage2_cut_fraction, stage2_count=0, stage2_limit=stage2_limit,
                      pos_available=sum(capacity) - max(0, stage2_available - stage2_limit))
+    if live_msfa_cut_fraction is not None:
+        msfa_limit = math.floor(target * live_msfa_cut_fraction)
+        msfa_available = sum(size for candidate, size in zip(candidates, capacity, strict=True)
+                             if candidate[0] in MSFA_LAYERS)
+        stats.update(msfa_count=0, msfa_limit=msfa_limit,
+                     pos_available=stats["pos_available"] - max(0, msfa_available - msfa_limit))
     if not candidates:
         if live_panel_consensus_energy_cap is not None:
             stats.update(baseline_activation_penalty=0., live_panel_consensus_energy_cap=live_panel_consensus_energy_cap,
@@ -307,6 +314,9 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
     ranking = {"budget_window": budget_window, "carry_multiplier": carry_multiplier,
                "minimize_signed_spend": minimize_signed_spend, "signed_spend_margin": signed_spend_margin,
                "use_carried_slack": use_carried_slack, "carry_ceiling": carry_ceiling}
+    if live_msfa_cut_fraction is not None:
+        msfa = torch.cat([torch.full_like(c[3], c[0] in MSFA_LAYERS, dtype=torch.bool) for c in candidates])
+        ranking["msfa_quota"] = msfa, msfa_limit
     if compare_panel_consensus and live_panel_consensus_energy_cap is None:
         baseline = ranked_signed_prefix(score, penalty, count, pruner.budget_pos, stats={}, **ranking)
         stats.update(baseline_count=baseline.numel(), baseline_agreeing=int(maximize[baseline].sum()))
@@ -337,6 +347,8 @@ def select_curvature_edits(state, layout, target, risk_cap, *, budget_window=Non
         stats["panel_agreement_selected"] = int(torch.stack(agreed).sum())
     if quota is not None:
         stats["stage2_count"] = int(members[chosen].sum())
+    if live_msfa_cut_fraction is not None:
+        stats["msfa_count"] = int(msfa[chosen].sum())
     if layer_costs is not None or layer_limit is not None:
         stats["layer_removed"] = {name: edit["index"].numel() for name, edit in edits.items()}
     return edits, stats
@@ -348,7 +360,7 @@ def select_edits(state, layout, target, risk_cap, *, block=False, curvature=Fals
                  signed_spend_margin=0., panel_agreement=None, prefer_agreeing_panels=False, maximize_agreeing_panels=False,
                  activation_residual=False, live_panel_floor=None, carry_ceiling=.05, live_panel_consensus=False,
                  compare_panel_consensus=False, live_panel_consensus_energy_cap=None, live_stage2_cut_fraction=None,
-                 live_stage2_max_count=None, layer_costs=None, max_layer_cut_fraction=None):
+                 live_stage2_max_count=None, live_msfa_cut_fraction=None, layer_costs=None, max_layer_cut_fraction=None):
     pruner, halt = state.pruner, state.halt
     if live_panel_floor is not None and (
         not curvature or type(live_panel_floor) not in (int, float) or not 0 < live_panel_floor < pruner.noise_floor
@@ -401,6 +413,11 @@ def select_edits(state, layout, target, risk_cap, *, block=False, curvature=Fals
         or not activation_residual or budget_window is None or live_panel_floor is not None or live_panel_consensus
     ):
         raise ValueError("A live stage 2 quota requires carried activation ranking without panel selection or backfill")
+    if live_msfa_cut_fraction is not None and (
+        live_msfa_cut_fraction != MSFA_FRACTION or live_stage2_cut_fraction != .22 or max_layer_cut_fraction != .12
+        or not MSFA_LAYERS.issubset(layout) or live_stage2_max_count is not None or not curvature
+    ):
+        raise ValueError("MSFA allocation requires both registered pointwise layers and the extended live quotas")
     if live_stage2_max_count is not None and live_stage2_cut_fraction is None:
         raise ValueError("An absolute Stage 2 cut limit requires its fractional quota")
     if layer_costs is not None and not activation_residual:
@@ -423,7 +440,7 @@ def select_edits(state, layout, target, risk_cap, *, block=False, curvature=Fals
                                       live_panel_consensus=live_panel_consensus, compare_panel_consensus=compare_panel_consensus,
                                       live_panel_consensus_energy_cap=live_panel_consensus_energy_cap,
                                       live_stage2_cut_fraction=live_stage2_cut_fraction, live_stage2_max_count=live_stage2_max_count,
-                                      layer_costs=layer_costs,
+                                      live_msfa_cut_fraction=live_msfa_cut_fraction, layer_costs=layer_costs,
                                       max_layer_cut_fraction=max_layer_cut_fraction)
     if budget_window is not None:
         raise ValueError("Signed budget carry requires curvature ranking")

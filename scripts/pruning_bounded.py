@@ -525,6 +525,12 @@ def campaign_status(root, now, deadline=None):
         version = request.get("version", 1)
         directory = PROGRESSIVE_WORK[version]
         activity = work / directory / "progressive_activity.json"
+        active = work / directory / "active.json"
+        if version == 5 and status_active and active.is_file():
+            arm = read(active)
+            if arm["work"] == directory or (arm["work"].startswith(directory + "_") and Path(arm["work"]).name == arm["work"]):
+                activity = work / arm["work"] / "progressive_activity.json"
+                result["final_arm"] = arm
         if status["state"] == "quality_stop" and version in (1, 2):
             # A fixed-mask recovery probe can run while the production cursor stays stopped.
             status_active = True
@@ -540,7 +546,8 @@ def campaign_status(root, now, deadline=None):
                                      if key in progressive}
     if now < deadline and status_active and activity.is_file():
         worker = read(activity)
-        if (worker["parent"] == state["checkpoint"] and worker["state"] == "running" and worker.get("pid_start")
+        parent = result.get("final_arm", {}).get("parent", state["checkpoint"])
+        if (worker["parent"] == parent and worker["state"] == "running" and worker.get("pid_start")
                 and process_stamp(worker["pid"]) == worker["pid_start"]):
             result["active_worker"] = worker
     started = settings.get("goal_started_at")

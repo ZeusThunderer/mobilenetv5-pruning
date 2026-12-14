@@ -380,13 +380,17 @@ def verified_live_panel_consensus(events, cuts, anchor, *, complete=False, energ
 
 
 def verified_stage2_allocation(events, cuts, anchor, target, fraction, *, complete=False, interval=64, positive_offsets=(),
-                               maximum_count=None):
+                               maximum_count=None, aggregate=False):
     from sparsify.pruning.reconstruction import stage2_cut_limit
 
     if type(interval) is not int or interval <= 0:
         raise ValueError("Invalid stage 2 allocation interval")
     screens = [row for row in events if row["kind"] == "stage2_allocation_screen"]
     count = 3 if 3 * interval in positive_offsets else 2
+    if aggregate:
+        if interval != 102 or fraction != .22 or maximum_count is not None or len(target) != 10 or positive_offsets:
+            raise ValueError("Aggregate allocation requires the nine extended live cuts")
+        count = 9
     steps = tuple(anchor + i * interval for i in range(1, count + 1))
 
     def slot_target(row):

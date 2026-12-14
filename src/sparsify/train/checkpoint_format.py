@@ -16,6 +16,9 @@ DENSE_CADENCE = (DENSE_INTERVAL, RETURN_OFFSET, DENSE_PROTECTION)
 DENSE_LAST_CUT = (DENSE_CUTS - 1) * DENSE_INTERVAL
 DENSE_STAGE2_OFFSETS = tuple(i * DENSE_INTERVAL for i in range(1, 4))
 DENSE_STAGE2_MAX_COUNT = 7721
+FINAL_OFFSETS = tuple(range(DENSE_INTERVAL, DENSE_LAST_CUT + 1, DENSE_INTERVAL))
+FINAL_TOP1 = .813
+FINAL_SAFETY_TOP1 = .812
 
 
 def valid_dense_targets(targets, opening):
@@ -28,19 +31,24 @@ def dense_schedule(prune, defrost):
     """Return the ten-cut identity shared by training, resume and collector retirement."""
     offsets, targets = prune.get("stage2_live_offsets"), prune.get("cadence_targets")
     target, maximum = prune.get("adaptive_cut_target"), prune.get("live_stage2_max_count")
+    extended = prune.get("live_msfa_cut_fraction") is not None
+    if extended and (prune["live_msfa_cut_fraction"] != .05 or maximum is not None
+                     or prune.get("calibrate_stage2_costs") is not True or defrost.get("ratio") != .30):
+        return None
     if (type(prune.get("every")) is not int or prune["every"] != DENSE_INTERVAL
             or type(prune.get("until_offset")) is not int or prune["until_offset"] != DENSE_LAST_CUT
             or prune.get("enable_stage2_live") is not True or prune.get("calibrated_allocation") is not True
-            or prune.get("live_stage2_cut_fraction") != .18 or prune.get("max_layer_cut_fraction") != .12
-            or type(maximum) is not int or not 0 < maximum <= DENSE_STAGE2_MAX_COUNT
-            or type(offsets) is not list or not offsets or tuple(offsets) != DENSE_STAGE2_OFFSETS[:len(offsets)]
+            or prune.get("live_stage2_cut_fraction") != (.22 if extended else .18) or prune.get("max_layer_cut_fraction") != .12
+            or not extended and (type(maximum) is not int or not 0 < maximum <= DENSE_STAGE2_MAX_COUNT)
+            or type(offsets) is not list or not offsets or tuple(offsets) != (FINAL_OFFSETS if extended else DENSE_STAGE2_OFFSETS[:len(offsets)])
             or any(type(offset) is not int for offset in offsets)
             or any(type(defrost.get(name)) is not int for name in ("every", "offset", "protect_ticks"))
             or (defrost.get("every"), defrost.get("offset"), defrost.get("protect_ticks")) != DENSE_CADENCE
             or defrost.get("ratio") not in (.30, .25) or not valid_dense_targets(targets, target)):
         return None
     return {"targets": targets.copy() if targets else [target] * DENSE_CUTS, "ratio": defrost["ratio"],
-            "stage2_live_offsets": offsets.copy(), "stage2_max_count": maximum}
+            "stage2_live_offsets": offsets.copy(), "stage2_max_count": maximum,
+            **({"live_msfa_cut_fraction": .05, "live_stage2_cut_fraction": .22} if extended else {})}
 
 
 def expired_collector_receipt(recipe, meta):

@@ -33,13 +33,15 @@ from sparsify.pruning.compensated_attenuation import (
 from sparsify.pruning.exchange import FixedDensityExchange
 from sparsify.pruning.reconstruction import BLOCK, INITIAL_LAYOUT_SAMPLES
 from sparsify.pruning.saved_mask_repair import apply_saved_repair, digest_file
-from sparsify.pruning.stage2_costs import validate_stage2_costs
+from sparsify.pruning.stage2_costs import MSFA_LAYERS, validate_stage2_costs
 from sparsify.train import checkpoint
 from sparsify.train.checkpoint_format import (
     CUT_INTERVAL,
     DENSE_INTERVAL,
     DENSE_LAST_CUT,
     DENSE_PROTECTION,
+    FINAL_SAFETY_TOP1,
+    FINAL_TOP1,
     PROTECTED_WIDE_CUT_OFFSETS,
     RETURN_OFFSET,
     dense_schedule,
@@ -286,13 +288,16 @@ def stage2_live_slots(state, pack):
     modules = dict(state.model.named_modules())
     slots = {}
     for i, item in enumerate(state.prunables):
-        if not item.name.startswith("blocks.2.") or item.group in state.cfg.prune.exclude_groups:
+        msfa = getattr(state.cfg.prune, "live_msfa_cut_fraction", None) == .05 and item.name in MSFA_LAYERS
+        if not (item.name.startswith("blocks.2.") or msfa) or item.group in state.cfg.prune.exclude_groups:
             continue
         module = modules[item.name.removesuffix(".weight")]
         if isinstance(module, torch.nn.Linear) or (
             isinstance(module, torch.nn.Conv2d) and module.kernel_size == (1, 1) and module.groups == 1
         ):
             slots[item.name] = i, math.ceil(item.param.shape[1] / BLOCK)
+    if getattr(state.cfg.prune, "live_msfa_cut_fraction", None) is not None and not MSFA_LAYERS.issubset(slots):
+        raise ValueError("The final schedule lost its two MSFA pointwise layers")
     if (not slots or not isinstance(supplemental, dict) or supplemental.keys() != slots.keys()
             or not all(name.startswith("blocks.3.") for name in pack["layout"])
             or not pack["edits"].keys() <= pack["layout"].keys()
@@ -395,6 +400,10 @@ def main() -> None:
     panel_floor = getattr(cfg.prune, "live_panel_floor", None)
     live_consensus = getattr(cfg.prune, "live_panel_consensus", False)
     consensus_energy_cap = getattr(cfg.prune, "live_panel_consensus_energy_cap", None)
+    final = getattr(cfg.train, "final_v1", False)
+    extended = getattr(cfg.prune, "live_msfa_cut_fraction", None) is not None
+    if type(final) is not bool or final and (cfg.train.min_holdout_top1, cfg.train.max_holdout_loss) != (FINAL_SAFETY_TOP1, .72):
+        raise ValueError("Invalid final controller safety guards")
     stage2_fraction = getattr(cfg.prune, "live_stage2_cut_fraction", None)
     stage2_maximum = getattr(cfg.prune, "live_stage2_max_count", None)
     layer_fraction = getattr(cfg.prune, "max_layer_cut_fraction", None)
@@ -405,13 +414,15 @@ def main() -> None:
     stage2_live_offsets = getattr(cfg.prune, "stage2_live_offsets", None)
     stage2_early_mask_guard = getattr(cfg.prune, "stage2_early_mask_guard", False)
     if hasattr(cfg.prune, "stage2_live_offsets"):
-        validate_stage2_live_offsets(stage2_live_offsets, enabled=enable_stage2_live, last_cut=last_cut_offset)
+        validate_stage2_live_offsets(stage2_live_offsets, enabled=enable_stage2_live, last_cut=last_cut_offset, extended=extended)
     if type(single_opening) is not bool or single_opening and (
             not pack_path or not cfg.prune.enabled or cfg.prune.bounded_method != "curvature"
             or type(last_cut_offset) is not int or last_cut_offset != 0 or cfg.prune.every != 132
             or not cfg.defrost.enabled or cfg.defrost.offset != 69 or live_consensus):
         raise ValueError("A single bounded opening requires an archived cut at startup and its one scheduled return")
     dense = bool(pack_path) and cfg.prune.every == DENSE_INTERVAL and cfg.prune.enabled
+    if extended != (final and dense):
+        raise ValueError("MSFA requires the final ten-cut schedule")
     if dense and dense_schedule(vars(cfg.prune), vars(cfg.defrost)) is None:
         raise ValueError("Invalid protected ten-cut cadence, scope, return ratio or signed targets")
     if not dense and hasattr(cfg.prune, "cadence_targets"):
@@ -434,7 +445,7 @@ def main() -> None:
     valid_last = (DENSE_LAST_CUT,) if dense else (CUT_INTERVAL, 3 * CUT_INTERVAL, *PROTECTED_WIDE_CUT_OFFSETS)
     if type(enable_stage2_live) is not bool or enable_stage2_live and (
             not protected_stage3 or last_cut_offset not in valid_last
-            or getattr(cfg.prune, "calibrated_allocation", None) is not True or stage2_fraction != .18 or layer_fraction != .12):
+            or getattr(cfg.prune, "calibrated_allocation", None) is not True or stage2_fraction != (.22 if extended else .18) or layer_fraction != .12):
         raise ValueError("Live Stage 2 requires a protected archived 2-, 4-, 8-, 10- or 13-cut Stage 3 schedule and calibrated quotas")
     if stage2_maximum is not None and (not enable_stage2_live or type(stage2_maximum) is not int or stage2_maximum <= 0):
         raise ValueError("An absolute Stage 2 cut limit requires a positive integer and the live Stage 2 scope")
@@ -508,7 +519,7 @@ def main() -> None:
     if type(cadence_repair) is not bool or cadence_repair and (
             not dense or not deterministic_holdout or type(getattr(cfg.train, "bounded_minimum_net", None)) is not int
             or cfg.train.bounded_minimum_net <= 0 or getattr(recovery, "continue_feasible_window", False) is not True
-            or (recovery.min_top1, recovery.max_loss) != (.835, .69)
+            or (recovery.min_top1, recovery.max_loss) != (FINAL_TOP1 if final else .835, .69)
             or type(getattr(cfg.train, "collect_until_step", None)) is not int
             or getattr(cfg.train, "deterministic_recovery_holdout_start", None)
             != cfg.train.collect_until_step - DENSE_LAST_CUT - RETURN_OFFSET + 1250):
@@ -584,7 +595,9 @@ def main() -> None:
         previous_config = json.loads(config_path.read_text())
         previous_train = previous_config["train"]
         previous_prune = previous_config.get("prune", {})
-        if (previous_train.get("cadence_repair", False) is not cadence_repair
+        if (previous_train.get("final_v1", False) is not final
+                or previous_prune.get("live_msfa_cut_fraction") != getattr(cfg.prune, "live_msfa_cut_fraction", None)
+                or previous_train.get("cadence_repair", False) is not cadence_repair
                 or previous_prune.get("calibrate_stage2_costs", False) is not weighted
                 or previous_prune.get("cadence_targets") != getattr(cfg.prune, "cadence_targets", None)
                 or dense and previous_train.get("bounded_minimum_net") != getattr(cfg.train, "bounded_minimum_net", None)):
@@ -602,7 +615,7 @@ def main() -> None:
             raise ValueError("Live stage 2 quota settings changed on resume")
         if "stage2_live_offsets" in previous_prune:
             validate_stage2_live_offsets(previous_prune["stage2_live_offsets"], enabled=enable_stage2_live,
-                                         last_cut=last_cut_offset)
+                                         last_cut=last_cut_offset, extended=extended)
         if previous_prune.get("stage2_live_offsets") != stage2_live_offsets:
             raise ValueError("Live Stage 2 offsets changed on resume")
         if previous_prune.get("stage2_early_mask_guard", False) is not stage2_early_mask_guard:

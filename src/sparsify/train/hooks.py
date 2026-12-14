@@ -16,12 +16,15 @@ from ..pruning.compensated_attenuation import (
     recent_compensated_returns_enabled,
     recent_postmask_enabled,
 )
+from ..pruning.stage2_costs import MSFA_LAYERS
 from . import checkpoint
 from .checkpoint_format import (
     CUT_INTERVAL,
     DENSE_INTERVAL,
     DENSE_LAST_CUT,
     DENSE_STAGE2_OFFSETS,
+    FINAL_OFFSETS,
+    FINAL_SAFETY_TOP1,
     PROTECTED_WIDE_CUT_OFFSETS,
     RETURN_OFFSET,
 )
@@ -97,12 +100,12 @@ def check_panel_consensus(state, logger, stats, *, screen, energy_cap=None):
     return reason is None
 
 
-def validate_stage2_live_offsets(offsets, *, enabled, last_cut):
+def validate_stage2_live_offsets(offsets, *, enabled, last_cut, extended=False):
     if enabled is not True:
         raise ValueError("Stage 2 live offsets require live Stage 2")
     if last_cut == DENSE_LAST_CUT:
         if (type(offsets) is not list or not offsets or any(type(offset) is not int for offset in offsets)
-                or tuple(offsets) != DENSE_STAGE2_OFFSETS[:len(offsets)]):
+                or tuple(offsets) != (FINAL_OFFSETS if extended else DENSE_STAGE2_OFFSETS[:len(offsets)])):
             raise ValueError("Stage 2 live offsets must start at +102 and follow the first three registered cuts")
         return
     if (type(offsets) is not list or not offsets or offsets[0] != CUT_INTERVAL or type(last_cut) is not int
@@ -188,6 +191,9 @@ def prune_hook(logger, *, start=0, attenuation=False):
                 ranking["live_panel_consensus_energy_cap"] = energy_cap
             if stage2_fraction is not None:
                 ranking["live_stage2_cut_fraction"] = stage2_fraction
+            msfa_fraction = getattr(state.cfg.prune, "live_msfa_cut_fraction", None)
+            if msfa_fraction is not None:
+                ranking["live_msfa_cut_fraction"] = msfa_fraction
             if stage2_maximum is not None:
                 ranking["live_stage2_max_count"] = stage2_maximum
             if layer_fraction is not None:
@@ -274,10 +280,15 @@ def prune_hook(logger, *, start=0, attenuation=False):
                 within_quota = (st.get("live_stage2_cut_fraction") == stage2_fraction and st.get("stage2_limit") == quota
                                 and type(st.get("stage2_count")) is int and st["stage2_count"] == allocated
                                 and allocated <= min(quota, st["pos_n"]))
+                if msfa_fraction is not None:
+                    count = sum(edit["index"].numel() for name, edit in edits.items() if name in MSFA_LAYERS)
+                    cap = math.floor(target * msfa_fraction)
+                    if count > cap or (st.get("msfa_count"), st.get("msfa_limit")) != (count, cap):
+                        raise ValueError("Invalid combined MSFA pointwise selection")
                 added_slots = getattr(state.cfg.prune, "stage2_live_offsets", ())[1:]
                 if state.step - start in (interval, 2 * interval) or interval == DENSE_INTERVAL and state.step - start in added_slots:
                     passed = (within_quota and st["pos_n"] == target
-                              and (state.step - start not in added_slots or allocated > 0))
+                              and (msfa_fraction is not None or state.step - start not in added_slots or allocated > 0))
                     logger.log(state.step, "stage2_allocation_screen", target_count=target, selected_count=st["pos_n"],
                                stage2_count=st.get("stage2_count"), stage2_limit=quota, passed=passed)
                     if not passed:
@@ -391,6 +402,7 @@ def stage2_mask_shortfall(cuts, returns, start, offsets):
     last_step = start + (len(cuts) - 1) * interval + RETURN_OFFSET
     if last_step < start + offsets[-1] + RETURN_OFFSET:
         return None
+    aggregate = tuple(offsets) == FINAL_OFFSETS
     removed = {}
     restored = 0
     for index, (cut, ret) in enumerate(zip(cuts, returns, strict=True)):
@@ -401,13 +413,15 @@ def stage2_mask_shortfall(cuts, returns, start, offsets):
         stage2_restored = ret.get("stage2_restored")
         if (cut.get("step") != step or ret.get("step") != step + RETURN_OFFSET or ret.get("recent_cut_step") != step
                 or type(count) is not int or type(gross) is not int or not 0 <= count <= gross
-                or (offset not in offsets and count != 0) or (offset in offsets[1:] and count == 0)
+                or (offset not in offsets and count != 0) or (not aggregate and offset in offsets[1:] and count == 0)
                 or type(ret.get("restored")) is not int or type(stage2_restored) is not int
                 or not 0 <= stage2_restored <= ret["restored"]):
             return None
         removed[offset] = count
         restored += stage2_restored
     minimum = (sum(removed[offset] for offset in offsets[:-1]) if interval == DENSE_INTERVAL else removed[offsets[0]]) + 1
+    if aggregate:
+        minimum = 1
     maximum = sum(removed.values()) - restored
     if maximum < minimum:
         return {"step": last_step, "kind": STAGE2_MASK_SHORTFALL, "maximum_stage2_mask_net": maximum,
@@ -416,6 +430,10 @@ def stage2_mask_shortfall(cuts, returns, start, offsets):
 
 
 def defrost_hook(logger, *, recent_offset=None, postmask=False, compensated=False, stage2_offsets=(), start=0):
+    def msfa_halted(state):
+        return int(torch.stack([torch.count_nonzero(state.halt.masks[i]) for i, item in enumerate(state.prunables)
+                                if item.name in MSFA_LAYERS]).sum())
+
     def stage2_halted(state):
         masks = [state.halt.masks[index] for index, item in enumerate(state.prunables) if item.name.startswith("blocks.2.")]
         if not masks:
@@ -429,6 +447,7 @@ def defrost_hook(logger, *, recent_offset=None, postmask=False, compensated=Fals
                    "recent_compensated_returns": compensated}
                   if recent_offset is not None else {})
         before = stage2_halted(state) if stage2_offsets else None
+        msfa_before = msfa_halted(state) if tuple(stage2_offsets) == FINAL_OFFSETS else None
         training = getattr(getattr(state, "cfg", None), "train", None)
         repair = getattr(training, "cadence_repair", False) and state.step == training.collect_until_step
         pending = state.defroster.pending_recent if repair else None
@@ -444,6 +463,10 @@ def defrost_hook(logger, *, recent_offset=None, postmask=False, compensated=Fals
             if not 0 <= restored <= st["restored"]:
                 raise ValueError("Stage 2 defrost changed its mask outside the recorded return count")
             st["stage2_restored"] = restored
+            if msfa_before is not None:
+                st["msfa_restored"] = msfa_before - msfa_halted(state)
+                if not 0 <= st["msfa_restored"] <= st["restored"] - restored:
+                    raise ValueError("MSFA returns exceed the recorded defrost count")
         logger.log(state.step, "defrost", **{k: v for k, v in st.items() if k != "step"})
         if stage2_offsets and state.step >= start + stage2_offsets[-1] + RETURN_OFFSET:
             cuts = _bounded_history(state.pruner.history, start, state.step)
@@ -751,7 +774,8 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
                 or average_start is None
                 or getattr(t, "eval_relative", False) is not True or getattr(t, "eval_at_start", True) is not False
                 or getattr(t, "save_best", False) or getattr(t, "patience", 0)
-                or (getattr(t, "max_holdout_loss", None), getattr(t, "min_holdout_top1", None)) != (.72, .82)
+                or (getattr(t, "max_holdout_loss", None), getattr(t, "min_holdout_top1", None)) != (
+                    .72, FINAL_SAFETY_TOP1 if getattr(t, "final_v1", False) else .82)
                 or type(steps) is not int or type(checkpoint_every) is not int or checkpoint_every <= 0
                 or (checkpoint_every < steps and checkpoint_every % early_holdout_every)
                 or getattr(t, "checkpoint_offset", None) is not None or not (direct_window or compact_window or recovered_control)):

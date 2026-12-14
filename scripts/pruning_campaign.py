@@ -32,6 +32,8 @@ from sparsify.train.checkpoint_format import (
     DENSE_CUTS,
     DENSE_INTERVAL,
     DENSE_STAGE2_MAX_COUNT,
+    FINAL_SAFETY_TOP1,
+    FINAL_TOP1,
     PROTECTED_WIDE_CUTS,
     RETURN_OFFSET,
     valid_dense_targets,
@@ -546,6 +548,7 @@ def ensure_training(
     steps: int,
     *,
     max_recovery_loss: float = 0.70,
+    final_v1: bool = False,
     moving_budget: float | None = None,
     attenuation: bool = False,
     lr: float | None = None,
@@ -625,6 +628,11 @@ def ensure_training(
         "train.max_holdout_loss": max_recovery_loss,
         "train.min_holdout_top1": 0.82,
     }
+    if final_v1:
+        if (final_v1 is not True or max_recovery_loss != .72 or not deterministic_recovery_holdout
+                or gate is not None and (gate.min_top1, gate.max_loss) != (FINAL_TOP1, .69)):
+            raise ValueError("The final controller requires its registered recovery policy")
+        options.update({"train.final_v1": True, "train.min_holdout_top1": FINAL_SAFETY_TOP1})
     if eval_relative:
         options["train.eval_relative"] = True
     if eval_at_start is not None:
@@ -1145,11 +1153,18 @@ def ensure_training(
                 raise ValueError(f"{setting} requires 64- or 132-update live activation ranking or protected 102-update ranking with recent returns "
                                  "at the original score and risk limits")
             options[f"prune.{key}"] = fraction
+        extended = final_v1 and dense
+        if extended:
+            if bounded_cut.get("live_msfa_cut_fraction") != .05 or bounded_cut.get("calibrate_stage2_costs") is not True:
+                raise ValueError("The final ten-cut schedule requires the calibrated MSFA quota")
+            options["prune.live_msfa_cut_fraction"] = .05
+        elif "live_msfa_cut_fraction" in bounded_cut:
+            raise ValueError("MSFA is restricted to the final ten-cut schedule")
         enable_stage2_live = bounded_cut.get("enable_stage2_live", False)
         if type(enable_stage2_live) is not bool or enable_stage2_live and (
                 type(moving_cadence) is not int or not (stage3_pair or four_cut or protected_wide) or not protected_stage3
                 or bounded_cut.get("calibrated_allocation") is not True
-                or bounded_cut.get("live_stage2_cut_fraction") != .18 or bounded_cut.get("max_layer_cut_fraction") != .12):
+                or bounded_cut.get("live_stage2_cut_fraction") != (.22 if extended else .18) or bounded_cut.get("max_layer_cut_fraction") != .12):
             raise ValueError("Live Stage 2 requires a protected archived 2-, 4-, 8-, 10- or 13-cut Stage 3 schedule and calibrated quotas")
         if enable_stage2_live:
             options["prune.enable_stage2_live"] = True
@@ -1168,9 +1183,10 @@ def ensure_training(
             from sparsify.train.hooks import validate_stage2_live_offsets
 
             offsets = bounded_cut["stage2_live_offsets"]
-            validate_stage2_live_offsets(offsets, enabled=enable_stage2_live, last_cut=last_cut)
+            validate_stage2_live_offsets(offsets, enabled=enable_stage2_live, last_cut=last_cut, extended=extended)
             options["prune.stage2_live_offsets"] = offsets
-        if dense and (not offsets or stage2_maximum is None or stage2_maximum > DENSE_STAGE2_MAX_COUNT
+        if dense and (not offsets or extended and (stage2_maximum is not None or moving_defrost_ratio != .30)
+                      or not extended and (stage2_maximum is None or stage2_maximum > DENSE_STAGE2_MAX_COUNT)
                       or moving_defrost_ratio not in (.30, .25) or gate is None):
             raise ValueError("Ten protected cuts require explicit Stage 2 scope, quota, defrost ratio and recovery gate")
         if "cadence_targets" in bounded_cut:
@@ -1181,7 +1197,7 @@ def ensure_training(
         repair = bounded_cut.get("cadence_repair", False)
         if type(repair) is not bool or repair and (
                 not dense or not bounded_minimum_net or not deterministic_recovery_holdout
-                or (gate.min_top1, gate.max_loss) != (.835, .69)
+                or (gate.min_top1, gate.max_loss) != (FINAL_TOP1 if final_v1 else .835, .69)
                 or deterministic_recovery_holdout_start != anchor + 1250 or not gate.continue_feasible_window):
             raise ValueError("Cadence repair requires a protected ten-cut candidate with a rolling holdout and net floor")
         if repair:
@@ -1329,6 +1345,8 @@ def ensure_training(
                 "train.averaged_fixed_backbone_only": None,
                 "train.bounded_minimum_net": None,
                 "train.cadence_repair": False,
+                "train.final_v1": None,
+                "prune.live_msfa_cut_fraction": None,
                 "train.retire_expired_collector": None,
                 "aug.train_img_size": None,
                 "prune.max_rms_wdw": None,

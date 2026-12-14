@@ -1,5 +1,26 @@
 # Experiment log
 
+## 2026-12-14 — C430 terminal rejection and final registration
+
+The C430 eight-cut reserve ended at 22:28 Moscow on December 13. Its last three
+holdouts were 83.56%, 83.53% and 83.49%, with mean CE 0.641659. The last
+observation missed the original 83.50% threshold by one image out of 10,000.
+The controller skipped the paired control and returned quality exit 20 after
+both attempts. The service intentionally does not repeat exhausted registrations.
+Neither attempt contributes to accepted compression. C429 remained at 2.629271×.
+The six-cycle C424–429 rate was 373,559 physical removals per calendar hour.
+Replaying the recorded C414–429 holdout windows reproduced all 16 matched decisions.
+The C430 verification also reproduced both original rejections.
+
+The operator set a prospective 3 percentage point budget relative to the 84.30%
+dense holdout. The new primary opens on Stage 3 and then ranks nine live cuts
+with Stage 2 and two MSFA pointwise layers. At the initial dose of 57,916, each
+live slot may take at most 12,741 Stage 2 and 2,895 MSFA weights. Returns and
+physical net counts are verified separately. A public acceptance now represents
+a block of one to four trajectories. Only the last trajectory has a paired
+no-cut comparison from its immediate parent. The control does not measure the
+cumulative effect of the preceding unpaired cuts. See the [defense plan](plans/step4-december-defense-pruning.md).
+
 ## 2026-12-13 — C429 accepted and C430 ten-cut pilot rejected
 
 The last legacy reserve passed all three pairs at 21:43 Moscow time.

@@ -47,12 +47,13 @@ from pruning_sustained import AVERAGED_QUALITY_STOP, committed_before, recipe_di
 from pruning_sustained import read_receipt as read
 
 from sparsify.oscache import drop_page_cache
+from sparsify.pruning.stage2_costs import MSFA_LAYERS
 from sparsify.train.branch_cache import (
     promote_prefetched_branch_files,
     reclaim_superseded_branch_files,
     resident_branch_hint,
 )
-from sparsify.train.checkpoint_format import PROTECTED_WIDE_CUTS
+from sparsify.train.checkpoint_format import FINAL_SAFETY_TOP1, PROTECTED_WIDE_CUTS
 from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
 from sparsify.train.recovery import (
     RAW_LOSS_LIMIT,
@@ -79,6 +80,7 @@ RECOVERY_WIDTHS = STAGE3_WIDTHS
 PROTECTED_CUT_GROUPS = ("stem", "classifier")
 PROTECTED_PRUNING_CONFIG = Path(__file__).resolve().parents[1] / "configs" / "prune_keep_classifier.yaml"
 STAGE3_PRUNING_CONFIG = PROTECTED_PRUNING_CONFIG.with_name("prune_stage3.yaml")
+FINAL_CONFIG = STAGE3_PRUNING_CONFIG.with_name("prune_final.yaml")
 STAGE2_PREFIX = "blocks.2."
 STAGE3_PREFIX = "blocks.3."
 COMPACT_RESCUE_BASE_CE = .631
@@ -114,7 +116,7 @@ QUALITY_STOP_V1 = "Progressive pruning exhausted its registered attempts. The ac
 QUALITY_STOP_V2 = "Progressive pruning v2 exhausted its registered attempts. The accepted checkpoint is retained."
 QUALITY_STOP_V3 = "Progressive pruning after headroom recovery exhausted its registered attempts."
 QUALITY_STOP_V4 = "Progressive pruning at the lower learning rate exhausted its registered attempts."
-PROGRESSIVE_WORK = {1: "progressive", 2: "progressive_v2", 3: "progressive_v3", 4: "progressive_v4"}
+PROGRESSIVE_WORK = {1: "progressive", 2: "progressive_v2", 3: "progressive_v3", 4: "progressive_v4", 5: "final_v1"}
 PROGRESSIVE_STOPS = {1: QUALITY_STOP_V1, 2: QUALITY_STOP_V2, 3: QUALITY_STOP_V3, 4: QUALITY_STOP_V4}
 
 
@@ -129,6 +131,8 @@ def protected_pruning_policy(record):
     configs = {str(PROTECTED_PRUNING_CONFIG)}
     if scope is True:
         configs.add(str(STAGE3_PRUNING_CONFIG))
+        if record.get("final_v1") and record.get("live_msfa_cut_fraction") == .05:
+            configs.add(str(FINAL_CONFIG))
     if (("stage3_only" in record and (scope is not True or not policy))
             or ("training_crop_scale" in record and scope is not True)
             or policy and (policy.get("pruning_config") not in configs
@@ -488,7 +492,7 @@ def stage2_offsets(plan, attempt=0):
         return ()
     offsets = tuple(plan.get("stage2_live_offsets", STAGE2_OPEN_OFFSETS))
     if "cadence_policy" in plan and attempt == 1:
-        return tuple(plan["cadence_policy"]["reserve"]["offsets"])
+        return tuple(plan["cadence_policy"].get("reserve", {}).get("offsets", ()))
     if attempt == 0 or attempt == 1 and same_scope_reserve(plan):
         return offsets
     if attempt == 1:
@@ -675,6 +679,10 @@ def launch_authorized(state, settings, stop, deadline, *, root=None):
     if not isinstance(request, dict) or type(request.get("version")) is not int or request["version"] not in PROGRESSIVE_WORK:
         return False
     version = request["version"]
+    if version == 5:
+        from pruning_final import launch_authorized as final_authorized
+
+        return final_authorized(root, state, settings, stop, deadline)
     previous_stop = AVERAGED_QUALITY_STOP if version == 1 else PROGRESSIVE_STOPS[version - 1]
     if (not isinstance(state, dict) or deadline is None or time.time() >= deadline
             or stop["state"] != "quality_stop"):
@@ -1642,6 +1650,8 @@ def training_options(stage, plan, *, cut, control_end=None):
                "linear_tail_lr": (stage.fixed, stage.floor_lr),
                "train_img_size": 224, "model_drop_rate": .2, "label_smoothing": 0.,
                "recovery_weight_average_every": RECOVERY_INTERVAL, "deterministic_recovery_holdout": True}
+    if plan.get("final_v1"):
+        options["final_v1"] = True
     if "training_seed" in plan:
         options["training_seed"] = plan["training_seed"]
     if "grad_accum_steps" in plan:
@@ -1700,7 +1710,7 @@ def calibration(root, work, plan, stage, compute, label, *, on_metric=None):
     if crop_scale is not None and read(Path(plan["source"]).parents[1] / "config.json")["aug"]["scale"] != crop_scale:
         raise ValueError("The calibration source has a different training crop area")
     dose = {"target": stage.target, "budget": SIGNED_BUDGET, "risk_cap": RISK_CAP}
-    remaining = timed_phase(work, compute, label, CALIBRATION_SECONDS)
+    remaining = timed_phase(work, compute, label, math.inf if plan.get("final_v1") else CALIBRATION_SECONDS)
     name = arm_name(root, plan, label.replace("calibration_", "candidate_", 1), moving=True)
     directory = work / label
     reused = {"calibration_opening": ("primary", "calibration_0"),
@@ -1748,7 +1758,7 @@ def calibration(root, work, plan, stage, compute, label, *, on_metric=None):
         directory = work / "calibration_0"
     layer_options = {"max_layer_cut_fraction": plan["max_layer_cut_fraction"]} if "max_layer_cut_fraction" in plan else {}
     cadence = plan.get("cadence_policy")
-    if cadence and any(cadence[key]["calibrated"] for key in ("primary", "reserve")):
+    if cadence and any(cadence[key]["calibrated"] for key in ("primary", "reserve") if key in cadence):
         layer_options["calibrate_stage2_costs"] = True
     if plan.get("stage2_second_cut") is True or (label == "calibration_protected_width_fallback"
                                                 and plan.get("fallback_calibration_has_stage2") is True):
@@ -1771,6 +1781,8 @@ def calibration(root, work, plan, stage, compute, label, *, on_metric=None):
         raise ValueError("Progressive calibration used a different training crop area")
     if (fraction := plan.get("live_stage2_cut_fraction")) is not None:
         pack["live_stage2_cut_fraction"] = fraction
+    if "live_msfa_cut_fraction" in plan:
+        pack["live_msfa_cut_fraction"] = plan["live_msfa_cut_fraction"]
     offsets = stage2_arm_offsets(plan, name)
     if offsets:
         pack["enable_stage2_live"] = True
@@ -1799,7 +1811,7 @@ def calibration(root, work, plan, stage, compute, label, *, on_metric=None):
 def arm_name(root, plan, label, *, moving):
     prefix = f"fast_c{plan['cycle']:03d}_progressive"
     legacy = f"{prefix}_{label}"
-    if plan.get("work") in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4]):
+    if plan.get("final_v1") or plan.get("work") in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4]):
         return f"fast_c{plan['cycle']:03d}_{plan['work']}_{label}"
     if plan.get("work") != "progressive_v2":
         return legacy
@@ -1919,6 +1931,7 @@ def signed_width_shortfall(root, plan, stage, run):
     dose_trial = stage2_dose_reserve(plan) or "cadence_policy" in plan
     offsets = stage2_arm_offsets(plan, run)
     maximum_count = stage2_max_count(plan, stage2_arm_attempt(plan, run))
+    aggregate = "live_msfa_cut_fraction" in plan
     scope_trial = len(stage2_offsets(plan)) > 1 and bool(offsets)
     width_or_dose = ((dose_trial or plan.get("stage3_width_growth") is True)
                      and run == arm_name(root, plan, "candidate_0", moving=True))
@@ -1943,14 +1956,14 @@ def signed_width_shortfall(root, plan, stage, run):
             return None
         if stop["kind"] == "stage2_allocation_screen":
             screens = verified_stage2_allocation(rows, cuts, stage.start, stage.targets, plan["live_stage2_cut_fraction"],
-                                                 interval=stage.interval, positive_offsets=offsets[1:], maximum_count=maximum_count)
+                                                 interval=stage.interval, positive_offsets=() if aggregate else offsets[1:], maximum_count=maximum_count, aggregate=aggregate)
             return stop if len(cuts) == stage.cut_steps.index(stop["step"]) and screens[-1] == stop else None
         if stop["kind"] == STAGE2_MASK_SHORTFALL:
             if plan.get("stage2_early_mask_guard") is not True or len(offsets) < 2:
                 return None
             returns = [row for row in rows if row["kind"] == "defrost"]
             verified_stage2_allocation(rows, cuts, stage.start, stage.targets, plan["live_stage2_cut_fraction"],
-                                       complete=True, interval=stage.interval, positive_offsets=offsets[1:], maximum_count=maximum_count)
+                                       complete=True, interval=stage.interval, positive_offsets=() if aggregate else offsets[1:], maximum_count=maximum_count, aggregate=aggregate)
             expected = stage2_mask_shortfall(cuts, returns, stage.start, offsets)
             if (expected is not None and all(stop.get(key) == value for key, value in expected.items())
                     and not any(cut["neg_n"] or not 0 < cut["pos_n"] <= stage.targets[i] for i, cut in enumerate(cuts))
@@ -1965,7 +1978,7 @@ def signed_width_shortfall(root, plan, stage, run):
         if maximum < stage.minimum_net and (stop.get("maximum_net"), stop.get("minimum_net")) == (maximum, stage.minimum_net):
             if maximum_count is not None:
                 verified_stage2_allocation(rows, cuts, stage.start, stage.targets, plan["live_stage2_cut_fraction"],
-                                           interval=stage.interval, positive_offsets=offsets[1:], maximum_count=maximum_count)
+                                           interval=stage.interval, positive_offsets=() if aggregate else offsets[1:], maximum_count=maximum_count, aggregate=aggregate)
             return stop
     except (OSError, KeyError, TypeError, ValueError):
         pass
@@ -1979,6 +1992,9 @@ def measure_arm(root, work, plan, stage, compute, label, *, cut=None, on_metric=
     limit = recovery_ceiling(stage, plan)
     planned_end = limit if moving else control_end or stage.end
     allowance = .65 * (planned_end - stage.start) * plan.get("grad_accum_steps", 1) + 360
+    if plan.get("final_v1"):
+        # The calendar cutoff and WorkerProgress supervise these children. A slow save is not a failed dose.
+        allowance = math.inf
     options = {**training_options(stage, plan, cut=cut, control_end=None if moving else planned_end),
                "checkpoint_every": checkpoint_interval(plan, stage, name, moving=moving)}
     if not moving and planned_end < limit:
@@ -2098,6 +2114,8 @@ def stage2_retention(plan, stage, moved, *, keep_parent_cached=False):
     parent_live, parent_halted = stage2_checkpoint_counts(Path(plan["parent"]), **parent_options)
     candidate_live, candidate_halted = stage2_checkpoint_counts(checkpoint)
     minimum = 1
+    if "live_msfa_cut_fraction" in plan:
+        return Stage2Retention(parent_live - candidate_live, candidate_halted - parent_halted, minimum)
     # Even full retention in all prior slots must leave a contribution from the last.
     for offset in stage2_arm_offsets(plan, moved["run"])[:-1]:
         earliest = stage.start + offset
@@ -2165,6 +2183,12 @@ def verify_dose(plan, state, stage, path, *, endpoint=None):
     protected = {}
     if protected_pruning_policy(plan):
         protected = protected_pruning_slots(scoped, stage2_live=True) if live_stage2 else protected_pruning_slots(scoped)
+    aggregate = "live_msfa_cut_fraction" in plan
+    if aggregate:
+        from pruning_final import verify_extended_ledger
+
+        protected = {name: index for name, index in protected.items() if name not in MSFA_LAYERS}
+        verify_extended_ledger(plan, stage, cuts, returns)
     if any(cut["layer_removed"].get(name, 0) for cut in cuts for name in protected):
         raise ValueError("A signed cut changed a protected pruning group")
     ratio = stage.ratio if isinstance(stage, TenCutStage) else RETURN_RATIO
@@ -2178,14 +2202,14 @@ def verify_dose(plan, state, stage, path, *, endpoint=None):
     if live_stage2 and any(not name.startswith(STAGE3_PREFIX) for cut in cuts
                            if cut["step"] - stage.start not in stage2_offsets_used for name in cut["layer_removed"]):
         raise Stage2MaskScopeError("Stage 2 changed outside the registered live cut offsets")
-    if len(stage2_offsets_used) > 1 and any(not cut.get("stage2_count") for cut in cuts
+    if not aggregate and len(stage2_offsets_used) > 1 and any(not cut.get("stage2_count") for cut in cuts
                                            if cut["step"] - stage.start in stage2_offsets_used[1:]):
         raise Stage2MaskScopeError("The added live cut removed no signed Stage 2 weights")
     if (fraction := plan.get("live_stage2_cut_fraction")) is not None:
         short_stage3 = stage.cuts in (OPENING_ONLY_CUTS, STAGE3_PAIRED_CUTS)
         screens = verified_stage2_allocation(rows, cuts, stage.start, stage.targets, fraction,
                                              complete=not short_stage3, interval=stage.interval,
-                                             positive_offsets=stage2_offsets_used[1:],
+                                             positive_offsets=() if aggregate else stage2_offsets_used[1:], aggregate=aggregate,
                                              maximum_count=stage2_max_count(plan, stage2_arm_attempt(plan, run.name)))
         if short_stage3 and len(screens) != stage.cuts - 1:
             raise ValueError("The compact stage disagrees with its live signed cut screens")
@@ -2202,7 +2226,7 @@ def verify_dose(plan, state, stage, path, *, endpoint=None):
 
         arm = plan["cadence_policy"]["primary" if stage2_arm_attempt(plan, run.name) == 0 else "reserve"]
         mask_net -= verified_repair_count(rows, enabled=arm["repair"], start=stage.start, endpoint=end,
-                                         ledger_before=mask_net, minimum_net=stage.minimum_net)
+                                         ledger_before=mask_net, minimum_net=stage.minimum_net, final=bool(plan.get("final_v1")))
         event = next((row for row in rows if row["kind"] == "cadence_repair"), None)
         tracker = read(path / "meta.json").get("tracker") or {}
         receipt = None if event is None else {k: v for k, v in event.items() if k not in ("kind", "t")}
@@ -2269,7 +2293,7 @@ def verify_arm(root, plan, stage, receipt, *, moving):
         verifier_options = {}
         if prefix is not None:
             strict_start = inputs["train.deterministic_recovery_holdout_start"]
-            if any(not .82 <= metrics.get(step, {}).get("top1", math.nan) <= 1
+            if any(not inputs.get("train.min_holdout_top1", .82) <= metrics.get(step, {}).get("top1", math.nan) <= 1
                    or not 0 <= metrics.get(step, {}).get("loss", math.nan) <= .72
                    for step in range(prefix, strict_start, RECOVERY_INTERVAL)):
                 raise ValueError("The matched control lacks its compiled safety checks")
@@ -2375,6 +2399,9 @@ def arm_inputs(plan, stage, name, *, moving, endpoint=None):
         )
         inputs.update({"collector.enabled": False, "train.eval_relative": True, "train.eval_at_start": False,
                        "train.max_holdout_loss": .72, "train.min_holdout_top1": .82})
+    if plan.get("final_v1"):
+        inputs.update({"train.final_v1": True, "train.min_holdout_top1": FINAL_SAFETY_TOP1,
+                       "train.max_holdout_loss": .72, "prune.live_msfa_cut_fraction": plan.get("live_msfa_cut_fraction") if moving else None})
     skip_opening = skips_moving_opening_holdout(plan, stage) if moving else reused_control_holdout(plan, stage)
     if skip_opening:
         inputs["train.eval_at_start"] = False
@@ -2392,6 +2419,9 @@ def arm_inputs(plan, stage, name, *, moving, endpoint=None):
 def verify_decision(root, plan, state, stage, moved, control, *, dose_verification=None, stage2_precheck=None):
     from pruning_profile_study import matched_window
 
+    deferred = plan.get("final_v1") is True and plan.get("defer_control") is True and control == {"deferred": True, "passed": False}
+    if control.get("deferred") and not deferred:
+        raise ValueError("This arm requires an immediate paired comparison")
     stage2_rejection = control == SKIPPED_STAGE2_CONTROL
     if stage2_rejection:
         if not stage2_precheck_allowed(plan, moved):
@@ -2417,6 +2447,7 @@ def verify_decision(root, plan, state, stage, moved, control, *, dose_verificati
             != control_config.get("train", {}).get("grad_accum_steps", 1)):
         raise ValueError("The progressive pair used different training settings")
     paired, window = matched_window(candidate_metrics, control_metrics, endpoint)
+    eligible = paired or deferred
     mask_net, net = 0, 0
     stage2_live = stage2_second_cut_arm(plan, moved.get("run"))
     retention = Stage2Retention(0, 0, 1)
@@ -2435,14 +2466,16 @@ def verify_decision(root, plan, state, stage, moved, control, *, dose_verificati
             if not stage2_live:
                 raise
             stage2_scope_ok = False
-        if stage2_live and moved["passed"] and paired and min(mask_net, net) >= stage.minimum_net:
+        if stage2_live and moved["passed"] and eligible and min(mask_net, net) >= stage.minimum_net:
             if stage2_precheck is None:
                 retention = stage2_retention(plan, stage, moved)
             else:
                 retention, _ = checked_stage2_retention(plan, stage, moved, stage2_precheck)
     result = {"plan_sha256": recipe_digest(plan), "stage": asdict(stage), "candidate": moved, "control": control,
               "paired": window, "mask_net": mask_net, "net": net,
-              "passed": moved["passed"] and paired and min(mask_net, net) >= stage.minimum_net}
+              "passed": moved["passed"] and eligible and min(mask_net, net) >= stage.minimum_net}
+    if deferred:
+        result["provisional"] = True
     if stage2_live:
         if result["passed"] and len(stage2_arm_offsets(plan, moved["run"])) > 1:
             stage2_scope_ok = stage2_scope_ok and retention.passed
@@ -2529,6 +2562,8 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
             if not joint_reserve or not compact_recovery_rejected(run, plan, stage, metric["step"], candidate_started):
                 return
             reserve_warming = True
+        if plan.get("defer_control"):
+            return
         if pages is None:
             warming_endpoint = metric["step"] if reserve_warming else feasible_control_endpoint(run, plan, stage, metric["step"])
             if warming_endpoint is None:
@@ -2613,8 +2648,10 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
                         stage2_precheck = checked_stage2_retention(plan, stage, moved, keep_parent_cached=True)
                         if not stage2_precheck[0].passed:
                             control = SKIPPED_STAGE2_CONTROL.copy()
+                if control is None and plan.get("final_v1") and plan.get("defer_control"):
+                    control = {"deferred": True, "passed": False}
                 if control is None:
-                    if (plan.get("work") in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4])
+                    if ((plan.get("final_v1") or plan.get("work") in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4]))
                             and plan.get("candidate_first") and moved.get("checkpoint") and "live_weights" in state):
                         cache = native_branch_cache(root) if plan.get("source") == plan["parent"] else None
                         verification = stack.enter_context(CandidateDoseVerification(
@@ -2791,6 +2828,10 @@ def run_cycle(root, cycle_work, state, settings, compute):
     work.mkdir(exist_ok=True)
     from pruning_dense_cadence import cadence_enabled, run_cadence
 
+    if version == 5:
+        from pruning_final import run_block
+
+        return run_block(root, cycle_work, work, state, settings, compute)
     if cadence_enabled(work, state, settings):
         return run_cadence(root, cycle_work, work, state, settings, compute)
     plan, stage = registered_plan(root, work, state, settings, compute)
@@ -3161,6 +3202,10 @@ def verify_pending(work, state, pending, cutoff):
     namespace = proof.get("work", "progressive")
     if namespace not in PROGRESSIVE_WORK.values():
         raise ValueError("Pending progressive checkpoint uses an unregistered work directory")
+    if namespace == PROGRESSIVE_WORK[5]:
+        from pruning_final import verify_pending as verify_final_pending
+
+        return verify_final_pending(work, state, pending, cutoff)
     stage_work = work / namespace
     plan = read(stage_work / "progressive_plan.json")
     if "cadence_policy" in plan or "cadence_policy" in proof:
@@ -3603,6 +3648,10 @@ def cleanup_progressive(root, state, milestone):
                 if tip.parent.name == "ckpt" and tip.parent.parent.parent == root:
                     keep.add(tip.parent)
     namespace = policy.get("work")
+    if namespace == PROGRESSIVE_WORK[5]:
+        from pruning_final import rotate_confirmed
+
+        return rotate_confirmed(root, state, milestone)
     if namespace in (PROGRESSIVE_WORK[3], PROGRESSIVE_WORK[4]):
         pattern = f"fast_c*_{namespace}_*/ckpt"
     else:

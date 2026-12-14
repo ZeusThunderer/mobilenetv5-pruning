@@ -2,6 +2,9 @@
 
 import math
 
+MSFA_LAYERS = frozenset({"msfa.ffn.pw_exp.conv.weight", "msfa.ffn.pw_proj.conv.weight"})
+MSFA_FRACTION = .05
+
 
 def probe_target(target):
     """Sample at the 18% live scope fraction. The probe never applies a mask."""
@@ -20,9 +23,11 @@ def validate_stage2_costs(pack, *, enabled, layout=None):
     if (not isinstance(costs, dict) or not costs or not isinstance(probe, dict)
             or type(layers) is not int or len(costs) != layers
             or layout is not None and (not isinstance(layout, dict) or costs.keys() != layout.keys())
-            or any(not isinstance(name, str) or not name.startswith("blocks.2.")
+            or any(not isinstance(name, str) or not (name.startswith("blocks.2.") or name in MSFA_LAYERS)
                    or type(value) not in (int, float) or not .25 <= value <= 4. for name, value in costs.items())):
         raise ValueError("Invalid Stage 2 layer costs")
+    if MSFA_LAYERS.intersection(costs) and not MSFA_LAYERS.issubset(costs):
+        raise ValueError("Incomplete MSFA layer costs")
     target, budget = pack.get("target"), pack.get("budget")
     selected, counts, spend = probe.get("selected"), probe.get("layer_counts"), probe.get("signed_spend")
     if (type(target) is not int or target < 1 or type(budget) not in (int, float) or not 0 < budget < math.inf

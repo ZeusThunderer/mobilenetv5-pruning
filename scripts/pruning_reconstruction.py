@@ -30,7 +30,11 @@ from sparsify.pruning.reconstruction import (
     select_edits,
     widen_row_cuts,
 )
-from sparsify.pruning.stage2_costs import probe_target, validate_stage2_costs
+from sparsify.pruning.stage2_costs import (
+    MSFA_LAYERS,
+    probe_target,
+    validate_stage2_costs,
+)
 from sparsify.train.config import load
 from sparsify.train.evaluate import (
     autotune_headroom,
@@ -168,7 +172,7 @@ def measure_stage2_costs(state, layout, target, risk_cap, row_fraction, options)
     """Score proposed Stage 2 deletions on the same fresh gradient without applying any edits."""
     slots = {i for i, item in enumerate(state.prunables) if item.name in layout}
     if (not slots or not slots.issubset(state.pruner.exclude) or len(slots) != len(layout)
-            or any(not name.startswith(STAGE2_PREFIX) for name in layout)):
+            or any(not name.startswith(STAGE2_PREFIX) and name not in MSFA_LAYERS for name in layout)):
         raise ValueError("Stage 2 cost probe requires a separate set of protected layers")
     probe = copy(state)
     probe.pruner = copy(state.pruner)
@@ -457,7 +461,8 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
         if not (isinstance(mod, torch.nn.Linear)
                 or isinstance(mod, torch.nn.Conv2d) and mod.kernel_size == (1, 1) and mod.groups == 1):
             continue
-        if collect_stage2_live and item.name.startswith(STAGE2_PREFIX) and item.group not in cfg.prune.exclude_groups:
+        msfa = collect_stage2_live and getattr(cfg.prune, "collect_msfa", False) and item.name in MSFA_LAYERS
+        if collect_stage2_live and (item.name.startswith(STAGE2_PREFIX) or msfa) and item.group not in cfg.prune.exclude_groups:
             stage2_widths[item.name] = item.param.shape[1]
             handles.append(mod.register_forward_pre_hook(collect(item.name, stage2_grams)))
         elif i not in state.pruner.exclude:
@@ -514,6 +519,7 @@ def collect_and_freeze(state, parent, output, budget, target, risk_cap, *, block
                **ranking}
     if collect_stage2_live:
         if (not stage2_grams or stage2_grams.keys() != stage2_widths.keys()
+                or getattr(cfg.prune, "collect_msfa", False) and not MSFA_LAYERS.issubset(stage2_grams)
                 or any(not name.startswith(STAGE3_PREFIX) for name in layout)
                 or any(gram.dtype != torch.float32 or gram.shape != (math.ceil(stage2_widths[name] / BLOCK), BLOCK, BLOCK)
                        for name, gram in stage2_grams.items())
@@ -637,6 +643,7 @@ def prepare(parent, output, budget, target, risk_cap, *, block=False, curvature=
         pruning = load(pruning_config).prune
         cfg.prune.noise_floor, cfg.prune.exclude_groups = pruning.noise_floor, pruning.exclude_groups
         cfg.prune.layer_prefix = getattr(pruning, "layer_prefix", None)
+        cfg.prune.collect_msfa = getattr(pruning, "collect_msfa", False)
     if collect_stage2_live:
         validate_stage2_live_calibration(cfg.prune if pruning_config is not None else None, block=block,
                                          curvature=curvature, activation_residual=activation_residual,

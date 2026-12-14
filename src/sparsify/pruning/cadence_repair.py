@@ -9,10 +9,13 @@ from ..train.checkpoint_format import (
     DENSE_INTERVAL,
     DENSE_LAST_CUT,
     DENSE_PROTECTION,
+    FINAL_SAFETY_TOP1,
+    FINAL_TOP1,
     RETURN_OFFSET,
 )
 from ..train.evaluate import DETERMINISTIC_HOLDOUT
 from .defroster import _matrix, _victim_items
+from .stage2_costs import MSFA_LAYERS
 
 LAST_RETURN = DENSE_LAST_CUT + RETURN_OFFSET
 FIRST_CHECK = 1250
@@ -20,8 +23,9 @@ GRADIENT_STEPS = 32
 REPAIR = "cadence_repair"
 
 
-def _near_miss(row):
-    return .834 <= row["top1"] < .835 and 0 < row["loss"] <= .69
+def _near_miss(row, final=False):
+    low, high = (FINAL_SAFETY_TOP1, FINAL_TOP1) if final else (.834, .835)
+    return low <= row["top1"] < high and 0 < row["loss"] <= .69
 
 
 def _repair_budget(ledger, minimum):
@@ -58,6 +62,8 @@ def arm_repair(state, pending):
     slots = {}
     for slot, ids, values in sorted(_victim_items(victims)):
         item = state.prunables[slot]
+        if getattr(train, "final_v1", False) and (item.name.startswith("blocks.2.") or item.name in MSFA_LAYERS):
+            continue
         if not item.name.startswith("blocks.3."):
             raise ValueError("Late return is confined to the final Stage 3 cut")
         mask = _matrix(state.halt.masks[slot])
@@ -97,7 +103,7 @@ def complete_repair(state, holdout, logger):
             or getattr(state.cfg.train, REPAIR, False) is not True):
         raise ValueError("Invalid late return checkpoint or training window")
     state.defroster.cadence_repair = None
-    if not _near_miss(holdout):
+    if not _near_miss(holdout, getattr(state.cfg.train, "final_v1", False)):
         return
     average = state.recovery_average
     if average.anchor_step != state.step or average.step != state.step:
@@ -140,7 +146,7 @@ def complete_repair(state, holdout, logger):
     logger.log(state.step, REPAIR, **receipt)
 
 
-def verified_repair_count(rows, *, enabled, start, endpoint, ledger_before, minimum_net, require_window=True):
+def verified_repair_count(rows, *, enabled, start, endpoint, ledger_before, minimum_net, require_window=True, final=False):
     """Validate the additional return against the ordinary ledger before physical mask verification."""
     events = [row for row in rows if row["kind"] == REPAIR]
     if not events:
@@ -149,7 +155,7 @@ def verified_repair_count(rows, *, enabled, start, endpoint, ledger_before, mini
     first = [row for row in rows if row["kind"] == "holdout" and row["step"] == check]
     event = events[0]
     count, benefit = event.get("restored"), event.get("signed_benefit")
-    if (enabled is not True or len(events) != 1 or len(first) != 1 or not _near_miss(first[0])
+    if (enabled is not True or len(events) != 1 or len(first) != 1 or not _near_miss(first[0], final)
             or first[0].get("evaluator") != DETERMINISTIC_HOLDOUT or event.get("step") != check
             or endpoint < check or require_window and endpoint < check + 750
             or rows.index(event) <= rows.index(first[0])
