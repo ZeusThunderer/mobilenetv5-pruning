@@ -73,6 +73,82 @@ def test_final_training_cli(final, launch, monkeypatch, tmp_path, fallback):
         assert not hasattr(cfg.prune, "live_msfa_cut_fraction")
 
 
+@pytest.mark.parametrize("offset", [1750, 2000, 2250])
+def test_final_matched_control_cli(final, launch, monkeypatch, tmp_path, offset):
+    p = final.p
+    _, runner = launch
+    state = parent(final)
+    state["checkpoint"] = str(tmp_path / "source/ckpt/step_00170000")
+    stage = final.cutting_stage(state["step"])
+    recipe = final.arm_plan(plan(final), state, "primary1", stage, False)
+    monkeypatch.setattr(p, "control_source_holdout", lambda *args: state["holdout"])
+    end = stage.start + offset
+    limit = p.recovery_ceiling(stage, recipe)
+    opts = p.training_options(stage, recipe, cut=None, control_end=end)
+    opts["checkpoint_every"] = p.checkpoint_interval(recipe, stage, "", moving=False)
+    if end < limit:
+        opts.pop("checkpoint_every")
+        opts.update(staged_endpoint=end, stop_at_stage=True)
+    with pytest.raises(InterruptedError) as raised:
+        runner.ensure_training("reference", Path(state["checkpoint"]), None, limit, limit - stage.start,
+                               lr=stage.lr, max_recovery_loss=.72, **opts)
+    cfg = raised.value.args[0]
+    saved = tmp_path / "verified"
+    saved.mkdir()
+    (saved / "config.json").write_text(json.dumps(to_dict(cfg)))
+    inputs = p.arm_inputs(recipe, stage, "reference", moving=False, endpoint=end)
+    runner.validate_training_inputs(saved, inputs)
+    assert cfg.train.min_holdout_top1 == .812 and cfg.train.deterministic_recovery_holdout_start == end - 500
+    assert not cfg.collector.enabled and not cfg.prune.enabled
+
+
+def test_final_recovery_training_cli(final, launch, tmp_path, monkeypatch):
+    _, runner = launch
+    state = parent(final)
+    state["checkpoint"] = str(tmp_path / "source/ckpt/step_00170000")
+
+    def run(work, block, label, train, name, root, source, selection, start, steps, **kwargs):
+        assert steps == 750
+        runner.ensure_training(name, source, selection, start + steps, steps, lr=kwargs["lr"],
+                               max_recovery_loss=.72, **kwargs["training_options"])
+
+    monkeypatch.setattr(final.p, "timed_phase", lambda *args: None)
+    monkeypatch.setattr(final.p, "activity", run)
+    with pytest.raises(ValueError, match="Missing fixed-mask recovery receipt"):
+        final.recovery_source(tmp_path, plan(final), state, tmp_path, None)
+    with pytest.raises(InterruptedError) as raised:
+        final.recovery_source(tmp_path, plan(final), state, tmp_path, object())
+    cfg = raised.value.args[0]
+    assert cfg.train.min_holdout_top1 == .812 and cfg.train.deterministic_recovery_holdout_start == state["step"] + 250
+    assert cfg.train.fixed_recovery_average_start == state["step"]
+    assert not cfg.collector.enabled and not cfg.prune.enabled
+
+
+def test_status_counts_only_published_work_and_omits_rolled_back_tip(final, tmp_path):
+    bounded = importlib.import_module("pruning_bounded")
+    state = {**parent(final), "accepted_at": 3600, "compression": 2.63}
+    rollback = tmp_path / "bounded_pruning/rollback"
+    rollback.mkdir(parents=True)
+    bounded.record(rollback / "accepted.json", state)
+    bounded.record(tmp_path / "accepted.json", state)
+    bounded.record(tmp_path / "status.json", {"state": "running", "deadline": 14400})
+    bounded.record(tmp_path / "settings.json", {"prunable_weights": final.TOTAL, "progressive_pruning": {"version": 5}})
+    work = tmp_path / "cycle_431/final_v1"
+    work.mkdir(parents=True)
+    arm = {"work": "final_v1_primary2", "parent": "first", "live_weights": state["live_weights"] - 405410}
+    tip = {"checkpoint": "first", "live_weights": arm["live_weights"], "holdout": {"top1": .828}}
+    bounded.record(work / "active.json", arm)
+    bounded.record(work / "provisional.json", {"parent": state["checkpoint"], "tip": tip,
+                   "chain": [{"net": 405410, "provisional": True}]})
+    now = bounded.campaign_status(tmp_path, 7200)
+    assert now["provisional"] == {"trajectories": 1, "net_removed": 405410, "holdout": {"top1": .828}}
+    assert now["last_hour_net"] == 0 and now["live_weights"] == state["live_weights"]
+    frozen = bounded.campaign_status(tmp_path, 14400)
+    assert "provisional" not in frozen and "final_arm" not in frozen
+    bounded.record(work / "active.json", {**arm, "work": "final_v1_reserve", "parent": state["checkpoint"]})
+    assert "provisional" not in bounded.campaign_status(tmp_path, 7200)
+
+
 def test_final_two_disjoint_quotas_and_tied_prefix_cost():
     score = torch.full((36,), 1e-5)
     rank = torch.arange(36).float()
@@ -205,3 +281,106 @@ def test_deferred_pair_cannot_certify_itself(final):
         final.verify_success(arm, state, {**row, "provisional": False})
     with pytest.raises(ValueError, match="immediate"):
         final.p.verify_decision(None, {**arm, "defer_control": False}, state, None, {}, row["control"])
+
+
+def test_quality_limits_do_not_carry_over_from_legacy_final(final):
+    stage = final.cutting_stage(10000)
+    recipe = final.arm_plan(plan(final), parent(final), "primary1", stage, False)
+    gate = final.p.progressive_gate(stage, recipe)
+    window = {step: {"top1": .813, "loss": .675} for step in stage.window}
+    assert gate.decision(window, stage.start, stage.end, 250)["status"] == "passed"
+    window[stage.end]["top1"] = .8129
+    assert gate.decision(window, stage.start, stage.end, 250)["status"] != "passed"
+    window[stage.end].update(top1=.813, loss=.701)
+    assert gate.decision(window, stage.start, stage.end, 250)["status"] != "passed"
+
+
+def test_measured_budget_promotion_and_block_rate(final, monkeypatch, tmp_path):
+    stage = final.cutting_stage(10000)
+    block = plan(final)
+    state = parent(final)
+    recipe = final.arm_plan(block, state, "primary4", stage, False)
+    row = result(final, recipe)
+    row["paired"] = [{"ce_gap": .002, "top1_gap": -.001, "passed": True}] * 3
+    row["candidate"]["checkpoint"] = str(tmp_path / "ckpt" / "step_00011750")
+    (tmp_path / "metrics.jsonl").write_text("")
+    monkeypatch.setattr(final, "adaptive_targets", lambda *a, **k: [57916] + [92666] * 9)
+    chain = [final.point(f"primary{i}", row, {}, 1500 * i) for i in range(1, 5)]
+    assert final.next_targets(stage, row, block, chain) == [57916] + [69499] * 9
+    row["paired"][1]["ce_gap"] = .00251
+    assert final.next_targets(stage, row, block, chain) is None
+    live = state["live_weights"] - 4 * stage.nominal_net
+    n, anchor, windows = final.pace_windows(state, chain, 9601, live)
+    assert n == 4 and len(windows) == 1 and anchor["live_weights"] == live
+    assert windows[0]["calendar_per_hour"] == pytest.approx(4 * stage.nominal_net * 3600 / 9600)
+
+
+def test_sustained_speed_uses_two_whole_windows_after_pilot(final):
+    state = parent(final)
+    state["accepted_at"] = 36001
+    prev = state["deadline_policy"]["progressive"]
+    prev.update(trajectories=1, window_anchor={"cycle": 0, "accepted_at": 1, "live_weights": state["live_weights"] + 405410})
+    for i, elapsed in enumerate((6400, 10800)):
+        live = state["live_weights"] - 4 * 405410
+        start = state["accepted_at"]
+        chain = [{"net": 405410, "finished_at": start + 1200 * j} for j in range(1, 5)]
+        n, anchor, windows = final.pace_windows(state, chain, start + elapsed, live)
+        assert n == anchor["cycle"] == 5 + 4 * i and len(windows) == i + 1
+        assert (windows[-1]["first"], windows[-1]["last"]) == (n - 3, n)
+        assert windows[-1]["calendar_per_hour"] == pytest.approx(4 * 405410 * 3600 / elapsed)
+        state.update(live_weights=live, accepted_at=start + elapsed)
+        prev.update(trajectories=n, window_anchor=anchor, windows=windows)
+
+
+def test_tiers_rotate_only_owned_confirmed_runs(final, tmp_path, monkeypatch):
+    state = parent(final)
+    protected = ("fast_c429_progressive_v3_candidate_1", "fast_c430_final_v1_primary1_candidate_0",
+                 "fast_c431_final_v1_primary4_candidate_0")
+    discarded = "fast_c430_final_v1_primary1_control_deadbeef00"
+    future = "fast_c432_final_v1_primary1_candidate_0"
+    for name in (*protected, discarded, future):
+        (tmp_path / name / "ckpt" / "step_00170000").mkdir(parents=True)
+    (tmp_path / "final_v1").mkdir()
+    checkpoints = [str(tmp_path / name / "ckpt" / "step_00170000") for name in protected]
+    state["cycle"], state["checkpoint"] = 431, checkpoints[-1]
+    state["deadline_policy"]["progressive"]["best"] = dict(zip(final.LIMITS, checkpoints, strict=True))
+    final.p.record(tmp_path / "accepted.json", state)
+    monkeypatch.setattr(final.p, "promote_prefetched_branch_files", lambda *args: False)
+    final.rotate_confirmed(tmp_path, state, None)
+    assert all(Path(path).exists() for path in checkpoints)
+    assert (tmp_path / future / "ckpt").exists()
+    assert not (tmp_path / discarded / "ckpt").exists()
+
+
+def test_interrupted_terminal_publication_and_tampered_pair(final, tmp_path, monkeypatch):
+    state = parent(final)
+    block = {**plan(final), "length": 1, "changed": True}
+    directory = tmp_path / "cycle_431"
+    work = directory / "final_v1"
+    work.mkdir(parents=True)
+    stage = final.cutting_stage(state["step"])
+    recipe = final.arm_plan(block, state, "primary1", stage, False)
+    row = result(final, recipe)
+    where = directory / recipe["work"]
+    where.mkdir()
+    groups = {"stage2": 1, "msfa": 2}
+    chain = [final.point("primary1", row, groups, 100.)]
+    proof = final.proof_for(state, block, chain, row, 101., None)
+    pending = {**final.local_state(state, row), "cycle": 431, "accepted_at": 102.,
+               "deadline_policy": {"progressive": proof}, "reason": "final_v1_paired_block",
+               "net_removed": row["net"], "recovery_horizon": {"recipe": {"min_top1": .813, "max_loss": .69}}}
+    key = final.p.comparison_control_key(recipe, stage, row["endpoint"])
+    for path, data in ((work / "progressive_plan.json", block), (work / "cycle_clock.json", {}),
+                       (tmp_path / "settings.json", {}), (where / "progressive_plan.json", recipe),
+                       (where / "progressive_attempt_0.json", row), (where / "progressive_candidate_0.json", row["candidate"]),
+                       (where / "sealed.json", chain[0]), (where / f"progressive_control_{key}.json", row["control"])):
+        final.p.record(path, data)
+    monkeypatch.setattr(final, "block_plan", lambda *args: block)
+    monkeypatch.setattr(final, "group_progress", lambda *args: groups)
+    monkeypatch.setattr(final.p, "verify_decision", lambda *args: {**row, "control": args[-1]})
+    monkeypatch.setattr(final, "committed_before", lambda *args, **kwargs: kwargs["cutoff"] >= 102.)
+    assert final.p.verify_pending(directory, state, pending, 105.)
+    assert not final.p.verify_pending(directory, state, pending, 101.)
+    final.p.record(where / f"progressive_control_{key}.json", {"checkpoint": "forged"})
+    with pytest.raises(ValueError, match="recheck"):
+        final.p.verify_pending(directory, state, pending, 105.)

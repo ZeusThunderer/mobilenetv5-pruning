@@ -1,5 +1,31 @@
 # Experiment log
 
+## 2026-12-14 — Extended signed cuts on the RTX 5070 Ti
+
+The service resumed at 07:29 Moscow from the protected C429. Reading the model
+on disk confirmed 112,536,713 nonzero Conv/Linear weights. Calibration used
+25.0 seconds for loading, 95.5 for training gradients and 21.1 for selection
+and serialization. This run uses the separate `cycle_430/final_v1_primary1`
+directory. The previous C430 decisions remain unchanged.
+
+The first ten cuts each selected 57,916 positive weights. Each ordinary return
+restored 17,375 weights after 69 updates. The measured mask change of 405,410
+includes 74,647 in Stage 2 and 9,635 in MSFA. All nine extended screens, the
+per-layer limits, the signed budgets and the restoration ledger passed replay.
+The three deterministic holdouts at +1,250, +1,500 and +1,750 scored 83.45%,
+83.43% and 83.34% top-1 with mean CE 0.640871. A separate CPU replay read
+112,131,303 nonzero weights at step 1,148,000. Both supplemental physical
+counts agreed exactly with the mask changes. Replaying a deferred comparison
+in memory left the result provisional with no pairs. The public cursor stayed
+at C429 while the actual control trained from C429.
+
+The campaign status reports an intermediate model only while the next arm
+actually uses that model. A rollback or cutoff removes it from the status.
+Neither the accepted count nor calendar throughput advances on a provisional
+trajectory. The pilot's calendar rate includes the preceding failed arms and
+overnight stop. The two four-trajectory speed comparisons begin at the pilot
+confirmation and include subsequent retries, controls, checks and downtime.
+
 ## 2026-12-14 — C430 terminal rejection and final registration
 
 The C430 eight-cut reserve ended at 22:28 Moscow on December 13. Its last three

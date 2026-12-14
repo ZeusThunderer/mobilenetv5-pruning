@@ -526,11 +526,21 @@ def campaign_status(root, now, deadline=None):
         directory = PROGRESSIVE_WORK[version]
         activity = work / directory / "progressive_activity.json"
         active = work / directory / "active.json"
-        if version == 5 and status_active and active.is_file():
+        if version == 5 and status_active and now < deadline and active.is_file():
             arm = read(active)
             if arm["work"] == directory or (arm["work"].startswith(directory + "_") and Path(arm["work"]).name == arm["work"]):
                 activity = work / arm["work"] / "progressive_activity.json"
                 result["final_arm"] = arm
+                provisional = work / directory / "provisional.json"
+                if provisional.is_file() and arm["parent"] != state["checkpoint"]:
+                    pending = read(provisional)
+                    tip, chain = pending["tip"], pending["chain"]
+                    net = state["live_weights"] - tip["live_weights"]
+                    if (pending["parent"] == state["checkpoint"] and tip["checkpoint"] == arm["parent"]
+                            and tip["live_weights"] == arm["live_weights"] and net > 0
+                            and 0 < len(chain) < 4 and all(item["provisional"] for item in chain)
+                            and sum(item["net"] for item in chain) == net):
+                        result["provisional"] = {"trajectories": len(chain), "net_removed": net, "holdout": tip["holdout"]}
         if status["state"] == "quality_stop" and version in (1, 2):
             # A fixed-mask recovery probe can run while the production cursor stays stopped.
             status_active = True
@@ -541,9 +551,10 @@ def campaign_status(root, now, deadline=None):
                 reserve_tail = work / "progressive_v2/reserve_tail/progressive_activity.json"
                 if version == 2 and reserve_tail.is_file():
                     activity = reserve_tail
-        if progressive := state.get("deadline_policy", {}).get("progressive"):
-            result["progressive"] = {key: progressive[key] for key in ("windows", "sustained_speedup", "feasible_milestone")
-                                     if key in progressive}
+        progressive = state.get("deadline_policy", {}).get("progressive")
+        if progressive and (version != 5 or progressive.get("final_v1")):
+            keys = ("windows", "sustained_speedup", "feasible_milestone", "trajectories", "paired_scope")
+            result["progressive"] = {key: progressive[key] for key in keys if key in progressive}
     if now < deadline and status_active and activity.is_file():
         worker = read(activity)
         parent = result.get("final_arm", {}).get("parent", state["checkpoint"])

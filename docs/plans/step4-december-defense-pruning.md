@@ -10,7 +10,7 @@
 - [x] Pair the pilot, method changes, every fourth subsequent trajectory and the final shortened block. Every local pair must meet ΔCE ≤ 0.005 and Δtop-1 ≥ −0.005 on all three observations. Only the paired endpoint may advance the public cursor. Retain the best confirmed models at 83.50%, 82.30% and 81.30%.
 - [x] Allow at most 20% growth per live slot after a stable four-trajectory block with ≥0.30 pp headroom, ≤0.0025 paired CE gaps and affordable measured prefixes. On failure use one 8 × 48,263 reserve. After both fail, recover for 750 steps with a fixed mask from the last confirmation and try one calibrated 8 × 42,895 arm.
 - [ ] Verify the first extended live cut, returns and paired verdict on the RTX 5070 Ti.
-- [ ] Compare two consecutive four-trajectory windows against C424–429, including retries, verification and idle time.
+- [ ] Compare two consecutive four-trajectory windows after the pilot confirmation against C424–429, including retries, verification and idle time. Keep the pilot and previous downtime in the overall calendar rate.
 - [ ] Freeze the last confirmed cursor at 20:00 MSK December 18. Evaluate official validation once and rebuild the local desktop archive.
 
 ## December 13 protected cadence

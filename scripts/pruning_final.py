@@ -259,16 +259,20 @@ def point(label, row, groups, now):
 
 
 def pace_windows(state, chain, now, live):
-    """Charge elapsed time including retries and downtime to the successful chain only."""
+    """Measure four-trajectory windows after the pilot, charging all subsequent retries and downtime."""
     prev = state["deadline_policy"]["progressive"]
     anchor = prev.get("window_anchor", {"accepted_at": state["accepted_at"], "cycle": 0, "live_weights": state["live_weights"]})
     windows = list(prev["windows"][-2:]) if prev.get("final_v1") else []
     count = prev.get("trajectories", 0)
     weights = state["live_weights"]
+    # The published pilot rate already includes the preceding controller's failed arms and idle gap.
+    # Start steady-state evidence at its confirmation, so the first window includes a full paired block.
+    if count == 1 and not windows:
+        anchor = {"accepted_at": state["accepted_at"], "cycle": count, "live_weights": weights}
     for i, item in enumerate(chain):
         count += 1
         weights -= item["net"]
-        if count % 4 == 0:
+        if count - anchor["cycle"] == 4:
             end = {"accepted_at": now if i == len(chain) - 1 else item["finished_at"],
                    "cycle": count, "live_weights": live if i == len(chain) - 1 else weights}
             windows.append(calendar_window(anchor, end, DEADLINE, TOTAL, BASELINE))
@@ -305,6 +309,8 @@ def recovery_source(root, block, state, work, compute):
     start = state["step"]
     end = start + 750
     if not path.exists():
+        if compute is None:
+            raise ValueError("Missing fixed-mask recovery receipt during acceptance replay")
         options = {"eval_relative": True, "eval_at_start": False, "training_seed": 1, "train_img_size": 224,
                    "model_drop_rate": .2, "label_smoothing": 0., "training_crop_scale": [.5, 1.],
                    "recovery_weight_average_every": 250, "fixed_recovery_average_start": start,
