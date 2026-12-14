@@ -9,7 +9,8 @@
 - [x] Use ten positive signed cuts with 102 updates between cuts, 30% returns at +69, 11 protection ticks, and LR 1.9e-6. Retain the 0.05 signed budget, 12% layer cap, risk limit and 98% net floor. Cap live Stage 2 at 22% and both MSFA pointwise layers together at 5%.
 - [x] Pair the pilot, method changes, every fourth subsequent trajectory and the final shortened block. Every local pair must meet ΔCE ≤ 0.005 and Δtop-1 ≥ −0.005 on all three observations. Only the paired endpoint may advance the public cursor. Retain the best confirmed models at 83.50%, 82.30% and 81.30%.
 - [x] Allow at most 20% growth per live slot after a stable four-trajectory block with ≥0.30 pp headroom, ≤0.0025 paired CE gaps and affordable measured prefixes. On failure use one 8 × 48,263 reserve. After both fail, recover for 750 steps with a fixed mask from the last confirmation and try one calibrated 8 × 42,895 arm.
-- [ ] Verify the first extended live cut, returns and paired verdict on the RTX 5070 Ti.
+- [x] Verify the first extended live cut, returns and paired verdict on the RTX 5070 Ti. The C430 pilot passed all three pairs on December 14 at 08:07 Moscow. Its physical net matched the 405,410-weight mask change.
+- [x] Rebuild the local teacher preview from confirmed checkpoints at the three thresholds. Check the report, editable presentation, charts and ZIP before the December 18 freeze.
 - [ ] Compare two consecutive four-trajectory windows after the pilot confirmation against C424–429, including retries, verification and idle time. Keep the pilot and previous downtime in the overall calendar rate.
 - [ ] Freeze the last confirmed cursor at 20:00 MSK December 18. Evaluate official validation once and rebuild the local desktop archive.
 

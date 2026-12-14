@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 
 from fast_pruning import record
 from pruning_bounded import accepted_by
+from pruning_sustained import recipe_digest
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT_URL = "https://github.com/ZeusThunderer/mobilenetv5-pruning"
@@ -30,6 +31,7 @@ OFFICIAL = Path("bounded_pruning/official_validation.json")
 CHECKPOINT_RELEASE = PROJECT_URL + "/releases/tag/checkpoint-c386-step1031750"
 DESKTOP_NAME = "Закиров Тимур - Прунинг MobileNetV5 - 18 декабря.zip"
 DOCUMENTS = ("report.pdf", "slides.pdf", "slides.pptx")
+FIGURE_INPUTS = ("figures.py", "data/december_window.json", "data/linearity.csv", "data/matched_train.csv", "data/single_cut.csv")
 DIAGNOSTIC_STAGES = {"gradient-comparison": ("gradient-signs.csv", "gradient-cut-overlap.csv"),
                      "event-linearity": ("event-linearity.csv", "live-gradient-window.csv"),
                      "return-ablation": ("return-moments.csv", "return-ablation.csv"),
@@ -46,6 +48,56 @@ def run(*args, cwd=None, env=None):
     return subprocess.check_output(args, cwd=cwd, env=env, text=True)
 
 
+def final_measurements(campaign, state):
+    """Report confirmed checkpoints by three-check minimum and the last local comparison."""
+    proof = state.get("deadline_policy", {}).get("progressive", {})
+    if not proof.get("final_v1"):
+        return {}
+    from pruning_final import LIMITS
+
+    if state["cycle"] <= 429 or proof["paired_scope"] != "terminal_trajectory_only":
+        raise ValueError("Invalid final campaign evidence")
+    best = {}
+    for cycle in range(429, state["cycle"] + 1):
+        directory = campaign / f"cycle_{cycle:03d}"
+        row = read(directory / "accepted.json")
+        current = row["deadline_policy"]["progressive"]
+        if cycle == 429:
+            attempt = directory / "progressive_v3/progressive_attempt_1.json"
+        else:
+            terminal = current["chain"][-1]
+            if (not current.get("final_v1") or terminal["provisional"]
+                    or terminal["decision_sha256"] != current["decision_sha256"]
+                    or terminal["label"] not in {"primary1", "primary2", "primary3", "primary4", "reserve", "light"}):
+                raise ValueError("A provisional trajectory cannot enter the defense report")
+            attempt = directory / f"final_v1_{terminal['label']}/progressive_attempt_0.json"
+        decision = read(attempt)
+        candidate = decision["candidate"]
+        window = candidate["window"]
+        if (recipe_digest(decision) != current["decision_sha256"] or decision["passed"] is not True
+                or decision.get("provisional") or candidate["checkpoint"] != row["checkpoint"]
+                or len(decision["paired"]) != 3 or not all(
+                    pair["passed"] and pair["ce_gap"] <= .0050000001 and pair["top1_gap"] >= -.0050000001
+                    for pair in decision["paired"])
+                or len(window) != 3 or window[-1] != row["holdout"] or row["cycle"] != cycle
+                or cycle == state["cycle"] and row != state):
+            raise ValueError("The reported checkpoint differs from its paired decision")
+        minimum = min(observation["top1"] for observation in window)
+        if (not LIMITS["three_pp"] <= minimum <= row["holdout"]["top1"]
+                or cycle > 429 and minimum != terminal["min_top1"]):
+            raise ValueError("Invalid quality tier evidence")
+        for key, floor in LIMITS.items():
+            if minimum >= floor and (key not in best or row["live_weights"] < best[key]["live_weights"]):
+                best[key] = {**row, "min_top1": minimum}
+    if best.keys() != LIMITS.keys() or {key: row["checkpoint"] for key, row in best.items()} != proof["best"]:
+        raise ValueError("The reported quality tiers differ from the frozen confirmations")
+    tiers = [{"floor": floor, "cycle": best[key]["cycle"], "compression": best[key]["compression"],
+              "min_top1": best[key]["min_top1"], "top1": best[key]["holdout"]["top1"]} for key, floor in LIMITS.items()]
+    block = {"cycle": state["cycle"], "trajectories": len(proof["chain"]), "net_removed": state["net_removed"],
+             "terminal_cuts": decision["stage"]["cuts"], "terminal_pairs": decision["paired"]}
+    return {"quality_tiers": tiers, "final_block": block}
+
+
 def measurement(campaign, cutoff):
     state = accepted_by(campaign, read(campaign / "accepted.json"), cutoff["as_of"])
     w = cutoff["goal_window"]
@@ -59,6 +111,7 @@ def measurement(campaign, cutoff):
               "first_cycle": before["cycle"], "last_cycle": state["cycle"],
               "live_weights": state["live_weights"], "net_removed": w["net"], "hours": w["calendar_seconds"] / 3600,
               "per_hour": w["net"] * 3600 / w["calendar_seconds"]}
+    window.update(final_measurements(campaign, state))
     sustained = state.get("deadline_policy", {}).get("sustained", {})
     if "registration_sha256" in sustained:
         window["sustained"] = {key: sustained[key] for key in ("phase", "qualified_windows", "feasible_milestone")}
@@ -128,6 +181,8 @@ def check_documents(folder, window):
     documents = {}
     author = re.search(r"(?m)^Author:\s*([^\n]+)", run("pdfinfo", folder / "report.pdf"))[1].strip()
     official = window.get("official_validation")
+    tiers = window.get("quality_tiers", [])
+    tier_values = {f"{item['floor'] * 100:.2f}".replace(".", ",") for item in tiers}
     closing = ("К концу прогона",) if official else ("На дату отчёта", "Прунинг продолжается.")
     for name in ("report.pdf", "slides.pdf"):
         pdf = folder / name
@@ -141,6 +196,7 @@ def check_documents(folder, window):
                 or any(word not in body for word in ("MobileNetV5", *closing, f"{100 * float(last['top1']):.2f}".replace(".", ","),
                                                      f"{float(last['compression']):.2f}".replace(".", ",")))
                 or official and f"{100 * official['top1']:.2f}".replace(".", ",") not in body
+                or any(value not in body for value in tier_values)
                 or "{{" in body):
             raise ValueError(f"Unexpected pages or missing final measurements in {name}")
     with zipfile.ZipFile(folder / "slides.pptx") as deck:
@@ -155,10 +211,16 @@ def check_documents(folder, window):
         if (author not in cover or author not in " ".join(slide.itertext())
                 or not any(link.get(rid) in links for link in slide.findall(".//{*}hlinkClick"))):
             raise ValueError("The editable deck lost its cover author or final repository link")
+        if tiers:
+            comparison = ET.fromstring(deck.read(f"ppt/slides/slide{documents['slides.pdf'] - 1}.xml"))
+            table = comparison.find(".//{*}tbl")
+            if table is None or any(value not in " ".join(table.itertext()) for value in tier_values):
+                raise ValueError("The editable deck lost the comparison of quality thresholds")
 
 
 def make_desktop_archive(folder, cutoff, desktop):
     paths = [folder / name for name in DOCUMENTS]
+    paths.extend(folder / name for name in FIGURE_INPUTS if not name.endswith(".csv") and (folder / name).is_file())
     paths.extend(sorted(p for p in (folder / "figures").glob("*.png") if p.is_file()))
     paths.extend(sorted(p for p in (folder / "data").glob("*.csv") if p.is_file()))
     validation = folder / "data/defense_window.json"
@@ -306,7 +368,7 @@ def rebuild(campaign, cutoff, preview, *, diagnostics=None, desktop=None, publis
                 return revision
         figures = sorted(p.relative_to(work).as_posix() for p in (work / "figures").glob("*.png"))
         outputs = list(dict.fromkeys((*RESULTS, *figures, *diagnostic_files)))
-        files = outputs if preview is not None else [*outputs, *sources]
+        files = [*outputs, *FIGURE_INPUTS] if preview is not None else [*outputs, *sources]
         for name in files:
             target = (preview if preview is not None else public) / name
             target.parent.mkdir(exist_ok=True, parents=True)

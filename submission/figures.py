@@ -59,9 +59,15 @@ def accuracy(points):
         note(ax, reference.compression, reference.top1 * 100, f"C386 · {ru(reference.compression, 2)}×", (-10, 22), GREY)
     ax.set(title="Точность по мере сжатия MobileNetV5", xlabel="Сжатие весов свёрток и линейных слоёв, ×",
            ylabel="Top-1 на holdout, %")
-    ax.set_ylim(min(early.top1.min(), accepted.top1.min()) * 100 - 1.15,
-                max(dense.top1, accepted.top1.max()) * 100 + .85)
-    ax.legend(loc="lower right", fontsize=10)
+    minimum = min(early.top1.min(), accepted.top1.min()) * 100
+    window = DATA / "defense_window.json"
+    tiers = json.loads(window.read_bytes()).get("quality_tiers") if window.exists() else None
+    if tiers:
+        floor = tiers[-1]["floor"] * 100
+        minimum = min(minimum, floor)
+        ax.axhline(floor, color=GREY, ls="--", lw=1, label=f"Порог после C429 · {ru(floor, 2)}%")
+    ax.set_ylim(minimum - 1.15, max(dense.top1, accepted.top1.max()) * 100 + .85)
+    ax.legend(loc="lower right", fontsize=9 if tiers else 10)
     ax.xaxis.set_major_formatter(FuncFormatter(lambda x, _: ru(x)))
     save(fig, "accuracy")
 

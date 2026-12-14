@@ -1,5 +1,41 @@
 # Experiment log
 
+## 2026-12-14 — C430 passed the local comparison
+
+The controller confirmed step 1,148,000 at 08:07:27 Moscow time, preserving
+112,131,303 nonzero weights out of 295,889,472. This is **2.638777×** compression
+and 62.104% sparsity. Holdout top-1 was **83.34%**, down 0.96 percentage points
+from the dense 84.30%. C429 remains the best confirmed model above the 83.50%
+minimum. C430 qualifies for both the 82.30% and 81.30% thresholds.
+
+| Updates from C429 | Candidate top-1 | No-cut top-1 | Candidate CE | No-cut CE | ΔCE |
+|---:|---:|---:|---:|---:|---:|
+| 1,250 | 83.45% | 83.63% | 0.641298 | 0.638466 | +0.002832 |
+| 1,500 | 83.43% | 83.35% | 0.641421 | 0.639248 | +0.002172 |
+| 1,750 | 83.34% | 83.54% | 0.639894 | 0.638191 | +0.001704 |
+
+The candidate and control started from the same C429 weights with the same
+seed, data, augmentation, optimizer and model settings. Calibration and the
+candidate took 1,279.7 seconds. The control and remaining verification took
+1,007.4 seconds, 44% of the pilot. The accepted yield of 405,410 weights gave
+638,156 per occupied hour. C429 to C430 took 10.402 hours including both old
+failures and the intervening stop, giving **38,974 per calendar hour**.
+
+The 20× target needs another 97,336,830 removals by December 18 at 20:00,
+about 902,306/hour at acceptance. Repeating the measured candidate four
+times with one control would give about 953,000/hour before extra verification,
+retries or downtime. This is an estimate based on one pilot. The controller
+reloaded `9a1292f` and registered C431 as four stages. Only the last stage
+receives a local matched comparison. Check the two complete windows before
+making any sustained speed claim.
+
+The C430 desktop preview contains the 9-page report, 11-slide PDF, editable
+11-slide deck and 10 figures. The build rechecks the accepted decision hashes
+and three-check minima, then matches them to the retained quality thresholds.
+All 29 archive members passed CRC checks. All 10 figures rebuilt byte for
+byte from the archived plotting script and data. Official validation remains
+reserved for the December 18 freeze.
+
 ## 2026-12-14 — Extended signed cuts on the RTX 5070 Ti
 
 The service resumed at 07:29 Moscow from the protected C429. Reading the model

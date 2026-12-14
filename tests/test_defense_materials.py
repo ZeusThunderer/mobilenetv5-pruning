@@ -152,6 +152,8 @@ def test_desktop_archive_labels_snapshots_and_preserves_a_final_archive(publishe
               "step": 1051250, "compression": 2.51456, "holdout": {"top1": .8369}}
     for name in publisher.DOCUMENTS:
         (folder / name).write_bytes(b"verified document")
+    for name in publisher.FIGURE_INPUTS:
+        (folder / name).write_bytes(b"chart source")
     window = {"last_cycle": 392}
     if final:
         window["official_validation"] = {"split": "val", "precision": "bf16", "n": 50000, "step": cutoff["step"],
@@ -164,6 +166,7 @@ def test_desktop_archive_labels_snapshots_and_preserves_a_final_archive(publishe
         assert archive.testzip() is None
         message = archive.read("message.txt").decode()
         assert set(publisher.DOCUMENTS) <= set(archive.namelist())
+        assert all(archive.read(name) == b"chart source" for name in publisher.FIGURE_INPUTS)
     if final:
         assert path == existing
         assert "К защите закончил прогон" in message and "81,23% top-1" in message
@@ -282,3 +285,38 @@ def test_defense_calendar_plot_uses_the_registered_deadline(publisher, tmp_path,
     assert rates[0] == pytest.approx((118114035 - 14794473) / 210e6)
     assert rates[1] == pytest.approx((117670515 - 14794473) * 3600 / ((publisher.DEADLINE - last + 1) * 1e6))
     assert scale == ("symlog" if final else "linear")
+
+
+def test_final_quality_tiers_use_minimum_and_exclude_provisional_points(publisher, tmp_path):
+    limits = {"strict": "C429", "two_pp": "C430", "three_pp": "C431"}
+    for cycle, minimum in [(429, .835), (430, .824), (431, .815)]:
+        path = tmp_path / f"cycle_{cycle}"
+        path.mkdir()
+        folder = path / ("progressive_v3" if cycle == 429 else "final_v1_primary1")
+        folder.mkdir()
+        decision = {"candidate": {"window": [{"top1": x} for x in (minimum, .836, .836)], "checkpoint": f"C{cycle}"},
+                    "stage": {"cuts": 10}, "passed": True, "paired": [{"passed": True, "ce_gap": .004, "top1_gap": -.003}] * 3}
+        digest = publisher.recipe_digest(decision)
+        attempt = folder / f"progressive_attempt_{int(cycle == 429)}.json"
+        publisher.record(attempt, decision)
+        state = {"cycle": cycle, "checkpoint": f"C{cycle}", "live_weights": 500 - cycle,
+                 "compression": 500 / (500 - cycle), "holdout": {"top1": .836}, "net_removed": 1,
+                 "deadline_policy": {"progressive": {
+                     "final_v1": cycle > 429, "best": limits, "decision_sha256": digest, "paired_scope": "terminal_trajectory_only",
+                     "chain": [{"label": "primary1", "min_top1": minimum, "provisional": False, "decision_sha256": digest}]}}}
+        publisher.record(path / "accepted.json", state)
+    window = publisher.final_measurements(tmp_path, state)
+    tiers = window["quality_tiers"]
+    assert window["final_block"] == {"cycle": 431, "trajectories": 1, "net_removed": 1,
+                                     "terminal_cuts": 10, "terminal_pairs": decision["paired"]}
+    assert [r["cycle"] for r in tiers] == [429, 430, 431]
+    assert [r["floor"] for r in tiers] == [.835, .823, .813]
+    assert [r["min_top1"] for r in tiers] == [.835, .824, .815]
+    publisher.record(attempt, {**decision, "paired": []})
+    with pytest.raises(ValueError, match="paired decision"):
+        publisher.final_measurements(tmp_path, state)
+    publisher.record(attempt, decision)
+    state["deadline_policy"]["progressive"]["chain"][0]["provisional"] = True
+    publisher.record(path / "accepted.json", state)
+    with pytest.raises(ValueError, match="provisional"):
+        publisher.final_measurements(tmp_path, state)
