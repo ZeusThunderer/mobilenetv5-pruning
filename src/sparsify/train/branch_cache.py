@@ -38,11 +38,12 @@ def _supported_storage(source: Path, cache: Path) -> bool:
 
 
 def _available_space(cache: Path) -> int:
-    free = shutil.disk_usage(cache).free
     windows = Path("/mnt/c")
-    if windows.is_mount() and _mount_type(windows) in _WINDOWS_FS:
-        free = min(free, shutil.disk_usage(windows).free)
-    return free
+    # The ext4 VHD can advertise hundreds of GiB while its host has only a few.
+    # A recovered D: may precede C: after a WSL drive outage.
+    if not windows.is_mount() or _mount_type(windows) not in _WINDOWS_FS:
+        return 0
+    return min(shutil.disk_usage(cache).free, shutil.disk_usage(windows).free)
 
 
 def _identity(info: os.stat_result) -> list[int]:

@@ -1,5 +1,28 @@
 # Experiment log
 
+## 2026-12-15 — Windows drive outage during the C442 control
+
+The trainer reached its recovery endpoint at step 1,196,000 at 14:54:43
+Moscow time. It reported the 3.86 GiB candidate checkpoint saved at
+14:56:02. At 14:58:44 the matched no-cut worker failed while loading its
+source. DrvFS then reported EIO on every Windows volume, including C and D.
+The controller could not update `status.json`. The last confirmed model
+at the time of the outage was C441. The candidate still needs its control.
+
+At 15:05:44 the launcher entered `drive_wait` with the GPU lock released.
+The new launcher distinguishes a disconnected drive from low free capacity.
+It checks the former every 30 seconds and preserves the 600-second resource
+wait. It resumes the same campaign through the normal entry point after
+the drive returns. The new operator-run drive guard checks a fresh Windows
+mount before attempting a replacement. Recovery on real hardware requires
+mount privileges. See [the operating procedure](../report.md#recovering-a-disconnected-checkpoint-drive-on-december-15).
+
+All 1,948 CPU tests and Ruff passed. The tests simulated the disconnection
+and reconnection. At 15:22 the live service was waiting with zero further
+restarts, a free GPU lock and no training process. D still returned EIO.
+The privileged remount and the integrity of the saved C442 checkpoint
+remain unverified.
+
 ## 2026-12-15 — Stop repeating an unreachable C442 opening
 
 C441 qualified at 08:41:45 Moscow with 105,166,905 nonzero weights

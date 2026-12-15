@@ -924,6 +924,32 @@ The first accepted 20× checkpoint remains protected during later pruning.
 Beyond 20×, two first-attempt acceptances in the base training blocks
 can trigger a larger cut while the compute allocation lasts.
 
+### Recovering a disconnected checkpoint drive on December 15
+
+The launcher now releases the GPU lock while D is unavailable. It checks
+the mount and filesystem every 30 seconds. The local observation lives
+in `runs/cadence189_inputs/checkpoint-drive.json` on ext4. A running
+launcher with `drive_wait` does not mean that training is progressing.
+After reconnection, check the candidate receipt, control worker and
+training metrics before reporting a new acceptance. The Linux cache
+skips new multi-gigabyte copies when host capacity on C cannot be verified.
+
+The optional [drive guard](scripts/pruning_drive_guard.py) requires a
+separate operator launch from Windows PowerShell. Review the script before
+running it as Debian root. Keep this window open for monitoring. The guard
+exits at 20:00 MSK on December 18. Omit `--watch` for one attempt.
+
+```powershell
+wsl.exe -d Debian -u root --cd / -- /usr/bin/python3 -I /home/timur/efficient-nn/scripts/pruning_drive_guard.py --watch
+```
+
+The guard checks only D. It verifies a fresh DrvFS mount and campaign
+records before replacing a stale mount. It refuses to detach a busy
+volume or cover a nonempty directory. It leaves the training service,
+GPU assignment, other Windows drives, WSL instance and sudo policy alone.
+
+### Keeping the Windows session active
+
 Windows Task Scheduler runs `Efficient NN Weekly Pruning Keepalive` as
 the current user with limited privileges. It keeps a foreground WSL client
 open while the campaign is running or waiting for resources, including

@@ -15,6 +15,51 @@ DEFENSE_CUTOFF = 1797613200
 FINALIZATION_END = DEFENSE_CUTOFF + 3 * 3600
 
 
+@pytest.fixture(autouse=True)
+def isolate_windows_storage(tmp_path, monkeypatch):
+    """Keep shell tests independent of the actual Windows volume."""
+    tools = tmp_path / "drive-tools"
+    tools.mkdir()
+    stat = tools / "stat"
+    stat.write_text('#!/bin/sh\ntest "$*" = "-f /mnt/d" && test ! -f drive-offline\n')
+    stat.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+
+
+@pytest.mark.parametrize("during_training", [False, True])
+def test_stale_mounted_drive_releases_gpu_and_reopens_the_same_cursor(tmp_path, during_training):
+    launcher = Path(__file__).resolve().parents[1] / "scripts/pruning_week_unattended.sh"
+    for folder in ("scripts", "runs/cadence189_inputs", ".venv/bin", "bin"):
+        (tmp_path / folder).mkdir(parents=True)
+    (tmp_path / "scripts/env.sh").touch()
+    if not during_training:
+        (tmp_path / "drive-offline").touch()
+    commands = {
+        "bin/mountpoint": "exit 0",
+        "bin/sleep": (
+            'test "$1" = 30 && flock -n runs/cadence189_inputs/gpu0.lock true && '
+            'grep -q drive_wait runs/cadence189_inputs/checkpoint-drive.json && '
+            'mv drive-offline reconnected'
+        ),
+        ".venv/bin/python": (
+            'test ! -f drive-offline || exit 98\n'
+            '[[ "$*" == *--resume-only* ]] || exit 97\n'
+            'if flock -n runs/cadence189_inputs/gpu0.lock true; then exit 96; fi\n'
+            'if [[ ! -e reconnected ]]; then touch drive-offline; exit 1; fi\n'
+            'grep -q available runs/cadence189_inputs/checkpoint-drive.json || exit 95\n'
+            'exit 20'
+        ),
+    }
+    for name, body in commands.items():
+        path = tmp_path / name
+        path.write_text(f"#!/bin/bash\n{body}\n")
+        path.chmod(0o755)
+    run = subprocess.run(["bash", launcher], cwd=tmp_path, timeout=10, check=False,
+                         env={**os.environ, "PATH": f"{tmp_path}/bin:{os.environ['PATH']}"})
+    assert run.returncode == 20
+    assert (tmp_path / "reconnected").is_file()
+
+
 @pytest.mark.parametrize(("state", "now", "submission_until", "expected"), [
     ("quality_stop", DEFENSE_CUTOFF - 1, FINALIZATION_END, 92),
     ("compute_limit", DEFENSE_CUTOFF, FINALIZATION_END, 92),

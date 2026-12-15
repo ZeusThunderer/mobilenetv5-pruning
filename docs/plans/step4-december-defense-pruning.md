@@ -10,6 +10,8 @@
 - [x] Exercise ten consecutive refusals, recovery, interrupted publication, replay without a second selection and rejection of altered receipts on CPU.
 - [x] Confirm the first paired endpoint and observe the next block on the RTX 5070 Ti. C440 retained 234,190 physical removals at 82.65% top-1. C441 started automatically from the confirmed C440 model.
 - [x] Catch undersized opening pools before launching the trainer. Verify the archived calibration and try a smaller dose from the same parent. The replacement fourth stage in C442 applied a 21,961-weight opening.
+- [x] Exercise loss of the Windows volume before launch and during training, GPU lock release, recovery with the same cursor and refusal to replace a busy or unexpected filesystem.
+- [ ] Restore the Windows checkpoint volume, verify the saved C442 endpoint and inspect the matched control before accepting any of its four stages.
 - [ ] Measure two complete four-trajectory windows of the new policy, charging failures and downtime. Keep official validation for the December 18 freeze.
 
 ## December 14 final controller

@@ -11,6 +11,12 @@ import pytest
 from sparsify.train import branch_cache
 
 
+def test_missing_windows_host_space_disables_optional_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(branch_cache.Path, "is_mount", lambda path: False)
+    monkeypatch.setattr(branch_cache.shutil, "disk_usage", lambda path: pytest.fail("unverified host capacity"))
+    assert branch_cache._available_space(tmp_path) == 0
+
+
 @pytest.fixture
 def paths(tmp_path, monkeypatch):
     drive, cache = tmp_path / "d", tmp_path / "native"
