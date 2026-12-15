@@ -287,12 +287,14 @@ def test_defense_calendar_plot_uses_the_registered_deadline(publisher, tmp_path,
     assert scale == ("symlog" if final else "linear")
 
 
-def test_final_quality_tiers_use_minimum_and_exclude_provisional_points(publisher, tmp_path):
+@pytest.mark.parametrize("terminal", ["primary1", "fit1_0", "fit1_12"])
+def test_final_quality_tiers_use_minimum_and_exclude_provisional_points(publisher, tmp_path, terminal):
     limits = {"strict": "C429", "two_pp": "C430", "three_pp": "C431"}
     for cycle, minimum in [(429, .835), (430, .824), (431, .815)]:
         path = tmp_path / f"cycle_{cycle}"
         path.mkdir()
-        folder = path / ("progressive_v3" if cycle == 429 else "final_v1_primary1")
+        label = "primary1" if cycle < 431 else terminal
+        folder = path / ("progressive_v3" if cycle == 429 else f"final_v1_{label}")
         folder.mkdir()
         decision = {"candidate": {"window": [{"top1": x} for x in (minimum, .836, .836)], "checkpoint": f"C{cycle}"},
                     "stage": {"cuts": 10}, "passed": True, "paired": [{"passed": True, "ce_gap": .004, "top1_gap": -.003}] * 3}
@@ -303,7 +305,9 @@ def test_final_quality_tiers_use_minimum_and_exclude_provisional_points(publishe
                  "compression": 500 / (500 - cycle), "holdout": {"top1": .836}, "net_removed": 1,
                  "deadline_policy": {"progressive": {
                      "final_v1": cycle > 429, "best": limits, "decision_sha256": digest, "paired_scope": "terminal_trajectory_only",
-                     "chain": [{"label": "primary1", "min_top1": minimum, "provisional": False, "decision_sha256": digest}]}}}
+                     "chain": [{"label": label, "min_top1": minimum, "provisional": False, "decision_sha256": digest}]}}}
+        if label.startswith("fit"):
+            state["deadline_policy"]["progressive"]["refit"] = {"seed": 1}
         publisher.record(path / "accepted.json", state)
     window = publisher.final_measurements(tmp_path, state)
     tiers = window["quality_tiers"]

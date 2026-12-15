@@ -2,6 +2,15 @@
 
 **Goal.** Maximize accepted unstructured compression of MobileNetV5-300M at the established ImageNet quality gates. The stretch target is 20×. Stop pruning at **20:00 Moscow time on December 18, 2026**, as authorized on December 11. The cutoff worker then evaluates the frozen model and rebuilds the defense materials. All times below are Moscow time. Use the local RTX 5070 Ti. The RTX 2070 is reserved. The earlier acceptance records retain their original deadlines.
 
+## December 15 signed-budget continuation
+
+- [x] Verify the original C439 weights, the two C440 shortfalls and the service exit. Preserve the old clock, settings, stop and decisions.
+- [x] Register a new paired C440 from C439, keeping the 0.05 signed budget and all quality gates. Use an 85% minimum fill for this eight-cut schedule. Keep the historical 98% minimum on older plans.
+- [x] Separate signed shortfalls, failed controls and quality failures. Reuse a qualified prefix, shrink the target when justified, change the paired seed on retry and fall back to the public model if the prefix repeatedly fails.
+- [x] Exercise ten consecutive refusals, recovery, interrupted publication, replay without a second selection and rejection of altered receipts on CPU.
+- [x] Confirm the first paired endpoint and observe the next block on the RTX 5070 Ti. C440 retained 234,190 physical removals at 82.65% top-1. C441 started automatically from the confirmed C440 model.
+- [ ] Measure two complete four-trajectory windows of the new policy, charging failures and downtime. Keep official validation for the December 18 freeze.
+
 ## December 14 final controller
 
 - [x] Preserve C429 and the original C430 failures. Apply the 3 percentage point budget only to `final_v1`.
@@ -11,7 +20,7 @@
 - [x] Allow at most 20% growth per live slot after a stable four-trajectory block with ≥0.30 pp headroom, ≤0.0025 paired CE gaps and affordable measured prefixes. On failure use one 8 × 48,263 reserve. After both fail, recover for 750 steps with a fixed mask from the last confirmation and try one calibrated 8 × 42,895 arm.
 - [x] Verify the first extended live cut, returns and paired verdict on the RTX 5070 Ti. The C430 pilot passed all three pairs on December 14 at 08:07 Moscow. Its physical net matched the 405,410-weight mask change.
 - [x] Rebuild the local teacher preview from confirmed checkpoints at the three thresholds. Check the report, editable presentation, charts and ZIP before the December 18 freeze.
-- [ ] Compare two consecutive four-trajectory windows after the pilot confirmation against C424–429, including retries, verification and idle time. Keep the pilot and previous downtime in the overall calendar rate.
+- [x] Compare two consecutive four-trajectory windows after the pilot confirmation against C424–429, including retries, verification and idle time. The 401,024/h and 581,893/h windows exceeded the 373,559/h reference and fell short of the required pace.
 - [ ] Freeze the last confirmed cursor at 20:00 MSK December 18. Evaluate official validation once and rebuild the local desktop archive.
 
 ## December 13 protected cadence

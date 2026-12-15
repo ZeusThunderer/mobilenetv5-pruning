@@ -33,6 +33,16 @@ TOTAL = 295889472
 PARENT = "e1c19ff5b0850b55e2fbea73062b9c157239c52dcc837b44406ed8fda728c3da"
 OLD_STOP = "Cadence primary and reserve failed. The accepted checkpoint is retained."
 PRIMARY, RESERVE, LIGHT = 57916, 48263, 42895
+# C435 already has an immutable pilot plan, including its retry and replay rules.
+CONTINUE_WINNER_FROM = 436
+# The original C440 receipts are immutable. Reopen only this exact exhausted run.
+REFIT_PARENT = "b6b9cfd177eef33a1c9ddaec667b91aa7f64b1b7667e0b08b96dc25049e0180b"
+REFIT_STOP = "b9bb8fe827a909b9c14000d4298825c6afb98b54f47aa6e4b33041b78f2523b3"
+REFIT_REJECTIONS = {
+    "primary1": "cfbc921727032f8e1428b7c6f48d31a803a969c0668bae13c39d354b582a44dd",
+    "light": "3525c42d96e95f80f7a8c80fc083670d78db7fc38aeeb2b107577fb9babf513c",
+}
+MIN_TARGET = 12000
 LIMITS = {"strict": .835, "two_pp": .823, "three_pp": FINAL_TOP1}
 BASELINE = 373559.10021973273
 PAIR_SECONDS = 2500
@@ -80,6 +90,16 @@ def registration(root, state, old, stop):
 
 
 def launch_authorized(root, state, settings, stop, deadline):
+    if (root and deadline == DEADLINE and time.time() < deadline and stop.get("state") == "quality_stop"
+            and recipe_digest(stop) == REFIT_STOP and recipe_digest(state) == REFIT_PARENT):
+        directory = root / "cycle_440" / WORK
+        if (directory.parent / "accepted.json").exists() or (directory / "refit.json").exists():
+            return False
+        block = block_plan(root, state, settings, p.read(directory / "cycle_clock.json"))
+        if block != p.read(directory / "progressive_plan.json"):
+            return False
+        rejected_arms(directory, block)
+        return True
     if (not root or deadline != DEADLINE or time.time() >= deadline or stop.get("reason") != OLD_STOP
             or recipe_digest(state) != PARENT or (root / "cycle_430" / WORK / "progressive_plan.json").exists()):
         return False
@@ -165,10 +185,42 @@ def group_progress(plan, stage, row):
 def schedule(state, remaining):
     """A changed dose gets a paired pilot. Otherwise compare every fourth trajectory."""
     prev = state["deadline_policy"]["progressive"]
+    if "refit" in prev:
+        target = prev["refit"]["next_target"]
+        stage = p.stage_from_record(prev["stage"])
+        if not isinstance(stage, p.BudgetStage) or not MIN_TARGET <= target <= RESERVE:
+            raise ValueError("Invalid signed-budget continuation")
+        changed = target != stage.target
+        length = 1 if changed else min(4, 1 + max(0, int((remaining - PAIR_SECONDS) // SOLO_SECONDS)))
+        return {"length": length, "targets": None, "changed": changed, "eight_cut_target": target,
+                "seed": prev["refit"]["seed"]}
     targets = prev.get("next_targets")
+    policy = {}
     changed = not prev.get("final_v1") or prev["stage"]["cuts"] != 10 or prev["stage"].get("counts") != targets
+    if state["cycle"] + 1 >= CONTINUE_WINNER_FROM and prev.get("final_v1"):
+        # A qualified eight-cut arm already has a matched comparison. Keep its
+        # exact recipe, including after a reserve or fixed-mask recovery.
+        policy["eight_cut_target"] = None
+        if prev["stage"]["cuts"] == 8:
+            incumbent = prev["stage"]["target"]
+            if incumbent not in (RESERVE, LIGHT) or targets is not None:
+                raise ValueError("Invalid confirmed eight-cut recipe")
+            policy["eight_cut_target"] = incumbent
+            changed = False
     length = 1 if changed else min(4, 1 + max(0, int((remaining - PAIR_SECONDS) // SOLO_SECONDS)))
-    return {"length": length, "targets": targets, "changed": changed}
+    return {"length": length, "targets": targets, "changed": changed, **policy}
+
+
+def scheduled_stage(block, start, label):
+    """Use the same dose ladder in live execution and interrupted publication."""
+    incumbent = block.get("eight_cut_target")
+    if label == "light":
+        return cutting_stage(start, fallback=LIGHT)
+    if label == "reserve":
+        if incumbent == LIGHT:
+            raise ValueError("No smaller registered dose remains before fixed recovery")
+        return cutting_stage(start, fallback=LIGHT if incumbent == RESERVE else RESERVE)
+    return cutting_stage(start, block["targets"], fallback=incumbent)
 
 
 def arm_plan(block, parent, label, stage, deferred):
@@ -187,6 +239,9 @@ def arm_plan(block, parent, label, stage, deferred):
             "stop_infeasible": True, "decision_holdout_only": True, "continue_feasible_window": True,
             "early_control_holdout_every": 500, "control_strict_window_only": True, "checkpoint_every": 1750,
             "cadence_policy": {"primary": recipe}}
+    if isinstance(stage, p.BudgetStage):
+        plan["training_seed"] = block["seed"] + int(label.split("_")[1])
+        plan["refit_sha256"] = recipe_digest(block)
     if extended:
         plan["live_msfa_cut_fraction"] = MSFA_FRACTION
     else:
@@ -288,6 +343,17 @@ def proof_for(state, block, chain, last, now, recovery):
     count, anchor, windows = pace_windows(state, chain, now, live)
     minimum = chain[-1]["min_top1"]
     previous = state["deadline_policy"]["progressive"]
+    extra = {}
+    if isinstance(stage, p.BudgetStage):
+        target = stage.target
+        if (len(chain) == 4 and chain[-1]["label"] == "fit4_0"
+                and all(item["net"] >= .98 * stage.nominal_net for item in chain)
+                and max(pair["ce_gap"] for pair in last["paired"]) <= .0025
+                and min(item["min_top1"] for item in chain) >= FINAL_TOP1 + .003
+                and max(r["loss"] for r in last["candidate"]["window"]) <= .685):
+            target = min(RESERVE, target * 11 // 10)
+        extra["refit"] = {"seed": block["seed"] + int(chain[-1]["label"].split("_")[1]),
+                          "next_target": target, "plan_sha256": recipe_digest(block)}
     best = previous.get("best", dict.fromkeys(LIMITS, state["checkpoint"])).copy()
     for key, floor in LIMITS.items():
         if minimum >= floor:
@@ -298,20 +364,19 @@ def proof_for(state, block, chain, last, now, recovery):
             "recovery": recovery, "best": best, "trajectories": count, "window_anchor": anchor, "windows": windows,
             "sustained_speedup": len(windows) == 2 and all(w["faster_than_baseline"] for w in windows),
             "feasible_milestone": p.feasible_milestone(windows, live, TOTAL, DEADLINE - now),
-            "measured_at": now, "next_targets": next_targets(stage, last, block, chain)}
+            "measured_at": now, "next_targets": next_targets(stage, last, block, chain), **extra}
 
 
-def recovery_source(root, block, state, work, compute):
+def recovery_source(root, block, state, work, compute, *, label="fixed_recovery", seed=1):
     """One 750-update, fixed-mask warm-up from the public cursor, with a fresh calibration afterwards."""
-    label = "fixed_recovery"
-    path = work / "fixed_recovery.json"
+    path = work / f"{label}.json"
     name = f"fast_c{block['cycle']:03d}_{WORK}_{label}"
     start = state["step"]
     end = start + 750
     if not path.exists():
         if compute is None:
             raise ValueError("Missing fixed-mask recovery receipt during acceptance replay")
-        options = {"eval_relative": True, "eval_at_start": False, "training_seed": 1, "train_img_size": 224,
+        options = {"eval_relative": True, "eval_at_start": False, "training_seed": seed, "train_img_size": 224,
                    "model_drop_rate": .2, "label_smoothing": 0., "training_crop_scale": [.5, 1.],
                    "recovery_weight_average_every": 250, "fixed_recovery_average_start": start,
                    "deterministic_recovery_holdout": True, "deterministic_recovery_holdout_start": start + 250,
@@ -328,7 +393,7 @@ def recovery_source(root, block, state, work, compute):
     tip = p.complete_checkpoint(root / name, end)
     if p.verify_control_anchor(root, state, tip) != end:
         raise ValueError("The recovery changed the confirmed mask")
-    p.validate_training_inputs(root / name, {"init.ckpt": state["checkpoint"], "train.steps": 750, "train.final_v1": True,
+    p.validate_training_inputs(root / name, {"init.ckpt": state["checkpoint"], "seed": seed, "train.steps": 750, "train.final_v1": True,
         "train.fixed_recovery_average_start": start, "train.min_holdout_top1": FINAL_SAFETY_TOP1,
         "train.deterministic_recovery_holdout_start": start + 250, "optim.lr": PILOT_LR, "collector.enabled": False})
     metrics = p.holdout(root / name)
@@ -389,17 +454,26 @@ def retire_arm(root, work, plan, row, *, keep_candidate):
 def arm_result(root, directory, block, parent, label, stage, deferred, compute):
     plan = arm_plan(block, parent, label, stage, deferred)
     work = directory.parent / plan["work"]
-    work.mkdir(exist_ok=True)
-    frozen(work / "progressive_plan.json", plan)
     path = work / "sealed.json"
+    if compute is None:
+        if not path.is_file() or p.read(work / "progressive_plan.json") != plan:
+            raise ValueError("Missing or mismatched sealed trajectory")
+    else:
+        work.mkdir(exist_ok=True)
+        frozen(work / "progressive_plan.json", plan)
     if path.exists():
         receipt = p.read(path)
         row = p.read(work / "progressive_attempt_0.json")
         if (receipt["decision_sha256"] != recipe_digest(row) or row["plan_sha256"] != recipe_digest(plan)
-                or row["stage"] != plan["stage"] or receipt["label"] != label):
+                or row["stage"] != plan["stage"] or receipt["label"] != label
+                or row["candidate"] != p.read(work / "progressive_candidate_0.json")):
             raise ValueError("An archived final verdict has changed")
         if row["passed"]:
             verify_success(plan, parent, row)
+            if receipt != point(label, row, receipt["groups"], receipt["finished_at"]):
+                raise ValueError("Inconsistent archived trajectory")
+        elif receipt.get("rejected") is not True:
+            raise ValueError("Missing rejection verdict")
         return plan, row, receipt
 
     p.reload_before_pruning_retry(root, block)
@@ -423,6 +497,165 @@ def arm_result(root, directory, block, parent, label, stage, deferred, compute):
     return plan, row, receipt
 
 
+def rejected_arms(directory, block):
+    """Pin both old decisions and independently reconstruct their signed shortfalls."""
+    arms = []
+    for label, digest in REFIT_REJECTIONS.items():
+        work = directory.parent / f"{WORK}_{label}"
+        plan = p.read(work / "progressive_plan.json")
+        row = p.read(work / "progressive_attempt_0.json")
+        receipt = p.read(work / "sealed.json")
+        candidate = row["candidate"]
+        if (block["parent_sha256"] != REFIT_PARENT or recipe_digest(row) != digest
+                or receipt["decision_sha256"] != digest or receipt.get("rejected") is not True
+                or receipt["label"] != label or recipe_digest(plan) != row["plan_sha256"]
+                or candidate != p.read(work / "progressive_candidate_0.json")
+                or candidate["signed_shortfall"] != p.signed_width_shortfall(
+                    directory.parents[1], plan, p.stage_from_record(row["stage"]), candidate["run"])):
+            raise ValueError("The exhausted C440 signed-budget witnesses changed")
+        arms.append((work, plan, row))
+    return arms
+
+
+def refit_plan(directory, block, compute):
+    """The first qualification extends the existing C440 clock without rewriting either failed arm."""
+    first = block["parent_sha256"] == REFIT_PARENT
+    arms = rejected_arms(directory, block) if first else []
+    plan = {**block, "minimum_target": MIN_TARGET, "minimum_fill_percent": 85}
+    if first:
+        if recipe_digest(p.read(directory / "stop.before-refit.json")) != REFIT_STOP:
+            raise ValueError("Missing original signed-budget stop")
+        plan.update(seed=1, length=1, changed=True, stop_sha256=REFIT_STOP, rejected=REFIT_REJECTIONS)
+    else:
+        plan["recovery_after_misses"] = 2
+    path = directory / "refit.json"
+    if compute is None:
+        if plan != p.read(path):
+            raise ValueError("The signed-budget plan changed before publication")
+    else:
+        frozen(path, plan)
+        for arm in arms:
+            retire_arm(directory.parents[1], *arm, keep_candidate=False)
+    return plan
+
+
+def control_missed(row):
+    control = row["control"]
+    return (row["candidate"]["passed"] and not control.get("skipped") and not control.get("deferred")
+            and not control["passed"])
+
+
+def smaller_target(stage, row):
+    """Move below the demonstrated capacity. Never convert a late shortfall into an accepted dose."""
+    shortfall = row["candidate"].get("signed_shortfall", {})
+    if control_missed(row):
+        # A failed unpruned comparison gives no evidence that the cut itself was too large.
+        return stage.target
+    target = stage.target * 4 // 5
+    if shortfall.get("kind") == "bounded_net_shortfall":
+        target = min(target, stage.target * shortfall["maximum_net"] // stage.nominal_net)
+    return max(MIN_TARGET, target)
+
+
+def refit_recovery(directory, state, block, retry, compute):
+    """Keep the original mask for 750 steps only after repeated failures on the public parent."""
+    root = directory.parents[1]
+    label = f"fit_recovery_{retry}"
+    seed = block["seed"] + retry
+    path = directory / f"{label}.json"
+    if path.exists():
+        archived = p.read(path)
+        if archived.get("rejected"):
+            return None
+        # Only a historical, superseded recovery may have lost its binary.
+        if (directory.parent / f"{WORK}_fit1_{retry}" / "sealed.json").is_file():
+            return archived
+    if compute is not None:
+        p.reload_before_pruning_retry(root, block)
+        if not path.exists() and compute.remaining_seconds < PAIR_SECONDS + 650:
+            raise DeadlineReached("No time for fixed recovery and a paired retry")
+        p.record(directory / "active.json", {"work": WORK, "parent": state["checkpoint"], "label": label,
+                                            "provisional": False, "step": state["step"], "live_weights": state["live_weights"]})
+    try:
+        return recovery_source(root, block, state, directory, compute, label=label, seed=seed)
+    except p.QualityStop as error:
+        if compute is None:
+            raise
+        frozen(path, {"rejected": True, "reason": str(error), "seed": seed, "parent_sha256": block["parent_sha256"]})
+        print(f"Final {label} failed its window, retaining the public parent", flush=True)
+        return None
+
+
+def retire_recovery(directory, block, retry):
+    """Retire only a rejected or superseded warm-up, leaving its measurements in place."""
+    root = directory.parents[1]
+    label = f"fit_recovery_{retry}"
+    path = root / f"fast_c{block['cycle']:03d}_{WORK}_{label}" / "ckpt"
+    receipt = p.read(directory / f"{label}.json")
+    if not receipt.get("rejected") and Path(receipt["checkpoint"]).parent != path:
+        raise ValueError("Unrecognized recovery checkpoint")
+    if path.is_dir() and path.resolve() == path:
+        shutil.rmtree(path)
+
+
+def refit_series(directory, state, block, compute):
+    """A fresh comparison replaces a failed endpoint. Replay the same decisions after interruption."""
+    root = directory.parents[1]
+    parent, prior, chain = state, None, []
+    target = block["eight_cut_target"]
+    retry = misses = 0
+    recovery_at = None
+    while True:
+        label = f"fit{len(chain) + 1}_{retry}"
+        stage = p.BudgetStage(parent["step"], 8, target, PILOT_LR, PILOT_LR)
+        deferred = (retry == 0 and len(chain) + 1 < block["length"]
+                    and parent["holdout"]["loss"] < .688 and parent["holdout"]["top1"] >= FINAL_TOP1 + .002)
+        plan, row, receipt = arm_result(root, directory, block, parent, label, stage, deferred, compute)
+        work = directory.parent / plan["work"]
+        if not row["passed"]:
+            if compute is not None:
+                retire_arm(root, work, plan, row, keep_candidate=False)
+            retry += 1
+            absolute_miss = (not row["candidate"]["passed"] and not row["candidate"].get("signed_shortfall")
+                             or control_missed(row))
+            target = smaller_target(stage, row)
+            # A damaged provisional parent must not strand every subsequent comparison.
+            if chain and retry >= 3:
+                if compute is not None:
+                    retire_arm(root, *prior, keep_candidate=False)
+                parent, prior, chain = state, None, []
+            elif not chain:
+                # Do not pay for fixed-mask recovery after an ordinary signed-budget shortfall.
+                misses = misses + 1 if absolute_miss or stage.target == MIN_TARGET else 0
+                if misses == block.get("recovery_after_misses"):
+                    if compute is not None and recovery_at is not None:
+                        retire_recovery(directory, block, recovery_at)
+                    warm = refit_recovery(directory, state, block, retry, compute)
+                    if warm is None and compute is not None:
+                        retire_recovery(directory, block, retry)
+                    recovery_at = retry if warm else None
+                    parent = warm or state
+                    misses = 0
+            if compute is not None:
+                print(f"Final {label} rejected, retrying from {parent['step']} at {target} "
+                      f"with matched seed {block['seed'] + retry}", flush=True)
+            continue
+        chain.append(receipt)
+        if not deferred:
+            if recovery_at is not None and compute is None:
+                restored = recovery_source(root, block, state, directory, None, label=f"fit_recovery_{recovery_at}",
+                                           seed=block["seed"] + recovery_at)
+                if restored != parent:
+                    raise ValueError("The fixed-mask parent changed")
+            return chain, plan, row, parent, parent if recovery_at is not None else None
+        if prior and compute is not None:
+            retire_arm(root, *prior, keep_candidate=False)
+        prior = (work, plan, row)
+        parent = local_state(parent, row)
+        if compute is not None:
+            p.record(directory / "provisional.json", {"parent": state["checkpoint"], "chain": chain, "tip": parent})
+
+
 def run_block(root, cycle_work, directory, state, settings, compute):
     """Each public cycle contains up to four trajectories and a local paired terminal verdict."""
     if compute.deadline != DEADLINE:
@@ -431,25 +664,31 @@ def run_block(root, cycle_work, directory, state, settings, compute):
     clock_path = directory / "cycle_clock.json"
     clock = p.read(clock_path) if clock_path.exists() else frozen(clock_path, meter_stamp(compute, compute.checkpoint()))
     block = frozen(path, block_plan(root, state, settings, clock))
+    if block["parent_sha256"] == REFIT_PARENT or "seed" in block:
+        block = refit_plan(directory, block, compute)
+        chain, _, row, _, recovery = refit_series(directory, state, block, compute)
+        return finish_block(root, cycle_work, state, settings, compute, clock_path, block, chain, row, recovery)
     chain, parent, recovery = [], state, None
     prior = None
     for i in range(1, block["length"] + 1):
         label = f"primary{i}"
-        stage = cutting_stage(parent["step"], block["targets"])
+        stage = scheduled_stage(block, parent["step"], label)
         plan, row, receipt = arm_result(root, directory, block, parent, label, stage, i < block["length"], compute)
         work = cycle_work / plan["work"]
         if not row["passed"]:
             retire_arm(root, work, plan, row, keep_candidate=False)
-            # A failed scheduled qualification discards the whole provisional chain.
-            # An absolute miss can still use the same parent with a paired, narrower recipe.
-            if not plan["defer_control"] and chain:
+            # Old plans rolled back before retrying. New plans replace only the
+            # rejected endpoint and pair the smaller cut from the same parent.
+            if "eight_cut_target" not in block and not plan["defer_control"] and chain:
                 if prior:
                     retire_arm(root, *prior, keep_candidate=False)
                 parent, chain, prior = state, [], None
-            stage = cutting_stage(parent["step"], fallback=RESERVE)
-            plan, row, receipt = arm_result(root, directory, block, parent, "reserve", stage, False, compute)
+            if block.get("eight_cut_target") != LIGHT:
+                stage = scheduled_stage(block, parent["step"], "reserve")
+                plan, row, receipt = arm_result(root, directory, block, parent, "reserve", stage, False, compute)
+                if not row["passed"]:
+                    retire_arm(root, cycle_work / plan["work"], plan, row, keep_candidate=False)
             if not row["passed"]:
-                retire_arm(root, cycle_work / plan["work"], plan, row, keep_candidate=False)
                 if prior:
                     retire_arm(root, *prior, keep_candidate=False)
                 parent, chain, prior = state, [], None
@@ -458,10 +697,10 @@ def run_block(root, cycle_work, directory, state, settings, compute):
                 p.record(directory / "active.json", {"work": WORK, "parent": state["checkpoint"], "label": "fixed_recovery",
                                                        "provisional": False, "step": state["step"], "live_weights": state["live_weights"]})
                 recovery = parent = recovery_source(root, block, state, directory, compute)
-                stage = cutting_stage(parent["step"], fallback=LIGHT)
+                stage = scheduled_stage(block, parent["step"], "light")
                 plan, row, receipt = arm_result(root, directory, block, parent, "light", stage, False, compute)
                 if not row["passed"]:
-                    raise p.QualityStop("Final primary, reserve and post-recovery retry failed. Confirmed model retained.")
+                    raise p.QualityStop("Final pruning exhausted the available doses and recovery. Confirmed model retained.")
         chain.append(receipt)
         if not row.get("provisional"):
             break
@@ -470,11 +709,17 @@ def run_block(root, cycle_work, directory, state, settings, compute):
         prior = (work, plan, row)
         parent = local_state(parent, row)
         p.record(directory / "provisional.json", {"parent": state["checkpoint"], "chain": chain, "tip": parent})
+    return finish_block(root, cycle_work, state, settings, compute, clock_path, block, chain, row, recovery)
+
+
+def finish_block(root, cycle_work, state, settings, compute, clock_path, block, chain, row, recovery):
+    stage = p.stage_from_record(row["stage"])
     if row.get("provisional") or not row["passed"] or len(row["paired"]) != 3:
         raise ValueError("Only a terminal matched comparison can advance the public cursor")
     proof = proof_for(state, block, chain, row, time.time(), recovery)
     chosen = {"checkpoint": row["candidate"]["checkpoint"], "step": row["endpoint"], "budget_per_cut": p.SIGNED_BUDGET,
-              "cut_cadence": (len(chain) - 1) * 10 + stage.cuts, "reason": "final_v1_paired_block",
+              "cut_cadence": (len(chain) - 1) * (8 if block.get("eight_cut_target") else 10) + stage.cuts,
+              "reason": "final_v1_paired_block",
               "recovery": {"checkpoint": row["candidate"]["checkpoint"], "status": "final_v1_verified", "attempt": 0,
                            "recipe": {"max_loss": .69, "min_top1": FINAL_TOP1}}}
     result = publish(root, cycle_work, state, settings, compute, clock_path, recent(root, state["cycle"]), block, chosen,
@@ -492,6 +737,17 @@ def verify_pending(cycle_work, state, pending, cutoff):
         raise ValueError("Pending final block lost its registered clock or source")
     proof = pending["deadline_policy"]["progressive"]
     chain, recovery = proof["chain"], proof["recovery"]
+    if block["parent_sha256"] == REFIT_PARENT or "seed" in block:
+        block = refit_plan(directory, block, None)
+        measured, plan, row, parent, warm = refit_series(directory, state, block, None)
+        stage = p.stage_from_record(plan["stage"])
+        key = p.comparison_control_key(plan, stage, row["endpoint"])
+        control = p.read(cycle_work / plan["work"] / f"progressive_control_{key}.json")
+        if (recovery != warm or measured != chain
+                or row != p.verify_decision(root, plan, parent, stage, row["candidate"], control)
+                or chain[-1]["groups"] != group_progress(plan, stage, row)):
+            raise ValueError("Pending signed-budget block failed replay")
+        return verify_cursor(cycle_work, state, pending, cutoff, block, local_state(parent, row), row)
     if not 1 <= len(chain) <= block["length"] or recovery and (len(chain) != 1 or chain[0]["label"] != "light"):
         raise ValueError("Invalid pending trajectory count")
     parent = state
@@ -502,11 +758,11 @@ def verify_pending(cycle_work, state, pending, cutoff):
     for i, point_row in enumerate(chain, 1):
         label = point_row["label"]
         deferred = i < len(chain)
-        fallback = {"reserve": RESERVE, "light": LIGHT}.get(label)
-        if ((fallback is None and (label != f"primary{i}" or deferred != (i < block["length"])))
+        fallback = label in ("reserve", "light")
+        if ((not fallback and (label != f"primary{i}" or deferred != (i < block["length"])))
                 or fallback and deferred or bool(recovery) != (label == "light")):
             raise ValueError("Unregistered provisional or terminal recipe")
-        stage = cutting_stage(parent["step"], block["targets"], fallback=fallback)
+        stage = scheduled_stage(block, parent["step"], label)
         plan = arm_plan(block, parent, label, stage, deferred)
         work = cycle_work / plan["work"]
         row = p.read(work / "progressive_attempt_0.json")
@@ -522,6 +778,12 @@ def verify_pending(cycle_work, state, pending, cutoff):
                     or point_row["groups"] != group_progress(plan, stage, row)):
                 raise ValueError("Pending final block failed its physical or paired recheck")
         parent = tip
+    return verify_cursor(cycle_work, state, pending, cutoff, block, parent, row)
+
+
+def verify_cursor(cycle_work, state, pending, cutoff, block, parent, row):
+    proof = pending["deadline_policy"]["progressive"]
+    chain, recovery = proof["chain"], proof["recovery"]
     now = proof["measured_at"]
     if (not state["accepted_at"] <= now <= pending["accepted_at"]
             or pending["cycle"] != block["cycle"] or pending["reason"] != "final_v1_paired_block"

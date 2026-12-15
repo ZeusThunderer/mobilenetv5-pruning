@@ -298,7 +298,25 @@ class TenCutStage(Stage):
         return self.return_fraction
 
 
+@dataclass(frozen=True)
+class BudgetStage(Stage):
+    """Reserve room for live slots that exhaust signed wdw before reaching the count cap."""
+
+    minimum_fill_percent: int = 85
+
+    def __post_init__(self):
+        if (self.cuts != 8 or type(self.target) is not int or self.target <= 0
+                or type(self.minimum_fill_percent) is not int or self.minimum_fill_percent != 85):
+            raise ValueError("Invalid signed-budget stage")
+
+    @property
+    def minimum_net(self):
+        return (self.minimum_fill_percent * self.nominal_net + 99) // 100
+
+
 def stage_from_record(record):
+    if "minimum_fill_percent" in record:
+        return BudgetStage(**record)
     return (TenCutStage if record["cuts"] == 10 else Stage)(**record)
 
 

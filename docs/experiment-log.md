@@ -1,5 +1,97 @@
 # Experiment log
 
+## 2026-12-15 — Resume C440 after the signed budget limited the late cuts
+
+C436 and C437 retained their first three provisional stages and qualified
+the replacement fourth stage. The last two complete four-stage windows
+through C438 retained 401,024 and 581,893 weights per calendar hour.
+C439 qualified at step 1,185,500 with 105,554,823 nonzeros (2.803183×),
+82.63% top-1 and 0.676701 CE on holdout. A fresh CPU count of the saved
+weights matched the cursor before the restart.
+
+The original C440 primary could keep at most 235,378 net weights against
+a minimum of 235,412. The signed 0.05 budget limited slot six to 36,886.
+After 750 fixed-mask updates, the light retry could keep at most 233,917
+by slot five. Both attempts stopped before qualification. The light dose
+was already the smallest registered option, so the controller reported
+terminal exit 20 at 01:04:34 MSK. The unattended service deliberately
+respects that exit. This caused 5 h 40 min of idle time.
+
+At 06:44:44 MSK the service resumed from C439 with a new prospective plan.
+`cycle_440/final_v1/refit.json` binds it to both rejected decisions, the
+original stop and the original clock. The old decisions remain rejected.
+The new eight-cut schedule keeps the 42,895 count cap and permits a
+minimum net of 204,184 (85% of 240,216 after returns). This allows two
+late slots to be constrained by the observed positive signed supply.
+It changes the minimum useful number of removals only. Both physical
+and mask counts must pass. The signed limit, protected groups, layer
+cap, deterministic recovery window and three local pairs are unchanged.
+
+A rejected attempt receives a separate directory and a new matched seed.
+Reduce the cap by at least 20% on a signed shortfall, using the observed
+maximum to shrink further if necessary. Keep the cap if the no-cut control
+itself failed absolute quality. Recheck the smaller endpoint from the
+same provisional parent, then fall back to the public checkpoint after
+three unsuccessful attempts on that prefix. The minimum cap is 12,000.
+From the following block, two consecutive absolute failures on the public
+branch or two failures at the minimum trigger a 750-update fixed-mask
+recovery. Rejected recoveries cannot advance the cursor. Only a successful
+paired endpoint may publish a block. Growth needs a full four-stage block
+with at least 98% fill, adequate quality headroom and no replacement.
+
+The first live attempt `final_v1_fit1_0` selected 334,553 positive weights
+and restored 100,363. The first five slots reached 42,895 each. The last
+three were limited by signed cost to 41,316, 42,287 and 36,475. The highest
+signed spend was 0.04999936, with no negative selections. The verified
+return ledger leaves 234,190 mask changes, 1,222 below the old stop.
+CPU regression coverage includes ten consecutive rejections, retries on a
+provisional parent, recovery after absolute failures, interrupted publication
+and detection of a changed receipt. All 1,935 CPU tests and Ruff passed.
+
+C440 was accepted at 07:22:45 MSK at step 1,187,250. Physical removals
+matched the mask change, including 10,895 in Stage 2. There were
+105,320,633 nonzeros left (2.809416×). Mean deterministic CE was 0.678168.
+The comparator started from C439 and trained for the same 1,750 updates.
+
+| Step | Candidate top-1 | Candidate CE | Top-1 gap, pp | CE gap |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,186,750 | 82.64% | 0.679280 | −0.01 | +0.002032 |
+| 1,187,000 | 82.74% | 0.677210 | −0.17 | +0.003472 |
+| 1,187,250 | 82.65% | 0.678016 | −0.04 | +0.003456 |
+
+This qualification retained 369,593 weights per hour from the restart
+to acceptance. Including both earlier attempts gives 207,477 per occupied
+hour and including the idle interval gives 34,324 per calendar hour.
+The 20× target still required 1,069,786 per hour. This pilot alone cannot
+establish sustained speed. The service reloaded at the acceptance boundary
+and registered four stages for C441. The report reader verified C429 at
+the 83.50% tier and C440 at both the 82.30% and 81.30% tiers.
+
+## 2026-12-14 — Carry the qualified recipe into the next block
+
+C431 accepted 1,621,640 removals. C432 lost its first three stages when
+the fourth failed the paired CE limit. The C432–434 primaries all passed
+absolute quality but reached worst paired CE gaps of +0.007265, +0.005086
+and +0.006923. Each reserve passed with 270,272 removals. The controller
+then forced the same ten-cut pilot again. C432–434 averaged 144,249
+accepted removals per calendar hour.
+
+The C435 plan was already registered. From C436 a successful eight-cut
+recipe carries forward for up to four stages. A rejected endpoint can be
+replaced by a smaller paired cut from the same immediate parent. The earlier
+stages remain provisional until this comparison passes. The retry ladder
+uses 48,263 then 42,895 per slot, skipping any dose already used as primary.
+Exhaustion returns to the last public model for fixed-mask recovery.
+The operator requested direct deployment without tests. Sustained throughput
+must be measured from subsequent accepted results.
+
+C435 qualified its ten-cut primary with 405,410 physical removals,
+2.707294× compression and 83.23% holdout top-1 at step 1,162,000.
+The two completed four-stage windows before the change measured 952,640
+and 189,227 removals per calendar hour. The service loaded the change at
+the C435 boundary and registered a four-stage C436 using the confirmed
+ten-cut dose. The first three stages are provisional.
+
 ## 2026-12-14 — C430 passed the local comparison
 
 The controller confirmed step 1,148,000 at 08:07:27 Moscow time, preserving

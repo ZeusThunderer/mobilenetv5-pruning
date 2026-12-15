@@ -66,9 +66,14 @@ def final_measurements(campaign, state):
             attempt = directory / "progressive_v3/progressive_attempt_1.json"
         else:
             terminal = current["chain"][-1]
+            if "refit" in current:
+                count = len(current["chain"])
+                valid_label = 1 <= count <= 4 and re.fullmatch(rf"fit{count}_[0-9]+", terminal["label"])
+            else:
+                valid_label = terminal["label"] in {"primary1", "primary2", "primary3", "primary4", "reserve", "light"}
             if (not current.get("final_v1") or terminal["provisional"]
                     or terminal["decision_sha256"] != current["decision_sha256"]
-                    or terminal["label"] not in {"primary1", "primary2", "primary3", "primary4", "reserve", "light"}):
+                    or not valid_label):
                 raise ValueError("A provisional trajectory cannot enter the defense report")
             attempt = directory / f"final_v1_{terminal['label']}/progressive_attempt_0.json"
         decision = read(attempt)

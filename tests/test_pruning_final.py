@@ -35,16 +35,21 @@ def parent(final):
 
 def plan(final):
     return {"cycle": 431, "deadline": final.DEADLINE, "registration_sha256": "test", "length": 4,
+            "parent_sha256": final.recipe_digest(parent(final)),
             "changed": False, "targets": None, "parent": "root", "clock": {"remaining_seconds": 20000}}
 
 
-@pytest.mark.parametrize("fallback", [None, 48263, 42895])
+@pytest.mark.parametrize("fallback", [None, 48263, 42895, 34316])
 def test_final_training_cli(final, launch, monkeypatch, tmp_path, fallback):
     p = final.p
     invoke, runner = launch
     state = parent(final)
     stage = final.cutting_stage(state["step"], fallback=fallback)
-    recipe = final.arm_plan(plan(final), state, "primary1", stage, False)
+    if fallback == 34316:
+        stage = p.BudgetStage(state["step"], 8, fallback, final.PILOT_LR, final.PILOT_LR)
+        recipe = final.arm_plan({**plan(final), "seed": 1}, state, "fit1_1", stage, False)
+    else:
+        recipe = final.arm_plan(plan(final), state, "primary1", stage, False)
     monkeypatch.setattr(p, "control_source_holdout", lambda *args: state["holdout"])
     cut = {key: recipe.get(key) for key in ("live_stage2_max_count", "stage2_live_offsets", "live_stage2_cut_fraction",
                                             "stage2_early_mask_guard")}
@@ -61,6 +66,7 @@ def test_final_training_cli(final, launch, monkeypatch, tmp_path, fallback):
     inputs["init.ckpt"] = cfg.init.ckpt
     runner.validate_training_inputs(result, inputs)
     assert cfg.train.min_holdout_top1 == .812 and cfg.train.recovery.min_top1 == .813
+    assert cfg.train.bounded_minimum_net == stage.minimum_net and cfg.seed == recipe["training_seed"]
     assert cfg.train.collect_until_step == stage.return_steps[-1]
     if not fallback:
         assert stage.nominal_net == 405410
@@ -245,6 +251,7 @@ def test_block_resume_rollback_and_recovery(final, tmp_path, monkeypatch, reject
         row = result(final, recipe)
         if label in rejections:
             row["passed"] = False
+        final.p.record(work / "progressive_candidate_0.json", row["candidate"])
         final.p.record(work / "progressive_attempt_0.json", row)
         return row
 
@@ -270,6 +277,110 @@ def test_block_resume_rollback_and_recovery(final, tmp_path, monkeypatch, reject
         assert calls[-1] == ("reserve", "root")
     if expected == ["light"]:
         assert calls[-1] == ("light", "fixed")
+
+
+def test_refit_keeps_quality_and_legacy_evidence_separate(final):
+    p = final.p
+    state = parent(final)
+    legacy = final.cutting_stage(state["step"], fallback=final.LIGHT)
+    stage = p.BudgetStage(**final.asdict(legacy))
+    assert legacy.minimum_net == 235412 and stage.minimum_net == 204184
+    assert p.stage_from_record(final.asdict(stage)) == stage
+    with pytest.raises(ValueError):
+        p.stage_from_record({**final.asdict(stage), "minimum_fill_percent": 30})
+    recipe = final.arm_plan({**plan(final), "seed": 1}, state, "fit1_0", stage, False)
+    row = result(final, recipe)
+    for maximum in (235378, 233917):
+        row.update(net=maximum, mask_net=maximum)
+        assert final.verify_success(recipe, state, row)["live_weights"] == state["live_weights"] - maximum
+    for key in ("net", "mask_net"):
+        with pytest.raises(ValueError):
+            final.verify_success(recipe, state, {**row, key: stage.minimum_net - 1})
+    row["paired"][1]["ce_gap"] = .0051
+    with pytest.raises(ValueError):
+        final.verify_success(recipe, state, row)
+
+
+@pytest.mark.parametrize("failures,expected", [
+    ({}, ["fit1_0", "fit2_0", "fit3_0", "fit4_0"]),
+    ({"fit4_0": "signed"}, ["fit1_0", "fit2_0", "fit3_0", "fit4_1"]),
+    ({"fit2_0": "signed", "fit2_1": "signed", "fit2_2": "signed"}, ["fit1_3"]),
+    ({"fit1_0": "absolute", "fit1_1": "absolute"}, ["fit1_2"]),
+    ({"fit1_0": "control"}, ["fit1_1"]),
+    ({f"fit1_{i}": "signed" for i in range(10)}, ["fit1_10"]),
+])
+def test_refit_retry_registration_and_replay(final, tmp_path, monkeypatch, failures, expected):
+    p = final.p
+    state = parent(final)
+    directory = tmp_path / "cycle_431" / final.WORK
+    directory.mkdir(parents=True)
+    original = {**plan(final), "seed": 1, "eight_cut_target": final.LIGHT}
+    compute = NS(deadline=final.DEADLINE, remaining_seconds=20000, checkpoint=lambda: 20000)
+    monkeypatch.setattr(final, "block_plan", lambda *args: original)
+    monkeypatch.setattr(final, "committed_before", lambda *args, **kwargs: True)
+    monkeypatch.setattr(final, "publish", lambda *args: args[-1]["progressive"])
+    monkeypatch.setattr(p, "reclaim_superseded_branch_files", lambda *args: None)
+    monkeypatch.setattr(p, "control_source_holdout", lambda *args: parents[args[0]["source"]]["holdout"])
+    parents = {"root": state}
+    calls = {}
+
+    def recover(root, block, state, work, compute, *, label, seed):
+        path = root / f"fast_c431_final_v1_{label}" / "ckpt" / "step_00170750"
+        parents[str(path)] = {**state, "step": state["step"] + 750, "checkpoint": str(path)}
+        return final.frozen(work / f"{label}.json", parents[str(path)])
+
+    def run(root, work, recipe, source, stage, *args):
+        label = recipe["work"].removeprefix("final_v1_")
+        assert label not in calls
+        assert final.MIN_TARGET <= stage.target <= final.RESERVE
+        calls[label] = recipe
+        row = result(final, recipe)
+        if reason := failures.get(label):
+            row["passed"] = False
+            row["candidate"]["passed"] = reason == "control"
+            row["control"] = {"passed": False}
+            if reason == "signed":
+                row["candidate"]["signed_shortfall"] = {"kind": "bounded_net_shortfall",
+                                                        "maximum_net": stage.minimum_net - 1}
+        else:
+            local = final.local_state(source, row)
+            parents[local["checkpoint"]] = local
+        p.record(work / "progressive_candidate_0.json", row["candidate"])
+        p.record(work / "progressive_attempt_0.json", row)
+        return row
+
+    monkeypatch.setattr(final, "recovery_source", recover)
+    monkeypatch.setattr(p, "run_attempt", run)
+    proof = final.run_block(tmp_path, directory.parent, directory, state, {}, compute)
+    assert [item["label"] for item in proof["chain"]] == expected
+    assert proof["refit"]["seed"] == 1 + len(failures)
+    assert not calls[expected[-1]]["defer_control"]
+    if "fit4_0" in failures:
+        assert calls["fit4_1"]["source"] == calls["fit4_0"]["source"]
+        assert calls["fit4_1"]["stage"]["target"] == 34316
+    if failures.get("fit1_0") == "control":
+        assert calls["fit1_1"]["stage"]["target"] == final.LIGHT
+    if failures.get("fit1_0") == "absolute":
+        assert proof["recovery"] == parents[calls["fit1_2"]["source"]]
+        assert proof["recovery"]["step"] == 170750
+    block = final.refit_plan(directory, original, None)
+    chain, recipe, row, source, recovery = final.refit_series(directory, state, block, None)
+    assert chain == proof["chain"] and recovery == proof["recovery"]
+    assert final.schedule({"deadline_policy": {"progressive": proof}}, 30000)["length"] == 4
+    terminal = directory.parent / recipe["work"]
+    key = p.comparison_control_key(recipe, p.stage_from_record(recipe["stage"]), row["endpoint"])
+    p.record(terminal / f"progressive_control_{key}.json", row["control"])
+    p.record(tmp_path / "settings.json", {})
+    monkeypatch.setattr(p, "verify_decision", lambda *args: {**row, "control": args[-1]})
+    tip = final.local_state(source, row)
+    pending = {**tip, "cycle": 431, "accepted_at": proof["measured_at"] + 1,
+               "deadline_policy": {"progressive": proof}, "reason": "final_v1_paired_block",
+               "net_removed": state["live_weights"] - tip["live_weights"],
+               "recovery_horizon": {"recipe": {"min_top1": .813, "max_loss": .69}}}
+    assert p.verify_pending(directory.parent, state, pending, final.DEADLINE)
+    p.record(terminal / "progressive_candidate_0.json", {"passed": False})
+    with pytest.raises(ValueError, match="archived"):
+        p.verify_pending(directory.parent, state, pending, final.DEADLINE)
 
 
 def test_deferred_pair_cannot_certify_itself(final):
