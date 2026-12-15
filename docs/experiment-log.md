@@ -20,8 +20,51 @@ mount privileges. See [the operating procedure](../report.md#recovering-a-discon
 All 1,948 CPU tests and Ruff passed. The tests simulated the disconnection
 and reconnection. At 15:22 the live service was waiting with zero further
 restarts, a free GPU lock and no training process. D still returned EIO.
-The privileged remount and the integrity of the saved C442 checkpoint
-remain unverified.
+
+The operator authorized the transient drive guard at 19:26:14. The
+launcher saw a usable D at 19:26:20 and started the controller without
+a service restart. The interruption lasted 4 h 27 min 36 s to that point.
+The controller archived the incomplete control and reused the saved
+candidate. The replacement control loaded its step 1,194,250 parent and
+logged step 1,194,300 at 19:29:13. The original candidate log contains
+eight cuts and eight returns. Its final window has top-1 values of
+82.51%, 82.37% and 82.27%. All three matched comparisons passed.
+The worst CE increase was 0.002617 and the worst top-1 drop was
+0.16 percentage points.
+
+C442 was accepted at 19:47:27 with 104,600,263 nonzero weights
+(2.828764×), 82.27% top-1 and CE 0.688334. The last stage removed
+118,159 net weights. Adding the first three stages gives 566,642.
+C429, C441 and C442 hold the 83.50%, 82.30% and 81.30% tiers respectively.
+The recorded compute time gives 184,530 removals per occupied hour.
+Including interruptions, the full cycle yielded 51,072 per hour.
+Reaching 20× by the cutoff would require 1,243,691 per hour from here.
+C443 automatically started calibration from the confirmed step 1,196,000.
+
+Windows initially reported 3.08 GiB free on C and 15.73 GiB on D after
+the remount. A fresh C binding restored access to the desktop without
+detaching existing handles. Removing package and installer caches freed
+space on C. Standard NTFS compression reduced the disk allocation for
+46 November `halt.pt` files outside the production campaign from 25.36 GiB
+to 3.25 GiB. The first file retained its SHA-256 digest. The other 45
+retained their lengths and modification times. C had 19.65 GiB and D
+had 41.77 GiB free at 20:05. These measurements include concurrent training
+writes and ordinary checkpoint rotation.
+
+The archive work overlapped C443 calibration. Model build and restore
+took 800.2 seconds, gradients took 93.8 seconds and selection and writing
+took 21.7 seconds. Avoid scheduling further compression on the same disk
+during checkpoint loads. The candidate then applied 21,961 edits and
+restored 6,588 weights at step 1,196,069.
+At step 1,196,132 the Stage 2 screen found 18,770 eligible weights
+for 21,961 requested. The controller rejected this attempt, credited
+zero removals and started a 17,568-weight retry with seed 5 from C442
+at 20:06:41. The service did not restart. On this retry the verified
+local copy of C442 was available and archive compression had finished.
+Model build and restore took 4.9 seconds. This comparison does not
+isolate the effects of caching and disk contention. At 20:10:41 the
+retry passed the previously failed screen and applied all 17,568 edits
+at step 1,196,132. C443 is still provisional.
 
 ## 2026-12-15 — Stop repeating an unreachable C442 opening
 

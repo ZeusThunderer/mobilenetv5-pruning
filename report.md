@@ -934,10 +934,24 @@ After reconnection, check the candidate receipt, control worker and
 training metrics before reporting a new acceptance. The Linux cache
 skips new multi-gigabyte copies when host capacity on C cannot be verified.
 
-The optional [drive guard](scripts/pruning_drive_guard.py) requires a
-separate operator launch from Windows PowerShell. Review the script before
-running it as Debian root. Keep this window open for monitoring. The guard
-exits at 20:00 MSK on December 18. Omit `--watch` for one attempt.
+The [drive guard](scripts/pruning_drive_guard.py) runs separately as
+Debian root. Check its status in Debian before starting another instance.
+
+```bash
+systemctl is-active efficient-nn-pruning-drive-guard.service
+```
+
+The December 15 recovery used a transient system service. It survives terminal closure
+and exits at 20:00 MSK on December 18. A WSL shutdown removes the service.
+Review the script before launching a replacement. From a Debian terminal
+the operator can authorize the same temporary service with local sudo.
+
+```bash
+sudo systemd-run --collect --unit=efficient-nn-pruning-drive-guard --service-type=exec /usr/bin/python3 -I /home/timur/efficient-nn/scripts/pruning_drive_guard.py --watch
+```
+
+For a foreground launch from Windows PowerShell, keep this window open
+for monitoring. Omit `--watch` for one attempt. Run only one guard.
 
 ```powershell
 wsl.exe -d Debian -u root --cd / -- /usr/bin/python3 -I /home/timur/efficient-nn/scripts/pruning_drive_guard.py --watch
