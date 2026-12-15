@@ -1,5 +1,35 @@
 # Experiment log
 
+## 2026-12-15 — Stop repeating an unreachable C442 opening
+
+C441 qualified at 08:41:45 Moscow with 105,166,905 nonzero weights
+(2.813523×), 82.48% top-1 and CE 0.681537. A Stage 2 allocation shortfall
+and a failed paired CE comparison preceded the passing 27,452-weight dose.
+The first three C442 stages retained 153,728, 151,327 and 143,428
+removals provisionally. The third ended at step 1,194,250 with 82.27%
+top-1 and CE 0.686004.
+
+The fourth opening had 25,592 eligible weights for a target of 27,452.
+The selector correctly left the full-target minimum cost undefined.
+The trainer requires that cost to verify the signed margin. It raised
+before applying any edit. The service restarted 104 times on the same
+calibration, leaving the model unchanged for over four hours.
+
+At 14:26 the controller verified the frozen pack checksum, sealed the
+capacity failure and kept the first three stages. The new attempt starts
+from their checkpoint at 21,961 weights per slot with matched seed 4.
+The calibration found 22,839 eligible weights. Its opening spend of
+0.04377527 is within the verified 0.04378295 limit. A missing minimum
+with enough eligible weights still fails input validation. The final
+trainer now reports invalid frozen inputs through the existing data-error
+exit instead of requesting the same automatic retry.
+
+At 14:32:38 the trainer applied the verified opening at step 1,194,250.
+By 14:42 it had completed four cuts and three returns. Its first early
+holdout scored 82.36% top-1 with CE 0.686738. The 448,483 removals in
+the initial three stages still await the local comparison. All 1,936 CPU
+tests passed, including refusal before training and replay after rotation.
+
 ## 2026-12-15 — Resume C440 after the signed budget limited the late cuts
 
 C436 and C437 retained their first three provisional stages and qualified

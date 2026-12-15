@@ -9,6 +9,7 @@
 - [x] Separate signed shortfalls, failed controls and quality failures. Reuse a qualified prefix, shrink the target when justified, change the paired seed on retry and fall back to the public model if the prefix repeatedly fails.
 - [x] Exercise ten consecutive refusals, recovery, interrupted publication, replay without a second selection and rejection of altered receipts on CPU.
 - [x] Confirm the first paired endpoint and observe the next block on the RTX 5070 Ti. C440 retained 234,190 physical removals at 82.65% top-1. C441 started automatically from the confirmed C440 model.
+- [x] Catch undersized opening pools before launching the trainer. Verify the archived calibration and try a smaller dose from the same parent. The replacement fourth stage in C442 applied a 21,961-weight opening.
 - [ ] Measure two complete four-trajectory windows of the new policy, charging failures and downtime. Keep official validation for the December 18 freeze.
 
 ## December 14 final controller

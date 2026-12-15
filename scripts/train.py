@@ -840,7 +840,9 @@ def main() -> None:
             print(exc, file=sys.stderr, flush=True)
             raise SystemExit(os.EX_UNAVAILABLE) from exc
         except (ValueError, KeyError, FileNotFoundError) as exc:
-            if not loaded_calibration:
+            # A final run also uses immutable archived inputs. A corrupt pack
+            # must reach the controller's input-error path on the first failure.
+            if not loaded_calibration and not final:
                 raise
             print(exc, file=sys.stderr, flush=True)
             raise SystemExit(os.EX_DATAERR) from exc

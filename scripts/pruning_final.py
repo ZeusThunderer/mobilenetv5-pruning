@@ -474,6 +474,12 @@ def arm_result(root, directory, block, parent, label, stage, deferred, compute):
                 raise ValueError("Inconsistent archived trajectory")
         elif receipt.get("rejected") is not True:
             raise ValueError("Missing rejection verdict")
+        elif "opening_shortfall" in row["candidate"]:
+            calibration = p.read(work / "calibration_0/calibration.json")
+            observed = p.opening_pool_shortfall(stage, calibration)
+            if (not isinstance(stage, p.BudgetStage) or observed is None or row["candidate"]["passed"]
+                    or row["candidate"]["opening_shortfall"] != observed or row["control"] != p.SKIPPED_CONTROL):
+                raise ValueError("The archived opening shortfall changed")
         return plan, row, receipt
 
     p.reload_before_pruning_retry(root, block)
@@ -617,6 +623,7 @@ def refit_series(directory, state, block, compute):
                 retire_arm(root, work, plan, row, keep_candidate=False)
             retry += 1
             absolute_miss = (not row["candidate"]["passed"] and not row["candidate"].get("signed_shortfall")
+                             and not row["candidate"].get("opening_shortfall")
                              or control_missed(row))
             target = smaller_target(stage, row)
             # A damaged provisional parent must not strand every subsequent comparison.

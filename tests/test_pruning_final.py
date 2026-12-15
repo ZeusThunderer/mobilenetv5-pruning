@@ -1,5 +1,6 @@
 """Final controller training, quota, replay, rollback, and publication boundaries."""
 
+import hashlib
 import importlib
 import json
 from pathlib import Path
@@ -299,6 +300,52 @@ def test_refit_keeps_quality_and_legacy_evidence_separate(final):
     row["paired"][1]["ce_gap"] = .0051
     with pytest.raises(ValueError):
         final.verify_success(recipe, state, row)
+
+
+def test_frozen_opening_capacity_rejection_precedes_training_and_survives_rotation(final, tmp_path, monkeypatch):
+    p = final.p
+    state = parent(final)
+    block = {**plan(final), "seed": 3, "eight_cut_target": 27452}
+    stage = p.BudgetStage(state["step"], 8, 27452, final.PILOT_LR, final.PILOT_LR)
+    directory = tmp_path / "cycle_431" / final.WORK
+    work = directory.parent / "final_v1_fit4_0"
+    pack = work / "calibration_0/calibration.pt"
+    pack.parent.mkdir(parents=True)
+    pack.write_bytes(b"frozen")
+    cut = {"pack": str(pack), "sha256": hashlib.sha256(pack.read_bytes()).hexdigest()}
+    opening = {"pos_target": 27452, "pos_available": 25592, "pos_n": 25331, "neg_n": 0,
+               "pos_rms_ceiling": 3.2e-5, "pos_min_target_spend": None, "pos_sum": .04999844,
+               "signed_spend_margin": p.SIGNED_MARGIN, "budget_pos": .05}
+    p.record(pack.with_suffix(".json"), {"initial_cut": opening})
+    monkeypatch.setattr(p, "calibration", lambda *args, **kwargs: cut)
+    monkeypatch.setattr(p, "control_source_holdout", lambda *args: state["holdout"])
+    monkeypatch.setattr(p, "reclaim_superseded_branch_files", lambda *args: None)
+    monkeypatch.setattr(p, "measure_arm", lambda *args, **kwargs: pytest.fail("No trainer should start"))
+    directory.mkdir()
+    args = (tmp_path, directory, block, state, "fit4_0", stage, False)
+    compute = NS(remaining_seconds=20000)
+    pack.write_bytes(b"changed")
+    with pytest.raises(ValueError, match="checksum"):
+        final.arm_result(*args, compute)
+    assert not (work / "sealed.json").exists()
+    pack.write_bytes(b"frozen")
+    recipe, row, receipt = final.arm_result(*args, compute)
+    assert not row["passed"] and row["control"] == p.SKIPPED_CONTROL
+    assert row["candidate"]["opening_shortfall"]["available"] == 25592
+    assert final.smaller_target(stage, row) == 21961
+    final.retire_arm(tmp_path, work, recipe, row, keep_candidate=False)
+    assert not pack.exists()
+    assert final.arm_result(*args, None) == (recipe, row, receipt)
+    p.record(pack.with_suffix(".json"), {"initial_cut": {**opening, "pos_available": 25600}})
+    with pytest.raises(ValueError, match="archived opening"):
+        final.arm_result(*args, None)
+    for edit in ({"pos_available": 27452}, {"pos_sum": .05001}, {"pos_min_target_spend": .01},
+                 {"neg_n": 1}, {"pos_rms_ceiling": .001}):
+        with pytest.raises(ValueError):
+            p.opening_pool_shortfall(stage, {"initial_cut": {**opening, **edit}})
+    # A full pool with a smaller affordable prefix still has a verifiable minimum.
+    assert p.opening_pool_shortfall(stage, {"initial_cut": {**opening, "pos_available": 30000,
+                                                           "pos_min_target_spend": .061}}) is None
 
 
 @pytest.mark.parametrize("failures,expected", [

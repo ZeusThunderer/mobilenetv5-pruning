@@ -2549,6 +2549,26 @@ def compact_recovery_rejected(run, plan, stage, step, since):
         return False
 
 
+def opening_pool_shortfall(stage, receipt):
+    """A missing full-target minimum is expected only if the positive pool is too small."""
+    from pruning_deadline import bounded_cut_fits_limits, carried_cuts_fit_budget
+
+    row = receipt["initial_cut"]
+    if (row["pos_target"] != stage.target or row["signed_spend_margin"] != SIGNED_MARGIN
+            or not bounded_cut_fits_limits(row, SIGNED_BUDGET, stage.target, RISK_CAP)):
+        raise ValueError("Invalid signed opening limits")
+    if row["pos_min_target_spend"] is not None:
+        if not carried_cuts_fit_budget([row], SIGNED_BUDGET, stage.target, RISK_CAP, signed_spend_margin=SIGNED_MARGIN):
+            raise ValueError("Invalid opening signed-spend margin")
+        return None
+    available = row["pos_available"]
+    if (type(available) is not int or not 0 < row["pos_n"] <= available < stage.target
+            or not 0 < row["pos_sum"] <= row["budget_pos"] <= SIGNED_BUDGET):
+        raise ValueError("Invalid signed opening capacity evidence")
+    return {"target": stage.target, "available": available, "selected": row["pos_n"],
+            "calibration_sha256": recipe_digest(receipt)}
+
+
 def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_first=False):
     label = f"candidate_{attempt}"
     pages = initial_pages = None
@@ -2597,6 +2617,17 @@ def run_attempt(root, work, plan, state, stage, compute, attempt, *, control_fir
             cut = calibration(root, work, plan, stage, compute, f"calibration_{attempt}", **calibration_options)
         except (QualityStop, TrialTimeLimit) as error:
             return {"reason": str(error), "passed": False}
+        if isinstance(stage, BudgetStage):
+            # The trainer and the final ledger both require a finite cost for the
+            # requested opening. Replaying a frozen undersized pool cannot supply it.
+            path = Path(cut["pack"])
+            shortfall = opening_pool_shortfall(stage, read(path.with_suffix(".json")))
+            if shortfall is not None:
+                with path.open("rb") as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() != cut["sha256"]:
+                        raise ValueError("Reconstruction calibration checksum changed")
+                return {"passed": False, "reason": "Insufficient positive pool for the frozen opening",
+                        "opening_shortfall": shortfall}
         if initial_pages is None:
             if joint_reserve and attempt == 1 and (hint := resident_branch_hint(Path(plan["source"]))) is not None:
                 return measure_arm(root, work, plan, stage, compute, label, cut=cut, resident_branch=hint)
