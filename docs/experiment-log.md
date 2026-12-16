@@ -1,5 +1,94 @@
 # Experiment log
 
+## 2026-12-16 — Signed pruning with gradual masks from C450
+
+The second confirmed LAMP model reached 110,037,416 nonzeros
+(2.688990×) at step 1,170,317. Its last holdout was 82.65% top-1
+with CE 0.679846. The next retry had reached offset 1,900 by the
+last training log. The loader exited on termination during the
+handover. This interrupted attempt has no final snapshot. The
+durable restart is at offset zero, step 1,176,317. I checked the
+SHA-256 of the accepted model against its receipt. LAMP did not
+reach C450 density, so the matched-density comparison remains open.
+
+At 14:57 Moscow the new worker loaded the original signed C450
+checkpoint at step 1,224,750. Its 103,452,216 active weights out of
+295,889,472 give 2.860156×. The deterministic holdout reproduced
+82.31% top-1 and CE 0.68517978 on all 10,000 images. The starting
+model SHA-256 is `42c51cde2273e7641581940c8ccf052e4f2e4cd4307fe12c4b0279d67ace03f0`.
+The original campaign, LAMP and hybrid each keep a separate cursor.
+
+The pilot replays a 1,000-update control with identical label-only
+training data, seeds, initial weights, fresh AdamW moments, peak LR
+1.9e-6 and cosine decay. Each edit collects gradients from 75 updates
+and fades the chosen coordinates over the next 50. Selection uses
+positive signed weight-gradient products in fp32 with total signed
+spend at most 0.05 per edit. Ranking combines relative activation
+energy within the output row and the bias-corrected Adam second
+moment. Only pointwise and attention projections in blocks 2 and 3
+participate. The row limit rounds 1% of its live inputs up, with one
+survivor protected. Each layer supplies at most 12% of the edit, and
+block 2 at most 20% (10% on retry). The pilot requests two edits of
+75,000 and can retry once at 75,000 against the same control.
+
+At offsets 500, 750 and 1,000, each paired top-1 gap must be at least
+−0.5 percentage point and each CE increase at most 0.005. For every
+candidate the experimental threshold requires top-1 ≥ 81.30% and
+CE ≤ 0.720 at all three fixed-mask checks. Record separately whether
+mean CE ≤ 0.690 and maximum CE ≤ 0.700. Keep the best endpoint under
+these stricter limits as well as the best 82.30% and 83.50% tiers.
+Only the pilot has the paired control. Later blocks request four
+edits of 125,000, or six of 150,000 after a strong result. A failed
+block can use one fixed-mask recovery before a smaller two-edit
+retry. Subsequent successes reset the requested dose. The final
+three hours before the freeze are for fixed-mask refinement.
+
+On the same 128 augmented training images, I temporarily zeroed 8,192
+coordinates in each group separately using activation-weighted LAMP
+and restored them between passes. Base CE was 0.717177. The pointwise
+group gave 0.717177, MSFA 0.725416 and the classifier 0.729568. This
+small abrupt-edit probe supports protecting the last two groups for
+the pilot. It does not measure the effect of gradual signed edits
+on the full holdout.
+
+The control completed at 15:08:54. The pilot reached the first and
+second fixed masks at steps 1,225,875 and 1,226,000. Signed sums
+were 0.024954 and 0.024975. I loaded the saved training snapshot on
+CPU, verified its SHA-256 and identity, and compared its physical
+mask with C450. There were 103,302,216 nonzeros, zero regrowth and
+no newly empty output rows. The model lost 30,000 weights in block 2
+and 120,000 in block 3. Masked EMA and both moment counts agreed.
+Seven reconstructed training batches, including their augmentations
+and labels, hashed identically across loader configurations. The first
+training loss differed by 0.00120 between runs before the first edit.
+The comparison matches input positions and seeds. It does not
+establish bitwise identical GPU training.
+
+| Fixed-mask check | Control top-1 | Pilot top-1 | Difference, pp | Control CE | Pilot CE |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 500 | 82.29% | 82.20% | −0.09 | 0.684334 | 0.687939 |
+| 750 | 82.24% | 82.32% | +0.08 | 0.683710 | 0.685460 |
+| 1,000 | 82.38% | 82.31% | −0.07 | 0.683361 | 0.686971 |
+
+The pilot passed all three pairs, with minimum top-1 82.20% and mean
+CE 0.686790. The final top-1 was unchanged from C450. The accepted
+step 1,226,750 gives 2.864309×. The retained EMA checkpoint SHA-256
+is `848465dbe70e71f3456b209f4a088c531e06f46dab0e4d75190117f7962e66f4`.
+I checked that file against C450 on CPU. The 150,000 removals and
+group counts matched the snapshot. An in-memory rehearsal of the
+freeze chose the hybrid model under the strict CE limits. No official
+validation ran.
+
+The first acceptance at 15:18:58 Moscow took 1,265 seconds from the
+worker start including the baseline, control, calibration, all holdouts
+and disk writes. This gives 426,886 net removals per hour. At the
+acceptance time, 20× required 1,400,796 per hour before the fixed-mask
+refinement period, equivalent to retaining a 500,000-weight block
+every 21 minutes 25 seconds including all retries. The first paired
+block does not establish a sustained rate. The worker moved to a
+500,000-weight block without a control. At 15:20:03 it completed
+the first 125,000-weight fade. This edit is provisional.
+
 ## 2026-12-16 — Recovery at the target and the size of the next cut
 
 The linear retry reached 109,538,119 active weights at 10:39:55 Moscow

@@ -6,10 +6,12 @@ import tempfile
 import time
 from pathlib import Path
 
+import pruning_hybrid as hybrid
 from pruning_bounded import campaign_status
 from pruning_lamp import EXPERIMENT, MODELS, ROOT
 from update_defense_materials import check_official, frozen_model_sha256, measurement
 
+from sparsify.train.hybrid import START, Block, assess, pilot
 from sparsify.train.lamp import DEADLINE, FREEZE, MATCH, START_STEP, TOTAL, qualify
 from sparsify.train.lamp_checkpoint import digest, read, record
 
@@ -30,7 +32,35 @@ def verify(row, at):
         raise ValueError("LAMP weights or holdout changed")
 
 
-def select(signed, candidate, match):
+def verify_hybrid(row, at):
+    """Recompute the top-1 and strict grades from the original three measurements."""
+    directory = Path(row["checkpoint"])
+    block = Block(**row["schedule"])
+    paired = block.mode == "pilot"
+    if (row["experiment"] != hybrid.EXPERIMENT
+            or directory not in {hybrid.MODELS / f"slot_{i}" for i in range(6)}
+            or not START <= row["parent_step"] < row["step"] == row["holdout"]["step"]
+            or not 0 < row["accepted_at"] <= at or not 0 < row["live_weights"] < MATCH
+            or row["window"][-1] != row["holdout"] or row["compression"] != TOTAL / row["live_weights"]
+            or row["parent_live"] - row["live_weights"] != sum(c["requested"] for c in row["cuts"])
+            or not row["live_weights"] <= row["parent_live"] <= MATCH
+            or any(c["requested"] < hybrid.MIN_CUT or not 0 < c["signed_sum"] <= hybrid.BUDGET
+                   for c in row["cuts"])
+            or paired != ("control" in row)
+            or paired and (row["parent_step"] != START or row["parent_live"] != MATCH
+                           or block != pilot(block.attempt) or block.attempt not in (0, 1)
+                           or not 1 <= len(row["cuts"]) <= block.cuts
+                           or any(c["requested"] != block.count for c in row["cuts"])
+                           or row["control"][-1]["step"] >= row["window"][0]["step"])
+            or read(directory / "meta.json") != {k: v for k, v in row.items() if k != "accepted_at"}):
+        raise ValueError("Invalid hybrid checkpoint identity")
+    grade = assess(row["window"], row["live_weights"], row.get("control"))
+    if (not grade["passed"] or any(row[k] != value for k, value in grade.items())
+            or digest(directory / "model.pt") != row["model_sha256"]):
+        raise ValueError("Hybrid weights or holdout changed")
+
+
+def select(signed, candidate, match, branch=None):
     result = {"as_of": signed["as_of"], "cycle": signed["cycle"], "signed": signed,
               "candidate": candidate, "match": match, "method": "signed"}
     if match is not None and match["live_weights"] != MATCH:
@@ -43,6 +73,12 @@ def select(signed, candidate, match):
     ):
         result["method"] = "lamp_kd"
         winner = candidate
+    if branch:
+        result["hybrid"] = branch
+        frontier = branch["frontier"]
+        if frontier["live_weights"] < winner["live_weights"]:
+            winner = frontier
+            result["method"] = "hybrid_strict" if winner["strict"] else "hybrid_top1"
     for key in ("checkpoint", "step", "compression", "live_weights", "holdout"):
         result[key] = winner[key]
     return result
@@ -50,12 +86,22 @@ def select(signed, candidate, match):
 
 def verify_freeze(cutoff):
     signed, candidate, match = (cutoff[k] for k in ("signed", "candidate", "match"))
-    if cutoff != select(signed, candidate, match):
+    branch = cutoff.get("hybrid")
+    if cutoff != select(signed, candidate, match, branch):
         raise ValueError("Frozen endpoint differs from the accepted comparison")
     if candidate:
         verify(candidate, cutoff["as_of"])
     if match and match != candidate:
         verify(match, cutoff["as_of"])
+    if branch:
+        first, best = branch["pilot"], branch["frontier"]
+        if (first["schedule"]["mode"] != "pilot" or first["accepted_at"] > best["accepted_at"]
+                or first["live_weights"] < best["live_weights"] or first["step"] > best["step"]
+                or first != best and first["step"] > best["parent_step"]):
+            raise ValueError("Hybrid endpoint lacks a qualified pilot")
+        verify_hybrid(first, cutoff["as_of"])
+        if best != first:
+            verify_hybrid(best, cutoff["as_of"])
 
 
 def build(campaign, cursor, at):
@@ -64,7 +110,15 @@ def build(campaign, cursor, at):
     signed = campaign_status(campaign, at, at)
     candidate = cursor["best"].get("81.30")
     match = cursor["best"].get("match")
-    cutoff = select(signed, candidate, match)
+    branch = None
+    path = ROOT.parent / "hybrid_c450/cursor.json"
+    if path.exists():
+        state = read(path)
+        if state["experiment"] != hybrid.EXPERIMENT:
+            raise ValueError("Wrong hybrid experiment")
+        if state["best"]:
+            branch = {key: state["best"][key] for key in ("pilot", "frontier")}
+    cutoff = select(signed, candidate, match, branch)
     verify_freeze(cutoff)
     return cutoff
 

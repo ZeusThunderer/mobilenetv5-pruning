@@ -292,7 +292,7 @@ def assessment(cursor, stage, probe):
     return None
 
 
-def train_update(forward, teacher, model, mask, optimizer, batch, lr, alpha, micro):
+def train_update(forward, teacher, model, mask, optimizer, batch, lr, alpha, micro, collect=None):
     for group in optimizer.param_groups:
         group["lr"] = lr
     x, y = batch
@@ -314,6 +314,8 @@ def train_update(forward, teacher, model, mask, optimizer, batch, lr, alpha, mic
         metrics = metrics + torch.stack((loss.detach(), ce, kl)) * (micro / BATCH)
     if not torch.isfinite(metrics).all():
         raise FloatingPointError("Non-finite training loss")
+    if collect is not None:
+        collect()
     optimizer.step()
     optimizer.zero_grad(set_to_none=True)
     mask.project()

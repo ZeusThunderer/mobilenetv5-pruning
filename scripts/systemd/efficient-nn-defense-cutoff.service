@@ -7,7 +7,7 @@ Type=oneshot
 WorkingDirectory=%h/efficient-nn
 Environment=CUDA_VISIBLE_DEVICES=
 ExecCondition=/bin/bash -c 'test "$(date +%%s)" -ge 1797661800'
-ExecStart=/usr/bin/systemctl --user stop efficient-nn-lamp.service efficient-nn-week-unattended.service
+ExecStart=/usr/bin/systemctl --user stop efficient-nn-hybrid.service efficient-nn-lamp.service efficient-nn-week-unattended.service
 ExecStart=/usr/bin/flock -w 120 -F runs/cadence189_inputs/gpu0.lock /bin/bash -c 'source scripts/env.sh && exec .venv/bin/python scripts/lamp_freeze.py --save-cutoff /mnt/d/efficient-nn-runs/week_moving_production --cutoff-at 1797661800'
 ExecStart=/usr/bin/flock -w 120 -F runs/cadence189_inputs/gpu0.lock /bin/bash -c 'source scripts/env.sh && export CUDA_VISIBLE_DEVICES=GPU-2517c6d1-5f5f-8406-5f85-b290e239c548 && exec .venv/bin/python scripts/lamp_freeze.py --evaluate /mnt/d/efficient-nn-runs/week_moving_production --cutoff-at 1797661800'
 Restart=on-failure

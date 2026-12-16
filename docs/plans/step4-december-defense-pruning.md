@@ -2,7 +2,17 @@
 
 **Goal.** Maximize confirmed unstructured compression of MobileNetV5-300M with a stretch target of 20×. The operator extended the RTX 5070 Ti allocation through **December 19, 2026 at 10:00 Moscow time**. Freeze the selection at 09:30 to leave 30 minutes for the official test. The RTX 2070 remains reserved. The earlier acceptance records and temporary Windows service guard retain their original deadlines. Leave the defense documents and desktop archives unchanged for now.
 
-## December 16 independent C429 experiment
+## December 16 hybrid run from C450
+
+- [x] Verify the accepted C450 file and reproduce its 10,000-image holdout on the reserved 5070 Ti. Keep the signed and LAMP checkpoints separate.
+- [x] Start a lock-protected worker under the user manager. Check that the signed and LAMP services are disabled. Keep the December 19 timer and add the hybrid worker to its stop list.
+- [x] Check the 75,000 minimum, fixed block sizes, partial-pool rejection, stop during gradient collection and resume during a fade on CPU. Exercise the freeze decision against a modified pilot, corrupt weights and the original signed fallback.
+- [x] Complete the matched control and pilot on the same starting weights, augmentation, optimizer schedule and training batches. All three pairs passed. Verify the 150,000 physical removals, zero regrowth and no newly empty output rows.
+- [x] Confirm step 1,226,750 at 2.864309×, 82.31% last top-1 and 0.686790 mean CE. Verify its digest, rehearse selection without official validation and observe the first 125,000-weight cut in the next block. Launch to acceptance averaged 426,886 removals per hour including the control.
+- [ ] Check the sustained rate over subsequent blocks, including stalls. Preserve the strongest strict result and quality tiers alongside the experimental top-1 frontier.
+- [ ] Freeze one eligible model on December 19 at 09:30 Moscow and check the official result by 10:00. Do not regenerate the documents.
+
+## December 16 independent C429 experiment, stopped
 
 - [x] Preserve the signed C429, C447 and C450 checkpoints. Close the provisional C451 writer before transferring the GPU lock.
 - [x] Reproduce C429 on the deterministic 10,000-image holdout. Calibrate on augmented training images only. Keep the signed history separate.

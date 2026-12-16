@@ -110,9 +110,9 @@ def restore(root, cursor, model, average, optimizer):
     return mask
 
 
-def export_model(root, model, row):
+def export_model(root, model, row, *, slot=None):
     """Commit a model-only checkpoint for the same evaluator used for the signed branch."""
-    directory = root / f"step_{row['step']:08d}"
+    directory = root / (f"step_{row['step']:08d}" if slot is None else f"slot_{slot}")
     directory.mkdir(exist_ok=True, parents=True)
     model_file = directory / "model.pt"
     pending = directory / "model.partial"
