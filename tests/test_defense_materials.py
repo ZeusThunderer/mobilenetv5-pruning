@@ -16,24 +16,25 @@ def publisher(monkeypatch):
     return importlib.import_module("update_defense_materials")
 
 
-def test_defense_cutoff_agrees_across_timer_service_publisher_and_keepalive(publisher):
+def test_defense_cutoff_agrees_across_timer_service_worker_and_keepalive(publisher):
     scripts = Path(publisher.__file__).parent
     systemd = scripts / "systemd"
-    cutoff = datetime(2026, 12, 18, 20, tzinfo=ZoneInfo("Europe/Moscow"))
+    cutoff = datetime(2026, 12, 19, 9, 30, tzinfo=ZoneInfo("Europe/Moscow"))
     epoch = int(cutoff.timestamp())
     timer = (systemd / "efficient-nn-defense-cutoff.timer").read_text().splitlines()
     service = (systemd / "efficient-nn-defense-cutoff.service").read_text().splitlines()
     keepalive = (scripts / "windows/pruning_keepalive.ps1").read_text().splitlines()
 
-    assert publisher.DEADLINE == epoch
+    assert importlib.import_module("lamp_freeze").FREEZE == epoch
     assert f"OnCalendar={cutoff:%Y-%m-%d %H:%M:%S} {cutoff.tzinfo.key}" in timer
     assert "OnStartupSec=2min" in timer and "Persistent=true" in timer
     condition = next(line for line in service if line.startswith("ExecCondition="))
     snapshot = next(line for line in service if "--save-cutoff" in line)
-    final = next(line for line in service if "--desktop" in line)
+    final = next(line for line in service if "--evaluate" in line)
     assert condition.endswith(f"-ge {epoch}'")
     assert snapshot.endswith(f"--cutoff-at {epoch}'")
-    assert final.endswith("--local-final'") and all("--publish" not in line for line in service)
+    assert final.endswith(f"--cutoff-at {epoch}'")
+    assert all(flag not in str(service) for flag in ("--desktop", "--local-final", "--publish"))
     assert f"$defenseCutoff = {epoch}" in keepalive
 
 

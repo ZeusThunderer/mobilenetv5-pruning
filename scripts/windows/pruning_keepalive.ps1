@@ -18,10 +18,11 @@ function Read-CampaignJson($path) {
 }
 
 $status = Read-CampaignJson $statusPath
-# Keep WSL available for three hours after the 20:00 Moscow cutoff so that
-# the final evaluation and publication can finish.
-$defenseCutoff = 1797613200
-$defenseScheduled = $status.deadline -eq $defenseCutoff
+# Keep WSL available for three hours after the 09:30 Moscow freeze so that
+# the final evaluation and local logging can finish.
+$defenseCutoff = 1797661800
+# The signed cursor deliberately retains its own original cutoff.
+$defenseScheduled = $status.deadline -in @(1797613200, $defenseCutoff)
 $settingsPath = [IO.Path]::Combine($campaignPath, 'settings.json')
 if (-not $defenseScheduled -and [IO.File]::Exists($settingsPath)) {
     # A terminal status can predate an extension of the campaign allocation.

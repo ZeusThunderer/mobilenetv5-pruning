@@ -1,7 +1,8 @@
 # December 16 pruning controller repair plan
 
-**Status** — Proposed for the next unregistered block. Production remains on
-the registered `final_v1` policy. All dates are Moscow time in December 2026.
+**Status** — Superseded by the independent C429 experiment on December 16.
+This proposal describes the prior signed controller and its original deadline.
+All dates are Moscow time in December 2026.
 [Evidence and literature](../pruning-rate-study.md) · [Defense plan](step4-december-defense-pruning.md)
 
 ## Objective and limits

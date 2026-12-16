@@ -4,9 +4,11 @@ Window: 2026-11-08 → ~2026-11-22. Revised 2026-11-09 after the supervisor's an
 `starters/supervisor-answers-2026-11-09.md`; questions we sent: `starters/supervisor-questions.md`).
 Lecture method summary: `research-brief.md`. Checklists: `plans/roadmap.md`, `plans/step1-infrastructure.md`.
 
-**December defense plan.** The model freeze is December 18 at 20:00 Moscow time.
-The December plan records the accepted checkpoints and measured calendar rates.
-The campaign's accepted cursor and current trainer are the live sources for status.
+**December defense plan.** On December 16 the operator extended the local
+RTX 5070 Ti allocation through December 19 at 10:00 Moscow time. Freeze the
+model at 09:30 and reserve the last half-hour for the final ImageNet test.
+The new independent C429 experiment owns the GPU. Keep the report, slides
+and archives unchanged until the operator resumes that work.
 [Implementation plan, compute budget and acceptance criteria](plans/step4-december-defense-pruning.md)
 
 **December 1 production decision.** Retire the depleted legacy fallback and qualify deletion with activation-based

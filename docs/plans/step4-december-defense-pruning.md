@@ -1,8 +1,19 @@
 # Step 4 implementation plan for the December 19 defense
 
-**Goal.** Maximize accepted unstructured compression of MobileNetV5-300M at the established ImageNet quality gates. The stretch target is 20×. Stop pruning at **20:00 Moscow time on December 18, 2026**, as authorized on December 11. The cutoff worker then evaluates the frozen model and rebuilds the defense materials. All times below are Moscow time. Use the local RTX 5070 Ti. The RTX 2070 is reserved. The earlier acceptance records retain their original deadlines.
+**Goal.** Maximize confirmed unstructured compression of MobileNetV5-300M with a stretch target of 20×. The operator extended the RTX 5070 Ti allocation through **December 19, 2026 at 10:00 Moscow time**. Freeze the selection at 09:30 to leave 30 minutes for the official test. The RTX 2070 remains reserved. The earlier acceptance records and temporary Windows service guard retain their original deadlines. Leave the defense documents and desktop archives unchanged for now.
 
-## December 16 proposed repairs
+## December 16 independent C429 experiment
+
+- [x] Preserve the signed C429, C447 and C450 checkpoints. Close the provisional C451 writer before transferring the GPU lock.
+- [x] Reproduce C429 on the deterministic 10,000-image holdout. Calibrate on augmented training images only. Keep the signed history separate.
+- [x] Measure the failed magnitude-only opening, compare alternative ranking signals on disjoint training crops and add a gradual mask with output-row protection.
+- [x] Start the activation-weighted run with automatic rollback, a user service and a single-model freeze timer. Keep official evaluation locked until the freeze.
+- [x] Check the first two completed fades, holdout readings, durable optimizer state and continuation. The two provisional readings were 82.91% and 82.16%. C450 remains the confirmed fallback.
+- [ ] Compare three distinct fixed-mask holdouts at the exact C450 nonzero count. Use 83.30% minimum top-1 and 0.650 mean CE as the strong target.
+- [ ] Progress to 3×, 3.5×, 4× and 5× and then the remaining milestones while quality permits. Track the best confirmed model at each quality floor.
+- [ ] Recover on the best mask, freeze one eligible endpoint and check the official result and model digest before the compute deadline.
+
+## December 16 signed repairs, superseded
 
 The [implementation sequence and acceptance checks](step4-dec16-adaptive-pruning.md)
 cover retained provisional checkpoints, cache reuse, an eight-cut count

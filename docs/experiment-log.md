@@ -1,5 +1,89 @@
 # Experiment log
 
+## 2026-12-16 — C429 distillation and a failed LAMP opening
+
+The signed C451 candidate finished writing step 1,226,500 before the
+handover. It had no final paired confirmation. The signed reference stays
+C450 at 103,452,216 active weights, 82.31% top-1 and 0.685180 last CE.
+The signed service is disabled. C429, C447 and C450 remain available.
+
+The separate RTX 5070 Ti experiment starts from the C429 student and
+the dense step 150,000 teacher. Both see the same augmented training
+crops. The forward pass uses bf16, and the loss combines label CE and
+temperature-scaled KL in fp32. The C429 holdout reproduced 83.50% and
+0.638492 CE. After 249 updates before any cut, the moving average gave
+83.61% and 0.633997. Two abrupt global LAMP edits then removed 825,334
+and 773,768 weights. The moving average fell to **48.74%**, CE **2.620595**
+at offset 500. The experimental service stopped at offset 541. No model
+from this pilot qualified.
+
+The pilot snapshots and measurements are under `runs/lamp_kd/`.
+`scripts/lamp_probe.py --resume runs/lamp_kd/resume-1.pt OUTPUT` replays
+the actual masks on C429. It uses 256 fixed augmented training crops.
+The full mask emptied 214 previously occupied output rows. Applying
+only the pointwise group from that mask changed CE from 0.60618 to
+3.82562. Applying only attention changed CE to 0.59623 despite emptying
+161 rows. Keeping a survivor in every row was insufficient on its own.
+
+`scripts/lamp_probe.py OUTPUT` compares alternative rankings at identical
+counts. It estimates channel statistics on the next 256 training crops.
+The first panel is used for scoring. These are selection diagnostics on
+training data. The gradient variant uses a product of marginal input and
+output-gradient norms.
+
+| Selection after 1,599,102 removals | Top-1 on 256 crops | CE | KL from C429 |
+| --- | ---: | ---: | ---: |
+| C429 before the edits | 79.69% | 0.60618 | 0.00000 |
+| Original pilot mask replayed on C429 | 25.39% | 4.61055 | 3.95624 |
+| Magnitude with row protection | 1.17% | 8.10017 | 7.44882 |
+| Input and gradient norms | 0.00% | 44.38801 | 43.47143 |
+| Input magnitude | 74.61% | 0.92625 | 0.39038 |
+| LAMP with both norms | 0.00% | 29.09773 | 29.31570 |
+| LAMP with input magnitude | 80.08% | 0.68732 | 0.09972 |
+
+Even the best direct selection reached only 55.86% on these crops when
+extended to the full 9,084,497-weight difference without recovery.
+The replacement therefore uses input RMS from C429, the LAMP denominator
+within each tensor, global ranking and a 250-update fade before each hard
+mask. It preserves spatial kernels and a maximum-magnitude survivor in
+each occupied output row. Every convolution and linear weight contributes
+to the physical count. The other changes include a 4e-6 peak LR, a
+500-update warmup, a cosine tail and teacher coefficients of 0.35 during
+pruning and 0.15 on a fixed mask at temperature 3. Multiple changes mean
+this run cannot isolate the effect of distillation.
+
+The new service is `efficient-nn-lamp.service`. After sourcing
+`scripts/env.sh`, run `.venv/bin/python scripts/pruning_lamp.py --status`.
+Check the worker PID, event age, last holdout and confirmed calendar rate.
+The durable cursor under `runs/lamp_kd_v2/` references alternating lossless
+resume slots. It holds the active fade, Adam moments for live coordinates,
+the moving average, sample position, probe and acceptance history.
+Model-only winners go under `/mnt/d/efficient-nn-runs/lamp_kd/ckpt`.
+
+The replacement worker started at 09:05 Moscow. Step 1,146,500 had
+111,711,379 live weights, 82.91% top-1 and 0.654294 CE. A streamed CPU
+check verified the 2,529,547,289-byte snapshot against the cursor digest
+and checked all 550 parameter entries. No active output row disappeared
+and no C429 zero returned. Step 1,146,750 had 110,937,611 live weights,
+82.16% top-1 and 0.690402 CE. These are provisional probes. C450 remains
+more compressed and more accurate. The worker started the next 723,866
+coordinates after the second probe without a restart.
+
+The initial comparison has 8,000 ramp steps and 4,000 fixed-mask steps.
+Every candidate needs three 10,000-image deterministic holdouts 250
+updates apart, all top-1 ≥81.30%, all CE ≤0.700 and mean CE ≤0.690.
+At C450 density also require minimum top-1 ≥82.22%, last top-1 ≥82.31%
+and mean CE ≤0.685306. The aspirational target is 83.30% and 0.650.
+This historical comparison is separate from signed matched controls.
+The first pass through all milestones to 20× would take 160,000 updates
+if every stage qualified. At 09:07 Moscow, 1.409M confirmed removals per
+hour were needed from C429 before the 06:30 recovery window on December
+19. Retries, evaluations and disk time count against the budget.
+
+The timer freezes one confirmed checkpoint at 09:30 Moscow on December
+19. The official evaluation has a hard end at 10:00. C450 remains the
+fallback. The timer has no document, desktop or publication actions.
+
 ## 2026-12-16 — Pruning throughput and eligibility at C450
 
 The [schedule comparison and CPU analysis](pruning-rate-study.md) use the
