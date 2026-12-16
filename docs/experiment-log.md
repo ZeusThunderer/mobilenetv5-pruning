@@ -1,5 +1,37 @@
 # Experiment log
 
+## 2026-12-16 — Windows memory pressure and C450 acceptance
+
+The disks were readable throughout this incident. At 07:20 Moscow,
+Windows reported 1.97 GiB free on C and 10.41 GiB on D. The Windows uv
+cache was still only 52 MiB. The process hosting only GraphicsPerfSvc
+held 55.65 GiB of private committed memory. Its working set was much
+smaller. The page files on C and D occupied 46.73 and 32.76 GiB.
+
+The operator approved a normal restart of GraphicsPerfSvc. The service
+had no dependents. At 07:22 its new process held about 4.7 MiB of
+private memory, and Windows reduced the page files to 28.14 and
+19.07 GiB. Free space rose to 20.57 GiB on C and 24.10 GiB on D,
+a combined increase of 32.29 GiB from the 07:20 reading. No page file
+settings changed. No training process was stopped. The measurements do
+not identify the original cause of the service's memory growth.
+
+The operator also authorized the [temporary monitor](../report.md#monitoring-windows-memory-until-december-18).
+Windows started it at 07:27:59. An independent status check confirmed
+that it remained active after launch. Simulated pressure checks cover
+both drives, a changed PID, recovered capacity, shared service hosts,
+dependencies, the cooldown and the deadline. The live restart preceded
+the monitor. We did not induce memory pressure on the training machine.
+
+C450 passed its three local comparisons at 07:28:01. It retained 64,702
+net removals and 103,452,216 nonzero weights at step 1,224,750. Compression
+was 2.860156× and final holdout top-1 was 82.31% with CE 0.685180.
+The window minimum was 82.22%. C429, C447 and C450 therefore hold the
+83.50%, 82.30% and 81.30% tiers respectively. C451 started automatically
+from C450. After checkpoint rotation D had 31.89 GiB free. The last three
+cycles averaged 134,361 accepted removals per calendar hour. Reaching
+20× from C450 would require 1,464,620 per hour by December 18 at 20:00.
+
 ## 2026-12-15 — Windows drive outage during the C442 control
 
 The trainer reached its recovery endpoint at step 1,196,000 at 14:54:43

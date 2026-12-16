@@ -962,6 +962,36 @@ records before replacing a stale mount. It refuses to detach a busy
 volume or cover a nonempty directory. It leaves the training service,
 GPU assignment, other Windows drives, WSL instance and sudo policy alone.
 
+### Monitoring Windows memory until December 18
+
+If free space collapses on both C and D, compare the page file sizes
+with the private memory of the process hosting GraphicsPerfSvc. The
+[December 16 measurements](docs/experiment-log.md#2026-12-16--windows-memory-pressure-and-c450-acceptance)
+show how much space Windows returned after a service restart.
+
+The [Windows monitor](scripts/windows/pruning_memory_guard.ps1) runs
+in a minimized console through December 18 at 20:00 Moscow time. A
+plain invocation reports status without taking action. Check the
+deployed copy from Windows PowerShell.
+
+```powershell
+$guard = Join-Path $env:LOCALAPPDATA 'Efficient NN\Weekly Pruning\pruning_memory_guard.ps1'
+& $guard
+```
+
+`WatchActive` checks for the running monitor in this Windows session.
+The monitor samples every 30 seconds. Two consecutive samples of the same
+process must show over 12 GiB of private memory and less than 12 GiB free
+on C or 16 GiB on D. Before a normal service restart it rechecks the
+process identity, host, dependencies, memory, capacity and cutoff. It
+allows one attempt per hour. It never forces a stop or changes page file
+settings, service startup or scheduled tasks.
+
+Closing the console, signing out or rebooting stops the monitor. If it
+needs to be started again within the approved window, verify the local
+script against this repository and run it with `-Watch` in an elevated
+PowerShell console. The separate Debian service handles loss of D in WSL.
+
 ### Keeping the Windows session active
 
 Windows Task Scheduler runs `Efficient NN Weekly Pruning Keepalive` as

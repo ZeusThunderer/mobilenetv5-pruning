@@ -13,6 +13,7 @@
 - [x] Exercise loss of the Windows volume before launch and during training, GPU lock release, recovery with the same cursor and refusal to replace a busy or unexpected filesystem.
 - [x] Restore D after a real disconnect and observe the launcher resume the interrupted C442 control without selecting the candidate again. Verify that C and the submission desktop are readable.
 - [x] Verify the saved C442 endpoint and inspect the matched control. All three comparisons passed. C442 retained 566,642 removals at 82.27% top-1. C443 started automatically from this endpoint.
+- [x] Verify recovery from Windows memory pressure during C450, confirm the temporary monitor and observe C451 start from the newly accepted C450 endpoint.
 - [ ] Measure two complete four-trajectory windows of the new policy, charging failures and downtime. Keep official validation for the December 18 freeze.
 
 ## December 14 final controller
