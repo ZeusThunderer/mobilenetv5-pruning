@@ -40,6 +40,7 @@ from sparsify.train.lamp import (
     next_stage,
     qualify,
     rank,
+    repair_stage,
     retain,
     retry_after_miss,
     unsafe_probe,
@@ -231,7 +232,7 @@ def switch(cursor, stage):
     cursor.update(stage=stage.as_dict(), offset=0, window=[])
     cursor.pop("probe", None)
     cursor.pop("resume_sha256", None)
-    if stage.mode != "recover":
+    if stage.mode not in ("recover", "repair"):
         cursor.pop("slot", None)
 
 
@@ -268,11 +269,16 @@ def train_update(forward, teacher, model, mask, optimizer, batch, lr, alpha, mic
     y = y.to("cuda:0")
     metrics = 0.
     for images, labels in zip(x.split(micro), y.split(micro), strict=True):
-        with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-            ref = teacher(images)
+        if alpha:
+            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                ref = teacher(images)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             logits = forward(images)
-        loss, ce, kl = distillation_loss(logits, ref, labels, alpha, SETTINGS["temperature"])
+        if alpha:
+            loss, ce, kl = distillation_loss(logits, ref, labels, alpha, SETTINGS["temperature"])
+        else:
+            loss = torch.nn.functional.cross_entropy(logits.float(), labels)
+            ce, kl = loss.detach(), loss.new_zeros(())
         (loss * (micro / BATCH)).backward()
         metrics = metrics + torch.stack((loss.detach(), ce, kl)) * (micro / BATCH)
     if not torch.isfinite(metrics).all():
@@ -327,6 +333,17 @@ def run(cursor, micro, eager):
     params = list(model.parameters())
     accum, count, start = 0., 0, time.monotonic()
     while not stopping and time.time() < FREEZE:
+        if repair := repair_stage(stage, cursor.get("probe")):
+            if mask.live != repair.target:
+                raise ValueError("The recovery probe belongs to another mask")
+            event(cursor, "pause_cuts", live_weights=mask.live, probe=cursor["probe"],
+                  cancelled=sum(map(len, mask.pending.values())), schedule=repair.as_dict())
+            mask.pending.clear()
+            switch(cursor, repair)
+            stage = repair
+            cursor["repair_policy"] = {"alpha": 0., "retry_alpha": .10, "keep_optimizer": True,
+                                       "trigger_top1": .813, "trigger_ce": .700, "step": cursor["step"]}
+            checkpoint(cursor, model, average, mask, optimizer)
         if time.time() >= POLISH_AT and stage.mode != "polish" and (
                 cursor["offset"] < stage.ramp or stage.steps - cursor["offset"] > 3000):
             stage = next_stage(best_live(cursor), polish=True)
@@ -344,6 +361,10 @@ def run(cursor, micro, eager):
         batch = next(batches)
         seed_step(SEED, cursor["step"] + 1)
         alpha = SETTINGS["recovery_alpha"] if offset > stage.ramp else SETTINGS["alpha"]
+        if stage.mode == "repair":
+            alpha = 0.
+        elif stage.mode == "retry":
+            alpha = .10
         metrics = train_update(forward, teacher, model, mask, optimizer, batch, stage.lr(offset), alpha, micro)
         cursor.update(step=cursor["step"] + 1, offset=offset)
         if mask.pending:

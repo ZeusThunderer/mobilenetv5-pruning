@@ -1,5 +1,49 @@
 # Experiment log
 
+## 2026-12-16 — Fixed-mask intervention during the first activation-weighted ramp
+
+The fourth 250-step fade left 109,538,119 active weights, down 2,998,594
+from C429. The 10k holdout fell to 80.81% with CE 0.779062. The
+worker closed at step 1,147,317 with 67 of 250 updates of the next
+fade complete. On resume the controller cancelled the uncommitted
+629,050 selections without adding any zeros. Both snapshots had
+bit-identical values for all 550 model tensors, the moving average and
+the saved Adam state. The partial attenuation was retained.
+
+A ramp probe below 81.30% or above 0.700 CE now interrupts further
+cuts. A catastrophic miss still rolls back directly. For a moderate
+miss, the worker keeps the current mask and optimizer for 1,500
+label-only updates at a peak LR of 3.5e-6. The teacher forward is
+skipped. Final qualification uses updates 1,000, 1,250 and 1,500 under
+the same three-check rules. A successful intermediate repair continues
+from that density toward the next milestone. Failure retries from the
+confirmed parent with linear removal, a 2.5e-6 peak LR and a 0.10
+teacher coefficient. Further misses narrow the target.
+
+The first three recovery probes gave 81.47%, 81.82% and 81.95% with
+CE 0.753177, 0.726108 and 0.712693. The last of these was also the
+first qualification reading. Its CE alone excluded this attempt.
+The three qualification checks had a minimum top-1 of 81.95% and
+mean CE of 0.712141. The final top-1 was 82.16%. None of the 2,998,594
+tentative removals entered accepted throughput.
+
+At 09:37:54 the worker automatically restored C429. The first step
+of a 5,000-update linear retry followed two seconds later. Each of the
+20 intervals targets about 150,000 removals. A further 4,000 steps
+use a fixed mask. The retry has a 2.5e-6 peak LR and a 0.10 teacher
+coefficient. When this policy succeeds, subsequent density milestones
+keep the linear schedule instead of repeating the failed opening.
+
+The worker saved an unfinished fade at step 1,148,929. All 149,930
+selected coordinates were unique within their tensors and still live.
+Every Adam counter was at update 112. A new process restored that
+cursor and completed the same selection exactly once at 1,149,067.
+The first two linear probes gave 83.56% and 83.48% top-1 with CE
+0.635915 and 0.633982. Step 1,149,317 had 112,236,854 live weights,
+299,859 fewer than C429. The second probe was two correct predictions
+below C429 on the same 10,000 images. These are preliminary measurements
+at different masks. They cannot qualify the endpoint at 109,538,119.
+
 ## 2026-12-16 — C429 distillation and a failed LAMP opening
 
 The signed C451 candidate finished writing step 1,226,500 before the

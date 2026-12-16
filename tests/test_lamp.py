@@ -353,3 +353,33 @@ def test_status_counts_no_unconfirmed_progress(tmp_path, monkeypatch):
     status = job.status(7200)
     assert status["confirmed_per_hour"] == ANCHOR - MATCH
     assert status["best_overall"]["checkpoint"] == "lamp"
+
+
+def test_moderate_miss_preserves_the_physical_mask_then_returns_to_the_target():
+    from sparsify.train.lamp import repair_stage, unsafe_probe
+
+    stage = next_stage(ANCHOR)
+    previous = {"top1": .8216, "loss": .690402, "live_weights": stage.live_at(500)}
+    probe = {"top1": .8081, "loss": .77906, "live_weights": stage.live_at(1000)}
+    assert repair_stage(stage, previous) is None
+    assert not unsafe_probe(probe, previous)
+    repair = repair_stage(stage, probe)
+    assert repair.mode == "repair"
+    assert repair.source == repair.target == stage.live_at(1067) == 109538119
+    assert all(repair.live_at(i) == repair.source for i in range(repair.steps + 1))
+    assert repair_stage(repair, probe) is None
+    assert [i for i in range(1, repair.steps + 1) if repair.evaluate_at(i)] == [250, 500, 1000, 1250, 1500]
+    action, following = decision(repair, qualify(window(repair.target), repair.target), ANCHOR)
+    assert action == "accept" and following.mode == "retry"
+    assert following.source == repair.target and following.target == MATCH
+    assert following.live_at(250) == repair.target - round((repair.target - MATCH) / 32)
+    for _ in range(5):
+        source = following.source
+        action, following = decision(following, {"passed": True, "beats_c450": True}, source)
+        assert action == "accept" and following.mode == "retry"
+        assert following.attempt == 1 and following.peak == 2.5e-6
+        assert following.live_at(250) == pytest.approx(
+            following.source - (following.source - following.target) * 250 / following.ramp, abs=1
+        )
+    action, fallback = decision(repair, {"passed": False}, ANCHOR)
+    assert action == "rollback" and fallback.source == ANCHOR

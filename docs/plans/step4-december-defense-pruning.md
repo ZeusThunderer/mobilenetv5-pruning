@@ -9,6 +9,8 @@
 - [x] Measure the failed magnitude-only opening, compare alternative ranking signals on disjoint training crops and add a gradual mask with output-row protection.
 - [x] Start the activation-weighted run with automatic rollback, a user service and a single-model freeze timer. Keep official evaluation locked until the freeze.
 - [x] Check the first two completed fades, holdout readings, durable optimizer state and continuation. The two provisional readings were 82.91% and 82.16%. C450 remains the confirmed fallback.
+- [x] Stop new cuts on a moderate quality miss and resume on the same physical mask. Verify equality across both snapshots and test the three-point recovery and retry policy.
+- [x] Verify an automatic rollback, a real mid-fade restart and two linear probes. Keep the linear schedule across subsequent successful retries. The first 299,859 removals are provisional.
 - [ ] Compare three distinct fixed-mask holdouts at the exact C450 nonzero count. Use 83.30% minimum top-1 and 0.650 mean CE as the strong target.
 - [ ] Progress to 3×, 3.5×, 4× and 5× and then the remaining milestones while quality permits. Track the best confirmed model at each quality floor.
 - [ ] Recover on the best mask, freeze one eligible endpoint and check the official result and model digest before the compute deadline.

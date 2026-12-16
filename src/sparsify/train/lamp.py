@@ -43,7 +43,7 @@ class Stage:
         if not (0 < self.target <= self.source <= ANCHOR and self.ramp % INTERVAL == 0
                 and self.steps >= self.ramp + 3 * INTERVAL and self.steps % INTERVAL == 0
                 and (self.source == self.target) == (self.ramp == 0)
-                and self.mode in ("lamp", "retry", "recover", "polish") and self.peak > 0):
+                and self.mode in ("lamp", "retry", "recover", "repair", "polish") and self.peak > 0):
             raise ValueError("Invalid pruning stage")
 
     def as_dict(self):
@@ -68,6 +68,7 @@ class Stage:
 
     def evaluate_at(self, offset):
         return (offset in (INTERVAL, INTERVAL * 2, 1000) and self.ramp > 0
+                or self.mode == "repair" and offset in (250, 500)
                 or offset % 2000 == 0 or offset == self.ramp
                 or offset in (self.steps - 500, self.steps - 250, self.steps))
 
@@ -132,6 +133,14 @@ def unsafe_probe(probe, previous):
             or previous is not None and weak(previous) and weak(probe))
 
 
+def repair_stage(stage, probe):
+    """Keep useful edits while a moderate quality miss is still recoverable."""
+    if stage.ramp and probe and (probe["top1"] < .813 or probe["loss"] > .700):
+        live = probe["live_weights"]
+        return Stage(live, live, 0, 1500, 3.5e-6, "repair", stage.attempt)
+    return None
+
+
 def retry_after_miss(stage, best_live):
     if not stage.attempt:
         return next_stage(best_live, retry_target=stage.target, attempt=1)
@@ -144,7 +153,10 @@ def retry_after_miss(stage, best_live):
 def decision(stage, result, best_live):
     """Bound retries at a failed density. Never put failed weights on the accepted path."""
     if result["passed"] and result.get("beats_c450", True):
-        return "accept", next_stage(stage.target)
+        # A successful conservative stage should not reintroduce the failed
+        # cubic opening and high teacher coefficient at the next density.
+        linear = stage.mode == "repair" or stage.attempt > 0
+        return "accept", next_stage(stage.target, attempt=int(linear))
     if stage.mode == "polish":
         return "rollback", next_stage(best_live, polish=True)
     if stage.ramp:
