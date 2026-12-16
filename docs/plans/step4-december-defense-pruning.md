@@ -14,7 +14,8 @@
 - [x] Restore D after a real disconnect and observe the launcher resume the interrupted C442 control without selecting the candidate again. Verify that C and the submission desktop are readable.
 - [x] Verify the saved C442 endpoint and inspect the matched control. All three comparisons passed. C442 retained 566,642 removals at 82.27% top-1. C443 started automatically from this endpoint.
 - [x] Verify recovery from Windows memory pressure during C450, confirm the temporary monitor and observe C451 start from the newly accepted C450 endpoint.
-- [ ] Measure two complete four-trajectory windows of the new policy, charging failures and downtime. Keep official validation for the December 18 freeze.
+- [x] Measure two complete four-trajectory windows of the new policy, charging failures and downtime. At C450 the windows achieved 69,301/h and 150,781/h. Both missed the reference. Keep official validation for the December 18 freeze.
+- [x] Compare published pruning schedules with observed calendar time and training volume. Measure eligible weights and identify the binding allocation constraints in the [C450 study](../pruning-rate-study.md).
 
 ## December 14 final controller
 

@@ -1,5 +1,26 @@
 # Experiment log
 
+## 2026-12-16 — Pruning throughput and eligibility at C450
+
+The [schedule comparison and CPU analysis](pruning-rate-study.md) use the
+published C450 endpoint and the verified C451 opening calibration. The last
+two complete four-trajectory windows averaged 69,301 and 150,781 accepted
+removals per hour. Both fell short of the 373,559/h reference. In C445–447,
+six discarded provisional trajectories and their calibrations used 50.7%
+of elapsed time. In C448–450 controls took 19.3% and all 18 Stage 2 slots
+used their full quotas.
+
+The C450 model contained 28,591,871 nonzeros outside Stage 3. The 20×
+target permits 14,794,473 across the whole model. In the Stage 3 opening
+layout only 158,612 of 71,476,685 unprotected coordinates remaining after
+survivor reservation met the Adam risk cap. A 10% higher cap admits
+405,894 before the sign and row checks. The measured opening had 18,885
+eligible positions at the original cap and applied 12,000. The original
+run continued, including a return and further cuts. No threshold changed.
+The next comparison should measure the full signed pool and training
+cost for each threshold on one common gradient, and qualify a single
+candidate against its matched control.
+
 ## 2026-12-16 — Windows memory pressure and C450 acceptance
 
 The disks were readable throughout this incident. At 07:20 Moscow,
