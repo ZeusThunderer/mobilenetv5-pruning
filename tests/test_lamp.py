@@ -9,16 +9,19 @@ from torch import nn
 from sparsify.pruning.lamp import LampMask, live_count
 from sparsify.train.lamp import (
     ANCHOR,
+    BASE_ALLOCATION,
     DEADLINE,
     FREEZE,
     INTERVAL,
     MATCH,
     MILESTONES,
+    MIN_CUT,
     POLISH_AT,
     TOTAL,
     Stage,
     decision,
     distillation_loss,
+    linear_stage,
     next_stage,
     qualify,
     retain,
@@ -117,7 +120,7 @@ def test_gates_keep_three_distinct_windows_and_recover():
     assert result["strong"] and result["beats_c450"]
     stage = next_stage(ANCHOR)
     action, following = decision(stage, result, ANCHOR)
-    assert action == "accept" and following.target == TOTAL // 3
+    assert action == "accept" and TOTAL // 3 <= following.target < MATCH
     for bad in ({"step": 0}, {"evaluator": "compiled"}, {"live_weights": MATCH - 1},
                 {"loss": float("nan")}, {"n": 9999}):
         rows = window()
@@ -137,7 +140,7 @@ def test_gates_keep_three_distinct_windows_and_recover():
     assert action == "rollback" and retry.mode == "retry"
     _, recovery = decision(retry, weak, ANCHOR)
     action, smaller = decision(recovery, weak, ANCHOR)
-    assert action == "rollback" and MATCH < smaller.target < ANCHOR
+    assert action == "rollback" and MATCH < retry.target < smaller.target < ANCHOR
 
 
 def test_tiers_and_match_remain_available():
@@ -308,6 +311,88 @@ def test_activation_calibration_and_weighted_selection():
     assert model[0].weight[0, 0] != 0 and model[0].weight[0, 1] == 0
 
 
+def test_activation_times_adam_matches_direct_global_ranking_including_sparse_rows():
+    model = nn.Sequential(nn.Conv2d(4, 2, 1, bias=False), nn.Linear(4, 1, bias=False))
+    with torch.no_grad():
+        model[0].weight.copy_(torch.tensor([[0., 1., 2., 3.], [1., 2., 8., 7.]])[:, :, None, None])
+        model[1].weight.copy_(torch.tensor([[1., 2., 3., 40.]]))
+    model.to(memory_format=torch.channels_last)
+    stats = {}
+    moments = {}
+    pool = []
+    for i, (name, p) in enumerate(model.named_parameters()):
+        x = torch.tensor([1., 1.5, 2., .7])
+        stats[name] = (x, torch.ones(len(p)))
+        v = torch.arange(1, p.numel() + 1, dtype=torch.float).view_as(p) * (.01 if i else 1.)
+        moments[name] = v
+        w = p.detach().flatten(1).abs()
+        v.flatten(1).scatter_(1, w.argmax(1, keepdim=True), 0.)
+        a = w * x
+        raw = (a / a.norm() * w * v.flatten(1).sqrt())
+        for r, c in w.nonzero().tolist():
+            if c != w[r].argmax():
+                pool.append((raw[r, c].item(), name, 4 * r + c))
+    expected = {(name, idx) for _, name, idx in sorted(pool)[:5]}
+    mask = LampMask(model)
+    before = mask.live
+    mask.cut(before - 5, scales=stats, moments=moments, normalize=False, gradual=True)
+    assert {(name, idx) for name, ids in mask.pending.items() for idx in ids.tolist()} == expected
+    assert live_count(mask.items) == before
+    mask.fade(1)
+    assert live_count(mask.items) == before - 5
+    assert all(p.flatten(1).any(1).all() for p in model.parameters())
+
+
+def test_bad_moments_never_apply_a_partial_selection():
+    model = simple()
+    mask = LampMask(model)
+    stats = {it.name: (torch.ones(4), torch.ones(1)) for it in mask.items}
+    moments = {it.name: torch.ones_like(it.param) for it in mask.items}
+    before = copy.deepcopy(model.state_dict())
+    with pytest.raises(ValueError):
+        mask.cut(5, scales=stats, moments=moments)
+    for bad in (0., float("nan"), -1.):
+        moments["1.weight"].fill_(bad)
+        with pytest.raises(FloatingPointError):
+            mask.cut(5, scales=stats, moments=moments, normalize=False)
+        assert mask.live == 7 and not mask.pending
+        assert all(torch.equal(p, before[n]) for n, p in model.named_parameters())
+
+
+def test_cpu_comparison_uses_the_same_checkpoint_and_training_samples(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import lamp_probe
+
+    from sparsify.train.lamp_checkpoint import digest, record
+
+    def net(**kwargs):
+        return nn.Sequential(nn.Conv2d(4, 2, 1, bias=False), nn.Flatten())
+
+    model = net()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    mask = LampMask(model)
+    update(model, optimizer, mask)
+    torch.save({"0.weight": (torch.ones(4), torch.ones(2))}, tmp_path / "activation.pt")
+    cursor = {"experiment": "cpu", "step": 42, "offset": 1, "stage": {"target": 8},
+              "activation_sha256": digest(tmp_path / "activation.pt")}
+    snapshot(tmp_path, cursor, model, copy.deepcopy(model), mask, optimizer)
+    monkeypatch.setattr(lamp_probe, "build_model", net)
+    data = [(torch.ones(2, 4, 1, 1), torch.tensor([0, 1]))]
+    monkeypatch.setattr(lamp_probe, "training_batches", lambda start, workers: iter(data))
+    out = tmp_path / "result.json"
+    lamp_probe.compare_adam(tmp_path, out, 901, 1, 3)
+    rows = read(out)
+    assert rows["split"] == "train" and rows["step"] == 42 and rows["start_step"] == 901
+    assert [row["live"] for row in rows["results"]] == [8, 5, 5]
+    assert read(tmp_path / "cursor.json") == cursor
+    assert digest(tmp_path / "resume-0.pt") == rows["sha256"]
+    record(tmp_path / "cursor.json", dict(cursor, offset=2))
+    with pytest.raises(ValueError, match="stable snapshot"):
+        lamp_probe.compare_adam(tmp_path, out, 901, 1, 3)
+
+
 def test_ramp_interrupts_the_observed_collapse_before_the_next_selection():
     from sparsify.train.lamp import retry_after_miss, unsafe_probe
 
@@ -319,11 +404,11 @@ def test_ramp_interrupts_the_observed_collapse_before_the_next_selection():
     stage = next_stage(ANCHOR)
     retry = retry_after_miss(stage, ANCHOR)
     assert retry.live_at(250) > stage.live_at(250)
-    for _ in range(7):
-        if retry.mode == "polish":
-            break
+    for _ in range(3):
         retry = retry_after_miss(retry, ANCHOR)
-    assert retry.mode == "polish"
+    assert retry.mode == "refresh"
+    action, resumed = decision(retry, {"passed": False}, ANCHOR)
+    assert action == "rollback" and resumed == linear_stage(ANCHOR)
 
 
 def test_status_counts_no_unconfirmed_progress(tmp_path, monkeypatch):
@@ -368,14 +453,17 @@ def test_moderate_miss_preserves_the_physical_mask_then_returns_to_the_target():
     assert repair.source == repair.target == stage.live_at(1067) == 109538119
     assert all(repair.live_at(i) == repair.source for i in range(repair.steps + 1))
     assert repair_stage(repair, probe) is None
-    assert [i for i in range(1, repair.steps + 1) if repair.evaluate_at(i)] == [250, 500, 1000, 1250, 1500]
+    assert repair.steps == 4000
+    assert [i for i in range(1, repair.steps + 1) if repair.evaluate_at(i)] == [
+        250, 500, 1000, 1500, 1750, 2000, 3500, 3750, 4000]
     action, following = decision(repair, qualify(window(repair.target), repair.target), ANCHOR)
     assert action == "accept" and following.mode == "retry"
-    assert following.source == repair.target and following.target == MATCH
-    assert following.live_at(250) == repair.target - round((repair.target - MATCH) / 32)
+    assert following.source == repair.target and following.target > MATCH
+    assert following.source - following.target <= (ANCHOR - repair.target) * 1.25
     for _ in range(5):
         source = following.source
-        action, following = decision(following, {"passed": True, "beats_c450": True}, source)
+        outcomes = qualify(window(following.target), following.target)
+        action, following = decision(following, outcomes, source)
         assert action == "accept" and following.mode == "retry"
         assert following.attempt == 1 and following.peak == 2.5e-6
         assert following.live_at(250) == pytest.approx(
@@ -383,3 +471,119 @@ def test_moderate_miss_preserves_the_physical_mask_then_returns_to_the_target():
         )
     action, fallback = decision(repair, {"passed": False}, ANCHOR)
     assert action == "rollback" and fallback.source == ANCHOR
+
+
+def test_final_cut_miss_does_not_replace_the_fixed_mask_tail():
+    from sparsify.train.lamp import repair_stage
+
+    retry = next_stage(ANCHOR, retry_target=109_538_119, attempt=1)
+    last = {"top1": .8182, "loss": .722493, "live_weights": retry.target}
+    assert repair_stage(retry, last) is None
+    assert retry.steps - retry.ramp == 4000
+    assert retry.teacher_fraction(retry.ramp, {}) == .10
+    assert retry.teacher_fraction(retry.ramp + 1, {}) == 0.
+    assert retry.lr(retry.ramp) < retry.lr(retry.ramp + 500) < retry.lr(retry.ramp + 1000)
+    assert retry.lr(retry.ramp + 1000) == retry.peak > retry.lr(retry.steps)
+    before = {"top1": .8219, "loss": .699924, "live_weights": retry.live_at(4000)}
+    assert repair_stage(retry, before).target == 110_137_838
+    assert repair_stage(retry, dict(before, loss=.686), parent_ce=.679) is None
+    assert repair_stage(retry, dict(before, loss=.701), parent_ce=.689)
+
+
+@pytest.mark.parametrize("min_top1,mean_ce,early", [
+    (.83, .659, True), (.8299, .659, False), (.83, .661, False), (.823, .706, False)
+])
+def test_retry_two_separate_three_check_windows(tmp_path, monkeypatch, min_top1, mean_ce, early):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import pruning_lamp as job
+
+    monkeypatch.setattr(job, "ROOT", tmp_path)
+    retry = next_stage(ANCHOR, retry_target=111_037_416, attempt=2)
+    cursor = {"stage": retry.as_dict(), "step": 0, "window": []}
+    outcomes = []
+    for offset in range(retry.ramp, retry.steps + 1):
+        if not retry.evaluate_at(offset):
+            continue
+        cursor.update(offset=offset, step=offset + 10000)
+        row = dict(window(retry.target)[0], step=cursor["step"], top1=min_top1, loss=mean_ce)
+        if offset > retry.ramp + 2000:
+            row.update(top1=.831, loss=.658)
+        grade = job.assessment(cursor, retry, row)
+        # Simulate the durable cursor being reloaded between holdouts.
+        cursor = copy.deepcopy(cursor)
+        if grade:
+            outcomes.append(offset)
+            break
+    assert outcomes == [retry.ramp + (2000 if early else 4000)]
+    assert [r["step"] for r in cursor["window"]] == [cursor["step"] - i for i in (500, 250, 0)]
+    assert "early_window" not in cursor
+    action, following = decision(retry, grade, ANCHOR)
+    assert action == "accept" and following.source == retry.target
+    assert following.target == retry.target - 2_250_000
+    assert following.target > MATCH and following.live_at(following.ramp) == following.target
+    job.switch(cursor, following)
+    assert cursor["window"] == [] and "early_window" not in cursor
+
+
+def test_no_early_qualification_on_a_weak_match_or_a_partial_window(monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    import pruning_lamp as job
+
+    monkeypatch.setattr(job, "event", lambda *args, **kwargs: None)
+    retry = next_stage(ANCHOR, attempt=1)
+    for skip in (0, 1):
+        cursor = {"window": []}
+        for i, row in enumerate(window()[skip:], start=skip):
+            cursor["offset"] = retry.ramp + 1500 + i * INTERVAL
+            assert job.assessment(cursor, retry, dict(row, loss=.655 if not skip else .640)) is None
+        assert cursor == {"window": [], "offset": retry.ramp + 2000}
+    target = 111_037_416
+    normal = {"passed": True, "min_top1": .8299, "mean_ce": .662}
+    _, same = decision(next_stage(ANCHOR, retry_target=target, attempt=2), normal, ANCHOR)
+    assert same.live_at(250) == target - 125_000
+    assert same.target == target - BASE_ALLOCATION and same.ramp == 3000
+
+
+def test_misses_and_tiny_successes_never_ratchet_down_the_next_dose():
+    from sparsify.train.lamp import retry_after_miss
+
+    parent = 111_037_416
+    normal = {"passed": True, "min_top1": .825, "mean_ce": .673}
+    for tiny in (1000, 12_000, 75_000, 147_072):
+        prefix = Stage(parent - tiny, parent - tiny, 0, 4000, 2.5e-6, "repair", 2)
+        _, upcoming = decision(prefix, normal, parent)
+        assert upcoming.source - upcoming.target == BASE_ALLOCATION
+        assert upcoming.source - upcoming.live_at(INTERVAL) == 125_000
+    stage = linear_stage(parent)
+    for _ in range(20):
+        for attempt in (1, 2, 3):
+            assert stage.attempt == attempt and stage.mode == "retry"
+            assert stage.source - stage.live_at(INTERVAL) == (125_000 if attempt == 1 else MIN_CUT)
+            assert stage.teacher_fraction(1, {}) == (.10 if attempt < 3 else 0.)
+            stage = retry_after_miss(stage, parent)
+        assert stage.mode == "refresh"
+        _, stage = decision(stage, {"passed": False}, parent)
+        assert stage == linear_stage(parent)
+
+
+@pytest.mark.parametrize("strong", [False, True])
+def test_every_proposed_fade_until_20x_meets_floor_and_hits_exact_milestones(strong):
+    source = 111_037_416
+    observed = []
+    for _ in range(200):
+        stage = linear_stage(source, strong=strong)
+        if stage.mode == "polish":
+            break
+        for plan in [stage, linear_stage(source, attempt=2), linear_stage(source, attempt=3)]:
+            cuts = [plan.live_at(i - INTERVAL) - plan.live_at(i)
+                    for i in range(INTERVAL, plan.ramp + 1, INTERVAL)]
+            assert min(cuts) >= MIN_CUT
+            assert sum(cuts) == source - plan.target
+        source = stage.target
+        if source in MILESTONES:
+            observed.append(source)
+    assert tuple(observed) == MILESTONES

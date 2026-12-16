@@ -32,10 +32,12 @@ class LampMask:
                 average[it.name].masked_fill_(mask, 0)
 
     @torch.no_grad()
-    def cut(self, target, average=None, *, scales=None, normalize=True, gradual=False):
+    def cut(self, target, average=None, *, scales=None, normalize=True, gradual=False, moments=None):
         """Stable layer order resolves ties. Stage all decisions before mutating any weight."""
         if self.pending or type(target) is not int or not 0 < target <= self.live:
             raise ValueError("Invalid monotonic LAMP target")
+        if moments is not None and (scales is None or normalize):
+            raise ValueError("The Adam product needs activation scales and no second normalization")
         current = live_count(self.items)
         if current > self.live or current < target:
             raise ValueError("Physical weight count is inconsistent with the mask or target")
@@ -58,9 +60,21 @@ class LampMask:
                 inputs, outputs = scales[it.name]
                 width = it.param.shape[1]
                 magnitude.mul_(inputs[ids % width]).mul_(outputs[ids // width])
+            if moments is not None:
+                # Combine relative contribution to this layer with absolute
+                # gradient sensitivity. A second LAMP denominator would remove
+                # the cross-layer scale of the Adam factor.
+                v = moments[it.name]
+                if v.shape != it.param.shape or v.dtype != torch.float32:
+                    raise ValueError(f"Incorrect Adam second moment for {it.name}")
+                risk = flat[ids].float().abs() * v.flatten()[ids].sqrt()
+                magnitude = risk * magnitude / magnitude.norm().clamp_min(1e-14)
+                if not torch.isfinite(magnitude).all() or not magnitude.any():
+                    raise FloatingPointError(f"Invalid sensitivity scores in {it.name}")
             mag, order = magnitude.sort(stable=True)
-            energy = (mag / mag[-1]).square()
-            tail = energy.flip(0).cumsum(0).flip(0)
+            if normalize:
+                energy = (mag / mag[-1]).square()
+                tail = energy.flip(0).cumsum(0).flip(0)
             # Keep at least one original nonzero in each occupied output row.
             # The protected coordinates must still contribute to the LAMP denominator.
             matrix = it.param.detach().flatten(1)

@@ -15,6 +15,7 @@ from sparsify.data.seeding import seed_step
 from sparsify.data.transforms import AugCfg
 from sparsify.models.mnv5 import build_model
 from sparsify.models.params import param_groups, prunable
+from sparsify.oscache import drop_page_cache
 from sparsify.pruning.lamp import LampMask, calibrate, live_count
 from sparsify.train.evaluate import (
     AUDITED_RMSNORM_PATH,
@@ -37,12 +38,14 @@ from sparsify.train.lamp import (
     Stage,
     decision,
     distillation_loss,
+    linear_stage,
     next_stage,
     qualify,
     rank,
     repair_stage,
     retain,
     retry_after_miss,
+    strong_window,
     unsafe_probe,
 )
 from sparsify.train.lamp_checkpoint import (
@@ -74,6 +77,7 @@ SETTINGS = {
     "aug": {"img_size": 224, "eval_crop_pct": 1.0},
 }
 EXPERIMENT = hashlib.sha256(json.dumps(SETTINGS, sort_keys=True).encode()).hexdigest()
+POLICY = "fixed_tail_v2"
 
 
 def prepare():
@@ -106,7 +110,7 @@ def prepare():
         raise ValueError("Input model digest mismatch")
     if not (ROOT / "cursor.json").exists():
         record(ROOT / "cursor.json", {"experiment": EXPERIMENT, "step": START_STEP, "offset": 0,
-               "stage": next_stage(ANCHOR).as_dict(), "best": {}, "window": [], "started_at": None})
+               "stage": linear_stage(ANCHOR).as_dict(), "best": {}, "window": [], "started_at": None})
     cursor = read(ROOT / "cursor.json")
     if cursor["experiment"] != EXPERIMENT:
         raise ValueError("Another run owns this cursor")
@@ -230,6 +234,7 @@ def start_from_best(model, average, optimizer, cursor):
 
 def switch(cursor, stage):
     cursor.update(stage=stage.as_dict(), offset=0, window=[])
+    cursor.pop("early_window", None)
     cursor.pop("probe", None)
     cursor.pop("resume_sha256", None)
     if stage.mode not in ("recover", "repair"):
@@ -239,7 +244,7 @@ def switch(cursor, stage):
 def publish(cursor, stage, result, average):
     row = dict(step=cursor["step"], live_weights=stage.target, compression=TOTAL / stage.target,
                holdout=cursor["window"][-1], window=cursor["window"], experiment=EXPERIMENT,
-               schedule=stage.as_dict(), **result)
+               schedule=stage.as_dict(), policy=POLICY, completed_steps=cursor["offset"], **result)
     old = cursor["best"].get("81.30")
     if old and rank(row) <= rank(old):
         return
@@ -258,7 +263,33 @@ def checkpoint(cursor, model, average, mask, optimizer):
     path = ROOT / f"resume-{slot}.pt"
     headroom("/mnt/c", max(0, 2_650_000_000 - (path.stat().st_size if path.exists() else 0)))
     snapshot(ROOT, cursor, model, average, mask, optimizer)
+    previous = ROOT / f"resume-{1 - slot}.pt"
+    if previous.exists():
+        drop_page_cache(previous)
     event(cursor, "checkpoint", live_weights=mask.live, slot=cursor["slot"])
+
+
+def assessment(cursor, stage, probe):
+    """Keep the predeclared early window separate from the full tail's last three probes."""
+    offset = cursor["offset"]
+    if stage.early_check(offset):
+        early = cursor.setdefault("early_window", [])
+        early.append(probe)
+        if offset == stage.ramp + 2000:
+            cursor.pop("early_window")
+            # A pre-upgrade checkpoint can lack the beginning of this window.
+            if len(early) == 3:
+                result = qualify(early, stage.target)
+                finish = strong_window(result)
+                event(cursor, "early_assessment", finish=finish, **result)
+                if finish:
+                    cursor["window"] = early
+                    return result
+    elif offset >= stage.steps - 500:
+        cursor["window"].append(probe)
+        if offset == stage.steps:
+            return qualify(cursor["window"], stage.target)
+    return None
 
 
 def train_update(forward, teacher, model, mask, optimizer, batch, lr, alpha, micro):
@@ -321,7 +352,7 @@ def run(cursor, micro, eager):
             raise ValueError("Stored fade differs from the schedule")
     data = MemmapImages("data/imagenet", "holdout", drop_cache=True)
     audited = read(ROOT / "audit.json")["runtime"] == holdout_cuda_runtime(torch.cuda.get_device_name(0))
-    event(cursor, "restored", live_weights=mask.live, audited=audited)
+    event(cursor, "restored", live_weights=mask.live, audited=audited, policy=POLICY)
     if cursor["step"] == START_STEP:
         result = holdout(average, data, cursor, mask.live, audited)
         reference = read(ROOT / "baseline.json")["anchor"]["holdout"]
@@ -333,7 +364,8 @@ def run(cursor, micro, eager):
     params = list(model.parameters())
     accum, count, start = 0., 0, time.monotonic()
     while not stopping and time.time() < FREEZE:
-        if repair := repair_stage(stage, cursor.get("probe")):
+        parent_ce = cursor["best"].get("81.30", {}).get("mean_ce", 0.)
+        if repair := repair_stage(stage, cursor.get("probe"), parent_ce):
             if mask.live != repair.target:
                 raise ValueError("The recovery probe belongs to another mask")
             event(cursor, "pause_cuts", live_weights=mask.live, probe=cursor["probe"],
@@ -341,8 +373,9 @@ def run(cursor, micro, eager):
             mask.pending.clear()
             switch(cursor, repair)
             stage = repair
-            cursor["repair_policy"] = {"alpha": 0., "retry_alpha": .10, "keep_optimizer": True,
-                                       "trigger_top1": .813, "trigger_ce": .700, "step": cursor["step"]}
+            cursor["repair_policy"] = {"policy": POLICY, "alpha": 0., "retry_alpha": .10,
+                                       "keep_optimizer": True, "trigger_top1": .813, "trigger_ce": .700,
+                                       "retry_warning_ce": max(.685, parent_ce + .010), "step": cursor["step"]}
             checkpoint(cursor, model, average, mask, optimizer)
         if time.time() >= POLISH_AT and stage.mode != "polish" and (
                 cursor["offset"] < stage.ramp or stage.steps - cursor["offset"] > 3000):
@@ -360,11 +393,7 @@ def run(cursor, micro, eager):
                   scheduled=mask.live - target, groups=groups, sec=time.monotonic() - t0)
         batch = next(batches)
         seed_step(SEED, cursor["step"] + 1)
-        alpha = SETTINGS["recovery_alpha"] if offset > stage.ramp else SETTINGS["alpha"]
-        if stage.mode == "repair":
-            alpha = 0.
-        elif stage.mode == "retry":
-            alpha = .10
+        alpha = stage.teacher_fraction(offset, SETTINGS)
         metrics = train_update(forward, teacher, model, mask, optimizer, batch, stage.lr(offset), alpha, micro)
         cursor.update(step=cursor["step"] + 1, offset=offset)
         if mask.pending:
@@ -382,6 +411,7 @@ def run(cursor, micro, eager):
                   loss=loss, ce=ce, kl=kl, img_s=count * BATCH / (time.monotonic() - start),
                   peak_gb=torch.cuda.max_memory_allocated() / 1e9)
             accum, count, start = 0., 0, time.monotonic()
+        grade = None
         if stage.evaluate_at(offset):
             if live_count(mask.items) != mask.live:
                 raise ValueError("Unexpected physical student zeros")
@@ -395,16 +425,14 @@ def run(cursor, micro, eager):
                 stage = upcoming
                 continue
             cursor["probe"] = result
-            if offset >= stage.steps - 500:
-                cursor["window"].append(result)
-        if offset == stage.steps:
-            result = qualify(cursor["window"], stage.target)
-            action, upcoming = decision(stage, result, best_live(cursor))
-            event(cursor, "decision", live_weights=mask.live, action=action, **result)
+            grade = assessment(cursor, stage, result)
+        if grade is not None:
+            action, upcoming = decision(stage, grade, best_live(cursor))
+            event(cursor, "decision", live_weights=mask.live, action=action, **grade)
             if action == "accept":
                 if live_count(prunable(average)) != stage.target:
                     raise ValueError("EMA physical mask mismatch")
-                publish(cursor, stage, result, average)
+                publish(cursor, stage, grade, average)
                 if time.time() >= FREEZE:
                     break
             if action == "recover":

@@ -1,5 +1,112 @@
 # Experiment log
 
+## 2026-12-16 — Recovery at the target and the size of the next cut
+
+The linear retry reached 109,538,119 active weights at 10:39:55 Moscow
+time. Top-1 was 81.82% and CE was 0.722493. The warning handler ran
+even though there were no pending cuts. It replaced 4,000 scheduled
+fixed-mask updates with a 1,500-step intervention. The last three
+10k readings were 82.15%, 82.30%, 82.30% and CE 0.706935, 0.706347,
+0.704644. The top-1 minimum passed. Each CE exceeded 0.700 and the
+mean of 0.705975 exceeded 0.690. CE was still decreasing. We do not
+know whether another 2,500 updates would have qualified this mask.
+The worker restored C429 at 10:53 and ran another 20 fades, this
+time removing 1,499,297 weights.
+
+The last fade ended at step 1,160,317 with 111,037,416 nonzeros
+(2.664773×), 82.80% and CE 0.668937. The worker saved the optimizer,
+moving average and mask after 824 fixed updates. At step 1,161,141
+we enabled a recovery schedule that raises the LR back to 2.5e-6 at
+fixed update 1,000 and then follows a cosine decay. Further updates
+on the fixed mask use labels, without a teacher forward. This change
+was applied partway through the schedule. Subsequent retries rewarm
+over the entire first 1,000 fixed updates. The median throughput of
+uninterrupted 50-step training intervals rose from 96.3 images/s
+with the teacher to 158.7 without it. This excludes validation,
+restarts, snapshots and ranking.
+
+The warning now interrupts *further* cuts. On a linear ramp it can
+intervene once at least 750,000 weights are gone and CE reaches the
+larger of 0.685 and the confirmed mean plus 0.010. A moderate miss
+at the target keeps the full fixed-mask schedule. The emergency
+rollback remains active. Early completion requires three fresh 10k
+checks at fixed updates 1,500, 1,750 and 2,000 with minimum top-1
+at least 83.00% and mean CE at most 0.660, plus the stronger C450
+comparison at equal density. A miss there keeps the original final
+three checks separate. This first early window survived a restart
+at step 1,162,072, five updates after its second reading. The three
+values were 83.02%, 82.95%, 82.90% with mean CE 0.661495. Training
+continued on the same mask.
+
+The old success transition would have jumped to C450, 7,585,200
+removals away. Capping the next attempt by only the last gain also
+risks locking in a tiny dose. The active policy at step 1,162,072
+therefore sets each new block independently. Regular blocks request
+1.5M at 125k per 250 steps. A strong window requests 2.25M at 150k.
+Retries use 750k at 75k, first with the teacher during pruning
+and then with labels alone. Close to a milestone the controller
+balances the remaining cuts to hit the exact count. Three misses
+trigger a single 1,500-update recovery on the confirmed parent.
+The next block returns to the ordinary schedule even when recovery
+does not improve that parent. No acceptance threshold was loosened.
+CPU replay covered 20 successive failure sequences and both schedules
+through each exact milestone to 20×. This checks scheduling only.
+
+### First accepted LAMP endpoint
+
+At 12:35:32 Moscow time the worker committed step 1,164,317. Its
+three fixed-mask holdouts passed the original limits.
+
+| Step | Fixed updates | Top-1 | CE |
+|---:|---:|---:|---:|
+| 1,163,817 | 3,500 | 82.85% | 0.659967 |
+| 1,164,067 | 3,750 | 82.93% | 0.658611 |
+| 1,164,317 | 4,000 | 82.92% | 0.659251 |
+
+Minimum top-1 was 82.85%. Mean CE was 0.659276. Top-1 on the
+saved model was 0.58 percentage points below C429. An independent
+CPU load verified the receipt, SHA-256, 111,037,416 nonzeros out
+of 295,889,472 prunable weights, no regrowth from C429 and no
+newly empty output rows. The model at
+`/mnt/d/efficient-nn-runs/lamp_kd/ckpt/step_01164317` is the first
+confirmed result in this branch. C450 remains more compressed.
+
+Measured throughput was 885,056 net removals/hour during the
+successful attempt from 10:53:53. Including both earlier approaches,
+restarts and rejected masks from 08:51:17, throughput was 401,159/hour.
+Reaching 20× from this branch by the start of final recovery still
+required 1,460,268/hour. No claim of sustained acceleration follows
+from one qualified block.
+
+The worker loaded the saved model and started a 12-cut block toward
+109,537,416 nonzeros. At step 1,164,567 it physically removed 125,000
+weights and measured 82.92% top-1 and CE 0.662901 at 110,912,416
+nonzeros. It selected another 125,000. Only the first block is
+confirmed. These new edits do not enter accepted throughput yet.
+
+### Training-only check of Adam sensitivity
+
+We compared two abrupt 1.5M-weight edits from each student on identical
+training crops. The alternative multiplies each weight's absolute value
+by the RMS gradient from Adam and by its activation-weighted magnitude
+relative to the tensor's L2 norm. All three diagnostics used the same
+row protection as the gradual worker. CE is measured before any recovery.
+
+| Student step | First train batch | Images | Unedited | Activation LAMP | Adam product |
+|---:|---:|---:|---:|---:|---:|
+| 1,159,317 | 1,177,200 | 128 | 0.607015 | 0.684021 | 0.652010 |
+| 1,161,141 | 1,177,210 | 256 | 0.582147 | 0.678386 | 0.777463 |
+| 1,162,072 | 1,177,220 | 64 | 0.339656 | 0.326491 | 0.450452 |
+
+The initial advantage reversed on both subsequent panels. The trainer
+keeps activation LAMP. The CPU diagnostic is available as
+`scripts/lamp_probe.py --compare-adam runs/lamp_kd_v2 OUTPUT` with
+`--train-step`, `--batches` and `--remove` options. It uses the current
+complete snapshot and checks its digest. The two rotating slots do
+not preserve historical students. The local measurements are in
+`cpu_ranks.jsonl`, `cpu_ranks_repeat.jsonl` and `independent_probe.json`
+under the run directory.
+
 ## 2026-12-16 — Fixed-mask intervention during the first activation-weighted ramp
 
 The fourth 250-step fade left 109,538,119 active weights, down 2,998,594

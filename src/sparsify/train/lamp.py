@@ -15,6 +15,8 @@ FREEZE = DEADLINE - 30 * 60
 POLISH_AT = FREEZE - 3 * 3600
 BATCH = 64
 INTERVAL = 250
+MIN_CUT = 75_000
+BASE_ALLOCATION = 1_500_000
 MILESTONES = (MATCH, *(int(TOTAL / x) for x in (3, 3.5, 4, 5, 6, 8, 10, 12, 15, 20)))
 FLOORS = (.835, .823, .813)
 
@@ -43,7 +45,7 @@ class Stage:
         if not (0 < self.target <= self.source <= ANCHOR and self.ramp % INTERVAL == 0
                 and self.steps >= self.ramp + 3 * INTERVAL and self.steps % INTERVAL == 0
                 and (self.source == self.target) == (self.ramp == 0)
-                and self.mode in ("lamp", "retry", "recover", "repair", "polish") and self.peak > 0):
+                and self.mode in ("lamp", "retry", "recover", "repair", "refresh", "polish") and self.peak > 0):
             raise ValueError("Invalid pruning stage")
 
     def as_dict(self):
@@ -63,12 +65,32 @@ class Stage:
         warmup = min(500, self.steps // 5)
         if offset <= warmup:
             return self.peak * (.1 + .9 * offset / warmup)
+        if self.mode == "retry" and offset > self.ramp and self.steps - self.ramp >= 4000:
+            # The last cut leaves little learning rate on a long ramp. Rewarm
+            # without dropping the Adam moments, then anneal on the fixed mask.
+            if offset <= self.ramp + 1000:
+                start = self.lr(self.ramp)
+                return start + (self.peak - start) * (offset - self.ramp) / 1000
+            warmup = self.ramp + 1000
         progress = (offset - warmup) / (self.steps - warmup)
         return self.peak * (.06 + .94 * (1 + math.cos(math.pi * progress)) / 2)
 
+    def early_check(self, offset):
+        return (self.mode in ("retry", "repair") and self.steps - self.ramp >= 4000
+                and offset - self.ramp in (1500, 1750, 2000))
+
+    def teacher_fraction(self, offset, settings):
+        if self.mode in ("repair", "refresh"):
+            return 0.
+        if self.mode == "retry":
+            # The last retry optimizes label CE throughout at the same physical dose.
+            return .10 if offset <= self.ramp and self.attempt < 3 else 0.
+        return settings["recovery_alpha"] if offset > self.ramp else settings["alpha"]
+
     def evaluate_at(self, offset):
         return (offset in (INTERVAL, INTERVAL * 2, 1000) and self.ramp > 0
-                or self.mode == "repair" and offset in (250, 500)
+                or self.early_check(offset)
+                or self.mode == "repair" and offset in (250, 500, 1000)
                 or offset % 2000 == 0 or offset == self.ramp
                 or offset in (self.steps - 500, self.steps - 250, self.steps))
 
@@ -133,34 +155,66 @@ def unsafe_probe(probe, previous):
             or previous is not None and weak(previous) and weak(probe))
 
 
-def repair_stage(stage, probe):
-    """Keep useful edits while a moderate quality miss is still recoverable."""
-    if stage.ramp and probe and (probe["top1"] < .813 or probe["loss"] > .700):
+def repair_stage(stage, probe, parent_ce=0.):
+    """Interrupt further edits only. A finished ramp already has a full fixed-mask tail."""
+    if not stage.ramp or not probe or probe["live_weights"] == stage.target:
+        return None
+    borderline = (stage.mode == "retry" and stage.source - probe["live_weights"] >= BASE_ALLOCATION // 2
+                  and probe["loss"] >= max(.685, parent_ce + .010))
+    if borderline or probe["top1"] < .813 or probe["loss"] > .700:
         live = probe["live_weights"]
-        return Stage(live, live, 0, 1500, 3.5e-6, "repair", stage.attempt)
+        return Stage(live, live, 0, 4000, 2.5e-6, "repair", stage.attempt)
     return None
 
 
+def strong_window(result):
+    """Early exit costs a quality margin. The matched comparison has its own stronger goal."""
+    return (result["passed"] and result.get("beats_c450", True) and result.get("strong", True)
+            and result["min_top1"] >= .830 and result["mean_ce"] <= .660)
+
+
+def linear_stage(source, *, strong=False, attempt=1):
+    """Choose a fresh allocation. A small accepted prefix never limits the next block."""
+    milestone = next((t for t in MILESTONES if t < source), None)
+    if milestone is None:
+        return next_stage(source, polish=True)
+    if attempt > 1:
+        budget, dose = BASE_ALLOCATION // 2, MIN_CUT
+    elif strong:
+        budget, dose = BASE_ALLOCATION * 3 // 2, 150_000
+    else:
+        budget, dose = BASE_ALLOCATION, 125_000
+    gap = source - milestone
+    amount = min(budget, gap)
+    # Split the last two blocks evenly near a milestone. A retry in the
+    # final block must also leave enough room for at least one full fade.
+    if 0 < gap - amount < BASE_ALLOCATION // 2:
+        amount = gap if gap < 2 * MIN_CUT else gap // 2
+    intervals = max(1, min(math.ceil(amount / dose), amount // MIN_CUT))
+    ramp = INTERVAL * intervals
+    target = source - amount
+    tail = 4000 if target >= TOTAL // 3 else 6000
+    return Stage(source, target, ramp, ramp + tail, 2.5e-6, "retry", attempt)
+
+
 def retry_after_miss(stage, best_live):
-    if not stage.attempt:
-        return next_stage(best_live, retry_target=stage.target, attempt=1)
-    gap = best_live - stage.target
-    if gap < 200_000 or stage.attempt >= 6:
-        return next_stage(best_live, polish=True)
-    return next_stage(best_live, retry_target=best_live - gap // 2, attempt=stage.attempt + 1)
+    if stage.attempt >= 3:
+        # Give the confirmed parent one short recovery, then resume normal
+        # cuts even when this calibration itself does not improve the parent.
+        return Stage(best_live, best_live, 0, 1500, 2.5e-6, "refresh")
+    return linear_stage(best_live, attempt=stage.attempt + 1)
 
 
 def decision(stage, result, best_live):
     """Bound retries at a failed density. Never put failed weights on the accepted path."""
-    if result["passed"] and result.get("beats_c450", True):
-        # A successful conservative stage should not reintroduce the failed
-        # cubic opening and high teacher coefficient at the next density.
-        linear = stage.mode == "repair" or stage.attempt > 0
-        return "accept", next_stage(stage.target, attempt=int(linear))
+    passed = result["passed"] and result.get("beats_c450", True)
+    if stage.mode == "refresh":
+        action = "accept" if passed and best_live < ANCHOR else "rollback"
+        return action, linear_stage(best_live)
     if stage.mode == "polish":
-        return "rollback", next_stage(best_live, polish=True)
+        return ("accept" if passed else "rollback"), next_stage(best_live, polish=True)
+    if passed:
+        return "accept", linear_stage(stage.target, strong=strong_window(result))
     if stage.ramp:
         return "recover", Stage(stage.target, stage.target, 0, 3000, 2.5e-6, "recover", stage.attempt)
-    # A failed second allocation narrows the jump. Future progress is measured
-    # from that accepted midpoint rather than an ever-shrinking provisional tip.
     return "rollback", retry_after_miss(stage, best_live)

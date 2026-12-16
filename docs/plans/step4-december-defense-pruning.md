@@ -11,6 +11,10 @@
 - [x] Check the first two completed fades, holdout readings, durable optimizer state and continuation. The two provisional readings were 82.91% and 82.16%. C450 remains the confirmed fallback.
 - [x] Stop new cuts on a moderate quality miss and resume on the same physical mask. Verify equality across both snapshots and test the three-point recovery and retry policy.
 - [x] Verify an automatic rollback, a real mid-fade restart and two linear probes. Keep the linear schedule across subsequent successful retries. The first 299,859 removals are provisional.
+- [x] Reproduce the 2,998,594-weight rejection and preserve full recovery after the last edit. Verify a separate early window and its restart after two readings.
+- [x] Check the Adam-based alternative on disjoint train panels. Keep activation LAMP after the advantage reverses.
+- [x] Verify that the next block returns to the regular schedule after a small success or repeated failures. Check each scheduled fade and exact milestone through 20× on CPU.
+- [x] Qualify the 111,037,416-weight endpoint on the full fixed-mask window, verify its digest and check the next actual cut. The saved model had 82.92% top-1. The next 125,000 removals are provisional.
 - [ ] Compare three distinct fixed-mask holdouts at the exact C450 nonzero count. Use 83.30% minimum top-1 and 0.650 mean CE as the strong target.
 - [ ] Progress to 3×, 3.5×, 4× and 5× and then the remaining milestones while quality permits. Track the best confirmed model at each quality floor.
 - [ ] Recover on the best mask, freeze one eligible endpoint and check the official result and model digest before the compute deadline.
