@@ -2,6 +2,14 @@
 
 **Goal.** Maximize accepted unstructured compression of MobileNetV5-300M at the established ImageNet quality gates. The stretch target is 20×. Stop pruning at **20:00 Moscow time on December 18, 2026**, as authorized on December 11. The cutoff worker then evaluates the frozen model and rebuilds the defense materials. All times below are Moscow time. Use the local RTX 5070 Ti. The RTX 2070 is reserved. The earlier acceptance records retain their original deadlines.
 
+## December 16 proposed repairs
+
+The [implementation sequence and acceptance checks](step4-dec16-adaptive-pruning.md)
+cover retained provisional checkpoints, cache reuse, an eight-cut count
+target, Adam risk and layer allocation. C448–450 supply the measured
+baseline. The alternative counts are a replay of recorded capacity.
+No new policy has been deployed.
+
 ## December 15 signed-budget continuation
 
 - [x] Verify the original C439 weights, the two C440 shortfalls and the service exit. Preserve the old clock, settings, stop and decisions.
