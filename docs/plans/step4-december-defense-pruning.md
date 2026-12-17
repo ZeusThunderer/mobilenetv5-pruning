@@ -4,6 +4,10 @@
 
 ## December 17 continuous recovery and protected allocation
 
+- [x] Deploy [bounded CE recovery](step4-dec17-ce-recovery.md) and
+  verify the first full block. Step 1,416,000 reached 3.003124× at
+  81.62% minimum holdout top-1 and 0.717818 maximum CE. Verify
+  sustained throughput separately over the next two complete intervals.
 - [x] Reconcile the previous run. Between 23:01:42 and 07:55:52, 11 of 49
   attempts were retained. Failed branches consumed 72.6% of the time.
   The best first CE of 0.717028 missed the promotion requirement.
@@ -26,8 +30,8 @@
   matched. All 550 Adam counters were 5,000. The next block ran without
   a new control. The first pair retained 150k in 83.57 minutes, including
   the control, with minimum top-1 of 81.37%.
-- [ ] Measure sustained net progress and quality after the one-time pair.
-  At 99,352,216 live weights, ten further 75k successes would exceed 3×.
+- [ ] Measure sustained net progress after the transition. The two hours
+  ending at 18:43 retained 225k, below the 300k operating target.
 
 ## December 16 evening correction
 

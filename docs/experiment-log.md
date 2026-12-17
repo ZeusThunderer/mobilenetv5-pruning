@@ -76,6 +76,33 @@ so both fades retained the normal protected ordering. The residual
 comparison under a warning and the optional extra cut were exercised
 on CPU. These first fades alone do not measure their GPU effect.
 
+### First verified result above 3×
+
+The first full protected_ce_2 block passed directly at step 1,416,000.
+The controller accepted 98,527,216 live weights at 18:40:03 and
+committed the next optimizer handoff at 18:43:15. This is 3.003124×
+compression and 66.7013% sparsity. All readings used the same
+10,000-image deterministic holdout. The reference for the prediction
+changes is the last reading at step 1,411,000.
+
+| Step | Top-1 | Raw CE | Predictions changed | Correct lost | Correct gained |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,415,500 | 81.62% | 0.717818 | 282 | 75 | 88 |
+| 1,415,750 | 81.73% | 0.717706 | 269 | 71 | 95 |
+| 1,416,000 | 81.62% | 0.717654 | 273 | 79 | 92 |
+
+Mean CE was 0.717726. The worst reading left 32 correct answers and
+0.002182 CE before the experimental limits. The minimum top-1 was
+2.68 percentage points below the historical 84.30% dense measurement.
+The strict pilot was unchanged. Recomputing the grade and model
+digest through the final selection verifier passed. Slot 4 held
+`b795b38cd3b6e4b2e36ebbd74be653691979fc1e43011cb6ba2fd017ac42ea6f`.
+All 550 saved Adam counters read 15,000 and the next training update
+completed at 18:43:22. At that handoff, the last two hours retained
+225,000 deletions, or 112,500/h. This does not meet the two-window
+speed target. The two high-risk features were not needed for this
+acceptance. The run has no paired estimate of their effect on accuracy.
+
 ## 2026-12-17 — Compare continuous recovery with protected signed pruning
 
 From 23:01:42 to 07:55:52 Moscow, 11 of 49 physical 75k attempts
