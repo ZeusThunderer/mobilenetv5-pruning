@@ -7,10 +7,18 @@ from .lamp import MATCH, TOTAL, qualify
 
 START = 1_224_750
 CE_GUARD = .720
+TOP1_FLOOR = .813
 TARGET = TOTAL // 20
 PILOT_STEPS = 1000
 TRAJECTORY_STEPS = 5_000
 BASE_SHA = "42c51cde2273e7641581940c8ccf052e4f2e4cd4307fe12c4b0279d67ace03f0"
+
+
+def ce_only(grade):
+    """Only complete, unpaired windows can enter the provisional lane."""
+    return (grade.get("observations") == 3 and "pairs" not in grade and not grade.get("reason")
+            and not grade["passed"] and grade["min_top1"] >= TOP1_FLOOR
+            and CE_GUARD < grade["max_ce"] < float("inf"))
 
 
 @dataclass(frozen=True)
@@ -74,7 +82,7 @@ def assess(window, live, control=None, *, control_live=MATCH):
     minimum, mean = strict["min_top1"], strict["mean_ce"]
     guard = all(isfinite(row["loss"]) and row["loss"] <= CE_GUARD for row in window)
     result = {"min_top1": minimum, "mean_ce": mean, "strict": strict["passed"], "guard": guard,
-                  "passed": minimum >= .813 and guard}
+                  "passed": minimum >= TOP1_FLOOR and guard}
     if control is not None:
         qualify(control, control_live)
         pairs = []

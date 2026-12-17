@@ -32,6 +32,7 @@ from sparsify.pruning.hybrid import (
     group_probe,
 )
 from sparsify.pruning.lamp import LampMask, calibrate, live_count
+from sparsify.train import ce_recovery as recovery
 from sparsify.train import trajectory
 from sparsify.train.evaluate import (
     AUDITED_RMSNORM_PATH,
@@ -40,6 +41,7 @@ from sparsify.train.evaluate import (
     evaluate_deterministic_holdout,
     holdout_cuda_runtime,
 )
+from sparsify.train.holdout_diagnostics import ScoreChanges
 from sparsify.train.hybrid import (
     BASE_SHA,
     CE_GUARD,
@@ -55,6 +57,7 @@ from sparsify.train.hybrid import (
     Block,
     Controller,
     assess,
+    ce_only,
     continued_grade,
     continued_lr,
     decide,
@@ -142,7 +145,7 @@ def event(cursor, kind, **values):
                stage=cursor["stage"]["mode"], **values)
     if "trajectory" in cursor:
         state = cursor["trajectory"]
-        row.update(execution=trajectory.REVISION, allocation=state["allocation"],
+        row.update(execution=trajectory.revision(cursor), allocation=state["allocation"],
                    paired="reference" in state, peak_lr=state["peak"])
         row.setdefault("schedule", cursor["stage"])
     elif "controller" in cursor:
@@ -170,11 +173,13 @@ def trajectory_progress(cursor, now):
                 if not line.endswith("\n"):
                     break
                 entry = json.loads(line)
-                if (entry["kind"] == "transition" and entry.get("execution") == trajectory.REVISION
+                if (entry["kind"] == "transition" and entry.get("execution") in
+                        (trajectory.REVISION, trajectory.CE_REVISION)
                         and state["start"] <= entry["t"] <= end - duration):
                     prior = entry["net"]
     live = cursor["best"]["frontier"]["live_weights"]
-    return {"net": net, "elapsed_s": round(elapsed, 1),
+    detail = recovery.intervals(state["ce"], end, cursor["stage"]["mode"]) if "ce" in state else {}
+    return {**detail, "net": net, "elapsed_s": round(elapsed, 1),
             "net_per_hour": round(net * 3600 / elapsed) if elapsed else None,
             "window_s": round(duration, 1), "window_net": net - prior,
             "window_per_hour": round((net - prior) * 3600 / duration) if duration else None,
@@ -198,10 +203,15 @@ def status(now):
     return {"worker_pid_matches": worker, "last_event_age_s": round(now - latest["t"], 1) if latest else None,
             "event": latest, "resume_step": cursor["step"], "last_holdout": read(last) if last.exists() else None,
             "controller": cursor.get("controller"), "resume_schedule": cursor["stage"],
-            "execution": trajectory.REVISION if "trajectory" in cursor else cursor.get("execution"),
+            "execution": trajectory.revision(cursor) if "trajectory" in cursor else cursor.get("execution"),
             "trajectory_progress": trajectory_progress(cursor, now),
             "trajectory": {k: v for k, v in cursor.get("trajectory", {}).items()
-                           if k not in ("anchor", "reference", "control_batches")},
+                           if k not in ("anchor", "reference", "control_batches", "ce")},
+            "ce_recovery": {k: v for k, v in cursor.get("trajectory", {}).get("ce", {}).items()
+                            if k not in ("timeline", "trail")},
+            "intermediate_steps": [r["step"] for r in cursor.get("trajectory", {}).get("ce", {}).get("trail", [])],
+            "top1_only": {k: cursor["top1_only"][k] for k in ("step", "live_weights", "min_top1", "max_ce")}
+                         if "top1_only" in cursor else None,
             "schedule": latest.get("schedule", cursor["stage"]) if latest else cursor["stage"],
             "training_parent_step": parent(cursor)["step"],
             "confirmed_net_from_c450": net, "confirmed_per_hour": net / hours if hours > 0 else None,
@@ -264,9 +274,15 @@ def activation_scales(cursor, average):
 @torch.no_grad()
 def holdout(model, data, cursor, live, audited):
     start = time.monotonic()
-    result = evaluate_deterministic_holdout(model, data.batches(128, "cuda:0"), rmsnorm_bypass=audited)
+    observer = ScoreChanges() if "ce" in cursor.get("trajectory", {}) else None
+    result = evaluate_deterministic_holdout(model, data.batches(128, "cuda:0"), rmsnorm_bypass=audited,
+                                            per_sample=observer is not None, score_observer=observer)
     if result["n"] != 10000:
         raise ValueError("Incomplete holdout")
+    if observer is not None:
+        scores = observer.consume(result, ROOT, parent(cursor))
+        if cursor["offset"] == cursor["stage"]["steps"]:
+            cursor["_scores"] = scores  # Consumed before committing the transition.
     result.update(step=cursor["step"], train_step=cursor["data_start"] + cursor["offset"],
                   live_weights=live, evaluator=DETERMINISTIC_HOLDOUT, **cursor["runtime"],
                   sec=time.monotonic() - start, forward_path=AUDITED_RMSNORM_PATH if audited else "standard")
@@ -280,24 +296,35 @@ def save_cursor(cursor):
     for key, name in (("frontier", "accepted"), ("strict", "strict")):
         if key in cursor["best"]:
             record(ROOT / f"{name}.json", cursor["best"][key])
+    if "top1_only" in cursor:
+        record(ROOT / "top1_only.json", cursor["top1_only"])
 
 
 def checkpoint(cursor, model, average, mask, optimizer):
     path = SNAPS / f"resume-{1 - cursor.get('slot', 1)}.pt"
     headroom("/mnt/d", max(0, 2_650_000_000 - (path.stat().st_size if path.exists() else 0)))
     snapshot(SNAPS, cursor, model, average, mask, optimizer)
+    trail = cursor.get("trajectory", {}).get("ce", {}).get("trail", [])
+    if trail and not cursor["offset"]:
+        recovery.seal(trail[-1], cursor["resume_sha256"])
+        record(SNAPS / "cursor.json", cursor)
     save_cursor(cursor)
     event(cursor, "checkpoint", live_weights=mask.live, slot=cursor["slot"])
 
 
-def free_slot(best, anchor=None):
+def free_slot(best, anchor=None, preserve=None):
     used = {Path(v["checkpoint"]) for v in best.values()}
     if anchor:
         used.add(Path(anchor["checkpoint"]))
-    return next(i for i in range(6) if MODELS / f"slot_{i}" not in used)
+    spare = [i for i in range(6) if MODELS / f"slot_{i}" not in used]
+    if spare:
+        # Rotate inactive slots first. If new accuracy tiers fill all six
+        # slots the active tiers always take precedence over older history.
+        return min(spare, key=lambda i: preserve.get(f"slot_{i}", 0) if preserve else 0)
+    raise RuntimeError("No inactive model slot")
 
 
-def publish(cursor, grade, average, live):
+def publish(cursor, grade, average, live, *, node=None, scores=None):
     if live_count(prunable(average)) != live:
         raise ValueError("Incorrect physical EMA count")
     row = dict(step=cursor["step"], live_weights=live, compression=TOTAL / live,
@@ -308,14 +335,20 @@ def publish(cursor, grade, average, live):
         row["control"] = cursor["control"]
     if "trajectory" in cursor:
         state = cursor["trajectory"]
-        row.update(policy=POLICY, policy_sha256=POLICY_SHA, execution=trajectory.REVISION,
-                   execution_sha256=trajectory.SHA, paired="reference" in state,
+        row.update(policy=POLICY, policy_sha256=POLICY_SHA, execution=trajectory.revision(cursor),
+                   execution_sha256=cursor["execution_sha256"], paired="reference" in state,
                    allocation=state["allocation"], peak_lr=state["peak"], data_start=cursor["data_start"],
                    parent_sha256=parent(cursor)["model_sha256"])
         if "reference" in state:
             row.update(control=state["reference"], control_batches=state["control_batches"],
                        batch_digests=cursor["batch_digests"])
-        if trajectory.validate_receipt(row, Block(**row["schedule"])) != grade:
+        if "ce" in state:
+            row["stages"] = [*state["ce"]["trail"], node]
+            row["cuts"] = [cut for stage in row["stages"] for cut in stage["cuts"]]
+            rebuilt = recovery.validate_receipt(row, stage2_cap)
+        else:
+            rebuilt = trajectory.validate_receipt(row, Block(**row["schedule"]))
+        if rebuilt != grade:
             raise ValueError("Inconsistent trajectory receipt")
     elif "controller" in cursor:
         row.update(policy=POLICY, policy_sha256=POLICY_SHA)
@@ -327,9 +360,12 @@ def publish(cursor, grade, average, live):
         return
     headroom("/mnt/d", 1_250_000_000)
     anchor = cursor.get("trajectory", {}).get("anchor")
-    row = export_model(MODELS, average, row, slot=free_slot(cursor["best"], anchor))
+    reserved = cursor.get("trajectory", {}).get("ce", {}).get("reserve", {})
+    row = export_model(MODELS, average, row, slot=free_slot(cursor["best"], anchor, reserved))
     row["accepted_at"] = time.time()
     if row["accepted_at"] < FREEZE:
+        if scores is not None:
+            ScoreChanges.save(ROOT, row, scores)
         cursor["best"] = retain(cursor["best"], row)
 
 
@@ -341,13 +377,18 @@ def switch(cursor, block):
     cursor.pop("activation_sha256", None)
     cursor.pop("resume_sha256", None)
     cursor.pop("recovery_lr", None)
-    if block.mode != "recover":
+    if block.mode != "recover" or "ce" in cursor.get("trajectory", {}):
         cursor["cuts"] = []
     if "trajectory" in cursor or block.mode != "recover":
         cursor.pop("slot", None)
     if block.mode != "pilot":
         cursor.pop("control", None)
         cursor.pop("control_start", None)
+
+
+def stage_live(cursor):
+    trail = cursor.get("trajectory", {}).get("ce", {}).get("trail", [])
+    return trail[-1]["live_weights"] if trail else parent(cursor)["live_weights"]
 
 
 def check_resume(cursor, mask, block):
@@ -359,7 +400,7 @@ def check_resume(cursor, mask, block):
     pending = sum(map(len, mask.pending.values()))
     expected = block.count if not cursor["closed"] and offset < block.ramp and offset % PERIOD >= GATHER else 0
     spent = sum(row["requested"] for row in cursor["cuts"])
-    if pending != expected or mask.live - pending != parent(cursor)["live_weights"] - spent:
+    if pending != expected or mask.live - pending != stage_live(cursor) - spent:
         raise ValueError("Stored dose and physical mask disagree")
     if "trajectory" in cursor and 0 < offset < block.ramp:
         raise ValueError("A protected ramp must be replayed from its start")
@@ -399,6 +440,15 @@ def train_block(cursor, block, model, average, optimizer, mask, forward, data, a
     state = cursor.get("trajectory")
     continued = state is not None or "controller" in cursor
     active = not cursor["closed"] and cursor["offset"] < block.ramp
+    ce = (state or {}).get("ce")
+    if ce and active and not cursor["offset"]:
+        now = time.time()
+        limit = min(POLISH_AT, state["since"] + trajectory.LIMIT) if ce["trail"] else POLISH_AT
+        if now + recovery.estimate(ce, "prune") >= limit:
+            cursor["abort"] = "insufficient_time_for_window"
+            return True
+        event(cursor, "selection_policy", warning=ce["warning"], ranking_enabled=ce["ranking"],
+              continuation=bool(ce["trail"]), source_step=parent(cursor)["step"])
     scales = activation_scales(cursor, average) if active else None
     control = state is not None and block.mode == "control"
     gather_until = 2 * PERIOD if control else block.ramp
@@ -434,9 +484,11 @@ def train_block(cursor, block, model, average, optimizer, mask, forward, data, a
             window.count = 0
             torch._foreach_zero_(window.grads)
         elif gathering and within == GATHER:
-            limits = {"stage2_cap": stage2_cap(parent(cursor)["live_weights"])} if continued else {}
+            limits = {"stage2_cap": stage2_cap(stage_live(cursor))} if continued else {}
             if state is not None:
                 limits.update(ordinal=1 + len(cursor["cuts"]), allocation=state["allocation"])
+                if ce:
+                    limits.update(rerank=ce["ranking"] and ce["warning"]["protect"])
             info = window.select(mask, optimizer, scales, block.count, conservative=bool(block.attempt), **limits)
             if "signed_sum" in info:
                 cursor["cuts"].append(info)
@@ -545,6 +597,9 @@ def enable_trajectory(cursor, options):
     """Migrate once at the last accepted EMA, retaining all legacy freeze receipts."""
     path = ROOT / f"{trajectory.REVISION}.json"
     if "trajectory" in cursor:
+        if "ce" in cursor["trajectory"]:
+            validate_ce_cursor(cursor)
+            return
         if (cursor.get("execution_sha256") != trajectory.SHA or cursor.get("policy_sha256") != POLICY_SHA
                 or read(path) != trajectory.RECIPE):
             raise ValueError("Unrecognized trajectory settings")
@@ -574,9 +629,151 @@ def enable_trajectory(cursor, options):
           live_weights=source["live_weights"], revision_sha256=trajectory.SHA)
 
 
+def validate_ce_cursor(cursor):
+    state = cursor["trajectory"]
+    ce = state["ce"]
+    best = cursor["best"]["frontier"]
+    if (cursor["execution"] != trajectory.CE_REVISION or cursor["execution_sha256"] != trajectory.CE_SHA
+            or cursor["policy_sha256"] != POLICY_SHA or "anchor" in state or "reference" in state
+            or read(ROOT / f"{trajectory.CE_REVISION}.json") != trajectory.CE_RECIPE
+            or state["net"] - ce["initial_net"] != ce["initial_live"] - best["live_weights"]
+            or sum(r["gain"] for r in ce["timeline"]) != state["net"] - ce["initial_net"]
+            or parent(cursor)["live_weights"] != best["live_weights"]):
+        raise ValueError("Invalid CE policy, parent or cumulative credit")
+    trail = ce["trail"]
+    if trail:
+        source = parent(cursor)
+        recovery.validate_chain(trail, source["step"], source["live_weights"], source["model_sha256"],
+                                stage2_cap, provisional=True)
+        expected = recovery.REPAIR if len(trail) == 1 else trajectory.protected_block(stage_live(cursor), 1)
+        if ("slot" not in cursor or cursor["data_start"] != trail[-1]["step"]
+                or cursor["stage"] != expected.as_dict()
+                or not cursor["offset"] and cursor["resume_sha256"] != trail[-1]["snapshot_sha256"]):
+            raise ValueError("Incomplete CE continuation checkpoint")
+    elif cursor["stage"]["mode"] == "recover":
+        raise ValueError("Missing recovery history")
+
+
+def enable_ce(cursor):
+    """Keep the live mask and Adam. A partial selection or matched comparison finishes under v1."""
+    state = cursor.get("trajectory")
+    block = Block(**cursor["stage"])
+    if (not state or "ce" in state or "anchor" in state or "reference" in state
+            or block.mode not in ("prune", "refresh") or cursor["window"]
+            or cursor["offset"] and cursor["offset"] < block.ramp):
+        return
+    if cursor["execution_sha256"] != trajectory.SHA or cursor["policy_sha256"] != POLICY_SHA:
+        raise ValueError("Unexpected trajectory migration source")
+    source = parent(cursor)
+    if digest(Path(source["checkpoint"]) / "model.pt") != source["model_sha256"]:
+        raise ValueError("Changed CE migration parent")
+    path = ROOT / f"{trajectory.CE_REVISION}.json"
+    if path.exists() and read(path) != trajectory.CE_RECIPE:
+        raise ValueError("CE recipe changed")
+    if not path.exists():
+        record(path, trajectory.CE_RECIPE)
+    record(ROOT / "before_ce_recovery.json", cursor)
+    now = time.time()
+    start = now
+    if cursor["offset"]:
+        with (ROOT / "metrics.jsonl").open() as events:
+            for line in events:
+                if line.endswith("\n"):
+                    row = json.loads(line)
+                    if row["kind"] == "transition" and row["step"] == cursor["data_start"]:
+                        start = row["t"]
+    recovery.initialize(state, cursor["best"]["frontier"], now, start)
+    reserve = {}
+    pair = ROOT / "trajectory_pair.json"
+    if pair.exists():
+        prior = read(pair)
+        if prior["action"] == "accept":
+            paired_step = prior["window"][-1]["step"]
+            for meta in MODELS.glob("slot_*/meta.json"):
+                if read(meta)["step"] == paired_step:
+                    reserve[meta.parent.name] = 1
+    reserve[Path(cursor["best"]["frontier"]["checkpoint"]).name] = 2
+    state["ce"]["reserve"] = reserve
+    state["ce"]["warning"] = recovery.warning(source)
+    cursor.update(execution=trajectory.CE_REVISION, execution_sha256=trajectory.CE_SHA)
+    validate_ce_cursor(cursor)
+    save_cursor(cursor)
+    event(cursor, "ce_start", source_step=source["step"], live_weights=stage_live(cursor)
+          - sum(c["requested"] for c in cursor["cuts"]), imported_fades=len(cursor["cuts"]),
+          warning=state["ce"]["warning"], revision_sha256=trajectory.CE_SHA)
+
+
+def save_top1_only(cursor, grade, average, node):
+    """Keep an experimental export outside the confirmed slots and the freeze selector."""
+    if not ce_only(grade) or node["live_weights"] >= parent(cursor)["live_weights"]:
+        return
+    previous = cursor.get("top1_only")
+    row = dict(step=node["step"], live_weights=node["live_weights"], compression=TOTAL / node["live_weights"],
+               window=node["window"], holdout=node["window"][-1], experiment=EXPERIMENT,
+               execution=trajectory.CE_REVISION, execution_sha256=trajectory.CE_SHA,
+               stages=[*cursor["trajectory"]["ce"]["trail"], node], provisional=True, **grade)
+
+    def rank(r):
+        return (-r["live_weights"], r["min_top1"], -r["max_ce"], -r["mean_ce"])
+
+    if previous and rank(row) <= rank(previous):
+        return
+    if live_count(prunable(average)) != row["live_weights"]:
+        raise ValueError("Incorrect provisional EMA count")
+    slot = 1 - previous["slot"] if previous else 0
+    # Do not let an optional model export take the reserve for a mandatory checkpoint.
+    try:
+        headroom("/mnt/d", 3_900_000_000)
+    except OSError:
+        event(cursor, "provisional_metrics_only", reason="disk_reserve", measurements=row)
+        return
+    row["slot"] = slot
+    cursor["top1_only"] = export_model(MODELS / "top1_only", average, row, slot=slot)
+
+
+def finish_ce(cursor, model, average, mask, optimizer):
+    state = cursor["trajectory"]
+    ce = state["ce"]
+    source = parent(cursor)
+    old_slot = cursor.get("slot", 1)
+    scores = cursor.pop("_scores", None)
+    node = recovery.stage(cursor, source, mask.live, time.time())
+    if "abort" in cursor:
+        grade = {"passed": False, "reason": cursor["abort"]}
+    else:
+        grade = recovery.measure(node)
+        if grade["passed"]:
+            publish(cursor, grade, average, mask.live, node=node, scores=scores)
+        else:
+            save_top1_only(cursor, grade, average, node)
+    if time.time() >= FREEZE:
+        return mask
+    action, upcoming = recovery.plan(state, node, grade, cursor["best"]["frontier"], time.time())
+    event(cursor, "decision", source_step=source["step"], action=action, live_weights=mask.live,
+          upcoming=upcoming.as_dict(), measured_peak_lr=node["peak_lr"], measured_allocation=node["allocation"],
+          provisional=ce_only(grade), **grade)
+    switch(cursor, upcoming)
+    carry = action in ("recover", "continue_once") or (
+        action == "accept" and parent(cursor)["step"] == cursor["step"])
+    ce["warning"] = recovery.warning({**node, **grade} if ce["trail"] else parent(cursor))
+    if carry:
+        cursor["slot"] = old_slot
+        checkpoint(cursor, model, average, mask, optimizer)
+    else:
+        save_cursor(cursor)
+        mask = start_from_best(cursor, model, average, optimizer)
+    event(cursor, "transition", live_weights=mask.live, source_step=parent(cursor)["step"],
+          carry_adam=carry, net=state["net"], seconds_since_gain=time.time() - state["last_gain"],
+          intermediate_steps=[x["step"] for x in ce["trail"]], warning=ce["warning"],
+          ranking_enabled=ce["ranking"], disabled_reason=ce["disabled_reason"])
+    return mask
+
+
 def finish_trajectory(cursor, model, average, mask, optimizer):
     """Qualify the complete window, then commit a replayable transition."""
     state = cursor["trajectory"]
+    if "ce" in state:
+        return finish_ce(cursor, model, average, mask, optimizer)
     block = Block(**cursor["stage"])
     source = parent(cursor)
     old_slot = cursor.get("slot", 1)
@@ -657,6 +854,7 @@ def run(cursor, micro, eager):
         mask = restore(SNAPS, cursor, model, average, optimizer)
     else:
         mask = start_from_best(cursor, model, average, optimizer)
+    enable_ce(cursor)
     data = MemmapImages("data/imagenet", "holdout", drop_cache=True)
     audited = read(ROOT / "audit.json")["runtime"] == holdout_cuda_runtime(torch.cuda.get_device_name(0))
     event(cursor, "restored", live_weights=mask.live, audited=audited)
@@ -683,6 +881,8 @@ def run(cursor, micro, eager):
             break
         if "trajectory" in cursor:
             mask = finish_trajectory(cursor, model, average, mask, optimizer)
+            if time.time() < FREEZE:
+                enable_ce(cursor)
             continue
         source_live = parent(cursor)["live_weights"]
         if "controller" in cursor:

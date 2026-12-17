@@ -1,4 +1,6 @@
 """Fresh signed training gradients with activation and Adam risk constraints."""
+import math
+import time
 from collections import Counter
 
 import torch
@@ -14,6 +16,33 @@ PERIOD = GATHER + FADE
 MIN_CUT = 75_000
 BUDGET = .05
 ROW_FLOOR = 16
+
+
+def projection(name, group):
+    return name.split(".attn.")[-1].split(".")[0] if group == "attn" else group
+
+
+def residual_choice(weights, ids, extra, gradient, gram, check):
+    """Compare equal-size masks within the protected shortlist of one layer."""
+    def fit(proposed):
+        return sparse_survivor_update(weights, proposed, gradient, gram, check, residual=True)
+
+    baseline = fit(ids)
+    cost = float(baseline[2])
+    if not math.isfinite(cost):
+        raise ValueError("Nonfinite residual on the protected mask")
+    start = time.monotonic()
+    chosen, result = ids, baseline
+    if len(extra):
+        # A joint solve ranks candidates. Resolve the actual subset before
+        # using it because a survivor of the subset may have been a victim.
+        pool = torch.cat((ids, extra[:len(ids)]))
+        scores = fit(pool)[3]
+        proposal = pool[scores.topk(len(ids), largest=False).indices]
+        fitted = fit(proposal)
+        if float(fitted[2]) < cost:
+            chosen, result = proposal, fitted
+    return chosen, result[:2], cost, float(result[2]), time.monotonic() - start
 
 
 def protected_candidates(cost, energy, live, allowed, initial, ordinal):
@@ -112,7 +141,7 @@ class SignedWindow:
 
     @torch.no_grad()
     def select(self, mask, optimizer, scales, count, conservative=False, stage2_cap=None,
-               *, ordinal=0, allocation=0):
+               *, ordinal=0, allocation=0, rerank=None):
         if self.count != GATHER or mask.pending or count < MIN_CUT:
             raise ValueError("A full fresh window and a complete dose are required")
         parts = []
@@ -157,20 +186,61 @@ class SignedWindow:
             lows, idx = cost.flatten()[ids].topk(n, largest=False)
             ids = ids[idx]
             parts.append((it, ids, lows, signed.flatten()[ids]))
-        info = allocate(mask, parts, count, conservative, stage2_cap)
+        unused = {} if rerank is not None else None
+        info = allocate(mask, parts, count, conservative, stage2_cap, unused=unused)
         if coverage:
             names = ("before", "after_floor", "after_columns", "after_groups", "before_topk")
             info["candidates"] = dict(zip(names, torch.stack(coverage).sum(0).tolist(), strict=True))
             info.update(ordinal=ordinal, allocation=allocation, row_floor=ROW_FLOOR)
         if mask.pending:
+            breakdown = {}
+            spend = original = retained = overhead = 0.
+            replaced = 0
             for it, grad in zip(self.items, self.grads, strict=True):
-                if it.name not in mask.pending or len(scales[it.name]) != 4:
+                if it.name not in mask.pending:
+                    continue
+                if len(scales[it.name]) != 4:
+                    if unused is not None:
+                        raise ValueError("Missing training panels for protected reranking")
                     continue
                 _, _, gram, check = scales[it.name]
-                ids, delta = sparse_survivor_update(it.param.flatten(1), mask.pending[it.name],
-                                                     grad.flatten(1) / GATHER, gram, check)
+                w, g = it.param.flatten(1), grad.flatten(1) / GATHER
+                victims = mask.pending[it.name]
+                if unused is None:
+                    ids, delta = sparse_survivor_update(w, victims, g, gram, check)
+                else:
+                    extra = unused[it.name] if rerank else victims[:0]
+                    victims, (ids, delta), before, after, seconds = residual_choice(
+                        w, victims, extra, g, gram, check)
+                    signed = w.view(-1)[victims] * g.view(-1)[victims]
+                    if (mask.zeros[it.name].view(-1)[victims].any() or not (signed > 1e-8).all()
+                            or len(victims) != len(mask.pending[it.name])):
+                        raise ValueError("Invalid replacement in protected shortlist")
+                    mask.pending[it.name] = victims
+                    amount = float(signed.sum(dtype=torch.float64))
+                    spend += amount
+                    original += before
+                    retained += after
+                    replaced += int(after < before)
+                    overhead += seconds
+                    key = f"{it.name.split('.')[1]}/{projection(it.name, it.group)}"
+                    entry = breakdown.setdefault(key, {"removed": 0, "signed_sum": 0., "before": 0., "after": 0.})
+                    entry["removed"] += len(victims)
+                    entry["signed_sum"] += amount
+                    entry["before"] += before
+                    entry["after"] += after
                 if len(ids):
                     self.transfers[it.name] = (it.param.view(-1), ids, delta / FADE)
+            if unused is not None:
+                if not 0 < spend <= BUDGET or retained > original:
+                    raise ValueError("Residual selector violated the original budget")
+                for it, ids, _, _ in parts:
+                    key = f"{it.name.split('.')[1]}/{projection(it.name, it.group)}"
+                    entry = breakdown.setdefault(key, {"removed": 0, "signed_sum": 0., "before": 0., "after": 0.})
+                    entry["shortlist"] = entry.get("shortlist", 0) + len(ids)
+                info.update(signed_sum=spend, residual_before=original, residual_after=retained,
+                            reranked_layers=replaced, rerank_seconds=overhead if rerank else 0.,
+                            rerank=rerank, projections=breakdown)
             info["compensated"] = sum(len(v[1]) for v in self.transfers.values())
         self.count = 0
         torch._foreach_zero_(self.grads)
@@ -185,7 +255,7 @@ class SignedWindow:
 
 
 @torch.no_grad()
-def allocate(mask, parts, count, conservative, stage2_cap=None):
+def allocate(mask, parts, count, conservative, stage2_cap=None, *, unused=None):
     """Select the cheapest full cut subject to a Stage 2 cap, then atomically stage it."""
     if mask.pending or count < MIN_CUT:
         raise ValueError("Invalid pending selection")
@@ -218,6 +288,8 @@ def allocate(mask, parts, count, conservative, stage2_cap=None):
         used = torch.zeros_like(scores, dtype=torch.bool)
         used[indices[keep]] = True
         for (it, ids, _, signed), use in zip(subset, used.split([len(p[1]) for p in subset]), strict=True):
+            if unused is not None:
+                unused[it.name] = ids[~use]
             ids = ids[use]
             if not len(ids):
                 continue

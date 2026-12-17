@@ -1,8 +1,10 @@
-# Step 4 proposal for CE recovery and sustained pruning
+# Step 4 CE recovery and sustained pruning
 
-Proposed on December 17, 2026. All times are Moscow time. This is a
-reviewable plan. The running service still uses `protected_trajectory_1`.
-The [experiment log](../experiment-log.md) records the first protected pair.
+Deployed on December 17, 2026 as `protected_ce_2`. All times are
+Moscow time. Checkmarks track implemented behavior and its tests.
+The [experiment log](../experiment-log.md) distinguishes new GPU
+measurements, historical replay and CPU checks. The two-window
+performance target remains open.
 
 ## What the evidence supports
 
@@ -47,23 +49,23 @@ and already provides one bounded repair for eligible unpaired misses.
 
 ## 1. Separate keeping a candidate from reporting a result
 
-- [ ] Preserve the current confirmed frontier and strict pilot. Preserve
+- [x] Preserve the current confirmed frontier and strict pilot. Preserve
   C429, C450 and the existing accuracy tiers. Keep the 81.30% floor in
   every one of three deterministic 10,000-image readings, 250 updates
   apart on one settled mask. Keep raw CE, the existing paired limits
   where applicable and the original strict mean and maximum of 0.690
   and 0.700. Keep official validation for the final model only.
-- [ ] Make 0.720 a warning for continued optimization and retain it as
+- [x] Make 0.720 a warning for continued optimization and retain it as
   the ceiling for the comparable confirmed result. Log a separate
   top-1-only candidate with its raw measurements. Never count that
   candidate as a confirmed gain or silently select it for the defense.
-- [ ] The proposed new exception applies only to an unpaired CE-only
+- [x] The new exception applies only to an unpaired CE-only
   miss. Preserve the exact raw weights, EMA, mask, data position and
   Adam moments. Use the existing single 2,500-step fixed-mask repair
   when the maximum CE is within the existing 0.725 repair range.
   Keep the original three measurements as well as the repair window.
   A passing repair earns the full verified difference in nonzeros.
-- [ ] If the repair still misses only CE, allow at most one continuation
+- [x] If the repair still misses only CE, allow at most one continuation
   of 75,000 weights when all six top-1 readings passed, both mean and
   maximum CE improved and maximum CE stayed within the repair range.
   Require a complete new window under the original limits to publish.
@@ -72,13 +74,13 @@ and already provides one bounded repair for eligible unpaired misses.
   this exception to a failed pair, a top-1 miss, a corrupt state or a
   partial cut. A conventional near miss in top-1 retains only the
   existing fixed-mask recovery route.
-- [ ] Debit all elapsed time to the same parent until real progress.
+- [x] Debit all elapsed time to the same parent until real progress.
   A two-hour interval without confirmation or two failed cut attempts
   ends the retry sequence at the next safe boundary. This takes
   precedence over another exception or repair. A refresh cannot reset
   the clock for net progress. Budget one lower-LR refresh per failed
   sequence and rotate the allocation before resuming.
-- [ ] Check the cost before granting the continuation. The first pruning
+- [x] Check the cost before granting the continuation. The first pruning
   arm took 40.4 minutes including the handoff. At 159 images/s, a
   2,500-step repair plus three 39-second evaluations needs about 19
   minutes before I/O. Use actual rolling durations as they become
@@ -87,14 +89,14 @@ and already provides one bounded repair for eligible unpaired misses.
 
 ## 2. Reduce damage before the next mask change
 
-- [ ] Start by keeping the two 75,000 fades and the existing 5,000
+- [x] Start by keeping the two 75,000 fades and the existing 5,000
   updates, warmup and cosine decay. Do not pay for another control
   every cycle. Trigger protection if the remaining CE or top-1 margin
   is no larger than the largest observed paired cost in that metric.
   Freeze the initial warning scales at 0.001376 and seven correct
   answers for this revision. Both warnings apply at step 1,371,000.
   These are scheduling signals only. Record them before selection.
-- [ ] Under warning, rerank a bounded shortlist before each fade.
+- [x] Under warning, rerank a bounded shortlist before each fade.
   Preserve fresh positive signed gradients in fp32, the signed budget
   of 0.05 per fade, all structural protections and stage limits.
   Use the existing training activation matrices to estimate the residual
@@ -106,7 +108,7 @@ and already provides one bounded repair for eligible unpaired misses.
   after each fade. Time the extra selection work. Disable the alternative
   if it costs more than 5% of the original block duration over two
   blocks without improving the confirmed rate. Run one training branch.
-- [ ] Log candidate counts, signed spend, residuals and removals by stage,
+- [x] Log candidate counts, signed spend, residuals and removals by stage,
   pointwise layer and attention projection. Reuse existing holdout
   forwards to aggregate prediction flips, correct-class margins and
   per-image CE changes relative to the accepted parent. Keep only the
@@ -118,18 +120,18 @@ and already provides one bounded repair for eligible unpaired misses.
 
 ## 3. Increase the dose only on measured progress
 
-- [ ] Hold 150,000 while the block qualifies directly but headroom is
+- [x] Hold 150,000 while the block qualifies directly but headroom is
   small. After two consecutive direct full successes with room in both
   metrics, increase by one 75,000 fade, up to 300,000. A repair, partial
   dose or same-density refresh cannot trigger growth. Return to the last
   successful dose after a failed increase. Reserve the 75,000 minimum
   for bounded recovery or a changed allocation.
-- [ ] Report confirmed net removals over two non-overlapping two-hour
+- [x] Report confirmed net removals over two non-overlapping two-hour
   intervals. Include evaluation, I/O, rejections and idle time. Track
   both the worst top-1 and maximum CE, the net change in mean CE per
   million retained removals, repair time and direct acceptance rate.
   Leave the CE-per-million measure undefined at zero gains.
-- [ ] Treat 300,000 retained removals per two hours as a proposed
+- [x] Treat 300,000 retained removals per two hours as a proposed
   operating target. Require two such intervals under the same gates
   before claiming sustained acceleration. Compare against 92,666/h
   overnight and 107,699/h for the opening pair. A complete failure
@@ -141,23 +143,23 @@ and already provides one bounded repair for eligible unpaired misses.
 
 ## 4. Deploy and verify without losing the run
 
-- [ ] Introduce a versioned policy in `src/sparsify/train/trajectory.py`
+- [x] Introduce a versioned policy in `src/sparsify/train/trajectory.py`
   and `src/sparsify/train/hybrid.py`. Keep historical recipe hashes and
   grading rules immutable. Extend the selector in
   `src/sparsify/pruning/hybrid.py` and the existing compensation helpers.
   Keep the worker's progress display and durable revision consistent.
-- [ ] In `scripts/pruning_hybrid.py` persist the confirmed ancestor,
+- [x] In `scripts/pruning_hybrid.py` persist the confirmed ancestor,
   intermediate receipts, attempt counters, exact mask history and
   cumulative counts across the exception. Count the difference from
   the last confirmed ancestor once. Protect the active and fallback
   slots from reuse. Reuse the two resume slots and check Windows disk
   headroom. Avoid another whole-checkpoint scan per cycle.
-- [ ] Update `scripts/lamp_freeze.py` to validate the entire chain,
+- [x] Update `scripts/lamp_freeze.py` to validate the entire chain,
   including signed spend, individual parent identities, live counts,
   raw holdout results and deadlines. Reject provisional children,
   duplicate credits, missing measurements and altered hashes. Preserve
   the ability to validate the old pilot and step 1,371,000 unchanged.
-- [ ] While training continues, replay the archived cases on CPU and
+- [x] While training continues, replay the archived cases on CPU and
   test boundary equality, top-1-only and CE-only failures, repair success,
   failed continuation, interrupted writes, resume after each transition,
   slot exhaustion, deadline handling and freeze. Run Ruff and the CPU
@@ -165,6 +167,12 @@ and already provides one bounded repair for eligible unpaired misses.
   Verify PID, revision, first optimizer update, physical fades, first
   complete window and the next saved Adam state. Roll back to the
   previous worker and compatible checkpoint if state continuity fails.
+
+## Outcome to measure
+
+- [ ] Confirm two consecutive, non-overlapping two-hour intervals
+  with 300,000 net removals each. The new policy reports partial
+  windows separately and requires both full intervals to pass.
 
 ## Time budget
 

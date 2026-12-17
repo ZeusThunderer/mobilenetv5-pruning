@@ -53,7 +53,7 @@ def _normalized_system(weights, gram, damping):
 
 
 @torch.no_grad()
-def sparse_survivor_update(weights, indices, gradient, gram, check):
+def sparse_survivor_update(weights, indices, gradient, gram, check, *, residual=False):
     """Solve only affected row/block pairs and retain transfers that help on other train crops."""
     width = gram.shape[-1]
     stride = weights.shape[1]
@@ -81,6 +81,13 @@ def sparse_survivor_update(weights, indices, gradient, gram, check):
     allowance = .25 * (removed.squeeze(1) * grad).sum(1)
     good = (gain > 0) & torch.isfinite(gain) & ((delta * grad).sum(1) <= allowance)
     keep = good[:, None] & free & (delta != 0)
+    if residual:
+        # All proposed victims of a row/group are removed together. Score only
+        # the transfers that would actually be applied, on independent crops.
+        error = removed.squeeze(1) - delta.masked_fill(~keep, 0)
+        cost = (error.unsqueeze(1).bmm(check[blocks]).squeeze(1) * error).sum(1).clamp_min(0)
+        counts = victims.sum(1)
+        return positions[keep], delta[keep], cost.sum(dtype=torch.float64), (cost / counts)[inverse]
     return positions[keep], delta[keep]
 
 

@@ -11,7 +11,7 @@ from pruning_bounded import campaign_status
 from pruning_lamp import EXPERIMENT, MODELS, ROOT
 from update_defense_materials import check_official, frozen_model_sha256, measurement
 
-from sparsify.train import trajectory
+from sparsify.train import ce_recovery, trajectory
 from sparsify.train.hybrid import START, Block, assess, continued_grade, pilot
 from sparsify.train.lamp import DEADLINE, FREEZE, MATCH, START_STEP, TOTAL, qualify
 from sparsify.train.lamp_checkpoint import digest, read, record
@@ -35,10 +35,15 @@ def verify(row, at):
 
 def verify_hybrid(row, at):
     """Recompute the top-1 and strict grades from the original three measurements."""
+    if row.get("provisional"):
+        raise ValueError("A top-1-only checkpoint cannot be frozen")
     directory = Path(row["checkpoint"])
     block = Block(**row["schedule"])
     paired = block.mode == "pilot"
-    protected = row.get("execution") == trajectory.REVISION
+    recovered = row.get("execution") == trajectory.CE_REVISION
+    if recovered != ("stages" in row):
+        raise ValueError("Invalid hybrid chain revision")
+    protected = recovered or row.get("execution") == trajectory.REVISION
     if (row["experiment"] != hybrid.EXPERIMENT
             or directory not in {hybrid.MODELS / f"slot_{i}" for i in range(6)}
             or not START <= row["parent_step"] < row["step"] == row["holdout"]["step"]
@@ -60,7 +65,9 @@ def verify_hybrid(row, at):
         if (row.get("policy") != hybrid.POLICY or row.get("policy_sha256") != hybrid.POLICY_SHA
                 or paired or len(row["window"]) != 3):
             raise ValueError("Invalid hybrid continuation policy")
-        if protected:
+        if recovered:
+            grade = ce_recovery.validate_receipt(row, hybrid.stage2_cap)
+        elif protected:
             grade = trajectory.validate_receipt(row, block)
         else:
             grade = continued_grade(row["window"], row["live_weights"])
@@ -69,7 +76,8 @@ def verify_hybrid(row, at):
                                   or row.get("execution_sha256") != hybrid.EXECUTION_SHA):
                 raise ValueError("Invalid hybrid execution revision")
             cap = hybrid.stage2_cap(row["parent_live"])
-            if any(not 0 <= cut.get("stage2", -1) <= int(cap * cut["requested"]) for cut in row["cuts"]):
+            if not recovered and any(not 0 <= cut.get("stage2", -1) <= int(cap * cut["requested"])
+                                     for cut in row["cuts"]):
                 raise ValueError("Invalid Stage 2 count")
             if not protected and block.mode == "recover" and (block.steps != hybrid.RECOVERY_STEPS
                                             or not 0 < row.get("recovery_lr", 0) <= hybrid.RECOVERY_LR_CAP):

@@ -1,5 +1,81 @@
 # Experiment log
 
+## 2026-12-17 — Bound the cost of a CE-only miss
+
+The first protected controller reached 98,752,216 live weights at step
+1,388,500 (2.996282×). At 15:23 MSK a 225k cut reached 3.003124×.
+Its minimum top-1 was 81.43% and maximum CE was 0.721203. After 2,500
+more updates on the settled mask, mean CE fell from 0.720763 to
+0.720516 and maximum CE to 0.720641. All six top-1 readings passed.
+The old policy rolled back. The next 150k attempt reached 3.000840×
+and minimum top-1 81.51% but maximum CE 0.720650. It also rolled back.
+Neither counts as a confirmed 3× result.
+
+The fixed-mask refresh at 17:02 qualified at the same live count. Its
+three top-1 readings were 81.71%, 81.58% and 81.55%, with maximum CE
+0.718166. The accepted model at step 1,406,000, the original strict
+pilot at 1,226,750 and the old pair at 1,371,000 passed the model hash
+and grade checks. The archived pair metadata precedes publication.
+The CPU replay used the immediately following logged decision as an
+upper bound on its publication time. It did not change the receipt.
+
+The [CE recovery plan](plans/step4-dec17-ce-recovery.md) uses one
+training worker. A new execution digest identifies protected_ce_2.
+Only an unpaired cut with a complete three-reading window can receive
+a repair. A further 75k cut requires all six readings above the floor,
+both mean and worst CE improving, and enough remaining time. It can
+occur once. The historical example at step 1,396,000 would have taken
+that route in CPU replay. Its counterfactual outcome is unknown.
+The replay and original cohort ledger are local to
+`runs/research_20261217/`.
+
+The controller saves provisional top-1-only candidates outside the
+confirmed slots. An accepted descendant must pass the original limits
+and provide linked receipts for every intermediate mask and recovery.
+The credited decrease is measured once from the confirmed ancestor.
+Risk warnings activate a comparison of equal-count proposals inside
+each layer using separate training panels for reconstruction and
+residual scoring. The holdout observer uses the existing forward pass
+to measure prediction changes relative to a saved parent when available.
+
+The stop request arrived at 17:25:15 MSK. The old worker committed
+step 1,409,086 to resume slot 1 and recorded its stopped event at
+17:26:36. Systemd reached the five-minute stop timeout during teardown
+and killed the old process at 17:30:15. The replacement started at
+17:30:18, verified the snapshot and migrated at 17:41:55. Before and
+after migration, the step, input stream, optimizer snapshot SHA-256,
+slot, mask history and accepted receipts matched. The first logged
+training progress was step 1,409,100 at 17:44:47. The next 50 steps
+ran at 160.4 images/s. Charge the whole interruption to throughput.
+The existing 75k cut came from the older selector.
+
+During the restart Windows C had under 1 GiB free. At 17:44 the
+Windows host reported 6.9 GiB of free physical memory, the Linux guest
+had about 11 GiB available and the GPU reported 6,738 MiB free. These
+overlapping measurements cannot be added. The GraphicsPerfSvc process
+held about 5 MiB privately. There was no guest OOM kill. The available
+measurements show low Windows disk headroom and slow restore. They do
+not identify memory exhaustion as the cause of the two earlier CE
+rollbacks.
+
+The first decision under protected_ce_2 accepted step 1,411,000 at
+18:00:03. The three top-1 readings were 81.61%, 81.49%, 81.49%.
+CE was 0.716906, 0.718123 and 0.717648. This confirmed 98,677,216
+live weights (2.998559×) with 47,392 further removals needed for 3×.
+The model digest and the saved optimizer snapshot digest matched.
+The final selection verifier rechecked the model and the complete
+window. All 550 Adam counters reached 10,000. The per-image reference
+contained 10,000 predictions, with 8,149 correct. At 18:03 the
+two-hour rate including the restart was 37,500 retained removals/h.
+
+The next block applied two new 75k fades at steps 1,411,125 and
+1,411,250. After the row, column and group protections the pools
+contained 775,353 and 1,410,235 candidates before layer truncation.
+The parent had 19 spare correct answers and 0.001877 CE margin,
+so both fades retained the normal protected ordering. The residual
+comparison under a warning and the optional extra cut were exercised
+on CPU. These first fades alone do not measure their GPU effect.
+
 ## 2026-12-17 — Compare continuous recovery with protected signed pruning
 
 From 23:01:42 to 07:55:52 Moscow, 11 of 49 physical 75k attempts

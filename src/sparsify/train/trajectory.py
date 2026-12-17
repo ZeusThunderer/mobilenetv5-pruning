@@ -27,6 +27,22 @@ RECIPE = {
 }
 SHA = hashlib.sha256(json.dumps(RECIPE, sort_keys=True).encode()).hexdigest()
 
+# Never mutate the recipe or hash used to validate the paired opening.
+CE_REVISION = "protected_ce_2"
+CE_RECIPE = {
+    "execution": CE_REVISION, "predecessor": SHA, "warning_ce": .001376, "warning_correct": 7,
+    "repair_max": .725, "repair_min_top1": .809, "continuation_fades": 1,
+    "direct_passes": 2, "base_fades": 2, "allocation_trials": 2, "shortlist_ratio": 2,
+    "overhead_fraction": .05, "reference_seconds": 2427, "repair_seconds": 1250,
+    "target_per_window": 300_000, "window_seconds": LIMIT, "duration_samples": 3,
+    "selector": "joint_train_residual", "receipts": "linked_windows_1",
+}
+CE_SHA = hashlib.sha256(json.dumps(CE_RECIPE, sort_keys=True).encode()).hexdigest()
+
+
+def revision(cursor):
+    return CE_REVISION if "ce" in cursor.get("trajectory", {}) else REVISION
+
 
 def new_state(now, source):
     return {"start": now, "last_gain": now, "since": now, "failures": 0, "allocation": 0,
