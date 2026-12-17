@@ -3,19 +3,94 @@ from collections import Counter
 
 import torch
 
-from .lamp import LampMask, live_count
-from .reconstruction import cap_row_cuts
+from ..models.params import prunable
+from .block_reconstruction import sparse_survivor_update
+from .lamp import LampMask, calibrate, live_count
+from .reconstruction import BLOCK, block_gram, cap_row_cuts, sample_inputs
 
 GATHER = 75
 FADE = 50
 PERIOD = GATHER + FADE
 MIN_CUT = 75_000
 BUDGET = .05
+ROW_FLOOR = 16
+
+
+def protected_candidates(cost, energy, live, allowed, initial, ordinal):
+    """Reserve a survivor in every occupied column and reconstruction group.
+
+    A cumulative 1% quota per fade is rounded down from the original fan-in.
+    No fractional allowance is spent twice when a trajectory resumes.
+    """
+    rows, width = live.shape
+    counts = live.sum(1)
+    if ordinal < 1 or initial.shape != counts.shape or (counts > initial).any():
+        raise ValueError("Invalid reference row counts")
+    valid = allowed & live & torch.isfinite(cost)
+    before = valid.sum()
+    valid &= (counts > ROW_FLOOR)[:, None]
+    after_floor = valid.sum()
+    priority = energy.masked_fill(~live, -torch.inf)
+    valid.scatter_(0, priority.argmax(0, keepdim=True), False)
+    after_columns = valid.sum()
+    # Reserve one live anchor even when several victims in a group are proposed together.
+    groups = torch.nn.functional.pad(priority, (0, -width % BLOCK), value=-torch.inf)
+    anchors = groups.reshape(rows, -1, BLOCK).argmax(2)
+    anchors += torch.arange(anchors.shape[1], device=live.device) * BLOCK
+    valid.scatter_(1, anchors, False)
+    after_groups = valid.sum()
+    limits = (initial * ordinal // 100 - (initial - counts)).clamp_min(0)
+    limits = torch.minimum(limits, (counts - ROW_FLOOR).clamp_min(0))
+    k = min(width, max(1, width * ordinal // 100))
+    values, ids = cost.masked_fill(~valid, torch.inf).topk(k, dim=1, largest=False)
+    keep = torch.isfinite(values) & (torch.arange(k, device=live.device) < limits[:, None])
+    return torch.zeros_like(valid).scatter_(1, ids, keep), torch.stack(
+        (before, after_floor, after_columns, after_groups, keep.sum()))
 
 
 def eligible(it):
     return (it.name.startswith(("blocks.2.", "blocks.3.")) and it.group in ("pw", "attn")
             and (it.param.ndim == 2 or it.param.shape[-2:] == (1, 1)))
+
+
+@torch.no_grad()
+def calibration_with_grams(model, batches):
+    """Use the same four training batches as the RMS calibration, split by batch parity."""
+    modules = dict(model.named_modules())
+    stats = {}
+    handles = []
+
+    def hook(name):
+        def capture(module, inputs):
+            gram = block_gram(sample_inputs(module, inputs, samples=1024).float())
+            panels = stats.setdefault(name, [None, None])
+            if panels[panel] is None:
+                panels[panel] = gram
+            else:
+                panels[panel].add_(gram)
+        return capture
+
+    def stream():
+        nonlocal panel
+        for i, batch in enumerate(batches):
+            panel = i % 2
+            yield batch
+
+    panel = 0
+    try:
+        for item in prunable(model):
+            if eligible(item):
+                module = modules[item.name.rsplit(".", 1)[0]]
+                handles.append(module.register_forward_pre_hook(hook(item.name)))
+        scales = calibrate(model, stream(), gradients=False)
+    finally:
+        for handle in handles:
+            handle.remove()
+    for name, panels in stats.items():
+        if any(x is None for x in panels):
+            raise ValueError("Both training panels are required")
+        scales[name] = (*scales[name], *panels)
+    return scales
 
 
 class SignedWindow:
@@ -25,6 +100,8 @@ class SignedWindow:
         self.items = [it for it in mask.items if eligible(it)]
         self.grads = [torch.zeros_like(it.param, dtype=torch.float32) for it in self.items]
         self.count = 0
+        self.transfers = {}
+        self.initial = {}
 
     @torch.no_grad()
     def __call__(self):
@@ -34,10 +111,12 @@ class SignedWindow:
         self.count += 1
 
     @torch.no_grad()
-    def select(self, mask, optimizer, scales, count, conservative=False):
+    def select(self, mask, optimizer, scales, count, conservative=False, stage2_cap=None,
+               *, ordinal=0, allocation=0):
         if self.count != GATHER or mask.pending or count < MIN_CUT:
             raise ValueError("A full fresh window and a complete dose are required")
         parts = []
+        coverage = []
         for it, grad in zip(self.items, self.grads, strict=True):
             state = optimizer.state[it.param]
             v = state["exp_avg_sq"].flatten(1)
@@ -55,7 +134,22 @@ class SignedWindow:
             # Use a smooth penalty rather than the old eligibility cliff at 3.2e-5.
             risk = w.square() * v / (1 - .98 ** state["step"].float())
             cost = risk / (3.2e-5 ** 2) + (2. if conservative else 1.) * relative
-            valid = cap_row_cuts(cost, live, allowed & torch.isfinite(cost), .01)
+            if ordinal:
+                if ordinal == 1:
+                    self.initial[it.name] = live.sum(1)
+                if allocation:
+                    # A failed cut changes the ordering toward less depleted layers
+                    # and better populated local reconstruction groups.
+                    density = live.float().mean().clamp_min(.01)
+                    cost = cost * (1 + .1 * allocation / density)
+                    if allocation >= 2:
+                        n = torch.nn.functional.pad(live, (0, -w.shape[1] % BLOCK))
+                        n = n.view(len(w), -1, BLOCK).sum(2).clamp_min(1)
+                        cost *= (1 + 4 / n).repeat_interleave(BLOCK, 1)[:, :w.shape[1]]
+                valid, sizes = protected_candidates(cost, energy, live, allowed, self.initial[it.name], ordinal)
+                coverage.append(sizes)
+            else:
+                valid = cap_row_cuts(cost, live, allowed & torch.isfinite(cost), .01)
             ids = valid.flatten().nonzero().flatten()
             if not len(ids):
                 continue
@@ -63,17 +157,42 @@ class SignedWindow:
             lows, idx = cost.flatten()[ids].topk(n, largest=False)
             ids = ids[idx]
             parts.append((it, ids, lows, signed.flatten()[ids]))
+        info = allocate(mask, parts, count, conservative, stage2_cap)
+        if coverage:
+            names = ("before", "after_floor", "after_columns", "after_groups", "before_topk")
+            info["candidates"] = dict(zip(names, torch.stack(coverage).sum(0).tolist(), strict=True))
+            info.update(ordinal=ordinal, allocation=allocation, row_floor=ROW_FLOOR)
+        if mask.pending:
+            for it, grad in zip(self.items, self.grads, strict=True):
+                if it.name not in mask.pending or len(scales[it.name]) != 4:
+                    continue
+                _, _, gram, check = scales[it.name]
+                ids, delta = sparse_survivor_update(it.param.flatten(1), mask.pending[it.name],
+                                                     grad.flatten(1) / GATHER, gram, check)
+                if len(ids):
+                    self.transfers[it.name] = (it.param.view(-1), ids, delta / FADE)
+            info["compensated"] = sum(len(v[1]) for v in self.transfers.values())
         self.count = 0
         torch._foreach_zero_(self.grads)
-        return allocate(mask, parts, count, conservative)
+        return info
+
+    @torch.no_grad()
+    def transfer(self, remaining):
+        for param, ids, increment in self.transfers.values():
+            param[ids] += increment
+        if remaining == 1:
+            self.transfers.clear()
 
 
 @torch.no_grad()
-def allocate(mask, parts, count, conservative):
+def allocate(mask, parts, count, conservative, stage2_cap=None):
     """Select the cheapest full cut subject to a Stage 2 cap, then atomically stage it."""
     if mask.pending or count < MIN_CUT:
         raise ValueError("Invalid pending selection")
-    limit = int(count * (.10 if conservative else .20))
+    fraction = (.10 if conservative else .20) if stage2_cap is None else stage2_cap
+    if not 0 < fraction <= .25:
+        raise ValueError("Invalid Stage 2 fraction")
+    limit = int(count * fraction)
     chosen = {}
     groups = Counter()
     spend = 0.
@@ -111,7 +230,7 @@ def allocate(mask, parts, count, conservative):
     if sum(map(len, pending.values())) != count or not 0 < spend <= BUDGET or live_count(mask.items) != mask.live:
         raise ValueError("Invalid signed dose or physical mask")
     mask.pending = pending
-    return dict(info, signed_sum=spend, groups=dict(groups),
+    return dict(info, signed_sum=spend, groups=dict(groups), stage2_limit=limit,
                 stage2=sum(len(v) for k, v in pending.items() if k.startswith("blocks.2.")))
 
 

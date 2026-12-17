@@ -11,7 +11,8 @@ from pruning_bounded import campaign_status
 from pruning_lamp import EXPERIMENT, MODELS, ROOT
 from update_defense_materials import check_official, frozen_model_sha256, measurement
 
-from sparsify.train.hybrid import START, Block, assess, pilot
+from sparsify.train import trajectory
+from sparsify.train.hybrid import START, Block, assess, continued_grade, pilot
 from sparsify.train.lamp import DEADLINE, FREEZE, MATCH, START_STEP, TOTAL, qualify
 from sparsify.train.lamp_checkpoint import digest, read, record
 
@@ -37,6 +38,7 @@ def verify_hybrid(row, at):
     directory = Path(row["checkpoint"])
     block = Block(**row["schedule"])
     paired = block.mode == "pilot"
+    protected = row.get("execution") == trajectory.REVISION
     if (row["experiment"] != hybrid.EXPERIMENT
             or directory not in {hybrid.MODELS / f"slot_{i}" for i in range(6)}
             or not START <= row["parent_step"] < row["step"] == row["holdout"]["step"]
@@ -46,7 +48,7 @@ def verify_hybrid(row, at):
             or not row["live_weights"] <= row["parent_live"] <= MATCH
             or any(c["requested"] < hybrid.MIN_CUT or not 0 < c["signed_sum"] <= hybrid.BUDGET
                    for c in row["cuts"])
-            or paired != ("control" in row)
+            or not protected and paired != ("control" in row)
             or paired and (row["parent_step"] != START or row["parent_live"] != MATCH
                            or block != pilot(block.attempt) or block.attempt not in (0, 1)
                            or not 1 <= len(row["cuts"]) <= block.cuts
@@ -54,7 +56,26 @@ def verify_hybrid(row, at):
                            or row["control"][-1]["step"] >= row["window"][0]["step"])
             or read(directory / "meta.json") != {k: v for k, v in row.items() if k != "accepted_at"}):
         raise ValueError("Invalid hybrid checkpoint identity")
-    grade = assess(row["window"], row["live_weights"], row.get("control"))
+    if "policy" in row or "policy_sha256" in row or "execution" in row or "execution_sha256" in row:
+        if (row.get("policy") != hybrid.POLICY or row.get("policy_sha256") != hybrid.POLICY_SHA
+                or paired or len(row["window"]) != 3):
+            raise ValueError("Invalid hybrid continuation policy")
+        if protected:
+            grade = trajectory.validate_receipt(row, block)
+        else:
+            grade = continued_grade(row["window"], row["live_weights"])
+        if "execution" in row or "execution_sha256" in row:
+            if not protected and (row.get("execution") != hybrid.EXECUTION
+                                  or row.get("execution_sha256") != hybrid.EXECUTION_SHA):
+                raise ValueError("Invalid hybrid execution revision")
+            cap = hybrid.stage2_cap(row["parent_live"])
+            if any(not 0 <= cut.get("stage2", -1) <= int(cap * cut["requested"]) for cut in row["cuts"]):
+                raise ValueError("Invalid Stage 2 count")
+            if not protected and block.mode == "recover" and (block.steps != hybrid.RECOVERY_STEPS
+                                            or not 0 < row.get("recovery_lr", 0) <= hybrid.RECOVERY_LR_CAP):
+                raise ValueError("Invalid hybrid recovery schedule")
+    else:
+        grade = assess(row["window"], row["live_weights"], row.get("control"))
     if (not grade["passed"] or any(row[k] != value for k, value in grade.items())
             or digest(directory / "model.pt") != row["model_sha256"]):
         raise ValueError("Hybrid weights or holdout changed")

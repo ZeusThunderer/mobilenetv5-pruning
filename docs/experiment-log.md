@@ -1,5 +1,245 @@
 # Experiment log
 
+## 2026-12-17 — Compare continuous recovery with protected signed pruning
+
+From 23:01:42 to 07:55:52 Moscow, 11 of 49 physical 75k attempts
+survived. Six passed directly and five required repair. The 38 terminal
+failures included 34 CE-only misses, three failures of both limits and
+one top-1-only miss. Two of 18 fixed-mask refreshes contributed to
+the accepted lineage. Rejected branches used 387.68 of 534.17 minutes.
+The first three hours retained 525k and the last three retained 75k.
+The 130 holdout calls took 84.79 minutes. The earlier 500k sequence
+spent 97.8% of the CE margin in four passes and failed the next ten.
+All 21 matched stages C430–450 had higher mean CE after pruning.
+Overnight refreshes were unpaired and cannot isolate the effect of a cut.
+
+From C450 to step 1,319,750, 309 additional projection input columns
+became empty. Rows with 1–16 live inputs lost 31,371 of 82,476 weights,
+only 0.83% of the total deletion count. A further diagnostic counted
+105,992 victims that were already the only live input in their row and
+64-column group at C450. The mask census identifies risks without
+assigning a causal top-1 cost. The local evidence and analysis scripts
+are in the ignored runs/research_20261217 directory.
+
+The worker subsequently advanced to step 1,359,500 with 99,502,216
+live weights (2.973697×), last and minimum top-1 81.38%, mean CE
+0.719506, maximum 0.719533. Its model digest and the strict pilot
+digest matched their receipts. The last old proposal missed at step
+1,361,000 and the worker stopped after returning to the accepted EMA.
+
+At 11:01:36 the new worker registered protected_trajectory_1 from that
+EMA. A no-cut control and a two-fade candidate share the starting
+optimizer state, training indices, augmentation seeds and a 1.9e-6
+peak cosine schedule. Both gather training gradients. Sampled crop
+digests must agree at seven offsets. An independent panel of 256
+training examples checks for severe divergence. Holdout acceptance
+uses the original hard limits and matched comparison at updates
+4,500, 4,750 and 5,000. The control is used once. Any later step must
+carry its own fixed-mask window, including a same-mask repair.
+
+The selector retains a live anchor per column and per 64-column row
+group, rounds cumulative row allowances down and protects rows with
+16 or fewer live links. No incomplete dose qualifies. After rejection,
+allocation shifts toward denser projections, then more populated
+groups. Two failed cut trajectories or a two-hour budget checked at
+the decision boundary lead to a lower-rate fixed-mask phase. A
+successful handoff saves the raw weights, EMA and Adam into a rotating
+resume slot. Publication still requires three complete observations.
+The original pilot, C429 and C450 remain separate fallback models.
+
+## 2026-12-16 — Evening correction after repeated 500,000-weight rollbacks
+
+The original hybrid controller treated every ordinary acceptance or
+refresh as evidence for another large block. The first four 500,000
+blocks passed. The ten subsequent blocks of that size all failed
+the 0.720 CE ceiling. Seven also missed 81.30% minimum top-1.
+The ten attempts occupied 130.83 minutes from their respective
+transitions through the decisions, excluding parent reloads. After
+16:13 the only net gains were five blocks of 150,000 weights. One
+of these needed recovery. Between 16:13:51 and 20:50:14 the rate
+was 162,826 retained weights per hour.
+
+The 20:50 receipt at step 1,262,500 has 100,552,216 live weights
+(2.942645×), 81.48% final and 81.38% minimum top-1, and 0.718049
+mean CE. Its three CE values were 0.718913, 0.717524 and 0.717709.
+The subsequent 150,000-weight retry also failed. All attempts to
+that point removed 8.65M weights gross. Only 2.90M stayed removed.
+The pilot at step 1,226,750 remains the strict CE endpoint.
+
+The continuation keeps the signed pilot and quality limits. It
+records a separate policy digest on new receipts. It starts at two
+75,000-weight cuts, with levels of 1, 2, 3, 4, 6 and 8 such cuts.
+Two full accepted blocks with minimum top-1 at least 81.60%, mean CE
+at most 0.714 and maximum CE at most 0.716 allow a one-level increase.
+The emergency level can leave after two full successes with minimum
+81.50% and maximum CE 0.717. Stage 2 can provide at most 10% of each
+edit. An early breach ends a pruning window. For minimum top-1
+at least 80.90% and maximum CE at most 0.725 on the available
+readings, the worker can spend one 1,250-step recovery on that mask.
+These are triage thresholds only. Acceptance still requires three
+10k readings 250 updates apart, all at least 81.30% and at most
+0.720 CE. Two failed proposals lead to 1,500 fixed-mask updates on
+the accepted parent. A recovery cannot increase the proposed dose.
+
+Each calibration uses four augmented training batches. Alternating
+batches supply separate input Gram estimates in groups of 64 channels.
+For each affected row and group, six conjugate gradient iterations
+fit surviving weights to the removed output, with damping 0.05 times
+the mean diagonal. The update uses 75% of the fit and is clipped to
+20% of the survivor magnitude. It is eligible only if it reduces the
+estimated output error on the second panel and its first-order loss
+cost is at most 25% of the local signed benefit. The worker applies
+it in 50 increments during the fade. No original zeros are eligible.
+The fixed-mask LR peaks at 3.2e-6 after a cut and 4.5e-6 for recovery
+and refresh. These settings are working choices for this live run.
+
+The old trainer saved step 1,265,324 (refresh offset 74) at 21:16:43
+Moscow time. The replacement process logged the restored state at
+21:25:37 and reached offset 100 at 21:27:24. This handover included
+an unusually slow process exit and CUDA initialization. The first
+10k reading took 150.7 seconds and the last 39.1 seconds. On the
+unchanged mask, minimum top-1 was 81.32% and mean CE was 0.717152.
+The minimum was lower than the original 81.38%, so the retained
+checkpoint remained step 1,262,500. A passing refresh alone gives
+no additional compression.
+
+At 21:38:11 the worker started two 75,000 edits from this checkpoint.
+They had signed sums 0.025270 and 0.025407 and applied small transfers
+to 903,435 and 938,576 live coordinates respectively. The groups can
+overlap across edits. At steps 1,266,375 and 1,266,500 the physical
+counts were 100,477,216 and 100,402,216. The latter was provisional.
+
+After 250 further updates the first measurement was 81.34% and
+0.721101. It triggered recovery immediately. At recovery updates
+750, 1,000 and 1,250 the measurements were 81.31% / 0.722923,
+81.41% / 0.723430 and 81.32% / 0.721915. All three top-1 readings
+passed, all three CE readings failed. The worker rolled back to
+step 1,262,500 at 21:56:01. The first 150,000-weight proposal gave
+no confirmed gain. Its ramp and recovery snapshots took 78 and
+100 seconds respectively. The controller saved one miss and an
+emergency dose of 75,000 weights. A throughput improvement remains
+unproven.
+
+The 75,000 retry at step 1,268,125 applied a transfer to 961,566
+survivors. At step 1,268,500 the first reading was 81.27% with
+CE 0.721332. The two snapshots on this attempt cost another 79 and
+89 seconds. Each snapshot holds 2,394,736,537 bytes. Recovery
+measured 81.20% / 0.721709, 81.30% / 0.719719 and 81.31% / 0.720238.
+Only the middle reading passed both limits. The rollback at 22:14:01
+saved step 1,269,750 for a 1,500-update fixed-mask refresh. The two
+attempts occupied 35 min 50 s from the first transition through the
+second rollback. Net removals were zero.
+
+The execution revision `bounded_replay_1` keeps the same acceptance
+thresholds and calibration. After the first failed measurement it
+ends the current window, including recovery and fixed-mask training.
+Only the first of two failed proposals can use a separate recovery
+window. Updates after the first failed recovery reading on the
+150,000 attempt took 283 seconds. Including both snapshots, 461
+seconds of that attempt fall under the new skip rules. This is a
+retrospective cost estimate. Short blocks now replay from the saved
+parent and calibration on abrupt interruption. The trainer still
+saves after a ramp of four or more edits and on a graceful stop
+at a complete transfer boundary. Successful publication is unchanged.
+
+The last fixed-mask refresh reduced mean CE from 0.718049 to 0.717152,
+but ranked lower by six correct answers on the worst reading. For
+subsequent refreshes the worker can retain a separate training parent
+at equal density. Its mean, maximum and last CE must all improve,
+its minimum top-1 must be within 0.10 pp of the best minimum at that
+density, and it must pass the entire three-reading window. Only the
+original top-1 ranking selects the final hybrid candidate. A new
+accepted mask retires the alternative parent.
+
+On both evening attempts, discarding Adam and reheating to
+4.5e-6 coincided with higher CE at the first recovery observation.
+The execution revision keeps Adam, the raw network and its EMA
+on the same mask. A single 1,000-update recovery cools from the
+lesser of the current LR and 1.9e-6. Its first reading comes after
+500 updates. Refreshing a confirmed parent after two failed cuts
+remains a separate operation. The execution settings have their
+own digest alongside the earlier policy digest.
+
+At C450 there were 28,591,871 live weights outside Stage 3.
+Reaching 20× requires at least 13,797,398 of those to be removed.
+A permanent 10% cap on Stage 2 during the remaining 85,757,743
+removals would allow only 8.58M, even before row protection. Even
+assigning all 2.90M earlier removals to this stage would leave a gap.
+The revision uses the confirmed parent compression to interpolate
+the Stage 2 maximum from 10% at 3× to 25% at 4×. Below and above
+that range it uses the nearest endpoint. The ranking still decides
+which eligible weights are selected. This removes one arithmetic
+obstacle. Neither the quality trade-off nor the available time
+supports a 20× forecast.
+
+The service restarted on the completed recovery boundary. The old
+worker closed at 22:14:47 with 100,552,216 live parameters. The
+new worker loaded the execution revision at 22:15:28, restored
+the confirmed parent at 22:15:52, and logged update 1,269,751 at
+22:17:15. The next nine updates ran at 152 images per second.
+Both local configuration digests matched the cursor. At 22:17
+the hybrid branch had retained about 396,000 weights per hour
+from C450, including the control and interruptions. The pace needed
+for 20× by the December 19 06:30 MSK start of final tuning was
+1.526M per hour. This is a whole-run average and cannot establish
+the new controller's throughput.
+
+After 1,500 updates, the refresh passed at 81.48%, 81.35% and
+81.43%. Its mean CE was 0.717437 and its maximum CE was 0.717564.
+Step 1,271,250 became the separate training parent. The top-1
+winner remained step 1,262,500. Both count 100,552,216 live weights.
+The next transition used step 1,271,250. Its first 75,000 edits
+spent a signed sum of 0.025355 and included 7,500 Stage 2 weights.
+The fade ended at step 1,271,375. The following 25 updates took
+10.16 seconds, compared with 89.22 seconds after the previous
+75,000 fade at step 1,268,125. The 79-second difference matches
+the removed snapshot. It measures the interval after the cut only.
+
+The first post-cut holdout gave 81.33% and CE 0.720111. Recovery
+kept the same 100,477,216 live parameters, started at LR 1.9e-6,
+and measured 81.24% / 0.720026 at offset 500. The worker immediately
+rolled back. From transition to rollback this attempt took 498.0 s.
+The preceding 75,000 attempt took 1,052.4 s. The two trajectories
+used different training samples and schedules. This measures a
+faster rejection. Neither attempt produced a retained cut. The
+worker loaded the alternative parent at step 1,271,250 again at
+22:38:30. The second proposal started at training offset 1,272,250.
+
+On the next 75,000 cut, the first two measurements were
+81.63% / 0.718275 and 81.64% / 0.720964. The second CE exceeded
+the limit. The worker skipped the last evaluation and a second
+recovery and reloaded the separate parent at 22:45:07. From the
+22:29:59 transition to the second rollback at 22:44:56, 14 min
+57 s went into two proposals and neither was accepted. This
+includes the intervening reload and excludes the initial refresh.
+
+The second refresh at unchanged density failed on its first reading
+(81.17%, CE 0.718341). At 22:52:39 the worker returned to step
+1,271,250. A new 75,000 cut passed the following three readings.
+
+| Step | Live weights | Top-1 | CE |
+|---:|---:|---:|---:|
+| 1,274,500 | 100,477,216 | 81.45% | 0.717874 |
+| 1,274,750 | 100,477,216 | 81.38% | 0.719977 |
+| 1,275,000 | 100,477,216 | 81.48% | 0.719052 |
+
+At 23:01:42 the worker published step 1,275,000 at 2.944841×,
+mean CE 0.718968. The last and minimum top-1 matched the previous
+frontier. Mean CE increased by 0.000919. Maximum CE cleared the
+experimental limit by only 0.000023. This is not a strict CE result.
+The SHA-256 of slot 3 matched the receipt, as did the checkpoint
+metadata, both recipe digests and the canonical cursor. The strict
+receipt remained unchanged. The worker started another 75,000
+proposal directly from the new checkpoint at 23:01:42.
+
+The 75,000 gain corresponds to 96,386/hour from service start
+at 22:15:01, including initialization, refreshes and failed work.
+Counting all time since the preceding acceptance at 20:50 gives
+34,224/hour. Cumulative net from C450 was 2,975,000, or 368,938/hour.
+At 23:02 another 1,847,392 removals were needed for 3×. The
+remaining 85,682,743 to 20× required 1.545M/hour before final
+tuning. A single acceptance does not demonstrate sustained acceleration.
+
 ## 2026-12-16 — Signed pruning with gradual masks from C450
 
 The second confirmed LAMP model reached 110,037,416 nonzeros

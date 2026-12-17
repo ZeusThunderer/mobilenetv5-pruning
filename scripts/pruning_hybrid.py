@@ -28,9 +28,11 @@ from sparsify.pruning.hybrid import (
     MIN_CUT,
     PERIOD,
     SignedWindow,
+    calibration_with_grams,
     group_probe,
 )
 from sparsify.pruning.lamp import LampMask, calibrate, live_count
+from sparsify.train import trajectory
 from sparsify.train.evaluate import (
     AUDITED_RMSNORM_PATH,
     DETERMINISTIC_HOLDOUT,
@@ -41,10 +43,20 @@ from sparsify.train.evaluate import (
 from sparsify.train.hybrid import (
     BASE_SHA,
     CE_GUARD,
+    EXECUTION,
+    LEVELS,
     PILOT_STEPS,
+    POLICY,
+    RECOVERY_LR_CAP,
+    RECOVERY_STEPS,
+    REPAIR_CE,
+    REPAIR_TOP1,
     START,
     Block,
+    Controller,
     assess,
+    continued_grade,
+    continued_lr,
     decide,
     retain,
 )
@@ -74,6 +86,30 @@ SETTINGS = {
     "polish_at": POLISH_AT, "freeze": FREEZE, "deadline": DEADLINE,
 }
 EXPERIMENT = hashlib.sha256(json.dumps(SETTINGS, sort_keys=True).encode()).hexdigest()
+CONTINUATION = {
+    "policy": POLICY, "parent_experiment": EXPERIMENT, "levels": list(LEVELS), "cut": MIN_CUT,
+    "recovery_ce": REPAIR_CE, "recovery_top1": REPAIR_TOP1, "fixed_peak_lr": 3.2e-6,
+    "repair_peak_lr": 4.5e-6, "fit": "masked_64_train_panels", "stage2_cap": .10,
+    "min_top1": .813, "max_ce": CE_GUARD, "observations": 3,
+}
+POLICY_SHA = hashlib.sha256(json.dumps(CONTINUATION, sort_keys=True).encode()).hexdigest()
+EXECUTION_SETTINGS = {
+    "execution": EXECUTION, "base_policy_sha256": POLICY_SHA,
+    "recovery_steps": RECOVERY_STEPS, "recovery_lr_cap": RECOVERY_LR_CAP,
+    "recovery": "first_miss_keep_adam_and_ema_cosine", "refresh_peak_lr": 4.5e-6,
+    "early_exit": "first_failed_observation", "ramp_snapshot_min_cuts": 4,
+    "stage2_cap_by_parent_compression": [[3., .10], [4., .25]],
+    "working_parent": "equal_count_lower_mean_worst_last_ce_max_top1_gap_0.001",
+}
+EXECUTION_SHA = hashlib.sha256(json.dumps(EXECUTION_SETTINGS, sort_keys=True).encode()).hexdigest()
+
+
+def stage2_cap(live):
+    # A perpetual 10% ceiling leaves too many Stage 2 weights for 20x,
+    # even if every Stage 3 weight disappears. This is a cap, never a quota.
+    (start, low), (end, high) = EXECUTION_SETTINGS["stage2_cap_by_parent_compression"]
+    progress = min(1., max(0., (TOTAL / live - start) / (end - start)))
+    return low + progress * (high - low)
 
 
 def prepare():
@@ -104,11 +140,46 @@ def prepare():
 def event(cursor, kind, **values):
     row = dict(kind=kind, t=time.time(), pid=os.getpid(), step=cursor["step"], offset=cursor["offset"],
                stage=cursor["stage"]["mode"], **values)
+    if "trajectory" in cursor:
+        state = cursor["trajectory"]
+        row.update(execution=trajectory.REVISION, allocation=state["allocation"],
+                   paired="reference" in state, peak_lr=state["peak"])
+        row.setdefault("schedule", cursor["stage"])
+    elif "controller" in cursor:
+        row["execution"] = EXECUTION
+        row.setdefault("schedule", cursor["stage"])
     line = json.dumps(row, allow_nan=False)
     print(line, flush=True)
     with (ROOT / "metrics.jsonl").open("a") as out:
         out.write(line + "\n")
     record(ROOT / "status.json", row)
+
+
+def trajectory_progress(cursor, now):
+    """Use committed counts only, including the cost of the control and all reversals."""
+    state = cursor.get("trajectory")
+    if not state:
+        return None
+    end = min(now, FREEZE)
+    elapsed = max(0., end - state["start"])
+    duration = min(elapsed, trajectory.LIMIT)
+    net, prior = state["net"], 0
+    if elapsed > duration:
+        with (ROOT / "metrics.jsonl").open() as stream:
+            for line in stream:
+                if not line.endswith("\n"):
+                    break
+                entry = json.loads(line)
+                if (entry["kind"] == "transition" and entry.get("execution") == trajectory.REVISION
+                        and state["start"] <= entry["t"] <= end - duration):
+                    prior = entry["net"]
+    live = cursor["best"]["frontier"]["live_weights"]
+    return {"net": net, "elapsed_s": round(elapsed, 1),
+            "net_per_hour": round(net * 3600 / elapsed) if elapsed else None,
+            "window_s": round(duration, 1), "window_net": net - prior,
+            "window_per_hour": round((net - prior) * 3600 / duration) if duration else None,
+            "seconds_since_gain": max(0, round(end - state["last_gain"])),
+            "remaining_to_3x": max(0, live - TOTAL // 3)}
 
 
 def status(now):
@@ -126,6 +197,13 @@ def status(now):
     last = ROOT / "last_holdout.json"
     return {"worker_pid_matches": worker, "last_event_age_s": round(now - latest["t"], 1) if latest else None,
             "event": latest, "resume_step": cursor["step"], "last_holdout": read(last) if last.exists() else None,
+            "controller": cursor.get("controller"), "resume_schedule": cursor["stage"],
+            "execution": trajectory.REVISION if "trajectory" in cursor else cursor.get("execution"),
+            "trajectory_progress": trajectory_progress(cursor, now),
+            "trajectory": {k: v for k, v in cursor.get("trajectory", {}).items()
+                           if k not in ("anchor", "reference", "control_batches")},
+            "schedule": latest.get("schedule", cursor["stage"]) if latest else cursor["stage"],
+            "training_parent_step": parent(cursor)["step"],
             "confirmed_net_from_c450": net, "confirmed_per_hour": net / hours if hours > 0 else None,
             "required_per_hour_to_20x": max(0, best["live_weights"] - TOTAL // 20) / left if left > 0 else None,
             "strict_step": cursor["best"].get("strict", {}).get("step", START),
@@ -134,6 +212,10 @@ def status(now):
 
 
 def parent(cursor):
+    if "anchor" in cursor.get("trajectory", {}):
+        return cursor["trajectory"]["anchor"]
+    if "working" in cursor["best"] and cursor["stage"]["mode"] != "polish":
+        return cursor["best"]["working"]
     return cursor["best"].get("frontier") or read(ROOT / "baseline.json")
 
 
@@ -160,13 +242,17 @@ def activation_scales(cursor, average):
         return torch.load(path, map_location="cuda:0", weights_only=True)
     if cursor["offset"]:
         raise ValueError("Missing original calibration")
-    loader = training_batches(cursor["data_start"] + 4000, 0)
+    shift = trajectory.RECIPE["calibration_offset"] if "trajectory" in cursor else 4000
+    loader = training_batches(cursor["data_start"] + shift, 0)
     batches = ((x.cuda().float().div_(255).contiguous(memory_format=torch.channels_last), y.cuda())
                for x, y in loader)
-    scales = calibrate(average, itertools.islice(batches, SETTINGS["calibration_images"] // BATCH), gradients=False)
+    sample = itertools.islice(batches, SETTINGS["calibration_images"] // BATCH)
+    scales = (calibration_with_grams(average, sample) if "controller" in cursor or "trajectory" in cursor
+              else calibrate(average, sample, gradients=False))
     if not (ROOT / "sensitivity.json").exists():
         pair = list(itertools.islice(batches, 2))
-        probe = group_probe(average, *(torch.cat(z) for z in zip(*pair, strict=True)), scales)
+        probe = group_probe(average, *(torch.cat(z) for z in zip(*pair, strict=True)),
+                            {name: values[:2] for name, values in scales.items()})
         record(ROOT / "sensitivity.json", probe)
         event(cursor, "sensitivity", **probe)
     save_tensors(path, scales)
@@ -204,8 +290,10 @@ def checkpoint(cursor, model, average, mask, optimizer):
     event(cursor, "checkpoint", live_weights=mask.live, slot=cursor["slot"])
 
 
-def free_slot(best):
+def free_slot(best, anchor=None):
     used = {Path(v["checkpoint"]) for v in best.values()}
+    if anchor:
+        used.add(Path(anchor["checkpoint"]))
     return next(i for i in range(6) if MODELS / f"slot_{i}" not in used)
 
 
@@ -218,10 +306,28 @@ def publish(cursor, grade, average, live):
                parent_live=parent(cursor)["live_weights"], cuts=cursor["cuts"], **grade)
     if cursor["stage"]["mode"] == "pilot":
         row["control"] = cursor["control"]
+    if "trajectory" in cursor:
+        state = cursor["trajectory"]
+        row.update(policy=POLICY, policy_sha256=POLICY_SHA, execution=trajectory.REVISION,
+                   execution_sha256=trajectory.SHA, paired="reference" in state,
+                   allocation=state["allocation"], peak_lr=state["peak"], data_start=cursor["data_start"],
+                   parent_sha256=parent(cursor)["model_sha256"])
+        if "reference" in state:
+            row.update(control=state["reference"], control_batches=state["control_batches"],
+                       batch_digests=cursor["batch_digests"])
+        if trajectory.validate_receipt(row, Block(**row["schedule"])) != grade:
+            raise ValueError("Inconsistent trajectory receipt")
+    elif "controller" in cursor:
+        row.update(policy=POLICY, policy_sha256=POLICY_SHA)
+        if cursor["stage"]["mode"] != "recover" or "recovery_lr" in cursor:
+            row.update(execution=EXECUTION, execution_sha256=EXECUTION_SHA)
+        if "recovery_lr" in cursor:
+            row["recovery_lr"] = cursor["recovery_lr"]
     if retain(cursor["best"], row) == cursor["best"]:
         return
     headroom("/mnt/d", 1_250_000_000)
-    row = export_model(MODELS, average, row, slot=free_slot(cursor["best"]))
+    anchor = cursor.get("trajectory", {}).get("anchor")
+    row = export_model(MODELS, average, row, slot=free_slot(cursor["best"], anchor))
     row["accepted_at"] = time.time()
     if row["accepted_at"] < FREEZE:
         cursor["best"] = retain(cursor["best"], row)
@@ -230,10 +336,14 @@ def publish(cursor, grade, average, live):
 def switch(cursor, block):
     cursor.update(stage=block.as_dict(), offset=0, window=[], closed=False,
                   data_start=cursor["control_start"] if block.mode == "pilot" else cursor["step"])
+    for key in ("abort", "panel_ce", "panel_warn", "batch_digests"):
+        cursor.pop(key, None)
     cursor.pop("activation_sha256", None)
     cursor.pop("resume_sha256", None)
+    cursor.pop("recovery_lr", None)
     if block.mode != "recover":
         cursor["cuts"] = []
+    if "trajectory" in cursor or block.mode != "recover":
         cursor.pop("slot", None)
     if block.mode != "pilot":
         cursor.pop("control", None)
@@ -251,13 +361,55 @@ def check_resume(cursor, mask, block):
     spent = sum(row["requested"] for row in cursor["cuts"])
     if pending != expected or mask.live - pending != parent(cursor)["live_weights"] - spent:
         raise ValueError("Stored dose and physical mask disagree")
+    if "trajectory" in cursor and 0 < offset < block.ramp:
+        raise ValueError("A protected ramp must be replayed from its start")
+
+
+@torch.no_grad()
+def monitor_panel(average, batches):
+    """Fixed augmented training examples outside the current 5k stream. No fitting."""
+    losses = []
+    for x, y in batches:
+        x = x.to("cuda:0").float().div_(255).contiguous(memory_format=torch.channels_last)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            logits = average(x)
+        losses.append(torch.nn.functional.cross_entropy(logits.float(), y.cuda()))
+    value = torch.stack(losses).mean()
+    if not torch.isfinite(value):
+        raise FloatingPointError("Nonfinite trajectory probe")
+    return float(value)
+
+
+def paired_batch(cursor, batch, offset):
+    """Witness replay of image bytes, labels and seeds in the two matched arms."""
+    state = cursor["trajectory"]
+    key = str(offset)
+    witness = hashlib.sha256()
+    witness.update(str(cursor["data_start"] + offset).encode())
+    for tensor in batch:
+        witness.update(tensor.contiguous().numpy().tobytes())
+    value = witness.hexdigest()
+    if "reference" in state and value != state["control_batches"][key]:
+        raise ValueError("Paired training crops or labels changed")
+    cursor.setdefault("batch_digests", {})[key] = value
 
 
 def train_block(cursor, block, model, average, optimizer, mask, forward, data, audited, stopping):
     check_resume(cursor, mask, block)
+    state = cursor.get("trajectory")
+    continued = state is not None or "controller" in cursor
     active = not cursor["closed"] and cursor["offset"] < block.ramp
     scales = activation_scales(cursor, average) if active else None
-    window = SignedWindow(mask) if active else None
+    control = state is not None and block.mode == "control"
+    gather_until = 2 * PERIOD if control else block.ramp
+    window = SignedWindow(mask) if active or control and cursor["offset"] < gather_until else None
+    if state is not None:
+        panel = list(itertools.islice(
+            training_batches(cursor["data_start"] + trajectory.RECIPE["diagnostic_offset"], 0),
+            trajectory.RECIPE["diagnostic_batches"]))
+        if "panel_ce" not in cursor:
+            cursor["panel_ce"] = monitor_panel(average, panel)
+            event(cursor, "train_baseline", ce=cursor["panel_ce"], source_step=parent(cursor)["step"])
     batches = training_batches(cursor["data_start"] + cursor["offset"], 8)
     averaged = dict(average.named_parameters())
     params = list(model.parameters())
@@ -266,45 +418,216 @@ def train_block(cursor, block, model, average, optimizer, mask, forward, data, a
         if time.time() >= FREEZE:
             return False
         within = (offset - 1) % PERIOD + 1
-        gathering = not cursor["closed"] and offset <= block.ramp and within <= GATHER
+        gathering = not cursor["closed"] and offset <= gather_until and within <= GATHER
         batch = next(batches)
+        if state is not None and "anchor" in state and offset in trajectory.WITNESSES:
+            paired_batch(cursor, batch, offset)
         seed_step(SEED, cursor["data_start"] + offset)
-        metrics = train_update(forward, None, model, mask, optimizer, batch, block.lr(offset), 0.,
+        if state is not None:
+            lr = trajectory.rate(state["peak"], offset, block.steps)
+        else:
+            lr = continued_lr(block, offset, cursor.get("recovery_lr")) if continued else block.lr(offset)
+        metrics = train_update(forward, None, model, mask, optimizer, batch, lr, 0.,
                                cursor["runtime"]["micro"], collect=window if gathering else None)
         cursor.update(step=cursor["step"] + 1, offset=offset)
-        if gathering and within == GATHER:
-            info = window.select(mask, optimizer, scales, block.count, conservative=bool(block.attempt))
+        if control and gathering and within == GATHER:
+            window.count = 0
+            torch._foreach_zero_(window.grads)
+        elif gathering and within == GATHER:
+            limits = {"stage2_cap": stage2_cap(parent(cursor)["live_weights"])} if continued else {}
+            if state is not None:
+                limits.update(ordinal=1 + len(cursor["cuts"]), allocation=state["allocation"])
+            info = window.select(mask, optimizer, scales, block.count, conservative=bool(block.attempt), **limits)
             if "signed_sum" in info:
                 cursor["cuts"].append(info)
             else:
                 cursor["closed"] = True
             event(cursor, "selection", live_weights=mask.live, **info)
+            if state is not None and cursor["closed"]:
+                cursor["abort"] = "protected_pool_shortfall"
+                return True
+            if continued and cursor["closed"] and not cursor["cuts"]:
+                return True
         elif mask.pending:
             before = mask.live
+            if continued:
+                window.transfer(PERIOD - within + 1)
             mask.fade(PERIOD - within + 1, averaged)
             if not mask.pending:
                 event(cursor, "prune", live_weights=mask.live, removed=before - mask.live)
         if offset % SETTINGS["ema_every"] == 0:
             with torch.no_grad():
                 torch._foreach_lerp_(list(averaged.values()), params, 1 - SETTINGS["ema_decay"])
+        if state is not None and offset == gather_until:
+            del window, scales
         accum, count = accum + metrics, count + 1
         if offset in (1, 10) or offset % 50 == 0:
-            event(cursor, "train", live_weights=mask.live, lr=block.lr(offset), loss=float(accum[0] / count),
+            event(cursor, "train", live_weights=mask.live, lr=lr, loss=float(accum[0] / count),
                   img_s=count * BATCH / (time.monotonic() - start),
                   peak_gb=torch.cuda.max_memory_allocated() / 1e9)
             accum, count, start = 0., 0, time.monotonic()
+        if state is not None and offset in trajectory.RECIPE["probe_steps"]:
+            value = monitor_panel(average, panel)
+            delta = value - cursor["panel_ce"]
+            warning = delta > trajectory.RECIPE["warn_ce_delta"]
+            event(cursor, "train_probe", ce=value, delta_ce=delta, live_weights=mask.live)
+            if delta > trajectory.RECIPE["abort_ce_delta"] or warning and cursor.get("panel_warn"):
+                cursor["abort"] = "train_divergence"
+                return True
+            cursor["panel_warn"] = warning
         if block.evaluate(offset):
             if mask.pending or live_count(mask.items) != mask.live:
                 raise ValueError("Unsettled holdout mask")
-            cursor["window"].append(holdout(average, data, cursor, mask.live, audited))
+            result = holdout(average, data, cursor, mask.live, audited)
+            cursor["window"].append(result)
+            if state is None and continued and (result["top1"] < .813 or result["loss"] > CE_GUARD):
+                return True
         if offset == block.steps:
             return True
-        safe_stop = stopping and (not gathering or within == GATHER)
-        if safe_stop or offset == block.ramp or offset == 1 and block.mode == "recover":
+        if state is not None:
+            # The opening must replay as a whole to preserve the row quotas.
+            if stopping and offset < gather_until:
+                return False
+            if stopping or offset == block.steps // 2:
+                checkpoint(cursor, model, average, mask, optimizer)
+                if stopping:
+                    return False
+            continue
+        # A compensated fade must finish before saving. A hard interruption
+        # replays from the previous complete cursor, never from half a transfer.
+        safe_stop = stopping and (not gathering or within == GATHER) and (not continued or not mask.pending)
+        # A short attempt can be replayed from its committed parent and
+        # calibration. Persist longer ramps, every graceful stop and the
+        # original pilot protocol. Never publish a recovery cursor alone.
+        ramp_snapshot = offset == block.ramp and (
+            not continued or block.cuts >= EXECUTION_SETTINGS["ramp_snapshot_min_cuts"])
+        recovery_snapshot = offset == 1 and block.mode == "recover" and not continued
+        if safe_stop or ramp_snapshot or recovery_snapshot:
             if time.time() < FREEZE:
                 checkpoint(cursor, model, average, mask, optimizer)
             if safe_stop:
                 return False
+
+
+def enable_continuation(cursor):
+    """Keep the original pilot and checkpoint identity while recording the new recipe separately."""
+    if "pilot" not in cursor["best"] or cursor["stage"]["mode"] in ("pilot", "control"):
+        return
+    path = ROOT / f"{POLICY}.json"
+    if path.exists() and read(path) != CONTINUATION:
+        raise ValueError("Unrecognized continuation recipe")
+    execution_path = ROOT / f"{EXECUTION}.json"
+    if execution_path.exists():
+        if read(execution_path) != EXECUTION_SETTINGS:
+            raise ValueError("Changed hybrid execution settings")
+    else:
+        record(execution_path, EXECUTION_SETTINGS)
+    if cursor.get("execution_sha256", EXECUTION_SHA) != EXECUTION_SHA:
+        raise ValueError("Incompatible execution revision")
+    cursor.update(execution=EXECUTION, execution_sha256=EXECUTION_SHA)
+    if "controller" in cursor:
+        if cursor.get("policy_sha256") != POLICY_SHA or not path.exists():
+            raise ValueError("Changed continuation recipe")
+        Controller(**cursor["controller"])
+        return
+    record(path, CONTINUATION)
+    controller = Controller()
+    cursor.update(controller=controller.as_dict(), policy_sha256=POLICY_SHA)
+    block = Block(**cursor["stage"])
+    if block.mode == "prune" and block.count * block.cuts > 2 * MIN_CUT:
+        # Retire an unconfirmed 500k opening on first upgrade only.
+        switch(cursor, controller.cut(parent(cursor)["live_weights"]))
+    save_cursor(cursor)
+    event(cursor, "upgrade", policy=POLICY, source_step=parent(cursor)["step"], schedule=cursor["stage"])
+
+
+def enable_trajectory(cursor, options):
+    """Migrate once at the last accepted EMA, retaining all legacy freeze receipts."""
+    path = ROOT / f"{trajectory.REVISION}.json"
+    if "trajectory" in cursor:
+        if (cursor.get("execution_sha256") != trajectory.SHA or cursor.get("policy_sha256") != POLICY_SHA
+                or read(path) != trajectory.RECIPE):
+            raise ValueError("Unrecognized trajectory settings")
+        # Early migrations retained the historical label with the new recipe digest.
+        cursor["execution"] = trajectory.REVISION
+        # A microbatch or forward-path change invalidates both sides of a comparison.
+        if cursor["runtime"] == options or "anchor" not in cursor["trajectory"]:
+            return
+    elif "controller" not in cursor or "frontier" not in cursor["best"]:
+        return
+    if path.exists() and read(path) != trajectory.RECIPE:
+        raise ValueError("Changed protected trajectory settings")
+    if not path.exists():
+        record(path, trajectory.RECIPE)
+    source = parent(cursor)
+    if digest(Path(source["checkpoint"]) / "model.pt") != source["model_sha256"]:
+        raise ValueError("Invalid trajectory source")
+    now = time.time()
+    if "trajectory" not in cursor:
+        record(ROOT / "before_trajectory.json", cursor)
+    cursor.pop("controller", None)
+    cursor.update(trajectory=trajectory.new_state(now, source), execution=trajectory.REVISION,
+                  execution_sha256=trajectory.SHA, runtime=options)
+    switch(cursor, Block("control", trajectory.STEPS))
+    save_cursor(cursor)
+    event(cursor, "trajectory_start", source_step=source["step"], source_sha256=source["model_sha256"],
+          live_weights=source["live_weights"], revision_sha256=trajectory.SHA)
+
+
+def finish_trajectory(cursor, model, average, mask, optimizer):
+    """Qualify the complete window, then commit a replayable transition."""
+    state = cursor["trajectory"]
+    block = Block(**cursor["stage"])
+    source = parent(cursor)
+    old_slot = cursor.get("slot", 1)
+    if "abort" in cursor:
+        grade = {"passed": False, "reason": cursor["abort"]}
+    else:
+        grade = trajectory.grade(cursor["window"], mask.live, source["live_weights"], state.get("reference"))
+    if grade["passed"]:
+        publish(cursor, grade, average, mask.live)
+    if time.time() >= FREEZE:
+        return mask
+    if block.mode == "control" and "abort" in cursor:
+        # No valid paired baseline exists. Never start a paired cut without one.
+        state.update(peak=trajectory.RECIPE["refresh_lr"], allocation=1)
+        action, upcoming = "rollback", Block("refresh", trajectory.STEPS)
+    else:
+        action, upcoming = trajectory.plan(state, block, grade, mask.live, source["live_weights"], time.time())
+    event(cursor, "decision", action=action, source_step=source["step"], live_weights=mask.live,
+          upcoming=upcoming.as_dict(), **grade)
+    if action == "control":
+        state.update(reference=cursor["window"], control_passed=grade["passed"],
+                     control_start=cursor["data_start"], control_batches=cursor["batch_digests"])
+    elif "anchor" in state:
+        result = {"source_step": source["step"], "source_sha256": source["model_sha256"],
+                  "control": state.get("reference", []), "window": cursor["window"], "grade": grade,
+                  "control_passed": state.get("control_passed", False), "action": action,
+                  "control_batches": state.get("control_batches"), "batch_digests": cursor.get("batch_digests"),
+                  "cuts": cursor["cuts"], "runtime": cursor["runtime"], "sha256": trajectory.SHA}
+        record(ROOT / "trajectory_pair.json", result)
+        for key in ("anchor", "control_start", "reference", "control_batches", "control_passed"):
+            state.pop(key, None)
+    if time.time() >= POLISH_AT:
+        upcoming = Block("polish", trajectory.STEPS)
+        state.update(peak=trajectory.RECIPE["refresh_lr"])
+        state.pop("anchor", None)
+        state.pop("reference", None)
+    switch(cursor, upcoming)
+    if action == "control" and upcoming.mode == "prune":
+        cursor["data_start"] = state["control_start"]
+    carry = upcoming.mode == "recover" or action == "accept" and parent(cursor)["step"] == cursor["step"]
+    if carry:
+        # Commit new stage and the exact optimizer, raw parameters and EMA in
+        # the inactive slot before advancing the authoritative WSL cursor.
+        cursor["slot"] = old_slot
+        checkpoint(cursor, model, average, mask, optimizer)
+    else:
+        save_cursor(cursor)
+        mask = start_from_best(cursor, model, average, optimizer)
+    event(cursor, "transition", live_weights=mask.live, source_step=parent(cursor)["step"],
+          carry_adam=carry, net=state["net"], seconds_since_gain=time.time() - state["last_gain"])
+    return mask
 
 
 def run(cursor, micro, eager):
@@ -317,9 +640,12 @@ def run(cursor, micro, eager):
     options = {"micro": micro, "eager": eager}
     if cursor.get("runtime", options) != options and cursor["stage"]["mode"] in ("pilot", "control"):
         switch(cursor, Block("control", PILOT_STEPS))
+    if "trajectory" not in cursor:
+        enable_continuation(cursor)
+    enable_trajectory(cursor, options)
     cursor.update(started_at=cursor["started_at"] or time.time(), runtime=options)
     save_cursor(cursor)
-    event(cursor, "loading", experiment=EXPERIMENT, **options)
+    event(cursor, "loading", experiment=EXPERIMENT, source_step=parent(cursor)["step"], **options)
     torch.set_num_threads(2)
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
@@ -342,15 +668,36 @@ def run(cursor, micro, eager):
         cursor["baseline_checked"] = True
         save_cursor(cursor)
     forward = model if eager else torch.compile(model)
-    while not stopping and time.time() < FREEZE:
+    while time.time() < FREEZE:
+        # A new recovery inherits its state in memory. Save an initialized
+        # optimizer and a nonzero offset if a stop arrives at this boundary.
+        starting_recovery = cursor["stage"]["mode"] == "recover" and not cursor["offset"]
+        if stopping and not starting_recovery:
+            break
+        if "controller" not in cursor and "trajectory" not in cursor:
+            enable_continuation(cursor)
         block = Block(**cursor["stage"])
         if not train_block(cursor, block, model, average, optimizer, mask, forward, data, audited, stopping):
             break
         if time.time() >= FREEZE:
             break
-        grade = assess(cursor["window"], mask.live, cursor["control"] if block.mode == "pilot" else None)
-        action, upcoming = decide(block, grade, mask.live, parent(cursor)["live_weights"])
-        event(cursor, "decision", live_weights=mask.live, action=action, **grade)
+        if "trajectory" in cursor:
+            mask = finish_trajectory(cursor, model, average, mask, optimizer)
+            continue
+        source_live = parent(cursor)["live_weights"]
+        if "controller" in cursor:
+            controller = Controller(**cursor["controller"])
+            if not cursor["window"] and cursor["closed"] and not cursor["cuts"]:
+                grade = {"passed": False, "reason": "empty_pool"}
+            else:
+                grade = continued_grade(cursor["window"], mask.live)
+            action, upcoming = controller.next(block, grade, mask.live, source_live)
+            cursor["controller"] = controller.as_dict()
+        else:
+            grade = assess(cursor["window"], mask.live, cursor["control"] if block.mode == "pilot" else None)
+            action, upcoming = decide(block, grade, mask.live, source_live)
+        event(cursor, "decision", live_weights=mask.live, action=action, controller=cursor.get("controller"),
+              upcoming=upcoming.as_dict(), **grade)
         if action == "control":
             cursor.update(control=cursor["window"], control_start=cursor["data_start"])
         if action == "accept":
@@ -361,12 +708,24 @@ def run(cursor, micro, eager):
             upcoming = Block("polish", 2000)
         switch(cursor, upcoming)
         if upcoming.mode == "recover":
-            model.load_state_dict(average.state_dict())
-            optimizer.state.clear()
+            if "controller" in cursor:
+                # The raw parameters, EMA and Adam moments still match the
+                # exact mask. A fresh warmup here damaged both evening retries.
+                cursor["recovery_lr"] = min(RECOVERY_LR_CAP, optimizer.param_groups[0]["lr"])
+            else:
+                model.load_state_dict(average.state_dict())
+                optimizer.state.clear()
         else:
             save_cursor(cursor)
-            mask = start_from_best(cursor, model, average, optimizer)
-        event(cursor, "transition", live_weights=mask.live, schedule=upcoming.as_dict())
+            if action == "accept" and parent(cursor)["step"] == cursor["step"]:
+                # The verified export is exactly this EMA. Avoid hashing and
+                # reading it back from Windows between consecutive blocks.
+                model.load_state_dict(average.state_dict())
+                optimizer.state.clear()
+            else:
+                mask = start_from_best(cursor, model, average, optimizer)
+        event(cursor, "transition", live_weights=mask.live, source_step=parent(cursor)["step"],
+              schedule=upcoming.as_dict())
     event(cursor, "stopped" if stopping else "deadline", live_weights=mask.live)
 
 

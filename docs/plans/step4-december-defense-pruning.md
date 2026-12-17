@@ -2,6 +2,47 @@
 
 **Goal.** Maximize confirmed unstructured compression of MobileNetV5-300M with a stretch target of 20×. The operator extended the RTX 5070 Ti allocation through **December 19, 2026 at 10:00 Moscow time**. Freeze the selection at 09:30 to leave 30 minutes for the official test. The RTX 2070 remains reserved. The earlier acceptance records and temporary Windows service guard retain their original deadlines. Leave the defense documents and desktop archives unchanged for now.
 
+## December 17 continuous recovery and protected allocation
+
+- [x] Reconcile the previous run. Between 23:01:42 and 07:55:52, 11 of 49
+  attempts were retained. Failed branches consumed 72.6% of the time.
+  The best first CE of 0.717028 missed the promotion requirement.
+- [x] Pin the most recent accepted EMA for a single paired comparison.
+  Keep the original strict pilot and every legacy receipt readable.
+- [x] Protect occupied input columns and row groups of 64. Use a cumulative
+  per-row quota with a minimum fan-in of 16 for new deletions. Count
+  available candidates before truncation and reject incomplete doses.
+- [x] Apply a common 5,000-step schedule and record seven image/label
+  digests. Preserve all three 10k observations, including after a miss.
+  Keep the 81.30% floor, 0.720 CE ceiling and paired limits of 0.005.
+- [x] Keep the raw model, EMA and Adam together across an accepted handoff
+  or a single unpaired repair. Rotate allocation after failure and
+  schedule lower-LR fixed-mask training on repeated failures.
+- [x] Allow one final complete 75k fade to cross 20× when fewer remain.
+- [ ] Observe the matched transition, both real protected fades and their
+  common end window. Report the comparison even if the candidate fails.
+- [ ] Verify a durable optimizer handoff, subsequent net rate and top-1.
+  At 99,502,216 live weights, twelve 75k successes would exceed 3×.
+
+## December 16 evening correction
+
+The operator requested a direct production change. The normal training
+and acceptance measurements provide the evidence. There is no separate
+GPU trial, control replay or change to the quality budget.
+
+- [x] Measure the cost of the old reset rule. After the fourth large acceptance, ten consecutive 500,000-weight proposals failed. Preserve the 100,552,216-weight endpoint, its strict counterpart and the signed checkpoints.
+- [x] Persist block size and failure history. Begin at two 75,000 cuts. Allow one level of growth only after two full successes with quality headroom. Never promote for a refresh, a repair or a partial block.
+- [x] Fit correlated surviving weights on one half of the training crops. Keep corrections only when they reduce the estimated output error on the other half. Apply each correction along with the corresponding fade.
+- [x] Stop spending holdout passes on a failed pruning window. Give a near miss one recovery on the same physical mask. Retain all three checks for acceptance. Keep the 81.30% floor, the 0.720 CE ceiling and separate strict receipts.
+- [x] Resume the in-progress fixed-mask block at step 1,265,324 with the saved Adam state. Observe the first two compensated fades at steps 1,266,375 and 1,266,500. The live count reached 100,402,216.
+- [x] Compare the first complete recovery window with the confirmed parent. All three top-1 readings passed and all CE readings failed. The worker selected the 75,000 level after rollback.
+- [x] Separate the training parent from the top-1 winner after a complete refresh. Require improvement on mean, worst and last CE for the alternative. Keep all freeze thresholds.
+- [x] End any disqualified window early. Keep Adam and EMA on one same-mask recovery per pair of unsuccessful proposals. Save on graceful stops and after longer ramps. Replay a short interrupted attempt from the last durable state.
+- [x] Remove the permanent 10% Stage 2 ceiling beyond 3×. Limit the cap to 25% by 4×. Retain the current risk checks, the signed budget and the per-row limits.
+- [x] Verify the automatic handoff from the first complete refresh to the separate training parent at step 1,271,250. The first 75,000 fade ended at step 1,271,375. The next 25 updates took 10.16 s instead of 89.22 s.
+- [x] Measure the first retained cut after the execution revision, including initialization and fixed-mask time. At 23:01:42 step 1,275,000 passed with 100,477,216 active weights, 81.38% minimum and 81.48% last top-1. From service start this was 96,386 net removals/hour.
+- [x] Measure sustained throughput across further acceptances and rollbacks. The 8.90-hour cohort retained 825k at 92,666/hour and slowed to 25,000/hour in its last three hours.
+
 ## December 16 hybrid run from C450
 
 - [x] Verify the accepted C450 file and reproduce its 10,000-image holdout on the reserved 5070 Ti. Keep the signed and LAMP checkpoints separate.
@@ -9,7 +50,7 @@
 - [x] Check the 75,000 minimum, fixed block sizes, partial-pool rejection, stop during gradient collection and resume during a fade on CPU. Exercise the freeze decision against a modified pilot, corrupt weights and the original signed fallback.
 - [x] Complete the matched control and pilot on the same starting weights, augmentation, optimizer schedule and training batches. All three pairs passed. Verify the 150,000 physical removals, zero regrowth and no newly empty output rows.
 - [x] Confirm step 1,226,750 at 2.864309×, 82.31% last top-1 and 0.686790 mean CE. Verify its digest, rehearse selection without official validation and observe the first 125,000-weight cut in the next block. Launch to acceptance averaged 426,886 removals per hour including the control.
-- [ ] Check the sustained rate over subsequent blocks, including stalls. Preserve the strongest strict result and quality tiers alongside the experimental top-1 frontier.
+- [x] Check sustained throughput. From 16:13 to 20:50 it fell to about 163,000 net removals per hour. The strict result still had 103,302,216 nonzeros and the experimental result had 100,552,216.
 - [ ] Freeze one eligible model on December 19 at 09:30 Moscow and check the official result by 10:00. Do not regenerate the documents.
 
 ## December 16 independent C429 experiment, stopped
