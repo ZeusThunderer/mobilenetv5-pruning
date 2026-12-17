@@ -47,6 +47,57 @@ successful handoff saves the raw weights, EMA and Adam into a rotating
 resume slot. Publication still requires three complete observations.
 The original pilot, C429 and C450 remain separate fallback models.
 
+The no-cut arm completed at 11:43:52. Its three top-1 readings were
+81.47%, 81.38% and 81.55%. CE was 0.717825, 0.718678 and 0.718567.
+Step 1,366,000 qualified at the same density. Mean CE improved by
+0.001149 relative to the starting receipt. The minimum top-1 stayed
+at 81.38%. The exported model matched its SHA-256. The pruning arm
+then reloaded the original step 1,359,500 and replayed the same data
+from train position 1,361,000.
+
+The two signed pools held 787,593 and 1,533,283 candidates after row
+constraints and before layer truncation. Each supplied a full 75,000.
+The signed sums were 0.025312 and 0.025385, each below 0.05. An
+independent CPU census compared the anchor with the settled snapshot
+at step 1,368,500. Both file digests matched. Of 283 prunable tensors,
+198 changed mask. Stage 2 lost 15,000 and Stage 3 lost 135,000. Of
+those 150,000 removals, pointwise layers accounted for 115,224,
+attention output for 24,419 and Q/K/V for 6,438/2,322/1,597. There
+were no newly empty rows, columns or 64-input groups, no regrowth
+and no row quota violations. All 550 Adam counters read 2,500.
+The CPU evidence is in runs/research_20261217/protected_totals.json
+and protected_layers.csv. The checkpoint slots are reusable.
+
+All seven batch digests matched. Each pair used the same training
+position, evaluation path, microbatch and 10,000 holdout images.
+
+| Train position | Control top-1 | Protected top-1 | Control CE | Protected CE | ΔCE |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,365,500 | 81.47% | 81.40% | 0.717825 | 0.719201 | +0.001376 |
+| 1,365,750 | 81.38% | 81.37% | 0.718678 | 0.719260 | +0.000582 |
+| 1,366,000 | 81.55% | 81.50% | 0.718567 | 0.719264 | +0.000697 |
+
+Step 1,371,000 passed the absolute and paired gates with 99,352,216
+live weights (2.978187×). The paired mean cost was 0.0433 percentage
+points of top-1 and +0.000885 CE. Against the starting receipt, mean
+CE improved from 0.719506 to 0.719242. The maximum left 0.000736
+of CE headroom. These are three nearby checkpoints on the same
+holdout, so the comparison cannot establish a lasting rate or a
+statistically independent replication. The strict pilot is unchanged.
+
+At 12:25:10 MSK the first handoff completed. Both the accepted model
+and resume snapshot passed an independent SHA-256 check. The stored
+raw model, EMA and all 550 Adam counters at 5,000 steps moved to the
+next block together. The next update ran at 12:25:28 without replaying
+the control. At handoff the 150,000 retained deletions took 83.57
+minutes from recipe registration, including the control and I/O
+(107,699 per hour). From the service start at 11:00:22 this was
+106,100 per hour. The midpoint CPU mask audit temporarily slowed
+training. Avoid repeating that scan on every block. The next 150,000
+remain provisional until all three readings pass. The frontier needs
+722,392 more deletions to cross 3×. The remaining 42 hours to polish
+would require about 2.01 million per hour to cross 20×.
+
 ## 2026-12-16 — Evening correction after repeated 500,000-weight rollbacks
 
 The original hybrid controller treated every ordinary acceptance or

@@ -19,10 +19,15 @@
   or a single unpaired repair. Rotate allocation after failure and
   schedule lower-LR fixed-mask training on repeated failures.
 - [x] Allow one final complete 75k fade to cross 20× when fewer remain.
-- [ ] Observe the matched transition, both real protected fades and their
-  common end window. Report the comparison even if the candidate fails.
-- [ ] Verify a durable optimizer handoff, subsequent net rate and top-1.
-  At 99,502,216 live weights, twelve 75k successes would exceed 3×.
+- [x] Observe both protected fades and their common end window. Step
+  1,371,000 passed all three absolute and paired checks at 2.978187×.
+  The seven replay digests matched. Mean paired ΔCE was +0.000885.
+- [x] Check the accepted file and optimizer handoff. Both SHA-256 digests
+  matched. All 550 Adam counters were 5,000. The next block ran without
+  a new control. The first pair retained 150k in 83.57 minutes, including
+  the control, with minimum top-1 of 81.37%.
+- [ ] Measure sustained net progress and quality after the one-time pair.
+  At 99,352,216 live weights, ten further 75k successes would exceed 3×.
 
 ## December 16 evening correction
 
