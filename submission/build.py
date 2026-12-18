@@ -4,6 +4,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -211,6 +212,12 @@ def build(date, author):
 
 
 if __name__ == "__main__":
+    # Copies made by the historical publisher contain only the original templates.
+    defense = BASE / "defense"
+    if len(sys.argv) == 1 and (defense / "render.py").is_file():
+        for entry in ("plots.py", "explorer.py", "render.py"):
+            subprocess.run([sys.executable, defense / entry], check=True)
+        raise SystemExit(0)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--date", default="4 декабря 2026 года")
     parser.add_argument("--author", default="Закиров Тимур")

@@ -1,0 +1,131 @@
+{
+  "step": 1503500,
+  "live_weights": 97777216,
+  "model_sha256": "0eff2ca7d3dc9b0ab8511e81fdc2c23eca055f64b7b32f15c8cfd58118301a8e",
+  "compression": 3.026159713935811,
+  "window": [
+    {
+      "top1": 0.8163,
+      "top5": 0.958,
+      "loss": 0.7188728625297547,
+      "n": 10000,
+      "changes": {
+        "mean_margin": 3.8900086879730225,
+        "correct": 8163,
+        "reference_step": 1498500,
+        "flips": 249,
+        "lost": 75,
+        "gained": 93,
+        "delta_margin": 0.006794726476073265,
+        "mean_delta_ce": 0.00038863536740732345,
+        "ce_increases": 5022,
+        "delta_ce_new_errors": 0.0016814255326986314,
+        "delta_ce_still_correct": -0.0006336930481057152
+      },
+      "step": 1503000,
+      "train_step": 1503000,
+      "live_weights": 97777216,
+      "evaluator": "deterministic_eager",
+      "micro": 64,
+      "eager": false,
+      "sec": 59.07550638401881,
+      "forward_path": "mnv5_rmsnorm_no_grad_bf16_v1"
+    },
+    {
+      "top1": 0.817,
+      "top5": 0.9574,
+      "loss": 0.7191204195022582,
+      "n": 10000,
+      "changes": {
+        "mean_margin": 3.8888421058654785,
+        "correct": 8170,
+        "reference_step": 1498500,
+        "flips": 232,
+        "lost": 60,
+        "gained": 85,
+        "delta_margin": 0.005628320388495922,
+        "mean_delta_ce": 0.0006361846880120822,
+        "ce_increases": 4971,
+        "delta_ce_new_errors": 0.0012245852023363114,
+        "delta_ce_still_correct": -0.0007500089271860531
+      },
+      "step": 1503250,
+      "train_step": 1503250,
+      "live_weights": 97777216,
+      "evaluator": "deterministic_eager",
+      "micro": 64,
+      "eager": false,
+      "sec": 39.07262692099903,
+      "forward_path": "mnv5_rmsnorm_no_grad_bf16_v1"
+    },
+    {
+      "top1": 0.8157,
+      "top5": 0.958,
+      "loss": 0.7188476790428162,
+      "n": 10000,
+      "changes": {
+        "mean_margin": 3.8901102542877197,
+        "correct": 8157,
+        "reference_step": 1498500,
+        "flips": 237,
+        "lost": 68,
+        "gained": 80,
+        "delta_margin": 0.006896240171045065,
+        "mean_delta_ce": 0.00036344920355205657,
+        "ce_increases": 4938,
+        "delta_ce_new_errors": 0.0015043431133031845,
+        "delta_ce_still_correct": -0.001027907327233504
+      },
+      "step": 1503500,
+      "train_step": 1503500,
+      "live_weights": 97777216,
+      "evaluator": "deterministic_eager",
+      "micro": 64,
+      "eager": false,
+      "sec": 38.857040737057105,
+      "forward_path": "mnv5_rmsnorm_no_grad_bf16_v1"
+    }
+  ],
+  "accepted_at": 1797562793.40759,
+  "mean_ce": 0.7189469870249431,
+  "min_top1": 0.8157,
+  "execution": "protected_ce_2",
+  "parent_step": 1498500,
+  "total": 295889472,
+  "protected_pair": {
+    "control": [
+      {
+        "step": 1365500,
+        "top1": 0.8147,
+        "loss": 0.7178251016616821
+      },
+      {
+        "step": 1365750,
+        "top1": 0.8138,
+        "loss": 0.7186777271270752
+      },
+      {
+        "step": 1366000,
+        "top1": 0.8155,
+        "loss": 0.7185669578552246
+      }
+    ],
+    "window": [
+      {
+        "step": 1370500,
+        "top1": 0.814,
+        "loss": 0.7192010845184326
+      },
+      {
+        "step": 1370750,
+        "top1": 0.8137,
+        "loss": 0.7192597023010254
+      },
+      {
+        "step": 1371000,
+        "top1": 0.815,
+        "loss": 0.7192643446922302
+      }
+    ]
+  }
+}

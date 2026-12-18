@@ -1,0 +1,100 @@
+"""Public December 18 evidence stays consistent without ImageNet, CUDA or a document renderer."""
+
+import csv
+import json
+import re
+from pathlib import Path
+from xml.etree import ElementTree
+from zipfile import ZipFile
+
+import pytest
+
+BASE = Path(__file__).resolve().parents[1] / "submission"
+DATA = BASE / "data/defense"
+
+
+def records(name):
+    with (DATA / f"{name}.csv").open() as f:
+        return list(csv.DictReader(f))
+
+
+def test_endpoint_is_accepted_and_not_the_last_or_the_smallest_seen():
+    receipt = json.loads((DATA / "endpoint.json").read_text())
+    w = receipt["window"]
+    assert [r["step"] for r in w] == [1503000, 1503250, 1503500]
+    assert all(r["n"] == 10_000 and r["live_weights"] == receipt["live_weights"] for r in w)
+    assert min(r["top1"] for r in w) == receipt["min_top1"] >= 0.813
+    assert max(r["loss"] for r in w) < 0.720
+    assert receipt["compression"] == receipt["total"] / receipt["live_weights"]
+    assert receipt["model_sha256"] in (BASE / "defense/report.md").read_text()
+    decisions = records("decisions")
+    assert decisions[-1]["step"] == "1521000" and decisions[-1]["mode"] == "refresh"
+    assert decisions[-1]["gain"] == "0"
+    assert decisions[-2]["action"] == "rollback" and int(decisions[-2]["live"]) < receipt["live_weights"]
+    assert [r for r in decisions if int(r["gain"])][-1]["step"] == str(receipt["step"])
+    before = 103_452_216
+    for row in decisions:
+        if int(row["gain"]):
+            assert row["action"] == "accept"
+            assert before - int(row["live"]) == int(row["gain"])
+        before -= int(row["gain"])
+        assert int(row["confirmed_live"]) == before
+    assert before == receipt["live_weights"] == 97_777_216
+    assert sum(int(x["gain"]) > 0 for x in decisions) == 36
+    assert sum(int(x["removed"]) for x in records("cuts")) == 16_975_000
+
+
+def test_census_matches_selected_and_intermediate_models():
+    rows = records("masks")
+    assert len({r["name"] for r in rows}) == len(rows) == 283
+    assert sum(int(r["size"]) for r in rows) == 295_889_472
+    assert [sum(int(r[k]) for r in rows) for k in ("C429", "C450", "H", "final")] == [
+        112_536_713,
+        103_452_216,
+        99_652_216,
+        97_777_216,
+    ]
+    subset = [r for r in rows if r["eligible"] == "1"]
+    assert len(subset) == 218
+    for name, count in (("H", 309), ("final", 323)):
+        assert sum(int(r[name + "_empty_columns"]) - int(r["C450_empty_columns"]) for r in subset) == count
+
+
+def test_replay_counts_complete_windows_separately():
+    rows = records("blocks")
+    trials = {r["attempt"]: r for r in rows if r["attempt"]}
+    assert len(trials) == 49
+    assert sum(int(r["removed"]) for r in rows) == 825_000
+    for cap, complete, partial in ((0.720, 11, 0), (0.721, 11, 11), (0.722, 12, 22)):
+        passed = [r for r in trials.values() if float(r["top1_min"]) >= 0.813 and float(r["ce_max"]) <= cap]
+        assert sum(int(r["readings"]) == 3 for r in passed) == complete
+        assert len(passed) == complete + partial
+    pairs = [r for r in records("pairs") if int(r["cycle"]) >= 430]
+    assert len(pairs) == 21 and all(float(x["delta_ce"]) > 0 for x in pairs)
+    assert sum(float(x["delta_top1_pp"]) < 0 for x in pairs) == 19
+    assert sum(float(x["delta_ce"]) for x in pairs) / 21 == pytest.approx(0.002058, abs=0.000001)
+
+
+def test_presentation_sources_and_explorer():
+    md = (BASE / "defense/report.md").read_text()
+    assert len(md.split("\n---\n")) == 42
+    for f in re.findall(r"\]\((\.\./figures/defense/[^)]+)\)", md):
+        assert (BASE / "defense" / f).is_file()
+    assert len(list((BASE / "figures/defense").glob("*.png"))) == 30
+    page = (BASE / "explorer.html").read_text()
+    obj = json.loads(page.split("const data=", 1)[1].split(", T=295889472", 1)[0])
+    assert len(obj["signed"]) == 451 and len(obj["hybrid"]) == 36
+    assert obj["hybrid"][-1][1] == 97_777_216
+    assert len(obj["log"]) == 201 and len(obj["trials"]) == 49
+    assert len(obj["layers"]) == 218
+    assert not re.search(r"(?:/mnt/|/home/|DATA_TOKEN|<script src)", page)
+    with ZipFile(BASE / "slides.pptx") as ppt:
+        assert ppt.testzip() is None
+        for i in range(1, 24):
+            xml = ElementTree.fromstring(ppt.read(f"ppt/slides/slide{i}.xml"))
+            assert "Закиров Тимур" in "".join(xml.itertext())
+            assert b"github.com/ZeusThunderer/mobilenetv5-pruning" in ppt.read(
+                f"ppt/slides/_rels/slide{i}.xml.rels"
+            )
+            notes = ElementTree.fromstring(ppt.read(f"ppt/notesSlides/notesSlide{i}.xml"))
+            assert len("".join(notes.itertext())) > 75

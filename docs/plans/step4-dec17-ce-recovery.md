@@ -4,7 +4,7 @@ Deployed on December 17, 2026 as `protected_ce_2`. All times are
 Moscow time. Checkmarks track implemented behavior and its tests.
 The [experiment log](../experiment-log.md) distinguishes new GPU
 measurements, historical replay and CPU checks. The two-window
-performance target remains open.
+performance target was missed at the December 18 stop.
 
 ## What the evidence supports
 
@@ -174,7 +174,11 @@ and already provides one bounded repair for eligible unpaired misses.
   with 300,000 net removals each. The new policy reports partial
   windows separately and requires both full intervals to pass.
 
-## Time budget
+The operator ended the campaign at 08:22 MSK on December 18. The two
+final intervals retained 75,000 and zero. The target above remains
+unchecked. See the [terminal audit](../experiment-log.md#2026-12-18--end-mask-changes-and-prepare-the-defense).
+
+## Original time budget
 
 At 12:46 MSK on December 17 there were about 41.7 hours before fixed-mask
 polish at 06:30 MSK on December 19. At step 1,371,000 the gap to 3× was

@@ -7,8 +7,10 @@ Lecture method summary: `research-brief.md`. Checklists: `plans/roadmap.md`, `pl
 **December defense plan.** On December 16 the operator extended the local
 RTX 5070 Ti allocation through December 19 at 10:00 Moscow time. Freeze the
 model at 09:30 and reserve the last half-hour for the final ImageNet test.
-The new independent C429 experiment owns the GPU. Keep the report, slides
-and archives unchanged until the operator resumes that work.
+The operator stopped the GPU pruning run on December 18 after a final
+fixed-mask refresh. Step 1,503,500 at 3.026160× is selected on holdout.
+The [defense package](../submission/README.md) covers the project from
+November through this stop. Only the scheduled official evaluation remains.
 [Implementation plan, compute budget and acceptance criteria](plans/step4-december-defense-pruning.md)
 
 **December 1 production decision.** Retire the depleted legacy fallback and qualify deletion with activation-based

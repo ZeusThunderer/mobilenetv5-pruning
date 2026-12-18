@@ -1,5 +1,53 @@
 # Experiment log
 
+## 2026-12-18 — End mask changes and prepare the defense
+
+The operator chose to finish the ongoing fixed-mask update and stop.
+At 05:59:53 MSK, step 1,503,500 had 97,777,216 of 295,889,472 Conv/Linear
+weights left, 3.026160×. The three top-1 measurements were 81.63%,
+81.70% and 81.57%, with CE 0.718873, 0.719120 and 0.718848. The dense
+84.30% reference predates the deterministic evaluator. All figures in
+the [defense package](../submission/README.md) are holdout results.
+
+The last attempt reached 3.033139× at step 1,516,000. All three top-1
+readings passed and all three CE readings failed, with maximum 0.720616.
+Keep it provisional. From 23:37 to 07:49 MSK the net gain was 225,000.
+The two disjoint two-hour intervals ending at the stop retained 75,000
+and zero. The 300,000-per-window target was missed. From C450, 189
+physical events accounted for 16,975,000 gross removals and 36 accepted
+decreases retained 5,675,000 net.
+
+The last refresh at 1,521,000 had 81.48%, 81.53%, 81.56% and mean CE
+0.717280 at equal density. The rank rule kept 1,503,500 as frontier and
+1,521,000 as working. The stop signal arrived at the final update of
+the refresh at 08:17:42. The process logged the last holdout, decision,
+checkpoint, zero-offset transition and stopped event at 08:22:20. The
+next scheduled cut never ran. Systemd hit its five-minute teardown
+timeout after the stopped event. The service is disabled, inactive and
+has no remaining worker. The failure marker was cleared after reading
+the journal. RTX 5070 Ti utilization was 0% with 15,977 MiB free.
+
+The SHA-256 of resume slot 1 matched the durable cursor
+(`d0626254c1c698959f739f13c514b0403764a6bbfed9f3a20735f3a42a9c6c6c`).
+The file of the equal-density working model also passed verification.
+An independent ext4 copy of the selected model and both receipts was
+saved under `runs/defense_20261218/step_01503500/`. After writing, the
+copy had the same byte count and SHA-256 as the selected file on D.
+
+A CPU-only rehearsal of the registered selection, including the signed
+history and file digests, selected the same step 1,503,500 as the
+[public receipt](../submission/data/defense/endpoint.json). It wrote no
+official result. The separate defense timer remains scheduled for
+December 19, 09:30 MSK. The 10:00 GPU deadline still applies. The timer
+does not rebuild documents, update an archive or publish anything.
+
+The final CPU census checked all 283 tensors against C450. It found no
+regrowth, 323 additional empty input columns over the 218 eligible
+projections and no increase in empty output rows. The earlier total of
+309 belongs to step 1,319,750. Neither census assigns a causal top-1
+effect. The report, slides with speaker notes, charts, offline explorer
+and speaker guide now cover the work from November through the stop.
+
 ## 2026-12-17 — Bound the cost of a CE-only miss
 
 The first protected controller reached 98,752,216 live weights at step

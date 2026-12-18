@@ -1,0 +1,45 @@
+@page{size:210mm 297mm;margin:0}
+*{box-sizing:border-box}
+body{margin:0;color:#142e40;font-family:Lato,"DejaVu Sans",sans-serif;font-variant-numeric:tabular-nums}
+section{width:210mm;height:296.8mm;position:relative;break-after:page;padding:15mm 19mm 16mm 20mm}
+header,footer,.byline{display:flex;justify-content:space-between;align-items:center;font-size:10pt;color:#536c79}
+header{height:9mm;border-bottom:1px solid #b2c4cd;letter-spacing:.025em;margin-bottom:8mm}
+header b{color:#10668b;text-transform:uppercase;letter-spacing:.075em;font-weight:800;font-size:9pt}
+footer{border-top:1px solid #b2c4cd;position:absolute;bottom:10mm;left:20mm;right:19mm;padding-top:3mm}
+footer strong{font-weight:900;color:#142e40}
+main{font-size:16.75px;line-height:1.425}
+main.relax{line-height:1.5}
+main.relax p,main.relax figure{margin-block:1.06em}
+h1,h2,h3{break-after:avoid;line-height:1.12;text-wrap:balance}
+h1{font-size:1.95em;letter-spacing:-.025em;margin:0 0 .58em;font-weight:900}
+h2{font-size:1.19em;margin:1.02em 0 .36em;font-weight:900;color:#0c5d80}
+p{margin:.7em 0;text-wrap:pretty}
+ul,ol{padding-left:1.28em}
+li{margin:.34em 0}
+a{color:#005d84;text-decoration:underline;text-underline-offset:.14em}
+b,strong{font-weight:900}
+figure{margin:.85em 0}
+figure img,main img{display:block;width:100%;height:auto}
+figcaption{font-size:.834em;color:#435e70;line-height:1.32;margin-top:.5em;border-left:3px solid #be4822;padding-left:.72em}
+table{width:100%;border-collapse:collapse;font-size:.885em;margin:.92em 0;line-height:1.3}
+th,td{border-bottom:1px solid #cfdbdf;padding:.43em .48em;text-align:left}
+thead{background:#e8f1f5;color:#103e58}
+th{font-weight:900}
+code{font: .84em "DejaVu Sans Mono";overflow-wrap:anywhere;white-space:normal;color:#284f61}
+blockquote{border-left:3px solid #be4822;margin:.96em 0;padding:.3em 0 .3em 1em;color:#114964;font-weight:700}
+blockquote p{margin:0}
+math{font-family:"Latin Modern Math",math;font-size:1.09em}
+math[display=block]{font-size:1.14em;margin:.7em 0}
+.cover{background:#102d40;color:white;padding:19mm 19mm 16mm 20mm}
+.cover header,.cover footer,.cover a{color:#c6e4ed;border-color:#446476}
+.cover header b{color:#80e1ca}
+.cover h1{font-size:33pt;margin-top:24mm;margin-bottom:8mm;letter-spacing:-.028em;line-height:1.08}
+.cover .intro{font-size:15.5pt;max-width:95%;line-height:1.35;color:#daebf2}
+.cover .measure{font-size:55pt;color:#83e0cc;letter-spacing:-.04em;font-weight:900;line-height:1.07;margin-top:15mm}
+.cover .metrics{font-size:15pt;margin-top:2mm;font-weight:700}
+.cover .author{font-size:17pt;font-weight:800;margin-top:15mm}
+.cover svg{display:block;width:100%;margin-top:11mm}
+.cover footer strong{color:white}
+
+main strong{overflow-wrap:anywhere} #p42 p strong{font: .84em "DejaVu Sans Mono"}
+#p3 table:last-of-type colgroup{display:none}#p3 table:last-of-type th:first-child{width:20%}

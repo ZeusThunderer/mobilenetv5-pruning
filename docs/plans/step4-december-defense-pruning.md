@@ -1,6 +1,13 @@
 # Step 4 implementation plan for the December 19 defense
 
-**Goal.** Maximize confirmed unstructured compression of MobileNetV5-300M with a stretch target of 20×. The operator extended the RTX 5070 Ti allocation through **December 19, 2026 at 10:00 Moscow time**. Freeze the selection at 09:30 to leave 30 minutes for the official test. The RTX 2070 remains reserved. The earlier acceptance records and temporary Windows service guard retain their original deadlines. Leave the defense documents and desktop archives unchanged for now.
+**Goal.** Maximize confirmed unstructured compression of MobileNetV5-300M with a stretch target of 20×. The operator extended the RTX 5070 Ti allocation through **December 19, 2026 at 10:00 Moscow time**. Freeze the selection at 09:30 to leave 30 minutes for the official test. The RTX 2070 remains reserved. The earlier acceptance records and temporary Windows service guard retain their original deadlines. The operator resumed defense preparation on December 18.
+
+## December 18 closeout
+
+- [x] Complete the last refresh, save the handoff and disable pruning autostart. The scheduled next cut has no updates.
+- [x] Rehearse selection without accessing validation. Preserve the 3.026160× frontier, pilot, C429 and C450 separately.
+- [x] Reconcile the accepted series, failed attempts, final census and diagnostic experiments. Rebuild the Russian report, slides, offline explorer, figures and speaker guide.
+- [ ] Run the registered final-only ImageNet evaluation on December 19 and verify its receipt against step 1,503,500. Record its result separately.
 
 ## December 17 continuous recovery and protected allocation
 
@@ -30,7 +37,7 @@
   matched. All 550 Adam counters were 5,000. The next block ran without
   a new control. The first pair retained 150k in 83.57 minutes, including
   the control, with minimum top-1 of 81.37%.
-- [ ] Measure sustained net progress after the transition. The two hours
+- [x] Measure sustained net progress after the transition. The final 75k and zero windows missed the target. The two hours
   ending at 18:43 retained 225k, below the 300k operating target.
 
 ## December 16 evening correction

@@ -1,36 +1,65 @@
-# MobileNetV5 pruning measurements
+# Defense package · December 18, 2026
 
-[Отчёт](report.pdf) · [Слайды](slides.pdf) · [PowerPoint](slides.pptx)
+[Отчёт](report.pdf) · [Слайды](slides.pdf) · [PowerPoint](slides.pptx) · [Интерактивная страница](explorer.html)
+· [Подготовка к защите](questions.pdf)
 
-The Russian report and slides share the same source measurements. Accuracy is top-1 on the
-10,000-image tuning holdout. Compression is the number of Conv/Linear weights divided by their
-nonzero count. The official ImageNet validation split is reserved for final evaluation.
+The report, 20 main slides, three technical backup slides and speaker notes are in Russian.
+The 43-page report uses tuning holdout results through December 18. The most compressed checkpoint
+that passed the full rule is step 1,503,500. See [the three readings and model SHA-256](data/defense/endpoint.json).
+The separate four-page [speaker guide](defense/questions.md) stays outside the instructor archive.
 
-| Figure | Data | What was measured |
-|---|---|---|
-| [Accuracy vs compression](figures/accuracy.png) | [Trajectory](data/trajectory.csv) | Dense checkpoint at step 150000, early run through step 420000, and one endpoint per accepted production cycle. |
-| [Calendar progress](figures/pace.png) | [Trajectory](data/trajectory.csv), [48-hour interval](data/december_window.json) | Accepted counts against wall-clock time, including failed attempts. The lower panel expands the difference between cycles 315 and 327. |
-| [Signed linearity](figures/linearity.png) | [Frozen-weight test](data/linearity.csv), [same-batch check](data/matched_train.csv) | First-order predicted and observed loss changes for the two signs. The first experiment scores smoothed holdout CE at step 189000. The separate same-batch experiment uses 4096 training images. |
-| [Single-cut recovery](figures/single-cut.png) | [Holdout history](data/single_cut.csv) | A single cut at step 151000 and the dense training continuation from the same starting checkpoint. |
+## Read the evidence
 
-Production records without a calendar timestamp can enter the accuracy figure only. Failed branches
-and provisional endpoints do not enter the accepted series. The measurements contain aggregate
-counts and metrics only.
+| Question | Public aggregate data |
+|---|---|
+| How did the dense network and initial pruning attempt perform? | [Dense log](data/defense/dense.csv), [early attempt](data/defense/early.csv), [single-cut recovery](data/single_cut.csv) |
+| What did the first-order model predict? | [Training-gradient scores vs smoothed holdout CE](data/linearity.csv), [same-batch experiment](data/matched_train.csv) |
+| How reproducible was the choice of coordinates at C386? | [Sign counts](data/defense/gradient-signs.csv), [selection overlap](data/defense/gradient-cut-overlap.csv), [moving and fixed gradients](data/defense/live-gradient-window.csv) |
+| Did the first step after defrost need damping? | [Moments by sampled cohort](data/defense/return-moments.csv), [event responses](data/defense/event-linearity.csv), [paired ablation](data/defense/return-ablation.csv) |
+| What changed in evaluation? | [C393 LR comparison](data/defense/c393_lr_comparison.csv), [repeatability](data/defense/holdout-repeatability.csv) |
+| Which endpoints passed? | [Dense and C1–450](data/defense/signed.csv), [matched terminal stages](data/defense/pairs.csv), [separate LAMP windows](data/defense/lamp.csv), [hybrid decisions](data/defense/decisions.csv), [observations](data/defense/holdout.csv), [physical cuts](data/defense/cuts.csv) |
+| What happened overnight on December 16–17? | [91 phases](data/defense/blocks.csv), [time by phase and outcome](data/defense/night.json) |
+| Which connections disappeared? | [283 tensors at four endpoints](data/defense/masks.csv), [C450 to intermediate H](data/defense/connectivity.csv) |
 
-## Rebuild
+Step H is 1,319,750. The 309 new empty projection inputs at H and 323 at the selected checkpoint
+refer to different endpoints. A projection input is a column in one flattened weight matrix.
+For the overnight replay, group the nonempty attempt IDs and keep only the last phase per attempt.
+An incomplete window never earns credit. The explorer shows both counts separately. In decisions.csv
+the `live` field belongs to the proposed branch and `confirmed_live` to the accepted history.
+Unix timestamps are in seconds. Accuracy is stored as a fraction except for explicitly named pp fields.
 
-From the repository root, use the project environment for the figures. Pandoc, LuaLaTeX, Beamer and
-the DejaVu fonts are also required for the document exports.
+## Build locally
+
+The frozen narrative and plots are [report.md](defense/report.md), [cover](defense/cover.html),
+[slides.md](defense/slides.md) and [plots.py](defense/plots.py). The source inside each slide block
+contains its section, heading, number, explanation and speaker notes. The Python renderer builds
+editable text and embedded figure images, and exports a PDF from the same layout. The figure PNGs
+and all CSVs remain available for editing. No external service is contacted during rendering.
+
+Use the project environment for NumPy, pandas, matplotlib and Pillow. For the documents also install
+Pandoc, Lato, DejaVu Sans, Liberation Sans and Latin Modern Math. The extra packages below can live
+in a separate environment. On a machine with a Playwright-compatible Chromium binary set
+`CHROMIUM` to the full executable path or run the install command once.
 
 ```bash
 source scripts/env.sh
-uv run python submission/figures.py
-uv run python submission/build.py
+uv run python submission/defense/plots.py
+uv run python submission/defense/explorer.py
+uv run --with python-pptx --with playwright playwright install chromium
+uv run --with python-pptx --with playwright python submission/build.py
+uv run --with playwright python submission/defense/check_browser.py
+uv run pytest -q tests/test_defense_snapshot.py
+uv run python submission/defense/package.py --output /tmp/mobilenetv5-defense.zip
 ```
 
-The Markdown sources carry the narrative and the build fills the result fields from the CSV.
-To update the tables from the original run artifacts, pass their local directories to
-`submission/export_measurements.py --campaign … --runs … --diagnostics …`, then build with
-`--date` set to the date of the accepted snapshot. Use `--through-cycle N` to reproduce an
-earlier accepted endpoint. The December 18 edition also includes `data/defense_window.json`
-with the two accepted endpoints, elapsed calendar hours and net removals over the allocation.
+The first two commands can also be run alone. The combined build performs both before rendering.
+The optional [collector](defense/collect.py) expects the original private run directories, historical
+December diagnostics and two trusted model files. It is unnecessary for the public rebuild.
+On the original stopped campaign, `uv run python submission/defense/collect.py --masks` verifies
+the two file digests, scans nonzero coordinates and refreshes the aggregate CSVs. Model weights,
+image samples, local paths and per-image predictions are excluded from this package.
+
+The old files directly under this directory named `report.md`, `slides.md`, `figures.py` and the
+TeX headers support dated snapshots from the earlier signed run. The December 18 sources are in
+[defense/](defense/). The scheduled official evaluation writes a separate result and never
+regenerates or publishes the documents.
