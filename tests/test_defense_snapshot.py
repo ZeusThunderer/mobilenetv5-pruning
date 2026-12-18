@@ -4,6 +4,7 @@ import csv
 import json
 import re
 from pathlib import Path
+from posixpath import normpath
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
@@ -81,8 +82,11 @@ def test_target_budget_accounts_for_positions_outside_the_final_selection():
     assert held == 10_553_879 and eligible == 274_251_776
     assert limit - held == 4_240_594
     fraction = f"{100 * (limit - held) / eligible:.2f}%".replace(".", ",")
-    equation = f"{limit:,} − {held:,} = {limit - held:,}".replace(",", " ")
-    assert equation in (BASE / "defense/slides.md").read_text()
+    report = (BASE / "defense/report.md").read_text().replace(r"\,", "")
+    assert f"={limit}-{held}={limit - held}." in report
+    deck = (BASE / "defense/slides.md").read_text()
+    for n in (held, limit, limit - held):
+        assert f"{n / 1e6:.2f} млн".replace(".", ",") in deck
     for name in ("slides", "report"):
         assert fraction in (BASE / f"defense/{name}.md").read_text()
 
@@ -154,45 +158,86 @@ def test_presentation_sources_and_explorer():
     assert len(obj["log"]) == 201 and len(obj["trials"]) == 49
     assert len(obj["layers"]) == 218
     assert not re.search(r"(?:/mnt/|/home/|DATA_TOKEN|<script src)", page)
+
+
+def test_defense_deck_uses_the_supplied_itmo_layouts_and_program_theme():
+    source = BASE / "defense"
+    blocks = (source / "slides.md").read_text().strip().split("\n---\n")
     with ZipFile(BASE / "slides.pptx") as ppt:
         assert ppt.testzip() is None
-        for i in range(1, 24):
-            xml = ElementTree.fromstring(ppt.read(f"ppt/slides/slide{i}.xml"))
-            assert "Закиров Тимур" in "".join(xml.itertext())
-            assert b"github.com/ZeusThunderer/mobilenetv5-pruning" in ppt.read(
-                f"ppt/slides/_rels/slide{i}.xml.rels"
-            )
-            notes = ElementTree.fromstring(
-                ppt.read(f"ppt/notesSlides/notesSlide{i}.xml")
-            )
-            assert len("".join(notes.itertext())) > 75
-
-
-def test_defense_deck_has_the_program_theme_and_editable_content():
-    blocks = (BASE / "defense/slides.md").read_text().strip().split("\n---\n")
-    assert len(blocks) == 23
-    with ZipFile(BASE / "slides.pptx") as ppt:
+        slides = ElementTree.fromstring(ppt.read("ppt/presentation.xml"))
+        assert len(slides.find("{*}sldIdLst")) == len(blocks) == 14
+        assert slides.find("{*}sldSz").get("cx") == str(720 * 12700)
+        properties = ElementTree.fromstring(ppt.read("docProps/app.xml"))
+        assert properties.findtext("{*}Slides") == str(len(blocks))
+        assert properties.findtext("{*}Notes") == str(len(blocks) - 2)
+        assert "16:9" in properties.findtext("{*}PresentationFormat")
         theme = ElementTree.fromstring(ppt.read("ppt/theme/theme1.xml"))
         colors = theme.find(".//{*}clrScheme")
         assert colors.get("name") == "AI Talent Hub"
         assert colors.find("{*}accent1/{*}srgbClr").get("val") == "FA5416"
         assert colors.find("{*}accent2/{*}srgbClr").get("val") == "003DDC"
         body = theme.find(".//{*}minorFont/{*}latin").get("typeface")
+        assert not any(n.endswith(".fntdata") for n in ppt.namelist())
         for i, block in enumerate(blocks, 1):
             xml = ElementTree.fromstring(ppt.read(f"ppt/slides/slide{i}.xml"))
-            logos = {
-                obj.get("descr") for obj in xml.findall(".//{*}pic/{*}nvPicPr/{*}cNvPr")
-            }
-            assert {"ИТМО", "AI Talent Hub"} <= logos
-            faces = {tag.get("typeface") for tag in xml.findall(".//{*}rPr/{*}latin")}
-            assert body in faces and len(faces) == 2
-            # Every original heading and statement stays editable through the layout change.
-            raw = "".join("".join(xml.itertext()).split())
-            _, title, *items, note = block.strip().split("\n\n")
-            for label in [title.removeprefix("# "), *items]:
-                for part in re.split(r"\||\n| / ", label):
-                    assert "".join(part.split()) in raw
-            notes = ElementTree.fromstring(
-                ppt.read(f"ppt/notesSlides/notesSlide{i}.xml")
+            image = xml.find("./{*}cSld/{*}bg/{*}bgPr/{*}blipFill/{*}blip")
+            ref = image.get(
+                "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed"
             )
-            assert note.removeprefix("> ") in "".join(notes.itertext())
+            rels = ElementTree.fromstring(
+                ppt.read(f"ppt/slides/_rels/slide{i}.xml.rels")
+            )
+            part = next(r.get("Target") for r in rels if r.get("Id") == ref)
+            bg = block.strip().split(" / ")[0].removeprefix("## ")
+            assert (
+                ppt.read(normpath("ppt/slides/" + part))
+                == (source / "brand/itmo" / (bg + ".jpg")).read_bytes()
+            )
+            faces = {tag.get("typeface") for tag in xml.findall(".//{*}rPr/{*}latin")}
+            assert body in faces and faces <= {body, "Cambria Math"}
+            if i == 1:
+                assert "Закиров Тимур" in "".join(xml.itertext())
+            if i == 2:
+                assert len(xml.findall(".//{*}cxnSp")) == 20 + 5
+            if i in (9, 12):
+                assert len(xml.findall(".//{*}tbl")) == 1
+            if i == 14:
+                assert any(
+                    r.get("Target")
+                    == "https://github.com/ZeusThunderer/mobilenetv5-pruning"
+                    for r in rels
+                )
+
+
+def test_native_slide_text_captions_and_presenter_prompts_follow_the_source():
+    blocks = (BASE / "defense/slides.md").read_text().strip().split("\n---\n")
+    with ZipFile(BASE / "slides.pptx") as ppt:
+        for i, block in enumerate(blocks, 1):
+            xml = ElementTree.fromstring(ppt.read(f"ppt/slides/slide{i}.xml"))
+            _, title, *items = block.strip().split("\n\n")
+            raw = "".join("".join(xml.itertext()).split())
+            # Notes may start on slide two. Resolve their relationship instead of
+            # assuming that a notes part always has the same number as its slide.
+            rels = ElementTree.fromstring(
+                ppt.read(f"ppt/slides/_rels/slide{i}.xml.rels")
+            )
+            parts = [
+                r.get("Target") for r in rels if r.get("Type").endswith("/notesSlide")
+            ]
+            if i in (1, len(blocks)):
+                assert not parts and not items[-1].startswith("> ")
+            else:
+                assert len(parts) == 1 and items[-1].startswith("> ")
+                note = items.pop()
+                notes = ElementTree.fromstring(
+                    ppt.read(normpath("ppt/slides/" + parts[0]))
+                )
+                actual = "".join(notes.itertext())
+                prompts = [line.removeprefix("> ") for line in note.splitlines()]
+                assert all(line and line in actual for line in prompts)
+                assert len(note.split()) <= 52
+                assert not any("".join(line.split()) in raw for line in prompts)
+            for label in [title.removeprefix("# "), *items]:
+                for part in re.split(r"\||\n", label.replace("**", "")):
+                    assert "".join(part.split()) in raw

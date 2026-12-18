@@ -3,7 +3,8 @@
 [Отчёт](report.pdf) · [Слайды](slides.pdf) · [PowerPoint](slides.pptx) · [Интерактивная страница](explorer.html)
 · [Подготовка к защите](questions.pdf)
 
-The report, 20 main slides, three technical backup slides and speaker notes are in Russian.
+The report, 14 slides and speaker notes are in Russian. The PowerPoint has short speaking
+prompts on slides 2–13. The first and last slides are reserved for the title and closing.
 The 50-page report follows the research question from the network and first-order approximation
 through two early runs at similar compression, the tests of that approximation, alternative methods
 and the final comparison. Its linked contents lead to the conclusions on page 35, the proposed
@@ -34,15 +35,19 @@ Unix timestamps are in seconds. Accuracy is stored as a fraction except for expl
 
 ## Design and type
 
-The report and deck follow the [AI Talent Hub programme](https://ai.itmo.ru/) and its
-[community page](https://ai.itmo.ru/about). The AI Talent Hub wordmark is the header SVG
-from the community page. The Russian [ИТМО mark](https://static.tildacdn.com/tild3038-3462-4339-b631-623639333631/_3.svg)
-comes from the same header. Both are stored in [brand/](defense/brand/) for offline printing.
-The orange dot pattern is a decorative illustration. The report uses numbered sections.
-Both documents use open layouts for equations, comparisons and figures.
+The report follows the [AI Talent Hub programme](https://ai.itmo.ru/) and its
+[community page](https://ai.itmo.ru/about). Its AI Talent Hub wordmark and Russian
+[ИТМО mark](https://static.tildacdn.com/tild3038-3462-4339-b631-623639333631/_3.svg)
+come from the programme header. Both are stored in [brand/](defense/brand/) for offline printing.
 
-The PDFs include the glyphs required for viewing on other machines. PowerPoint uses the installed
-TT Interphases Pro Regular and Helvetica Monospaced W1G Regular fonts. For the same typography at
+The slides use six blank [ITMO backgrounds](defense/brand/itmo/) supplied in the author's
+undergraduate defense. The source presentation is not required for the build. The body uses
+TT Interphases Pro. Slide charts use the AI Talent Hub palette and are drawn from the same
+data as the report with dimensions and labels adjusted for projection. The example layer,
+text and two comparison tables are native PowerPoint objects. The GitHub link is on slide 14.
+
+The PDFs include the glyphs required for viewing on other machines. PowerPoint uses TT Interphases
+Pro and Cambria Math. The report uses Helvetica Monospaced W1G as its second face. At
 build time, set `AITH_FONT_DIR` to a directory containing `TT-Interphases-Pro-Regular.otf` and
 `HelveticaMonospacedW1G-Rg.otf`, or install the fonts where Matplotlib can find them. On WSL
 the directory for fonts installed for one Windows user is usually
@@ -51,11 +56,11 @@ standalone font files. Rebuilding without these fonts uses Liberation Sans and L
 
 ## Build locally
 
-The frozen narrative and plots are [report.md](defense/report.md), [cover](defense/cover.html),
-[slides.md](defense/slides.md) and [plots.py](defense/plots.py). The source inside each slide block
-contains its section, heading, introduction, evidence, interpretation and speaker notes. The Python renderer builds
-editable text and embedded figure images, and exports a PDF from the same layout. The figure PNGs
-and all CSVs remain available for editing. No external service is contacted during rendering.
+The sources are [report.md](defense/report.md), [cover](defense/cover.html),
+[slides.md](defense/slides.md), [plots.py](defense/plots.py) and [slide_charts.py](defense/slide_charts.py).
+Each slide block starts with the background and layout, followed by a heading and content.
+A final Markdown quotation becomes the optional speaker note. The renderer exports the slide
+PDF and PowerPoint from the same source. No external service is contacted during rendering.
 
 Use the project environment for NumPy, pandas, matplotlib and Pillow. For the documents also install
 Pandoc, DejaVu Sans, Liberation Sans, Liberation Mono and Latin Modern Math. The extra packages below can live
