@@ -16,6 +16,7 @@ from identity import (
     GREY,
     HAIRLINE,
     INK,
+    MONO,
     MONO_PATH,
     ORANGE,
     PAPER,
@@ -23,11 +24,11 @@ from identity import (
     SANS_PATH,
 )
 from lxml import etree
-from PIL import ImageFont
+from PIL import Image, ImageFont
 from playwright.sync_api import sync_playwright
 from pptx import Presentation
 from pptx.dml.color import RGBColor
-from pptx.enum.shapes import MSO_CONNECTOR, MSO_SHAPE
+from pptx.enum.shapes import MSO_SHAPE, PP_PLACEHOLDER
 from pptx.enum.text import MSO_ANCHOR, MSO_AUTO_SIZE, PP_ALIGN
 from pptx.opc.constants import RELATIONSHIP_TYPE as RT
 from pptx.oxml import parse_xml
@@ -55,6 +56,30 @@ def field(page, width, height, x, y, radius):
     return page.evaluate("args => draw(...args)", [width, height, x, y, radius])
 
 
+def logo_images(page):
+    # A high-resolution fallback lets PowerPoint viewers without SVG support show both marks.
+    result = {}
+    for name in ("itmo", "ai-talent-hub"):
+        src = (
+            "data:image/svg+xml;base64,"
+            + base64.b64encode((BRAND / (name + ".svg")).read_bytes()).decode()
+        )
+        result[name] = page.evaluate(
+            """async src => {
+            const image = new Image();
+            image.src = src;
+            await image.decode();
+            const canvas = document.createElement('canvas');
+            canvas.width = 1200;
+            canvas.height = Math.round(canvas.width * image.naturalHeight / image.naturalWidth);
+            canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
+            return canvas.toDataURL("image/png");
+        }""",
+            src,
+        )
+    return result
+
+
 def markup(body, css, title):
     body = body.replace('src="defense/', f'src="{BASE.as_uri()}/defense/')
     body = body.replace('src="figures/', f'src="{BASE.as_uri()}/figures/')
@@ -67,7 +92,6 @@ def markup(body, css, title):
 def export(page, doc, name, size, selector):
     page.set_content(doc, wait_until="load")
     page.emulate_media(media="print")
-    page.evaluate("Promise.all(Array.from(document.fonts, face => face.load()))")
     page.evaluate("document.fonts.ready")
     if not page.evaluate("[...document.fonts].every(font => font.status === 'loaded')"):
         raise ValueError(f"{name} font loading failed")
@@ -121,11 +145,50 @@ def export(page, doc, name, size, selector):
     )
 
 
+def slide_blocks():
+    return (HERE / "slides.md").read_text().strip().split("\n---\n")
+
+
+def speech(note):
+    return "\n".join(line.removeprefix("> ") for line in note.splitlines())
+
+
+def rehearsal_pages():
+    """Print the same words as the PowerPoint notes, two slides per page."""
+    starts = (
+        "0:00",
+        "0:35",
+        "1:30",
+        "2:20",
+        "3:10",
+        "4:00",
+        "4:50",
+        "5:40",
+        "6:40",
+        "7:30",
+        "8:15",
+        "9:00",
+    )
+    pages = []
+    for number, (at, block) in enumerate(zip(starts, slide_blocks(), strict=True), 1):
+        _, title, *_items, note = block.strip().split("\n\n")
+        if number % 2:
+            pages.append(f"# Текст выступления / Слайды {number} и {number + 1}")
+        title = title.removeprefix("# ").replace("|", " ")
+        if number == 1:
+            title = "Вступление"
+        paragraphs = speech(note).splitlines()
+        pages[-1] += f"\n\n## {at} · {title}\n\n" + "\n\n".join(paragraphs)
+    return pages
+
+
 def report(page, name="report"):
     source = (HERE / f"{name}.md").read_text().replace("](../figures/", "](figures/")
     source = re.sub(r"(?<=\d) (?=\d{3}\b)", "\u202f", source)
     source = re.sub(r"(?<=\d) (?=(?:тыс|млн|п\.п\.|час|шаг|вес|ГБ))", "\u00a0", source)
     fragments = source.strip().split("\n---\n")
+    if name == "questions":
+        fragments[1:1] = rehearsal_pages()
     md = '\n\n<div class="divider"></div>\n\n'.join(fragments)
     result = subprocess.run(
         [
@@ -294,48 +357,23 @@ def wrap_lines(font, text, width, tracking):
     return best[-1][2]
 
 
-def text_frame(
-    frame, lines, size, height, color, *, bold=False, face=SANS, align="left"
-):
-    """Use the same explicit line breaks for native PowerPoint text and the PDF."""
-    frame.margin_left = frame.margin_right = frame.margin_top = frame.margin_bottom = 0
-    frame.word_wrap = False
-    frame.vertical_anchor = MSO_ANCHOR.TOP
-    frame.auto_size = MSO_AUTO_SIZE.NONE
-    for i, line in enumerate(lines):
-        p = frame.paragraphs[0] if not i else frame.add_paragraph()
-        p.space_after = p.space_before = Pt(0)
-        p.line_spacing = Pt(height)
-        p.alignment = {
-            "center": PP_ALIGN.CENTER,
-            "right": PP_ALIGN.RIGHT,
-            "left": PP_ALIGN.LEFT,
-        }[align]
-        run = p.add_run()
-        run.text = line
-        run.font.name = face
-        run.font.size = Pt(size)
-        run.font.bold = bold
-        run.font.color.rgb = rgb(color)
-        run.font.underline = False
-        run._r.get_or_add_rPr().set("lang", "ru-RU")
-
-
 class Slide:
-    def __init__(self, deck, template):
+    def __init__(self, deck):
         self.ppt = deck.slides.add_slide(deck.slide_layouts[6])
-        # Only the blank ITMO backgrounds are reused. Start each deck with clean
-        # slides and notes so the reference talk's content never enters the file.
-        bg = BRAND / "itmo" / (template + ".jpg")
-        _, rid = self.ppt.part.get_or_add_image_part(str(bg))
-        props = self.ppt._element.cSld.get_or_add_bgPr()
-        fill = etree.Element(qn("a:blipFill"))
-        etree.SubElement(fill, qn("a:blip"), {qn("r:embed"): rid})
-        etree.SubElement(etree.SubElement(fill, qn("a:stretch")), qn("a:fillRect"))
-        props.replace(props.find(qn("a:noFill")), fill)
-        self.dom = [
-            f'<section><img class="background" alt="" src="{bg.relative_to(BASE)}">'
-        ]
+        self.ppt.background.fill.solid()
+        self.ppt.background.fill.fore_color.rgb = rgb(WHITE)
+        self.dom = ["<section>"]
+
+    def panel(self, x, y, w, h, fill):
+        obj = self.ppt.shapes.add_shape(MSO_SHAPE.RECTANGLE, Pt(x), Pt(y), Pt(w), Pt(h))
+        obj.fill.solid()
+        obj.fill.fore_color.rgb = rgb(fill)
+        obj.line.fill.background()
+        obj.shadow.inherit = False
+        self.dom.append(
+            f'<div style="left:{x}pt;top:{y}pt;width:{w}pt;height:{h}pt;'
+            f'background:#{fill}"></div>'
+        )
 
     def label(
         self,
@@ -346,252 +384,200 @@ class Slide:
         size,
         color=INK,
         *,
-        bold=False,
-        align="left",
-        limit=1,
-        leading=1.18,
+        mono=False,
+        right=False,
         link=None,
-        math=False,
+        limit=1,
+        spacing=0,
+        leading=1.16,
     ):
-        font = ImageFont.truetype(str(SANS_PATH), round(size * 4))
+        font = ImageFont.truetype(str(MONO_PATH if mono else SANS_PATH), size * 4)
         lines = [
             line
             for part in text.split("|")
-            for line in wrap_lines(font, part, w * (0.92 if bold else 0.966), 0)
+            for line in wrap_lines(font, part, w * 0.972, spacing)
         ]
         if len(lines) > limit:
-            raise ValueError(f"{len(lines)} lines in {w}pt: {lines}")
+            raise ValueError(f"Too many lines {lines}")
         lh = size * leading
-        box = self.ppt.shapes.add_textbox(Pt(x), Pt(y), Pt(w), Pt(lh * len(lines) + 4))
-        text_frame(
-            box.text_frame,
-            lines,
-            size,
-            lh,
-            color,
-            bold=bold,
-            face="Cambria Math" if math else SANS,
-            align=align,
-        )
+        box = self.ppt.shapes.add_textbox(Pt(x), Pt(y), Pt(w), Pt(lh * len(lines) + 3))
+        tf = box.text_frame
+        tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+        tf.word_wrap = False
+        tf.vertical_anchor = MSO_ANCHOR.TOP
+        tf.auto_size = MSO_AUTO_SIZE.NONE
+        for i, line in enumerate(lines):
+            p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
+            p.space_after = p.space_before = Pt(0)
+            p.line_spacing = Pt(lh)
+            p.alignment = PP_ALIGN.RIGHT if right else PP_ALIGN.LEFT
+            r = p.add_run()
+            r.text = line
+            if link:
+                r.hyperlink.address = link
+            r.font.name = MONO if mono else SANS
+            r.font.size = Pt(size)
+            r.font.bold = False
+            r.font.color.rgb = rgb(color)
+            r.font.underline = False
+            props = r._r.get_or_add_rPr()
+            props.set("spc", str(round(100 * spacing)))
+            props.set("lang", "ru-RU")
         value = "<br>".join(map(html.escape, lines))
         if link:
-            box.click_action.hyperlink.address = link
             value = f'<a href="{link}">{value}</a>'
-        family = "DejaVu Sans" if math else "Hub"
+        family = "HubMono" if mono else "Hub"
+        align = "right" if right else "left"
         self.dom.append(
             f'<span class="text" style="left:{x}pt;top:{y}pt;width:{w}pt;color:#{color};'
-            f"font-family:{family},sans-serif;text-align:{align};font-weight:{700 if bold else 400};"
+            f"font-family:{family},HubMono,Arial,sans-serif;text-align:{align};letter-spacing:{spacing}pt;"
             f'font-size:{size}pt;line-height:{lh}pt">{value}</span>'
         )
         return y + lh * len(lines)
 
-    def plot(self, y, width, height, name, alt, center=360):
-        from slide_charts import chart
-
-        data = chart(name, width, height)
-        x = center - width / 2
-        obj = self.ppt.shapes.add_picture(
-            io.BytesIO(data), Pt(x), Pt(y), Pt(width), Pt(height)
-        )
+    def picture(self, x, y, w, src, alt="", vector=None):
+        if isinstance(src, Path):
+            file, url = str(src), str(src.relative_to(BASE))
+        else:
+            file = io.BytesIO(base64.b64decode(src.split(",", 1)[1]))
+            url = src if vector is None else str(vector.relative_to(BASE))
+        with Image.open(file) as im:
+            h = w * im.height / im.width
+        obj = self.ppt.shapes.add_picture(file, Pt(x), Pt(y), Pt(w), Pt(h))
         obj._element.nvPicPr.cNvPr.set("descr", alt)
         self.dom.append(
-            f'<img style="left:{x}pt;top:{y}pt;width:{width}pt;height:{height}pt" '
-            f'alt="{html.escape(alt)}" src="data:image/png;base64,{base64.b64encode(data).decode()}">'
+            f'<img style="left:{x}pt;top:{y}pt;width:{w}pt" alt="{html.escape(alt)}" src="{url}">'
         )
 
-    def frame(self, title, index):
-        self.label(43, 26, 537, title, 27, WHITE, bold=True)
-        self.label(685, 380, 28, str(index), 15, WHITE, align="right")
+    def frame(self, logos, tag, index, total, hero):
+        for key, label, x, y, width in [
+            ("itmo", "ИТМО", 41, 28, 73 if hero else 60),
+            (
+                "ai-talent-hub",
+                "AI Talent Hub",
+                135 if hero else 120,
+                23,
+                109 if hero else 93,
+            ),
+        ]:
+            self.picture(x, y, width, logos[key], label, BRAND / (key + ".svg"))
+        self.label(435, 28, 484, tag, 13, GREY, mono=True, right=True)
+        if not hero:
+            self.panel(41, 65, 878, 0.8, HAIRLINE)
+            self.panel(41, 482, 878, 0.8, HAIRLINE)
+        self.label(41, 501, 255, AUTHOR + "   /   2026", 13, GREY)
+        self.label(324, 501, 412, URL[8:], 13, GREY, link=URL)
+        self.panel(846, 505, 7, 7, ORANGE)
+        self.label(
+            855, 501, 64, f"{index:02} / {total}", 12, INK, mono=True, right=True
+        )
 
-    def points(self, y, text, size=15, gap=4, indent=0):
-        """Layout a short list with hanging numbers, matching the undergraduate slides."""
-        for line in text.splitlines():
-            x = 56 + indent
-            number = re.match(r"^(\d+\.) (.*)", line)
-            if number:
-                self.label(x, y, 22, number[1], size)
-                x += 24
-                line = number[2]
-            right = 618 if y < 115 else 666
-            y = self.label(x, y, right - x, line, size, limit=3) + gap
-        return y - gap
-
-    def document(self, notes):
-        if notes:
-            self.ppt.notes_slide.notes_text_frame.text = notes
+    def end(self, notes):
+        speaker_notes(self.ppt, notes)
         return "".join(self.dom) + "</section>"
 
-    def table(self, x, y, widths, data, size, row_h, *, emphasize_last=False):
-        rows = [line.split(" | ") for line in data.splitlines()]
-        table = self.ppt.shapes.add_table(
-            len(rows), len(widths), Pt(x), Pt(y), Pt(sum(widths)), Pt(row_h * len(rows))
-        ).table
-        table.first_row = table.horz_banding = False
-        for col, w in zip(table.columns, widths, strict=True):
-            col.width = Pt(w)
-        self.dom.append(
-            f'<table style="left:{x}pt;top:{y}pt;width:{sum(widths)}pt;font-size:{size}pt">'
-        )
-        for i, row in enumerate(rows):
-            table.rows[i].height = Pt(row_h)
-            bold = not i or (emphasize_last and i == len(rows) - 1)
-            fill = "F0F1F7" if not i else WHITE
-            self.dom.append(
-                f'<tr style="height:{row_h}pt;background:#{fill};font-weight:{700 if bold else 400}">'
-            )
-            for j, (v, w) in enumerate(zip(row, widths, strict=True)):
-                cell = table.cell(i, j)
-                cell.fill.solid()
-                cell.fill.fore_color.rgb = rgb(fill)
-                align = "right" if j else "left"
-                text_frame(
-                    cell.text_frame, [v], size, size * 1.16, INK, bold=bold, align=align
-                )
-                cell.vertical_anchor = MSO_ANCHOR.MIDDLE
-                cell.margin_left = cell.margin_right = Pt(6)
-                cell.margin_top = cell.margin_bottom = 0
-                props = cell._tc.get_or_add_tcPr()
-                for edge in ("L", "R", "T", "B"):
-                    line = etree.Element(qn("a:ln" + edge), w="9525")
-                    props.insert(0, line)
-                    if edge == "B":
-                        etree.SubElement(
-                            etree.SubElement(line, qn("a:solidFill")),
-                            qn("a:srgbClr"),
-                            val=HAIRLINE,
-                        )
-                    else:
-                        etree.SubElement(line, qn("a:noFill"))
-                self.dom.append(
-                    f'<td style="width:{w}pt;text-align:{align}">{html.escape(v)}</td>'
-                )
-            self.dom.append("</tr>")
-        self.dom.append("</table>")
-        return y + len(rows) * row_h
+
+def opening(s, field_image, title, lead, author, place):
+    s.picture(24, 76, 912, field_image)
+    first, second = title.split("|")
+    s.label(54, 108, 605, first, 42, WHITE, spacing=-1.42)
+    s.label(54, 155, 616, second, 40, ORANGE, spacing=-1.4)
+    s.label(56, 235, 504, lead, 22, WHITE, limit=3, spacing=-0.23)
+    s.label(56, 355, 500, author, 25, WHITE, spacing=-0.4)
+    s.label(56, 399, 500, place, 16, HAIRLINE)
 
 
-def cover(s, title, body):
-    course, author, supervisor, city = body
-    s.label(36, 27, 648, course, 13, WHITE, align="center")
-    s.label(78, 159, 564, title, 23, WHITE, bold=True, align="center", limit=3)
-    s.label(90, 297, 540, author, 14, WHITE, align="center")
-    s.label(90, 332, 540, supervisor, 14, WHITE, align="center")
-    s.label(180, 378, 360, city, 11, WHITE, align="center")
+def equation(s, lead, expression, closing):
+    s.label(42, 149, 866, lead, 22, limit=3, spacing=-0.25)
+    s.label(41, 254, 870, expression, 43, BLUE, spacing=-1.2)
+    return s.label(42, 351, 856, closing, 21, limit=4, spacing=-0.23)
 
 
-def example(s, body):
-    # The five inputs and four outputs are the same in both drawings.
-    frame = s.ppt.shapes.add_shape(
-        MSO_SHAPE.ROUNDED_RECTANGLE, Pt(36), Pt(74), Pt(363), Pt(302)
-    )
-    frame.adjustments[0] = 24 / 302
-    frame.fill.solid()
-    frame.fill.fore_color.rgb = rgb(WHITE)
-    frame.line.fill.background()
-    frame.shadow.inherit = False
-    s.dom.append(
-        '<div style="left:36pt;top:74pt;width:363pt;height:302pt;background:white;border-radius:24pt"></div>'
-    )
-    for x, label, count in [(131, "До прунинга", 20), (304, "После прунинга", 5)]:
-        s.label(x - 82, 108, 164, label, 15, bold=True, align="center")
-        s.label(x - 82, 317, 164, f"{count} весов", 15, align="center")
-        inputs = [(x - 54, 153 + 34 * j) for j in range(5)]
-        outputs = [(x + 54, 170 + 34 * j) for j in range(4)]
-        edges = (
-            [(i, j) for i in range(5) for j in range(4)]
-            if count == 20
-            else [(0, 0), (1, 2), (2, 1), (3, 3), (4, 2)]
-        )
-        drawing = [
-            '<svg viewBox="0 0 720 405" style="position:absolute;width:720pt;height:405pt;left:0;top:0">'
-        ]
-        for i, j in edges:
-            x1, y1 = inputs[i]
-            x2, y2 = outputs[j]
-            line = s.ppt.shapes.add_connector(
-                MSO_CONNECTOR.STRAIGHT, Pt(x1), Pt(y1), Pt(x2), Pt(y2)
-            )
-            line.line.color.rgb = rgb("707381")
-            line.line.width = Pt(1.1)
-            line.shadow.inherit = False
-            drawing.append(
-                f'<line x1="{x1}" y1="{y1}" x2="{x2}" y2="{y2}" stroke="#707381" stroke-width="1.1"/>'
-            )
-        for points, color in [(inputs, BLUE), (outputs, ORANGE)]:
-            for cx, cy in points:
-                dot = s.ppt.shapes.add_shape(
-                    MSO_SHAPE.OVAL, Pt(cx - 7), Pt(cy - 7), Pt(14), Pt(14)
-                )
-                dot.fill.solid()
-                dot.fill.fore_color.rgb = rgb(color)
-                dot.line.fill.background()
-                dot.shadow.inherit = False
-                drawing.append(f'<circle cx="{cx}" cy="{cy}" r="7" fill="#{color}"/>')
-        s.dom.append("".join(drawing) + "</svg>")
-    y = 98
-    for section in body[:-1]:
-        if section.startswith("**"):
-            key, section = section.split("\n")
-            y = s.label(439, y, 190, key.strip("*"), 14, bold=True) + 4
-        y = s.label(439, y, 235, section, 14, limit=5) + 16
-    if y - 16 > 367:
-        raise ValueError("Check example body")
-    s.label(36, 383, 363, body[-1], 11, WHITE, align="center")
-
-
-def outline(s, body):
-    y = 100
-    for block in body:
-        heading, details = block.split("\n", 1)
-        y = s.label(56, y, 562, heading.strip("*"), 16, bold=True) + 6
-        numbered = re.match(r"^\*\*\d\.", heading)
-        y = s.points(y, details, size=15.5, gap=4, indent=21 if numbered else 0) + 17
-    if y - 17 > 366:
-        raise ValueError(f"Check outline {heading}: {y - 17}")
-
-
-def method(s, body):
-    key, introduction, first, explanation, second, interpretation = body
-    s.label(56, 99, 560, key.strip("*"), 16, bold=True)
-    s.label(56, 127, 607, introduction, 15.5, limit=2)
-    s.label(55, 168, 610, first, 19, align="center", math=True)
-    s.label(56, 205, 610, explanation, 15.5, limit=2)
-    s.label(55, 236, 610, second, 19, align="center", math=True)
-    heading, text = interpretation.split("\n")
-    s.label(56, 279, 600, heading.strip("*"), 16, bold=True)
-    s.label(56, 305, 615, text, 15.5, limit=3)
-
-
-def illustrated(s, fig, body):
-    points, *captions = body
-    top = s.points(99, points, size=15, gap=5) + 12
-    if fig == "gradients":
-        for name, caption, cx in zip(
-            ("signs", "overlap"), captions, (202, 518), strict=True
+def table_slide(s, lead, data, closing):
+    s.label(42, 137, 874, lead, 19, limit=3, spacing=-0.21)
+    rows = data.splitlines()
+    y = 214
+    for i, row in enumerate(rows):
+        cols = row.split(" / ")
+        for j, (value, x, w) in enumerate(
+            zip(cols, [42, 497, 720], [450, 204, 196], strict=True)
         ):
-            s.plot(top, 294, 336 - top, name, caption, cx)
-            s.label(cx - 155, 345, 310, caption, 11, align="center", limit=2)
+            s.label(
+                x, y, w, value, 16 if not i else 18, GREY if not i else INK, right=j > 0
+            )
+        s.panel(42, y + 26, 875, 0.9, INK if not i else HAIRLINE)
+        y += 33 if len(rows) == 5 else 39
+    return s.label(42, y + 13, 868, closing, 19, limit=3, spacing=-0.2)
+
+
+def text_slide(s, lead, body, closing):
+    s.label(42, 138, 875, lead, 19, limit=3, spacing=-0.21)
+    y = 213
+    for row in body.splitlines():
+        key, description = row.split(" / ", 1)
+        s.panel(42, y - 10, 875, 0.8, HAIRLINE)
+        s.label(42, y, 214, key, 19, BLUE, limit=2, spacing=-0.23)
+        s.label(267, y, 652, description, 18, limit=2, spacing=-0.16)
+        y += 62
+    s.panel(42, y - 10, 875, 0.8, HAIRLINE)
+    return s.label(42, y + 7, 868, closing, 19, limit=3, spacing=-0.21)
+
+
+def chart_slide(s, fig, title, lead, detail, closing):
+    s.label(42, 136, 873, lead, 19, limit=2, spacing=-0.21)
+    s.picture(30, 197, 556, BASE / "figures/defense" / (fig + ".png"), title)
+    y = s.label(614, 217, 306, detail, 20, limit=6, spacing=-0.25)
+    return s.label(614, y + 19, 306, closing, 18, GREY, limit=5, spacing=-0.15)
+
+
+def compose(s, field_image, fig, title, lead, body, closing):
+    if fig == "cover":
+        opening(s, field_image, title, lead, body, closing)
+        return
+    s.label(40, 81, 885, title, 34, spacing=-1.05)
+    if fig == "formula":
+        bottom = equation(s, lead, body, closing)
+    elif fig == "table":
+        bottom = table_slide(s, lead, body, closing)
+    elif fig in ("protocol", "findings"):
+        bottom = text_slide(s, lead, body, closing)
     else:
-        s.plot(top, 555, 341 - top, fig, captions[0])
-        s.label(42, 349, 636, captions[0], 11, align="center")
+        bottom = chart_slide(s, fig, title, lead, body, closing)
+    if bottom > 470:
+        raise ValueError(f"{title} ends at {bottom}pt")
 
 
-def comparison(s, body):
-    setup, caption, table, results = body
-    s.label(56, 99, 560, setup, 15.5, limit=2)
-    s.label(74, 157, 570, caption, 12)
-    s.table(74, 177, [278, 128, 164], table, 14.5, 26)
-    s.points(304, results, 15, gap=5)
+def notes_layout(prs):
+    """Make the notes master discoverable to Office and fit a 16:9 slide above the text."""
+    master = prs.notes_master
+    ids = prs._element.find(qn("p:notesMasterIdLst"))
+    if ids is None:
+        ids = etree.Element(qn("p:notesMasterIdLst"))
+        prs._element.find(qn("p:sldMasterIdLst")).addnext(ids)
+        rid = prs.part.relate_to(master.part, RT.NOTES_MASTER)
+        etree.SubElement(ids, qn("p:notesMasterId"), {qn("r:id"): rid})
+    for shape in master.placeholders:
+        kind = shape.placeholder_format.type
+        if kind == PP_PLACEHOLDER.SLIDE_IMAGE:
+            shape.left, shape.top = Pt(36), Pt(35)
+            shape.width, shape.height = Pt(468), Pt(263.25)
+        elif kind == PP_PLACEHOLDER.BODY:
+            shape.left, shape.top = Pt(36), Pt(323)
+            shape.width, shape.height = Pt(468), Pt(358)
 
 
-def results(s, body):
-    caption, table, fig_caption = body
-    s.label(55, 97, 550, caption, 11.5)
-    bottom = s.table(
-        55, 118, [190, 163, 120, 137], table, 13, 18.75, emphasize_last=True
-    )
-    s.plot(bottom + 7, 551, 344 - bottom, "accuracy", fig_caption)
-    s.label(45, 355, 630, fig_caption, 11, align="center")
+def speaker_notes(slide, notes):
+    """Keep long paragraphs within the printable area of a portrait notes page."""
+    sheet = slide.notes_slide
+    frame = sheet.notes_text_frame
+    frame.text = notes
+    frame.word_wrap = True
+    frame.auto_size = MSO_AUTO_SIZE.NONE
+    frame.vertical_anchor = MSO_ANCHOR.TOP
+    frame.margin_left = frame.margin_right = frame.margin_top = frame.margin_bottom = 0
+    for paragraph in frame.paragraphs:
+        paragraph.font.size = Pt(15)
+        paragraph.space_after = Pt(7)
 
 
 def office_properties(prs, page):
@@ -634,51 +620,30 @@ def office_properties(prs, page):
 
 def slides(page):
     prs = Presentation()
-    prs.slide_width, prs.slide_height = Pt(720), Pt(405)
+    prs.slide_width, prs.slide_height = Pt(960), Pt(540)
     theme(prs)
-    pages = []
-    blocks = (HERE / "slides.md").read_text().strip().split("\n---\n")
+    notes_layout(prs)
+    field_image = field(page, 912, 398, 791, 219, 224)
+    logos = logo_images(page)
+    slides = []
+    blocks = slide_blocks()
     for i, block in enumerate(blocks, 1):
-        header, title, *body = block.strip().split("\n\n")
-        template, kind = header.removeprefix("## ").split(" / ")
-        note = ""
-        if body[-1].startswith("> "):
-            note = "\n".join(
-                line.removeprefix("> ") for line in body.pop().splitlines()
-            )
+        header, title, lead, body, closing, note = block.strip().split("\n\n")
+        tag, fig = header.removeprefix("## ").split(" / ")
+        note = speech(note)
         title = title.removeprefix("# ")
-        s = Slide(prs, template)
-        s.ppt.name = title.replace("|", " ")
-        if kind == "cover":
-            cover(s, title, body)
-        elif kind == "end":
-            s.label(35, 110, 650, title, 43, WHITE, bold=True, align="center", limit=2)
-            s.label(35, 342, 650, body[0], 14, WHITE, align="center", link=URL)
-        else:
-            s.frame(title, i)
-            layout = {
-                "outline": outline,
-                "example": example,
-                "method": method,
-                "comparison": comparison,
-                "results": results,
-            }.get(kind)
-            if layout:
-                layout(s, body)
-            else:
-                illustrated(s, kind, body)
-        pages.append(s.document(note))
-    css = """@page{size:720pt 405pt;margin:0}body{margin:0}
-    section{position:relative;width:720pt;height:405pt;break-after:page}
-    .background{inset:0;width:720pt;height:405pt}
-    .text,div,img,table{position:absolute;white-space:nowrap}a{color:inherit;text-decoration:none}
-    table{table-layout:fixed;border-collapse:collapse;font-family:Hub,sans-serif}
-    td{box-sizing:border-box;padding:0 6pt;border-bottom:.75pt solid #e6e6f0;color:#111}"""
+        s = Slide(prs)
+        s.frame(logos, tag, i, len(blocks), fig == "cover")
+        compose(s, field_image, fig, title, lead, body, closing)
+        slides.append(s.end(note))
+    css = """@page{size:960pt 540pt;margin:0}body{margin:0}
+    section{position:relative;width:960pt;height:540pt;break-after:page}
+    .text,div,img{position:absolute;white-space:nowrap}a{color:inherit;text-decoration:none}"""
     export(
         page,
-        markup("".join(pages), css, "Закиров Тимур · MobileNetV5"),
+        markup("".join(slides), css, "Закиров Тимур · MobileNetV5"),
         "slides",
-        ("960px", "540px"),
+        ("1280px", "720px"),
         "section",
     )
     office_properties(prs, page)
