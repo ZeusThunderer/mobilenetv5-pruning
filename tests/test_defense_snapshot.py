@@ -98,3 +98,29 @@ def test_presentation_sources_and_explorer():
             )
             notes = ElementTree.fromstring(ppt.read(f"ppt/notesSlides/notesSlide{i}.xml"))
             assert len("".join(notes.itertext())) > 75
+
+
+def test_defense_deck_has_the_program_theme_and_editable_content():
+    blocks = (BASE / "defense/slides.md").read_text().strip().split("\n---\n")
+    assert len(blocks) == 23
+    with ZipFile(BASE / "slides.pptx") as ppt:
+        theme = ElementTree.fromstring(ppt.read("ppt/theme/theme1.xml"))
+        colors = theme.find(".//{*}clrScheme")
+        assert colors.get("name") == "AI Talent Hub"
+        assert colors.find("{*}accent1/{*}srgbClr").get("val") == "FA5416"
+        assert colors.find("{*}accent2/{*}srgbClr").get("val") == "003DDC"
+        body = theme.find(".//{*}minorFont/{*}latin").get("typeface")
+        for i, block in enumerate(blocks, 1):
+            xml = ElementTree.fromstring(ppt.read(f"ppt/slides/slide{i}.xml"))
+            logos = {obj.get("descr") for obj in xml.findall(".//{*}pic/{*}nvPicPr/{*}cNvPr")}
+            assert {"ИТМО", "AI Talent Hub"} <= logos
+            faces = {tag.get("typeface") for tag in xml.findall(".//{*}rPr/{*}latin")}
+            assert body in faces and len(faces) == 2
+            # Every original heading and statement stays editable through the layout change.
+            raw = "".join("".join(xml.itertext()).split())
+            _, title, *items, note = block.strip().split("\n\n")
+            for label in [title.removeprefix("# "), *items]:
+                for part in label.replace("|", " / ").split(" / "):
+                    assert "".join(part.split()) in raw
+            notes = ElementTree.fromstring(ppt.read(f"ppt/notesSlides/notesSlide{i}.xml"))
+            assert note.removeprefix("> ") in "".join(notes.itertext())

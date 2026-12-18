@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+import identity as brand
 import matplotlib as mpl
 import matplotlib.pyplot as plt
 import numpy as np
@@ -12,13 +13,14 @@ BASE = Path(__file__).resolve().parents[1]
 DATA = BASE / "data/defense"
 OUT = BASE / "figures/defense"
 T = 295_889_472
-INK, BLUE, ORANGE, GRAY, MINT = "#122e42", "#11658e", "#c95328", "#607886", "#008074"
+INK, BLUE, ORANGE, GRAY = ("#" + color for color in (brand.INK, brand.BLUE, brand.ORANGE, brand.GREY))
+TEAL, GRID = "#008074", "#" + brand.HAIRLINE
 mpl.rcParams.update(
     {
-        "font.family": "DejaVu Sans",
-        "font.size": 11.6,
-        "axes.labelsize": 12,
-        "legend.fontsize": 10.6,
+        "font.family": [brand.SANS, "DejaVu Sans"],
+        "font.size": 13.2,
+        "axes.labelsize": 13.5,
+        "legend.fontsize": 12,
         "text.color": INK,
         "axes.labelcolor": INK,
         "xtick.color": INK,
@@ -26,14 +28,14 @@ mpl.rcParams.update(
         "axes.spines.top": False,
         "axes.spines.right": False,
         "axes.spines.left": False,
-        "axes.edgecolor": "#aec2c8",
+        "axes.edgecolor": "#A0A0AA",
         "axes.axisbelow": True,
-        "axes.titleweight": "bold",
+        "axes.titleweight": "normal",
         "legend.frameon": False,
         "lines.linewidth": 2.4,
         "axes.labelpad": 8,
         "axes.titlepad": 10,
-        "axes.prop_cycle": mpl.cycler(color=[BLUE, ORANGE, MINT, INK]),
+        "axes.prop_cycle": mpl.cycler(color=[BLUE, ORANGE, TEAL, INK]),
     }
 )
 
@@ -47,7 +49,7 @@ def axis(x, y, cols=1):
     for a in np.atleast_1d(axes):
         a.set(xlabel=x, ylabel=y)
         a.tick_params(length=0, pad=6)
-        a.grid(axis="y", color="#dde6ea")
+        a.grid(axis="y", color=GRID)
         a.yaxis.set_major_formatter(mpl.ticker.FuncFormatter(fmt))
         a.xaxis.set_major_formatter(mpl.ticker.FuncFormatter(fmt))
     return axes
@@ -64,12 +66,12 @@ def save(name):
 
 def bars(a, names, values, nd=1, colors=None):
     a.grid(False)
-    a.grid(axis="x", color="#dde6ea")
+    a.grid(axis="x", color=GRID)
     h = a.barh(np.arange(len(names)), values, color=colors or BLUE, height=0.54)
     a.set_yticks(np.arange(len(names)), names)
     a.invert_yaxis()
     a.set_xlim(0, max(values) * 1.21)
-    a.bar_label(h, labels=[f"{v:.{nd}f}".replace(".", ",") for v in values], padding=5, size=11)
+    a.bar_label(h, labels=[f"{v:.{nd}f}".replace(".", ",") for v in values], padding=5, size=12.8)
 
 
 def history():
@@ -92,18 +94,17 @@ def history():
             (T / row.live, row.top1 * 100),
             xytext=off,
             textcoords="offset points",
-            weight="bold",
             arrowprops={"arrowstyle": "-", "lw": 0.85, "color": GRAY},
         )
     a.axhline(81.3, color=GRAY, ls="--", lw=1.2, label="Порог 81,30%")
     a.set_ylim(80.95, 84.9)
-    a.legend(loc="lower left")
+    a.legend(loc="lower left", bbox_to_anchor=(0, 0.11))
     save("accuracy")
     a = axis("Шаг, тыс.", "Top-1 на holdout, %")
     a.plot(dense.step / 1000, dense.top1 * 100, ".-")
     for step, label in [(50, "Слабее аугментация"), (150, "Старт срезов")]:
         a.axvline(step, c=ORANGE, ls="--", lw=1.5)
-        a.text(step - 2, 71, label, ha="right", color=ORANGE, weight="bold")
+        a.text(step - 2, 71, label, ha="right", color="#AE3305")
     save("dense")
     a = axis("Сжатие, ×", "Top-1 на holdout, %")
     a.plot(early.compression, 100 * early.top1, label="Первая ветка до 420 тыс. шагов", c=ORANGE)
@@ -115,7 +116,7 @@ def history():
     r = signed.assign(gain=-signed.live.diff() / 1000).query("290 <= cycle <= 353")
     a.bar(r.cycle, r.gain, color=[ORANGE if 315 < j <= 327 else BLUE for j in r.cycle])
     a.axvspan(315.5, 327.5, color=ORANGE, alpha=0.12)
-    a.text(321.5, a.get_ylim()[1] * 0.77, "4 012\nза 12 циклов", ha="center", color=ORANGE, weight="bold")
+    a.text(321.5, a.get_ylim()[1] * 0.77, "4 012\nза 12 циклов", ha="center", color="#AE3305")
     save("stall")
     a = axis("Сжатие, ×", "Потеря top-1 от C400, п.п.")
     anchors = [signed.iloc[i - 1] for i in [400, 429, 450]] + [retained.iloc[-1]]
@@ -128,7 +129,6 @@ def history():
             (x, y),
             xytext={"C400": (3, 15), "C429": (-15, 42), "C450": (-56, 23), "Финал": (-104, 0)}[label],
             textcoords="offset points",
-            weight="bold",
         )
     a.set_ylim(-0.12, 2.4)
     save("cost")
@@ -179,7 +179,7 @@ def gradient():
         ["1/8", "1/4", "1/2", "Полный проход"],
         100 * d.overlap / d.reference_selected,
         1,
-        [ORANGE, BLUE, BLUE, MINT],
+        [ORANGE, BLUE, BLUE, TEAL],
     )
     save("overlap")
     d = data("event-linearity")
@@ -263,7 +263,7 @@ def controls():
         ("delta_top1_pp", "pairs-top", "Средняя разница top-1, п.п.", 1),
     ]:
         a = axis("Цикл", label)
-        a.bar(d.cycle, d[col] * factor, color=[ORANGE if (v > 0) == (factor == 1000) else MINT for v in d[col]])
+        a.bar(d.cycle, d[col] * factor, color=[ORANGE if (v > 0) == (factor == 1000) else TEAL for v in d[col]])
         a.axhline(0, color=INK, lw=1.2)
         a.axhline(d[col].mean() * factor, color=BLUE, lw=2, ls="--", label="Среднее по 21 паре")
         a.set_xticks(np.arange(430, 451, 2))
@@ -285,7 +285,7 @@ def controls():
         ["Откат после среза", "Откат без среза", "Срез принят", "Обновление принято"],
         list(n["outcome_minutes"].values()),
         1,
-        [ORANGE, "#e29061", BLUE, MINT],
+        [ORANGE, "#FFAC87", BLUE, TEAL],
     )
     save("budget")
     r = data("blocks")
@@ -389,7 +389,7 @@ def topology():
         ["1 вход", "До 2", "До 4", "До 8", "До 16", "Все строки"],
         [*byrow, 100 * r.removed.sum() / r.initial_live.sum()],
         1,
-        [GRAY, BLUE, BLUE, BLUE, ORANGE, MINT],
+        [GRAY, BLUE, BLUE, BLUE, ORANGE, TEAL],
     )
     save("rows")
 

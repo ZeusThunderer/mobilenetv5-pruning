@@ -28,6 +28,23 @@ An incomplete window never earns credit. The explorer shows both counts separate
 the `live` field belongs to the proposed branch and `confirmed_live` to the accepted history.
 Unix timestamps are in seconds. Accuracy is stored as a fraction except for explicitly named pp fields.
 
+## Design and type
+
+The report and deck follow the [AI Talent Hub programme](https://ai.itmo.ru/) and its
+[community page](https://ai.itmo.ru/about). The AI Talent Hub wordmark is the header SVG
+from the community page. The Russian [ИТМО mark](https://static.tildacdn.com/tild3038-3462-4339-b631-623639333631/_3.svg)
+comes from the same header. Both are stored in [brand/](defense/brand/) for offline printing.
+The orange dot pattern is a decorative illustration. The two bars on the report cover compare
+the number of weight positions with the actual number of nonzero weights.
+
+The PDFs include the glyphs required for viewing on other machines. PowerPoint uses the installed
+TT Interphases Pro Regular and Helvetica Monospaced W1G Regular fonts. For the same typography at
+build time, set `AITH_FONT_DIR` to a directory containing `TT-Interphases-Pro-Regular.otf` and
+`HelveticaMonospacedW1G-Rg.otf`, or install the fonts where Matplotlib can find them. On WSL
+the directory for fonts installed for one Windows user is usually
+`/mnt/c/Users/<user>/AppData/Local/Microsoft/Windows/Fonts`. The repository does not include
+standalone font files. Rebuilding without these fonts uses Liberation Sans and Liberation Mono.
+
 ## Build locally
 
 The frozen narrative and plots are [report.md](defense/report.md), [cover](defense/cover.html),
@@ -37,7 +54,7 @@ editable text and embedded figure images, and exports a PDF from the same layout
 and all CSVs remain available for editing. No external service is contacted during rendering.
 
 Use the project environment for NumPy, pandas, matplotlib and Pillow. For the documents also install
-Pandoc, Lato, DejaVu Sans, Liberation Sans and Latin Modern Math. The extra packages below can live
+Pandoc, DejaVu Sans, Liberation Sans, Liberation Mono and Latin Modern Math. The extra packages below can live
 in a separate environment. On a machine with a Playwright-compatible Chromium binary set
 `CHROMIUM` to the full executable path or run the install command once.
 
