@@ -6,11 +6,13 @@ from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
 
 BASE = Path(__file__).resolve().parents[1]
-GUIDE = """Закиров Тимур · ИТМО · Эффективные нейросети
+GUIDE = """Закиров Тимур · ИТМО · Эффективные модели глубокого обучения
 Прунинг MobileNetV5-300M на ImageNet
 Результаты на 18 декабря 2026 года
 
-01. Отчёт содержит описание экспериментов, формулы, сравнения и выводы.
+01. В оглавлении отчёта на странице 2 можно выбрать раздел. В главе 4
+    я разбираю ошибки исходного подхода, в главе 5 проверяю изменения.
+    Итоговые результаты начинаются на странице 29, выводы на странице 35.
 02. В презентации 20 основных слайдов и 3 дополнительных.
 03. В PowerPoint можно посмотреть заметки к выступлению. В презентации
     используются TT Interphases Pro и Helvetica Monospaced W1G.
@@ -54,11 +56,15 @@ def package(path):
         raise ValueError("Incomplete figure set")
     with ZipFile(path, "x", ZIP_DEFLATED, compresslevel=8) as archive:
         for name, body in entries.items():
-            if not body or any(x in body for x in (b"/mnt/d/", b"/home/timur/", b"DATA_TOKEN")):
+            if not body or any(
+                x in body for x in (b"/mnt/d/", b"/home/timur/", b"DATA_TOKEN")
+            ):
                 raise ValueError(name)
             archive.writestr(name, body)
     with ZipFile(path) as archive:
-        if archive.testzip() is not None or any(archive.read(k) != b for k, b in entries.items()):
+        if archive.testzip() is not None or any(
+            archive.read(k) != b for k, b in entries.items()
+        ):
             raise ValueError("Archive verification failed")
     print(path, len(entries), "files", hashlib.sha256(path.read_bytes()).hexdigest())
 

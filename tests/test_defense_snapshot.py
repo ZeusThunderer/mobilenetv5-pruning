@@ -22,7 +22,9 @@ def test_endpoint_is_accepted_and_not_the_last_or_the_smallest_seen():
     receipt = json.loads((DATA / "endpoint.json").read_text())
     w = receipt["window"]
     assert [r["step"] for r in w] == [1503000, 1503250, 1503500]
-    assert all(r["n"] == 10_000 and r["live_weights"] == receipt["live_weights"] for r in w)
+    assert all(
+        r["n"] == 10_000 and r["live_weights"] == receipt["live_weights"] for r in w
+    )
     assert min(r["top1"] for r in w) == receipt["min_top1"] >= 0.813
     assert max(r["loss"] for r in w) < 0.720
     assert receipt["compression"] == receipt["total"] / receipt["live_weights"]
@@ -30,7 +32,10 @@ def test_endpoint_is_accepted_and_not_the_last_or_the_smallest_seen():
     decisions = records("decisions")
     assert decisions[-1]["step"] == "1521000" and decisions[-1]["mode"] == "refresh"
     assert decisions[-1]["gain"] == "0"
-    assert decisions[-2]["action"] == "rollback" and int(decisions[-2]["live"]) < receipt["live_weights"]
+    assert (
+        decisions[-2]["action"] == "rollback"
+        and int(decisions[-2]["live"]) < receipt["live_weights"]
+    )
     assert [r for r in decisions if int(r["gain"])][-1]["step"] == str(receipt["step"])
     before = 103_452_216
     for row in decisions:
@@ -57,7 +62,46 @@ def test_census_matches_selected_and_intermediate_models():
     subset = [r for r in rows if r["eligible"] == "1"]
     assert len(subset) == 218
     for name, count in (("H", 309), ("final", 323)):
-        assert sum(int(r[name + "_empty_columns"]) - int(r["C450_empty_columns"]) for r in subset) == count
+        assert (
+            sum(
+                int(r[name + "_empty_columns"]) - int(r["C450_empty_columns"])
+                for r in subset
+            )
+            == count
+        )
+
+
+def test_target_budget_accounts_for_positions_outside_the_final_selection():
+    rows = records("masks")
+    fixed = [r for r in rows if r["eligible"] == "0"]
+    assert len(fixed) == 65 and all(r["C450"] == r["final"] for r in fixed)
+    held = sum(int(r["final"]) for r in fixed)
+    eligible = sum(int(r["size"]) for r in rows if r["eligible"] == "1")
+    limit = sum(int(r["size"]) for r in rows) // 20
+    assert held == 10_553_879 and eligible == 274_251_776
+    assert limit - held == 4_240_594
+    fraction = f"{100 * (limit - held) / eligible:.2f}%".replace(".", ",")
+    equation = f"{limit:,} − {held:,} = {limit - held:,}".replace(",", " ")
+    assert equation in (BASE / "defense/slides.md").read_text()
+    for name in ("slides", "report"):
+        assert fraction in (BASE / f"defense/{name}.md").read_text()
+
+
+def test_early_comparison_uses_nearest_density_and_distinct_training_durations():
+    early = records("early")[-1]
+    later = min(
+        records("signed"), key=lambda row: abs(int(row["live"]) - int(early["live"]))
+    )
+    assert (
+        early["step"] == "420000"
+        and later["cycle"] == "224"
+        and later["step"] == "719750"
+    )
+    assert int(later["live"]) - int(early["live"]) == 59_893
+    assert 100 * (float(later["top1"]) - float(early["top1"])) == pytest.approx(5.76)
+    for name in ("slides", "report"):
+        source = (BASE / f"defense/{name}.md").read_text()
+        assert all(value in source for value in ("78,27%", "84,03%", "5,76"))
 
 
 def test_replay_counts_complete_windows_separately():
@@ -66,19 +110,41 @@ def test_replay_counts_complete_windows_separately():
     assert len(trials) == 49
     assert sum(int(r["removed"]) for r in rows) == 825_000
     for cap, complete, partial in ((0.720, 11, 0), (0.721, 11, 11), (0.722, 12, 22)):
-        passed = [r for r in trials.values() if float(r["top1_min"]) >= 0.813 and float(r["ce_max"]) <= cap]
+        passed = [
+            r
+            for r in trials.values()
+            if float(r["top1_min"]) >= 0.813 and float(r["ce_max"]) <= cap
+        ]
         assert sum(int(r["readings"]) == 3 for r in passed) == complete
         assert len(passed) == complete + partial
     pairs = [r for r in records("pairs") if int(r["cycle"]) >= 430]
     assert len(pairs) == 21 and all(float(x["delta_ce"]) > 0 for x in pairs)
     assert sum(float(x["delta_top1_pp"]) < 0 for x in pairs) == 19
-    assert sum(float(x["delta_ce"]) for x in pairs) / 21 == pytest.approx(0.002058, abs=0.000001)
+    assert sum(float(x["delta_ce"]) for x in pairs) / 21 == pytest.approx(
+        0.002058, abs=0.000001
+    )
 
 
 def test_presentation_sources_and_explorer():
     md = (BASE / "defense/report.md").read_text()
-    assert len(md.split("\n---\n")) == 42
-    for f in re.findall(r"\]\((\.\./figures/defense/[^)]+)\)", md):
+    chapters = re.findall(r"^# (.*?) / ", md, re.MULTILINE)
+    assert len(chapters) == len(md.split("\n---\n")) == 48
+    assert list(dict.fromkeys(chapters))[:10] == [
+        "Введение",
+        "1. Модель и теоретические основы",
+        "2. Методика эксперимента",
+        "3. Первые результаты",
+        "4. Анализ ошибок исходного подхода",
+        "5. Изменения метода",
+        "6. Результаты и обсуждение",
+        "Заключение",
+        "Дальнейшая работа",
+        "Литература",
+    ]
+    assert md.count("\nTable: ") == 12
+    figures = re.findall(r"\]\((\.\./figures/defense/[^)]+)\)", md)
+    assert len(set(figures)) == len(figures) == 30
+    for f in figures:
         assert (BASE / "defense" / f).is_file()
     assert len(list((BASE / "figures/defense").glob("*.png"))) == 30
     page = (BASE / "explorer.html").read_text()
@@ -96,7 +162,9 @@ def test_presentation_sources_and_explorer():
             assert b"github.com/ZeusThunderer/mobilenetv5-pruning" in ppt.read(
                 f"ppt/slides/_rels/slide{i}.xml.rels"
             )
-            notes = ElementTree.fromstring(ppt.read(f"ppt/notesSlides/notesSlide{i}.xml"))
+            notes = ElementTree.fromstring(
+                ppt.read(f"ppt/notesSlides/notesSlide{i}.xml")
+            )
             assert len("".join(notes.itertext())) > 75
 
 
@@ -112,7 +180,9 @@ def test_defense_deck_has_the_program_theme_and_editable_content():
         body = theme.find(".//{*}minorFont/{*}latin").get("typeface")
         for i, block in enumerate(blocks, 1):
             xml = ElementTree.fromstring(ppt.read(f"ppt/slides/slide{i}.xml"))
-            logos = {obj.get("descr") for obj in xml.findall(".//{*}pic/{*}nvPicPr/{*}cNvPr")}
+            logos = {
+                obj.get("descr") for obj in xml.findall(".//{*}pic/{*}nvPicPr/{*}cNvPr")
+            }
             assert {"ИТМО", "AI Talent Hub"} <= logos
             faces = {tag.get("typeface") for tag in xml.findall(".//{*}rPr/{*}latin")}
             assert body in faces and len(faces) == 2
@@ -120,7 +190,9 @@ def test_defense_deck_has_the_program_theme_and_editable_content():
             raw = "".join("".join(xml.itertext()).split())
             _, title, *items, note = block.strip().split("\n\n")
             for label in [title.removeprefix("# "), *items]:
-                for part in label.replace("|", " / ").split(" / "):
+                for part in re.split(r"\||\n| / ", label):
                     assert "".join(part.split()) in raw
-            notes = ElementTree.fromstring(ppt.read(f"ppt/notesSlides/notesSlide{i}.xml"))
+            notes = ElementTree.fromstring(
+                ppt.read(f"ppt/notesSlides/notesSlide{i}.xml")
+            )
             assert note.removeprefix("> ") in "".join(notes.itertext())

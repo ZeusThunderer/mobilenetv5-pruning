@@ -8,7 +8,7 @@ cost of removing individual Conv and Linear weights. The selected model retains 
 The 20× target was missed. The experiment measures parameter counts. A dense checkpoint still stores
 zeros and no inference speedup was measured.
 
-[Отчёт, 43 страницы](submission/report.pdf) · [Презентация, PDF](submission/slides.pdf) ·
+[Отчёт, 50 страниц](submission/report.pdf) · [Презентация, PDF](submission/slides.pdf) ·
 [Редактируемые слайды с заметками, PPTX](submission/slides.pptx) ·
 [Интерактивные графики, скачать HTML](submission/explorer.html) · [Вопросы к защите](submission/questions.pdf)
 

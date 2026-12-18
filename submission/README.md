@@ -4,7 +4,11 @@
 · [Подготовка к защите](questions.pdf)
 
 The report, 20 main slides, three technical backup slides and speaker notes are in Russian.
-The 43-page report uses tuning holdout results through December 18. The most compressed checkpoint
+The 50-page report follows the research question from the network and first-order approximation
+through two early runs at similar compression, the tests of that approximation, alternative methods
+and the final comparison. Its linked contents lead to the conclusions on page 35, the proposed
+controlled experiment on page 36 and four technical appendices from page 38.
+The report uses tuning holdout results through December 18. The most compressed checkpoint
 that passed the full rule is step 1,503,500. See [the three readings and model SHA-256](data/defense/endpoint.json).
 The separate four-page [speaker guide](defense/questions.md) stays outside the instructor archive.
 
@@ -34,8 +38,8 @@ The report and deck follow the [AI Talent Hub programme](https://ai.itmo.ru/) an
 [community page](https://ai.itmo.ru/about). The AI Talent Hub wordmark is the header SVG
 from the community page. The Russian [ИТМО mark](https://static.tildacdn.com/tild3038-3462-4339-b631-623639333631/_3.svg)
 comes from the same header. Both are stored in [brand/](defense/brand/) for offline printing.
-The orange dot pattern is a decorative illustration. The two bars on the report cover compare
-the number of weight positions with the actual number of nonzero weights.
+The orange dot pattern is a decorative illustration. The report uses numbered sections.
+Both documents use open layouts for equations, comparisons and figures.
 
 The PDFs include the glyphs required for viewing on other machines. PowerPoint uses the installed
 TT Interphases Pro Regular and Helvetica Monospaced W1G Regular fonts. For the same typography at
@@ -49,7 +53,7 @@ standalone font files. Rebuilding without these fonts uses Liberation Sans and L
 
 The frozen narrative and plots are [report.md](defense/report.md), [cover](defense/cover.html),
 [slides.md](defense/slides.md) and [plots.py](defense/plots.py). The source inside each slide block
-contains its section, heading, number, explanation and speaker notes. The Python renderer builds
+contains its section, heading, introduction, evidence, interpretation and speaker notes. The Python renderer builds
 editable text and embedded figure images, and exports a PDF from the same layout. The figure PNGs
 and all CSVs remain available for editing. No external service is contacted during rendering.
 

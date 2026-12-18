@@ -107,9 +107,39 @@ def history():
         a.text(step - 2, 71, label, ha="right", color="#AE3305")
     save("dense")
     a = axis("Сжатие, ×", "Top-1 на holdout, %")
-    a.plot(early.compression, 100 * early.top1, label="Первая ветка до 420 тыс. шагов", c=ORANGE)
-    d = signed[T / signed.live <= 1.585]
-    a.plot(T / d.live, 100 * d.top1, label="Позднее, принятые циклы", c=BLUE)
+    # End both curves at the closest available pair, before any subsequent cycles.
+    end = early.iloc[-1]
+    repeat = signed.loc[(signed.live - end.live).abs().idxmin()]
+    d = signed[signed.cycle <= repeat.cycle]
+    a.plot(early.compression, 100 * early.top1, label="Первый прогон", c=ORANGE)
+    a.plot(T / d.live, 100 * d.top1, label=f"Циклы C1–C{repeat.cycle:.0f}", c=BLUE)
+    x = T / end.live
+    a.set_xlim(0.99, x + 0.095)
+    a.set_ylim(77.8, 84.95)
+    a.set_xticks(np.arange(1, 1.61, 0.1))
+    a.plot([x, T / repeat.live], 100 * np.array([end.top1, repeat.top1]), ":", color=GRAY, lw=1.2)
+    for row, color in [(end, ORANGE), (repeat, BLUE)]:
+        point = T / row.live, row.top1 * 100
+        a.scatter(*point, s=64, color=color, zorder=5)
+        a.annotate(
+            f"{point[1]:.2f}%".replace(".", ","),
+            point,
+            xytext=(9, 0),
+            textcoords="offset points",
+            va="center",
+            color=INK,
+            fontsize=14,
+        )
+    delta = 100 * (repeat.top1 - end.top1)
+    a.annotate(
+        f"{delta:.2f}".replace(".", ",") + " п.п.",
+        (x, 50 * (end.top1 + repeat.top1)),
+        xytext=(9, 8),
+        textcoords="offset points",
+        va="center",
+        color=GRAY,
+        fontsize=13,
+    )
     a.legend(loc="lower left")
     save("early")
     a = axis("Номер принятого цикла", "Убрано за цикл, тыс. весов")

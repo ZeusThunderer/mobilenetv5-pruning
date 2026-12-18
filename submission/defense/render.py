@@ -59,7 +59,10 @@ def logo_images(page):
     # A high-resolution fallback lets PowerPoint viewers without SVG support show both marks.
     result = {}
     for name in ("itmo", "ai-talent-hub"):
-        src = "data:image/svg+xml;base64," + base64.b64encode((BRAND / (name + ".svg")).read_bytes()).decode()
+        src = (
+            "data:image/svg+xml;base64,"
+            + base64.b64encode((BRAND / (name + ".svg")).read_bytes()).decode()
+        )
         result[name] = page.evaluate(
             """async src => {
             const image = new Image();
@@ -77,9 +80,11 @@ def logo_images(page):
 
 
 def markup(body, css, title):
+    body = body.replace('src="defense/', f'src="{BASE.as_uri()}/defense/')
+    body = body.replace('src="figures/', f'src="{BASE.as_uri()}/figures/')
     return (
         f'<!doctype html><html lang="ru"><meta charset="utf-8"><title>{title}</title>'
-        f'<base href="{BASE.as_uri()}/"><style>{font_css()}{css}</style><body>{body}</body></html>'
+        f"<style>{font_css()}{css}</style><body>{body}</body></html>"
     )
 
 
@@ -89,7 +94,9 @@ def export(page, doc, name, size, selector):
     page.evaluate("document.fonts.ready")
     if not page.evaluate("[...document.fonts].every(font => font.status === 'loaded')"):
         raise ValueError(f"{name} font loading failed")
-    bad = page.evaluate("Array.from(document.images).filter(i=>!i.naturalWidth).map(i=>i.src)")
+    bad = page.evaluate(
+        "Array.from(document.images).filter(i=>!i.naturalWidth).map(i=>i.src)"
+    )
     if bad:
         raise ValueError(f"Image load error {bad}")
     if name in ("report", "questions"):
@@ -166,31 +173,77 @@ def report(page, name="report"):
     chunks = [s.removeprefix("\n</div>").strip() for s in chunks]
     chunks = [re.sub(r"^\s*</div>", "", s) for s in chunks]
     sections = []
-    has_cover = int(name == "report")
-    for i, chunk in enumerate(chunks, 1 + has_cover):
+    chapters = {}
+    figure_number = table_number = 0
+    is_report = name == "report"
+    count = len(chunks) + (2 if is_report else 0)
+
+    def layout(i, part, body):
+        return f"""<section id="p{i}"><header>
+          <img src="defense/brand/ai-talent-hub.svg" alt="AI Talent Hub">
+          <b>{part}</b><span>MobileNetV5-300M / ImageNet</span></header>
+          <main>{body}</main><footer>
+          <span><img src="defense/brand/itmo.svg" alt="ИТМО">{AUTHOR}</span>
+          <strong>{i:02} / {count}</strong></footer></section>"""
+
+    def table(match):
+        nonlocal table_number
+        table_number += 1
+        return f"<caption><span>Таблица {table_number}.</span> {match[1]}</caption>"
+
+    def figure(match):
+        nonlocal figure_number
+        figure_number += 1
+        src, desc = match.groups()
+        return (
+            f'<figure><img src="{src}" alt="{desc}"><figcaption>'
+            f"<span>Рисунок {figure_number}.</span> {desc}</figcaption></figure>"
+        )
+
+    for i, chunk in enumerate(chunks, 3 if is_report else 1):
         m = re.search(r"<h1[^>]*>(.*?) / (.*?)</h1>", chunk)
         if not m:
             raise ValueError(chunk[:180])
         part, title = m.groups()
+        chapters.setdefault(part, i)
         content = chunk.replace(m[0], f"<h1>{title}</h1>")
         content = re.sub(
-            r'<p><img src="([^"]+)" alt="([^"]*)"\s*/?></p>',
-            r'<figure><img src="\1"><figcaption>\2</figcaption></figure>',
+            r'<p><img src="([^"]+)" alt="([^"]*)"\s*/?></p>', figure, content
+        )
+        content = re.sub(r"<caption>(.*?)</caption>", table, content)
+        content = re.sub(
+            r"<strong>([a-f0-9]{64})</strong>",
+            r'<strong class="digest">\1</strong>',
             content,
         )
-        sections.append(f"""<section id="p{i}"><header>
-          <img src="defense/brand/ai-talent-hub.svg" alt="AI Talent Hub">
-          <b>[{part}]</b><span>MobileNetV5-300M / ImageNet</span></header>
-          <main>{content}</main><footer>
-          <span><img src="defense/brand/itmo.svg" alt="ИТМО">{AUTHOR}</span>
-          <strong>{i:02} / {len(chunks) + has_cover}</strong></footer></section>""")
+        sections.append(layout(i, part, content))
     cover = ""
-    if has_cover:
-        cover = (HERE / "cover.html").read_text().replace("@@FIELD@@", field(page, 752, 548, 596, 397, 240))
+    if is_report:
+        if table_number != 12 or figure_number != 30:
+            raise ValueError(
+                f"Check captions for {table_number} tables and {figure_number} figures"
+            )
+        toc = "<h1>Содержание</h1><nav>"
+        for chapter, page_number in chapters.items():
+            kind = "appendix" if chapter.startswith("Приложение") else "chapter"
+            toc += f'<a class="{kind}" href="#p{page_number}">{chapter}<span>{page_number}</span></a>'
+        toc += (
+            "</nav><p>В основном тексте я разбираю путь от первых срезов до выбора модели. "
+            "В приложениях собраны дополнительные измерения, расчёт времени и данные "
+            "для воспроизведения результатов.</p>"
+        )
+        sections.insert(0, layout(2, "Оглавление", toc))
+        cover = (
+            (HERE / "cover.html")
+            .read_text()
+            .replace("@@FIELD@@", field(page, 752, 548, 596, 397, 240))
+        )
     doc = markup(
         cover + "".join(sections),
         (HERE / "report.css").read_text(),
-        "Закиров Тимур · Прунинг MobileNetV5 на ImageNet" if has_cover else "Вопросы к защите",
+        "Закиров Тимур · Прунинг MobileNetV5 на ImageNet"
+        if is_report
+        else "Вопросы к защите",
     )
     export(page, doc, name, ("210mm", "297mm"), "section")
 
@@ -227,7 +280,9 @@ def theme(prs):
     fonts.set("name", "AI Talent Hub")
     for kind in ("majorFont", "minorFont"):
         fonts.find(qn("a:" + kind)).find(qn("a:latin")).set("typeface", SANS)
-    part.blob = etree.tostring(tree, encoding="UTF-8", xml_declaration=True, standalone=True)
+    part.blob = etree.tostring(
+        tree, encoding="UTF-8", xml_declaration=True, standalone=True
+    )
 
 
 def wrap_lines(font, text, width, tracking):
@@ -250,7 +305,9 @@ def wrap_lines(font, text, width, tracking):
             if length > width:
                 break
             count, cost, lines = best[start]
-            orphan = re.search(r"(?:^| )(?:[а-яё]|на|из|за|до|со|по|при)$", line, re.IGNORECASE)
+            orphan = re.search(
+                r"(?:^| )(?:[а-яё]|на|из|за|до|со|по|при)$", line, re.IGNORECASE
+            )
             bad_break = bool(orphan or line.startswith("— "))
             penalty = (width - length) ** 2 + bad_break * width**2
             choices.append((count + 1, cost + penalty, [*lines, line]))
@@ -267,18 +324,15 @@ class Slide:
         self.ppt.background.fill.fore_color.rgb = rgb(WHITE)
         self.dom = ["<section>"]
 
-    def panel(self, x, y, w, h, fill, radius=0):
-        shape = MSO_SHAPE.ROUNDED_RECTANGLE if radius else MSO_SHAPE.RECTANGLE
-        obj = self.ppt.shapes.add_shape(shape, Pt(x), Pt(y), Pt(w), Pt(h))
-        if radius:
-            obj.adjustments[0] = radius / min(w, h)
+    def panel(self, x, y, w, h, fill):
+        obj = self.ppt.shapes.add_shape(MSO_SHAPE.RECTANGLE, Pt(x), Pt(y), Pt(w), Pt(h))
         obj.fill.solid()
         obj.fill.fore_color.rgb = rgb(fill)
         obj.line.fill.background()
         obj.shadow.inherit = False
         self.dom.append(
             f'<div style="left:{x}pt;top:{y}pt;width:{w}pt;height:{h}pt;'
-            f'border-radius:{radius}pt;background:#{fill}"></div>'
+            f'background:#{fill}"></div>'
         )
 
     def label(
@@ -298,7 +352,11 @@ class Slide:
         leading=1.16,
     ):
         font = ImageFont.truetype(str(MONO_PATH if mono else SANS_PATH), size * 4)
-        lines = [line for part in text.split("|") for line in wrap_lines(font, part, w * 0.972, spacing)]
+        lines = [
+            line
+            for part in text.split("|")
+            for line in wrap_lines(font, part, w * 0.972, spacing)
+        ]
         if len(lines) > limit:
             raise ValueError(f"Too many lines {lines}")
         lh = size * leading
@@ -363,68 +421,90 @@ class Slide:
             ),
         ]:
             self.picture(x, y, width, logos[key], label, BRAND / (key + ".svg"))
-        self.label(471, 28, 448, f"[{tag}]", 13, GREY, mono=True, right=True)
+        self.label(435, 28, 484, tag, 13, GREY, mono=True, right=True)
         if not hero:
             self.panel(41, 65, 878, 0.8, HAIRLINE)
             self.panel(41, 482, 878, 0.8, HAIRLINE)
         self.label(41, 501, 255, AUTHOR + "   /   2026", 13, GREY)
         self.label(324, 501, 412, URL[8:], 13, GREY, link=URL)
         self.panel(846, 505, 7, 7, ORANGE)
-        self.label(855, 501, 64, f"{index:02} / {total}", 12, INK, mono=True, right=True)
+        self.label(
+            855, 501, 64, f"{index:02} / {total}", 12, INK, mono=True, right=True
+        )
 
     def end(self, notes):
         self.ppt.notes_slide.notes_text_frame.text = notes
         return "".join(self.dom) + "</section>"
 
 
-def opening(s, field_image, fig, title, metric, lead, detail):
+def opening(s, field_image, title, lead, author, place):
     s.picture(24, 76, 912, field_image)
+    first, second = title.split("|")
+    s.label(54, 108, 605, first, 42, WHITE, spacing=-1.42)
+    s.label(54, 155, 616, second, 40, ORANGE, spacing=-1.4)
+    s.label(56, 235, 504, lead, 22, WHITE, limit=3, spacing=-0.23)
+    s.label(56, 355, 500, author, 25, WHITE, spacing=-0.4)
+    s.label(56, 399, 500, place, 16, HAIRLINE)
+
+
+def equation(s, lead, expression, closing):
+    s.label(42, 149, 866, lead, 22, limit=3, spacing=-0.25)
+    s.label(41, 254, 870, expression, 43, BLUE, spacing=-1.2)
+    return s.label(42, 351, 856, closing, 21, limit=4, spacing=-0.23)
+
+
+def table_slide(s, lead, data, closing):
+    s.label(42, 137, 874, lead, 19, limit=3, spacing=-0.21)
+    rows = data.splitlines()
+    y = 214
+    for i, row in enumerate(rows):
+        cols = row.split(" / ")
+        for j, (value, x, w) in enumerate(
+            zip(cols, [42, 497, 720], [450, 204, 196], strict=True)
+        ):
+            s.label(
+                x, y, w, value, 16 if not i else 18, GREY if not i else INK, right=j > 0
+            )
+        s.panel(42, y + 26, 875, 0.9, INK if not i else HAIRLINE)
+        y += 33 if len(rows) == 5 else 39
+    return s.label(42, y + 13, 868, closing, 19, limit=3, spacing=-0.2)
+
+
+def text_slide(s, lead, body, closing):
+    s.label(42, 138, 875, lead, 19, limit=3, spacing=-0.21)
+    y = 213
+    for row in body.splitlines():
+        key, description = row.split(" / ", 1)
+        s.panel(42, y - 10, 875, 0.8, HAIRLINE)
+        s.label(42, y, 214, key, 19, BLUE, limit=2, spacing=-0.23)
+        s.label(267, y, 652, description, 18, limit=2, spacing=-0.16)
+        y += 62
+    s.panel(42, y - 10, 875, 0.8, HAIRLINE)
+    return s.label(42, y + 7, 868, closing, 19, limit=3, spacing=-0.21)
+
+
+def chart_slide(s, fig, title, lead, detail, closing):
+    s.label(42, 136, 873, lead, 19, limit=2, spacing=-0.21)
+    s.picture(30, 197, 556, BASE / "figures/defense" / (fig + ".png"), title)
+    y = s.label(614, 217, 306, detail, 20, limit=6, spacing=-0.25)
+    return s.label(614, y + 19, 306, closing, 18, GREY, limit=5, spacing=-0.15)
+
+
+def compose(s, field_image, fig, title, lead, body, closing):
     if fig == "cover":
-        first, second = title.split("|")
-        s.label(54, 105, 605, first, 43, WHITE, spacing=-1.42)
-        s.label(54, 151, 596, second, 40, ORANGE, spacing=-1.4)
-        s.label(54, 226, 507, metric, 65, WHITE, spacing=-2.3)
+        opening(s, field_image, title, lead, body, closing)
+        return
+    s.label(40, 81, 885, title, 34, spacing=-1.05)
+    if fig == "formula":
+        bottom = equation(s, lead, body, closing)
+    elif fig == "table":
+        bottom = table_slide(s, lead, body, closing)
+    elif fig in ("protocol", "findings"):
+        bottom = text_slide(s, lead, body, closing)
     else:
-        s.label(54, 117, 595, title, 36, WHITE, spacing=-1.2)
-        s.label(54, 186, 562, metric, 59, ORANGE, spacing=-2.2)
-    y = s.label(56, 315 if fig == "cover" else 277, 497, lead, 20, WHITE, limit=3, spacing=-0.23)
-    bottom = s.label(56, y + 15, 494, detail, 17, HAIRLINE, limit=3, spacing=-0.12)
-    if bottom > 452:
-        raise ValueError((fig, bottom))
-
-
-def three_points(s, tag, parts):
-    statements = {
-        "Методика": ("Сжатие", "Число позиций / Число ненулевых весов"),
-        "Отбор": ("Первый порядок", "ΔL ≈ −w · g"),
-        "Продолжение работы": ("Общий старт", "C429  →  110 млн  →  105 млн весов"),
-    }
-    label, formula = statements[tag]
-    s.panel(39, 150, 882, 81, PAPER, 13)
-    s.label(58, 181, 222, f"[{label}]", 14, GREY, mono=True)
-    s.label(285, 171, 610, formula, 30, INK, spacing=-0.85)
-    for j, chunk in enumerate(parts):
-        key, desc = chunk.split(" / ", 1)
-        x = 41 + j * 301
-        s.label(x, 266, 92, f"0{j + 1}", 30, ORANGE, mono=True)
-        s.label(x, 312, 280, key, 20, INK, spacing=-0.36, limit=2)
-        bottom = s.label(x, 352, 275, desc, 17, GREY, limit=6, spacing=-0.12)
-        if bottom > 473:
-            raise ValueError((key, bottom))
-
-
-def chart_slide(s, fig, title, metric, lead, detail):
-    emphasis = fig in {"matched", "stall", "budget", "accuracy", "failed"}
-    if emphasis:
-        s.panel(29, 146, 284, 314, INK, 16)
-    x, w = (48, 248) if emphasis else (41, 255)
-    size = 47 if len(metric) < 9 else 41
-    y = s.label(x, 163, w, metric, size, ORANGE, spacing=-1.35)
-    y = s.label(x, y + 19, w, lead, 21, WHITE if emphasis else INK, limit=5, spacing=-0.38)
-    y = s.label(x, y + 18, w, detail, 17, HAIRLINE if emphasis else GREY, limit=6, spacing=-0.12)
-    if y > (453 if emphasis else 467):
-        raise ValueError((fig, y))
-    s.picture(329, 163, 596, BASE / "figures/defense" / (fig + ".png"), title)
+        bottom = chart_slide(s, fig, title, lead, body, closing)
+    if bottom > 470:
+        raise ValueError(f"{title} ends at {bottom}pt")
 
 
 def slides(page):
@@ -438,21 +518,13 @@ def slides(page):
     slides = []
     blocks = (HERE / "slides.md").read_text().strip().split("\n---\n")
     for i, block in enumerate(blocks, 1):
-        header, title, metric, lead, detail, note = block.strip().split("\n\n")
+        header, title, lead, body, closing, note = block.strip().split("\n\n")
         tag, fig = header.removeprefix("## ").split(" / ")
         note = note.removeprefix("> ")
         title = title.removeprefix("# ")
-        hero = fig in ("cover", "end")
         s = Slide(prs)
-        s.frame(logos, tag, i, len(blocks), hero)
-        if hero:
-            opening(s, field_image, fig, title, metric, lead, detail)
-        else:
-            s.label(40, 82, 885, title, 36, spacing=-1.15)
-            if fig == "text":
-                three_points(s, tag, (metric, lead, detail))
-            else:
-                chart_slide(s, fig, title, metric, lead, detail)
+        s.frame(logos, tag, i, len(blocks), fig == "cover")
+        compose(s, field_image, fig, title, lead, body, closing)
         slides.append(s.end(note))
     css = """@page{size:960pt 540pt;margin:0}body{margin:0}
     section{position:relative;width:960pt;height:540pt;break-after:page}
@@ -472,12 +544,18 @@ def main():
     parser.add_argument("--only", choices=["slides", "report", "questions"])
     args = parser.parse_args()
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(executable_path=os.environ.get("CHROMIUM"), args=["--disable-gpu"])
+        browser = pw.chromium.launch(
+            executable_path=os.environ.get("CHROMIUM"), args=["--disable-gpu"]
+        )
         page = browser.new_page()
         page.set_default_timeout(120000)
         page.route(
             "**/*",
-            lambda route: route.continue_() if route.request.url.startswith("file:") else route.abort(),
+            lambda route: (
+                route.continue_()
+                if route.request.url.startswith("file:")
+                else route.abort()
+            ),
         )
         page.goto((HERE / "cover.html").as_uri())
         for name in ("report", "questions"):

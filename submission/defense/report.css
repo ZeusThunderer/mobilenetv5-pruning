@@ -2,12 +2,12 @@
 *{box-sizing:border-box}
 body{margin:0;color:#111;font-family:Hub,Arial,sans-serif;font-variant-numeric:tabular-nums}
 section{width:210mm;height:296.8mm;position:relative;break-after:page;padding:12mm 18mm 16mm 19mm}
-header,footer,.marks,.result,.credit{display:flex;justify-content:space-between;align-items:center}
+header,footer,.marks{display:flex;justify-content:space-between;align-items:center}
 header,footer{font:9.2pt HubMono,monospace;color:#5a5a61}
 header{height:12mm;border-bottom:1px solid #e6e6f0;margin-bottom:7mm;padding-bottom:4mm}
 header img{width:25mm}
 header b,footer strong{font-weight:400;color:#111}
-header b{margin-left:6mm}
+header b{margin-left:6mm;font:11pt Hub,sans-serif}
 header span{margin-left:auto}
 footer{border-top:1px solid #e6e6f0;position:absolute;bottom:10mm;left:19mm;right:18mm;padding-top:3mm}
 footer span{display:flex;align-items:center;gap:4mm}
@@ -17,7 +17,7 @@ footer strong:before{content:"";width:2.1mm;height:2.1mm;background:#fa5416}
 main{font-size:16.75px;line-height:1.425}
 main.relax{line-height:1.51}
 main.relax p,main.relax figure{margin-block:1.06em}
-h1,h2,h3{break-after:avoid;line-height:1.05;text-wrap:balance;font-weight:400}
+h1,h2,h3{break-after:avoid;line-height:1.05;text-wrap:pretty;font-weight:400}
 h1{font-size:2.08em;letter-spacing:-.036em;margin:0 0 .58em}
 h2{font-size:1.37em;letter-spacing:-.025em;margin:1.02em 0 .36em}
 p{margin:.7em 0;text-wrap:pretty}
@@ -27,21 +27,15 @@ a{color:#003ddc;text-decoration:underline;text-underline-offset:.14em}
 b,strong{font-weight:700}
 figure{margin:.85em 0}
 figure img,main img{display:block;width:100%;height:auto}
-figcaption{font-size:.865em;color:#484850;line-height:1.32;margin-top:.62em;border-left:3px solid #fa5416;padding-left:.8em}
+figcaption{font-size:.865em;color:#484850;line-height:1.32;margin-top:.62em;}
 table{width:100%;border-collapse:collapse;font-size:.925em;margin:.92em 0;line-height:1.28}
 th,td{border-bottom:1px solid #e6e6f0;padding:.43em .5em;text-align:left}
-thead{background:#f5f5fa;color:#111}
+thead{color:#111;border-top:1.5px solid #111}
 th{font-weight:700}
 code{font:.86em HubMono,monospace;overflow-wrap:anywhere;white-space:normal;color:#343439}
-blockquote{border-left:3px solid #fa5416;background:#f5f5fa;margin:.96em 0;padding:.58em .9em;color:#111}
-blockquote p{margin:0}
 math{font-family:"Latin Modern Math",math;font-size:1.09em}
 math[display=block]{font-size:1.14em;margin:.7em 0}
 main strong{overflow-wrap:anywhere}
-#p42 p strong{font:.84em HubMono,monospace}
-#p3 table:last-of-type colgroup{display:none}
-#p3 table:last-of-type th:first-child{width:20%}
-#p3 table:first-of-type tbody tr:last-child{background:#fff0eb}
 .cover{padding:10mm 11mm 0}
 .cover header{margin:0 5mm;height:18mm;padding:0 0 5mm;border:none;font-size:10pt}
 .marks{gap:7mm}
@@ -54,14 +48,20 @@ main strong{overflow-wrap:anywhere}
 .cover h1{font-size:34pt;margin:9mm 0 0;letter-spacing:-.044em;line-height:1.04}
 .cover em{color:#fa5416;font-style:normal}
 .cover .intro{font-size:15pt;max-width:79mm;line-height:1.24;color:#e6e6f0;margin-top:9mm}
-.result{margin:12mm 6mm 8mm}
-.measure{font-size:51pt;letter-spacing:-.05em;line-height:1}
-.metrics{font-size:15pt;line-height:1.32;letter-spacing:-.015em}
-.extent{margin:0 6mm;color:#5a5a61;font:10pt HubMono,monospace}
-.extent div:before{content:"";display:block;width:100%;height:2mm;margin:3.5mm 0 1.5mm;background:#e6e6f0}
-.extent div+div:before{width:calc(100% * 97777216 / 295889472);background:#fa5416}
-.credit{margin:20mm 6mm 0;align-items:baseline}
-.author{font-size:17pt;letter-spacing:-.02em}
-.credit a{font-size:11.5pt;color:#111;text-decoration-color:#fa5416}
+figcaption span{color:#ae3305}
+caption{caption-side:top;text-align:left;font-size:.96em;color:#484850;padding:0 0 .45em}
+caption span{color:#ae3305}
+main p strong.digest{font:.83em HubMono,monospace}
+.credit{margin:21mm 6mm 0}
+.credit p{font-size:16pt;letter-spacing:-.02em;color:#5a5a61}
+.author{font-size:24pt;letter-spacing:-.035em;margin:12mm 0 2mm}
+.credit a{font-size:12pt;color:#111;text-decoration-color:#fa5416}
 .cover footer{left:17mm;right:17mm}
 .cover footer strong:before{display:none}
+#p2 nav{margin-top:7mm}
+#p2 nav a{display:flex;align-items:baseline;color:#111;text-decoration:none;line-height:1.2;padding:.72em 0;gap:4mm}
+#p2 nav a::after{content:'';flex:1;order:1;border-bottom:1px dotted #bdbdc7}
+#p2 nav span{order:2;font:11pt HubMono,monospace}
+#p2 nav a.appendix{font-size:.92em;color:#484850}
+#p2 nav a.appendix:first-of-type{margin-top:5mm}
+#p2 p{font-size:.94em;color:#5a5a61;margin-top:8mm}
