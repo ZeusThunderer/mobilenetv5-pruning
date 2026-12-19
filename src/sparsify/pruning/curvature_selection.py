@@ -34,6 +34,28 @@ def _smallest_with_quota(values, count, tie_break=None, *, restricted, members, 
     return indices[_smallest(values[indices], count, pool_tie)]
 
 
+def _smallest_with_layer_quota(values, count, tie_break=None, *, layers, starts, layer_limit, restricted, stage_limit, msfa_quota):
+    if tie_break is None:
+        order = values.argsort(stable=True)
+    else:
+        ties = tie_break.argsort(stable=True)
+        order = ties[values[ties].argsort(stable=True)]
+    # A stable grouping keeps each layer in the same score and tie order.
+    ranked_layers = layers[order]
+    grouped = ranked_layers.argsort(stable=True)
+    within_layer = torch.arange(order.numel(), device=order.device) - starts[ranked_layers[grouped]]
+    keep = torch.empty_like(order, dtype=torch.bool)
+    keep[grouped] = within_layer < layer_limit
+    if restricted is not None:
+        in_stage = restricted[order] & keep
+        keep &= ~in_stage | (in_stage.cumsum(0) <= stage_limit)
+    if msfa_quota is not None:
+        members, limit = msfa_quota
+        in_msfa = members[order] & keep
+        keep &= ~in_msfa | (in_msfa.cumsum(0) <= limit)
+    return order[keep][:count]
+
+
 def _totals(cost, risk, selected):
     spend, curvature = torch.stack((cost[selected].sum(), risk[selected].sum())).tolist()
     return spend, curvature
@@ -115,7 +137,8 @@ def live_reconstruction_spend_cap(offer, minimum_spend, *, signed_spend_margin=0
 @torch.no_grad()
 def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget_window=None, carry_multiplier=1.5,
                          minimize_signed_spend=False, signed_spend_margin=0., maximize_agreement: torch.Tensor | None = None,
-                         use_carried_slack=False, carry_ceiling=.05, agreement_energy_cap=None, stage2_quota=None):
+                         use_carried_slack=False, carry_ceiling=.05, agreement_energy_cap=None, stage2_quota=None,
+                         layer_quota=None, msfa_quota=None):
     """Return unique indices of at most target cost-positive pruning candidates.
 
     Spend is measured in the original signed-score units and accumulated in
@@ -140,10 +163,12 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
     the ordinary ranking's raw energy and to the cheapest cohort's raw energy.
     ``stage2_quota`` is a boolean membership vector and an absolute limit for
     its members. The live ranking and its signed minimum both obey the limit.
+    ``layer_quota`` provides contiguous candidate counts by layer and an
+    absolute limit per layer. The stage quota may cover whole layers.
 
     When supplied, ``stats`` receives exact minimum signed costs for the full
     target and half target in this candidate pool. Missing capacity is ``None``.
-    Live minimum-spend windows also measure a 20% larger target when the pool supports it.
+    Live minimum-spend windows also measure 20%, 40%, and 60% larger targets when the pool supports them.
     """
     if (score.ndim != 1 or score.dtype != torch.float32 or curvature.shape != score.shape
             or curvature.device != score.device or not curvature.is_floating_point()):
@@ -172,6 +197,7 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
 
     available = score.numel()
     smallest = _smallest
+    restricted, stage_limit = None, None
     if stage2_quota is not None:
         if not isinstance(stage2_quota, tuple) or len(stage2_quota) != 2:
             raise ValueError("Stage 2 quota requires candidate membership and an absolute limit")
@@ -182,7 +208,37 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
             raise ValueError("Stage 2 quota requires live activation ranking without panel consensus")
         members = restricted.nonzero().flatten()
         available -= max(0, members.numel() - limit)
+        stage_limit = limit
         smallest = partial(_smallest_with_quota, restricted=restricted, members=members, limit=limit)
+    if msfa_quota is not None and (restricted is None or layer_quota is None):
+        raise ValueError("MSFA requires disjoint stage and layer limits")
+    if layer_quota is not None:
+        if not isinstance(layer_quota, tuple) or len(layer_quota) != 2:
+            raise ValueError("Layer quota requires candidate counts by layer and an absolute limit")
+        sizes, layer_limit = layer_quota
+        if (not minimize_signed_spend or maximize_agreement is not None or not isinstance(sizes, (tuple, list))
+                or any(type(size) is not int or size <= 0 for size in sizes) or sum(sizes) != score.numel()
+                or type(layer_limit) is not int or layer_limit < 0):
+            raise ValueError("Layer quota requires contiguous layers and minimum signed spend without panel consensus")
+        counts = torch.as_tensor(sizes, dtype=torch.long, device=score.device)
+        starts = counts.cumsum(0) - counts
+        layers = torch.repeat_interleave(torch.arange(len(sizes), device=score.device), counts, output_size=score.numel())
+        available = sum(min(size, layer_limit) for size in sizes)
+        if restricted is not None:
+            stage_layers = restricted[starts]
+            if not torch.equal(restricted, stage_layers[layers]):
+                raise ValueError("A combined stage quota must cover whole layers")
+            stage_capacity = int(counts.clamp_max(layer_limit)[stage_layers].sum())
+            available -= max(0, stage_capacity - stage_limit)
+        if msfa_quota is not None:
+            mask, limit = msfa_quota
+            if (not isinstance(mask, torch.Tensor) or mask.dtype != torch.bool or mask.shape != score.shape
+                    or mask.device != score.device or type(limit) is not int or limit < 0
+                    or not torch.equal(mask, mask[starts][layers]) or torch.any(mask & restricted)):
+                raise ValueError("MSFA quota must cover disjoint whole layers")
+            available -= max(0, int(counts.clamp_max(layer_limit)[mask[starts]].sum()) - limit)
+        smallest = partial(_smallest_with_layer_quota, layers=layers, starts=starts, layer_limit=layer_limit,
+                           restricted=restricted, stage_limit=stage_limit, msfa_quota=msfa_quota)
     count = min(target, available)
     half = target // 2
     if stats is not None:
@@ -209,13 +265,13 @@ def ranked_signed_prefix(score, curvature, target, budget, *, stats=None, budget
         stats["pos_min_target_spend"] = cheapest_spend
         if use_carried_slack:
             probes, measured = [], []
-            for name, numerator in (("larger", 6), ("wider", 7)):
+            for name, numerator in (("larger", 6), ("wider", 7), ("sixty_percent", 8)):
                 probe_target = (numerator * target + 4) // 5
                 if 0 < target < probe_target <= available:
                     probes.append((name, probe_target))
                     # Keep the current absolute stage quota for a conservative
                     # larger-prefix bound under any future fraction-derived limit.
-                    values = (cost.topk(probe_target, largest=False, sorted=False).values if stage2_quota is None
+                    values = (cost.topk(probe_target, largest=False, sorted=False).values if smallest is _smallest
                               else cost[smallest(cost, probe_target)])
                     measured.append(values.sum())
             if measured:

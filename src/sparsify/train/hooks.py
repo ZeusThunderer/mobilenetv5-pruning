@@ -1,6 +1,7 @@
 """Standard hooks: prune tick, defrost tick, holdout eval, density stats, checkpoint."""
 import math
 import time
+from itertools import pairwise
 from pathlib import Path
 
 import torch
@@ -15,17 +16,40 @@ from ..pruning.compensated_attenuation import (
     recent_compensated_returns_enabled,
     recent_postmask_enabled,
 )
+from ..pruning.stage2_costs import MSFA_LAYERS
 from . import checkpoint
-from .evaluate import autotune_headroom, evaluate
+from .checkpoint_format import (
+    CUT_INTERVAL,
+    DENSE_INTERVAL,
+    DENSE_LAST_CUT,
+    DENSE_STAGE2_OFFSETS,
+    FINAL_OFFSETS,
+    FINAL_SAFETY_TOP1,
+    PROTECTED_WIDE_CUT_OFFSETS,
+    RETURN_OFFSET,
+)
+from .evaluate import (
+    AUDITED_RMSNORM_PATH,
+    DETERMINISTIC_HOLDOUT,
+    audited_rmsnorm_holdout_enabled,
+    autotune_headroom,
+    evaluate,
+    evaluate_deterministic_holdout,
+)
 from .loop import Hook
 from .recovery import COMPLETE_STEP, RECOVERY_DECISION, RECOVERY_INTERVAL, RecoveryGate
 
 PANEL_CONSENSUS_STOP = "panel_consensus_stop"
 STAGE2_ALLOCATION_STOP = "stage2_allocation_stop"
+STAGE2_MASK_SHORTFALL = "stage2_mask_shortfall"
 
 
 class BoundedNetShortfall(RuntimeError):
     """The remaining scheduled cuts cannot reach the branch's net removal floor."""
+
+
+class Stage2MaskShortfall(BoundedNetShortfall):
+    """The branch cannot retain enough Stage 2 removals after its last eligible cut."""
 
 
 def stage_bounded_defrost(state, edits, *, attenuated=False):
@@ -76,16 +100,37 @@ def check_panel_consensus(state, logger, stats, *, screen, energy_cap=None):
     return reason is None
 
 
+def validate_stage2_live_offsets(offsets, *, enabled, last_cut, extended=False):
+    if enabled is not True:
+        raise ValueError("Stage 2 live offsets require live Stage 2")
+    if last_cut == DENSE_LAST_CUT:
+        if (type(offsets) is not list or not offsets or any(type(offset) is not int for offset in offsets)
+                or tuple(offsets) != (FINAL_OFFSETS if extended else DENSE_STAGE2_OFFSETS[:len(offsets)])):
+            raise ValueError("Stage 2 live offsets must start at +102 and follow the first three registered cuts")
+        return
+    if (type(offsets) is not list or not offsets or offsets[0] != CUT_INTERVAL or type(last_cut) is not int
+            or any(type(offset) is not int or not CUT_INTERVAL <= offset <= last_cut or offset % CUT_INTERVAL for offset in offsets)
+            or any(left >= right for left, right in pairwise(offsets))):
+        raise ValueError("Stage 2 live offsets must start at +132 and strictly increase along the registered cuts")
+
+
 def prune_hook(logger, *, start=0, attenuation=False):
-    def fn(state):
+    def cut(state, *, stage2_layout=None):
         t0 = time.time()
         stage = None
         cap = getattr(state.cfg.prune, "max_rms_wdw", None)
         options = {} if cap is None else {"optimizer": state.optimizer, "max_rms_wdw": cap}
         if getattr(state.cfg.prune, "rms_backfill_cap", None) is not None:
             options["rms_backfill_cap"] = state.cfg.prune.rms_backfill_cap
-        if getattr(state.cfg.prune, "adaptive_cut_target", None) is not None:
-            options.update(optimizer=state.optimizer, adaptive_cut_target=state.cfg.prune.adaptive_cut_target)
+        target = getattr(state.cfg.prune, "adaptive_cut_target", None)
+        targets = getattr(state.cfg.prune, "cadence_targets", None)
+        if targets is not None:
+            index, remainder = divmod(state.step - start, DENSE_INTERVAL)
+            if remainder or not 1 <= index < len(targets):
+                raise ValueError("Live cut does not match the frozen ten-cut schedule")
+            target = targets[index]
+        if target is not None:
+            options.update(optimizer=state.optimizer, adaptive_cut_target=target)
         method = getattr(state.cfg.prune, "bounded_method", None)
         limit_compensation = method == "curvature" and getattr(state.cfg.prune, "limit_compensation", False)
         project_compensation = getattr(state.cfg.prune, "project_compensation", False)
@@ -96,16 +141,20 @@ def prune_hook(logger, *, start=0, attenuation=False):
             from ..pruning.reconstruction import (
                 BLOCK_METHODS,
                 apply_edits,
+                layer_cut_limit_matches,
                 refresh_block_layout,
                 select_edits,
+                stage2_cut_limit,
                 widen_row_cuts,
             )
 
             consensus = getattr(state.cfg.prune, "live_panel_consensus", False)
             energy_cap = getattr(state.cfg.prune, "live_panel_consensus_energy_cap", None)
             stage2_fraction = getattr(state.cfg.prune, "live_stage2_cut_fraction", None)
-            if stage2_fraction is not None and not attenuation:
-                raise ValueError("A live stage 2 quota requires compensated attenuation")
+            stage2_maximum = getattr(state.cfg.prune, "live_stage2_max_count", None)
+            layer_fraction = getattr(state.cfg.prune, "max_layer_cut_fraction", None)
+            if stage2_fraction is not None and state.cfg.prune.every not in (64, DENSE_INTERVAL, CUT_INTERVAL):
+                raise ValueError("A live stage 2 quota requires 64- or 132-update cut intervals or a protected ten-cut schedule")
             compare_consensus = consensus and state.step - start in (64, 128)
             if consensus and (not state.collector.panels_ready or state.collector.panel_half != 32):
                 check_panel_consensus(state, logger, {}, screen=compare_consensus, energy_cap=energy_cap)
@@ -128,15 +177,29 @@ def prune_hook(logger, *, start=0, attenuation=False):
                 ranking["signed_spend_margin"] = margin
             if getattr(state.cfg.prune, "live_activation_residual", False):
                 ranking["activation_residual"] = True
+            layout = state.channel_pairs
+            costs = getattr(state, "reconstruction_layer_costs", None)
+            if stage2_layout is not None:
+                layout = {**layout, **stage2_layout}
+                extra_costs = getattr(state, "stage2_layer_costs", None)
+                costs = {**costs, **(extra_costs or dict.fromkeys(stage2_layout, 1.0))}
+            if costs is not None:
+                ranking["layer_costs"] = costs
             if consensus:
                 ranking.update(live_panel_consensus=True, compare_panel_consensus=compare_consensus)
             if energy_cap is not None:
                 ranking["live_panel_consensus_energy_cap"] = energy_cap
             if stage2_fraction is not None:
                 ranking["live_stage2_cut_fraction"] = stage2_fraction
+            msfa_fraction = getattr(state.cfg.prune, "live_msfa_cut_fraction", None)
+            if msfa_fraction is not None:
+                ranking["live_msfa_cut_fraction"] = msfa_fraction
+            if stage2_maximum is not None:
+                ranking["live_stage2_max_count"] = stage2_maximum
+            if layer_fraction is not None:
+                ranking["max_layer_cut_fraction"] = layer_fraction
             if (carry_ceiling := getattr(state.cfg.prune, "bounded_carry_ceiling", None)) is not None:
                 ranking["carry_ceiling"] = carry_ceiling
-            layout = state.channel_pairs
             refresh = getattr(state.cfg.prune, "refresh_reconstruction", False)
             rank_samples = getattr(state.cfg.prune, "reconstruction_rank_samples", None)
             if rank_samples is not None:
@@ -144,7 +207,7 @@ def prune_hook(logger, *, start=0, attenuation=False):
                     raise ValueError("Refreshed ranking requires live activation curvature and compensation")
                 layout = refresh_block_layout(state.model, layout, state.reconstruction_inputs, samples=rank_samples,
                                               dtype=torch.float16 if state.scaler is not None else torch.bfloat16)
-            edits, st = select_edits(state, layout, state.cfg.prune.adaptive_cut_target,
+            edits, st = select_edits(state, layout, target,
                                      state.cfg.prune.bounded_risk_cap, block=method in BLOCK_METHODS,
                                      curvature=method == "curvature", budget_window=window,
                                      **row_options, **ranking)
@@ -153,13 +216,13 @@ def prune_hook(logger, *, start=0, attenuation=False):
             shortfall = st["cut_target"] - st["pos_n"]
             if row_maximum is not None and st["pos_n"] < st["cut_target"]:
                 def select(fraction):
-                    return select_edits(state, layout, state.cfg.prune.adaptive_cut_target,
+                    return select_edits(state, layout, target,
                                         state.cfg.prune.bounded_risk_cap, block=True, curvature=True,
                                         budget_window=window, row_cut_fraction=fraction, **ranking)
 
                 edits, st = widen_row_cuts(edits, st, row_cut_fraction, row_maximum, select)
                 if carry_multiplier is not None and st["pos_n"] < st["cut_target"]:
-                    wider, stats = select_edits(state, layout, state.cfg.prune.adaptive_cut_target,
+                    wider, stats = select_edits(state, layout, target,
                                                 state.cfg.prune.bounded_risk_cap, block=True, curvature=True,
                                                 budget_window=window, row_cut_fraction=row_maximum,
                                                 carry_multiplier=carry_multiplier, **ranking)
@@ -172,7 +235,7 @@ def prune_hook(logger, *, start=0, attenuation=False):
                 panel_row = {"row_cut_fraction": row_maximum} if row_maximum is not None else row_options
                 carry = {"carry_multiplier": carry_multiplier} if carry_multiplier is not None else {}
                 panel_edits, panel_stats = select_edits(
-                    state, layout, state.cfg.prune.adaptive_cut_target, state.cfg.prune.bounded_risk_cap,
+                    state, layout, target, state.cfg.prune.bounded_risk_cap,
                     block=True, curvature=True, budget_window=window, live_panel_floor=panel_floor,
                     **panel_row, **ranking, **carry,
                 )
@@ -190,7 +253,7 @@ def prune_hook(logger, *, start=0, attenuation=False):
                 carry = {"carry_multiplier": carry_multiplier} if carry_multiplier is not None else {}
                 for risk in caps:
                     wider, measured = select_edits(
-                        state, layout, state.cfg.prune.adaptive_cut_target, risk,
+                        state, layout, target, risk,
                         block=True, curvature=True, budget_window=window, **risk_row, **ranking, **carry,
                     )
                     if measured["pos_n"] > st["pos_n"]:
@@ -204,13 +267,28 @@ def prune_hook(logger, *, start=0, attenuation=False):
                         break
             if consensus and not check_panel_consensus(state, logger, st, screen=compare_consensus, energy_cap=energy_cap):
                 return
+            budget_limit = st.get("pos_selection_cap", st["budget_pos"]) if window else None
+            if layer_fraction is not None and not layer_cut_limit_matches(st, layer_fraction, st["cut_target"], edits):
+                raise ValueError("Live curvature selection exceeded its layer cut limit")
             if stage2_fraction is not None:
-                target = state.cfg.prune.adaptive_cut_target
-                quota = math.floor(stage2_fraction * target)
+                interval = state.cfg.prune.every
+                quota = stage2_cut_limit(target, stage2_fraction, stage2_maximum)
+                limit = state.pruner.budget_pos if budget_limit is None else budget_limit
+                if st["neg_n"] or st["pos_n"] > 0 and not 0 < st["pos_sum"] <= limit:
+                    raise ValueError("Live stage 2 selection differs from the verified signed budget")
+                allocated = sum(edit["index"].numel() for name, edit in edits.items() if name.startswith("blocks.2."))
                 within_quota = (st.get("live_stage2_cut_fraction") == stage2_fraction and st.get("stage2_limit") == quota
-                                and type(st.get("stage2_count")) is int and 0 <= st["stage2_count"] <= min(quota, st["pos_n"]))
-                if state.step - start in (64, 128):
-                    passed = within_quota and st["pos_n"] == target
+                                and type(st.get("stage2_count")) is int and st["stage2_count"] == allocated
+                                and allocated <= min(quota, st["pos_n"]))
+                if msfa_fraction is not None:
+                    count = sum(edit["index"].numel() for name, edit in edits.items() if name in MSFA_LAYERS)
+                    cap = math.floor(target * msfa_fraction)
+                    if count > cap or (st.get("msfa_count"), st.get("msfa_limit")) != (count, cap):
+                        raise ValueError("Invalid combined MSFA pointwise selection")
+                added_slots = getattr(state.cfg.prune, "stage2_live_offsets", ())[1:]
+                if state.step - start in (interval, 2 * interval) or interval == DENSE_INTERVAL and state.step - start in added_slots:
+                    passed = (within_quota and st["pos_n"] == target
+                              and (msfa_fraction is not None or state.step - start not in added_slots or allocated > 0))
                     logger.log(state.step, "stage2_allocation_screen", target_count=target, selected_count=st["pos_n"],
                                stage2_count=st.get("stage2_count"), stage2_limit=quota, passed=passed)
                     if not passed:
@@ -228,7 +306,6 @@ def prune_hook(logger, *, start=0, attenuation=False):
                                               dtype=torch.float16 if state.scaler is not None else torch.bfloat16)
             if refresh:
                 st["reconstruction_refresh_layers"] = len(layout)
-            budget_limit = st.get("pos_selection_cap", st["budget_pos"]) if window else None
             if attenuation:
                 if getattr(state, "compensated_attenuation", None) is not None or state.removed_since_defrost:
                     raise ValueError("Cannot stage a cut before the preceding pruning slot finishes")
@@ -271,6 +348,22 @@ def prune_hook(logger, *, start=0, attenuation=False):
                        planned_count=st["pos_n"], planned_signed_spend=st["pos_sum"])
         else:
             logger.log(state.step, "prune", **{k: v for k, v in st.items() if k != "step"})
+
+    def fn(state):
+        prune = state.cfg.prune
+        if (not getattr(prune, "enable_stage2_live", False)
+                or state.step - start not in getattr(prune, "stage2_live_offsets", (CUT_INTERVAL,))):
+            return cut(state)
+        layout = getattr(state, "stage2_live_layout", None)
+        if not layout:
+            raise ValueError("The live Stage 2 cut requires the verified supplemental layout")
+        excluded = state.pruner.exclude
+        state.pruner.exclude = tuple(slot for slot in excluded if slot not in state.stage2_live_slots)
+        try:
+            return cut(state, stage2_layout=layout)
+        finally:
+            state.pruner.exclude = excluded
+
     return fn
 
 
@@ -301,17 +394,89 @@ def compensated_attenuation_hook(logger):
     return fn
 
 
-def defrost_hook(logger, *, recent_offset=None, postmask=False, compensated=False):
+def stage2_mask_shortfall(cuts, returns, start, offsets):
+    """Use the completed mask edits as an upper bound after the last Stage 2 cut."""
+    if len(offsets) < 2 or not returns or len(returns) != len(cuts):
+        return None
+    interval = offsets[0]
+    last_step = start + (len(cuts) - 1) * interval + RETURN_OFFSET
+    if last_step < start + offsets[-1] + RETURN_OFFSET:
+        return None
+    aggregate = tuple(offsets) == FINAL_OFFSETS
+    removed = {}
+    restored = 0
+    for index, (cut, ret) in enumerate(zip(cuts, returns, strict=True)):
+        offset = index * interval
+        step = start + offset
+        count = cut.get("stage2_count", 0 if index == 0 else None)
+        gross = cut.get("pos_n")
+        stage2_restored = ret.get("stage2_restored")
+        if (cut.get("step") != step or ret.get("step") != step + RETURN_OFFSET or ret.get("recent_cut_step") != step
+                or type(count) is not int or type(gross) is not int or not 0 <= count <= gross
+                or (offset not in offsets and count != 0) or (not aggregate and offset in offsets[1:] and count == 0)
+                or type(ret.get("restored")) is not int or type(stage2_restored) is not int
+                or not 0 <= stage2_restored <= ret["restored"]):
+            return None
+        removed[offset] = count
+        restored += stage2_restored
+    minimum = (sum(removed[offset] for offset in offsets[:-1]) if interval == DENSE_INTERVAL else removed[offsets[0]]) + 1
+    if aggregate:
+        minimum = 1
+    maximum = sum(removed.values()) - restored
+    if maximum < minimum:
+        return {"step": last_step, "kind": STAGE2_MASK_SHORTFALL, "maximum_stage2_mask_net": maximum,
+                "minimum_stage2_mask_net": minimum}
+    return None
+
+
+def defrost_hook(logger, *, recent_offset=None, postmask=False, compensated=False, stage2_offsets=(), start=0):
+    def msfa_halted(state):
+        return int(torch.stack([torch.count_nonzero(state.halt.masks[i]) for i, item in enumerate(state.prunables)
+                                if item.name in MSFA_LAYERS]).sum())
+
+    def stage2_halted(state):
+        masks = [state.halt.masks[index] for index, item in enumerate(state.prunables) if item.name.startswith("blocks.2.")]
+        if not masks:
+            raise ValueError("Stage 2 retention requires its pruning mask inventory")
+        return int(torch.stack([torch.count_nonzero(mask) for mask in masks]).sum())
+
     def fn(state):
         if getattr(state, "compensated_attenuation", None) is not None:
             raise ValueError("Defrost would interrupt pending compensated attenuation")
         recent = ({"recent_cut_step": state.step - recent_offset, "recent_postmask_gradients": postmask,
                    "recent_compensated_returns": compensated}
                   if recent_offset is not None else {})
+        before = stage2_halted(state) if stage2_offsets else None
+        msfa_before = msfa_halted(state) if tuple(stage2_offsets) == FINAL_OFFSETS else None
+        training = getattr(getattr(state, "cfg", None), "train", None)
+        repair = getattr(training, "cadence_repair", False) and state.step == training.collect_until_step
+        pending = state.defroster.pending_recent if repair else None
         st = state.defroster(state.halt, state.collector, state.optimizer, state.removed_since_defrost,
                              step=state.step, **recent)
         state.removed_since_defrost = 0
+        if pending is not None:
+            from ..pruning.cadence_repair import arm_repair
+
+            arm_repair(state, pending)
+        if before is not None:
+            restored = before - stage2_halted(state)
+            if not 0 <= restored <= st["restored"]:
+                raise ValueError("Stage 2 defrost changed its mask outside the recorded return count")
+            st["stage2_restored"] = restored
+            if msfa_before is not None:
+                st["msfa_restored"] = msfa_before - msfa_halted(state)
+                if not 0 <= st["msfa_restored"] <= st["restored"] - restored:
+                    raise ValueError("MSFA returns exceed the recorded defrost count")
         logger.log(state.step, "defrost", **{k: v for k, v in st.items() if k != "step"})
+        if stage2_offsets and state.step >= start + stage2_offsets[-1] + RETURN_OFFSET:
+            cuts = _bounded_history(state.pruner.history, start, state.step)
+            returns = _bounded_history(state.defroster.history, start, state.step)
+            if cuts and returns and (stop := stage2_mask_shortfall(tuple(cuts.values()), tuple(returns.values()),
+                                                                   start, stage2_offsets)) is not None:
+                logger.log(state.step, STAGE2_MASK_SHORTFALL,
+                           maximum_stage2_mask_net=stop["maximum_stage2_mask_net"],
+                           minimum_stage2_mask_net=stop["minimum_stage2_mask_net"])
+                raise Stage2MaskShortfall("The frozen Stage 2 mask cannot retain the required removals")
     return fn
 
 
@@ -333,7 +498,9 @@ def _bounded_history(history, start, step, *, schedule=None):
     return rows
 
 
-def _bounded_net_guard(logger, cuts, prune, defrost, target, minimum, *, exact_return_ratio=None):
+def _bounded_net_guard(logger, cuts, prune, defrost, target, minimum, *, exact_return_ratio=None, targets=None):
+    limits = targets if targets is not None else [target] * len(cuts)
+
     def fn(state):
         step = state.step
         if not (prune.due(step) or (defrost is not None and defrost.due(step))):
@@ -345,10 +512,10 @@ def _bounded_net_guard(logger, cuts, prune, defrost, target, minimum, *, exact_r
             return
         gross = 0
         completed_net = 0
-        for row in removed.values():
+        for index, row in enumerate(removed.values()):
             positive = row.get("pos_n")
             negative = row.get("neg_n")
-            if type(positive) is not int or not 0 <= positive <= target or type(negative) is not int or negative != 0:
+            if type(positive) is not int or not 0 <= positive <= limits[index] or type(negative) is not int or negative != 0:
                 return
             gross += positive
             if exact_return_ratio is not None:
@@ -367,12 +534,12 @@ def _bounded_net_guard(logger, cuts, prune, defrost, target, minimum, *, exact_r
                     return
                 restored += count
 
-        remaining = len(cuts) - len(completed)
+        remaining = limits[len(completed):]
         if exact_return_ratio is None:
-            maximum = gross - restored + remaining * target
+            maximum = gross - restored + sum(remaining)
         else:
             # Recent-victim qualification requires every configured return in full.
-            maximum = completed_net + remaining * (target - round(target * exact_return_ratio))
+            maximum = completed_net + sum(n - round(n * exact_return_ratio) for n in remaining)
         if maximum < minimum:
             logger.log(step, "bounded_net_shortfall", maximum_net=maximum, minimum_net=minimum)
             raise BoundedNetShortfall(f"Bounded pruning maximum net {maximum} is below minimum {minimum}")
@@ -382,7 +549,9 @@ def _bounded_net_guard(logger, cuts, prune, defrost, target, minimum, *, exact_r
 def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bool = False, patience: int = 0,
               min_delta: float = 0.0, metric: str = "top1", max_holdout_loss=None, min_holdout_top1=None,
               guard_at_start: bool = True, recovery: RecoveryGate | None = None, start: int = 0, every: int = 0,
-              prepare_compiled_eval: bool = False):
+              prepare_compiled_eval: bool = False, deterministic_holdout_start: int | None = None,
+              early_holdout_every: int | None = None, early_holdout_until_step: int | None = None,
+              rmsnorm_bypass: bool = False, stage_checkpoint_at: int | None = None):
     """Evaluate every split in `evals` (name → batches factory; the first one is the primary, normally holdout).
 
     Logs top-1/top-5/loss per split, `gap` = train10pc − holdout top-1, density. With `track=True` (periodic
@@ -402,22 +571,41 @@ def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bo
         raise ValueError("Dynamic recovery requires holdout every 250 steps")
     primary = next(iter(evals))
     better = (lambda v, best: v >= best + min_delta) if metric == "top1" else (lambda v, best: v <= best - min_delta)
+    early_until = deterministic_holdout_start if early_holdout_until_step is None else early_holdout_until_step
 
     def fn(state, track: bool = True):
         nonlocal prepare_compiled_eval
+        if (track and early_holdout_every is not None and early_until is not None
+                and state.step < early_until and (state.step - start) % early_holdout_every):
+            return
         if prepare_compiled_eval:
             autotune_headroom(3.0, str(state.device))
             prepare_compiled_eval = False
+        if track and state.step == stage_checkpoint_at:
+            checkpoint.start_terminal_payload(state, run_dir)
         res = {}
         evaluate_options = {"amp_dtype": torch.float16} if getattr(state, "precision", "bf16") == "fp16" else {}
         for name, batches_fn in evals.items():
             t0 = time.time()
-            r = evaluate(state.fwd, batches_fn(), **evaluate_options)
+            eager = name == "holdout" and deterministic_holdout_start is not None and state.step >= deterministic_holdout_start
+            evaluator = evaluate_deterministic_holdout if eager else evaluate
+            model = state.model if eager else state.fwd
+            fast = eager and rmsnorm_bypass
+            options = {**evaluate_options, "rmsnorm_bypass": True} if fast else evaluate_options
+            r = evaluator(model, batches_fn(), **options)
             res[name] = r
-            logger.log(state.step, name, top1=r["top1"], top5=r["top5"], loss=r["loss"], sec=time.time() - t0)
+            evidence = {"evaluator": DETERMINISTIC_HOLDOUT} if eager else {}
+            if fast:
+                evidence["forward_path"] = AUDITED_RMSNORM_PATH
+            logger.log(state.step, name, top1=r["top1"], top5=r["top5"], loss=r["loss"], sec=time.time() - t0, **evidence)
         if "train10pc" in res and "holdout" in res:
             logger.log(state.step, "gap", top1=res["train10pc"]["top1"] - res["holdout"]["top1"],
                        loss=res["holdout"]["loss"] - res["train10pc"]["loss"])
+        if (track and state.step == deterministic_holdout_start
+                and getattr(getattr(state, "defroster", None), "cadence_repair", None) is not None):
+            from ..pruning.cadence_repair import complete_repair
+
+            complete_repair(state, res["holdout"], logger)
         logger.log(state.step, "sparsity", **density(state.prunables))
         holdout = res.get("holdout")
         invalid = holdout is not None and (
@@ -472,7 +660,8 @@ def eval_hook(logger, evals: dict, run_dir: Path | None = None, *, save_best: bo
             tr["bad"] += 1
         logger.log(state.step, "tracker", best=tr["best"], best_step=tr["best_step"], bad=tr["bad"])
         if (recovered or recovery_terminal) and checkpoint.exists(run_dir, state.step) is None:
-            bounded_parent = recovered and bool(getattr(getattr(state.cfg, "prune", None), "bounded_pack", None))
+            # A bounded rejection can immediately seed a fixed-mask recovery.
+            bounded_parent = bool(getattr(getattr(state.cfg, "prune", None), "bounded_pack", None))
             checkpoint.save(state, run_dir, keep_last=state.cfg.train.keep_last, cache_for_next_branch=bounded_parent)
         if patience and tr["bad"] >= patience:
             print(f"early stop: no holdout {metric} improvement ≥ {min_delta} for {patience} evals "
@@ -488,7 +677,8 @@ def ckpt_hook(run_dir: Path, keep_last: int):
     return fn
 
 
-def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, start: int = 0) -> list[Hook]:
+def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, start: int = 0,
+                   terminal_step: int | None = None) -> list[Hook]:
     """Build periodic hooks. Bounded mask updates use the original branch start."""
     c = state.cfg
     guarded = any(getattr(c.train, key, None) is not None for key in ("max_holdout_loss", "min_holdout_top1"))
@@ -507,6 +697,89 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
         ):
             state.stop = True
     phase = start if recovery is not None or getattr(c.train, "eval_relative", False) else 0
+    deterministic = getattr(c.train, "deterministic_recovery_holdout", False)
+    if type(deterministic) is not bool:
+        raise ValueError("deterministic_recovery_holdout must be a boolean")
+    witness_start = getattr(c.train, "deterministic_recovery_holdout_start", None)
+    if witness_start is not None and not deterministic:
+        raise ValueError("A deterministic recovery start requires deterministic holdout evaluation")
+    deterministic_start = None
+    if deterministic:
+        anchors = [step for key in ("fixed_recovery_average_start", "moving_recovery_average_start")
+                   if (step := getattr(c.train, key, None)) is not None]
+        every = c.train.eval_every
+        if (len(anchors) != 1 or type(anchors[0]) is not int or not evals or "holdout" not in evals
+                or every <= 0 or every != getattr(c.train, "recovery_weight_average_every", None)
+                or (anchors[0] - phase) % every):
+            raise ValueError("Deterministic recovery holdout requires an explicit averaging anchor on the holdout cadence")
+        deterministic_start = anchors[0] + every
+        if witness_start is not None:
+            if (type(witness_start) is not int or witness_start < deterministic_start
+                    or (witness_start - phase) % every):
+                raise ValueError("Deterministic recovery must start on a holdout after weight averaging begins")
+            deterministic_start = witness_start
+    early_holdout_every = getattr(c.train, "early_holdout_every", None)
+    early_holdout_until = getattr(c.train, "early_holdout_until_step", None)
+    if early_holdout_until is not None and early_holdout_every is None:
+        raise ValueError("An explicit early holdout boundary requires an early cadence")
+    if early_holdout_every is not None:
+        t = c.train
+        checkpoint_every = t.ckpt_every
+        steps = getattr(t, "steps", None)
+        staged_end = getattr(t, "staged_endpoint", None)
+        average_start = getattr(t, "fixed_recovery_average_start", None)
+        every = RECOVERY_INTERVAL
+        end = start + steps if type(steps) is int else None
+        cadence_boundary = witness_start if early_holdout_until is None else early_holdout_until
+        decision_end = cadence_boundary + 2 * every if type(cadence_boundary) is int else None
+        decay_start = getattr(c.optim, "recovery_start_step", None)
+        keep_last = getattr(t, "keep_last", None)
+        staged_direct = (
+            end is not None and decision_end == end and type(staged_end) is int
+            and staged_end in (end - 2 * every, end - every) and type(keep_last) is int and keep_last >= 2
+            and c.optim.schedule == "linear_tail_recovery" and type(decay_start) is int
+            and average_start == decay_start + every == end - 4 * every
+            and getattr(c.optim, "recovery_decay_steps", None) == end - decay_start
+        )
+        direct_window = staged_direct or (staged_end is None and end == decision_end)
+        # A compact candidate may use the last two intervals of its frozen LR
+        # schedule. Its reference keeps that schedule at either staged endpoint.
+        compact_window = (
+            end is not None and decision_end == end - 2 * every
+            and c.optim.schedule == "linear_tail_recovery"
+            and average_start == cadence_boundary - every == decay_start
+            and (staged_end is None or type(staged_end) is int and staged_end in (decision_end, end - every))
+        )
+        recovered_control = (
+            end is not None and staged_end is None and c.optim.schedule == "constant" and c.optim.warmup_steps <= start
+            and average_start in (start + every, start + 2 * every) and cadence_boundary == average_start + every
+            and witness_start in (cadence_boundary, cadence_boundary + every, cadence_boundary + 2 * every)
+            and end - witness_start in (5 * every, 6 * every)
+        )
+        compact_anchors = (start + every, start + 2 * every, *(
+            start + ((offset + RETURN_OFFSET) // every + 1) * every for offset in PROTECTED_WIDE_CUT_OFFSETS
+        ))
+        if early_holdout_until is not None and not recovered_control and (
+            not compact_window or average_start not in compact_anchors
+            or getattr(c.optim, "recovery_decay_steps", None) != end - decay_start
+            or type(witness_start) is not int or witness_start not in (cadence_boundary + every, cadence_boundary + 2 * every)
+            or witness_start + 2 * every != (end if staged_end is None else staged_end)
+        ):
+            raise ValueError("Extended control safety checks require a registered compact cadence and its terminal window")
+        if (type(early_holdout_every) is not int or early_holdout_every != 2 * RECOVERY_INTERVAL
+                or t.eval_every != RECOVERY_INTERVAL or not evals or set(evals) != {"holdout"}
+                or any(component is not None for component in (state.pruner, state.defroster, state.collector))
+                or any(getattr(c.init, key, None) is not None for key in ("damage", "selection", "saved_mask_repair"))
+                or recovery is not None or recovery_prefix is not None or witness_start is None
+                or average_start is None
+                or getattr(t, "eval_relative", False) is not True or getattr(t, "eval_at_start", True) is not False
+                or getattr(t, "save_best", False) or getattr(t, "patience", 0)
+                or (getattr(t, "max_holdout_loss", None), getattr(t, "min_holdout_top1", None)) != (
+                    .72, FINAL_SAFETY_TOP1 if getattr(t, "final_v1", False) else .82)
+                or type(steps) is not int or type(checkpoint_every) is not int or checkpoint_every <= 0
+                or (checkpoint_every < steps and checkpoint_every % early_holdout_every)
+                or getattr(t, "checkpoint_offset", None) is not None or not (direct_window or compact_window or recovered_control)):
+            raise ValueError("Spaced early holdouts require a direct fixed-mask control with the original holdout guards")
     hooks = []
     first_bounded_prune = None
     prune = defrost = None
@@ -549,8 +822,9 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
     if state.defroster is not None:
         defrost_until = getattr(c.defrost, "until_offset", None)
         recent_offset = c.defrost.offset if getattr(c.defrost, "repair_recent", False) else None
+        stage2_offsets = c.prune.stage2_live_offsets if getattr(c.prune, "stage2_early_mask_guard", False) else ()
         return_victims = defrost_hook(logger, recent_offset=recent_offset, postmask=postmask,
-                                     compensated=compensate_returns)
+                                     compensated=compensate_returns, stage2_offsets=stage2_offsets, start=start)
         if defrost_until is None:
             defrost = Hook(c.defrost.every, return_victims, c.defrost.offset, "defrost")
         else:
@@ -569,10 +843,16 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
             if (defrost is not None and getattr(c.defrost, "repair_recent", False)
                     and all(defrost.due(cut + c.defrost.offset) for cut in cuts)):
                 ratio = state.defroster.ratio
-            hooks.append(Hook(1, _bounded_net_guard(logger, cuts, prune, defrost, target, minimum, exact_return_ratio=ratio),
-                              name="bounded_net", after=start))
+            guard = _bounded_net_guard(logger, cuts, prune, defrost, target, minimum, exact_return_ratio=ratio,
+                                       targets=getattr(c.prune, "cadence_targets", None))
+            hooks.append(Hook(1, guard, name="bounded_net", after=start))
     if evals:
         t = c.train
+        rmsnorm_bypass = deterministic and audited_rmsnorm_holdout_enabled(state, run_dir)
+        stage_checkpoint_at = None
+        if (early_holdout_every is not None and type(terminal_step) is int and terminal_step >= deterministic_start
+                and getattr(t, "save_final", False) and state.device.type == "cuda"):
+            stage_checkpoint_at = terminal_step
         hooks.append(Hook(t.eval_every, eval_hook(logger, evals, run_dir, save_best=getattr(t, "save_best", False),
                                                   patience=getattr(t, "patience", 0) or 0,
                                                   min_delta=getattr(t, "min_delta", 0.0),
@@ -581,6 +861,10 @@ def standard_hooks(state, logger, run_dir: Path, evals: dict | None = None, *, s
                                                   guard_at_start=getattr(t, "guard_at_start", True),
                                                   metric=getattr(t, "track", "top1"), recovery=recovery,
                                                   start=recovery_start, every=t.eval_every,
+                                                  deterministic_holdout_start=deterministic_start,
+                                                  early_holdout_every=early_holdout_every,
+                                                  early_holdout_until_step=early_holdout_until,
+                                                  rmsnorm_bypass=rmsnorm_bypass, stage_checkpoint_at=stage_checkpoint_at,
                                                   prepare_compiled_eval=getattr(getattr(c, "model", None), "compile", False)), phase, "eval"))
     hooks.append(Hook(c.train.ckpt_every, ckpt_hook(run_dir, c.train.keep_last), phase, "ckpt"))
     prefix_offset = getattr(c.train, "checkpoint_offset", None)

@@ -1,0 +1,12 @@
+[Unit]
+Description=Close the pruning allocation before the December 19 defense
+
+[Timer]
+OnCalendar=2026-12-19 09:30:00 Europe/Moscow
+# The service's epoch guard allows finalization to resume after a user-manager restart.
+OnStartupSec=2min
+AccuracySec=1s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

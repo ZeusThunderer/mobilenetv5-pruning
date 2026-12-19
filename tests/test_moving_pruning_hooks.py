@@ -6,7 +6,12 @@ import torch
 from sparsify.pruning.collector import GradientsCollector
 from sparsify.pruning.halt import HaltWeights
 from sparsify.pruning.pruner import SignedPruner
-from sparsify.train.hooks import prune_hook, standard_hooks
+from sparsify.train.hooks import (
+    Stage2MaskShortfall,
+    defrost_hook,
+    prune_hook,
+    standard_hooks,
+)
 
 
 def test_fresh_collector_reset_clears_gradient_moments():
@@ -56,6 +61,46 @@ def test_pruner_resets_only_opt_in_nonempty_cuts(fresh):
     assert [event.get("collector_steps") for event in events] == (
         [2, 2] if fresh else [None, None]
     )
+
+
+@pytest.mark.parametrize("third_returns", [1, 3])
+def test_stage2_mask_guard_counts_older_returns_and_leaves_a_feasible_branch_running(third_returns):
+    start = 10_000
+    halt = HaltWeights([torch.ones(24), torch.ones(24)])
+    halt.masks[0][:4] = True
+    events = []
+    logger = SimpleNamespace(log=lambda step, kind, **stats: events.append({"step": step, "kind": kind, **stats}))
+
+    class Returns:
+        def __init__(self):
+            self.history = []
+            self.selection = iter(([0], [4, 5], list(range(12, 12 + third_returns)), [1]))
+
+        def __call__(self, halt, _collector, _optim, _removed, *, step, recent_cut_step, **_kwargs):
+            selected = torch.zeros_like(halt.masks[0])
+            selected[next(self.selection)] = True
+            count = halt.restore([selected, None], 8)
+            stats = {"step": step, "restored": count, "recent_cut_step": recent_cut_step}
+            self.history.append(stats)
+            return stats
+
+    state = SimpleNamespace(halt=halt, defroster=Returns(), collector=None, optimizer=None, removed_since_defrost=0,
+                            prunables=[SimpleNamespace(name=name) for name in ("blocks.2.conv.weight", "blocks.3.conv.weight")],
+                            pruner=SimpleNamespace(history=[]))
+    run_return = defrost_hook(logger, recent_offset=69, stage2_offsets=(132, 264), start=start)
+    for index, (first, last) in enumerate(((0, 0), (4, 12), (12, 17), (0, 0))):
+        step = start + 132 * index
+        state.step = step + 69
+        state.halt.masks[0][first:last] = True
+        state.pruner.history.append({"step": step, "pos_n": 20, "stage2_count": last - first})
+        if index == (2 if third_returns == 3 else 3):
+            with pytest.raises(Stage2MaskShortfall, match="frozen Stage 2"):
+                run_return(state)
+            break
+        run_return(state)
+    assert [row["stage2_restored"] for row in events[:-1]] == ([1, 2, 3] if third_returns == 3 else [1, 2, 1, 1])
+    assert events[-1] == {"kind": "stage2_mask_shortfall", "step": state.step,
+                          "maximum_stage2_mask_net": int(halt.masks[0].sum()) - 4, "minimum_stage2_mask_net": 9}
 
 
 def test_only_bounded_schedules_shift_from_branch_start(tmp_path):

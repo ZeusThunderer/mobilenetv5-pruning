@@ -46,6 +46,14 @@ def prunable(model: nn.Module) -> list[Prunable]:
     return out
 
 
+def pruning_exclusions(items, groups=(), layer_prefix=None):
+    if layer_prefix is not None and (not isinstance(layer_prefix, str) or not layer_prefix.endswith(".")
+                                     or not any(item.name.startswith(layer_prefix) for item in items)):
+        raise ValueError("The pruning layer prefix matches no parameter group")
+    return tuple(index for index, item in enumerate(items)
+                 if item.group in groups or layer_prefix is not None and not item.name.startswith(layer_prefix))
+
+
 def depth_key(name: str) -> str:
     """Top-level unit a parameter belongs to: `conv_stem`, `blocks.<stage>`, `msfa`, `classifier`, ..."""
     k = name.split(".")

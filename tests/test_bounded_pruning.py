@@ -4,6 +4,7 @@ import json
 import math
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +23,20 @@ from sparsify.pruning.pruner import SignedPruner
 def policy(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
     return importlib.import_module("pruning_bounded")
+
+
+def test_saved_mask_dose_rejects_a_protected_change_even_with_matching_totals(policy, tmp_path):
+    source, candidate = tmp_path / "parent", tmp_path / "candidate"
+    for path in (source, candidate):
+        path.mkdir()
+    before = [torch.tensor([False, True]), torch.tensor([False, False])]
+    torch.save({"masks": before}, source / "halt.pt")
+    (candidate / "halt.pt").touch()
+    changed = [torch.tensor([True, True]), before[1]]
+    permitted = [before[0], torch.tensor([True, False])]
+    assert policy.saved_mask_removals_match(source, candidate, 4, 3, 2, 1, candidate_masks=changed)
+    assert not policy.saved_mask_removals_match(source, candidate, 4, 3, 2, 1, candidate_masks=changed, protected_slots=(0,))
+    assert policy.saved_mask_removals_match(source, candidate, 4, 3, 2, 1, candidate_masks=permitted, protected_slots=(0,))
 
 
 def test_retry_halves_the_realized_count_and_signed_spend(policy):
@@ -49,7 +64,9 @@ def test_new_calibration_directory_exists_before_the_gpu_child_starts(policy, tm
     assert result == {"pack": str(directory / "calibration.pt"), "sha256": "digest", "risk_cap": .000032}
 
 
-def test_full_averaging_comparison_replays_the_candidate_boundary_from_a_verified_prefix(policy, tmp_path, monkeypatch):
+@pytest.mark.parametrize("deterministic", [False, True])
+def test_full_averaging_comparison_replays_the_candidate_boundary_from_a_verified_prefix(policy, tmp_path, monkeypatch,
+                                                                                         deterministic):
     work = tmp_path / "cycle_383"
     work.mkdir()
     start, boundary, end = 1021250, 1022250, 1023250
@@ -63,8 +80,10 @@ def test_full_averaging_comparison_replays_the_candidate_boundary_from_a_verifie
         return path
 
     def observed(path, loss, coverage):
+        evaluator = {"evaluator": "deterministic_eager"} if deterministic else {}
         rows = [row for step in range(boundary + 250, coverage + 1, 250) for row in (
-            {"step": step, "kind": "recovery_weight_average"}, {"step": step, "kind": "holdout", "loss": loss, "top1": .839},
+            {"step": step, "kind": "recovery_weight_average"},
+            {"step": step, "kind": "holdout", "loss": loss, "top1": .839, **evaluator},
         )]
         (path.parents[1] / "metrics.jsonl").write_text("\n".join(map(json.dumps, rows)))
 
@@ -77,6 +96,9 @@ def test_full_averaging_comparison_replays_the_candidate_boundary_from_a_verifie
               "recovery_weight_average_every": 250, "match_full_weight_averaging": True}
     moving = {"train": {"collect_until_step": start + 929, "recovery_weight_average_every": 250},
               "defrost": {"until_offset": 929}}
+    if deterministic:
+        recipe["deterministic_recovery_holdout"] = True
+        moving["train"]["deterministic_recovery_holdout"] = True
     policy.record(candidate.parents[1] / "config.json", moving)
     observed(candidate, .627, end)
     schedule, suffix = policy.control_schedule(recipe, start)
@@ -86,9 +108,11 @@ def test_full_averaging_comparison_replays_the_candidate_boundary_from_a_verifie
     launches = []
 
     def train(name, root, source, selection, step, steps, *, lr, before_launch, training_options):
+        assert training_options.get("deterministic_recovery_holdout", False) is deterministic
         launches.append((source, step, steps, lr, training_options["fixed_recovery_average_start"]))
         control = endpoint(name, end)
-        policy.record(control.parents[1] / "config.json", {"train": {"fixed_recovery_average_start": boundary}})
+        training = {"fixed_recovery_average_start": boundary, "deterministic_recovery_holdout": deterministic}
+        policy.record(control.parents[1] / "config.json", {"train": training})
         observed(control, .621, end)
         return control
 
@@ -105,6 +129,13 @@ def test_full_averaging_comparison_replays_the_candidate_boundary_from_a_verifie
     assert policy.qualify(tmp_path, work, state, recipe, None, shortened, lambda: 900, existing_only=True)
     assert policy.read(work / "earlier_pair.json")["control_coverage_end"] == end
     assert len(launches) == 1
+    if deterministic:
+        metrics = earlier.parents[1] / "metrics.jsonl"
+        verified = metrics.read_text()
+        metrics.write_text(verified.replace('"evaluator": "deterministic_eager"', '"evaluator": "compiled"'))
+        with pytest.raises(policy.QualityStop, match="three averaged holdouts"):
+            policy.qualify(tmp_path, work, state, recipe, None, shortened, lambda: 900, existing_only=True)
+        metrics.write_text(verified)
     monkeypatch.setattr(policy, "same_checkpoint_masks", lambda parent, control: False)
     with pytest.raises(ValueError, match="no longer matches"):
         policy.qualify(tmp_path, work, state, recipe, None, shortened, lambda: 900, existing_only=True)
@@ -133,7 +164,35 @@ def test_status_charges_failed_and_idle_tail_through_the_deadline(policy, tmp_pa
     assert end["remaining_hours"] == 0 and end["required_per_hour"] is None
 
 
-def test_cutoff_report_uses_the_checkpoint_accepted_by_midnight(policy, tmp_path):
+@pytest.mark.parametrize("phase", ["headroom", "reserve_tail", "parent_headroom"])
+def test_status_checks_the_running_recovery_probe_on_the_accepted_parent(policy, tmp_path, monkeypatch, phase):
+    state = {"cycle": 394, "step": 1750, "accepted_at": 3600, "live_weights": 170000, "compression": 2.,
+             "holdout": {"top1": .836, "loss": .629}, "checkpoint": "best"}
+    rollback = tmp_path / "bounded_pruning/rollback"
+    rollback.mkdir(parents=True)
+    policy.record(rollback / "accepted.json", state)
+    policy.record(tmp_path / "accepted.json", state)
+    policy.record(tmp_path / "status.json", {"state": "quality_stop", "deadline": 14400})
+    policy.record(tmp_path / "settings.json", {"prunable_weights": 340000, "progressive_pruning": {"version": 2}})
+    work = tmp_path / "cycle_395/progressive_v2"
+    (work / phase).mkdir(parents=True)
+    if phase == "parent_headroom":
+        policy.record(work / phase / "plan.json", {"parent": state["checkpoint"]})
+    path = (work if phase == "parent_headroom" else work / phase) / "progressive_activity.json"
+    worker = {"parent": state["checkpoint"], "state": "running", "pid": 42, "pid_start": "900",
+              "arm": "control_headroom", "phase": "control"}
+    policy.record(path, worker)
+    monkeypatch.setattr(policy, "process_stamp", lambda pid: "900" if pid == 42 else None)
+    assert policy.campaign_status(tmp_path, 7200)["active_worker"] == worker
+    assert "active_worker" not in policy.campaign_status(tmp_path, 14400)
+    policy.record(path, {**worker, "parent": "stale"})
+    assert "active_worker" not in policy.campaign_status(tmp_path, 7200)
+    policy.record(path, {**worker, "pid_start": "901"})
+    assert "active_worker" not in policy.campaign_status(tmp_path, 7200)
+
+
+@pytest.mark.parametrize("rescheduled", [False, True])
+def test_cutoff_report_uses_the_checkpoint_accepted_by_midnight(policy, tmp_path, rescheduled):
     root = tmp_path
     rollback = root / "bounded_pruning/rollback"; rollback.mkdir(parents=True)
     parent = {"cycle": 1, "step": 1750, "accepted_at": 2000, "live_weights": 170000, "compression": 2.,
@@ -146,8 +205,11 @@ def test_cutoff_report_uses_the_checkpoint_accepted_by_midnight(policy, tmp_path
     policy.record(cycle / "accepted.json", parent)
     policy.record(root / "accepted.json", {**parent, "cycle": 2, "step": 3500, "accepted_at": 8200,
                                           "checkpoint": "after-cutoff", "live_weights": 160000})
-    policy.record(root / "status.json", {"state": "compute_limit", "deadline": 8000})
-    policy.record(root / "settings.json", {"prunable_weights": 340000, "goal_started_at": 1500})
+    settings = {"prunable_weights": 340000, "goal_started_at": 1500}
+    if rescheduled:
+        settings.update(run_until="1970-01-01T05:13:20+03:00", sustained_window={"deadline": 6500})
+    policy.record(root / "status.json", {"state": "compute_limit", "deadline": 6500 if rescheduled else 8000})
+    policy.record(root / "settings.json", settings)
     with pytest.raises(ValueError, match="cutoff"):
         policy.save_cutoff_report(root, 7999)
     report = root / "bounded_pruning/deadline_report.json"
@@ -162,6 +224,67 @@ def test_cutoff_report_uses_the_checkpoint_accepted_by_midnight(policy, tmp_path
                                     "target_live_weights": 17000, "target_achieved": False}
     policy.save_cutoff_report(root, 8500)
     assert policy.read(report) == saved
+
+
+@pytest.mark.parametrize("corruption", ["wrong_parent", "malformed", "incomplete_checkpoint", "training_config"])
+def test_cutoff_keeps_the_accepted_checkpoint_when_a_pending_receipt_is_invalid(policy, tmp_path, corruption, monkeypatch):
+    step = 1750
+    checkpoint = tmp_path / "accepted" / "ckpt" / f"step_{step:08d}"
+    checkpoint.mkdir(parents=True)
+    policy.record(checkpoint / "meta.json", {"step": step})
+    for component in ("model", "optimizer", "scheduler", "collector", "halt"):
+        (checkpoint / f"{component}.pt").write_bytes(b"complete fixture")
+    parent = {"cycle": 1, "step": step, "accepted_at": 2000, "live_weights": 170000,
+              "compression": 2., "holdout": {"top1": .842, "loss": .68},
+              "initial": "initial", "checkpoint": str(checkpoint)}
+    rollback = tmp_path / "bounded_pruning/rollback"
+    rollback.mkdir(parents=True)
+    policy.record(rollback / "accepted.json", {**parent, "cycle": 0, "accepted_at": 1000})
+    cursor = tmp_path / "accepted.json"
+    policy.record(cursor, parent)
+    policy.record(tmp_path / "status.json", {"state": "compute_limit", "deadline": 8000})
+    policy.record(tmp_path / "settings.json", {"prunable_weights": 340000})
+    pending = tmp_path / "cycle_002/accepted.json"
+    pending.parent.mkdir()
+    if corruption == "wrong_parent":
+        policy.record(pending, {**parent, "cycle": 2, "step": 2000, "accepted_at": 7900,
+                               "previous_checkpoint": "different-parent", "recovery_horizon": {}})
+        error = "differs from its checkpoint or current parent"
+    elif corruption == "malformed":
+        pending.write_text('{"accepted_at":')
+        error = "Expecting value"
+    elif corruption == "training_config":
+        policy.record(pending, {**parent, "cycle": 2, "accepted_at": 7900})
+        error = "Training inputs differ for the pending comparison"
+
+        def reject_inputs(*args, **kwargs):
+            raise policy.TrainingInputsError(error)
+
+        monkeypatch.setattr(policy, "pending_dynamic_acceptance", reject_inputs)
+    else:
+        candidate = tmp_path / "candidate" / "ckpt" / "step_00002000"
+        candidate.mkdir(parents=True)
+        policy.record(candidate / "meta.json", {"step": 2000})
+        for component in ("model", "scheduler", "collector", "halt"):
+            (candidate / f"{component}.pt").write_bytes(b"complete fixture")
+        policy.record(pending, {**parent, "cycle": 2, "step": 2000, "accepted_at": 7900,
+                               "previous_checkpoint": str(checkpoint), "checkpoint": str(candidate), "recovery_horizon": {}})
+        error = f"Incomplete checkpoint: {candidate}"
+    original = pending.read_bytes()
+
+    for now in (8100, 8300):
+        report = policy.save_cutoff_report(tmp_path, now)
+        frozen = policy.read(report)
+        assert frozen["cycle"] == 1 and frozen["checkpoint"] == str(checkpoint)
+        assert frozen["as_of"] == 8000 and error in frozen["pending_acceptance_error"]
+        assert policy.read(cursor) == parent
+        assert pending.read_bytes() == original
+
+    report.unlink()
+    (checkpoint / "model.pt").unlink()
+    with pytest.raises(RuntimeError, match="Incomplete checkpoint"):
+        policy.save_cutoff_report(tmp_path, 8500)
+    assert not report.exists()
 
 
 def tiny_state():
@@ -4257,6 +4380,224 @@ def test_same_calibration_state_freezes_independent_signed_doses(policy, tmp_pat
     assert torch.equal(state.halt.params[0], before) and state.halt.n_pruned() == 0
 
 
+@pytest.mark.parametrize("allocation", [False, True])
+def test_joint_calibration_records_the_origin_without_changing_the_selection(policy, tmp_path, monkeypatch, allocation):
+    calibration = importlib.import_module("pruning_reconstruction")
+    state = tiny_state()
+    original = state.model[0].weight.detach().clone()
+    state.device = torch.device("cpu")
+    state.cfg = SimpleNamespace(device="cpu", aug=SimpleNamespace(smoothing=0.),
+                                data=SimpleNamespace(root=tmp_path, batch_size=8))
+    state.gpu_train = lambda x, y: (x, y)
+    state.fwd = state.model
+    images = torch.ones(8, 4), torch.zeros(8, dtype=torch.long)
+    monkeypatch.setattr(calibration, "autotune_headroom", lambda *a: None)
+    monkeypatch.setattr(calibration, "PackedImageNet", lambda *a: SimpleNamespace(labels=images[1]))
+    monkeypatch.setattr(calibration, "aug_cfg", lambda *a: None)
+    monkeypatch.setattr(calibration.grads, "shuffled_subset", lambda *a: list(range(9024 if allocation else 8)))
+    panels = []
+    collections = []
+    scores = []
+
+    def loader(root, indices, *args, **kwargs):
+        panels.append(tuple(indices))
+        if kwargs.get("augment") is False:
+            return [(torch.ones(len(indices), 4), torch.zeros(len(indices), dtype=torch.long))]
+        return [images]
+
+    def collect(model, forward, parameters, loader, loss, *, dropout_seed):
+        x, y = next(iter(loader))
+        forward(x)
+        for weight in parameters:
+            weight.grad = torch.full_like(weight, .01 * len(y))
+        collections.append(dropout_seed)
+        return len(panels[-1])
+
+    def evaluate(model, batches, **kwargs):
+        x, y = next(iter(batches))
+        scores.append(torch.equal(model[0].weight, original))
+        logits = model(x)
+        kwargs["score_observer"](logits, y, logits.topk(min(5, logits.shape[1]), dim=1).indices)
+        return {"loss": float(torch.nn.functional.cross_entropy(logits, y))}
+
+    monkeypatch.setattr(calibration.grads, "list_loader", loader)
+    monkeypatch.setattr(calibration.grads, "grad_sums", collect)
+    monkeypatch.setattr(calibration, "evaluate", evaluate)
+    parent, first, second = (tmp_path / name for name in ("parent", "first.pt", "second.pt"))
+    options = {"block": True, "curvature": True, "calibrated_allocation": allocation,
+               "activation_residual": allocation, "minimize_signed_spend": allocation,
+               "signed_spend_margin": .001 if allocation else 0.}
+    calibration.collect_and_freeze(state, parent, first, .003, 1, 1., also=(second, .02, 2, 1.), **options)
+    assert collections == [42]
+    if allocation:
+        assert panels == [tuple(range(8000)), tuple(range(8000, 9024))]
+        assert scores == [True, False, False, False, False]
+    receipt = policy.read(second.with_suffix(".json"))
+    assert receipt["shared_calibration_origin"] == str(first.resolve())
+    for shared, budget, target in ((first, .003, 1), (second, .02, 2)):
+        standalone = shared.with_stem(f"standalone_{shared.stem}")
+        calibration.collect_and_freeze(state, parent, standalone, budget, target, 1., **options)
+        assert "shared_calibration_origin" not in policy.read(standalone.with_suffix(".json"))
+        a, b = [torch.load(path, weights_only=True) for path in (shared, standalone)]
+        assert a["stats"] == b["stats"] and a["stats"]["pos_n"] == target
+        if allocation:
+            assert a["training_screen"] == b["training_screen"] and a["training_screen"]["images"] == 1024
+            screen = a["training_screen"]
+            assert set(screen["ordinary_decision_changes"]) == set(screen["calibrated_decision_changes"])
+            assert a["layer_costs"] == b["layer_costs"]
+        assert torch.equal(a["layout"]["0.weight"], b["layout"]["0.weight"])
+        for key, value in a["edits"]["0.weight"].items():
+            assert torch.equal(value, b["edits"]["0.weight"][key])
+        assert torch.equal(original, state.model[0].weight) and state.halt.n_pruned() == 0
+
+
+@pytest.mark.parametrize("joint", [False, True])
+def test_stage2_live_layout_reuses_calibration_without_changing_the_stage3_opening(policy, tmp_path, monkeypatch, joint):
+    from sparsify.models.params import pruning_exclusions
+    from sparsify.train.config import load
+
+    calibration = importlib.import_module("pruning_reconstruction")
+    trainer = importlib.import_module("train")
+    pruning_config = tmp_path / "stage3.yaml"
+    pruning_config.write_text("prune: {layer_prefix: blocks.3., exclude_groups: [stem, classifier], noise_floor: 1.0e-8}\n")
+    pruning = load(pruning_config).prune
+    state = tiny_state()
+    stage3 = state.model[0]
+    stage2 = nn.Sequential(nn.Conv2d(4, 4, 1, bias=False), nn.Conv2d(4, 4, 1, groups=2, bias=False))
+    state.model = nn.Sequential()
+    state.model.add_module("blocks", nn.Sequential(nn.Identity(), nn.Identity(), stage2, nn.Sequential(nn.Flatten(), stage3)))
+    with torch.no_grad():
+        stage2[0].weight.fill_(.25)
+        stage2[1].weight.fill_(.5)
+    state.prunables = prunable(state.model)
+    params = [item.param for item in state.prunables]
+    state.halt = HaltWeights(params)
+    state.collector = GradientsCollector(params, beta=0)
+    state.pruner.exclude = pruning_exclusions(state.prunables, pruning.exclude_groups, pruning.layer_prefix)
+    state.device, state.fwd = torch.device("cpu"), state.model
+    state.gpu_train = lambda x, y: (x, y)
+    state.cfg = SimpleNamespace(device="cpu", aug=SimpleNamespace(smoothing=0.), prune=pruning,
+                                data=SimpleNamespace(root=tmp_path, batch_size=4))
+    x = torch.arange(16, dtype=torch.float32).reshape(4, 4, 1, 1) / 16
+    panels = []
+    passes = []
+    monkeypatch.setattr(calibration, "autotune_headroom", lambda *a: None)
+    monkeypatch.setattr(calibration, "PackedImageNet", lambda *a: SimpleNamespace(labels=[]))
+    monkeypatch.setattr(calibration, "aug_cfg", lambda *a: None)
+    monkeypatch.setattr(calibration.grads, "shuffled_subset", lambda *a: list(range(9024)))
+
+    def loader(root, indices, *args, augment=True):
+        panels.append((len(indices), indices[0], indices[-1]))
+        if not augment:
+            panel = (x * 255).round().to(torch.uint8).repeat(256, 1, 1, 1)
+            return [(panel, torch.zeros(1024, dtype=torch.long))]
+        return [(x * factor, torch.zeros(4, dtype=torch.long)) for factor in range(1, 10)]
+
+    def collect(model, forward, parameters, batches, loss, *, dropout_seed):
+        passes.append(dropout_seed)
+        for images, _ in batches:
+            forward(images)
+        for weight in parameters:
+            weight.grad = torch.full_like(weight, .01 * 8000)
+        return 8000
+
+    monkeypatch.setattr(calibration.grads, "list_loader", loader)
+    monkeypatch.setattr(calibration.grads, "grad_sums", collect)
+    source = tmp_path / "accepted" / "ckpt" / "step_00000042"
+    source.parents[1].mkdir()
+    policy.record(source.parents[1] / "config.json", {"model": {}, "prune": {}, "collector": {}, "aug": {}})
+    monkeypatch.setattr(calibration, "build_state", lambda cfg: state)
+    monkeypatch.setattr(trainer, "load_training_checkpoint", lambda *a, **k: None)
+    options = {"block": True, "curvature": True, "calibrated_allocation": True, "activation_residual": True,
+               "minimize_signed_spend": True, "signed_spend_margin": .001, "pruning_config": pruning_config}
+    dose = {"target": 2, "budget": .02, "risk_cap": 1.}
+    reserve = tmp_path / "reserve"
+    reserve_dose = {**dose, "target": 1}
+    joint_options = {"also": (reserve, reserve_dose)} if joint else {}
+    ordinary = tmp_path / "ordinary.pt"
+    calibration.collect_and_freeze(state, source, ordinary, **dose, **options)
+    if joint:
+        independent_reserve = tmp_path / "ordinary_reserve.pt"
+        calibration.collect_and_freeze(state, source, independent_reserve, **reserve_dose, **options)
+
+    def calibrate(*arguments, timeout):
+        assert "--collect-stage2-live" in arguments
+        assert ("--also" in arguments) is joint
+        monkeypatch.setattr(sys, "argv", list(map(str, arguments)))
+        calibration.main()
+
+    monkeypatch.setattr(policy, "check_launch", lambda *a: None)
+    monkeypatch.setattr(policy, "run_script", calibrate)
+    args = (tmp_path, tmp_path / "paired", str(source), dose, None, lambda: 90)
+    cut = policy.prepare_pack(*args, **options, **joint_options, collect_stage2_live=True)
+    assert policy.prepare_pack(*args, **options, **joint_options, collect_stage2_live=True) == cut
+    assert panels == [(8000, 0, 7999), (1024, 8000, 9023)] * (2 + joint) and passes == [42] * (2 + joint)
+    path = Path(cut["pack"])
+    with path.open("rb") as f:
+        assert cut["sha256"] == hashlib.file_digest(f, "sha256").hexdigest()
+    stage2_pack = torch.load(path, weights_only=True)
+    baseline = torch.load(ordinary, weights_only=True)
+    assert stage2_pack["stage2_live_layout_layers"] == cut["stage2_live_layout_layers"] == 1
+    assert stage2_pack["stage2_live_layout"].keys() == {"blocks.2.0.weight"}
+    gram = stage2_pack["stage2_live_layout"]["blocks.2.0.weight"]
+    assert gram.dtype == torch.float32 and torch.equal(
+        gram, calibration.block_gram(x.flatten(1)) * sum(i * i for i in range(1, 9)))
+    assert cut["stage2_live_layout_sha256"] == stage2_pack["stage2_live_layout_sha256"] == (
+        calibration.stage2_live_layout_digest(stage2_pack["stage2_live_layout"]))
+    opening = "blocks.3.1.weight"
+    assert stage2_pack["layout"].keys() == stage2_pack["edits"].keys() == stage2_pack["layer_costs"].keys() == {opening}
+    for field in ("layer_costs", "training_screen", "stats"):
+        assert stage2_pack[field] == baseline[field]
+    assert torch.equal(stage2_pack["layout"][opening], baseline["layout"][opening])
+    for field, value in stage2_pack["edits"][opening].items():
+        assert torch.equal(value, baseline["edits"][opening][field])
+    with pytest.raises(ValueError, match="do not match"):
+        policy.prepare_pack(*args, **options)
+    with pytest.raises(ValueError, match="do not match"):
+        policy.prepare_pack(tmp_path, tmp_path, str(source), dose, None, lambda: 90,
+                            filename=ordinary.name, **options, collect_stage2_live=True)
+    with pytest.raises(ValueError, match="distinct outputs and targets"):
+        policy.prepare_pack(*args, **options, collect_stage2_live=True, also=(tmp_path / "other", dose))
+    receipt = path.with_suffix(".json")
+    if joint:
+        reserve_args = (tmp_path, reserve, str(source), reserve_dose, None, lambda: 90)
+        reserve_cut = policy.prepare_pack(*reserve_args, **options, collect_stage2_live=True)
+        reserve_path = Path(reserve_cut["pack"])
+        with reserve_path.open("rb") as f:
+            assert reserve_cut["sha256"] == hashlib.file_digest(f, "sha256").hexdigest() != cut["sha256"]
+        reserve_pack = torch.load(reserve_path, weights_only=True)
+        reserve_baseline = torch.load(independent_reserve, weights_only=True)
+        assert reserve_pack["target"] == reserve_pack["stats"]["pos_n"] == 1 and stage2_pack["stats"]["pos_n"] == 2
+        assert reserve_pack["training_screen"] == reserve_baseline["training_screen"]
+        assert reserve_pack["layer_costs"] == reserve_baseline["layer_costs"]
+        assert torch.equal(reserve_pack["edits"][opening]["index"], reserve_baseline["edits"][opening]["index"])
+        assert torch.equal(reserve_pack["stage2_live_layout"]["blocks.2.0.weight"], gram)
+        assert reserve_cut["stage2_live_layout_sha256"] == cut["stage2_live_layout_sha256"]
+        reserve_receipt = reserve_path.with_suffix(".json")
+        reserve_manifest = policy.read(reserve_receipt)
+        assert reserve_manifest["shared_calibration_origin"] == str(path)
+        policy.record(reserve_receipt, {**reserve_manifest, "stage2_live_layout_sha256": "0" * 64})
+        with pytest.raises(ValueError, match="different layouts or training panels"):
+            policy.prepare_pack(*args, **options, **joint_options, collect_stage2_live=True)
+        policy.record(reserve_receipt, reserve_manifest)
+        primary_manifest = policy.read(receipt)
+        policy.record(receipt, {**primary_manifest, "initial_cut": {"pos_n": 0, "pos_sum": 0.}})
+        with pytest.raises(policy.QualityStop, match="No eligible signed victim"):
+            policy.prepare_pack(*args, **options, **joint_options, collect_stage2_live=True)
+        assert policy.prepare_pack(*reserve_args, **options, collect_stage2_live=True) == reserve_cut
+        receipt.unlink()
+        with pytest.raises(policy.QualityStop, match="saved the reserve before the primary"):
+            policy.prepare_pack(*args, **options, **joint_options, collect_stage2_live=True)
+        assert policy.prepare_pack(*reserve_args, **options, collect_stage2_live=True) == reserve_cut
+        with pytest.raises(ValueError, match="do not match"):
+            policy.prepare_pack(*reserve_args, **options)
+        assert passes == [42, 42, 42]
+        policy.record(receipt, primary_manifest)
+    policy.record(receipt, {**policy.read(receipt), "stage2_live_layout_layers": True})
+    with pytest.raises(ValueError, match="invalid Stage 2 live layout count"):
+        policy.prepare_pack(*args, **options, collect_stage2_live=True)
+
+
 def test_fresh_calibration_unfreezes_an_accepted_classifier_recovery(policy, tmp_path, monkeypatch):
     calibration = importlib.import_module("pruning_reconstruction")
     trainer = importlib.import_module("train")
@@ -4273,6 +4614,37 @@ def test_fresh_calibration_unfreezes_an_accepted_classifier_recovery(policy, tmp
 
     monkeypatch.setattr(calibration, "collect_and_freeze", collect)
     calibration.prepare(tmp_path / "fixed/ckpt/step_00000250", tmp_path / "pack.pt", .01, 1, 1., block=True, curvature=True)
+
+
+@pytest.mark.parametrize("recovery", ["moving", "fixed_backbone"])
+def test_fresh_calibration_loads_an_accepted_averaged_parent(policy, tmp_path, monkeypatch, recovery):
+    from sparsify.train.loop import configure_training
+
+    calibration = importlib.import_module("pruning_reconstruction")
+    trainer = importlib.import_module("train")
+    settings = {"moving_recovery_average_start": 1037750} if recovery == "moving" else {
+        "fixed_recovery_average_start": 1037750, "averaged_fixed_backbone_blocks": [[3, 0]],
+    }
+    cfg = SimpleNamespace(model=SimpleNamespace(), prune=SimpleNamespace(enabled=False),
+                          collector=SimpleNamespace(enabled=False), optim=SimpleNamespace(),
+                          train=SimpleNamespace(recovery_weight_average_every=250, **settings))
+    monkeypatch.setattr(calibration, "load", lambda path: cfg)
+
+    def build(config):
+        state = tiny_state()
+        state.cfg, state.device = config, torch.device("cpu")
+        state.defroster = object() if recovery == "moving" else None
+        return configure_training(state)
+
+    def collect(state, *args, **kwargs):
+        assert state.recovery_average is None
+        assert state.cfg.prune.enabled and state.cfg.collector.enabled
+        return 0., 0.
+
+    monkeypatch.setattr(calibration, "build_state", build)
+    monkeypatch.setattr(trainer, "load_training_checkpoint", lambda *a, **k: None)
+    monkeypatch.setattr(calibration, "collect_and_freeze", collect)
+    calibration.prepare(tmp_path / "parent/ckpt/step_01038500", tmp_path / "pack.pt", .01, 1, 1., block=True, curvature=True)
 
 
 def test_calibration_only_loads_adam_fields_needed_for_exact_signed_selection(policy, tmp_path):
@@ -4612,7 +4984,7 @@ def test_loaded_calibration_keeps_the_receipt_digest_across_resume(
     source.mkdir(parents=True)
     config = source.parents[1] / "config.json"
     policy.record(config, {"data": {"root": str(tmp_path), "batch_size": 4}, "optim": {"betas": [.9, .999]},
-                           "aug": {"mixup": 0, "cutmix": 0, "re_prob": 0, "smoothing": .1},
+                           "aug": {"mixup": 0, "cutmix": 0, "re_prob": 0, "smoothing": .1, "scale": [.5, 1.]},
                            "model": {"drop_rate": 0., "drop_path_rate": 0., "grad_checkpointing": False, "compile": False},
                            "prune": {"bounded_method": "curvature" if row_cap else "block", "bounded_risk_cap": 1.,
                                      "budget_pos": .02, "row_cut_fraction": row_cap, "noise_floor": 0. if override_pruning else 1e-8,
@@ -4671,7 +5043,17 @@ def test_loaded_calibration_keeps_the_receipt_digest_across_resume(
         deadline.resolved_bounded_cut(cut, str(source), .01, 1)
     assert digest == hashlib.sha256(path.read_bytes()).hexdigest()
     state.device = "cpu"
-    assert trainer.verified_bounded_pack(state, source, path, digest)["target"] == 1
+    pack = trainer.verified_bounded_pack(state, source, path, digest)
+    assert pack["target"] == 1 and pack["training_crop_scale"] == [.5, 1.]
+    state.cfg.aug.scale = [.08, 1.]
+    with pytest.raises(ValueError, match="different training crop area"):
+        trainer.verified_bounded_pack(state, source, path, digest)
+    state.cfg.aug.scale = [.5, 1.]
+    if pruning_config is not None:
+        state.cfg.prune.exclude_groups = ["stem", "classifier"]
+        with pytest.raises(ValueError, match="different excluded pruning groups"):
+            trainer.verified_bounded_pack(state, source, path, digest)
+        state.cfg.prune.exclude_groups = ["stem"]
     state.cfg.aug.train_img_size = 160
     with pytest.raises(ValueError, match="different training image size"):
         trainer.verified_bounded_pack(state, source, path, digest)
@@ -4725,10 +5107,11 @@ def test_failed_loaded_arm_can_only_record_cuts_from_its_resolved_digest(policy,
     assert deadline.cut_arm(*args, bounded_cut=cut) == failed
 
 
-@pytest.mark.parametrize("fault", [None, "cut_step", "collection", "return_step", "signed_budget", "risk", "failed_prefix"])
+@pytest.mark.parametrize("fault", [None, "cut_step", "collection", "return_step", "signed_budget", "risk", "failed_prefix", "stage_charge"])
 @pytest.mark.parametrize(("cadence", "ratio"), [(16, .35), (8, .25), (16, .25)])
 def test_cut_arm_requires_the_complete_frozen_cadence(policy, tmp_path, monkeypatch, fault, cadence, ratio):
     deadline = importlib.import_module("pruning_deadline")
+    staged = fault == "stage_charge"
     state = {"cycle": 1, "step": 1500, "checkpoint": str(tmp_path / "parent"), "live_weights": 100000}
     compute = SimpleNamespace(checkpoint=lambda: 100.)
     run = tmp_path / "training"
@@ -4770,9 +5153,21 @@ def test_cut_arm_requires_the_complete_frozen_cadence(policy, tmp_path, monkeypa
         assert budget == .002 * cadence / 4
         if fault == "failed_prefix":
             return None, step + 250, run, "integrated_safety_stop"
+        if staged:
+            assert kwargs["extend_reference"]() == [{"step": step + 4000}]
+            return endpoint, step + 4000, run, "extension_accepted"
         return endpoint, step + 1750, run, "base_accepted"
 
     settings = {"cut_cadence": cadence, "defrost_ratio": ratio, "prunable_weights": 200000, "max_loss": .69, "min_top1": .835}
+    extra = {"bounded_cut": cut}
+    if staged:
+        settings["registered_recovery_stage"] = state["step"] + 3500
+
+        def append_reference(owner):
+            assert owner == "cut_trial"
+            return [{"step": state["step"] + 4000}], .25
+
+        extra["extend_reference"] = append_reference
     monkeypatch.setattr(deadline, "meter_stamp", lambda *args: {})
     monkeypatch.setattr(deadline, "charged_since", lambda *args: 1.)
     monkeypatch.setattr(deadline, "recovery_horizon", lambda *args: {})
@@ -4781,20 +5176,23 @@ def test_cut_arm_requires_the_complete_frozen_cadence(policy, tmp_path, monkeypa
     monkeypatch.setattr(deadline, "compression", lambda *args: 2.01)
     monkeypatch.setattr(deadline, "acceptable", lambda *args: True)
     args = (tmp_path, tmp_path, state, settings, compute, "cut_trial", "curvature", .002, 40)
-    if fault:
+    if fault and not staged:
         with pytest.raises(ValueError, match="frozen lower defrost" if lower_defrost else "frozen split cadence"):
-            deadline.cut_arm(*args, bounded_cut=cut)
+            deadline.cut_arm(*args, **extra)
         return
-    receipt = deadline.cut_arm(*args, bounded_cut=cut)
+    receipt = deadline.cut_arm(*args, **extra)
     assert receipt["checkpoint"] and len(receipt["cuts"]) == cadence
     assert receipt.get("cut_cadence", 8) == cadence and receipt.get("defrost_ratio", .35) == ratio
     assert receipt["finished_at"] == 1234567890
-    assert deadline.cut_arm(*args, bounded_cut=cut) == receipt
+    assert receipt["seconds"] == (.75 if staged else 1.)
+    if staged:
+        assert receipt["reference_tail_seconds"] == .25
+    assert deadline.cut_arm(*args, **extra) == receipt
     (tmp_path / "cut_trial/arm.json").unlink()
-    assert deadline.cut_arm(*args, bounded_cut=cut) == receipt
+    assert deadline.cut_arm(*args, **extra) == receipt
     changed = {"defrost_ratio": .35} if lower_defrost else {"cut_cadence": 8}
     with pytest.raises(ValueError, match="arm differs"):
-        deadline.cut_arm(*args[:3], {**settings, **changed}, *args[4:], bounded_cut=cut)
+        deadline.cut_arm(*args[:3], {**settings, **changed}, *args[4:], **extra)
 
 
 @pytest.mark.parametrize(("seconds_per_cycle", "needs_challenger"), [(1350, False), (1750, True)])
@@ -6647,6 +7045,20 @@ def test_stage_balanced_screen_binds_stage2_quota_to_physical_receipts(policy):
         deadline.verified_stage2_allocation(events, cuts, 1000, 100, .18, complete=True)
 
 
+def test_progressive_stage2_allocation_replays_132_step_screens_and_layer_counts(policy):
+    deadline = importlib.import_module("pruning_deadline")
+    steps = (1132, 1264)
+    cuts = [{"step": 1000}] + [{"step": step, "pos_n": 100, "live_stage2_cut_fraction": .18, "stage2_count": 18,
+                                "stage2_limit": 18, "layer_removed": {"blocks.2.0.conv.weight": 18, "blocks.3.0.conv.weight": 82}}
+                               for step in steps]
+    events = [{"kind": "stage2_allocation_screen", "step": step, "target_count": 100, "selected_count": 100,
+               "stage2_count": 18, "stage2_limit": 18, "passed": True} for step in steps]
+    assert deadline.verified_stage2_allocation(events, cuts, 1000, 100, .18, complete=True, interval=132) == events
+    cuts[-1]["layer_removed"] = {"blocks.2.0.conv.weight": 19, "blocks.3.0.conv.weight": 81}
+    with pytest.raises(ValueError, match="disagrees with the recorded layer counts"):
+        deadline.verified_stage2_allocation(events, cuts, 1000, 100, .18, complete=True, interval=132)
+
+
 def test_stage_balanced_saved_tail_requires_exact_full_mask_and_near_quality(policy, tmp_path, monkeypatch):
     work = tmp_path / "cycle_383"
     phase = work / policy.STAGE_BALANCED_FEATURE_PHASE
@@ -6944,7 +7356,8 @@ def test_fixed_mask_acceptance_uses_preceding_cut_rules_and_initial_label_object
         policy.cutting_settings_from_fixed_recovery(state, settings)
 
 
-def test_averaged_acceptance_calibrates_with_the_verified_moving_score_floor(policy, tmp_path):
+@pytest.mark.parametrize("policy_name", ["post_stop_split", "sustained"])
+def test_averaged_acceptance_calibrates_with_the_verified_moving_score_floor(policy, tmp_path, policy_name):
     source = "/campaign/accepted"
     moving = tmp_path / "fast_c381_deadline_bounded_staged"
     fixed = tmp_path / "fast_c381_deadline_bounded_staged_average_1010750"
@@ -6956,7 +7369,7 @@ def test_averaged_acceptance_calibrates_with_the_verified_moving_score_floor(pol
                "defrost": {"enabled": True}, "aug": {"smoothing": 0., "train_img_size": 160}}
     policy.record(moving / "config.json", cutting)
     state = {"cycle": 381, "previous_checkpoint": source, "checkpoint": str(fixed / "ckpt/step_01010750"),
-             "deadline_policy": {"post_stop_split": {"cut_run": moving.name}}}
+             "deadline_policy": {policy_name: {"cut_run": moving.name}}}
     settings = {"bounded_train_img_size": 160, "bounded_label_smoothing": 0.}
     assert policy.cutting_settings_from_fixed_recovery(state, settings) == {
         **settings, "pruning_calibration_config": str(moving / "config.json"),
@@ -6965,6 +7378,203 @@ def test_averaged_acceptance_calibrates_with_the_verified_moving_score_floor(pol
     policy.record(moving / "config.json", cutting)
     with pytest.raises(ValueError, match="preceding moving recipe"):
         policy.cutting_settings_from_fixed_recovery(state, settings)
+
+
+def test_late_averaged_reference_can_age_out_its_first_candidate_window(policy):
+    state = {"step": 1035500}
+    assert policy.averaged_reference_bounds(state, 15, "late") == (1037750, 1038500, 1039500)
+    assert policy.averaged_reference_bounds(state, 15, None) == (1036500, 1037250, 1037750)
+
+
+@pytest.mark.parametrize("interruption", ["checkpoint", "control_receipt"])
+@pytest.mark.parametrize("mode", ["full", "staged", "adaptive", "tail_safety", "late", "deterministic"])
+def test_completed_average_control_is_used_after_two_restarts(policy, tmp_path, monkeypatch, interruption, mode):
+    from sparsify.train.config import load, to_dict
+
+    campaign = importlib.import_module("pruning_campaign")
+    root = tmp_path / "campaign"
+    work = root / "cycle_391"
+    work.mkdir(parents=True)
+    run_links = tmp_path / "trainer"
+    run_links.mkdir()
+    monkeypatch.setattr(campaign, "RUNS", run_links)
+    monkeypatch.setattr(policy, "check_launch", lambda *_: None)
+    start = 1045000
+    source = root / "parent/ckpt" / f"step_{start:08d}"
+    source.mkdir(parents=True)
+    masks = {"masks": [torch.tensor([True, False])]}
+    torch.save(masks, source / "halt.pt")
+    state = {"cycle": 390, "step": start, "checkpoint": str(source)}
+    settings = {"recovery_profile": "early", "training_lr": 1.5e-5, "extension_lr": 7.5e-6,
+                "bounded_train_img_size": 224, "bounded_label_smoothing": 0., "bounded_drop_rate": .2}
+    deterministic = mode == "deterministic"
+    protocol = {"deterministic_recovery_holdout": True} if deterministic else {}
+    settings.update(protocol)
+    boundary, first, end = policy.averaged_reference_bounds(state, 15, "late")
+    staged = mode not in ("full", "late")
+    coverage = end - (1000 if mode == "adaptive" else 500) if staged else end
+    if mode == "adaptive":
+        consecutive_routine_history(policy, root, state)
+    if mode == "late":
+        consecutive_routine_history(policy, root, state, offsets=(3750,))
+    compute = SimpleNamespace(deadline=10000., occupied_seconds=200., checkpoint=lambda: 8000.)
+    launches = []
+    verified_steps = []
+    verification = SimpleNamespace(observe=lambda metric, minimum_step: verified_steps.append((metric["step"], minimum_step)))
+
+    def finish_trainer(script, *args, timeout):
+        assert script == "scripts/train.py" and timeout > 0
+        active = campaign.ACTIVE_ARM.get()
+        tail = "--resume" in args
+        assert active.parent == str(source)
+        if tail:
+            assert active.label == "sustained_average_control_tail" and "--stop-at-stage" not in args
+            assert Path(args[args.index("--resume") + 1]).resolve() == launches[0].resolve()
+        else:
+            assert active.label == "sustained_average_control" and ("--stop-at-stage" in args) == staged
+            active.on_metric({"kind": "train", "step": coverage - 750})
+        config = to_dict(load(args[args.index("--config") + 1], [*args[args.index("--set") + 1:],
+                                                               f"init.ckpt={source}"]))
+        endpoint = end if tail else coverage
+        run = root / config["run"]
+        assert config["train"]["steps"] == end - start
+        assert config["train"].get("deterministic_recovery_holdout", False) is deterministic
+        checkpoint = run / "ckpt" / f"step_{endpoint:08d}"
+        checkpoint.mkdir(parents=True)
+        policy.record(run / "config.json", config)
+        policy.record(checkpoint / "meta.json", {"step": endpoint})
+        for component in ("model", "optimizer", "scheduler"):
+            (checkpoint / f"{component}.pt").write_bytes(b"complete fixture")
+        torch.save(masks, checkpoint / "halt.pt")
+        evaluator = {"evaluator": "deterministic_eager"} if deterministic else {}
+        rows = [row for step in range((coverage if tail else boundary) + 250, endpoint + 1, 250) for row in (
+            {"step": step, "kind": "recovery_weight_average"},
+            {"step": step, "kind": "holdout", "loss": .626, "top1": .836, **evaluator},
+        )]
+        rows.append({"step": endpoint, "kind": "sparsity", "compression": 2.})
+        if tail and mode == "tail_safety":
+            rows.append({"step": endpoint, "kind": "safety_stop"})
+        with (run / "metrics.jsonl").open("a") as metrics:
+            metrics.write("".join(json.dumps(row) + "\n" for row in rows))
+        launches.append(checkpoint)
+        compute.occupied_seconds += 230. if tail else 600.
+        if tail or interruption == "checkpoint":
+            raise InterruptedError("after control checkpoint")
+
+    monkeypatch.setattr(campaign, "run_script", finish_trainer)
+    record = policy.record
+
+    def stop_after_receipt(path, value):
+        if path.name.startswith("bounded_averaged_controls"):
+            raise InterruptedError("after control receipt")
+        record(path, value)
+
+    with monkeypatch.context() as interrupted:
+        if interruption == "control_receipt":
+            interrupted.setattr(policy, "record", stop_after_receipt)
+        with pytest.raises(InterruptedError, match="after control"):
+            policy.registered_average_control(root, work, state, settings, compute, 15, timing="late",
+                                              parent_verification=verification, stage_reference=mode != "full")
+
+    for _ in range(2):
+        result, averaging, seconds = policy.registered_average_control(root, work, state, settings, compute, 15, timing="late",
+                                                                       parent_verification=verification)
+        assert averaging == {"start": boundary, "end": end, "interval": 250, "timing": "late",
+                             **({"staged_endpoint": coverage} if staged else {}), **protocol}
+        assert [row["step"] for row in result["paired_holdout"]] == list(range(first - 500, coverage + 1, 250))
+        assert seconds == 600. and len(launches) == 1
+        assert policy.read(work / "sustained_average_precontrol_result.json")["controls"][0]["checkpoint"] == str(launches[0])
+        compute.occupied_seconds += 20.
+    assert verified_steps == [(coverage - 750, coverage - 1000)]
+
+    if deterministic:
+        path = launches[0].parents[1] / "metrics.jsonl"
+        verified = path.read_text()
+        path.write_text(verified.replace('"evaluator": "deterministic_eager"', '"evaluator": "compiled"'))
+        with pytest.raises(ValueError, match="scheduled averaged holdouts"):
+            policy.registered_average_control(root, work, state, settings, compute, 15, timing="late")
+        path.write_text(verified)
+
+    if staged:
+        assert policy.extend_registered_reference(root, work, state, result, compute, "second", existing_only=True) is None
+        assert not (work / "sustained_average_control_tail_clock.json").exists()
+        with pytest.raises(InterruptedError, match="after control checkpoint"):
+            policy.extend_registered_reference(root, work, state, result, compute, "first")
+        if mode == "tail_safety":
+            for owner in ("first", "second"):
+                with pytest.raises(policy.QualityStop, match="reference tail crossed its safety limits"):
+                    policy.extend_registered_reference(root, work, state, result, compute, owner)
+            assert policy.extend_registered_reference(root, work, state, result, compute, "second", existing_only=True) is None
+            assert policy.registered_average_control(root, work, state, settings, compute, 15, timing="late") == (
+                result, averaging, 600.,
+            )
+            assert len(launches) == 2
+            return
+        for owner, expected_seconds in (("first", 230.), ("second", 0.), ("first", 230.)):
+            rows, seconds = policy.extend_registered_reference(root, work, state, result, compute, owner)
+            assert seconds == expected_seconds
+            assert rows == result["paired_holdout"] + [
+                {"step": step, "loss": .626, "top1": .836} for step in range(coverage + 250, end + 1, 250)]
+        assert policy.extend_registered_reference(root, work, state, result, compute, "first", existing_only=True) is None
+        assert policy.extend_registered_reference(root, work, state, result, compute, "second", existing_only=True) == (rows, 0.)
+        assert len(launches) == 2 and launches[0].parents[1] == launches[1].parents[1]
+        assert launches[0].is_dir() and launches[1].is_dir()
+
+
+def consecutive_routine_history(policy, root, state, *, offsets=(3000, 3000, 3000, 3000), latest_review=True):
+    span = len(offsets)
+    latest = state["cycle"]
+    starts = [state["step"] - sum(offsets)]
+    for offset in offsets:
+        starts.append(starts[-1] + offset)
+    rows = []
+    for i, step in enumerate(starts):
+        cycle = latest - span + i
+        sustained = {"registration_sha256": "proof", "winner_recipe": {"target": 42240},
+                     "phase": "pilot", "paired": True, "comparison_qualified": True,
+                     "comparison_completed": False, "qualification": "incumbent_passed",
+                     "calendar_anchor": latest - span, "last_window_cycle": latest if latest_review else None}
+        if i:
+            sustained["averaging"] = {"timing": "late", "start": starts[i-1] + 2250, "end": starts[i-1] + 4000, "interval": 250}
+        path = root / f"cycle_{cycle:03d}"
+        path.mkdir(exist_ok=True)
+        row = {"checkpoint": f"checkpoint_{cycle}" if cycle < latest else state["checkpoint"],
+               "step": step, "cycle": cycle, "cycle_compute_seconds": 3600,
+               "accepted_at": cycle * 3600, "net_removed": 443520, "live_weights": 295889472 - cycle * 443520,
+               "previous_checkpoint": f"checkpoint_{cycle-1}",
+               "deadline_policy": {"active": "curvature", "cut_cadence": 15, "defrost_ratio": .3,
+                                   "dose": {"target": 42240}, "recovery_profile": "early", "sustained": sustained}}
+        rows.append(row)
+        policy.record(path / "accepted.json", row)
+    state.update(rows[-1])
+    return rows
+
+
+@pytest.mark.parametrize(("offsets", "latest_review", "change", "stage"), [
+    ((3000, 3000, 3000, 3000), True, None, 3000),
+    ((3000, 3250, 3000, 3000), True, None, 3250),
+    ((3500, 3000, 3000, 3000), True, None, None),
+    ((3000, 3000, 3000, 3000), False, None, None),
+    ((3000, 3000, 3000, 3000), True, "reserve", None),
+    ((3000, 3000, 3000, 3000), True, "ratio", None),
+    ((3000, 3000, 3000, 3000), True, "gap", None),
+    ((3750,), True, None, 4000),
+    ((3750, 3000, 3500), True, None, 4000),
+    ((3750, 3000, 3000, 3000), True, None, None),
+    ((3750, 3000, 3750, 3000), True, None, 4000),
+    ((3750, 3000), True, "reserve", None),
+])
+def test_reference_schedule_uses_comparable_routine_endpoints(policy, tmp_path, offsets, latest_review, change, stage):
+    choice = importlib.import_module("pruning_sustained").routine_reference_coverage_updates
+    state = {"cycle": 392, "step": 1051250, "checkpoint": "current"}
+    rows = consecutive_routine_history(policy, tmp_path, state, offsets=offsets, latest_review=latest_review)
+    if change == "reserve":
+        rows[1]["deadline_policy"]["sustained"]["qualification"] = "reserve_passed"
+    elif change == "ratio":
+        rows[1]["deadline_policy"]["defrost_ratio"] = .25
+    elif change == "gap":
+        rows.pop(1)
+    assert choice(rows, state, average_from=2250, first=3000, end=4000) == stage
 
 
 def test_sixteen_cut_low_dropout_can_qualify_fewer_returns_at_the_same_dose(policy, tmp_path, monkeypatch):

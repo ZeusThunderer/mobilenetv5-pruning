@@ -1,8 +1,10 @@
 """Start the weekly campaign only from a passing current-parent comparison."""
 
 import argparse
+import errno
 import json
 import math
+import os
 import signal
 import time
 from datetime import datetime
@@ -833,20 +835,38 @@ def main():
         stop = json.loads((root / "status.json").read_text())
         status = stop["state"]
         existing = json.loads(cursor.read_text())
-        authorized = status == "quality_stop" and (
-            requested_control_extension(root, stop, existing) or recoverable_quality_stop(root, stop.get("reason"), existing)
-        )
+        progressive = config.get("progressive_pruning")
+        if progressive:
+            from pruning_progressive import launch_authorized
+
+            try:
+                authorized = launch_authorized(existing, config, stop, deadline, root=root)
+            except (LookupError, OSError, TypeError, ValueError, RuntimeError) as error:
+                print(f"Cannot verify the progressive restart: {error}", flush=True)
+                return os.EX_TEMPFAIL if isinstance(error, OSError) and error.errno == errno.ENODATA else 21
+        else:
+            authorized = status == "quality_stop" and (
+                requested_control_extension(root, stop, existing) or recoverable_quality_stop(root, stop.get("reason"), existing)
+            )
+        if (status in ("quality_stop", "input_error") and not authorized and not progressive
+                and config.get("sustained_window") and isinstance(existing, dict)):
+            from pruning_sustained import continuation_authorized
+
+            authorized = continuation_authorized(root, existing, config["sustained_window"], stop, time.time(), deadline)
         if status == "quality_stop" and not authorized and isinstance(existing, dict) and type(existing.get("cycle")) is int:
             work = root / f"cycle_{existing['cycle'] + 1:03d}"
             try:
                 authorized = pending_dynamic_acceptance(work, existing) is not None
             except (LookupError, OSError, TypeError, ValueError, RuntimeError, StopIteration) as error:
+                if isinstance(error, OSError) and error.errno == errno.ENODATA:
+                    print(f"Checkpoint drive temporarily unavailable while verifying {work}: {error}", flush=True)
+                    return os.EX_TEMPFAIL
                 print(f"Cannot verify pending acceptance at {work}: {error}", flush=True)
                 return 21
-        if (status == "quality_stop" and not authorized and config.get("bounded_pruning")
+        if (status == "quality_stop" and not authorized and not progressive and config.get("bounded_pruning")
                 and config.get("mode") == args.mode == "moving"):
             authorized = request_post_stop_split(root, config, existing, stop.get("reason"), deadline)
-        if status == "input_error" and config.get("bounded_pruning"):
+        if status == "input_error" and not authorized and not progressive and config.get("bounded_pruning"):
             if stop.get("reason") == "Shared control changed the parent mask":
                 authorized = verified_legacy_control_stop(root, existing)
             else:
@@ -965,7 +985,8 @@ def main():
             f"Resuming accepted step {existing['step']} after {charged_seconds / 3600:.2f} occupied hours",
             flush=True,
         )
-    bounded_resume = args.resume_only and config.get("bounded_pruning") and args.mode == "moving" and deadline is not None
+    bounded_resume = (args.resume_only and config.get("bounded_pruning") and not config.get("progressive_pruning")
+                      and args.mode == "moving" and deadline is not None)
     return run_weekly_campaign(source, root, compute, mode=args.mode, recovery_config=config if bounded_resume else None)
 
 

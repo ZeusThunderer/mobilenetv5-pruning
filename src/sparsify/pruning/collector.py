@@ -12,6 +12,7 @@ class GradientsCollector:
         self.params = params
         self.beta = beta
         self.steps = 0
+        self.revision = 0
         self.grads = [torch.zeros_like(p, dtype=torch.float32) for p in params]
         self.grads_sqr = [torch.zeros_like(p, dtype=torch.float32) for p in params] if collect_sqr else None
         self.panel_indices = ()
@@ -35,6 +36,7 @@ class GradientsCollector:
     @torch.no_grad()
     def reset(self) -> None:
         """Start a new gradient window without changing the buffers or beta."""
+        self.revision += 1
         if self.grads:
             torch._foreach_zero_(self.grads)
         if self.grads_sqr:
@@ -47,6 +49,7 @@ class GradientsCollector:
         pairs = [(g, p.grad) for g, p in zip(self.grads, self.params, strict=True) if p.grad is not None]
         if not pairs:
             return
+        self.revision += 1
         self.steps += 1
         b = max(1.0 / self.steps, self.beta)
         dst, src = [g for g, _ in pairs], [s.float() for _, s in pairs]
@@ -95,6 +98,7 @@ class GradientsCollector:
                 **({"panels": self.panel_history} if self.panel_history else {})}
 
     def load_state_dict(self, d: dict) -> None:
+        self.revision += 1
         self.beta, self.steps = d["beta"], d["steps"]
         for dst, src in zip(self.grads, d["grads"], strict=True):
             dst.copy_(src)

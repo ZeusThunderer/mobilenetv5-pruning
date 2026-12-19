@@ -1,4 +1,5 @@
-"""Training curves stitched across runs, with loss on a logarithmic scale.
+"""Training curves stitched across runs, loss on a log y axis (supervisor 2026-11-13: an exponential decay is a
+straight line there, and a change of regime shows).
 
     uv run python scripts/plot_curves.py runs/ft runs/ft_weak runs/ft_long --out runs/ft_long/curves.png [--ru]
 
@@ -77,7 +78,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("runs", nargs="+", type=Path)
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--ru", action="store_true", help="Russian labels")
+    ap.add_argument("--ru", action="store_true", help="Russian labels (supervisor figures)")
     ap.add_argument("--smooth", type=int, default=40, help="rolling window over train-log records")
     a = ap.parse_args()
     t = TEXT["ru" if a.ru else "en"]

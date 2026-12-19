@@ -1,0 +1,10 @@
+[Unit]
+Description=Record accepted pruning quality and calendar throughput at the campaign cutoff
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/efficient-nn
+Environment=CUDA_VISIBLE_DEVICES=
+ExecStart=/bin/bash -c 'source scripts/env.sh && exec .venv/bin/python scripts/pruning_bounded.py --save-cutoff /mnt/d/efficient-nn-runs/week_moving_production'
+Restart=on-failure
+RestartSec=10min

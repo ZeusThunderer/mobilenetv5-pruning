@@ -16,6 +16,7 @@ import shutil
 import time
 from collections.abc import Callable
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 
 from pruning_campaign import (
@@ -37,7 +38,7 @@ from pruning_compute import (
     meter_stamp,
     occupied_at,
 )
-from pruning_pilot import complete_checkpoint, holdout, recovered
+from pruning_pilot import complete_checkpoint, holdout, recovered, same_checkpoint_masks
 
 from sparsify.train.recovery import (
     LATE_FEATURE_GRACE_LIMIT,
@@ -50,6 +51,7 @@ from sparsify.train.recovery import (
     RECOVERY_LOOKAHEAD,
     RecoveryGate,
     recovery_window_passes,
+    require_paired_coverage,
 )
 
 MAX_BUDGET = 0.1
@@ -58,6 +60,7 @@ MAX_RECOVERY_CEILING = 2000
 RECOVERY_INTERVAL_SECONDS = 150
 PROFILE_OFFSETS = {"baseline": 2000, "early": 1250, "low": 0}
 PROFILE_BUDGET = 0.003848676770925521
+CONTROLLER_RELOAD_EXIT = 22
 
 
 class QualityStop(RuntimeError):
@@ -77,10 +80,29 @@ class ComputeStop(RuntimeError):
     """The remaining allocation cannot cover another attempt."""
 
 
+class ControllerReload(RuntimeError):
+    """A verified release was requested at the next checkpoint boundary."""
+
+
+class InvalidPendingAcceptance(RuntimeError):
+    """A staged acceptance disagrees with its checkpoint or campaign."""
+
+
 def record(path: Path, value: dict) -> None:
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(value, indent=2))
     temporary.replace(path)
+
+
+def controller_reload_requested(root: Path) -> bool:
+    loaded = os.environ.get("SPARSIFY_CONTROLLER_GENERATION")
+    if loaded is None:
+        return False
+    try:
+        requested = (root / "controller-reload").read_text().strip()
+    except OSError:
+        return False
+    return bool(requested and requested != loaded)
 
 
 def twentyfold_checkpoint(root: Path, accepted: dict) -> Path | None:
@@ -286,6 +308,9 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
                       grace_policy=grace)
     if "defrost_ratio" in values:
         recipe["defrost_ratio"] = values["defrost_ratio"]
+    for key in ("defrost_restore_fraction", "defrost_return_step_divisor"):
+        if key in values:
+            recipe[key] = values[key]
     if "max_rms_wdw" in values:
         recipe["max_rms_wdw"] = values["max_rms_wdw"]
     if "rms_backfill_cap" in values:
@@ -302,6 +327,8 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
         recipe["recovery_weight_average_every"] = values["recovery_weight_average_every"]
     if "moving_recovery_average_offset" in values:
         recipe["moving_recovery_average_offset"] = values["moving_recovery_average_offset"]
+    if values.get("deterministic_recovery_holdout"):
+        recipe["deterministic_recovery_holdout"] = True
     if "averaged_fixed_tail_blocks" in values:
         recipe["averaged_fixed_tail_blocks"] = values["averaged_fixed_tail_blocks"]
     if "averaged_recovery_lr" in values:
@@ -314,6 +341,8 @@ def recovery_horizon(root, work, state, source, step, values, attempt, budget, *
         recipe["carry_ceiling"] = bounded_cut["carry_ceiling"]
     if "recovery_ceiling_updates" in values:
         recipe["recovery_ceiling_updates"] = values["recovery_ceiling_updates"]
+    if "registered_recovery_stage" in values:
+        recipe["registered_recovery_stage"] = values["registered_recovery_stage"]
     if "paired_holdout" in values:
         recipe["paired_holdout"] = values["paired_holdout"]
     if values.get("stop_infeasible_recovery"):
@@ -454,13 +483,29 @@ def matches_reported_recovery(horizon: dict, run: Path, step: int) -> bool:
     return anchor.isdecimal() and reported_recovery_outcome(horizon["recipe"], outcome, int(anchor), step) == horizon["outcome"]
 
 
-def pending_dynamic_acceptance(work: Path, state: dict) -> dict | None:
+def pending_dynamic_acceptance(work: Path, state: dict, *, cutoff=None) -> dict | None:
     """Finish publishing a dynamic acceptance saved just before a launcher died."""
     path = work / "accepted.json"
     if not path.is_file():
         return None
     pending = json.loads(path.read_text())
+    policy = pending.get("deadline_policy", {})
+    sustained = policy.get("sustained", {})
+    registered = "registration_sha256" in sustained
+    progressive = "progressive" in policy
+    if not progressive:
+        from pruning_progressive import PROGRESSIVE_WORK
+
+        if any((work / name / "progressive_plan.json").is_file() for name in PROGRESSIVE_WORK.values()):
+            raise InvalidPendingAcceptance(f"Pending acceptance is missing its progressive pruning policy at {path}")
+    if not registered and not progressive:
+        for name in ("sustained_average_plan.json", "sustained_plan.json"):
+            plan = work / name
+            if plan.is_file() and json.loads(plan.read_bytes()).get("registration", {}).get("version") == 2:
+                raise InvalidPendingAcceptance(f"Pending acceptance is missing its registered pruning policy at {path}")
     if "recovery_horizon" not in pending or "previous_checkpoint" not in pending:
+        if registered or progressive:
+            raise InvalidPendingAcceptance(f"Pending registered acceptance is missing recovery evidence at {path}")
         return None
     chosen = Path(pending["checkpoint"]).resolve()
     run, step = chosen.parents[1], pending["step"]
@@ -473,7 +518,30 @@ def pending_dynamic_acceptance(work: Path, state: dict) -> dict | None:
         or not acceptable(run, step, horizon["recipe"]["max_loss"], horizon["recipe"]["min_top1"])
         or (horizon["status"] == "passed" and not matches_reported_recovery(horizon, run, step))
     ):
-        raise RuntimeError(f"Pending acceptance differs from its checkpoint or current parent at {path}")
+        raise InvalidPendingAcceptance(f"Pending acceptance differs from its checkpoint or current parent at {path}")
+    if registered:
+        from pruning_deadline import verify_registered_acceptance
+        from pruning_sustained import committed_before
+
+        if "reanchored_comparison_sha256" in sustained:
+            recipe = sustained.get("reanchored_recipe", {})
+            if any(key not in recipe or policy.get(key) != recipe[key] for key in ("dose", "cut_cadence", "defrost_ratio", "recovery_profile")):
+                raise InvalidPendingAcceptance(f"Pending acceptance changed the verified reanchored recipe at {path}")
+        total = json.loads((work / "bounded_settings.json").read_text())["prunable_weights"]
+        live, net = pending["live_weights"], pending["net_removed"]
+        if live != round(total / pending["compression"]):
+            raise InvalidPendingAcceptance(f"Pending acceptance has a different registered net count at {path}")
+        deadline = verify_registered_acceptance(work, state, sustained, chosen, step, total, live, net)
+        if not committed_before(work, pending, deadline, cutoff=cutoff):
+            return None
+    if progressive:
+        if policy["progressive"].get("tail") is True:
+            from pruning_progressive_tail import verify_pending_tail as verify_pending
+        else:
+            from pruning_progressive import verify_pending
+
+        if not verify_pending(work, state, pending, cutoff):
+            return None
     return pending
 
 
@@ -635,7 +703,7 @@ def bounded_recovery_minimum(cadence: int) -> int:
 
 def recover_in_process(
     name, root, parent, anchor, values, budget, horizon, *, before_launch=None,
-    checkpoint_offset=None, prefix=None, timeout=None,
+    checkpoint_offset=None, prefix=None, timeout=None, extend_reference=None,
 ):
     """Train through mask updates and the LR switch in one child with a continuous holdout history."""
     run = RUNS / name
@@ -698,6 +766,10 @@ def recover_in_process(
         options["train_img_size"] = values["bounded_train_img_size"]
     if prefix is None and "defrost_ratio" in values:
         options["moving_defrost_ratio"] = values["defrost_ratio"]
+    if prefix is None:
+        for key in ("defrost_restore_fraction", "defrost_return_step_divisor"):
+            if key in values:
+                options[key] = values[key]
     if prefix is None and "adaptive_cut_target" in values:
         options.update(adaptive_cut_target=values["adaptive_cut_target"], moving_negative_budget=values["negative_budget"])
         if "bounded_cut" in values:
@@ -708,6 +780,8 @@ def recover_in_process(
                 options["recovery_weight_average_every"] = values["recovery_weight_average_every"]
             if delayed_average is not None:
                 options["moving_recovery_average_offset"] = delayed_average
+            if "deterministic_recovery_holdout" in values:
+                options["deterministic_recovery_holdout"] = values["deterministic_recovery_holdout"]
             if "averaged_recovery_lr" in values:
                 averaged_lr = values["averaged_recovery_lr"]
                 already_scheduled = values.get("continuous_stage_balanced_recovery") and step_lr is not None and averaged_lr == step_lr[1]
@@ -721,12 +795,51 @@ def recover_in_process(
         options["max_rms_wdw"] = values["max_rms_wdw"]
         if "rms_backfill_cap" in values:
             options["rms_backfill_cap"] = values["rms_backfill_cap"]
-    try:
-        checkpoint = train(
+
+    def train_phase(**stage_options):
+        return train(
             name, root, parent, None, step, anchor + ceiling - step,
             moving_budget=None if prefix else values.get("bounded_budget_per_cut", budget * 4 / cadence), lr=lr,
-            before_launch=before_launch, training_options=options,
+            before_launch=before_launch, training_options={**options, **stage_options},
         )
+
+    stage = values.get("registered_recovery_stage")
+    if (stage is None) != (extend_reference is None):
+        raise ValueError("A staged candidate requires its registered reference continuation")
+    try:
+        if stage is None:
+            checkpoint = train_phase()
+        else:
+            config = run / "config.json"
+            saved_training = json.loads(config.read_text())["train"] if config.is_file() else None
+            original = gate.paired_holdout
+            if original is None or original[-1]["step"] != stage:
+                raise ValueError("Staged training lacks the registered paired holdout prefix")
+
+            def full_gate(paired):
+                if paired[:len(original)] != original:
+                    raise ValueError("Reference continuation changed the candidate's original paired holdouts")
+                continued = replace(gate, paired_holdout=paired)
+                require_paired_coverage(continued, anchor, anchor + ceiling)
+                return continued
+
+            saved_gate = (saved_training or {}).get("recovery") or {}
+            continuous = saved_training is not None and saved_training.get("staged_endpoint") is None
+            paired = extend_reference(existing_only=True) if saved_training is None or continuous else None
+            if continuous and (paired is None or saved_gate.get("paired_holdout") != paired):
+                raise ValueError("The continuous candidate's completed reference changed on resume")
+            if paired is not None:
+                checkpoint = train_phase(gate=full_gate(paired))
+            else:
+                # The config is updated before the tail worker loads the saved stage.
+                resuming_tail = len(saved_gate.get("paired_holdout") or ()) > len(original)
+                if not resuming_tail:
+                    checkpoint = train_phase(staged_endpoint=stage, stop_at_stage=True)
+                    if checkpoint.name == f"step_{stage:08d}":
+                        tracker = json.loads((checkpoint / "meta.json").read_text()).get("tracker") or {}
+                        resuming_tail = RECOVERY_DECISION not in tracker
+                if resuming_tail:
+                    checkpoint = train_phase(staged_endpoint=stage, stop_at_stage=False, gate=full_gate(extend_reference()))
     except RuntimeError as exc:
         if "safety stop recorded" not in str(exc):
             raise
@@ -776,24 +889,35 @@ def review_progress(root: Path, compute: ComputeBudget, remaining: float) -> dic
     live = round(total / cursor["compression"])
     path = root / "throughput_review.json"
     occupied = occupied_at(compute, remaining)
+    deadline = getattr(compute, "deadline", None)
+    calendar = deadline is not None
+    clock = "sampled_at" if calendar else "occupied_seconds"
+    sampled = deadline - remaining if calendar else occupied
     required = max(0, live - total // 20) * 3600 / remaining if remaining else None
     previous = json.loads(path.read_text()) if path.is_file() else None
-    if previous is not None and occupied - previous["occupied_seconds"] < 7200:
-        return {**previous, "required_per_hour": required}
-    rate = (
-        (previous["live_weights"] - live) * 3600 / (occupied - previous["occupied_seconds"])
-        if previous is not None else None
-    )
+    if previous is not None and ("sampled_at" in previous) != calendar:
+        # A legacy occupied-time sample has no timestamp for a calendar interval.
+        previous = None
+    rate = None
+    if previous is not None:
+        elapsed = sampled - previous[clock]
+        if elapsed < 7200:
+            return {**previous, "required_per_hour": required}
+        rate = (previous["live_weights"] - live) * 3600 / elapsed
     result = {
         "occupied_seconds": occupied, "live_weights": live, "cycle": cursor["cycle"],
         "net_per_hour": rate, "required_per_hour": required,
     }
+    if calendar:
+        result[clock] = sampled
     journal = root / "throughput_reviews"
     journal.mkdir(exist_ok=True)
-    record(journal / f"{int(occupied):09d}.json", result)
+    name = f"calendar-{int(sampled)}.json" if calendar else f"{int(occupied):09d}.json"
+    record(journal / name, result)
     record(path, result)
     if rate is not None and result["required_per_hour"] is not None:
-        print(f"Throughput review: {rate:,.0f} accepted weights/h from cycle {previous['cycle']} "
+        hour = "calendar hour" if calendar else "occupied hour"
+        print(f"Throughput review: {rate:,.0f} accepted weights per {hour} from cycle {previous['cycle']} "
               f"to {cursor['cycle']}; 20x requires {result['required_per_hour']:,.0f}/h", flush=True)
     return result
 
@@ -1127,8 +1251,8 @@ def verify_control_anchor(root, state, checkpoint):
     step = int(tip.name.removeprefix("step_"))
     if step <= state["step"] or complete_checkpoint(tip.parents[1], step) != tip:
         raise ValueError(f"Invalid retry checkpoint at {tip}")
-    if compression(tip.parents[1], step) != state["compression"]:
-        raise ValueError(f"Retry control changed the accepted density at {tip}")
+    if not same_checkpoint_masks(accepted, tip):
+        raise ValueError(f"Retry control changed the accepted mask at {tip}")
     current, current_step = tip, step
     while current != accepted:
         run = current.parents[1]
@@ -1227,6 +1351,8 @@ def campaign(
         }
     milestone = twentyfold_checkpoint(root, state)
     for cycle in range(state["cycle"] + 1, cycles + 1):
+        if controller_reload_requested(root):
+            raise ControllerReload(f"Reloading the controller at accepted cycle {state['cycle']}")
         source = Path(state["checkpoint"])
         step = state["step"]
         work = root / f"cycle_{cycle:03d}"
@@ -1236,12 +1362,37 @@ def campaign(
             record(cursor, pending)
             if milestone is None:
                 milestone = twentyfold_checkpoint(root, pending)
-            cleanup_cycle(root, Path(pending["checkpoint"]), milestone)
+            if "progressive" in pending.get("deadline_policy", {}):
+                from pruning_progressive import cleanup_progressive
+
+                cleanup_progressive(root, pending, milestone)
+            else:
+                cleanup_cycle(root, Path(pending["checkpoint"]), milestone)
             state = pending
             continue
         effective = work / "settings.json"
         frozen = json.loads((effective if effective.exists() else settings).read_text())
         global_settings = json.loads(settings.read_text()) if effective.exists() else frozen
+        if global_settings.get("progressive_pruning"):
+            from pruning_progressive import (
+                PROGRESSIVE_WORK,
+                cleanup_progressive,
+                run_cycle,
+            )
+
+            prog = global_settings["progressive_pruning"]
+            directory = PROGRESSIVE_WORK[prog.get("version", 1)]
+            uses_warm_headroom = prog.get("version", 1) >= 3 and state["cycle"] == prog["initial_cycle"]
+            if (not uses_warm_headroom and "progressive" in state.get("deadline_policy", {})
+                    and not (work / directory / "progressive_plan.json").exists()):
+                # Resume rotation if the launcher stopped just after publishing the last cursor.
+                cleanup_progressive(root, state, milestone)
+            state = run_cycle(root, work, state, global_settings, compute)
+            record(cursor, state)
+            if milestone is None:
+                milestone = twentyfold_checkpoint(root, state)
+            cleanup_progressive(root, state, milestone)
+            continue
         bounded = ((work / "bounded_plan.json").is_file() or global_settings.get("bounded_pruning") is True
                    or (root / "bounded_pruning/rollback/accepted.json").is_file())
         if bounded or (work / "deadline_plan.json").is_file() or (not effective.exists() and frozen.get("deadline_adaptive") is True):
@@ -1646,6 +1797,8 @@ def run_campaign(
     with (RUNS / ".fast_pruning.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         identity = {"pid": os.getpid(), "started": time.time()}
+        if generation := os.environ.get("SPARSIFY_CONTROLLER_GENERATION"):
+            identity["controller_generation"] = generation
         deadline = getattr(compute, "deadline", None)
         if deadline is not None:
             identity["deadline"] = deadline
@@ -1657,7 +1810,8 @@ def run_campaign(
                 settings_file = root / "settings.json"
                 if deadline is not None and settings_file.exists():
                     config = json.loads(settings_file.read_text())
-                    if config.get("bounded_pruning") or (root / "bounded_pruning/rollback/accepted.json").is_file():
+                    if (config.get("bounded_pruning") or config.get("progressive_pruning")
+                            or (root / "bounded_pruning/rollback/accepted.json").is_file()):
                         from pruning_bounded import watch
 
                         compute.on_heartbeat = lambda: watch(root, config["prunable_weights"], deadline)
@@ -1673,6 +1827,10 @@ def run_campaign(
             record(status, {**identity, "state": "compute_limit", "reason": str(exc)})
             print(exc, flush=True)
             return 0
+        except ControllerReload as exc:
+            record(status, {**identity, "state": "running", "reason": str(exc)})
+            print(exc, flush=True)
+            return CONTROLLER_RELOAD_EXIT
         except QualityStop as exc:
             record(status, {**identity, "state": "quality_stop", "reason": str(exc)})
             print(exc, flush=True)
@@ -1681,7 +1839,7 @@ def run_campaign(
             record(status, {**identity, "state": "resource_wait", "reason": str(exc)})
             print(exc, flush=True)
             return os.EX_TEMPFAIL
-        except (ValueError, FileNotFoundError) as exc:
+        except (InvalidPendingAcceptance, ValueError, FileNotFoundError) as exc:
             record(status, {**identity, "state": "input_error", "reason": str(exc)})
             return 21
         except Exception as exc:

@@ -5,7 +5,52 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 import torch
+
+from sparsify.diagnostics import grads
+
+
+def test_fixed_training_prefixes_keep_the_sum_and_batch_seed_on_restart(tmp_path, monkeypatch):
+    weight = torch.nn.Linear(1, 1, bias=False)
+    samples = torch.arange(1, 10, dtype=torch.float32).reshape(-1, 1)
+    checkpoints = (1, 2, 4, 9)
+    seeds = []
+    monkeypatch.setattr(grads, 'seed_step', lambda seed, step: seeds.append((seed, step)))
+
+    def batches(start, end):
+        if start == 2:
+            raise InterruptedError
+        for i in range(start, end, 2):
+            batch = samples[i:min(i+2, end)]
+            yield batch, torch.zeros_like(batch)
+
+    def collect(loader):
+        return grads.training_prefixes(
+            weight, weight, [weight.weight], loader, lambda pred, target: (pred-target).mean(),
+            checkpoints, 2, tmp_path, seed=7,
+        )
+
+    with pytest.raises(InterruptedError):
+        collect(batches)
+    assert seeds == [(7, 0), (7, 1)]
+    assert sorted(p.name for p in tmp_path.glob('*.pt')) == ['train_1.pt', 'train_2.pt']
+
+    def remaining(start, end):
+        assert start >= 2
+        for i in range(start, end, 2):
+            batch = samples[i:min(i+2, end)]
+            yield batch, torch.zeros_like(batch)
+
+    assert collect(remaining) == 9
+    assert seeds == [(7, i) for i in range(6)]
+    for n in checkpoints:
+        dump = grads.load_dump(tmp_path / f'train_{n}.pt')
+        assert dump['n'] == n
+        torch.testing.assert_close(grads.mean_grad(dump, 0), samples[:n].mean().reshape(1, 1))
+
+    assert collect(lambda *_: pytest.fail("completed stages must be reused")) == 9
+    assert weight.weight.grad is None
 
 
 def test_frozen_audit_end_to_end(tmp_path, monkeypatch):

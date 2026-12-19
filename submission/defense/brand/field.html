@@ -1,0 +1,59 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>body{margin:0}canvas{display:block}</style>
+<canvas aria-label="Декоративная сетка с пропусками"></canvas>
+<script>
+// A procedural halftone illustration for the title spread. It is not a measured mask.
+function draw(w, h, cx, cy, radius) {
+  const canvas = document.querySelector("canvas");
+  const scale = 3;
+  canvas.width = w * scale;
+  canvas.height = h * scale;
+  const ctx = canvas.getContext("2d");
+  ctx.scale(scale, scale);
+  ctx.beginPath();
+  ctx.roundRect(0, 0, w, h, 19);
+  ctx.clip();
+  ctx.fillStyle = "#111111";
+  ctx.fillRect(0, 0, w, h);
+  ctx.translate(cx, cy);
+  ctx.scale(radius, radius);
+  const glow = ctx.createRadialGradient(.1, -.02, .05, .02, 0, 1.75);
+  glow.addColorStop(0, "#882d0a");
+  glow.addColorStop(.52, "#3d1e12");
+  glow.addColorStop(1, "#111111");
+  ctx.fillStyle = glow;
+  ctx.fillRect(-2, -2, 4, 4);
+
+  let seed = 1503500;
+  function noise() {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  }
+  const tau = 2 * Math.PI, sin = Math.sin, cos = Math.cos, points = [];
+  for (let i=0; i<246; i++) {
+    const u = tau*i/246;
+    for (let j=0; j<96; j++) {
+      const v = tau*j/96;
+      const r = .69 + .285*cos(v) + .05*sin(3*u);
+      const x = r*cos(u), y = r*sin(u), z = .285*sin(v) + .21*cos(2*u+.6);
+      const a = .84*y-.543*z, b = .543*y+.84*z;
+      const k = 1.07/(1-b*.32);
+      const dx = (x*.754 + a*.657)*k, dy = (a*.754 - x*.657)*k;
+      const keep = Math.max(0, Math.min(1, .91 + .58*dx + .29*dy));
+      if (noise() > keep) continue;
+      const scatter = Math.max(0, .63-keep) ** 2 * 1.6;
+      const light = Math.max(.08, Math.min(1, .49 + b*.65 + .22*sin(v)));
+      points.push([dx+(noise()-.5)*scatter, dy+(noise()-.5)*scatter, b, light, k]);
+    }
+  }
+  points.sort((a,b) => a[2] - b[2]);
+  for (const [x,y,z,light,k] of points) {
+    ctx.fillStyle = 'rgba(255,'+Math.round(54+light*50)+',24,'+light+')';
+    ctx.beginPath();
+    ctx.arc(x, y, (.0026 + .0034*light)*k, 0, tau);
+    ctx.fill();
+  }
+  return canvas.toDataURL("image/png");
+}
+</script>

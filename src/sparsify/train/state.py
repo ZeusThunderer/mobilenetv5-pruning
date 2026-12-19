@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import torch
 
 from ..data.transforms import AugCfg, GpuBatch
-from ..models.params import param_groups, prunable
+from ..models.params import param_groups, prunable, pruning_exclusions
 from ..pruning.collector import GradientsCollector
 from ..pruning.defroster import Defroster
 from ..pruning.halt import HaltWeights
@@ -62,7 +62,7 @@ def lr_lambda(o):
             raise ValueError("Fixed-mask recovery requires a nonnegative step and a higher finite LR")
         return lambda step: raised / o.lr if step >= switch else 1.0
 
-    if o.schedule == "linear_recovery":
+    if o.schedule in ("linear_recovery", "linear_tail_recovery"):
         anchor = getattr(o, "recovery_start_step", None)
         duration = getattr(o, "recovery_decay_steps", None)
         floor = o.min_lr_ratio
@@ -100,7 +100,7 @@ def apply_hparams(state) -> None:
     ld = getattr(o, "layer_decay", 1.0)
     depths = list(dict.fromkeys(g["name"].split("/", 1)[1] for g in opt.param_groups))
     f = lr_lambda(o)
-    if o.schedule in ("linear_recovery", "step_recovery", "classifier_recovery") and (
+    if o.schedule in ("linear_recovery", "linear_tail_recovery", "step_recovery", "classifier_recovery") and (
         sch.last_epoch != state.step
         or (o.schedule == "linear_recovery" and state.step < o.recovery_start_step)
     ):
@@ -194,9 +194,10 @@ def build_state(cfg, model: torch.nn.Module | None = None, num_classes: int = 10
         collector=GradientsCollector(params, cfg.collector.beta) if cfg.collector.enabled else None,
         halt=HaltWeights(params),
         pruner=SignedPruner(p.budget_pos, p.budget_neg, p.noise_floor, p.max_count,
-                            exclude=tuple(i for i, it in enumerate(items)
-                                          if it.group in (getattr(p, "exclude_groups", None) or ()))) if p.enabled else None,
-        defroster=Defroster(d.ratio, d.protect_ticks) if d.enabled else None,
+                            exclude=pruning_exclusions(items, getattr(p, "exclude_groups", None) or (),
+                                                       getattr(p, "layer_prefix", None))) if p.enabled else None,
+        defroster=Defroster(d.ratio, d.protect_ticks, restore_fraction=getattr(d, "restore_fraction", .5),
+                            return_step_divisor=getattr(d, "return_step_divisor", 1)) if d.enabled else None,
         gpu_train=GpuBatch(aug_cfg(cfg), num_classes, device=str(dev)),
         step=0, removed_since_defrost=0, stop=False,
         tracker={"best": None, "best_step": None, "bad": 0},  # holdout top-1 for `best` checkpoints + early stop

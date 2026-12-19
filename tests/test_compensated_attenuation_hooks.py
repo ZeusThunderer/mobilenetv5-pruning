@@ -403,10 +403,15 @@ def test_resume_keeps_configured_mode_and_source_even_before_first_live_cut(tmp_
             checkpoint.load(resumed, saved)
 
 
-@pytest.mark.parametrize(("stage", "selection_step", "passes"), [(3, SELECT, True), (2, SELECT + 64, False)])
-def test_live_stage2_quota_screens_exact_count_and_preserves_receipt_on_resume(tmp_path, stage, selection_step, passes):
+@pytest.mark.parametrize("attenuation, interval", [(True, 64), (False, 64), (False, 132)])
+@pytest.mark.parametrize("stage, selection_slot, passes", [(3, 1, True), (2, 2, False)])
+def test_live_stage2_quota_screens_exact_count_and_preserves_receipt_on_resume(
+    tmp_path, stage, selection_slot, passes, attenuation, interval,
+):
+    selection_step = START + selection_slot * interval
+
     def setup():
-        state = make_state()
+        state = make_state(enabled=attenuation)
         p = state.model.weight
         name = f"blocks.{stage}.0.pw_proj"
         state.prunables[0].name = name
@@ -416,6 +421,10 @@ def test_live_stage2_quota_screens_exact_count_and_preserves_receipt_on_resume(t
         state.cfg.prune.minimize_signed_spend = True
         state.cfg.prune.budget_pos = state.pruner.budget_pos = .05
         state.cfg.prune.signed_spend_margin = .005
+        state.cfg.prune.every = state.cfg.defrost.every = interval
+        state.cfg.prune.until_offset = 2 * interval
+        state.cfg.defrost.offset = 33 if interval == 64 else 69
+        state.cfg.defrost.until_offset = state.cfg.prune.until_offset + state.cfg.defrost.offset
         state.optimizer.state[p].update(step=torch.tensor(1.), exp_avg=torch.zeros_like(p),
                                         exp_avg_sq=torch.full_like(p, 1.e-8))
         return state
@@ -423,25 +432,34 @@ def test_live_stage2_quota_screens_exact_count_and_preserves_receipt_on_resume(t
     state = setup()
     state.step = selection_step
     state.stop = False
-    state.pruner.history.extend({"step": step, "pos_sum": .001} for step in range(START, selection_step, 64))
-    for _ in range(64):
+    state.pruner.history.extend({"step": step, "pos_sum": .001} for step in range(START, selection_step, interval))
+    for _ in range(interval):
         state.model.weight.grad = torch.tensor([[.001, .002, .003, .004, .005, .006, .007, 0.]])
         state.collector.collect()
     events = []
     logger = SimpleNamespace(log=lambda step, kind, **stats: events.append((step, kind, stats)))
-    hooks.prune_hook(logger, start=START, attenuation=True)(state)
+    hooks.prune_hook(logger, start=START, attenuation=attenuation)(state)
     assert events[0] == (selection_step, "stage2_allocation_screen", {
         "target_count": 2, "selected_count": 2 if passes else 1, "stage2_count": 0 if passes else 1,
         "stage2_limit": 1, "passed": passes,
     })
     assert state.stop is not passes
-    assert state.halt.n_pruned() == 0
+    assert state.halt.n_pruned() == (2 if passes and not attenuation else 0)
     if not passes:
-        assert len(events) == 1 and state.pruner.history[-1]["step"] == selection_step - 64
+        assert len(events) == 1 and state.pruner.history[-1]["step"] == selection_step - interval
         resumed = setup()
         checkpoint.load(resumed, checkpoint.save(state, tmp_path))
         assert resumed.tracker[hooks.STAGE2_ALLOCATION_STOP] == selection_step
         assert resumed.halt.n_pruned() == 0
+        return
+
+    if not attenuation:
+        resumed = setup()
+        checkpoint.load(resumed, checkpoint.save(state, tmp_path))
+        assert resumed.halt.n_pruned() == 2
+        step, kind, receipt = events[-1]
+        assert (step, kind, receipt["pos_n"], receipt["stage2_count"], receipt["stage2_limit"]) == (selection_step, "prune", 2, 0, 1)
+        assert resumed.pruner.history[-1]["live_stage2_cut_fraction"] == .5
         return
 
     advance = hooks.compensated_attenuation_hook(logger)
@@ -456,6 +474,46 @@ def test_live_stage2_quota_screens_exact_count_and_preserves_receipt_on_resume(t
     assert (step, kind) == (selection_step + 24, "prune")
     assert receipt["selection_step"] == selection_step and receipt["pos_n"] == 2
     assert (receipt["live_stage2_cut_fraction"], receipt["stage2_count"], receipt["stage2_limit"]) == (.5, 0, 1)
+
+
+@pytest.mark.parametrize("negative_count, spend", [(1, .01), (0, 0.), (0, 2.1)])
+def test_direct_stage2_quota_rejects_an_invalid_signed_spend_before_masking(monkeypatch, negative_count, spend):
+    state = make_state(enabled=False)
+    state.cfg.prune.every = 132
+    state.cfg.prune.live_stage2_cut_fraction = .5
+    state.step = START + 132
+    state.pruner.history.append({"step": START, "pos_sum": .001})
+    state.model.weight.grad = torch.ones_like(state.model.weight)
+    state.collector.collect()
+    selection = {"pos_n": 2, "neg_n": negative_count, "pos_sum": spend, "cut_target": 2, "budget_pos": 2.}
+    monkeypatch.setattr(reconstruction, "select_edits", lambda *a, **k: ({}, selection))
+    events = []
+    logger = SimpleNamespace(log=lambda *a, **k: events.append(a))
+    with pytest.raises(ValueError, match="verified signed budget"):
+        hooks.prune_hook(logger, start=START)(state)
+    assert not events and state.halt.n_pruned() == 0
+
+
+def test_direct_tensor_quota_checks_selected_indices_before_masking(monkeypatch):
+    state = make_state(enabled=False)
+    state.cfg.prune.max_layer_cut_fraction = .5
+    state.step = START + state.cfg.prune.every
+    state.pruner.history.append({"step": START, "pos_sum": .001})
+    state.model.weight.grad = torch.ones_like(state.model.weight)
+    state.collector.collect()
+    name = state.prunables[0].name
+    stats = {"pos_n": 1, "neg_n": 0, "pos_sum": .01, "cut_target": 2, "budget_pos": .05,
+             "max_layer_cut_fraction": .5, "layer_count_limit": 1, "layer_removed": {name: 1}}
+
+    def select(*args, **options):
+        assert options["max_layer_cut_fraction"] == .5
+        return {name: {"index": torch.tensor([0, 1])}}, stats
+
+    monkeypatch.setattr(reconstruction, "select_edits", select)
+    logger = SimpleNamespace(log=lambda *a, **k: pytest.fail("Selection must fail before logging a cut"))
+    with pytest.raises(ValueError, match="layer cut limit"):
+        hooks.prune_hook(logger, start=START)(state)
+    assert state.halt.n_pruned() == 0
 
 
 def test_empty_cohort_still_consumes_one_scheduled_slot(tmp_path, monkeypatch):

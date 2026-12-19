@@ -7,8 +7,10 @@ import shutil
 import subprocess
 import sys
 import time
+from functools import lru_cache
 from pathlib import Path
 
+from sparsify.train.checkpoint_format import EXPIRED_COLLECTOR, verify_expired_collector
 from sparsify.train.recovery import paired_holdout_passes
 
 RUNS = Path("runs")
@@ -17,13 +19,28 @@ CONTROL = RUNS / "restart_control"
 WORK = RUNS / "pruning_pilot"
 RECOVERY_STEPS = 2000
 CYCLES = 5
-GPU = (os.environ.get("CUDA_VISIBLE_DEVICES") or "0").split(",")[0]
+GPU = "GPU-2517c6d1-5f5f-8406-5f85-b290e239c548"
 
 
-def holdout(run, allow_past_stop=False):
-    rows = [
-        json.loads(line) for line in (run / "metrics.jsonl").read_text().splitlines()
-    ]
+class IncompleteCheckpoint(RuntimeError):
+    """The numbered checkpoint is missing required saved state."""
+
+
+def holdout(run, allow_past_stop=False, *, through_step=None):
+    rows = []
+    with (run / "metrics.jsonl").open() as metrics:
+        for line in metrics:
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                # A killed tail worker may leave one partial final write.
+                if through_step is None or line.endswith("\n") or not any(
+                    row["kind"] == "holdout" and row["step"] == through_step for row in rows
+                ):
+                    raise
+                break
+            if through_step is None or row["step"] <= through_step:
+                rows.append(row)
     if not allow_past_stop and any(row["kind"] == "safety_stop" for row in rows):
         raise RuntimeError(f"{run}: safety stop recorded")
     config_path = run / "config.json"
@@ -31,7 +48,8 @@ def holdout(run, allow_past_stop=False):
         json.loads(config_path.read_text()).get("train", {}).get("recovery_prefix")
         if config_path.is_file() else None
     )
-    history = {row["step"]: row for row in prefix["holdout"]} if prefix else {}
+    history = {row["step"]: row for row in prefix["holdout"]
+               if through_step is None or row["step"] <= through_step} if prefix else {}
     history.update((row["step"], row) for row in rows if row["kind"] == "holdout")
     return history
 
@@ -46,13 +64,67 @@ def complete_checkpoint(run, step, *, tag=None):
     meta = json.loads((path / "meta.json").read_text())
     config = run / "config.json"
     required = ("model", "optimizer", "scheduler", "collector", "halt")
-    if not (path / "collector.pt").is_file() and config.is_file():
+    if EXPIRED_COLLECTOR in meta:
+        try:
+            verify_expired_collector(path, json.loads(config.read_bytes()), meta)
+        except (FileNotFoundError, ValueError) as error:
+            raise IncompleteCheckpoint(f"Incomplete checkpoint: {path}") from error
+        required = ("model", "optimizer", "scheduler", "halt")
+    elif not (path / "collector.pt").is_file() and config.is_file():
         recipe = json.loads(config.read_text())
         if all(recipe.get(group, {}).get("enabled") is False for group in ("collector", "prune", "defrost")):
             required = ("model", "optimizer", "scheduler", "halt")
     if meta["step"] != step or any(not (path / f"{component}.pt").is_file() for component in required):
-        raise RuntimeError(f"Incomplete checkpoint: {path}")
+        raise IncompleteCheckpoint(f"Incomplete checkpoint: {path}")
     return path
+
+
+def checkpoint_masks(checkpoint, *, mmap=True):
+    import torch
+
+    return torch.load(checkpoint / "halt.pt", map_location="cpu", weights_only=True, mmap=mmap)["masks"]
+
+
+def _mask_identity(checkpoint):
+    info = (checkpoint / "halt.pt").stat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@lru_cache(maxsize=32)
+def _compare_saved_masks(parent, control, identities):
+    import torch
+
+    before, after = checkpoint_masks(parent), checkpoint_masks(control)
+    same = bool(before) and len(before) == len(after) and all(
+        a.dtype == b.dtype == torch.bool and torch.equal(a, b) for a, b in zip(before, after, strict=True))
+    if identities != (_mask_identity(parent), _mask_identity(control)):
+        raise ValueError("A saved mask changed during checkpoint comparison")
+    return same
+
+
+def same_checkpoint_masks(parent, control):
+    """Compare frozen positions. Trainable zeros can regrow under a fixed mask."""
+    parent, control = Path(parent).absolute(), Path(control).absolute()
+    return _compare_saved_masks(parent, control, (_mask_identity(parent), _mask_identity(control)))
+
+
+def saved_training_files(checkpoint):
+    """List the saved training components and a config when it explains omitted state."""
+    required = ("model.pt", "halt.pt", "optimizer.pt", "scheduler.pt", "meta.json")
+    optional = {"collector.pt": "collector", "pruner.pt": "prune", "defroster.pt": "defrost"}
+    missing = [name for name in optional if not (checkpoint / name).is_file()]
+    config = None
+    if missing:
+        config = checkpoint.parents[1] / "config.json"
+        settings = json.loads(config.read_bytes())
+        expired = False
+        if "collector.pt" in missing and settings.get("collector", {}).get("enabled") is not False:
+            meta = json.loads((checkpoint / "meta.json").read_bytes())
+            expired = verify_expired_collector(checkpoint, settings, meta)
+        if any((name != "collector.pt" or not expired) and settings.get(optional[name], {}).get("enabled") is not False
+               for name in missing):
+            raise ValueError(f"Checkpoint lacks an enabled training component: {checkpoint}")
+    return tuple(checkpoint / name for name in (*required, *optional) if name not in missing), config
 
 
 def require_resources():

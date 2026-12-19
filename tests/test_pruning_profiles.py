@@ -1,3 +1,4 @@
+import hashlib
 import importlib
 import json
 import sys
@@ -15,6 +16,76 @@ from sparsify.train.config import load
 from sparsify.train.log import Logger
 from sparsify.train.recovery import COMPLETE_STEP, RECOVERY_DECISION, RecoveryGate
 from sparsify.train.state import build_state, lr_lambda
+
+
+@pytest.mark.parametrize("mode", ["early", "extend", "resume_tail", "ready_early", "ready_late", "ready_resume"])
+@pytest.mark.parametrize("stage", [173000, 173500])
+def test_staged_moving_recovery_only_extends_when_the_window_is_open(tmp_path, monkeypatch, mode, stage):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    fast = importlib.import_module("fast_pruning")
+    monkeypatch.setattr(fast, "RUNS", tmp_path)
+    start, end = 170000, 174000
+    run = tmp_path / "cut"
+    run.mkdir()
+    parent = tmp_path / "parent" / f"step_{start:08d}"
+    rows = [{"step": step, "loss": .63, "top1": .839} for step in range(172500, end + 1, 250)]
+    initial_rows = [row for row in rows if row["step"] <= stage]
+    values = {"max_loss": .69, "min_top1": .835, "recovery_profile": "early", "training_lr": 1.5e-5,
+              "extension_lr": 7.5e-6, "cut_cadence": 15, "adaptive_cut_target": 42240, "negative_budget": 0.,
+              "bounded_cut": {"method": "curvature"}, "recovery_weight_average_every": 250,
+              "moving_recovery_average_offset": 2250, "registered_recovery_stage": stage,
+              "recovery_ceiling_updates": 4000, "stop_infeasible_recovery": True, "paired_holdout": initial_rows}
+    calls = []
+
+    def complete(step, passed):
+        path = run / "ckpt" / f"step_{step:08d}"
+        path.mkdir(parents=True, exist_ok=True)
+        tracker = {RECOVERY_DECISION: {"status": "passed"}} if passed else {}
+        fast.record(path / "meta.json", {"step": step, "tracker": tracker})
+        observations = [{"kind": "holdout", "step": s, "loss": .631, "top1": .837} for s in range(step - 500, step + 1, 250)]
+        (run / "metrics.jsonl").write_text("\n".join(map(json.dumps, observations)) + "\n")
+        return path
+
+    def training(name, root, source, selection, step, steps, *, training_options, **_):
+        assert (name, root, source, selection, step, steps) == ("cut", tmp_path, parent, None, start, 4000)
+        gate = training_options["gate"]
+        assert gate.min_steps == 3000 and gate.trend_offset + gate.max_steps == 4000
+        if mode.startswith("ready_"):
+            assert "staged_endpoint" not in training_options and "stop_at_stage" not in training_options
+            assert gate.paired_holdout == rows
+            calls.append("continuous")
+            return complete(start + 3000 if mode == "ready_early" else end, passed=True)
+        assert training_options["staged_endpoint"] == stage
+        initial = training_options["stop_at_stage"]
+        assert gate.paired_holdout == (initial_rows if initial else rows)
+        calls.append("initial" if initial else "tail")
+        step = start + 3000 if mode == "early" else stage if initial else end
+        return complete(step, passed=mode == "early" or not initial)
+
+    def extend_reference(*, existing_only=False):
+        if existing_only:
+            calls.append("lookup")
+            return rows if mode.startswith("ready_") else None
+        calls.append("extend")
+        return rows
+
+    if mode == "resume_tail":
+        complete(stage, passed=False)
+        fast.record(run / "config.json", {"train": {"staged_endpoint": stage, "recovery": {"paired_holdout": rows}}})
+    if mode == "ready_resume":
+        complete(stage - 250, passed=False)
+        fast.record(run / "config.json", {"train": {"recovery": {"paired_holdout": rows}}})
+    monkeypatch.setattr(fast, "train", training)
+
+    selected, step, output, reason = fast.recover_in_process("cut", tmp_path, parent, start, values, .002,
+                                                           {}, extend_reference=extend_reference)
+    assert step == (start + 3000 if mode in ("early", "ready_early") else end)
+    assert (selected, output, reason) == (run / "ckpt" / f"step_{step:08d}", run, "extension_accepted")
+    assert calls == {
+        "early": ["lookup", "initial"], "extend": ["lookup", "initial", "extend", "tail"],
+        "resume_tail": ["extend", "tail"], "ready_early": ["lookup", "continuous"],
+        "ready_late": ["lookup", "continuous"], "ready_resume": ["lookup", "continuous"],
+    }[mode]
 
 
 @pytest.mark.parametrize(
@@ -339,11 +410,15 @@ def test_moving_recovery_recipe_and_fixed_prefix_gate_through_trainer_resume(tmp
     moving_holdout = campaign.holdout(moving_run)
     prefix = {"start": start, "holdout": [moving_holdout[step] for step in range(start, prefix_step + 1, 250)]}
     fixed_args = ("fixed_prefix", prefix_source, None, end, end - prefix_step)
-    fixed_options = {"gate": gate, "recovery_prefix": prefix, "lr": 1.5e-5, "step_lr": (prefix_step, 7.5e-6)}
+    fixed_options = {"gate": gate, "recovery_prefix": prefix, "lr": 1.5e-5, "step_lr": (prefix_step, 7.5e-6),
+                     "grad_accum_steps": 2}
     with pytest.raises(RuntimeError, match="Training exited before a recovery checkpoint"):
         campaign.ensure_training(*fixed_args, **fixed_options)
     assert prefix_source / "collector.pt" in collector_loads
     fixed_run = campaign.RUNS / "fixed_prefix"
+    assert json.loads((fixed_run / "config.json").read_text())["train"]["grad_accum_steps"] == 2
+    with pytest.raises(RuntimeError, match="train.grad_accum_steps"):
+        campaign.ensure_training(*fixed_args, **{**fixed_options, "grad_accum_steps": 1})
     intermediate = checkpoint.exists(fixed_run, start + 1500)
     history = json.loads((intermediate / "meta.json").read_text())["tracker"]["recovery_holdout"]
     assert [row["step"] for row in history] == [start + offset for offset in (500, 750, 1000, 1250, 1500)]
@@ -379,6 +454,104 @@ def test_moving_recovery_recipe_and_fixed_prefix_gate_through_trainer_resume(tmp
     assert all(r["collector_steps"] == 132 and r["cut_target"] == 2 and r["budget_neg"] == .0005 for r in cuts)
     with pytest.raises(RuntimeError, match="prune.adaptive_cut_target"):
         campaign.ensure_training(*adaptive_args, **{**adaptive_recipe, "adaptive_cut_target": 3})
+
+
+def test_frozen_first_cut_and_pending_return_survive_trainer_restarts(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.syspath_prepend(str(root / "scripts"))
+    monkeypatch.chdir(tmp_path)
+    campaign = importlib.import_module("pruning_campaign")
+    trainer = importlib.import_module("train")
+    monkeypatch.setattr(campaign, "RUNS", tmp_path / "runs")
+
+    class Images:
+        def __getitem__(self, _):
+            return torch.tensor([0.5, 1.0]), 0
+
+    def loader(*_):
+        sampler = EpochSampler(8, 0)
+        return DataLoader(Images(), batch_size=1, sampler=sampler), sampler
+
+    def cpu_state(cfg):
+        cfg.device, cfg.model.compile = "cpu", False
+        model = nn.Sequential()
+        model.add_module("classifier", nn.Linear(2, 2))
+        state = build_state(cfg, model, num_classes=2)
+        state.gpu_train = lambda x, y: (x, y)
+        return state
+
+    monkeypatch.setattr(trainer, "build_state", cpu_state)
+    monkeypatch.setattr(trainer, "train_loader", loader)
+    monkeypatch.setattr(trainer, "paths", lambda *_: [tmp_path])
+    monkeypatch.setattr(trainer, "Logger", lambda folder: Logger(folder, tensorboard=False))
+
+    start, steps = 10, 36
+    parent = cpu_state(load(root / "configs/restart_control.yaml"))
+    parent.step = parent.scheduler.last_epoch = start
+    with torch.no_grad():
+        parent.model.classifier.weight.copy_(torch.tensor([[.05, .025], [-.025, -.05]]))
+        parent.model.classifier.bias.zero_()
+    source = checkpoint.save(parent, tmp_path / "accepted")
+    name = parent.prunables[0].name
+    indices = torch.tensor([0, 3])
+    selection = tmp_path / "calibration.pt"
+    torch.save({
+        "source": str(source), "target": 2, "budget": .05, "risk_cap": .01,
+        "block": True, "curvature": True, "layout": {name: torch.eye(64)[None]},
+        "edits": {name: {"index": indices, "value": parent.prunables[0].param.detach().flatten()[indices],
+                         "wdw": torch.full((2,), .0078125)}},
+        "stats": {"pos_n": 2, "cut_target": 2, "pos_sum": .015625, "neg_n": 0},
+    }, selection)
+    digest = hashlib.sha256(selection.read_bytes()).hexdigest()
+    options = [
+        f"train.steps={steps}", "train.ckpt_every=0", "train.save_on_error=false", "train.eval_at_start=false",
+        "train.max_holdout_loss=null", "train.min_holdout_top1=null",
+        "data.eval_splits=[]", "prune.every=64", "prune.until_offset=0", "prune.budget_pos=.05",
+        "prune.adaptive_cut_target=2", "prune.bounded_risk_cap=.01", "prune.bounded_method=curvature",
+        f"prune.bounded_pack={selection}", f"prune.bounded_digest={digest}", "defrost.every=64",
+        "defrost.offset=33", "defrost.until_offset=33", "defrost.repair_recent=true",
+    ]
+    train = trainer.train
+
+    def invoke(run, resume=(), stop_at=None):
+        def limit(state, images, sampler, end, *args, **kwargs):
+            if stop_at == start:
+                raise InterruptedError("after the first cut and before a checkpoint")
+            train(state, images, sampler, end if stop_at is None else stop_at, *args, **kwargs)
+
+        with monkeypatch.context() as child:
+            child.setattr(trainer, "train", limit)
+            child.setattr(sys, "argv", ["train", "--config", str(root / "configs/prune_moving.yaml"),
+                                       "--init", str(source), *map(str, resume), "--set", f"run={run}", *options])
+            trainer.main()
+
+    invoke("continuous")
+    run = campaign.RUNS / "interrupted"
+    for _ in range(2):
+        with pytest.raises(InterruptedError, match="before a checkpoint"):
+            invoke(run.name, stop_at=start)
+        assert campaign.prepare_training(run, start, start + steps) == (None, ())
+    assert len(list((campaign.RUNS / ".interrupted").iterdir())) == 2
+
+    invoke(run.name, stop_at=start + 1)
+    for stop_at in (start + 2, None):
+        finished, resume = campaign.prepare_training(run, start, start + steps)
+        assert finished is None and resume
+        invoke(run.name, resume, stop_at=stop_at)
+
+    events = [json.loads(row) for row in (run / "metrics.jsonl").read_text().splitlines()]
+    assert [(row["step"], row["first_mask_sha256"], row["pos_n"]) for row in events if row["kind"] == "prune"] == [
+        (start, digest, 2),
+    ]
+    assert [(row["step"], row["restored"]) for row in events if row["kind"] == "defrost"] == [(start + 33, 1)]
+    expected = campaign.complete_checkpoint(campaign.RUNS / "continuous", start + steps)
+    resumed = campaign.complete_checkpoint(run, start + steps)
+    for file in ("model.pt", "halt.pt"):
+        a = torch.load(expected / file, weights_only=True)
+        b = torch.load(resumed / file, weights_only=True)
+        if file == "halt.pt":
+            a, b = dict(enumerate(a["masks"])), dict(enumerate(b["masks"]))
+        assert a.keys() == b.keys() and all(torch.equal(a[key], b[key]) for key in a)
 
 
 @pytest.mark.parametrize(("factor", "loss", "control_loss", "expect_control", "passed"), [

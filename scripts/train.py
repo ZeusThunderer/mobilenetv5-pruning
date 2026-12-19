@@ -31,27 +31,51 @@ from sparsify.pruning.compensated_attenuation import (
     recent_postmask_enabled,
 )
 from sparsify.pruning.exchange import FixedDensityExchange
-from sparsify.pruning.reconstruction import INITIAL_LAYOUT_SAMPLES
+from sparsify.pruning.reconstruction import BLOCK, INITIAL_LAYOUT_SAMPLES
 from sparsify.pruning.saved_mask_repair import apply_saved_repair, digest_file
+from sparsify.pruning.stage2_costs import MSFA_LAYERS, validate_stage2_costs
 from sparsify.train import checkpoint
+from sparsify.train.checkpoint_format import (
+    CUT_INTERVAL,
+    DENSE_INTERVAL,
+    DENSE_LAST_CUT,
+    DENSE_PROTECTION,
+    FINAL_SAFETY_TOP1,
+    FINAL_TOP1,
+    PROTECTED_WIDE_CUT_OFFSETS,
+    RETURN_OFFSET,
+    dense_schedule,
+)
 from sparsify.train.config import load, to_dict
+from sparsify.train.evaluate import autotune_headroom
+from sparsify.train.event_probe import event_probe_hooks
 from sparsify.train.hooks import (
     PANEL_CONSENSUS_STOP,
     STAGE2_ALLOCATION_STOP,
     BoundedNetShortfall,
+    Stage2MaskShortfall,
     stage_bounded_defrost,
     standard_hooks,
+    validate_stage2_live_offsets,
 )
 from sparsify.train.log import Logger
 from sparsify.train.loop import Hook, train
-from sparsify.train.recovery import RECOVERY_INTERVAL
+from sparsify.train.recovery import (
+    RECOVERY_DECISION,
+    RECOVERY_INTERVAL,
+    RecoveryGate,
+    paired_recovery_extension,
+    require_paired_coverage,
+    valid_reference_stage,
+)
 from sparsify.train.state import aug_cfg, build_state
 
 
-def load_training_checkpoint(state, path, *, branch=False, fresh_gradients=False, adam_second_moments_only=False):
+def load_training_checkpoint(state, path, *, branch=False, fresh_gradients=False, adam_second_moments_only=False,
+                             component_timings=None):
     try:
         checkpoint.load(state, path, branch=branch, fresh_gradients=fresh_gradients,
-                        adam_second_moments_only=adam_second_moments_only)
+                        adam_second_moments_only=adam_second_moments_only, component_timings=component_timings)
     except OSError as exc:
         if exc.errno != errno.ENOMEM:
             raise
@@ -83,6 +107,7 @@ def loaded_calibration_digest(state, source, path, *, resume):
     prefer_panels = getattr(prune, "prefer_agreeing_panels", False)
     maximize_panels = getattr(prune, "maximize_agreeing_panels", False)
     activation_residual = getattr(prune, "activation_residual", False)
+    layer_fraction = getattr(prune, "max_layer_cut_fraction", None)
     pruning_config = getattr(prune, "loaded_pruning_config", None)
     if pruning_config is not None:
         pruning_config = Path(pruning_config).resolve()
@@ -113,6 +138,8 @@ def loaded_calibration_digest(state, source, path, *, resume):
             options["maximize_agreeing_panels"] = True
         if activation_residual:
             options["activation_residual"] = True
+        if layer_fraction is not None:
+            options["max_layer_cut_fraction"] = layer_fraction
         if pruning_config is not None:
             options["pruning_config"] = pruning_config
         gradients, selection = prepare_loaded(state, source.resolve(), path, *dose, block=True, curvature=curvature, **options)
@@ -122,7 +149,8 @@ def loaded_calibration_digest(state, source, path, *, resume):
                                   signed_spend_margin=spend_margin, prefer_agreeing_panels=prefer_panels,
                                   maximize_agreeing_panels=maximize_panels, pruning_config=pruning_config,
                                   activation_residual=activation_residual, first_row_cut_fraction_max=first_row_max,
-                                  train_img_size=getattr(cfg.aug, "train_img_size", None))
+                                  train_img_size=getattr(cfg.aug, "train_img_size", None),
+                                  **({"max_layer_cut_fraction": layer_fraction} if layer_fraction is not None else {}))
     if receipt["initial_cut"]["pos_n"] <= 0 or receipt["initial_cut"]["pos_sum"] <= 0:
         raise QualityStop("Loaded-state calibration has no eligible positive signed victim")
     if receipt["initial_cut"]["pos_n"] < getattr(prune, "loaded_opening_floor", 1):
@@ -131,7 +159,7 @@ def loaded_calibration_digest(state, source, path, *, resume):
 
 
 def verified_bounded_pack(state, source, path, digest):
-    from sparsify.pruning.reconstruction import BLOCK_METHODS
+    from sparsify.pruning.reconstruction import BLOCK_METHODS, layer_cut_limit_matches
 
     prune = state.cfg.prune
     with open(path, "rb") as f:
@@ -149,12 +177,22 @@ def verified_bounded_pack(state, source, path, digest):
         raise ValueError("Reconstruction calibration belongs to a different parent or dose")
     if "noise_floor" in pack["stats"] and pack["stats"]["noise_floor"] != prune.noise_floor:
         raise ValueError("Reconstruction calibration has a different signed score floor")
+    if "exclude_groups" in pack and pack["exclude_groups"] != getattr(prune, "exclude_groups", []):
+        raise ValueError("Reconstruction calibration has different excluded pruning groups")
+    if pack.get("layer_prefix") != getattr(prune, "layer_prefix", None):
+        raise ValueError("Reconstruction calibration has a different pruning layer scope")
     if "label_smoothing" in pack and pack["label_smoothing"] != state.cfg.aug.smoothing:
         raise ValueError("Reconstruction calibration has a different label smoothing")
     if pack.get("train_img_size") != getattr(getattr(state.cfg, "aug", None), "train_img_size", None):
         raise ValueError("Reconstruction calibration has a different training image size")
+    if "training_crop_scale" in pack and pack["training_crop_scale"] != list(state.cfg.aug.scale):
+        raise ValueError("Reconstruction calibration has a different training crop area")
     if pack.get("row_cut_fraction") != getattr(prune, "row_cut_fraction", None):
         raise ValueError("Reconstruction calibration has a different row cut limit")
+    layer_fraction = getattr(prune, "max_layer_cut_fraction", None)
+    if (pack.get("max_layer_cut_fraction") != layer_fraction or layer_fraction is not None
+            and not layer_cut_limit_matches(pack["stats"], layer_fraction, prune.adaptive_cut_target, pack["edits"])):
+        raise ValueError("Reconstruction calibration has a different layer cut limit")
     first_row_max = getattr(prune, "first_row_cut_fraction_max", None)
     if pack.get("first_row_cut_fraction_max") != first_row_max:
         raise ValueError("Reconstruction calibration has a different adaptive first row limit")
@@ -186,6 +224,15 @@ def verified_bounded_pack(state, source, path, digest):
         not pack.get("activation_residual") or not getattr(prune, "bounded_budget_carry", False)
     ):
         raise ValueError("Live activation ranking requires the frozen first-cut method and carried budget")
+    costs = pack.get("layer_costs")
+    validate_stage2_costs(pack, enabled=getattr(prune, "calibrate_stage2_costs", False), layout=pack.get("stage2_live_layout"))
+    if (costs is not None) != getattr(prune, "calibrated_allocation", False) or costs is not None and (
+        not getattr(prune, "live_activation_residual", False) or not isinstance(costs, dict)
+        or costs.keys() != pack["layout"].keys()
+        or any(type(value) not in (int, float) or not .25 <= value <= 4 for value in costs.values())
+        or not pack.get("training_screen")
+    ):
+        raise ValueError("Invalid calibrated layer allocation in the frozen opening")
     risk_caps = getattr(prune, "bounded_risk_backfill_caps", None)
     if risk_caps is not None:
         from sparsify.pruning.curvature_selection import risk_backfill_valid
@@ -235,14 +282,92 @@ def verified_bounded_pack(state, source, path, digest):
     return pack
 
 
+def stage2_live_slots(state, pack):
+    """Verify the complete supplemental pointwise and linear inventory for the live cut."""
+    supplemental = pack.get("stage2_live_layout")
+    modules = dict(state.model.named_modules())
+    slots = {}
+    for i, item in enumerate(state.prunables):
+        msfa = getattr(state.cfg.prune, "live_msfa_cut_fraction", None) == .05 and item.name in MSFA_LAYERS
+        if not (item.name.startswith("blocks.2.") or msfa) or item.group in state.cfg.prune.exclude_groups:
+            continue
+        module = modules[item.name.removesuffix(".weight")]
+        if isinstance(module, torch.nn.Linear) or (
+            isinstance(module, torch.nn.Conv2d) and module.kernel_size == (1, 1) and module.groups == 1
+        ):
+            slots[item.name] = i, math.ceil(item.param.shape[1] / BLOCK)
+    if getattr(state.cfg.prune, "live_msfa_cut_fraction", None) is not None and not MSFA_LAYERS.issubset(slots):
+        raise ValueError("The final schedule lost its two MSFA pointwise layers")
+    if (not slots or not isinstance(supplemental, dict) or supplemental.keys() != slots.keys()
+            or not all(name.startswith("blocks.3.") for name in pack["layout"])
+            or not pack["edits"].keys() <= pack["layout"].keys()
+            or not {i for i, _ in slots.values()} <= set(state.pruner.exclude)):
+        raise ValueError("Invalid supplemental Stage 2 reconstruction layer scope")
+    for name, (i, blocks) in slots.items():
+        gram = supplemental[name]
+        if (not isinstance(gram, torch.Tensor) or gram.dtype != torch.float32 or gram.layout != torch.strided
+                or gram.device != state.prunables[i].param.device or gram.shape != (blocks, BLOCK, BLOCK)):
+            raise ValueError(f"Invalid supplemental Stage 2 reconstruction geometry for {name}")
+    if not torch.stack([gram.isfinite().all() for gram in supplemental.values()]).all():
+        raise ValueError("Invalid supplemental Stage 2 reconstruction values")
+    return {i for i, _ in slots.values()}
+
+
+def apply_bounded_opening(state, pack, digest, *, resume):
+    """Verify the original opening before registering the Stage 2 inputs for the live hook."""
+    from sparsify.pruning.reconstruction import apply_initial
+
+    enabled = getattr(state.cfg.prune, "enable_stage2_live", False)
+    offsets = getattr(state.cfg.prune, "stage2_live_offsets", None)
+    maximum = getattr(state.cfg.prune, "live_stage2_max_count", None)
+    weighted = getattr(state.cfg.prune, "calibrate_stage2_costs", False)
+    repair = getattr(state.cfg.train, "cadence_repair", False)
+    schedule = dense_schedule(vars(state.cfg.prune), vars(state.cfg.defrost))
+    if resume and (state.tracker.get("dense_schedule") != schedule
+                   or state.tracker.get("calibrate_stage2_costs", False) is not weighted
+                   or state.tracker.get("cadence_repair_enabled", False) is not repair):
+        raise ValueError("The checkpoint has a different ten-cut or Stage 2 calibration policy")
+    if resume and state.tracker.get("bounded_stage2_live", False) is not enabled:
+        raise ValueError("The checkpoint has a different live Stage 2 scope")
+    if resume and state.tracker.get("bounded_stage2_live_offsets") != offsets:
+        raise ValueError("The checkpoint has different live Stage 2 offsets")
+    if resume and state.tracker.get("bounded_stage2_max_count") != maximum:
+        raise ValueError("The checkpoint has a different absolute Stage 2 cut limit")
+    supplemental_slots = stage2_live_slots(state, pack) if enabled else None
+    state.channel_pairs = pack["layout"]
+    if "layer_costs" in pack:
+        state.reconstruction_layer_costs = pack["layer_costs"]
+    apply_initial(state, state.channel_pairs, pack["edits"], pack["stats"], state.cfg.prune.bounded_method, digest,
+                  resume=resume)
+    if schedule is not None:
+        state.tracker["dense_schedule"] = schedule
+    if repair:
+        state.tracker["cadence_repair_enabled"] = True
+    if enabled:
+        state.stage2_live_layout = pack["stage2_live_layout"]
+        state.stage2_layer_costs = pack["stage2_layer_costs"] if weighted else None
+        if weighted:
+            state.tracker["calibrate_stage2_costs"] = True
+        state.stage2_live_slots = supplemental_slots
+        state.tracker["bounded_stage2_live"] = True
+        if offsets is not None:
+            state.tracker["bounded_stage2_live_offsets"] = offsets.copy()
+        if maximum is not None:
+            state.tracker["bounded_stage2_max_count"] = maximum
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
     ap.add_argument("--resume", default=None, help="latest | checkpoint dir of this run")
     ap.add_argument("--init", default=None, help="checkpoint dir of another run (= --set init.ckpt=...)")
+    ap.add_argument("--stop-at-stage", action="store_true", help="save and stop at the registered intermediate endpoint")
     ap.add_argument("--set", nargs="*", default=[])
     a = ap.parse_args()
     cfg = load(a.config, a.set + ([f"init.ckpt={a.init}"] if a.init else []))
+    deterministic_holdout = getattr(cfg.train, "deterministic_recovery_holdout", False)
+    if deterministic_holdout:
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     loaded_calibration = getattr(cfg.prune, "loaded_calibration", False)
     pack_path = getattr(cfg.prune, "bounded_pack", None)
     carries_budget = getattr(cfg.prune, "bounded_budget_carry", False)
@@ -255,7 +380,7 @@ def main() -> None:
             or not 0 < opening_floor <= getattr(cfg.prune, "adaptive_cut_target", 0)):
         raise ValueError("A signed opening floor requires a bounded loaded-state calibration")
     if type(carries_budget) is not bool or carries_budget and (
-            not pack_path or cfg.prune.bounded_method != "curvature" or cfg.prune.every not in (132, 64, 40)):
+            not pack_path or cfg.prune.bounded_method != "curvature" or cfg.prune.every not in (CUT_INTERVAL, DENSE_INTERVAL, 64, 40)):
         raise ValueError("Signed budget carry requires a supported bounded curvature cadence")
     rank_samples = getattr(cfg.prune, "reconstruction_rank_samples", None)
     if rank_samples is not None and (type(rank_samples) is not int or rank_samples <= INITIAL_LAYOUT_SAMPLES
@@ -263,14 +388,67 @@ def main() -> None:
             or not getattr(cfg.prune, "refresh_reconstruction", False) or not getattr(cfg.prune, "live_activation_residual", False)):
         raise ValueError("Refreshed ranking requires a denser live activation sample and compensation")
     repairs_recent = getattr(cfg.defrost, "repair_recent", False)
+    restore_fraction = getattr(cfg.defrost, "restore_fraction", .5)
+    return_step_divisor = getattr(cfg.defrost, "return_step_divisor", 1)
+    if (restore_fraction != .5 or return_step_divisor != 1) and not repairs_recent:
+        raise ValueError("A different return policy requires recent-victim defrost")
     recent_postmask = recent_postmask_enabled(cfg)
     compensate_returns = recent_compensated_returns_enabled(cfg)
     long_ramp = attenuation_offsets(cfg) != OFFSETS
     last_cut_offset = getattr(cfg.prune, "until_offset", None)
+    single_opening = getattr(cfg.prune, "bounded_single_opening", False)
     panel_floor = getattr(cfg.prune, "live_panel_floor", None)
     live_consensus = getattr(cfg.prune, "live_panel_consensus", False)
     consensus_energy_cap = getattr(cfg.prune, "live_panel_consensus_energy_cap", None)
+    final = getattr(cfg.train, "final_v1", False)
+    extended = getattr(cfg.prune, "live_msfa_cut_fraction", None) is not None
+    if type(final) is not bool or final and (cfg.train.min_holdout_top1, cfg.train.max_holdout_loss) != (FINAL_SAFETY_TOP1, .72):
+        raise ValueError("Invalid final controller safety guards")
     stage2_fraction = getattr(cfg.prune, "live_stage2_cut_fraction", None)
+    stage2_maximum = getattr(cfg.prune, "live_stage2_max_count", None)
+    layer_fraction = getattr(cfg.prune, "max_layer_cut_fraction", None)
+    enable_stage2_live = getattr(cfg.prune, "enable_stage2_live", False)
+    weighted = getattr(cfg.prune, "calibrate_stage2_costs", False)
+    if type(weighted) is not bool or weighted and not enable_stage2_live:
+        raise ValueError("Calibrated Stage 2 costs require live Stage 2")
+    stage2_live_offsets = getattr(cfg.prune, "stage2_live_offsets", None)
+    stage2_early_mask_guard = getattr(cfg.prune, "stage2_early_mask_guard", False)
+    if hasattr(cfg.prune, "stage2_live_offsets"):
+        validate_stage2_live_offsets(stage2_live_offsets, enabled=enable_stage2_live, last_cut=last_cut_offset, extended=extended)
+    if type(single_opening) is not bool or single_opening and (
+            not pack_path or not cfg.prune.enabled or cfg.prune.bounded_method != "curvature"
+            or type(last_cut_offset) is not int or last_cut_offset != 0 or cfg.prune.every != 132
+            or not cfg.defrost.enabled or cfg.defrost.offset != 69 or live_consensus):
+        raise ValueError("A single bounded opening requires an archived cut at startup and its one scheduled return")
+    dense = bool(pack_path) and cfg.prune.every == DENSE_INTERVAL and cfg.prune.enabled
+    if extended != (final and dense):
+        raise ValueError("MSFA requires the final ten-cut schedule")
+    if dense and dense_schedule(vars(cfg.prune), vars(cfg.defrost)) is None:
+        raise ValueError("Invalid protected ten-cut cadence, scope, return ratio or signed targets")
+    if not dense and hasattr(cfg.prune, "cadence_targets"):
+        raise ValueError("Per-event targets require the protected ten-cut schedule")
+    archived_stage3 = (getattr(cfg.prune, "layer_prefix", None) == "blocks.3." and cfg.prune.every in (CUT_INTERVAL, DENSE_INTERVAL)
+                       and not loaded_calibration and not recent_postmask and not live_consensus)
+    stage3_pair = archived_stage3 and last_cut_offset == CUT_INTERVAL
+    excluded_groups = getattr(cfg.prune, "exclude_groups", None)
+    protected_stage3 = (archived_stage3 and bool(getattr(cfg.prune, "bounded_digest", None)) and repairs_recent is True
+                        and cfg.defrost.offset == RETURN_OFFSET and cfg.defrost.protect_ticks == (DENSE_PROTECTION if dense else 8)
+                        and not compensate_returns
+                        and not getattr(cfg.prune, "compensated_attenuation", False) and isinstance(excluded_groups, list)
+                        and all(group in excluded_groups for group in ("stem", "classifier")))
+    if type(stage2_early_mask_guard) is not bool or stage2_early_mask_guard and (
+            not (protected_stage3 and enable_stage2_live and stage2_live_offsets and len(stage2_live_offsets) > 1)):
+        raise ValueError("Early Stage 2 mask rejection requires a protected schedule with added Stage 2 cuts")
+    if (pack_path and cfg.prune.every == CUT_INTERVAL and last_cut_offset in PROTECTED_WIDE_CUT_OFFSETS[1:]
+            and (not protected_stage3 or getattr(cfg.prune, "bounded_method", None) != "curvature" or not cfg.prune.enabled)):
+        raise ValueError("The extended Stage 3 schedule requires explicit protected archived curvature and recent-victim returns")
+    valid_last = (DENSE_LAST_CUT,) if dense else (CUT_INTERVAL, 3 * CUT_INTERVAL, *PROTECTED_WIDE_CUT_OFFSETS)
+    if type(enable_stage2_live) is not bool or enable_stage2_live and (
+            not protected_stage3 or last_cut_offset not in valid_last
+            or getattr(cfg.prune, "calibrated_allocation", None) is not True or stage2_fraction != (.22 if extended else .18) or layer_fraction != .12):
+        raise ValueError("Live Stage 2 requires a protected archived 2-, 4-, 8-, 10- or 13-cut Stage 3 schedule and calibrated quotas")
+    if stage2_maximum is not None and (not enable_stage2_live or type(stage2_maximum) is not int or stage2_maximum <= 0):
+        raise ValueError("An absolute Stage 2 cut limit requires a positive integer and the live Stage 2 scope")
     if type(live_consensus) is not bool:
         raise ValueError("Live panel consensus must be boolean")
     if consensus_energy_cap is not None and (
@@ -279,15 +457,23 @@ def main() -> None:
         raise ValueError("Live panel consensus energy cap requires consensus and a finite factor at least one")
     if stage2_fraction is not None and (
         type(stage2_fraction) not in (int, float) or not 0 < stage2_fraction < 1
-        or getattr(cfg.prune, "compensated_attenuation", False) is not True or not repairs_recent or live_consensus
+        or repairs_recent is not True or live_consensus
     ):
-        raise ValueError("A live stage 2 quota requires compensated attenuation and recent returns without panel consensus")
-    if live_consensus or stage2_fraction is not None:
+        raise ValueError("A live stage 2 quota requires recent returns without panel consensus")
+    if layer_fraction is not None and (
+        type(layer_fraction) not in (int, float) or not 0 < layer_fraction < 1
+        or repairs_recent is not True or live_consensus
+    ):
+        raise ValueError("A layer cut limit requires recent returns without panel consensus")
+    if live_consensus or stage2_fraction is not None or layer_fraction is not None:
         margin = getattr(cfg.prune, "signed_spend_margin", None)
         risk = getattr(cfg.prune, "bounded_risk_cap", None)
+        interval = cfg.prune.every
+        supported_intervals = (64,) if live_consensus else (64, DENSE_INTERVAL, CUT_INTERVAL)
         if (not pack_path or not cfg.prune.enabled or not getattr(cfg.prune, "fresh_window", False)
-                or not carries_budget or cfg.prune.bounded_method != "curvature" or cfg.prune.every != 64
-                or type(last_cut_offset) is not int or last_cut_offset < 128 or last_cut_offset % 64
+                or not carries_budget or cfg.prune.bounded_method != "curvature" or interval not in supported_intervals
+                or type(last_cut_offset) is not int or not (single_opening or stage3_pair) and last_cut_offset < 2 * interval
+                or last_cut_offset % interval
                 or not cfg.collector.enabled or cfg.collector.beta != 0.
                 or not getattr(cfg.prune, "live_activation_residual", False)
                 or not getattr(cfg.prune, "minimize_signed_spend", False)
@@ -296,7 +482,8 @@ def main() -> None:
                 or getattr(cfg.prune, "first_cut_only_spend_margin", False)
                 or panel_floor is not None or getattr(cfg.prune, "bounded_risk_backfill_caps", None) is not None
                 or getattr(cfg.prune, "rms_backfill_cap", None) is not None):
-            setting = "Live panel consensus" if live_consensus else "A live stage 2 quota"
+            setting = ("Live panel consensus" if live_consensus else "A live stage 2 quota" if stage2_fraction is not None
+                       else "A layer cut limit")
             raise ValueError(f"{setting} requires fresh carried activation curvature without score or risk backfill")
     if panel_floor is not None and (
         type(panel_floor) not in (int, float) or not 0 < panel_floor < cfg.prune.noise_floor
@@ -328,7 +515,54 @@ def main() -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     config_path = run_dir / "config.json"
     recovery = getattr(cfg.train, "recovery", None)
+    cadence_repair = getattr(cfg.train, "cadence_repair", False)
+    if type(cadence_repair) is not bool or cadence_repair and (
+            not dense or not deterministic_holdout or type(getattr(cfg.train, "bounded_minimum_net", None)) is not int
+            or cfg.train.bounded_minimum_net <= 0 or getattr(recovery, "continue_feasible_window", False) is not True
+            or (recovery.min_top1, recovery.max_loss) != (FINAL_TOP1 if final else .835, .69)
+            or type(getattr(cfg.train, "collect_until_step", None)) is not int
+            or getattr(cfg.train, "deterministic_recovery_holdout_start", None)
+            != cfg.train.collect_until_step - DENSE_LAST_CUT - RETURN_OFFSET + 1250):
+        raise ValueError("Cadence repair requires a protected ten-cut candidate with a rolling holdout and net floor")
     recovery_prefix = getattr(cfg.train, "recovery_prefix", None)
+    init = Path(cfg.init.ckpt) if cfg.init.ckpt else None
+    start = None
+    staged_endpoint = getattr(cfg.train, "staged_endpoint", None)
+    if staged_endpoint is not None and not a.stop_at_stage and getattr(cfg.train, "early_holdout_until_step", None) is not None:
+        raise ValueError("An endpoint-bound control must stop at its registered stage")
+    resume_path = None
+    if a.stop_at_stage or staged_endpoint is not None:
+        every = RECOVERY_INTERVAL
+        if type(staged_endpoint) is not int or not init or not cfg.train.steps:
+            raise ValueError("Invalid averaged-training stage or original endpoint")
+        start = json.loads((init / "meta.json").read_text())["step"]
+        end = start + cfg.train.steps
+        limit = staged_endpoint if a.stop_at_stage else end
+        short_control = (recovery is None and cfg.optim.schedule == "linear_tail_recovery"
+                         and not cfg.prune.enabled and not cfg.defrost.enabled)
+        if (not cfg.train.save_final or not valid_reference_stage(staged_endpoint, end, allow_one_interval=short_control)
+                or not start < staged_endpoint or (staged_endpoint - start) % every
+                or (cfg.train.eval_every, getattr(cfg.train, "recovery_weight_average_every", None)) != (every, every)
+                or (recovery is None and not getattr(cfg.train, "eval_relative", False)) or recovery_prefix is not None
+                or cfg.train.keep_last < 2):
+            raise ValueError("Invalid averaged-training stage or original endpoint")
+        if not a.stop_at_stage and not a.resume:
+            raise ValueError("The staged training tail requires a committed checkpoint")
+        if recovery is not None:
+            gate = RecoveryGate(**to_dict(recovery))
+            if (gate.paired_holdout is None or gate.grace_max_steps is not None
+                    or gate.trend_offset + gate.max_steps != cfg.train.steps or start + gate.min_steps > staged_endpoint):
+                raise ValueError("The staged candidate requires its original paired recovery ceiling")
+            require_paired_coverage(gate, start, limit)
+        if a.resume:
+            if not config_path.is_file():
+                raise ValueError("The original staged training config is missing")
+            resume_path = checkpoint.resolve(run_dir, a.resume)
+            meta = json.loads((resume_path / "meta.json").read_text())
+            if not (start <= meta["step"] <= limit and (a.stop_at_stage or meta["step"] >= staged_endpoint)):
+                raise ValueError("Resume checkpoint is outside the registered training stage")
+            if not a.stop_at_stage and (meta.get("tracker") or {}).get(RECOVERY_DECISION) is not None:
+                raise ValueError("The staged candidate already has a terminal recovery decision")
     offsets = getattr(cfg.init, "selection_offsets", None)
     reserve = getattr(cfg.init, "exchange_reserve", None)
     exchange_offset = getattr(cfg.init, "exchange_offset", None)
@@ -361,6 +595,13 @@ def main() -> None:
         previous_config = json.loads(config_path.read_text())
         previous_train = previous_config["train"]
         previous_prune = previous_config.get("prune", {})
+        if (previous_train.get("final_v1", False) is not final
+                or previous_prune.get("live_msfa_cut_fraction") != getattr(cfg.prune, "live_msfa_cut_fraction", None)
+                or previous_train.get("cadence_repair", False) is not cadence_repair
+                or previous_prune.get("calibrate_stage2_costs", False) is not weighted
+                or previous_prune.get("cadence_targets") != getattr(cfg.prune, "cadence_targets", None)
+                or dense and previous_train.get("bounded_minimum_net") != getattr(cfg.train, "bounded_minimum_net", None)):
+            raise ValueError("Ten-cut schedule, repair or Stage 2 cost policy changed on resume")
         if previous_prune.get("compensated_attenuation_long_ramp", False) != long_ramp:
             raise ValueError("Compensated attenuation ramp schedule changed on resume")
         if (previous_prune.get("live_panel_consensus", False) != live_consensus
@@ -368,18 +609,32 @@ def main() -> None:
                 or live_consensus and previous_prune.get("noise_floor") != cfg.prune.noise_floor):
             raise ValueError("Live panel consensus settings changed on resume")
         if (previous_prune.get("live_stage2_cut_fraction") != stage2_fraction
+                or previous_prune.get("live_stage2_max_count") != stage2_maximum
+                or previous_prune.get("enable_stage2_live", False) is not enable_stage2_live
                 or stage2_fraction is not None and previous_prune.get("noise_floor") != cfg.prune.noise_floor):
             raise ValueError("Live stage 2 quota settings changed on resume")
+        if "stage2_live_offsets" in previous_prune:
+            validate_stage2_live_offsets(previous_prune["stage2_live_offsets"], enabled=enable_stage2_live,
+                                         last_cut=last_cut_offset, extended=extended)
+        if previous_prune.get("stage2_live_offsets") != stage2_live_offsets:
+            raise ValueError("Live Stage 2 offsets changed on resume")
+        if previous_prune.get("stage2_early_mask_guard", False) is not stage2_early_mask_guard:
+            raise ValueError("Early Stage 2 mask rejection changed on resume")
+        if (previous_prune.get("max_layer_cut_fraction") != layer_fraction
+                or layer_fraction is not None and previous_prune.get("noise_floor") != cfg.prune.noise_floor):
+            raise ValueError("Layer cut limit settings changed on resume")
         for key in ("bounded_pack", "bounded_digest", "bounded_method", "bounded_risk_cap", "loaded_calibration", "loaded_opening_floor",
                     "bounded_risk_backfill_caps",
                     "bounded_budget_carry", "bounded_budget_carry_multiplier", "bounded_carry_ceiling", "row_cut_fraction", "row_cut_fraction_max",
                     "emphasize_signed_strength", "refresh_reconstruction", "reconstruction_rank_samples", "limit_compensation", "project_compensation",
                     "localize_compensation", "compensated_attenuation", "minimize_signed_spend", "signed_spend_margin", "prefer_agreeing_panels",
                     "first_cut_only_spend_margin", "maximize_agreeing_panels", "activation_residual", "first_row_cut_fraction_max",
-                    "live_activation_residual", "live_panel_floor", "loaded_pruning_config"):
+                    "live_activation_residual", "live_panel_floor", "loaded_pruning_config", "calibrated_allocation"):
             if previous_config.get("prune", {}).get(key) != getattr(cfg.prune, key, None):
                 raise ValueError(f"Bounded pruning {key} changed on resume")
         if pack_path:
+            if previous_prune.get("exclude_groups", []) != cfg.prune.exclude_groups:
+                raise ValueError("Bounded pruning groups changed on resume")
             for section, keys in (("prune", ("every", "until_offset")),
                                   ("defrost", ("every", "offset", "until_offset", "protect_ticks", "ratio")),
                                   ("train", ("collect_until_step",))):
@@ -388,6 +643,9 @@ def main() -> None:
                     raise ValueError(f"Bounded training {section} schedule changed on resume")
         if previous_config.get("defrost", {}).get("repair_recent", False) != repairs_recent:
             raise ValueError("Recent-victim defrost changed on resume")
+        if (previous_config.get("defrost", {}).get("restore_fraction", .5) != restore_fraction
+                or previous_config.get("defrost", {}).get("return_step_divisor", 1) != return_step_divisor):
+            raise ValueError("Newly restored weight update policy changed on resume")
         if previous_config.get("defrost", {}).get("recent_postmask_gradients", False) != recent_postmask:
             raise ValueError("Post-mask gradient mode changed on resume")
         if previous_config.get("defrost", {}).get("recent_compensated_returns", False) != compensate_returns:
@@ -410,7 +668,13 @@ def main() -> None:
             batch = cfg.data.batch_size * getattr(cfg.train, "grad_accum_steps", 1)
             if (previous_batch, previous_config["seed"]) != (batch, cfg.seed):
                 raise ValueError("Effective training batch or seed changed on FP16 resume")
-        if previous_config["train"].get("recovery") != to_dict(recovery):
+        if previous_train.get("staged_endpoint") != staged_endpoint:
+            raise ValueError("Training stage changed on resume")
+        if previous_train.get("recovery") != to_dict(recovery) and not (
+            staged_endpoint is not None and not a.stop_at_stage and paired_recovery_extension(
+                previous_train.get("recovery"), to_dict(recovery), staged_endpoint, start + cfg.train.steps,
+            )
+        ):
             raise ValueError("Holdout recovery gate changed on resume")
         if previous_config["train"].get("recovery_prefix") != to_dict(recovery_prefix):
             raise ValueError("Recovery history changed on resume")
@@ -433,8 +697,19 @@ def main() -> None:
             raise ValueError("Recovery weight averaging changed on resume")
         if previous_train.get("fixed_recovery_average_start") != getattr(cfg.train, "fixed_recovery_average_start", None):
             raise ValueError("Fixed recovery averaging anchor changed on resume")
+        if previous_train.get("fixed_recovery_sam_radius") != getattr(cfg.train, "fixed_recovery_sam_radius", None):
+            raise ValueError("Fixed-mask SAM radius changed on resume")
         if previous_train.get("moving_recovery_average_start") != getattr(cfg.train, "moving_recovery_average_start", None):
             raise ValueError("Moving recovery averaging anchor changed on resume")
+        if (previous_train.get("deterministic_recovery_holdout", False) != deterministic_holdout
+                or previous_train.get("deterministic_recovery_holdout_start")
+                != getattr(cfg.train, "deterministic_recovery_holdout_start", None)):
+            raise ValueError("Deterministic recovery holdout changed on resume")
+        previous_early_holdout = previous_train.get("early_holdout_every")
+        early_holdout = getattr(cfg.train, "early_holdout_every", None)
+        if (type(previous_early_holdout) is not type(early_holdout) or previous_early_holdout != early_holdout
+                or previous_train.get("early_holdout_until_step") != getattr(cfg.train, "early_holdout_until_step", None)):
+            raise ValueError("Early holdout cadence changed on resume")
         if previous_train.get("averaged_recovery_margin_weight") != getattr(cfg.train, "averaged_recovery_margin_weight", None):
             raise ValueError("Averaged recovery margin weight changed on resume")
         if previous_train.get("averaged_recovery_rank_temperature") != getattr(cfg.train, "averaged_recovery_rank_temperature", None):
@@ -457,6 +732,8 @@ def main() -> None:
             raise ValueError("Averaged fixed tail blocks changed on resume")
         if previous_train.get("averaged_fixed_backbone_blocks") != getattr(cfg.train, "averaged_fixed_backbone_blocks", None):
             raise ValueError("Averaged fixed backbone blocks changed on resume")
+        if previous_train.get("averaged_fixed_backbone_only", False) != getattr(cfg.train, "averaged_fixed_backbone_only", False):
+            raise ValueError("Averaged fixed backbone scope changed on resume")
         if previous_train.get("bounded_minimum_net") != getattr(cfg.train, "bounded_minimum_net", None):
             raise ValueError("Bounded minimum net removals changed on resume")
         for field in ("recovery_switch_step", "recovery_lr", "averaged_recovery_switch_step", "averaged_recovery_lr",
@@ -467,6 +744,11 @@ def main() -> None:
             previous_config["optim"].get(field) != getattr(cfg.optim, field) for field in ("lr", "schedule")
         ):
             raise ValueError("Averaged recovery base LR or schedule changed on resume")
+        if "linear_tail_recovery" in (cfg.optim.schedule, previous_config["optim"].get("schedule")) and any(
+            previous_config["optim"].get(field) != getattr(cfg.optim, field, None)
+            for field in ("lr", "schedule", "recovery_start_step", "recovery_decay_steps", "min_lr_ratio")
+        ):
+            raise ValueError("Linear recovery tail changed on resume")
         clipped_collection = getattr(cfg.optim, "clip_grad_before_collect", False)
         if (previous_config["optim"].get("clip_grad_before_collect", False) != clipped_collection
                 or clipped_collection and previous_config["optim"].get("clip_grad") != cfg.optim.clip_grad):
@@ -488,8 +770,14 @@ def main() -> None:
     cfg.init.selection_sha256 = schedule_id
     if exchange_id is not None:
         cfg.init.exchange_sha256 = exchange_id
+    serialized = to_dict(cfg)
+    if staged_endpoint is not None and a.resume:
+        immutable = {**serialized, "train": {key: value for key, value in serialized["train"].items() if key != "recovery"}}
+        prior = {**previous_config, "train": {key: value for key, value in previous_train.items() if key != "recovery"}}
+        if prior != immutable:
+            raise ValueError("A staged resume changed the original training recipe")
     staged_config = config_path.with_suffix(".tmp")
-    staged_config.write_text(json.dumps(to_dict(cfg), indent=2))
+    staged_config.write_text(json.dumps(serialized, indent=2))
     staged_config.replace(config_path)
     if a.resume or cfg.init.ckpt:
         # every weight comes from the checkpoint: skip the Gemma download/load (a second 1.2 GB CPU model copy
@@ -500,15 +788,17 @@ def main() -> None:
         configure_cuda_training()
 
     state = build_state(cfg)
-    init = Path(cfg.init.ckpt) if cfg.init.ckpt else None
-    start = json.loads((init / "meta.json").read_text())["step"] if init else 0
+    if start is None:
+        start = json.loads((init / "meta.json").read_text())["step"] if init else 0
+    if dense and (getattr(cfg.train, "collect_until_step", None) != start + DENSE_LAST_CUT + RETURN_OFFSET
+                  or getattr(cfg.train, "moving_recovery_average_start", None) != start + 1000):
+        raise ValueError("The ten-cut collector and averaged recovery must align to the verified checkpoint")
     repair_stats = None
-    resume_path = None
     fresh_window = not a.resume and getattr(cfg.prune, "fresh_window", False)
     if fresh_window and (state.pruner is None or state.collector is None):
         raise ValueError("Fresh pruning windows require a pruner and gradient collector")
     if a.resume:
-        resume_path = checkpoint.resolve(run_dir, a.resume)
+        resume_path = resume_path if resume_path is not None else checkpoint.resolve(run_dir, a.resume)
         load_training_checkpoint(state, resume_path)
         if live_consensus and state.tracker.get(PANEL_CONSENSUS_STOP) == state.step:
             state.stop = True
@@ -518,7 +808,8 @@ def main() -> None:
             raise ValueError("Resumed checkpoint differs from the saved mask repair plan")
     elif init:
         load_started = time.monotonic()
-        load_training_checkpoint(state, init, branch=True, fresh_gradients=fresh_window)
+        component_timings = {}
+        load_training_checkpoint(state, init, branch=True, fresh_gradients=fresh_window, component_timings=component_timings)
         load_seconds = time.monotonic() - load_started
         if repair_path is not None:
             repair_stats = apply_saved_repair(state, init, repair_path, repair_digest)
@@ -526,7 +817,8 @@ def main() -> None:
         state.collector.reset()
     logger = Logger(run_dir)
     if init and not a.resume:
-        logger.log(state.step, "init", ckpt=str(init), load_seconds=load_seconds, fresh_gradient_window=fresh_window)
+        logger.log(state.step, "init", ckpt=str(init), load_seconds=load_seconds,
+                   load_components=component_timings, fresh_gradient_window=fresh_window)
         if repair_stats is not None:
             logger.log(state.step, "saved_mask_repair", **repair_stats)
     if pack_path and (not init or not cfg.prune.enabled or not cfg.prune.fresh_window or cfg.init.damage
@@ -548,7 +840,9 @@ def main() -> None:
             print(exc, file=sys.stderr, flush=True)
             raise SystemExit(os.EX_UNAVAILABLE) from exc
         except (ValueError, KeyError, FileNotFoundError) as exc:
-            if not loaded_calibration:
+            # A final run also uses immutable archived inputs. A corrupt pack
+            # must reach the controller's input-error path on the first failure.
+            if not loaded_calibration and not final:
                 raise
             print(exc, file=sys.stderr, flush=True)
             raise SystemExit(os.EX_DATAERR) from exc
@@ -563,11 +857,7 @@ def main() -> None:
         elif "protection_every" in parent_tracker:
             state.tracker["protection_every"] = inherited_interval
     if pack_path:
-        from sparsify.pruning.reconstruction import apply_initial
-
-        state.channel_pairs = pack["layout"]
-        apply_initial(state, state.channel_pairs, pack["edits"], pack["stats"], cfg.prune.bounded_method, digest,
-                      resume=bool(a.resume))
+        apply_bounded_opening(state, pack, digest, resume=bool(a.resume))
         if panel_floor is not None or live_consensus:
             state.collector.configure_panels([i for i, item in enumerate(state.prunables)
                                              if item.name in state.channel_pairs and i not in state.pruner.exclude],
@@ -617,7 +907,8 @@ def main() -> None:
         print(f"selection: {st}", flush=True)
         logger.log(state.step, "damage", **st)
     max_steps = start + cfg.train.steps if cfg.train.steps else cfg.train.max_steps
-
+    if a.stop_at_stage:
+        max_steps = staged_endpoint
     augmentation = aug_cfg(cfg)
     staged_resolution = getattr(cfg.train, "full_resolution_after", None) is not None
     loader_options = {"persistent_workers": False} if staged_resolution else {}
@@ -636,7 +927,9 @@ def main() -> None:
         frequent_holdout = split == "holdout" and 0 < cfg.train.eval_every <= RECOVERY_INTERVAL
         mm = MemmapImages(cfg.data.root, split, cfg.aug.img_size, cfg.aug.eval_crop_pct, drop_cache=not frequent_holdout)
         evals[split] = lambda mm=mm: mm.batches(cfg.data.eval_batch_size, str(state.device))
-    hooks = standard_hooks(state, logger, run_dir, evals, start=start)
+    hooks = standard_hooks(state, logger, run_dir, evals, start=start, terminal_step=max_steps)
+    if (probe_offsets := getattr(cfg.train, "event_probe_offsets", None)) is not None:
+        hooks = event_probe_hooks(state, hooks, run_dir, start, probe_offsets, first_cut_applied=bool(pack_path))
     before_step = schedule.apply_due if schedule is not None else None
     after_backward = None
     if exchange is not None:
@@ -660,37 +953,58 @@ def main() -> None:
     trained_cleanly = False
     save_after_error = getattr(cfg.train, "save_on_error", True) and all(
         action is None for action in (recovery, schedule, exchange, attenuation, repair_path)
-    ) and not getattr(cfg.prune, "compensated_attenuation", False)
+    ) and not getattr(cfg.prune, "compensated_attenuation", False) and getattr(cfg.train, "fixed_recovery_sam_radius", None) is None
     try:
-        if cfg.train.eval_at_start and evals and not a.resume:
-            next(h for h in hooks if h.name == "eval").fn(state, track=False)
+        if evals and not a.resume:
+            if cfg.train.eval_at_start:
+                next(h for h in hooks if h.name == "eval").fn(state, track=False)
+            elif getattr(cfg.train, "deterministic_recovery_holdout", False) and getattr(cfg.model, "compile", False):
+                # The initial evaluation normally reserves this allocator headroom before the first compiled update.
+                autotune_headroom(3.0, str(state.device))
         resolution_options = {"full_resolution_loader": full_resolution_loader} if staged_resolution else {}
         train(state, loader, sampler, max_steps, hooks, logger, cfg.train.log_every,
               before_step=before_step, after_backward=after_backward, **resolution_options)
         trained_cleanly = True
     except BoundedNetShortfall as exc:
         # This guard runs after a complete cut or return, so its mask can still support a new branch.
-        save_after_error = getattr(cfg.prune, "bounded_budget_carry_multiplier", None) is not None
+        save_after_error = (not isinstance(exc, Stage2MaskShortfall)
+                            and getattr(cfg.prune, "bounded_budget_carry_multiplier", None) is not None)
         print(exc, file=sys.stderr, flush=True)
         raise SystemExit(os.EX_PROTOCOL) from exc
     finally:
         # A failed step can leave the mask or optimizer only partly updated.
         # The loop handles a graceful signal by returning after a completed step.
-        if ((trained_cleanly or save_after_error)
-                and cfg.train.save_final
-                and state.step > start and checkpoint.exists(run_dir, state.step) is None):
-            # The loop has already finished, so let its last consistent state commit.
-            stop_signal = signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            try:
-                checkpoint.save(state, run_dir, keep_last=cfg.train.keep_last)
-            finally:
-                signal.signal(signal.SIGTERM, stop_signal)
+        try:
+            if ((trained_cleanly or save_after_error)
+                    and cfg.train.save_final
+                    and state.step > start and checkpoint.exists(run_dir, state.step) is None):
+                # The loop has already finished, so let its last consistent state commit.
+                stop_signal = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                try:
+                    checkpoint.save(state, run_dir, keep_last=cfg.train.keep_last)
+                finally:
+                    signal.signal(signal.SIGTERM, stop_signal)
+        finally:
+            if getattr(state, "_terminal_payload", None) is not None:
+                checkpoint.discard_terminal_payload(state)
         logger.close()
         me = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
         kids = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / 2**20
         gpu = (torch.cuda.max_memory_allocated(state.device) / 2**30
                if torch.cuda.is_available() and state.device.type == "cuda" else 0)
         print(f"peak host RSS: main {me:.2f} GiB, largest child {kids:.2f} GiB | peak GPU alloc {gpu:.2f} GiB")
+
+    if (trained_cleanly and not state.stop and state.step == max_steps and deterministic_holdout
+            and state.device.type == "cuda" and state.precision == "bf16" and state.pruner is state.defroster is None
+            and "holdout" in evals):
+        try:
+            from sparsify.train.evaluate_audit import REQUEST, run_requested_audit
+
+            if (run_dir / REQUEST).is_file() and checkpoint.exists(run_dir, state.step) is not None:
+                run_requested_audit(run_dir, state.model, evals["holdout"], parent=getattr(cfg.init, "ckpt", None), step=state.step)
+        except Exception as error:  # noqa: BLE001
+            # A diagnostic failure cannot invalidate a committed control.
+            print(f"Optional evaluation audit failed after checkpointing: {error}", file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":

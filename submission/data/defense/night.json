@@ -1,0 +1,39 @@
+{
+  "cohort": {
+    "start": "2026-12-16T23:01:42+03:00",
+    "end": "2026-12-17T07:55:52+03:00",
+    "duration_hours": 8.902915074692832,
+    "net": 825000,
+    "gross": 3675000,
+    "net_per_hour": 92666.27762687764,
+    "updates": 64250,
+    "retained_updates": 16750,
+    "gross_epoch_equivalents": 3.2348228045567575,
+    "retained_epoch_equivalents": 0.8433195638338629,
+    "first_3h_net": 525000,
+    "last_3h_net": 75000,
+    "checks": 130,
+    "discarded_minutes": 387.67985090017316,
+    "no_eval_net_hour": 110150.28369383285,
+    "direct_success_median_seconds": 543.2569642066956,
+    "best_first_ce": 0.7170280974388122,
+    "signed_sum_corr_first_delta": -0.17716445476895015,
+    "terminal_ce_only": 34,
+    "terminal_both": 3,
+    "terminal_top1_only": 1,
+    "recoveries_improved": 20,
+    "mean_first_repair_change": -0.001003935460249586
+  },
+  "clock_minutes": {
+    "opening_s": 45.75912107626597,
+    "fixed_s": 389.09293629528645,
+    "eval_s": 84.78886261183457,
+    "transition_s": 14.533984498182933
+  },
+  "outcome_minutes": {
+    "cut_rollback": 257.89919294516244,
+    "refresh_rollback": 129.78065795501075,
+    "cut_accept": 121.90488383372626,
+    "refresh_accept": 24.590169747670494
+  }
+}

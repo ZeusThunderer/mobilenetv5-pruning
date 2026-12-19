@@ -52,6 +52,45 @@ def _normalized_system(weights, gram, damping):
     return matrix, diagonal.reciprocal().unsqueeze(1), scale
 
 
+@torch.no_grad()
+def sparse_survivor_update(weights, indices, gradient, gram, check, *, residual=False):
+    """Solve only affected row/block pairs and retain transfers that help on other train crops."""
+    width = gram.shape[-1]
+    stride = weights.shape[1]
+    row, col = indices // stride, indices % stride
+    unique, inverse = torch.unique(row * len(gram) + col // width, return_inverse=True)
+    rows, blocks = unique // len(gram), unique % len(gram)
+    columns = blocks[:, None] * width + torch.arange(width, device=weights.device)
+    positions = rows[:, None] * stride + columns.clamp_max(stride - 1)
+    w = weights.view(-1)[positions]
+    victims = torch.zeros_like(w, dtype=torch.bool)
+    victims[inverse, col % width] = True
+    free = (columns < stride) & ~victims & (w != 0)
+    removed = w.masked_fill(~victims, 0).unsqueeze(1)
+    matrix, inv, _ = _normalized_system(weights, gram, .05)
+    matrix = matrix[blocks]
+    rhs = removed.bmm(matrix)
+    delta = _masked_cg(matrix, rhs, free.unsqueeze(1), inv[blocks], 6).squeeze(1)
+    del matrix
+    # Limit changes to existing live weights. Preserve both signs and the old mask.
+    cap = .2 * w.abs()
+    delta = (.75 * delta).clamp(-cap, cap).masked_fill(~free, 0)
+    # ||X(P-d)||² < ||XP||² on an independent half of the training panel.
+    gain = (delta.unsqueeze(1).bmm(check[blocks]).squeeze(1) * (2 * removed.squeeze(1) - delta)).sum(1)
+    grad = gradient.view(-1)[positions]
+    allowance = .25 * (removed.squeeze(1) * grad).sum(1)
+    good = (gain > 0) & torch.isfinite(gain) & ((delta * grad).sum(1) <= allowance)
+    keep = good[:, None] & free & (delta != 0)
+    if residual:
+        # All proposed victims of a row/group are removed together. Score only
+        # the transfers that would actually be applied, on independent crops.
+        error = removed.squeeze(1) - delta.masked_fill(~keep, 0)
+        cost = (error.unsqueeze(1).bmm(check[blocks]).squeeze(1) * error).sum(1).clamp_min(0)
+        counts = victims.sum(1)
+        return positions[keep], delta[keep], cost.sum(dtype=torch.float64), (cost / counts)[inverse]
+    return positions[keep], delta[keep]
+
+
 def block_compensation_solver(weights, gram):
     """Prepare a survivor-restricted inverse of the damped Gram for row slabs."""
     return _compensation_solver(weights, _normalized_system(weights, gram, damping=.01))

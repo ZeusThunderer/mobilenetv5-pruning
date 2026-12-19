@@ -43,6 +43,60 @@ class Defroster:
     pending_recent: tuple[int, RecentVictims] | None = field(default=None, repr=False)
     recent_gradient_prefix: tuple[int, int, dict[int, torch.Tensor]] | None = field(default=None, repr=False)
     recent_compensation: tuple[int, str, ReturnCompensation] | None = field(default=None, repr=False)
+    restore_fraction: float = .5
+    return_step_divisor: int = 1
+    returned_updates: dict[int, torch.Tensor] = field(default_factory=dict, repr=False)
+    _update_cache: tuple | None = field(default=None, init=False, repr=False)
+    cadence_repair: dict | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self):
+        if (type(self.restore_fraction) not in (int, float) or not 0 < self.restore_fraction <= .5
+                or type(self.return_step_divisor) is not int or self.return_step_divisor not in (1, 2, 4)
+                or self.return_step_divisor > 1 and not 0 < self.protect_ticks <= 255):
+            raise ValueError("Invalid newly restored weight update policy")
+
+    def _track_updates(self, masks):
+        if self.return_step_divisor == 1:
+            return
+        for slot, mask in enumerate(masks):
+            if mask is not None:
+                indices = mask.flatten().nonzero().flatten()
+                old = self.returned_updates.get(slot)
+                self.returned_updates[slot] = indices if old is None else torch.cat((old.to(indices.device), indices)).unique()
+        self._update_cache = None
+
+    def clear_returned_updates(self):
+        self.cadence_repair = None
+        self.returned_updates = {}
+        self._update_cache = None
+
+    @torch.no_grad()
+    def before_optimizer(self, halt):
+        if self.return_step_divisor == 1 or not self.returned_updates:
+            return ()
+        if self._update_cache is None or halt.protection_updates != self._update_cache[0]:
+            targets = []
+            retained = {}
+            for slot, ids in self.returned_updates.items():
+                p = halt.params[slot]
+                ids = ids.to(p.device)
+                coords = torch.unravel_index(ids, p.shape)
+                ticks = halt.protect[slot][coords]
+                active = (ticks > 0) & ~halt.masks[slot][coords]
+                keep = ids[active]
+                if keep.numel():
+                    retained[slot] = keep
+                    multipliers = 1 / (1 + (self.return_step_divisor - 1) * ticks[active].float() / self.protect_ticks)
+                    targets.append((p, tuple(coord[active] for coord in coords), multipliers))
+            self.returned_updates = retained
+            self._update_cache = halt.protection_updates, targets
+        return [(p, coords, multiplier, p[coords]) for p, coords, multiplier in self._update_cache[1]]
+
+    @staticmethod
+    @torch.no_grad()
+    def scale_optimizer_update(snapshots):
+        for p, coords, multiplier, before in snapshots:
+            p[coords] = before + multiplier * (p[coords] - before)
 
     def _last_recent_cut(self):
         return next((row["recent_cut_step"] for row in reversed(self.history) if "recent_cut_step" in row), -1)
@@ -117,6 +171,7 @@ class Defroster:
         gains = self.gain_fns(halt, collector, optimizer)
         masks, info = select_budget(gains, halt.masks, max_count=n_target, floor=0.0, largest=True)
         n = halt.restore(masks, self.protect_ticks)
+        self._track_updates(masks)
         stats = {"step": step, "restored": n, "target": n_target, "gain_sum": info["sum"]}
         self.history.append(stats)
         return stats
@@ -158,7 +213,7 @@ class Defroster:
             if not torch.all(_matrix(halt.masks[slot])[row, col] & (_matrix(param)[row, col] == 0)):
                 raise ValueError("Recent defrost victims must still be halted at zero")
 
-            restart = (originals * .5).to(param.dtype)
+            restart = (originals * self.restore_fraction).to(param.dtype)
             gradient = _matrix(grad)[row, col]
             if prefix_steps:
                 # Subtract the live part of the unweighted mean without touching the full collector.
@@ -196,6 +251,7 @@ class Defroster:
             _matrix(masks[slot])[row, col] = True
 
         restored = halt.restore(masks, self.protect_ticks)
+        self._track_updates(masks)
         for slot, (row, col, value, _) in recent.items():
             _matrix(halt.params[slot])[row, col] = value
         for slot, (indices, value) in correction.items():
@@ -210,6 +266,10 @@ class Defroster:
         if compensated:
             stats.update(recent_compensated_returns=corrected, recent_compensation_cost=correction_cost,
                          recent_compensation_benefit=correction_benefit)
+        if self.restore_fraction != .5:
+            stats["restore_fraction"] = self.restore_fraction
+        if self.return_step_divisor != 1:
+            stats["return_step_divisor"] = self.return_step_divisor
         self.history.append(stats)
         self.pending_recent = None
         self.recent_gradient_prefix = None
@@ -253,12 +313,26 @@ class Defroster:
             result["recent_gradient_prefix"] = self.recent_gradient_prefix
         if self.recent_compensation is not None:
             result["recent_compensation"] = self.recent_compensation
+        if self.cadence_repair is not None:
+            result["cadence_repair"] = self.cadence_repair
+        if self.returned_updates:
+            result["returned_updates"] = self.returned_updates
         return result
 
     def load_state_dict(self, d: dict) -> None:
         for key in ("ratio", "protect_ticks", "history"):
             if key in d:
                 setattr(self, key, d[key])
+        self.cadence_repair = d.get("cadence_repair")
         self.pending_recent = d.get("pending_recent")
         self.recent_gradient_prefix = d.get("recent_gradient_prefix")
         self.recent_compensation = d.get("recent_compensation")
+        saved = d.get("returned_updates", {})
+        if isinstance(saved, list):
+            cohorts = {}
+            for _, indices in saved:
+                for slot, ids in indices.items():
+                    cohorts.setdefault(slot, []).append(ids)
+            saved = {slot: torch.cat(parts).unique() for slot, parts in cohorts.items()}
+        self.returned_updates = saved
+        self._update_cache = None

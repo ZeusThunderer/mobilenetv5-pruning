@@ -1,0 +1,22 @@
+[Unit]
+Description=Distill MobileNetV5 from C429 and prune with global LAMP
+StartLimitIntervalSec=0
+Conflicts=efficient-nn-week-unattended.service
+After=efficient-nn-week-unattended.service
+
+[Service]
+Type=exec
+WorkingDirectory=%h/efficient-nn
+Environment=CUDA_VISIBLE_DEVICES=GPU-2517c6d1-5f5f-8406-5f85-b290e239c548
+Environment=CUBLAS_WORKSPACE_CONFIG=:4096:8
+Environment=TORCHINDUCTOR_COMPILE_THREADS=2
+Environment=OMP_NUM_THREADS=2
+Environment=OPENBLAS_NUM_THREADS=1
+ExecStart=/usr/bin/flock -w 120 -F runs/cadence189_inputs/gpu0.lock /bin/bash -c 'source scripts/env.sh && exec .venv/bin/python -u scripts/pruning_lamp.py'
+Restart=on-failure
+RestartSec=45s
+TimeoutStopSec=5min
+KillMode=mixed
+
+[Install]
+WantedBy=default.target

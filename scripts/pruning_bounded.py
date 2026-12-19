@@ -6,6 +6,8 @@ import math
 import subprocess
 import tempfile
 import time
+from datetime import datetime
+from functools import partial
 from itertools import pairwise
 from pathlib import Path
 from statistics import median
@@ -13,11 +15,13 @@ from statistics import median
 from fast_pruning import (
     PROFILE_OFFSETS,
     ComputeStop,
+    InvalidPendingAcceptance,
     QualityStop,
     acceptable,
     bounded_recovery_minimum,
     check_launch,
     compression,
+    pending_dynamic_acceptance,
     profile_lr,
     record,
     recovery_resolution_switch,
@@ -57,8 +61,16 @@ from pruning_deadline import (
     verified_attenuated_cuts,
     verified_stage2_allocation,
 )
-from pruning_pilot import complete_checkpoint, holdout, recovered
+from pruning_pilot import (
+    IncompleteCheckpoint,
+    checkpoint_masks,
+    complete_checkpoint,
+    holdout,
+    recovered,
+    same_checkpoint_masks,
+)
 from pruning_profile_study import matched_window
+from pruning_progress import ACTIVE_ARM, ActiveArm, WorkerStalled, process_stamp
 
 from sparsify.pruning.curvature_selection import (
     budget_with_carry,
@@ -67,13 +79,16 @@ from sparsify.pruning.curvature_selection import (
     risk_backfill_valid,
 )
 from sparsify.pruning.reconstruction import BLOCK_METHODS
+from sparsify.train.evaluate import DETERMINISTIC_HOLDOUT
 from sparsify.train.recovery import (
     RECOVERY_DECISION,
+    RECOVERY_GRACE_LIMIT,
     RECOVERY_INTERVAL,
     RECOVERY_LOOKAHEAD,
     averaged_top1_in_grace_band,
     late_feature_window_one_check_away,
     recovery_window_passes,
+    valid_reference_stage,
 )
 
 METHODS = ("direct", "compensated")
@@ -472,11 +487,20 @@ def accepted_by(root, state, at):
     return state
 
 
-def campaign_status(root, now):
+def campaign_status(root, now, deadline=None):
     """Include every calendar second after the last acceptance, even if a trial or the service stopped."""
     status = read(root / "status.json")
     settings = read(root / "settings.json")
-    deadline, total = status["deadline"], settings["prunable_weights"]
+    if deadline is None:
+        run_until = settings.get("run_until")
+        if run_until is None:
+            deadline = settings.get("sustained_window", {}).get("deadline", status["deadline"])
+        else:
+            end = datetime.fromisoformat(run_until)
+            if end.utcoffset() is None:
+                raise ValueError("run_until requires an ISO 8601 date and time with a UTC offset")
+            deadline = end.timestamp()
+    total = settings["prunable_weights"]
     at = min(now, deadline)
     state = accepted_by(root, read(root / "accepted.json"), at)
     remaining = max(0., deadline - at) / 3600
@@ -488,6 +512,55 @@ def campaign_status(root, now):
             "remaining_net_removals": needed, "remaining_hours": remaining,
             "required_per_hour": needed / remaining if remaining else None, "last_hour_net": hour["net"],
             "rollout": rollout_progress(root, state, at)}
+    sustained = state.get("deadline_policy", {}).get("sustained", {})
+    if "registration_sha256" in sustained:
+        result["sustained"] = {key: sustained[key] for key in
+                               ("phase", "winner_recipe", "pilot_anchor", "qualified_windows", "feasible_milestone")}
+    work = root / f"cycle_{state['cycle']+1:03d}"
+    activity = work / "sustained_activity.json"
+    status_active = status["state"] == "running"
+    if request := settings.get("progressive_pruning"):
+        from pruning_progressive import PROGRESSIVE_WORK
+
+        version = request.get("version", 1)
+        directory = PROGRESSIVE_WORK[version]
+        activity = work / directory / "progressive_activity.json"
+        active = work / directory / "active.json"
+        if version == 5 and status_active and now < deadline and active.is_file():
+            arm = read(active)
+            if arm["work"] == directory or (arm["work"].startswith(directory + "_") and Path(arm["work"]).name == arm["work"]):
+                activity = work / arm["work"] / "progressive_activity.json"
+                result["final_arm"] = arm
+                provisional = work / directory / "provisional.json"
+                if provisional.is_file() and arm["parent"] != state["checkpoint"]:
+                    pending = read(provisional)
+                    tip, chain = pending["tip"], pending["chain"]
+                    net = state["live_weights"] - tip["live_weights"]
+                    if (pending["parent"] == state["checkpoint"] and tip["checkpoint"] == arm["parent"]
+                            and tip["live_weights"] == arm["live_weights"] and net > 0
+                            and 0 < len(chain) < 4 and all(item["provisional"] for item in chain)
+                            and sum(item["net"] for item in chain) == net):
+                        result["provisional"] = {"trajectories": len(chain), "net_removed": net, "holdout": tip["holdout"]}
+        if status["state"] == "quality_stop" and version in (1, 2):
+            # A fixed-mask recovery probe can run while the production cursor stays stopped.
+            status_active = True
+            direct = work / directory / "parent_headroom"
+            if version != 2 or not (direct / "plan.json").is_file() or (direct / "result.json").is_file():
+                probe = "progressive_v2/headroom" if version == 2 else "progressive/dec11_tail"
+                activity = work / probe / "progressive_activity.json"
+                reserve_tail = work / "progressive_v2/reserve_tail/progressive_activity.json"
+                if version == 2 and reserve_tail.is_file():
+                    activity = reserve_tail
+        progressive = state.get("deadline_policy", {}).get("progressive")
+        if progressive and (version != 5 or progressive.get("final_v1")):
+            keys = ("windows", "sustained_speedup", "feasible_milestone", "trajectories", "paired_scope")
+            result["progressive"] = {key: progressive[key] for key in keys if key in progressive}
+    if now < deadline and status_active and activity.is_file():
+        worker = read(activity)
+        parent = result.get("final_arm", {}).get("parent", state["checkpoint"])
+        if (worker["parent"] == parent and worker["state"] == "running" and worker.get("pid_start")
+                and process_stamp(worker["pid"]) == worker["pid_start"]):
+            result["active_worker"] = worker
     started = settings.get("goal_started_at")
     if started is not None and started <= at:
         parent = accepted_by(root, state, started)
@@ -498,10 +571,31 @@ def campaign_status(root, now):
     return result
 
 
-def save_cutoff_report(root, now):
-    status = campaign_status(root, now)
+def save_cutoff_report(root, now, deadline=None):
+    status = campaign_status(root, now, deadline)
     if status["remaining_hours"] > 0:
         raise ValueError("The campaign cutoff has not arrived")
+    cursor = root / "accepted.json"
+    current = read(cursor)
+    work = root / f"cycle_{current['cycle']+1:03d}"
+    pending = work / "accepted.json"
+    verified = None
+    if pending.is_file():
+        try:
+            accepted_at = read(pending)["accepted_at"]
+            if not math.isfinite(accepted_at):
+                raise ValueError(f"Pending acceptance has an invalid timestamp at {pending}")
+            if accepted_at <= status["as_of"]:
+                verified = pending_dynamic_acceptance(work, current, cutoff=status["as_of"])
+        except (IncompleteCheckpoint, InvalidPendingAcceptance, TrainingInputsError,
+                ValueError, KeyError, TypeError, FileNotFoundError) as error:
+            checkpoint = Path(status["checkpoint"]).resolve()
+            if complete_checkpoint(checkpoint.parents[1], status["step"]).resolve() != checkpoint:
+                raise ValueError(f"The accepted checkpoint differs from the cutoff cursor: {checkpoint}") from error
+            status["pending_acceptance_error"] = str(error)
+    if verified is not None:
+        record(cursor, verified)
+        status = campaign_status(root, now, deadline)
     path = root / "bounded_pruning/deadline_report.json"
     with tempfile.TemporaryDirectory(dir=path.parent) as directory:
         staged = Path(directory) / path.name
@@ -1869,8 +1963,10 @@ def qualified_dose_retry(state, policy, chosen, plan):
 
 
 def cutting_settings_from_fixed_recovery(state, settings):
-    split = state.get("deadline_policy", {}).get("post_stop_split", {})
+    policy = state.get("deadline_policy", {})
+    split = policy.get("post_stop_split", {})
     tail_from, cut_run = split.get("extension_from"), split.get("cut_run")
+    cut_run = cut_run or policy.get("sustained", {}).get("cut_run")
     if tail_from is None and cut_run is None:
         return settings
     checkpoint = Path(state["checkpoint"])
@@ -2034,11 +2130,99 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
                  model_drop_rate=None, pruning_config=None, label_smoothing=None, row_cut_fraction=None,
                  emphasize_signed_strength=False, baseline_output=None, minimize_signed_spend=False, signed_spend_margin=0.,
                  prefer_agreeing_panels=False, maximize_agreeing_panels=False, filename="calibration.pt",
-                 activation_residual=False, first_row_cut_fraction_max=None, train_img_size=None):
+                 activation_residual=False, first_row_cut_fraction_max=None, train_img_size=None,
+                 calibrated_allocation=False, before_launch=None, max_layer_cut_fraction=None, collect_stage2_live=False,
+                 calibrate_stage2_costs=False):
+    if type(calibrate_stage2_costs) is not bool or calibrate_stage2_costs and not collect_stage2_live:
+        raise ValueError("Stage 2 cost calibration requires live Stage 2 collection")
+    pruning = None
+    if collect_stage2_live:
+        from pruning_reconstruction import (
+            stage2_live_layout_checksum,
+            stage2_live_layout_count,
+            validate_stage2_live_calibration,
+            validate_stage2_live_joint_dose,
+        )
+
+        from sparsify.pruning.stage2_costs import validate_stage2_costs
+        from sparsify.train.config import load
+
+        pruning = load(pruning_config).prune if pruning_config is not None else None
+        validate_stage2_live_calibration(pruning, block=block, curvature=curvature, activation_residual=activation_residual,
+                                         calibrated_allocation=calibrated_allocation, baseline_output=baseline_output)
     path = directory / filename
     receipt = path.with_suffix(".json")
+
+    def matches_stage2(data):
+        has_layout = "stage2_live_layout_layers" in data or "stage2_live_layout_sha256" in data
+        return (has_layout == collect_stage2_live and ("stage2_layer_costs" in data) == calibrate_stage2_costs
+                and ("stage2_cost_probe" in data) == calibrate_stage2_costs)
+
+    other_path = None
+    if also:
+        other_dir, other_dose = also
+        other_path = other_dir / "calibration.pt"
+        if collect_stage2_live:
+            validate_stage2_live_joint_dose(path, dose["budget"], dose["target"], dose["risk_cap"],
+                                            (other_path, other_dose["budget"], other_dose["target"], other_dose["risk_cap"]))
+        other_receipt = other_path.with_suffix(".json")
+        if other_receipt.exists() and not matches_stage2(read(other_receipt)):
+            raise ValueError("Frozen reconstruction inputs do not match this branch")
+
+    def matching_receipt(pack_path, requested_dose):
+        data = read(pack_path.with_suffix(".json"))
+        if (not pack_path.is_file() or data["source"] != source or data.get("block", False) != block
+                or data.get("curvature", False) != curvature
+                or data.get("model_drop_rate") != model_drop_rate
+                or data.get("label_smoothing") != label_smoothing
+                or data.get("train_img_size") != train_img_size
+                or data.get("row_cut_fraction") != row_cut_fraction
+                or data.get("first_row_cut_fraction_max") != first_row_cut_fraction_max
+                or data.get("max_layer_cut_fraction") != max_layer_cut_fraction
+                or data.get("emphasize_signed_strength", False) != emphasize_signed_strength
+                or data.get("minimize_signed_spend", False) != minimize_signed_spend
+                or data.get("signed_spend_margin", 0.) != signed_spend_margin
+                or data.get("prefer_agreeing_panels", False) != prefer_agreeing_panels
+                or data.get("maximize_agreeing_panels", False) != maximize_agreeing_panels
+                or data.get("activation_residual", False) != activation_residual
+                or ("layer_costs" in data) != calibrated_allocation
+                or not matches_stage2(data)
+                or data.get("pruning_config") != (str(pruning_config.resolve()) if pruning_config is not None else None)
+                or any(data[k] != v for k, v in requested_dose.items())):
+            raise ValueError("Frozen reconstruction inputs do not match this branch")
+        if collect_stage2_live and (data.get("layer_prefix") != pruning.layer_prefix
+                                   or data.get("exclude_groups") != pruning.exclude_groups):
+            raise ValueError("The archived calibration has a different protected pruning scope")
+        if calibrate_stage2_costs:
+            validate_stage2_costs(data, enabled=True)
+            if stage2_live_layout_checksum(data) is None:
+                raise ValueError("Stage 2 layer costs require a verified layout")
+        return data
+
+    def shared_stage2_identity(data):
+        screen = data.get("training_screen")
+        digest = stage2_live_layout_checksum(data)
+        if digest is None or data.get("training_images") != 8000 or not isinstance(screen, dict) or screen.get("images") != 1024:
+            raise ValueError("The shared Stage 2 calibration lacks a verified layout or its training panels")
+        panels = screen.get("calibration_indices_sha256"), screen.get("indices_sha256")
+        if not all(isinstance(panel, str) and len(panel) == 64 and all(c in "0123456789abcdef" for c in panel) for panel in panels):
+            raise ValueError("The shared Stage 2 calibration has invalid training panel checksums")
+        return stage2_live_layout_count(data), digest, panels, data.get("training_crop_scale"), screen.get("baseline_ce")
+
+    def shared_reserve_receipt():
+        reserve = matching_receipt(other_path, other_dose)
+        if reserve.get("shared_calibration_origin") != str(path.resolve()):
+            raise ValueError("The reserve did not use this shared Stage 2 calibration")
+        return reserve
+
     if not receipt.exists():
-        check_launch(root, compute, 0)
+        if collect_stage2_live and other_path is not None and other_receipt.exists():
+            shared_stage2_identity(shared_reserve_receipt())
+            raise QualityStop(f"The shared Stage 2 calibration saved the reserve before the primary at {receipt}")
+        if before_launch is None:
+            check_launch(root, compute, 0)
+        else:
+            before_launch()
         path.parent.mkdir(parents=True, exist_ok=True)
         options = ("--block",) if block else ()
         if curvature:
@@ -2055,6 +2239,8 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
             options += ("--row-cut-fraction", row_cut_fraction)
         if first_row_cut_fraction_max is not None:
             options += ("--first-row-cut-fraction-max", first_row_cut_fraction_max)
+        if max_layer_cut_fraction is not None:
+            options += ("--max-layer-cut-fraction", max_layer_cut_fraction)
         if emphasize_signed_strength:
             options += ("--emphasize-signed-strength",)
         if minimize_signed_spend:
@@ -2067,40 +2253,47 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
             options += ("--maximize-agreeing-panels",)
         if activation_residual:
             options += ("--activation-residual",)
+        if calibrated_allocation:
+            options += ("--calibrated-allocation",)
+        if collect_stage2_live:
+            options += ("--collect-stage2-live",)
+        if calibrate_stage2_costs:
+            options += ("--calibrate-stage2-costs",)
         if baseline_output is not None:
             options += ("--baseline-output", baseline_output)
-        if also:
-            reserve_dir, reserve = also
-            reserve_path = reserve_dir / "calibration.pt"
-            if not reserve_path.with_suffix(".json").exists():
-                reserve_dir.mkdir(parents=True, exist_ok=True)
-                options += ("--also", reserve_path, reserve["budget"], reserve["target"], reserve["risk_cap"])
+        if other_path is not None and not other_receipt.exists():
+            other_dir.mkdir(parents=True, exist_ok=True)
+            options += ("--also", other_path, other_dose["budget"], other_dose["target"], other_dose["risk_cap"])
         run_script("scripts/pruning_reconstruction.py", "--checkpoint", source, "--output", path, "--budget",
                    dose["budget"], "--target", dose["target"], "--risk-cap", dose["risk_cap"], *options, timeout=time_left())
-    data = read(receipt)
-    if (not path.is_file() or data["source"] != source or data.get("block", False) != block
-            or data.get("curvature", False) != curvature
-            or data.get("model_drop_rate") != model_drop_rate
-            or data.get("label_smoothing") != label_smoothing
-            or data.get("train_img_size") != train_img_size
-            or data.get("row_cut_fraction") != row_cut_fraction
-            or data.get("first_row_cut_fraction_max") != first_row_cut_fraction_max
-            or data.get("emphasize_signed_strength", False) != emphasize_signed_strength
-            or data.get("minimize_signed_spend", False) != minimize_signed_spend
-            or data.get("signed_spend_margin", 0.) != signed_spend_margin
-            or data.get("prefer_agreeing_panels", False) != prefer_agreeing_panels
-            or data.get("maximize_agreeing_panels", False) != maximize_agreeing_panels
-            or data.get("activation_residual", False) != activation_residual
-            or data.get("pruning_config") != (str(pruning_config.resolve()) if pruning_config is not None else None)
-            or any(data[k] != v for k, v in dose.items())):
-        raise ValueError("Frozen reconstruction inputs do not match this branch")
+    data = matching_receipt(path, dose)
+    if collect_stage2_live and other_path is not None:
+        if not other_receipt.is_file():
+            raise ValueError("The shared Stage 2 calibration lacks its reserve receipt")
+        if shared_stage2_identity(data) != shared_stage2_identity(shared_reserve_receipt()):
+            raise ValueError("The shared Stage 2 calibration has different layouts or training panels")
     if data["initial_cut"]["pos_n"] <= 0 or data["initial_cut"]["pos_sum"] <= 0:
         raise QualityStop(f"No eligible signed victim in the frozen first cut at {receipt}")
     cut = {"pack": str(path), "sha256": data["sha256"], "risk_cap": dose["risk_cap"]}
+    if "exclude_groups" in data:
+        if pruning is None and pruning_config is not None:
+            from sparsify.train.config import load
+
+            pruning = load(pruning_config).prune
+        if pruning is None or data["exclude_groups"] != pruning.exclude_groups:
+            raise ValueError("The archived calibration has different excluded pruning groups")
+        cut["exclude_groups"] = data["exclude_groups"]
+        prefix = getattr(pruning, "layer_prefix", None)
+        if data.get("layer_prefix") != prefix:
+            raise ValueError("The archived calibration has a different pruning layer scope")
+        if prefix is not None:
+            cut["layer_prefix"] = prefix
     if row_cut_fraction is not None:
         cut["row_cut_fraction"] = row_cut_fraction
     if first_row_cut_fraction_max is not None:
         cut["first_row_cut_fraction_max"] = first_row_cut_fraction_max
+    if max_layer_cut_fraction is not None:
+        cut["max_layer_cut_fraction"] = max_layer_cut_fraction
     if emphasize_signed_strength:
         cut["emphasize_signed_strength"] = True
     if minimize_signed_spend:
@@ -2113,7 +2306,31 @@ def prepare_pack(root, directory, source, dose, compute, time_left, *, block=Fal
         cut["maximize_agreeing_panels"] = True
     if activation_residual:
         cut["activation_residual"] = True
+    if calibrated_allocation:
+        cut["calibrated_allocation"] = True
+    if collect_stage2_live:
+        cut["stage2_live_layout_layers"] = stage2_live_layout_count(data)
+        if (layout_digest := stage2_live_layout_checksum(data)) is not None:
+            cut["stage2_live_layout_sha256"] = layout_digest
+    if calibrate_stage2_costs:
+        cut["calibrate_stage2_costs"] = True
     return cut
+
+
+def reused_registered_calibration_seconds(work, origin, label, method):
+    """Use the measured setup for each arm's rate when it consumed the same pass."""
+    pack = work / f"bounded_{origin}/{method}/calibration.pt"
+    other = work / f"bounded_{label}/{method}/calibration.json"
+    if not other.is_file() or read(other).get("shared_calibration_origin") != str(pack.resolve()):
+        return 0.
+    arm_start = work / f"bounded_{origin}_{method}/clock.json"
+    if arm_start.is_file():
+        seconds = read(arm_start)["occupied_seconds"] - read(work / f"{origin}_clock.json")["occupied_seconds"]
+    else:
+        seconds = read(work / f"{origin}_cost.json")["occupied_seconds"]
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError("Invalid shared reconstruction calibration charge")
+    return seconds
 
 
 def control_reference(segments):
@@ -2126,31 +2343,20 @@ def control_reference(segments):
     return reference
 
 
-def checkpoint_masks(checkpoint):
-    import torch
-
-    return torch.load(checkpoint / "halt.pt", map_location="cpu", weights_only=True, mmap=True)["masks"]
-
-
-def same_checkpoint_masks(parent, control):
-    """Compare frozen positions. Trainable zeros can regrow under a fixed mask."""
-    import torch
-
-    before, after = checkpoint_masks(parent), checkpoint_masks(control)
-    return bool(before) and len(before) == len(after) and all(
-        a.dtype == b.dtype == torch.bool and torch.equal(a, b) for a, b in zip(before, after, strict=True))
-
-
-def saved_mask_removals_match(parent, candidate, total, before_live, after_live, expected):
+def saved_mask_removals_match(parent, candidate, total, before_live, after_live, expected, *, candidate_masks=None,
+                              protected_slots=()):
     """Verify the complete saved mask dose independently of trainable zeros."""
     import torch
 
     if not all((path / "halt.pt").is_file() for path in (parent, candidate)):
         return False
-    before, after = checkpoint_masks(parent), checkpoint_masks(candidate)
+    before = checkpoint_masks(parent)
+    after = checkpoint_masks(candidate) if candidate_masks is None else candidate_masks
     if (not before or len(before) != len(after) or sum(a.numel() for a in before) != total
             or any(a.dtype != torch.bool or b.dtype != torch.bool or a.shape != b.shape
                    for a, b in zip(before, after, strict=True))):
+        return False
+    if any(not 0 <= slot < len(before) or not torch.equal(before[slot], after[slot]) for slot in protected_slots):
         return False
     halted_before, halted_after = (sum(int(torch.count_nonzero(mask)) for mask in masks) for masks in (before, after))
     return (halted_after - halted_before == expected
@@ -2165,9 +2371,10 @@ def control_schedule(settings, start):
     train_img_size = settings.get("bounded_train_img_size")
     switch_smoothing = recovery_smoothing_switch(settings, start)
     switch_resolution = recovery_resolution_switch(settings, start)
+    deterministic_holdout = settings.get("deterministic_recovery_holdout", False)
     schedule, suffix = {}, ""
     if (profile != "baseline" or cap is not None or drop_rate is not None or smoothing is not None
-            or train_img_size is not None or switch_smoothing or switch_resolution):
+            or train_img_size is not None or switch_smoothing or switch_resolution or deterministic_holdout):
         lr, switch = profile_lr(settings, start)
         schedule = {"control_schedule": {"profile": profile, "initial_lr": lr,
                                          "switch": list(switch) if switch else None}}
@@ -2181,6 +2388,8 @@ def control_schedule(settings, start):
             schedule["control_schedule"]["train_img_size"] = train_img_size
         schedule["control_schedule"].update(switch_smoothing)
         schedule["control_schedule"].update(switch_resolution)
+        if deterministic_holdout:
+            schedule["control_schedule"]["deterministic_recovery_holdout"] = True
         digest = hashlib.sha256(json.dumps(schedule, sort_keys=True).encode()).hexdigest()[:12]
         suffix = f"_{profile}_{digest}"
     return schedule, suffix
@@ -2192,8 +2401,7 @@ def qualify(root, work, state, settings, compute, arm, time_left, *, existing_on
     if settings.get("match_full_weight_averaging") and arm.get("recovery_weight_average_every") is not None:
         return qualify_full_weight_averaging(root, work, state, settings, compute, arm, time_left, existing_only=existing_only)
     path = work / f"{arm['run']}_pair.json"
-    schedule, suffix = control_schedule(settings, state["step"])
-    cap = settings.get("bounded_grad_clip")
+    schedule, _ = control_schedule(settings, state["step"])
     cached = read(path) if path.is_file() else {}
     if cached:
         if (cached["source"], cached["checkpoint"]) != (state["checkpoint"], arm["checkpoint"]):
@@ -2202,52 +2410,18 @@ def qualify(root, work, state, settings, compute, arm, time_left, *, existing_on
             raise ValueError("Saved comparison has a different learning-rate schedule")
         if cached.get("first_control_per_step") or len(cached.get("controls", [])) <= 1:
             return cached["passed"]
-    controls = work / f"bounded_controls{suffix}.json"
-    segments = cached["controls"] if cached else (read(controls) if controls.is_file() else [])
-    source, start = Path(state["checkpoint"]), state["step"]
-    for segment in segments:
-        if segment["source"] != str(source):
-            raise ValueError("Broken shared-control checkpoint chain")
-        if segment.get("control_schedule") != schedule.get("control_schedule"):
-            raise ValueError("Shared control has a different learning-rate schedule")
-        if existing_only and segment.get("mask_positions_verified") is not True:
-            return False
-        source, start = Path(segment["checkpoint"]), segment["end"]
     end = arm["step"]
-    if existing_only and end > start:
+    try:
+        segments = ensure_shared_control(root, work, state, settings, compute, end, time_left,
+                                         existing_only=existing_only, segments=cached.get("controls"))
+    except RuntimeError as exc:
+        if "safety stop recorded" not in str(exc):
+            raise
+        record(path, {"source": state["checkpoint"], "checkpoint": arm["checkpoint"],
+                      "passed": False, "reason": "control_safety_stop", **schedule})
         return False
-    if end > start:
-        lr, switch = profile_lr(settings, state["step"])
-        try:
-            name = f"fast_c{state['cycle']+1:03d}_bounded_control{suffix}_{start}_{end}"
-            config = root / name / "config.json"
-            skip_collection = not config.is_file() or read(config).get("collector", {}).get("enabled") is False
-            options = {"step_lr": switch, "timeout": time_left, "eval_relative": True,
-                       "skip_fixed_mask_collection": skip_collection,
-                       **recovery_smoothing_switch(settings, state["step"]),
-                       **recovery_resolution_switch(settings, state["step"])}
-            if cap is not None:
-                options["grad_clip"] = cap
-            if "bounded_drop_rate" in settings:
-                options["model_drop_rate"] = settings["bounded_drop_rate"]
-            if "bounded_label_smoothing" in settings:
-                options["label_smoothing"] = settings["bounded_label_smoothing"]
-            if "bounded_train_img_size" in settings:
-                options["train_img_size"] = settings["bounded_train_img_size"]
-            checkpoint = train(name, root, source, None,
-                               start, end-start, lr=lr, before_launch=lambda: check_launch(root, compute, 0),
-                               training_options=options)
-        except RuntimeError as exc:
-            if "safety stop recorded" not in str(exc):
-                raise
-            record(path, {"source": state["checkpoint"], "checkpoint": arm["checkpoint"],
-                          "passed": False, "reason": "control_safety_stop", **schedule})
-            return False
-        if not same_checkpoint_masks(Path(state["checkpoint"]), checkpoint):
-            raise ValueError("Shared control changed pruning-mask positions")
-        segments.append({"source": str(source), "checkpoint": str(checkpoint), "end": end,
-                         "mask_positions_verified": True, "compression": compression(checkpoint.parents[1], end), **schedule})
-        record(controls, segments)
+    if segments is None:
+        return False
     passed, window = matched_window(holdout(Path(arm["checkpoint"]).parents[1]), control_reference(segments), end)
     result = {"source": state["checkpoint"], "checkpoint": arm["checkpoint"], "controls": segments,
               "first_control_per_step": True, "window": window, "passed": passed, **schedule}
@@ -2257,22 +2431,72 @@ def qualify(root, work, state, settings, compute, arm, time_left, *, existing_on
     return passed
 
 
-def observed_feature_recovery(run, stage, blocks, steps, *, backbone_blocks=None):
+def ensure_shared_control(root, work, state, settings, compute, end, time_left, *, existing_only=False, segments=None):
+    schedule, suffix = control_schedule(settings, state["step"])
+    controls = work / f"bounded_controls{suffix}.json"
+    if segments is None:
+        segments = read(controls) if controls.is_file() else []
+    source, start = Path(state["checkpoint"]), state["step"]
+    for segment in segments:
+        if segment["source"] != str(source):
+            raise ValueError("Broken shared-control checkpoint chain")
+        if segment.get("control_schedule") != schedule.get("control_schedule"):
+            raise ValueError("Shared control has a different learning-rate schedule")
+        if existing_only and segment.get("mask_positions_verified") is not True:
+            return None
+        source, start = Path(segment["checkpoint"]), segment["end"]
+    if existing_only and end > start:
+        return None
+    if end > start:
+        lr, switch = profile_lr(settings, state["step"])
+        name = f"fast_c{state['cycle']+1:03d}_bounded_control{suffix}_{start}_{end}"
+        config = root / name / "config.json"
+        skip_collection = not config.is_file() or read(config).get("collector", {}).get("enabled") is False
+        options = {"step_lr": switch, "timeout": time_left, "eval_relative": True,
+                   "skip_fixed_mask_collection": skip_collection,
+                   **recovery_smoothing_switch(settings, state["step"]),
+                   **recovery_resolution_switch(settings, state["step"])}
+        for key, option in (("bounded_grad_clip", "grad_clip"), ("bounded_drop_rate", "model_drop_rate"),
+                            ("bounded_label_smoothing", "label_smoothing"), ("bounded_train_img_size", "train_img_size")):
+            if key in settings and settings[key] is not None:
+                options[option] = settings[key]
+        checkpoint = train(name, root, source, None, start, end - start, lr=lr,
+                           before_launch=lambda: check_launch(root, compute, 0), training_options=options)
+        if not same_checkpoint_masks(Path(state["checkpoint"]), checkpoint):
+            raise ValueError("Shared control changed pruning-mask positions")
+        segments.append({"source": str(source), "checkpoint": str(checkpoint), "end": end,
+                         "mask_positions_verified": True, "compression": compression(checkpoint.parents[1], end), **schedule})
+        record(controls, segments)
+    return segments
+
+
+def observed_feature_recovery(run, stage, blocks, steps, *, backbone_blocks=None, backbone_only=False):
     rows = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes())]
     transitions = [row for row in rows if row["kind"] == "fixed_feature_recovery"]
     averaged = {row["step"] for row in rows if row["kind"] == "recovery_weight_average"}
     scope_key, scope = ("last_blocks", blocks) if backbone_blocks is None else ("backbone_blocks", backbone_blocks)
     return (bool(transitions) and transitions[0]["step"] == stage
-            and all(row["configured_step"] == stage and row.get(scope_key) == scope for row in transitions)
+            and all(row["configured_step"] == stage and row.get(scope_key) == scope
+                    and row.get("backbone_only", False) is backbone_only for row in transitions)
             and set(steps) <= averaged)
 
 
-def observed_full_recovery(run, stage, steps, *, moving=False):
+def observed_full_recovery(run, stage, steps, *, moving=False, deterministic_holdout=False, sam_radius=None,
+                           deterministic_start=None):
     training = read(run / "config.json")["train"]
     rows = [row for _, row in complete_metric_lines((run / "metrics.jsonl").read_bytes())]
     averaged = {row["step"] for row in rows if row["kind"] == "recovery_weight_average"}
     anchor = training.get("fixed_recovery_average_start")
+    evaluators = {row["step"]: row.get("evaluator") for row in rows if row["kind"] == "holdout"}
     return ((anchor is None if moving else anchor == stage)
+            and training.get("fixed_recovery_sam_radius") == sam_radius
+            and (sam_radius is None or any(row["kind"] == "fixed_recovery_sam" and row.get("radius") == sam_radius
+                                           for row in rows))
+            and training.get("deterministic_recovery_holdout", False) is deterministic_holdout
+            and (not deterministic_holdout or all(
+                step in evaluators and evaluators[step] == (
+                    DETERMINISTIC_HOLDOUT if deterministic_start is None or step >= deterministic_start else None
+                ) for step in steps))
             and all(training.get(key) is None for key in ("head_only_after", "fixed_tail_blocks", "averaged_fixed_tail_blocks",
                                                           "averaged_fixed_backbone_blocks"))
             and not training.get("head_only", False)
@@ -2295,24 +2519,33 @@ def qualify_full_weight_averaging(root, work, state, settings, compute, arm, tim
             or any(settings.get(key) is not None for key in ("averaged_recovery_lr", "averaged_recovery_margin_weight",
                                                              "averaged_fixed_backbone_blocks"))):
         raise QualityStop("A matched full-model comparison requires three checks after the averaging boundary")
-    if not observed_full_recovery(run, boundary, steps, moving=True):
+    deterministic_holdout = settings.get("deterministic_recovery_holdout", False)
+    if not observed_full_recovery(run, boundary, steps, moving=True, deterministic_holdout=deterministic_holdout):
         raise QualityStop("The moving candidate did not record its three averaged holdouts")
     schedule, suffix = control_schedule(settings, start)
     receipt = work / f"{arm['run']}_pair.json"
     reference = {"source": state["checkpoint"], "averaging_start": boundary, **schedule}
     identity = {**reference, "checkpoint": arm["checkpoint"]}
     parent = Path(state["checkpoint"])
+    minimum_coverage = start + settings["recovery_ceiling_updates"] if arm.get("full_reference_at_launch") else end
+
+    def control_holdouts(endpoint):
+        run = Path(endpoint["control"]).parents[1]
+        if "registered_recovery_stage" in settings:
+            return holdout(run, through_step=endpoint["control_coverage_end"])
+        return holdout(run)
 
     def verified(endpoint):
         control = Path(endpoint["control"])
         coverage = endpoint.get("control_coverage_end", end)
         control_run = control.parents[1]
-        return (coverage >= end and complete_checkpoint(control_run, coverage).resolve() == control.resolve()
-                and same_checkpoint_masks(parent, control) and observed_full_recovery(control_run, boundary, steps)
-                and set(steps) <= holdout(control_run).keys())
+        return (coverage >= minimum_coverage and complete_checkpoint(control_run, coverage).resolve() == control.resolve()
+                and same_checkpoint_masks(parent, control)
+                and observed_full_recovery(control_run, boundary, steps, deterministic_holdout=deterministic_holdout)
+                and set(steps) <= control_holdouts(endpoint).keys())
 
     def compare(endpoint):
-        return matched_window(holdout(run), holdout(Path(endpoint["control"]).parents[1]), end)
+        return matched_window(holdout(run), control_holdouts(endpoint), end)
 
     if receipt.is_file():
         pair = read(receipt)
@@ -2330,6 +2563,8 @@ def qualify_full_weight_averaging(root, work, state, settings, compute, arm, tim
     ordered = sorted(controls["endpoints"], key=lambda endpoint: endpoint["control_coverage_end"])
     endpoint = next((candidate for candidate in ordered if verified(candidate)), None)
     if endpoint is None:
+        if "registered_recovery_stage" in settings:
+            raise ValueError("The staged moving candidate lacks its registered reference endpoint")
         if existing_only:
             return False
         try:
@@ -2349,7 +2584,7 @@ def qualify_full_weight_averaging(root, work, state, settings, compute, arm, tim
     return passed
 
 
-def train_full_weight_control(root, work, state, settings, compute, boundary, end, time_left):
+def train_full_weight_control(root, work, state, settings, compute, boundary, end, time_left, *, stop_at_stage=False):
     parent, start = Path(state["checkpoint"]), state["step"]
     prefix, prefix_step = parent, start
     schedule, suffix = control_schedule(settings, start)
@@ -2371,6 +2606,12 @@ def train_full_weight_control(root, work, state, settings, compute, boundary, en
     options = {"fixed_recovery_average_start": boundary, "recovery_weight_average_every": settings["recovery_weight_average_every"],
                "skip_fixed_mask_collection": True, "eval_relative": True, "timeout": time_left,
                "step_lr": switch, **smoothing, **resolution}
+    if "deterministic_recovery_holdout" in settings:
+        options["deterministic_recovery_holdout"] = settings["deterministic_recovery_holdout"]
+    if (stage := settings.get("registered_recovery_stage")) is not None:
+        if prefix_step != start:
+            raise ValueError("A staged reference must train directly from the registered parent")
+        options.update(staged_endpoint=stage, stop_at_stage=stop_at_stage)
     for key, field in (("bounded_grad_clip", "grad_clip"), ("bounded_drop_rate", "model_drop_rate"),
                        ("bounded_label_smoothing", "label_smoothing"), ("bounded_train_img_size", "train_img_size")):
         if key in settings:
@@ -2378,6 +2619,224 @@ def train_full_weight_control(root, work, state, settings, compute, boundary, en
     control = train(name, root, prefix, None, prefix_step, end - prefix_step, lr=lr,
                     before_launch=lambda: check_launch(root, compute, 0), training_options=options)
     return control, prefix
+
+
+def averaged_reference_bounds(state, cadence, timing):
+    interval, return_offset, _ = BOUNDED_SCHEDULE[cadence]
+    every = RECOVERY_INTERVAL
+    start = state["step"]
+    offset = ((cadence - 1) * interval + return_offset) // every * every + every
+    if timing == "late":
+        offset = max(offset, 2250)
+    boundary = start + offset
+    first = start + max(bounded_recovery_minimum(cadence), offset + 3 * every)
+    # A marginal first three-point window can age out in the same trained mask.
+    end = (min(first + 4 * every, start + 2000 + RECOVERY_GRACE_LIMIT + every)
+           if timing == "late" else first + 2 * every)
+    return boundary, first, end
+
+
+def registered_average_control(root, work, state, settings, compute, cadence, *, timing=None, parent_verification=None,
+                               stage_reference=False):
+    start, every = state["step"], RECOVERY_INTERVAL
+    boundary, first, end = averaged_reference_bounds(state, cadence, timing)
+    receipt = work / "sustained_average_precontrol_result.json"
+    clock = work / "sustained_average_precontrol_clock.json"
+    saved_inputs = receipt if receipt.is_file() else clock
+    stage = None
+    if saved_inputs.is_file():
+        saved = read(saved_inputs)
+        covered, stage = saved["end"], saved.get("staged_endpoint")
+        if not first + 2 * every <= covered <= end:
+            raise ValueError("The saved averaged reference has a different recovery ceiling")
+        end = covered
+    elif stage_reference and timing == "late" and end == first + 4 * every:
+        stage = end - 2 * every
+        if "deadline_policy" in state:
+            from pruning_sustained import WINDOW, routine_reference_coverage_updates
+
+            try:
+                history = recent(root, state["cycle"], WINDOW + 1)
+                preferred = routine_reference_coverage_updates(history, state, average_from=boundary - start,
+                                                               first=first - start, end=end - start)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                preferred = None  # Keep the default stage if the history cannot be checked.
+            if preferred is not None:
+                stage = None if start + preferred == end else start + preferred
+    offset = boundary - start
+    recipe = {**settings, "recovery_weight_average_every": every, "match_full_weight_averaging": True,
+              "moving_recovery_average_offset": offset, "recovery_ceiling_updates": end - start,
+              "stop_infeasible_recovery": True}
+    if timing == "late" and end > first + 2 * every:
+        recipe["registered_recovery_checkpoint"] = first - start - every
+    schedule, suffix = control_schedule(recipe, start)
+    identity = {"source": state["checkpoint"], "start": start, "average_from": boundary, "end": end,
+                "deadline": compute.deadline, "interval": every}
+    deterministic_holdout = recipe.get("deterministic_recovery_holdout", False)
+    if deterministic_holdout:
+        identity["deterministic_recovery_holdout"] = True
+    if stage is not None:
+        if timing != "late" or not valid_reference_stage(stage, end) or stage < first:
+            raise ValueError("The saved averaged reference has a different staged endpoint")
+        identity["staged_endpoint"] = stage
+        recipe["registered_recovery_stage"] = stage
+    coverage = end if stage is None else stage
+    if not receipt.is_file():
+        if not clock.is_file():
+            record(clock, {**identity, "clock": meter_stamp(compute, compute.checkpoint())})
+        measured = read(clock)
+        if any(measured[key] != value for key, value in identity.items()):
+            raise ValueError("The averaged reference has a different registered schedule")
+
+        def time_left():
+            remaining = compute.checkpoint()
+            if remaining <= CHECKPOINT_GRACE_SECONDS + 25:
+                raise DeadlineReached("The final checkpoint window has arrived")
+            allowance = max(1620, 420 + .60 * (end - start))
+            room = min(allowance - charged_since(compute, measured["clock"], remaining),
+                       remaining - CHECKPOINT_GRACE_SECONDS)
+            if room <= 20:
+                raise QualityStop("The registered early-averaging reference reached its time allowance")
+            return room
+
+        on_metric = None
+        if parent_verification is not None:
+            on_metric = partial(parent_verification.observe, minimum_step=coverage - 4 * every)
+        activity = ACTIVE_ARM.set(ActiveArm(work / "sustained_activity.json", state["checkpoint"],
+                                            "sustained_average_control", on_metric))
+        try:
+            options = {"stop_at_stage": True} if stage is not None else {}
+            control, prefix = train_full_weight_control(root, work, state, recipe, compute, boundary, end, time_left, **options)
+        finally:
+            ACTIVE_ARM.reset(activity)
+        if str(prefix) != state["checkpoint"] or not same_checkpoint_masks(prefix, control):
+            raise ValueError("The registered averaged reference changed its parent mask")
+        segment = {"source": str(prefix), "checkpoint": str(control), "end": coverage,
+                   "mask_positions_verified": True, "compression": compression(control.parents[1], coverage), **schedule}
+        record(receipt, {**identity, "controls": [segment], "seconds": charged_since(compute, measured["clock"],
+                                                                                    compute.checkpoint())})
+    saved = read(receipt)
+    controls, seconds = saved["controls"], saved["seconds"]
+    if (any(saved[key] != value for key, value in identity.items()) or not math.isfinite(seconds) or seconds <= 0
+            or len(controls) != 1 or verified_control_end(controls, state, schedule) != coverage):
+        raise ValueError("The saved averaged reference differs from its registered parent or schedule")
+    control = Path(controls[0]["checkpoint"])
+    if not observed_full_recovery(control.parents[1], boundary, range(first - 2 * every, coverage + 1, every),
+                                  deterministic_holdout=deterministic_holdout):
+        raise ValueError("The saved reference lacks its scheduled averaged holdouts")
+    shared = work / f"bounded_averaged_controls{suffix}_{boundary}.json"
+    endpoint = {"control": str(control), "control_prefix": state["checkpoint"], "control_coverage_end": coverage}
+    expected = {"source": state["checkpoint"], "averaging_start": boundary, **schedule}
+    if shared.is_file():
+        current = read(shared)
+        if any(current[key] != value for key, value in expected.items()) or endpoint not in current["endpoints"]:
+            raise ValueError("The registered averaged control disagrees with the shared reference")
+    else:
+        record(shared, {**expected, "endpoints": [endpoint]})
+    recipe["paired_holdout"] = reference_holdouts(control.parents[1], range(first - 2 * every, coverage + 1, every))
+    average = {"start": boundary, "end": end, "interval": every}
+    if deterministic_holdout:
+        average["deterministic_recovery_holdout"] = True
+    if stage is not None:
+        average["staged_endpoint"] = stage
+    if timing is not None:
+        average["timing"] = timing
+    return recipe, average, seconds
+
+
+def reference_holdouts(run, steps):
+    reference = holdout(run, through_step=steps[-1])
+    if not set(steps) <= reference.keys():
+        raise ValueError("The saved reference lacks its scheduled holdout coverage")
+    return [{"step": step, "loss": reference[step]["loss"], "top1": reference[step]["top1"]} for step in steps]
+
+
+def extend_registered_reference(root, work, state, settings, compute, owner, *, existing_only=False):
+    """Append the fixed-mask tail once, or reuse a distinct arm's committed tail."""
+    start, every = state["step"], RECOVERY_INTERVAL
+    stage = settings["registered_recovery_stage"]
+    boundary = start + settings["moving_recovery_average_offset"]
+    end = start + settings["recovery_ceiling_updates"]
+    schedule, suffix = control_schedule(settings, start)
+    shared = work / f"bounded_averaged_controls{suffix}_{boundary}.json"
+    result = work / "sustained_average_control_tail_result.json"
+    clock = work / "sustained_average_control_tail_clock.json"
+    if existing_only and not result.is_file():
+        return None
+    prefix_receipt = read(work / "sustained_average_precontrol_result.json")
+    identity = {"source": state["checkpoint"], "start": start, "average_from": boundary, "end": end,
+                "deadline": compute.deadline, "interval": every, "staged_endpoint": stage}
+    deterministic_holdout = settings.get("deterministic_recovery_holdout", False)
+    if deterministic_holdout:
+        identity["deterministic_recovery_holdout"] = True
+    if (not valid_reference_stage(stage, end) or any(prefix_receipt.get(key) != value for key, value in identity.items())
+            or verified_control_end(prefix_receipt["controls"], state, schedule) != stage):
+        raise ValueError("The reference tail differs from the original staged control")
+    prefix = Path(prefix_receipt["controls"][0]["checkpoint"])
+    if not clock.is_file():
+        if existing_only:
+            raise ValueError("The completed reference tail lacks its registered clock")
+        record(clock, {**identity, "owner": owner, "clock": meter_stamp(compute, compute.checkpoint())})
+    measured = read(clock)
+    if any(measured.get(key) != value for key, value in identity.items()):
+        raise ValueError("The reference tail was registered against a different staged control")
+    if not result.is_file():
+        if existing_only:
+            return None
+        if measured["owner"] != owner:
+            raise ValueError("The interrupted reference tail must be resumed by its original arm")
+
+        def time_left():
+            room = compute.checkpoint() - CHECKPOINT_GRACE_SECONDS
+            if room <= 25:
+                raise DeadlineReached("The final checkpoint window has arrived")
+            return room
+
+        activity = ACTIVE_ARM.set(ActiveArm(work / "sustained_activity.json", state["checkpoint"], "sustained_average_control_tail"))
+        try:
+            control, source = train_full_weight_control(root, work, state, settings, compute, boundary, end, time_left)
+        except RuntimeError as exc:
+            if "safety stop recorded" not in str(exc):
+                raise
+            endpoint = {"rejected": "The registered averaged reference tail crossed its safety limits"}
+        else:
+            if str(source) != state["checkpoint"] or control.parents[1] != prefix.parents[1]:
+                raise ValueError("The reference tail was not resumed in the original control run")
+            endpoint = {"control": str(control)}
+        finally:
+            ACTIVE_ARM.reset(activity)
+        record(result, {**identity, "owner": owner, **endpoint,
+                        "seconds": charged_since(compute, measured["clock"], compute.checkpoint())})
+    saved = read(result)
+    seconds = saved["seconds"]
+    if (any(saved.get(key) != value for key, value in identity.items()) or saved["owner"] != measured["owner"]
+            or not math.isfinite(seconds) or seconds <= 0):
+        raise ValueError("The completed reference tail differs from its original registration")
+    if existing_only and (saved["owner"] == owner or "rejected" in saved):
+        return None
+    if "rejected" in saved:
+        raise QualityStop(saved["rejected"])
+    control = Path(saved["control"])
+    if (control.parents[1] != prefix.parents[1]
+            or complete_checkpoint(control.parents[1], end).resolve() != control
+            or not same_checkpoint_masks(Path(state["checkpoint"]), control)):
+        raise ValueError("The completed reference tail differs from its original registration")
+    original_rows = settings["paired_holdout"]
+    steps = range(original_rows[0]["step"], end + 1, every)
+    rows = reference_holdouts(control.parents[1], steps)
+    if ([row for row in rows if row["step"] <= stage] != original_rows
+            or not observed_full_recovery(control.parents[1], boundary, steps, deterministic_holdout=deterministic_holdout)):
+        raise ValueError("The reference tail changed the original paired holdouts")
+    endpoints = read(shared)
+    expected = {"source": state["checkpoint"], "averaging_start": boundary, **schedule}
+    base = {"control": str(prefix), "control_prefix": state["checkpoint"], "control_coverage_end": stage}
+    endpoint = {"control": str(control), "control_prefix": state["checkpoint"], "control_coverage_end": end}
+    if (any(endpoints.get(key) != value for key, value in expected.items())
+            or endpoints["endpoints"] not in ([base], [base, endpoint])):
+        raise ValueError("The shared control disagrees with the completed reference tail")
+    if endpoint not in endpoints["endpoints"]:
+        record(shared, {**endpoints, "endpoints": [base, endpoint]})
+    return rows, seconds if owner == measured["owner"] else 0.
 
 
 def integrated_feature_schedule(config, start, end, expected_blocks):
@@ -2772,7 +3231,7 @@ def split_extension_plan(root, work, state, deadline, reason, *, now=None):
             "net": net, "initial_seconds": duration, "deadline": deadline, **schedule}
 
 
-def continue_saved_split(root, state, recipe, compute, trial, end, minimum_net, time_left):
+def continue_saved_split(root, state, recipe, compute, trial, end, minimum_net, time_left, *, paired_holdout=None):
     source, start = Path(trial["checkpoint"]), trial["step"]
     lr, step_lr = profile_lr(recipe, state["step"])
     if "fixed_tail_lr" in recipe:
@@ -2782,7 +3241,7 @@ def continue_saved_split(root, state, recipe, compute, trial, end, minimum_net, 
     updates = end - state["step"]
     minimum_end = trial.get("minimum_end", end)
     gate = RecoveryGate(minimum_end - state["step"], recipe["max_loss"], recipe["min_top1"], 1000,
-                        trend_offset=updates - 1000, stop_infeasible=minimum_end < end)
+                        trend_offset=updates - 1000, stop_infeasible=minimum_end < end, paired_holdout=paired_holdout)
     options = {"gate": gate, "step_lr": step_lr, "recovery_prefix": prefix, "timeout": time_left,
                **recovery_smoothing_switch(recipe, state["step"]), **recovery_resolution_switch(recipe, state["step"])}
     for key, option in (("bounded_grad_clip", "grad_clip"), ("bounded_drop_rate", "model_drop_rate"),
@@ -2813,6 +3272,111 @@ def continue_saved_split(root, state, recipe, compute, trial, end, minimum_net, 
                 "run": run.name, "checkpoint": str(cp), "outcome": outcome}
     return {**trial, "checkpoint": str(cp), "step": step, "run": run.name, "net": net,
             "reason": "extension_accepted", "recovery": recovery}
+
+
+def recover_registered_tail(root, work, state, settings, compute, method, request, *, previous=None):
+    """Spend one bounded fixed-mask continuation on an observed near match."""
+    from pruning_sustained import recipe_digest
+
+    label = request["label"]
+    trial = read(work / f"bounded_{label}_{method}" / "arm.json")
+    pair = read(work / f"{trial['run']}_pair.json")
+    original = Path(trial["checkpoint"])
+    source, start, end = Path(request["checkpoint"]), request["step"], request["end"]
+    schedule, _ = control_schedule(settings, state["step"])
+    net = request["minimum_net"]
+    if (complete_checkpoint(source.parents[1], start).resolve() != source
+            or not acceptable(original.parents[1], trial["step"], settings["max_loss"], settings["min_top1"])
+            or verified_control_end(pair["controls"], state, schedule) is None
+            or matched_window(holdout(original.parents[1]), control_reference(pair["controls"]), trial["step"])
+                != (False, pair["window"])):
+        raise ValueError("The registered pruning tail lacks a verified saved endpoint and control")
+    rolling = previous is not None
+    if rolling and (not same_checkpoint_masks(original, source)
+                    or state["live_weights"] - round(settings["prunable_weights"] / compression(source.parents[1], start)) < net):
+        raise ValueError("The registered rolling tail lost its original cut mask or minimum dose")
+    calibration = read(work / f"{label}_cost.json")["calibration_seconds"]
+    clock = work / ("sustained_rolling_clock.json" if rolling else "sustained_tail_clock.json")
+    precontrol = work / "sustained_rolling_precontrol_result.json"
+    ready = read(precontrol) if rolling and precontrol.is_file() else None
+    if ready and (ready["source"], ready["start"], ready["end"], ready["deadline"]) != (
+            state["checkpoint"], start, end, compute.deadline):
+        raise ValueError("The precomputed control belongs to a different rolling recovery")
+    precontrol_seconds = ready["seconds"] if ready else 0.
+    limit = 1800 if rolling else SPLIT_EXTENSION_SECONDS
+    if not clock.is_file():
+        record(clock, {"request": recipe_digest(request), "start": meter_stamp(compute, compute.checkpoint())})
+    timing = read(clock)
+    if timing["request"] != recipe_digest(request):
+        raise ValueError("The registered pruning tail has a different occupied-time ledger")
+
+    def time_left():
+        remaining = compute.checkpoint()
+        if remaining <= CHECKPOINT_GRACE_SECONDS + 25:
+            raise DeadlineReached("The final checkpoint window has arrived")
+        room = min(limit - precontrol_seconds - charged_since(compute, timing["start"], remaining),
+                   remaining - CHECKPOINT_GRACE_SECONDS)
+        if room <= 20:
+            raise TrialTimeLimit("The registered pruning tail used its time allowance")
+        return room
+
+    def failed(error):
+        return None, str(error), precontrol_seconds + charged_since(compute, timing["start"], compute.checkpoint())
+
+    phase = "rolling" if rolling else "tail"
+    activity = ACTIVE_ARM.set(ActiveArm(work / "sustained_activity.json", state["checkpoint"], f"{label}_{phase}"))
+    try:
+        extra = {}
+        if rolling:
+            controls = ensure_shared_control(root, work, state, settings, compute, end, time_left)
+            covered = verified_control_end(controls, state, schedule)
+            if (covered is None or covered < end or controls[:len(pair["controls"])] != pair["controls"]
+                    or ready and controls[:len(ready["controls"])] != ready["controls"]):
+                raise ValueError("The registered rolling recovery lost its matched reference")
+            reference = control_reference(controls)
+            first = request["minimum_end"] - 2 * RECOVERY_INTERVAL
+            extra["paired_holdout"] = [{"step": step, "loss": reference[step]["loss"], "top1": reference[step]["top1"]}
+                                       for step in range(first, end + 1, RECOVERY_INTERVAL)]
+            trial = {**trial, "checkpoint": str(source), "run": source.parents[1].name, "step": start,
+                     "minimum_end": request["minimum_end"]}
+        if "candidate_start" not in timing:
+            timing["candidate_start"] = meter_stamp(compute, compute.checkpoint()) if rolling else timing["start"]
+            record(clock, timing)
+        # A resumed, already committed candidate is returned without running updates again.
+        arm = continue_saved_split(root, state, {**settings, "skip_fixed_mask_collection": True},
+                                   compute, trial, end, net, time_left, **extra)
+        if "candidate" not in timing:
+            timing["candidate"] = meter_stamp(compute, compute.checkpoint())
+            record(clock, timing)
+        if not qualify(root, work, state, settings, compute, arm, time_left, existing_only=rolling):
+            raise QualityStop("The registered pruning tail missed its matched holdout")
+        remaining = compute.checkpoint()
+        total = precontrol_seconds + charged_since(compute, timing["start"], remaining)
+        if total > limit:
+            raise TrialTimeLimit("The registered pruning tail exceeded its time allowance")
+    except (TrialTimeLimit, QualityStop) as error:
+        return failed(error)
+    except (subprocess.CalledProcessError, WorkerStalled) as error:
+        code = "stalled" if isinstance(error, WorkerStalled) else error.returncode
+        if code not in (-15, 143):
+            timing["worker_failures"] = [*timing.get("worker_failures", []), code]
+            record(clock, timing)
+            if len(timing["worker_failures"]) >= 3:
+                return failed(f"The registered pruning tail had repeated worker failures: {code}")
+        raise
+    except RuntimeError as error:
+        if "safety stop recorded" not in str(error):
+            raise
+        return failed(error)
+    finally:
+        ACTIVE_ARM.reset(activity)
+
+    training = timing["candidate"]["occupied_seconds"] - timing["candidate_start"]["occupied_seconds"]
+    seconds = trial["seconds"] + training
+    candidate = {**arm, "seconds": seconds, "calibration_seconds": calibration, "rate": arm["net"] * 3600 / seconds,
+                 "gradient_cap": settings.get("bounded_grad_clip"), "loaded_calibration": False,
+                 "budget_carry": trial["bounded_cut"].get("budget_carry", False)}
+    return candidate, "matched holdout", max(0., total - training)
 
 
 def extend_post_stop_split(root, work, state, settings, compute, cycle_clock, request, plan):
@@ -9368,7 +9932,7 @@ def run_cycle(root, work, state, settings, compute):
     if "recovery_smoothing_switch" in state.get("deadline_policy", {}):
         settings = {**settings, "recovery_smoothing_switch": state["deadline_policy"]["recovery_smoothing_switch"]}
     for key in ("bounded_train_img_size", "recovery_full_resolution_offset", "recovery_weight_average_every", "averaged_recovery_lr",
-                "match_full_weight_averaging", "moving_recovery_average_offset",
+                "match_full_weight_averaging", "moving_recovery_average_offset", "deterministic_recovery_holdout",
                 "averaged_recovery_margin_weight", "averaged_recovery_rank_temperature", "averaged_recovery_rank_from_start",
                 "averaged_fixed_tail_blocks", "row_cut_fraction", "row_cut_fraction_max",
                 "carry_multiplier", "carry_ceiling", "emphasize_signed_strength",
@@ -9472,11 +10036,15 @@ def run_cycle(root, work, state, settings, compute):
 
     def run_round(label, pack_label, paired, *, monitor=False, promoting=False, retaining=False, minimum_net=0,
                   minimum_rate=0., recovery_profile=None, gradient_cap=None, frozen_cut=None,
-                  loaded_calibration=False, retained_fraction=1., minimum_live_spend=False, saved_aggregate_floor=0):
+                  loaded_calibration=False, retained_fraction=1., minimum_live_spend=False, saved_aggregate_floor=0,
+                  registered_recipe=None, also_calibrate=None):
         if not methods:
             return []
         phase_time_left = regular_time_left if label == "regular" else time_left
         recipe = {**settings, "cut_cadence": cadence, "defrost_ratio": defrost_ratio}
+        if registered_recipe is not None:
+            recipe.update(defrost_restore_fraction=registered_recipe["restore_fraction"],
+                          defrost_return_step_divisor=registered_recipe["return_step_divisor"])
         if minimum_live_spend:
             recipe.update(live_activation_residual=False, first_cut_only_spend_margin=True)
         if recovery_profile is not None:
@@ -9498,7 +10066,7 @@ def run_cycle(root, work, state, settings, compute):
             recipe["recovery_smoothing_switch"] = trial["recovery_smoothing_switch"]
         if promoting and trial.get("minimum_net"):
             recipe["bounded_minimum_net"] = trial["minimum_net"]
-        if label == "incumbent_after_comparison" and minimum_net:
+        if minimum_net and (registered_recipe is not None or label == "incumbent_after_comparison"):
             recipe["bounded_minimum_net"] = minimum_net
         if gradient_cap is not None:
             recipe = {**recipe, "bounded_grad_clip": gradient_cap}
@@ -9549,6 +10117,9 @@ def run_cycle(root, work, state, settings, compute):
                         first_row_max = read(receipt).get("first_row_cut_fraction_max")
                     if promoting and not shared_trial_pack and margin_trial is None and trial["incumbent"]["method"] == method:
                         options["also"] = (work / "bounded_incumbent" / method, trial["incumbent"]["dose"])
+                    elif also_calibrate is not None:
+                        other_dir, other_dose = also_calibrate
+                        options["also"] = (other_dir / method, other_dose)
                     if loaded_calibration:
                         shared = {"pack": str(block_dir / "calibration.pt"), "risk_cap": dose["risk_cap"],
                                   "loaded_calibration": True}
@@ -9628,8 +10199,11 @@ def run_cycle(root, work, state, settings, compute):
                     cut["budget_carry"] = True
                     if carry_ceiling is not None:
                         cut["carry_ceiling"] = carry_ceiling
+                extra = {}
+                if "registered_recovery_stage" in recipe:
+                    extra["extend_reference"] = partial(extend_registered_reference, root, work, state, recipe, compute)
                 arm = cut_arm(root, work, state, recipe, compute, f"bounded_{arm_label}_{method}", method,
-                              dose["budget"], dose["target"], bounded_cut=cut, timeout=phase_time_left)
+                              dose["budget"], dose["target"], bounded_cut=cut, timeout=phase_time_left, **extra)
             finally:
                 PACE_INTERRUPT.reset(token)
             costs[arm["run"]] = arm["seconds"]
@@ -9983,10 +10557,37 @@ def run_cycle(root, work, state, settings, compute):
 
     sustained_result = None
     if sustained:
-        from pruning_sustained import run_window
+        from pruning_recovered_average import (
+            midpoint_ready,
+            registered_midpoint_decision,
+        )
+        from pruning_sustained import (
+            REGISTRATION_VERSION,
+            TAIL_RESULT,
+            ParentCheckpointVerification,
+            averaged_restart_ready,
+            checkpoint_digest,
+            recipe_digest,
+            registered_arm_label,
+            run_window,
+        )
+
+        registered = sustained.get("version") == REGISTRATION_VERSION
+        use_midpoint = registered and midpoint_ready(work, state, compute.deadline)
+        adopting_average = registered and averaged_restart_ready(work, state, compute.deadline)
+        inherited_average = previous.get("sustained", {}).get("averaging", {})
+        use_average = registered and (adopting_average or inherited_average)
+        saved_plan = "sustained_average_plan.json" if use_average else "sustained_plan.json"
+        treatment = sustained.get("outlier_recovery") if registered else None
+        if treatment and (not use_average or settings.get("bounded_grad_clip") != treatment["gradient_cap"]):
+            raise ValueError("Clipped recovery lost its averaged schedule or optimizer cap")
 
         if compute.remaining_seconds <= CHECKPOINT_GRACE_SECONDS + 25:
             raise ComputeStop("The final checkpoint window has arrived")
+        if registered and not (work / saved_plan).is_file():
+            durations = [row["cycle_compute_seconds"] for row in recent(root, state["cycle"], 4)]
+            if durations and compute.remaining_seconds <= median(durations) + CHECKPOINT_GRACE_SECONDS:
+                raise ComputeStop("The remaining time cannot fit a measured pruning cycle and final save")
         if compare or trial or plan.get("dose_retry") or methods != [previous["active"]]:
             raise ValueError("Sustained pruning requires a regular accepted parent recipe")
         if transition.exists() and legacy_regular_calendar_pause(root, work, state, plan, stamp, transition, compute.deadline):
@@ -9996,55 +10597,154 @@ def run_cycle(root, work, state, settings, compute):
             transition.replace(archived)
         if transition.exists():
             raise ValueError("A different recovery decision was already frozen for this parent")
+        parent_sha256 = None
+        if use_average and not use_midpoint:
+            stage_options = {}
+            if not (treatment or adopting_average or (work / saved_plan).is_file()):
+                stage_options["stage_reference"] = True
+            with ParentCheckpointVerification(state["checkpoint"]) as verification:
+                settings, average, control_seconds = registered_average_control(
+                    root, work, state, settings, compute, cadence, timing=inherited_average.get("timing"),
+                    parent_verification=verification, **stage_options,
+                )
+                parent_sha256 = verification.finish()
 
-        def measured_arm(target, baseline):
+        def measure_sustained(target, label, pack, timing_name, baseline, registered_recipe=None, *, frozen_cut=None,
+                              also_calibrate=None, shared_calibration_seconds=0.):
             nonlocal dose, stamp
             if compute.remaining_seconds <= CHECKPOINT_GRACE_SECONDS + 25:
-                if baseline:
+                if baseline or registered:
                     raise ComputeStop("The final checkpoint window has arrived")
                 return None, "incomplete", 0.
-            label = "regular" if baseline else f"sustained_{target}"
-            pack = "base" if baseline else label
             dose = {**previous["dose"], "target": target}
-            timing = work / f"sustained_{target}_clock.json"
+            timing = work / f"{timing_name}_clock.json"
             if not timing.is_file():
                 record(timing, read(clock) if baseline else meter_stamp(compute, compute.checkpoint()))
             stamp = read(timing)
-            charge_path = work / f"sustained_{target}_cost.json"
+            charge_path = work / f"{timing_name}_cost.json"
             prior_cost = read(charge_path) if charge_path.is_file() else None
+            if prior_cost and "rejected" in prior_cost:
+                return None, prior_cost["rejected"], prior_cost["control_seconds"]
             if prior_cost and prior_cost["incomplete"]:
                 return None, "incomplete", prior_cost["control_seconds"]
             minimum = math.ceil(.98 * cadence * (target - round(defrost_ratio * target)))
+            active = ActiveArm(work / "sustained_activity.json", state["checkpoint"], label) if registered else None
+            activity = ACTIVE_ARM.set(active)
             try:
-                run_round(label, pack, True, retaining=True, retained_fraction=.98, minimum_net=minimum)
+                run_round(label, pack, True, retaining=True, retained_fraction=.98, minimum_net=minimum,
+                          registered_recipe=registered_recipe, frozen_cut=frozen_cut, also_calibrate=also_calibrate)
             except (ComputeStop, DeadlineReached):
-                if baseline or compute.remaining_seconds <= 0:
+                if registered or baseline or compute.remaining_seconds <= 0:
                     raise
                 return None, "incomplete", 0.
-            except (QualityStop, TrialTimeLimit, TrainingInputsError, subprocess.CalledProcessError) as error:
+            except (QualityStop, TrialTimeLimit, TrainingInputsError, subprocess.CalledProcessError, WorkerStalled) as error:
+                if registered:
+                    if isinstance(error, TrainingInputsError):
+                        raise ValueError(f"{label}: {error}") from error
+                    if isinstance(error, (subprocess.CalledProcessError, WorkerStalled)):
+                        code = "stalled" if isinstance(error, WorkerStalled) else error.returncode
+                        if code not in (-15, 143):
+                            retries = work / f"{label}_failures.json"
+                            codes = read(retries) if retries.is_file() else []
+                            codes.append(code)
+                            record(retries, codes)
+                            if len(codes) >= 3:
+                                raise ValueError(f"{label}: repeated worker failure {code}") from error
+                        raise
+                    if compute.remaining_seconds <= CHECKPOINT_GRACE_SECONDS + 25:
+                        raise DeadlineReached("The final checkpoint window has arrived") from error
+                    tail = work / "sustained_average_control_tail_result.json"
+                    saved_tail = read(tail) if tail.is_file() else {}
+                    tail_seconds = saved_tail["seconds"] if (
+                        saved_tail.get("owner") == f"bounded_{label}_{methods[0]}" and "rejected" in saved_tail
+                    ) else 0.
+                    record(charge_path, {"rejected": str(error), "control_seconds": tail_seconds,
+                                         "occupied_seconds": charged_since(compute, stamp, compute.checkpoint())})
+                    return None, str(error), tail_seconds
                 if isinstance(error, subprocess.CalledProcessError) and error.returncode in (-15, 143):
                     raise
                 record(charge_path, {"incomplete": True, "reason": str(error), "control_seconds": 0.})
                 return None, "incomplete", 0.
+            finally:
+                ACTIVE_ARM.reset(activity)
             if prior_cost is None:
                 stage = work / f"bounded_{label}_{methods[0]}"
                 arm_start, arm = read(stage / "clock.json"), read(stage / "arm.json")
                 calibration = arm_start["occupied_seconds"] - stamp["occupied_seconds"]
                 total = charged_since(compute, stamp, compute.checkpoint())
-                prior_cost = {"incomplete": False, "calibration_seconds": max(0., calibration),
+                prior_cost = {"incomplete": False, "calibration_seconds": max(0., calibration) + shared_calibration_seconds,
                               "control_seconds": max(0., total - calibration - arm["seconds"])}
+                if shared_calibration_seconds:
+                    prior_cost["shared_calibration_seconds"] = shared_calibration_seconds
                 record(charge_path, prior_cost)
             if not winners:
                 return None, failures[-1]["reason"] if failures else "quality or dose", prior_cost["control_seconds"]
             return {**winners.pop(), "calibration_seconds": prior_cost["calibration_seconds"]}, "matched holdout", prior_cost["control_seconds"]
 
-        chosen, sustained_result = run_window(root, work, state, sustained, settings["prunable_weights"],
-                                             time.time(), compute.deadline, measured_arm)
+        def measured_arm(target, baseline):
+            name = f"sustained_{target}"
+            return measure_sustained(target, "regular" if baseline else name, "base" if baseline else name, name, baseline)
+
+        def registered_arm(recipe, label):
+            pack = label
+            frozen_cut = None
+            also_calibrate = None
+            shared_seconds = 0.
+            if treatment and state["cycle"] == sustained["start_cycle"]:
+                from pruning_outlier_recovery import frozen_outlier_cut
+
+                frozen_cut = frozen_outlier_cut(root, state, sustained)
+            if adopting_average:
+                original = read(work / "sustained_plan.json")
+                old_label = registered_arm_label(original, recipe)
+                if (work / f"bounded_{old_label}/{methods[0]}/calibration.json").is_file():
+                    pack = old_label
+            elif use_average and frozen_cut is None and methods[0] in BLOCK_METHODS:
+                opening = read(work / saved_plan)
+                first, *challengers = opening["recipes"]
+                other = challengers[0] if challengers else opening["reserve"]
+                if other is not None and first["target"] != other["target"]:
+                    if recipe == first:
+                        other_dir = work / f"bounded_{registered_arm_label(opening, other)}"
+                        also_calibrate = other_dir, {**previous["dose"], "target": other["target"]}
+                    elif recipe == other:
+                        origin = registered_arm_label(opening, first)
+                        shared_seconds = reused_registered_calibration_seconds(work, origin, label, methods[0])
+            return measure_sustained(recipe["target"], label, pack, label, False, recipe, frozen_cut=frozen_cut,
+                                    also_calibrate=also_calibrate, shared_calibration_seconds=shared_seconds)
+
+        def registered_tail(request, _entry):
+            return recover_registered_tail(root, work, state, settings, compute, methods[0], request)
+
+        def registered_rolling(request, _entry):
+            return recover_registered_tail(root, work, state, settings, compute, methods[0], request,
+                                           previous=read(work / TAIL_RESULT))
+
+        identity = None
+        if registered and not use_midpoint:
+            if parent_sha256 is None:
+                parent_sha256 = checkpoint_digest(state["checkpoint"], cache_for_next_branch=True)
+            fixed = {key: value for key, value in settings.items() if key not in ("bounded_plan", "sustained_window")}
+            fixed.update(cut_cadence=cadence, defrost_ratio=defrost_ratio, method=methods[0], dose=previous["dose"])
+            identity = {"checkpoint_sha256": parent_sha256, "settings_sha256": recipe_digest(fixed),
+                        "seed": 0, "split": "holdout", "precision": "bf16",
+                        "method": methods[0], "cut_cadence": cadence, "defrost_ratio": defrost_ratio,
+                        "control": control_schedule(settings, state["step"])[0]}
+            if use_average:
+                identity.update(averaging=average, common_control_seconds=control_seconds)
+        if use_midpoint:
+            chosen, sustained_result, _ = registered_midpoint_decision(work, state)
+            settings = {**settings, "match_full_weight_averaging": True}
+        else:
+            chosen, sustained_result = run_window(root, work, state, sustained, settings["prunable_weights"],
+                                                 time.time(), compute.deadline, registered_arm if registered else measured_arm,
+                                                 identity=identity, recover=registered_tail if registered else None,
+                                                 recover_rolling=registered_rolling if registered else None)
         if compute.remaining_seconds <= 0:
             raise ComputeStop("The calendar deadline arrived before publication")
         dose = {**previous["dose"], "target": chosen["target"]}
         winners.append(chosen)
-        compare = True
+        compare = sustained_result["comparison_completed"] if registered else True
 
     resumed = None if sustained else partial_defrost_resume_plan(root, work, state, settings, compute.deadline)
     if resumed is not None:
@@ -10368,11 +11068,20 @@ def run_cycle(root, work, state, settings, compute):
     cycle_seconds = charged_since(compute, read(clock), compute.checkpoint())
     shared_seconds = max(0., cycle_seconds - sum(costs.values()))
     rates = {a["mode"]: a["net"] * 3600 / max(.001, a["seconds"] + shared_seconds) for a in winners}
+    ranked_registration = sustained_result and "registration_sha256" in sustained_result
+    if ranked_registration:
+        rates = {a["mode"]: a["net"] * 3600 / (a["seconds"] + a["calibration_seconds"]
+                                             + sustained_result["common_control_seconds"]) for a in winners}
     chosen = max(winners, key=lambda a: rates[a["mode"]])
     compare |= chosen.get("first_row_limit_compared", False)
-    incomplete = compare and not all((method, dose) in completed for method in methods)
+    if ranked_registration:
+        incomplete = sustained_result["incomplete_trials"] > 0
+    else:
+        incomplete = compare and not all((method, dose) in completed for method in methods)
     wins = 1
-    if previous.get("active") == chosen["mode"] and previous.get("dose") == dose:
+    same_recipe = (not ranked_registration or previous.get("sustained", {}).get("winner_recipe")
+                   == sustained_result["winner_recipe"])
+    if previous.get("active") == chosen["mode"] and previous.get("dose") == dose and same_recipe:
         wins += previous["wins"]
     policy = {"bounded": True, "active": chosen["mode"], "dose": dose, "failures": failures, "wins": 0 if incomplete else wins,
               "measured": cut_measurements(chosen["cuts"], dose, cadence=cadence),
@@ -10403,6 +11112,8 @@ def run_cycle(root, work, state, settings, compute):
             policy["match_full_weight_averaging"] = True
         if chosen.get("moving_recovery_average_offset") is not None:
             policy["moving_recovery_average_offset"] = chosen["moving_recovery_average_offset"]
+        if chosen.get("deterministic_recovery_holdout"):
+            policy["deterministic_recovery_holdout"] = True
     if chosen.get("averaged_recovery_lr") is not None:
         policy["averaged_recovery_lr"] = chosen["averaged_recovery_lr"]
     if chosen.get("averaged_recovery_margin_weight") is not None:
@@ -10524,9 +11235,9 @@ def run_cycle(root, work, state, settings, compute):
         if failed_cycle is not None:
             policy["pace_trial_failed_cycle"] = failed_cycle
     if sustained_result is not None:
-        policy["sustained"] = {key: sustained_result[key] for key in
-                               ("source", "phase", "pace", "paired", "winner", "last_trial_cycle", "repair_cycle",
-                                "comparison_qualified", "incomplete_trials")}
+        from pruning_sustained import published_sustained_policy
+
+        policy["sustained"] = published_sustained_policy(sustained_result)
     dose_retry = None if sustained else qualified_dose_retry(state, policy, chosen, plan)
     if dose_retry is not None:
         policy["dose_retry"] = dose_retry
@@ -10540,8 +11251,11 @@ if __name__ == "__main__":
     output = parser.add_mutually_exclusive_group(required=True)
     output.add_argument("--status", metavar="CAMPAIGN_ROOT", type=Path)
     output.add_argument("--save-cutoff", metavar="CAMPAIGN_ROOT", type=Path)
+    parser.add_argument("--cutoff-at", type=float, help="Freeze at this Unix timestamp")
     args = parser.parse_args()
     if args.save_cutoff is not None:
-        print(save_cutoff_report(args.save_cutoff, time.time()))
+        if args.cutoff_at is not None and not math.isfinite(args.cutoff_at):
+            parser.error("--cutoff-at requires a finite Unix timestamp")
+        print(save_cutoff_report(args.save_cutoff, time.time(), args.cutoff_at))
     else:
         print(json.dumps(campaign_status(args.status, time.time()), indent=2))

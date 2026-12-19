@@ -46,7 +46,7 @@ def main():
         print("Output:", cfg.run, "(existing)" if Path(cfg.run).exists() else "(new)")
     meta = json.loads(
         Path(
-            "runs/experiments/20261119/campaign03_probe/cycle_01/grads/fresh.json"
+            "/mnt/d/efficient-nn-runs/20261119/campaign03_probe/cycle_01/grads/fresh.json"
         ).read_text()
     )
     if (

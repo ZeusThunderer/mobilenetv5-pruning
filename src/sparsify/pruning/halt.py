@@ -13,6 +13,7 @@ class HaltWeights:
         self.params = params
         self.masks = [torch.zeros_like(p, dtype=torch.bool) for p in params]
         self.protect = [torch.zeros_like(p, dtype=torch.uint8) for p in params]
+        self.protection_updates = 0
 
     @torch.no_grad()
     def apply(self) -> None:
@@ -46,6 +47,7 @@ class HaltWeights:
     def tick(self) -> None:
         for pr in self.protect:
             pr.sub_((pr > 0).to(torch.uint8))
+        self.protection_updates += 1
 
     @torch.no_grad()
     def rebase_protection(self, old_interval: int, new_interval: int) -> None:
@@ -57,6 +59,7 @@ class HaltWeights:
             if (ticks > 255).any():
                 raise ValueError("Rescaled protection counter exceeds uint8 capacity")
             pr.copy_(ticks.masked_fill_(pr == 0, 0))
+        self.protection_updates += 1
 
     def prunable(self, i: int) -> torch.Tensor:
         """Bool mask of weights the pruner may remove now: alive and not protected."""
@@ -74,3 +77,4 @@ class HaltWeights:
     def load_state_dict(self, d: dict) -> None:
         for dst, src in zip(self.masks + self.protect, d["masks"] + d["protect"], strict=True):
             dst.copy_(src)
+        self.protection_updates += 1

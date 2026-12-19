@@ -1,0 +1,3 @@
+base: prune_keep_classifier.yaml
+prune:
+  layer_prefix: blocks.3.

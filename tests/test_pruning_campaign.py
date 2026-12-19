@@ -312,20 +312,24 @@ def test_guarded_gradient_clip_is_frozen_in_training_inputs(tmp_path, monkeypatc
     def launch(script, *args):
         assert "optim.clip_grad=128" in args
         assert "optim.clip_grad_before_collect=True" in args
+        assert "aug.scale=[0.5, 1.0]" in args
         config = holdout_training_config(run, source, selection)
         config["optim"] = {"clip_grad": 128, "clip_grad_before_collect": True}
+        config["aug"] = {"scale": [.5, 1.]}
         (run / "config.json").write_text(json.dumps(config))
         (run / "metrics.jsonl").write_text('{"kind": "holdout", "step": 172000}\n')
         save_checkpoint(run, 172000)
 
     monkeypatch.setattr(runner, "run_script", launch)
     args = ("cut", source, selection, 172000, 2000)
-    assert runner.ensure_training(*args, grad_clip=128).is_dir()
-    assert runner.ensure_training(*args, grad_clip=128).is_dir()
+    assert runner.ensure_training(*args, grad_clip=128, training_crop_scale=[.5, 1.]).is_dir()
+    assert runner.ensure_training(*args, grad_clip=128, training_crop_scale=[.5, 1.]).is_dir()
     with pytest.raises(RuntimeError, match="optim.clip_grad"):
-        runner.ensure_training(*args, grad_clip=64)
+        runner.ensure_training(*args, grad_clip=64, training_crop_scale=[.5, 1.])
     with pytest.raises(RuntimeError, match="optim.clip_grad_before_collect"):
-        runner.ensure_training(*args)
+        runner.ensure_training(*args, training_crop_scale=[.5, 1.])
+    with pytest.raises(RuntimeError, match="aug.scale"):
+        runner.ensure_training(*args, grad_clip=128, training_crop_scale=[.4, 1.])
 
 
 def test_split_bounded_training_launches_with_the_exact_staggered_offsets(tmp_path, monkeypatch, runner):
@@ -350,6 +354,217 @@ def test_split_bounded_training_launches_with_the_exact_staggered_offsets(tmp_pa
                                label_smoothing_switch={"step": 171000, "value": 0.},
                                train_img_size=160, full_resolution_after=170500,
                                bounded_cut={"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt"})
+
+
+@pytest.mark.parametrize("interval, return_offset, rate", [(64, 33, None), (132, 69, 3.75e-6), (132, 69, 1.9e-6)])
+def test_abrupt_training_passes_the_live_stage2_quota_to_the_worker(tmp_path, monkeypatch, runner, interval, return_offset, rate):
+    from sparsify.train.recovery import RecoveryGate
+
+    root = Path(__file__).resolve().parents[1]
+    trainer = importlib.import_module("train")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(trainer, "configure_cuda_training", lambda: None)
+    cut = {"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt", "budget_carry": True,
+           "minimize_signed_spend": True, "signed_spend_margin": .004, "activation_residual": True,
+           "live_activation_residual": True, "live_stage2_cut_fraction": .18, "repair_recent_defrost": True}
+
+    def model_ready(cfg, *args, **kwargs):
+        assert cfg.prune.live_stage2_cut_fraction == .18 and cfg.prune.every == interval
+        assert not getattr(cfg.prune, "compensated_attenuation", False)
+        assert cfg.defrost.repair_recent and cfg.defrost.offset == return_offset
+        if rate is not None:
+            assert cfg.optim.lr == rate and cfg.optim.min_lr_ratio == 1.9e-6 / rate
+            assert cfg.optim.schedule == "linear_tail_recovery"
+        raise InterruptedError("verified direct-cut allocation")
+
+    monkeypatch.setattr(trainer, "build_state", model_ready)
+
+    def launch(script, flag, config, *args):
+        assert (script, flag, config) == ("scripts/train.py", "--config", "configs/prune_moving.yaml")
+        assert {"prune.live_stage2_cut_fraction=0.18", f"prune.every={interval}", "prune.budget_pos=0.05"} <= set(args)
+        assert "prune.compensated_attenuation=True" not in args
+        monkeypatch.setattr(sys, "argv", ["train", flag, str(root / config), *map(str, args)])
+        trainer.main()
+
+    monkeypatch.setattr(runner, "run_script", launch)
+    common = {"gate": RecoveryGate(1750, .69, .835), "moving_budget": .05, "adaptive_cut_target": 40, "bounded_cut": cut}
+    options = {"bounded_cadence": (132, 69, 8), "lr": rate, "linear_tail_lr": (172000, 1.9e-6)} if rate is not None else {}
+    updates = 3250 if options else 2000
+    with pytest.raises(InterruptedError, match="verified direct-cut allocation"):
+        runner.ensure_training("stage2", tmp_path / "parent", None, 170000 + updates, updates, moving_cadence=15, **common, **options)
+    with pytest.raises(ValueError, match="64- or 132-update"):
+        runner.ensure_training("stage2", tmp_path / "parent", None, 172000, 2000, moving_cadence=30, **common)
+    with pytest.raises(ValueError, match="recent returns"):
+        runner.ensure_training("stage2", tmp_path / "parent", None, 172000, 2000, moving_cadence=15,
+                               **{**common, "bounded_cut": {**cut, "repair_recent_defrost": False}})
+
+
+@pytest.mark.parametrize("cuts, enable_stage2_live, offsets", [
+    (1, False, None), (2, False, None), (2, True, None), (2, True, [132]), (4, False, None), (4, True, None),
+    (4, True, [132, 264]), (8, False, None), (8, True, None), (8, True, [132, 264]),
+    (13, False, None), (13, True, [132, 264]),
+])
+def test_archived_curvature_registers_collector_expiry_at_final_return(tmp_path, monkeypatch, runner, cuts, enable_stage2_live, offsets):
+    from sparsify.train.recovery import RecoveryGate
+
+    trainer = importlib.import_module("train")
+    root = Path(__file__).resolve().parents[1]
+    last_cut = (cuts - 1) * 132
+    last_return = last_cut + 69
+    average_offset = (last_return // 250 + 1) * 250
+    steps = {8: 1750, 13: 2500}.get(cuts, 1250)
+    source = tmp_path / "parent" / "ckpt" / "step_00170000"
+    cut = {"method": "curvature", "risk_cap": .001, "sha256": "test", "pack": "pack.pt", "budget_carry": True,
+           "minimize_signed_spend": True, "signed_spend_margin": .004, "activation_residual": True,
+           "live_activation_residual": True, "live_stage2_cut_fraction": .18, "max_layer_cut_fraction": .12,
+           "repair_recent_defrost": True, "retire_expired_collector": True}
+    if cuts in (2, 8, 13) or enable_stage2_live:
+        cut["layer_prefix"] = "blocks.3."
+    if cuts in (8, 13) or enable_stage2_live:
+        cut["exclude_groups"] = ["stem", "classifier"]
+    if enable_stage2_live:
+        cut.update(enable_stage2_live=True, calibrated_allocation=True)
+    if offsets is not None:
+        cut["stage2_live_offsets"] = offsets
+    early_stage2 = offsets is not None and len(offsets) > 1
+    if early_stage2:
+        cut["stage2_early_mask_guard"] = True
+        cut["live_stage2_max_count"] = 3
+
+    def worker_ready(cfg):
+        assert getattr(cfg.prune, "enable_stage2_live", False) is enable_stage2_live
+        assert cfg.prune.until_offset == last_cut
+        assert getattr(cfg.prune, "stage2_live_offsets", None) == offsets
+        assert getattr(cfg.prune, "stage2_early_mask_guard", False) is early_stage2
+        assert getattr(cfg.prune, "live_stage2_max_count", None) == (3 if early_stage2 else None)
+        raise InterruptedError("verified archived opening")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(trainer, "build_state", worker_ready)
+    monkeypatch.setattr(trainer, "configure_cuda_training", lambda: None)
+
+    def launch(script, flag, config, *args):
+        assert (script, flag, config) == ("scripts/train.py", "--config", "configs/prune_moving.yaml")
+        path = root / config
+        config = trainer.load(path, args[args.index("--set") + 1:])
+        assert (getattr(config.prune, "bounded_single_opening", False) is True) == (cuts == 1)
+        assert config.prune.bounded_digest == "test"
+        if cuts in (2, 8, 13) or enable_stage2_live:
+            assert config.prune.layer_prefix == "blocks.3."
+        assert getattr(config.prune, "enable_stage2_live", None) is (True if enable_stage2_live else None)
+        assert getattr(config.prune, "stage2_live_offsets", None) == offsets
+        assert getattr(config.prune, "stage2_early_mask_guard", False) is early_stage2
+        assert (config.prune.every, config.prune.until_offset) == (132, last_cut)
+        assert (config.prune.live_stage2_cut_fraction, config.prune.max_layer_cut_fraction) == (.18, .12)
+        assert (config.defrost.every, config.defrost.offset, config.defrost.until_offset) == (132, 69, last_return)
+        assert config.defrost.protect_ticks == 8
+        assert config.collector.enabled and config.train.collect_until_step == 170000 + last_return
+        assert config.train.retire_expired_collector is True
+        assert config.optim.recovery_start_step == 170000 + average_offset
+        assert config.train.moving_recovery_average_start == 170000 + average_offset
+        assert config.train.recovery_weight_average_every == 250
+        if cuts == 8:
+            assert (last_cut, last_return, average_offset) == (924, 993, 1000)
+        if cuts == 13:
+            assert (last_cut, last_return, average_offset) == (1584, 1653, 1750)
+        if enable_stage2_live or cuts == 13:
+            monkeypatch.setattr(sys, "argv", ["train", flag, str(path), *map(str, args)])
+            trainer.main()
+        raise InterruptedError("verified archived opening")
+
+    monkeypatch.setattr(runner, "run_script", launch)
+    opts = {"gate": RecoveryGate(1000, .69, .835), "moving_cadence": cuts, "moving_budget": .05, "adaptive_cut_target": 40,
+            "bounded_cut": cut, "lr": 3.75e-6, "linear_tail_lr": (170000 + average_offset, 1.9e-6),
+            "recovery_weight_average_every": 250, "moving_recovery_average_offset": average_offset}
+    with pytest.raises(InterruptedError, match="verified archived opening"):
+        runner.ensure_training("opening", source, None, 170000 + steps, steps,
+                               bounded_cadence=(132, 69, 8), **opts)
+    if offsets is not None:
+        omitted = {key: value for key, value in cut.items() if key not in ("stage2_live_offsets", "stage2_early_mask_guard")}
+        with pytest.raises(runner.TrainingInputsError, match="prune.stage2_live_offsets"):
+            runner.ensure_training("opening", source, None, 170000 + steps, steps,
+                                   bounded_cadence=(132, 69, 8), **{**opts, "bounded_cut": omitted})
+        original = [arg for arg in sys.argv if not arg.startswith(("prune.stage2_live_offsets=", "prune.stage2_early_mask_guard="))]
+        monkeypatch.setattr(sys, "argv", [*original[:3], "--resume", "latest", *original[3:]])
+        with pytest.raises(ValueError, match="Live Stage 2 offsets changed on resume"):
+            trainer.main()
+    with pytest.raises(ValueError, match="requires (scoped |explicit protected )?archived curvature|Bounded pruning requires"):
+        runner.ensure_training("opening", source, None, 170000 + steps, steps,
+                               bounded_cadence=(132, 70, 8), **opts)
+    if cuts == 8:
+        with pytest.raises(ValueError, match="An expired gradient collector requires"):
+            runner.ensure_training("opening", source, None, 170000 + steps, steps, bounded_cadence=(132, 69, 8),
+                                   **{**opts, "bounded_cut": {key: value for key, value in cut.items() if key != "layer_prefix"}})
+    if cuts == 13:
+        with pytest.raises(ValueError, match="requires explicit protected archived curvature"):
+            runner.ensure_training("opening", source, None, 170000 + steps, steps, **opts)
+        for invalid_cut in ({"layer_prefix": None}, {"exclude_groups": ["stem"]}, {"sha256": None}):
+            with pytest.raises(ValueError, match="requires explicit protected archived curvature"):
+                runner.ensure_training("opening", source, None, 170000 + steps, steps, bounded_cadence=(132, 69, 8),
+                                       **{**opts, "bounded_cut": {**cut, **invalid_cut}})
+    if enable_stage2_live:
+        for invalid_cut in ({"calibrated_allocation": False}, {"max_layer_cut_fraction": .13},
+                            {"live_stage2_cut_fraction": .17}, {"exclude_groups": ["stem"]}, {"enable_stage2_live": 1}):
+            with pytest.raises(ValueError, match="Live Stage 2 requires|An expired gradient collector requires|extended Stage 3 schedule requires"):
+                runner.ensure_training("opening", source, None, 170000 + steps, steps,
+                                       bounded_cadence=(132, 69, 8), **{**opts, "bounded_cut": {**cut, **invalid_cut}})
+        with pytest.raises(ValueError, match="Live Stage 2 requires"):
+            runner.ensure_training("opening", source, None, 170000 + steps, steps,
+                                   bounded_cadence=(132, 69, 8), **{**opts, "moving_cadence": 1})
+
+
+def test_archived_stage2_offsets_reject_unregistered_cuts_and_disabled_scope():
+    from sparsify.train.hooks import validate_stage2_live_offsets
+
+    for offsets in (None, (), [], [264], [132, 132], [132, 396, 264], [132, 265], [132, 528], [132., 264], [132, True]):
+        with pytest.raises(ValueError, match="Stage 2 live offsets must start"):
+            validate_stage2_live_offsets(offsets, enabled=True, last_cut=396)
+    with pytest.raises(ValueError, match="Stage 2 live offsets require live Stage 2"):
+        validate_stage2_live_offsets([132, 264], enabled=False, last_cut=396)
+    with pytest.raises(ValueError, match="registered cuts"):
+        validate_stage2_live_offsets([132, 264], enabled=True, last_cut=132)
+
+
+@pytest.mark.parametrize("offset", [2500, 2750, 3000])
+def test_extended_protected_control_launches_on_the_frozen_schedule(tmp_path, monkeypatch, runner, offset):
+    trainer = importlib.import_module("train")
+    root = Path(__file__).resolve().parents[1]
+    start = 170000
+    end = start + 3000
+    source = tmp_path / "parent/ckpt/step_00170000"
+    source.mkdir(parents=True)
+    (source / "meta.json").write_text(json.dumps({"step": start}))
+    staged = offset < end - start
+    strict = start + offset - 500
+    boundary = start + 2000 if offset > 2500 else None
+
+    def worker_ready(cfg):
+        assert cfg.train.steps == 3000
+        assert cfg.optim.recovery_start_step == cfg.train.fixed_recovery_average_start == start + 1750
+        assert cfg.train.deterministic_recovery_holdout_start == strict
+        assert getattr(cfg.train, "early_holdout_until_step", None) == boundary
+        assert getattr(cfg.train, "staged_endpoint", None) == (start + offset if staged else None)
+        assert cfg.train.early_holdout_every == 500 and not cfg.train.eval_at_start
+        assert cfg.prune.enabled is cfg.defrost.enabled is cfg.collector.enabled is False
+        raise InterruptedError("verified protected control")
+
+    def launch(script, flag, config, *args):
+        assert (script, flag, config) == ("scripts/train.py", "--config", "configs/restart_control.yaml")
+        assert ("--stop-at-stage" in args) is staged
+        monkeypatch.setattr(sys, "argv", ["train", flag, str(root / config), *map(str, args)])
+        trainer.main()
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(trainer, "build_state", worker_ready)
+    monkeypatch.setattr(trainer, "configure_cuda_training", lambda: None)
+    monkeypatch.setattr(runner, "run_script", launch)
+    with pytest.raises(InterruptedError, match="verified protected control"):
+        runner.ensure_training("control", source, None, end, 3000, lr=1.9e-6,
+                               linear_tail_lr=(start + 1750, 1.9e-6), fixed_recovery_average_start=start + 1750,
+                               recovery_weight_average_every=250, deterministic_recovery_holdout=True,
+                               deterministic_recovery_holdout_start=strict, early_holdout_every=500, early_holdout_until_step=boundary,
+                               staged_endpoint=start + offset if staged else None, stop_at_stage=staged,
+                               skip_fixed_mask_collection=True, eval_relative=True, eval_at_start=False, max_recovery_loss=.72)
 
 
 def test_postmask_return_launch_freezes_the_long_ramp_and_resumes_legacy_runs(tmp_path, monkeypatch, runner):
@@ -462,6 +677,40 @@ def test_training_timeout_or_service_stop_leaves_loader_workers_alive(monkeypatc
     assert calls == [("wait", 300 - grace), ("terminate trainer", 123), ("wait", grace)]
 
 
+def test_observation_error_stops_trainer_before_leaving_the_process_context(monkeypatch, runner, tmp_path):
+    calls = []
+
+    class Process:
+        pid = 123
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            calls.append("exited")
+
+        def terminate(self):
+            calls.append("terminated")
+
+        def wait(self, timeout):
+            calls.append(timeout)
+            return 0
+
+    def unreadable(*args, **kwargs):
+        raise OSError(errno.EIO, "Unreadable activity log")
+
+    monkeypatch.setattr(runner.subprocess, "Popen", lambda *args, **kwargs: Process())
+    monkeypatch.setattr(runner, "WorkerProgress", unreadable)
+    context = runner.ACTIVE_ARM.set(SimpleNamespace(path=tmp_path / "activity.json", parent="parent",
+                                                    label="control", on_metric=None))
+    try:
+        with pytest.raises(OSError, match="Unreadable activity log"):
+            runner.run_script("scripts/train.py", timeout=300)
+    finally:
+        runner.ACTIVE_ARM.reset(context)
+    assert calls == ["terminated", runner.CHECKPOINT_GRACE_SECONDS, "exited"]
+
+
 def test_proven_net_shortfall_is_a_terminal_quality_decision(tmp_path, monkeypatch, runner):
     import os
     import subprocess
@@ -545,6 +794,63 @@ def test_training_launch_carries_the_exact_saved_control_window(tmp_path, monkey
     gate = RecoveryGate(1750, .69, .835, 1000, trend_offset=1250, paired_holdout=rows[1:])
     with pytest.raises(ValueError, match="every possible"):
         runner.ensure_training("paired", tmp_path / "parent", None, 172250, 2250, gate=gate, moving_budget=.002)
+
+
+@pytest.mark.parametrize("stage", [173000, 173250, 173500])
+def test_staged_candidate_can_extend_its_committed_nonterminal_window(tmp_path, runner, stage):
+    from sparsify.train.recovery import RecoveryGate
+
+    start, end = 170000, 174000
+    rows = [{"step": step, "loss": .63, "top1": .839} for step in range(172500, end + 1, 250)]
+    gate = RecoveryGate(3000, .69, .835, 1000, trend_offset=3000, stop_infeasible=True,
+                        paired_holdout=[row for row in rows if row["step"] <= stage])
+    run = tmp_path / "cut"
+    endpoint = save_checkpoint(run, stage)
+    observed = [{"step": step, "loss": .63, "top1": .834 if step == stage - 250 else .838}
+                for step in range(stage - 1000, stage + 1, 250)]
+    (run / "metrics.jsonl").write_text("".join(json.dumps({**row, "kind": "holdout"}) + "\n" for row in observed))
+    (endpoint / "meta.json").write_text(json.dumps({"step": stage, "tracker": {"recovery_holdout": observed}}))
+
+    assert runner.prepare_training(run, start, stage, gate, stop_at_stage=True) == (endpoint, ())
+    full_gate = RecoveryGate(3000, .69, .835, 1000, trend_offset=3000, stop_infeasible=True, paired_holdout=rows)
+    assert runner.prepare_training(run, start, end, full_gate) == (None, ("--resume", endpoint))
+
+    (endpoint / "meta.json").write_text(json.dumps({"step": stage, "tracker": {"recovery_holdout": observed[:-1]}}))
+    with pytest.raises(runner.TrainingInputsError, match="committed holdout"):
+        runner.prepare_training(run, start, stage, gate, stop_at_stage=True)
+
+
+@pytest.mark.parametrize("stage", [173000, 173250, 173500])
+def test_resume_validation_only_allows_appending_the_registered_paired_holdouts(tmp_path, runner, stage):
+    rows = [{"step": step, "loss": .63, "top1": .839} for step in range(172500, 174001, 250)]
+    gate = {"min_steps": 3000, "max_loss": .69, "min_top1": .835, "paired_holdout": rows}
+    config = {"train": {"staged_endpoint": stage, "recovery": {**gate, "paired_holdout": [r for r in rows if r["step"] <= stage]}}}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    expected = {"train.staged_endpoint": stage, "train.recovery": gate}
+
+    runner.validate_training_inputs(tmp_path, expected, staged_end=174000)
+    with pytest.raises(runner.TrainingInputsError):
+        runner.validate_training_inputs(tmp_path, expected)
+    changed = [{**rows[0], "loss": .64}, *rows[1:]]
+    for bad_gate in ({**gate, "paired_holdout": changed}, {**gate, "max_loss": .70},
+                     {**gate, "paired_holdout": rows[:-1]},
+                     {**gate, "paired_holdout": [*rows, {**rows[-1], "step": 174250}]},
+                     {**gate, "paired_holdout": [*rows[:-1], {**rows[-1], "step": 174250}]}):
+        with pytest.raises(runner.TrainingInputsError):
+            runner.validate_training_inputs(tmp_path, {**expected, "train.recovery": bad_gate}, staged_end=174000)
+
+
+def test_committed_holdout_coverage_survives_a_partial_tail_metric(tmp_path, runner):
+    row = {"kind": "holdout", "step": 173500, "loss": .63, "top1": .839}
+    metrics = tmp_path / "metrics.jsonl"
+    partial_tail = '{"kind": "train", "step": 17355'
+    metrics.write_text(json.dumps(row) + "\n" + partial_tail)
+
+    assert runner.holdout(tmp_path, through_step=173500) == {173500: row}
+    with pytest.raises(json.JSONDecodeError):
+        runner.holdout(tmp_path)
+    with pytest.raises(json.JSONDecodeError):
+        runner.holdout(tmp_path, through_step=174000)
 
 
 def test_split_schedule_preserves_the_earliest_recut_age(runner):

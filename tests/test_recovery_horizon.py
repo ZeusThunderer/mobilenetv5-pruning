@@ -46,6 +46,40 @@ def test_dynamic_recovery_keeps_pre_lookahead_windows_eligible():
     assert gate.decision(curve([0.7] * 4), 170000, 170750, every=250) is None
 
 
+def test_fixed_ceiling_saves_a_failed_final_window_without_the_opening_holdout():
+    start = 170000
+    gate = RecoveryGate(1000, .69, .835, max_steps=1000, stop_infeasible=True)
+    history = curve([.628] * 5, [.836, .836, .836, .836, .834], start=start)
+    del history[start]
+
+    assert gate.decision(history, start, start + 750, 250) is None
+    assert gate.decision(history, start, start + 1000, 250) == {
+        "offset": 1000, "status": "ceiling", "censored": True,
+    }
+    del history[start + 750]
+    with pytest.raises(ValueError, match="requires five consecutive holdout evaluations"):
+        gate.decision(history, start, start + 1000, 250)
+
+
+def test_compact_recovery_checks_feasible_windows_after_an_earlier_accuracy_dip():
+    start = 170000
+    gate = RecoveryGate(1750, .69, .835, max_steps=2250, stop_infeasible=True, continue_feasible_window=True)
+    legacy = RecoveryGate(1750, .69, .835, max_steps=2250, stop_infeasible=True)
+    margins = [.836] * 5 + [.8362, .8347, .8351, .8352, .8356]
+    history = curve([.628] * len(margins), margins, start=start)
+    assert gate.decision(history, start, start + 1500, 250) is None
+    assert legacy.decision(history, start, start + 1750, 250)["status"] == "trend_stop"
+    assert gate.decision(history, start, start + 1750, 250)["status"] == "continue"
+    assert gate.decision(history, start, start + 2000, 250)["status"] == "continue"
+    assert gate.decision(history, start, start + 2250, 250)["status"] == "passed"
+
+    history[start + 2000]["top1"] = .8349
+    assert gate.decision(history, start, start + 2000, 250) == {
+        "offset": 2000, "status": "trend_stop", "censored": False, "infeasible_step": start + 2000,
+    }
+    assert gate.decision(history, start, start + 2250, 250)["status"] == "ceiling"
+
+
 def test_absolute_pass_keeps_training_until_the_frozen_paired_window_also_passes():
     start = 170000
     current = curve([.68] * 6, start=start)
@@ -93,8 +127,9 @@ def test_fixed_ceiling_stops_only_when_a_bad_sample_cannot_age_out(loss, top1):
     (1250, 0.68, "passed", False), (1250, 0.696, "trend_stop", False),
     (1000, 0.696, "plateau", False), (750, 0.701, "trend_stop", True),
 ])
+@pytest.mark.parametrize("mixed_evaluators", [False, True])
 def test_training_hook_checkpoints_each_terminal_decision_on_its_actual_weight_state(
-    tmp_path, monkeypatch, terminal_steps, terminal_loss, status, stop_infeasible,
+    tmp_path, monkeypatch, terminal_steps, terminal_loss, status, stop_infeasible, mixed_evaluators,
 ):
     from sparsify.train import hooks
     from sparsify.train.log import Logger
@@ -105,14 +140,26 @@ def test_training_hook_checkpoints_each_terminal_decision_on_its_actual_weight_s
         losses = [.699, .695, .691, terminal_loss]
     results = curve(losses, start=start)
     state = SimpleNamespace(
-        tracker={"best": None}, fwd=None, prunables=[], stop=False,
-        cfg=SimpleNamespace(train=SimpleNamespace(keep_last=1)), removed_since_defrost=0,
+        tracker={"best": None}, fwd=None, model=None, prunables=[], stop=False,
+        cfg=SimpleNamespace(train=SimpleNamespace(keep_last=1), prune=SimpleNamespace(
+            bounded_pack="signed.pt" if mixed_evaluators else None,
+        )), removed_since_defrost=0,
     )
+    saved_hints = []
+    save = hooks.checkpoint.save
+
+    def observe_save(*args, **kwargs):
+        saved_hints.append(kwargs["cache_for_next_branch"])
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(hooks.checkpoint, "save", observe_save)
     monkeypatch.setattr(hooks, "evaluate", lambda *_: {**results[state.step], "top5": 0.96})
+    monkeypatch.setattr(hooks, "evaluate_deterministic_holdout", hooks.evaluate)
     monkeypatch.setattr(hooks, "density", lambda _: {"compression": 1.1})
     logger = Logger(tmp_path, tensorboard=False)
     gate = RecoveryGate(500, 0.69, 0.835, max_steps=1250, stop_infeasible=stop_infeasible)
-    evaluate = hooks.eval_hook(logger, {"holdout": list}, tmp_path, recovery=gate, start=start, every=250)
+    evaluate = hooks.eval_hook(logger, {"holdout": list}, tmp_path, recovery=gate, start=start, every=250,
+                               deterministic_holdout_start=start + terminal_steps - 500 if mixed_evaluators else None)
     try:
         for step in results:
             state.step = step
@@ -126,6 +173,7 @@ def test_training_hook_checkpoints_each_terminal_decision_on_its_actual_weight_s
     if stop_infeasible:
         assert meta["tracker"][RECOVERY_DECISION]["infeasible_step"] == start + terminal_steps
     assert len(list(endpoint.parent.glob("step_*"))) == 1
+    assert saved_hints == [mixed_evaluators]
 
 
 @pytest.fixture

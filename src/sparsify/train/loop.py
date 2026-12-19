@@ -7,6 +7,7 @@ import math
 import signal
 import time
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import islice
 from types import SimpleNamespace
@@ -40,6 +41,38 @@ def soft_ce(logits: torch.Tensor, y: torch.Tensor, smoothing: float) -> torch.Te
     if y.dim() == 2:  # soft targets from mixup (smoothing already applied)
         return torch.sum(-y * torch.log_softmax(logits, -1), -1).mean()
     return torch.nn.functional.cross_entropy(logits, y, label_smoothing=smoothing)
+
+
+def _gradient_norm(gradients):
+    return torch.linalg.vector_norm(torch.stack(torch._foreach_norm(gradients)))
+
+
+@contextmanager
+def masked_sam_perturbation(state, radius):
+    """Use a gradient-directed perturbation on live weights and restore the exact model."""
+    with torch.no_grad():
+        for parameter, mask in zip(state.halt.params, state.halt.masks, strict=True):
+            if parameter.grad is not None:
+                parameter.grad.masked_fill_(mask, 0.)
+        parameters = [parameter for parameter in state.model.parameters() if parameter.grad is not None]
+        gradients = [parameter.grad for parameter in parameters]
+        norm = _gradient_norm(gradients)
+        if not torch.isfinite(norm):
+            raise FloatingPointError("The fixed-mask SAM gradient is nonfinite")
+        original = [parameter.detach().clone() for parameter in parameters]
+        buffers = tuple(state.model.buffers())
+        original_buffers = [buffer.detach().clone() for buffer in buffers]
+    try:
+        with torch.no_grad():
+            torch._foreach_mul_(gradients, radius / norm.clamp_min(1e-12))
+            torch._foreach_add_(parameters, gradients)
+        del gradients
+        yield
+    finally:
+        with torch.no_grad():
+            torch._foreach_copy_(parameters, original)
+            for buffer, saved in zip(buffers, original_buffers, strict=True):
+                buffer.copy_(saved)
 
 
 def averaged_recovery_loss(logits: torch.Tensor, labels: torch.Tensor, margin_weight: float,
@@ -109,7 +142,7 @@ def feature_tail_modules(model, last_blocks):
     return suffix, aggregation, head
 
 
-def named_backbone_modules(model, coordinates):
+def named_backbone_modules(model, coordinates, *, backbone_only=False):
     stages = getattr(model, "blocks", None)
     aggregation, head = getattr(model, "msfa", None), getattr(model, "classifier", None)
     if (not isinstance(stages, torch.nn.Sequential) or not len(stages)
@@ -127,6 +160,10 @@ def named_backbone_modules(model, coordinates):
         if (stage, block) in blocks:
             raise ValueError("Named backbone recovery coordinates must be unique")
         blocks[stage, block] = stages[stage][block]
+    if backbone_only:
+        if not blocks:
+            raise ValueError("Backbone-only recovery needs at least one trainable block")
+        return tuple(blocks.values())
     return (*blocks.values(), aggregation, head)
 
 
@@ -147,8 +184,10 @@ def freeze_backbone_prefix(model, last_blocks):
 def configure_training(state):
     train_cfg = state.cfg.train
     average_every = getattr(train_cfg, "recovery_weight_average_every", None)
+    average_new_fraction = getattr(train_cfg, "recovery_average_new_fraction", None)
     activation_step = getattr(train_cfg, "fixed_recovery_average_start", None)
     moving_start = getattr(train_cfg, "moving_recovery_average_start", None)
+    head_only = getattr(train_cfg, "head_only", False)
     if moving_start is not None and (average_every is None or state.pruner is None or state.defroster is None):
         raise ValueError("A delayed moving average requires bounded mask updates and weight averaging")
     if activation_step is not None and (
@@ -156,22 +195,25 @@ def configure_training(state):
         or state.pruner is not None or state.defroster is not None or state.collector is not None
     ):
         raise ValueError("An explicit recovery average anchor requires an unchanged mask and no gradient collection")
+    if average_new_fraction is not None and activation_step is None:
+        raise ValueError("A custom recovery weight fraction requires an explicit fixed-mask averaging anchor")
     if average_every is not None and (
         type(average_every) is not int or average_every <= 0 or average_every != train_cfg.eval_every
-        or getattr(train_cfg, "head_only", False) or getattr(train_cfg, "head_only_after", None) is not None
+        or (head_only and activation_step is None) or getattr(train_cfg, "head_only_after", None) is not None
         or getattr(train_cfg, "fixed_tail_blocks", None) is not None
     ):
-        raise ValueError("Recovery weight averaging requires full-model training at the evaluation cadence")
+        raise ValueError("Recovery weight averaging requires an eligible training scope at the evaluation cadence")
     if average_every is not None and (state.pruner is not None or state.defroster is not None):
         prune, defrost = state.cfg.prune, state.cfg.defrost
         last_cut = getattr(prune, "until_offset", None)
+        single_opening = getattr(prune, "bounded_single_opening", False) is True and last_cut == 0
         last_return = getattr(defrost, "until_offset", None)
         collect_until = getattr(train_cfg, "collect_until_step", None)
         if (state.pruner is None or state.defroster is None or state.collector is None
                 or not getattr(prune, "bounded_pack", None) or not getattr(prune, "bounded_method", None)
                 or not getattr(prune, "fresh_window", False) or not prune.budget_pos > 0 or prune.budget_neg
                 or type(prune.every) is not int or prune.every <= 0 or type(last_cut) is not int
-                or last_cut < prune.every or last_cut % prune.every or defrost.every != prune.every
+                or not single_opening and last_cut < prune.every or last_cut % prune.every or defrost.every != prune.every
                 or type(defrost.offset) is not int or not 0 < defrost.offset < prune.every
                 or type(last_return) is not int or last_return != last_cut + defrost.offset
                 or type(collect_until) is not int or collect_until < last_return
@@ -191,16 +233,20 @@ def configure_training(state):
         raise ValueError("Averaged recovery LR must switch at the first bounded weight-averaging anchor")
     feature_tail = getattr(train_cfg, "averaged_fixed_tail_blocks", None)
     if feature_tail is not None:
-        if (activation_step is None or getattr(train_cfg, "fixed_tail_blocks", None) is not None
+        if (activation_step is None or head_only or getattr(train_cfg, "fixed_tail_blocks", None) is not None
                 or getattr(state, "training_forward", None) is not None):
             raise ValueError("Late feature recovery requires an exclusive fixed-mask averaging anchor")
         feature_tail_modules(state.model, feature_tail)
     backbone_blocks = getattr(train_cfg, "averaged_fixed_backbone_blocks", None)
+    backbone_only = getattr(train_cfg, "averaged_fixed_backbone_only", False)
+    if type(backbone_only) is not bool or backbone_only and backbone_blocks is None:
+        raise ValueError("Backbone-only recovery requires explicit selected blocks")
+    selected_modules = None
     if backbone_blocks is not None:
-        if (getattr(train_cfg, "fixed_recovery_average_start", None) is None or feature_tail is not None
+        if (getattr(train_cfg, "fixed_recovery_average_start", None) is None or head_only or feature_tail is not None
                 or getattr(state, "training_forward", None) is not None):
             raise ValueError("Named backbone recovery requires an exclusive explicit fixed-mask averaging anchor")
-        named_backbone_modules(state.model, backbone_blocks)
+        selected_modules = named_backbone_modules(state.model, backbone_blocks, backbone_only=backbone_only)
     margin_weight = getattr(train_cfg, "averaged_recovery_margin_weight", None)
     rank_temperature = getattr(train_cfg, "averaged_recovery_rank_temperature", None)
     rank_from_start = getattr(train_cfg, "averaged_recovery_rank_from_start", False)
@@ -217,10 +263,18 @@ def configure_training(state):
         raise ValueError("Averaged recovery rank temperature requires a margin weight and a finite positive temperature")
     if type(rank_from_start) is not bool or rank_from_start and rank_temperature is None:
         raise ValueError("Rank training from the first update requires the bounded ranking penalty")
-    state.recovery_average = (
-        RecoveryWeightAverage(state.model.parameters(), average_every, activation_step=activation_step)
-        if average_every else None
-    )
+    state.recovery_average = None
+    if average_every is not None:
+        parameters = state.model.parameters()
+        if head_only:
+            parameters = (parameter for parameter in parameters if parameter.requires_grad)
+        elif backbone_only:
+            trainable = {id(parameter) for module in selected_modules for parameter in module.parameters()}
+            parameters = (parameter for parameter in parameters if id(parameter) in trainable)
+        state.recovery_average = RecoveryWeightAverage(
+            parameters, average_every, activation_step=activation_step,
+            new_fraction=.5 if average_new_fraction is None else average_new_fraction,
+        )
     state.precision = getattr(train_cfg, "precision", "bf16")
     state.grad_accum_steps = getattr(train_cfg, "grad_accum_steps", 1)
     state.fp16_max_retries = getattr(train_cfg, "fp16_max_retries", 8)
@@ -230,6 +284,13 @@ def configure_training(state):
         raise ValueError("Gradient accumulation requires a positive integer number of microbatches")
     if type(state.fp16_max_retries) is not int or state.fp16_max_retries < 0:
         raise ValueError("FP16 overflow retries must be a nonnegative integer")
+    sam_radius = getattr(train_cfg, "fixed_recovery_sam_radius", None)
+    if sam_radius is not None and (
+        type(sam_radius) not in (int, float) or not 0 < sam_radius <= 1
+        or getattr(train_cfg, "fixed_recovery_average_start", None) is None
+        or state.precision != "bf16" or state.grad_accum_steps != 1 or margin_weight is not None
+    ):
+        raise ValueError("Fixed-mask SAM recovery requires a finite radius in (0, 1], BF16, one batch and plain CE")
     state.scaler = torch.amp.GradScaler(state.device.type, init_scale=1024) if state.precision == "fp16" else None
     return state
 
@@ -283,8 +344,13 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
             if state.pruner is not None:
                 prune = next((h for h in hooks if h.name == "prune"), None)
                 defrost = next((h for h in hooks if h.name == "defrost"), None)
+                opening_applied = (getattr(cfg.prune, "bounded_single_opening", False) is True
+                                   and getattr(cfg.prune, "until_offset", None) == 0
+                                   and state.tracker.get("bounded_initial") == {"sha256": cfg.prune.bounded_digest,
+                                                                                "method": cfg.prune.bounded_method})
                 if (prune is None or defrost is None or prune.until != collect_until - cfg.defrost.offset
-                        or not prune.due(prune.until) or defrost.until != collect_until or not defrost.due(defrost.until)):
+                        or not opening_applied and not prune.due(prune.until)
+                        or defrost.until != collect_until or not defrost.due(defrost.until)):
                     raise ValueError("Recovery averaging does not follow the bounded return and evaluation hooks")
         average.begin(state.step)
     margin_weight = getattr(cfg.train, "averaged_recovery_margin_weight", None)
@@ -294,6 +360,9 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
         margin_start = 0
     feature_tail = getattr(cfg.train, "averaged_fixed_tail_blocks", None)
     backbone_blocks = getattr(cfg.train, "averaged_fixed_backbone_blocks", None)
+    backbone_only = getattr(cfg.train, "averaged_fixed_backbone_only", False)
+    sam_radius = getattr(cfg.train, "fixed_recovery_sam_radius", None)
+    report_sam = sam_radius is not None
 
     old = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
 
@@ -341,10 +410,14 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                         freeze_backbone_prefix(state.model, feature_tail)
                         scope = {"last_blocks": feature_tail}
                     else:
-                        _set_trainable_modules(state.model, named_backbone_modules(state.model, backbone_blocks))
+                        _set_trainable_modules(state.model, named_backbone_modules(
+                            state.model, backbone_blocks, backbone_only=backbone_only,
+                        ))
                         scope = {"backbone_blocks": backbone_blocks, "trainable_parameters": sum(
                             parameter.numel() for parameter in state.model.parameters() if parameter.requires_grad
                         )}
+                        if backbone_only:
+                            scope["backbone_only"] = True
                     if getattr(cfg.model, "compile", False):
                         state.fwd = compile_forward(state.model, cfg)
                     if logger is not None:
@@ -368,6 +441,10 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                     for micro_step, (x, y) in enumerate(microbatches):
                         seed_step(cfg.seed, state.step * accumulation + micro_step)
                         x, y = state.gpu_train(x, y)
+                        if sam_radius is not None:
+                            cpu_rng = torch.get_rng_state()
+                            if cuda:
+                                cuda_rng = torch.cuda.get_rng_state(state.device)
                         with torch.autocast(state.device.type, dtype=amp_dtype, enabled=cuda or scaler is not None):
                             logits = getattr(state, "training_forward", state.fwd)(x)
                         loss = (averaged_recovery_loss(logits, y, margin_weight, rank_temperature) if use_margin
@@ -381,6 +458,20 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                         if scaler is not None:
                             loss = scaler.scale(loss)
                         loss.backward()
+                        if sam_radius is not None:
+                            torch.set_rng_state(cpu_rng)
+                            if cuda:
+                                torch.cuda.set_rng_state(cuda_rng, state.device)
+                            with masked_sam_perturbation(state, sam_radius):
+                                state.optimizer.zero_grad(set_to_none=True)
+                                with torch.autocast(state.device.type, dtype=amp_dtype, enabled=cuda):
+                                    sharp_logits = getattr(state, "training_forward", state.fwd)(x)
+                                sharp_loss = soft_ce(sharp_logits, y, smoothing)
+                                sharp_loss.backward()
+                            sharp_norm = _gradient_norm([p.grad for p in state.model.parameters() if p.grad is not None])
+                            if not torch.isfinite(torch.stack((sharp_loss.detach(), sharp_norm))).all():
+                                raise FloatingPointError("The perturbed SAM loss or gradients are nonfinite")
+                            del sharp_logits, sharp_loss
                         if capture_batch and micro_step + 1 == accumulation:
                             reconstruction_inputs = x.detach()
                         del x, y, logits, loss
@@ -418,15 +509,27 @@ def train(state, loader, sampler, max_steps: int, hooks: list[Hook], logger=None
                     elif log_now:  # pre-clip global grad norm, only on log steps (one extra pass over grads)
                         gnorm = torch.linalg.vector_norm(torch.stack(torch._foreach_norm(
                             [p.grad for p in state.model.parameters() if p.grad is not None])))
+                defroster = getattr(state, "defroster", None)
+                if getattr(defroster, "cadence_repair", None) is not None:
+                    from ..pruning.cadence_repair import accumulate_repair
+
+                    accumulate_repair(state)
+                restored = defroster.before_optimizer(state.halt) if defroster is not None else ()
                 if scaler is None:
                     state.optimizer.step()
                 else:
                     scaler.step(state.optimizer)
                     scaler.update()
                     state.optimizer.zero_grad(set_to_none=True)  # leave room for holdout evaluation
+                if restored:
+                    defroster.scale_optimizer_update(restored)
                 state.halt.apply()
                 state.scheduler.step()
                 state.step += 1
+                if report_sam:
+                    if logger is not None:
+                        logger.log(state.step, "fixed_recovery_sam", radius=sam_radius)
+                    report_sam = False
                 if (average is not None and state.step == average.activation_step
                         and (state.removed_since_defrost or getattr(state.defroster, "pending_recent", None) is not None)):
                     raise ValueError("Recovery averaging requires all scheduled returns to finish")

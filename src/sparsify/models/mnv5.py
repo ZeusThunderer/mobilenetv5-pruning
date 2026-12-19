@@ -1,4 +1,6 @@
 """MobileNetV5-300M: Gemma 3n encoder weights in the timm classifier (only the 2048→1000 head is new)."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import partial
 
 import timm
@@ -10,6 +12,18 @@ from torch.utils.checkpoint import (
     checkpoint,
     create_selective_checkpoint_contexts,
 )
+
+_DEAD_PIXEL_EVAL_BYPASS = ContextVar("dead_pixel_eval_bypass", default=None)
+
+
+@contextmanager
+def bypass_dead_pixel_eval():
+    counts = {"bypassed": 0}
+    token = _DEAD_PIXEL_EVAL_BYPASS.set(counts)
+    try:
+        yield counts
+    finally:
+        _DEAD_PIXEL_EVAL_BYPASS.reset(token)
 
 
 def build_model(num_classes: int = 1000, pretrained: bool = True, drop_rate: float = 0.0,
@@ -78,6 +92,11 @@ class SelectiveCheckpointForward(torch.nn.Module):
 
 def _dead_pixel_prehook(mod, args):
     x = args[0]
+    if (not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+            and (counts := _DEAD_PIXEL_EVAL_BYPASS.get()) is not None
+            and x.ndim == 4 and x.storage_offset() == 0 and x.is_contiguous(memory_format=torch.channels_last)):
+        counts["bypassed"] += 1
+        return args
     dead = x.float().square().mean(1, keepdim=True) < 1e-12
     return (torch.where(dead, x.detach(), x), *args[1:])
 

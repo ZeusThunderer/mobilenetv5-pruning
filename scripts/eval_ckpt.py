@@ -38,8 +38,11 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=10)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--no-compile", action="store_true")
+    ap.add_argument("--output", type=Path, help="Write a single split's result outside the checkpoint directory")
     ap.add_argument("--precision", choices=("bf16", "fp16", "fp32"), default="bf16")
     a = ap.parse_args()
+    if a.output is not None and len(a.split) != 1:
+        ap.error("--output requires exactly one split")
 
     ck = Path(a.ckpt)
     aug = {}
@@ -68,8 +71,10 @@ def main() -> None:
                  sec=time.time() - t0, compression=sp["compression"],
                  step=json.loads((ck / "meta.json").read_text())["step"])
         suffix = "" if a.precision == "bf16" else f"_{a.precision}"
-        out = ck / f"eval_{split}_c{round(crop * 100)}{suffix}.json"
-        out.write_text(json.dumps(r, indent=2))
+        out = a.output or ck / f"eval_{split}_c{round(crop * 100)}{suffix}.json"
+        temporary = out.with_suffix(".tmp")
+        temporary.write_text(json.dumps(r, indent=2))
+        temporary.replace(out)
         print(f"{split}: top1 {r['top1']:.4f} top5 {r['top5']:.4f} loss {r['loss']:.4f} (n={r['n']}, "
               f"{r['sec']:.0f} s, ×{sp['compression']:.2f}) → {out}", flush=True)
 

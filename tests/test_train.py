@@ -1,7 +1,12 @@
 """End-to-end loop on a tiny CNN + fake packed data (CPU, deterministic): pruning, defrost, checkpoint/resume."""
+import importlib
 import json
 import math
+import subprocess
+import sys
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -11,8 +16,10 @@ from torch.utils.data import DataLoader, TensorDataset
 from sparsify.data.loaders import train_loader
 from sparsify.data.seeding import EpochSampler, SeededDataset
 from sparsify.train import checkpoint
+from sparsify.train.checkpoint_format import saved_collector_path
 from sparsify.train.config import load, to_dict
-from sparsify.train.hooks import standard_hooks
+from sparsify.train.event_probe import event_probe_hooks
+from sparsify.train.hooks import defrost_hook, eval_hook, standard_hooks
 from sparsify.train.log import Logger
 from sparsify.train.loop import Hook, train
 from sparsify.train.state import apply_hparams, aug_cfg, build_state
@@ -60,6 +67,219 @@ def _make(packed, run_dir):
     logger = Logger(run_dir, tensorboard=False)
     hooks = standard_hooks(state, logger, run_dir)
     return state, loader, sampler, hooks, logger
+
+
+@pytest.fixture
+def stage2_live_opening(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    trainer = importlib.import_module("train")
+    stage3 = "blocks.3.weight"
+    stage2_linear = "blocks.2.linear.weight"
+    stage2_pointwise = "blocks.2.pointwise.weight"
+
+    def build(enabled=None):
+        cfg = load(ROOT / "configs/base.yaml", [*OVERRIDES, "prune.layer_prefix=blocks.3.",
+                                               "prune.exclude_groups=[stem, classifier]", "prune.bounded_method=curvature"])
+        if enabled is not None:
+            cfg.prune.enable_stage2_live = enabled
+        model = nn.ModuleDict({
+            "conv_stem": nn.Conv2d(8, 8, 1),
+            "blocks": nn.ModuleList([nn.Linear(8, 8), nn.Linear(8, 8), nn.ModuleDict({
+                "linear": nn.Linear(65, 8), "pointwise": nn.Conv2d(8, 8, 1),
+                "grouped": nn.Conv2d(8, 8, 1, groups=2), "spatial": nn.Conv2d(8, 8, 3),
+            }), nn.Linear(8, 16)]),
+            "classifier": nn.Linear(8, 8),
+        })
+        with torch.no_grad():
+            model["blocks"][3].weight.fill_(.25)
+        return build_state(cfg, model=model, num_classes=8)
+
+    wdw = torch.tensor([.0001])
+    pack = {"layout": {stage3: torch.eye(64)[None]}, "layer_costs": {stage3: .75},
+            "edits": {stage3: {"index": torch.tensor([0]), "value": torch.tensor([.25]), "wdw": wdw}},
+            "stats": {"pos_n": 1, "pos_sum": wdw.item(), "cut_target": 1}, "stage2_live_layout": {
+                stage2_linear: torch.eye(64)[None].repeat(2, 1, 1), stage2_pointwise: torch.eye(64)[None],
+            }}
+    return trainer, build, pack
+
+
+def test_frozen_opening_precedes_live_stage2_and_is_reused_on_resume(tmp_path, stage2_live_opening):
+    trainer, build, pack = stage2_live_opening
+    candidate, reserve, legacy = build(True), build(), build()
+    trainer.apply_bounded_opening(candidate, pack, "frozen", resume=False)
+    trainer.apply_bounded_opening(reserve, pack, "frozen", resume=False)
+    trainer.apply_bounded_opening(legacy, {key: value for key, value in pack.items() if key != "stage2_live_layout"},
+                                  "legacy", resume=False)
+    slots = {item.name: i for i, item in enumerate(candidate.prunables)}
+    opening = slots["blocks.3.weight"]
+    assert torch.equal(candidate.prunables[opening].param, reserve.prunables[opening].param)
+    assert all(state.halt.n_pruned() == 1 and state.halt.masks[opening].flatten()[0] for state in (candidate, reserve, legacy))
+    assert candidate.channel_pairs is reserve.channel_pairs is legacy.channel_pairs is pack["layout"]
+    assert candidate.reconstruction_layer_costs is pack["layer_costs"]
+    assert candidate.stage2_live_layout is pack["stage2_live_layout"]
+    assert candidate.stage2_live_slots == {slots[name] for name in pack["stage2_live_layout"]}
+    assert candidate.pruner.exclude == reserve.pruner.exclude
+    for arm, enabled in ((candidate, True), (reserve, False)):
+        saved = checkpoint.save(arm, tmp_path / str(enabled))
+        resumed = build(enabled)
+        checkpoint.load(resumed, saved)
+        trainer.apply_bounded_opening(resumed, pack, "frozen", resume=True)
+        assert resumed.pruner.exclude == arm.pruner.exclude
+        assert resumed.pruner.history == arm.pruner.history
+        assert resumed.halt.n_pruned() == 1
+        switched = build(not enabled)
+        checkpoint.load(switched, saved)
+        with pytest.raises(ValueError, match="different live Stage 2 scope"):
+            trainer.apply_bounded_opening(switched, pack, "frozen", resume=True)
+
+
+@pytest.mark.parametrize("cuts, resume, offsets, empty_added, maximum", [
+    (2, False, None, False, None), (2, True, None, False, None), (4, False, None, False, None), (8, True, None, False, None),
+    (4, True, [132, 264], False, None), (8, True, [132, 396, 924], False, None), (4, False, [132, 264], True, None),
+    (13, True, [132, 264], False, None), (4, True, [132, 264], False, 1),
+])
+def test_archived_curvature_exposes_stage2_only_at_registered_offsets(
+    tmp_path, monkeypatch, stage2_live_opening, cuts, resume, offsets, empty_added, maximum,
+):
+    from sparsify.pruning import reconstruction
+
+    trainer, build, pack = stage2_live_opening
+    start = 1000
+    stage3 = "blocks.3.weight"
+    stage2 = "blocks.2.linear.weight"
+    live_names = pack["layout"].keys() | pack["stage2_live_layout"].keys()
+    expected_offsets = [132] if offsets is None else offsets
+
+    def build_arm():
+        state = build(True)
+        state.cfg.prune.every = 132
+        state.cfg.prune.until_offset = (cuts - 1) * 132
+        state.cfg.prune.live_stage2_cut_fraction = .18
+        state.cfg.prune.adaptive_cut_target = 6 if maximum is None else 12
+        state.cfg.prune.bounded_risk_cap = .001
+        if offsets is not None:
+            state.cfg.prune.stage2_live_offsets = offsets.copy()
+        if maximum is not None:
+            state.cfg.prune.live_stage2_max_count = maximum
+        return state
+
+    state = build_arm()
+    state.step = start
+    trainer.apply_bounded_opening(state, pack, "frozen", resume=False)
+    if resume:
+        saved = checkpoint.save(state, tmp_path / "resume")
+        if offsets is not None:
+            changed = build_arm()
+            changed.cfg.prune.stage2_live_offsets.pop()
+            checkpoint.load(changed, saved)
+            with pytest.raises(ValueError, match="different live Stage 2 offsets"):
+                trainer.apply_bounded_opening(changed, pack, "frozen", resume=True)
+        if maximum is not None:
+            changed = build_arm()
+            changed.cfg.prune.live_stage2_max_count += 1
+            checkpoint.load(changed, saved)
+            with pytest.raises(ValueError, match="different absolute Stage 2 cut limit"):
+                trainer.apply_bounded_opening(changed, pack, "frozen", resume=True)
+        state = build_arm()
+        checkpoint.load(state, saved)
+        trainer.apply_bounded_opening(state, pack, "frozen", resume=True)
+    slots = {item.name: i for i, item in enumerate(state.prunables)}
+    base_exclusions = state.pruner.exclude
+    attempted = []
+
+    def select(state, layout, target, risk_cap, **ranking):
+        offset = state.step - start
+        live_stage2 = offset in expected_offsets
+        allowed = live_names if live_stage2 else pack["layout"].keys()
+        assert layout.keys() == allowed
+        assert {name for name, i in slots.items() if i not in state.pruner.exclude} == allowed
+        assert ranking["layer_costs"] == ({stage3: .75, **dict.fromkeys(pack["stage2_live_layout"], 1.)}
+                                          if live_stage2 else pack["layer_costs"])
+        assert ranking.get("live_stage2_max_count") == maximum
+        if not attempted:
+            attempted.append("failed selection")
+            raise RuntimeError("selection failed")
+        attempted.append(offset)
+        selected_stage2 = live_stage2 and not (empty_added and offset == 264)
+        layer_counts = {stage3: target - int(selected_stage2)}
+        if selected_stage2:
+            layer_counts[stage2] = 1
+        edits = {}
+        for name, count in layer_counts.items():
+            first = offset // 132 * (target + 2) if name == stage3 else offset // 132 - 1
+            indexes = torch.arange(first, first + count)
+            weights = state.prunables[slots[name]].param.detach().flatten()[indexes]
+            edits[name] = {"index": indexes, "value": weights, "wdw": torch.full_like(weights, .00005 if maximum else .0001)}
+        return edits, {"cut_target": target, "pos_n": target, "neg_n": 0, "stage2_count": int(selected_stage2),
+                       "live_stage2_cut_fraction": .18, "stage2_limit": 1,
+                       "pos_sum": math.fsum(edit["wdw"].double().sum().item() for edit in edits.values())}
+
+    monkeypatch.setattr(reconstruction, "select_edits", select)
+    with closing(Logger(tmp_path / "hooks", tensorboard=False)) as logger:
+        prune = next(hook for hook in standard_hooks(state, logger, tmp_path, start=start) if hook.name == "prune")
+        state.step = start + 132
+        state.collector.steps = 132
+        with pytest.raises(RuntimeError, match="selection failed"):
+            prune.fn(state)
+        assert state.pruner.exclude is base_exclusions
+        for offset in range(132, (cuts + 1) * 132, 132):
+            state.step = start + offset
+            if prune.due(state.step):
+                prune.fn(state)
+                assert state.pruner.exclude is base_exclusions
+                if empty_added and offset == 264:
+                    assert state.stop
+                    assert state.tracker[trainer.STAGE2_ALLOCATION_STOP] == start + 264
+                    assert state.halt.masks[slots[stage2]].count_nonzero().item() == 1
+                    assert state.pruner.history[-1]["step"] == start + 132
+                    return
+    assert attempted == ["failed selection", *range(132, cuts * 132, 132)]
+    assert state.halt.masks[slots[stage2]].count_nonzero().item() == len(expected_offsets)
+
+
+@pytest.mark.parametrize("invalid", ["missing", "extra", "width", "dtype", "nonfinite", "opening"])
+def test_invalid_live_stage2_layout_leaves_the_frozen_opening_unapplied(stage2_live_opening, invalid):
+    trainer, build, pack = stage2_live_opening
+    state = build(True)
+    supplemental = pack["stage2_live_layout"]
+    linear = "blocks.2.linear.weight"
+    if invalid == "missing":
+        del supplemental[linear]
+    elif invalid == "extra":
+        supplemental["blocks.2.grouped.weight"] = torch.eye(64)[None]
+    elif invalid == "width":
+        supplemental[linear] = supplemental[linear][:1]
+    elif invalid == "dtype":
+        supplemental[linear] = supplemental[linear].double()
+    elif invalid == "nonfinite":
+        supplemental[linear][0, 0, 0] = torch.inf
+    else:
+        pack["edits"][linear] = pack["edits"]["blocks.3.weight"]
+    with pytest.raises(ValueError, match="Invalid supplemental Stage 2 reconstruction"):
+        trainer.apply_bounded_opening(state, pack, "frozen", resume=False)
+    assert state.halt.n_pruned() == 0
+    assert state.pruner.history == []
+
+
+def test_event_probe_captures_the_values_on_both_sides_of_the_edit(tmp_path):
+    state = build_state(load(ROOT / "configs/base.yaml", OVERRIDES), model=TinyNet(), num_classes=2)
+    state.step = 3
+    before = state.prunables[0].param.detach().clone()
+    (tmp_path / "config.json").write_text(json.dumps(to_dict(state.cfg)))
+
+    def prune(state):
+        state.halt.prune([torch.ones_like(before, dtype=torch.bool), *[None] * (len(state.prunables) - 1)])
+
+    hooks = [Hook(3, prune, name="prune")]
+    hooks = event_probe_hooks(state, hooks, tmp_path, 0, [3], first_cut_applied=False)
+    for hook in hooks:
+        if hook.due(state.step):
+            hook.fn(state)
+    event = tmp_path / "event_probe/step_00000003"
+    saved = torch.load(event / "before/ckpt/step_00000003_probe/model.pt", weights_only=True)
+    after = torch.load(event / "model-after.pt", weights_only=True)
+    name = state.prunables[0].name
+    assert torch.equal(saved[name], before) and after[name].count_nonzero() == 0
 
 
 def test_generated_json_recipe_preserves_optimizer_numbers(tmp_path):
@@ -150,7 +370,8 @@ def test_fixed_tail_keeps_full_adam_and_updates_only_late_layers(packed, tmp_pat
     assert not torch.equal(full.model.c1.weight, state.model.c1.weight)
 
 
-def test_affine_recovery_updates_norm_and_layer_scale_with_the_mask_fixed(packed, tmp_path):
+@pytest.mark.parametrize("average", [False, True])
+def test_affine_recovery_updates_norm_and_layer_scale_with_the_mask_fixed(packed, tmp_path, average):
     class AffineNet(TinyNet):
         def __init__(self):
             super().__init__()
@@ -161,8 +382,10 @@ def test_affine_recovery_updates_norm_and_layer_scale_with_the_mask_fixed(packed
             h = self.pw(self.dw(torch.relu(self.c1(x))))
             return self.classifier(self.norm(h.mean((2, 3))) * self.scale["gamma"])
 
+    averaging = ["collector.enabled=false", "train.eval_every=2", "train.recovery_weight_average_every=2",
+                 "train.fixed_recovery_average_start=0"] if average else []
     cfg = load(ROOT / "configs/base.yaml", [*OVERRIDES, f"data.root={packed}", "prune.enabled=false",
-                "defrost.enabled=false", "train.head_only=true", "train.recovery_affine=true"])
+                "defrost.enabled=false", "train.head_only=true", "train.recovery_affine=true", *averaging])
     state = build_state(cfg, model=AffineNet(), num_classes=2)
     index = next(i for i, item in enumerate(state.prunables) if item.name.startswith("classifier"))
     with torch.no_grad():
@@ -170,7 +393,8 @@ def test_affine_recovery_updates_norm_and_layer_scale_with_the_mask_fixed(packed
         state.halt.params[index][0, 0] = 0
     before = {name: p.detach().clone() for name, p in state.model.named_parameters()}
     loader, sampler = train_loader(packed, aug_cfg(cfg), 4, cfg.seed, workers=0)
-    train(state, loader, sampler, 3, [])
+    hooks = [Hook(2, lambda _: None, name="eval")] if average else []
+    train(state, loader, sampler, 3, hooks)
     expected = {"classifier.weight", "classifier.bias", "norm.weight", "scale.gamma"}
     changed = {name for name, p in state.model.named_parameters() if not torch.equal(before[name], p)}
     assert changed == expected
@@ -179,6 +403,13 @@ def test_affine_recovery_updates_norm_and_layer_scale_with_the_mask_fixed(packed
     assert {name for name, p in restored.model.named_parameters() if p.requires_grad} == expected
     assert restored.step == 3 and torch.equal(restored.halt.masks[index], state.halt.masks[index])
     assert restored.halt.params[index][0, 0] == 0
+    if average:
+        for current in (state, restored):
+            selected = {id(p) for p in current.recovery_average.parameters}
+            assert {name for name, p in current.model.named_parameters() if id(p) in selected} == expected
+        assert restored.recovery_average.anchors is not None
+        for left, right in zip(state.recovery_average.anchors, restored.recovery_average.anchors, strict=True):
+            assert torch.equal(left, right)
 
 
 @pytest.mark.parametrize("train_img_size", [None, 48])
@@ -367,6 +598,90 @@ def test_fixed_mask_weight_average_resumes_mid_interval(packed, tmp_path):
     assert resumed.recovery_average.state_dict()["anchors"] is None
 
 
+@pytest.mark.parametrize(("tail_updates", "spaced", "ordinary"), [
+    (500, False, False), (1000, False, False), (250, True, False), (500, True, False),
+    (250, True, True), (500, True, True),
+])
+def test_staged_control_resumes_with_the_same_weights_optimizer_and_holdouts(
+    packed, tmp_path, monkeypatch, tail_updates, spaced, ordinary,
+):
+    subprocess.run([sys.executable, str(ROOT / "scripts/predecode.py"), "--root", str(packed),
+                    "--split", "holdout", "--size", "32", "--workers", "0"], check=True, capture_output=True)
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    entry = importlib.import_module("train")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(entry, "build_state", lambda cfg: build_state(cfg, model=TinyNet(), num_classes=2))
+    cfg = ROOT / "configs/base.yaml"
+    start, stage = 13, 263
+    end = stage + tail_updates
+    if spaced:
+        end = start + (3250 if ordinary else 2250)
+        stage = end - tail_updates
+        good = {"top1": .84, "top5": .96, "loss": .63}
+        monkeypatch.setattr("sparsify.train.hooks.evaluate", lambda *_: good)
+        monkeypatch.setattr("sparsify.train.hooks.evaluate_deterministic_holdout", lambda *_: good)
+    average_from = start + (2250 if ordinary else 1000 if spaced else 0)
+    options = [*OVERRIDES, f"data.root={packed}", "data.eval_splits=[holdout]", "collector.enabled=false",
+               "prune.enabled=false", "defrost.enabled=false", f"train.steps={end - start}", "train.keep_last=2",
+               "train.eval_every=250", "train.eval_relative=true", "train.recovery_weight_average_every=250",
+               f"train.fixed_recovery_average_start={average_from}", "train.log_every=250"]
+    if spaced:
+        strict_start = start + 2750 if ordinary else average_from + 250
+        decay_start = start + 2000 if ordinary else average_from
+        options.extend(["train.eval_at_start=false", "train.early_holdout_every=500", "train.max_holdout_loss=.72",
+                        "train.min_holdout_top1=.82", "train.deterministic_recovery_holdout=true",
+                        f"train.deterministic_recovery_holdout_start={strict_start}", f"train.ckpt_every={end-start}",
+                        "optim.schedule=linear_tail_recovery", f"optim.recovery_start_step={decay_start}",
+                        "optim.recovery_decay_steps=1250", "optim.min_lr_ratio=.5"])
+    parent = build_state(load(cfg, options), model=TinyNet(), num_classes=2)
+    parent.step = start
+    if spaced:
+        parent.scheduler.last_epoch = start
+    parent_path = checkpoint.save(parent, tmp_path / "parent")
+
+    def run(name, flags=(), overrides=()):
+        monkeypatch.setattr(sys, "argv", ["train.py", "--config", str(cfg), "--init", str(parent_path), *flags,
+                                       "--set", *options, f"run={name}", *overrides])
+        entry.main()
+        return tmp_path / "runs" / name
+
+    whole_run = run("whole")
+    stage_options = [f"train.staged_endpoint={stage}"]
+    staged_run = run("staged", ["--stop-at-stage"], stage_options)
+    assert checkpoint.resolve(staged_run, "latest").name == f"step_{stage:08d}"
+    assert json.loads((staged_run / "config.json").read_text())["train"]["steps"] == end - start
+    run("staged", ["--resume", "latest"], stage_options)
+    assert checkpoint.exists(staged_run, stage) is not None
+    assert checkpoint.resolve(staged_run, "latest").name == f"step_{end:08d}"
+
+    whole, resumed = (build_state(load(cfg, options), model=TinyNet(), num_classes=2) for _ in range(2))
+    checkpoint.load(whole, checkpoint.resolve(whole_run, "latest"))
+    checkpoint.load(resumed, checkpoint.resolve(staged_run, "latest"))
+    for wanted, actual in zip(whole.model.parameters(), resumed.model.parameters(), strict=True):
+        assert torch.equal(actual, wanted)
+        for key in ("step", "exp_avg", "exp_avg_sq"):
+            assert torch.equal(resumed.optimizer.state[actual][key], whole.optimizer.state[wanted][key])
+    assert resumed.scheduler.state_dict() == whole.scheduler.state_dict()
+
+    def holdouts(run_dir):
+        metrics = map(json.loads, (run_dir / "metrics.jsonl").read_text().splitlines())
+        return [(row["step"], row["loss"], row["top1"], row.get("evaluator")) for row in metrics if row["kind"] == "holdout"]
+
+    measured = holdouts(staged_run)
+    expected_steps = list(range(stage, end + 1, 250))
+    if spaced:
+        expected_steps = [*range(start + 500, strict_start, 500), *range(strict_start, end + 1, 250)]
+    assert [row[0] for row in measured] == expected_steps
+    if spaced:
+        assert [row[-1] for row in measured] == ["deterministic_eager" if step >= strict_start else None for step in expected_steps]
+    assert measured == holdouts(whole_run)
+    # A resumed reference can take more than one checkpoint before the tail completes.
+    resumed.cfg.train.staged_endpoint = stage
+    resumed.step = end + 1
+    checkpoint.save(resumed, staged_run, keep_last=2)
+    assert checkpoint.exists(staged_run, stage) is not None
+
+
 @pytest.mark.parametrize("resume_step", [5, 6, 7, 8])
 @pytest.mark.parametrize("raised_lr", [None, .0075])
 @pytest.mark.parametrize("delay", [0, 2])
@@ -425,6 +740,252 @@ def test_bounded_weight_average_starts_after_final_return_and_resumes(packed, tm
     assert resumed_rates == rates[resume_step:]
     for wanted, actual in zip(whole.model.parameters(), resumed.model.parameters(), strict=True):
         assert torch.equal(actual, wanted)
+
+
+def test_single_opening_runs_only_its_return_and_starts_averaging_after_it(packed):
+    start = 13
+    cfg = load(ROOT / "configs/base.yaml", [
+        *OVERRIDES, f"data.root={packed}", "prune.bounded_pack=frozen.pt", "prune.bounded_method=curvature",
+        "prune.bounded_digest=checked", "prune.bounded_single_opening=true", "prune.fresh_window=true",
+        "prune.budget_neg=0", "prune.until_offset=0", "defrost.until_offset=1",
+        f"train.collect_until_step={start + 1}", "train.eval_every=2", "train.eval_relative=true",
+        "train.recovery_weight_average_every=2", f"train.moving_recovery_average_start={start + 2}",
+    ])
+    state = build_state(cfg, model=TinyNet(), num_classes=2)
+    state.step = start
+    observed = []
+    loader, sampler = train_loader(packed, aug_cfg(cfg), 4, cfg.seed, workers=0)
+    hooks = [Hook(3, lambda _: pytest.fail("repeated the archived opening"), offset=start, name="prune", after=start, until=start),
+             Hook(3, lambda state: observed.append(("return", state.step)), offset=start + 1,
+                  name="defrost", after=start, until=start + 1),
+             Hook(2, lambda state: observed.append(("average", state.recovery_average.anchor_step)), offset=start, name="eval")]
+    with pytest.raises(ValueError, match="does not follow the bounded return"):
+        train(state, loader, sampler, start + 4, hooks)
+    state.tracker["bounded_initial"] = {"sha256": "checked", "method": "curvature"}
+    train(state, loader, sampler, start + 4, hooks)
+    assert observed == [("return", start + 1), ("average", start + 2), ("average", start + 4)]
+
+
+def test_direct_no_cut_control_matches_the_checkpoint_handoff(packed, tmp_path):
+    start, boundary, end = 10, 18, 24
+    average_from = start + 2
+    common = [*OVERRIDES, f"data.root={packed}", "collector.enabled=false", "prune.enabled=false", "defrost.enabled=false",
+              "train.eval_every=2", "train.eval_relative=true", "train.recovery_weight_average_every=2"]
+
+    def build(anchor, *optim):
+        cfg = load(ROOT / "configs/base.yaml", [*common, f"train.fixed_recovery_average_start={anchor}", *optim])
+        return build_state(cfg, model=TinyNet(), num_classes=2)
+
+    def advance(state, limit):
+        loader, sampler = train_loader(packed, aug_cfg(state.cfg), 4, state.cfg.seed, workers=0)
+        rates, logits = [], []
+        state.optimizer.register_step_pre_hook(lambda optimizer, *_: rates.append([g["lr"] for g in optimizer.param_groups]))
+
+        def score(state):
+            if state.step > boundary:
+                with torch.no_grad():
+                    logits.append(state.model(torch.ones(1, 3, 16, 16)).detach().clone())
+
+        train(state, loader, sampler, limit, [Hook(2, score, start, "eval")])
+        return rates, logits
+
+    parent = build(average_from, "optim.schedule=constant")
+    parent.step = parent.scheduler.last_epoch = start
+    source = checkpoint.save(parent, tmp_path / "parent")
+
+    prefix = build(average_from, "optim.schedule=linear_tail_recovery", f"optim.recovery_start_step={average_from}",
+                   "optim.recovery_decay_steps=10", "optim.min_lr_ratio=1")
+    checkpoint.load(prefix, source, branch=True)
+    prefix_rates, _ = advance(prefix, boundary)
+    handoff = checkpoint.save(prefix, tmp_path / "prefix")
+
+    tail = build(boundary, "optim.schedule=constant")
+    checkpoint.load(tail, handoff, branch=True)
+    tail_rates, tail_logits = advance(tail, end)
+
+    direct = build(average_from, "optim.schedule=constant")
+    checkpoint.load(direct, source, branch=True)
+    direct_rates, direct_logits = advance(direct, end)
+    assert direct_rates == prefix_rates + tail_rates
+    assert torch.equal(torch.stack(direct_logits), torch.stack(tail_logits))
+    assert direct.scheduler.state_dict() == tail.scheduler.state_dict()
+    for wanted, actual in zip(tail.model.parameters(), direct.model.parameters(), strict=True):
+        assert torch.equal(actual, wanted)
+        for key in ("step", "exp_avg", "exp_avg_sq"):
+            assert torch.equal(direct.optimizer.state[actual][key], tail.optimizer.state[wanted][key])
+
+
+@pytest.mark.parametrize("cuts", [1, 2, 4, 8, 13])
+def test_bounded_checkpoint_retires_gradients_only_after_final_return(packed, tmp_path, monkeypatch, cuts):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    pilot = importlib.import_module("pruning_pilot")
+    sustained = importlib.import_module("pruning_sustained")
+    start, offset, digest = 13, 69, "a" * 64
+    last_cut = start + (cuts - 1) * 132
+    returned = last_cut + offset
+    overrides = [*OVERRIDES, f"data.root={packed}", f"init.ckpt=parent/ckpt/step_{start:08d}",
+                 "collector.enabled=true", "collector.beta=0", "prune.every=132", "prune.budget_neg=0",
+                 "prune.bounded_pack=frozen.pt", "prune.bounded_method=curvature", f"prune.bounded_digest={digest}",
+                 f"prune.bounded_single_opening={str(cuts == 1).lower()}", "prune.fresh_window=true",
+                 f"prune.until_offset={last_cut - start}", "defrost.every=132", "defrost.offset=69",
+                 f"defrost.until_offset={returned - start}", "defrost.repair_recent=true",
+                 f"train.collect_until_step={returned}", "train.retire_expired_collector=true", "train.eval_every=2", "train.eval_relative=true",
+                 "train.recovery_weight_average_every=2", f"train.moving_recovery_average_start={returned + 1}"]
+    if cuts in (2, 8, 13):
+        overrides.append("prune.layer_prefix=blocks.3.")
+    if cuts in (8, 13):
+        overrides.extend(("prune.exclude_groups=[stem, classifier]", "defrost.protect_ticks=8"))
+
+    class ScopedTinyNet(TinyNet):
+        def __init__(self):
+            super().__init__()
+            self.blocks = nn.Sequential(nn.Identity(), nn.Identity(), nn.Identity(), nn.Sequential(self.pw))
+            del self.pw
+
+        def forward(self, x):
+            return self.classifier(torch.relu(self.blocks(self.dw(torch.relu(self.c1(x))))).mean((2, 3)))
+
+    model = ScopedTinyNet if cuts in (2, 8, 13) else TinyNet
+
+    def build():
+        torch.manual_seed(0)
+        return build_state(load(ROOT / "configs/base.yaml", overrides), model=model(), num_classes=2)
+
+    def apply_cut(state):
+        slot = next(i for i, p in enumerate(state.halt.params) if p.ndim == 4 and p.shape[-2:] == (1, 1))
+        parameter = state.halt.params[slot]
+        indices = (~state.halt.masks[slot].flatten()).nonzero().flatten()[:16 if cuts == 1 else 4]
+        assert indices.numel()
+        state.defroster.stage_recent_victims(state.step, {slot: (indices, parameter.detach().flatten()[indices])})
+        masks = [None] * len(state.halt.params)
+        masks[slot] = torch.zeros_like(parameter, dtype=torch.bool)
+        masks[slot].flatten()[indices] = True
+        state.removed_since_defrost = state.halt.prune(masks)
+        state.pruner.history.append({"step": state.step})
+        state.collector.reset()
+
+    def open_mask(state):
+        state.step = start
+        apply_cut(state)
+        state.tracker["bounded_initial"] = {"sha256": digest, "method": "curvature"}
+
+    def advance(state, end):
+        loader, sampler = train_loader(packed, aug_cfg(state.cfg), 4, state.cfg.seed, workers=0)
+        with closing(Logger(tmp_path / "logs", tensorboard=False)) as logger:
+            hooks = [Hook(132, apply_cut, start, "prune", after=start, until=last_cut),
+                     Hook(132, defrost_hook(logger, recent_offset=offset), start + offset, "defrost", after=start, until=returned),
+                     Hook(2, lambda _: None, start, "eval")]
+            train(state, loader, sampler, end, hooks)
+
+    def same_training_state(a, b):
+        for expected, actual in zip(a.model.parameters(), b.model.parameters(), strict=True):
+            assert torch.equal(actual, expected)
+            for key in ("step", "exp_avg", "exp_avg_sq"):
+                assert torch.equal(b.optimizer.state[actual][key], a.optimizer.state[expected][key])
+        assert a.scheduler.state_dict() == b.scheduler.state_dict()
+        assert all(torch.equal(x, y) for x, y in zip(a.halt.masks + a.halt.protect, b.halt.masks + b.halt.protect, strict=True))
+
+    baseline, partial = build(), build()
+    open_mask(baseline)
+    open_mask(partial)
+    end = returned + 7
+    advance(baseline, end)
+    run = tmp_path / "moving"
+    run.mkdir()
+    config = run / "config.json"
+    config.write_text(json.dumps(to_dict(partial.cfg)))
+    if cuts > 1:
+        advance(partial, start + offset + 1)
+        assert (checkpoint.save(partial, run) / "collector.pt").is_file()
+    advance(partial, returned - 2)
+    before = checkpoint.save(partial, run)
+    assert (before / "collector.pt").is_file()
+    resumed = build()
+    checkpoint.load(resumed, before)
+    assert resumed.collector.steps == offset - 2
+    assert all(value.dtype == torch.float32 for value in resumed.collector.grads)
+    advance(resumed, returned)
+    assert (checkpoint.save(resumed, run) / "collector.pt").is_file()
+    advance(resumed, returned + 3)
+    compact = checkpoint.save(resumed, run)
+    meta_path = compact / "meta.json"
+    meta = json.loads(meta_path.read_bytes())
+    expected = {"version": 1, "cut_step": last_cut, "return_step": returned, "opening_sha256": digest}
+    if cuts > 1:
+        expected.update(version=2, cut_steps=list(range(start, last_cut + 1, 132)))
+    assert meta[checkpoint.EXPIRED_COLLECTOR] == expected
+    assert not (compact / "collector.pt").exists()
+    assert pilot.complete_checkpoint(run, resumed.step) == compact
+    if cuts in (8, 13):
+        from sparsify.train.checkpoint_format import expired_collector_receipt
+
+        unscoped = to_dict(resumed.cfg)
+        del unscoped["prune"]["layer_prefix"]
+        assert expired_collector_receipt(unscoped, meta) is None
+    files = sustained.checkpoint_digest_files(compact)
+    assert config in files and "collector.pt" not in {file.name for file in files}
+    with pytest.raises(ValueError, match="gradient window ended"):
+        saved_collector_path(compact)
+
+    continued = build()
+    checkpoint.load(continued, compact)
+    assert continued.collector.steps == 0
+    advance(continued, end)
+    same_training_state(baseline, continued)
+    assert baseline.defroster.history == continued.defroster.history
+    assert all(torch.equal(x, y) for x, y in zip(baseline.recovery_average.anchors, continued.recovery_average.anchors, strict=True))
+    assert not (checkpoint.save(continued, run) / "collector.pt").exists()
+
+    legacy_run = tmp_path / "legacy"
+    legacy_run.mkdir()
+    legacy_recipe = to_dict(resumed.cfg)
+    legacy_recipe["train"].pop("retire_expired_collector")
+    (legacy_run / "config.json").write_text(json.dumps(legacy_recipe))
+    legacy = checkpoint.save(resumed, legacy_run)
+    assert (legacy / "collector.pt").is_file()
+    full_resume = build()
+    checkpoint.load(full_resume, legacy)
+    assert full_resume.collector.steps == offset
+    fresh, from_legacy = build(), build()
+    timings = {}
+    checkpoint.load(fresh, compact, branch=True, fresh_gradients=True, component_timings=timings)
+    checkpoint.load(from_legacy, legacy, branch=True, fresh_gradients=True)
+    assert set(timings) == {"model", "optimizer", "halt"}
+    assert all(row["read_seconds"] >= 0 and row["apply_seconds"] >= 0 for row in timings.values())
+    same_training_state(fresh, from_legacy)
+    assert fresh.collector.steps == from_legacy.collector.steps == 0
+    with pytest.raises(ValueError, match="requires fresh gradients"):
+        checkpoint.load(build(), compact, branch=True)
+
+    benchmark = importlib.import_module("pruning_2070")
+    pin = tmp_path / "benchmark-parent"
+    benchmark.pin_checkpoint(compact, pin)
+    fixed_cfg = load(ROOT / "configs/base.yaml", [*OVERRIDES, "collector.enabled=false", "prune.enabled=false", "defrost.enabled=false"])
+    fixed = build_state(fixed_cfg, model=model(), num_classes=2)
+    checkpoint.load(fixed, pin, branch=True)
+    same_training_state(fresh, fixed)
+
+    defroster_path = compact / "defroster.pt"
+    original_return = defroster_path.read_bytes()
+    changed_return = torch.load(defroster_path, weights_only=True)
+    changed_return["history"][-cuts]["step"] -= 1
+    torch.save(changed_return, defroster_path)
+    with pytest.raises(ValueError, match="does not match the saved return history"):
+        checkpoint.load(build(), compact)
+    defroster_path.write_bytes(original_return)
+
+    meta[checkpoint.EXPIRED_COLLECTOR]["return_step"] += 1
+    meta_path.write_text(json.dumps(meta))
+    with pytest.raises(pilot.IncompleteCheckpoint, match="Incomplete checkpoint"):
+        pilot.complete_checkpoint(run, resumed.step)
+    with pytest.raises(ValueError, match="Invalid expired gradient collector receipt"):
+        sustained.checkpoint_digest_files(compact)
+    with pytest.raises(ValueError, match="Invalid expired gradient collector receipt"):
+        checkpoint.load(build(), compact)
+    meta.pop(checkpoint.EXPIRED_COLLECTOR)
+    meta_path.write_text(json.dumps(meta))
+    with pytest.raises(ValueError, match="requires saved gradients"):
+        checkpoint.load(build(), compact)
 
 
 def test_fixed_control_reproduces_bounded_softplus_prefix(packed):
@@ -488,7 +1049,8 @@ def test_averaged_feature_phase_switches_at_the_anchor_and_resumes(packed, tmp_p
         assert torch.equal(wanted, actual)
 
 
-def test_named_backbone_recovery_keeps_checkpointed_gradients_and_resumes(packed, tmp_path):
+@pytest.mark.parametrize("backbone_only", [False, True])
+def test_named_backbone_recovery_keeps_checkpointed_gradients_and_resumes(packed, tmp_path, backbone_only):
     from timm.models._manipulate import checkpoint_seq
 
     class CheckpointedBackbone(TinyBackbone):
@@ -506,9 +1068,10 @@ def test_named_backbone_recovery_keeps_checkpointed_gradients_and_resumes(packed
         *OVERRIDES, f"data.root={packed}", "prune.enabled=false", "defrost.enabled=false", "collector.enabled=false",
         "train.eval_every=2", "train.recovery_weight_average_every=2", "train.fixed_recovery_average_start=4",
         "train.averaged_fixed_backbone_blocks=[[0,0],[1,0]]",
+        *(["train.averaged_fixed_backbone_only=true"] if backbone_only else []),
     ])
     original = CheckpointedBackbone().state_dict()
-    scope = ("blocks.0.0.", "blocks.1.0.", "msfa.", "classifier.")
+    scope = ("blocks.0.0.", "blocks.1.0.") if backbone_only else ("blocks.0.0.", "blocks.1.0.", "msfa.", "classifier.")
     expected = {name for name in original if name.startswith(scope)}
 
     def replay(end, run_dir, resume=None):
@@ -533,10 +1096,15 @@ def test_named_backbone_recovery_keeps_checkpointed_gradients_and_resumes(packed
     assert gradients == [(step, set(original) if step < 4 else expected) for step in range(8)]
     assert [event["step"] for event in events] == [4]
     assert events[0]["configured_step"] == 4 and events[0]["backbone_blocks"] == [[0, 0], [1, 0]]
-    assert events[0]["trainable_parameters"] == 3234 and "last_blocks" not in events[0]
+    assert events[0]["trainable_parameters"] == sum(original[name].numel() for name in expected)
+    assert events[0].get("backbone_only", False) is backbone_only and "last_blocks" not in events[0]
     assert whole.model.grad_checkpointing
     for name, param in whole.model.named_parameters():
         assert whole.optimizer.state[param]["step"] == (8 if name in expected else 4)
+    if backbone_only:
+        prefix, _, _ = replay(4, tmp_path / "prefix")
+        for name, tensor in prefix.model.state_dict().items():
+            assert torch.equal(tensor, whole.model.state_dict()[name]) is (name not in expected)
 
     split, _, _ = replay(5, tmp_path / "split")
     stored = checkpoint.save(split, tmp_path / "saved")
@@ -555,6 +1123,8 @@ def test_named_backbone_recovery_keeps_checkpointed_gradients_and_resumes(packed
     ["train.averaged_fixed_backbone_blocks=[[0,false]]"],
     ["train.averaged_fixed_backbone_blocks=[[-1,0]]"],
     ["train.averaged_fixed_backbone_blocks=[0,0]"],
+    ["train.averaged_fixed_backbone_only=true", "train.averaged_fixed_backbone_blocks=[]"],
+    ["train.averaged_fixed_backbone_only=true", "train.averaged_fixed_backbone_blocks=null"],
     ["train.fixed_recovery_average_start=null"],
     ["train.averaged_fixed_tail_blocks=0"],
     ["train.fixed_tail_blocks=0"],
@@ -567,7 +1137,7 @@ def test_named_backbone_recovery_rejects_invalid_scope(overrides):
         "train.recovery_weight_average_every=2", "train.fixed_recovery_average_start=4",
         "train.averaged_fixed_backbone_blocks=[[0,0]]", *overrides,
     ])
-    with pytest.raises(ValueError, match="backbone|averaging|average anchor"):
+    with pytest.raises(ValueError, match="(?i)backbone|averaging|average anchor"):
         build_state(cfg, model=TinyBackbone(), num_classes=2)
 
 
@@ -585,10 +1155,15 @@ def test_named_backbone_recovery_rejects_separate_training_forward():
         configure_training(state)
 
 
-@pytest.mark.parametrize(("prior", "requested", "changes"), [
-    ([[0, 0]], "[[0,1]]", True), (None, "[[0,0]]", True), (None, "null", False),
+@pytest.mark.parametrize(("prior", "requested", "prior_only", "requested_only", "error"), [
+    ([[0, 0]], "[[0,1]]", False, False, "blocks"),
+    (None, "[[0,0]]", False, False, "blocks"),
+    (None, "null", False, False, None),
+    ([[0, 0]], "[[0,0]]", True, False, "scope"),
+    ([[0, 0]], "[[0,0]]", False, True, "scope"),
 ])
-def test_named_backbone_recovery_resume_checks_config_identity(tmp_path, monkeypatch, prior, requested, changes):
+def test_named_backbone_recovery_resume_checks_config_identity(tmp_path, monkeypatch, prior, requested,
+                                                               prior_only, requested_only, error):
     import importlib
     import sys
 
@@ -598,21 +1173,24 @@ def test_named_backbone_recovery_resume_checks_config_identity(tmp_path, monkeyp
     previous = to_dict(load(config, overrides))
     if prior is not None:
         previous["train"]["averaged_fixed_backbone_blocks"] = prior
+    if prior_only:
+        previous["train"]["averaged_fixed_backbone_only"] = True
     run = tmp_path / "runs" / "named"
     run.mkdir(parents=True)
     (run / "config.json").write_text(json.dumps(previous))
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(sys, "argv", ["train", "--config", str(config), "--resume", "latest",
-                                      "--set", *overrides, f"train.averaged_fixed_backbone_blocks={requested}"])
+                                      "--set", *overrides, f"train.averaged_fixed_backbone_blocks={requested}",
+                                      f"train.averaged_fixed_backbone_only={requested_only}"])
     entrypoint = importlib.import_module("train")
 
     def reached_model_setup(_):
         raise RuntimeError("model setup reached")
 
     monkeypatch.setattr(entrypoint, "build_state", reached_model_setup)
-    if changes:
-        with pytest.raises(ValueError, match="fixed backbone blocks changed on resume"):
+    if error:
+        with pytest.raises(ValueError, match=f"fixed backbone {error} changed on resume"):
             entrypoint.main()
     else:
         with pytest.raises(RuntimeError, match="model setup reached"):
@@ -745,18 +1323,24 @@ def test_averaged_recovery_margin_rejects_invalid_training_inputs(packed, overri
         build_state(cfg, model=TinyNet(), num_classes=2)
 
 
-def test_delayed_weight_average_interpolates_at_the_following_boundaries():
+@pytest.mark.parametrize(("fraction", "first", "last"), [(.5, 4., 5.5), (.25, 3.5, 4.375)])
+def test_delayed_weight_average_interpolates_at_the_following_boundaries(fraction, first, last):
     from sparsify.train.averaging import RecoveryWeightAverage
 
     parameter = nn.Parameter(torch.tensor([0.]))
-    average = RecoveryWeightAverage([parameter], 2, activation_step=3)
+    average = RecoveryWeightAverage([parameter], 2, activation_step=3, new_fraction=fraction)
     average.begin(0)
     observed = []
     with torch.no_grad():
         for step in range(1, 8):
             parameter.fill_(step)
             observed.append((average.update(step), parameter.item()))
-    assert observed == [(False, 1.), (False, 2.), (False, 3.), (False, 4.), (True, 4.), (False, 6.), (True, 5.5)]
+    assert observed == [(False, 1.), (False, 2.), (False, 3.), (False, 4.), (True, first), (False, 6.), (True, last)]
+    saved = average.state_dict()
+    assert saved.get("new_fraction") == (None if fraction == .5 else fraction)
+    RecoveryWeightAverage([parameter], 2, activation_step=3, new_fraction=fraction).load_state_dict(saved)
+    with pytest.raises(ValueError, match="Invalid saved recovery weight average"):
+        RecoveryWeightAverage([parameter], 2, activation_step=3, new_fraction=1 - fraction if fraction != .5 else .25).load_state_dict(saved)
 
 
 def test_fixed_mask_training_without_collection_keeps_weights_and_resume(packed, tmp_path):
@@ -783,6 +1367,70 @@ def test_fixed_mask_training_without_collection_keeps_weights_and_resume(packed,
         assert torch.equal(actual, wanted)
 
 
+@pytest.mark.parametrize("nonfinite", [False, True])
+def test_fixed_mask_sam_uses_a_matched_second_pass_and_resumes(packed, tmp_path, nonfinite):
+    class ObservedNet(TinyNet):
+        def __init__(self):
+            super().__init__()
+            self.views = []
+            self.register_buffer("forward_count", torch.zeros((), dtype=torch.int64))
+
+        def forward(self, x):
+            self.forward_count.add_(1)
+            self.views.append((torch.rand(()).item(), self.c1.weight.detach().clone()))
+            logits = super().forward(x)
+            return logits * torch.nan if nonfinite and len(self.views) == 2 else logits
+
+    cfg = load(ROOT / "configs/base.yaml", [
+        *OVERRIDES, f"data.root={packed}", "prune.enabled=false", "defrost.enabled=false", "collector.enabled=false",
+        "train.eval_every=2", "train.recovery_weight_average_every=2", "train.fixed_recovery_average_start=0",
+        "train.fixed_recovery_sam_radius=0.05",
+    ])
+    original = ObservedNet().state_dict()
+
+    def replay(end, resume=None):
+        model = ObservedNet()
+        state = build_state(cfg, model=model, num_classes=2)
+        model.load_state_dict(original)
+        state.halt.masks[0][0, 0, 0, 0] = True
+        state.halt.apply()
+        if resume is not None:
+            checkpoint.load(state, resume)
+        loader, sampler = train_loader(packed, aug_cfg(cfg), 4, cfg.seed, workers=0)
+        start = state.step
+
+        def observe(current):
+            clean, perturbed = model.views[-2:]
+            assert clean[0] == perturbed[0]
+            assert clean[1][0, 0, 0, 0] == perturbed[1][0, 0, 0, 0] == 0
+            assert not torch.equal(clean[1], perturbed[1])
+            assert torch.equal(current.model.c1.weight, clean[1])
+
+        hooks = [Hook(2, lambda _: None, name="eval")]
+        if nonfinite:
+            clean = model.c1.weight.detach().clone()
+            with pytest.raises(FloatingPointError, match="perturbed SAM loss or gradients"):
+                train(state, loader, sampler, end, hooks, after_backward=observe)
+            assert state.step == 0 and not state.optimizer.state
+            assert torch.equal(model.c1.weight, clean) and model.forward_count == 1
+            return state
+        train(state, loader, sampler, end, hooks, after_backward=observe)
+        assert len(model.views) == 2 * (end - start)
+        assert model.forward_count == end
+        return state
+
+    whole = replay(4)
+    if nonfinite:
+        return
+    resumed = replay(4, checkpoint.save(replay(1), tmp_path / "sam"))
+    for wanted, actual in zip(whole.model.parameters(), resumed.model.parameters(), strict=True):
+        assert torch.equal(wanted, actual)
+        for key, value in whole.optimizer.state[wanted].items():
+            assert torch.equal(value, resumed.optimizer.state[actual][key])
+    for wanted, actual in zip(whole.halt.masks, resumed.halt.masks, strict=True):
+        assert torch.equal(wanted, actual)
+
+
 def test_masked_weights_are_zero_and_logged(packed, tmp_path):
     s, l, sa, h, lg = _make(packed, tmp_path)
     train(s, l, sa, 12, h, lg, 5)
@@ -801,6 +1449,381 @@ def test_checkpoint_rotation(packed, tmp_path):
     names = sorted(p.name for p in (tmp_path / "ckpt").iterdir() if p.is_dir())
     assert names == ["step_00000003", "step_00000004", "step_00000004_baseline"]
     assert checkpoint.resolve(tmp_path).name == "step_00000004_baseline"
+
+
+def test_failed_checkpoint_flush_leaves_the_previous_step_available_for_retry(tmp_path, monkeypatch):
+    cfg = load(ROOT / "configs/base.yaml", OVERRIDES)
+    state = build_state(cfg, model=TinyNet(), num_classes=2)
+    previous = checkpoint.save(state, tmp_path, keep_last=1)
+    with torch.no_grad():
+        state.model.c1.weight.add_(1)
+    state.step = 1
+    flush_file = checkpoint.drop_page_cache
+
+    def flush(path, sync):
+        assert sync and checkpoint.resolve(tmp_path) == previous
+        if path.name == "optimizer.pt":
+            raise OSError("checkpoint flush failed")
+        flush_file(path, sync=True)
+
+    with monkeypatch.context() as changes:
+        changes.setattr(checkpoint, "drop_page_cache", flush)
+        with pytest.raises(OSError, match="checkpoint flush failed"):
+            checkpoint.save(state, tmp_path, keep_last=1)
+    assert checkpoint.resolve(tmp_path) == previous and previous.is_dir()
+    assert checkpoint.exists(tmp_path, 1) is None
+    current = checkpoint.save(state, tmp_path, keep_last=1)
+    assert checkpoint.resolve(tmp_path) == current and not previous.exists()
+    restored = build_state(cfg, model=TinyNet(), num_classes=2)
+    checkpoint.load(restored, current)
+    assert restored.step == 1 and torch.equal(restored.model.c1.weight, state.model.c1.weight)
+
+
+def bounded_collector_state(progressive=False):
+    cfg = load(ROOT / "configs/base.yaml", [
+        *OVERRIDES, "prune.bounded_pack=frozen.pt", "prune.bounded_method=curvature",
+        "prune.fresh_window=true", "prune.budget_neg=0", "train.collect_until_step=4",
+    ])
+    if progressive:
+        cfg.prune.until_offset = 3
+        cfg.defrost.until_offset = 4
+        cfg.train.eval_every = cfg.train.recovery_weight_average_every = 5
+        cfg.train.eval_relative = True
+        cfg.train.moving_recovery_average_start = 5
+    else:
+        cfg.train.recovery = SimpleNamespace(paired_holdout=[{"step": 5, "loss": .63, "top1": .836}])
+    state = build_state(cfg, model=TinyNet(), num_classes=2)
+    state.model(torch.ones(1, 3, 32, 32)).sum().backward()
+    state.collector.collect()
+    return state
+
+
+def fixed_mask_state():
+    cfg = load(ROOT / "configs/base.yaml", [*OVERRIDES, "prune.enabled=false", "defrost.enabled=false"])
+    return build_state(cfg, model=TinyNet(), num_classes=2)
+
+
+@pytest.mark.parametrize("outcome", ["passed", "safety_stop", "flush_error"])
+def test_terminal_holdout_stages_exact_payload_and_can_fall_back(tmp_path, monkeypatch, outcome):
+    state = fixed_mask_state()
+    state.step = 4
+    state.model(torch.ones(1, 3, 32, 32)).square().sum().backward()
+    state.optimizer.step()
+    state.scheduler.step()
+    expected = checkpoint.save(state, tmp_path / "synchronous")
+    run = tmp_path / "staged"
+    run.mkdir()
+    logger = Logger(run, tensorboard=False)
+    synchronous_flush = checkpoint.drop_page_cache
+    attempts = []
+
+    def flush(file, sync=False):
+        if file.parent.name.startswith(".terminal_"):
+            attempts.append(file.name)
+            if outcome == "flush_error" and file.name == "optimizer.pt":
+                raise OSError("the staging flush failed")
+        synchronous_flush(file, sync=sync)
+
+    def evaluate(model, batches, **kwargs):
+        assert state._terminal_payload.step == state.step
+        assert checkpoint.exists(run, state.step) is None
+        return {"top1": .83 if outcome == "safety_stop" else .85, "top5": .95, "loss": .63}
+
+    monkeypatch.setattr(checkpoint, "enough_memory_for_parent_pages", lambda: True)
+    monkeypatch.setattr(checkpoint, "drop_page_cache", flush)
+    monkeypatch.setattr("sparsify.train.hooks.evaluate_deterministic_holdout", evaluate)
+    hook = eval_hook(logger, {"holdout": list}, run, deterministic_holdout_start=state.step,
+                     min_holdout_top1=.835, stage_checkpoint_at=state.step)
+    hook(state)
+    logger.close()
+    terminal = checkpoint.exists(run, state.step)
+    if outcome == "safety_stop":
+        assert terminal is not None and state.stop
+    else:
+        assert terminal is None and not state.stop
+        terminal = checkpoint.save(state, run)
+        assert json.loads((terminal / "meta.json").read_bytes())["tracker"]["best"] == .85
+    assert attempts == ["model.pt", "optimizer.pt"]
+    assert checkpoint.resolve(run) == terminal
+    assert not list((run / "ckpt").glob(".terminal_*")) and not hasattr(state, "_terminal_payload")
+    for name in checkpoint.COMPONENTS:
+        original = expected / f"{name}.pt"
+        if original.is_file():
+            assert (terminal / original.name).read_bytes() == original.read_bytes()
+
+
+@pytest.mark.parametrize("moving", [False, True])
+def test_unchanged_halt_payload_survives_checkpoint_rotation(tmp_path, moving):
+    state = bounded_collector_state(progressive=True) if moving else fixed_mask_state()
+    state.halt.masks[0][0] = True
+    state.halt.protect[0][1] = 4
+    state.halt.apply()
+    if moving:
+        state.recovery_average.begin(3)
+        state.recovery_average.update(4)
+        state.recovery_average.update(5)
+    state.step = 5
+    first = checkpoint.save(state, tmp_path, keep_last=1)
+    inode = (first / "halt.pt").stat().st_ino
+    state.step = 6
+    if moving:
+        state.recovery_average.update(state.step)
+    second = checkpoint.save(state, tmp_path, keep_last=1)
+    assert not first.exists() and (second / "halt.pt").stat().st_ino == inode
+
+    restored = bounded_collector_state(progressive=True) if moving else fixed_mask_state()
+    checkpoint.load(restored, second)
+    assert restored.step == state.step
+    assert all(torch.equal(actual, original) for actual, original in zip(
+        restored.halt.masks + restored.halt.protect, state.halt.masks + state.halt.protect, strict=True,
+    ))
+
+
+@pytest.mark.parametrize("invalidated", ["mask", "protection", "branch", "link_failure"])
+def test_halt_serializes_when_unchanged_payload_cannot_be_proven(tmp_path, monkeypatch, invalidated):
+    state = fixed_mask_state()
+    run = tmp_path / "run"
+    first = checkpoint.save(state, run)
+    if invalidated == "mask":
+        state.halt.masks[0][0] = True
+    elif invalidated == "protection":
+        state.halt.protect[0][1] = 4
+    elif invalidated == "branch":
+        checkpoint.load(state, first, branch=True)
+        run = tmp_path / "other"
+    else:
+        def link(source, destination):
+            assert source.name == destination.name == "halt.pt"
+            raise OSError("Hard links are unavailable")
+
+        monkeypatch.setattr(checkpoint.os, "link", link)
+    state.step += 1
+    second = checkpoint.save(state, run)
+    assert not (first / "halt.pt").samefile(second / "halt.pt")
+    saved = torch.load(second / "halt.pt", map_location="cpu", mmap=True, weights_only=True)
+    assert all(torch.equal(actual, original) for actual, original in zip(
+        saved["masks"] + saved["protect"], state.halt.masks + state.halt.protect, strict=True,
+    ))
+
+
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("progressive", [False, True])
+def test_frozen_collector_reuses_saved_bytes_after_collection(tmp_path, resume, progressive):
+    state = bounded_collector_state(progressive)
+    state.optimizer.step()
+    state.step = 3
+    if progressive:
+        state.recovery_average.begin(state.step)
+    before_last_return = checkpoint.save(state, tmp_path, keep_last=1)
+    original_inode = (before_last_return / "collector.pt").stat().st_ino
+    state.step = 5
+    if progressive:
+        state.recovery_average.update(4)
+        state.recovery_average.update(state.step)
+    first = checkpoint.save(state, tmp_path, keep_last=1)
+    payload = first / "collector.pt"
+    expected_bytes = payload.read_bytes()
+    shared_inode = payload.stat().st_ino
+    assert shared_inode != original_inode
+    if resume:
+        state = bounded_collector_state(progressive)
+        checkpoint.load(state, first)
+        if progressive:
+            state.recovery_average.begin(state.step)
+    state.optimizer.zero_grad(set_to_none=True)
+    state.model(torch.ones(1, 3, 32, 32)).sum().backward()
+    state.optimizer.step()
+    state.step = 6
+    if progressive:
+        state.recovery_average.update(state.step)
+    second = checkpoint.save(state, tmp_path, keep_last=1)
+    assert not first.exists()
+    assert (second / "collector.pt").stat().st_ino == shared_inode
+    assert (second / "collector.pt").read_bytes() == expected_bytes
+    restored = bounded_collector_state(progressive)
+    checkpoint.load(restored, second)
+    assert restored.step == 6 and restored.collector.steps == state.collector.steps
+    expected_weight, restored_weight = state.model.c1.weight, restored.model.c1.weight
+    assert torch.equal(restored_weight, expected_weight)
+    assert torch.equal(restored.optimizer.state[restored_weight]["exp_avg"], state.optimizer.state[expected_weight]["exp_avg"])
+    assert all(torch.equal(a, b) for a, b in zip(restored.collector.grads, state.collector.grads, strict=True))
+
+
+@pytest.mark.parametrize("change", ["collect", "beta", "replace", "link_failure"])
+def test_frozen_collector_serializes_when_previous_file_cannot_be_reused(tmp_path, monkeypatch, change):
+    state = bounded_collector_state()
+    state.step = 5
+    first = checkpoint.save(state, tmp_path)
+    payload = first / "collector.pt"
+    original = payload.read_bytes()
+    attempts = []
+    if change == "collect":
+        state.model.c1.weight.grad.mul_(2)
+        state.collector.collect()
+    elif change == "beta":
+        state.collector.beta = .4
+    elif change == "replace":
+        updated = payload.with_suffix(".tmp")
+        updated.write_bytes(b"unexpected content")
+        updated.replace(payload)
+    else:
+        import errno
+
+        link_file = checkpoint.os.link
+
+        def link(source, target):
+            if source.name != "collector.pt":
+                return link_file(source, target)
+            attempts.append((source, target))
+            raise OSError(errno.EXDEV, "Cannot link across filesystems")
+
+        monkeypatch.setattr(checkpoint.os, "link", link)
+    state.step = 6
+    second = checkpoint.save(state, tmp_path)
+    current = second / "collector.pt"
+    assert not current.samefile(payload)
+    if change == "link_failure":
+        assert len(attempts) == 1
+    if change in ("replace", "link_failure"):
+        assert current.read_bytes() == original
+    result = torch.load(current, weights_only=True)
+    assert (result["steps"], result["beta"]) == (state.collector.steps, state.collector.beta)
+    assert all(torch.equal(a, b) for a, b in zip(result["grads"], state.collector.grads, strict=True))
+
+
+@pytest.mark.parametrize(("protocol", "headroom"), [
+    ("paired", True), ("paired", False), ("candidate_first", True), ("candidate_first", False), ("other", True),
+])
+def test_matched_cuda_branch_keeps_reusable_parent_pages(tmp_path, monkeypatch, protocol, headroom):
+    cfg = load(ROOT / "configs/base.yaml", OVERRIDES)
+    state = build_state(cfg, model=TinyNet(), num_classes=2)
+    state.model(torch.ones(1, 3, 32, 32)).sum().backward()
+    state.optimizer.step()
+    state.scheduler.step()
+    state.step = 1
+    parent = checkpoint.save(state, tmp_path)
+    cfg.prune.bounded_pack = "pack.pt"
+    cfg.train.recovery = SimpleNamespace(
+        paired_holdout=[{"step": 750, "top1": .84, "loss": .62}] if protocol == "paired" else None,
+        stop_infeasible=protocol == "candidate_first",
+    )
+    if protocol == "candidate_first":
+        cfg.prune.every = cfg.defrost.every = 132
+        cfg.prune.fresh_window = True
+        cfg.prune.bounded_method = "curvature"
+        cfg.prune.budget_neg = 0.
+        cfg.prune.until_offset, cfg.defrost.until_offset = 1848, 1917
+        cfg.defrost.offset = 69
+        cfg.train.collect_until_step = 1918
+        cfg.train.eval_every = cfg.train.recovery_weight_average_every = 250
+        cfg.train.deterministic_recovery_holdout = True
+        cfg.train.moving_recovery_average_start = 2251
+    restored = build_state(cfg, model=TinyNet(), num_classes=2)
+    restored.device = torch.device("cuda:0")  # Exercise the CUDA path with CPU model and checkpoint tensors.
+    dropped = set()
+    load_tensor = torch.load
+
+    def restore_tensor(path, *, map_location, **options):
+        assert map_location == restored.device
+        return load_tensor(path, map_location="cpu", **options)
+
+    monkeypatch.setattr(checkpoint, "enough_memory_for_parent_pages", lambda: headroom)
+    monkeypatch.setattr(checkpoint, "drop_page_cache", lambda path: dropped.add(path.stem))
+    monkeypatch.setattr(torch, "load", restore_tensor)
+    checkpoint.load(restored, parent, branch=True, fresh_gradients=True)
+    loaded = {path.stem for path in parent.glob("*.pt")} - {"collector"}
+    assert dropped == loaded - (checkpoint.NEXT_BRANCH_COMPONENTS if protocol != "other" and headroom else set())
+    assert restored.step == 1 and torch.equal(restored.model.c1.weight, state.model.c1.weight)
+    assert torch.equal(restored.optimizer.state[restored.model.c1.weight]["exp_avg"],
+                       state.optimizer.state[state.model.c1.weight]["exp_avg"])
+
+
+@pytest.mark.parametrize("mode", ["branch", "rotated_cache", "rotated_during_load", "resume", "fixed_reference",
+                                  "resident_reference", "resident_legacy"])
+def test_branch_storage_keeps_exact_training_state(tmp_path, monkeypatch, mode):
+    from sparsify.train import branch_cache
+
+    cfg = load(ROOT / "configs/base.yaml", OVERRIDES)
+    original = build_state(cfg, model=TinyNet(), num_classes=2)
+    inputs = torch.ones(1, 3, 32, 32)
+    original.model(inputs).sum().backward()
+    original.optimizer.step()
+    original.scheduler.step()
+    original.step = 1
+    parent = checkpoint.save(original, tmp_path / "original")
+    fixed_reference = mode in ("fixed_reference", "resident_reference", "resident_legacy")
+    if fixed_reference:
+        cfg.prune.enabled = cfg.defrost.enabled = cfg.collector.enabled = False
+    if mode == "resident_legacy":
+        legacy = parent / "optimizer.pt"
+        torch.save(torch.load(legacy, weights_only=True), legacy, _use_new_zipfile_serialization=False)
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    native = {}
+    for component in checkpoint.NEXT_BRANCH_COMPONENTS:
+        name = f"{component}.pt"
+        path = cache / name
+        path.write_bytes((parent / name).read_bytes())
+        native[name] = path
+    if mode == "rotated_cache":
+        native["optimizer.pt"].unlink()
+    lookups = []
+
+    def cached(source, directory, *, populate):
+        lookups.append((source, directory, populate))
+        return {} if fixed_reference else native
+
+    baseline = build_state(cfg, model=TinyNet(), num_classes=2)
+    checkpoint.load(baseline, parent, branch=mode != "resume")
+    restored = build_state(cfg, model=TinyNet(), num_classes=2)
+    monkeypatch.setenv("SPARSIFY_PROGRESSIVE_BRANCH_CACHE", str(cache))
+    monkeypatch.setattr(branch_cache, "cached_branch_files", cached)
+    resident_names = frozenset(native) if mode in ("resident_reference", "resident_legacy") else frozenset()
+    if resident_names:
+        receipt = {"source": str(parent), "files": branch_cache._identities(parent)}
+        monkeypatch.setenv("SPARSIFY_RESIDENT_BRANCH_FILES", json.dumps(receipt))
+        monkeypatch.setattr(branch_cache, "windows_branch_identity", lambda _: receipt["files"])
+        monkeypatch.setattr(branch_cache.subprocess, "check_output",
+                            lambda *_a, **_kw: "\n".join(str(receipt["files"][name][2]) for name in branch_cache.FILES))
+    attempts = []
+    mapped = set()
+    load_tensor = torch.load
+
+    def observe(path, **options):
+        attempts.append(path)
+        if options.get("mmap"):
+            mapped.add(path.name)
+        if mode == "rotated_during_load" and path == native["optimizer.pt"]:
+            path.unlink()
+            raise RuntimeError("The mapped storage file is gone")
+        return load_tensor(path, **options)
+
+    monkeypatch.setattr(torch, "load", observe)
+    checkpoint.load(restored, parent, branch=mode != "resume")
+    if mode == "resume":
+        assert not lookups and all(path.parent == parent for path in attempts)
+    elif fixed_reference:
+        assert lookups == [(parent, cache, False)] and all(path.parent == parent for path in attempts)
+    else:
+        assert lookups == [(parent, cache, True)]
+        assert set(native.values()) <= set(attempts)
+        assert ((parent / "optimizer.pt") in attempts) is (mode in ("rotated_cache", "rotated_during_load"))
+    assert mapped == resident_names
+    if mode == "resident_legacy":
+        assert attempts.count(parent / "optimizer.pt") == 2
+    assert restored.step == baseline.step
+    for m, n in zip(restored.halt.masks, baseline.halt.masks, strict=True):
+        assert torch.equal(m, n)
+    for current, expected in zip(restored.halt.protect, baseline.halt.protect, strict=True):
+        assert torch.equal(current, expected)
+    for branch in (restored, baseline):
+        branch.model(inputs).sum().backward()
+        branch.optimizer.step()
+    for current, expected in zip(restored.model.parameters(), baseline.model.parameters(), strict=True):
+        assert torch.equal(current, expected)
+        for key in ("step", "exp_avg", "exp_avg_sq"):
+            assert torch.equal(restored.optimizer.state[current][key], baseline.optimizer.state[expected][key])
 
 
 def test_sigint_stops_cleanly_after_current_step(packed, tmp_path):
@@ -953,6 +1976,404 @@ def test_periodic_compiled_eval_prepares_headroom_once_without_initial_holdout(p
     finally:
         logger.close()
     assert calls == [(3., str(state.device)), "holdout", "holdout"]
+
+
+@pytest.mark.parametrize("anchor_key", ["fixed_recovery_average_start", "moving_recovery_average_start"])
+@pytest.mark.parametrize("witness_start", [None, 2000])
+def test_deterministic_recovery_holdout_starts_after_average_anchor(packed, tmp_path, monkeypatch, anchor_key, witness_start):
+    from sparsify.train import hooks
+
+    state, *_, logger = _make(packed, tmp_path)
+    state.cfg.train.eval_every = 250
+    state.cfg.train.recovery_weight_average_every = 250
+    state.cfg.train.deterministic_recovery_holdout = True
+    state.cfg.train.deterministic_recovery_holdout_start = witness_start
+    setattr(state.cfg.train, anchor_key, 1500)
+    state.fwd = object()
+    calls = []
+
+    def compiled(model, _):
+        assert model is state.fwd
+        calls.append("compiled")
+        return {"top1": .9, "top5": 1., "loss": .1}
+
+    def deterministic(model, _):
+        assert model is state.model
+        calls.append("eager")
+        return {"top1": .9, "top5": 1., "loss": .1}
+
+    monkeypatch.setattr(hooks, "evaluate", compiled)
+    monkeypatch.setattr(hooks, "evaluate_deterministic_holdout", deterministic, raising=False)
+    evaluation = next(h for h in hooks.standard_hooks(state, logger, tmp_path, {"holdout": list, "train10pc": list})
+                      if h.name == "eval")
+    try:
+        steps = (1500, 1750, 2000, 2250, 2500)
+        for state.step in steps:
+            evaluation.fn(state)
+    finally:
+        logger.close()
+    first_eager = witness_start or 1750
+    assert calls == [mode for step in steps for mode in ("compiled" if step < first_eager else "eager", "compiled")]
+    rows = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
+    assert [(row["step"], row["kind"], row["evaluator"]) for row in rows if "evaluator" in row] == [
+        (step, "holdout", "deterministic_eager") for step in steps if step >= first_eager
+    ]
+
+
+def _early_holdout_control(start):
+    cfg = load(ROOT / "configs/base.yaml", [
+        *OVERRIDES, "prune.enabled=false", "defrost.enabled=false", "collector.enabled=false",
+        "train.steps=3250", "train.ckpt_every=2000", "train.eval_every=250", "train.eval_relative=true",
+        "train.max_holdout_loss=.72", "train.min_holdout_top1=.82", "train.early_holdout_every=500",
+        "train.recovery_weight_average_every=250", "train.deterministic_recovery_holdout=true",
+        f"train.fixed_recovery_average_start={start+2250}", f"train.deterministic_recovery_holdout_start={start+2750}",
+    ])
+    return build_state(cfg, model=TinyNet(), num_classes=2)
+
+
+@pytest.mark.parametrize("steps,fixed", [(1250, 500), (1750, 1000)])
+def test_spaced_control_accepts_a_terminal_only_checkpoint(tmp_path, steps, fixed):
+    start = 1_097_250
+    state = _early_holdout_control(start)
+    state.step = start
+    state.cfg.train.steps = state.cfg.train.ckpt_every = steps
+    state.cfg.train.fixed_recovery_average_start = start + fixed
+    state.cfg.train.deterministic_recovery_holdout_start = start + fixed + 250
+    with closing(Logger(tmp_path, tensorboard=False)) as logger:
+        hooks = standard_hooks(state, logger, tmp_path, {"holdout": list}, start=start)
+    assert any(hook.name == "eval" and hook.due(start + steps) for hook in hooks)
+    assert any(hook.name == "ckpt" and hook.due(start + steps) for hook in hooks)
+
+
+@pytest.mark.parametrize("extension", [0, 250, 500])
+def test_direct_near_miss_control_keeps_prefix_and_tail_holdout_schedule(tmp_path, monkeypatch, extension):
+    start = 1_122_000
+    state = _early_holdout_control(start)
+    cfg = state.cfg.train
+    strict = start + 500 + extension
+    end = strict + 500 + 750
+    cfg.steps = cfg.ckpt_every = end - start
+    cfg.fixed_recovery_average_start = start + 250
+    cfg.deterministic_recovery_holdout_start = strict
+    if extension:
+        cfg.early_holdout_until_step = start + 500
+    state.cfg.optim.schedule = "constant"
+    healthy = {"top1": .84, "top5": .96, "loss": .63}
+    monkeypatch.setattr("sparsify.train.hooks.evaluate", lambda *_: healthy)
+    monkeypatch.setattr("sparsify.train.hooks.evaluate_deterministic_holdout", lambda *_: healthy)
+    with closing(Logger(tmp_path, tensorboard=False)) as logger:
+        hooks = standard_hooks(state, logger, tmp_path, {"holdout": list}, start=start)
+        evaluation = next(h for h in hooks if h.name == "eval")
+        for state.step in range(start + 250, end + 1, 250):
+            evaluation.fn(state)
+    rows = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
+    measured = [(row["step"], row.get("evaluator")) for row in rows if row["kind"] == "holdout"]
+    assert measured == [(step, "deterministic_eager" if step >= strict else None) for step in range(start + 500, end + 1, 250)]
+
+
+@pytest.mark.parametrize("endpoint", [1000, 1250, 1500])
+def test_spaced_single_opening_control_starts_holdouts_at_the_first_strict_check(tmp_path, monkeypatch, endpoint):
+    start = 1_122_000
+    state = _early_holdout_control(start)
+    state.step = start
+    train_cfg, optim = state.cfg.train, state.cfg.optim
+    train_cfg.steps = train_cfg.ckpt_every = 1500
+    train_cfg.staged_endpoint = start + endpoint if endpoint < train_cfg.steps else None
+    train_cfg.fixed_recovery_average_start = start + 250
+    train_cfg.deterministic_recovery_holdout_start = start + 500
+    optim.schedule, optim.recovery_start_step = "linear_tail_recovery", start + 250
+    good = {"top1": .84, "top5": .96, "loss": .63}
+    monkeypatch.setattr("sparsify.train.hooks.evaluate", lambda *_: pytest.fail("unexpected compiled holdout"))
+    monkeypatch.setattr("sparsify.train.hooks.evaluate_deterministic_holdout", lambda *_: good)
+
+    with closing(Logger(tmp_path, tensorboard=False)) as logger:
+        evaluation = next(h for h in standard_hooks(state, logger, tmp_path, {"holdout": list}, start=start) if h.name == "eval")
+        for state.step in range(start + 250, start + endpoint + 1, 250):
+            evaluation.fn(state)
+
+    rows = (json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines())
+    assert [row["step"] for row in rows if row["kind"] == "holdout"] == list(range(start + 500, start + endpoint + 1, 250))
+
+
+def test_spaced_control_holdouts_keep_checkpoint_and_strict_cadences_after_resume(tmp_path, monkeypatch):
+    from sparsify.train import hooks
+
+    start = 1_097_250
+    good = {"top1": .84, "top5": .96, "loss": .63}
+    monkeypatch.setattr(hooks, "evaluate", lambda *_: good)
+    monkeypatch.setattr(hooks, "evaluate_deterministic_holdout", lambda *_: good)
+    state = _early_holdout_control(start)
+
+    def run_checks(state, through):
+        with closing(Logger(tmp_path, tensorboard=False)) as logger:
+            built = standard_hooks(state, logger, tmp_path, {"holdout": list}, start=start)
+            evaluation = next(h for h in built if h.name == "eval")
+            assert evaluation.every == 250 and evaluation.due(start + 2250)
+            for step in range(state.step + 250, start + through + 1, 250):
+                state.step = step
+                for hook in built:
+                    if hook.due(step):
+                        hook.fn(state)
+
+    state.step = start
+    run_checks(state, 2000)
+    resumed = _early_holdout_control(start)
+    checkpoint.load(resumed, checkpoint.exists(tmp_path, start + 2000))
+    run_checks(resumed, 3250)
+    rows = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
+    assert [(row["step"] - start, row.get("evaluator")) for row in rows if row["kind"] == "holdout"] == [
+        (500, None), (1000, None), (1500, None), (2000, None), (2500, None),
+        (2750, "deterministic_eager"), (3000, "deterministic_eager"), (3250, "deterministic_eager"),
+    ]
+
+
+@pytest.mark.parametrize("offset, metric, value, extended", [
+    (500, "loss", .73, False), (2000, "top1", .81, False), (2750, "loss", math.nan, False), (1000, "top1", .81, True),
+])
+def test_spaced_control_holdout_safety_saves_and_stops(tmp_path, monkeypatch, offset, metric, value, extended):
+    from sparsify.train import hooks
+
+    start = 1250
+    state = _early_holdout_control(start)
+    if extended:
+        train_cfg, optim = state.cfg.train, state.cfg.optim
+        train_cfg.steps = train_cfg.ckpt_every = 1750
+        train_cfg.fixed_recovery_average_start = optim.recovery_start_step = start + 500
+        train_cfg.early_holdout_until_step = start + 750
+        train_cfg.deterministic_recovery_holdout_start = start + 1250
+        optim.schedule, optim.recovery_decay_steps = "linear_tail_recovery", 1250
+    bad = {"top1": .84, "top5": .96, "loss": .63, metric: value}
+    monkeypatch.setattr(hooks, "evaluate", lambda *_: bad)
+    monkeypatch.setattr(hooks, "evaluate_deterministic_holdout", lambda *_: bad)
+    with closing(Logger(tmp_path, tensorboard=False)) as logger:
+        evaluation = next(h for h in standard_hooks(state, logger, tmp_path, {"holdout": list}, start=start)
+                          if h.name == "eval")
+        state.step = start + 250
+        evaluation.fn(state)
+        assert not state.stop and checkpoint.exists(tmp_path, state.step) is None
+        state.step = start + offset
+        evaluation.fn(state)
+    assert state.stop and checkpoint.exists(tmp_path, start + offset) is not None
+    rows = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
+    assert [row["step"] for row in rows if row["kind"] == "safety_stop"] == [start + offset]
+
+
+def test_explicit_untracked_evaluation_is_allowed_at_a_skipped_control_step(tmp_path, monkeypatch):
+    from sparsify.train import hooks
+
+    state = _early_holdout_control(0)
+    monkeypatch.setattr(hooks, "evaluate", lambda *_: {"top1": .84, "top5": .96, "loss": .63})
+    with closing(Logger(tmp_path, tensorboard=False)) as logger:
+        evaluation = next(h for h in standard_hooks(state, logger, tmp_path, {"holdout": list}) if h.name == "eval")
+        state.step = 250
+        evaluation.fn(state, track=False)
+    rows = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
+    assert [row["kind"] for row in rows] == ["holdout", "sparsity"]
+
+
+@pytest.mark.parametrize("key,value", [
+    ("early_holdout_every", 500.0), ("early_holdout_every", 250), ("eval_at_start", True), ("eval_relative", False),
+    ("ckpt_every", 750), ("patience", 1), ("save_best", True), ("max_holdout_loss", .73),
+    ("staged_endpoint", 2750), ("deterministic_recovery_holdout_start", 2500),
+])
+def test_spaced_control_holdouts_reject_unqualified_settings(tmp_path, key, value):
+    state = _early_holdout_control(0)
+    setattr(state.cfg.train, key, value)
+    with closing(Logger(tmp_path, tensorboard=False)) as logger, pytest.raises(ValueError, match="Spaced early holdouts"):
+        standard_hooks(state, logger, tmp_path, {"holdout": list})
+
+
+@pytest.mark.parametrize("prior,requested", [(None, 500), (500, None), (500, 500.0)])
+def test_direct_resume_rejects_changed_early_holdout_cadence(tmp_path, monkeypatch, prior, requested):
+    configuration = to_dict(_early_holdout_control(0).cfg)
+    configuration["run"] = "control"
+    configuration["train"]["early_holdout_every"] = prior
+    run = tmp_path / "runs" / "control"
+    run.mkdir(parents=True)
+    config = run / "config.json"
+    config.write_text(json.dumps(configuration))
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["train", "--config", str(config), "--resume", "latest", "--set",
+                                      f"train.early_holdout_every={json.dumps(requested)}"])
+    with pytest.raises(ValueError, match="Early holdout cadence changed on resume"):
+        importlib.import_module("train").main()
+
+
+@pytest.mark.parametrize(("control_endpoint", "average_offset"), [
+    (None, None), (1250, 250), (1500, 250), (1500, 500), (1750, 500), (2000, 1000), (2250, 1000),
+    (2750, 1750), (3000, 1750),
+])
+def test_spaced_control_cli_matches_full_cadence_at_all_strict_holdouts(tmp_path, monkeypatch, control_endpoint, average_offset):
+    import numpy as np
+
+    from sparsify.data.memmap import paths
+    from sparsify.train import hooks
+
+    start = 13
+    images = torch.zeros(2, 3, 8, 8, dtype=torch.uint8)
+    labels = torch.arange(2)
+    images[labels, labels] = 255
+    image_path, label_path = paths(tmp_path, "holdout", 8, .875)
+    images.permute(0, 2, 3, 1).contiguous().numpy().tofile(image_path)
+    np.save(label_path, labels.numpy())
+
+    class TinyClassifier(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.dropout = nn.Dropout(.2)
+            self.classifier = nn.Linear(3, 2)
+            with torch.no_grad():
+                self.classifier.weight.copy_(torch.tensor([[2., -2., 0.], [-2., 2., 0.]]))
+                self.classifier.bias.zero_()
+
+        def forward(self, inputs):
+            return self.classifier(self.dropout(inputs.mean((-1, -2))))
+
+    def make_state(cfg):
+        state = build_state(cfg, model=TinyClassifier(), num_classes=2)
+        state.gpu_train = lambda x, y: (x.float().div(255), y)
+        return state
+
+    def loader(_root, _augmentation, batch_size, seed, _workers, **_options):
+        dataset = SeededDataset(TensorDataset(images.repeat(64, 1, 1, 1), labels.repeat(64)), seed)
+        sampler = EpochSampler(len(dataset), seed)
+        return DataLoader(dataset, batch_size=batch_size, sampler=sampler), sampler
+
+    cfg = _early_holdout_control(start).cfg
+    cfg.data.root, cfg.data.eval_splits, cfg.data.eval_batch_size = str(tmp_path), ["holdout"], 2
+    cfg.aug.img_size, cfg.aug.eval_crop_pct = 8, .875
+    terminal = control_endpoint or cfg.train.steps
+    staged = average_offset is not None and terminal < average_offset + 1250
+    if control_endpoint is not None:
+        cfg.train.steps = cfg.train.ckpt_every = average_offset + 1250
+        cfg.train.keep_last = 2 if staged else 1
+        if staged:
+            cfg.train.staged_endpoint = start + terminal
+        cfg.train.fixed_recovery_average_start = cfg.optim.recovery_start_step = start + average_offset
+        cfg.train.deterministic_recovery_holdout_start = start + average_offset + 250
+        cfg.optim.schedule, cfg.optim.recovery_decay_steps, cfg.optim.min_lr_ratio = "linear_tail_recovery", 1250, 1.
+    parent = make_state(cfg)
+    parent.step = parent.scheduler.last_epoch = start
+    source = checkpoint.save(parent, tmp_path / "parent")
+    config = tmp_path / "control.json"
+    config.write_text(json.dumps(to_dict(cfg)))
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    monkeypatch.chdir(tmp_path)
+    entry = importlib.import_module("train")
+    monkeypatch.setattr(entry, "build_state", make_state)
+    monkeypatch.setattr(entry, "train_loader", loader)
+    monkeypatch.setattr(entry, "Logger", lambda folder: Logger(folder, tensorboard=False))
+    strict_logits = []
+    evaluate = hooks.evaluate_deterministic_holdout
+
+    def record_logits(model, batches, **options):
+        with model.register_forward_hook(lambda _model, _inputs, output: strict_logits.append(output.clone())):
+            return evaluate(model, batches, **options)
+
+    monkeypatch.setattr(hooks, "evaluate_deterministic_holdout", record_logits)
+
+    def run(name, every, *, terminal_only=False):
+        strict_logits.clear()
+        argv = ["train.py", "--config", str(config), "--init", str(source)]
+        if staged:
+            argv.append("--stop-at-stage")
+        argv.extend(("--set", f"run={name}", f"train.early_holdout_every={json.dumps(every)}"))
+        if terminal_only:
+            argv.extend((f"train.early_holdout_until_step={start+average_offset+250}",
+                         f"train.deterministic_recovery_holdout_start={start+terminal-500}"))
+        monkeypatch.setattr(sys, "argv", argv)
+        entry.main()
+        run_dir = tmp_path / "runs" / name
+        end = checkpoint.resolve(run_dir, "latest")
+        assert end.name == f"step_{start+terminal:08d}"
+        state = make_state(cfg)
+        checkpoint.load(state, end)
+        rows = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text().splitlines()]
+        metrics = [(row["step"], row["top1"], row["top5"], row["loss"]) for row in rows
+                   if row.get("evaluator") == "deterministic_eager"]
+        assert [row["step"] for row in rows if row["kind"] == "recovery_weight_average"] == list(
+            range(cfg.train.fixed_recovery_average_start + 250, start + terminal + 1, 250))
+        if control_endpoint is not None:
+            checks = [row for row in rows if row["kind"] == "holdout"]
+            boundary = average_offset + 250
+            expected = [*range(500, boundary, 500), *range(boundary, terminal + 1, 250)]
+            assert [row["step"] - start for row in checks] == expected
+        if terminal_only:
+            assert all(row.get("evaluator") is None for row in checks[:-3])
+            assert len(metrics) == 3
+        return state, metrics, torch.stack(strict_logits)
+
+    full, full_metrics, full_logits = run("normal", 500 if control_endpoint is not None else None)
+    spaced, spaced_metrics, spaced_logits = run("spaced", 500, terminal_only=control_endpoint is not None)
+    assert [row[0] - start for row in spaced_metrics] == list(range(terminal - 500, terminal + 1, 250))
+    assert full_metrics[-3:] == spaced_metrics and torch.equal(full_logits[-3:], spaced_logits)
+    for wanted, actual in zip(full.model.parameters(), spaced.model.parameters(), strict=True):
+        assert torch.equal(actual, wanted)
+        for key in ("step", "exp_avg", "exp_avg_sq"):
+            assert torch.equal(spaced.optimizer.state[actual][key], full.optimizer.state[wanted][key])
+    assert spaced.scheduler.state_dict() == full.scheduler.state_dict()
+    for key, wanted in full.recovery_average.state_dict().items():
+        actual = spaced.recovery_average.state_dict()[key]
+        if key == "anchors" and wanted is not None:
+            assert all(torch.equal(x, y) for x, y in zip(actual, wanted, strict=True))
+        else:
+            assert actual == wanted
+
+
+def test_deterministic_holdout_restores_training_settings_on_error(monkeypatch):
+    from torch._inductor import config as inductor_config
+
+    evaluation = importlib.import_module("sparsify.train.evaluate")
+    model = nn.Linear(1, 1)
+    original = (torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled(),
+                torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.benchmark,
+                torch.backends.cudnn.deterministic, getattr(inductor_config, "deterministic", None))
+
+    def fail(model, _):
+        assert torch.are_deterministic_algorithms_enabled()
+        assert not torch.is_deterministic_algorithms_warn_only_enabled()
+        assert not torch.backends.cuda.matmul.allow_tf32
+        assert not torch.backends.cudnn.benchmark
+        assert torch.backends.cudnn.deterministic
+        model.eval()
+        raise RuntimeError("evaluation failed")
+
+    monkeypatch.setattr(evaluation, "evaluate", fail)
+    with pytest.raises(RuntimeError, match="evaluation failed"):
+        evaluation.evaluate_deterministic_holdout(model, [])
+    assert model.training
+    assert (torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled(),
+            torch.backends.cuda.matmul.allow_tf32, torch.backends.cudnn.benchmark,
+            torch.backends.cudnn.deterministic, getattr(inductor_config, "deterministic", None)) == original
+
+
+def test_holdout_batched_score_reads_preserve_metrics_and_per_sample_losses():
+    from sparsify.train.evaluate import evaluate
+
+    generator = torch.Generator().manual_seed(7)
+    batches = [(torch.randint(256, (count, 6, 1, 1), dtype=torch.uint8, generator=generator),
+                torch.randint(6, (count,), generator=generator)) for count in (1, 3) * 65]
+    model = nn.Flatten()
+    n = top1 = top5 = 0
+    loss_sum = 0.0
+    losses, plain = [], []
+    for x, y in batches:
+        logits = model(x.float().div_(255))
+        indices = logits.topk(5, dim=1).indices
+        top1 += int((indices[:, 0] == y).sum())
+        top5 += int((indices == y[:, None]).any(1).sum())
+        loss = nn.functional.cross_entropy(logits, y, reduction="none", label_smoothing=.1)
+        loss_sum += float(loss.sum())
+        losses.append(loss)
+        plain.append(nn.functional.cross_entropy(logits, y, reduction="none"))
+        n += len(y)
+
+    result = evaluate(model, iter(batches), amp=False, smoothing=.1, per_sample=True)
+    assert torch.equal(result.pop("losses"), torch.cat(losses))
+    assert torch.equal(result.pop("ce"), torch.cat(plain))
+    assert result == {"n": n, "top1": top1 / n, "top5": top5 / n, "loss": loss_sum / n}
+    assert model.training
 
 
 def test_load_head(tmp_path):

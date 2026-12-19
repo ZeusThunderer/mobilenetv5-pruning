@@ -3,8 +3,10 @@
 import importlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import torch
 
 
 @pytest.fixture
@@ -71,6 +73,82 @@ def test_fast_campaign_reuses_gradient_and_accepts_smaller_cut(campaign_files):
     assert budgets == [(0.0316228, 400000), (0.0316228 / 2, 400000)]
     assert Path(accepted["checkpoint"]).exists()
     assert not (root / "fast_c001_a0/ckpt").exists()
+
+
+def test_fixed_mask_lineage_accepts_natural_zero_regrowth_and_rejects_replaced_bits(campaign_files):
+    fast, _, root, *_ = campaign_files
+
+    def save(name, step, mask, weights, parent=None):
+        run = root / name
+        checkpoint = run / "ckpt" / f"step_{step:08d}"
+        checkpoint.mkdir(parents=True)
+        (checkpoint / "meta.json").write_text(json.dumps({"step": step}))
+        torch.save({"masks": [torch.tensor(mask)]}, checkpoint / "halt.pt")
+        torch.save({"weight": torch.tensor(weights)}, checkpoint / "model.pt")
+        for component in ("optimizer", "scheduler"):
+            (checkpoint / f"{component}.pt").touch()
+        recipe = {key: {"enabled": False} for key in ("collector", "prune", "defrost")}
+        recipe["init"] = {key: None for key in ("damage", "selection", "selection_offsets", "attenuation_steps", "exchange_reserve")}
+        recipe["init"]["ckpt"] = str(parent)
+        (run / "config.json").write_text(json.dumps(recipe))
+        compression = len(weights) / sum(w != 0 for w in weights)
+        (run / "metrics.jsonl").write_text(json.dumps({"kind": "sparsity", "step": step, "compression": compression}) + "\n")
+        return checkpoint
+
+    parent = save("accepted", 100, [True, False, False], [0., 0., 1.])
+    control = save("control", 350, [True, False, False], [0., .1, 1.], parent)
+    swapped = save("wrong_control", 350, [False, True, False], [0., 0., 1.], parent)
+    state = {"checkpoint": str(parent), "step": 100, "compression": 3.}
+
+    assert fast.verify_control_anchor(root, state, control) == 350
+    with pytest.raises(ValueError, match="changed the accepted mask"):
+        fast.verify_control_anchor(root, state, swapped)
+
+
+@pytest.mark.parametrize("deadline", [None, 20_000])
+def test_throughput_review_uses_the_same_clock_for_progress_and_target(campaign_files, deadline):
+    fast, _, root, *_ = campaign_files
+    root.mkdir()
+    fast.record(root / "settings.json", {"recovery_profile": "low", "prunable_weights": 1000})
+    fast.record(root / "accepted.json", {"cycle": 1, "compression": 1000 / 800})
+    compute = SimpleNamespace(deadline=deadline, occupied_seconds=100.)
+    initial_remaining = 19_000. if deadline else 19_900.
+    assert fast.review_progress(root, compute, initial_remaining)["net_per_hour"] is None
+
+    fast.record(root / "accepted.json", {"cycle": 2, "compression": 1000 / 700})
+    compute.occupied_seconds = 500. if deadline else 7300.
+    remaining = 10_000. if deadline else 12_700.
+    review = fast.review_progress(root, compute, remaining)
+    assert review["cycle"] == 2
+    assert review["net_per_hour"] == pytest.approx(40. if deadline else 50.)
+    assert review["required_per_hour"] == pytest.approx(650 * 3600 / remaining)
+    assert review["occupied_seconds"] == compute.occupied_seconds
+
+    if deadline:
+        # A pause spends calendar allocation while the occupied clock and the mask stay put.
+        stalled = fast.review_progress(root, compute, 2800.)
+        assert stalled["sampled_at"] == 17_200.
+        assert stalled["net_per_hour"] == 0
+        assert len(list((root / "throughput_reviews").glob("*.json"))) == 3
+
+
+def test_calendar_review_opens_a_baseline_without_reusing_a_legacy_gpu_rate(campaign_files):
+    fast, _, root, *_ = campaign_files
+    root.mkdir()
+    fast.record(root / "settings.json", {"recovery_profile": "low", "prunable_weights": 1000})
+    fast.record(root / "accepted.json", {"cycle": 8, "compression": 1000 / 700})
+    legacy = {"cycle": 7, "live_weights": 800, "occupied_seconds": 900., "net_per_hour": 120.}
+    fast.record(root / "throughput_review.json", legacy)
+    journal = root / "throughput_reviews"
+    journal.mkdir()
+    fast.record(journal / "000000900.json", legacy)
+
+    compute = SimpleNamespace(deadline=20_000, occupied_seconds=1000.)
+    review = fast.review_progress(root, compute, 10_000.)
+    assert review["cycle"] == 8 and review["sampled_at"] == 10_000.
+    assert review["net_per_hour"] is None
+    assert json.loads((journal / "000000900.json").read_bytes()) == legacy
+    assert len(list(journal.glob("*.json"))) == 2
 
 
 def save_settings(path, budget, images=400000):
@@ -209,6 +287,31 @@ def test_fast_campaign_exhaustion_retains_accepted_cursor(campaign_files):
     assert fast.run_campaign(source, root, 8) == 20
     assert json.loads((root / "status.json").read_text())["state"] == "quality_stop"
     assert budgets == [(0.0125, 400000), (0.00625, 400000), (0.003125, 400000)]
+
+
+def test_controller_reload_waits_for_the_accepted_checkpoint_boundary(campaign_files, monkeypatch):
+    fast, source, root, _, _, calls = campaign_files
+    marker = root / "controller-reload"
+    cleanup = fast.cleanup_cycle
+    monkeypatch.setenv("SPARSIFY_CONTROLLER_GENERATION", "first")
+
+    def request_after_acceptance(directory, chosen, milestone):
+        cleanup(directory, chosen, milestone)
+        assert Path(json.loads((root / "accepted.json").read_text())["checkpoint"]).is_dir()
+        marker.write_text("second\n")
+
+    monkeypatch.setattr(fast, "cleanup_cycle", request_after_acceptance)
+    assert fast.run_campaign(source, root, 2) == fast.CONTROLLER_RELOAD_EXIT
+    first = json.loads((root / "accepted.json").read_text())
+    assert first["cycle"] == 1 and not (root / "cycle_002").exists()
+    status = json.loads((root / "status.json").read_text())
+    assert status["state"] == "running" and status["controller_generation"] == "first"
+    count = len(calls)
+    monkeypatch.setenv("SPARSIFY_CONTROLLER_GENERATION", "second")
+    assert fast.run_campaign(source, root, 2) == 0
+    assert json.loads((root / "accepted.json").read_text())["cycle"] == 2
+    assert json.loads((root / "status.json").read_text())["controller_generation"] == "second"
+    assert all(name.startswith("fast_c002_") for name, _ in calls[count:])
 
 
 def test_fast_campaign_continues_and_retains_first_twentyfold_checkpoint(

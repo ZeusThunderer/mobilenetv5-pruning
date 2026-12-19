@@ -15,10 +15,10 @@ from pruning_campaign import (
 )
 from pruning_pilot import GPU, complete_checkpoint, holdout, recovered
 
-ROOT = Path("runs/experiments/live01_campaign")
+ROOT = Path("/mnt/d/efficient-nn-runs/live01_campaign")
 FIRST = RUNS / "live01_166k"
 CONTROL = RUNS / "main0316_166k_control_01"
-SOURCE = Path("runs/experiments/manual_164k/cut_0316/ckpt/step_00166000")
+SOURCE = Path("/mnt/d/efficient-nn-runs/manual_164k/cut_0316/ckpt/step_00166000")
 
 
 def record(path, value):

@@ -1,25 +1,47 @@
 # Unstructured pruning of MobileNetV5-300M on ImageNet
 
-ITMO course project, 2026. I fine-tuned the Gemma 3n vision encoder on ImageNet and tested how many
-Conv/Linear weights could be set to zero while retaining accuracy. The report compares the accepted
-pruning trajectory with the dense reference, measures the error of signed gradient predictions and
-shows how much training time went into recovery. The holdout contains 10 images per class, drawn
-from the training split and excluded from optimization.
+**Закиров Тимур · ITMO · December 18, 2026**
 
-**Материалы для защиты** · [Отчёт (PDF)](submission/report.pdf) · [Презентация (PDF)](submission/slides.pdf) · [Редактируемые слайды (PPTX)](submission/slides.pptx)
+I fine-tuned the Gemma 3n vision encoder and an ImageNet classification head, then tracked the quality
+cost of removing individual Conv and Linear weights. The selected model retains **97,777,216 of
+295,889,472 positions (3.026×, 66.95% zeros)**. Its last top-1 on the tuning holdout is **81.57%**.
+The 20× target was missed. The experiment measures parameter counts. A dense checkpoint still stores
+zeros and no inference speedup was measured.
 
-The [figures and aggregate measurements](submission/README.md) can be rebuilt without ImageNet, a
-checkpoint or a GPU. The same report and slide paths will carry the final results.
+[Отчёт, 50 страниц](submission/report.pdf) · [Презентация, PDF](submission/slides.pdf) ·
+[Редактируемые слайды с заметками, PPTX](submission/slides.pptx) ·
+[Интерактивные графики, скачать HTML](submission/explorer.html)
 
-## December 4 measurement
+## Measured trade-off
 
-| Model | Nonzero Conv/Linear weights | Compression | Holdout top-1 |
-|---|---:|---:|---:|
-| Fine-tuned dense reference | 295,889,472 | 1.00× | 84.30% |
-| Accepted cycle 384 | 121,939,395 | 2.43× | 83.59% |
+| Endpoint | Nonzero weights | Ratio | Last top-1 | Change from dense |
+|---|---:|---:|---:|---:|
+| Dense at step 150,000 | 295,873,603 | 1.000× | 84.30% | — |
+| C400 | 116,035,065 | 2.550× | 83.62% | −0.68 pp |
+| C429 | 112,536,713 | 2.629× | 83.50% | −0.80 pp |
+| C450 | 103,452,216 | 2.860× | 82.31% | −1.99 pp |
+| Selected at step 1,503,500 | 97,777,216 | 3.026× | 81.57% | −2.73 pp |
 
-Compression is the ratio of dense to remaining nonzero weights. Both accuracies use the same
-10,000 images. The [per-cycle table](submission/data/trajectory.csv) records the source counts.
+![Accepted holdout trajectory](submission/figures/defense/accuracy.png)
+
+Each endpoint uses the same 10,000-image tuning split held out from training. The dense measurement
+predates the deterministic evaluator introduced at C395. Late acceptance required top-1 ≥ 81.30% and
+plain CE ≤ 0.720 in each of three measurements 250 steps apart. The selected window was 81.63%,
+81.70%, 81.57%, with maximum CE 0.719120. A 3.033× candidate missed the CE limit. The last fixed-mask
+refresh at step 1,521,000 had lower mean CE but lower minimum accuracy at equal density. The original
+strict pilot remains separate. These are holdout measurements. The official ImageNet validation split
+is reserved for the single frozen-model evaluation.
+
+## Reproduce the analysis
+
+The [aggregate tables, editable sources and build instructions](submission/README.md) work without
+ImageNet, a checkpoint or GPU. Download the HTML file and open it locally to inspect cycles, the
+effect of CE thresholds on complete windows and 218 projections. The
+[experiment log](docs/experiment-log.md) covers training from November through the final stop.
+The signed pipeline ran through C450. The later
+[hybrid worker](scripts/pruning_hybrid.py) and [decision rules](src/sparsify/train/ce_recovery.py)
+continued from C450. The separate teacher experiment did not supply the selected checkpoint.
+
 
 ## Layout
 
@@ -32,7 +54,7 @@ src/sparsify/
   train/         training loop with processor hooks, checkpointing, state save/restore
 configs/         experiment configs (YAML)
 scripts/         entry points: dataset prep, baseline eval, pruning runs
-submission/      report, slides, four figures, their data and editable sources
+submission/      defense documents, 30 charts, offline explorer and aggregate tables
 tests/           pruning, training, recovery and controller regression tests
 data/            local datasets (gitignored)
 runs/            local checkpoints and training logs (gitignored)

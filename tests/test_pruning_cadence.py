@@ -1,4 +1,6 @@
+import errno
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -309,6 +311,22 @@ def test_week_resume_keeps_later_cursor_and_does_not_reapply_initial_rate_gate(
         return 0
 
     monkeypatch.setattr(week, "run_campaign", launch)
+    if resume_only == "verified_pending_acceptance":
+        read_text = Path.read_text
+        status_before = (root / "status.json").read_bytes()
+
+        def transient_checkpoint_read(path, *args, **kwargs):
+            if path == candidate / "meta.json":
+                raise OSError(errno.ENODATA, "Windows checkpoint metadata temporarily unavailable", str(path))
+            return read_text(path, *args, **kwargs)
+
+        with monkeypatch.context() as transient:
+            transient.setattr(Path, "read_text", transient_checkpoint_read)
+            for _ in range(2):
+                assert week.main() == os.EX_TEMPFAIL
+                assert json.loads((root / "accepted.json").read_text()) == cursor
+                assert json.loads(pending_path.read_text()) == pending
+                assert (root / "status.json").read_bytes() == status_before
     assert week.main() == 0
     if resume_only == "legacy_control":
         monkeypatch.setattr(week, "verified_legacy_control_stop", lambda *_: False)

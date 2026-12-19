@@ -1,0 +1,4 @@
+base: prune_stage3.yaml
+prune:
+  # Supplemental Gram matrices are used only after the Stage 3 opening.
+  collect_msfa: true
