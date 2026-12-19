@@ -158,16 +158,16 @@ def rehearsal_pages():
     starts = (
         "0:00",
         "0:40",
-        "1:30",
-        "2:25",
+        "1:25",
+        "2:20",
         "3:20",
-        "4:05",
-        "4:55",
-        "5:40",
-        "6:35",
-        "7:25",
-        "8:15",
-        "8:55",
+        "4:10",
+        "5:10",
+        "6:00",
+        "7:10",
+        "8:05",
+        "9:55",
+        "10:35",
     )
     pages = []
     for number, (at, block) in enumerate(zip(starts, slide_blocks(), strict=True), 1):
@@ -523,6 +523,32 @@ def text_slide(s, lead, body, closing):
     return s.label(42, y + 7, 868, closing, 19, limit=3, spacing=-0.21)
 
 
+def fan_in_slide(s, lead, data, closing):
+    """Show the fraction of surviving inputs at risk in a single edit."""
+    s.label(42, 139, 874, lead, 19, limit=2, spacing=-0.21)
+    for i, row in enumerate(data.splitlines()):
+        quantity, calculation, maximum = row.split(" / ")
+        count = int(quantity.split()[0])
+        y = 206 + 82 * i
+        s.label(42, y + 3, 150, quantity, 22, spacing=-0.35)
+        s.label(205, y + 6, 204, calculation, 18, GREY)
+        s.label(418, y + 5, 245, maximum, 19, spacing=-0.25)
+        s.label(739, y, 176, f"{100 / count:g}%", 25, ORANGE, right=True)
+        s.panel(42, y + 39, 872, 10, BLUE)
+        s.panel(42, y + 39, 872 / count, 10, ORANGE)
+    return s.label(42, 378, 873, closing, 19, limit=3, spacing=-0.20)
+
+
+def calendar_slide(s, lead, detail, closing):
+    from plots import talk_timeline
+
+    s.label(42, 130, 874, lead, 18, limit=1, spacing=-0.21)
+    plot = base64.b64encode(talk_timeline()).decode()
+    s.picture(35, 162, 885, "data:image/png;base64," + plot, lead)
+    s.label(42, 412, 876, detail, 18, limit=1, spacing=-0.21)
+    return s.label(42, 441, 876, closing, 18, limit=1, spacing=-0.21)
+
+
 def chart_slide(s, fig, title, lead, detail, closing):
     s.label(42, 136, 873, lead, 19, limit=2, spacing=-0.21)
     s.picture(30, 197, 556, BASE / "figures/defense" / (fig + ".png"), title)
@@ -537,6 +563,10 @@ def compose(s, field_image, fig, title, lead, body, closing):
     s.label(40, 81, 885, title, 34, spacing=-1.05)
     if fig == "formula":
         bottom = equation(s, lead, body, closing)
+    elif fig == "fanin":
+        bottom = fan_in_slide(s, lead, body, closing)
+    elif fig == "timeline":
+        bottom = calendar_slide(s, lead, body, closing)
     elif fig == "table":
         bottom = table_slide(s, lead, body, closing)
     elif fig in ("protocol", "findings"):
@@ -575,8 +605,9 @@ def speaker_notes(slide, notes):
     frame.auto_size = MSO_AUTO_SIZE.NONE
     frame.vertical_anchor = MSO_ANCHOR.TOP
     frame.margin_left = frame.margin_right = frame.margin_top = frame.margin_bottom = 0
+    size = 13 if len(notes.split()) > 160 else 15
     for paragraph in frame.paragraphs:
-        paragraph.font.size = Pt(15)
+        paragraph.font.size = Pt(size)
         paragraph.space_after = Pt(7)
 
 
@@ -669,9 +700,10 @@ def main():
             ),
         )
         page.goto((HERE / "cover.html").as_uri())
-        for name in ("report", "questions"):
-            if args.only in (None, name):
-                report(page, name)
+        if args.only in (None, "report"):
+            report(page)
+        if args.only == "questions" or (args.only is None and (HERE / "questions.md").is_file()):
+            report(page, "questions")
         if args.only in (None, "slides"):
             slides(page)
         browser.close()

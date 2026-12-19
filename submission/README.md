@@ -1,9 +1,8 @@
 # Defense package · December 18, 2026
 
 [Отчёт](report.pdf) · [Слайды](slides.pdf) · [PowerPoint](slides.pptx) · [Интерактивная страница](explorer.html)
-· [Подготовка к защите](questions.pdf)
 
-The 12-slide talk is designed for about ten minutes. The PowerPoint notes contain the full
+The 12-slide talk is designed for 11–12 minutes. The PowerPoint notes contain the full
 Russian script, from the introduction to the closing. The presentation PDF shows just the slides.
 The 50-page report follows the research question from the network and first-order approximation
 through two early runs at similar compression, the tests of that approximation, alternative methods
@@ -11,9 +10,6 @@ and the final comparison. Its linked contents lead to the conclusions on page 35
 controlled experiment on page 36 and four technical appendices from page 38.
 The report uses tuning holdout results through December 18. The most compressed checkpoint
 that passed the full rule is step 1,503,500. See [the three readings and model SHA-256](data/defense/endpoint.json).
-The personal [rehearsal guide](questions.pdf) stays outside the instructor archive. Its first
-page sets out the timing, pages 2–7 reproduce the PowerPoint notes with slide start times, and
-pages 8–10 cover 17 likely questions. The timing plan and answers live in [questions.md](defense/questions.md).
 Each line starting with `> ` in [slides.md](defense/slides.md) is a paragraph spoken aloud.
 
 ## Read the evidence

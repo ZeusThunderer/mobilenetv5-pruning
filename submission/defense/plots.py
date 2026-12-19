@@ -1,5 +1,6 @@
 """Reproduce the figures for the defense from aggregate tables, without torch or ImageNet."""
 
+import io
 import json
 from pathlib import Path
 
@@ -72,6 +73,111 @@ def bars(a, names, values, nd=1, colors=None):
     a.invert_yaxis()
     a.set_xlim(0, max(values) * 1.21)
     a.bar_label(h, labels=[f"{v:.{nd}f}".replace(".", ",") for v in values], padding=5, size=12.8)
+
+
+def talk_timeline():
+    """Both panels use the same confirmed checkpoints and Moscow calendar, including idle time."""
+    cycles = data("signed").iloc[1:].astype({"cycle": int}).set_index("cycle")
+    gains = data("decisions").query("gain > 0")
+    signed = pd.to_datetime(cycles.time, utc=True)
+    gradual = pd.to_datetime(gains.transition, unit="s", utc=True)
+    calendar = pd.DatetimeIndex([*signed, *gradual]).tz_convert("Europe/Moscow")
+    days = (calendar - calendar[0]) / pd.Timedelta(days=1)
+    live = np.r_[cycles.live, gains.live]
+    accuracy = 100 * np.r_[cycles.top1, gains.top1]
+    fig, axes = plt.subplots(2, 1, figsize=(13.85, 3.80), sharex=True)
+    fig.subplots_adjust(left=0.113, right=0.957, top=0.97, bottom=0.13, hspace=0.10)
+    markers = np.array([1, 224, 330, 386, 387, 429, 450, len(calendar)]) - 1
+    gap = cycles.index.get_loc(386)
+    for i, (a, series, color, label, limits, ticks) in enumerate(
+        [
+            (axes[0], T / live, BLUE, "Сжатие", (0.90, 3.70), [1, 2, 3]),
+            (axes[1], accuracy, "#CF4312", "Точность", (80.8, 85.3), [81, 83, 85]),
+        ]
+    ):
+        a.set_xlim(days[0] - 0.1, days[-1] + 0.1)
+        a.set_ylim(*limits)
+        a.set_yticks(ticks, [str(v) + ("%" if i else "×") for v in ticks])
+        a.tick_params(length=0, pad=5, labelsize=13, colors=GRAY)
+        a.grid(color=GRID, lw=0.85)
+        a.spines["bottom"].set_visible(False)
+        a.text(
+            -0.049,
+            0.50,
+            label,
+            transform=a.transAxes,
+            ha="right",
+            va="center",
+            color=color,
+            size=15,
+        )
+        # There were no newly accepted cycles from C386 to C387.
+        for segment in (slice(None, gap + 1), slice(gap + 1, None)):
+            a.plot(
+                days[segment], series[segment], color=color, lw=2.2 if not i else 1.65
+            )
+        a.plot(days[gap : gap + 2], series[gap : gap + 2], "--", c=GRAY, lw=1.15)
+        a.scatter(days[markers], series[markers], s=40, color=color, zorder=4)
+        for k, (dx, dy) in {
+            0: (16, 11) if not i else (17, -23),
+            1: (-32, 13) if not i else (-26, -27),
+            2: (24, -23) if not i else (24, -36),
+            5: (-19, 12) if not i else (-26, -25),
+            6: (-33, -24) if not i else (-22, -24),
+            7: (0, 11) if not i else (0, 13),
+        }.items():
+            j = markers[k]
+            value = f"{series[j]:.2f}%" if i else f"{series[j]:.2f}×"
+            if not i and k == 7:
+                value = f"{series[j]:.3f}×"
+            if not i and k == 5:
+                value = "C429 · " + value
+            a.annotate(
+                value.replace(".", ","),
+                (days[j], series[j]),
+                xytext=(dx, dy),
+                textcoords="offset points",
+                ha="center",
+                color=INK,
+                fontsize=14.5,
+            )
+    axes[0].text(
+        (days[gap] + days[gap + 1]) / 2,
+        1.92,
+        "Нет принятых циклов",
+        color=GRAY,
+        ha="center",
+        va="center",
+        size=13.0,
+    )
+    stalled = cycles.index.get_loc(327)
+    axes[0].annotate(
+        "4 012 весов за 6 ч 49 мин",
+        (days[stalled], T / live[stalled]),
+        xytext=(-8, 32),
+        textcoords="offset points",
+        color=INK,
+        fontsize=14,
+        arrowprops={"arrowstyle": "-", "color": GRAY},
+        ha="center",
+    )
+    # Four accepted blocks of 500k after the smaller pilot.
+    fast = len(cycles) + gains.index.get_loc(gains[gains.gain == 500_000].index[3])
+    axes[0].annotate(
+        "2 млн за 55 мин",
+        (days[fast], T / live[fast]),
+        xytext=(-6, -55),
+        textcoords="offset points",
+        color=INK,
+        fontsize=14,
+        arrowprops={"arrowstyle": "-", "color": GRAY},
+        ha="center",
+    )
+    axes[1].set_xticks(days[markers], [calendar[j].strftime("%d.%m") for j in markers])
+    with io.BytesIO() as stream:
+        fig.savefig(stream, format="png", dpi=205, facecolor="white")
+        plt.close(fig)
+        return stream.getvalue()
 
 
 def history():

@@ -4,6 +4,10 @@ starters/
 # Local project memory and handoffs
 /memory/
 
+# Personal rehearsal materials stay on the author's machine.
+/submission/defense/questions.md
+/submission/questions.pdf
+
 # Datasets and experiment outputs
 data/*
 !data/.gitkeep

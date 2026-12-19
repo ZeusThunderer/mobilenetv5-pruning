@@ -10,7 +10,7 @@ zeros and no inference speedup was measured.
 
 [Отчёт, 50 страниц](submission/report.pdf) · [Презентация, PDF](submission/slides.pdf) ·
 [Редактируемые слайды с заметками, PPTX](submission/slides.pptx) ·
-[Интерактивные графики, скачать HTML](submission/explorer.html) · [Вопросы к защите](submission/questions.pdf)
+[Интерактивные графики, скачать HTML](submission/explorer.html)
 
 ## Measured trade-off
 

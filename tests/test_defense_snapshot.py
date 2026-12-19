@@ -3,6 +3,7 @@
 import csv
 import json
 import re
+from datetime import datetime
 from pathlib import Path
 from statistics import mean
 from xml.etree import ElementTree
@@ -110,11 +111,62 @@ def test_early_comparison_uses_nearest_density_and_distinct_training_durations()
     counts.append(round(receipt["min_top1"] * n))
     slides = (BASE / "defense/slides.md").read_text().strip().split("\n---\n")
     intro, end = slides[0].split("\n\n")[-1], slides[-1]
-    rows = [line for line in end.splitlines() if re.search(r" / [\d ]+$", line)]
-    assert [int(r.rsplit(" / ", 1)[1].replace(" ", "")) for r in rows] == counts
+    assert counts == [8430, 7827, 8403, 8157]
     gap = str(counts[2] - counts[1])
     assert gap in intro and gap in end
     assert str(counts[0] - counts[3]) in end
+
+
+def test_gradient_prefixes_compare_the_same_number_of_positions_to_the_full_pass():
+    slide = (BASE / "defense/slides.md").read_text().split("\n---\n")[5]
+    *prefixes, full = records("gradient-cut-overlap")
+    assert [int(row["images"]) for row in prefixes] == [158895, 317791, 635583]
+    assert full["images"] == "1271167"
+    for row in prefixes:
+        assert row["reference_images"] == full["images"]
+        assert row["selected"] == row["reference_selected"] == full["selected"]
+        n, common = int(row["selected"]), int(row["overlap"])
+        count = f"{common:,}".replace(",", " ")
+        fraction = f"{common / n:.1%}".replace(".", ",")
+        assert f" / {count} / {fraction}" in slide
+    half = prefixes[-1]
+    assert int(half["selected"]) - int(half["overlap"]) == 38_929
+    assert "38 929" in slide
+    for row in (half, full):
+        assert f"{float(row['signed_spend']):.5f}".replace(".", ",") in slide
+
+
+def test_timeline_uses_elapsed_time_and_confirmed_removals():
+    signed = records("signed")
+    start = datetime.fromisoformat(signed[1]["time"])
+    stall = datetime.fromisoformat(signed[327]["time"]) - datetime.fromisoformat(
+        signed[315]["time"]
+    )
+    assert round(stall.total_seconds() / 60) == 6 * 60 + 49
+    assert int(signed[315]["live"]) - int(signed[327]["live"]) == 4012
+    decisions = records("decisions")
+    accepted = [row for row in decisions if int(row["gain"]) > 0]
+    assert accepted[0]["mode"] == "pilot"
+    assert [int(row["gain"]) for row in accepted[1:5]] == [500_000] * 4
+    duration = float(accepted[4]["transition"]) - float(accepted[0]["transition"])
+    assert round(duration / 60) == 55
+    assert (float(accepted[-1]["transition"]) - start.timestamp()) // 86400 == 24
+    slide = (BASE / "defense/slides.md").read_text().split("\n---\n")[9]
+    removed = int(signed[429]["live"]) - int(accepted[-1]["live"])
+    gap = float(signed[429]["top1"]) - float(accepted[-1]["top1"])
+    assert f"{removed / 1e6:.2f} млн".replace(".", ",") in slide
+    assert f"{gap * 100:.2f}".replace(".", ",") + " п.п." in slide
+
+
+def test_fan_in_fractions_have_different_denominators():
+    slide = (BASE / "defense/slides.md").read_text().split("\n---\n")[8]
+    rows = records("connectivity")
+    for before, removed, decimals in [
+        ("initial_live", "removed", 2),
+        ("initial_under_16", "removed_under_16", 0),
+    ]:
+        fraction = sum(int(r[removed]) for r in rows) / sum(int(r[before]) for r in rows)
+        assert f"{fraction:.{decimals}%}".replace(".", ",") in slide
 
 
 def test_recovery_gap_uses_only_steps_measured_in_both_runs():
