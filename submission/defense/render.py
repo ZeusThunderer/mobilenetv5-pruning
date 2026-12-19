@@ -157,17 +157,17 @@ def rehearsal_pages():
     """Print the same words as the PowerPoint notes, two slides per page."""
     starts = (
         "0:00",
-        "0:35",
+        "0:40",
         "1:30",
-        "2:20",
-        "3:10",
-        "4:00",
-        "4:50",
+        "2:25",
+        "3:20",
+        "4:05",
+        "4:55",
         "5:40",
-        "6:40",
-        "7:30",
+        "6:35",
+        "7:25",
         "8:15",
-        "9:00",
+        "8:55",
     )
     pages = []
     for number, (at, block) in enumerate(zip(starts, slide_blocks(), strict=True), 1):

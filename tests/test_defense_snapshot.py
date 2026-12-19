@@ -4,6 +4,7 @@ import csv
 import json
 import re
 from pathlib import Path
+from statistics import mean
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
@@ -89,9 +90,8 @@ def test_target_budget_accounts_for_positions_outside_the_final_selection():
 
 def test_early_comparison_uses_nearest_density_and_distinct_training_durations():
     early = records("early")[-1]
-    later = min(
-        records("signed"), key=lambda row: abs(int(row["live"]) - int(early["live"]))
-    )
+    signed = records("signed")
+    later = min(signed, key=lambda row: abs(int(row["live"]) - int(early["live"])))
     assert (
         early["step"] == "420000"
         and later["cycle"] == "224"
@@ -102,6 +102,41 @@ def test_early_comparison_uses_nearest_density_and_distinct_training_durations()
     for name in ("slides", "report"):
         source = (BASE / f"defense/{name}.md").read_text()
         assert all(value in source for value in ("78,27%", "84,03%", "5,76"))
+
+    # The talk opens with the two early runs and closes with both comparisons.
+    receipt = json.loads((DATA / "endpoint.json").read_text())
+    n = receipt["window"][0]["n"]
+    counts = [round(float(r["top1"]) * n) for r in (signed[0], early, later)]
+    counts.append(round(receipt["min_top1"] * n))
+    slides = (BASE / "defense/slides.md").read_text().strip().split("\n---\n")
+    intro, end = slides[0].split("\n\n")[-1], slides[-1]
+    rows = [line for line in end.splitlines() if re.search(r" / [\d ]+$", line)]
+    assert [int(r.rsplit(" / ", 1)[1].replace(" ", "")) for r in rows] == counts
+    gap = str(counts[2] - counts[1])
+    assert gap in intro and gap in end
+    assert str(counts[0] - counts[3]) in end
+
+
+def test_recovery_gap_uses_only_steps_measured_in_both_runs():
+    with (BASE / "data/single_cut.csv").open() as stream:
+        losses = {"single_cut": {}, "dense_control": {}}
+        for row in csv.DictReader(stream):
+            step = int(row["step"])
+            if 152_000 <= step <= 158_000:
+                losses[row["series"]][step] = float(row["loss"])
+
+    cut, control = losses["single_cut"], losses["dense_control"]
+    steps = cut.keys() & control.keys()
+    assert steps == {152_000, 154_000, 156_000, 158_000}
+    assert all(cut[step] > control[step] for step in steps)
+    gap = mean(cut[step] - control[step] for step in steps)
+    shown = f"{gap:.3f}".replace(".", ",")
+    for name in ("slides", "report"):
+        source = (BASE / f"defense/{name}.md").read_text()
+        recovery = next(
+            block for block in source.split("\n---\n") if "recovery" in block
+        )
+        assert shown in recovery
 
 
 def test_replay_counts_complete_windows_separately():
